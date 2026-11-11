@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Bitwise ops on the bits of float32 and float16 data, through dtype views.
+"""Bitwise ops and shifts on the bits of float32 and float16 data, through views.
 
 float32 is IEEE on the device too, so its results match the CPU bit for bit. float16
 is held as DLFloat16, whose bits differ from IEEE fp16: those results are checked
@@ -68,6 +68,8 @@ class TestBitwiseOnFloat32Bits:
             ("abs_mask", lambda a: a.view(I32) & 0x7FFFFFFF, 1),
             ("mask_then_add", lambda a: (a.view(I32) & 0x7FFFFFFF) + 1, 1),
             ("two_views_masked", lambda a, b: (a.view(I32) ^ b.view(I32)) & 0xFFFF, 2),
+            ("sign_and_exponent", lambda a: a.view(I32) >> 23, 1),
+            ("mantissa", lambda a: (a.view(I32) << 9) >> 9, 1),
         ],
     )
     def test_matches_cpu(self, name, fn, nargs):
@@ -101,6 +103,8 @@ class TestBitwiseOnFloat16Bits:
             ("xor", lambda a, b: a ^ b, lambda p, q: p ^ q, 2),
             ("not", lambda a: ~a, lambda p: ~p, 1),
             ("mask", lambda a: a & 0x7FFF, lambda p: p & 0x7FFF7FFF, 1),
+            ("lshift", lambda a: a << 6, lambda p: (p.view(I16) << 6).view(I32), 1),
+            ("rshift", lambda a: a >> 9, lambda p: (p.view(I16) >> 9).view(I32), 1),
         ],
     )
     def test_matches_device_bits(self, name, dev_op, host_op, nargs):
@@ -116,11 +120,29 @@ class TestBitwiseOnFloat16Bits:
 
 
 class TestBitwiseOnInt16Words:
+    """int32 lanes seen as pairs of int16 words, against the CPU."""
+
     def test_xor_of_int32_lanes_as_int16(self):
         a, b = _int32(7), _int32(8)
         z = torch.zeros_like(a)
         fn = lambda x, y, zz: (x.view(I16) ^ y.view(I16)).view(I32) + zz  # noqa: E731
         assert torch.equal(_run(fn, a, b, z), fn(a, b, z))
+
+    # 16 and 20 are outside the 16-bit lane: torch gives 0 for `<<` and the sign
+    # fill for `>>`.
+    @pytest.mark.parametrize("amount", [0, 1, 7, 15, 16])
+    def test_lshift(self, amount):
+        x = _int32(9)
+        z = torch.zeros_like(x)
+        fn = lambda t, zz: (t.view(I16) << amount).view(I32) + zz  # noqa: E731
+        assert torch.equal(_run(fn, x, z), fn(x, z))
+
+    @pytest.mark.parametrize("amount", [1, 8, 15, 20])
+    def test_rshift(self, amount):
+        x = _int32(10)
+        z = torch.zeros_like(x)
+        fn = lambda t, zz: (t.view(I16) >> amount).view(I32) + zz  # noqa: E731
+        assert torch.equal(_run(fn, x, z), fn(x, z))
 
 
 class TestUnsoundViewsRaise:
