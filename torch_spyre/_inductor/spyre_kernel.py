@@ -82,7 +82,6 @@ from .pass_utils import (
     require_declared_count,
     symbolic_count_bounds,
     with_shape_env_replacements,
-    finite_upper_or_none,
     iteration_space,
     iteration_space_with_splits,
     indirect_access_subs_from_kernel,
@@ -2075,9 +2074,6 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                         for dim, slot in op_spec.core_id_to_work_slice.items()
                     )
                     buf.writeline(f"core_id_to_work_slice={{{core_map}}},")
-                buf.writeline(
-                    f"symbolic_dim_bounds={_serialize_value(op_spec.symbolic_dim_bounds)},"
-                )
                 if op_spec.node_output_ranges is not None:
                     # Must survive the OpSpec -> generated-source -> exec
                     # round-trip: pool/conv codegen reads it to align dim labels
