@@ -1353,16 +1353,14 @@ def _get_data_format(op, device_dtype):
 def _get_sdsc_spec_data_format(op, arg_data_format):
     """Return the SDSC compute format for an operation.
 
-    dtype-conversion ops (fp32↔int32), native int32 ops (addi32toi32,
-    muli32toi32) and the int16-word-to-fp32 ops (i16_low24_to_fp32,
-    i16_top3_to_fp32) are bound to IEEE_FP32, and bitwise ops on 16-bit lanes to
-    SEN169_FP16.  All other ops pass the tensor format through unchanged.
+    Bitwise ops compute in the format of their lane width, as their tensors are
+    described (see ``_get_data_format``). dtype-conversion ops (fp32↔int32),
+    native int32 ops (addi32toi32, muli32toi32) and the int16-word-to-fp32 ops
+    (i16_low24_to_fp32, i16_top3_to_fp32) are bound to IEEE_FP32.  All other ops
+    pass the tensor format through unchanged.
     """
-    if op in SPYRE_BITWISE_OPS and arg_data_format in (
-        DataFormats.SEN169_FP16,
-        DataFormats.SENINT16,
-    ):
-        return DataFormats.SEN169_FP16
+    if op in SPYRE_BITWISE_OPS:
+        return _get_data_format(op, arg_data_format)
     if op in (
         FP32TOINT32_OP,
         INT32TOFP32_OP,

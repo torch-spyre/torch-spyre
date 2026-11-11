@@ -280,6 +280,26 @@ def _require_bitwise_operands(op: str, *operands: RValue) -> None:
         raise Unsupported(f"{op} on operands of formats {[str(k) for k in kinds]}")
 
 
+def _shift_lane_bits(op: str, x: RValue) -> int:
+    """The lane width a shift works on, refusing operands a bitwise op refuses."""
+    _require_bitwise_operands(op, x)
+    return _LANE_BITS[x.layout.device_layout.device_dtype]
+
+
+def _shift_amount(amount: Union[int, RValue], lane_bits: int) -> int:
+    """The constant amount of a shift, as the int the back end encodes."""
+    value = amount.value if isinstance(amount, Constant) else amount
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 0 <= value < lane_bits
+    ):
+        raise Unsupported(
+            f"shift by {amount!r}: needs a constant int in [0, {lane_bits - 1}]"
+        )
+    return value
+
+
 class SpyreOpFuncs:
     """
     Pointwise torch ops that are directly supported by the backend compiler for the Spyre device.
@@ -303,6 +323,11 @@ class SpyreOpFuncs:
         return PointwiseOp("bitwiseand", [a, b])
 
     @staticmethod
+    def bitwise_left_shift(a, b):
+        # TODO: a tensor shift amount; the device shift takes a constant only.
+        raise Unsupported("bitwise_left_shift by a tensor amount")
+
+    @staticmethod
     def bitwise_not(x):
         _require_bitwise_operands("bitwise_not", x)
         return PointwiseOp("bitwisenot", [x])
@@ -311,6 +336,11 @@ class SpyreOpFuncs:
     def bitwise_or(a, b):
         _require_bitwise_operands("bitwise_or", a, b)
         return PointwiseOp("bitwiseor", [a, b])
+
+    @staticmethod
+    def bitwise_right_shift(a, b):
+        # TODO: a tensor shift amount; the device shift takes a constant only.
+        raise Unsupported("bitwise_right_shift by a tensor amount")
 
     @staticmethod
     def bitwise_xor(a, b):
@@ -494,6 +524,18 @@ class SpyreOpFuncs:
             }
         }
         return PointwiseOp("softplus", [x], op_info)
+
+    @staticmethod
+    def shift_left(x, amount):
+        lane_bits = _shift_lane_bits("shift_left", x)
+        op_info = {"constants": {"shiftAmount": _shift_amount(amount, lane_bits)}}
+        return PointwiseOp("bitwiseleftshift", [x], op_info)
+
+    @staticmethod
+    def shift_right(x, amount):
+        lane_bits = _shift_lane_bits("shift_right", x)
+        op_info = {"constants": {"shiftAmount": _shift_amount(amount, lane_bits)}}
+        return PointwiseOp("bitwiserightshift", [x], op_info)
 
     @staticmethod
     def sqrt(x):
@@ -1423,11 +1465,7 @@ class SpyreKernel(Kernel[CSEVariable]):
                     op in SPYRE_I16_TO_FP32_OPS
                     and arg.device_dtype == _i16_to_fp32_format(arg.is_input)
                 )
-                or (
-                    op in SPYRE_BITWISE_OPS
-                    and arg.device_dtype
-                    in (DataFormats.IEEE_FP32, DataFormats.SENINT16)
-                )
+                or (op in SPYRE_BITWISE_OPS and arg.device_dtype in _LANE_BITS)
                 or arg.device_dtype == DataFormats.SEN169_FP16
                 or (
                     op in SPYRE_FP8_OPS

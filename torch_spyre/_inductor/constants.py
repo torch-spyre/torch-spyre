@@ -234,10 +234,18 @@ SPYRE_INT16_OPS: frozenset[str] = frozenset({ROTLXORI16_OP})
 SPYRE_I16_TO_FP32_OPS: frozenset[str] = frozenset(
     {I16_LOW24_TO_FP32_OP, I16_TOP3_TO_FP32_OP}
 )
-# The bitwise ops work on the bits of each lane: int32 tensors take the int32
-# binding, and 32-bit fp32 or 16-bit fp16/int16 sticks the binding on raw bits.
+# The bitwise ops, constant shifts included, work on the bits of each lane: int32
+# tensors take the int32 binding, and 32-bit fp32 or 16-bit fp16/int16 sticks the
+# binding on raw bits.
 SPYRE_BITWISE_OPS: frozenset[str] = frozenset(
-    {"bitwiseand", "bitwiseor", "bitwisexor", "bitwisenot"}
+    {
+        "bitwiseand",
+        "bitwiseor",
+        "bitwisexor",
+        "bitwisenot",
+        "bitwiseleftshift",
+        "bitwiserightshift",
+    }
 )
 # Dtypes the device stores as their raw bits at PyTorch's element size, so a
 # view(dtype) between two of them reads what PyTorch defines. float16 holds

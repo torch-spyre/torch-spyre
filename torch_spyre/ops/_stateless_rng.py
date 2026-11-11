@@ -55,7 +55,7 @@ ELEMENTS_PER_STICK = 32
 # A row's elements are padded to whole groups of this many sticks, a multiple of
 # 32, so the sticks split evenly over 32 cores.
 STICKS_PER_ROW_UNIT = 32
-# The element index is held exactly in float32 to form swap16 without int32 shifts.
+# The element index comes from a float32 arange, exact below 2**24.
 MAX_ELEMENTS = 1 << 24
 MAX_COLS = UNIFORMS_PER_ELEMENT * MAX_ELEMENTS
 MAX_OFFSET = 1 << 31
@@ -220,15 +220,15 @@ def _counter_words(elements: int, device) -> tuple[torch.Tensor, torch.Tensor]:
     Element ``k`` holds ``k`` and ``swap16(k)``, so its low and high halves give
     the two instances' words.
     """
-    # One ramp, exact in float32, gives the element index k and its high half. It
-    # is the same for every row, so it is computed once and broadcast.
+    # One ramp, exact in float32, gives the element index k. It is the same for
+    # every row, so it is computed once and broadcast.
     ramp = torch.arange(elements, dtype=torch.float32, device=device)
     ramp = ramp.reshape(1, elements // ELEMENTS_PER_STICK, ELEMENTS_PER_STICK)
     # The values are non-negative, so the device conversion's floor is the trunc
     # of a cast, without the cast's extra kernels.
     to_int = torch.ops.spyre.to_int_floored
     k = to_int(ramp, torch.int32)
-    swapped = k * 65536 + to_int(ramp * 2.0**-16, torch.int32)
+    swapped = (k << 16) | (k >> 16)
     # Both views before the first cipher op, so no view falls between kernels.
     return k.view(torch.int16), swapped.view(torch.int16)
 
