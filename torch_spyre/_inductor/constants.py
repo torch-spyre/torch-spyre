@@ -207,11 +207,21 @@ SPYRE_FP32_OPS = [
 ]
 
 # Native integer op names.  SpyreOpFuncs.add/mul emit these names directly when
-# their operands are IEEE_INT32 tensors.  Every check that needs to recognise a
-# native int32 op uses this set as its single source of truth.
+# their operands are IEEE_INT32 tensors, and the bitwise ops exist only for them.
+# Every check that needs to recognise a native int32 op uses this set as its
+# single source of truth.
 ADDI32TOI32_OP = "addi32toi32"
 MULI32TOI32_OP = "muli32toi32"
-SPYRE_INT32_OPS: frozenset[str] = frozenset({ADDI32TOI32_OP, MULI32TOI32_OP})
+SPYRE_INT32_OPS: frozenset[str] = frozenset(
+    {
+        ADDI32TOI32_OP,
+        MULI32TOI32_OP,
+        "bitwiseand",
+        "bitwiseor",
+        "bitwisexor",
+        "bitwisenot",
+    }
+)
 # The device RNG's ops (torch_spyre/ops/_stateless_rng.py). Its 16-bit add is the back
 # end's "add" on int16 data; only an op carrying INT16_WORDS_KEY in its op_info may
 # use it, so aten ops on int16 tensors stay unsupported.
