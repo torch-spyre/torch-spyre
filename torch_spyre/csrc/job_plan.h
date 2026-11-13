@@ -588,11 +588,11 @@ class JobPlanStepCompute final : public JobPlanStep {
 /**
  * @brief Host-side computation step (e.g., program correction)
  *
- * Stores compiler metadata (Hcm) and the destination device address for the
- * correction blob.  construct() builds a producer lambda (one of four cases
- * depending on input source), calls it to allocate + fill a RaiiBuffer, then
- * launches the correction H2D — both produce and transfer happen in one step,
- * retiring the shared output_buffer_ pin.
+ * Stores compiler metadata (deeptools::Hcm) and the destination device address
+ * for the correction blob.  construct() builds a producer lambda (one of four
+ * cases depending on input source), calls it to allocate + fill a RaiiBuffer,
+ * then launches the correction H2D — both produce and transfer happen in one
+ * step, retiring the shared output_buffer_ pin.
  *
  * The RaiiBuffer produced at launch time carries the correction bytes; the
  * adjacent DataTransfer H2D is collapsed into this step by the builder.
@@ -618,7 +618,8 @@ class JobPlanStepHostCompute final : public JobPlanStep {
    *            say. Together with address_table_bytes it lets the launch cut
    *            a symbolic loop's upload to the iterations that run.
    */
-  JobPlanStepHostCompute(std::unique_ptr<Hcm> hcm, size_t correction_size,
+  JobPlanStepHostCompute(std::unique_ptr<deeptools::Hcm> hcm,
+                         size_t correction_size,
                          flex::CompositeAddress device_address,
                          const void* input_buffer, std::vector<int64_t> ishape,
                          size_t address_table_bytes = 0,
