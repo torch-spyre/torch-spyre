@@ -209,6 +209,8 @@ inline std::string runtimeCbidName(AIUpti_runtime_api_trace_cbid cbid) {
       return "aiuCommsCollBroadcast";
     case AIUPTI_RUNTIME_TRACE_CBID_COLL_BARRIER:
       return "aiuCommsCollBarrier";
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_REDUCE_SCATTER:
+      return "aiuCommsCollReduceScatter";
     case AIUPTI_RUNTIME_TRACE_CBID_WORK_SCHED_START:
       return "aiuCommsWorkSchedStart";
     case AIUPTI_RUNTIME_TRACE_CBID_WORK_SCHED_WAIT:
@@ -504,8 +506,7 @@ struct HasRuntimeDetailFields<
 // dtype_src / dtype_dst carry the deeptools DataFormats value + 1; 0 = none.
 inline std::string runtimeDtypeName(uint8_t dtype) {
   const int format = static_cast<int>(dtype) - 1;
-  if (format >= 0 &&
-      format < static_cast<int>(DataFormats::NUM_DATA_FORMATS)) {
+  if (format >= 0 && format < static_cast<int>(DataFormats::NUM_DATA_FORMATS)) {
     return EnumsConversion::dataFormatsToString(
         static_cast<DataFormats>(format));
   }
