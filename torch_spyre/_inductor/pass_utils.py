@@ -3131,7 +3131,7 @@ def compute_restickify_target_layout(
         new_sd_host_stride,
         stick_size,
     )
-    return SpyreTensorLayout(
+    result = SpyreTensorLayout(
         device_size,
         stride_map,
         stl.device_dtype,
@@ -3143,6 +3143,16 @@ def compute_restickify_target_layout(
             new_sd_host_size,
         ),
     )
+    if len(candidates) > 1:
+        # The new stick variable is spread over several dims, which
+        # restickify_device_size and restickify_stride_map are not designed for:
+        # they size the new stick by the whole variable and leave its other dims.
+        # Keep the result only if the new variable really is on its stick in a
+        # supported form.
+        coords = try_device_coordinates(result, arg.dep, None)
+        if coords is None or new_var not in coords[-1].free_symbols:
+            return None
+    return result
 
 
 def compute_size1_restickify_layout(
