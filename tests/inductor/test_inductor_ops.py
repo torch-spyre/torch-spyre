@@ -769,23 +769,6 @@ TO_DTYPE_OP_PARAMS_SETS = {
 }
 
 
-# After type conversion elements are staggered on device, in DCI path they are restored
-# to STANDARD format except for these cases.  fp16/bf16 -> fp32: a 16-bit stick dim
-# of at most 32 elements is converted to a single fp32 stick, so half of each stick
-# pair has nowhere to go and the EA DCI rejects it instead of reading back wrong
-# data. Wider dims are padded to whole stick pairs (#5048).
-_WHOLE_STICK_PAIRS = "requires whole stick pairs"
-_WHOLE_STICK_PAIRS_SHAPES = ("4x16", "4x32")
-TO_DTYPE_OP_WHOLE_STICK_PAIRS_REJECTED = {
-    f"{src}_to_float32_{shape}"
-    for src in ("float16", "bfloat16")
-    for shape in _WHOLE_STICK_PAIRS_SHAPES
-}
-
-TO_DTYPE_OP_EXPECT_RAISE = {
-    **dict.fromkeys(TO_DTYPE_OP_WHOLE_STICK_PAIRS_REJECTED, _WHOLE_STICK_PAIRS),
-}
-
 TO_DTYPE_OP_ROUND_TRIP_PARAMS_SETS = {
     f"{_dtype_name(src)}_to_{_dtype_name(dst)}_{shapes2key((shape,))}": (
         cached_randn(shape, dtype=src),
@@ -1090,6 +1073,11 @@ def _floordiv_inplace(x, y):
     x = x.clone()
     x //= y
     return x
+
+
+# The element-arrangement shuffle still refuses a staggered stick dim of one
+# fp32 stick per core (#6685); the host copy reads such a value back.
+_WHOLE_STICK_PAIRS = "requires whole stick pairs"
 
 
 def _attention_fn(q, k, v, scale=True):
@@ -8884,7 +8872,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         },
         ("test_to_dtype", "test_to_dtype_cpu"): {
             "param_sets": TO_DTYPE_OP_PARAMS_SETS,
-            "expect_raise": TO_DTYPE_OP_EXPECT_RAISE,
         },
         ("test_round_trip_to_dtype", "test_round_trip_to_dtype_cpu"): {
             "ops_dict": {"add": torch.add},
@@ -9105,7 +9092,13 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         },
         ("test_round_trip_to_dtype_copy", "test_round_trip_to_dtype_copy_cpu"): {
             "param_sets": TO_DTYPE_OP_ROUND_TRIP_PARAMS_SETS,
-            "expect_raise": TO_DTYPE_OP_EXPECT_RAISE,
+            # TODO(#6685): positive once the shuffle that writes the float32 step
+            # pads a stick dim of one fp32 stick to a whole pair.
+            "expect_raise": {
+                f"{src}_to_float32_{shape}": _WHOLE_STICK_PAIRS
+                for src in ("float16", "bfloat16")
+                for shape in ("4x16", "4x32")
+            },
             # The EA shuffle that writes the upcast into d writes one float32 stick
             # past d's 3 sticks, so the result is right or wrong depending on what
             # lies behind d's buffer (#6693). A strict xfail would turn that into
