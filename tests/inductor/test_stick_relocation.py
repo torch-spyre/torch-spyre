@@ -432,10 +432,12 @@ class TestStickRelocation(unittest.TestCase):
         # #6557 where the only dim the reshape leaves alone has at most 32
         # elements (the issue's other reproducer is the first case). The
         # conversion now compiles; it raised "no supported output layout". Its
-        # fp32 result then fits in a single fp32 stick, which the DL16_TO_FP32
-        # read-back rejects, as it does for an unreshaped 4x32 .float() in
-        # test_inductor_ops.py. Which layout served the read is pinned host-side
-        # by TestTypecastOfUnservableRead in tests/tensor/test_coordinates.py.
+        # fp32 result fits in a single fp32 stick on an outer host dim, which
+        # the DL16_TO_FP32 read-back rejects.
+        # TODO(#6685): read it back; the host copy restores a padded stick pair
+        # only on a stick dim of host stride 1. Which layout served the read is
+        # pinned host-side by TestTypecastOfUnservableRead in
+        # tests/tensor/test_coordinates.py.
         cases = {
             "(2,8,40) to (2,320)": ((2, 8, 40), lambda x: x.reshape(2, 320).float()),
             "(1,32,20,20) to (1,32,400)": (
