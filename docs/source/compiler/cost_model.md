@@ -352,9 +352,10 @@ preferences branch on with `piecewise`.
 The preferences are ranking regularizers, not measured service times. Each is 10 to
 30 µs per log2 step away from its target (`_M_LANE_UNDERUSE_PENALTY_US`,
 `_M_TILE_UNDERFILL_PENALTY_US`, `_WIDE_N_TILE_PENALTY_US`,
-`_LARGE_M_TILE_SHAPE_PENALTY_US`, `_SHARED_DOWN_N_SPLIT_PENALTY_US`,
-`_CORE_UNDERUSE_PENALTY_US`), tuned on the standalone chooser's device sweeps to order
-candidates of one matmul. On a small matmul they can be far larger than the execution
+`_LARGE_M_TILE_SHAPE_PENALTY_US`, `_SHARED_DOWN_N_SPLIT_PENALTY_US`), except core
+underuse (`_CORE_UNDERUSE_PENALTY_US`), which is 150 µs per log2 step of cores left
+idle: it replaced a hard fallback to all cores, so it outweighs the others. All were
+tuned on the standalone chooser's device sweeps to order candidates of one matmul. On a small matmul they can be far larger than the execution
 estimate: a `[16, 64, 256] @ [16, 256, 128]` BMM split 16 ways on its batch has
 1.37 µs of execution and 170 µs of preferences (without the batch-split term). In the
 CP-SAT objective they can therefore outweigh a small matmul's compute price, and they

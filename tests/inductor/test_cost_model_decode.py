@@ -1175,6 +1175,66 @@ def test_split_preferences_branch_on_an_undecided_whole_call_batch(monkeypatch):
         assert float(preference.subs(s, value)) == pytest.approx(priced(B, shared))
 
 
+def _aggregate_decode_matmul(loop_trip):
+    """The 128-expert decode body of the review of #6120 (25fda395) as one
+    aggregate record: a stacked ``[128, 8, 2048]`` output over K=512, split
+    ``(B, M, N, K) = (1, 1, 32, 1)``, one pass, invoked ``loop_trip`` times."""
+    from torch_spyre._inductor.cost_model import OpFeatures
+
+    E, T, N, K, n = 128, 8, 2048, 512, 32
+    return OpFeatures(
+        name="mm",
+        is_reduction=True,
+        dtype_bytes=2,
+        args=[ArgTraffic("arg1", "input", False, K * N)],
+        is_matmul=True,
+        out_elems=E * T * N,
+        cores=n,
+        loop_trip=loop_trip,
+        matmul_macs=E * T * N * K,
+        matmul_rows_per_core=T,
+        matmul_cols_per_core=N // n,
+        matmul_m_split=1,
+        matmul_n_split=n,
+        matmul_a_bytes=T * K * 2,
+        matmul_b_bytes=K * N * 2,
+    )
+
+
+def test_a_symbolic_trip_count_binds_to_the_price_of_its_value(monkeypatch):
+    """Review of #6120 (25fda395), the remaining blocker: with the invocation
+    count a free tile-count symbol and the batch a number, the cost model's
+    price must bind to what the same record prices at with that count. Before,
+    the per-call geometry was skipped for a symbolic count, so binding the
+    128-expert decode loop's count to 128 gave 6,400 us of preferences instead
+    of 2,560. Checked through ``_matmul_ns_upstream``, the allocator's wrapper,
+    and through ``lambdify(modules="math")``, as the annealer evaluates it. A
+    count that leaves a whole call batch (1, 8, 128) and one that does not (3)
+    both agree."""
+    from torch_spyre._inductor import cost_model as cm
+
+    monkeypatch.setattr(cm.config, "sencores", 32)
+    tiles = sympy.Symbol("tile_count", integer=True, positive=True)
+    symbolic = _aggregate_decode_matmul(tiles)
+    preference = cm._matmul_split_preference_us(
+        symbolic, cm._matmul_axes_for_split_cost(symbolic)
+    )
+    total = _allocator_compute_ns(symbolic)
+    evaluate = sympy.lambdify([tiles], total, modules="math")
+    for count in (1, 3, 8, 128):
+        bound = _aggregate_decode_matmul(count)
+        direct = cm._matmul_split_preference_us(
+            bound, cm._matmul_axes_for_split_cost(bound)
+        )
+        assert float(preference.subs(tiles, count)) == pytest.approx(direct)
+        assert float(total.subs(tiles, count)) == pytest.approx(
+            _allocator_compute_ns(bound), rel=1e-12
+        )
+        assert evaluate(count) == pytest.approx(_allocator_compute_ns(bound))
+    # The reviewer's numbers: 128 one-expert calls, not one 128-expert call.
+    assert float(preference.subs(tiles, 128)) == pytest.approx(2560.0)
+
+
 def test_cpsat_lowers_a_symbolic_call_batch(monkeypatch):
     """A Piecewise call batch puts ``ITE`` conditions in the preferences (SymPy
     rewrites a condition over a Piecewise, such as ``Eq(B, 1)``, to ``ITE``).
