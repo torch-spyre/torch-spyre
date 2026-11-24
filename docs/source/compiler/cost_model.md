@@ -349,6 +349,17 @@ count, pass count or batch is symbolic, that test is a SymPy condition, and the 
 and the shared-weight flag become `Piecewise` expressions over it, which the
 preferences branch on with `piecewise`.
 
+A candidate coarse tiling, the one the co-optimizer weighs on an op that is still
+untiled, gives a record at the untiled extents with one pass and the solver's tile
+count as `loop_trip`. That count alone does not say which dimension the trips divide,
+so the extractor also records how many pieces the candidate cuts M, N and K into
+(`matmul_m_tiles`, `matmul_n_tiles`, `matmul_k_tiles`, from the write index by
+`_matmul_call_tiles`). One call is then `M / m_tiles` by `N / n_tiles` over
+`K / k_tiles`, and only the remaining trips divide the batch. Bound to a count, the
+candidate prices as the committed tiling at that count does, for batch, M and
+reduction tiling alike. A committed tiling's record carries 1 for each, since it
+already describes one trip.
+
 The preferences are ranking regularizers, not measured service times. Each is 10 to
 30 µs per log2 step away from its target (`_M_LANE_UNDERUSE_PENALTY_US`,
 `_M_TILE_UNDERFILL_PENALTY_US`, `_WIDE_N_TILE_PENALTY_US`,

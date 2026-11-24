@@ -1235,6 +1235,123 @@ def test_a_symbolic_trip_count_binds_to_the_price_of_its_value(monkeypatch):
     assert float(preference.subs(tiles, 128)) == pytest.approx(2560.0)
 
 
+def test_a_candidate_tiling_names_the_matmul_axes_it_cuts(monkeypatch):
+    """Review of #6120 (25fda395), question 2: a candidate tiling's trip count
+    alone does not say which dim it divides. ``_matmul_call_tiles`` reads it off
+    the write index: a ``[B, M, N]`` bmm over K, with a count on each loop
+    variable, cuts M by M's count, N by N's, and K by the reduction's; the batch
+    count is left to the trip count."""
+    b, m, n, r0 = sympy.symbols("b m n r0", integer=True)
+    tb, tm, tn, tk = sympy.symbols("tb tm tn tk", integer=True, positive=True)
+    op = SimpleNamespace(work_div_loop_info=None)
+    write = SimpleNamespace(index=64 * 128 * b + 128 * m + n)
+    monkeypatch.setattr(
+        dcm, "op_read_writes", lambda _op: SimpleNamespace(writes=[write])
+    )
+    monkeypatch.setattr(
+        dcm, "iteration_space_from_op", lambda _op: {b: 8, m: 64, n: 128, r0: 512}
+    )
+    assert dcm._matmul_call_tiles(op, None) == (1, 1, 1)
+    assert dcm._matmul_call_tiles(op, {b: tb}) == (1, 1, 1)
+    assert dcm._matmul_call_tiles(op, {m: tm}) == (tm, 1, 1)
+    assert dcm._matmul_call_tiles(op, {n: tn}) == (1, tn, 1)
+    assert dcm._matmul_call_tiles(op, {r0: tk}) == (1, 1, tk)
+    assert dcm._matmul_call_tiles(op, {b: tb, m: tm, r0: tk}) == (tm, 1, tk)
+
+
+def _matmul_record(B, M, N, K, *, trip, passes, m, n, tiles=(1, 1, 1)):
+    """A matmul record: ``B * M * N`` output per pass over a per-trip ``K``,
+    ``passes`` passes over ``trip`` invocations, split ``m`` by ``n``, and a
+    candidate tiling cutting M, N and K into ``tiles``."""
+    from torch_spyre._inductor.cost_model import OpFeatures
+
+    return OpFeatures(
+        name="mm",
+        is_reduction=True,
+        dtype_bytes=2,
+        args=[ArgTraffic("arg1", "input", False, K * N)],
+        is_matmul=True,
+        out_elems=B * M * N,
+        cores=m * n,
+        loop_trip=trip,
+        matmul_macs=passes * B * M * N * K,
+        matmul_rows_per_core=M / m,
+        matmul_cols_per_core=N / n,
+        matmul_m_split=m,
+        matmul_n_split=n,
+        matmul_a_bytes=M * K * 2,
+        matmul_b_bytes=K * N * 2,
+        matmul_m_tiles=tiles[0],
+        matmul_n_tiles=tiles[1],
+        matmul_k_tiles=tiles[2],
+    )
+
+
+@pytest.mark.parametrize("axis", ["batch", "M", "K"])
+def test_a_candidate_tiling_prices_as_the_committed_tiling(monkeypatch, axis):
+    """Review of #6120 (25fda395), question 2: batch, M and reduction tiling are
+    each checked against their own body geometry. A candidate tiling keeps the
+    untiled op's extents with one pass and a symbolic trip count; bound to a
+    count, its preferences must equal those of the committed tiling at that
+    count, whose record describes the body each trip runs:
+
+    * batch: a stacked ``[128, 8, 2048]`` output walked once, ``B / t`` per call;
+    * M: a stacked ``[16, 256, 2048]`` HBM output walked once, ``M / t`` rows per
+      call over the whole batch;
+    * K: an ``[8, 2048]`` output revisited each trip with ``K / t`` of K=4096.
+
+    Taking the call batch as ``B / t`` whatever the tiled dim, the M and K
+    candidates priced 40 vs 0 and 280 vs 80 us at 4 tiles."""
+    from torch_spyre._inductor import cost_model as cm
+
+    monkeypatch.setattr(cm.config, "sencores", 32)
+    t = sympy.Symbol("tile_count", integer=True, positive=True)
+
+    def preference(record):
+        return cm._matmul_split_preference_us(
+            record, cm._matmul_axes_for_split_cost(record)
+        )
+
+    def committed_m(count):
+        record = _matmul_record(
+            16, 256 // count, 2048, 512, trip=count, passes=1, m=4, n=8
+        )
+        # The HBM output keeps its full extent; the body's rows are per tile.
+        return dataclasses.replace(record, out_elems=16 * 256 * 2048)
+
+    cases = {
+        "batch": (
+            _matmul_record(128, 8, 2048, 512, trip=t, passes=1, m=1, n=32),
+            lambda c: _matmul_record(128, 8, 2048, 512, trip=c, passes=1, m=1, n=32),
+        ),
+        "M": (
+            _matmul_record(
+                16, 256, 2048, 512, trip=t, passes=1, m=4, n=8, tiles=(t, 1, 1)
+            ),
+            committed_m,
+        ),
+        "K": (
+            _matmul_record(
+                1, 8, 2048, 4096, trip=t, passes=1, m=1, n=32, tiles=(1, 1, t)
+            ),
+            lambda c: _matmul_record(
+                1, 8, 2048, 4096 // c, trip=c, passes=c, m=1, n=32
+            ),
+        ),
+    }
+    candidate, committed = cases[axis]
+    priced = preference(candidate)
+    for count in (1, 2, 4):
+        want = preference(committed(count))
+        assert float(sympy.sympify(priced).subs(t, count)) == pytest.approx(want)
+    if axis != "batch":
+        # Without the per-axis counts the trips divide the batch, as before.
+        untold = dataclasses.replace(candidate, matmul_m_tiles=1, matmul_k_tiles=1)
+        assert float(sympy.sympify(preference(untold)).subs(t, 4)) != (
+            pytest.approx(preference(committed(4)))
+        )
+
+
 def test_cpsat_lowers_a_symbolic_call_batch(monkeypatch):
     """A Piecewise call batch puts ``ITE`` conditions in the preferences (SymPy
     rewrites a condition over a Piecewise, such as ``Eq(B, 1)``, to ``ITE``).

@@ -414,6 +414,14 @@ class OpFeatures:
     # unsplit.
     matmul_m_split: int = 1
     matmul_n_split: int = 1
+    # Pieces a CANDIDATE coarse tiling (the solver's, over an untiled op) cuts M, N
+    # and K into, so the split preferences price one call of the tiled body: the
+    # record keeps the untiled op's whole extents and ``loop_trip`` alone cannot
+    # say which dim the trips divide. 1 for a committed tiling, whose record
+    # already describes one trip. May be the solver's tile-count symbols.
+    matmul_m_tiles: int = 1
+    matmul_n_tiles: int = 1
+    matmul_k_tiles: int = 1
     # Access-pattern HBM effective-BW override (from the LoopLevel IR index/layout):
     # "restickify" (transpose: write-stick var read with coeff!=1), "stick_scatter"
     # (cat on a partition dim -> a device dim <64 just inside the stick), "reduce_outer"
@@ -2227,6 +2235,13 @@ def _matmul_split_preference_us(o, axes) -> float | sympy.Expr:
     same body chose different preference branches (the decode-scope exemption,
     the shared-weight shape terms) and were priced milliseconds apart.
 
+    A candidate coarse tiling (the solver's, over an untiled op) leaves the
+    record at the untiled extents with one pass, so the trips may divide M, N or
+    K rather than the batch. ``matmul_{m,n,k}_tiles`` say how many pieces each
+    takes: one call is ``M / m_tiles`` by ``N / n_tiles`` over ``K / k_tiles``,
+    and only the remaining ``trip / (m_tiles * n_tiles * k_tiles)`` trips divide
+    the batch. A committed tiling's record carries 1 for each.
+
     A buffer batch that is not a whole number of calls keeps the buffer-level
     batch and sharing rather than a rounded one. With a symbolic trip
     count, pass count or batch the test is a SymPy condition, so the batch and
@@ -2238,11 +2253,14 @@ def _matmul_split_preference_us(o, axes) -> float | sympy.Expr:
     the feature extractor builds matmul records only for ``BATCH_MATMUL_OP``, not
     the FP8 matmul, so no record here carries a narrower operand width.
     """
-    (B, b), m_axis, n_axis, k_axis, shared_weight = axes
+    (B, b), (M, m), (N, n), (K, k), shared_weight = axes
     trip = max(1, getattr(o, "loop_trip", 1) or 1)
-    passes = _matmul_passes(o, k_axis[0])
+    passes = _matmul_passes(o, K)
+    m_tiles = getattr(o, "matmul_m_tiles", 1)
+    n_tiles = getattr(o, "matmul_n_tiles", 1)
+    k_tiles = getattr(o, "matmul_k_tiles", 1)
     broadcast = any(a.role == "input" and a.broadcast for a in o.args)
-    call_batch = B * passes / trip
+    call_batch = B * passes * m_tiles * n_tiles * k_tiles / trip
     # A whole number of at least one call: a Python bool when known, otherwise a
     # SymPy condition the branches below (and the preferences) carry.
     whole = _and(ge(call_batch, 1), eq(_ceil(call_batch), call_batch))
@@ -2255,9 +2273,9 @@ def _matmul_split_preference_us(o, axes) -> float | sympy.Expr:
     )
     return trip * _wd_matmul_split_preference_us(
         (B, b),
-        m_axis,
-        n_axis,
-        k_axis,
+        (M / m_tiles, m),
+        (N / n_tiles, n),
+        (K / k_tiles, k),
         config.sencores,
         shared_weight=shared_weight,
         include_batch_split=False,
