@@ -29,6 +29,7 @@ from torch._inductor.pattern_matcher import (
 from torch_spyre._C import get_elem_in_stick
 from .logging_utils import get_inductor_logger
 from .pass_utils import copy_fx_custom_meta
+from .propagate_layouts import _implied_base_size
 
 aten = torch.ops.aten
 
@@ -489,8 +490,8 @@ def _in_stick_offset(node: torch.fx.Node) -> int | None:
     In the row-major device layout each row starts on a stick, so the offset
     within a row decides where the stick starts.  ``None`` for an offset that is
     a whole number of sticks, for a value whose last dim is not dense, for a
-    one-element-wide one, and for a view of a graph input that is itself at an
-    offset.
+    one-element-wide one, and for a view of a graph input at an offset that is
+    not a sub-region of wider rows.
     """
     val = node.meta.get("val")
     if not isinstance(val, torch.Tensor) or val.dim() == 0:
@@ -498,12 +499,16 @@ def _in_stick_offset(node: torch.fx.Node) -> int | None:
     root = _view_root(node)
     root_val = root.meta.get("val")
     if root.op == "placeholder" and (
-        not isinstance(root_val, torch.Tensor) or root_val.storage_offset() != 0
+        not isinstance(root_val, torch.Tensor)
+        or (
+            root_val.storage_offset() != 0
+            and _implied_base_size(root_val, None) is None
+        )
     ):
-        # TODO(#6772): a graph input that is itself at an in-stick offset (a
-        # chunk computed by an earlier graph).  Compiled reads of such an input
-        # give wrong values, its clone included, so it is left to fail to
-        # compile.
+        # A graph input that is itself at an offset is laid out as the rows its
+        # strides step over (_implied_base_size, #6772), and its clone reads the
+        # right elements.  One whose strides describe no such rows is left
+        # alone: how its clone would read it is not known.
         return None
     sizes, strides = list(val.shape), list(val.stride())
     offset = val.storage_offset()
@@ -564,9 +569,9 @@ def clone_in_stick_views_into_cat(graph: torch.fx.Graph) -> None:
     is read and the writer then copies an offset-free tensor.
 
     The view is any value that starts inside a stick (``_in_stick_offset``): a
-    slice or chunk taken in this graph.  A graph input that already starts inside
-    a stick (a chunk computed by an earlier graph) is left alone: its clone reads
-    the wrong elements, so it keeps failing to compile (#6772).  Only views that
+    slice or chunk taken in this graph, or a graph input that already starts
+    inside a stick (a chunk computed by an earlier graph), which layout
+    propagation lays out as the rows its strides step over (#6772).  Only views that
     reach a ``cat`` or ``stack`` input through pointwise ops and ``unsqueeze`` are
     cloned, and only when the ``cat`` is not on the input's last dim: a cat along
     the stick dim puts the chunk back at the same in-stick offset and needs no
@@ -591,14 +596,18 @@ def clone_in_stick_views_into_cat(graph: torch.fx.Graph) -> None:
         if dim % rank >= first.dim() - (node.target is aten.cat.default):
             continue  # Along the stick dim: no offset to remove.
         stack = [(inp, node) for inp in inputs if isinstance(inp, torch.fx.Node)]
+        # A view can be read along several paths (``stack([t, t * 2.0])`` reads
+        # ``t`` directly and through the multiply), so every user that reaches
+        # it is recorded; only the walk through an op is done once.
         seen: set[torch.fx.Node] = set()
         while stack:
             cur, user = stack.pop()
-            if cur in seen:
-                continue
-            seen.add(cur)
             if _is_pointwise(cur) or cur.target is aten.unsqueeze.default:
-                stack.extend((a, cur) for a in cur.all_input_nodes if "val" in a.meta)
+                if cur not in seen:
+                    seen.add(cur)
+                    stack.extend(
+                        (a, cur) for a in cur.all_input_nodes if "val" in a.meta
+                    )
             elif _in_stick_offset(cur) is not None:
                 path_users.setdefault(cur, [])
                 if user not in path_users[cur]:

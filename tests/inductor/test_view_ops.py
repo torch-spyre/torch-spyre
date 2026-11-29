@@ -2891,13 +2891,10 @@ class TestUnalignedChunkIntoCatCompiled:
             x,
         )
 
-    @expects_raise
-    def test_chunk_from_an_earlier_graph_is_rejected(self, dtype):
-        """A chunk returned by one compiled graph (storage offset 65) stacked in
-        another: the offset arrives with the input, not from a slice in the graph."""
-        # TODO(#6772): convert to a positive test once a compiled graph reads such
-        # an input correctly; it must keep failing to compile until then, never
-        # return wrong values.
+    def test_chunk_from_an_earlier_graph(self, dtype):
+        """A chunk returned by one compiled graph (storage offset 65, no ``_base``)
+        stacked in another: the offset arrives with the input, not from a slice in
+        the graph (#6772)."""
         x = cached_randn(
             (8, 130), dtype=dtype, differentiation=f"chunk_from_earlier_graph_{dtype}"
         )
@@ -2908,14 +2905,35 @@ class TestUnalignedChunkIntoCatCompiled:
         chunk = torch.compile(lambda t: t.split(65, -1)[1] * 1.0, dynamic=False)(
             x.to("spyre")
         )
-        assert chunk.storage_offset() == 65
-        with pytest.raises(
-            InductorError,
-            match=r"NotImplementedError: buf\d+ \(Pointwise\): no mechanism to resolve stick incompatibility",
-        ):
-            torch.compile(lambda a, b: torch.stack([a, b]), dynamic=False)(
-                y.to("spyre"), chunk
-            )
+        assert chunk._base is None and chunk.storage_offset() == 65
+        torch.compiler.reset()
+        out = torch.compile(lambda a, b: torch.stack([a, b]), dynamic=False)(
+            y.to("spyre"), chunk
+        )
+        ref = torch.stack([y.float(), x[:, 65:].float()])
+        atol, rtol = _get_tolerances(dtype)
+        torch.testing.assert_close(out.cpu().float(), ref, atol=atol, rtol=rtol)
+
+    @pytest.mark.parametrize("kind", ["eager_view", "compiled_chunk"])
+    def test_offset_input_read_twice_into_stack(self, dtype, kind):
+        """stack([t, t * 2]) of an input that starts inside a stick: the stack
+        reads it directly and through the multiply, and both reads need the
+        offset removed."""
+        x = cached_randn(
+            (8, 130), dtype=dtype, differentiation=f"offset_input_read_twice_{dtype}"
+        )
+        x_dev = x.to("spyre")
+        if kind == "eager_view":
+            t = x_dev[:, 65:]
+        else:
+            torch.compiler.reset()
+            t = torch.compile(lambda u: u[:, 65:] * 1.0, dynamic=False)(x_dev)
+        assert t.storage_offset() == 65
+        torch.compiler.reset()
+        out = torch.compile(lambda u: torch.stack([u, u * 2.0]), dynamic=False)(t)
+        ref = torch.stack([x[:, 65:].float(), x[:, 65:].float() * 2.0])
+        atol, rtol = _get_tolerances(dtype)
+        torch.testing.assert_close(out.cpu().float(), ref, atol=atol, rtol=rtol)
 
 
 class TestCloneInStickViewsIntoCat:
@@ -2960,13 +2978,35 @@ class TestCloneInStickViewsIntoCat:
         assert len(clones) == 1
         assert clones[0].args[0].args[2] == 70
 
-    def test_graph_input_starting_inside_a_stick_is_not_cloned(self):
-        # TODO(#6772): a chunk computed by an earlier graph arrives as an
-        # input at storage offset 65; its clone would read the wrong elements, so
-        # the pass leaves it to fail to compile rather than return wrong values.
+    def test_graph_input_starting_inside_a_stick_is_cloned(self):
+        # A chunk computed by an earlier graph arrives as an input at storage
+        # offset 65 that steps over 130-wide rows; layout propagation lays it out
+        # as those rows (#6772), so its clone reads the right elements.
         chunk = self._randn(8, 130)[:, 65:]
-        assert not self._rewrite(
+        clones = self._rewrite(
             lambda a, b: torch.stack([a, b]), self._randn(8, 65), chunk
+        )
+        assert len(clones) == 1
+        assert clones[0].args[0].op == "placeholder"
+        assert clones[0].args[0].meta["val"].storage_offset() == 65
+
+    def test_view_read_on_two_paths_is_cloned_for_both(self):
+        # stack([t, t * 2.0]) reads t directly and through the multiply; the walk
+        # reaches t twice and both readers must take the one clone.
+        chunk = self._randn(8, 130)[:, 65:]
+        clones = self._rewrite(lambda t: torch.stack([t, t * 2.0]), chunk)
+        assert len(clones) == 1
+        assert not [u for u in clones[0].args[0].users if u is not clones[0]], (
+            "a reader of the view kept reading it past the clone"
+        )
+
+    def test_graph_input_at_an_offset_not_in_wider_rows_is_not_cloned(self):
+        # Its outer dim skips rows, so it is no sub-region of one row-major
+        # tensor and layout propagation keeps its own size: left alone.
+        base = self._randn(4, 64, 140)
+        chunk = base.as_strided((4, 32, 70), (8960, 140, 1), 70)
+        assert not self._rewrite(
+            lambda a, b: torch.stack([a, b]), self._randn(4, 32, 70), chunk
         )
 
     def test_slice_of_a_graph_input_is_cloned(self):
