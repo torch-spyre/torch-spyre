@@ -27,15 +27,36 @@ registry; Spyre never mutates the global table.
 
 import dataclasses
 import math
+import operator
 import threading
 from typing import Any, Callable, Optional, Sequence, Union
 
 import torch
 import torch._decomp as decomp
-from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND, elementwise_dtypes
+from torch._prims_common import (
+    ELEMENTWISE_TYPE_PROMOTION_KIND,
+    canonicalize_dim,
+    elementwise_dtypes,
+)
 
-from .constants import DEVICE_NAME, FP8_E4M3FN_MAX, FP8_E4M3FN_MIN
+from .constants import (
+    DEVICE_NAME,
+    FP16_TOPK_MAX_DIM,
+    FP8_E4M3FN_MAX,
+    FP8_E4M3FN_MIN,
+)
+from .dtype_ops import DtypeOpTable
 from .errors import Unsupported
+from .linear_attention import (
+    DEFAULT_CHUNK_SIZE,
+    check_linear_attention,
+    chunkwise_linear_attention,
+    default_scale,
+    pad_sequence_end,
+    padded_sequence_length,
+    single_token_linear_attention,
+)
+from .op_spec import _ARANGE_MAX_LEN
 from .sliding_window_plan import (
     MAX_QUERY_BLOCK,
     STICK,
@@ -1554,10 +1575,14 @@ _decompositions_lock = threading.RLock()
 spyre_decompositions: dict = {}
 
 # Inductor default decompositions to drop on Spyre. They produce code the
-# backend cannot lower today; falling through to the CPU fallback is preferable
-# until those issues are fixed.
+# backend cannot lower today, so the op reaches a Spyre decomposition or
+# lowering instead.
 spyre_decompositions_to_exclude = [
     torch.ops.aten.tril,
+    torch.ops.aten.triu,
+    # Upstream's arange decomposes into prims.iota, which the backend cannot
+    # lower; the Spyre decompositions serve the functional overloads.
+    torch.ops.aten.arange,
     # PT 2.12 broadened torch._inductor.decomposition.mm/bmm to decompose the
     # K==1 (unit-contraction) case into a broadcast ``self * other`` on all
     # non-cpu/mps devices. That AOT decomposition runs before Spyre's
@@ -1567,6 +1592,15 @@ spyre_decompositions_to_exclude = [
     # decomps and let the mm/bmm survive to mm_to_bmm_pass (2.11 behavior).
     torch.ops.aten.mm,
     torch.ops.aten.bmm,
+    # torch.max_pool2d / F.max_pool2d always trace to
+    # aten.max_pool2d_with_indices, which Inductor decomposes into a
+    # pointwise/reduction nest. Spyre lowers it directly to a native
+    # ``maxpoolfwd`` SDSC (see ``lower_max_pool2d_with_indices``), so the
+    # upstream decomposition must be dropped for that lowering to be reached at
+    # all. The lowering itself re-delegates to
+    # ``lowering.max_pool2d_with_indices`` for the cases maxpoolfwd cannot
+    # express (k==1 windows), so dropping the decomp loses no coverage.
+    torch.ops.aten.max_pool2d_with_indices,
 ]
 
 OpOrOps = Union[torch._ops.OperatorBase, Sequence[torch._ops.OperatorBase]]
@@ -1656,7 +1690,14 @@ class _OPWrapper:
         if torch.compiler.is_compiling():
             return self._fn(*args, **kwargs)
         if self._compiled_fn is None:
-            self._compiled_fn = torch.compile(self._fn, dynamic=False)
+            from torch_spyre.ops.eager import _static_compile
+
+            # ``dynamic=False`` does not override ``mark_dynamic`` on a tensor
+            # declared with ``.to("spyre", dynamic=...)``; the kernel gets
+            # unmarked twins instead, as in ``compile_once`` (#6030). No autograd
+            # kernel sits above this wrapper, so a marked tensor that requires
+            # grad is rejected rather than losing its history to the twin.
+            self._compiled_fn = _static_compile(self._fn, autograd_handled=False)
         # ``scan`` lowers to a ``while_loop`` whose traced body extracts its
         # scalar induction variable with ``item()``.  Eager PrivateUse1
         # dispatch reaches that rewrite through this lazy compilation path,
@@ -1824,6 +1865,16 @@ def spyre_topk(
         raise Unsupported(f"topk with k={k} is not supported (max k=128)")
     if not largest:
         raise Unsupported("topk with largest=False")
+    # The index is counted in the input dtype, so a longer fp16 search dim returns
+    # wrong indices without an error (#5847). The way around it is to search in
+    # float32, but the device float16 to float32 cast is not reliable yet (it
+    # permutes elements within a stick pair, #5856), so reject instead.
+    n = input.size(dim)
+    if input.dtype == torch.float16 and n > FP16_TOPK_MAX_DIM:
+        raise Unsupported(
+            f"topk along a float16 dim of size {n}: the indices are held in float16, "
+            f"which is exact only up to {FP16_TOPK_MAX_DIM}; use a float32 input"
+        )
     # sorted=False is a no-op: our reduction always returns sorted output.
     # Index stays in the input dtype (not int64) all the way out; topkindex's
     # fake reports it so Dynamo traces it with no meta conflict.
@@ -1840,19 +1891,48 @@ def spyre_gelu(
     return torch.ops.spyre.gelu(input, approximate)
 
 
+# Below this input the log1p series replaces the runtime primitive, which is up to
+# 1.4% off in [-2, -1) and returns 0 below -7 (#5741). The series' truncation error
+# peaks here at 3.1e-4, but the primitive just above is up to 0.6% off, so the
+# output can step by that much at the cutoff.
+_SOFTPLUS_SERIES_CUTOFF = -1.0
+# Terms of log1p(u) = u - u^2/2 + u^3/3 - ...; at u = e^-1 the next one is below
+# fp16 resolution.
+_SOFTPLUS_SERIES_TERMS = 6
+
+
+def _softplus_unit_beta(input: torch.Tensor, threshold: float) -> torch.Tensor:
+    """``softplus(x, beta=1)``: the primitive above the cutoff, log1p(e^x) below.
+
+    There is no log1p on Spyre and log(1 + e^x) rounds to 0 just like the
+    primitive, so the small-x branch is the log1p series in Horner form. PyTorch
+    returns x only for x > threshold, so a threshold below the cutoff lowers it.
+    """
+    cutoff = min(_SOFTPLUS_SERIES_CUTOFF, threshold)
+    u = torch.exp(torch.clamp_max(input, cutoff))
+    acc = torch.full_like(u, 1.0 / _SOFTPLUS_SERIES_TERMS)
+    for k in range(_SOFTPLUS_SERIES_TERMS - 1, 0, -1):
+        acc = 1.0 / k - u * acc
+    return torch.where(
+        input < cutoff,
+        u * acc,
+        torch.ops.spyre.softplus(input, 1.0, threshold),
+    )
+
+
 @register_spyre_decompositions([torch.ops.aten.softplus.default])
 def spyre_softplus(
     input: torch.Tensor, beta: float = 1.0, threshold: float = 20.0
 ) -> torch.Tensor:
     if beta == 1.0:
-        return torch.ops.spyre.softplus(input, beta, threshold)
+        return _softplus_unit_beta(input, threshold)
     # The runtime primitive drops the outer 1/beta factor, so beta == 1 is its
     # only exact path. Scale into it and back out; the threshold branch stays
     # exact because 1 * (beta * x) > threshold is PyTorch's beta * x > threshold.
     # aten accepts beta == 0 and saturates every element to +-inf, so take the
     # reciprocal under IEEE rules rather than letting Python raise here.
     inv_beta = math.copysign(math.inf, beta) if beta == 0.0 else 1.0 / beta
-    return torch.ops.spyre.softplus(input * beta, 1.0, threshold) * inv_beta
+    return _softplus_unit_beta(input * beta, threshold) * inv_beta
 
 
 def _pow_by_squaring(input: torch.Tensor, exponent: int) -> torch.Tensor:
@@ -2190,7 +2270,7 @@ def spyre__sdpa_overrideable(
 
         def sdpa_lk_body(carry, tiles):
             block_maximum, block_denominator, block_output = carry
-            _, k_blk, v_blk, *block_masks = tiles
+            q_blk, k_blk, v_blk, *block_masks = tiles
             if use_gqa:
                 k_blk = k_blk.unsqueeze(2)
                 v_blk = v_blk.unsqueeze(2)
@@ -2203,9 +2283,9 @@ def spyre__sdpa_overrideable(
                 k_blk = k_blk.contiguous()
             keys_T = k_blk.transpose(-1, -2).contiguous()
             scores = (
-                torch.ops.spyre.batched_matmul(q_scaled, keys_T)
+                torch.ops.spyre.batched_matmul(q_blk, keys_T)
                 if use_gqa
-                else torch.matmul(q_scaled, keys_T)
+                else torch.matmul(q_blk, keys_T)
             )
             for block_mask in block_masks:
                 scores = scores + block_mask
@@ -2227,7 +2307,9 @@ def spyre__sdpa_overrideable(
             new_output = block_output * correction.unsqueeze(-1) + weighted
             return (new_max, new_denominator, new_output), None
 
-        kv_operands = (q_tile, k_tile, v_tile, *mask_tiles)
+        # The body reads the scaled Q as an operand: for_each_tile traces it
+        # without Dynamo, so a closed-over tensor would not be lifted.
+        kv_operands = (q_scaled, k_tile, v_tile, *mask_tiles)
         kv_dims = (None, -2, -2, *mask_dims(-1, max_seqlen_kv))
         initial = (running_max, denominator, output_tile)
         # One K/V block already returned through the stable body above.
@@ -2522,15 +2604,15 @@ def _windowed_attention(
 
             def swa_kv_body(carry, tiles):
                 running_max, denominator, output = carry
-                _, k_blk, v_blk, mask_blk = tiles
+                q_blk, k_blk, v_blk, mask_blk = tiles
                 # Match full SDPA: the scan walks K in cache order and
                 # materializes only the bounded, transposed tile required by
                 # the score matmul.
                 keys_t = k_blk.transpose(-1, -2).contiguous()
                 scores = (
-                    torch.ops.spyre.batched_matmul(q_scaled, keys_t)
+                    torch.ops.spyre.batched_matmul(q_blk, keys_t)
                     if use_gqa
-                    else torch.matmul(q_scaled, keys_t)
+                    else torch.matmul(q_blk, keys_t)
                 )
                 scores = scores + mask_blk
 
@@ -2552,7 +2634,9 @@ def _windowed_attention(
                 new_output = output * correction.unsqueeze(-1) + weighted
                 return (new_max, new_denominator, new_output), None
 
-            kv_operands = (q_tile, k_tile, v_tile, mask_tile)
+            # The body reads the scaled Q as an operand: for_each_tile traces it
+            # without Dynamo, so a closed-over tensor would not be lifted.
+            kv_operands = (q_scaled, k_tile, v_tile, mask_tile)
             initial = (running_max, denominator, output_tile)
             if tiling.num_kv_blocks == 1:
                 (_, denominator, output_tile), _ = swa_kv_body(initial, kv_operands)
@@ -2729,6 +2813,74 @@ def spyre_sliding_window_attention(
         num_heads,
     )
     return output[:, :, pad_rows:, :] if pad_rows else output
+
+
+@register_spyre_decompositions([torch.ops.spyre.linear_attention.default])
+def spyre_linear_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    initial_state: torch.Tensor | None = None,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    is_causal: bool = True,
+    scale: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Chunkwise linear attention built from matmuls Spyre already lowers.
+
+    The sequence is padded at its end to a whole number of chunks, each chunk
+    is processed with the intra-chunk masked matmul plus a read of the carried
+    state, and the padding is sliced off the output. See ``linear_attention.py``
+    for the algorithm and why end-padding leaves the output and final state
+    exact. The chunk loop is a ``for_each_tile`` loop with the state as its
+    carry, so the traced graph does not grow with the number of chunks. A
+    single-token call (``L == 1``) skips the loop and the mask: one state update
+    plus one matmul.
+    """
+    reason = check_linear_attention(query, key, value, initial_state, chunk_size, scale)
+    if reason is not None:
+        raise Unsupported(f"linear_attention: {reason}")
+
+    seqlen = query.size(2)
+    if seqlen == 1:
+        # Single-token decode: no chunk loop and no mask.
+        return single_token_linear_attention(
+            query,
+            key,
+            value,
+            initial_state=initial_state,
+            scale=default_scale(query.size(-1)) if scale is None else scale,
+        )
+
+    pad_rows = padded_sequence_length(seqlen, chunk_size) - seqlen
+    query = pad_sequence_end(query, pad_rows)
+    key = pad_sequence_end(key, pad_rows)
+    value = pad_sequence_end(value, pad_rows)
+
+    # The [C, C] lower-triangular mask is the one ``tril`` builds, from the
+    # cached device ramp, as 0/1 values for the multiply. A non-causal call reads
+    # one shared state and needs no mask.
+    intra_mask = (
+        _build_mask(
+            chunk_size, chunk_size, 0, operator.le, query.dtype, query.device
+        ).to(query.dtype)
+        if is_causal
+        else None
+    )
+    output, state = chunkwise_linear_attention(
+        query,
+        key,
+        value,
+        chunk_size=chunk_size,
+        intra_mask=intra_mask,
+        initial_state=initial_state,
+        scale=default_scale(query.size(-1)) if scale is None else scale,
+        is_causal=is_causal,
+    )
+    if pad_rows:
+        # Slicing leaves a view with the padded row stride; the op's fake
+        # advertises a contiguous [B, H, L, Dv] output, so materialize it.
+        output = output[:, :, :seqlen, :].contiguous()
+    return output, state
 
 
 @register_spyre_decompositions([torch.ops.aten.max.default])
@@ -3060,6 +3212,77 @@ def bitwise_and(input1: torch.Tensor, input2: torch.Tensor) -> torch.Tensor:
         )
 
 
+# Spyre has no native scan op (#3388), so cumsum is decomposed by result dtype:
+# fp16/bf16 multiply by a triangular matrix of ones, fp32/int32/int64 run a
+# doubling prefix scan. Every other dtype falls back to CPU.
+#
+# Each path needs the scan dim in a particular position, so it swaps it there
+# and swaps the result back; a swap works on any input, where a reshape would
+# not. Both also copy their input into a plain dense buffer first, because
+# neither can read a sliced one.
+
+# Result dtypes whose scan is a matmul, and all result dtypes that scan on device.
+_CUMSUM_MATMUL_DTYPES = (torch.float16, torch.bfloat16)
+_CUMSUM_SCAN_DTYPES = _CUMSUM_MATMUL_DTYPES + (
+    torch.float32,
+    torch.int32,
+    torch.int64,
+)
+
+
+@register_spyre_decompositions([torch.ops.aten.cumsum.default])
+def spyre_cumsum(
+    x: torch.Tensor,
+    dim: int,
+    dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
+    if dtype is None:
+        # torch.cumsum accumulates bool and integer inputs in int64.
+        dtype = x.dtype if x.dtype.is_floating_point else torch.int64
+    # A conversion runs on Spyre only if it is native and keeps the element width.
+    on_device = dtype in _CUMSUM_SCAN_DTYPES and (
+        x.dtype == dtype
+        or (
+            DtypeOpTable.is_supported(x.dtype, dtype)
+            and get_elem_in_stick(x.dtype) == get_elem_in_stick(dtype)
+        )
+    )
+    # Raise IndexError like torch.cumsum; eager reaches this decomposition
+    # without the op's own dim check.
+    dim = canonicalize_dim(x.dim(), dim)
+    # A 0-d input has no dim to scan; an empty one has nothing to scan.
+    if not on_device or x.dim() == 0 or x.numel() == 0:
+        return torch.ops.spyre.cumsum_cpu_fallback(x, dim, dtype)
+
+    n = x.shape[dim]
+
+    if dtype in _CUMSUM_MATMUL_DTYPES:
+        # matmul sums along the last dim, so the scan dim goes there and comes
+        # back. Both swaps do nothing when it is already last.
+        upper = torch.triu(torch.ones(n, n, dtype=dtype, device=x.device))
+        operand = torch.ops.aten.clone.default(
+            x.to(dtype).transpose(dim, -1), memory_format=torch.contiguous_format
+        )
+        return torch.ops.aten.matmul(operand, upper).transpose(dim, -1)
+
+    # Shifting only works off the innermost dim. A 1-D input has no other dim,
+    # so it gets one.
+    rank1 = x.dim() == 1
+    moved = x.unsqueeze(-1) if rank1 else x.transpose(dim, -2)
+    result = torch.ops.aten.clone.default(
+        moved.to(dtype), memory_format=torch.contiguous_format
+    )
+    # A shift of n already covers the whole scan, so stop there.
+    offset = 1
+    while offset < n:
+        sliced = torch.ops.aten.slice.Tensor(result, -2, 0, n - offset)
+        # pad takes two values per dim, innermost first; this left-pads dim -2.
+        shifted = torch.ops.aten.constant_pad_nd(sliced, [0, 0, offset, 0], 0)
+        result = result + shifted
+        offset *= 2
+    return result.squeeze(-1) if rank1 else result.transpose(dim, -2)
+
+
 #: Largest kernel tap (per spatial axis) the direct conv2d path accepts. A
 #: dense (groups==1) conv contracts over C_in*kH*kW; that per-output-channel
 #: weight working set grows with k**2 and, at k>3 with a stick-aligned C_in>=64,
@@ -3148,7 +3371,7 @@ def _is_direct_conv_supported(
     NCHW contract) and assumes the direct path will place C_in on the device
     stick. That stick placement is NOT decided here -- it is requested by the
     direct path and enforced downstream in propagate_layouts (_conv_layouts /
-    find_stick_compatible_input_layout), which restickify the activation onto
+    generate_stl_with_required_stick), which restickify the activation onto
     C_in or raise Unsupported if they cannot. So the ``C_in % stick == 0`` check
     below is a precondition of the channel-last layout the path *will request*,
     validated against the channel *count* (which no layout choice changes). The
@@ -3236,6 +3459,166 @@ def _will_lower_conv2d_direct(
     )
 
 
+# Per-band byte limit for the im2col and matmul-output buffers of
+# _conv2d_im2col_matmul. Each band stays well inside the 256 MiB per-core span
+# limit, which the full im2col of a large patch-embed conv exceeds.
+_CONV_IM2COL_BAND_BYTES = 64 << 20
+
+
+def _round_up(value: int, multiple: int) -> int:
+    return (value + multiple - 1) // multiple * multiple
+
+
+def _conv2d_im2col_matmul(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    stride: Sequence[int],
+    padding: Sequence[int],
+    dilation: Sequence[int],
+    groups: int,
+) -> torch.Tensor:
+    """2D convolution as an on-device channel-last im2col and one matmul.
+
+    Every step is a view, pad, permute or cat that lowers on the device, so
+    there is no CPU fallback. A tap (one kernel position (a, b)) can be read as
+    a plain view only along a dim that is not the stick, because slicing the
+    stick dim shifts elements across sticks. So the taps are gathered in two
+    phases, each with a different dim on the stick: the W taps while H is the
+    stick, then the H taps after the channels have become the stick.
+
+    1. Transpose the input to (N, C, W, H) and pad W. Viewing the padded W as
+       (Wq, sW) turns tap ``b``, at column ``sW*ow + dW*b``, into the slice
+       ``[q:q+W_out]`` of phase ``r``, where ``q, r = divmod(dW*b, sW)``.
+       Concatenating the kW taps on the channel dim gives (N, kW*C, W_out, H).
+    2. Pad kW*C to a whole number of sticks, C1, and go channel-last:
+       (N, H, W_out, C1). The H taps are then concatenated on the stick in whole
+       C1 chunks, so no copy lands at a partial-stick offset.
+    3. Multiply the (M, kH*C1) im2col by a (kH*C1, C_out) weight built in the
+       same tap order. Each band of output rows stays under
+       _CONV_IM2COL_BAND_BYTES.
+
+    The weight is a real 2-D buffer built with a cat: viewing a contiguous
+    (kH, kW*C, C_out) as (K, C_out) gives the matmul a K that spans two device
+    dims, which batchmatmul rejects. A grouped conv runs as one dense conv
+    whose weight is zero outside each group's diagonal block.
+
+    When H is 1 (conv1d), the transpose in step 1 would put a one-element dim on
+    the stick. Then each tap's channels are padded to a whole stick instead,
+    and both tap gathers run channel-last.
+
+    Returns a logical NCHW tensor whose storage is channel-last.
+    """
+    N, C, H, W = input.shape
+    C_out, C_in_per_group, K_h, K_w = weight.shape
+    stride_h, stride_w = stride
+    pad_h, pad_w = padding
+    dil_h, dil_w = dilation
+    # A whole fp16/bf16 stick, and two fp32 sticks. get_elem_in_stick cannot
+    # be traced here.
+    stick = STICK
+
+    if groups != 1:
+        C_out_per_group = C_out // groups
+        weight = torch.cat(
+            [
+                torch.constant_pad_nd(
+                    weight[g * C_out_per_group : (g + 1) * C_out_per_group],
+                    (0, 0, 0, 0, g * C_in_per_group, C - (g + 1) * C_in_per_group),
+                )
+                for g in range(groups)
+            ],
+            dim=0,
+        )
+
+    H_out = (H + 2 * pad_h - dil_h * (K_h - 1) - 1) // stride_h + 1
+    W_out = (W + 2 * pad_w - dil_w * (K_w - 1) - 1) // stride_w + 1
+    # Padded extents: whole strides covering the input and every tap.
+    Hq = max(-(-(H + 2 * pad_h) // stride_h), H_out + dil_h * (K_h - 1) // stride_h)
+    Wq = max(-(-(W + 2 * pad_w) // stride_w), W_out + dil_w * (K_w - 1) // stride_w)
+    C_out_p = _round_up(C_out, stick)
+    if C_out_p != C_out:
+        weight = torch.constant_pad_nd(weight, (0, 0, 0, 0, 0, 0, 0, C_out_p - C_out))
+
+    if H == 1:
+        # Pad C to a whole stick, so each tap is C1 = C_p channels.
+        C_p = _round_up(C, stick)
+        x = input
+        if C_p != C:
+            x = torch.constant_pad_nd(x, (0, 0, 0, 0, 0, C_p - C))
+            weight = torch.constant_pad_nd(weight, (0, 0, 0, 0, 0, C_p - C))
+        # contiguous(): with zero spatial padding the pad below is dropped, and
+        # the tap views must then not read through a W-stick permuted view.
+        x = x.permute(0, 2, 3, 1).contiguous()
+        x = torch.constant_pad_nd(
+            x,
+            (0, 0, pad_w, Wq * stride_w - W - pad_w, pad_h, Hq * stride_h - H - pad_h),
+        )
+        xv = x.view(N, Hq * stride_h, Wq, stride_w, C_p)
+        cols = []
+        for b in range(K_w):
+            q, r = divmod(dil_w * b, stride_w)
+            cols.append(xv[:, :, q : q + W_out, r, :])
+        t = torch.cat(cols, dim=-1) if K_w > 1 else cols[0]
+        C1 = K_w * C_p
+        tv = t.view(N, Hq, stride_h, W_out, C1)
+        w_cl = weight.permute(2, 3, 1, 0).contiguous().view(K_h, C1, C_out_p)
+    else:
+        C1 = _round_up(K_w * C, stick)
+        # The W taps read through the input's own H stick, whose device size is
+        # the padded extent rounded up to a stick; keep that a whole number of
+        # strides.
+        if _round_up(Wq * stride_w, stick) % stride_w:
+            Wq = _round_up(Wq * stride_w, math.lcm(stick, stride_w)) // stride_w
+        if _round_up(Hq * stride_h, stick) % stride_h:
+            Hq = _round_up(Hq * stride_h, math.lcm(stick, stride_h)) // stride_h
+        xt = input.transpose(2, 3).contiguous()  # (N, C, W, H)
+        xt = torch.constant_pad_nd(xt, (0, 0, pad_w, Wq * stride_w - W - pad_w))
+        xv = xt.view(N, C, Wq, stride_w, H)
+        cols = []
+        for b in range(K_w):
+            q, r = divmod(dil_w * b, stride_w)
+            cols.append(xv[:, :, q : q + W_out, r, :])
+        t = torch.cat(cols, dim=1) if K_w > 1 else cols[0]  # (N, kW*C, W_out, H)
+        t = torch.constant_pad_nd(t, (0, 0, 0, 0, 0, C1 - K_w * C))
+        tc = t.permute(0, 3, 2, 1).contiguous()  # (N, H, W_out, C1)
+        tc = torch.constant_pad_nd(tc, (0, 0, 0, 0, pad_h, Hq * stride_h - H - pad_h))
+        tv = tc.view(N, Hq, stride_h, W_out, C1)
+        w_cl = weight.permute(2, 3, 1, 0).contiguous().view(K_h, K_w * C, C_out_p)
+        w_cl = torch.constant_pad_nd(w_cl, (0, 0, 0, C1 - K_w * C))
+
+    K = K_h * C1
+    if K_h > 1:
+        weight_2d = torch.cat([w_cl[a] for a in range(K_h)], dim=0)
+    else:
+        # w_cl[0] can still be a view that merges (K_w, C) into K, leaving K two
+        # device dims: always when H == 1, and when H > 1 if K_w * C is whole
+        # sticks so the pad above is dropped. batchmatmul rejects such a K once
+        # C_out is more than one stick (out_reuse_dim.size() == 1). A clone of a
+        # contiguous view is dropped too, so pad and slice to write it through
+        # a real kernel.
+        weight_2d = torch.constant_pad_nd(w_cl[0], (0, 0, 0, stick))[:C1]
+
+    band_bytes = N * W_out * max(K, C_out_p) * input.element_size()
+    rows_per_band = max(1, min(H_out, _CONV_IM2COL_BAND_BYTES // band_bytes))
+    bands = []
+    for h0 in range(0, H_out, rows_per_band):
+        rows = min(rows_per_band, H_out - h0)
+        taps = []
+        for a in range(K_h):
+            q, r = divmod(dil_h * a, stride_h)
+            taps.append(tv[:, q + h0 : q + h0 + rows, r])
+        patches = torch.cat(taps, dim=-1) if K_h > 1 else taps[0].contiguous()
+        band = torch.matmul(patches.reshape(N * rows * W_out, K), weight_2d)
+        bands.append(band.view(N, rows, W_out, C_out_p))
+    output = torch.cat(bands, dim=1) if len(bands) > 1 else bands[0]
+    if C_out_p != C_out:
+        output = torch.constant_pad_nd(output, (0, C_out - C_out_p))
+    if bias is not None:
+        output = output + bias
+    return output.permute(0, 3, 1, 2)
+
+
 @register_spyre_decompositions([torch.ops.aten.convolution.default])
 def conv2d_via_bmm_decomp(
     input: torch.Tensor,
@@ -3249,9 +3632,8 @@ def conv2d_via_bmm_decomp(
     groups: int,
 ) -> torch.Tensor:
     """
-    Decompose 2D convolution into batch matrix multiplication using torch.nn.unfold.
-    torch.nn.unfold directly returns (N, C_in * K_h * K_w, H_out * W_out), avoiding
-    intermediate reshape/view/unsqueeze operations.
+    Decompose 2D convolution into an on-device im2col and one matrix
+    multiplication (see _conv2d_im2col_matmul).
     For depthwise convolutions (C_in = groups = C_out), invoke torch.spyre.conv2d directly.
     """
     # When the direct-lowering flag is on and the case is supported, decline the
@@ -3436,12 +3818,7 @@ def conv2d_via_bmm_decomp(
         else:
             # Default row-major fold (W on the stick), the layout the im2col path
             # accepts. Permute D next to N and merge them into the batch. With
-            # N>1 AND D>1 rejected above, the N*D merge is always a squeeze view;
-            # and the im2col path's spyre.unfold already round-trips the
-            # activation through the host (CPU im2col gather), so the fold is
-            # materialised cleanly there -- no on-device relayout copy is needed
-            # on either the activation or the weight. Only the final output
-            # reshape still needs an explicit host round-trip (see out5 below).
+            # N>1 AND D>1 rejected above, the N*D merge is always a squeeze view.
             # activation (N,C,D,H,W) -> view (N,D,C,H,W) -> (N*D,C,H,W).
             x_dchw = torch.permute(input, (0, 2, 1, 3, 4)).contiguous()
             x4 = x_dchw.reshape(N * D, C_in, H_in, W_in)
@@ -3466,43 +3843,17 @@ def conv2d_via_bmm_decomp(
         # recomputing them from the conv geometry, then unfold in the matching
         # layout so the returned logical NCDHW tensor is correct either way.
         _, C_out_o, H_out, W_out = out4.shape
-        if will_direct:
-            # out4 is logical NCHW but physically NHWC-contiguous (C_out on the
-            # stick); make that explicit with a permute+contiguous, then split the
-            # leading N*D back to N,D -- a stick-preserving view -- and permute to
-            # the logical NCDHW result.
-            # view (N*D,H_out,W_out,C_out) -> (N,D,H_out,W_out,C_out)
-            # -> view (N,C_out,D,H_out,W_out).
-            out_cl = torch.permute(out4, (0, 2, 3, 1)).contiguous()
-            out_cl = out_cl.reshape(N, D, H_out, W_out, C_out_o)
-            return torch.permute(out_cl, (0, 4, 1, 2, 3))
-        # Row-major: split the leading N*D back to N,D. This one output reshape
-        # DELIBERATELY keeps the reshape_via_cpu host round-trip; the x4/w4 input
-        # folds above are on-device. Under LX scratchpad planning the row-major
-        # im2col+matmul leaves this output tensor with a stick (innermost) index
-        # of the affine form `2*d2 + d3`, which the work-division pass rejects
-        # (`Unsupported: Unexpected stick expression ..., expected Mod(var, 64),
-        # a bare variable, 0, ...` from _check_stick_expr_supported). Neither a
-        # pure view nor an on-device relayout copy here avoids it
-        # -- both propagate that index, so all six wrapped
-        # test_conv3d_via_conv2d_{grouped,im2col_*} LX-planning cases fail.
-        # Narrowing confirmed the bad stick comes solely from this output layout,
-        # not the input folds. reshape_via_cpu returns a freshly contiguous,
-        # cleanly-stickified buffer (bare-variable stick index), the only form
-        # that keeps the row-major path legal. The limitation is in LX/work-
-        # division stick-expression support, not the fold; until that is lifted
-        # the host trip stays on this single reshape. The direct path (the
-        # common channel-last case) is fully on-device.
-        # TODO: extend torch-spyre work-division stick-expression support
-        # (pass_utils._check_stick_expr_supported / alignment_coordinates) to
-        # represent affine stick indices like `2*d2 + d3`, so an on-device
-        # compact can realize this output and the host round-trip can be dropped.
-        # See
-        # torch-spyre/torch-spyre#5142 (conv3d-fold follow-up).
-        # view (N*D,C_out,H_out,W_out) -> (N,D,C_out,H_out,W_out)
+        # Both inner paths return out4 as logical NCHW over NHWC-contiguous
+        # storage (C_out on the stick): the direct SDSC by construction, and
+        # _conv2d_im2col_matmul because its matmul output is channel-last. Make
+        # that explicit with a permute+contiguous, then split the leading N*D
+        # back to N,D -- a stick-preserving view -- and permute to the logical
+        # NCDHW result.
+        # view (N*D,H_out,W_out,C_out) -> (N,D,H_out,W_out,C_out)
         # -> view (N,C_out,D,H_out,W_out).
-        out5 = torch.ops.spyre.reshape_via_cpu(out4, (N, D, C_out_o, H_out, W_out))
-        return torch.permute(out5, (0, 2, 1, 3, 4))
+        out_cl = torch.permute(out4, (0, 2, 3, 1)).contiguous()
+        out_cl = out_cl.reshape(N, D, H_out, W_out, C_out_o)
+        return torch.permute(out_cl, (0, 4, 1, 2, 3))
 
     if input.dim() != 4:
         raise Unsupported(f"conv2d_via_bmm: expected 4D input, got {input.dim()}D")
@@ -3516,73 +3867,14 @@ def conv2d_via_bmm_decomp(
             input, weight, bias, stride, padding, dilation, groups
         )
 
-    stride_h, stride_w = stride[0], stride[1]
-    pad_h, pad_w = padding[0], padding[1]
-    dil_h, dil_w = dilation[0], dilation[1]
-
     if C_in != groups * C_in_per_group:
         raise Unsupported(
             f"conv2d_via_bmm: expect C_in == groups * C_in_per_group, got C_in: {C_in}, groups: {groups} C_in_per_group: {C_in_per_group}"
         )
 
-    H_out = (H_in + 2 * pad_h - dil_h * (K_h - 1) - 1) // stride_h + 1
-    W_out = (W_in + 2 * pad_w - dil_w * (K_w - 1) - 1) // stride_w + 1
-
-    patches = torch.ops.spyre.unfold(
-        input,
-        kernel_size=(K_h, K_w),
-        dilation=(dil_h, dil_w),
-        padding=(pad_h, pad_w),
-        stride=(stride_h, stride_w),
+    return _conv2d_im2col_matmul(
+        input, weight, bias, stride[:2], padding[:2], dilation[:2], groups
     )
-
-    if groups == 1:
-        # weight_2d = weight.reshape(C_out, C_in_per_group * K_h * K_w)
-        weight_2d = torch.ops.spyre.reshape_via_cpu(
-            weight, (C_out, C_in_per_group * K_h * K_w)
-        )
-        # Broadcast the single 2D weight across the batch with a size-1 batch
-        # dim (unsqueeze only): matmul lowers a size-1 batch as a true
-        # broadcast, so every output batch reads the one weight copy with no
-        # extra memory, matching the grouped path below
-        # (weight_grouped.unsqueeze(0)). The earlier expand(N).clone() was
-        # meant to materialize N copies, but the lowering elides a contiguous
-        # clone of a broadcast view as a no-op, so it allocated nothing; the
-        # size-1 broadcast states that intent directly and drops the dead
-        # clone. Only reached for N > 1, e.g. a temporal-1 Conv3D that folds
-        # N*D into the batch.
-        output = torch.matmul(weight_2d.unsqueeze(0), patches)
-    else:
-        C_out_per_group = C_out // groups
-        # patches = patches.reshape(N, groups, C_in_per_group * K_h * K_w, H_out * W_out)
-        patches = torch.ops.spyre.reshape_via_cpu(
-            patches, (N, groups, C_in_per_group * K_h * K_w, H_out * W_out)
-        )
-        # weight_grouped = weight.reshape(groups, C_out_per_group, C_in_per_group * K_h * K_w)
-        weight_grouped = torch.ops.spyre.reshape_via_cpu(
-            weight, (groups, C_out_per_group, C_in_per_group * K_h * K_w)
-        )
-
-        output = torch.matmul(
-            weight_grouped.unsqueeze(0),
-            patches,
-        )
-        output = output.reshape(N, C_out, H_out * W_out)
-
-    if bias is not None:
-        # Add bias while the output is still (N, C_out, H_out * W_out): the
-        # matmul lays the trailing H_out*W_out dim on the stick, and for a
-        # patch-embed conv (e.g. Prithvi's stride-16 kernel) that flat length
-        # is a multiple of 64 even when H_out/W_out individually are not. If we
-        # instead reshaped to (N, C_out, H_out, W_out) first and broadcast the
-        # bias over a sub-stick spatial width (e.g. W_out == 32), the layout
-        # solver rejects the resulting `w + 32*Mod(row, 2)` stick expression.
-        bias_shaped = torch.ops.spyre.reshape_via_cpu(bias, (1, C_out, 1))
-        output = output + bias_shaped
-
-    output = output.reshape(N, C_out, H_out, W_out)
-
-    return output
 
 
 @register_spyre_decompositions([torch.ops.spyre.conv2d_with_bias.default])
@@ -3646,7 +3938,7 @@ def scaled_mm_decomp(
     scale_b: torch.Tensor = None,
     bias: torch.Tensor = None,
     scale_result: torch.Tensor = None,
-    out_dtype: torch.dtype = None,
+    out_dtype: Optional[torch.dtype] = None,
     use_fast_accum: bool = False,
 ) -> torch.Tensor:
     """
@@ -3674,6 +3966,39 @@ def scaled_mm_decomp(
         logger.warning("scale_result parameter in _scaled_mm is not yet supported")
     if use_fast_accum:
         logger.warning("use_fast_accum parameter in _scaled_mm is not yet supported")
+
+    return result
+
+
+@register_spyre_decompositions([torch.ops.spyre.scaled_bmm])
+def scaled_bmm_decomp(
+    mat1: torch.Tensor,
+    mat2: torch.Tensor,
+    scale_a: torch.Tensor = None,
+    scale_b: torch.Tensor = None,
+    out_dtype: Optional[torch.dtype] = None,
+    use_fast_accum: bool = False,
+) -> torch.Tensor:
+    """
+    Decompose spyre.scaled_bmm into:
+    1. Raw FP8 batched matmul via spyre.bmm_fp8 (no scales applied)
+    2. Multiply by scale_a, if present
+    3. Multiply by scale_b, if present
+
+    The batched counterpart of scaled_mm_decomp: it keeps the scale arithmetic
+    out of lower_bmm_fp8's matmul lowering, the same separation
+    dequantize_fp8_with_scale_decomp uses for its FP8->FP16 conversion.
+    """
+    result = torch.ops.spyre.bmm_fp8(mat1, mat2, out_dtype=out_dtype)
+
+    if scale_a is not None:
+        result = result * scale_a
+    if scale_b is not None:
+        result = result * scale_b
+
+    if use_fast_accum:
+        # Spyre has no fast 8-bit accumulation path
+        logger.warning("use_fast_accum parameter in scaled_bmm is not supported")
 
     return result
 
@@ -3711,13 +4036,26 @@ def where_scalar_decomp(condition, self, other):
     return torch.ops.aten.where.self(condition, self_t, other_t)
 
 
+def _quantize_fp8_clamped_input(
+    input: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    """Compute clamped input scaled for FP8 quantization.
+
+    On Spyre hardware, reciprocal(0.0) produces NaN instead of +inf.
+    To prevent NaN propagation when scale=0, use safe reciprocal so that
+    scaled inputs remain finite and dequantization by scale=0 correctly
+    evaluates to 0.0 (see #3037).
+    """
+    safe_recip = torch.where(scale == 0, 1.0, torch.reciprocal(scale))
+    x_scaled = input * safe_recip
+    return torch.ops.spyre.clamp(x_scaled, FP8_E4M3FN_MIN, FP8_E4M3FN_MAX)
+
+
 @register_spyre_decompositions([torch.ops.spyre.quantize_fp8_with_scale])
 def spyre_quantize_fp8_with_scale(
     input: torch.Tensor, scale: torch.Tensor
 ) -> torch.Tensor:
-    inv_scale = torch.reciprocal(scale)
-    x_scaled = input * inv_scale
-    x_clamped = torch.ops.spyre.clamp(x_scaled, FP8_E4M3FN_MIN, FP8_E4M3FN_MAX)
+    x_clamped = _quantize_fp8_clamped_input(input, scale)
     return torch.ops.spyre.qfp8ch(x_clamped)
 
 
@@ -3725,9 +4063,7 @@ def spyre_quantize_fp8_with_scale(
 def spyre_quantize_weight_fp8_with_scale(
     input: torch.Tensor, scale: torch.Tensor
 ) -> torch.Tensor:
-    inv_scale = torch.reciprocal(scale)
-    x_scaled = input * inv_scale
-    x_clamped = torch.ops.spyre.clamp(x_scaled, FP8_E4M3FN_MIN, FP8_E4M3FN_MAX)
+    x_clamped = _quantize_fp8_clamped_input(input, scale)
     return torch.ops.spyre.qfp8wt(x_clamped)
 
 
@@ -3775,20 +4111,6 @@ def spyre_flip(input: torch.Tensor, dims: Sequence[int]) -> torch.Tensor:
     # aten.flip always returns a fresh tensor; clone so the no-op case does
     # not alias its input.
     return out if reversed_any else out.clone()
-
-
-@register_spyre_decompositions([torch.ops.aten.prod.dim_int])
-def spyre_prod_dim_int(
-    input: torch.Tensor, dim: int, keepdim: bool = False
-) -> torch.Tensor:
-    # All dtypes route through spyre.prod_dim_int.  For int64, lower_prod_dim
-    # uses with_int64_fallback which converts the input to fp32 via one CPU
-    # round-trip before the hardware reduction.  Stick-dim reductions fail at
-    # compile time (NotImplementedError "no mechanism to resolve stick
-    # incompatibility") until ReStickifyOpHBM supports fp32 (issue #2544; the
-    # CPU fallback is to be removed by issue #5126).  Those cases are
-    # expect_fail in test_prod_cpu; remove the entries when the issues land.
-    return torch.ops.spyre.prod_dim_int(input, dim, keepdim)
 
 
 @register_spyre_decompositions(
@@ -3951,7 +4273,108 @@ def spyre_index_add(
     gathered = torch.index_select(self, dim, index)
     updated = gathered + source
     indices: list[Optional[torch.Tensor]] = [None] * dim + [index]
-    return torch.index_put(self, indices, updated, accumulate=False)
+    # The aten overload takes the schema's ``Tensor?[]``; the torch.index_put
+    # binding demands a TensorList and rejects a None that selects a whole dim.
+    return torch.ops.aten.index_put.default(self, indices, updated, accumulate=False)
+
+
+_INDEX_REDUCE_TYPES = ("prod", "mean", "amax", "amin")
+_INDEX_REDUCE_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
+@register_spyre_decompositions([torch.ops.aten.index_reduce.default])
+def spyre_index_reduce(
+    self: torch.Tensor,
+    dim: int,
+    index: torch.Tensor,
+    source: torch.Tensor,
+    reduce: str,
+    *,
+    include_self: bool = True,
+) -> torch.Tensor:
+    """``index_reduce`` for unique indices as gather + combine + overwrite.
+
+    Upstream Inductor lowers ``mean`` through ``index_add`` and falls back to
+    the (missing) eager kernel for ``prod`` / ``amax`` / ``amin``. With unique
+    indices each slot receives at most one source slice, so a plain
+    read-modify-write is exact -- the same pattern as :func:`spyre_index_add`::
+
+        gathered = self[index]                      # include_self only
+        final    = reduce(gathered, source)         # or source itself
+        out      = index_put(self, index, final)    # overwrite
+
+    PRECONDITION -- ``index`` must contain NO DUPLICATE values. Spyre's
+    indirect store only overwrites, so colliding writes keep just one source
+    slice and the result is SILENTLY WRONG. It cannot be detected on device:
+    ``torch._assert_async`` does not fire on Spyre. Once the backend gains a
+    combining scatter (max / min / prod / add on collision), duplicates can be
+    handled here by scattering ``source`` with that reduce instead.
+
+    Only a non-stick ``dim`` is supported: the gather/scatter along the last
+    dim does not lower (the same limit as ``index_copy``, #4404).
+    """
+    if reduce not in _INDEX_REDUCE_TYPES:
+        raise RuntimeError(
+            f"index_reduce(): Expected reduce to be one of prod, mean, amax or "
+            f"amin but got {reduce}."
+        )
+    dtype = self.dtype
+    if dtype not in _INDEX_REDUCE_DTYPES:
+        raise Unsupported(
+            f"index_reduce on {dtype}: only float16, bfloat16 and float32"
+        )
+    if source.dtype != dtype:
+        raise RuntimeError(
+            f"index_reduce_(): self ({dtype}) and source ({source.dtype}) must "
+            f"have the same scalar type"
+        )
+    if index.dim() > 1:
+        raise RuntimeError("index_reduce_(): Index is supposed to be a vector")
+    ndim = self.dim()
+    if ndim == 0:
+        raise Unsupported("index_reduce on a 0-d tensor")
+    dim = dim % ndim
+    if dim == ndim - 1:
+        raise Unsupported(
+            "index_reduce along the stick (last) dim: its gather/scatter along "
+            "the stick does not lower on Spyre (#4404)"
+        )
+    if index.numel() == 0 or self.numel() == 0:
+        return self.clone()
+
+    if include_self:
+        gathered = torch.index_select(self, dim, index)
+        if reduce == "amax":
+            final = torch.maximum(gathered, source)
+        elif reduce == "amin":
+            final = torch.minimum(gathered, source)
+        elif reduce == "prod":
+            final = gathered * source
+        else:  # mean of self and one source slice
+            final = (gathered + source) / 2.0
+    else:
+        # One source slice per slot: its amax / amin / prod / mean is itself.
+        final = source
+    indices: list[Optional[torch.Tensor]] = [None] * dim + [index]
+    # The aten op, not torch.index_put: only it accepts None placeholders for
+    # the leading dims when called eagerly.
+    return torch.ops.aten.index_put.default(self, indices, final, False)
+
+
+@register_spyre_decompositions([torch.ops.aten.index_reduce_.default])
+def spyre_index_reduce_(
+    self: torch.Tensor,
+    dim: int,
+    index: torch.Tensor,
+    source: torch.Tensor,
+    reduce: str,
+    *,
+    include_self: bool = True,
+) -> torch.Tensor:
+    """In-place ``index_reduce_``: compute :func:`spyre_index_reduce`, copy back."""
+    return self.copy_(
+        spyre_index_reduce(self, dim, index, source, reduce, include_self=include_self)
+    )
 
 
 def _grouped_mm_capacity(n: int, num_experts: int) -> int:
@@ -4096,23 +4519,491 @@ def spyre_grouped_mm(
     return out
 
 
-@register_spyre_decompositions([torch.ops.aten.triu.default])
-def spyre_triu(
-    input: torch.Tensor,
+def _on_spyre(device) -> bool:
+    """Whether a factory's ``device`` argument places its result on Spyre.
+
+    An omitted device is the host's default, so it does not.
+    """
+    return device is not None and torch.device(device).type == DEVICE_NAME
+
+
+# Output types a device ramp serves.  The ramp is built on the host, so the set
+# is bounded by the shift/scale arithmetic, not by the construction.
+_RAMP_INTEGER_DTYPES = frozenset({torch.int32, torch.int64})
+_RAMP_DTYPES = frozenset(
+    {torch.float16, torch.bfloat16, torch.float32} | _RAMP_INTEGER_DTYPES
+)
+
+
+# Largest magnitude below which float32 holds every integer exactly.
+_FLOAT32_EXACT_LIMIT = 1 << 24
+
+
+def _float32_exact(*values) -> bool:
+    """Whether float32 holds each value, and every integer up to it, exactly."""
+    return all(abs(v) <= _FLOAT32_EXACT_LIMIT for v in values)
+
+
+def _arange_ramp(
+    length: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    *,
+    column: bool = False,
+    owned: bool = False,
+) -> torch.Tensor:
+    """The ``spyre.arange`` ramp at any length, ``[length]`` or ``[length, 1]``.
+
+    The cache keeps a ramp only up to its form's ``_ARANGE_MAX_LEN``.  A
+    longer one is assembled in the graph from the longest cached one, each step
+    appending the part built so far shifted by its length, so it costs a few
+    device kernels rather than a host build and transfer on every call.  That
+    result is a fresh buffer, so ``owned`` matters only within the bound.
+
+    Past the type's exact integer range an appended value is rounded on top of
+    an already rounded one, so it can differ from aten's by one ulp, as the
+    cached ramp itself can.
+    """
+    bound = _ARANGE_MAX_LEN[column]
+    if length <= bound:
+        return torch.ops.spyre.arange(length, dtype, device, column=column, owned=owned)
+    coord = torch.ops.spyre.arange(bound, dtype, device, column=column)
+    built = bound
+    while built < length:
+        appended = min(built, length - built)
+        coord = torch.cat([coord, coord[:appended] + float(built)])
+        built += appended
+    return coord
+
+
+@register_spyre_decompositions([torch.ops.aten.arange.start_step])
+def arange_start_step_decomp(
+    start,
+    end,
+    step=1,
+    *,
+    dtype: Optional[torch.dtype] = None,
+    layout: Optional[torch.layout] = None,
+    device: Optional[torch.device] = None,
+    pin_memory: Optional[bool] = None,
+) -> torch.Tensor:
+    """``torch.arange(start, end, step)`` from a cached device ramp.
+
+    A repeated ``arange`` costs the arithmetic that shifts and scales the shared
+    ramp rather than a fresh copy each pass. Raises ``Unsupported`` for what it
+    cannot serve, such as a symbolic bound, which cannot size a cached buffer.
+
+    The shift and scale are exact for every served type; how far the values
+    themselves stay exact is the element type's own property.  An integer type
+    computes in ``float32`` and converts once at the end, as int64 arithmetic
+    does through ``with_int64_fallback``, so it is served only while every value
+    stays within 2**24 and raises ``Unsupported`` past that.
+    """
+    assert layout in (torch.strided, None), f"doesn't support layout={layout}"
+    assert not pin_memory, f"doesn't support pin_memory={pin_memory}"
+
+    # Judge an omitted dtype by the default it will actually produce: aten
+    # infers int64 from all-integral bounds, and the default float type as soon
+    # as any bound is floating.
+    if dtype is not None:
+        out_dtype = dtype
+    elif all(isinstance(v, int) for v in (start, end, step)):
+        out_dtype = torch.int64
+    else:
+        out_dtype = torch.get_default_dtype()
+    if not _on_spyre(device):
+        # The table is chosen per graph, so a host arange reaches here when it
+        # shares a graph with a Spyre op.
+        raise Unsupported(f"arange on {device} inside a Spyre graph")
+    if out_dtype not in _RAMP_DTYPES:
+        raise Unsupported(f"arange in {out_dtype}")
+    if any(isinstance(v, (torch.SymInt, torch.Tensor)) for v in (start, end, step)):
+        # TODO: serve a symbolic bound; needs a ramp sized at run time.
+        raise Unsupported(
+            "arange with a symbolic bound, which cannot size the cached ramp"
+        )
+    if step == 0:
+        raise RuntimeError("arange: step must be nonzero")
+    if (step > 0 and end < start) or (step < 0 and end > start):
+        raise RuntimeError(
+            "arange: upper bound and lower bound inconsistent with step sign"
+        )
+
+    length = math.ceil((end - start) / step)
+    if length == 0:
+        return torch.empty(0, dtype=out_dtype, device=device)
+    if out_dtype in _RAMP_INTEGER_DTYPES:
+        # aten takes the length from the bounds as given, then truncates start
+        # and step toward zero, so arange(0, 10, 2.5) in int64 is [0, 2, 4, 6].
+        start, step = int(start), int(step)
+    # The ramp index, its scaled form and both ends all pass through float32.
+    last = length - 1
+    if out_dtype in _RAMP_INTEGER_DTYPES and not _float32_exact(
+        last, last * step, start, start + last * step
+    ):
+        # TODO: serve integer values past 2**24; needs integer arithmetic on
+        # device rather than float32.
+        raise Unsupported(
+            f"arange({start}, {end}, {step}) in {out_dtype} has values past 2**24, "
+            "which the float32 it computes in cannot hold exactly"
+        )
+    compute_dtype = torch.float32 if out_dtype in _RAMP_INTEGER_DTYPES else out_dtype
+    # torch.arange owes its caller a mutable tensor, not the shared ramp.  Every
+    # other path computes a fresh one; the bare ramp asks the lowering for a copy.
+    owned = step == 1 and start == 0 and compute_dtype == out_dtype
+    ramp = _arange_ramp(length, compute_dtype, device, owned=owned)
+    if step != 1:
+        ramp = ramp * float(step)
+    if start != 0:
+        ramp = ramp + float(start)
+    return ramp if compute_dtype == out_dtype else ramp.to(out_dtype)
+
+
+@register_spyre_decompositions([torch.ops.aten.arange.default])
+def arange_decomp(
+    end,
+    *,
+    dtype: Optional[torch.dtype] = None,
+    layout: Optional[torch.layout] = None,
+    device: Optional[torch.device] = None,
+    pin_memory: Optional[bool] = None,
+) -> torch.Tensor:
+    return arange_start_step_decomp(
+        0, end, 1, dtype=dtype, layout=layout, device=device, pin_memory=pin_memory
+    )
+
+
+@register_spyre_decompositions([torch.ops.aten.arange.start])
+def arange_start_decomp(
+    start,
+    end,
+    *,
+    dtype: Optional[torch.dtype] = None,
+    layout: Optional[torch.layout] = None,
+    device: Optional[torch.device] = None,
+    pin_memory: Optional[bool] = None,
+) -> torch.Tensor:
+    return arange_start_step_decomp(
+        start, end, 1, dtype=dtype, layout=layout, device=device, pin_memory=pin_memory
+    )
+
+
+# Bytes in one stick, whatever the element type.
+_STICK_BYTES = 128
+
+# Block edge a mask is tiled from, per element type: the largest integer that
+# type holds exactly, since the comparison reads coordinates as values and a
+# wider block lands the kept/dropped boundary a column off the diagonal.
+# Blocks keep coordinates local, so the mask's own extent is unbounded.
+#
+# Membership is also the served-dtype gate.  bfloat16's ramp is built at the
+# requested type and keeps 7 mantissa bits, so 258 collides (measured exact to
+# 257); the integer types compute in float32, so they inherit that bound, not
+# their own, and bool computes in float16, so it inherits float16's.
+_TRIANGULAR_BLOCK = {
+    torch.float16: 1024,
+    torch.bfloat16: 256,
+    torch.float32: 1 << 24,
+    torch.int32: 1 << 24,
+    torch.int64: 1 << 24,
+    torch.bool: 1024,
+}
+
+
+def _mask_compute_dtype(dtype: torch.dtype) -> torch.dtype:
+    """The type a mask of element type ``dtype`` computes at.
+
+    The integer types reach an exact-integer device comparison only through
+    float32, so their mask compares at float32 while the data they mask stays
+    integer. bool computes in float16, the format it takes on device by default;
+    every other served type computes at its own width. A bool from a float32 or
+    integer compare is stored in the float32 format, which this decomposition
+    cannot see; it converts to a staggered float16, and the compiler shuffles it
+    to the standard arrangement where it meets the mask.
+    """
+    if dtype == torch.bool:
+        return torch.float16
+    return torch.float32 if dtype in _RAMP_INTEGER_DTYPES else dtype
+
+
+# A mask keeps ``keep(col, row + diagonal)``: ``operator.le`` for ``tril``,
+# ``operator.ge`` for ``triu`` and ``operator.eq`` for ``eye``.  The comparison
+# applies to device tensors and Python ints alike, so ``_mask_blocks`` can tell a
+# constant block from its offsets without building it.
+_MaskKeep = Callable[[Any, Any], Any]
+
+
+def _mask_compare(
+    rows: int,
+    cols: int,
+    keep: _MaskKeep,
+    dtype: torch.dtype,
+    device: torch.device,
     diagonal: int = 0,
 ) -> torch.Tensor:
-    # Narrow integral dtypes have no on-device elementwise masking op (mul and
-    # where are both rejected for SENUINT32/SENINT8/IEEE_INT32), so keep them
-    # on the CPU fallback that aten.triu used before this decomposition existed.
-    if not (input.dtype.is_floating_point or input.dtype == torch.bool):
-        return torch.ops.spyre.triu_cpu(input, diagonal)
+    """The bool mask from one dense comparison, exact only within a block.
 
-    h, w = input.shape[-2], input.shape[-1]
+    Callers must keep both extents within the dtype's ``_TRIANGULAR_BLOCK``,
+    since the coordinates are held as device values; ``_mask_blocks`` is what
+    makes that true for an arbitrary mask.
 
-    # spyre::triu_mask builds [H,W] upper triangular mask on CPU and
-    # transfers it to the input device. Wrapping this in a custom op keeps the
-    # CPU-side construction opaque to torch.compile, so assert_functional_graph
-    # is satisfied and the compiled graph sees only the resulting Spyre tensor.
-    mask = torch.ops.spyre.triu_mask(h, w, diagonal, input.dtype, input.device)
-    # Masking +/-inf this way works on device but would produce NaN under IEEE
-    return input * mask
+    Width comes from broadcasting a ``[rows, 1]`` column against a ``[cols]``
+    ramp rather than from widening the column: a ``cat`` along the stick dim
+    would make the operand ``[rows, tiles, cols]``, a higher rank than the
+    output, and layout propagation projects an output dim order onto its inputs
+    assuming broadcast only drops *leading* dims, so it cannot describe such an
+    operand ("Incompatible host_size and dim_order").
+
+    The diagonal offset folds into the column ramp, whose values are a device
+    buffer rather than loop coordinates, keeping it clear of the unimplemented
+    ``index_expr``.
+    """
+    # ``column=True`` is a materialized ``[rows, 1]`` buffer rather than a view
+    # of the ramp: a ``[N]`` vector admits exactly one device layout (stick on
+    # its only dim), so comparing ``ramp[:, None]`` against ``ramp[None, :]``
+    # leaves no feasible assignment, one read having to gather across sticks or
+    # scatter within one ("no mechanism to resolve stick incompatibility").
+    row_index = _arange_ramp(rows, dtype, device, column=True)
+    col_index = _arange_ramp(cols, dtype, device)
+    if diagonal != 0:
+        # tril keeps col <= row + diagonal, so shifting the column coordinate
+        # down by the diagonal is the same predicate with an unshifted row.
+        col_index = col_index - float(diagonal)
+    return keep(col_index, row_index)
+
+
+def _mask_blocks(
+    rows: int,
+    cols: int,
+    diagonal: int,
+    keep: _MaskKeep,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """``_build_mask`` tiled from square blocks, exact at any extent.
+
+    A block's own predicate is the global one rewritten in block-local
+    coordinates: ``col <= row + diagonal`` over a block based at
+    ``(row0, col0)`` is ``j <= i + (diagonal + row0 - col0)``. So each block is
+    the same kind of mask at its own local diagonal, and only that integer
+    varies. Coordinates stay block-local, so no coordinate above the dtype's
+    ``_TRIANGULAR_BLOCK`` is ever formed and the extent DLFloat16 can represent
+    stops bounding the mask. Only the 16-bit element types reach here in
+    practice; float32 holds every coordinate a mask needs exactly.
+
+    A block that ``keep`` gives one verdict at every offset ``col - row`` it
+    holds is a constant, and one buffer serves every block with that value, which
+    is what keeps the far corners from multiplying the work. It is still built
+    with the comparison, at the first local diagonal that gives it, rather than
+    filled: every tile is then a bool in the comparison's format, so the ``cat``
+    never joins two formats. The local diagonal of a constant block lies a whole
+    block edge past the band, so ``col - local`` stays on one side of every row
+    even where the dtype rounds it. The other blocks are built one per distinct
+    local diagonal and shared across the blocks that repeat it: a zero diagonal
+    needs exactly one, since every block on the diagonal is the same, and a
+    shifted band needs two, the band straddling one block column boundary.
+
+    Block edges are whole sticks, so the ``cat`` boundaries land on stick
+    boundaries and no sub-stick write is emitted. Rows and cols need not be
+    equal or a multiple of the block edge; a partial block at either far edge is
+    sliced from a full one.
+    """
+    edge = min(_TRIANGULAR_BLOCK[dtype], rows, cols)
+
+    # Keyed by local diagonal, so blocks repeating one share a buffer. Constant
+    # blocks are also keyed by value, so a mask with the same constant on both
+    # sides of the band (a diagonal band, both False) builds one buffer.
+    blocks: dict[int, torch.Tensor] = {}
+    constants: dict[bool, torch.Tensor] = {}
+
+    def block(local: int) -> torch.Tensor:
+        if local not in blocks:
+            verdicts = {keep(offset, local) for offset in range(1 - edge, edge)}
+            value = verdicts.pop() if len(verdicts) == 1 else None
+            if value is None:
+                blocks[local] = _mask_compare(edge, edge, keep, dtype, device, local)
+            else:
+                if value not in constants:
+                    constants[value] = _mask_compare(
+                        edge, edge, keep, dtype, device, local
+                    )
+                blocks[local] = constants[value]
+        return blocks[local]
+
+    # A one-element ``cat`` copies rather than aliasing its operand, and a mask
+    # longer than it is wide reaches here with one tile per strip (or one strip
+    # of tiles), so both assemblies skip the cat at a single operand.
+    strips = []
+    for row in range(0, rows, edge):
+        height = min(edge, rows - row)
+        tiles = [
+            block(diagonal + row - col)[:height, : min(edge, cols - col)]
+            for col in range(0, cols, edge)
+        ]
+        strips.append(torch.cat(tiles, dim=1) if len(tiles) > 1 else tiles[0])
+    return torch.cat(strips, dim=0) if len(strips) > 1 else strips[0]
+
+
+def _build_mask(
+    rows: int,
+    cols: int,
+    diagonal: int,
+    keep: _MaskKeep,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """``True`` where ``keep(col, row + diagonal)`` holds, ``False`` elsewhere.
+
+    Any ``diagonal`` is served, including one at or past a corner that keeps
+    everything or nothing.
+
+    The bool is the output of a comparison in ``dtype``, and the backend has no
+    bool buffer format, so it is stored in ``dtype``'s format. A caller that
+    needs 0/1 values converts it; one that selects with it reads it as is.
+
+    Serves the element types keyed in ``_TRIANGULAR_BLOCK``, which callers check
+    before reaching here. A mask is the cached ramp and one comparison, both of
+    which the backend admits at either served width, so what bounds an element
+    type is only the integers it holds exactly.
+
+    Any extent is served, and needs no upper bound: float16 tiles past its bound
+    and float32 never reaches one. The stick dim is built up to the next boundary
+    of the dtype's own stick so every concatenated tile spans whole sticks, and
+    the requested extent is a view of that. The padding is free: a consumer's use
+    of the view fuses into the consuming op, so the slice becomes loop bounds
+    rather than a copy.
+    """
+    # Not get_elem_in_stick: an eager call compiles this decomposition with
+    # Dynamo, which cannot trace the extension function and would break the
+    # graph here.  Every served compute type has a whole-byte element.
+    stick = _STICK_BYTES // dtype.itemsize
+    padded_cols = ((cols + stick - 1) // stick) * stick
+    if max(rows, padded_cols) <= _TRIANGULAR_BLOCK[dtype]:
+        # Within one block the comparison is already exact, so keep the single
+        # dense pointwise rather than routing a small mask through a 1-tile cat.
+        # Every float32 extent lands here, its coordinates being exact far past
+        # any mask built.
+        mask = _mask_compare(rows, padded_cols, keep, dtype, device, diagonal)
+    else:
+        mask = _mask_blocks(rows, padded_cols, diagonal, keep, dtype, device)
+    return mask if padded_cols == cols else mask[:, :cols]
+
+
+def _static_shape(shape) -> bool:
+    """Whether every extent is known at trace time.
+
+    A symbolic extent cannot size a cached coordinate buffer, so a mask built
+    from one is refused. Covers the whole shape, batch dims included, since
+    those size the broadcast the mask applies to.
+    """
+    return not any(isinstance(v, torch.SymInt) for v in shape)
+
+
+def _triangular_decomp(self: torch.Tensor, diagonal, keep: _MaskKeep):
+    """``tril``/``triu`` as device compute, masking instead of copying to host.
+
+    ``keep`` is which side of the band the mask keeps, the only difference
+    between the two. A rank above 2 masks the trailing two dims and broadcasts
+    over the batch. Any ``diagonal`` is served at any supported extent, including
+    one past a corner that keeps everything or nothing.
+
+    Raises ``Unsupported`` for what ``_build_mask`` cannot serve.
+    """
+    name = "tril" if keep is operator.le else "triu"
+    if isinstance(diagonal, (torch.SymInt, torch.Tensor)):
+        raise Unsupported(f"{name} with a symbolic diagonal")
+    if self.dim() < 2:
+        raise Unsupported(f"{name} of a {self.dim()}-D tensor")
+    if not _static_shape(self.shape):
+        # TODO: serve a symbolic shape; needs coordinates sized at run time.
+        raise Unsupported(f"{name} with a symbolic shape")
+    if self.dtype not in _TRIANGULAR_BLOCK:
+        raise Unsupported(f"{name} in {self.dtype}")
+    rows, cols = int(self.shape[-2]), int(self.shape[-1])
+    compute_dtype = _mask_compute_dtype(self.dtype)
+    mask = _build_mask(rows, cols, int(diagonal), keep, compute_dtype, self.device)
+    if self.dtype in _RAMP_INTEGER_DTYPES:
+        # The data stays integer: a device select reads it as float32, exact
+        # only to 2**24, while an integer multiply is exact over the type's range.
+        return self * mask.to(self.dtype)
+    # A select rather than a multiply: a dropped element is 0 whatever it holds,
+    # as aten defines it, where ``NaN * 0`` would stay NaN.
+    kept = torch.where(mask, self.to(compute_dtype), 0.0)
+    if kept.dtype != self.dtype:
+        kept = kept.to(self.dtype)
+    return kept
+
+
+@register_spyre_decompositions([torch.ops.aten.tril.default])
+def tril_decomp(self: torch.Tensor, diagonal=0) -> torch.Tensor:
+    """``torch.tril``, keeping ``col <= row + diagonal``."""
+    return _triangular_decomp(self, diagonal, operator.le)
+
+
+@register_spyre_decompositions([torch.ops.aten.triu.default])
+def triu_decomp(self: torch.Tensor, diagonal=0) -> torch.Tensor:
+    """``torch.triu``, keeping ``col >= row + diagonal``."""
+    return _triangular_decomp(self, diagonal, operator.ge)
+
+
+@register_spyre_decompositions([torch.ops.aten.eye.m])
+def eye_m_decomp(
+    n,
+    m,
+    *,
+    dtype: Optional[torch.dtype] = None,
+    layout: Optional[torch.layout] = None,
+    device: Optional[torch.device] = None,
+    pin_memory: Optional[bool] = None,
+) -> torch.Tensor:
+    """``torch.eye`` as device compute, from the mask ``tril`` already builds.
+
+    ``eye`` keeps ``col == row``, so the identity is a row/column index mask, and
+    being a factory the mask is the result rather than applied to an input. Upstream's
+    decomposition compares an ``int32`` iota instead, which the backend cannot
+    lower ("torch.bool result from operands with device format(s) IEEE_INT32").
+    Raises ``Unsupported`` for what ``_build_mask`` cannot serve.
+    """
+    assert layout in (torch.strided, None), f"doesn't support layout={layout}"
+    assert not pin_memory, f"doesn't support pin_memory={pin_memory}"
+
+    out_dtype = dtype if dtype is not None else torch.get_default_dtype()
+    if not _on_spyre(device):
+        # The table is chosen per graph, so a host eye reaches here when it
+        # shares a graph with a Spyre op.
+        raise Unsupported(f"eye on {device} inside a Spyre graph")
+    if out_dtype not in _TRIANGULAR_BLOCK:
+        raise Unsupported(f"eye in {out_dtype}")
+    if not _static_shape((n, m)):
+        # TODO: serve a symbolic size; needs coordinates sized at run time.
+        raise Unsupported("eye with a symbolic size")
+    compute_dtype = _mask_compute_dtype(out_dtype)
+    identity = _build_mask(
+        int(n),
+        int(m),
+        0,
+        operator.eq,
+        compute_dtype,
+        torch.device(device),
+    )
+    if out_dtype == torch.bool:
+        return identity
+    identity = identity.to(compute_dtype)
+    if identity.dtype != out_dtype:
+        identity = identity.to(out_dtype)
+    return identity
+
+
+@register_spyre_decompositions([torch.ops.aten.eye.default])
+def eye_decomp(
+    n,
+    *,
+    dtype: Optional[torch.dtype] = None,
+    layout: Optional[torch.layout] = None,
+    device: Optional[torch.device] = None,
+    pin_memory: Optional[bool] = None,
+) -> torch.Tensor:
+    """Square ``torch.eye``, which is ``eye.m`` at equal extents."""
+    return eye_m_decomp(
+        n, n, dtype=dtype, layout=layout, device=device, pin_memory=pin_memory
+    )

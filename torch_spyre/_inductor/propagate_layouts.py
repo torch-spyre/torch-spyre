@@ -28,21 +28,26 @@ from torch._inductor.ir import (
     ExternKernel,
     FallbackKernel,
     FixedLayout,
+    IndexPutFallback,
     InputBuffer,
     Layout,
     MutableBox,
     MutationLayoutSHOULDREMOVE,
     MultiOutput,
+    NoneLayout,
     ReinterpretView,
     Operation,
     Pointwise,
     Reduction,
+    ScatterFallback,
     StorageBox,
     TensorBox,
+    _CollectiveKernel,
 )
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
-from torch._inductor.scheduler import SchedulerNode
+from torch._inductor.scheduler import FusedSchedulerNode, SchedulerNode
+from torch._inductor.utils import ceildiv
 from torch._inductor.virtualized import V
 
 from . import config
@@ -60,6 +65,7 @@ from .dtype_ops import (
     DtypeOpTable,
 )
 from .errors import Unsupported
+from .sharded_hbm import check_sharded_input, graph_placements, placement_from_tensor
 from .constants import (
     BATCH_MATMUL_OP,
     BATCH_MATMUL_FP8_OP,
@@ -67,24 +73,29 @@ from .constants import (
     COPY_BACK_CANDIDATE_ATTR,
     DEVICE_NAME,
     ELIDED_COPY_BACK_ATTR,
+    MASK_BY_INDEX_OP,
+    MATMUL_REDUCTION_OPS,
     REDUCTIONS_NON_STICK_DIM_ONLY,
     STAGGERED_EAS,
 )
 from .ir import (
-    AllGatherAsyncFallback,
-    AllReduceAsyncFallback,
     FixedTiledLayout,
+    BroadcastKernel,
+    SpyreCollectiveKernel,
     SpyreConstantFallback,
     SpyreEmptyFallback,
-    BroadcastAsyncFallback,
-    WaitWorkFallback,
+    SpyreArangeFallback,
 )
+from .loop_node import remove_op
 from .pass_utils import (
+    collapse_valid_elements,
     compute_restickify_target_layout,
+    compute_size1_restickify_target,
     concretize_expr,
-    expand_sparse,
+    dense_relocation_serves_read,
     find_matmul_generated_var,
     find_reduction_var,
+    forward_valid_elements,
     get_matmul_m_size,
     get_matmul_n_size,
     identify_matmul_inputs,
@@ -92,11 +103,15 @@ from .pass_utils import (
     device_coordinates,
     try_device_coordinates,
     indirect_info_from_op,
-    is_keep_by_index,
+    is_index_masking_op,
     is_stick_expr_offset_free,
     is_topk,
     iter_var_id,
-    rescale_stl_for_dtype,
+    non_stick_reduction_vars,
+    output_is_indirectly_mutated,
+    op_read_writes,
+    sparse_stl_from_host,
+    sparse_target_for_unservable_read,
 )
 from .optimize_restickify import AllSameNode, AnyInNode, FixedInOutNode
 from .views import compute_coordinates, matching_dim
@@ -163,12 +178,18 @@ def _compact_broadcast_device_dims(stl: SpyreTensorLayout) -> SpyreTensorLayout:
 
     The generic layout constructor retains a broadcast dimension's logical
     extent in ``device_size`` even though its zero ``stride_map`` makes every
-    access land at coordinate zero.  That is useful for host transfers, which
-    materialize expanded tensors, but it needlessly multiplies the allocation
+    access land at coordinate zero.  That needlessly multiplies the allocation
     and span of compiler-generated overlapping buffers such as coarse-tile read
     copies.  Collapse every such non-stick device dimension to one.  The final
-    device dimension remains a full hardware stick; making its stride sparse is
+    device dimension remains a full hardware stick; making its stride zero is
     enough to represent a broadcast stick.
+
+    Only collapses dimensions whose ``device_size > 1``: a dimension already at
+    size 1 needs no rebuild.  This matters for the elided size-1 stride-0
+    dimension, which compaction would otherwise rewrite, making the resulting
+    layout depend on pass order.  It does not protect the padding gap
+    dimension (size 64): that one is safe only because the restickify/clone
+    path returns via ``_clone_layout`` before this pass runs.
     """
     device_size = list(stl.device_size)
     stride_map = list(stl.stride_map)
@@ -176,16 +197,22 @@ def _compact_broadcast_device_dims(stl: SpyreTensorLayout) -> SpyreTensorLayout:
     for dim, stride in enumerate(stride_map):
         if stride != 0:
             continue
-        stride_map[dim] = -1
-        if dim != len(device_size) - 1:
+        if dim != len(device_size) - 1 and device_size[dim] != 1:
             device_size[dim] = 1
-        changed = True
+            changed = True
     if not changed:
         return stl
+    # Cap each group's count at the product of its new extents.  A collapsed
+    # broadcast dim has size 1, so any key containing it is capped to 1.
+    new_ve = {
+        key: min(val, math.prod(device_size[d] for d in key))
+        for key, val in stl.valid_elements.items()
+    }
     return SpyreTensorLayout(
         device_size,
         stride_map,
         stl.device_dtype,
+        new_ve,
         stl.element_arrangement,
     )
 
@@ -209,6 +236,18 @@ def infer_bool_device_dtype(args: list[PropArg]) -> DataFormats:
         )
     (device_dtype,) = formats
     return device_dtype
+
+
+def arg_dtype_for_layout(arg: PropArg) -> torch.dtype:
+    """Logical dtype whose stick size matches ``arg``'s physical format.
+
+    A torch.bool operand takes it from its producer's format (fp32-backed bools
+    hold 32 elements per stick, not the 64 that ``torch.bool`` implies).
+    Reads only ``arg.layouts[0]``: both callers handle single-layout operands only.
+    """
+    if arg.layout.dtype != torch.bool or not arg.layouts:
+        return arg.layout.dtype
+    return bool_layout_dtype(arg.layouts[0].device_dtype, "operand")
 
 
 def _compute_dim_order(stick_dim, size, coords):
@@ -287,17 +326,21 @@ def _dims_by_alignment(dims, sizes, stick_size: int) -> tuple[list[int], list[in
 
 
 def _make_output_stl(
-    out_coords, output_dep, c_size, c_stride, stick_dim, dtype
+    out_coords,
+    output_dep,
+    c_size,
+    c_stride,
+    stick_dim,
+    dtype,
+    ea=ElementArrangement.STANDARD,
 ) -> SpyreTensorLayout | None:
     """Build a candidate output STL with stick_dim last and verify the resulting stick is offset-free.
 
     Returns None if the resulting stick expression has an offset.
     """
     stick_size = get_elem_in_stick(dtype)
-    if stick_dim >= 0 and c_size[stick_dim] == 1:
-        return None
     dim_order = _compute_dim_order(stick_dim, c_size, out_coords)
-    stl = SpyreTensorLayout(c_size, c_stride, dtype, dim_order)
+    stl = SpyreTensorLayout(c_size, c_stride, dtype, dim_order, ea)
     coords = device_coordinates(stl, output_dep, None)
     if is_stick_expr_offset_free(coords[-1], stick_size):
         return stl
@@ -321,10 +364,14 @@ def _candidate_output_stls(
     stick_size = get_elem_in_stick(dtype)
     # Prefer stick-aligned dims; fall back to unaligned dims (padded later by
     # insert_restickify_padding) only when no aligned dim yields a candidate.
+    # Size-1 dims come last: one element per stick takes stick_size times the
+    # memory, so they are used only when no other dim yields a candidate.
     all_dims = [d for d in range(len(c_size)) if d != skip_dim]
     aligned_dims, unaligned_dims = _dims_by_alignment(all_dims, c_size, stick_size)
+    size1_dims = [d for d in unaligned_dims if c_size[d] == 1]
+    unaligned_dims = [d for d in unaligned_dims if c_size[d] != 1]
     stls: list[SpyreTensorLayout] = []
-    for dims in (aligned_dims, unaligned_dims):
+    for dims in (aligned_dims, unaligned_dims, size1_dims):
         for d in dims:
             stl = _make_output_stl(out_coords, output_dep, c_size, c_stride, d, dtype)
             if stl is not None:
@@ -394,7 +441,7 @@ def _check_supported_input_sticks(args: list[PropArg], op_label: str) -> None:
         if arg.layouts and representable == 0:
             # Every candidate layout for this input was unrepresentable. This
             # is not fatal here, but the downstream layout selection will fail
-            # (find_stick_compatible_input_layout raises "cannot restickify any
+            # (generate_stl_with_required_stick raises "cannot restickify any
             # input layout"). Log the more specific cause so that error is
             # easier to diagnose.
             logger.warning(
@@ -407,64 +454,347 @@ def _check_supported_input_sticks(args: list[PropArg], op_label: str) -> None:
             )
 
 
-def _convert_reads_whole_input(
+def _can_rescale_input_stl(
     in_layout: FixedLayout,
     output: FixedLayout,
     dep: MemoryDep,
     output_dep: MemoryDep,
+    stl: SpyreTensorLayout,
 ) -> bool:
-    """Whether a dtype conversion traverses its input exactly as it writes its output.
+    """Whether a conversion's output can take ``stl``, its input's layout, rescaled.
 
-    Only then may the conversion inherit the input buffer's
-    ``device_size``/``stride_map`` (rescaled for the new stick depth). When the
-    read is a *slice* of a wider buffer -- Gemma's ``q_norm``/``k_norm`` upcast
-    part of the fused QKV projection into a fresh, narrower per-head buffer --
-    the inherited row span belongs to the input buffer while the elements land
-    in a buffer with a different row stride. ``compute_coordinates`` then folds
-    that mismatch into the outer coordinate as ``Mod(a*var, b)`` with
-    ``a/b = row_out/row_in`` in lowest terms, which either falls outside the
-    normalization grammar (``a != 1``, a codegen-time hard error) or, worse, is
-    representable but addresses the wrong sticks (``a == 1``, silently wrong
-    results). Mirrors the identical-access test the general convert path uses,
-    minus the element-width condition -- rescaling the stick depth is exactly
-    what this path is for.
+    ``rescale_stl_for_dtype`` keeps every device dim of ``stl``, so the conversion
+    must traverse its input exactly as it writes its output, and ``stl`` must lay
+    out only what it reads. Two reads fail that and take the sliced path:
+
+    - A slice of a wider buffer, e.g. Gemma's ``q_norm``/``k_norm`` upcast of part
+      of the fused QKV projection. The inherited row span belongs to the input
+      buffer while the elements land in a narrower one. ``compute_coordinates``
+      folds that mismatch into the outer coordinate as ``Mod(a*var, b)`` with
+      ``a/b = row_out/row_in`` in lowest terms, which either falls outside the
+      normalization grammar (``a != 1``, a codegen-time hard error) or addresses
+      the wrong sticks (``a == 1``, silently wrong results). The size, index and
+      host-coordinate checks catch it, mirroring the identical-access test of the
+      general convert path minus the element-width condition.
+    - A view keeping a wider buffer's layout, which can pass all of those: eager
+      decode passes q as ``qkv[:, :256].view(1, 2, 128)``, whose device dim steps
+      both heads and sticks, at ``2*head + floor(elem/64)``. A device coordinate
+      over more than one host var catches it.
+
+    A layout with no device dim to count the stick's sticks takes the sliced path
+    too, since the rescale has no dim to resize: a ``[16, 4096]`` hidden state
+    with its 16 tokens on the stick reads at ``[d1, d0]``. Such a dim's coordinate
+    carries the stick var, or is zero for a stick dim no longer than one stick.
     """
+    device_coords = device_coordinates(stl, dep, None)
+    stick_vars = device_coords[-1].free_symbols if device_coords else set()
     return (
         list(in_layout.size) == list(output.size)
         and dep.index == output_dep.index
         and host_coordinates(in_layout, dep, None)
         == host_coordinates(output, output_dep, None)
+        and all(len(c.free_symbols) <= 1 for c in device_coords)
+        and (
+            not stick_vars
+            or any(
+                c.free_symbols & stick_vars or c == sympy.S.Zero
+                for c in device_coords[:-1]
+            )
+        )
     )
 
 
-def _qfp8ch_stl(stl: SpyreTensorLayout, out_dtype: torch.dtype) -> SpyreTensorLayout:
-    """Output layout of ``qfp8ch``: fp16 (64/stick) -> fp8 (128/stick) quantization.
+def rescale_stl_for_dtype(
+    stl: SpyreTensorLayout,
+    out_dtype: torch.dtype,
+    ea: ElementArrangement,
+    host_layout: FixedLayout,
+    dep: MemoryDep,
+) -> SpyreTensorLayout:
+    """Rescale a device layout across a conversion that changes the elements per stick.
 
-    Propagates the input device layout, preserving any padding, and rescales
-    the stick depth the way ``rescale_stl_for_dtype`` does, except that the
-    num-sticks dim rounds UP: an fp16 tensor whose stick-indexing dim holds an
-    odd number of 64-element sticks ends in one partially filled 128-element
-    fp8 stick. That is a legitimate layout for this op -- the fp8->fp16
-    conversion that consumes it rebuilds a dense layout from the host size,
-    treating the partial stick exactly like any other unaligned stick dim --
-    so it must never floor to a size-0 dim (issue #3604).
+    Keeps every device dim of ``stl`` and resizes only the stick (the last device
+    dim) and the num-sticks dim, both found from ``dep``'s coordinates. ``dep``
+    must read the input exactly as the conversion writes its output; a slice of a
+    wider buffer would keep that buffer's ``stride_map``.
+
+    The num-sticks dim's size and ``stride_map`` entry come from the input layout,
+    except in two cases the input does not record: a split into more sticks counts
+    from the host dim size, and a merge into a single stick takes the host dim
+    size as its entry. For example, with a contiguous stick dim::
+
+        conversion    host dim size  in sticks, entry    out sticks, entry
+        fp32 -> fp16  20             1, 20               1, 20  (kept)
+        fp32 -> fp16  50             2, 32               1, 50  (host dim size)
+        fp32 -> fp16  96             3, 32               2, 64
+        fp16 -> fp32  40             1, 40               2, 32
+        fp16 -> fp32  65             2, 64               3, 32  (not 4)
+
+    The layout holds only the sticks the live elements reach; the rest of the
+    stick capacity is ``insert_staggered_ea_padding``'s to add (issue #3999), since
+    growing it here would follow the value into every consumer of this STL.
+
+    Every device dim must read at most one host dim, as ``_can_rescale_input_stl``
+    ensures; a num-sticks dim folding other host dims is not bounded by its host
+    dim size.
+
+    Args:
+        stl: Input device layout to rescale.
+        out_dtype: Torch dtype of the conversion output.
+        ea: ElementArrangement to stamp on the returned layout.
+        host_layout: Host layout of the tensor ``stl`` describes.
+        dep: The conversion's access to that tensor.
     """
-    in_eps = stl.device_size[-1]
     out_eps = get_elem_in_stick(out_dtype)
-    out_device_size = list(stl.device_size)
+    out_device_size = [*stl.device_size[:-1], out_eps]
     out_stride_map = list(stl.stride_map)
-    out_device_size[-1] = out_eps
-    for i, s in enumerate(stl.stride_map):
-        if s == in_eps:
-            out_device_size[i] = -(-(stl.device_size[i] * in_eps) // out_eps)
-            out_stride_map[i] = out_eps
-            break
-    return SpyreTensorLayout(
-        out_device_size,
-        out_stride_map,
-        get_device_dtype(out_dtype),
-        ElementArrangement.QFP8CH,
+    device_coords = device_coordinates(stl, dep, None)
+    stick_coord = device_coords[-1] if device_coords else sympy.S.Zero
+    stick_vars = stick_coord.free_symbols
+    if not stick_vars:
+        # A stick holding one element (a size-1 or sparse stick dim) needs no more
+        # sticks at any number of elements per stick.
+        return SpyreTensorLayout(
+            out_device_size,
+            out_stride_map,
+            get_device_dtype(out_dtype),
+            forward_valid_elements(stl),
+            ea,
+        )
+
+    stick_host_dim = matching_dim(host_coordinates(host_layout, dep, None), stick_coord)
+    outer_coords = device_coords[:-1]
+    assert all(len(c.free_symbols) <= 1 for c in outer_coords), (stl, dep)
+    num_sticks_dim = next(
+        (d for d, c in enumerate(outer_coords) if c.free_symbols & stick_vars), None
     )
+    if num_sticks_dim is None:
+        # A stick dim no longer than one stick never wraps into an outer dim, so
+        # the outermost zero coordinate holds its count: ``[1, 64]`` reads at
+        # ``[0, 0, d0]``.
+        num_sticks_dim = next(
+            (d for d, c in enumerate(outer_coords) if c == sympy.S.Zero), None
+        )
+    if stick_host_dim is None or num_sticks_dim is None:
+        # ``_can_rescale_input_stl`` sends a read with no dim to count its sticks
+        # down the sliced path.
+        # TODO: a stick coordinate whose variable matches no host dim has not been
+        # seen; resizing the stick alone could drop elements.
+        raise Unsupported(
+            f"no num-sticks dim in {list(stl.device_size)} {list(stl.stride_map)} "
+            f"for {dep}"
+        )
+
+    in_sticks = stl.device_size[num_sticks_dim]
+    in_eps = stl.device_size[-1]
+    elem_step = stl.stride_map[-1]
+    host_dim_size = concretize_expr(host_layout.size[stick_host_dim])
+
+    if out_eps < in_eps:
+        # Splitting sticks, where the last input stick may be part-filled:
+        # 65 fp16 elements in 2 sticks -> 3 fp32 sticks, not 4.
+        out_sticks = ceildiv(host_dim_size, out_eps)
+    else:
+        # Whole input sticks merge (or keep their width): 3 fp32 sticks -> 2 fp16.
+        out_sticks = ceildiv(in_sticks * in_eps, out_eps)
+
+    if out_sticks > 1:
+        # The dim steps one output stick: 40 fp16 elements -> 2 fp32, entry 32.
+        stride_map_entry = out_eps * elem_step
+    elif in_sticks == 1:
+        # A single stick's entry never enters an address, so it is kept:
+        # 20 fp16 elements in 1 stick -> 1 fp32 stick, entry 20.
+        stride_map_entry = stl.stride_map[num_sticks_dim]
+    else:
+        # Sticks merged into one, whose entry is the host dim size, as
+        # ``dim_map_to_stride_map`` writes it: 50 fp32 elements -> entry 50.
+        stride_map_entry = host_dim_size * elem_step
+
+    out_device_size[num_sticks_dim] = out_sticks
+    out_stride_map[num_sticks_dim] = stride_map_entry
+    # Clamp each count to the rescaled capacity of its dims; unchanged otherwise.
+    out_valid = {
+        key: min(val, math.prod(out_device_size[d] for d in key))
+        for key, val in stl.valid_elements.items()
+    }
+    return SpyreTensorLayout(
+        out_device_size, out_stride_map, get_device_dtype(out_dtype), out_valid, ea
+    )
+
+
+def _typecast_layouts(
+    output: FixedLayout,
+    output_dep: MemoryDep,
+    dep: MemoryDep,
+    in_layout: FixedLayout,
+    stl: SpyreTensorLayout,
+    op: "Operation | None" = None,
+) -> list[SpyreTensorLayout]:
+    """Output STLs of a typecast that changes the elements per stick.
+
+    One candidate per source layout of the input: the input as it stands and,
+    where it can be restickified, the input restickified onto each other dim.
+    These let a consumer ask for another stick dim, and are the only route for an
+    input whose stick starts at a slice offset. The optimizer inserts the
+    restickify on the input edge.
+
+    A read the input's layout cannot serve (a reshape that cuts the stick dim off
+    a stick boundary, e.g. ``[2, 8, 40]`` read as ``[2, 320]`` at fp16) is handled
+    as ``_default_pointwise_layout`` handles it (#6557): the input's stick is first
+    relocated densely onto a dim the read leaves alone, and the layouts below are
+    derived from that; failing that, the output takes the sparse layout.
+    ``compute_restickify_needed`` picks the same targets for the input edge.
+
+    A read that can take the source's layout (``_can_rescale_input_stl``)
+    rescales it (``rescale_stl_for_dtype``), keeping all its device dims. A slice
+    of a wider buffer cannot, since the source's ``stride_map`` steps through the
+    wider buffer: it builds the layout from the output's host size with the
+    source's stick dim instead, which may reorder the non-stick device dims. The
+    conversion works on whole sticks, so a slice skips a source whose stick it
+    starts mid-stick.
+
+    Either layout holds only the sticks the live elements reach;
+    ``insert_staggered_ea_padding`` adds the rest.
+    """
+    in_device_coords = try_device_coordinates(stl, dep, None)
+    relocated = None
+    if in_device_coords is None:
+        # As in _default_pointwise_layout: a dense relocation of the stick may
+        # serve the read, and the candidates below are then derived from it.
+        relocated = (
+            None
+            if output_is_indirectly_mutated(op)
+            else dense_relocation_serves_read(stl, in_layout, dep)
+        )
+        if relocated is not None:
+            stl = relocated
+            in_device_coords = try_device_coordinates(stl, dep, None)
+    if in_device_coords is None:
+        if (
+            output.dtype != torch.float8_e4m3fn
+            and sparse_target_for_unservable_read(stl, in_layout, dep) is not None
+        ):
+            # As in _default_pointwise_layout: compute_restickify_needed moves the
+            # input to its sparse layout, and the output is sparse on its own host
+            # dims. A sparse stick holds one element at any width, so the cast
+            # needs no rescale. Not for QFP8CH, whose arrangement a sparse layout
+            # does not carry.
+            # TODO(#5872): offer this next to the normal candidates, not early.
+            return [sparse_stl_from_host(output, output.dtype)]
+        # This input layout cannot address the read, e.g. a row read of a layout
+        # whose stick runs along the rows; another candidate of the input may.
+        return []
+    in_stick_expr = in_device_coords[-1]
+    input_ea = stl.element_arrangement
+    ea_src_dtype = in_layout.dtype
+    if ea_src_dtype == torch.bool:
+        # The EA map is keyed by logical dtypes; a bool takes its backing format's.
+        ea_src_dtype = bool_layout_dtype(stl.device_dtype, "conversion source")
+    if output.dtype == torch.float8_e4m3fn:
+        out_ea = ElementArrangement.QFP8CH
+    else:
+        out_ea = DtypeOpTable.ea_map(ea_src_dtype, output.dtype, input_ea)
+        # A stick dim with no host dim, or only a size-1 one (0-dim, (1,), (2, 1)),
+        # holds a single element at position 0, which every arrangement leaves in
+        # place. Staggering is a no-op there and EA in DCI cannot permute.
+        # Decide from the read's coordinates, not the input's stride_map: a
+        # round-trip conversion rewrites the stride_map entry (#5566).
+        if out_ea in STAGGERED_EAS and all(
+            concretize_expr(dep.ranges[v]) == 1 for v in in_stick_expr.free_symbols
+        ):
+            out_ea = ElementArrangement.STANDARD
+    c_size = [concretize_expr(s) for s in output.size]
+    c_stride = [concretize_expr(s) for s in output.stride]
+    out_coords = host_coordinates(output, output_dep, None)
+
+    sources = [stl]
+    # ReStickifyOpHBM supports only fp16 in the STANDARD arrangement, so the output
+    # of a conversion from fp16 cannot be restickified. Add candidates from the
+    # input's alternate layouts, so the optimizer restickifies the input just
+    # before the conversion instead. Not for a relocated input: the input edge is
+    # restickified to the relocation (compute_restickify_needed), so an output
+    # derived from any other stick dim could not be fed.
+    if (
+        relocated is None
+        and stl.device_dtype == DataFormats.SEN169_FP16
+        and input_ea == ElementArrangement.STANDARD
+    ):
+        in_coords = host_coordinates(in_layout, dep, None)
+        # A stick with no variable (a size-1 stick dim) has no host dim to move.
+        for target_stick_expr in in_coords if in_stick_expr.free_symbols else []:
+            target_vars = target_stick_expr.free_symbols
+            # Restickifying onto the input's own stick dim changes nothing.
+            if not target_vars or target_vars & in_stick_expr.free_symbols:
+                continue
+            target_stl = compute_restickify_target_layout(
+                stl,
+                in_layout,
+                target_stick_expr,
+                in_coords,
+                in_device_coords,
+                arg=PropArg(dep, in_layout, [stl]),
+            )
+            if target_stl is not None:
+                sources.append(target_stl)
+
+    layouts: list[SpyreTensorLayout] = []
+    for source_stl in sources:
+        candidate: SpyreTensorLayout | None
+        if _can_rescale_input_stl(in_layout, output, dep, output_dep, source_stl):
+            # Keeps every device dim of the source; only the elements per stick
+            # and the num-sticks count change.
+            # TODO(#6238): support slices in rescale_stl_for_dtype, so a sliced read
+            # keeps the source's device dims too. Alternatively drop this
+            # branch: the host-size layout below is correct for whole reads
+            # as well, only it may permute the non-stick device dims.
+            candidate = rescale_stl_for_dtype(
+                source_stl, output.dtype, out_ea, in_layout, dep
+            )
+        else:
+            # The source's stride_map steps through the wider buffer, so only
+            # its stick dim carries over; the non-stick device dims are rebuilt
+            # from the output's host size and may come out permuted.
+            # TODO(#6239): offer restickify candidates for a sliced read too;
+            # compute_restickify_target_layout cannot match its offset coordinates.
+            source_device_coords = try_device_coordinates(source_stl, dep, None)
+            if source_device_coords is None:
+                continue
+            source_stick_expr = source_device_coords[-1]
+            if not is_stick_expr_offset_free(
+                source_stick_expr, source_stl.elems_per_stick()
+            ):
+                continue
+            stick_dim = _pick_stick_dim(source_stick_expr, out_coords)
+            if source_stick_expr.free_symbols and stick_dim < 0:
+                continue
+            candidate = _make_output_stl(
+                out_coords,
+                output_dep,
+                c_size,
+                c_stride,
+                stick_dim,
+                output.dtype,
+                out_ea,
+            )
+        if candidate is not None and candidate not in layouts:
+            layouts.append(candidate)
+    return layouts
+
+
+def qfp8wt_dim_order(rank: int) -> list[int]:
+    """Default host dim order for a QFP8WT tensor [..., K, N]: [K, L0, .., N].
+
+    The 2D stick pairs K with N, but the device layout records only a 1D stick
+    of N, so readers (codegen, work division) take K from device coordinate -2.
+    This default places host dim -2 there, giving the device order
+    [L0, .., N-tile, K, stick]; it assumes the tensor is [..., K, N]. When a
+    matmul reads the tensor, nonstick_dim_order takes K from the matmul's
+    reduction variable instead and reorders this layout if they disagree.
+    Rank 2 stays [0, 1].
+    """
+    if rank < 2:
+        return list(range(rank))
+    return [rank - 2, *range(rank - 2), rank - 1]
 
 
 def _qfp8wt_stl(
@@ -479,7 +809,8 @@ def _qfp8wt_stl(
     Outer dimensions and strides are preserved from output layout, with the innermost
     stride always set to 1. For unaligned inputs where input stick size is not a
     multiple of input stick size, the last dimension is padded to the stick size.  For
-    aligned inputs, it retains the concrete output size.
+    aligned inputs, it retains the concrete output size. The device order puts K
+    directly outside the stick (see ``qfp8wt_dim_order``).
 
     Args:
         output: Inductor ``FixedLayout`` for the op's output tensor.
@@ -497,12 +828,30 @@ def _qfp8wt_stl(
         c_size,
         c_stride,
         output.dtype,
-        list(range(len(c_size))),
+        qfp8wt_dim_order(len(c_size)),
         ElementArrangement.QFP8WT,
     )
 
 
-def _single_arg_op_layout(
+def _with_input_ea(
+    out_stl: SpyreTensorLayout, output_dep: MemoryDep, ea: ElementArrangement
+) -> SpyreTensorLayout:
+    """``out_stl`` tagged with the staggered ``ea`` when its stick has an order.
+
+    An output stick with no host dim (a broadcast stick), or only size-1 ones,
+    holds a lone element that no arrangement moves, and the D2H restore has no
+    stick dim to identify ("Unable to determine the stick dimension"), so it stays
+    STANDARD. Decided from the access coordinates, not ``stride_map[-1]``, as
+    ``_typecast_layouts`` does.
+    """
+    coords = try_device_coordinates(out_stl, output_dep, None)
+    stick_vars = coords[-1].free_symbols if coords else ()
+    if any(concretize_expr(output_dep.ranges[v]) > 1 for v in stick_vars):
+        return out_stl.with_element_arrangement(ea)
+    return out_stl
+
+
+def _reduction_layout_from_stl(
     op: Operation,
     output: FixedLayout,
     output_dep: MemoryDep,
@@ -510,213 +859,171 @@ def _single_arg_op_layout(
     in_layout: FixedLayout,
     stl: SpyreTensorLayout,
 ) -> list[SpyreTensorLayout]:
-    """Compute output STL(s) for one candidate input STL of a single-arg op.
+    """Output STL candidates of a reduction for one candidate input STL.
 
-    Called once per candidate input STL to produce corresponding output STL(s).
-    An empty result means this candidate cannot produce a supported output layout;
-    callers continue trying the other input STLs and fail only if none are usable.
+    Tries to preserve the input layout first (mapped through the reduction),
+    then falls back to scanning alternative input dims. An empty result means
+    this candidate cannot produce a supported output layout.
     """
     data = op.data
+    # Bool physical format resolution: see bool_layout_dtype's docstring.
+    out_dtype_for_layout = (
+        bool_layout_dtype(stl.device_dtype)
+        if output.dtype == torch.bool
+        else output.dtype
+    )
+    stick_size = get_elem_in_stick(out_dtype_for_layout)
+
     c_size = [concretize_expr(s) for s in output.size]
     c_stride = [concretize_expr(s) for s in output.stride]
 
-    if isinstance(data, Reduction):
-        # Bool physical format resolution: see bool_layout_dtype's docstring.
-        out_dtype_for_layout = (
-            bool_layout_dtype(stl.device_dtype)
-            if output.dtype == torch.bool
-            else output.dtype
-        )
-        stick_size = get_elem_in_stick(out_dtype_for_layout)
-
-        x_dev_coords = try_device_coordinates(stl, dep, None)
-        if x_dev_coords is None:
-            return []
-        x_stick_expr = x_dev_coords[-1]
-        reduction_var = next(
-            iter(dep.index.free_symbols - output_dep.index.free_symbols), None
-        )
-
-        # Do not preserve the input layout for reduction ops listed in
-        # REDUCTIONS_NON_STICK_DIM_ONLY when reducing along the stick
-        # dimension. Those reductions are currently unsupported in the backend.
-        # See backend issue #4409.
-        if not (
-            data.reduction_type in REDUCTIONS_NON_STICK_DIM_ONLY
-            and reduction_var in x_stick_expr.free_symbols
-        ):
-            # Try to preserve input layout
-            out_stl = _output_stl_from_stick_expr(
-                x_stick_expr, output, output_dep, c_size, c_stride, out_dtype_for_layout
+    x_dev_coords = try_device_coordinates(stl, dep, None)
+    if x_dev_coords is None:
+        # The stick moved to another real dim serves the read densely; derive the
+        # output from the read on that layout, as for any other input layout.
+        # Probed without indirect_sizes or op, as above; see the note on the same
+        # call in _default_pointwise_layout.  The reduced variables must stay off
+        # the stick for a prod (#4409): the widest dim the reshape leaves alone is
+        # often the reduced one, and the check below would then decline to
+        # preserve the layout while the input was still restickified onto it.
+        # This site probes without op (above), so the relocation cannot apply
+        # output_is_indirectly_mutated itself; it is applied here instead.
+        relocated = (
+            None
+            if output_is_indirectly_mutated(op)
+            else dense_relocation_serves_read(
+                stl,
+                in_layout,
+                dep,
+                forbidden_stick_syms=non_stick_reduction_vars(
+                    data.reduction_type, dep, output_dep
+                ),
             )
-            if out_stl is not None:
-                return [out_stl]
-
-        # Try alternative layouts when input layout is not supported.
-        # Skip the dim already known to produce an unsupported stick.
-        in_coords = host_coordinates(in_layout, dep, None)
-        out_coords = host_coordinates(output, output_dep, None)
-        skip_in_dim = matching_dim(in_coords, x_stick_expr)
-
-        # Prefer stick-aligned input dims; fall back to unaligned dims (padded
-        # later by insert_restickify_padding) only when no aligned dim maps to a
-        # supported output stick.
-        all_dims = [d for d in range(len(in_layout.size)) if d != skip_in_dim]
-        aligned_dims, unaligned_dims = _dims_by_alignment(
-            all_dims, in_layout.size, stick_size
         )
-        layouts: list[SpyreTensorLayout] = []
-        for dims in (aligned_dims, unaligned_dims):
-            for in_dim in dims:
-                in_coord = in_coords[in_dim]
-                # Map input dim to output dim. If input dim carries reduction
-                # var, it's collapsed
-                if reduction_var is not None and reduction_var in in_coord.free_symbols:
-                    out_stick_dim = -1
-                else:
-                    out_stick_dim = _pick_stick_dim(in_coord, out_coords)
-                    if out_stick_dim < 0:
-                        continue
-                out_stl = _make_output_stl(
-                    out_coords,
-                    output_dep,
-                    c_size,
-                    c_stride,
-                    out_stick_dim,
-                    out_dtype_for_layout,
-                )
-                if out_stl is not None:
-                    layouts.append(out_stl)
-            if layouts:
-                break
-        return layouts
+        if relocated is not None:
+            stl = relocated
+            x_dev_coords = try_device_coordinates(stl, dep, None)
+    if x_dev_coords is None:
+        if sparse_target_for_unservable_read(stl, in_layout, dep) is not None:
+            # As for a pointwise op below.
+            # TODO(#5872): return the sparse output as one candidate next to the
+            # normal ones, not early; compute_restickify_needed does not check
+            # that its sparse target is stick_compatible with the output.
+            return [sparse_stl_from_host(output, out_dtype_for_layout)]
+        return []
+    x_stick_expr = x_dev_coords[-1]
+    reduction_var = next(
+        iter(dep.index.free_symbols - output_dep.index.free_symbols), None
+    )
 
-    # Single-arg pointwise
-    assert isinstance(data, Pointwise)
-    aten_op = next(iter(data.origins)).target if data.origins else None
-    match aten_op:
-        case (
-            prims.convert_element_type.default
-            | aten.copy.default
-            | torch.ops.spyre.to_dtype_d2d.default
-        ) if output.dtype != torch.bool and stl.elems_per_stick() != get_elem_in_stick(
-            output.dtype
-        ):
-            # Type conversion may require padding when input has padding due to stick
-            # alignment. For example, 4x16 FP16 has 48 elements of padding (64 total),
-            # which becomes 64 FP32 elements when converted. We need to reflect this
-            # in the output host size so the constructor creates the correct device layout.
-            try:
-                in_stick_expr = device_coordinates(stl, dep, None)[-1]
-            except Unsupported:
-                # Staggered-EA candidate whose physical stick depth differs from
-                # elems_per_stick — not a valid input for this conversion path.
-                return []
-            if not is_stick_expr_offset_free(in_stick_expr, stl.elems_per_stick()):
-                return []
+    out_coords = host_coordinates(output, output_dep, None)
 
-            input_ea = stl.element_arrangement
-
-            # For bool inputs, ea_map must resolve from the physical backing
-            # dtype (e.g. IEEE_FP32 for a fp32-backed bool) rather than the
-            # logical torch.bool, which is not in the EA map. Use the
-            # bool-equivalent dtype of the STL's device_dtype as the source.
-            ea_src_dtype = in_layout.dtype
-            if ea_src_dtype == torch.bool:
-                ea_src_dtype = bool_layout_dtype(stl.device_dtype, "conversion source")
-
-            fmt = DtypeOpTable.ea_map(ea_src_dtype, output.dtype, input_ea)
-
-            # Two strategies, chosen by whether a staggered EA is involved:
-            #
-            # 1. Staggered conversions (RMSNorm up/down-cast and their
-            #    restoration: STANDARD<->DL16_TO_FP32 / FP32_TO_DL16) that
-            #    traverse the whole input. The staggered element ordering only
-            #    exists on the physical device layout, so propagate the input's
-            #    device_size/stride_map and rescale just the stick depth via
-            #    rescale_stl_for_dtype; reconstructing from the logical host size
-            #    would lose the stick choice a downstream reduction needs.
-            #    Inheriting is only sound for an identical access -- see
-            #    _convert_reads_whole_input; a sliced read falls through to (2),
-            #    which still stamps the staggered EA.
-            #
-            # 2. Plain conversions (e.g. fp8->fp16 after qfp8ch). Here the input
-            #    device layout can be degenerate — qfp8ch rescales a size-1
-            #    num-sticks dim to 0 (1*64//128), leaving a size-0 dim — and
-            #    rescale_stl_for_dtype would faithfully propagate that garbage,
-            #    changing the layout rank and downstream graph partitioning.
-            #    Rebuild a clean dense layout from the output host size instead,
-            #    as the general (non-EA) convert path does.
-            staggered = fmt in STAGGERED_EAS or input_ea in STAGGERED_EAS
-            if staggered and _convert_reads_whole_input(
-                in_layout, output, dep, output_dep
-            ):
-                layouts = [rescale_stl_for_dtype(stl, output.dtype, fmt)]
-
-                # A conversion that creates a staggered EA must also expose
-                # outputs reachable by restickifying its STANDARD input first.
-                # Otherwise the conversion permanently inherits the input's
-                # stick and a downstream reduction-broadcast join has no way to
-                # request the normalized dimension as the stick. Gemma 4 hits
-                # this when an embedding output enters RMSNorm with its sequence
-                # dimension on the stick.
-                if fmt in STAGGERED_EAS and input_ea == ElementArrangement.STANDARD:
-                    in_coords = host_coordinates(in_layout, dep, None)
-                    source_device_coords = device_coordinates(stl, dep, None)
-                    for target_stick_expr in in_coords:
-                        if not target_stick_expr.free_symbols:
-                            continue
-                        target_stl = compute_restickify_target_layout(
-                            stl,
-                            in_layout,
-                            target_stick_expr,
-                            in_coords,
-                            source_device_coords,
-                        )
-                        if target_stl is None:
-                            continue
-                        candidate = rescale_stl_for_dtype(target_stl, output.dtype, fmt)
-                        if candidate not in layouts:
-                            layouts.append(candidate)
-
-                # Under the current EA map, an already-staggered input is the
-                # reverse staggered-to-STANDARD restoration. It needs no
-                # expansion: preserve the stick selected before the upcast.
-
-                return layouts
-
-            # Dense reconstruction from the output host size. When the input
-            # stick dim is unaligned, force a full input-stick depth so stick
-            # padding is reflected in the device layout (see #1756 example above).
-            in_elems_per_stick = get_elem_in_stick(in_layout.dtype)
-            if concretize_expr(in_layout.size[-1] % in_elems_per_stick) > 0:
-                c_size = [concretize_expr(s) for s in output.size[:-1]] + [
-                    in_elems_per_stick
-                ]
-                c_stride = [concretize_expr(s) for s in output.stride[:-1]] + [1]
-            return [
-                SpyreTensorLayout(
-                    c_size, c_stride, output.dtype, list(range(len(c_size))), fmt
+    # Do not preserve the input layout for reduction ops listed in
+    # REDUCTIONS_NON_STICK_DIM_ONLY when reducing along the stick
+    # dimension. Those reductions are currently unsupported in the backend.
+    # See backend issue #4409.
+    if not (
+        data.reduction_type in REDUCTIONS_NON_STICK_DIM_ONLY
+        and reduction_var in x_stick_expr.free_symbols
+    ):
+        # Try to preserve input layout. _compatible_output_stick_exprs starts
+        # with the preserved stick and, only for a size-1 (expanded) stick,
+        # appends one candidate per expanded output dim; reversed() puts those
+        # expanded-dim candidates first, since the back-end compiler cannot
+        # divide a reduction into a one-element-per-stick output of unaligned
+        # width across cores. For an ordinary (non-expanded) stick the list
+        # has one element, so reversed() has no effect.
+        output_stls = [
+            out_stl
+            for expr in reversed(
+                _compatible_output_stick_exprs(x_stick_expr, out_coords, dep)
+            )
+            for out_stl in [
+                _output_stl_from_stick_expr(
+                    expr, output, output_dep, c_size, c_stride, out_dtype_for_layout
                 )
             ]
+            if out_stl is not None
+        ]
+        # Reducing a non-stick dim keeps each stick's element order, so a
+        # staggered EA on the input still describes the output. When the
+        # reduction consumes the stick dim the stagger is gone and the output
+        # stays STANDARD. See #5553.
+        if (
+            stl.element_arrangement in STAGGERED_EAS
+            and reduction_var is not None
+            and reduction_var not in x_stick_expr.free_symbols
+        ):
+            output_stls = [
+                _with_input_ea(out_stl, output_dep, stl.element_arrangement)
+                for out_stl in output_stls
+            ]
+        if output_stls:
+            return output_stls
 
-        case spyreop.qfp8ch.default:
-            # fp16 (64 elems/stick) -> fp8 (128 elems/stick) quantization.
-            # Propagate the input device layout and rescale for the dtype change,
-            # preserving any padding present in the input STL. Not
-            # rescale_stl_for_dtype: an fp16 tensor with an odd stick count
-            # ends in a partially filled fp8 stick, which that helper rejects.
-            return [_qfp8ch_stl(stl, output.dtype)]
+    # Try alternative layouts when input layout is not supported.
+    # Skip the dim already known to produce an unsupported stick.
+    in_coords = host_coordinates(in_layout, dep, None)
+    skip_in_dim = matching_dim(in_coords, x_stick_expr)
 
-        case spyreop.qfp8wt.default:
-            # fp16 -> fp8 weight quantization with 2D-stick layout [2, 64].
-            return [_qfp8wt_stl(output, in_layout)]
+    # Prefer stick-aligned input dims; fall back to unaligned dims (padded
+    # later by insert_restickify_padding) only when no aligned dim maps to a
+    # supported output stick.
+    all_dims = [d for d in range(len(in_layout.size)) if d != skip_in_dim]
+    aligned_dims, unaligned_dims = _dims_by_alignment(
+        all_dims, in_layout.size, stick_size
+    )
+    layouts: list[SpyreTensorLayout] = []
+    for dims in (aligned_dims, unaligned_dims):
+        for in_dim in dims:
+            in_coord = in_coords[in_dim]
+            # Map input dim to output dim. If input dim carries reduction
+            # var, it's collapsed
+            if reduction_var is not None and reduction_var in in_coord.free_symbols:
+                out_stick_dim = -1
+            else:
+                out_stick_dim = _pick_stick_dim(in_coord, out_coords)
+                if out_stick_dim < 0:
+                    continue
+            out_stl = _make_output_stl(
+                out_coords,
+                output_dep,
+                c_size,
+                c_stride,
+                out_stick_dim,
+                out_dtype_for_layout,
+            )
+            if out_stl is not None:
+                layouts.append(out_stl)
+        if layouts:
+            break
+    return layouts
 
+
+def _default_pointwise_layout(
+    stl: SpyreTensorLayout,
+    dep: MemoryDep,
+    in_layout: FixedLayout,
+    output: FixedLayout,
+    output_dep: MemoryDep,
+    aten_op,
+    op: "Operation | None" = None,
+) -> list[SpyreTensorLayout]:
+    """Output STL candidates for the default single-arg pointwise case.
+
+    Handles dtype-preserving data movement, identity accesses, and the
+    stick-expression scan for pointwise ops that matched no special case.
+    """
     # For a bool output this op is dtype-preserving data movement or a
     # same-width reinterpret (reshape/transpose/etc); reuse the input STL's
     # physical format directly.
     out_device_dtype, out_dtype_for_layout = resolve_output_formats(
         output.dtype, stl.device_dtype
+    )
+    in_dtype_for_layout = (
+        bool_layout_dtype(stl.device_dtype, "source")
+        if in_layout.dtype == torch.bool
+        else in_layout.dtype
     )
 
     in_coords = host_coordinates(in_layout, dep, None)
@@ -725,7 +1032,7 @@ def _single_arg_op_layout(
         in_coords == out_coords
         and in_layout.size == output.size
         and dep.index == output_dep.index
-        and same_device_size(in_layout.dtype, out_dtype_for_layout)
+        and same_device_size(in_dtype_for_layout, out_dtype_for_layout)
     )
     if aten_op is None and not is_identity_access:
         # An op with no origins (e.g. a synthetically-constructed
@@ -743,18 +1050,47 @@ def _single_arg_op_layout(
             f"non-identity access (in_layout={in_layout}, output={output})"
         )
     if is_identity_access:
-        # Input and output tensors are being accessed identically and elem size is the same.
-        # We can simply propagate the device_layout including ElementArrangement.
-        stl = SpyreTensorLayout(
-            stl.device_size,
-            stl.stride_map,
-            out_device_dtype,
-            stl.element_arrangement,
-        )
-        return [stl]
+        return [
+            SpyreTensorLayout(
+                stl.device_size,
+                stl.stride_map,
+                out_device_dtype,
+                forward_valid_elements(stl),
+                stl.element_arrangement,
+            )
+        ]
 
+    c_size = [concretize_expr(s) for s in output.size]
+    c_stride = [concretize_expr(s) for s in output.stride]
     in_device_coords = try_device_coordinates(stl, dep, None)
     if in_device_coords is None:
+        # As in _reduction_layout: a dense relocation of the stick serves the
+        # read, so the normal candidates below are derived from it.
+        # No indirect_sizes or op here, matching the try_device_coordinates calls
+        # around it; compute_restickify_needed probes with both, so the two can
+        # pick different targets for a read with indirect symbols. It checks the
+        # target it picks against this output (stick_compatible) and reports the
+        # restickify infeasible when they disagree, so a mismatch costs a
+        # discarded candidate rather than a wrong layout.
+        # As at the reduction site: probed without op, so the gate is applied here.
+        relocated = (
+            None
+            if output_is_indirectly_mutated(op)
+            else dense_relocation_serves_read(stl, in_layout, dep)
+        )
+        if relocated is not None:
+            stl = relocated
+            in_device_coords = try_device_coordinates(stl, dep, None)
+    if in_device_coords is None:
+        if sparse_target_for_unservable_read(stl, in_layout, dep) is not None:
+            # A read the input's layout cannot serve (flattening [8, 65] into
+            # [520] splits a stick): compute_restickify_needed moves the input to
+            # its sparse layout, and the output is sparse on its own host dims.
+            # TODO(#5872): return the sparse output as one candidate next to the
+            # normal ones, not early. A rule that also offers a dense output for
+            # this read would get a sparse target that cannot feed it, because
+            # compute_restickify_needed does not check stick_compatible.
+            return [sparse_stl_from_host(output, out_dtype_for_layout)]
         return []
     stick_expr = in_device_coords[-1]
     stick_exprs = _compatible_output_stick_exprs(stick_expr, out_coords, dep)
@@ -782,6 +1118,123 @@ def _single_arg_op_layout(
     )
 
 
+def _origin_target(data: Pointwise | Reduction):
+    """The target of the first origin of ``data``, skipping enclosing HOPs.
+
+    A buffer lowered inside a higher-order op's subgraph, such as a
+    ``while_loop`` body (``for_each_tile``) or a reused
+    ``nested_compile_region`` (``invoke_subgraph``), inherits the origins of the
+    enclosing lowering context, which come first: the HOP, its subgraph
+    ``get_attr`` nodes and other nodes of the graph holding the HOP. Origins in
+    a graph that holds a HOP are therefore skipped, leaving the subgraph's own
+    nodes; a buffer with no origin elsewhere keeps its first one.
+    (``origin_node`` is no substitute: some lowerings set it to their input's
+    node.)
+    """
+    if not data.origins:
+        return None
+    hop_graphs = {
+        n.graph
+        for n in data.origins
+        if isinstance(n.target, torch._ops.HigherOrderOperator)
+    }
+    node = next(
+        (n for n in data.origins if n.graph not in hop_graphs),
+        next(iter(data.origins)),
+    )
+    return node.target
+
+
+def _single_arg_op_layout(
+    op: Operation,
+    output: FixedLayout,
+    output_dep: MemoryDep,
+    dep: MemoryDep,
+    in_layout: FixedLayout,
+    stl: SpyreTensorLayout,
+) -> list[SpyreTensorLayout]:
+    """Compute output STL(s) for one candidate input STL of a single-arg pointwise op.
+
+    Called once per candidate input STL to produce corresponding output STL(s).
+    An empty result means this candidate cannot produce a supported output layout;
+    callers continue trying the other input STLs and fail only if none are usable.
+    """
+    data = op.data
+
+    # Reductions are laid out by _reduction_layouts.
+    assert isinstance(data, Pointwise)
+    aten_op = _origin_target(data)
+    match aten_op:
+        case (
+            prims.convert_element_type.default
+            | aten.copy.default
+            | torch.ops.spyre.to_dtype_d2d.default
+            | spyreop.qfp8ch.default
+        ) if output.dtype != torch.bool and stl.elems_per_stick() != get_elem_in_stick(
+            output.dtype
+        ):
+            return _typecast_layouts(output, output_dep, dep, in_layout, stl, op)
+
+        case spyreop.qfp8wt.default:
+            # fp16 -> fp8 weight quantization with 2D-stick layout [2, 64].
+            return [_qfp8wt_stl(output, in_layout)]
+
+    return _default_pointwise_layout(
+        stl, dep, in_layout, output, output_dep, aten_op, op
+    )
+
+
+def _clone_absent_stick_input_target(
+    arg: PropArg,
+    stick_expr: sympy.Expr,
+    out_stl: SpyreTensorLayout,
+    output_dep: MemoryDep,
+) -> SpyreTensorLayout | None:
+    """Return the size-1-stick input STL for a clone that broadcasts into a new
+    stick, or None when the clone does not need split.
+
+    The split is required when the output stick symbol is absent from every
+    device coordinate of the input and the input stick is symbolic: RESTICKIFY_OP
+    cannot move the input stick off and fill the new one in one copy, and
+    padding has no input dim to pad (``_pad_restickify_input``).  The test
+    mirrors ``is_restickify_coords``: both sides are device coordinates, which
+    ``device_coordinates`` sets over the op's iteration.
+
+    Returns None, keeping ``AnyInNode``, when any candidate input
+    layout already has a constant stick (the clone is an identity broadcast
+    fill from it) or no candidate has a size-1 restickify target.
+    """
+    if not stick_expr.free_symbols:
+        return None
+    out_coords = try_device_coordinates(out_stl, output_dep, None)
+    if out_coords is None:
+        return None
+    out_stick_syms = out_coords[-1].free_symbols & output_dep.ranges.keys()
+    if not out_stick_syms:
+        return None
+    in_dep = arg.dep
+    feasible: list[tuple[SpyreTensorLayout, list[sympy.Expr]]] = []
+    for cand in arg.layouts:
+        coords = try_device_coordinates(cand, in_dep, None)
+        if coords is None:
+            continue
+        in_syms = set().union(*(c.free_symbols for c in coords))
+        if not coords[-1].free_symbols or not out_stick_syms.isdisjoint(in_syms):
+            return None
+        if is_stick_expr_offset_free(coords[-1], cand.elems_per_stick()):
+            feasible.append((cand, coords))
+    if not feasible:
+        return None
+    in_host_coords = host_coordinates(arg.layout, in_dep, None)
+    for cand, coords in feasible:
+        target = compute_restickify_target_layout(
+            cand, arg.layout, sympy.S.Zero, in_host_coords, coords, arg=arg
+        )
+        if target is not None:
+            return target
+    return None
+
+
 def _clone_layout(
     op: Operation,
     output: FixedLayout,
@@ -794,6 +1247,13 @@ def _clone_layout(
     Case 1: Input has supported stick expression
       - No restickify insertion needed
       - Clone op becomes identity if input is already row-major, otherwise becomes restickify
+
+    Case 1b: Output stick is a broadcast dim the input does not index
+      (e.g., ``x.unsqueeze(1).expand(T, K).clone()``)
+      - RESTICKIFY_OP cannot both move the input stick off and fill the new
+        stick in one copy, and padding has no input dim to pad
+      - hence, restickify the input onto a size-1 stick before the clone
+      - clone op then becomes an identity broadcast fill upto interleaved value.
 
     Case 2: Input has unsupported stick expression (due to offset)
       - Insert restickify before clone to swap stick with non-stick dimension
@@ -826,6 +1286,15 @@ def _clone_layout(
     )
 
     if is_stick_expr_offset_free(stick_expr, stick_size):
+        required_in_stl = _clone_absent_stick_input_target(
+            args[0], stick_expr, out_stl, output_dep
+        )
+        if required_in_stl is not None:
+            # Case 1b: move the input stick onto a size-1 dim (target stick 0).
+            op.restick_cost_fn = FixedInOutNode.from_args(
+                args, out_stl, [required_in_stl], op, output_dep
+            )
+            return [out_stl]
         # Case 1: No restickify insertion needed.
         # Use AnyInNode to produce the fixed output layout.
         op.restick_cost_fn = AnyInNode.from_args()
@@ -844,7 +1313,12 @@ def _clone_layout(
     ):
         target_stick = device_coordinates(candidate, output_dep, None)[-1]
         target_stl = compute_restickify_target_layout(
-            in_stl, in_layout, target_stick, in_host_coords, in_device_coords
+            in_stl,
+            in_layout,
+            target_stick,
+            in_host_coords,
+            in_device_coords,
+            arg=args[0],
         )
         if target_stl is not None:
             required_in_stl = target_stl
@@ -879,8 +1353,8 @@ def _exx2_layout(
     out_stl = SpyreTensorLayout(
         c_size, c_stride, output.dtype, out_dim_order, ElementArrangement.EXX2
     )
-    reduction_var = find_reduction_var((x.dep,), output_dep)
-    req_in_stl = find_stick_compatible_input_layout(x, reduction_var, "exx2", "x")
+    stick_var = find_reduction_var((x.dep,), output_dep)
+    req_in_stl = generate_stl_with_required_stick(x, stick_var, "exx2", "x")
     op.restick_cost_fn = FixedInOutNode.from_args(
         args, out_stl, [req_in_stl], op, output_dep
     )
@@ -902,20 +1376,18 @@ def _layernormnorm_layout(
     c_size = [concretize_expr(s) for s in output.size]
     c_stride = [concretize_expr(s) for s in output.stride]
     out_stl = SpyreTensorLayout(c_size, c_stride, output.dtype, out_dim_order)
-    reduction_var = find_reduction_var((x.dep,), output_dep)
-    req_in_stl = find_stick_compatible_input_layout(
-        x, reduction_var, "layernormnorm", "x"
-    )
+    stick_var = find_reduction_var((x.dep,), output_dep)
+    req_in_stl = generate_stl_with_required_stick(x, stick_var, "layernormnorm", "x")
     op.restick_cost_fn = FixedInOutNode.from_args(
         args[:1], out_stl, [req_in_stl], op, output_dep
     )
     return [out_stl]
 
 
-def _dev_coord_for_var(dev_coords, arg_host_coords, var):
-    """Return the first device coord that carries var and is resolvable via matching_dim."""
+def _dev_coord_for_var(dev_coords, var):
+    """Return the first device coord that carries var as its sole free symbol."""
     for c in dev_coords:
-        if var in c.free_symbols and matching_dim(arg_host_coords, c) is not None:
+        if c.free_symbols == {var}:
             return c
     return None
 
@@ -931,7 +1403,18 @@ def _find_layout_avoiding_var_on_stick(
     2. Else return the first layout that can be restickified to move avoid_var
        off the stick, onto a surviving coordinate.
     3. Else raise Unsupported.
+
+    A layout whose stick is a constant (a padded size-1 stick) trivially
+    excludes avoid_var, but it is only accepted when no host coordinate
+    survives avoid_var. Otherwise the kernel reads such an indices layout
+    wrongly, so a real stick on a surviving coordinate is used instead.
     """
+    arg_host_coords = host_coordinates(arg.layout, arg.dep, None)
+    surviving_vars = set()
+    for coord in arg_host_coords:
+        if len(coord.free_symbols) > 0 and avoid_var not in coord.free_symbols:
+            surviving_vars.update(coord.free_symbols)
+
     constant_stick = None
     for stl in arg.layouts:
         dev_coords = device_coordinates(stl, arg.dep, None)
@@ -941,18 +1424,17 @@ def _find_layout_avoiding_var_on_stick(
         if avoid_var not in stick_vars:
             if stick_vars:
                 return stl
-            constant_stick = stl
+            if not surviving_vars:
+                constant_stick = stl
 
     if constant_stick is not None:
         return constant_stick
 
-    arg_host_coords = host_coordinates(arg.layout, arg.dep, None)
-    surviving_vars = set()
-    for coord in arg_host_coords:
-        if len(coord.free_symbols) > 0 and avoid_var not in coord.free_symbols:
-            surviving_vars.update(coord.free_symbols)
-
     if not surviving_vars:
+        for stl in arg.layouts:
+            result = compute_size1_restickify_target(stl, arg.layout, arg.dep)
+            if result is not None:
+                return result
         raise Unsupported(
             f"{label}: no surviving coordinates after removing {avoid_var}"
         )
@@ -962,13 +1444,17 @@ def _find_layout_avoiding_var_on_stick(
         dev_coords = device_coordinates(stl, arg.dep, None)
         if dev_coords is None:
             continue
-        target_stick_expr = _dev_coord_for_var(
-            dev_coords, arg_host_coords, surviving_var
-        )
+        target_stick_expr = _dev_coord_for_var(dev_coords, surviving_var)
         if target_stick_expr is None:
             continue
         result = compute_restickify_target_layout(
-            stl, arg.layout, target_stick_expr, arg_host_coords, dev_coords
+            stl,
+            arg.layout,
+            target_stick_expr,
+            arg_host_coords,
+            dev_coords,
+            arg=arg,
+            label=label,
         )
         if result is not None:
             return result
@@ -984,7 +1470,6 @@ def _factorized_chain(
     host_size: list,
     host_stride: list,
     var: sympy.Symbol,
-    reduction_type: str,
     label: str,
 ) -> tuple[list[int], int, int]:
     """Validate the host dims that jointly carry ``var`` as one contiguous chain.
@@ -1037,7 +1522,7 @@ def _factorized_chain(
         or host_stride[chain[-1]] != var_stride
     ):
         raise Unsupported(
-            f"{reduction_type}: cannot canonicalize factorized {label}_var="
+            f"cannot canonicalize factorized {label}_var="
             f"{var}; expected an affine contiguous host dimension chain "
             f"covering a window of whole inner dims, got host coordinates "
             f"{host_coords}, size={list(arg.layout.size)}, "
@@ -1047,64 +1532,85 @@ def _factorized_chain(
     return host_dims, var_range, int(var_stride)
 
 
-def _canonical_stl_from_collapsed_host(
-    arg: PropArg,
-    matmul_var: sympy.Symbol,
+def _collapse_outer_stick_dims(
+    stl: "SpyreTensorLayout",
+    dev_coords: list,
+    var: sympy.Symbol,
+) -> "tuple[SpyreTensorLayout, list, int]":
+    """Collapse outer device dims that carry var into a single dim.
+
+    When var is factorized across multiple outer device dims (e.g. 8 heads ×
+    4 head-tiles both carrying d1), merges them into the first: size becomes
+    the product, stride_map becomes the minimum across the merged dims.
+
+    stride_map values are host memory strides (device layout is always
+    row-major; stride_map maps each device dim to its host stride).  The
+    collapsed dim must carry the smallest host stride among the merged dims —
+    the stride that steps through the variable's innermost extent in host
+    memory — so min is the correct reduction.
+
+    Returns the collapsed STL, updated dev_coords, and the index of the
+    surviving outer dim (so the caller needs no recompute).
+    """
+    outer_dims = [
+        j for j in range(len(dev_coords) - 1) if var in dev_coords[j].free_symbols
+    ]
+    keep = outer_dims[0]
+    remove = outer_dims[1:]
+    new_size = list(stl.device_size)
+    new_stride = list(stl.stride_map)
+    new_coords = list(dev_coords)
+    new_size[keep] = math.prod(new_size[d] for d in outer_dims)
+    new_stride[keep] = min(new_stride[d] for d in outer_dims)
+    for d in sorted(remove, reverse=True):
+        del new_size[d]
+        del new_stride[d]
+        del new_coords[d]
+    new_ve = collapse_valid_elements(stl, outer_dims, keep)
+    return (
+        SpyreTensorLayout(new_size, new_stride, stl.device_dtype, new_ve),
+        new_coords,
+        keep,
+    )
+
+
+def _rebuild_stl_for_matmul(
+    arg: "PropArg",
+    stick_var: sympy.Symbol,
+    nosplit_var: sympy.Symbol | None,
     reduction_type: str,
     label: str,
-    collapse_var: sympy.Symbol | None = None,
-) -> SpyreTensorLayout:
-    """Build the canonical STL for a matmul input by collapsing host dims.
+) -> "SpyreTensorLayout":
+    """Rebuild a canonical STL to satisfy matmul outer-dim constraints.
 
-    Constructs the canonical ``SpyreTensorLayout`` directly from the host
-    geometry, collapsing any mixed-radix dims that jointly carry ``matmul_var``
-    into one logical dim (the stick).  This is the single authoritative path for
-    Pass 3.
-
-    ``collapse_var`` names a second variable whose host dims must also be
-    merged, without being the stick.  For ``y`` that is the contraction
-    variable K: the backend needs K on exactly one outer axis.
-
-    Single-host-dim case (Case A): the host already has exactly one dim for
-    ``matmul_var``; build the STL directly from it (``compute_restickify_target_layout``
-    can produce different results depending on candidate order, so we bypass it).
-
-    Multi-host-dim case (Case B): validate the chain is affine and contiguous and
-    that the variable covers a window of it, then merge the dims into one dim
-    spanning the whole chain (the buffer's full extent along it).
-
-    Raises ``Unsupported`` on invalid chains.  Does not call ``matching_dim`` or
-    ``compute_restickify_target_layout``.
+    Derives the target layout directly from the host geometry by collapsing
+    any multi-dim factorized chains into single dims.
     """
     host_coords = host_coordinates(arg.layout, arg.dep, None)
     host_size = [concretize_expr(size) for size in arg.layout.size]
     host_stride = [concretize_expr(stride) for stride in arg.layout.stride]
 
-    # (host dims, merged size, merged stride) for every group of host dims that
-    # becomes one canonical dim.
     groups: list[tuple[list[int], int, int]] = []
     stick_group = -1
-    for var, is_stick in ((matmul_var, True), (collapse_var, False)):
+    for var, is_stick in ((stick_var, True), (nosplit_var, False)):
         if var is None:
             continue
-        host_dims, _, var_stride = _factorized_chain(
-            arg, host_coords, host_size, host_stride, var, reduction_type, label
+        hdims, _, var_stride = _factorized_chain(
+            arg, host_coords, host_size, host_stride, var, label
         )
-        if len(host_dims) == 1 and not is_stick:
+        if len(hdims) == 1 and not is_stick:
             continue
         if is_stick:
             stick_group = len(groups)
-        if len(host_dims) == 1:
-            dim = host_dims[0]
-            groups.append((host_dims, host_size[dim], host_stride[dim]))
+        if len(hdims) == 1:
+            d = hdims[0]
+            groups.append((hdims, host_size[d], host_stride[d]))
         else:
-            groups.append(
-                (host_dims, math.prod(host_size[d] for d in host_dims), var_stride)
-            )
+            groups.append((hdims, math.prod(host_size[d] for d in hdims), var_stride))
     if len({d for g in groups for d in g[0]}) != sum(len(g[0]) for g in groups):
         raise Unsupported(
             f"{reduction_type}: {label} host dims are shared by the stick variable "
-            f"{matmul_var} and the collapsed variable {collapse_var}"
+            f"{stick_var} and the no-split variable {nosplit_var}"
         )
 
     first_dim = {min(g[0]): idx for idx, g in enumerate(groups)}
@@ -1124,9 +1630,9 @@ def _canonical_stl_from_collapsed_host(
             canonical_stride.append(stride)
     assert stick_dim >= 0
 
-    dim_order = [dim for dim in range(len(canonical_size)) if dim != stick_dim]
+    dim_order = [d for d in range(len(canonical_size)) if d != stick_dim]
     dim_order.append(stick_dim)
-    return SpyreTensorLayout(
+    canonical = SpyreTensorLayout(
         canonical_size,
         canonical_stride,
         arg.layout.dtype,
@@ -1134,161 +1640,239 @@ def _canonical_stl_from_collapsed_host(
         ElementArrangement.STANDARD,
     )
 
-
-def _on_multiple_outer_axes(dev_coords: list, var: sympy.Symbol) -> bool:
-    """True if ``var`` appears on more than one non-stick device axis."""
-    return sum(var in c.free_symbols for c in dev_coords[:-1]) > 1
-
-
-def find_stick_compatible_input_layout(
-    arg: PropArg,
-    reduction_var: sympy.Symbol,
-    reduction_type: str,
-    label: str,
-    collapse_var: sympy.Symbol | None = None,
-) -> SpyreTensorLayout:
-    """Find the required STL for a matmul input by iterating all candidate layouts.
-
-    1. Return the first layout whose stick already carries reduction_var and no
-       outer axis also carries it (zero cost, no restickify needed).
-    2. Else return the first layout that can be restickified to put reduction_var
-       on the stick via compute_restickify_target_layout.
-    3. (BATCH_MATMUL_OP only) Else collapse mixed-radix host dims and construct
-       the canonical STL directly.
-    4. Else raise Unsupported.
-
-    ``collapse_var`` (BATCH_MATMUL_OP only) is a variable that must sit on a single
-    outer axis, not on several: the contraction variable of ``y``, whose stick is
-    the generated variable.  A candidate that spreads it over several outer axes
-    (a factorized K) is skipped and Pass 3 collapses it.
-    """
     logger.debug(
-        "[find_stick_compatible_input_layout] label=%r reduction_type=%r\n"
-        "  arg.dep.name      = %s\n"
-        "  reduction_var     = %s\n"
-        "  arg.layout.size   = %s\n"
-        "  arg.layout.stride = %s\n"
-        "  arg.layouts       = %s",
+        "[generate_stl_with_required_stick] rebuilt STL for matmul"
+        " for %r stick_var=%s\n  before: size=%s stride=%s\n  after:  %s",
         label,
-        reduction_type,
-        arg.dep.name,
-        reduction_var,
+        stick_var,
         list(arg.layout.size),
         list(arg.layout.stride),
-        arg.layouts,
+        canonical,
     )
-    # Skip candidates whose stick expression the backend cannot represent
-    # (e.g. floor(var/N) from a cross-stick access); they are not usable inputs
-    # and another candidate may work.
-    candidates = [
+    return canonical
+
+
+def _violates_matmul_outer_dim_constraints(
+    dev_coords: list,
+    stick_var: sympy.Symbol,
+    nosplit_var: sympy.Symbol | None,
+) -> bool:
+    """True if this STL cannot be used as-is for BATCH_MATMUL_OP.
+
+    Two conditions force a rebuild from host geometry:
+    - stick_var is factorized across outer dims in a way the backend cannot
+      handle directly (deeper than a pure tile index floor(var/N)).
+    - nosplit_var is spread across more than one outer device dim.
+    """
+
+    def _is_pure_tile_index(expr: sympy.Expr) -> bool:
+        if not isinstance(expr, sympy.floor):
+            return False
+        inner = expr.args[0]
+        return inner.free_symbols == {stick_var} and not inner.has(sympy.Mod)
+
+    stick_factorized = any(
+        stick_var in c.free_symbols and not _is_pure_tile_index(c)
+        for c in dev_coords[:-1]
+    )
+    nosplit_split = nosplit_var is not None and (
+        sum(nosplit_var in c.free_symbols for c in dev_coords[:-1]) > 1
+    )
+    return stick_factorized or nosplit_split
+
+
+def _parseable_candidates(
+    arg: "PropArg",
+) -> "list[tuple[SpyreTensorLayout, list]]":
+    """Return (stl, dev_coords) pairs for layouts whose coords can be computed.
+
+    Candidates whose stick expression the backend cannot represent
+    (e.g. floor(var/N) from a cross-stick access) are dropped here;
+    another candidate may work.
+    """
+    return [
         (stl, coords)
         for stl in arg.layouts
         if (coords := try_device_coordinates(stl, arg.dep, None)) is not None
     ]
 
-    # Pass 1: already stick-compatible.
-    # stick_compatible() checks cross-tensor compatibility; here we only need
-    # to know if this input's stick coord already carries the target loop variable.
-    # For BATCH_MATMUL_OP: also reject layouts where the reduction variable appears
-    # on any outer axis in addition to the stick (factorized layout, e.g. SDPA's
-    # [L, D/64, H, 64]).  The backend treats a variable present on both an outer
-    # axis and the stick as two separate contraction dimensions, producing wrong
-    # output.  Such candidates fall through to Pass 2 / Pass 3 so a restickify
-    # collapses the factorization first.
-    # Other reduction types (exx2, layernormnorm, …): the backend correctly handles
-    # a tiled layout where the reduction var appears on one outer axis (floor(v/64))
-    # and the stick (Mod(v, 64)), so no special check is needed.
-    # Non-STANDARD arrangements (QFP8WT etc.) carry their own contraction
-    # structure; the backend handles them regardless of device coord shape,
-    # so return immediately without checking the stick.
+
+def _find_quantized_candidate(
+    candidates: "list[tuple[SpyreTensorLayout, list]]",
+    stick_var: sympy.Symbol,
+    reduction_type: str,
+) -> "SpyreTensorLayout | None":
+    """Return the first non-STANDARD candidate that is usable, or None.
+
+    Quantized arrangements carry their own contraction structure and are
+    returned immediately without restickify logic.
+    Exceptions that require stick_var on the stick:
+    - BATCH_MATMUL_FP8_OP: a sparse QFP8CH candidate without it is skipped so
+      the dense candidate can be used.
+    - Staggered arrangements: the later strategies skip non-STANDARD
+      candidates, so one without stick_var on the stick would be used as is.
+    """
     for stl, dev_coords in candidates:
-        if stl.element_arrangement != ElementArrangement.STANDARD:
-            # Non-STANDARD arrangements (QFP8WT etc.) carry their own contraction
-            # structure and are normally returned immediately.  However for
-            # batchmatmulfp8 the activation input (QFP8CH) must have
-            # reduction_var on its stick.  A sparse QFP8CH candidate has
-            # reduction_var on an outer dim, not the stick — returning it here
-            # would propagate an incompatible layout and crash downstream.
-            # Skip it so the loop continues to the next candidate (typically a
-            # dense QFP8CH where K is already on the stick).
-            if reduction_type != BATCH_MATMUL_FP8_OP or (
-                reduction_var in dev_coords[-1].free_symbols
-            ):
-                return stl
+        ea = stl.element_arrangement
+        if ea == ElementArrangement.STANDARD:
             continue
-        if reduction_var not in dev_coords[-1].free_symbols:
-            continue
-        if reduction_type == BATCH_MATMUL_OP and any(
-            reduction_var in c.free_symbols for c in dev_coords[:-1]
-        ):
-            continue
-        if collapse_var is not None and _on_multiple_outer_axes(
-            dev_coords, collapse_var
-        ):
+        if (
+            reduction_type == BATCH_MATMUL_FP8_OP or ea in STAGGERED_EAS
+        ) and stick_var not in dev_coords[-1].free_symbols:
             continue
         return stl
+    return None
 
-    # Pass 2: can be restickified — find the resolvable device coord for reduction_var
-    # and use it as target_stick_expr for compute_restickify_target_layout.
-    # Skip non-STANDARD arrangements: compute_restickify_target_layout always
-    # produces a STANDARD layout and would silently drop the arrangement.
-    # For BATCH_MATMUL_OP: skip candidates where reduction_var is on the stick AND
-    # on any outer axis (factorized, e.g. SDPA [L,D/64,H,64]).
-    # compute_restickify_target_layout cannot correctly collapse this factorization.
-    # Such candidates are handled by Pass 3 instead.
+
+def _prepare_for_restickify(
+    stl: "SpyreTensorLayout",
+    dev_coords: list,
+    reduction_type: str,
+) -> "tuple[SpyreTensorLayout, list]":
+    """Satisfy compute_restickify_target_layout's outer-dim precondition.
+
+    compute_restickify_target_layout requires the old-stick variable to appear
+    on at most one outer device dim. For BATCH_MATMUL_OP, collapse factorized
+    outer dims via _collapse_outer_stick_dims if that condition is violated.
+    Returns (stl, dev_coords) unchanged for other reduction types.
+    """
+    if reduction_type != BATCH_MATMUL_OP:
+        return stl, dev_coords
+    old_stick_expr = dev_coords[-1]
+    if not old_stick_expr.free_symbols:
+        return stl, dev_coords
+    old_var = next(iter(old_stick_expr.free_symbols))
+    old_var_outer_dims = [
+        j for j in range(len(dev_coords) - 1) if old_var in dev_coords[j].free_symbols
+    ]
+    if len(old_var_outer_dims) > 1:
+        stl, dev_coords, _ = _collapse_outer_stick_dims(stl, dev_coords, old_var)
+    return stl, dev_coords
+
+
+def _find_existing_candidate(
+    candidates: "list[tuple[SpyreTensorLayout, list]]",
+    stick_var: sympy.Symbol,
+    nosplit_var: sympy.Symbol | None,
+    reduction_type: str,
+    arg: "PropArg",
+    label: str,
+) -> "SpyreTensorLayout | None":
+    """Return an existing candidate where stick_var is on the stick, or None.
+
+    If a candidate has stick_var on the stick but violates BATCH_MATMUL_OP
+    outer-dim constraints, rebuilds from host geometry. Raises on rebuild
+    failure — if stick_var is already on the stick there is no better fallback.
+
+    Returns None if no candidate has stick_var on the stick at all.
+    """
+    needs_rebuild = False
+    for stl, dev_coords in candidates:
+        if stl.element_arrangement != ElementArrangement.STANDARD:
+            continue
+        if stick_var not in dev_coords[-1].free_symbols:
+            continue
+        if reduction_type == BATCH_MATMUL_OP and _violates_matmul_outer_dim_constraints(
+            dev_coords, stick_var, nosplit_var
+        ):
+            needs_rebuild = True
+        else:
+            return stl
+    if needs_rebuild:
+        return _rebuild_stl_for_matmul(
+            arg, stick_var, nosplit_var, reduction_type, label
+        )
+    return None
+
+
+def _stl_via_restickify(
+    candidates: "list[tuple[SpyreTensorLayout, list]]",
+    stick_var: sympy.Symbol,
+    nosplit_var: sympy.Symbol | None,
+    reduction_type: str,
+    arg: "PropArg",
+    label: str,
+) -> "SpyreTensorLayout | None":
+    """Return an STL obtained by restickifying to place stick_var on the stick, or None."""
     arg_host_coords = host_coordinates(arg.layout, arg.dep, None)
     for stl, dev_coords in candidates:
         if stl.element_arrangement != ElementArrangement.STANDARD:
             continue
-        if (
-            reduction_type == BATCH_MATMUL_OP
-            and reduction_var in dev_coords[-1].free_symbols
-            and any(reduction_var in c.free_symbols for c in dev_coords[:-1])
-        ):
+        if stick_var in dev_coords[-1].free_symbols:
             continue
-        target_stick_expr = _dev_coord_for_var(
-            dev_coords, arg_host_coords, reduction_var
-        )
+        target_stick_expr = _dev_coord_for_var(dev_coords, stick_var)
         if target_stick_expr is None:
             continue
+        stl, dev_coords = _prepare_for_restickify(stl, dev_coords, reduction_type)
+        if (
+            not dev_coords[-1].free_symbols
+            and reduction_type not in MATMUL_REDUCTION_OPS
+        ):
+            continue
         result = compute_restickify_target_layout(
-            stl, arg.layout, target_stick_expr, arg_host_coords, dev_coords
+            stl,
+            arg.layout,
+            target_stick_expr,
+            arg_host_coords,
+            dev_coords,
+            arg=arg,
+            label=label,
         )
-        if result is not None and collapse_var is not None:
-            result_coords = try_device_coordinates(result, arg.dep, None)
-            if result_coords is None or _on_multiple_outer_axes(
-                result_coords, collapse_var
-            ):
-                continue
         if result is not None:
+            if nosplit_var is not None:
+                result_coords = try_device_coordinates(result, arg.dep, None)
+                if result_coords is None or (
+                    sum(nosplit_var in c.free_symbols for c in result_coords[:-1]) > 1
+                ):
+                    logger.warning(
+                        "[_stl_via_restickify] result splits nosplit_var=%s "
+                        "across outer dims: %s; skipping candidate",
+                        nosplit_var,
+                        result_coords,
+                    )
+                    continue
             return result
+    return None
 
-    # Pass 3 (BATCH_MATMUL_OP only): all candidates were factorized (reduction_var
-    # on outer axes), so Pass 2 found nothing.  Build the canonical STL directly
-    # from the host geometry, collapsing mixed-radix dims if needed.
-    # This fires for:
-    #   Case A: single host dim but only factorized STL candidates — Pass 2
-    #           correctly skipped them; derive from host geometry instead.
-    #   Case B: multiple host dims (mixed-radix view) — collapse and construct.
-    # Does NOT fire when Pass 2 returned successfully (normal weight tensors where
-    # the generated var is on the stick and reduction_var is only on outer axes in
-    # a non-factorized sense).
-    if reduction_type == BATCH_MATMUL_OP:
-        canonical = _canonical_stl_from_collapsed_host(
-            arg, reduction_var, reduction_type, label, collapse_var
-        )
-        logger.debug(
-            "[find_stick_compatible_input_layout] Pass 3: canonical STL"
-            " for %r %s_var=%s → %s",
-            label,
-            label,
-            reduction_var,
-            canonical,
-        )
-        return canonical
+
+def generate_stl_with_required_stick(
+    arg: PropArg,
+    stick_var: sympy.Symbol,
+    reduction_type: str,
+    label: str,
+    nosplit_var: sympy.Symbol | None = None,
+) -> SpyreTensorLayout:
+    """Find the required STL for a matmul input with stick_var on the stick.
+
+    Tries three strategies in order:
+    1. Accept a non-STANDARD candidate (FP8 etc.) directly.
+    2. Find a candidate where stick_var is already on the stick.  For
+       BATCH_MATMUL_OP, if every such candidate violates outer-dim constraints,
+       rebuilds the STL from host geometry via ``_rebuild_stl_for_matmul``
+       instead of falling through to strategy 3.
+    3. Restickify a candidate to move stick_var onto the stick.
+    """
+    candidates = _parseable_candidates(arg)
+
+    stl = _find_quantized_candidate(candidates, stick_var, reduction_type)
+    if stl is not None:
+        return stl
+
+    stl = _find_existing_candidate(
+        candidates, stick_var, nosplit_var, reduction_type, arg, label
+    )
+    if stl is not None:
+        return stl
+
+    stl = _stl_via_restickify(
+        candidates, stick_var, nosplit_var, reduction_type, arg, label
+    )
+    if stl is not None:
+        return stl
 
     raise Unsupported(
-        f"{reduction_type}: cannot restickify any input layout of {label} to carry {label}_var={reduction_var}"
+        f"{reduction_type}: cannot restickify any input layout of {label} "
+        f"to carry {label}_var={stick_var}"
     )
 
 
@@ -1360,10 +1944,10 @@ def _matmul_layouts(
     x, y = args[0], args[1]
 
     # Hardware stick constraints (DF16):
-    #   Input1 (x): stick on reduction_var (loop var absent from output)
+    #   Input1 (x): stick on stick_var (loop var absent from output)
     #   Input2 (y): stick on generated_var (loop var present in output, absent from x)
     #   Output:     stick on generated_var
-    reduction_var = find_reduction_var((x.dep,), output_dep)
+    stick_var = find_reduction_var((x.dep,), output_dep)
     n_size = get_matmul_n_size(op)
     m_size = get_matmul_m_size(op)
 
@@ -1371,16 +1955,32 @@ def _matmul_layouts(
         # N has no loop symbol after size-one simplification, so there is no
         # generated_var to discover.  Build an explicit sparse-stick layout for y
         # so K is not mistaken for a second contraction dimension.
-        x_req_stl = find_stick_compatible_input_layout(
-            x, reduction_var, data.reduction_type, "x"
+        x_req_stl = generate_stl_with_required_stick(
+            x, stick_var, data.reduction_type, "x"
         )
-        y_dim_order = list(range(len(y.layout.size))) + [-1]
-        y_req_stl = SpyreTensorLayout(
-            [concretize_expr(s) for s in y.layout.size],
-            [concretize_expr(s) for s in y.layout.stride],
-            y.layout.dtype,
-            y_dim_order,
+        # If y already carries a QFP8WT EA (e.g. from a KV-cache gather), pass
+        # it through directly.  The hardware's batchmatmulfp8 op understands the
+        # 2D-stick weight layout regardless of N size; building a STANDARD
+        # sparse-stick STL here would produce a dense→sparse scatter
+        # incompatibility in the beam search.
+        _y_qfp8wt = next(
+            (
+                stl
+                for stl in y.layouts
+                if stl.element_arrangement == ElementArrangement.QFP8WT
+            ),
+            None,
         )
+        if _y_qfp8wt is not None:
+            y_req_stl = _y_qfp8wt
+        else:
+            y_dim_order = list(range(len(y.layout.size))) + [-1]
+            y_req_stl = SpyreTensorLayout(
+                [concretize_expr(s) for s in y.layout.size],
+                [concretize_expr(s) for s in y.layout.stride],
+                y.layout.dtype,
+                y_dim_order,
+            )
         # Output stick is on the last host dim (N=1 collapses N to a scalar position).
         out_dims = len(output.size)
         out_stick_dim = out_dims - 1
@@ -1389,8 +1989,8 @@ def _matmul_layouts(
         # dep index (x iterates over both N and K because M=1 contributes nothing),
         # so the normal set-exclusion (y & out) - x returns set().  Skip
         # find_matmul_generated_var and read N directly from the output dep.
-        x_req_stl = find_stick_compatible_input_layout(
-            x, reduction_var, data.reduction_type, "x"
+        x_req_stl = generate_stl_with_required_stick(
+            x, stick_var, data.reduction_type, "x"
         )
         if not output_dep.var_names:
             raise Unsupported(
@@ -1400,18 +2000,18 @@ def _matmul_layouts(
         # places N last in ranges regardless of M's size (M=1 folds M's loop
         # symbol away but does not reorder the output dep).
         generated_var = output_dep.var_names[-1]
-        y_req_stl = find_stick_compatible_input_layout(
-            y, generated_var, data.reduction_type, "y", collapse_var=reduction_var
+        y_req_stl = generate_stl_with_required_stick(
+            y, generated_var, data.reduction_type, "y", nosplit_var=stick_var
         )
         out_dims = len(output.size)
         out_stick_dim = out_dims - 1
     else:
-        x_req_stl = find_stick_compatible_input_layout(
-            x, reduction_var, data.reduction_type, "x"
+        x_req_stl = generate_stl_with_required_stick(
+            x, stick_var, data.reduction_type, "x"
         )
         generated_var = find_matmul_generated_var(y.dep, x.dep, output_dep, op)
-        y_req_stl = find_stick_compatible_input_layout(
-            y, generated_var, data.reduction_type, "y", collapse_var=reduction_var
+        y_req_stl = generate_stl_with_required_stick(
+            y, generated_var, data.reduction_type, "y", nosplit_var=stick_var
         )
         _out_stick_dim = next(
             (i for i, c in enumerate(out_coords) if generated_var in c.free_symbols),
@@ -1488,18 +2088,16 @@ def _conv_layouts(
     x, y = args[0], args[1]
 
     reduction_candidates = x.dep.index.free_symbols - output_dep.index.free_symbols
-    reduction_var = _conv_reduction_var(x, reduction_candidates)
-    if reduction_var is None:
+    stick_var = _conv_reduction_var(x, reduction_candidates)
+    if stick_var is None:
         raise Unsupported(
             f"{data.reduction_type}: could not identify the input-channel "
             f"contraction var among {reduction_candidates}"
         )
     generated_var = find_matmul_generated_var(y.dep, x.dep, output_dep)
 
-    x_req_stl = find_stick_compatible_input_layout(
-        x, reduction_var, data.reduction_type, "x"
-    )
-    y_req_stl = find_stick_compatible_input_layout(
+    x_req_stl = generate_stl_with_required_stick(x, stick_var, data.reduction_type, "x")
+    y_req_stl = generate_stl_with_required_stick(
         y, generated_var, data.reduction_type, "y"
     )
 
@@ -1528,6 +2126,211 @@ def _conv_layouts(
     return [out_stl]
 
 
+def _broadcast_split(
+    arg: PropArg,
+) -> tuple[list[SpyreTensorLayout], list[SpyreTensorLayout]]:
+    """Partition arg.layouts into (broadcast, non_broadcast) candidates.
+
+    A stick is a broadcast when stride_map[-1] == 0 (sparse last device dim).
+    Scalars (0-d layout) are always broadcastable.
+    """
+    if len(arg.layout.size) == 0:
+        return list(arg.layouts), []
+    broadcast: list[SpyreTensorLayout] = []
+    non_broadcast: list[SpyreTensorLayout] = []
+    for stl in arg.layouts:
+        (broadcast if stl.stride_map[-1] == 0 else non_broadcast).append(stl)
+    return broadcast, non_broadcast
+
+
+def _operand_ea(arg: PropArg) -> ElementArrangement:
+    """The arrangement an operand's candidates hold their elements in.
+
+    Candidates of one buffer may differ in arrangement: a conversion tags a
+    candidate whose stick holds one element STANDARD (``_typecast_layouts``),
+    while its full-stick candidates keep the staggered arrangement. A
+    one-element stick reads the same in every arrangement, so the full-stick
+    candidates decide; an operand with only one-element sticks takes its first
+    candidate's.
+    """
+    _, full = _broadcast_split(arg)
+    full_eas = {stl.element_arrangement for stl in full}
+    if len(full_eas) > 1:
+        # TODO: split the operand's candidates by arrangement and resolve each.
+        raise Unsupported(
+            f"pointwise operand {arg.dep.name} has full-stick candidates in "
+            f"several arrangements: {full_eas}"
+        )
+    if full_eas:
+        return full_eas.pop()
+    return arg.layouts[0].element_arrangement
+
+
+def _resolve_pointwise_ea(ea_args: list[PropArg]) -> ElementArrangement:
+    """Resolve the output ElementArrangement for a multi-arg pointwise op.
+
+    Enforces the mixed-EA compatibility rule over STAGGERED_EAS =
+    {DL16_TO_FP32, FP32_TO_DL16}. As a side effect, prunes arg.layouts in
+    place on operands that must broadcast to be EA-compatible, so the cost
+    solver sees only compatible candidates.
+
+    Cases:
+      1.  all STANDARD                            -> STANDARD output
+      2a. >1 distinct staggered EA                -> unsupported (raise)
+      2b. one staggered EA, no STANDARD operands  -> staggered output (via 3.1)
+      3.  one staggered EA mixed with STANDARD operands:
+          3.1 every STANDARD operand can broadcast   -> staggered output
+          3.2 every staggered operand can broadcast  -> STANDARD output
+          3.3 otherwise (a STANDARD and a staggered full operand coexist)
+                                                     -> STANDARD output;
+                                                        insert_ea_shuffle
+                                                        shuffles the staggered
+                                                        operands to STANDARD
+    In the overlap, prefer the direction whose broadcast condition holds for
+    every candidate of the opposite-EA inputs. That choice remains valid no
+    matter which producer layouts the optimizer can actually reach. If both
+    directions are equally stable (or unstable), retain the 3.1 preference.
+
+    EXX2 is intentionally out of scope: it is a reduction ordering handled by
+    the layernorm layouts, and is_ea_compatible in split_multi_ops likewise
+    excludes it from the broadcast pattern. The ops that bypass that check --
+    layernormnorm / layernormscale carrying EXX2 -- have dedicated layout
+    handlers and never reach this path.
+    """
+    operand_eas = {id(arg): _operand_ea(arg) for arg in ea_args if arg.layouts}
+    input_eas = set(operand_eas.values())
+
+    staggered_inputs = input_eas & STAGGERED_EAS
+
+    if len(staggered_inputs) > 1:
+        # Case 2a: multiple distinct staggered EAs - not supported.
+        raise Unsupported(
+            f"Multi-arg pointwise with multiple staggered EAs not supported: {input_eas}"
+        )
+
+    if len(staggered_inputs) == 0:
+        # Case 1: all STANDARD (or no staggered) EAs.
+        return ElementArrangement.STANDARD
+
+    staggered_ea = next(iter(staggered_inputs))
+
+    # A device *stick* is a broadcast (carries at most one distinct host
+    # element) exactly when it maps to a size-1 / sparse host axis. In an STL
+    # the stick is the last device dim and the layout constructor
+    # (spyre_tensor_impl.cpp) sets `stride_map[-1] == 0` precisely in that
+    # case. This is the correct, dim_order-independent test — reading
+    # `arg.layout.size[-1]` only works under an identity dim_order (e.g. host
+    # size [1, 64, 1] with the stick on a size-1 axis that is not last would
+    # be mishandled).
+    #
+    # `arg.layouts` is a per-consumer list of *candidate* device layouts (see
+    # _get_prop_args: `list(buf.layouts)`), from which the cost solver later
+    # picks one. So an operand "can broadcast" as long as it has at least one
+    # broadcast candidate; pruning the non-broadcast candidates in place is
+    # safe and steers the solver to a compatible stick.
+    std_split = [
+        (arg, *_broadcast_split(arg))
+        for arg in ea_args
+        if arg.layouts and operand_eas[id(arg)] == ElementArrangement.STANDARD
+    ]
+    stag_split = [
+        (arg, *_broadcast_split(arg))
+        for arg in ea_args
+        if arg.layouts and operand_eas[id(arg)] == staggered_ea
+    ]
+
+    std_can_broadcast = all(broadcast for _, broadcast, _ in std_split)
+    stag_can_broadcast = bool(stag_split) and all(
+        broadcast for _, broadcast, _ in stag_split
+    )
+    std_always_broadcasts = all(not non_broadcast for _, _, non_broadcast in std_split)
+    stag_always_broadcasts = all(
+        not non_broadcast for _, _, non_broadcast in stag_split
+    )
+
+    if std_can_broadcast and (std_always_broadcasts or not stag_always_broadcasts):
+        # Case 3.1 (and case 2b with no STANDARD operands): preserve the
+        # staggered arrangement and keep only broadcast-compatible STANDARD
+        # candidates.
+        for arg, broadcast, non_broadcast in std_split:
+            if non_broadcast:
+                arg.layouts[:] = broadcast
+        return staggered_ea
+
+    if stag_can_broadcast:
+        # Case 3.2: every staggered operand has a broadcast candidate, so
+        # the operation can use STANDARD ordering.
+        #
+        # ElementArrangement changes only the order of elements *within* a
+        # stick. Every candidate retained here has a sparse stick
+        # (stride_map[-1] == 0), so all its logical loads address the same
+        # within-stick element and the stagger is unobservable. Its outer
+        # device geometry may still be noncanonical (dtype conversion keeps
+        # its producer's geometry); that geometry remains on the input and
+        # is handled independently by the coordinate compatibility solver.
+        # Comparing it with a freshly constructed canonical STANDARD layout
+        # would therefore reject valid broadcasts such as Gemma 4's fp32
+        # RMSNorm mean downcast.
+        for arg, broadcast, non_broadcast in stag_split:
+            if non_broadcast:
+                arg.layouts[:] = broadcast
+        return ElementArrangement.STANDARD
+
+    # Case 3.3: a STANDARD operand and a staggered operand are both
+    # non-broadcast full tensors. The output is STANDARD, and
+    # insert_ea_shuffle shuffles the staggered operands to it.
+    assert stag_split, "case 3.3 needs a staggered operand"
+    return ElementArrangement.STANDARD
+
+
+def _is_supported_pointwise_layout(
+    dim_order: list[int],
+    args: list[PropArg],
+    output_ndim: int,
+    out_dtype_for_layout: torch.dtype,
+    output_ea: ElementArrangement,
+    ind_names: set[str],
+    ind_sizes: dict | None,
+    stick_size: int,
+    op: Operation,
+) -> bool:
+    """Return True if dim_order is a valid output layout for all pointwise inputs.
+
+    For each input, projects dim_order to the input's rank, constructs a
+    candidate STL, and checks that the resulting stick coordinate is
+    offset-free and (for value tensors in indirect ops) free of index symbols.
+    """
+    for arg in args:
+        projected_dim_order = _project_pointwise_dim_order(
+            dim_order, output_ndim, len(arg.layout.size)
+        )
+        c_in_size = [concretize_expr(s) for s in arg.layout.size]
+        c_in_stride = [concretize_expr(s) for s in arg.layout.stride]
+        if len(c_in_size) < len(dim_order) and dim_order[-1] == -1:
+            c_in_size.append(0)
+            c_in_stride.append(0)
+        assert len(c_in_size) == len(projected_dim_order)
+        in_stl = SpyreTensorLayout(
+            c_in_size,
+            c_in_stride,
+            out_dtype_for_layout,
+            projected_dim_order,
+            output_ea,
+        )
+        coord = try_device_coordinates(in_stl, arg.dep, ind_sizes, op=op)
+        if coord is None or not is_stick_expr_offset_free(coord[-1], stick_size):
+            return False
+        # For indirect-access value tensors, the stick dimension cannot
+        # depend on the index symbol. If it does, a restickify will be needed
+        # to move the indirect coordinate away from the stick.
+        if arg.dep.name not in ind_names and ind_sizes:
+            stick_coord = coord[-1]
+            for index_sym in ind_sizes:
+                if index_sym in stick_coord.free_symbols:
+                    return False
+    return True
+
+
 def _multi_arg_pointwise_layouts(
     op: Operation,
     output: FixedLayout,
@@ -1535,17 +2338,13 @@ def _multi_arg_pointwise_layouts(
     args: list[PropArg],
 ) -> list[SpyreTensorLayout]:
     """
-    Multi-arg pointwise is a join point so handled specially.
-    Algorithm is
-       1. Compute set of output stick expressions possible given the input layouts,
-          keeping only those that produce a supported stick expression on every input.
-       2. Compute an out STL for each; fall back to alternate output dims if none survive.
-       3. Determine output ElementArrangement based on input EAs (propagate staggered EA if present)
-       4. Construct the AllSameNode cost function since in and out sticks must always match
+    Compute candidate output layouts for a multi-arg pointwise op.
+    Four phases, each described inline below.
     """
 
     ind_names, _, ind_sizes = indirect_info_from_op(op)
 
+    # Phase 1 — index-operand pruning.
     # An index operand read only at lane 0 of each stick takes no part in the
     # arrangement: a stagger keeps lane 0 in place, so a staggered index read
     # there yields the same indices as a standard one. An index with such a
@@ -1562,157 +2361,25 @@ def _multi_arg_pointwise_layouts(
 
     ea_args = []
     for arg in args:
-        lane0 = _lane0_candidates(arg) if arg.dep.name in ind_names else []
-        if lane0:
-            arg.layouts[:] = lane0
+        if arg.dep.name in ind_names:
+            lane0 = _lane0_candidates(arg)
+            if lane0:
+                arg.layouts[:] = lane0
         else:
             ea_args.append(arg)
 
-    # Determine output ElementArrangement from inputs
-    # Collect all unique EAs from input SpyreTensorLayouts
-    input_eas = set()
-    for arg in ea_args:
-        if arg.layouts:
-            # Get EA from first SpyreTensorLayout (all should have same EA for this input)
-            input_eas.add(arg.layouts[0].element_arrangement)
+    # Phase 2 — EA resolution.
+    # Determine output ElementArrangement from inputs; prunes arg.layouts in
+    # place for EA compatibility so the cost solver sees only valid candidates.
+    output_ea = _resolve_pointwise_ea(ea_args)
 
-    # Determine output EA and enforce the multi-arg mixed-EA compatibility rule
-    # over STAGGERED_EAS = {DL16_TO_FP32, FP32_TO_DL16}. (EXX2 is intentionally
-    # out of scope here: it is a reduction ordering handled by the layernorm
-    # layouts, and is_ea_compatible in split_multi_ops likewise excludes it from
-    # the broadcast pattern. The ops that bypass that check -- layernormnorm /
-    # layernormscale carrying EXX2 -- have dedicated layout handlers and never
-    # reach this multi-arg-pointwise path, so no EXX2 operand can slip through
-    # case 3.1/3.2 here.) The cases are:
-    #   1.  all STANDARD                            -> STANDARD output
-    #   2a. >1 distinct staggered EA                -> unsupported (raise)
-    #   2b. one staggered EA, no STANDARD operands  -> staggered output (via 3.1)
-    #   3.  one staggered EA mixed with STANDARD operands:
-    #       3.1 every STANDARD operand can broadcast   -> staggered output
-    #       3.2 every staggered operand can broadcast  -> STANDARD output
-    #       3.3 otherwise (a STANDARD and a staggered full operand coexist)
-    #                                                  -> unsupported (raise)
-    # In the overlap, prefer the direction whose broadcast condition holds for
-    # every candidate of the opposite-EA inputs. That choice remains valid no
-    # matter which producer layouts the optimizer can actually reach. If both
-    # directions are equally stable (or unstable), retain the 3.1 preference.
-    # A future extension may admit 2a/3.3 by inserting an explicit EA conversion
-    # at extra cost.
-    staggered_inputs = input_eas & STAGGERED_EAS
-
-    if len(staggered_inputs) > 1:
-        # Case 2a: multiple distinct staggered EAs - not supported.
-        raise Unsupported(
-            f"Multi-arg pointwise with multiple staggered EAs not supported: {input_eas}"
-        )
-    elif len(staggered_inputs) == 1:
-        staggered_ea = next(iter(staggered_inputs))
-
-        # A device *stick* is a broadcast (carries at most one distinct host
-        # element) exactly when it maps to a size-1 / sparse host axis. In an STL
-        # the stick is the last device dim and the layout constructor
-        # (spyre_tensor_impl.cpp) sets `stride_map[-1] == -1` precisely in that
-        # case. This is the correct, dim_order-independent test — reading
-        # `arg.layout.size[-1]` only works under an identity dim_order (e.g. host
-        # size [1, 64, 1] with the stick on a size-1 axis that is not last would
-        # be mishandled).
-        #
-        # `arg.layouts` is a per-consumer list of *candidate* device layouts (see
-        # _get_prop_args: `list(buf.layouts)`), from which the cost solver later
-        # picks one. So an operand "can broadcast" as long as it has at least one
-        # broadcast candidate; pruning the non-broadcast candidates in place is
-        # safe and steers the solver to a compatible stick.
-        def _broadcast_split(arg):
-            """Partition arg.layouts into (broadcast, non_broadcast) candidates."""
-            if len(arg.layout.size) == 0:
-                return list(arg.layouts), []  # scalar: always broadcastable
-            broadcast: list[SpyreTensorLayout] = []
-            non_broadcast: list[SpyreTensorLayout] = []
-            for stl in arg.layouts:
-                (broadcast if stl.stride_map[-1] == -1 else non_broadcast).append(stl)
-            return broadcast, non_broadcast
-
-        std_split = [
-            (arg, *_broadcast_split(arg))
-            for arg in ea_args
-            if arg.layouts
-            and arg.layouts[0].element_arrangement == ElementArrangement.STANDARD
-        ]
-        stag_split = [
-            (arg, *_broadcast_split(arg))
-            for arg in ea_args
-            if arg.layouts and arg.layouts[0].element_arrangement == staggered_ea
-        ]
-
-        std_can_broadcast = all(broadcast for _, broadcast, _ in std_split)
-        stag_can_broadcast = bool(stag_split) and all(
-            broadcast for _, broadcast, _ in stag_split
-        )
-        std_always_broadcasts = all(
-            not non_broadcast for _, _, non_broadcast in std_split
-        )
-        stag_always_broadcasts = all(
-            not non_broadcast for _, _, non_broadcast in stag_split
-        )
-
-        if std_can_broadcast and (std_always_broadcasts or not stag_always_broadcasts):
-            # Case 3.1 (and case 2b with no STANDARD operands): preserve the
-            # staggered arrangement and keep only broadcast-compatible STANDARD
-            # candidates.
-            output_ea = staggered_ea
-            for arg, broadcast, non_broadcast in std_split:
-                if non_broadcast:
-                    arg.layouts[:] = broadcast
-        elif stag_can_broadcast:
-            # Case 3.2: every staggered operand has a broadcast candidate, so
-            # the operation can use STANDARD ordering.
-            #
-            # ElementArrangement changes only the order of elements *within* a
-            # stick. Every candidate retained here has a sparse stick
-            # (stride_map[-1] == -1), so all its logical loads address the same
-            # within-stick element and the stagger is unobservable. Its outer
-            # device geometry may still be noncanonical (dtype conversion keeps
-            # its producer's geometry); that geometry remains on the input and
-            # is handled independently by the coordinate compatibility solver.
-            # Comparing it with a freshly constructed canonical STANDARD layout
-            # would therefore reject valid broadcasts such as Gemma 4's fp32
-            # RMSNorm mean downcast.
-            output_ea = ElementArrangement.STANDARD
-            for arg, broadcast, non_broadcast in stag_split:
-                if non_broadcast:
-                    arg.layouts[:] = broadcast
-            staggered_inputs = set()
-        else:
-            # Case 3.3: a STANDARD operand and a staggered operand are both
-            # non-broadcast full tensors — a genuine mixed-order op we cannot
-            # represent yet (future: insert an explicit EA conversion at extra
-            # cost). Report the offending STANDARD operand (there is always one
-            # here, since 3.1 failed).
-            arg = next(arg for arg, broadcast, _ in std_split if not broadcast)
-            stl = arg.layouts[0]
-            c_stride = [concretize_expr(s) for s in arg.layout.stride]
-            mapped = next(
-                (d for d, hs in enumerate(c_stride) if hs == stl.stride_map[-1]),
-                None,
-            )
-            mapped_size = (
-                concretize_expr(arg.layout.size[mapped])
-                if mapped is not None
-                else "unknown"
-            )
-            raise Unsupported(
-                f"Multi-arg pointwise with mixed EA: STANDARD input {arg.dep.name} "
-                f"must broadcast (device stick dimension size 1) to be compatible "
-                f"with a staggered EA, and no staggered operand is broadcastable "
-                f"either. Its stick maps to host dim {mapped} of size {mapped_size}"
-            )
-    else:
-        # Case 1: all STANDARD (or non-staggered) EAs - use STANDARD.
-        output_ea = ElementArrangement.STANDARD
-
-    in_coords = [
-        host_coordinates(arg.layout, arg.dep, ind_sizes, op=op) for arg in args
-    ]
+    # Phase 3 — candidate generation.
+    # Collect candidate stick expressions from inputs, validate each via
+    # _is_supported_pointwise_layout, and build one output STL per surviving dim.
+    # Fast path when all inputs share identical indexing, size, and dtype.
+    # Then scan all output dims (aligned first) to catch dims absent from any
+    # input stick expression (e.g. an outer broadcast dim); deduplicate against
+    # the input-stick results.
     out_coords = host_coordinates(output, output_dep, ind_sizes, op=op)
     stick_exprs = {
         stick
@@ -1732,19 +2399,20 @@ def _multi_arg_pointwise_layouts(
         output.dtype, bool_device_dtype
     )
 
-    # If the indexing and device element size are identical
-    # across all inputs and the output we can just propagate the device layout.
     can_use_same_layout = True
 
     if len(stick_exprs) > 1 or any(len(arg.layouts) > 1 for arg in args):
         can_use_same_layout = False
     else:
+        in_coords = [
+            host_coordinates(arg.layout, arg.dep, ind_sizes, op=op) for arg in args
+        ]
         for arg, arg_coors in zip(args, in_coords):
             if (
                 arg_coors != out_coords
                 or arg.layout.size != output.size
                 or arg.dep.index != output_dep.index
-                or not same_device_size(arg.layout.dtype, out_dtype_for_layout)
+                or not same_device_size(arg_dtype_for_layout(arg), out_dtype_for_layout)
             ):
                 can_use_same_layout = False
                 break
@@ -1752,49 +2420,26 @@ def _multi_arg_pointwise_layouts(
     stick_size = get_elem_in_stick(out_dtype_for_layout)
     c_size = [concretize_expr(s) for s in output.size]
     c_stride = [concretize_expr(s) for s in output.stride]
-
-    def _is_supported_layout(dim_order):
-        for arg in args:
-            projected_dim_order = _project_pointwise_dim_order(
-                dim_order, len(output.size), len(arg.layout.size)
-            )
-            c_in_size = [concretize_expr(s) for s in arg.layout.size]
-            c_in_stride = [concretize_expr(s) for s in arg.layout.stride]
-            if len(c_in_size) < len(dim_order) and dim_order[-1] == -1:
-                c_in_size.append(0)
-                c_in_stride.append(0)
-            assert len(c_in_size) == len(projected_dim_order)
-            in_stl = SpyreTensorLayout(
-                c_in_size,
-                c_in_stride,
-                out_dtype_for_layout,
-                projected_dim_order,
-                output_ea,
-            )
-            coord = try_device_coordinates(in_stl, arg.dep, ind_sizes, op=op)
-            if coord is None or not is_stick_expr_offset_free(coord[-1], stick_size):
-                return False
-            # For indirect-access value tensors, the stick dimension cannot
-            # depend on the index symbol. If it does, a restickify will be needed
-            # to move the indirect coordinate away from the stick.
-            if arg.dep.name not in ind_names and ind_sizes:
-                stick_coord = coord[-1]
-                # Check if stick coordinate depends on any index symbol
-                for index_sym in ind_sizes:
-                    if index_sym in stick_coord.free_symbols:
-                        return False
-        return True
-
     results: list[SpyreTensorLayout] = []
+    output_ndim = len(output.size)
 
-    def _try_stick_dim(stick_dim):
+    def _try_stick_dim(stick_dim) -> SpyreTensorLayout | None:
         dim_order = _compute_dim_order(stick_dim, c_size, out_coords)
-        if _is_supported_layout(dim_order):
-            results.append(
-                SpyreTensorLayout(
-                    c_size, c_stride, out_dtype_for_layout, dim_order, output_ea
-                )
+        if _is_supported_pointwise_layout(
+            dim_order,
+            args,
+            output_ndim,
+            out_dtype_for_layout,
+            output_ea,
+            ind_names,
+            ind_sizes,
+            stick_size,
+            op,
+        ):
+            return SpyreTensorLayout(
+                c_size, c_stride, out_dtype_for_layout, dim_order, output_ea
             )
+        return None
 
     if can_use_same_layout:
         template_stl = next(iter(args[0].layouts))
@@ -1803,18 +2448,23 @@ def _multi_arg_pointwise_layouts(
                 template_stl.device_size,
                 template_stl.stride_map,
                 out_device_dtype,
+                forward_valid_elements(template_stl),
                 output_ea,
             )
         )
     elif not stick_exprs:
-        _try_stick_dim(-1)
+        if (stl := _try_stick_dim(-1)) is not None:
+            results.append(stl)
     else:
         offset_free_stick_exprs = {
             e for e in stick_exprs if is_stick_expr_offset_free(e, stick_size)
         }
         # Sort stick exprs for determinism
         for stick_expr in sorted(offset_free_stick_exprs, key=iter_var_id):
-            _try_stick_dim(_pick_stick_dim(stick_expr, out_coords))
+            if (
+                stl := _try_stick_dim(_pick_stick_dim(stick_expr, out_coords))
+            ) is not None:
+                results.append(stl)
 
     # Always scan all dims so that dims absent from any input stick expression
     # (e.g. the outer broadcast dim) are also offered as candidates. Deduplicate
@@ -1827,23 +2477,21 @@ def _multi_arg_pointwise_layouts(
     # Aligned dims are scanned first; unaligned dims (padded later by
     # insert_restickify_padding) only when nothing aligned yielded a candidate.
     seen_keys = {(tuple(r.device_size), tuple(r.stride_map)) for r in results}
-    all_dims = range(len(output.size)) if not staggered_inputs else []
+    all_dims = range(len(output.size)) if output_ea not in STAGGERED_EAS else []
     aligned_dims, unaligned_dims = _dims_by_alignment(all_dims, output.size, stick_size)
     for dims in (aligned_dims, unaligned_dims):
         for alt_stick_dim in dims:
-            pre_len = len(results)
-            _try_stick_dim(alt_stick_dim)
-            if len(results) > pre_len:
-                key = (tuple(results[-1].device_size), tuple(results[-1].stride_map))
-                if key in seen_keys:
-                    results.pop()
-                else:
+            if (stl := _try_stick_dim(alt_stick_dim)) is not None:
+                key = (tuple(stl.device_size), tuple(stl.stride_map))
+                if key not in seen_keys:
+                    results.append(stl)
                     seen_keys.add(key)
         if results:
             break
 
-    # LX in-place: promote a same-frame input's layout to FIRST so the beam
-    # commits it on a cost tie, avoiding a free-but-in-place-defeating permutation
+    # Phase 4 — LX in-place promotion.
+    # Promote a same-frame input's layout to FIRST so the beam commits it on a
+    # cost tie, avoiding a free-but-in-place-defeating permutation
     # (allocator.py _determine_in_place). Two skips guard it:
     #   - footprint mismatch: an fp8-unpack layout has a different total device
     #     element count than the plain output, so its stride_map cannot tile the
@@ -1854,7 +2502,7 @@ def _multi_arg_pointwise_layouts(
     natural_footprints = {
         math.prod([s for s in r.device_size if s > 0]) for r in results
     }
-    for arg in args if not staggered_inputs else []:
+    for arg in args if output_ea not in STAGGERED_EAS else []:
         if (
             arg.layout.size != output.size
             # Sympy structural (syntactic) equality: two semantically identical
@@ -1863,14 +2511,15 @@ def _multi_arg_pointwise_layouts(
             # whose index is exactly the same expression as the output's qualify
             # as same-frame candidates for in-place layout reuse.
             or arg.dep.index != output_dep.index
-            or not same_device_size(arg.layout.dtype, output.dtype)
+            or not same_device_size(arg_dtype_for_layout(arg), out_dtype_for_layout)
         ):
             continue
         src_stl = next(iter(arg.layouts))
         candidate = SpyreTensorLayout(
             src_stl.device_size,
             src_stl.stride_map,
-            get_device_dtype(output.dtype),
+            out_device_dtype,
+            forward_valid_elements(src_stl),
         )
         if (
             math.prod([s for s in candidate.device_size if s > 0])
@@ -1890,10 +2539,22 @@ def _multi_arg_pointwise_layouts(
         ]
         results.insert(0, candidate)
 
+    if output_ea in STAGGERED_EAS:
+        # A candidate whose stick holds one element is the same in every
+        # arrangement, so it stays STANDARD, as a conversion's output does.
+        results = [
+            _with_input_ea(
+                r.with_element_arrangement(ElementArrangement.STANDARD),
+                output_dep,
+                output_ea,
+            )
+            for r in results
+        ]
+
     if not results:
         # Reaches here when no stick-compatible output layout survives — e.g. in
         # the mixed-EA case (3.1) a STANDARD operand pruned to its only broadcast
-        # candidate then fails `_is_supported_layout`. Surface the EA context so
+        # candidate then fails `_is_supported_pointwise_layout`. Surface the EA context so
         # the diagnostic is as localized as the pre-pruning gate's was.
         raise Unsupported(
             f"Multi-arg pointwise ({op.get_name()}): no supported output layout "
@@ -1909,6 +2570,65 @@ def _multi_arg_pointwise_layouts(
 
     op.restick_cost_fn = AllSameNode.from_args(args, results, output_dep, op)
     return results
+
+
+def _reduction_layouts(
+    op: Operation,
+    output: FixedLayout,
+    output_dep: MemoryDep,
+    args: list[PropArg],
+    *,
+    cost_args: list[PropArg] | None = None,
+    out_deps: MemoryDep | list[MemoryDep] | None = None,
+) -> list[SpyreTensorLayout]:
+    """Output STL candidates and restickify cost for a reduction.
+
+    The candidates follow the first input, the one being reduced; any further
+    inputs (the weight of a depthwise conv) are matched by the cost node.
+    ``cost_args`` and ``out_deps`` default to ``args`` and ``output_dep``; a
+    mutation op passes its full reads and the co-output dep of its target.
+
+    A ``REDUCTIONS_NON_STICK_DIM_ONLY`` op (``prod``) cannot reduce along the
+    stick, so an input whose stick carries the reduced dim is restickified off
+    it (``forbidden_stick_sym`` in ``AllSameNode.from_args``). When its output
+    keeps only size-1 dims, as for ``prod`` of a ``(1, N)`` tensor over dim 1,
+    no dim can carry the output stick, so the output takes a synthetic stick
+    (one element per stick), as in ``_topk_layouts``.
+    """
+    arg = args[0]
+    layouts = []
+    for stl in arg.layouts:
+        layouts.extend(
+            _reduction_layout_from_stl(op, output, output_dep, arg.dep, arg.layout, stl)
+        )
+    non_stick_only = op.data.reduction_type in REDUCTIONS_NON_STICK_DIM_ONLY
+    if (
+        not layouts
+        and non_stick_only
+        and all(c == 0 for c in host_coordinates(output, output_dep, None))
+    ):
+        c_size = [concretize_expr(s) for s in output.size]
+        c_stride = [concretize_expr(s) for s in output.stride]
+        dim_order = list(range(len(output.size))) + [-1]
+        layouts.append(SpyreTensorLayout(c_size, c_stride, output.dtype, dim_order))
+    if any(stride == 0 for stride in output.stride):
+        layouts = [_compact_broadcast_device_dims(stl) for stl in layouts]
+    if not layouts:
+        raise Unsupported(
+            f"{op.get_name()} ({op.data.reduction_type}): no supported output "
+            f"layout found for any of {len(arg.layouts)} candidate input layouts; "
+            f"output size={output.size}"
+        )
+    op.restick_cost_fn = AllSameNode.from_args(
+        args if cost_args is None else cost_args,
+        layouts,
+        output_dep if out_deps is None else out_deps,
+        op,
+        forbidden_stick_sym=(
+            find_reduction_var((arg.dep,), output_dep) if non_stick_only else None
+        ),
+    )
+    return layouts
 
 
 def _topk_layouts(
@@ -1941,6 +2661,10 @@ def _topk_layouts(
         if reduction_var in x_stick_expr.free_symbols:
             for c in surviving_coords:
                 out_stick_dims.add(matching_dim(out_coords, c))
+            if not surviving_coords:
+                # Every other dim has host size 1 (e.g. (1, N) with dim=1),
+                # so the output falls back to a synthetic stick.
+                out_stick_dims.add(None)
         else:
             out_stick_dims.add(matching_dim(out_coords, x_stick_expr))
 
@@ -1964,35 +2688,13 @@ def _topk_layouts(
     return results
 
 
-def _compact_layout(
+def _index_masking_layouts(
     op: Operation,
     output: FixedLayout,
     output_dep: MemoryDep,
     args: list[PropArg],
 ) -> list[SpyreTensorLayout]:
-    """Layout for spyre::compact: output is the default dense STL."""
-
-    if len(args) != 1:
-        raise Unsupported(f"({op.get_name()}) requires exactly one input")
-
-    in_arg = args[0]
-    out_layouts = []
-
-    for in_stl in in_arg.layouts:
-        _, out_stl = expand_sparse(in_stl, output)
-        out_layouts.append(out_stl)
-
-    op.restick_cost_fn = AnyInNode.from_args()
-    return out_layouts
-
-
-def _keep_by_index_layouts(
-    op: Operation,
-    output: FixedLayout,
-    output_dep: MemoryDep,
-    args: list[PropArg],
-) -> list[SpyreTensorLayout]:
-    """Layout propagation for keep_by_index.
+    """Layout propagation for keep_by_index and mask_by_index.
 
     Output shape matches values input (arg0). Search dimension cannot be the
     stick for arg0 or output. Indices (arg1) k dimension cannot be the stick.
@@ -2003,14 +2705,19 @@ def _keep_by_index_layouts(
       3. Find required layout for indices where k dimension is NOT on stick
       4. Compute output STL with stick matching values' output stick position
     """
-    _check_supported_input_sticks(args, "keep_by_index")
+    op_name = (
+        "mask_by_index"
+        if op.data.reduction_type == MASK_BY_INDEX_OP
+        else "keep_by_index"
+    )
+    _check_supported_input_sticks(args, op_name)
     values = args[0]
     indices = args[1]
     out_coords = host_coordinates(output, output_dep, None)
     values_coords = host_coordinates(values.layout, values.dep, None)
 
     # Find search_var: the loop variable in values not present in indices
-    # (unlike reductions, keep_by_index preserves all dimensions)
+    # (unlike reductions, keep/mask_by_index preserve all dimensions)
     indices_coords = host_coordinates(indices.layout, indices.dep, None)
     search_var = None
     for v_coord in values_coords:
@@ -2023,11 +2730,9 @@ def _keep_by_index_layouts(
             break
 
     if search_var is None:
-        raise Unsupported("keep_by_index: could not identify search dimension")
+        raise Unsupported(f"{op_name}: could not identify search dimension")
 
-    values_req_stl = _find_layout_avoiding_var_on_stick(
-        values, search_var, "keep_by_index"
-    )
+    values_req_stl = _find_layout_avoiding_var_on_stick(values, search_var, op_name)
 
     # Find reduction_var: loop variable in indices not in values (the k dimension)
     reduction_var = None
@@ -2040,10 +2745,10 @@ def _keep_by_index_layouts(
             break
 
     if reduction_var is None:
-        raise Unsupported("keep_by_index: could not identify k dimension")
+        raise Unsupported(f"{op_name}: could not identify k dimension")
 
     indices_req_stl = _find_layout_avoiding_var_on_stick(
-        indices, reduction_var, "keep_by_index"
+        indices, reduction_var, op_name
     )
 
     # Compute output STL: stick position matches values' required layout
@@ -2116,10 +2821,13 @@ def compute_layouts(
     if is_topk(op):
         return _topk_layouts(op, output, output_dep, args)
 
-    if is_keep_by_index(op):
-        return _keep_by_index_layouts(op, output, output_dep, args)
+    if is_index_masking_op(op):
+        return _index_masking_layouts(op, output, output_dep, args)
 
-    aten_op = next(iter(data.origins)).target if data.origins else None
+    if isinstance(data, Reduction):
+        return _reduction_layouts(op, output, output_dep, args)
+
+    aten_op = _origin_target(data)
 
     if aten_op == spyreop.layernormnorm.default:
         # layernormnorm is pointwise but special: it has multiple args, input and
@@ -2368,9 +3076,7 @@ def _align_single_source_producer(
     """
     if not isinstance(target_buffer, ComputedBuffer):
         return
-    reads = [
-        r for r in target_buffer.get_read_writes().reads if isinstance(r, MemoryDep)
-    ]
+    reads = [r for r in op_read_writes(target_buffer).reads if isinstance(r, MemoryDep)]
     if len(reads) != 1:
         return
     producer_name = reads[0].name
@@ -2382,6 +3088,18 @@ def _align_single_source_producer(
     if not isinstance(producer, ComputedBuffer):
         return
     if not isinstance(producer.data, Pointwise):
+        return
+    # Do not overwrite a producer whose layout already carries a non-STANDARD
+    # element arrangement (e.g. QFP8WT 2D-stick from qfp8wt).  The alt_stl for
+    # the mutation target is always STANDARD; forcing it onto the producer strips
+    # the arrangement and causes the codegen to misread the HBM layout.  The
+    # caller then gives the target the same QFP8WT arrangement (see
+    # source_is_qfp8wt there), so producer and target still agree.
+    if any(
+        getattr(stl, "element_arrangement", ElementArrangement.STANDARD)
+        != ElementArrangement.STANDARD
+        for stl in getattr(producer, "layouts", [])
+    ):
         return
     producer.layouts = [alt_stl]
 
@@ -2406,7 +3124,7 @@ def _scan_mutation_layout_inputs(
     for op in operations:
         if not isinstance(op, ComputedBuffer):
             continue
-        for read in op.get_read_writes().reads:
+        for read in op_read_writes(op).reads:
             if isinstance(read, MemoryDep):
                 consumer_counts[read.name] += 1
         if not isinstance(op.layout, MutationLayoutSHOULDREMOVE):
@@ -2439,7 +3157,7 @@ def _scan_mutation_layout_inputs(
             target_stl = generic_layout(target_buffer)
         is_graph_input = name in V.graph.graph_inputs
         for op in group:
-            rw = op.get_read_writes()
+            rw = op_read_writes(op)
             output_dep = next(iter(rw.writes))
             # Only the first read is offered, and strict=False drops it when it
             # has no layout yet -- an internal buffer's producer, say. With no
@@ -2489,7 +3207,7 @@ def _fresh_allocation_layout(
     for writer in writers:
         reads = [
             r
-            for r in writer.get_read_writes().reads
+            for r in op_read_writes(writer).reads
             if r.name != name and _carries_element_arrangement(r, op.get_dtype())
         ]
         # TODO: a source computed after the allocation, as in
@@ -2527,7 +3245,7 @@ def _carries_element_arrangement(read, dtype: torch.dtype) -> bool:
     if not isinstance(buf, ComputedBuffer):
         return True
     # A buffer with no reads, such as an arange, is not a constant fill.
-    fill_reads = [r for r in buf.get_read_writes().reads if isinstance(r, MemoryDep)]
+    fill_reads = [r for r in op_read_writes(buf).reads if isinstance(r, MemoryDep)]
     return not fill_reads or not all(
         isinstance(V.graph.get_buffer(r.name), SpyreConstantFallback)
         for r in fill_reads
@@ -2562,10 +3280,10 @@ def _check_whole_stagger_units(
     if stick_dim is None:
         return
     unit = get_elem_in_stick(torch.float16)
-    output_dep = next(iter(writer.get_read_writes().writes))
+    output_dep = next(iter(op_read_writes(writer).writes))
     coord = host_coordinates(target_layout, output_dep, None)[stick_dim]
     syms = coord.free_symbols
-    offset = coord.subs({s: 0 for s in syms})
+    offset = coord.xreplace({s: sympy.S.Zero for s in syms})
     extent: int | None
     if not syms:
         extent = 1
@@ -2606,8 +3324,9 @@ def _find_alt_target_stl(
     An offset write, or an offset-free sub-stick write (see
     ``_is_substick_write``), needs its stick dim relocated. The first candidate
     reachable from the write's input stick wins, meaning one an ordinary
-    stick-permutation restickify can produce, so a degenerate ``stick=0``
-    candidate cannot win a pairing the cost model would reject as a scatter.
+    stick-permutation restickify can produce. Candidates on a size-1 dim are
+    only generated when no other dim yields one (see _candidate_output_stls),
+    so a degenerate ``stick=0`` candidate cannot displace a real dim.
     Falls back to the first offset-free candidate.
     """
     dtype_for_layout = _mutation_layout_dtype(target_layout, target_stl)
@@ -2648,6 +3367,7 @@ def _find_alt_target_stl(
                     target_stick,
                     in_host_coords,
                     in_device_coords,
+                    arg=in_arg,
                 )
                 is not None
             ):
@@ -2669,7 +3389,7 @@ def _resolve_copy_back_candidates(operations: list[Operation]) -> None:
     names_read: set[str] = set()
 
     for op in operations:
-        read_writes = op.get_read_writes()
+        read_writes = op_read_writes(op)
         for write in read_writes.writes:
             writer_by_name[write.name] = op
             write_counts[write.name] += 1
@@ -2690,7 +3410,7 @@ def _resolve_copy_back_candidates(operations: list[Operation]) -> None:
         ):
             continue
 
-        read_writes = copy_op.get_read_writes()
+        read_writes = op_read_writes(copy_op)
         source = _one_mem_dep(read_writes.reads)
         destination = _one_mem_dep(read_writes.writes)
         if source is None or destination is None:
@@ -2743,6 +3463,8 @@ def _resolve_copy_back_candidates(operations: list[Operation]) -> None:
         if len(producer_layouts) != 1:
             continue
 
+        # _same_host_layout above keeps the write index, so the producer's
+        # memoized op_read_writes stays valid.
         producer.layout = copy_op.layout
         producer.layouts = [target_stl]
         producer.committed_stl = target_stl
@@ -2757,9 +3479,9 @@ def _resolve_copy_back_candidates(operations: list[Operation]) -> None:
         )
 
     for op in removed_ops:
-        for write in op.get_read_writes().writes:
+        for write in op_read_writes(op).writes:
             V.graph.removed_buffers.add(write.name)
-        operations.remove(op)
+        remove_op(operations, op)
 
 
 def _eager_view_input_layout(
@@ -2858,37 +3580,278 @@ def _eager_view_input_layout(
     )
 
 
+def _handle_multi_candidate_cooutput(
+    op: ComputedBuffer,
+    target_buf: ComputedBuffer,
+    target_buf_layouts: list[SpyreTensorLayout],
+    target_name: str,
+) -> None:
+    """Couple a mutation op to a multi-candidate target buffer via AllSameNode.
+
+    When a mutation op (e.g. copy_forced) and its target are co-outputs — both
+    writing the same buffer — they must commit to the same layout. AllSameNode
+    enforces this; restickify may only be inserted on real input edges, not on
+    the output buffer itself (issue #3845).
+    """
+    target_write_dep = _one_mem_dep(op_read_writes(target_buf).writes)
+    assert target_write_dep is not None, (
+        f"{op.get_name()}: mutation target {target_name!r} "
+        f"must have exactly one write MemoryDep to synthesize "
+        f"a coupling edge"
+    )
+    rw = op_read_writes(op)
+    output_dep = next(iter(rw.writes))
+    args = _get_prop_args(rw.reads)  # real inputs only (e.g. src)
+    op.layouts = list(target_buf_layouts)  # inherit target's candidates
+    op.restick_cost_fn = AllSameNode.from_args(
+        args, op.layouts, [output_dep, target_write_dep], op
+    )
+
+
+def _handle_empty_fallback_mutation(
+    op: ComputedBuffer,
+    target_buf: SpyreEmptyFallback,
+    target_name: str,
+) -> None:
+    """Assign layouts for a mutation op whose target is a SpyreEmptyFallback.
+
+    SpyreEmptyFallback has no device layout until its mutation writers have run.
+    This function treats the mutation op like a normal compute op, deriving
+    candidate layouts from its real (non-target) inputs and propagating them
+    back onto the target buffer so later reads see the narrowed candidate set.
+    """
+    logger.debug(
+        "MutationLayoutSHOULDREMOVE target_stl=None: op=%s target_name=%r buf_type=%s",
+        op.get_operation_name(),
+        target_name,
+        type(target_buf).__name__,
+    )
+    rw = op_read_writes(op)
+    output_dep = next(iter(rw.writes))
+    all_args = _get_prop_args(rw.reads)
+    # Exclude the target read-back (dep.name == target_name) from
+    # layout candidate derivation: it IS the output buffer, not an
+    # independent input.
+    new_value_args = [a for a in all_args if a.dep.name != target_name]
+    # Build a dep for the SpyreEmptyFallback target so the beam
+    # search couples all mutation ops writing it via a co-output
+    # edge. We cannot find it in rw.reads — the mutation target is
+    # encoded in MutationLayoutSHOULDREMOVE, not in inner_fn, so
+    # it never appears in get_read_writes().reads. Construct a
+    # MemoryDep with target_name but same index shape as output_dep.
+    #
+    if not new_value_args:
+        # No real tensor inputs: this is a coarse-tile identity fill
+        # (e.g. coarse_tile_fill writing inf/0 into the accumulator).
+        # A scalar fill has no stick orientation preference, so use
+        # AnyInNode and let the real writers (combine, copy) determine
+        # the STL. Borrow target_buf.layouts so the beam has a non-empty
+        # candidate list; AnyInNode commits at zero cost regardless.
+        assert hasattr(target_buf, "layouts"), (
+            f"SpyreEmptyFallback {target_name!r} has no layouts — "
+            "expected SpyreEmptyFallback to have layouts set before any "
+            "mutation op writes it"
+        )
+        op.layouts = target_buf.layouts
+        op.restick_cost_fn = AnyInNode.from_args()
+        return
+    # Build a co-output dep for the mutation target so the beam
+    # couples all mutation ops (that have real inputs) writing it
+    # to the same STL. The target has all valid STLs as candidates
+    # so this dep adds no spurious constraint.
+    target_co_dep = MemoryDep(
+        name=target_name,
+        index=output_dep.index,
+        var_names=output_dep.var_names,
+        size=output_dep.size,
+    )
+    out_deps = [output_dep, target_co_dep]
+    if isinstance(op.data, Reduction) and op.data.reduction_type == BATCH_MATMUL_OP:
+        # x and y are the two genuine matmul inputs (not the target
+        # read-back). _matmul_layouts derives a single out_stl
+        # deterministically from the target layout and installs its
+        # own FixedInOutNode, so no separate AllSameNode join is needed.
+        # target_co_dep is intentionally not threaded in: matmul has a
+        # fixed, deterministic output STL so two BATCH_MATMUL ops writing
+        # the same SpyreEmptyFallback will always agree.
+        assert len(new_value_args) == 2, (
+            "BATCH_MATMUL_OP mutation op should have exactly "
+            f"two non-target inputs, got {len(new_value_args)} "
+            f"for {op.get_name()}"
+        )
+        accum_layout = target_buf.get_layout()
+        candidates = _matmul_layouts(op, accum_layout, output_dep, new_value_args)
+        target_buf.layouts = candidates
+        op.layouts = candidates
+    elif isinstance(op.data, Reduction):
+        # The non-target input is the reduction's un-reduced,
+        # higher-rank input. Must use the reduction candidates, not
+        # the broadcast-oriented pointwise join path.
+        assert len(new_value_args) == 1, (
+            "Reduction mutation op should have exactly one non-target "
+            f"input, got {len(new_value_args)} for {op.get_name()}"
+        )
+        candidates = _reduction_layouts(
+            op,
+            target_buf.get_layout(),
+            output_dep,
+            new_value_args,
+            cost_args=all_args,
+            out_deps=out_deps,
+        )
+        target_buf.layouts = candidates
+        op.layouts = candidates
+    else:
+        target_layout = target_buf.get_layout()
+        candidates = _multi_arg_pointwise_layouts(
+            op, target_layout, output_dep, new_value_args
+        )
+        # Propagate candidates forward: the mutation target is
+        # write-only from this op's perspective (excluded from
+        # new_value_args), so no read edge carries the layout
+        # information forward naturally.  Overwrite target_buf.layouts
+        # so that ops later in topo order that READ the target see
+        # the narrowed candidate set from this write, not the initial
+        # wide set assigned at allocation time.
+        target_buf.layouts = candidates
+        op.restick_cost_fn = AllSameNode.from_args(all_args, candidates, out_deps, op)
+        op.layouts = candidates
+
+
 def propagate_spyre_tensor_layouts(
     graph: GraphLowering,
 ) -> None:
     operations = graph.operations
     # Convert InputBuffers from FixedLayout to SpyreTensorLayouts
     if len(graph.graph_input_names) > 0:
-        for name, real_input in zip(graph.graph_input_names, V.get_real_inputs()):
-            if isinstance(real_input, torch.Tensor):
-                stl = real_input.device_tensor_layout()
-                if stl is None:
-                    # A CPU tensor lifted as a graph input, or a host tensor
-                    # feeding a FallbackKernel has no Spyre layout;
-                    # leave its FixedLayout and .layouts untouched,
-                    # mirroring the non-Spyre ComputedBuffer skip below.
-                    continue
-                tb = graph.graph_inputs[name]
-                if (
-                    not isinstance(tb, TensorBox)
-                    or not isinstance(tb.data, StorageBox)
-                    or not isinstance(tb.data.data, InputBuffer)
-                ):
-                    raise Unsupported(
-                        f"graph input {name} is not a TensorBox(StorageBox(InputBuffer))"
+        if getattr(graph, "parent", None) is not None:
+            # SubgraphLowering: resolve input layouts from parent operands rather than V.get_real_inputs()
+            parent_operands = None
+            for op in graph.parent.operations:
+                if hasattr(op, "get_subgraphs"):
+                    subgraphs = op.get_subgraphs()
+                    if any(getattr(sg, "graph", None) is graph for sg in subgraphs):
+                        if getattr(op, "operands", None) is not None:
+                            parent_operands = op.operands
+                        elif hasattr(op, "inputs"):
+                            parent_operands = op.inputs
+                        elif hasattr(op, "carried_inputs") and hasattr(
+                            op, "additional_inputs"
+                        ):
+                            parent_operands = [
+                                *op.carried_inputs,
+                                *op.additional_inputs,
+                            ]
+                        break
+            if parent_operands is not None:
+                for name, operand in zip(graph.graph_input_names, parent_operands):
+                    tb = graph.graph_inputs[name]
+                    stl = None
+                    if hasattr(operand, "layouts") and operand.layouts:
+                        stl = operand.layouts[0]
+                    elif hasattr(operand, "get_layout"):
+                        lay = operand.get_layout()
+                        if hasattr(lay, "device_layout"):
+                            stl = lay.device_layout
+                    if (
+                        stl is None
+                        and hasattr(operand, "data")
+                        and hasattr(operand.data, "data")
+                    ):
+                        inner = operand.data.data
+                        if hasattr(inner, "layout") and hasattr(
+                            inner.layout, "device_layout"
+                        ):
+                            stl = inner.layout.device_layout
+                    if stl is None and hasattr(operand, "get_name"):
+                        # A parent pass may replace a buffer after the HOP
+                        # captured it; resolve by name to the current one.
+                        cur = next(
+                            (
+                                o
+                                for o in graph.parent.operations
+                                if o.get_name() == operand.get_name()
+                            ),
+                            None,
+                        )
+                        if cur is not None and hasattr(
+                            getattr(cur, "layout", None), "device_layout"
+                        ):
+                            stl = cur.layout.device_layout
+                    if stl is None:
+                        ptl = tb.data.data.layout
+                        stl = SpyreTensorLayout(
+                            [concretize_expr(s) for s in ptl.size],
+                            [concretize_expr(s) for s in ptl.stride],
+                            ptl.dtype,
+                            list(range(len(ptl.size))),
+                        )
+                    tb.layouts = [stl]
+            else:
+                for name in graph.graph_input_names:
+                    tb = graph.graph_inputs[name]
+                    ptl = tb.data.data.layout
+                    stl = SpyreTensorLayout(
+                        [concretize_expr(s) for s in ptl.size],
+                        [concretize_expr(s) for s in ptl.stride],
+                        ptl.dtype,
+                        list(range(len(ptl.size))),
                     )
-                ptl = tb.data.data.layout
-                if not isinstance(ptl, FixedLayout):
-                    raise Unsupported(f"graph input {name} does not have a FixedLayout")
-                new_layout = _eager_view_input_layout(real_input, ptl, name)
-                if new_layout is not None:
-                    tb.data.data.layout = new_layout
-                tb.layouts = [stl]
+                    tb.layouts = [stl]
+        else:
+            real_inputs = V.get_real_inputs()
+            # Sharding is resolved only from real inputs below; a mismatched
+            # length would silently zip-truncate and let a sharded input
+            # compile as unified storage, so fail closed instead.
+            if len(real_inputs) != len(graph.graph_input_names):
+                raise Unsupported(
+                    f"graph has {len(graph.graph_input_names)} inputs but "
+                    f"{len(real_inputs)} real inputs; cannot resolve sharding"
+                )
+            for name, real_input in zip(graph.graph_input_names, real_inputs):
+                if isinstance(real_input, torch.Tensor):
+                    stl = real_input.device_tensor_layout()
+                    placement = (
+                        placement_from_tensor(real_input) if stl is not None else None
+                    )
+                    if placement is not None:
+                        # Sharded storage carries the shard-local layout; the
+                        # graph sees the global tensor, so plan with its global
+                        # layout and record the sharding by buffer name. Only a
+                        # base tensor whose storage holds exactly the shards of
+                        # its own shape qualifies: a view keeps the base's
+                        # shard layout, which no longer matches its shape.
+                        check_sharded_input(name, real_input, placement, stl)
+                        stl = SpyreTensorLayout(
+                            list(real_input.shape), real_input.dtype
+                        )
+                        graph_placements(graph)[name] = placement
+                    if stl is None:
+                        # A CPU tensor lifted as a graph input, or a host tensor
+                        # feeding a FallbackKernel has no Spyre layout;
+                        # leave its FixedLayout and .layouts untouched,
+                        # mirroring the non-Spyre ComputedBuffer skip below.
+                        continue
+                    tb = graph.graph_inputs[name]
+                    if (
+                        not isinstance(tb, TensorBox)
+                        or not isinstance(tb.data, StorageBox)
+                        or not isinstance(tb.data.data, InputBuffer)
+                    ):
+                        raise Unsupported(
+                            f"graph input {name} is not a TensorBox(StorageBox(InputBuffer))"
+                        )
+                    ptl = tb.data.data.layout
+                    if not isinstance(ptl, FixedLayout):
+                        raise Unsupported(
+                            f"graph input {name} does not have a FixedLayout"
+                        )
+                    new_layout = _eager_view_input_layout(real_input, ptl, name)
+                    if new_layout is not None:
+                        # Keeps stride and offset, so readers' memoized
+                        # op_read_writes indices stay valid.
+                        tb.data.data.layout = new_layout
+                    tb.layouts = [stl]
 
     mutation_alts, mutation_consumer_counts, mutation_writers = (
         _scan_mutation_layout_inputs(operations)
@@ -2932,31 +3895,10 @@ def propagate_spyre_tensor_layouts(
                         target_buf_layouts and len(target_buf_layouts) > 1
                     ):
                         # target_buf is an ordinary multi-candidate ComputedBuffer
-                        # (issue #3845): this mutation op (e.g. copy_forced) and
-                        # target_buf are co-outputs — both write the same buffer, so
-                        # they must commit to the same layout. Pass target_buf as a
-                        # co-output to AllSameNode so the beam search enforces exact
-                        # layout equality. Restickify may only be inserted on real
-                        # input edges (e.g. the src tensor); the output buffer itself
-                        # cannot be restickified.
+                        # (issue #3845): couple this op to the target via AllSameNode.
                         assert target_buf is not None
-                        target_write_dep = _one_mem_dep(
-                            target_buf.get_read_writes().writes
-                        )
-                        assert target_write_dep is not None, (
-                            f"{op.get_name()}: mutation target {target_name!r} "
-                            f"must have exactly one write MemoryDep to synthesize "
-                            f"a coupling edge"
-                        )
-                        rw = op.get_read_writes()
-                        output_dep = next(iter(rw.writes))
-                        args = _get_prop_args(rw.reads)  # real inputs only (e.g. src)
-                        op.layouts = list(
-                            target_buf_layouts
-                        )  # inherit target's candidates
-                        # target_write_dep is the co-output: same buffer, must agree on layout
-                        op.restick_cost_fn = AllSameNode.from_args(
-                            args, op.layouts, [output_dep, target_write_dep], op
+                        _handle_multi_candidate_cooutput(
+                            op, target_buf, target_buf_layouts, target_name
                         )
                         continue
                     if not isinstance(target_buf, SpyreEmptyFallback):
@@ -2975,138 +3917,14 @@ def propagate_spyre_tensor_layouts(
                             type(target_buf).__name__,
                         )
                         continue
-                    # SpyreEmptyFallback mutation target has no device layout yet
-                    # -- expected, not exceptional; handled just below.
-                    logger.debug(
-                        "MutationLayoutSHOULDREMOVE target_stl=None: "
-                        "op=%s target_name=%r buf_type=%s",
-                        op.get_operation_name(),
-                        target_name,
-                        type(target_buf).__name__,
-                    )
-                    # SpyreEmptyFallback target has no device layout yet.
-                    # Treat the mutation op like a normal pointwise op: run
-                    # _multi_arg_pointwise_layouts with the non-target inputs.
-                    # This enforces input-compatibility and slice constraints,
-                    # so the backend slice check passes.
-                    rw = op.get_read_writes()
-                    output_dep = next(iter(rw.writes))
-                    all_args = _get_prop_args(rw.reads)
-                    # Exclude the target read-back (dep.name == target_name) from
-                    # layout candidate derivation: it IS the output buffer, not an
-                    # independent input.
-                    new_value_args = [a for a in all_args if a.dep.name != target_name]
-                    # Build a dep for the SpyreEmptyFallback target so the beam
-                    # search couples all mutation ops writing it via a co-output
-                    # edge. We cannot find it in rw.reads — the mutation target is
-                    # encoded in MutationLayoutSHOULDREMOVE, not in inner_fn, so
-                    # it never appears in get_read_writes().reads. Construct a
-                    # MemoryDep with target_name but same index shape as output_dep.
-                    #
-                    if not new_value_args:
-                        # No real tensor inputs: this is a coarse-tile identity fill
-                        # (e.g. coarse_tile_fill writing inf/0 into the accumulator).
-                        # A scalar fill has no stick orientation preference, so use
-                        # AnyInNode and let the real writers (combine, copy) determine
-                        # the STL. Borrow target_buf.layouts so the beam has a non-empty
-                        # candidate list; AnyInNode commits at zero cost regardless.
-                        assert hasattr(target_buf, "layouts"), (
-                            f"SpyreEmptyFallback {target_name!r} has no layouts — "
-                            "expected SpyreEmptyFallback to have layouts set before any "
-                            "mutation op writes it"
-                        )
-                        candidates = target_buf.layouts
-                        op.layouts = candidates
-                        op.restick_cost_fn = AnyInNode.from_args()
-                        continue
-                    # Build a co-output dep for the mutation target so the beam
-                    # couples all mutation ops (that have real inputs) writing it
-                    # to the same STL. The target has all valid STLs as candidates
-                    # so this dep adds no spurious constraint.
-                    target_co_dep = MemoryDep(
-                        name=target_name,
-                        index=output_dep.index,
-                        var_names=output_dep.var_names,
-                        size=output_dep.size,
-                    )
-                    out_deps = [output_dep, target_co_dep]
-                    if (
-                        isinstance(op.data, Reduction)
-                        and op.data.reduction_type == BATCH_MATMUL_OP
-                    ):
-                        # x and y are the two genuine matmul inputs (not the target
-                        # read-back). _matmul_layouts derives a single out_stl
-                        # deterministically from the target layout and installs its
-                        # own FixedInOutNode, so no separate AllSameNode join is needed.
-                        # target_co_dep is intentionally not threaded in: matmul has a
-                        # fixed, deterministic output STL so two BATCH_MATMUL ops writing
-                        # the same SpyreEmptyFallback will always agree.
-                        assert len(new_value_args) == 2, (
-                            "BATCH_MATMUL_OP mutation op should have exactly "
-                            f"two non-target inputs, got {len(new_value_args)} "
-                            f"for {op.get_name()}"
-                        )
-                        accum_layout = target_buf.get_layout()
-                        candidates = _matmul_layouts(
-                            op, accum_layout, output_dep, new_value_args
-                        )
-                        target_buf.layouts = candidates
-                        op.layouts = candidates
-                    elif isinstance(op.data, Reduction):
-                        # The non-target input is the reduction's un-reduced,
-                        # higher-rank input. Must use _single_arg_op_layout, not the
-                        # broadcast-oriented pointwise join path.
-                        assert len(new_value_args) == 1, (
-                            "Reduction mutation op should have exactly one non-target "
-                            f"input, got {len(new_value_args)} for {op.get_name()}"
-                        )
-                        accum_layout = target_buf.get_layout()
-                        in_arg = new_value_args[0]
-                        candidates = []
-                        for stl in in_arg.layouts:
-                            candidates.extend(
-                                _single_arg_op_layout(
-                                    op,
-                                    accum_layout,
-                                    output_dep,
-                                    in_arg.dep,
-                                    in_arg.layout,
-                                    stl,
-                                )
-                            )
-                        if not candidates:
-                            raise Unsupported(
-                                f"{op.get_name()}: no supported output layout "
-                                f"found for any of {len(in_arg.layouts)} "
-                                f"candidate input layouts; target size="
-                                f"{accum_layout.size}"
-                            )
-                        op.restick_cost_fn = AllSameNode.from_args(
-                            all_args, candidates, out_deps, op
-                        )
-                        target_buf.layouts = candidates
-                        op.layouts = candidates
-                    else:
-                        target_layout = target_buf.get_layout()
-                        candidates = _multi_arg_pointwise_layouts(
-                            op, target_layout, output_dep, new_value_args
-                        )
-                        # Propagate candidates forward: the mutation target is
-                        # write-only from this op's perspective (excluded from
-                        # new_value_args), so no read edge carries the layout
-                        # information forward naturally.  Overwrite target_buf.layouts
-                        # so that ops later in topo order that READ the target see
-                        # the narrowed candidate set from this write, not the initial
-                        # wide set assigned at allocation time.
-                        target_buf.layouts = candidates
-                        op.restick_cost_fn = AllSameNode.from_args(
-                            all_args, candidates, out_deps, op
-                        )
-                        op.layouts = candidates
+                    # SpyreEmptyFallback target has no device layout yet —
+                    # expected, not exceptional.
+                    _handle_empty_fallback_mutation(op, target_buf, target_name)
                     continue
-                rw = op.get_read_writes()
+                rw = op_read_writes(op)
                 output_dep = next(iter(rw.writes))
                 args = _get_prop_args(rw.reads)
+                caller_target_stl = target_stl
 
                 # An unsupported write stick expression (an offset like v+32, or
                 # an offset-free sub-stick write) needs the stick dim relocated
@@ -3152,13 +3970,60 @@ def propagate_spyre_tensor_layouts(
                         )
                     op._restickify_plan = (target_name, target_stl, alt_stl)
                     target_stl = alt_stl
+
+                # When the scatter source carries QFP8WT EA (i.e. the value
+                # being written was produced by quantize_weight_fp8_with_scale),
+                # the destination must be QFP8WT too so that:
+                #   1. reorder_nonstick_dims sees QFP8WT on k_cache and the
+                #      deferred IA-rotate entry records QFP8WT EA.
+                #   2. _ia_rotate_stl (with EA preservation) propagates QFP8WT
+                #      into the required_stl of the _DeferredReorder.
+                #   3. reorder_nonstick_dims_mutation rewrites the target's layout
+                #      in place to that required_stl, so the scatter writes in
+                #      2D-stick addressing with no copy-in / copy-back.
+                # A graph input must already be QFP8WT: the caller's tensor keeps
+                # the layout it was allocated with, so relabelling a STANDARD
+                # input here would leave its device_tensor_layout() wrong for
+                # every later reader.  Internal buffers are promoted.
+                # Only an indirect scatter is a QFP8WT scatter.  A plain copy
+                # (e.g. the clone of a QFP8WT weight) keeps its own layouts.
+                source_is_qfp8wt = output_dep.is_indirect() and any(
+                    any(
+                        stl.element_arrangement == ElementArrangement.QFP8WT
+                        for stl in a.layouts
+                    )
+                    for a in args
+                    if a.dep.name != target_name
+                )
+                if (
+                    source_is_qfp8wt
+                    and graph_input is not None
+                    and caller_target_stl.element_arrangement
+                    != ElementArrangement.QFP8WT
+                ):
+                    raise Unsupported(
+                        f"QFP8WT scatter into graph input {target_name} requires "
+                        f"a QFP8WT destination; allocate it with "
+                        f"torch_spyre.model_utils.zeros_qfp8wt "
+                        f"(got {caller_target_stl.element_arrangement})"
+                    )
+                if source_is_qfp8wt:
+                    qfp8wt_stl = target_stl.with_element_arrangement(
+                        ElementArrangement.QFP8WT
+                    )
+                    if graph_input is not None:
+                        graph_input.layouts = [qfp8wt_stl]
+                    elif target_buf is not None:
+                        target_buf.layouts = [qfp8wt_stl]
+                    target_stl = qfp8wt_stl
+
                 op.layouts = [target_stl]
                 op.restick_cost_fn = AllSameNode.from_args(
                     args, [target_stl], output_dep, op
                 )
                 continue
             op.decide_layout()
-            rw = op.get_read_writes()
+            rw = op_read_writes(op)
             output_dep = next(iter(rw.writes))
             args = _get_prop_args(rw.reads)
             output = op.get_layout()
@@ -3185,15 +4050,37 @@ def propagate_spyre_tensor_layouts(
                 op.layouts = compute_layouts(op, output, output_dep, args)
             else:
                 logger.warning(f"Warning: unhandled node type {type(op.data)}")
+        elif isinstance(op, _CollectiveKernel):
+            # Must precede the FallbackKernel branch (_CollectiveKernel is one).
+            # In-place collectives and waits have NoneLayout and own no buffer:
+            # their inputs keep their layouts.  Out-of-place collectives own
+            # their output buffer.
+            if isinstance(op.layout, NoneLayout):
+                pass
+            elif isinstance(op, BroadcastKernel):
+                # Same shape as the input; broadcast_run allocates it alike.
+                input_buf = V.graph.get_buffer(op.inputs[0].get_name())
+                op.layouts = list(input_buf.layouts)
+                op.restick_cost_fn = AnyInNode.from_args()
+            elif isinstance(op, SpyreCollectiveKernel):
+                op.layouts = [generic_layout(op)]
+                op.restick_cost_fn = AnyInNode.from_args()
+            else:
+                logger.warning(f"unhandled collective type {type(op)}")
         elif isinstance(op, FallbackKernel):
             # FallbackKernel.create in PyTorch produces three cases:
-            #   Case 1 (single tensor)  -> MultiOutputLayout + 1 MultiOutput
+            #   Case 1 (single tensor)  -> FixedLayout on the FallbackKernel itself
+            #                              (PT >= 2.14, pytorch#184279; older
+            #                              versions used MultiOutputLayout + 1
+            #                              MultiOutput)
             #   Case 2 (tuple of N)     -> MultiOutputLayout + N MultiOutputs
             #   Case 3 (void/in-place)  -> NoneLayout       + 0 MultiOutputs
-            # The FallbackKernel itself never carries a real tensor layout
-            # (MultiOutputLayout / NoneLayout both raise from get_layout()).
-            # The trailing MultiOutputs are handled in their own branch below.
-            pass
+            # Case 1 is laid out like a MultiOutput; in cases 2 and 3 the
+            # FallbackKernel carries no real tensor layout and the trailing
+            # MultiOutputs are handled in their own branch below.
+            if isinstance(op.layout, FixedLayout):
+                op.layouts = [generic_layout(op)]
+                op.restick_cost_fn = AnyInNode.from_args()
         elif isinstance(op, MultiOutput):
             op.layouts = [generic_layout(op)]
             op.restick_cost_fn = AnyInNode.from_args()
@@ -3219,20 +4106,19 @@ def propagate_spyre_tensor_layouts(
                 op.layouts = [generic_layout(op)]
                 op.restick_cost_fn = AnyInNode.from_args()
 
-        elif isinstance(
-            op,
-            (
-                BroadcastAsyncFallback,
-                WaitWorkFallback,
-                AllReduceAsyncFallback,
-            ),
-        ):
-            input_name = op.inputs[0].get_name()
-            input_buf = V.graph.get_buffer(input_name)
-            op.layouts = list(input_buf.layouts)
-            op.restick_cost_fn = AnyInNode.from_args()
-        elif isinstance(op, AllGatherAsyncFallback):
-            op.layouts = [generic_layout(op)]
+        elif isinstance(op, (IndexPutFallback, ScatterFallback)):
+            # Upstream routes some index_put and scatter forms to a mutating
+            # fallback, which has no Spyre kernel. Reject here, not at run time.
+            # TODO(issue#692, issue#4361): drop this once they lower on device.
+            raise Unsupported(
+                f"{op.python_kernel_name}: upstream lowers this form to a "
+                f"mutating fallback, which has no Spyre kernel"
+            )
+        elif isinstance(op, SpyreArangeFallback):
+            # A coordinate's device layout is fixed at construction, so it offers
+            # no alternatives to propagate; committing it here lets consumers read
+            # the stick constraint like they would from a graph input.
+            op.layouts = [op.get_layout().device_layout]
             op.restick_cost_fn = AnyInNode.from_args()
         elif isinstance(op, ExternKernel):
             logger.warning(f"unhandled node type {type(op)}")
@@ -3362,6 +4248,35 @@ def _clean_mutation_op_output_layout(node: ComputedBuffer) -> FixedLayout:
     )
 
 
+def _resolve_none_layout_reads(reads):
+    """Rename reads of NoneLayout mutation outputs to the buffer they mutate.
+
+    This pass runs after scheduler init, so a read that follows an in-place op
+    with no buffer of its own (e.g. a ``WaitKernel``) has been renamed to that
+    op's ``MutationOutput``.  Its layout lives on the mutated buffer.
+    """
+    real_names = V.graph.scheduler.mutation_real_name
+    renames = {}
+    for dep in reads:
+        real_name = real_names.get(dep.name)
+        if real_name is not None and isinstance(
+            V.graph.get_buffer(dep.name).layout, NoneLayout
+        ):
+            renames[dep.name] = real_name
+    if not renames:
+        return reads
+    return [dep.rename(renames) for dep in reads]
+
+
+def _leaf_scheduler_nodes(nodes):
+    """Every node in ``nodes``, descending into ``FusedSchedulerNode``s."""
+    for n in nodes:
+        if isinstance(n, FusedSchedulerNode):
+            yield from _leaf_scheduler_nodes(n.get_nodes())
+        else:
+            yield n
+
+
 def propagate_mutation_layouts(
     nodes: list,
 ) -> list:
@@ -3373,8 +4288,12 @@ def propagate_mutation_layouts(
     mutation layout during its initialisation to set up mutation tracking.
     This pass runs as a _pre_fusion_custom_pass (after scheduler init) to
     assign FixedTiledLayout to those remaining mutation ops.
+
+    A counted loop reaches this pass as one ``LoopSchedulerNode`` (a
+    ``FusedSchedulerNode``); its body's mutation ops are handled like any
+    other, so the pass descends into it.
     """
-    for n in nodes:
+    for n in _leaf_scheduler_nodes(nodes):
         if not (isinstance(n, SchedulerNode) and isinstance(n.node, ComputedBuffer)):
             continue
         if not isinstance(n.node.layout, MutationLayoutSHOULDREMOVE):
@@ -3388,7 +4307,7 @@ def propagate_mutation_layouts(
             else:
                 rw = n.read_writes
                 output_dep = next(iter(rw.writes))
-                args = _get_prop_args(rw.reads)
+                args = _get_prop_args(_resolve_none_layout_reads(rw.reads))
                 output = _clean_mutation_op_output_layout(n.node)
                 if not args:
                     # No propagatable args -- e.g. a constant_pad_nd fill whose only

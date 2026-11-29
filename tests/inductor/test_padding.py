@@ -18,6 +18,7 @@ Tests hook into CustomPreSchedulingPasses after insert_bmm_padding runs to inspe
 the operations list directly, without requiring end-to-end compilation to succeed.
 """
 
+import math
 import unittest
 from unittest.mock import patch
 from typing import Any, Callable, Optional, TypeVarTuple, Unpack, override
@@ -35,10 +36,15 @@ from torch._inductor.ir import (
 )
 from torch._inductor.graph import GraphLowering
 from torch._inductor.virtualized import V
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+)
 
 from torch_spyre._C import get_elem_in_stick
 from torch_spyre._inductor import config as ts_inductor_config
 from torch_spyre._inductor import passes
+from torch_spyre._inductor.codegen import superdsc
 from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
 from torch_spyre._inductor.constants import BATCH_MATMUL_OP
 from torch_spyre._inductor.ir import FixedTiledLayout, SpyreConstantFallback
@@ -51,6 +57,7 @@ from torch_spyre._inductor.padding import (
 )
 from torch_spyre._inductor.scratchpad import allocator
 from torch_spyre._inductor.scratchpad import utils as scratchpad_utils
+from utils_inductor import try_reinterpret_host_shape
 
 
 Ts = TypeVarTuple("Ts")
@@ -903,6 +910,77 @@ class TestInsertPaddingIR(unittest.TestCase):
             F.linear(x_cpu, w_cpu), result.cpu(), atol=0.1, rtol=0.1
         )
 
+    def test_tiled_expert_weight_unaligned_k_pads_for_each_tile(self) -> None:
+        """A per-expert weight ``[E, K, N]`` tiled with x, with unaligned K.
+
+        Padding K to the stick boundary grows the per-expert stride of the weight
+        (67 * 128 to 128 * 128).  The per-trip step ``splice_while_loops`` stamped
+        before padding still held the unpadded stride, so every trip after the
+        first read the wrong place and the device faulted (#5573).  At K=64 there
+        is no padding and it was always correct.
+        """
+        dtype = torch.float16
+        E, M, K, N = 4, 64, 67, 128
+        assert K % get_elem_in_stick(dtype) != 0
+
+        generator = torch.Generator().manual_seed(0)
+        x_cpu = torch.randn(E, M, K, dtype=dtype, generator=generator)
+        w_cpu = torch.randn(E, K, N, dtype=dtype, generator=generator)
+
+        def fn(x, w):
+            def body(_, ops):
+                return None, torch.matmul(ops[0], ops[1])
+
+            return for_each_tile(body, (x, w), dims=(0, 0), tile_size=1, out_dim=0)[1]
+
+        _, result = self.compile_and_run(fn, (x_cpu.to("spyre"), w_cpu.to("spyre")))
+        torch.testing.assert_close(
+            torch.matmul(x_cpu, w_cpu), result.cpu(), atol=0.1, rtol=0.1
+        )
+
+    def test_tiled_transposed_expert_weight_unaligned_k_pads_for_each_tile(
+        self,
+    ) -> None:
+        """A per-expert weight stored ``[E, N, K]`` and used transposed, K unaligned.
+
+        The same stale per-trip step as the ``[E, K, N]`` case, on a weight whose K
+        is its innermost dim, so the padded buffer's per-expert stride and the
+        within-expert strides all differ from the unpadded ones.  It returned NaN
+        for about 70% of the result before the step was re-strided (#5573).
+        """
+        dtype = torch.float16
+        E, M, K, N = 4, 64, 67, 128
+        assert K % get_elem_in_stick(dtype) != 0
+
+        generator = torch.Generator().manual_seed(0)
+        x_cpu = torch.randn(E, M, K, dtype=dtype, generator=generator)
+        w_cpu = torch.randn(E, N, K, dtype=dtype, generator=generator)
+
+        def fn(x, w):
+            def body(_, ops):
+                return None, torch.matmul(ops[0], ops[1].transpose(-1, -2))
+
+            return for_each_tile(body, (x, w), dims=(0, 0), tile_size=1, out_dim=0)[1]
+
+        _, result = self.compile_and_run(fn, (x_cpu.to("spyre"), w_cpu.to("spyre")))
+        expected = torch.einsum("emk,enk->emn", x_cpu.float(), w_cpu.float())
+        torch.testing.assert_close(expected, result.cpu().float(), atol=0.1, rtol=0.1)
+
+    def test_padded_read_step_shared_by_two_dims_is_rejected(self) -> None:
+        """A per-trip step that two non-trivial dims of y could own is an error.
+
+        The step is a stride of y's layout; when two dims of size above one share
+        it, there is no telling which one the loop walks, and re-striding the
+        wrong one would read the wrong place after the first trip.  It must raise
+        rather than leave the unpadded step in place (#5573).
+        """
+        from torch_spyre._inductor.errors import Unsupported
+        from torch_spyre._inductor.padding import restride_loop_step
+
+        # Two dims of size 2 and 3 share stride 4 (an overlapping view).
+        with self.assertRaisesRegex(Unsupported, "cannot tell which dim"):
+            restride_loop_step(4, [2, 3, 5], [4, 4, 1], [24, 8, 1], "y")
+
     def test_transposed_y_unaligned_k_pads_then_restickifies(self) -> None:
         """``x @ w.t()`` with unaligned K -- the ``nn.Linear`` weight pattern.
 
@@ -960,6 +1038,99 @@ class TestInsertPaddingIR(unittest.TestCase):
         )
 
         torch.testing.assert_close(fn(x_cpu, w_cpu), result.cpu(), atol=0.5, rtol=0.05)
+
+    def _assert_pads_y_operand(
+        self, ops: list[Operation], k: int, padded_size: list[int]
+    ) -> None:
+        """One matmul over K, reading one padded copy of y at ``padded_size``."""
+        matmuls = self._matmul_ops(ops)
+        self.assertEqual(len(matmuls), 1, "Expected exactly one matmul op")
+        mm = matmuls[0]
+        reduction = mm.data
+        assert isinstance(reduction, Reduction)
+        self.assertEqual(int(reduction.reduction_ranges[0]), k)
+        padded = self._padded_buf_ops(self._ops_before(ops, mm))
+        self.assertEqual(len(padded), 1, "expected exactly one padded buffer")
+        self.assertEqual(
+            [int(s) for s in padded[0].get_size()],
+            padded_size,
+            "y is padded along its K in the operand's own shape",
+        )
+        self.assertIn(
+            padded[0].get_name(),
+            self.captured_read_names[mm.get_name()],
+            "the matmul must read the padded copy of y",
+        )
+
+    def test_y_view_folding_k_into_one_buffer_dim_pads_the_operand(self) -> None:
+        """y is ``b.view(B, G, N)`` of a ``[B, G * N]`` buffer, with K = G unaligned.
+
+        The view puts K inside one host dim of the buffer (coordinate ``n + N * k``),
+        so that dim is not K and cannot be padded to K_padded in place: it would be
+        "padded" from G * N down to K_padded.  The pass pads a copy of the operand
+        as the matmul reads it, ``[B, K_padded, N]``.
+        """
+        dtype = torch.float16
+        stick_size = get_elem_in_stick(dtype)
+        B, H, G, N = 4, 16, 2, 128
+        assert G % stick_size != 0
+
+        e_cpu = torch.zeros(H, G, dtype=dtype)
+        e_cpu[torch.arange(H), torch.arange(H) // (H // G)] = 1
+        b_cpu = torch.randn(B, G * N, dtype=dtype)
+
+        def fn(e, b):
+            return torch.matmul(e, torch.nn.functional.silu(b).view(B, G, N))
+
+        ops, result = self.compile_and_run(fn, (e_cpu.to("spyre"), b_cpu.to("spyre")))
+        self._assert_pads_y_operand(ops, G, [B, stick_size, N])
+        # The one-hot e copies one fp16 SiLU value into each output element.
+        expected = fn(e_cpu.float(), b_cpu.float())
+        torch.testing.assert_close(result.cpu().float(), expected, atol=1e-2, rtol=1e-2)
+
+    def test_y_view_of_a_slice_folding_k_pads_the_operand(self) -> None:
+        """As above, with y a slice of a wider buffer: the ``B`` part of an in_proj's
+        ``[x | B | C]`` output.  K's coordinate also carries the slice offset
+        (``n + N * k + INNER``).
+        """
+        dtype = torch.float16
+        stick_size = get_elem_in_stick(dtype)
+        B, H, G, N, INNER = 4, 16, 2, 128, 1024
+        e_cpu = torch.zeros(H, G, dtype=dtype)
+        e_cpu[torch.arange(H), torch.arange(H) // (H // G)] = 1
+        xbc_cpu = torch.randn(B, INNER + 2 * G * N, dtype=dtype)
+
+        def fn(e, xbc):
+            _, b, _ = torch.nn.functional.silu(xbc).split([INNER, G * N, G * N], -1)
+            return torch.matmul(e, b.view(B, G, N))
+
+        ops, result = self.compile_and_run(fn, (e_cpu.to("spyre"), xbc_cpu.to("spyre")))
+        self._assert_pads_y_operand(ops, G, [B, stick_size, N])
+        expected = fn(e_cpu.float(), xbc_cpu.float())
+        torch.testing.assert_close(result.cpu().float(), expected, atol=1e-2, rtol=1e-2)
+
+    def test_y_slice_along_k_pads_only_the_slice(self) -> None:
+        """``x @ w[:K]`` reads K rows of a weight with more than K_padded rows.
+
+        K's coordinate is K's own, but its host dim holds R > K_padded rows, so
+        padding that dim to K_padded would shrink it.  The pass pads a copy of the
+        ``[K, N]`` slice instead.
+        """
+        dtype = torch.float16
+        stick_size = get_elem_in_stick(dtype)
+        M, K, R, N = 55, 67, 200, 128
+        k_padded = K + stick_size - K % stick_size
+        assert K % stick_size != 0 and R > k_padded
+
+        x_cpu = torch.randn(M, K, dtype=dtype)
+        w_cpu = torch.randn(R, N, dtype=dtype)
+
+        def fn(x, w):
+            return x @ w[:K]
+
+        ops, result = self.compile_and_run(fn, (x_cpu.to("spyre"), w_cpu.to("spyre")))
+        self._assert_pads_y_operand(ops, K, [k_padded, N])
+        torch.testing.assert_close(fn(x_cpu, w_cpu), result.cpu(), atol=0.1, rtol=0.1)
 
     def test_linear_unaligned_in_features(self) -> None:
         """``F.linear`` (bias included) compiles and is correct for unaligned
@@ -1079,6 +1250,464 @@ class TestLowerPadSequenceBroadcastDim(unittest.TestCase):
         self.assertLess(stride[1], stride[2])
         self.assertNotEqual(stride[1], stride[0])
         self.assertNotEqual(stride[2], stride[0])
+
+
+def full_half_stick(dtype: torch.dtype):
+    elems = get_elem_in_stick(dtype)
+    return elems, elems // 2
+
+
+COORD_MASK_DTYPES = [torch.float32, torch.float16]
+
+# Shapes with stick dimension that doesn't line up with stick size, i.e. requires padding
+SHAPES = [
+    (64, 8),
+    # multiple sticks get split by work division. Coordinate masking in combination with splitting wasn't supported by the backend copmpiler
+    (64, 100),
+]
+
+
+def unpad_shape(shape, dtype):
+    elems = get_elem_in_stick(dtype)
+    stick_dim = shape[-1]
+    unpadded = int(math.ceil(stick_dim / elems) * elems)
+    return (*shape[:-1], unpadded)
+
+
+@instantiate_parametrized_tests
+class TestCoordinateMasking(unittest.TestCase):
+    """Regression tests for operations that can create NaNs in padding.
+
+    The creation of NaNs is suporessed by the coordinate masking
+    in `superdsc.py`.
+    """
+
+    @parametrize("dtype", COORD_MASK_DTYPES)
+    @parametrize("shape", SHAPES)
+    def test_division(self, shape, dtype) -> None:
+        a_spyre = torch.full(shape, 2, dtype=dtype, device="spyre")
+        b_spyre = torch.full(shape, 2, dtype=dtype, device="spyre")
+
+        def fn(x, y):
+            return x / y
+
+        compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+        result = compiled(a_spyre, b_spyre)
+
+        unpadded = unpad_shape(shape, dtype)
+        exposed_padding = try_reinterpret_host_shape(result, unpadded).cpu()[
+            :, shape[-1] :
+        ]
+        print(f"{exposed_padding.shape=}")
+        print(f"{exposed_padding=}")
+        assert (exposed_padding == 0).all().item()
+
+    @parametrize("dtype", COORD_MASK_DTYPES)
+    @parametrize("broadcast", ["divisor", "dividend"])
+    @parametrize("half_sticks", [1, 5, 11])
+    def test_division_broadcast(self, dtype, broadcast, half_sticks) -> None:
+        # An operand broadcast along the padded stick dim (e.g. a reduction
+        # result) must not get a coordinate mask: SAMV skips it, so realdiv's
+        # inf mask leaks into the padding (inf / y), and at 5.5 sticks the
+        # backend also corrupted valid lanes.
+        full, half = full_half_stick(dtype)
+        width = half * half_sticks
+        shapes = {
+            "divisor": ((full, width), (full, 1)),
+            "dividend": ((full, 1), (full, width)),
+        }
+        x_shape, y_shape = shapes[broadcast]
+        a_spyre = torch.full(x_shape, 3, dtype=dtype, device="spyre")
+        b_spyre = torch.full(y_shape, 2, dtype=dtype, device="spyre")
+
+        def fn(x, y):
+            return x / y
+
+        # dynamic=False: a recompile with symbolic widths takes another path.
+        compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+        result = compiled(a_spyre, b_spyre)
+
+        torch.testing.assert_close(
+            result.cpu(), torch.full((full, width), 1.5, dtype=dtype)
+        )
+
+    @parametrize("dtype", COORD_MASK_DTYPES)
+    @parametrize("shape", SHAPES)
+    def test_exp(self, shape, dtype) -> None:
+        unpadded = unpad_shape(shape, dtype)
+        a_spyre_full = torch.full(unpadded, 222, dtype=dtype, device="spyre")
+        a_spyre = try_reinterpret_host_shape(a_spyre_full, shape)
+
+        def fn(x):
+            return torch.exp(x)
+
+        compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+        result = compiled(a_spyre)
+
+        exposed_padding = try_reinterpret_host_shape(result, unpadded).cpu()[
+            :, shape[-1] :
+        ]
+        assert (exposed_padding == 0).all().item()
+
+    @parametrize("dtype", COORD_MASK_DTYPES)
+    @parametrize("shape", SHAPES)
+    def test_pow_neg(self, shape, dtype) -> None:
+        a_spyre = torch.full(shape, 0.5, dtype=dtype, device="spyre")
+
+        def fn(x):
+            return torch.pow(x, -1.0)
+
+        compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+        result = compiled(a_spyre)
+
+        unpadded = unpad_shape(shape, dtype)
+        exposed_padding = try_reinterpret_host_shape(result, unpadded).cpu()[
+            :, shape[-1] :
+        ]
+        assert (exposed_padding == 0).all().item()
+
+    @parametrize("dtype", COORD_MASK_DTYPES)
+    @parametrize("shape", SHAPES)
+    def test_reciprocal(self, shape, dtype) -> None:
+        a_spyre = torch.full(shape, 0.5, dtype=dtype, device="spyre")
+
+        def fn(x):
+            return torch.reciprocal(x)
+
+        compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+        result = compiled(a_spyre)
+
+        unpadded = unpad_shape(shape, dtype)
+        exposed_padding = try_reinterpret_host_shape(result, unpadded).cpu()[
+            :, shape[-1] :
+        ]
+        assert (exposed_padding == 0).all().item()
+
+    @parametrize("dtype", COORD_MASK_DTYPES)
+    @parametrize("shape", SHAPES)
+    def test_rsqrt(self, shape, dtype) -> None:
+        full, half = full_half_stick(dtype)
+        a_spyre = torch.full(shape, 0.5, dtype=dtype, device="spyre")
+
+        def fn(x):
+            return torch.rsqrt(x)
+
+        compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+        result = compiled(a_spyre)
+
+        unpadded = unpad_shape(shape, dtype)
+        exposed_padding = try_reinterpret_host_shape(result, unpadded).cpu()[
+            :, shape[-1] :
+        ]
+        assert (exposed_padding < 1e-4).all().item()
+
+    @parametrize("dtype", COORD_MASK_DTYPES)
+    @parametrize("shape", SHAPES)
+    def test_log(self, shape, dtype) -> None:
+        a_spyre = torch.full(shape, 0.5, dtype=dtype, device="spyre")
+
+        def fn(x):
+            return torch.log(x)
+
+        compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+        result = compiled(a_spyre)
+
+        unpadded = unpad_shape(shape, dtype)
+        exposed_padding = try_reinterpret_host_shape(result, unpadded).cpu()[
+            :, shape[-1] :
+        ]
+        if dtype == torch.float16:
+            assert (exposed_padding == 0).all().item()
+        else:
+            assert (exposed_padding < 1e-2).all().item()
+
+
+class TestMatmulPaddingNaN(unittest.TestCase):
+    """Regression tests for matmul output corruption that surfaces as NaNs.
+
+    When the padding inside the sticks becomes corrupted by the presence of
+    NaNs, the result of the matmul in the valid region also becomes corrupted.
+    """
+
+    # For now batched matmuls aren't supported with float 32
+    DTYPE = torch.float16
+
+    def _assert_matches_cpu_and_has_no_nan(
+        self,
+        device_result: torch.Tensor,
+        cpu_expected: torch.Tensor,
+        atol: float = 0.1,
+        rtol: float = 0.1,
+    ) -> None:
+        result_cpu = device_result.cpu()
+        self.assertFalse(
+            torch.isnan(result_cpu).any().item(),
+            f"Compiled Spyre output contains NaN:\n{result_cpu}",
+        )
+        torch.testing.assert_close(result_cpu, cpu_expected, atol=atol, rtol=rtol)
+
+    def test_division(self) -> None:
+        """``(x / z) @ y`` -- division_compiled.py."""
+        full, half = full_half_stick(self.DTYPE)
+        a_cpu = torch.full((full, half), 2, dtype=self.DTYPE)
+        b_cpu = torch.full((half, full), 2, dtype=self.DTYPE)
+        c_cpu = torch.full((full, half), 2, dtype=self.DTYPE)
+        a_spyre = a_cpu.to(device="spyre")
+        b_spyre = b_cpu.to(device="spyre")
+        c_spyre = c_cpu.to(device="spyre")
+
+        def fn(x, y, z):
+            return (x / z) @ y
+
+        compiled = torch.compile(fn, fullgraph=True)
+        result = compiled(a_spyre, b_spyre, c_spyre)
+        expected = fn(a_cpu, b_cpu, c_cpu)
+        self._assert_matches_cpu_and_has_no_nan(result, expected)
+
+    def test_pow_neg(self) -> None:
+        """``torch.pow(x, -1.0) @ y`` -- pow_neg_compiled.py."""
+        full, half = full_half_stick(self.DTYPE)
+        a_cpu = torch.full((full, half), 0.5, dtype=self.DTYPE)
+        b_cpu = torch.full((half, full), 2, dtype=self.DTYPE)
+        a_spyre = a_cpu.to(device="spyre")
+        b_spyre = b_cpu.to(device="spyre")
+
+        def fn(x, y):
+            r = torch.pow(x, -1.0)
+            return r @ y
+
+        compiled = torch.compile(fn, fullgraph=True)
+        result = compiled(a_spyre, b_spyre)
+        expected = fn(a_cpu, b_cpu)
+        self._assert_matches_cpu_and_has_no_nan(result, expected)
+
+    def test_reciprocal(self) -> None:
+        full, half = full_half_stick(self.DTYPE)
+        a_cpu = torch.full((full, half), 0.5, dtype=self.DTYPE)
+        b_cpu = torch.full((half, full), 2, dtype=self.DTYPE)
+        a_spyre = a_cpu.to(device="spyre")
+        b_spyre = b_cpu.to(device="spyre")
+
+        def fn(x, y):
+            r = torch.reciprocal(x)
+            return r @ y
+
+        compiled = torch.compile(fn, fullgraph=True)
+        result = compiled(a_spyre, b_spyre)
+        expected = fn(a_cpu, b_cpu)
+        self._assert_matches_cpu_and_has_no_nan(result, expected)
+
+    def test_rsqrt(self) -> None:
+        full, half = full_half_stick(self.DTYPE)
+        a_cpu = torch.full((full, half), 0.5, dtype=self.DTYPE)
+        b_cpu = torch.full((half, full), 2, dtype=self.DTYPE)
+        a_spyre = a_cpu.to(device="spyre")
+        b_spyre = b_cpu.to(device="spyre")
+
+        def fn(x, y):
+            r = torch.rsqrt(x)
+            return r @ y
+
+        compiled = torch.compile(fn, fullgraph=True)
+        result = compiled(a_spyre, b_spyre)
+        expected = fn(a_cpu, b_cpu)
+        self._assert_matches_cpu_and_has_no_nan(result, expected)
+
+    def test_log(self) -> None:
+        full, half = full_half_stick(self.DTYPE)
+        a_cpu = torch.full((full, half), 0.5, dtype=self.DTYPE)
+        b_cpu = torch.full((half, full), 2, dtype=self.DTYPE)
+        a_spyre = a_cpu.to(device="spyre")
+        b_spyre = b_cpu.to(device="spyre")
+
+        def fn(x, y):
+            r = torch.log(x)
+            return r @ y
+
+        compiled = torch.compile(fn, fullgraph=True)
+        result = compiled(a_spyre, b_spyre)
+        expected = fn(a_cpu, b_cpu)
+        self._assert_matches_cpu_and_has_no_nan(result, expected)
+
+
+# (activation shape, kernel shape) for each layout batchmatmul is lowered from.
+# N (the kernel's last dim) is never a multiple of the stick (64 elements at
+# fp16, 32 at fp32), so the kernel and the output carry padding columns.
+MATMUL_NAN_PAD_CASES = {
+    "2d": ((64, 128), (128, 100)),
+    "decode_m1": ((1, 256), (256, 438)),  # 7 sticks of N, split over cores
+    "n_below_stick": ((33, 64), (64, 10)),
+    "k_unaligned": ((64, 100), (100, 130)),  # K padded by copies, N masked
+    "3d": ((3, 64, 128), (3, 128, 100)),
+    "3d_shared_weight": ((3, 64, 128), (128, 100)),
+    "4d": ((2, 3, 64, 128), (2, 3, 128, 100)),
+    "4d_shared_weight": ((2, 3, 64, 128), (128, 100)),
+    "broadcast_activation_batch": ((1, 64, 128), (4, 128, 100)),
+    "broadcast_weight_batch": ((4, 64, 128), (1, 128, 100)),
+    "broadcast_heads": ((2, 1, 64, 128), (2, 3, 128, 100)),
+}
+
+MATMUL_NAN_PAD_CORES = [1, 4, 32]
+
+MATMUL_NAN_PAD_DTYPES = [torch.float16]
+
+# Reading back the padding of an M=1 output fails in the copy to the host (out
+# of bounds for its storage), so a padding check cannot see the decode case;
+# test_chained_matmul covers it through the visible values instead.
+# TODO: read back the M=1 padding and drop this exclusion.
+MATMUL_NAN_PAD_READBACK_CASES = [
+    case for case, (a_shape, _) in MATMUL_NAN_PAD_CASES.items() if a_shape[-2] != 1
+]
+
+
+def _stick_padded(n: int, dtype: torch.dtype) -> int:
+    elems = get_elem_in_stick(dtype)
+    return math.ceil(n / elems) * elems
+
+
+def _nan_padded_kernel(
+    shape: tuple[int, ...], dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A spyre kernel of ``shape`` whose padding columns hold NaN.
+
+    The tensor is built on the host at the stick-padded width with NaN past the
+    logical N, copied to the device and reinterpreted at ``shape``, so the NaN
+    sits in the device padding. Returns the device tensor and its CPU values.
+    """
+    *lead, k, n = shape
+    full = torch.randn(*lead, k, _stick_padded(n, dtype), dtype=dtype)
+    full[..., n:] = float("nan")
+    device = try_reinterpret_host_shape(full.to("spyre"), [*lead, k, n])
+    return device, full[..., :n].clone()
+
+
+@instantiate_parametrized_tests
+class TestMatmulCoordinateMaskingNaN(unittest.TestCase):
+    """A matmul masks its kernel's padding columns, so NaN there stays out.
+
+    The kernel's padding columns only reach the output's padding columns, so a
+    lone matmul shows correct values with or without the mask. Without it the
+    output padding is NaN, though, and a consumer that reads it, such as a
+    matmul taking the output as its activation (N becomes its K), returns NaN.
+    Each test fails without the mask in ``_get_matmul_coordinate_mask``.
+    """
+
+    def setUp(self) -> None:
+        # Every parametrization compiles the same code object, and Dynamo's
+        # guards do not cover the Spyre config: without a reset, a run with
+        # other sencores/lx_planning would reuse the first run's kernels.
+        torch._dynamo.reset()
+
+    def _assert_close_to_cpu(self, result: torch.Tensor, expected: torch.Tensor):
+        result_cpu = result.cpu()
+        self.assertFalse(
+            result_cpu.isnan().any().item(), "compiled Spyre output contains NaN"
+        )
+        # fp16 accumulation on the device against an fp32 reference: the
+        # error stays below 0.5% of the output's magnitude on these shapes, so
+        # 1% bounds it without hiding a wrong column.
+        scale = expected.abs().max().item()
+        torch.testing.assert_close(
+            result_cpu.float(), expected, rtol=1e-2, atol=1e-2 * scale
+        )
+
+    def _assert_padding_is_zero(self, result: torch.Tensor):
+        *lead, n = result.shape
+        full = try_reinterpret_host_shape(
+            result, [*lead, _stick_padded(n, result.dtype)]
+        ).cpu()
+        padding = full[..., n:]
+        self.assertTrue(
+            (padding == 0).all().item(),
+            f"output padding is not 0 (masked to 0): {padding.unique()}",
+        )
+
+    @parametrize("dtype", MATMUL_NAN_PAD_DTYPES)
+    @parametrize("cores", MATMUL_NAN_PAD_CORES)
+    @parametrize("kernel", ["graph_input", "computed_hbm", "computed_lx"])
+    @parametrize("case", MATMUL_NAN_PAD_READBACK_CASES)
+    def test_padded_kernel_columns(self, case, kernel, cores, dtype) -> None:
+        a_shape, w_shape = MATMUL_NAN_PAD_CASES[case]
+        torch.manual_seed(0)
+        a_cpu = torch.randn(a_shape, dtype=dtype)
+        w_spyre, w_cpu = _nan_padded_kernel(w_shape, dtype)
+
+        if kernel == "graph_input":
+
+            def fn(x, w):
+                return x @ w
+
+        else:
+            # The kernel and the output are intermediates, which LX planning
+            # places in LX; the pointwise ops carry the padding through as is.
+            def fn(x, w):
+                return (x @ (w * 2)) * 0.5
+
+        placements: list[dict[str, str]] = []
+        real_parse_op_spec = superdsc.parse_op_spec
+
+        def record_placements(*args, **kwargs):
+            spec, mapping = real_parse_op_spec(*args, **kwargs)
+            if spec.opfunc == BATCH_MATMUL_OP:
+                placements.append(
+                    {
+                        role: next(iter(arg.allocation))
+                        for role, arg in zip(("kernel", "output"), spec.args[1:])
+                    }
+                )
+            return spec, mapping
+
+        with (
+            ts_inductor_config.patch(
+                {"sencores": cores, "lx_planning": kernel == "computed_lx"}
+            ),
+            # A compile served from the FX graph cache skips codegen, so the
+            # placements would not be recorded.
+            t_inductor_config.patch(force_disable_caches=True),
+            patch.object(superdsc, "parse_op_spec", side_effect=record_placements),
+        ):
+            result = torch.compile(fn, fullgraph=True, dynamic=False)(
+                a_cpu.to("spyre"), w_spyre
+            )
+
+        self.assertTrue(placements, "no batchmatmul was compiled")
+        if kernel == "computed_lx":
+            self.assertTrue(
+                any("lx" in p.values() for p in placements),
+                f"no matmul kernel or output was placed in LX: {placements}",
+            )
+        else:
+            self.assertTrue(
+                all("lx" not in p.values() for p in placements),
+                f"a matmul kernel or output was placed in LX: {placements}",
+            )
+        self._assert_close_to_cpu(result, fn(a_cpu.float(), w_cpu.float()))
+        self._assert_padding_is_zero(result)
+
+    @parametrize("dtype", MATMUL_NAN_PAD_DTYPES)
+    @parametrize("cores", MATMUL_NAN_PAD_CORES)
+    @parametrize("memory", ["hbm", "lx"])
+    @parametrize("case", list(MATMUL_NAN_PAD_CASES))
+    def test_chained_matmul(self, case, memory, cores, dtype) -> None:
+        """``(x @ w) @ y``: the first output's padding becomes the second K."""
+        a_shape, w_shape = MATMUL_NAN_PAD_CASES[case]
+        torch.manual_seed(0)
+        a_cpu = torch.randn(a_shape, dtype=dtype)
+        w_spyre, w_cpu = _nan_padded_kernel(w_shape, dtype)
+        y_cpu = torch.randn(w_shape[-1], 64, dtype=dtype)
+
+        def fn(x, w, y):
+            return (x @ w) @ y
+
+        with ts_inductor_config.patch(
+            {"sencores": cores, "lx_planning": memory == "lx"}
+        ):
+            result = torch.compile(fn, fullgraph=True, dynamic=False)(
+                a_cpu.to("spyre"), w_spyre, y_cpu.to("spyre")
+            )
+        self._assert_close_to_cpu(
+            result, fn(a_cpu.float(), w_cpu.float(), y_cpu.float())
+        )
 
 
 if __name__ == "__main__":
