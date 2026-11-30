@@ -106,7 +106,9 @@ REDUCTION_OPS = (
 
 DTYPE_OPS = DtypeOpTable.op_names()
 
-SPECIAL_OPS = frozenset({constants.RESTICKIFY_OP}) | constants.SCAN_OPS
+SPECIAL_OPS = (
+    frozenset({constants.RESTICKIFY_OP, constants.SHUFFLE_OP}) | constants.SCAN_OPS
+)
 
 BINARY_OPS = frozenset(
     {
