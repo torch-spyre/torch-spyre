@@ -1957,7 +1957,7 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
 
   if (dst.is_privateuseone()) {
     SpyreStream stream = getCurrentStream(dst.device());
-    stream.copyAsync(self, dst);
+    stream.copyAsync(self, dst, /*stage_pageable_h2d=*/non_blocking);
     if (!non_blocking) stream.synchronize();
     return dst;
   }
