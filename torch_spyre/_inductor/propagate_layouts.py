@@ -84,6 +84,7 @@ from .ir import (
     SpyreCollectiveKernel,
     SpyreConstantFallback,
     SpyreEmptyFallback,
+    SpyreArangeFallback,
 )
 from .loop_node import remove_op
 from .pass_utils import (
@@ -2142,6 +2143,29 @@ def _broadcast_split(
     return broadcast, non_broadcast
 
 
+def _operand_ea(arg: PropArg) -> ElementArrangement:
+    """The arrangement an operand's candidates hold their elements in.
+
+    Candidates of one buffer may differ in arrangement: a conversion tags a
+    candidate whose stick holds one element STANDARD (``_typecast_layouts``),
+    while its full-stick candidates keep the staggered arrangement. A
+    one-element stick reads the same in every arrangement, so the full-stick
+    candidates decide; an operand with only one-element sticks takes its first
+    candidate's.
+    """
+    _, full = _broadcast_split(arg)
+    full_eas = {stl.element_arrangement for stl in full}
+    if len(full_eas) > 1:
+        # TODO: split the operand's candidates by arrangement and resolve each.
+        raise Unsupported(
+            f"pointwise operand {arg.dep.name} has full-stick candidates in "
+            f"several arrangements: {full_eas}"
+        )
+    if full_eas:
+        return full_eas.pop()
+    return arg.layouts[0].element_arrangement
+
+
 def _resolve_pointwise_ea(ea_args: list[PropArg]) -> ElementArrangement:
     """Resolve the output ElementArrangement for a multi-arg pointwise op.
 
@@ -2158,7 +2182,10 @@ def _resolve_pointwise_ea(ea_args: list[PropArg]) -> ElementArrangement:
           3.1 every STANDARD operand can broadcast   -> staggered output
           3.2 every staggered operand can broadcast  -> STANDARD output
           3.3 otherwise (a STANDARD and a staggered full operand coexist)
-                                                     -> unsupported (raise)
+                                                     -> STANDARD output;
+                                                        insert_ea_shuffle
+                                                        shuffles the staggered
+                                                        operands to STANDARD
     In the overlap, prefer the direction whose broadcast condition holds for
     every candidate of the opposite-EA inputs. That choice remains valid no
     matter which producer layouts the optimizer can actually reach. If both
@@ -2170,10 +2197,8 @@ def _resolve_pointwise_ea(ea_args: list[PropArg]) -> ElementArrangement:
     layernormnorm / layernormscale carrying EXX2 -- have dedicated layout
     handlers and never reach this path.
     """
-    input_eas: set[ElementArrangement] = set()
-    for arg in ea_args:
-        if arg.layouts:
-            input_eas.add(arg.layouts[0].element_arrangement)
+    operand_eas = {id(arg): _operand_ea(arg) for arg in ea_args if arg.layouts}
+    input_eas = set(operand_eas.values())
 
     staggered_inputs = input_eas & STAGGERED_EAS
 
@@ -2206,13 +2231,12 @@ def _resolve_pointwise_ea(ea_args: list[PropArg]) -> ElementArrangement:
     std_split = [
         (arg, *_broadcast_split(arg))
         for arg in ea_args
-        if arg.layouts
-        and arg.layouts[0].element_arrangement == ElementArrangement.STANDARD
+        if arg.layouts and operand_eas[id(arg)] == ElementArrangement.STANDARD
     ]
     stag_split = [
         (arg, *_broadcast_split(arg))
         for arg in ea_args
-        if arg.layouts and arg.layouts[0].element_arrangement == staggered_ea
+        if arg.layouts and operand_eas[id(arg)] == staggered_ea
     ]
 
     std_can_broadcast = all(broadcast for _, broadcast, _ in std_split)
@@ -2253,26 +2277,10 @@ def _resolve_pointwise_ea(ea_args: list[PropArg]) -> ElementArrangement:
         return ElementArrangement.STANDARD
 
     # Case 3.3: a STANDARD operand and a staggered operand are both
-    # non-broadcast full tensors — a genuine mixed-order op we cannot
-    # represent yet (future: insert an explicit EA conversion at extra
-    # cost). Report the offending STANDARD operand (there is always one
-    # here, since 3.1 failed).
-    arg = next(arg for arg, broadcast, _ in std_split if not broadcast)
-    stl = arg.layouts[0]
-    c_stride = [concretize_expr(s) for s in arg.layout.stride]
-    mapped = next(
-        (d for d, hs in enumerate(c_stride) if hs == stl.stride_map[-1]),
-        None,
-    )
-    mapped_size = (
-        concretize_expr(arg.layout.size[mapped]) if mapped is not None else "unknown"
-    )
-    raise Unsupported(
-        f"Multi-arg pointwise with mixed EA: STANDARD input {arg.dep.name} "
-        f"must broadcast (device stick dimension size 1) to be compatible "
-        f"with a staggered EA, and no staggered operand is broadcastable "
-        f"either. Its stick maps to host dim {mapped} of size {mapped_size}"
-    )
+    # non-broadcast full tensors. The output is STANDARD, and
+    # insert_ea_shuffle shuffles the staggered operands to it.
+    assert stag_split, "case 3.3 needs a staggered operand"
+    return ElementArrangement.STANDARD
 
 
 def _is_supported_pointwise_layout(
@@ -2353,9 +2361,10 @@ def _multi_arg_pointwise_layouts(
 
     ea_args = []
     for arg in args:
-        lane0 = _lane0_candidates(arg) if arg.dep.name in ind_names else []
-        if lane0:
-            arg.layouts[:] = lane0
+        if arg.dep.name in ind_names:
+            lane0 = _lane0_candidates(arg)
+            if lane0:
+                arg.layouts[:] = lane0
         else:
             ea_args.append(arg)
 
@@ -2529,6 +2538,18 @@ def _multi_arg_pointwise_layouts(
             r for r in results if (tuple(r.device_size), tuple(r.stride_map)) != key
         ]
         results.insert(0, candidate)
+
+    if output_ea in STAGGERED_EAS:
+        # A candidate whose stick holds one element is the same in every
+        # arrangement, so it stays STANDARD, as a conversion's output does.
+        results = [
+            _with_input_ea(
+                r.with_element_arrangement(ElementArrangement.STANDARD),
+                output_dep,
+                output_ea,
+            )
+            for r in results
+        ]
 
     if not results:
         # Reaches here when no stick-compatible output layout survives — e.g. in
@@ -4103,6 +4124,12 @@ def propagate_spyre_tensor_layouts(
                 f"{op.python_kernel_name}: upstream lowers this form to a "
                 f"mutating fallback, which has no Spyre kernel"
             )
+        elif isinstance(op, SpyreArangeFallback):
+            # A coordinate's device layout is fixed at construction, so it offers
+            # no alternatives to propagate; committing it here lets consumers read
+            # the stick constraint like they would from a graph input.
+            op.layouts = [op.get_layout().device_layout]
+            op.restick_cost_fn = AnyInNode.from_args()
         elif isinstance(op, ExternKernel):
             logger.warning(f"unhandled node type {type(op)}")
         else:

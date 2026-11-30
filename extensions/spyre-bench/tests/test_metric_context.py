@@ -56,7 +56,7 @@ def rec(metric="llm.output_throughput", **over):
 
 
 def test_vocabulary_size_and_lint():
-    assert (len(V.facets), len(V.classes)) == (92, 16)
+    assert (len(V.facets), len(V.classes)) == (92, 17)
     assert V.lint() == []
     assert {f["group"] for f in V.facets.values()} == {
         "workload",
@@ -79,6 +79,10 @@ def test_classify_engine_and_legacy_names():
     assert c("kernel.time.mean") == "kernel_time"
     assert c("memory_transfer_mean_ms") == "kernel_time"
     assert c("mem_size_mb") == "memory"
+    # A host number must not fall into `memory`, which would ask it for KV facets.
+    assert c("core.host_mem.peak") == "host_memory"
+    assert c("host_mem_mb_peak") == "host_memory"
+    assert c("host_rss_peak_gb") == "host_memory"
     assert c("exact_match") == "quality_score"
     assert c("pt_util_percent") == "utilisation"
     assert c("ratio") == "ratio"
