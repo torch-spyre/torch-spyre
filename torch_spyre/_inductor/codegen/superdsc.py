@@ -35,6 +35,7 @@ from torch_spyre._inductor.constants import (
     FP16_MAX,
     FP16_MIN,
     FP32TOINT32_OP,
+    COUNT_NON_ZERO_OPS,
     FP8TODL16_OP,
     IDENTITY_OP,
     INPUT_DIM_LABELS,
@@ -2091,6 +2092,10 @@ def _get_op_func(
         return op
     # quantscalepertokenfp8 maps directly to deeptools operator (no "nonstick" suffix)
     if op == QUANTSCALEPERTOKENFP8_OP:
+        return op
+    # count_non_zero_* are nonstick reductions, but deeptools names the opfunc
+    # without the suffix (SuperDSC-Bundle spec: "count_non_zero_round_up").
+    if op in COUNT_NON_ZERO_OPS:
         return op
     if (
         is_reduction
