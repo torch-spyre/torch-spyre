@@ -12,12 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Split-execution trace tests (issue #2889).
-
-Every test runs in a child process with the profiler and hazard tracker
-environment variables configured at process startup. The parent pytest process
-never opens the device directly.
-"""
+"""Split-execution trace tests (issue #2889)"""
 
 import json
 import math
