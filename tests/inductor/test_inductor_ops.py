@@ -1343,6 +1343,19 @@ def _masking_ops_params(dtype):
     }
 
 
+def _sparse_randn(shape, dtype=torch.float16, zero_col=None, dim=0):
+    """Random tensor with ~half zeros; optionally an all-zero slice along ``dim``.
+
+    Built with ``torch.where`` so the cached input is never mutated.
+    """
+    base = cached_randn(shape, differentiation="sparse", dtype=dtype)
+    out = torch.where(base > 0, base, torch.zeros_like(base))
+    if zero_col is not None:
+        out = out.clone()
+        out.select(-1 if dim == 0 else 0, zero_col).zero_()
+    return out
+
+
 class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
     torch.manual_seed(0xAFFE)  # seeds cached_randn/cached_xavier calls in PARAMS below
 
@@ -2287,6 +2300,43 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "k22_rows384_two_cores": (384, 22),
                 "k17_rows256_one_core": (256, 17),
                 "k22_rows602_padded_tiles": (602, 22),
+            },
+        },
+        ("test_count_non_zero_round_up", "test_count_non_zero_round_up_cpu"): {
+            "param_sets": {
+                "2d_dim0_roundup1": (_sparse_randn((64, 256)), 1, 0),
+                "2d_dim0_roundup4": (_sparse_randn((64, 256)), 4, 0),
+                "2d_dim0_roundup16_zero_col": (
+                    _sparse_randn((64, 256), zero_col=3),
+                    16,
+                    0,
+                ),
+                "3d_dim1_roundup8": (_sparse_randn((6, 71, 128)), 8, 1),
+                "fp32_tq_by_e_dim0": (
+                    _sparse_randn((128, 32), dtype=torch.float32, zero_col=5),
+                    4,
+                    0,
+                ),
+                "fp16_max_reduced_1023": (_sparse_randn((1023, 64)), 1024, 0),
+            },
+        },
+        ("test_count_non_zero_div_ceil", "test_count_non_zero_div_ceil_cpu"): {
+            "param_sets": {
+                "2d_dim0_divisor1": (_sparse_randn((64, 256)), 1, 0),
+                "2d_dim0_divisor4": (_sparse_randn((64, 256)), 4, 0),
+                "2d_dim0_divisor16_zero_col": (
+                    _sparse_randn((64, 256), zero_col=3),
+                    16,
+                    0,
+                ),
+                "3d_dim1_divisor8": (_sparse_randn((6, 71, 128)), 8, 1),
+                # score[Tq, E] -> nc[1, E]; a zero count gives 1.
+                "fp32_tq_by_e_dim0": (
+                    _sparse_randn((128, 32), dtype=torch.float32, zero_col=5),
+                    4,
+                    0,
+                ),
+                "fp16_max_reduced_1023": (_sparse_randn((1023, 64)), 1024, 0),
             },
         },
         ("test_topk", "test_topk_cpu"): {
@@ -11840,6 +11890,52 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                         f"{op_name}/{case_name}: "
                         f"{exc_info.type.__name__}: {exc_info.value!r}"
                     )
+
+    def test_count_non_zero_round_up_cpu(self, x, roundup: int, dim: int):
+        # Custom op with no aten counterpart, so there is no eager path.
+        self.compare_with_cpu(
+            lambda x: torch.ops.spyre.count_non_zero_round_up(x, roundup, dim),
+            x,
+            run_eager=False,
+        )
+
+    def test_count_non_zero_div_ceil_cpu(self, x, divisor: int, dim: int):
+        self.compare_with_cpu(
+            lambda x: torch.ops.spyre.count_non_zero_div_ceil(x, divisor, dim),
+            x,
+            run_eager=False,
+        )
+
+    @expects_raise
+    def test_count_non_zero_non_power_of_two_rejected(self):
+        x = _sparse_randn((64, 256))
+        with pytest.raises(Exception, match="must be a power of two"):
+            _compile_and_run(
+                lambda x: torch.ops.spyre.count_non_zero_round_up(x, 3, 0),
+                [x],
+                "spyre",
+            )
+
+    @expects_raise
+    def test_count_non_zero_fp16_reduced_dim_too_long_rejected(self):
+        # fp16 can reduce at most 1023 elements (spec limit).
+        x = _sparse_randn((1024, 64))
+        with pytest.raises(Exception, match="at most 1023 elements"):
+            _compile_and_run(
+                lambda x: torch.ops.spyre.count_non_zero_div_ceil(x, 4, 0),
+                [x],
+                "spyre",
+            )
+
+    @expects_raise
+    def test_count_non_zero_fp16_constant_too_large_rejected(self):
+        x = _sparse_randn((64, 256))
+        with pytest.raises(Exception, match="exceeds 1024"):
+            _compile_and_run(
+                lambda x: torch.ops.spyre.count_non_zero_round_up(x, 2048, 0),
+                [x],
+                "spyre",
+            )
 
     def test_topk_cpu(self, x, k: int, dim: int):
         # torch.topk returns (values, indices); only compare values since

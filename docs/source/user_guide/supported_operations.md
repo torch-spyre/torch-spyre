@@ -103,6 +103,7 @@ host. `torch.fft.*` itself is not supported on the device (it is complex).
 | `torch.max` | Y | Y | Spyre | `max.dim` via custom decomposition; int64 falls back to CPU |
 | `torch.min` | | Y | Spyre | `min.dim` via custom decomposition; eager `aten::min.dim_min` is not yet supported; int64 falls back to CPU |
 | `torch.topk` | | Y | Spyre | Custom decomposition + custom ops (`spyre::topkvalue`, `spyre::topkindex`) |
+| `spyre::count_non_zero_round_up`, `spyre::count_non_zero_div_ceil` | | Y | Spyre | Custom ops with no aten counterpart. Count the non-zeros along `dim` (kept with size 1), then round up to a multiple of `roundup`, or divide by `divisor` and round up. The constant must be a power of two. fp16 or fp32. In fp16 at most 1023 elements can be reduced and the constant is at most 1024. The reduction dim cannot be in the stick |
 | `torch.linalg.vector_norm` | | Y | Spyre | Compiled only; eager misroutes the `ord` argument |
 | `torch.linalg.matrix_norm` | | Y | Spyre | Compiled only; eager misroutes the `ord` argument |
 | `torch.linalg.norm` | | Y | Spyre | Compiled only; eager misroutes the `ord` argument |
