@@ -30,6 +30,7 @@ from torch_spyre._C import DataFormats, ElementArrangement
 from torch_spyre._inductor.codegen.opspec_utils import per_core_extent
 from torch_spyre._inductor.codegen.superdsc import parse_op_spec
 from torch_spyre._inductor.constants import (
+    ABSMAX_OP,
     BATCH_MATMUL_FP8_OP,
     BATCH_MATMUL_OP,
     K_FAST_REDUCTION_OPS,
@@ -722,6 +723,8 @@ def test_planner_and_sdsc_use_the_same_mapping(
                 dim: extent for dim, (extent, _) in op_spec.iteration_space.items()
             },
         )
+        writes = SimpleNamespace(writes=[SimpleNamespace(index=dims[0] + dims[1])])
+        monkeypatch.setattr(pass_utils_module, "op_read_writes", lambda _: writes)
         ownership = pass_utils_module.make_iteration_space_ownership(
             FakeComputedBuffer(op), splits
         )
@@ -831,12 +834,14 @@ def test_split_reduction_gets_one_core_order_in_planner_and_codegen(
         else:
             assert codegen == [(c % 2, c // 2 % 2, c // 4) for c in range(32)]
 
-        # The planner's loops come from Inductor, which lists the reduction loop
-        # last.
+        # The planner sees Inductor's loops, without alignment's restored loop.
         planner_space = {batch: 2, stick: 128, reduction: 4096}
         monkeypatch.setattr(
             pass_utils_module, "iteration_space_from_op", lambda _: planner_space
         )
+        write_index = batch + 2 * stick
+        writes = SimpleNamespace(writes=[SimpleNamespace(index=write_index)])
+        monkeypatch.setattr(pass_utils_module, "op_read_writes", lambda _: writes)
         splits = {batch: 2, stick: 2, reduction: 8}
         ownership = pass_utils_module.make_iteration_space_ownership(
             FakeComputedBuffer(), splits
@@ -847,7 +852,7 @@ def test_split_reduction_gets_one_core_order_in_planner_and_codegen(
         # A per-core view with no committed ownership derives the same order.
         prep = _view_prep(
             iter_space=planner_space,
-            write_index=batch,
+            write_index=write_index,
             dep_coeff={batch: 1, stick: 2, reduction: 0},
             dep_device_coordinates=(batch, stick),
             device_size=[2, 4],
@@ -855,11 +860,60 @@ def test_split_reduction_gets_one_core_order_in_planner_and_codegen(
             device_stride_to_dim={1: 0, 2: 1},
             k_fast=pass_utils_module._is_k_fast_op(FakeComputedBuffer()),
         )
-    view = partial(pass_utils_module._per_core_view_from_prep, prep, splits)
-    derived, partial_sums, representable = view({reduction: 8})
-    committed, _, _ = view({reduction: 8}, ownership=ownership)
-    assert representable and partial_sums
-    assert dict(derived.core_to_slot) == dict(committed.core_to_slot)
+        view = partial(pass_utils_module._per_core_view_from_prep, prep, splits)
+        derived, partial_sums, representable = view({reduction: 8})
+        committed, _, _ = view({reduction: 8}, ownership=ownership)
+        assert representable and partial_sums
+        assert dict(derived.core_to_slot) == dict(committed.core_to_slot)
+
+
+@pytest.mark.parametrize("split_outer", [False, True])
+def test_two_loop_reduction_gets_one_core_order_in_planner_and_codegen(
+    monkeypatch, split_outer
+):
+    """``torch.any(x, dim=(0, 1))`` is one absmax with two reduction loops.
+
+    Whichever of them is split, the planner and codegen put its slices on
+    adjacent cores.
+    """
+
+    class FakeReduction:
+        reduction_type = ABSMAX_OP
+
+    class FakeComputedBuffer:
+        data = FakeReduction()
+
+    stick, outer, inner = sympy.symbols("stick outer inner")
+    sizes = {stick: 128, outer: 4, inner: 4096}
+    splits = {stick: 2, outer: 4 if split_outer else 1, inner: 1 if split_outer else 16}
+    input_coordinates = [outer, inner, sympy.floor(stick / 64), sympy.Mod(stick, 64)]
+    output_coordinates = [sympy.floor(stick / 64), sympy.Mod(stick, 64)]
+    args = [
+        TensorArg(
+            True, 0, DataFormats.SEN169_FP16, [4, 4096, 2, 64], input_coordinates, {}
+        ),
+        TensorArg(False, 1, DataFormats.SEN169_FP16, [2, 64], output_coordinates, {}),
+    ]
+    space = {dim: (size, splits[dim]) for dim, size in sizes.items()}
+    op_spec = OpSpec(ABSMAX_OP, True, space, args, {})
+    monkeypatch.setattr(pass_utils_module, "Reduction", FakeReduction)
+    monkeypatch.setattr(pass_utils_module, "ComputedBuffer", FakeComputedBuffer)
+    monkeypatch.setattr(pass_utils_module, "iteration_space_from_op", lambda _: sizes)
+    writes = SimpleNamespace(writes=[SimpleNamespace(index=stick)])
+    monkeypatch.setattr(pass_utils_module, "op_read_writes", lambda _: writes)
+    with pass_utils_module.config.patch(core_id_k_fast_emission=True):
+        spyre_kernel_module._finalize_core_mapping(op_spec)
+        ownership = pass_utils_module.make_iteration_space_ownership(
+            FakeComputedBuffer(), splits
+        )
+    dims = tuple(sizes)
+    num_cores = math.prod(splits.values())
+    codegen = _mapping_coordinates(op_spec.core_id_to_work_slice, dims, num_cores)
+    planned = _mapping_coordinates(ownership.core_id_to_work_slice, dims, num_cores)
+    assert planned == codegen
+    split_loop = dims.index(outer if split_outer else inner)
+    count = splits[dims[split_loop]]
+    assert [coords[split_loop] for coords in codegen[:count]] == list(range(count))
 
 
 def test_matmul_reduction_dim_is_found_by_identity():

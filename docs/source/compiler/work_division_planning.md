@@ -571,6 +571,10 @@ k-fast was also a planner. The permutation runs whenever any planner
 picks a K-split. It takes K as the matmul's last loop. Alignment can add
 range-1 loops after K, for example for a batch-1 matmul in a `for_each_tile`
 body. `simplify_op_spec` moves these batch loops to the front, so K stays last.
+Split plain reductions (`K_FAST_REDUCTION_OPS`: sum, mean, max, min, prod,
+exx2, absmax and quantscalepertokenfp8) get the same order. For them, codegen
+takes the one split loop that the output does not index, the rule the planner
+uses for every K-split.
 
 :::{figure} ../_static/images/work-division/core-id-k-mapping.svg
 :alt: Default core order places the two K slices of one output tile four cores apart; contiguous_dim on K places them on adjacent cores.

@@ -747,9 +747,9 @@ Environment Variables
        boolean is part of the kernel cache key. See
        :doc:`/compiler/working_set_reduction` for Python configuration.
    * - ``SPYRE_CORE_ID_K_FAST_EMISSION``
-     - Permute physical core IDs at SDSC emission so K-collaborator cores
-       sit on adjacent ring positions, reducing PSUM chain hops (default
-       ``1``)
+     - Permute physical core IDs at SDSC emission so the cores that share one
+       split matmul K or split plain reduction sit on adjacent ring positions,
+       reducing PSUM chain hops (default ``1``)
    * - ``BUNDLE_SYMBOLIC_ARGS``
      - Emit LPDDR5 tensor addresses as runtime symbols rather than baked
        integers (default ``1``)

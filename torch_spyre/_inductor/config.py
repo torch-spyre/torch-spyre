@@ -422,10 +422,11 @@ enable_reduction_tiling: bool = (
     os.environ.get("SPYRE_INDUCTOR_ENABLE_REDUCTION_TILING", "1") == "1"
 )
 
-# For K-split matmuls, permute physical core IDs so the cores collaborating on a
-# K reduction land on adjacent ring positions, cutting PSUM chain hops from m*n
-# to 1. The split itself is chosen by the cost-model planner; this only reorders
-# cores at SDSC emission. Set SPYRE_CORE_ID_K_FAST_EMISSION=0 to disable.
+# For K-split matmuls and split plain reductions (K_FAST_REDUCTION_OPS), permute
+# physical core IDs so the cores collaborating on one reduction land on adjacent
+# ring positions, cutting PSUM chain hops from m*n to 1. The split itself is
+# chosen by the planner; this only reorders cores. Set
+# SPYRE_CORE_ID_K_FAST_EMISSION=0 to disable.
 core_id_k_fast_emission: bool = (
     os.environ.get("SPYRE_CORE_ID_K_FAST_EMISSION", "1") == "1"
 )

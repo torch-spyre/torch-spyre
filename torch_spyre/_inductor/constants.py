@@ -312,7 +312,8 @@ SINGLE_INPUT_REDUCTION_OPS = frozenset(
 
 # Plain reductions that also get the K-fast core order: DeepTools adds the
 # partial results of a split reduction loop in slice order, core to core along
-# the SFP ring, so the slices of one output go on neighbouring cores.
+# the SFP ring, so the slices of one output go on neighbouring cores. Topk and
+# keep_by_index chain over k instead, and pools never split their reduction loop.
 K_FAST_REDUCTION_OPS = frozenset(
     {"sum", "mean", "max", "min", "prod", "exx2", ABSMAX_OP, QUANTSCALEPERTOKENFP8_OP}
 )
