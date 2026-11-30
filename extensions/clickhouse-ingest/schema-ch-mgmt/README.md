@@ -8,9 +8,10 @@ separate database from `spyre_v2`, so it has its own directory and is never appl
 |---|---|
 | `10-login-requests.sql` | `login_requests`: one row per login, latest `version` wins (read with `FINAL`) |
 | `20-login-events.sql` | `login_events`: append-only lifecycle log |
+| `30-login-catalog.sql` | `login_catalog`: owner, consumers and rotation date of any login (service logins included), latest `version` wins (read with `FINAL`) |
 | `roles/chlogins-roles.sql` | `dashboard_chlogins_writer` (SELECT, INSERT) and `dashboard_chlogins_reader` (SELECT); run by the admin, not by the applier |
 
-No password or digest is stored in either table.
+No password or digest is stored in any table.
 
 `version` has no default: the writer must supply a strictly increasing value per login (two rows
 with the same `version` leave the winner undefined, and clock skew can make an older state win).

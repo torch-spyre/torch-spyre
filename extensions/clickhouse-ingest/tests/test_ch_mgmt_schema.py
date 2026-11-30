@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""ch_mgmt: the login registry (latest row wins) and its append-only event log."""
+"""ch_mgmt: the login registry (latest row wins), its append-only event log and the owner/consumers catalogue."""
 
 import json
 import regex as re
@@ -70,13 +70,13 @@ def _insert(s, table, row):
 
 
 def test_ch_mgmt_is_separate_from_spyre_v2_schema():
-    assert set(_tables()) == {"login_requests", "login_events"}
+    assert set(_tables()) == {"login_requests", "login_events", "login_catalog"}
     v2 = {
         o.name
         for path, text in SchemaApplier.selected_files(SCHEMA_DIR)
         for o in SchemaApplier.objects(path, text)
     }
-    assert not v2 & {"login_requests", "login_events"}
+    assert not v2 & {"login_requests", "login_events", "login_catalog"}
     assert not {p.name for p in CH_MGMT_DIR.glob("*.sql")} & {
         p.name for p in SCHEMA_DIR.glob("*.sql")
     }
@@ -88,6 +88,10 @@ REQUEST_COLUMNS = {
     "last_rotated_at", "old_password_valid_until", "created_at", "updated_by",
 }  # fmt: skip
 EVENT_COLUMNS = {"event_id", "ts", "login", "actor", "action", "detail", "reason"}
+CATALOG_COLUMNS = {
+    "login", "version", "owner", "criticality", "consumers", "rotation_due",
+    "notes", "updated_by",
+}  # fmt: skip
 
 
 def test_the_columns_are_exactly_the_contract_so_no_secret_can_be_added(chdb_session):
@@ -97,7 +101,11 @@ def test_the_columns_are_exactly_the_contract_so_no_secret_can_be_added(chdb_ses
         "SELECT table, name FROM system.columns WHERE database = currentDatabase()",
     ):
         got.setdefault(c["table"], set()).add(c["name"])
-    assert got == {"login_requests": REQUEST_COLUMNS, "login_events": EVENT_COLUMNS}
+    assert got == {
+        "login_requests": REQUEST_COLUMNS,
+        "login_events": EVENT_COLUMNS,
+        "login_catalog": CATALOG_COLUMNS,
+    }
 
 
 def test_engines_and_sort_keys(chdb_session):
@@ -115,6 +123,9 @@ def test_engines_and_sort_keys(chdb_session):
     assert req["sorting_key"] == "login"
     assert ev["engine"] == "MergeTree"
     assert ev["sorting_key"] == "login, ts"
+    cat = got["login_catalog"]
+    assert "ReplacingMergeTree(version)" in cat["engine_full"]
+    assert cat["sorting_key"] == "login"
 
 
 def _grants():
@@ -132,7 +143,7 @@ def _grants():
 
 def test_roles_file_is_not_applied_and_grants_exactly_the_contract():
     assert "chlogins-roles.sql" not in {p.name for p in CH_MGMT_DIR.glob("*.sql")}
-    tables = ("ch_mgmt.login_requests", "ch_mgmt.login_events")
+    tables = ("ch_mgmt.login_requests", "ch_mgmt.login_events", "ch_mgmt.login_catalog")
     want = {
         ("dashboard_chlogins_writer", p, t)
         for p in ("SELECT", "INSERT")
@@ -186,3 +197,56 @@ def test_an_event_needs_only_login_actor_and_action(chdb_session):
         "SELECT detail, reason, event_id != toUUIDOrZero('') AS has_id FROM login_events",
     )
     assert got == [{"detail": "", "reason": "", "has_id": 1}]
+
+
+def _catalog(**over):
+    row = {
+        "login": "svc_example",
+        "version": "2026-11-30 10:00:00.000",
+        "updated_by": "owner@example.com",
+    }
+    return {**row, **over}
+
+
+def test_a_catalogue_row_needs_only_a_login_and_defaults_to_unset(chdb_session):
+    s = chdb_session
+    _insert(s, "login_catalog", _catalog())
+    got = _rows(
+        s,
+        "SELECT owner, criticality, consumers, rotation_due IS NULL AS no_due, notes "
+        "FROM login_catalog FINAL",
+    )
+    assert got == [
+        {
+            "owner": "",
+            "criticality": "unset",
+            "consumers": "[]",
+            "no_due": 1,
+            "notes": "",
+        }
+    ]
+
+
+def test_the_latest_catalogue_version_wins_and_a_date_round_trips(chdb_session):
+    s = chdb_session
+    _insert(
+        s,
+        "login_catalog",
+        _catalog(
+            version="2026-11-30 11:00:00.000", owner="bob", rotation_due="2027-01-15"
+        ),
+    )
+    _insert(s, "login_catalog", _catalog(owner="owner@example.com"))
+    got = _rows(
+        s, "SELECT owner, toString(rotation_due) AS due FROM login_catalog FINAL"
+    )
+    assert got == [{"owner": "bob", "due": "2027-01-15"}]
+
+
+def test_criticality_accepts_exactly_the_contract_values(chdb_session):
+    s = chdb_session
+    for n, level in enumerate(("unset", "low", "medium", "high", "critical")):
+        _insert(s, "login_catalog", _catalog(login=f"svc_{n}", criticality=level))
+    for bad in ("", "urgent", "HIGH"):
+        with pytest.raises(Exception, match="VIOLATED_CONSTRAINT|violated"):
+            _insert(s, "login_catalog", _catalog(login="svc_bad", criticality=bad))

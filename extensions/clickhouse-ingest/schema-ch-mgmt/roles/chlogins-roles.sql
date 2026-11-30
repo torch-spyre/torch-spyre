@@ -8,8 +8,10 @@ CREATE ROLE IF NOT EXISTS dashboard_chlogins_reader;
 
 GRANT SELECT, INSERT ON ch_mgmt.login_requests TO dashboard_chlogins_writer;
 GRANT SELECT, INSERT ON ch_mgmt.login_events TO dashboard_chlogins_writer;
+GRANT SELECT, INSERT ON ch_mgmt.login_catalog TO dashboard_chlogins_writer;
 GRANT SELECT ON ch_mgmt.login_requests TO dashboard_chlogins_reader;
 GRANT SELECT ON ch_mgmt.login_events TO dashboard_chlogins_reader;
+GRANT SELECT ON ch_mgmt.login_catalog TO dashboard_chlogins_reader;
 
 -- GRANT dashboard_chlogins_writer TO <dashboard write login>;
 -- GRANT dashboard_chlogins_reader TO <dashboard read login>;
