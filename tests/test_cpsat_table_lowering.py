@@ -1120,10 +1120,10 @@ def test_a_literal_times_a_sum_is_a_gate():
 def test_a_product_takes_its_switch_or_its_table_by_entries():
     """A factor with a repeated value times a short list keeps its table, 6 entries
     against 7; the step-by-step graph's product is a switch on split_b's two rows,
-    its 0/1 variable its own cases, 3 against 6, with
-    split_a**0.5 for its split_a**-2, which divides and makes it one table. A factor
-    of one value scales the rest, with no lookup. Under a log or a power a product is
-    read as its table, and no switch is built."""
+    its 0/1 variable its own cases, 3 against 6, with split_a**0.5 for its
+    split_a**-2, which divides and makes it one table. A factor of one value scales
+    the rest, with no lookup. Under a log or a power a product is read as its table,
+    and no switch is built."""
     case = Case()
     case.add_input("a", a=[1.0, 1.0, 2.0])
     case.add_input("b", b=[3.0, 5.0])

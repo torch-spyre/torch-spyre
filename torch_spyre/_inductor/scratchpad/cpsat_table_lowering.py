@@ -31,18 +31,18 @@ A sum stays linear, so no table crosses two of its terms. A product of several
 operands is gated by one that reads a boolean literal only and is 0 at one of its
 values: its rest is the product with the literal at the other, so no table reads the
 literal, and it is a switch on the literal whose values are 0 and 1. A relayout
-charge is gated by its literal too. Any other product that
-divides is one table, divided once. Any other product is a switch on one of its
-operands where that has fewer entries than its one table, so no table crosses that
-factor and the rest. Any other node is a table, and a parent that reads a sum or a
-switch as a list reads the node's table, which the printer makes from the node's
-operands' tables (TableLowering.table). A table is over the node's inputs or
-over its operands' positions, each ranked to its distinct values, whichever has
-fewer entries (rule 3), the other where that one's list is not finite, and is
-refused when neither fits the cap. Its list is the numpy core's function of its
-sympy class (``cost_expr_numpy.py``, which the CP-SAT printer evaluates its
-candidates with) applied to its operands' tables; a class the core has no function
-for is refused. Nothing imports the module yet.
+charge is gated by its literal too. Any other product that divides is one table,
+divided once. Any other product is a switch on one of its operands where that has
+fewer entries than its one table, so no table crosses that factor and the rest. Any
+other node is a table, and a parent that reads a sum or a switch as a list reads the
+node's table, which the printer makes from the node's operands' tables
+(TableLowering.table). A table is over the node's inputs or over its operands'
+positions, each ranked to its distinct values, whichever has fewer entries (rule 3),
+the other where that one's list is not finite, and is refused when neither fits the
+cap. Its list is the numpy core's function of its sympy class
+(``cost_expr_numpy.py``, which the CP-SAT printer evaluates its candidates with)
+applied to its operands' tables; a class the core has no function for is refused.
+Nothing imports the module yet.
 """
 
 from __future__ import annotations
@@ -813,8 +813,9 @@ class TableLowering(Printer):
 def _sum(operands: Sequence[AbstractRealization]) -> SumRealization:
     """operands added, kept linear. Terms with one sum_key are joined into one: lists
     on one position, constants among them, added in float, one lookup and one
-    rounding; switches on one factor, gates among them, one over their rests' sum. Any other operand, as sqrt(2) * (a + b) is (sympy
-    distributes only a number), stays one term."""
+    rounding; switches on one factor, gates among them, one over their rests' sum.
+    Any other operand, as sqrt(2) * (a + b) is (sympy distributes only a number),
+    stays one term."""
     groups: dict[Hashable, list[AbstractRealization]] = {}
     for operand in operands:
         groups.setdefault(operand.sum_key(), []).append(operand)
