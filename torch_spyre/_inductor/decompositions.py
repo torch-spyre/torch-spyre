@@ -2001,7 +2001,6 @@ def spyre_sort(
         # sort integers as fp32 and cast the values back.
         input = input.to(torch.float32)
     key = input if descending else -input
-    # spyre_topk pads an unsplittable n and rejects an fp16 dim over 512.
     values, indices = spyre_topk(key, n, dim=dim, largest=True, sorted=True)
     if not descending:
         values = -values
