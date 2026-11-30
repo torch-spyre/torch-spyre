@@ -1903,7 +1903,6 @@ def _histc_bin_index(x, lo, hi, width_den, bins, repair_division=False):
 # The count compares every element with every bin, and its time grows with that
 # table: N x bins (rounded up to a full stick) x the element size. Above 16 MB
 # the CPU round trip is faster (measured at 32 cores), so histc counts there.
-# TODO: count in chunks, so large inputs stay on the device.
 _HISTC_DEVICE_TABLE_MAX_BYTES = 16 * 2**20
 
 
@@ -1940,8 +1939,6 @@ def spyre_histc(
     # An fp16 input is compared and counted as fp16 (the index maths stays in
     # fp32). Device fp16 holds whole numbers exactly only up to 1024, hence the
     # two limits.
-    # TODO: count in fp32, with no element limit. #5553, which blocked it, is
-    # fixed; a long fp16 input with min == max then fails to compile on 32 cores.
     idx_dtype = torch.float16 if input.dtype == torch.float16 else torch.float32
     if idx_dtype == torch.float16:
         if bins > 1024:
