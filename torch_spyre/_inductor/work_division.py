@@ -470,7 +470,7 @@ def get_per_core_span(
     device extent: a dim padded from 20 to 64 spans 64 slices, not 20.
     """
     return max(
-        _coordinate_span(td, splits, it_space_orig, symbol_meta),
+        _coordinate_span(td, splits, it_space_orig),
         _restickify_sweep_span(td),
     )
 
@@ -493,7 +493,6 @@ def _coordinate_span(
     td: TensorDep,
     splits: dict[Symbol, int],
     it_space_orig: dict[Symbol, Expr],
-    symbol_meta: SymbolMeta,
 ) -> int:
     """Per-core span of the dims ``td``'s coordinates index (see get_per_core_span)."""
     device_size = td.layout.device_layout.device_size
@@ -1057,7 +1056,7 @@ def work_division_context_for_op(
     )
     constraint_result = collect_work_division_constraints(constraint_ctx)
     span_min_splits = (
-        _compute_span_floors(constraint_ctx, constraint_result, symbol_meta)
+        _compute_span_floors(constraint_ctx, constraint_result)
         if _has_span_floors(op)
         else {}
     )
@@ -1991,7 +1990,6 @@ def _commit_user_splits(op: ComputedBuffer, splits: dict[Symbol, int]) -> None:
 def _compute_span_floors(
     ctx: WorkDivConstraintContext,
     constraints: ConstraintResult,
-    symbol_meta: SymbolMeta,
 ) -> dict[Symbol, int]:
     """Hard minimum splits for MAX_SPAN_BYTES in the frame ``ctx`` describes.
 
@@ -2051,7 +2049,7 @@ def _compute_span_floors(
             f"span floors {ctx.op.get_name()}: cores={math.prod(min_splits.values())}, "
             f"iteration_space={ctx.it_space}, "
             f"it_space_adjusted={ctx.it_space_adjusted}, "
-            f"symbol_meta={symbol_meta}, min_splits={min_splits}"
+            f"min_splits={min_splits}"
         )
     return min_splits
 
@@ -2143,9 +2141,7 @@ def work_distribution_pass(
     # Also checks the floors against the constraints.
     committed_splits = {
         s: v
-        for s, v in _compute_span_floors(
-            constraint_ctx, constraint_result, symbol_meta
-        ).items()
+        for s, v in _compute_span_floors(constraint_ctx, constraint_result).items()
         if v > 1
     }
 
