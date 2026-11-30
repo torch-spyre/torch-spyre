@@ -46,6 +46,7 @@ from .constants import (
     CONV_OPS,
     DEPTHWISE_CONV_REDUCTION_OPS,
     IDENTITY_OP,
+    K_FAST_REDUCTION_OPS,
     MATMUL_REDUCTION_OPS,
     POOL_OPS,
     RESTICKIFY_OP,
@@ -2592,13 +2593,14 @@ def _finalize_core_mapping(
 ) -> None:
     """Assign physical cores from an OpSpec's final aligned dimensions."""
 
-    contiguous_dim = (
-        next(reversed(op_spec.iteration_space))
-        if op_spec.iteration_space
-        and op_spec.op in MATMUL_REDUCTION_OPS
-        and _spyre_config.core_id_k_fast_emission
-        else None
-    )
+    contiguous_dim = None
+    if op_spec.iteration_space and _spyre_config.core_id_k_fast_emission:
+        if op_spec.op in MATMUL_REDUCTION_OPS:
+            contiguous_dim = next(reversed(op_spec.iteration_space))
+        elif op_spec.op in K_FAST_REDUCTION_OPS:
+            # Alignment can add range-1 loops after the reduction loop, so find
+            # it by role: the input indexes it and the output does not.
+            contiguous_dim = matmul_reduction_dim(op_spec.iteration_space, op_spec.args)
     op_spec.core_id_to_work_slice = derive_operation_mapping(
         op_spec.iteration_space,
         [arg.work_division for arg in op_spec.args] if use_tensor_constraints else (),

@@ -80,6 +80,7 @@ from .core_mapping import (
 from .constants import (
     ELIDED_COPY_BACK_ATTR,
     INDEX_MASKING_OPS,
+    K_FAST_REDUCTION_OPS,
     MATMUL_REDUCTION_OPS,
     REDUCTIONS_NON_STICK_DIM_ONLY,
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
@@ -2720,16 +2721,7 @@ def make_iteration_space_ownership(
     iter_space = iteration_space_from_op(op)
     work_slices = {sym: int(splits.get(sym, 1)) for sym in iter_space}
     dim_splits = tuple(work_slices.values())
-    contiguous_dim = (
-        len(dim_splits) - 1
-        if (
-            isinstance(op, ComputedBuffer)
-            and isinstance(op.data, Reduction)
-            and op.data.reduction_type in MATMUL_REDUCTION_OPS
-            and config.core_id_k_fast_emission
-        )
-        else None
-    )
+    contiguous_dim = len(dim_splits) - 1 if _is_k_fast_op(op) else None
     # Keep the selected mapping with its splits through LX planning. Physical
     # views preserve this core order after the legacy scheduler transport keeps
     # only the operation's split counts.
@@ -4624,6 +4616,20 @@ def _is_matmul_op(op: Operation) -> bool:
     )
 
 
+def _is_k_fast_op(op: Operation) -> bool:
+    """Whether the split reduction loop of ``op`` varies fastest over core ids.
+
+    ``iteration_space_from_op`` lists the reduction loops last, so for these ops
+    the last loop is the reduction loop.
+    """
+    return (
+        config.core_id_k_fast_emission
+        and isinstance(op, ComputedBuffer)
+        and isinstance(op.data, Reduction)
+        and op.data.reduction_type in MATMUL_REDUCTION_OPS | K_FAST_REDUCTION_OPS
+    )
+
+
 def is_topk(op: Operation) -> bool:
     """Return True iff ``op`` is a ``ComputedBuffer`` computing a topk reduction."""
     return (
@@ -4697,7 +4703,7 @@ class _ViewPrep:
     num_stick_dim: Optional[int]
     num_stick: int
     num_stick_stride: int
-    is_matmul: bool
+    k_fast: bool
     # Finished views of this ``(op, dep, buf_name)``, keyed by candidate (see
     # ``_per_core_view_from_prep``). Every prep gets its own dict.
     view_cache: dict = field(default_factory=dict, compare=False, repr=False)
@@ -4783,7 +4789,7 @@ def _prepare_per_core_view(
         num_stick_dim=num_stick_dim,
         num_stick=num_stick,
         num_stick_stride=num_stick_stride,
-        is_matmul=_is_matmul_op(op),
+        k_fast=_is_k_fast_op(op),
     )
 
 
@@ -4888,11 +4894,7 @@ def _per_core_view_from_prep_uncached(
             return core_to_slot
         iter_symbols = tuple(iter_space)
         dim_splits = tuple(int(per_sym[sym]) for sym in iter_symbols)
-        contiguous_dim = (
-            len(dim_splits) - 1
-            if prep.is_matmul and config.core_id_k_fast_emission
-            else None
-        )
+        contiguous_dim = len(dim_splits) - 1 if prep.k_fast else None
         if ownership is not None:
             if set(ownership.work_slices) != set(iter_symbols) or set(
                 ownership.core_id_to_work_slice

@@ -126,7 +126,7 @@ _view_prep = partial(
     num_stick_dim=None,
     num_stick=0,
     num_stick_stride=0,
-    is_matmul=False,
+    k_fast=False,
 )
 
 
@@ -738,7 +738,7 @@ def test_planner_and_sdsc_use_the_same_mapping(
             device_size=[2, 4],
             stride_map=[1, 2],
             device_stride_to_dim={1: 0, 2: 1},
-            is_matmul=pass_utils_module._is_matmul_op(FakeComputedBuffer(op)),
+            k_fast=pass_utils_module._is_k_fast_op(FakeComputedBuffer(op)),
         )
         planner_view, partial, representable = (
             pass_utils_module._per_core_view_from_prep(
@@ -766,6 +766,98 @@ def test_planner_and_sdsc_use_the_same_mapping(
         if dim_splits[:2] == (1, 1):
             assert planner_view.work_slice_dims == ()
             assert not planner_view.same_partition(PerCoreView((), (), num_cores=1))
+
+
+def _sum_op_spec(restored_loop: bool) -> OpSpec:
+    """Codegen's x.sum(dim=1) of a (2, 4096, 128) x, split 2 x 2 x 8 on 32 cores.
+
+    With ``restored_loop``, alignment has added a range-1 loop that every tensor
+    indexes after the reduction loop, so the reduction loop is not the last loop.
+    """
+    names = "batch stick reduction restored"
+    batch, stick, reduction, restored = sympy.symbols(names)
+    head = [restored] if restored_loop else []
+    size = [1] if restored_loop else []
+    args = [
+        TensorArg(
+            True,
+            0,
+            DataFormats.SEN169_FP16,
+            size + [2, 2, 4096, 64],
+            head + [batch, sympy.floor(stick / 64), reduction, sympy.Mod(stick, 64)],
+            {"hbm": 0},
+        ),
+        TensorArg(
+            False,
+            1,
+            DataFormats.SEN169_FP16,
+            size + [2, 2, 64],
+            head + [batch, sympy.floor(stick / 64), sympy.Mod(stick, 64)],
+            {"hbm": 0x400000000},
+        ),
+    ]
+    space = {batch: (2, 2), stick: (128, 2), reduction: (4096, 8)}
+    if restored_loop:
+        space[restored] = (1, 1)
+    return OpSpec("sum", True, space, args, {})
+
+
+@pytest.mark.parametrize("restored_loop", [False, True])
+@pytest.mark.parametrize("k_fast", [False, True])
+def test_split_sum_gets_one_core_order_in_planner_and_codegen(
+    monkeypatch, k_fast, restored_loop
+):
+    """K-fast puts the 8 reduction slices of each output slice on adjacent cores."""
+
+    class FakeReduction:
+        reduction_type = "sum"
+
+    class FakeComputedBuffer:
+        data = FakeReduction()
+
+    monkeypatch.setattr(pass_utils_module, "Reduction", FakeReduction)
+    monkeypatch.setattr(pass_utils_module, "ComputedBuffer", FakeComputedBuffer)
+    # spyre_kernel's _spyre_config is the same module, so one patch covers both.
+    with pass_utils_module.config.patch(core_id_k_fast_emission=k_fast):
+        op_spec = _sum_op_spec(restored_loop)
+        dims = tuple(op_spec.iteration_space)[:3]
+        batch, stick, reduction = dims
+        spyre_kernel_module._finalize_core_mapping(op_spec)
+        codegen = _mapping_coordinates(op_spec.core_id_to_work_slice, dims, 32)
+        if k_fast:
+            assert codegen == [(c // 8 % 2, c // 16, c % 8) for c in range(32)]
+        else:
+            assert codegen == [(c % 2, c // 2 % 2, c // 4) for c in range(32)]
+
+        # The planner's loops come from Inductor, which lists the reduction loop
+        # last.
+        planner_space = {batch: 2, stick: 128, reduction: 4096}
+        monkeypatch.setattr(
+            pass_utils_module, "iteration_space_from_op", lambda _: planner_space
+        )
+        splits = {batch: 2, stick: 2, reduction: 8}
+        ownership = pass_utils_module.make_iteration_space_ownership(
+            FakeComputedBuffer(), splits
+        )
+        planned = _mapping_coordinates(ownership.core_id_to_work_slice, dims, 32)
+        assert planned == codegen
+
+        # A per-core view with no committed ownership derives the same order.
+        prep = _view_prep(
+            iter_space=planner_space,
+            write_index=batch,
+            dep_coeff={batch: 1, stick: 2, reduction: 0},
+            dep_device_coordinates=(batch, stick),
+            device_size=[2, 4],
+            stride_map=[1, 2],
+            device_stride_to_dim={1: 0, 2: 1},
+            k_fast=pass_utils_module._is_k_fast_op(FakeComputedBuffer()),
+        )
+    view = partial(pass_utils_module._per_core_view_from_prep, prep, splits)
+    derived, partial_sums, representable = view({reduction: 8})
+    committed, _, _ = view({reduction: 8}, ownership=ownership)
+    assert representable and partial_sums
+    assert dict(derived.core_to_slot) == dict(committed.core_to_slot)
 
 
 def test_matmul_reduction_dim_is_found_by_identity():
@@ -1061,7 +1153,7 @@ def test_fused_split_view_checks_complete_owned_tuple(feature_owned):
         device_size=sizes,
         stride_map=[0, 0, 1, 1] if feature_owned else [0, 0],
         device_stride_to_dim={1: 2} if feature_owned else {},
-        is_matmul=True,
+        k_fast=True,
         **kwargs,
     )
     ownership = TensorWorkDivision(splits, slots, num_cores=32)

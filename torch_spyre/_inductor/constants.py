@@ -40,6 +40,10 @@ MASK_BY_INDEX_OP = "maskbyindex"
 # keep_by_index / mask_by_index share layout, work-division and codegen rules.
 INDEX_MASKING_OPS = frozenset({KEEP_BY_INDEX_OP, MASK_BY_INDEX_OP})
 MATMUL_REDUCTION_OPS = frozenset({BATCH_MATMUL_OP, BATCH_MATMUL_FP8_OP})
+# Plain reductions that also get the K-fast core order: DeepTools adds the
+# partial results of a split reduction loop in slice order, core to core along
+# the SFP ring, so the slices of one output go on neighbouring cores.
+K_FAST_REDUCTION_OPS = frozenset({"sum"})
 
 # Reduction ops that cannot reduce along the stick dimension.
 # Native prod reduction is not currently available in the backend.
