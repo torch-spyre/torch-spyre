@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import functools
 from typing import Optional, Sequence
 
 import torch
@@ -188,8 +187,8 @@ def histc_count(
 ) -> torch.Tensor:
     """Counts of each value 0..bins-1 in the 1-D fp32 or fp16 ``idx``, as a
     (bins,) tensor of ``out_dtype``. Other values are ignored. The count is
-    summed in ``idx``'s dtype. ``bin_ids`` is
-    ``histc_bin_ids(bins_pad, idx.dtype, idx.device)``.
+    summed in ``idx``'s dtype. ``bin_ids`` is the cached device ramp
+    0..bins_pad-1 in ``idx``'s dtype (``_arange_ramp``).
 
     Normally lowered inside the compiled decomposition. This eager body is for
     the calls where Dynamo runs ``spyre_histc`` as plain Python: once an eager
@@ -205,30 +204,6 @@ def _(
     idx: torch.Tensor, bin_ids: torch.Tensor, bins: int, out_dtype: torch.dtype
 ) -> torch.Tensor:
     return idx.new_empty((bins,), dtype=out_dtype)
-
-
-# The 64 most recently used (bins_pad, dtype, device); lru_cache is thread-safe.
-# TODO(#4647): use the shared device arange cache instead.
-@functools.lru_cache(maxsize=64)
-def _histc_bin_ids_on_device(
-    bins_pad: int, dtype: torch.dtype, device: torch.device
-) -> torch.Tensor:
-    return torch.arange(bins_pad, dtype=dtype).to(device)
-
-
-@torch.library.custom_op("spyre::histc_bin_ids", mutates_args=())
-def histc_bin_ids(
-    bins_pad: int, dtype: torch.dtype, device: torch.device
-) -> torch.Tensor:
-    """0..bins_pad-1 as an fp32 or fp16 tensor on ``device``, built on the host
-    and copied over. The tensor is cached and shared between calls, so nothing
-    may write to it; lower_histc_count keeps its buffer from reuse."""
-    return _histc_bin_ids_on_device(bins_pad, dtype, device)
-
-
-@histc_bin_ids.register_fake
-def _(bins_pad: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    return torch.empty((bins_pad,), dtype=dtype, device=device)
 
 
 @torch.library.custom_op("spyre::histc_cpu", mutates_args=())

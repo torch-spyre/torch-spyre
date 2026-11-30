@@ -59,6 +59,7 @@ from torch_spyre._C import DataFormats
 from torch_spyre._inductor.dtype_ops import DtypeOpTable, bool_equivalent_dtype
 from torch_spyre._inductor.constants import IDENTITY_OP
 from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.op_spec import spyre_arange_tensor
 from torch_spyre._inductor.split_multi_ops import (
     _index_syms,
     _validate_split_supported,
@@ -12094,9 +12095,9 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         )
 
     def test_histc_bin_ids_stay_intact(self):
-        # The bin ids are one device tensor shared between calls. With 128 bins the
-        # count has their shape and dtype, the case a memory planner would reuse a
-        # buffer for, so check the shared tensor after each of two calls.
+        # The bin ids are the cached device ramp, shared between calls. With 128 bins
+        # the count has their shape and dtype, the case a memory planner would reuse
+        # a buffer for, so check the shared ramp after each of two calls.
         x = torch.randint(0, 128, (192,), dtype=torch.int32)
         ref = torch.histc(x.float(), bins=128, min=0, max=127).to(torch.int32)
         device = torch.empty(1, device="spyre").device
@@ -12105,7 +12106,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 lambda x: torch.histc(x, bins=128, min=0, max=127), [x], "spyre"
             )
             torch.testing.assert_close(out, ref, rtol=0, atol=0)
-            ids = torch.ops.spyre.histc_bin_ids(128, torch.float32, device)
+            ids = spyre_arange_tensor(128, device, torch.float32)
             torch.testing.assert_close(
                 ids.cpu(), torch.arange(128, dtype=torch.float32), rtol=0, atol=0
             )

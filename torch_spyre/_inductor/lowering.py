@@ -1096,12 +1096,10 @@ def lower_histc_count(idx, bin_ids, bins, out_dtype):
     built here."""
     aten = torch.ops.aten
     sum_dtype = idx.get_dtype()
-    # bin_ids is one tensor shared between calls (histc_bin_ids), and the count
-    # below has its shape and dtype. A fallback op's output is eligible for both
-    # of Inductor's reuse paths; neither runs on Spyre today (allow_buffer_reuse
-    # is False in patches.py, and the backend does not declare INPLACE_BUFFERS).
-    # Both skip a buffer listed here, so the ids stay safe if that changes.
-    # TODO(#4647): use the shared device arange and drop this.
+    # bin_ids is the cached device ramp, shared between calls, and the count below
+    # has its shape and dtype. Inductor's buffer reuse is off on Spyre today
+    # (allow_buffer_reuse in patches.py); this keeps the ramp safe if that changes.
+    # TODO(#6700): drop this once the cached ramp is kept out of reuse.
     V.graph.never_reuse_buffers.add(bin_ids.get_name())
     n = int(idx.get_size()[0])
     bins_pad = int(bin_ids.get_size()[0])

@@ -1970,7 +1970,7 @@ def spyre_histc(
         )
         return torch.ops.spyre.histc_cpu(input, bins, lo, hi)
     # First, so this extern call does not split the kernels that follow.
-    bin_ids = torch.ops.spyre.histc_bin_ids(bins_pad, idx_dtype, input.device)
+    bin_ids = _arange_ramp(bins_pad, idx_dtype, input.device)
     x = input.to(torch.float32)
     if lo == hi:
         # min == max: the data's range, widened by 1 if constant, as torch does.
