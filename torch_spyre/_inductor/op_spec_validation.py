@@ -659,7 +659,7 @@ def _check_stick_constraints(op_spec: OpSpec, stage: str) -> None:
     elif op in NORM_OPS:
         _check_stick_norm(op_spec, stage)
     elif op in TOPK_OPS or op in COUNT_NON_ZERO_OPS:
-        _check_stick_topk(op_spec, stage)
+        _check_stick_scan(op_spec, stage)
     elif op == constants.RESTICKIFY_OP:
         _check_stick_restickify(op_spec, stage)
     elif op in constants.CONV_OPS:
@@ -762,7 +762,7 @@ def _check_stick_norm(op_spec: OpSpec, stage: str) -> None:
         )
 
 
-def _check_stick_topk(op_spec: OpSpec, stage: str) -> None:
+def _check_stick_scan(op_spec: OpSpec, stage: str) -> None:
     """topkvalue/topkindex (and count_non_zero_*): reduction dim and k dim not in stick.
 
     For count_non_zero_* the kept size-1 output dim plays the role of k.
