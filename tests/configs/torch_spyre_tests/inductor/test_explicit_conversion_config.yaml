@@ -33,6 +33,12 @@ test_suite_config:
             - TestExplicitConversion::test_explicit_fp16_to_fp32_add_3d_unaligned
             - TestExplicitConversion::test_explicit_fp16_to_fp32_add_4d_unaligned
             - TestExplicitConversion::test_eager_to_dtype_fp32_to_fp16
+            - TestExplicitConversion::test_eager_cast_of_a_view_that_cuts_the_stick_dim
+            - TestExplicitConversion::test_eager_cast_entry_points_of_a_view_that_cuts_the_stick_dim
+            - TestExplicitConversion::test_eager_cast_copies_only_a_view_its_layout_cannot_serve
+            - TestExplicitConversion::test_eager_cast_of_a_row_slice_of_a_view_that_cuts_the_stick_dim
+            - TestExplicitConversion::test_eager_cast_of_a_stick_slice_of_a_view_that_cuts_the_stick_dim
+            - TestExplicitConversion::test_eager_cast_of_a_stick_aligned_reshape_with_a_size1_dim
             - TestExplicitConversion::test_to_dtype_strided_slice_fp16_to_fp32
           mode: mandatory_success
 
