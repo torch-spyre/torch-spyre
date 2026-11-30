@@ -976,30 +976,6 @@ class TestMatmulCoordinateMask(InductorTestCase):
             self.assertEqual(spec.coordinate_masking, {})
             self.assertEqual(spec.masking_const_id, -1)
 
-    def test_symbolic_n_is_not_masked(self):
-        # The iteration space holds a symbolic dim's maximum, so a mask built
-        # from it would not match the runtime extent.
-        mb, n, k = sympy.symbols("mb out in")
-        args = [
-            SimpleNamespace(scales={mb: 1, k: 1}),
-            SimpleNamespace(scales={k: 1, n: 1}),
-            SimpleNamespace(scales={mb: 1, n: 1}),
-        ]
-        it_space = {mb: 64, n: 128, k: 128}
-        mask = superdsc._get_coordinate_mask(
-            it_space, args[-1], {n: 28}, "batchmatmul", args[:-1]
-        )
-        self.assertEqual(mask, {n: [[100, 28]]})
-        mask = superdsc._get_coordinate_mask(
-            it_space,
-            args[-1],
-            {n: 28},
-            "batchmatmul",
-            args[:-1],
-            symbolic_dim_names={"out"},
-        )
-        self.assertEqual(mask, {})
-
 
 class TestStaggeredFp32Consumer(InductorTestCase):
     """An op that keeps the staggered arrangement iterates the whole stick pair.

@@ -343,7 +343,6 @@ def _get_matmul_coordinate_mask(
     arg: SDSCArgs,
     dim_padding: dict,
     inputs: list[SDSCArgs],
-    symbolic_dim_names: Iterable[str],
 ) -> dict:
     """Mask the pure-padding lanes of a matmul's padded dim with 0.
 
@@ -361,14 +360,12 @@ def _get_matmul_coordinate_mask(
       which reports the padding it added.
 
     The backend masks one dim at a time, so when both qualify only N is
-    masked and K's activation padding is left as it is. A symbolic dim is never masked (the iteration space
-    holds its maximum, so a mask computed from it would not match the runtime
-    extent).
+    masked and K's activation padding is left as it is. No symbolic dim reaches
+    here: a declared size runs as an explicit loop over concrete tiles.
     """
     if len(inputs) < 2:
         return {}
     activation, kernel = inputs[0], inputs[1]
-    symbolic = set(symbolic_dim_names)
     mask = {
         dim: [[iteration_space[dim] - padding, padding]]
         for dim, padding in dim_padding.items()
@@ -380,7 +377,6 @@ def _get_matmul_coordinate_mask(
             # K: reduction dim, iterated by both inputs but not the output.
             or (activation.scales.get(dim) == 1 and dim not in arg.scales)
         )
-        and str(dim) not in symbolic
     }
     if len(mask) > 1:
         # The backend masks one dim at a time: keep N, whose padding lanes
@@ -395,13 +391,12 @@ def _get_coordinate_mask(
     dim_padding: dict,
     op: str = "",
     inputs: list[SDSCArgs] | None = None,
-    symbolic_dim_names: Iterable[str] = (),
 ) -> dict:
     # Matmul path: mask the kernel's pure-padding columns (N) with 0, see
     # _get_matmul_coordinate_mask.
     if op == BATCH_MATMUL_OP:
         return _get_matmul_coordinate_mask(
-            iteration_space, arg, dim_padding, inputs or [], symbolic_dim_names
+            iteration_space, arg, dim_padding, inputs or []
         )
     # Reduction path: mask the stick dim being reduced (scale == -2), so the
     # padding lanes take the reduction identity.
