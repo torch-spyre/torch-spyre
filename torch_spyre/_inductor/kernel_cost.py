@@ -15,10 +15,9 @@
 """Per-kernel cost sidecar (``TORCH_SPYRE_KERNEL_COST_DIR``).
 
 Joins each compiled kernel's provenance key to the cost model's prediction for the
-group of ops it was built from, as one JSON line in ``kernel_cost.<pid>.jsonl``.
-Everything is read from the ``CostReport`` of the graph being compiled; nothing is
-re-priced. A kernel replayed from the FX graph cache has no report and gets
-``"cost": null``.
+ops it was built from, as one JSON line in ``kernel_cost.<pid>.jsonl``. Everything
+is read from the ``CostReport`` of the graph being compiled; nothing is re-priced.
+A kernel with no report to price it gets ``"cost": null`` and a ``reason``.
 """
 
 from __future__ import annotations
@@ -55,26 +54,46 @@ def _buffers(specs: Sequence[Any]) -> set[str]:
     return names
 
 
-def _cost(buffers: set[str]) -> dict | None:
+def _cost(buffers: set[str]) -> tuple[dict | None, str]:
+    """Sum the ops this kernel holds, not their groups, and say why when none."""
     report = cost_model_pass.LAST_REPORT
-    groups = [g for g in report.groups if buffers & set(g.buffers)] if report else []
-    if not groups:
-        return None
+    if report is None:
+        return None, "no_report"
+    if not buffers:
+        return None, "no_buffers"
+    # Per-op: a group's ops can land in several compiled kernels, and crediting each
+    # the whole group hands the same time and bytes out more than once.
+    matched = [
+        (g.index, o)
+        for g in report.groups
+        for o in g.ops
+        if o.buffer is not None and o.buffer in buffers
+    ]
+    if not matched:
+        # Matched a group whose breakdown failed to build: nothing to sum.
+        if any(buffers & set(g.buffers) and not g.ops for g in report.groups):
+            return None, "unattributed"
+        return None, "unmatched"
+    ops = [o for _, o in matched]
     params = CostParams()
-    return {
-        "predicted_us": sum(g.predicted_us for g in groups),
-        "hbm_read_bytes": sum(g.hbm_read_bytes for g in groups),
-        "hbm_write_bytes": sum(g.hbm_write_bytes for g in groups),
-        "lx_bytes": sum(o.lx_bytes for g in groups for o in g.ops),
-        "macs": sum(g.macs for g in groups),
-        "cores": max(g.cores for g in groups),
-        "groups": [g.index for g in groups],
+    cost = {
+        "predicted_us": sum(o.predicted_us for o in ops),
+        "hbm_read_bytes": sum(o.hbm_read_bytes for o in ops),
+        "hbm_write_bytes": sum(o.hbm_write_bytes for o in ops),
+        "lx_bytes": sum(o.lx_bytes for o in ops),
+        "macs": sum(o.macs for o in ops),
+        "cores": max(o.cores for o in ops),
+        # Of the kernel's own buffers, how many got priced.
+        "ops": len({o.buffer for o in ops}),
+        "buffers": len(buffers),
+        "groups": sorted({i for i, _ in matched}),
         "floor_inputs": {
             "bw_peak_gbps": params.bw_peak_gbps,
             "mac_peak_per_core_ns": params.mac_peak_per_core_ns,
             "fill_ns": params.fill_ns,
         },
     }
+    return cost, "ok" if cost["ops"] == len(buffers) else "partial"
 
 
 def record_kernel_cost(
@@ -92,12 +111,15 @@ def record_kernel_cost(
             if (pid, provenance.key) in _written:
                 return
             _written.add((pid, provenance.key))
+        cost, reason = _cost(_buffers(specs))
         record = {
-            "v": 1,
+            "v": 2,
             "provenance_key": provenance.key,
             "kernel": kernel_name,
             "aten_ops": list(provenance.aten_ops),
-            "cost": _cost(_buffers(specs)),
+            "cost": cost,
+            # Why cost is null, or "partial" when only some of the kernel was priced.
+            "reason": reason,
         }
         os.makedirs(out_dir, exist_ok=True)
         with open(os.path.join(out_dir, f"kernel_cost.{pid}.jsonl"), "a") as f:

@@ -71,6 +71,7 @@ from .constants import DEVICE_NAME
 from .cost_model import (
     CostParams,
     _fused_hbm_bytes,
+    _fused_hbm_bytes_per_op,
     _loop_reread_bytes,
     predict_ops,
     relayout_ns,
@@ -138,6 +139,13 @@ class OpCost:
     #: already ONE iteration's working set, not the whole loop's.
     lx_bytes: int
     predicted_us: float
+    #: Inductor buffer name: the key a consumer joins a compiled kernel back on.
+    buffer: str | None = None
+    #: Shares that sum back to the group's de-duplicated bundle totals.
+    hbm_read_bytes: int = 0
+    hbm_write_bytes: int = 0
+    macs: int = 0
+    cores: int = 1
     #: Iterations this op's loop runs (1 when it is not inside one).
     trip: int = 1
     #: Main-memory bytes ONE iteration moves. ``hbm_bytes`` is the whole loop; this is
@@ -150,7 +158,11 @@ class OpCost:
 
 @dataclasses.dataclass
 class GroupCost:
-    """One kernel: a contiguous run of ops the backend will fuse into one bundle."""
+    """One kernel: a contiguous run of ops the backend is PREDICTED to fuse.
+
+    An estimate, from the pre-scheduling order; the scheduler can still cut it
+    differently, so the real kernels are not guaranteed to be these groups.
+    """
 
     index: int
     op_names: list[str]
@@ -159,7 +171,7 @@ class GroupCost:
     loop_trip: int
     predicted_us: float
     ops: list[OpCost]
-    #: Inductor buffer names of the ops, to join a compiled kernel back to its group.
+    #: Buffer names of the ops; a per-kernel consumer sums ``ops`` by ``OpCost.buffer``.
     buffers: list[str] = dataclasses.field(default_factory=list)
     #: Bundle totals as ``predict_ops`` sees them: shared external inputs counted once.
     hbm_read_bytes: int = 0
@@ -385,7 +397,10 @@ def _price(feats, index, params) -> GroupCost | None:
         # remainder by HBM share; parts still sum to the kernel total.
         rel_us = [float(relayout_ns(f, params)) / 1000.0 for f in feats]
         base_us = predicted_us - sum(rel_us)
-        for f, w, r in zip(feats, weights, rel_us):
+        # Per-op read/write, so the ops of a group add back up to its bundle totals
+        # instead of each handing a consumer the whole group's bytes.
+        per_bytes = _fused_hbm_bytes_per_op(feats)
+        for f, w, r, (rd, wr) in zip(feats, weights, rel_us, per_bytes):
             ops.append(
                 OpCost(
                     name=f.name,
@@ -394,6 +409,11 @@ def _price(feats, index, params) -> GroupCost | None:
                     lx_bytes=max(0, int(f.lx_bytes())),
                     predicted_us=r
                     + base_us * (w / total if total > 0 else 1.0 / max(1, len(feats))),
+                    buffer=getattr(f, "_buffer", None),
+                    hbm_read_bytes=int(rd),
+                    hbm_write_bytes=int(wr),
+                    macs=int(f.matmul_macs) if f.is_matmul else 0,
+                    cores=int(f.cores),
                     **_per_iteration(f),
                 )
             )

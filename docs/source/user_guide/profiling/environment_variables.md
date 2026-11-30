@@ -260,13 +260,35 @@ Off by default, at the cost of one attribute read per kernel.
 
 Each line carries `kernel`, `aten_ops`, and under `cost`: `predicted_us`,
 `hbm_read_bytes`, `hbm_write_bytes`, `lx_bytes`, `macs`, `cores`, the `groups`
-it was priced from, and `floor_inputs` (`bw_peak_gbps`,
+it was priced from, `ops`/`buffers` (how many of the kernel's buffers got
+priced, out of how many it has) and `floor_inputs` (`bw_peak_gbps`,
 `mac_peak_per_core_ns`, `fill_ns` -- the roofline constants).
 
 These are **model outputs, not measurements**: they say what the cost model
 predicted, which is the point of comparing them against a measured trace.
-`cost` is `null` for a kernel replayed from the FX graph cache, since there is
-no report to price it from.
+
+Join on `provenance_key`, not `kernel`: kernel names repeat across the graphs
+of one process, and the key is what the device trace carries.
+
+Each kernel is priced from the ops it actually holds, summed by buffer name,
+not from the whole cost group those ops were grouped into. A cost group is the
+kernel the backend was *predicted* to fuse; the backend can split one across
+several real kernels, and crediting each of them the whole group would count
+the same microseconds and bytes more than once.
+
+`reason` says what happened:
+
+| `reason` | Meaning |
+|---|---|
+| `ok` | Every buffer in the kernel was priced |
+| `partial` | Some were not -- `ops` of `buffers`; the rest were unmodellable |
+| `no_report` | No cost model report for this graph: a replay from the FX graph cache |
+| `no_buffers` | The kernel's OpSpecs carry no IR provenance to join on |
+| `unmatched` | A report exists, but none of its priced ops is this kernel's |
+| `unattributed` | Its group was priced but the per-op breakdown could not be built |
+
+`cost` is `null` for every reason but `ok` and `partial`, never a fabricated
+zero.
 
 Setting the directory runs the cost model pass quietly; `SPYRE_DUMP_COST` still
 controls whether the report is printed. The setting is kept out of the FX graph
