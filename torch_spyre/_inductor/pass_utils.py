@@ -2992,6 +2992,10 @@ def _host_size_stride_for_expr(
 ) -> "tuple[int, int] | None":
     """Return (host_size, host_stride) for the host dim group that expr maps to.
 
+    Returns None when expr's host dim is split over multiple loop variables (e.g.
+    64 * d3 + d4): the variable owns only part of that dim, and sizing that part
+    is not supported.
+
     Uses ``_factorized_chain`` to discover all host dims that carry the
     expression's variable.  Multi-dim results represent a factorized layout
     (e.g. old stick variable spread across outer dims) and the collapsed size is
@@ -3031,6 +3035,13 @@ def _host_size_stride_for_expr(
     coord = host_coords[d]
     offset_diff = (coord - expr).xreplace({var: 0})
     if sympy.Mod(offset_diff, stick_size) != 0:
+        return None
+    if len(coord.free_symbols) > 1:
+        # This host dim is read through multiple loop variables (e.g. 64*d3 + d4),
+        # so var covers only part of it.  Callers use the returned size as the size
+        # of var's device dim, which assumes var spans the whole host dim; here that
+        # dim would be too big and the layout would read past the end of the
+        # tensor.  Sizing var's own part is not supported yet: refuse.
         return None
     return host_size[d], host_stride[d]
 

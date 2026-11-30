@@ -852,3 +852,36 @@ def test_compute_size1_restickify_layout_indirect_access():
     # maps to no host stride.
     assert list(result.device_size) == [512, 64]
     assert list(result.stride_map) == [1, 0]
+
+
+def _split_host_dim_case():
+    # Host x[1, 2, 64, 128]; the last host dim (128) is read as 64*d3 + d4, so the
+    # stick variable d4 owns only 64 of its 128 elements (as in RoPE).
+    d0, d1, d3, d4 = sympy.symbols("d0 d1 d3 d4", integer=True, nonnegative=True)
+    size, stride = [1, 2, 64, 128], [16384, 8192, 128, 1]
+    ranges = {d0: 64, d1: 2, d3: 2, d4: 64}
+    dep = MemoryDep(
+        "x", 8192 * d1 + 128 * d0 + 64 * d3 + d4, tuple(ranges), tuple(ranges.values())
+    )
+    host = FixedLayout(torch.device("cpu"), torch.float16, size, stride)
+    stl = SpyreTensorLayout(size, stride, torch.float16, [0, 1, 2, 3])
+    ic = pass_utils.host_coordinates(host, dep, None)
+    idc = pass_utils.device_coordinates(stl, dep, None)
+    return stl, host, ic, idc, PropArg(dep, host, [stl]), d0
+
+
+def test_restickify_refuses_split_host_dim():
+    # Sizing d4 by the whole host dim (128) would address past the end of the
+    # tensor, so the restickify is refused.
+    stl, host, ic, idc, arg, d0 = _split_host_dim_case()
+    assert list(stl.device_size) == [2, 64, 2, 1, 64]
+    result = pass_utils.compute_restickify_target_layout(
+        stl, host, d0, ic, idc, arg=arg
+    )
+    assert result is None
+
+
+def test_size1_restickify_refuses_split_host_dim():
+    stl, host, ic, idc, arg, _ = _split_host_dim_case()
+    result = pass_utils.compute_size1_restickify_layout(stl, host, ic, idc, arg=arg)
+    assert result is None
