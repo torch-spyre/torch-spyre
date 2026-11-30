@@ -81,6 +81,8 @@ class _SpyreImpl:
         return self._in_bad_fork
 
     def manual_seed(self, seed: int, device: int | None = None) -> None:
+        if self.device_count() == 0:
+            return
         self._lazy_init()
         _C = self._C
 
@@ -89,6 +91,8 @@ class _SpyreImpl:
         default_generator.manual_seed(seed)
 
     def manual_seed_all(self, seed: int) -> None:
+        if self.device_count() == 0:
+            return
         self._lazy_init()
         _C = self._C
 

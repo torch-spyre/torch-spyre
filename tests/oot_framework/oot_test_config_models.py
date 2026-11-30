@@ -60,8 +60,10 @@ def _resolve_device_dtype(device_dtype_str: str):
 class InputInitArgs(BaseModel):
     """Optional extra arguments for tensor initialization strategies."""
 
-    low: Union[int, float] = 0  # randint / uniform: lower bound
-    high: Optional[Union[int, float]] = None  # randint (required) / uniform: upper
+    low: Union[int, float] = 0  # randint / uniform / randperm: lower bound
+    high: Optional[Union[int, float]] = (
+        None  # randint / randperm (required) / uniform: upper
+    )
     total: Optional[int] = None  # cumsum_offsets: total (required)
     fill_value: Optional[float] = None  # full: fill value (required)
     path: Optional[str] = None  # file: path to .pt / .npy / .safetensors
@@ -148,6 +150,25 @@ class InputTensorSpec(BaseModel):
     def validate_cross_fields(self) -> "InputTensorSpec":
         if self.init == "randint" and self.init_args.high is None:
             raise ValueError("init_args.high is required when init: randint")
+        if self.init == "randperm":
+            if self.init_args.high is None:
+                raise ValueError("init_args.high is required when init: randperm")
+            if not isinstance(self.init_args.low, int) or not isinstance(
+                self.init_args.high, int
+            ):
+                raise ValueError(
+                    f"randperm requires integer bounds, got low={self.init_args.low!r} high={self.init_args.high!r}"
+                )
+            if self.init_args.low >= self.init_args.high:
+                raise ValueError(
+                    f"randperm requires low < high, got low={self.init_args.low} high={self.init_args.high}"
+                )
+            numel = math.prod(self.shape)
+            if numel > self.init_args.high - self.init_args.low:
+                raise ValueError(
+                    f"randperm requires numel <= high - low: {numel} > "
+                    f"{self.init_args.high} - {self.init_args.low}"
+                )
         if self.init == "cumsum_offsets" and self.init_args.total is None:
             raise ValueError("init_args.total is required when init: cumsum_offsets")
         if self.init == "full" and self.init_args.fill_value is None:
@@ -393,7 +414,7 @@ class InputTensorSpec(BaseModel):
         elif init == "ones":
             return torch.ones(shape, dtype=dtype)
 
-        # Use make_tensor for random tensors (rand, randn, randint)
+        # Use make_tensor for random tensors (rand, randn, randint, randperm)
         # make_tensor signature: make_tensor(*shape, dtype, device, low, high, requires_grad, noncontiguous, exclude_zero, memory_format)
         with torch.random.fork_rng(devices=[]):
             if seed is not None:
@@ -409,6 +430,14 @@ class InputTensorSpec(BaseModel):
                 # randint needs explicit low/high
                 t = make_tensor(
                     *shape, dtype=dtype, device="cpu", low=ia.low, high=ia.high
+                )
+            elif init == "randperm":
+                assert ia.high is not None
+                n = math.prod(shape)
+                t = (
+                    (torch.randperm(int(ia.high) - int(ia.low))[:n] + int(ia.low))
+                    .to(dtype)
+                    .reshape(shape)
                 )
             else:
                 raise ValueError(f"Unknown init strategy: {init!r}")
@@ -445,6 +474,14 @@ class InputTensorSpec(BaseModel):
                             needed, dtype=dtype, device="cpu", low=ia.low, high=ia.high
                         )
                     )
+                elif init == "randperm":
+                    assert ia.high is not None
+                    backing.copy_(
+                        (
+                            torch.randperm(int(ia.high) - int(ia.low))[:needed]
+                            + int(ia.low)
+                        ).to(dtype)
+                    )
             t = torch.as_strided(backing, shape, stride, offset)  # view created after
 
         return t
@@ -475,6 +512,14 @@ class InputTensorSpec(BaseModel):
                 t = torch.ones(shape, dtype=dtype)
             elif init == "randint":
                 t = torch.randint(ia.low, ia.high, shape, dtype=dtype)
+            elif init == "randperm":
+                assert ia.high is not None
+                n = math.prod(shape)
+                t = (
+                    (torch.randperm(int(ia.high) - int(ia.low))[:n] + int(ia.low))
+                    .to(dtype)
+                    .reshape(shape)
+                )
             elif init == "cumsum_offsets":
                 assert ia.total is not None  # enforced by validate_cross_fields
                 total = ia.total
@@ -510,6 +555,14 @@ class InputTensorSpec(BaseModel):
                     backing.copy_(torch.randn(needed, dtype=dtype))
                 elif init == "randint":
                     backing.copy_(torch.randint(ia.low, ia.high, [needed], dtype=dtype))
+                elif init == "randperm":
+                    assert ia.high is not None
+                    backing.copy_(
+                        (
+                            torch.randperm(int(ia.high) - int(ia.low))[:needed]
+                            + int(ia.low)
+                        ).to(dtype)
+                    )
 
         return t
 
