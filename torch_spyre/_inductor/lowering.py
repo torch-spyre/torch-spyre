@@ -2699,6 +2699,16 @@ def _lower_div_impl(x, y, *, rounding_mode=None):
     """
     comp_dtype, result_dtype = _div_operand_dtypes(x, y)
 
+    # Operands that already share one floating dtype need no cast. Only these get
+    # the zero-divisor fix below: a cast operand (e.g. int32 -> fp16) lives in a
+    # different device format, and Spyre rejects comparisons across formats.
+    same_float_dtype = (
+        hasattr(x, "get_dtype")
+        and hasattr(y, "get_dtype")
+        and x.get_dtype() == y.get_dtype()
+        and x.get_dtype().is_floating_point
+    )
+
     if comp_dtype is not None:
         x = _convert_to_dtype(x, comp_dtype)
         y = _convert_to_dtype(y, comp_dtype)
@@ -2803,7 +2813,25 @@ def _lower_div_impl(x, y, *, rounding_mode=None):
         # rounding_mode=None (true division): result is always comp_dtype (float),
         # even for integer inputs — consistent with PyTorch semantics.
         # Inputs are already at comp_dtype; call lowering.div directly.
-        return lowering.div(x, y)
+        if not same_float_dtype:
+            return lowering.div(x, y)
+
+        # The device divider returns NaN for a zero divisor in some shapes
+        # where IEEE (and eager) give +-inf, or NaN only for 0 / 0 (#6325,
+        # #5365). Select the IEEE result explicitly: x / 0 is -inf for x < 0
+        # and +inf for x > 0; 0 / 0 keeps the divider's NaN. Each step is
+        # realized: Spyre requires one op per SDSC. A -0.0 divisor is treated
+        # as +0.0.
+        aten_eq = lowering.lowerings[torch.ops.aten.eq.Tensor]
+        aten_lt = lowering.lowerings[torch.ops.aten.lt.Tensor]
+        aten_gt = lowering.lowerings[torch.ops.aten.gt.Tensor]
+        quotient = _realized(lowering.div(x, y))
+        y_zero = _realized(aten_eq(y, 0.0))
+        x_neg = _realized(aten_lt(x, 0.0))
+        x_pos = _realized(aten_gt(x, 0.0))
+        zero_div = _realized(lowering.where(x_neg, -math.inf, quotient))
+        zero_div = _realized(lowering.where(x_pos, math.inf, zero_div))
+        return lowering.where(y_zero, zero_div, quotient)
 
 
 @register_spyre_lowering(
