@@ -89,6 +89,10 @@ spec:
   metrics:
     - {name: core.duration, unit: s, direction: lower_is_better, category: diagnostic, statistic: value, compare: relative,
        description: "wall time of one case execution"}
+    # min_repeats 1: a peak is already the max over a case's samples, so it must not raise anyone's repeat count.
+    - {name: core.host_mem.peak, class: host_memory, unit: MBy, direction: lower_is_better, category: diagnostic,
+       statistic: max, compare: relative, noise: {min_repeats: 1},
+       description: "peak cgroup working set (memory.current less inactive_file) over the case's window: the whole job, not one process"}
   probes:
     - {name: host, protocol: process/v1, command: [spyre-bench, probe, host],
        produces: [env.fp.kernel, env.fp.os.version, env.fp.governor, env.fp.cpu.model, env.fp.cpu.base_ghz, env.node,
