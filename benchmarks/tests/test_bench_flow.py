@@ -16,6 +16,7 @@
 
 import json
 import os
+import regex as re
 import shutil
 import subprocess
 import sys
@@ -180,17 +181,116 @@ def test_the_workflow_is_advisory_and_serialised():
             assert step["continue-on-error"] == "true", step["id"]
 
 
+def _scalars(node, key=""):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            yield from _scalars(v, str(k))
+    elif isinstance(node, list):
+        for v in node:
+            yield from _scalars(v, key)
+    elif isinstance(node, str):
+        yield key, " ".join(node.split())
+
+
+_SECRET = re.compile(r"secrets\.(CLICKHOUSE_\w+)")
+_EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+PROD_GUARD = "== 'prod' &&"
+
+
+def unguarded_prod_secret_expressions(text):
+    """Every `${{ }}` expression that reads a non-_DEV CLICKHOUSE secret without the explicit prod guard."""
+    bad = []
+    for key, value in _scalars(yaml.safe_load(text)):
+        if key == "PROD_SET":
+            continue
+        for expr in _EXPR.findall(value):
+            expr = " ".join(expr.split())
+            prod_refs = [n for n in _SECRET.findall(expr) if not n.endswith("_DEV")]
+            if prod_refs and PROD_GUARD not in expr:
+                bad.append(expr)
+    return bad
+
+
 def test_prod_credentials_are_reachable_only_through_an_explicit_prod():
     text = WORKFLOW.read_text()
-    for line in text.splitlines():
-        if (
-            "secrets.CLICKHOUSE_" in line
-            and "PROD_SET" not in line
-            and "_DEV" not in line.split("&&")[0]
-        ):
-            assert "== 'prod' &&" in line, line
+    assert unguarded_prod_secret_expressions(text) == []
     assert "inputs.clickhouse_env || 'dev'" in text
     assert "vars.BENCH_CLICKHOUSE_ENV" not in text
+
+
+def _mutated(tmp_path, extra_env=None, extra_run=None):
+    wf = yaml.safe_load(WORKFLOW.read_text())
+    step = wf["jobs"]["bench"]["steps"][0]
+    if extra_env:
+        step.setdefault("env", {}).update(extra_env)
+    if extra_run:
+        step["run"] = extra_run
+    path = tmp_path / "wf.yml"
+    path.write_text(yaml.safe_dump(wf))
+    return path.read_text()
+
+
+@pytest.mark.parametrize(
+    "extra_env,extra_run",
+    [
+        (
+            {"LEAK": "${{ secrets.CLICKHOUSE_HOST_DEV || secrets.CLICKHOUSE_HOST }}"},
+            None,
+        ),
+        (
+            None,
+            "echo ${{ inputs.clickhouse_env == 'prod' && secrets.CLICKHOUSE_HOST || '' }}\n"
+            "echo ${{ secrets.CLICKHOUSE_HOST }}\n",
+        ),
+    ],
+    ids=["dev-prefix-exemption", "unguarded-in-shell-block"],
+)
+def test_the_prod_guard_check_catches_leaks(tmp_path, extra_env, extra_run):
+    assert unguarded_prod_secret_expressions(_mutated(tmp_path, extra_env, extra_run))
+
+
+def test_the_prod_guard_check_accepts_guarded_and_dev_only_expressions(tmp_path):
+    ok = {
+        "A": "${{ inputs.clickhouse_env == 'prod' && secrets.CLICKHOUSE_HOST || secrets.CLICKHOUSE_HOST_DEV }}",
+        "B": "${{ secrets.CLICKHOUSE_HOST_DEV }}",
+    }
+    assert unguarded_prod_secret_expressions(_mutated(tmp_path, ok)) == []
+
+
+def _collect_guard_snippet():
+    wf = yaml.safe_load(WORKFLOW.read_text())
+    run = next(
+        s["run"] for s in wf["jobs"]["bench"]["steps"] if s.get("id") == "collect"
+    )
+    head = run.split('if [ "${bench_env}" = "prod" ]')[0]
+    return head
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.parametrize(
+    "env_value,do_ingest,rc",
+    [
+        ("prod", "true", 0),
+        ("PROD", "true", 0),
+        ("dev", "true", 0),
+        ("staging", "true", 1),
+        ("prod ", "true", 1),
+        ("staging", "false", 0),
+        ("prod ", "false", 0),
+    ],
+)
+def test_the_clickhouse_env_guard_only_rejects_when_ingesting(env_value, do_ingest, rc):
+    r = subprocess.run(
+        ["bash", "-c", _collect_guard_snippet()],
+        env={
+            "PATH": os.environ["PATH"],
+            "BENCH_CLICKHOUSE_ENV": env_value,
+            "DO_INGEST": do_ingest,
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == rc, r.stdout + r.stderr
 
 
 def test_results_leave_only_through_the_ingest_action():
@@ -204,6 +304,53 @@ def test_the_runner_labels_are_the_ones_the_perf_job_uses():
     perf = (ROOT / ".github" / "workflows" / "_test_matrix.yaml").read_text()
     for label in ("x86_64", "spyre_pf_x1", "image_spyre_backend"):
         assert label in perf and label in WORKFLOW.read_text()
+
+
+def _labels(job):
+    """One job's runs-on as a single string, whether it is written as a list or an expression."""
+    runs_on = workflow()["jobs"][job]["runs-on"]
+    return " ".join(runs_on) if isinstance(runs_on, list) else runs_on
+
+
+def test_a_caller_named_image_still_asks_for_a_card():
+    """runner_label names an image; asking for it alone matches that image's zero-card pod too."""
+    bench = _labels("bench")
+    assert "inputs.runner_label" in bench
+    for label in ("x86_64", "spyre_pf_x1", "linux"):
+        assert label in bench, f"{label} is not in the bench job's runs-on"
+    # The subject of the rows is the image the bench job ran on, not the standing one.
+    identity = _labels("artifact_identity")
+    assert "inputs.runner_label" in identity and "spyre_pf_x0" in identity
+
+
+def _card_guard_snippet():
+    run = next(s for s in workflow()["jobs"]["bench"]["steps"] if s.get("id") == "run")[
+        "run"
+    ]
+    return "cards=" + run.partition("cards=")[2].split("source ")[0]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+@pytest.mark.parametrize(
+    "env,rc",
+    [
+        ({"AIU_WORLD_SIZE": "1"}, 0),
+        ({"AIU_WORLD_SIZE": "2"}, 0),
+        ({"SPYRE_DEVICES": "0"}, 0),
+        ({}, 1),
+        ({"AIU_WORLD_SIZE": "0"}, 1),
+        ({"AIU_WORLD_SIZE": ""}, 1),
+        ({"AIU_WORLD_SIZE": "not-a-number"}, 1),
+    ],
+)
+def test_the_card_guard_passes_only_with_a_device(env, rc):
+    r = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _card_guard_snippet()],
+        env={"PATH": os.environ["PATH"], **env},
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == rc, r.stdout + r.stderr
 
 
 def test_the_smoke_mode_ingests_nothing_and_needs_no_cards():
@@ -302,7 +449,7 @@ def test_the_legacy_perf_ingest_is_skipped_only_in_replace_mode():
     steps = perf_steps()
     assert "inputs.bench_mode != 'replace'" in steps["ingest"]["if"]
     assert steps["ingest"]["with"]["workflow"] == "${{ github.workflow }}"
-    assert steps["ingest"]["with"]["schema"] == "both"
+    assert "schema" not in steps["ingest"]["with"]  # the ingest action writes v2 only
 
 
 @pytest.mark.parametrize("step", ["bench-mirror", "bench-ingest-dir"])
@@ -315,7 +462,7 @@ def test_the_mirror_is_advisory_outside_replace(step):
 def test_side_by_side_files_a_connected_ci_run_in_its_own_series():
     with_ = perf_steps()["bench-ingest-dir"]["with"]
     assert with_["workflow"] == "${{ format('bench-{0}', github.workflow) }}"
-    assert with_["channel-trust"] == "ci" and with_["schema"] == "v2"
+    assert with_["channel-trust"] == "ci" and "schema" not in with_
     assert "run-id" not in with_ and "purpose" not in with_
     assert (
         "inputs.bench_mode == 'side-by-side'" in perf_steps()["bench-ingest-dir"]["if"]
@@ -325,13 +472,13 @@ def test_side_by_side_files_a_connected_ci_run_in_its_own_series():
     assert mirror["env"]["BENCH_SUITE_FROM"] == "${{ env.RESULTS_DIR }}"
 
 
-def test_replace_keeps_the_legacy_series_run_id_and_both_schemas():
+def test_replace_keeps_the_legacy_series_run_id_and_writes_v2_only():
     step = perf_steps()["bench-ingest"]
     assert "inputs.bench_mode == 'replace'" in step["if"]
     assert "continue-on-error" not in step
     with_ = step["with"]
     assert with_["workflow"] == "${{ github.workflow }}"
-    assert with_["run-id"] == "${{ inputs.run_id }}" and with_["schema"] == "both"
+    assert with_["run-id"] == "${{ inputs.run_id }}" and "schema" not in with_
 
 
 def test_the_banner_reads_the_ingest_step_of_the_active_mode():

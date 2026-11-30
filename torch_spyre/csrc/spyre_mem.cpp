@@ -668,146 +668,150 @@ void rebase_view_strides(std::vector<int64_t>& stride_map,
   }
 }
 
-// Rewrites stride_map (and dst_strides, the host-side strides) for a host
-// tensor that is an expanded view of the device tensor. Expanded host dims
-// (cpu stride 0) are broadcast: each device dim with that view stride becomes
-// stride 0, and the device strides above it shrink by the expand factor.
-// valid_elements is not adjusted here; get_device_stride_infos caps each zeroed
-// (broadcast) dim by its own valid count.
-void apply_expands(std::vector<int64_t>& stride_map,
-                   std::vector<int64_t>& dst_strides,
-                   const SpyreTensorLayout& stl,
-                   const std::vector<int64_t>& cpu_sizes,
-                   const std::vector<int64_t>& cpu_strides,
-                   const std::vector<int64_t>& view_strides) {
-  std::map<int64_t, int64_t> expands;
-  for (size_t i = 0; i < cpu_sizes.size(); i++) {
-    if (cpu_strides[i] != 0) continue;
-    // The expand factor is later used as a divisor; zero would trap the
-    // process (SIGFPE), which cannot be caught, so reject it here.
-    TORCH_CHECK(cpu_sizes[i] > 0, "Invalid expanded host dimension of size ",
-                cpu_sizes[i]);
-    expands.insert({view_strides[i], cpu_sizes[i]});
-    for (size_t j = 0; j < stl.stride_map.size(); j++) {
-      if (stl.stride_map[j] == view_strides[i]) stride_map[j] = 0;
-    }
-  }
-  for (size_t i = 0; i < stride_map.size(); i++) {
-    // A stride the rebase already moved to a host stride is a host stride; it
-    // must not be divided by the expand factor a second time.
-    if (stride_map[i] <= 0 || stride_map[i] != stl.stride_map[i]) continue;
-    for (const auto& [stride, expand] : expands) {
-      if (stl.stride_map[i] > stride) stride_map[i] /= expand;
-    }
-  }
-  for (size_t i = 0; i < view_strides.size(); i++) {
-    for (const auto& [stride, expand] : expands) {
-      if (view_strides[i] > stride) dst_strides[i] /= expand;
-    }
-  }
-}
-
-// Slice multipliers for the host dims that are sliced relative to the view.
-// Visits host dims from the finest cpu stride outward and returns, per device
-// stride, the factor by which device strides at or above it scale.
-std::multimap<int64_t, int64_t> slice_factors(
-    const std::vector<int64_t>& cpu_sizes,
-    const std::vector<int64_t>& cpu_strides,
-    const std::vector<int64_t>& dst_strides) {
-  std::vector<int64_t> cpu_order(cpu_sizes.size());
-  std::iota(cpu_order.begin(), cpu_order.end(), 0);
-  std::sort(cpu_order.begin(), cpu_order.end(), [&](int64_t i1, int64_t i2) {
-    if (cpu_strides[i1] == cpu_strides[i2]) {
-      if (cpu_sizes[i1] == 1 && cpu_sizes[i2] == 1) return i1 < i2;
-      return cpu_sizes[i1] == 1;
-    }
-    return cpu_strides[i1] < cpu_strides[i2];
-  });
-
-  std::multimap<int64_t, int64_t> slices;
-  int64_t current_slices = 1;
-  for (const int64_t i : cpu_order) {
-    const int64_t dev_stride = dst_strides[i];
-    TORCH_CHECK(dev_stride > 0,
-                "Invalid destination stride. Expected > 0, got: ", dev_stride);
-    const int64_t slice = cpu_strides[i] / dev_stride / current_slices;
-    if (slice > 1) {
-      slices.insert({dev_stride, slice});
-      current_slices *= slice;
-    }
-  }
-  return slices;
-}
-
-// Scales each live device stride by the slice factors. The comparison is
-// against the pre-slice snapshot (`unsliced`), not the map being scaled, so one
-// slice does not change which dims the next one hits.
-void apply_slices(std::vector<int64_t>& stride_map,
-                  const std::multimap<int64_t, int64_t>& slices) {
-  const std::vector<int64_t> unsliced = stride_map;
-  for (size_t i = 0; i < stride_map.size(); i++) {
-    if (stride_map[i] <= 0) continue;
-    for (const auto& [stride, slice] : slices) {
-      if (unsliced[i] >= stride) stride_map[i] *= slice;
-    }
-  }
-}
-
 // Returns stl.stride_map re-expressed in the strides of a host source tensor
 // that differs from the device view by expansion or slicing.
+//
+// A device dim j tiled from host dim i has
+//   stride_map[j] = step * view_strides[i],
+// where step is how many elements of dim i one index of j covers. The same
+// step on the host is step * cpu_strides[i]. Converting each entry this way
+// handles a sliced host dim of any width and a dense one alike (scaling by the
+// ratio of whole rows truncated a non-whole ratio, issue 6326). An expanded
+// host dim converts to 0.
 std::vector<int64_t> stride_map_for_host_strides(
-    const SpyreTensorLayout& stl, const std::vector<int64_t>& cpu_sizes,
+    const SpyreTensorLayout& stl, const std::vector<int64_t>& view_sizes,
     const std::vector<int64_t>& cpu_strides,
     const std::vector<int64_t>& view_strides) {
   std::vector<int64_t> stride_map = stl.stride_map;
-  std::vector<int64_t> dst_strides = view_strides;
-
-  rebase_view_strides(stride_map, stl, cpu_strides, view_strides);
-  apply_expands(stride_map, dst_strides, stl, cpu_sizes, cpu_strides,
-                view_strides);
-  apply_slices(stride_map, slice_factors(cpu_sizes, cpu_strides, dst_strides));
+  for (size_t j = 0; j < stride_map.size(); j++) {
+    const int64_t device_stride = stl.stride_map[j];
+    // Broadcast and size-1 device dims carry no host stride to convert.
+    if (device_stride <= 0 || stl.device_size[j] == 1) continue;
+    // The host dim tiled into device dim j is the one with the largest view
+    // stride not above the device stride. Size-1 and expanded dims are skipped.
+    int64_t host_dim = -1;
+    for (size_t i = 0; i < view_strides.size(); i++) {
+      if (view_sizes[i] == 1 || view_strides[i] <= 0) continue;
+      if (view_strides[i] > device_stride) continue;
+      if (host_dim < 0 || view_strides[i] > view_strides[host_dim]) {
+        host_dim = static_cast<int64_t>(i);
+      }
+    }
+    if (host_dim < 0) continue;
+    const int64_t view_stride = view_strides[host_dim];
+    TORCH_CHECK(device_stride % view_stride == 0, "Invalid stride map entry ",
+                device_stride, " for device dimension ", j,
+                ": not a multiple of host dimension ", host_dim,
+                "'s device stride ", view_stride);
+    stride_map[j] = device_stride / view_stride * cpu_strides[host_dim];
+  }
   return stride_map;
 }
 
 // Descriptor for the FP8 [2, 64]-stick layout (QFP8WT), whose stick is
 // interleaved in a way the generic stride description cannot express. Fills
-// the DCI's descriptors and shapes. `cpu_sizes` is in PyTorch order [K, N].
+// the DCI's descriptors and shapes.
+//
+// The tensor is [K, N], or [..., K, N] with up to two leading batch dims (a
+// paged KV cache); one descriptor is emitted per [K, N] matrix. Host element
+// addresses come from the host tensor's own strides, so transposed or
+// otherwise non-contiguous host views are read and written in logical order.
+// The device side must be a whole allocation: a view into a batched QFP8WT
+// tensor is rejected, because the allocation's batch geometry (which fixes the
+// strip stride) is not recorded.
 void fill_qfp8wt_dci(DataConversionInfo& dci, int64_t elems_per_stick,
-                     std::vector<int64_t> cpu_sizes,
+                     const at::Tensor& cpu_tensor, const at::Tensor& dev_tensor,
                      std::vector<int64_t> device_sizes, int64_t cpu_offset,
                      bool host2device) {
+  const std::vector<int64_t> host_tensor_sizes = cpu_tensor.sizes().vec();
+  const std::vector<int64_t> host_tensor_strides = cpu_tensor.strides().vec();
+  const size_t full_rank = host_tensor_sizes.size();
+  TORCH_CHECK(full_rank >= 2 && full_rank <= 4,
+              "QFP8WT host transfers support tensors of rank 2 to 4, got ",
+              full_rank);
+  // Reverse PyTorch ordering: cpu_sizes = [N, K, batch...].
+  std::vector<int64_t> cpu_sizes = host_tensor_sizes;
   std::reverse(cpu_sizes.begin(), cpu_sizes.end());
   std::reverse(device_sizes.begin(), device_sizes.end());
 
   const int64_t si = 2;
   const int64_t so = elems_per_stick / si;
-  // After the reverse, cpu_sizes = [N, K]: N columns, K rows.
   const int64_t N = cpu_sizes[0];
   const int64_t K = cpu_sizes[1];
 
-  // Expanded device shape: [si, so, K/si, N/so]
+  // Expanded device shape per [K, N] matrix: [si, so, K/si, N/so]
   TORCH_CHECK(K % si == 0, "QFP8WT K=", K, " must be divisible by si=", si);
   TORCH_CHECK(N % so == 0, "QFP8WT N=", N, " must be divisible by so=", so);
   const int64_t dim2 = K / si;
   const int64_t dim3 = N / so;
 
   // Element [k, n] with k = d2*si + a, n = d3*so + b sits at host offset
-  // a*N + b + d2*si*N + d3*so, and at device offset
-  // a + b*si + d2*elems_per_stick + d3*(dim2*elems_per_stick): one stick holds
-  // si x so elements, one N-strip holds dim2 sticks.
-  const std::vector<int64_t> host_strides = {N, 1, si * N, so};
-  const std::vector<int64_t> device_strides = {1, si, elems_per_stick,
-                                               dim2 * elems_per_stick};
+  // a*sK + b*sN + d2*(si*sK) + d3*(so*sN), where sK, sN are the host strides
+  // of K and N.
+  const int64_t sK = host_tensor_strides[full_rank - 2];
+  const int64_t sN = host_tensor_strides[full_rank - 1];
+  const std::vector<int64_t> host_strides = {sK, sN, si * sK, so * sN};
 
-  DataConversionStrideInfo dcsi;
-  dcsi.size_ = {si, so, dim2, dim3};
-  dcsi.stride_src_ = host2device ? host_strides : device_strides;
-  dcsi.stride_dst_ = host2device ? device_strides : host_strides;
-  dcsi.offset_src_ = host2device ? cpu_offset : 0;
-  dcsi.offset_dst_ = host2device ? 0 : cpu_offset;
-  dci.dcsi_ = {dcsi};
-  // H2D produces the expanded 4D device shape; D2H produces the 2D host shape.
-  dci.output_shape_ = host2device ? dcsi.size_ : cpu_sizes;
+  // The device interleaves the matrices of a batched tensor with their
+  // N-strips, in this order (outermost first):
+  //   [outer batch dims] [N-strip] [last batch dim] [K/si] [stick]
+  // ignoring batch dims of extent 1, so one [K, N] matrix is not contiguous:
+  // consecutive N-strips of it are dst3 apart.
+  const int64_t matrix_stride = dim2 * elems_per_stick;
+  int64_t last_batch_extent = 1;
+  for (size_t d = 0; d + 2 < full_rank; ++d) {
+    if (host_tensor_sizes[d] > 1) last_batch_extent = host_tensor_sizes[d];
+  }
+  const int64_t dst3 = last_batch_extent * matrix_stride;
+  const std::vector<int64_t> device_strides = {1, si, elems_per_stick, dst3};
+
+  TORCH_CHECK(dev_tensor.storage_offset() == 0,
+              "QFP8WT host transfers must cover a whole allocation, got "
+              "storage offset ",
+              dev_tensor.storage_offset());
+
+  const size_t batch_rank = full_rank - 2;
+  int64_t batch = 1;
+  for (size_t d = 0; d < batch_rank; ++d) batch *= host_tensor_sizes[d];
+
+  // One DataConversionStrideInfo per batch element so each independent
+  // [K, N] matrix is transferred with the correct 2D-stick interleave.
+  dci.dcsi_.reserve(static_cast<size_t>(batch));
+  for (int64_t b = 0; b < batch; ++b) {
+    // Unravel b over the batch dims (row-major) to get the host element
+    // offset and the matrix's index in the allocation.
+    int64_t host_batch_offset = 0;
+    int64_t dev_matrix_index = 0;
+    int64_t matrix_weight = 1;
+    int64_t rem = b;
+    for (size_t d = batch_rank; d-- > 0;) {
+      const int64_t idx = rem % host_tensor_sizes[d];
+      host_batch_offset += idx * host_tensor_strides[d];
+      dev_matrix_index += idx * matrix_weight;
+      matrix_weight *= host_tensor_sizes[d];
+      rem /= host_tensor_sizes[d];
+    }
+    const int64_t outer = dev_matrix_index / last_batch_extent;
+    const int64_t last = dev_matrix_index % last_batch_extent;
+    const int64_t device_matrix_offset =
+        outer * dim3 * dst3 + last * matrix_stride;
+    DataConversionStrideInfo dcsi;
+    dcsi.size_ = {si, so, dim2, dim3};
+    dcsi.stride_src_ = host2device ? host_strides : device_strides;
+    dcsi.stride_dst_ = host2device ? device_strides : host_strides;
+    dcsi.offset_src_ =
+        host2device ? cpu_offset + host_batch_offset : device_matrix_offset;
+    dcsi.offset_dst_ =
+        host2device ? device_matrix_offset : cpu_offset + host_batch_offset;
+    dci.dcsi_.push_back(dcsi);
+  }
+
+  // H2D produces the expanded device shape including the batch dims; D2H
+  // produces the host shape (all dims reversed).
+  std::vector<int64_t> expanded_dev_shape = {si, so, dim2, dim3};
+  for (size_t i = 2; i < cpu_sizes.size(); ++i)
+    expanded_dev_shape.push_back(cpu_sizes[i]);
+  dci.output_shape_ = host2device ? expanded_dev_shape : cpu_sizes;
   dci.input_shape_ = host2device ? cpu_sizes : device_sizes;
 }
 
@@ -899,7 +903,7 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
   cap_valid_elements_to_view(stl, view_sizes, view_strides);
   if (cpu_strides != view_strides) {
     if (host2device) {
-      stl.stride_map = stride_map_for_host_strides(stl, cpu_sizes, cpu_strides,
+      stl.stride_map = stride_map_for_host_strides(stl, view_sizes, cpu_strides,
                                                    view_strides);
     } else {
       // D2H applies only the view-stride rebase: the staged buffer is the
@@ -909,8 +913,8 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
   }
 
   if (stl.element_arrangement == ElementArrangement::QFP8WT) {
-    fill_qfp8wt_dci(dci, stl.elems_per_stick(), cpu_sizes, stl.device_size,
-                    cpu_offset, host2device);
+    fill_qfp8wt_dci(dci, stl.elems_per_stick(), *cpu_tensor, *dev_tensor,
+                    stl.device_size, cpu_offset, host2device);
   } else {
     // EA shuffle: dimwise_ea is filled only for copies of staggered layouts.
     std::vector<perdim_element_arrangement> dimwise_ea;
@@ -1485,6 +1489,40 @@ bool spyre_is_sharded(const at::Tensor& tensor) {
   return ctx != nullptr && ctx->sharding.has_value();
 }
 
+std::optional<std::vector<int64_t>> sharded_box_start(const at::Tensor& sharded,
+                                                      c10::IntArrayRef sizes,
+                                                      c10::IntArrayRef strides,
+                                                      int64_t storage_offset) {
+  const auto& global = sharding_of(sharded)->sharding->global_shape;
+  const size_t rank = global.size();
+  if (sizes.size() != rank || strides.size() != rank || storage_offset < 0) {
+    return std::nullopt;
+  }
+  // The base of sharded storage is contiguous (spyre_empty_sharded makes it
+  // so; resize_ and set_ are rejected), so its strides follow from its shape.
+  std::vector<int64_t> base_strides(rank);
+  int64_t stride = 1;
+  for (size_t i = rank; i-- > 0;) {
+    base_strides[i] = stride;
+    stride *= std::max<int64_t>(global[i], 1);
+  }
+  // The storage offset of a box is sum(start[i] * base_strides[i]) with
+  // 0 <= start[i] < global[i], so it decomposes uniquely.
+  std::vector<int64_t> start(rank);
+  int64_t rest = storage_offset;
+  for (size_t i = 0; i < rank; ++i) {
+    // A size-1 dimension's stride addresses nothing and PyTorch does not
+    // normalize it, so only the other strides must be the base's.
+    if (sizes[i] < 1 || (sizes[i] > 1 && strides[i] != base_strides[i])) {
+      return std::nullopt;
+    }
+    start[i] = rest / base_strides[i];
+    rest %= base_strides[i];
+    if (start[i] + sizes[i] > global[i]) return std::nullopt;
+  }
+  return start;
+}
+
 uint64_t shard_device_address(const at::Tensor& sharded, int64_t shard_index,
                               int64_t expected_num_shards,
                               int64_t expected_shard_bytes) {
@@ -1501,6 +1539,14 @@ uint64_t shard_device_address(const at::Tensor& sharded, int64_t shard_index,
   TORCH_CHECK(shard_index >= 0 && shard_index < expected_num_shards,
               "shard index ", shard_index, " is out of range for ",
               expected_num_shards, " shards");
+  // A kernel binds core c to the start of shard c, which is only right for
+  // the whole tensor; a box view (x[8:16]) starts elsewhere in the shards.
+  TORCH_CHECK(sharded.storage_offset() == 0 && sharded.is_contiguous() &&
+                  sharded.sizes().equals(c10::IntArrayRef(info.global_shape)),
+              "non-unified kernels need whole sharded tensors, not views of "
+              "them (got ",
+              sharded.sizes(), " at storage offset ", sharded.storage_offset(),
+              " of ", info.global_shape, ")");
   // Shard ordinal indexes the shard table directly: shard i backs core i, in
   // an addressable plain allocation of at least one shard.
   TORCH_CHECK(static_cast<size_t>(shard_index) < owner->shard_addrs.size(),
@@ -1654,7 +1700,8 @@ void copy_kv_page_raw(const at::Tensor& cache, size_t block_id,
 namespace {
 
 // A single-chunk, non-owning Spyre tensor over shard `shard_index` of a
-// sharded tensor, with the shard-local shape and layout. It keeps the parent
+// sharded tensor's storage, with the shard-local shape (from the recorded
+// global shape, so `sharded` may be a view) and layout. It keeps the parent
 // storage alive. Used by copy_sharded to copy one shard with the ordinary
 // copy path.
 at::Tensor spyre_shard_view(const at::Tensor& sharded, int64_t shard_index) {
@@ -1662,8 +1709,6 @@ at::Tensor spyre_shard_view(const at::Tensor& sharded, int64_t shard_index) {
   const auto& info = *owner->sharding;
   TORCH_CHECK(shard_index >= 0 && shard_index < info.num_shards, "shard index ",
               shard_index, " is out of range for ", info.num_shards, " shards");
-  TORCH_CHECK(sharded.storage_offset() == 0 && sharded.is_contiguous(),
-              "shard views require a contiguous base sharded tensor");
   // The shard table is indexed by shard ordinal by construction: shard i
   // backs core i. Exactly one shard's device bytes from the start of its
   // own allocation.
@@ -1690,12 +1735,12 @@ at::Tensor spyre_shard_view(const at::Tensor& sharded, int64_t shard_index) {
   auto view = at::detail::make_tensor_base<SpyreTensorImpl>(
       c10::Storage(std::move(storage_impl)), pu1_dks, sharded.dtype());
   auto* impl = static_cast<SpyreTensorImpl*>(view.unsafeGetTensorImpl());
-  std::vector<int64_t> shard_size = sharded.sizes().vec();
+  std::vector<int64_t> shard_size = info.global_shape;
   shard_size[info.shard_dim] /= info.num_shards;
   impl->set_sizes_contiguous(shard_size);
-  impl->spyre_layout =
-      static_cast<SpyreTensorImpl*>(sharded.unsafeGetTensorImpl())
-          ->spyre_layout;
+  // The layout every shard was allocated with (spyre_empty_sharded), rather
+  // than `sharded`'s own: a view may carry another layout.
+  impl->spyre_layout = SpyreTensorLayout(shard_size, info.dtype);
   return view;
 }
 
@@ -1703,41 +1748,60 @@ at::Tensor spyre_shard_view(const at::Tensor& sharded, int64_t shard_index) {
 // each shard goes through the ordinary layout-aware copy into (or out of) a
 // single-chunk view of its own chunk. Synchronous; the destination is valid
 // only after every shard copy has completed.
+//
+// A box view of a sharded tensor (see sharded_box_start) is copied to the
+// CPU from the shards it overlaps: each of them is copied whole into a CPU
+// staging buffer, and the part inside the box is copied out of it on the
+// CPU. Copies into a box view are not supported yet.
 void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
   const bool host2device = self.is_cpu() && spyre_is_sharded(dst);
   const at::Tensor& sharded = host2device ? dst : self;
   const at::Tensor& host = host2device ? self : dst;
   TORCH_CHECK(host.is_cpu(),
               "sharded Spyre tensors can only be copied to or from the CPU");
-  TORCH_CHECK(sharded.storage_offset() == 0 && sharded.is_contiguous(),
-              "sharded Spyre tensors only support whole-tensor copies");
+  const auto box = sharded_box_start(
+      sharded, sharded.sizes(), sharded.strides(), sharded.storage_offset());
+  TORCH_CHECK(box.has_value(),
+              "sharded Spyre tensors only support copies of the whole tensor "
+              "or of a block of it (view: ",
+              sharded.sizes(), " with strides ", sharded.strides(),
+              " at storage offset ", sharded.storage_offset(), ")");
   TORCH_CHECK(host.sizes() == sharded.sizes(),
               "copy shape mismatch: ", host.sizes(), " vs ", sharded.sizes());
-  // Dtype-converting DMA is rejected: converting shard copies are untested
-  // against the D2H conversion path, which bounds its host output by the
-  // host_capacity the DMA factories set.
-  TORCH_CHECK(host.dtype() == sharded.dtype(),
-              "sharded Spyre tensors can only be copied without a dtype "
-              "change (got ",
-              sharded.dtype(), " -> ", host.dtype(), ")");
+  // Copies to the CPU may change the dtype (#5824): each shard's staging
+  // buffer below is allocated in the host dtype, and the D2H conversion is
+  // bounded by that buffer's size (the host_capacity the DMA factories take).
+  // Converting copies to the device are untested and stay rejected.
+  TORCH_CHECK(!host2device || host.dtype() == sharded.dtype(),
+              "sharded Spyre tensors can only be copied to the device "
+              "without a dtype change (got ",
+              host.dtype(), " -> ", sharded.dtype(), ")");
   const auto& info = *sharding_of(sharded)->sharding;
-  TORCH_CHECK(sharded.sizes().equals(c10::IntArrayRef(info.global_shape)),
-              "sharded Spyre tensors only support whole-tensor copies: tensor "
-              "metadata no longer matches the sharded allocation (",
-              sharded.sizes(), " vs ", info.global_shape, ")");
-  // A same-size view(dtype) passes the identity view check but leaves a
-  // tensor whose dtype disagrees with the recorded shard layout; reject it
-  // before the copy misinterprets the bytes.
+  // A same-size view(dtype) passes the view checks but leaves a tensor whose
+  // dtype disagrees with the recorded shard layout; reject it before the copy
+  // misinterprets the bytes.
   TORCH_CHECK(sharded.scalar_type() == info.dtype,
               "sharded Spyre tensors only support whole-tensor copies: tensor "
               "dtype no longer matches the sharded allocation (",
               sharded.scalar_type(), " vs ", info.dtype, ")");
-  const int64_t extent = sharded.size(info.shard_dim) / info.num_shards;
+  const bool whole =
+      sharded.sizes().equals(c10::IntArrayRef(info.global_shape));
+  TORCH_CHECK(whole || !host2device,
+              "copies into a view of a sharded Spyre tensor are not supported "
+              "yet; only copies to the CPU are (view: ",
+              sharded.sizes(), " of ", info.global_shape, ")");
+  const int64_t dim = info.shard_dim;
+  const int64_t extent = info.global_shape[dim] / info.num_shards;
+  const int64_t box_lo = (*box)[dim];
+  const int64_t box_hi = box_lo + sharded.size(dim);
 
   SpyreStream stream = getCurrentStream(sharded.device());
-  for (int64_t i = 0; i < static_cast<int64_t>(info.num_shards); ++i) {
+  for (int64_t i = box_lo / extent; i * extent < box_hi; ++i) {
+    // The rows of shard i (along the shard dimension) inside the box.
+    const int64_t lo = std::max(box_lo, i * extent);
+    const int64_t hi = std::min(box_hi, (i + 1) * extent);
     at::Tensor shard = spyre_shard_view(sharded, i);
-    at::Tensor host_slice = host.narrow(info.shard_dim, i * extent, extent);
+    at::Tensor host_slice = host.narrow(dim, lo - box_lo, hi - lo);
     if (host2device) {
       at::Tensor staging = host_slice.contiguous();
       stream.copyAsync(staging, shard);
@@ -1747,7 +1811,11 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
       at::Tensor staging = at::empty(shard.sizes(), host.options());
       stream.copyAsync(shard, staging);
       stream.synchronize();
-      host_slice.copy_(staging);
+      at::Tensor part = staging.narrow(dim, lo - i * extent, hi - lo);
+      for (int64_t d = 0; d < sharded.dim(); ++d) {
+        if (d != dim) part = part.narrow(d, (*box)[d], sharded.size(d));
+      }
+      host_slice.copy_(part);
     }
   }
 }
@@ -1876,6 +1944,10 @@ void copy_view_via_host_allocation(const at::Tensor& self,
 
 at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
                            bool non_blocking) {
+  // As aten::_copy_from does; the DMA path below has no zero-size transfer.
+  if (self.numel() == 0) {
+    return dst;
+  }
   if (spyre_is_sharded(self) || spyre_is_sharded(dst)) {
     // Sharded copies are blocking by contract; non_blocking is honored by
     // completing before return.
@@ -1899,7 +1971,7 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
       return dst;
     }
   }
-  stream.copyAsync(self, dst);
+  stream.copyAsync(self, dst, /*stage_pageable_h2d=*/non_blocking);
   if (!non_blocking) stream.synchronize();
   return dst;
 }
@@ -2232,8 +2304,18 @@ at::Tensor spyre_fill_tensor(const at::Tensor& self, double value) {
               "). Fill the underlying tensor, or a CPU copy, instead.");
   const at::TensorBase& root =
       self.is_view() ? self._base() : static_cast<const at::TensorBase&>(self);
+  // A view(dtype) of a Spyre tensor shares its storage but not its device
+  // layout: it is not a tracked view, and its TensorImpl is not a
+  // SpyreTensorImpl, so there is no layout to check the fill against.
+  // Reading one through a static_cast was undefined behavior (it segfaulted
+  // on p.view(torch.uint8).zero_() of a KV-cache page); reject it instead.
   const auto* root_impl =
-      static_cast<SpyreTensorImpl*>(root.unsafeGetTensorImpl());
+      dynamic_cast<const SpyreTensorImpl*>(root.unsafeGetTensorImpl());
+  TORCH_CHECK(root_impl != nullptr,
+              "fill_/zero_ of a Spyre tensor without a device layout is not "
+              "supported: this is usually a dtype view such as "
+              "t.view(torch.uint8), which shares the storage but not the "
+              "layout. Fill the original tensor instead.");
   int64_t whole_elements = -1;  // -1: unknown, do not check the root
   if (root_impl->has_intact_reservation()) {
     whole_elements = root.numel();
