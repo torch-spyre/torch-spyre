@@ -220,20 +220,21 @@ def test_mm_with_computed_weight_fails_at_compile():
 @pytest.mark.parametrize(
     "fn, setup, match",
     [
-        # Sharding the contraction dim needs cross-shard partials (#6175):
-        # the K dim is reduced, so the shard dim is not kept.
+        # TODO(#6175): positive once a cross-shard matmul can combine K
+        # partials over the ring; the K dim is reduced, so the shard dim is
+        # not kept.
         (
             lambda a, b: torch.mm(a, b),
             "k_sharded",
             "cross-shard reductions over several operands",
         ),
-        # A weight sharded on the output dim (#6176): the work division
-        # does not honor a column pin for matmuls, so it fails closed with
-        # the real reason rather than the guard's re-division message.
+        # TODO(#6176): positive once the work division honors a column pin
+        # for matmuls (it re-divides today, and the codegen guard catches
+        # the result), so column-parallel mm can run.
         (
             lambda a, b: torch.mm(a, b),
             "w_col_sharded",
-            "input sharded on its row dim",
+            "input sharded on its leading dim",
         ),
     ],
     ids=["contraction_dim", "column_sharded_weight"],
@@ -290,3 +291,172 @@ def test_batch_sharded_bmm_rejects_mixed_operands(w_shard_dim):
     )
     with pytest.raises(RuntimeError, match=expected):
         torch.compile(lambda a, b: torch.bmm(a, b), dynamic=False)(x, w)
+
+
+@requires_emulation
+def test_row_sharded_3d_matmul_with_plain_weight_matches_cpu(launched):
+    """3-D input times 2-D weight (a batch of rows against one weight):
+    lower_mm's (3D, 2D) path, same two-loader reduction, so it takes the
+    row-sharded admission unchanged."""
+    n = num_shards()
+    x_cpu = _small_ints((2 * n, 64, 64), seed=5)
+    w_cpu = _small_ints((64, 64), seed=6)
+    x = _sharded(x_cpu, 0, n)
+    w = w_cpu.to("spyre")
+
+    y = torch.compile(lambda a, b: torch.matmul(a, b), dynamic=False)(x, w)
+
+    assert len(launched) == 1, launched
+    assert torch.spyre.is_sharded(y)
+    info = torch.spyre.sharding_info(y)
+    assert info.placement == Shard(0) and info.num_shards == n
+    assert tuple(y.shape) == (2 * n, 64, 64)
+    assert torch.equal(y.cpu(), torch.matmul(x_cpu, w_cpu))
+
+
+@requires_emulation
+def test_row_sharded_mm_with_sub_stick_rows_matches_cpu(launched):
+    """Rows shorter than a stick: the row count per core (16) is below the
+    64-element stick, and the kernel is still bit-exact -- the row dim
+    being the shard dim keeps each core's rows contiguous in its chunk."""
+    n = num_shards()
+    x_cpu = _small_ints((16 * n, 64), seed=7)
+    w_cpu = _small_ints((64, 64), seed=8)
+    x = _sharded(x_cpu, 0, n)
+    w = w_cpu.to("spyre")
+
+    y = torch.compile(lambda a, b: torch.mm(a, b), dynamic=False)(x, w)
+
+    assert len(launched) == 1, launched
+    assert torch.spyre.is_sharded(y)
+    assert torch.equal(y.cpu(), torch.mm(x_cpu, w_cpu))
+
+
+@requires_emulation
+@pytest.mark.parametrize(
+    "expert_per_shard, t, d, out, match",
+    [
+        # A real limit, not a tracked feature: with the row count per core
+        # below a stick, the work division does not honor the shard pin
+        # for bmm and re-divides; the codegen guard catches the result.
+        (4, 16, 64, 128, "work split must be exactly num_shards"),
+        # A real limit: a contraction dim below a stick forces a relayout
+        # of the operand, which is not chunk-addressable.
+        (4, 64, 32, 128, "read element for element"),
+    ],
+    ids=["sub_stick_rows", "sub_stick_k"],
+)
+@expects_raise
+def test_batch_sharded_bmm_rejects_sub_stick_dims(expert_per_shard, t, d, out, match):
+    n = num_shards()
+    x_shape, w_shape = _bmm_shapes(expert_per_shard, t, d, out)
+    x_cpu = _small_ints(x_shape, seed=9)
+    w_cpu = _small_ints(w_shape, seed=10)
+    x = _sharded(x_cpu, 0, n)
+    w = _sharded(w_cpu, 0, n)
+
+    with pytest.raises(RuntimeError, match=match):
+        torch.compile(lambda a, b: torch.bmm(a, b), dynamic=False)(x, w)
+
+
+@requires_emulation
+@expects_raise
+def test_mm_with_other_dtype_plain_weight_fails_at_compile():
+    """The one-dtype rule covers the unsharded weight too: an fp32 weight
+    against fp16 sharded input is rejected with the dtype message, not a
+    later backend failure."""
+    n = num_shards()
+    x = _sharded(_small_ints((64 * n, 64)), 0, n)
+    w = _small_ints((64, 64), seed=11).to(torch.float32).to("spyre")
+
+    with pytest.raises(RuntimeError, match="operands and result of one dtype"):
+        torch.compile(lambda a, b: torch.mm(a, b), dynamic=False)(x, w)
+
+
+# ---------------------------------------------------------------------------
+# Unit tests for the planner's reduction contracts (no device needed).
+#
+# _reduced_input_dims must keep its strict one-symbol-per-dim form for a
+# single-read reduction: a loop symbol the read never walks (a reduced
+# broadcast/expand dim) would never land in ``reduced``, so a cross-shard
+# plan could send a multi-dim reduction to the ring. The relaxed form is
+# only for multi-read reductions, whose ranges carry the other reads'
+# symbols (PR #6702 review).
+# ---------------------------------------------------------------------------
+
+
+def _dep(name, index, var_names, sizes):
+    from torch._inductor.dependencies import MemoryDep
+
+    return MemoryDep(name, index, var_names, sizes)
+
+
+def test_reduced_input_dims_rejects_an_unwalked_loop_symbol_single_read():
+    import sympy
+
+    from torch_spyre._inductor.errors import Unsupported
+    from torch_spyre._inductor.sharded_hbm import _reduced_input_dims
+
+    d0, d1, d2 = sympy.symbols("d0 d1 d2")
+    # A read of [8, 64] inside an iteration space that also has a d2 loop
+    # (a broadcast/expand dim) the read never walks.
+    read = _dep("x", 64 * d0 + d1, (d0, d1, d2), (8, 64, 7))
+    write = _dep("y", d1, (d1,), (64,))
+    with pytest.raises(Unsupported, match="one iteration symbol per input dim"):
+        _reduced_input_dims("buf0", read, write, [8, 64], False)
+
+
+@requires_emulation
+def test_broadcast_expand_reduction_fails_closed_e2e():
+    """E2E pin for the single-read strictness: a reduction whose read never
+    walks a reduced dim (unsqueeze+expand inside the compiled graph) must be
+    rejected, not sent to the ring. On the pre-fix code this compiled and
+    produced wrong values (verified on 1070220b: equal=False) -- the expand
+    is created inside the graph, so the eager sharded-view restriction does
+    not apply."""
+    n = num_shards()
+    src = _small_ints((n * 4, 64))
+    b = _sharded(src, 0, n)
+
+    with pytest.raises(RuntimeError, match="one iteration symbol per input dim"):
+        torch.compile(
+            lambda t: t.unsqueeze(0).expand(3, -1, -1).sum(dim=(0, 1)),
+            dynamic=False,
+        )(b)
+
+
+def test_reduced_input_dims_admits_other_reads_symbols_multi_read():
+    import sympy
+
+    from torch_spyre._inductor.sharded_hbm import _reduced_input_dims
+
+    d0, d1, d2 = sympy.symbols("d0 d1 d2")
+    # The same read, but d2 belongs to the other operand (mm's output
+    # column): the shared-space form must admit it. The write keeps the row
+    # symbol d0 and the column d2, and reduces the read's d1.
+    read = _dep("x", 64 * d0 + d1, (d0, d1, d2), (8, 64, 7))
+    write = _dep("y", 7 * d0 + d2, (d0, d2), (8, 7))
+    reduced, kept, _ = _reduced_input_dims("buf0", read, write, [8, 64], True)
+    assert reduced == [1] and kept == {0: d0}
+
+
+def test_reduction_family_gate_messages():
+    from types import SimpleNamespace
+
+    from torch_spyre._inductor.errors import Unsupported
+    from torch_spyre._inductor.sharded_hbm import _check_reduction_family
+
+    sum_op = SimpleNamespace(reduction_type="sum")
+    mm_op = SimpleNamespace(reduction_type="batchmatmul")
+    # Phase-2 single-read reductions.
+    _check_reduction_family("buf0", sum_op, 1, [])
+    # Matmul family: a second sharded read, or an unsharded weight.
+    _check_reduction_family("buf0", mm_op, 2, [])
+    _check_reduction_family("buf0", mm_op, 1, ["arg1"])
+    # A single-operand reduction with an unsharded read gets its own
+    # message naming the operand, not the generic family one.
+    with pytest.raises(Unsupported, match="matmul reductions only.*bias"):
+        _check_reduction_family("buf0", sum_op, 1, [_dep("bias", 0, (), ())])
+    # Two sharded reads of a non-matmul reduction.
+    with pytest.raises(Unsupported, match="over 2 sharded operand"):
+        _check_reduction_family("buf0", sum_op, 2, [])
