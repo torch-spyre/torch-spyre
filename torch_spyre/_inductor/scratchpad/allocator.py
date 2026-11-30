@@ -4425,9 +4425,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         (see :attr:`_solver_generates_divisions`) -- its op's split space.
         """
         divisions = division_map.divisions
-        # Per-plan interning of relayout destination views (see
+        # Per-plan interning of relayout destination views, per parent (see
         # _cd_parent_relayouts): group ids are only meaningful within one plan.
-        self._relayout_view_groups: dict[str, dict[object, int]] = {}
+        relayout_view_groups: dict[str, dict[object, int]] = {}
         # Relayout prices by geometry, shared by every consumer of this plan
         # (see _cd_parent_relayouts).
         relayout_pair_costs: dict[tuple, Optional[float]] = {}
@@ -4690,6 +4690,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 cd_parent_matches,
                 carry_writers=carry_writers,
                 pair_costs=relayout_pair_costs,
+                view_groups=relayout_view_groups,
             )
             for storage_name in carry_storage_names:
                 if storage_name not in parent_proj:
@@ -5397,6 +5398,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         *,
         carry_writers: Mapping[str, Sequence[str]],
         pair_costs: dict[tuple, Optional[float]],
+        view_groups: dict[str, dict[object, int]],
     ) -> dict[str, list[RelayoutCandidate]]:
         """Priced relayout candidates for each divided producer this op reads.
 
@@ -5424,6 +5426,12 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 
         ``pair_costs`` caches ``solver_relayout_pair_cost`` by geometry for the
         whole plan; the caller owns it.
+
+        ``view_groups`` is the plan's interning table of destination views,
+        per parent, shared by every consumer's call in one plan so that two
+        consumers reading the same view of a parent share one group. The caller
+        owns it; it is a required argument so a call cannot silently start a
+        fresh table and split a group.
         """
         if (
             not self._decides_lx_relayouts
@@ -5549,7 +5557,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             # of this solve: two consumers whose candidates land on the same
             # physical view of the same parent share one group, hence one
             # shuffle (interned by ownership, so spelling cannot split a group).
-            view_groups = self._relayout_view_groups.setdefault(parent, {})
+            parent_groups = view_groups.setdefault(parent, {})
             for i, pv in enumerate(prod_views):
                 if pv is None or _candidate_tiled(parent_divs[i]):
                     continue
@@ -5659,7 +5667,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                             consumer=consumer_op.get_name(),
                             source_division=i,
                             consumer_division=j,
-                            group=_intern_view_group(view_groups, cv),
+                            group=_intern_view_group(parent_groups, cv),
                             source_view=pv,
                             destination_view=cv,
                             cost_ns=cost,
