@@ -1384,11 +1384,9 @@ def _collect_index_tensor_layouts(
 _QFP8WT_ROWS_PER_STICK = 2
 
 
-def _is_qfp8wt_2d_stick(arg: TensorArg, op: str) -> bool:
-    """True if op reads or writes arg as QFP8WT [2, 64] sticks."""
-    # The arrangement alone marks the 2D stick; the op-name gate was removed
-    # with FP8_2D_STICK_OPS, since a QFP8WT tensor only reaches batchmatmulfp8
-    # and qfp8wt (other ops reject it in OpSpec validation).
+def _is_qfp8wt_2d_stick(arg: TensorArg) -> bool:
+    """True if arg is read or written as QFP8WT [2, 64] sticks."""
+    # The arrangement alone marks the 2D stick; there is no op-name gate.
     return arg.element_arrangement == ElementArrangement.QFP8WT
 
 
@@ -1401,7 +1399,12 @@ def _check_qfp8wt_offset(arg: TensorArg) -> None:
     (``len-2``, ``len-1``) cannot start inside a stick, and outer dims are not
     modelled, so those must start at 0.
     """
-    origin = [c.subs({s: 0 for s in c.free_symbols}) for c in arg.device_coordinates]
+    # A gathered axis (IndirectAccess) has no static origin; its offset is
+    # resolved at run time, so it is not checked here.
+    origin = [
+        0 if isinstance(c, IndirectAccess) else c.subs({s: 0 for s in c.free_symbols})
+        for c in arg.device_coordinates
+    ]
     tile_axes = {len(origin) - 4, len(origin) - 3}
     for axis, o in enumerate(origin):
         if o == 0 or axis in tile_axes:
@@ -1434,6 +1437,7 @@ def _create_sdsc_tensors(
         injected_dims = {}
     mb_sym = injected_dims.get("mb_sym")
     index_stick_syms = injected_dims.get("index_stick_syms")
+    indirect_stick_sym = injected_dims.get("indirect_stick_sym")
     unit_spatial_dims: list[Symbol] = injected_dims.get("unit_spatial_dims") or []
     # Spatial dims of a pool that carry a paddingSizes_ window entry; their
     # device-vs-iteration gap is described by totalSize_/unneededPad_, so they
@@ -1477,7 +1481,7 @@ def _create_sdsc_tensors(
     matmul_n_dim = injected_dims.get("matmul_n_dim")
 
     for i, arg in enumerate(op_spec.args):
-        is_qfp8wt_2d_stick = _is_qfp8wt_2d_stick(arg, op_spec.op)
+        is_qfp8wt_2d_stick = _is_qfp8wt_2d_stick(arg)
         if is_qfp8wt_2d_stick:
             _check_qfp8wt_offset(arg)
         # Step 1: Determine dimension order and stick dimension.
@@ -1494,7 +1498,7 @@ def _create_sdsc_tensors(
 
         # Case 2 (MutationLayoutSHOULDREMOVE) ops carry an authoritative
         # device-stride sympy.Expr for each coarse-tiled dim's per-iteration
-        # advance, stamped by coarse_tile._propagate_tiled_op (host-stride
+        # advance, stamped by loop_tiling_lowering.lower_loop_tiling (host-stride
         # terms) and substituted to device-stride terms, per-arg, by
         # spyre_kernel.create_tensor_arg. The per-iteration *advance* across
         # levels is handled later, in compute_ops.generate_sdsc's
@@ -1612,27 +1616,39 @@ def _create_sdsc_tensors(
 
         # Step 3: Handle missing stick dimension — skip for index tensors.
         topk_stick_fallback_sym = injected_dims.get("topk_stick_fallback_sym")
-        if op_stick_dim is None:
-            if not (has_indirect_access and i in index_tensor_indices):
-                if topk_stick_fallback_sym is not None:
-                    # Use the same op-level fallback stick for every arg
-                    # (topk's input/output would otherwise pick different
-                    # symbols). Append unconditionally, unlike the generic
-                    # path below -- this symbol is never already present.
-                    stick_dim = topk_stick_fallback_sym
-                    dim_order = dim_order + [stick_dim]
-                else:
-                    stick_dim = next(d for d in dims if d not in op_dim_order)
-                    # The chosen dim is absent from the *op*'s dim_order, but an
-                    # individual arg may already carry it: a conv2d kernel tensor
-                    # gets ki/kj added explicitly by _get_device_dim_order (they are
-                    # structural for the weight even when they do not appear in its
-                    # device_coordinates). Appending unconditionally would repeat the
-                    # dim -- e.g. a single-channel depthwise weight [1, 1, 3, 3] has
-                    # dim_order [kj, ki] and became [kj, ki, ki], which the scheduler
-                    # rejects with "external allocations with repeated dimensions".
-                    if stick_dim not in dim_order:
-                        dim_order = dim_order + [stick_dim]
+        if op_stick_dim is None and not (
+            has_indirect_access and i in index_tensor_indices
+        ):
+            if indirect_stick_sym is not None:
+                # Sub-stick indirect scatter: the stick sym was injected into the
+                # iteration space by compile_op_spec (e.g. "y":64).  Use it directly
+                # as the stick dim for value/destination tensors.  The first-missing-dim
+                # fallback below would wrongly pick the outer loop variable (e.g. mb=T)
+                # as the stick, causing the token loop to be treated as the stick
+                # and padded up to stick size — which then mismatches the physical
+                # device layout and triggers a dimension mismatch.
+                stick_dim = indirect_stick_sym
+            elif topk_stick_fallback_sym is not None:
+                # Use the same op-level fallback stick for every arg
+                # (topk's input/output would otherwise pick different symbols).
+                stick_dim = topk_stick_fallback_sym
+            else:
+                stick_dim = next((d for d in dims if d not in op_dim_order), None)
+                if stick_dim is None:
+                    raise ValueError(
+                        f"{op_spec.op}: no free dimension available as the stick "
+                        f"dimension of argument {i}"
+                    )
+            # The stick dim is absent from the *op*'s dim_order, but an
+            # individual arg may already carry it: a conv2d kernel tensor
+            # gets ki/kj added explicitly by _get_device_dim_order (they are
+            # structural for the weight even when they do not appear in its
+            # device_coordinates). Appending unconditionally would repeat the
+            # dim -- e.g. a single-channel depthwise weight [1, 1, 3, 3] has
+            # dim_order [kj, ki] and became [kj, ki, ki], which the scheduler
+            # rejects with "external allocations with repeated dimensions".
+            if stick_dim not in dim_order:
+                dim_order = dim_order + [stick_dim]
 
         # layernormscale is unary on one value per stick. For fp32 the stick dim
         # is reduced on the input and on the output; otherwise only on the input.
@@ -2110,11 +2126,31 @@ def _resolve_sdsc_size(expr: Expr, symbolic_dim_bounds: dict) -> int:
     return _concretize_for_sdsc(expr)
 
 
-def _ref_arg(op_spec):
-    if op_spec.is_reduction:
-        return op_spec.args[0]
+def _merged_reduction_dim_order(op_spec, symbol_mapping):
+    """Union op_dim_order/op_stick_dim across every reduction operand.
 
-    return op_spec.args[-1]
+    A broadcast operand (e.g. an expand()'d reduction input) collapses the
+    dims it does not vary over to a constant, dropping them from its own
+    dim_order; a reduction's destination/accumulator likewise elides its own
+    stick to a constant. Basing op_dim_order on a single operand can
+    therefore miss dims that only appear on another operand, so this merges
+    the per-operand dim orders instead, keeping the first non-None stick
+    symbol seen.
+
+    Operands are visited in op_spec.args order. A dim shared by two operands
+    is assumed to appear in the same relative order in both; if they
+    disagree, the order from the first operand to mention it wins.
+    """
+    merged_order: list[Symbol] = []
+    merged_stick: Symbol | None = None
+    for arg in op_spec.args:
+        order, stick = _get_device_dim_order(arg, symbol_mapping)
+        if merged_stick is None:
+            merged_stick = stick
+        for sym in order:
+            if sym not in merged_order:
+                merged_order.append(sym)
+    return merged_order, merged_stick
 
 
 def _round_up_to_stick(
@@ -2560,8 +2596,24 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
         work_slices,
     )
 
-    ref_arg = _ref_arg(op_spec)
-    op_dim_order, op_stick_dim = _get_device_dim_order(ref_arg, symbol_mapping)
+    if op_spec.is_reduction:
+        if (
+            not (is_matmul or is_pool or has_indirect_access)
+            and not is_conv
+            and not _is_topk(op_spec.op)
+            and not _is_keep_by_index(op_spec.op)
+        ):
+            op_dim_order, op_stick_dim = _merged_reduction_dim_order(
+                op_spec, symbol_mapping
+            )
+        else:
+            op_dim_order, op_stick_dim = _get_device_dim_order(
+                op_spec.args[0], symbol_mapping
+            )
+    else:
+        op_dim_order, op_stick_dim = _get_device_dim_order(
+            op_spec.args[-1], symbol_mapping
+        )
 
     # A dtype conversion that changes the elements per stick (DL16TOFP32,
     # FP32TODL16, FP8TODL16, qfp8ch, qfp8wt) requires at least one outer spatial
@@ -2629,6 +2681,7 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
                     stick_sym.name,
                 )
 
+    indirect_stick_sym: Symbol | None = None
     # Set below whenever op_stick_dim is None (pool/conv/generic fallback), but
     # only ever consumed for topk (see _topk_injected_dims) -- other ops recompute
     # their own per-arg fallback independently in _create_sdsc_tensors's Step 3.
@@ -2670,10 +2723,42 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
             else:
                 sdsc_iteration_space[stick_sym] = int(op_spec.node_output_ranges[1])
         else:
-            # A degenerate dim has logical size 1; _get_padded_iteration_space
-            # later pads it up to a full stick, per arg by that arg's own width.
             stick_sym = _first_free_dim_label(sdsc_iteration_space)
-            sdsc_iteration_space[stick_sym] = 1
+            if has_indirect_access:
+                # For indirect-access ops (scatter/gather) with a sub-stick last
+                # dim (op_stick_dim is None because the 1-element logical dim was
+                # squeezed out of the iteration space), args[0] is the KERNEL_IDX
+                # (int32, 32 elems/stick) — not the fp16 value tensor (64
+                # elems/stick).  Using the wrong stick size produces an incorrect
+                # stick dimension in N_ (e.g. "y:32" instead of "y:64").
+                # Find the value tensor arg (the one with IndirectAccess coords).
+                val_arg = next(
+                    (
+                        op_spec.args[j]
+                        for j in range(len(op_spec.args))
+                        if j not in index_tensor_indices
+                        and is_indirect_value_tensor(op_spec.args[j])
+                    ),
+                    None,
+                )
+                if val_arg is None:
+                    raise ValueError(
+                        f"{op_spec.op}: sub-stick indirect access has no value "
+                        "tensor to take the stick extent from"
+                    )
+                # The stick extent applies to gathers as well as scatters.
+                sdsc_iteration_space[stick_sym] = val_arg.device_dtype.elems_per_stick()
+                # Remember which sym is the stick so _create_sdsc_tensors step 3
+                # can use it for value/destination tensors instead of mistakenly
+                # picking the first outer loop dim (e.g. mb=T) as the stick.
+                # Only for scatter (args[-1] has IndirectAccess) — not for gather
+                # (args[-1] is a fresh output without IndirectAccess).
+                if is_indirect_value_tensor(op_spec.args[-1]):
+                    indirect_stick_sym = stick_sym
+            else:
+                # A degenerate dim has logical size 1; _get_padded_iteration_space
+                # later pads it up to a full stick, per arg by that arg's own width.
+                sdsc_iteration_space[stick_sym] = 1
         work_slices[stick_sym] = 1
         dim_splits[stick_sym] = 1
         op_stick_fallback_sym = stick_sym
@@ -2682,41 +2767,6 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
         _extend_matmul_k_to_padded(op_spec, sdsc_iteration_space, symbol_mapping)
     elif is_restickify:
         _extend_restickify_to_padded(op_spec, sdsc_iteration_space, symbol_mapping)
-
-    # Grow a core-split index-entry iteration to the padded output device_size.
-    # The output's entry-dim device_size was rounded up to the index stick
-    # multiple at layout time (enforce_indirect_access_layout) so the entry dim
-    # can split in whole index sticks; matching the SDSC iteration to it BEFORE
-    # _create_sdsc_tensors puts each core's output base on a stick boundary
-    # rather than mid-stick. An unsplit entry dim keeps its logical count: the
-    # grown iteration would dereference the index's padding lanes as table rows,
-    # and those hold whatever the index's producer left there.
-    if has_indirect_access and _spyre_config.sencores > 1:
-        idx_arg = op_spec.args[next(iter(index_tensor_indices))]
-        idx_stick = idx_arg.device_coordinates[-1]
-        if len(idx_stick.free_symbols) == 1:
-            entry_c = next(iter(idx_stick.free_symbols))
-            out_arg = op_spec.args[-1]
-            for pos, coord in enumerate(out_arg.device_coordinates[:-1]):
-                if coord.free_symbols == {entry_c}:
-                    entry_mb = symbol_mapping.get(entry_c)
-                    # Never iterate past the index's allocated entries: the padding
-                    # lanes past them are uninitialized and read as indices.
-                    idx_pos = next(
-                        i
-                        for i, c in enumerate(idx_arg.device_coordinates[:-1])
-                        if c.free_symbols == {entry_c}
-                    )
-                    idx_eps = idx_arg.device_dtype.elems_per_stick()
-                    idx_extent = int(idx_arg.device_size[idx_pos]) * idx_eps
-                    dev = min(int(out_arg.device_size[pos]), idx_extent)
-                    if (
-                        entry_mb in sdsc_iteration_space
-                        and dim_splits[entry_mb] > 1
-                        and dev > sdsc_iteration_space[entry_mb]
-                    ):
-                        sdsc_iteration_space[entry_mb] = dev
-                    break
 
     injected_dims = {"mb_sym": mb_sym} if mb_sym else {}
     if reinstated_unit_spatial:
@@ -2735,6 +2785,13 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
         ]
     if index_stick_syms:
         injected_dims["index_stick_syms"] = index_stick_syms
+    # For sub-stick indirect scatter/gather (op_stick_dim is None, has_indirect_access),
+    # the stick sym (e.g. "y") was added to sdsc_iteration_space above but is absent from
+    # every value/destination tensor's layoutDimOrder_ unless _create_sdsc_tensors step 3
+    # is told which sym IS the stick.  Pass it explicitly so step 3 can use it instead of
+    # picking the first outer iteration dim (which is wrong).
+    if indirect_stick_sym is not None:
+        injected_dims["indirect_stick_sym"] = indirect_stick_sym
     if _is_topk(op_spec.op):
         injected_dims.update(
             _topk_injected_dims(

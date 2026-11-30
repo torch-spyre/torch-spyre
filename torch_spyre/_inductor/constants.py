@@ -230,6 +230,9 @@ SPYRE_FP8_OPS = {
 TOPK_OPS = {"topkvalue", "topkindex"}
 _MAX_K_PER_CORE = 4
 TOPK_MAX_K_PER_CORE = _MAX_K_PER_CORE
+# topkindex counts in the input dtype, and fp16 holds integers exactly only up to
+# this many elements along the search dim (#5847).
+FP16_TOPK_MAX_DIM = 1024
 
 LAYOUT_LABELS = ["OUTPUT", "KERNEL", "INPUT", "KERNEL_IDX"]
 MATMUL_LAYOUT_LABELS = ["INPUT", "KERNEL", "OUTPUT", "KERNEL_IDX"]
