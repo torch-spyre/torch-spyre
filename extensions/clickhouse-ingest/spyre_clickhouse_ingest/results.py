@@ -256,10 +256,13 @@ def parse_benchmark_xml(
         return None, []
 
     ts_str = suite.get("timestamp", "")
+    # Whether created_at is the report's own time: only then is it the measurement's date (run_utc).
+    created_measured = True
     try:
         created_at = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
     except ValueError:
         created_at = datetime.now(UTC)
+        created_measured = False
 
     # ── extract testsuite-level version_info ───────────────────────────────
     version_info = None
@@ -386,6 +389,7 @@ def parse_benchmark_xml(
                 "custom_op_file": None,
                 "regression_status": regression_status,
                 "created_at": created_at,
+                "created_measured": created_measured,
                 "torch_spyre_ms": torch_spyre_ms,
                 "ratio": ratio,
                 "run_context": {
@@ -426,12 +430,14 @@ def parse_kernel_xml(
         print(f"  [warn] No <testsuite> in {xml_path.name}", file=sys.stderr)
         return None, []
 
+    created_measured = True
     try:
         created_at = datetime.fromisoformat(
             suite.get("timestamp", "").replace("Z", "+00:00")
         )
     except ValueError:
         created_at = datetime.now(UTC)
+        created_measured = False
 
     version_info = None
     suite_props = suite.find("properties")
@@ -489,6 +495,7 @@ def parse_kernel_xml(
                 "pt_util_percent": _opt_float(tags, "pt_util"),
                 "num_runs": int(num_runs) if num_runs is not None else None,
                 "created_at": created_at,
+                "created_measured": created_measured,
             }
         )
 
@@ -799,6 +806,19 @@ def _run_level_props(args) -> dict:
     return {**_purpose_props(args), **_model_list_props(args)}
 
 
+def _workload_description(path: str) -> dict:
+    """The producer's RUN.json from --workload-json; {} without the flag. It must be a JSON object."""
+    if not path:
+        return {}
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise SystemExit(
+            f"--workload-json {path}: needs a JSON object, got {type(data).__name__}"
+        )
+    return data
+
+
 def _bench_entries(records: list, run_props: dict | None = None) -> list:
     """This producer's perf records in the shared writer's entry shape.
 
@@ -825,9 +845,13 @@ def _bench_entries(records: list, run_props: dict | None = None) -> list:
         # dated by the measurement: v_benchmark_results_enriched reads run_ts from run_utc.
         created = rec.get("created_at")
         row_run_props = {
+            # Not when the report had no timestamp of its own: created_at is then the ingest's
+            # clock, and a back-filled run would be dated by the day it was loaded.
             **(
                 {"run_utc": created.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")}
-                if isinstance(created, datetime) and created.tzinfo
+                if isinstance(created, datetime)
+                and created.tzinfo
+                and rec.get("created_measured", True)
                 else {}
             ),
             # how the model was run (cards, PVC storage): per row, never identity
@@ -2230,14 +2254,17 @@ def main(argv=None, assigned_trust=""):
         bench_ready = False
     if args.purpose and not bench_ready:
         _refuse_purpose("the v2 benchmark tables are absent or incomplete")
-    # One id for the invocation: a Multi-AIU run is several files (a report per rank, kernel
-    # reports, a summary) and, with no CI coordinate, must stay one run.
-    multi_aiu_local_id = str(uuid.uuid4().int >> 64)
+    # One id for the whole run: a Multi-AIU run is several files (a report per rank, kernel
+    # reports, a summary) and, with no CI coordinate, must stay one run. Derived from the
+    # files' content on first need, so a retry of the same files is the same run.
+    multi_aiu_local_id = None
     multi_aiu_cards = (
         None  # the run's card count, read from all its files on first need
     )
     multi_aiu_model = None  # the run's model, likewise
-    multi_aiu_workload = None  # the run's workload description, read once
+    # The run's workload description. Read before any file is written, so a bad
+    # --workload-json fails the ingest up front and not part-way through.
+    multi_aiu_workload = _workload_description(getattr(args, "workload_json", ""))
 
     for xml_path in xml_files:
         print(f"Processing: {xml_path.name}")
@@ -2250,59 +2277,99 @@ def main(argv=None, assigned_trust=""):
         # take it and parse zero records. Kernel next: is_benchmark_xml() also matches those.
         if multi_aiu.is_multi_aiu_xml(root):
             print("  Detected: multi-AIU report XML")
+            # Counted at dispatch, like the kernel and benchmark XML: a file that parses to
+            # nothing must still trip the perf-zero guard below.
+            benchmark_xmls += 1
+            if multi_aiu_local_id is None:
+                multi_aiu_local_id = multi_aiu.run_key(xml_files)
             if multi_aiu_cards is None:
                 multi_aiu_cards = multi_aiu.num_cards_of(xml_files)
             if multi_aiu_model is None:
                 multi_aiu_model = multi_aiu.model_of(xml_files) or args.model.strip()
-            if multi_aiu_workload is None:
-                multi_aiu_workload = {}
-                if args.workload_json:
-                    with open(args.workload_json, encoding="utf-8") as fh:
-                        multi_aiu_workload = json.load(fh)
             entries = multi_aiu.parse(
                 xml_path, multi_aiu_cards, multi_aiu_model, multi_aiu_workload
             )
             if not entries:
                 print(f"  No benchmark records in {xml_path.name} — skipping")
+                _purpose_skipped(args, "it holds no benchmark records")
                 continue
             parsed_benchmarks += len(entries)
+            # run.purpose and the model list, on every row like the kernel and benchmark XML.
+            _flag_props = _run_level_props(args)
+            if _flag_props:
+                for _entry in entries:
+                    _entry["run_props"] = {**_entry.get("run_props", {}), **_flag_props}
             # v2 only: there is no v1 table shape for per-card, per-step rows.
             if not bench_ready:
-                print(
-                    "  [warn] multi-AIU XML needs the v2 benchmark tables "
-                    "(--schema v2 and CLICKHOUSE_DB_V2) — nothing written",
-                    file=sys.stderr,
-                )
+                if v2db:
+                    _v2_unavailable(v2_failed_files, xml_path.name, v2db)
+                else:
+                    print(
+                        "  [warn] multi-AIU XML needs the v2 benchmark tables "
+                        "(--schema v2 and CLICKHOUSE_DB_V2) — nothing written",
+                        file=sys.stderr,
+                    )
+                _purpose_skipped(args, "the v2 benchmark tables are not available")
                 continue
             _v2_run_id = run_id_for(
                 args, multi_aiu_local_id, args.platform or "", "perf"
             )
+            _stored = False
             if not _v2_run_id:
                 print("  [warn] v2 skipped: run_id not derivable", file=sys.stderr)
+                v2_failed_files.append(xml_path.name)
+                _purpose_skipped(args, "no v2 run id could be derived")
                 continue
-            if benchmarks_already_ingested(
-                client,
-                v2db,
-                _v2_run_id,
-                component_of(args, COMPONENT_DEFAULT),
-                multi_aiu.REPORT_KIND,
-                xml_path.name,
-            ):
+            if (
+                _dedup := _already_ingested_v2(
+                    client,
+                    v2db,
+                    _v2_run_id,
+                    component_of(args, COMPONENT_DEFAULT),
+                    multi_aiu.REPORT_KIND,
+                    xml_path.name,
+                    v2_failed_files,
+                    incomplete_runs,
+                    xml_path.name,
+                )
+            ) is None:
+                _purpose_skipped(args, "its v2 dedup read failed")
+            elif _dedup:
                 print(
                     f"  v2: already ingested multi-AIU report for "
                     f"run_id={_v2_run_id} — skipping"
                 )
+                _purpose_skipped(args, "the report was already ingested")
             else:
-                _n = insert_benchmarks(
-                    client,
-                    v2db,
-                    component_of(args, COMPONENT_DEFAULT),
-                    _v2_run_id,
-                    entries,
-                    report_kind=multi_aiu.REPORT_KIND,
-                    source_file=xml_path.name,
-                )
-                print(f"  v2: {_n} benchmark_runs under run_id={_v2_run_id}")
+                try:
+                    _n = insert_benchmarks(
+                        client,
+                        v2db,
+                        component_of(args, COMPONENT_DEFAULT),
+                        _v2_run_id,
+                        entries,
+                        report_kind=multi_aiu.REPORT_KIND,
+                        source_file=xml_path.name,
+                    )
+                    print(f"  v2: {_n} benchmark_runs under run_id={_v2_run_id}")
+                    _purpose_state(args)["rows"] += _n if args.purpose else 0
+                    _stored = True
+                except BatchParked as _v2_parked:
+                    v2_parked_files.append(xml_path.name)
+                    incomplete_runs.add(str(_v2_run_id))
+                    print(
+                        f"  [warn] v2 rows parked, not stored: {_v2_parked}",
+                        file=sys.stderr,
+                    )
+                    _purpose_skipped(args, "its v2 rows were parked")
+                except Exception as _v2_err:
+                    v2_failed_files.append(xml_path.name)
+                    incomplete_runs.add(str(_v2_run_id))
+                    print(
+                        f"  [warn] v2 write failed: {_v2_err!r}",
+                        file=sys.stderr,
+                    )
+                    _purpose_skipped(args, "its v2 write failed")
             _perf_leg(artifact_legs, args, _v2_run_id, len(entries))
             if (
                 multi_aiu.lacks_device_spans(entries)
@@ -2319,7 +2386,12 @@ def main(argv=None, assigned_trust=""):
                     "the layer split is not measured",
                     file=sys.stderr,
                 )
-            total_benchmarks += len(entries)
+            if _stored:
+                total_benchmarks += len(entries)
+            else:
+                print(
+                    f"  No benchmark rows stored from {xml_path.name} (see the v2 lines above)"
+                )
 
         elif is_kernel_benchmark_xml(root):
             print("  Detected: per-kernel breakdown XML")

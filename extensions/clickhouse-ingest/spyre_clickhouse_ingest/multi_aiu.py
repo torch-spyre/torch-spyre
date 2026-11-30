@@ -28,7 +28,9 @@ was measured (card_rank, step, scope, metric, kernel) are the benchmark's identi
 card, step and kernel has its own trend. A card is never averaged into another.
 """
 
+import hashlib
 import math
+import uuid
 import xml.etree.ElementTree as etree
 from datetime import UTC, datetime
 from pathlib import Path
@@ -102,6 +104,40 @@ def _utc(stamp: str) -> str:
         if ts.tzinfo
         else (ts.strftime("%Y-%m-%d %H:%M:%S"))
     )
+
+
+def run_key(paths) -> str:
+    """A key for the run these files make, the same on every ingest of them.
+
+    With no CI coordinate the run is told apart by a local id, and a random one makes a retry of
+    a half-failed ingest a second run. This one is a digest of what the producer wrote: the
+    summary's timestamp (the summary is the one file that names the whole run), else the
+    earliest timestamp of any file, with that suite's `source_trace` and `pid`. A run whose files
+    carry no timestamp has nothing stable to derive it from, so it gets a random id.
+    """
+    best = None
+    for path in paths:
+        root = etree.parse(str(path)).getroot()
+        if not is_multi_aiu_xml(root):
+            continue
+        summary = root.get("name", "") == "spyre-multi-aiu-summary"
+        for ts in root.findall("testsuite"):
+            stamp = ts.get("timestamp", "")
+            if not stamp:
+                continue
+            props = _properties(ts)
+            cand = (
+                0 if summary else 1,
+                stamp,
+                props.get("source_trace", ""),
+                props.get("pid", ""),
+            )
+            if best is None or cand < best:
+                best = cand
+    if best is None:
+        return str(uuid.uuid4().int >> 64)
+    digest = hashlib.sha256("|".join(best[1:]).encode()).digest()
+    return str(int.from_bytes(digest[:8], "big"))
 
 
 def num_cards_of(paths) -> int:

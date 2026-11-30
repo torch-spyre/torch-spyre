@@ -551,3 +551,269 @@ def test_the_leg_state_reads_an_incomplete_run_as_error():
     assert results._leg_state(0, 8, "why") == "error"
     assert results._leg_state(0, 0) == "error"
     assert results._leg_state(2, 8) == "failed"
+
+
+# ── The multi-AIU branch follows the kernel branch's guards ────────────────────────────────────
+
+
+def _purpose_rows(ch):
+    return [r["props"].get("run.purpose") for r in ch.rows.get("benchmark_runs", [])]
+
+
+def test_a_purpose_is_recorded_on_every_multi_aiu_row(monkeypatch, tmp_path, reports):
+    # Was: the 7 rows were written without it, then the run exited 2 "no perf row was written".
+    ch = _ingest(monkeypatch, tmp_path, "--purpose", "nightly")
+    assert len(ch.rows["benchmark_runs"]) == 7
+    assert set(_purpose_rows(ch)) == {"nightly"}
+
+
+def test_a_purpose_never_changes_a_multi_aiu_benchmark_id(
+    monkeypatch, tmp_path, reports
+):
+    plain = _ingest(monkeypatch, tmp_path)
+    tagged = _ingest(monkeypatch, tmp_path, "--purpose", "nightly")
+    ids = lambda ch: sorted(r["benchmark_id"] for r in ch.rows["benchmarks"])  # noqa: E731
+    assert ids(plain) == ids(tagged)
+
+
+def test_an_already_ingested_multi_aiu_report_warns_that_the_purpose_was_not_recorded(
+    monkeypatch, reports, capsys
+):
+    # the same file twice: the second pass is a dedup skip, which must say so, not exit 2
+    first = reports["report_rank_0.xml"]
+    ch = RecordingClient()
+    monkeypatch.setenv("CLICKHOUSE_HOST", "ch.invalid")
+    monkeypatch.setenv("CLICKHOUSE_DB_V2", "spyre_v2")
+    monkeypatch.setattr(results, "get_client", lambda: ch)
+    argv = ["--schema", "v2", "--run-id", RUN, "--trigger-type", "perf", "--arch", "x86_64",
+            "--purpose", "nightly", "--xml-file", str(first)]  # fmt: skip
+    results.main(argv)
+    capsys.readouterr()
+    results.main(argv)
+    err = capsys.readouterr().err
+    assert "not recorded for this file" in err and "already ingested" in err
+    assert len(ch.rows["benchmark_runs"]) == 2
+
+
+def test_a_purpose_without_the_v2_tables_is_refused_for_multi_aiu_input(
+    monkeypatch, reports, capsys
+):
+    monkeypatch.setenv("CLICKHOUSE_HOST", "ch.invalid")
+    monkeypatch.delenv("CLICKHOUSE_DB_V2", raising=False)
+    monkeypatch.setattr(results, "get_client", lambda: RecordingClient())
+    with pytest.raises(SystemExit) as err:
+        results.main(["--schema", "v2", "--run-id", RUN, "--trigger-type", "perf", "--arch", "x86_64",
+                      "--purpose", "nightly", "--xml-file", str(reports["report_rank_0.xml"])])  # fmt: skip
+    assert err.value.code == 2
+    assert "--purpose cannot be recorded" in capsys.readouterr().err
+
+
+def test_the_model_list_reaches_every_multi_aiu_row(monkeypatch, tmp_path, reports):
+    lst = tmp_path / "list.json"
+    lst.write_text(
+        json.dumps(
+            {"name": "perf.yaml", "commit": "abc1234", "models": ["a/m1", "b/m2"]}
+        )
+    )
+    ch = _ingest(monkeypatch, tmp_path, "--model-list-json", str(lst))
+    runs = ch.rows["benchmark_runs"]
+    assert len(runs) == 7
+    for r in runs:
+        assert r["props"]["model_list.name"] == "perf.yaml"
+        assert r["props"]["model_list.commit"] == "abc1234"
+        assert r["props"]["model_list.models"] == "a/m1, b/m2"
+    # a list describes the run, it is not part of what a benchmark is
+    plain = _ingest(monkeypatch, tmp_path)
+    ids = lambda c: sorted(r["benchmark_id"] for r in c.rows["benchmarks"])  # noqa: E731
+    assert ids(plain) == ids(ch)
+
+
+class _FailingWrites(RecordingClient):
+    """A v2 database whose INSERTs into the named table fail (or park) for chosen source files."""
+
+    def __init__(self, fail_for, error):
+        super().__init__()
+        self.fail_for, self.error = fail_for, error
+
+    def insert(self, table, rows, column_names=None, database=None, **kw):
+        if table == "benchmark_runs":
+            files = {
+                dict(zip(column_names, r))["props"].get("source_file") for r in rows
+            }
+            if files & self.fail_for:
+                raise self.error
+        super().insert(table, rows, column_names, database, **kw)
+
+
+def _ingest_into(monkeypatch, ch, where, *extra, strict=True):
+    monkeypatch.setenv("CLICKHOUSE_HOST", "ch.invalid")
+    monkeypatch.setenv("CLICKHOUSE_DB_V2", "spyre_v2")
+    monkeypatch.setattr(results, "get_client", lambda: ch)
+    argv = ["--schema", "v2", "--run-id", RUN, "--trigger-type", "perf", "--arch", "x86_64", *extra]  # fmt: skip
+    if strict:
+        argv.append("--strict")
+    results.main(argv + ["--xml-dir", str(where)])
+
+
+def test_a_write_error_on_one_file_does_not_lose_the_others(
+    monkeypatch, tmp_path, reports, capsys
+):
+    # Was: the exception aborted main(), so the remaining files and the verdict were never written.
+    ch = _FailingWrites({"report_rank_0.xml"}, RuntimeError("boom"))
+    with pytest.raises(SystemExit) as err:
+        _ingest_into(monkeypatch, ch, tmp_path)
+    assert err.value.code == 1  # --strict: the run is not clean...
+    out = capsys.readouterr()
+    assert "v2 write failed" in out.err
+    assert "report_rank_0.xml" in out.out  # ...and the summary names the file
+    stored = {r["props"]["source_file"] for r in ch.rows["benchmark_runs"]}
+    assert "report_rank_0.xml" not in stored
+    assert {"report_rank_1.xml", "multi_aiu_summary.xml"} <= stored
+
+
+def test_a_write_error_passes_with_a_warning_when_strict_is_off(
+    monkeypatch, tmp_path, reports, capsys
+):
+    ch = _FailingWrites({"report_rank_0.xml"}, RuntimeError("boom"))
+    _ingest_into(monkeypatch, ch, tmp_path, strict=False)
+    out = capsys.readouterr().out
+    assert "::warning title=ClickHouse::v2 write failed for 1 file(s)" in out
+
+
+def test_parked_rows_are_reported_and_the_rest_of_the_run_lands(
+    monkeypatch, tmp_path, reports, capsys
+):
+    from spyre_clickhouse_ingest.batching import BatchParked
+
+    # The writer raises BatchParked itself once a batch is spooled (a client error is wrapped in
+    # BatchFailed on the way), so it is simulated at insert_benchmarks.
+    real = results.insert_benchmarks
+
+    def parking(client, db, component, run_id, entries, **kw):
+        if kw.get("source_file") == "report_rank_1.xml":
+            raise BatchParked("spooled", 0, 2)
+        return real(client, db, component, run_id, entries, **kw)
+
+    monkeypatch.setattr(results, "insert_benchmarks", parking)
+    ch = RecordingClient()
+    _ingest_into(monkeypatch, ch, tmp_path, strict=False)
+    cap = capsys.readouterr()
+    assert "v2 rows parked" in cap.err
+    assert "v2 rows PARKED for 1 file(s): report_rank_1.xml" in cap.out
+    assert "report_rank_0.xml" in {
+        r["props"]["source_file"] for r in ch.rows["benchmark_runs"]
+    }
+
+
+def test_a_failed_write_is_a_purpose_skip_not_a_silent_drop(
+    monkeypatch, tmp_path, reports, capsys
+):
+    # one file fails, the others land: the run is not refused, and the failed file is named
+    ch = _FailingWrites({"report_rank_0.xml"}, RuntimeError("boom"))
+    _ingest_into(monkeypatch, ch, tmp_path, "--purpose", "nightly", strict=False)
+    err = capsys.readouterr().err
+    assert "--purpose nightly not recorded for this file: its v2 write failed" in err
+    assert set(_purpose_rows(ch)) == {"nightly"}
+
+
+def test_a_file_that_parses_to_nothing_still_trips_the_perf_zero_guard(
+    monkeypatch, tmp_path, capsys
+):
+    # Was: benchmark_xmls was never counted for multi-AIU, so 0 records passed as "no benchmark XML expected".
+    _write(tmp_path, "report_rank_0.xml", _xml("spyre-perf-suite", "multi_aiu_decode_trace_rank_0", [],
+                                                RANK_PROPS.format(r=0)))  # fmt: skip
+    with pytest.raises(SystemExit) as err:
+        _ingest(monkeypatch, tmp_path, "--trigger-type", "perf")
+    assert err.value.code == 1
+    assert "parsed 0 benchmark records" in capsys.readouterr().err
+
+
+def test_incomplete_v2_tables_fail_a_strict_multi_aiu_ingest(
+    monkeypatch, tmp_path, reports, capsys
+):
+    # Was: a warning only, so --strict passed with nothing written.
+    class NoTables(RecordingClient):
+        def command(self, sql, parameters=None):
+            return 0  # EXISTS TABLE -> false
+
+        def query(self, sql, parameters=None):
+            class R:
+                result_rows = []
+
+            return R()
+
+    ch = NoTables()
+    with pytest.raises(SystemExit) as err:
+        _ingest_into(monkeypatch, ch, tmp_path)
+    assert err.value.code == 1
+    assert (
+        "not written: the spyre_v2 benchmark tables are absent"
+        in capsys.readouterr().err
+    )
+    assert ch.rows == {}
+
+
+def test_a_retry_with_no_ci_coordinate_is_the_same_run(monkeypatch, tmp_path, reports):
+    # Was: a new uuid4 per ingest, so a retry wrote the whole run a second time under a new run_id.
+    first = _ingest(monkeypatch, tmp_path)
+    again = _ingest(monkeypatch, tmp_path)
+    assert {r["run_id"] for r in again.rows["benchmark_runs"]} == {
+        r["run_id"] for r in first.rows["benchmark_runs"]
+    }
+
+
+def test_the_run_key_comes_from_the_summary_and_is_stable_across_file_order(reports):
+    paths = list(reports.values())
+    assert multi_aiu.run_key(paths) == multi_aiu.run_key(list(reversed(paths)))
+
+
+def test_a_different_run_gets_a_different_key(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir(), b.mkdir()
+    one = _write(a, "report_rank_0.xml", _latency(0))
+    two = _write(
+        b,
+        "report_rank_0.xml",
+        _latency(0).replace("2026-11-10T11:12:59", "2026-11-11T08:00:00"),
+    )
+    assert multi_aiu.run_key([one]) != multi_aiu.run_key([two])
+
+
+def test_files_with_no_timestamp_have_no_stable_key_and_still_ingest(tmp_path):
+    bare = _write(
+        tmp_path,
+        "report_rank_0.xml",
+        _latency(0).replace(' timestamp="2026-11-10T11:12:59+00:00"', ""),
+    )
+    assert multi_aiu.run_key([bare]).isdigit()
+
+
+def test_a_report_with_no_timestamp_is_not_dated_by_the_ingest_clock(
+    monkeypatch, tmp_path
+):
+    # the kernel/benchmark XML fall back to now() for created_at; that is not the measurement's date
+    stampless = (
+        '<?xml version="1.0"?><testsuites><testsuite name="s">'
+        '<testcase classname="op_benchmark" name="perf_op-alpha_wall_clock_ms_1_8" time="1.0"/></testsuite></testsuites>'
+    )
+    dated = stampless.replace('name="s"', 'name="s" timestamp="2026-01-01T00:00:00Z"')
+    for text, expected in ((stampless, False), (dated, True)):
+        for p in tmp_path.glob("*.xml"):
+            p.unlink()
+        (tmp_path / "r.xml").write_text(text)
+        ch = _ingest(monkeypatch, tmp_path)
+        (row,) = ch.rows["benchmark_runs"]
+        assert ("run_utc" in row["props"]) is expected
+
+
+@pytest.mark.parametrize("payload", ["[1, 2]", '"text"', "7", "null"])
+def test_a_workload_json_that_is_not_an_object_is_refused_before_anything_is_written(
+    monkeypatch, tmp_path, reports, payload
+):
+    wl = tmp_path / "RUN.json"
+    wl.write_text(payload)
+    ch = RecordingClient()
+    with pytest.raises(SystemExit) as err:
+        _ingest_into(monkeypatch, ch, tmp_path, "--workload-json", str(wl))
+    assert "needs a JSON object" in str(err.value)
+    assert ch.rows == {}
