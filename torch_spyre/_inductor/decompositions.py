@@ -42,6 +42,7 @@ from torch._prims_common import (
 from .constants import (
     DEVICE_NAME,
     FP16_TOPK_MAX_DIM,
+    BF16_TOPK_MAX_DIM
     FP8_E4M3FN_MAX,
     FP8_E4M3FN_MIN,
     TOPK_MAX_K,
@@ -1914,14 +1915,20 @@ def spyre_topk(
             input = torch.constant_pad_nd(
                 input, [0, 0] * (input.dim() - 1 - dim) + [0, pad], float("-inf")
             )
-    # The index is counted in the input dtype, so a longer fp16 search dim returns
-    # wrong indices without an error (#5847). The way around it is to search in
-    # float32, but the device float16 to float32 cast is not reliable yet (it
-    # permutes elements within a stick pair, #5856), so reject instead.
-    if input.dtype == torch.float16 and n + pad > FP16_TOPK_MAX_DIM:
+    # The index is counted in the input dtype, so a longer fp16 or bf16 search dim
+    # returns wrong indices without an error (#5847). The way around it is to
+    # search in float32, but the device float16 to float32 cast is not reliable
+    # yet (it permutes elements within a stick pair, #5856), so reject instead.
+    
+    max_dim = {
+        torch.float16: FP16_TOPK_MAX_DIM,
+        torch.bfloat16: BF16_TOPK_MAX_DIM,
+    }.get(input.dtype)
+    if max_dim is not None and n + pad > max_dim:
+        name = str(input.dtype).removeprefix("torch.")
         raise Unsupported(
-            f"topk along a float16 dim of size {n + pad}: the indices are held in float16, "
-            f"which is exact only up to {FP16_TOPK_MAX_DIM}; use a float32 input"
+            f"topk along a {name} dim of size {n + pad}: the indices are held in {name}, "
+            f"which is exact only up to {max_dim}; use a float32 input"
         )
 
     # Peel in chunks of at most TOPK_MAX_K elements. After each chunk its
