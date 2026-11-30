@@ -1378,6 +1378,24 @@ def _consume_tile_dim_markers(
         marker_name = marker_op.get_name()
 
         consumers: list[tuple[ir.Operation, Dep]] = []
+        # At most one `consumers` entry per candidate: `break` on the first
+        # matching read, rather than appending once per matching read, since
+        # a single op can read the SAME marker from more than one load site
+        # within its own body (e.g. a self-contraction like `x @ x.T`, which
+        # loads the marker once plain and once transposed). Appending once
+        # per read rather than once per op would make the processing loop
+        # below re-inline that op more than once -- its second pass would
+        # hand _inline_marker_into_consumer a stale object reference the
+        # first pass already swapped out of `operations`. Inlining (and the
+        # brand_new_reads bookkeeping after it) already resolves every load
+        # site within one op in a single pass, so one entry per op is both
+        # correct and sufficient; the stored dep only matters for the
+        # StarDep branch below, where it is name-only and carries no
+        # load-site-specific index to lose by keeping just the first match.
+        # No explicit dedup-by-id needed beyond the break: `group_ops` is
+        # built from one distinct ir.Operation per body-subgraph node (see
+        # splice_while_loop's `body_ops`), so this loop visits each
+        # candidate object exactly once regardless.
         for candidate in group_ops:
             # No `id(candidate) not in group_op_ids` check here: every
             # candidate iterated is, by construction, an element of
@@ -1394,6 +1412,7 @@ def _consume_tile_dim_markers(
             for dep in rw.reads:
                 if isinstance(dep, (MemoryDep, StarDep)) and dep.name == marker_name:
                     consumers.append((candidate, dep))
+                    break
 
         if len(consumers) == 0:
             raise AssertionError(
@@ -1473,12 +1492,24 @@ def _consume_tile_dim_markers(
                 # directly as one operand and through the marker as the
                 # other. Snapshot those pre-existing reads so the check below
                 # only requires exactly one NEW read of marker_input_name
-                # (the one _inline_marker_into_consumer just composed in),
-                # not exactly one in total.
+                # (the ones _inline_marker_into_consumer just composed in),
+                # not exactly that many in total.
                 pre_inline_reads = [
                     d
                     for d in read_writes(consumer_op).reads
                     if isinstance(d, MemoryDep) and d.name == marker_input_name
+                ]
+                # Snapshot how many distinct load sites actually named the
+                # MARKER itself before inlining, so the check below can
+                # verify inlining resolved every one of them -- not just
+                # that it resolved "at least one" -- catching a load site
+                # silently dropped or coalesced by _inline_marker_into_consumer
+                # (e.g. an unintended CSE of two structurally-different
+                # load-site indices) as loudly as the zero-reads case.
+                marker_load_sites = [
+                    d
+                    for d in read_writes(consumer_op).reads
+                    if isinstance(d, MemoryDep) and d.name == marker_name
                 ]
                 new_consumer, _marker_axis_consumed = _inline_marker_into_consumer(
                     consumer_op, marker_op, operations
@@ -1504,16 +1535,28 @@ def _consume_tile_dim_markers(
                     if isinstance(d, MemoryDep) and d.name == marker_input_name
                 ]
                 brand_new_reads = [d for d in new_reads if d not in pre_inline_reads]
-                if len(brand_new_reads) != 1:
+                if len(brand_new_reads) != len(marker_load_sites):
                     raise AssertionError(
-                        f"consumer {consumer_op.get_name()!r} has "
-                        f"{len(brand_new_reads)} newly-inlined MemoryDep reads "
-                        f"named {marker_input_name!r} (of {len(new_reads)} "
-                        f"total, {len(pre_inline_reads)} pre-existing); "
-                        "expected exactly 1 new one (the inlined read that "
-                        f"used to go through erased marker {marker_name!r})."
+                        f"consumer {consumer_op.get_name()!r} read erased "
+                        f"marker {marker_name!r} from {len(marker_load_sites)} "
+                        f"load site(s) but inlining produced "
+                        f"{len(brand_new_reads)} newly-inlined MemoryDep "
+                        f"read(s) named {marker_input_name!r} (of "
+                        f"{len(new_reads)} total, {len(pre_inline_reads)} "
+                        "pre-existing); expected exactly one new read per "
+                        f"original load site of erased marker {marker_name!r}."
                     )
-                new_dep = brand_new_reads[0]
+                # A single consumer op can load the erased marker from more
+                # than one site within its own inner_fn -- e.g. a
+                # self-contraction like `x @ x.T` reads the same tile once
+                # plain and once transposed. _InlineMarkerHandler.load
+                # already composes each load site independently (see its
+                # capture dict, keyed by load-site index), so inlining
+                # legitimately produces one new MemoryDep per distinct load
+                # site here, not just one overall. Every one of them needs
+                # its own marker_map entry below so lookup_marker_dim can
+                # resolve whichever dep a later caller actually holds.
+                new_deps = brand_new_reads
             else:
                 # StarDep-shaped consumer (ExternKernelOut/FallbackKernel/
                 # ConcatKernel/... -- including a nested ir.WhileLoop, whose own
@@ -1568,7 +1611,7 @@ def _consume_tile_dim_markers(
                 # nothing renamed it) -- unlike the erase-and-redirect path this
                 # replaced, there is no post-substitution name change to
                 # re-derive a new dep from.
-                new_dep = consumer_dep
+                new_deps = [consumer_dep]
                 any_star_dep_consumer = True
 
             # Skip a consumed read: its `dim` names a marker axis that no longer
@@ -1576,7 +1619,8 @@ def _consume_tile_dim_markers(
             # lookup_marker_dim's coefficient coincidence mis-resolve it. A
             # retained read of a mixed op is still entered and still resolves.
             if not _marker_axis_consumed:
-                marker_map[(new_consumer.get_name(), new_dep)] = dim
+                for new_dep in new_deps:
+                    marker_map[(new_consumer.get_name(), new_dep)] = dim
             if id(consumer_op) in group_op_ids:
                 group_op_ids.discard(id(consumer_op))
                 group_op_ids.add(id(new_consumer))
