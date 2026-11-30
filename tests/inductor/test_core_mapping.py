@@ -32,6 +32,7 @@ from torch_spyre._inductor.codegen.superdsc import parse_op_spec
 from torch_spyre._inductor.constants import (
     BATCH_MATMUL_FP8_OP,
     BATCH_MATMUL_OP,
+    K_FAST_REDUCTION_OPS,
 )
 from torch_spyre._inductor.core_mapping import (
     aligned_split_keeps_blocks,
@@ -768,8 +769,8 @@ def test_planner_and_sdsc_use_the_same_mapping(
             assert not planner_view.same_partition(PerCoreView((), (), num_cores=1))
 
 
-def _sum_op_spec(restored_loop: bool) -> OpSpec:
-    """Codegen's x.sum(dim=1) of a (2, 4096, 128) x, split 2 x 2 x 8 on 32 cores.
+def _plain_reduction_op_spec(op: str, restored_loop: bool) -> OpSpec:
+    """Codegen's ``op`` over dim 1 of a (2, 4096, 128) x, split 2 x 2 x 8 on 32 cores.
 
     With ``restored_loop``, alignment has added a range-1 loop that every tensor
     indexes after the reduction loop, so the reduction loop is not the last loop.
@@ -799,18 +800,19 @@ def _sum_op_spec(restored_loop: bool) -> OpSpec:
     space = {batch: (2, 2), stick: (128, 2), reduction: (4096, 8)}
     if restored_loop:
         space[restored] = (1, 1)
-    return OpSpec("sum", True, space, args, {})
+    return OpSpec(op, True, space, args, {})
 
 
 @pytest.mark.parametrize("restored_loop", [False, True])
 @pytest.mark.parametrize("k_fast", [False, True])
-def test_split_sum_gets_one_core_order_in_planner_and_codegen(
-    monkeypatch, k_fast, restored_loop
+@pytest.mark.parametrize("op", sorted(K_FAST_REDUCTION_OPS))
+def test_split_reduction_gets_one_core_order_in_planner_and_codegen(
+    monkeypatch, op, k_fast, restored_loop
 ):
     """K-fast puts the 8 reduction slices of each output slice on adjacent cores."""
 
     class FakeReduction:
-        reduction_type = "sum"
+        reduction_type = op
 
     class FakeComputedBuffer:
         data = FakeReduction()
@@ -819,7 +821,7 @@ def test_split_sum_gets_one_core_order_in_planner_and_codegen(
     monkeypatch.setattr(pass_utils_module, "ComputedBuffer", FakeComputedBuffer)
     # spyre_kernel's _spyre_config is the same module, so one patch covers both.
     with pass_utils_module.config.patch(core_id_k_fast_emission=k_fast):
-        op_spec = _sum_op_spec(restored_loop)
+        op_spec = _plain_reduction_op_spec(op, restored_loop)
         dims = tuple(op_spec.iteration_space)[:3]
         batch, stick, reduction = dims
         spyre_kernel_module._finalize_core_mapping(op_spec)
