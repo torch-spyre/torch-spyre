@@ -54,9 +54,19 @@ _GATHER_STICK_MISMATCH = (
     r"compiled spyre <-> cpu\S* mismatch\s+Tensor-likes are not (?:close|equal)!",
 )
 _CAST_STAGGERED_READ = rejection(
-    3193,
-    "Eager topk of an fp16 tensor cast to fp32 on device: the cast keeps its DL16_TO_FP32 layout and topk (a Reduction) raises 'no mechanism to resolve stick incompatibility'.",
+    5856,
+    "Eager `topk` on device-converted FP32 tensors may produce incorrect indices due to FP16-to-FP32 conversion inaccuracies..",
+    r"eager spyre <-> cpu mismatch",
+)
+_CAST_STICK_INCOMPATIBLE = rejection(
+    5856,
+    "Eager topk of an fp16 tensor cast to fp32 on device: the topk reduction of the small fp32 tensor raises 'no mechanism to resolve stick incompatibility'.",
     r"no mechanism to resolve stick incompatibility",
+)
+_CAST_WHOLE_STICK_PAIRS = rejection(
+    5856,
+    "Compiled topk of an fp16 tensor cast to fp32: the DL16_TO_FP32 shuffle of a small tensor raises 'requires whole stick pairs' (one stick per core).",
+    r"requires whole stick pairs",
 )
 _TOPK_CAST_EAGER = (
     5856,
@@ -87,11 +97,6 @@ _INDEX_PUT_IMPL_EAGER = rejection(
     692,
     "aten::_index_put_impl_ is not registered on Spyre.",
     r"Could not run 'aten::_index_put_impl_'",
-)
-_INDEX_PUT_DBO_OPT = (
-    4926,
-    "compile index_put_ on a [8, 1024] view: dbo-opt fails in sbf-ddc with 'Expect valid alloc users' (the diagnostic #4926 reports for scatter).",
-    r"SubprocException.*Expect valid alloc users",
 )
 
 
@@ -488,7 +493,11 @@ class TestGatherInferencePatternsEagerCompile:
     def test_topk_moe_routing_top1(self, execution_mode):
         """MoE top-1 routing: softmax → topk(1) → index → gather expert weights."""
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/5856
-        _xfail_existing(execution_mode, eager=_CAST_STAGGERED_READ)
+        _xfail_existing(
+            execution_mode,
+            eager=_CAST_STICK_INCOMPATIBLE,
+            compiled=_CAST_WHOLE_STICK_PAIRS,
+        )
         n_experts = 8
         expert_w = cached_randn(
             (n_experts, 64, 32), differentiation="topk01", dtype=torch.float16
@@ -510,7 +519,11 @@ class TestGatherInferencePatternsEagerCompile:
     def test_topk_moe_routing_top2(self, execution_mode):
         """MoE top-2 routing: topk(2) flattened → gather 2 experts per token."""
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/5856
-        _xfail_existing(execution_mode, eager=_CAST_STAGGERED_READ)
+        _xfail_existing(
+            execution_mode,
+            eager=_CAST_STICK_INCOMPATIBLE,
+            compiled=_CAST_WHOLE_STICK_PAIRS,
+        )
         n_experts = 8
         expert_w = cached_randn(
             (n_experts, 32, 64), differentiation="topk02", dtype=torch.float16
@@ -534,7 +547,7 @@ class TestGatherInferencePatternsEagerCompile:
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6390
         _xfail_existing(
             execution_mode,
-            eager=_CAST_STAGGERED_READ,
+            eager=_CAST_STICK_INCOMPATIBLE,
             compiled=_WEIGHTED_NO_LAYOUT,
         )
         n_experts = 8
@@ -579,7 +592,9 @@ class TestGatherInferencePatternsEagerCompile:
         """Beam search: topk beam scores → gather KV rows for top beams."""
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/5856
         _xfail_existing(
-            execution_mode, eager=_TOPK_CAST_EAGER, compiled=_TOPK_CAST_COMPILED
+            execution_mode,
+            eager=_CAST_STAGGERED_READ,
+            compiled=_TOPK_CAST_COMPILED,
         )
         kv = cached_randn((8, 8, 64), differentiation="topk05", dtype=torch.float16)
         beam_scores = cached_randn((8,), differentiation="topk05s", dtype=torch.float16)
@@ -675,12 +690,7 @@ class TestGatherInferencePatternsEagerCompile:
     def test_index_put_view_n_32_32(self, execution_mode):
         """index_put_ on view [8, 32, 32] → [8, 1024]; compile Mod(d1, 32) (#4443)."""
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/692
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4926
-        _xfail_existing(
-            execution_mode,
-            eager=_INDEX_PUT_IMPL_EAGER,
-            compiled=_INDEX_PUT_DBO_OPT,
-        )
+        _xfail_existing(execution_mode, eager=_INDEX_PUT_IMPL_EAGER)
         x = torch.zeros(8, 32, 32, dtype=torch.float16)
         slots = torch.arange(4, dtype=torch.int32)
         values = torch.ones(4, 1024, dtype=torch.float16)
