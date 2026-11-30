@@ -1940,8 +1940,8 @@ def spyre_histc(
     # An fp16 input is compared and counted as fp16 (the index maths stays in
     # fp32). Device fp16 holds whole numbers exactly only up to 1024, hence the
     # two limits.
-    # TODO: count in fp32, with no element limit, once a reduction keeps its
-    # input's element arrangement (#5553).
+    # TODO: count in fp32, with no element limit. #5553, which blocked it, is
+    # fixed; a long fp16 input with min == max then fails to compile on 32 cores.
     idx_dtype = torch.float16 if input.dtype == torch.float16 else torch.float32
     if idx_dtype == torch.float16:
         if bins > 1024:
@@ -1951,7 +1951,9 @@ def spyre_histc(
     if input.numel() == 0:
         return input.new_zeros((bins,))
 
-    stick = get_elem_in_stick(idx_dtype)
+    # Not get_elem_in_stick: an eager call compiles this with Dynamo, which
+    # cannot trace the extension function and would break the graph here.
+    stick = _STICK_BYTES // idx_dtype.itemsize
     bins_pad = (bins + stick - 1) // stick * stick
     n = input.numel()
     if not isinstance(n, int):

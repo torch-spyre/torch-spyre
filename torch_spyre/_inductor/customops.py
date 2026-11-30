@@ -210,8 +210,8 @@ def _(
 def histc_cpu(input: torch.Tensor, bins: int, min: float, max: float) -> torch.Tensor:
     """CPU fallback for torch.histc when ``spyre_histc`` keeps the input off the
     device: a compare table over its size limit, or a symbolic length. Counts
-    have the input's dtype. Integer and fp16 input is counted as fp32, as on the
-    device: CPU histc has no kernel for them.
+    have the input's dtype. Integer and fp16 input is binned in fp32, as on the
+    device; CPU histc has no integer kernel.
 
     Mirrors max_dim_int64_fallback: the Spyre kernel is registered in
     fallbacks.py, and this body computes the real result for non-Spyre inputs.

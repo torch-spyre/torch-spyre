@@ -2766,7 +2766,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     0,
                 ),
                 # TODO: an fp16 input is counted in fp16, exact only up to 1024.
-                # When it is counted in fp32 (#5553) this becomes a positive case.
+                # When it is counted in fp32 this becomes a positive case.
                 "fp16_1025_elements": (
                     (torch.randint(-4, 21, (1025,)) / 16).to(torch.float16),
                     8,
