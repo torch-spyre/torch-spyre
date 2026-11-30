@@ -53,6 +53,7 @@ from .constants import (
     QUANTSCALEPERTOKENFP8_OP,
 )
 from .errors import Unsupported
+from .patches import keep_gather_inlined
 from .ir import (
     AllGatherKernel,
     AllReduceKernel,
@@ -504,9 +505,18 @@ def lower_bmm_fp8(
     return result
 
 
+def _layout_or_inlined(box) -> str:
+    """Layout of ``box`` for a debug message; "inlined" for an unrealized gather,
+    which has no layout until a consumer realizes it."""
+    try:
+        return str(box.get_layout())
+    except NotImplementedError:
+        return "inlined"
+
+
 @register_spyre_lowering(torch.ops.aten.mm.default)
 def lower_mm(x, y):
-    x.realize()
+    keep_gather_inlined(x)
     y.realize()
     x_loader = x.make_loader()
     y_loader = y.make_loader()
@@ -560,7 +570,8 @@ def lower_mm(x, y):
         result_buf = V.graph.get_buffer(result.get_name())
         logger.debug(
             f"mm: x{list(x_size)} @ y{list(y_size)} -> {list(result_buf.get_size())}, "
-            f"x_layout={x.get_layout()}, y_layout={y.get_layout()}, out_layout={result_buf.get_layout()}"
+            f"x_layout={_layout_or_inlined(x)}, y_layout={_layout_or_inlined(y)}, "
+            f"out_layout={result_buf.get_layout()}"
         )
 
     return result
@@ -569,7 +580,7 @@ def lower_mm(x, y):
 @register_spyre_lowering(torch.ops.spyre.batched_matmul.default)
 @register_spyre_lowering(torch.ops.aten.bmm.default)
 def lower_bmm(x, y):
-    x.realize()
+    keep_gather_inlined(x)
     y.realize()
     x_loader = x.make_loader()
     y_loader = y.make_loader()

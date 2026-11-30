@@ -823,7 +823,11 @@ def _check_stick_matmul(op_spec: OpSpec, stage: str) -> None:
                               OR sparse (when N=1)
       Output: generated_sym  (always DF16) OR sparse (when N=1)
     """
-    inputs = [a for a in op_spec.args if a.is_input]
+    # A fused gather's index tensor is not a matmul operand.
+    index_names = _indirect_index_tensor_names(op_spec)
+    inputs = [
+        a for a in op_spec.args if a.is_input and not (a.name and a.name in index_names)
+    ]
     outputs = [a for a in op_spec.args if not a.is_input]
 
     if len(inputs) < 2 or len(outputs) < 1:
@@ -867,7 +871,10 @@ def _check_stick_matmul(op_spec: OpSpec, stage: str) -> None:
         # No generated_sym found — N=1 collapsed or symmetric. Vacuously valid.
         return
 
-    reduction_syms = _arg_free_syms(x_arg) - out_syms
+    # The indexed operand's coordinates name its index tensor inside
+    # IndirectAccess; that name is not a loop variable and cannot be K.
+    index_syms = {sympy.Symbol(n) for n in index_names}
+    reduction_syms = _arg_free_syms(x_arg) - out_syms - index_syms
     # If reduction sym is missing (K=1 or constant-folded), skip.
     if not reduction_syms:
         return
