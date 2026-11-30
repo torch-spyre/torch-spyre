@@ -6059,7 +6059,7 @@ class TestRestickifyWholeStickSpan(unittest.TestCase):
         padded_input = 64 * (self.C // 64) * self.A * 64 * 2
         for split in (1, 32):
             self.assertEqual(
-                work_division_module.get_per_core_span(src, {d1: split}, it_space, {}),
+                work_division_module.get_per_core_span(src, {d1: split}, it_space),
                 padded_input,
             )
 
@@ -6067,7 +6067,7 @@ class TestRestickifyWholeStickSpan(unittest.TestCase):
         src, dst, it_space, d1 = self._restickify_tds()
         with self.assertRaisesRegex(Unsupported, "per-core tensor span 320.000 MB"):
             work_division_module.raise_if_per_core_overflow(
-                [src, dst], it_space, {d1: 32}, "buf_y", {}
+                [src, dst], it_space, {d1: 32}, "buf_y"
             )
 
 
@@ -6105,9 +6105,7 @@ class TestRestickifySweepSpan(unittest.TestCase):
         sweep = 64 * (rows // 64) * 64 * 2
         for split in (1, 32):
             self.assertEqual(
-                work_division_module.get_per_core_span(
-                    intact, {d0: split}, it_space, {}
-                ),
+                work_division_module.get_per_core_span(intact, {d0: split}, it_space),
                 sweep,
             )
         self.assertGreater(sweep, work_division_module.MAX_SPAN_BYTES)
@@ -6117,13 +6115,13 @@ class TestRestickifySweepSpan(unittest.TestCase):
         intact, elided, it_space, d0 = self._restickify_tds(rows)
         with self.assertRaisesRegex(Unsupported, "sweep over gap dim 0"):
             work_division_module.raise_if_per_core_overflow(
-                [intact, elided], it_space, {d0: 32}, "buf_r", {}
+                [intact, elided], it_space, {d0: 32}, "buf_r"
             )
 
     def test_sweep_at_the_limit_passes(self):
         intact, elided, it_space, d0 = self._restickify_tds(2**21)
         work_division_module.raise_if_per_core_overflow(
-            [intact, elided], it_space, {d0: 32}, "buf_r", {}
+            [intact, elided], it_space, {d0: 32}, "buf_r"
         )
 
     def test_unfixable_sweep_commits_no_split(self):
@@ -6157,8 +6155,8 @@ class TestRestickifySweepSpan(unittest.TestCase):
         intact, _, it_space, d0 = self._restickify_tds(rows, intact_layout)
         self.assertIsNone(intact.sweep_dim)
         self.assertEqual(
-            work_division_module.get_per_core_span(intact, {d0: 32}, it_space, {}),
-            work_division_module._coordinate_span(intact, {d0: 32}, it_space, {}),
+            work_division_module.get_per_core_span(intact, {d0: 32}, it_space),
+            work_division_module._coordinate_span(intact, {d0: 32}, it_space),
         )
 
     def test_size64_dim_holding_data_is_not_a_sweep_dim(self):

@@ -161,7 +161,7 @@ def _gelu_with_checked_max(a):
 def test_a_plain_op_over_a_torch_check_max_dim_is_refused():
     # The maximum comes only from torch._check, not from mark_dynamic(max=...).
     y = torch.rand(SPEC["min"], COLS, dtype=torch.float16).to(DEVICE)
-    torch._dynamo.mark_dynamic(y, 0, min=TILE)
+    torch._dynamo.mark_dynamic(y, 0)
 
     with pytest.raises(InductorError, match="but no declaration"):
         torch.compile(_gelu_with_checked_max)(y)
