@@ -41,9 +41,9 @@ import regex
 from typing import NoReturn
 import sympy
 
-from . import config, constants
 from torch_spyre._C import ElementArrangement
-from .views import stick_dims_from_size
+
+from . import config, constants
 from .core_mapping import owner_slots, transfer_edges
 from .dtype_ops import DtypeOpTable
 from .logging_utils import get_inductor_logger
@@ -55,6 +55,7 @@ from .op_spec import (
     UnimplementedOp,
     is_lx_relayout_identity,
 )
+from .views import stick_dims_from_size
 
 logger = get_inductor_logger("op_spec_validation")
 
@@ -619,13 +620,20 @@ def _arg_free_syms(arg: TensorArg) -> set[sympy.Symbol]:
     return syms
 
 
+def _arg_stick_dim_count(arg: TensorArg) -> int:
+    """Number of stick dims of ``arg`` (2 for a QFP8WT stick, else 1).
+
+    A malformed stick run raises ``Unsupported`` (see ``stick_dims_from_size``);
+    it is not read as a single stick. An all-size-1 arg has none (0).
+    """
+    return len(
+        stick_dims_from_size(arg.device_size, arg.device_dtype.elems_per_stick())
+    )
+
+
 def _max_stick_dims(op_spec: OpSpec) -> int:
     """Most stick dims any arg of the op has (2 for a QFP8WT stick, else 1)."""
-    counts = [
-        len(stick_dims_from_size(arg.device_size, arg.device_dtype.elems_per_stick()))
-        for arg in op_spec.args
-        if arg.device_coordinates
-    ]
+    counts = [_arg_stick_dim_count(a) for a in op_spec.args if a.device_coordinates]
     return max(counts, default=1)
 
 
@@ -725,8 +733,14 @@ def _check_stick_all_same(op_spec: OpSpec, stage: str) -> None:
         if arg.name is not None and arg.name in index_tensor_names:
             continue
         syms = _arg_stick_syms(arg)
-        if syms:
+        if not syms:
+            continue
+        if _arg_stick_dim_count(arg) > 1:
+            # A multi-dim stick (QFP8WT) legitimately has one variable per dim.
             stick_vars |= syms
+        else:
+            # A single stick keeps the original contract: one variable per arg.
+            stick_vars.add(min(syms, key=str))
 
     if len(stick_vars) > max(_max_stick_dims(op_spec), 1):
         coords_str = ", ".join(

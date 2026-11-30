@@ -983,7 +983,7 @@ class TestRoundtripScale:
         )
 
     def test_zero_scale_weight(self):
-        """scale=0 weight roundtrip: output must be all zero."""
+        """scale=0 weight roundtrip: dequantizing the QFP8WT weight is rejected."""
         x = torch.tensor(
             [
                 [-2.0, -1.0, 0.0, 1.0, 2.0, -0.5, 0.5, 3.0],
@@ -993,9 +993,10 @@ class TestRoundtripScale:
             device=DEVICE,
         )
         scale = torch.tensor(0.0, dtype=FP16, device=DEVICE)
-        w_out = _compile(_weight_quant_dequant_fn)(x, scale).cpu()
-        assert not w_out.isnan().any()
-        assert (w_out == 0.0).all()
+        # TODO: see QFP8WT_NON_MATMUL_REJECTION. When element-wise reads of QFP8WT
+        # are supported, this becomes a positive test: the output must be all zero.
+        with pytest.raises(InductorError, match=QFP8WT_NON_MATMUL_REJECTION):
+            _compile(_weight_quant_dequant_fn)(x, scale)
 
     def test_zero_scale_raw_quantize_weight(self):
         """scale=0 raw weight quantize: stick-aligned K=128 gives FP8(clamp(x))."""

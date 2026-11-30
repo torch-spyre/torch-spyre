@@ -757,9 +757,7 @@ class Term:
         )
 
 
-def stick_dims_from_size(
-    device_size: Sequence, elems_per_stick: int, *, strict: bool = False
-) -> list[int]:
+def stick_dims_from_size(device_size: Sequence, elems_per_stick: int) -> list[int]:
     """Indices of the stick device dims for a ``device_size``, outermost first.
 
     A stick dimension is a device dim of size > 1 whose row-major stride, computed
@@ -768,16 +766,19 @@ def stick_dims_from_size(
     each stride divides it. A standard layout has one stick dim; a QFP8WT layout
     ``[.., N/64, K/2, 64, 2]`` has two.
 
-    A layout whose stick dims do not hold exactly one stick is malformed. With
-    ``strict`` it raises ``Unsupported``; otherwise the last dim alone is
-    returned, so a caller handed a hand-built layout still gets a single stick
-    dim.
+    Returns an empty list when no device dim has size > 1 (a degenerate layout
+    with nothing to be a stick). A caller that needs a stick position anyway
+    uses the last dim.
+
+    This only classifies dims. Checking that a layout's stick dims hold exactly
+    one stick is validation, done by ``pass_utils.stick_dims``. Partial and
+    mixed-radix sticks are valid inputs to alignment, so this helper accepts them.
 
     NOTE: keep in sync with the stick-extent loop in ``get_device_size_in_bytes``
     (spyre_tensor_impl.cpp).
 
     Raises:
-        Unsupported: ``strict`` and the layout is malformed.
+        Unsupported: the stick dims do not hold exactly one stick.
     """
     size = [int(s) for s in device_size]
     stride = [1] * len(size)
@@ -788,24 +789,45 @@ def stick_dims_from_size(
         for i, (d_size, d_stride) in enumerate(zip(size, stride))
         if d_size > 1 and d_stride < elems_per_stick
     ]
-    if strict and not dims:
-        return dims
+    return dims
     for i in dims:
         if elems_per_stick % stride[i] != 0:
-            if strict:
-                raise Unsupported(
-                    f"stick dimension {i} of {size} has stride {stride[i]}, which "
-                    f"does not divide the stick size {elems_per_stick}"
-                )
-            return [len(size) - 1] if size else []
+            raise Unsupported(
+                f"stick dimension {i} of {size} has stride {stride[i]}, which "
+                f"does not divide the stick size {elems_per_stick}"
+            )
     stick_elems = math.prod(size[i] for i in dims)
     if stick_elems != elems_per_stick:
-        if strict:
+        raise Unsupported(
+            f"stick dimensions {dims} of {size} hold {stick_elems} elements, "
+            f"expected a full stick of {elems_per_stick}"
+        )
+    return dims
+
+
+def validate_stick_dims(device_size: Sequence, elems_per_stick: int) -> list[int]:
+    """``stick_dims_from_size``, rejecting a layout whose stick dims are malformed.
+
+    A valid layout's stick dims hold exactly one stick: each stride divides the
+    stick size, and their sizes multiply to it. Raises ``Unsupported`` otherwise.
+    """
+    dims = stick_dims_from_size(device_size, elems_per_stick)
+    size = [int(s) for s in device_size]
+    stride = [1] * len(size)
+    for i in range(len(size) - 2, -1, -1):
+        stride[i] = stride[i + 1] * size[i + 1]
+    for i in dims:
+        if elems_per_stick % stride[i] != 0:
             raise Unsupported(
-                f"stick dimensions {dims} of {size} hold {stick_elems} elements, "
-                f"expected a full stick of {elems_per_stick}"
+                f"stick dimension {i} of {size} has stride {stride[i]}, which "
+                f"does not divide the stick size {elems_per_stick}"
             )
-        return [len(size) - 1] if size else []
+    stick_elems = math.prod(size[i] for i in dims)
+    if dims and stick_elems != elems_per_stick:
+        raise Unsupported(
+            f"stick dimensions {dims} of {size} hold {stick_elems} elements, "
+            f"expected a full stick of {elems_per_stick}"
+        )
     return dims
 
 
@@ -1216,7 +1238,11 @@ def align_tensors_pure(
 
     for tensor in tensors:
         _synthetic_var_idx = 0  # reuse synthetic_var across tensors
-        run = stick_dims_from_size(tensor["size"], tensor["elems_per_stick"])
+        # A degenerate all-size-1 tensor has no stick dim; its last dim stands in.
+        # A degenerate all-size-1 tensor has no stick dim; its last dim stands in.
+        run = stick_dims_from_size(tensor["size"], tensor["elems_per_stick"]) or [
+            len(tensor["size"]) - 1
+        ]
         terms = normalize_coordinates(
             var_ranges,
             tensor["size"],

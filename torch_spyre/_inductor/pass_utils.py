@@ -105,7 +105,7 @@ from .views import (
     AlignmentInputs,
     build_alignment_inputs,
     compute_coordinates,
-    stick_dims_from_size,
+    validate_stick_dims,
 )
 
 
@@ -2156,9 +2156,9 @@ def _check_stick_expr_supported(stick_expr: sympy.Expr, modulus: int) -> None:
             _sub_stick_hint = (
                 f"The expression may result from a sub-stick-aligned allocation "
                 f"being viewed into a wider shape. The innermost allocation "
-                f"stride ({actual_stride}) is smaller than the stick size "
+                f"stride ({actual_stride}) is smaller than elems_per_stick "
                 f"({modulus}). Ensure the innermost allocation "
-                f"dimension is aligned to the stick size ({modulus})."
+                f"dimension is aligned to elems_per_stick ({modulus})."
             )
         raise Unsupported(
             f"Unexpected stick expression {stick_expr!r}: expected "
@@ -2241,7 +2241,7 @@ def stick_dims(stl: SpyreTensorLayout) -> list[int]:
     Raises:
         Unsupported: the stick dimensions do not hold exactly one stick.
     """
-    return stick_dims_from_size(stl.device_size, stl.elems_per_stick(), strict=True)
+    return validate_stick_dims(stl.device_size, stl.elems_per_stick())
 
 
 def device_coordinates(
@@ -2261,8 +2261,11 @@ def device_coordinates(
             None for structural callers (stick-compatibility checks, layout
             matching) where indirect coordinates are irrelevant.
         check_stick_expr: when True, check that each stick dimension's coordinate
-            is a supported stick expression (see ``stick_dims``). Raises
-            ``Unsupported`` if the layout has no stick dimension.
+            is a supported stick expression (see ``stick_dims``). A layout with
+            no stick dimension (every device dim of size 1) has its last
+            coordinate checked against ``elems_per_stick``, as before multi-dim
+            sticks. Sparse layouts keep their stick dims (``stick_dims`` reads
+            ``device_size``, not ``stride_map``), so they take the normal path.
         op: when given, splice trip counters in the dep index are pinned to trip
             zero (``per_trip_index``), matching codegen's base coordinates.
 
@@ -2281,14 +2284,11 @@ def device_coordinates(
     coords = alignment_coordinates(stl, index, dep.ranges, indirect_sizes)
     if check_stick_expr:
         dims = stick_dims(stl)
-        if not dims:
-            raise Unsupported(
-                f"device layout has no stick dimension: "
-                f"device_size={list(stl.device_size)} "
-                f"stride_map={list(stl.stride_map)}"
-            )
-        for d in dims:
-            _check_stick_expr_supported(coords[d], stl.device_size[d])
+        if dims:
+            for d in dims:
+                _check_stick_expr_supported(coords[d], stl.device_size[d])
+        else:
+            _check_stick_expr_supported(coords[-1], stl.elems_per_stick())
     return coords
 
 
@@ -3377,11 +3377,17 @@ def stick_compatible(
     stls: the layout of each tensor, in the same order, used to find its stick
         dims. A stick can span several device dims, so each tensor may
         contribute several stick variables.
-    rule: the op's stick rule, or None for the count check alone. The caller
-        picks the rule (see ``_stick_rule``).
+    rule: the op's stick rule, or None for the count and disjointness checks
+        alone. The caller picks the rule (see ``_stick_rule``).
 
     Count check (always): the stick variables of all tensors, taken together,
     number at most the largest stick-dim count of any tensor (at least one).
+
+    ``None``: the count check, plus the original disjointness rule: no stick
+    variable may occur in another tensor's non-stick coordinates (a tensor's own
+    stick variables are excluded from its residue). Callers with no op, and
+    QFP8WT tensors, get this, so they are never looser than before multi-dim
+    sticks.
 
     ``"pointwise"``: the non-empty stick terms are identical across tensors, and
     a stick variable does not occur in the residue of a tensor with no stick
@@ -3402,7 +3408,7 @@ def stick_compatible(
     if len(stick_vars) > max(max_stick_dims, 1):
         return False
     if rule is None:
-        return True
+        return stick_vars.isdisjoint(set().union(*residues))
     if rule == "pointwise":
         nonempty = {frozenset(t) for t in terms if t}
         if len(nonempty) > 1:
@@ -3481,12 +3487,13 @@ def _stick_rule(
     in_stl: SpyreTensorLayout,
     out_stl: SpyreTensorLayout,
 ) -> "Literal['pointwise', 'bmm'] | None":
-    """Return the ``stick_compatible`` rule for an op, or None for the count check.
+    """Return the ``stick_compatible`` rule for an op, or None for the generic check.
 
     The op's doc rules (pointwise, bmm) assume each tensor has one stick
     variable. A QFP8WT tensor's stick is [N, K] with two variables, which those
     rules do not model (see the multi-dimension stick TODO in the device tensor
-    docs), so any QFP8WT input or output gets the count check alone.
+    docs), so any QFP8WT input or output gets the generic count and
+    disjointness checks.
     """
     if op is None:
         return None
@@ -3494,6 +3501,17 @@ def _stick_rule(
     if quantized in (in_stl.element_arrangement, out_stl.element_arrangement):
         return None
     return "bmm" if _is_matmul_op(op) else "pointwise"
+
+
+def _stick_var_count_ok(
+    coords: "list[list[sympy.Expr]]", stls: "list[SpyreTensorLayout]"
+) -> bool:
+    """The count check of ``stick_compatible``, without its rule or disjointness."""
+    stick_vars: set[sympy.Symbol] = set()
+    for dc, stl in zip(coords, stls):
+        stick_vars |= _stick_terms_and_residue(dc, stl)[0]
+    max_stick_dims = max(len(stick_dims(stl)) for stl in stls)
+    return len(stick_vars) <= max(max_stick_dims, 1)
 
 
 def _qfp8wt_producer_input_is_n(
@@ -3514,7 +3532,9 @@ def _qfp8wt_producer_input_is_n(
     no restickify is feasible.
     """
     out_n_dim = stick_dims(out_stl)[0]
-    in_stick = stick_dims(in_stl)[-1]
+    # The input's N is its outermost stick dim: for an fp16 input that is its only
+    # stick; for a QFP8WT input it is the 64-wide dim, not the 2-wide K.
+    in_stick = stick_dims(in_stl)[0]
     in_n = idc[in_stick].free_symbols
     if not in_n:
         return None
@@ -4001,7 +4021,17 @@ def compute_restickify_needed(
         and out_stl.element_arrangement == ElementArrangement.QFP8WT
     )
     rule = _stick_rule(op, in_stl, out_stl)
-    compatible = stick_compatible([idc, out_idc], [in_stl, out_stl], rule)
+    multi_dim_stick = len(stick_dims(in_stl)) > 1 or len(stick_dims(out_stl)) > 1
+    if qfp8wt_producer or (multi_dim_stick and not (op and _is_matmul_op(op))):
+        # A multi-dim stick (QFP8WT's [N, K]) takes its variables from the other
+        # tensor's dims, so the generic disjointness check would reject a valid
+        # edge: a QFP8WT output's stick takes K and N from the input's dims, and a
+        # QFP8WT input's K sits on a stick dim the output keeps as an outer dim.
+        # Only the stick-variable count applies here; the N gate below decides the
+        # stick for a QFP8WT producer.
+        compatible = _stick_var_count_ok([idc, out_idc], [in_stl, out_stl])
+    else:
+        compatible = stick_compatible([idc, out_idc], [in_stl, out_stl], rule)
     if compatible and qfp8wt_producer:
         n_compatible = _qfp8wt_producer_input_is_n(idc, out_idc, in_stl, out_stl)
         if n_compatible is None:

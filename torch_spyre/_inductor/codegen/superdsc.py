@@ -543,7 +543,9 @@ def _get_device_dim_order(
             syms = arg.device_coordinates[d].subs(symbol_mapping).free_symbols
             if len(syms) == 1 and next(iter(syms)) not in dim_order:
                 dim_order.append(next(iter(syms)))
-    for i in range(len(arg.device_coordinates) - (len(stick_dim_ids) + 1), -1, -1):
+    for i in range(
+        len(arg.device_coordinates) - (max(len(stick_dim_ids), 1) + 1), -1, -1
+    ):
         coord = arg.device_coordinates[i]
         # Handle coordinates containing IndirectAccess — extract symbols from index tensor.
         if hasattr(coord, "has") and coord.has(IndirectAccess):

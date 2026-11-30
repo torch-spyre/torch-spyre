@@ -119,6 +119,8 @@ from .pass_utils import (
 from .optimize_restickify import AllSameNode, AnyInNode, FixedInOutNode
 from .views import compute_coordinates, matching_dim
 
+_QFP8WT_ROWS_PER_STICK = 2  # a QFP8WT stick holds two K rows
+
 # ---------------------------------------------------------------------------
 # TODO(issue#1371): once SpyreTensorLayout is migrated to c10::SymInt, all
 # concretize_expr calls in this file can be removed.
@@ -691,7 +693,10 @@ def _typecast_layouts(
         # This input layout cannot address the read, e.g. a row read of a layout
         # whose stick runs along the rows; another candidate of the input may.
         return []
-    in_stick_expr = in_device_coords[-1]
+    # The stick is the input's stick dim: its outermost one, which for a QFP8WT
+    # input is N (the 64-wide dim), not the 2-wide K that comes last.
+    in_sticks = stick_dims(stl)
+    in_stick_expr = in_device_coords[in_sticks[0] if in_sticks else -1]
     input_ea = stl.element_arrangement
     ea_src_dtype = in_layout.dtype
     if ea_src_dtype == torch.bool:
@@ -747,7 +752,12 @@ def _typecast_layouts(
     layouts: list[SpyreTensorLayout] = []
     for source_stl in sources:
         candidate: SpyreTensorLayout | None
-        if _can_rescale_input_stl(in_layout, output, dep, output_dep, source_stl):
+        # A multi-dim stick (QFP8WT's [N, K]) cannot be rescaled as one stick: the
+        # rescale would keep its 2-wide K as the output stick.
+        multi_dim_source = len(stick_dims(source_stl)) > 1
+        if not multi_dim_source and _can_rescale_input_stl(
+            in_layout, output, dep, output_dep, source_stl
+        ):
             # Keeps every device dim of the source; only the elements per stick
             # and the num-sticks count change.
             # TODO(#6238): support slices in rescale_stl_for_dtype, so a sliced read
@@ -766,10 +776,15 @@ def _typecast_layouts(
             source_device_coords = try_device_coordinates(source_stl, dep, None)
             if source_device_coords is None:
                 continue
-            source_stick_expr = source_device_coords[-1]
-            if not is_stick_expr_offset_free(
-                source_stick_expr, source_stl.elems_per_stick()
-            ):
+            source_sticks = stick_dims(source_stl)
+            source_stick_dim = source_sticks[0] if source_sticks else -1
+            source_stick_expr = source_device_coords[source_stick_dim]
+            stick_extent = (
+                int(source_stl.device_size[source_stick_dim])
+                if multi_dim_source
+                else source_stl.elems_per_stick()
+            )
+            if not is_stick_expr_offset_free(source_stick_expr, stick_extent):
                 continue
             stick_dim = _pick_stick_dim(source_stick_expr, out_coords)
             if source_stick_expr.free_symbols and stick_dim < 0:
@@ -2874,6 +2889,27 @@ def compute_layouts(
                         f"\n    d_coords={d_coords_str}"
                     )
 
+    # A same-dtype copy of a QFP8WT tensor keeps QFP8WT: the output is the QFP8WT
+    # layout of its contiguous shape. This covers index_put and scatter writes into
+    # a KV cache, whose other operands are indices. A standard output would need a
+    # restickify of FP8 data, which the backend does not lower.
+    if isinstance(data, Pointwise) and any(a.layouts for a in args):
+        qfp8wt_src = next(
+            (
+                a
+                for a in args
+                if a.layouts
+                and a.layouts[0].element_arrangement == ElementArrangement.QFP8WT
+                and a.layout.dtype == output.dtype
+            ),
+            None,
+        )
+        if qfp8wt_src is not None:
+            c_size = [concretize_expr(s) for s in output.size]
+            c_stride = [concretize_expr(s) for s in output.stride]
+            op.restick_cost_fn = AnyInNode.from_args()
+            return [qfp8wt_layout(c_size, c_stride, output.dtype)]
+
     if len(args) > 1 and isinstance(data, Pointwise):
         return _multi_arg_pointwise_layouts(op, output, output_dep, args)
 
@@ -3401,6 +3437,17 @@ def _find_alt_target_stl(
             for d in stick_dims(target_stl)
         ):
             return None
+        # A write that starts inside a 2-row stick cannot be moved to another stick:
+        # the rows of one stick are not separable. Reject it, as the codegen guard
+        # does for a QFP8WT row slice.
+        if not is_stick_expr_offset_free(
+            write_coords[stick_dims(target_stl)[-1]],
+            int(target_stl.device_size[stick_dims(target_stl)[-1]]),
+        ):
+            raise Unsupported(
+                "a slice starting at an odd row of a QFP8WT weight; a row slice "
+                f"must start on a multiple of {_QFP8WT_ROWS_PER_STICK} rows"
+            )
     elif is_stick_expr_offset_free(write_stick, stick_size) and not (
         _is_substick_write(write_stick, target_layout, output_dep, stick_size)
     ):

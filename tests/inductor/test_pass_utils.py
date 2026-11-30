@@ -1054,28 +1054,76 @@ def test_align_tensors_keeps_qfp8wt_two_dim_stick_unsplit():
 )
 def test_stick_dims_from_size_valid(device_size, elems_per_stick, expected):
     assert views.stick_dims_from_size(device_size, elems_per_stick) == expected
-    assert (
-        views.stick_dims_from_size(device_size, elems_per_stick, strict=True)
-        == expected
-    )
 
 
 @pytest.mark.parametrize(
-    "device_size, lenient",
+    "device_size",
     [
-        ([2, 16], [1]),  # 2 * 16 != 64: not a full stick
-        ([4, 3, 4], [2]),  # 3 * 4 * 4 != 64 and the strides do not divide 64
+        [2, 16],  # 2 * 16 != 64: not a full stick
+        [4, 3, 4],  # 3 * 4 * 4 != 64 and the strides do not divide 64
     ],
 )
-def test_stick_dims_from_size_malformed(device_size, lenient):
-    # Lenient: the last dim alone. Strict (what stick_dims uses): rejected.
-    assert views.stick_dims_from_size(device_size, 64) == lenient
+def test_stick_dims_from_size_rejects_malformed(device_size):
+    # One behavior: a malformed stick is rejected, never read as a single stick.
     with pytest.raises(pass_utils.Unsupported):
-        views.stick_dims_from_size(device_size, 64, strict=True)
+        views.validate_stick_dims(device_size, 64)
+
+
+def test_stick_dims_from_size_all_size_one_has_no_stick_dim():
+    assert views.stick_dims_from_size([1, 1], 64) == []
 
 
 def test_stick_dims_from_size_empty():
     assert views.stick_dims_from_size([], 64) == []
+
+
+# One shape per rule of the stick definition, written in units of the stick so the
+# same cases cover fp16 (64 elements) and fp8 (128 elements).
+_STICK_SHAPES = {
+    "standard": lambda e: [4, e],
+    "size_one_dim": lambda e: [2, 1, e // 2],
+    "qfp8wt_like": lambda e: [3, 2, e // 2, 2],
+    "split_across_two_dims": lambda e: [4, 2, e // 2],
+    "sub_stick": lambda e: [4, e // 2],
+    "stride_not_dividing": lambda e: [2, 3 * e // 4],
+    "all_size_one": lambda e: [1, 1],
+}
+
+
+_MALFORMED_STICK_SHAPES = {"sub_stick", "stride_not_dividing"}
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("shape", sorted(_STICK_SHAPES))
+def test_stick_dims_from_size_agrees_with_cpp_device_size(shape, dtype):
+    # get_device_size_in_bytes (spyre_tensor_impl.cpp) restates the stick rule of
+    # views.stick_dims_from_size: whole sticks times the dims outside the stick.
+    # Both must pick the same stick dims, or an allocation and the layout it holds
+    # disagree on size. The two are checked against each other, not hard-coded.
+    from torch_spyre._C import get_device_size_in_bytes
+
+    dev_dtype = get_device_dtype(dtype)
+    eps = dev_dtype.elems_per_stick()
+    device_size = _STICK_SHAPES[shape](eps)
+    stick_bytes = get_device_size_in_bytes([eps], dev_dtype)
+
+    if shape in _MALFORMED_STICK_SHAPES:
+        # Python rejects a malformed stick; C++ sizes it as a single-dim stick
+        # (stick_dims = 1), so the size still has to be a whole-stick multiple.
+        with pytest.raises(pass_utils.Unsupported):
+            views.validate_stick_dims(device_size, eps)
+        outside = 1
+        for size in device_size[:-1]:
+            outside *= size
+        assert get_device_size_in_bytes(device_size, dev_dtype) == stick_bytes * outside
+        return
+
+    dims = views.stick_dims_from_size(device_size, eps)
+    outside = 1
+    for i, size in enumerate(device_size):
+        if i not in dims:
+            outside *= size
+    assert get_device_size_in_bytes(device_size, dev_dtype) == stick_bytes * outside
 
 
 # ---------------------------------------------------------------------------
@@ -1153,6 +1201,17 @@ def test_stick_compatible_no_rule_only_counts_stick_vars():
     assert pass_utils.stick_compatible([[_ZERO, _m, _n], [_ZERO, _k, _n]], [stl, stl])
 
 
+def test_stick_compatible_no_rule_stick_var_may_not_index_other_rows():
+    # The original rule, kept for callers with no op rule: tensor 1's stick var n
+    # indexes tensor 0's rows, so the two cannot share a stick.
+    stl = _fp16_stl()
+    assert not pass_utils.stick_compatible(
+        [[_ZERO, _n, _m], [_ZERO, _k, _n]], [stl, stl]
+    )
+    # A tensor's own stick variable never counts against it.
+    assert pass_utils.stick_compatible([[_ZERO, _m, _n], [_ZERO, _m, _n]], [stl, stl])
+
+
 def test_stick_compatible_bmm_nests_fp16_sticks():
     # out[m, n] = x[m, k] @ w[k, n] with fp16 operands: the weight's N stick
     # contains the output's N stick. arg_1's stick var k may not index arg_0's rows.
@@ -1165,13 +1224,16 @@ def test_stick_compatible_bmm_nests_fp16_sticks():
     )
 
 
-def test_stick_rule_is_count_check_for_qfp8wt():
+def test_stick_rule_is_generic_check_for_qfp8wt():
     # A QFP8WT stick has two variables, which the bmm and pointwise rules do not
-    # model, so _stick_rule gives no rule for it: only the count check runs.
+    # model, so _stick_rule gives no rule for it: only the generic checks run.
     fp16 = _fp16_stl()
     w_stl = _qfp8wt_layout(256, 128)
-    dcs = [[_ZERO, _k, _n], [_ZERO, _ZERO, _n, _k]]
+    dcs = [[_ZERO, _m, _k], [_ZERO, _ZERO, _n, _k]]
     assert pass_utils.stick_compatible(dcs, [fp16, w_stl], rule=None)
+    # The generic disjointness check still applies: k may not index x's rows.
+    bad = [[_ZERO, _k, _n], [_ZERO, _ZERO, _n, _k]]
+    assert not pass_utils.stick_compatible(bad, [fp16, w_stl], rule=None)
     assert pass_utils._stick_rule(None, fp16, fp16) is None
     # Any non-matmul op (not a ComputedBuffer reduction) takes the pointwise rule.
     assert pass_utils._stick_rule(object(), fp16, fp16) == "pointwise"

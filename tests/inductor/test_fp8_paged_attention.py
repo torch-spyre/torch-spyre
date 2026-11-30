@@ -1837,8 +1837,12 @@ class TestFp8ScaledBmmQKT:
                 # K quantized to QFP8WT with unit input scale (same as Q path).
                 k_fp8 = torch.ops.spyre.quantize_weight_fp8_with_scale(k, sq)
                 # scale_k: per-tensor amax recovery scale derived from the FP8
-                # K values themselves — amax(|K_fp8|) / FP8_MAX.
-                sk = torch.amax(torch.abs(k_fp8.to(torch.float16))) / FP8_E4M3FN_MAX
+                # K values themselves — amax(|K_fp8|) / FP8_MAX. A QFP8WT tensor
+                # can only be read by a matmul (an element-wise fp8todl16 read is
+                # rejected), so the amax is taken over the same FP8 values in the
+                # standard layout: same input, same unit scale, same encoding.
+                k_fp8_std = torch.ops.spyre.quantize_fp8_with_scale(k, sq)
+                sk = torch.amax(torch.abs(k_fp8_std.to(torch.float16))) / FP8_E4M3FN_MAX
                 v_fp8 = torch.ops.spyre.quantize_fp8_with_scale(v, sv)
                 scores = torch.ops.spyre.scaled_bmm(
                     q_fp8, k_fp8, out_dtype=torch.float16
