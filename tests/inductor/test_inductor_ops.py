@@ -1321,10 +1321,9 @@ def _sort_inf_input(dim, dtype=torch.float16):
     return x
 
 
-# torch.sort cases as (make_input(dtype), dim, descending). The same cases
-# run in fp32 (test_sort: values and indices, both exact) and in fp16
-# (test_sort_values: values only, because topkindex returns indices in the
-# input dtype and the int64 cast via staggered fp32 comes back wrong, #4393).
+# torch.sort cases as (make_input(dtype), dim, descending). Each runs in fp16 and
+# fp32 (names suffixed _fp16 / _fp32): see _SORT_DTYPES and test_sort_cpu.
+_SORT_DTYPES = ((torch.float16, "fp16"), (torch.float32, "fp32"))
 _SORT_CASES = {
     # Random columns, so each column's indices differ and a permuted readback
     # is caught.
@@ -1340,8 +1339,16 @@ _SORT_CASES = {
         0,
         False,
     ),
-    # Last (stick) dim, width not a whole number of sticks.
+    "1d_ties": (lambda dt: _sort_ties((64,), 4, dt), 0, False),
+    # n=35 cannot be split across cores, so spyre_topk pads it with -inf.
+    "1d_unsplittable": (
+        lambda dt: unique_randn_along_dim((35,), dim=0, dtype=dt),
+        0,
+        False,
+    ),
+    # Sort along the stick dim, width not a whole number of sticks.
     "2d_ties_last_dim_w60": (lambda dt: _sort_ties((16, 60), 5, dt), 1, False),
+    "2d_ties_dim1_desc": (lambda dt: _sort_ties((8, 64), 5, dt), 1, True),
     # Sort-dim size topk can't split across cores: padded to the next size
     # that can (127 -> 128).
     "2d_ties_unsplittable_n127_last_dim": (
@@ -1356,60 +1363,12 @@ _SORT_CASES = {
         0,
         True,
     ),
-}
-
-
-def _sort_params(dtype, names=None):
-    suffix = {torch.float16: "fp16", torch.float32: "fp32"}[dtype]
-    return {
-        f"{name}_{suffix}": (make(dtype), dim, descending)
-        for name, (make, dim, descending) in _SORT_CASES.items()
-        if names is None or name in names
-    }
-
-
-# Sort-dim sizes 256, 999 and 1024 in 1D and 2D, as (input, dim, descending).
-# fp32 runs in test_sort, which checks the indices. fp16 runs in test_sort_values
-# (values only, since the int64 index cast fails). fp16 and fp32 use the same
-# sizes: DLFloat16 has integer precision up to FP16_TOPK_MAX_DIM (1024), so all
-# three sizes are within range.
-_SORT_SIZES = (256, 999, 1024)
-_SORT_SIZES_FP16 = {
-    f"2d_dim0_n{n}_fp16": (_sort_ties((n, 32), 11, torch.float16), 0, False)
-    for n in _SORT_SIZES
-}
-_SORT_SIZES_FP32 = {
-    **{
-        f"2d_dim0_n{n}_fp32": (_sort_ties((n, 32), 11, torch.float32), 0, False)
-        for n in _SORT_SIZES
-    },
-    "2d_dim0_n1024_c64_fp32": (
-        _sort_ties((1024, 64), 11, torch.float32),
-        0,
-        False,
-    ),
-    **{
-        f"1d_n{n}_fp32": (_sort_ties((n,), 11, torch.float32), 0, False)
-        for n in _SORT_SIZES
-    },
-    **{
-        f"2d_dim1_n{n}_fp32": (_sort_ties((32, n), 11, torch.float32), 1, False)
-        for n in _SORT_SIZES
-    },
-}
-
-# Integer sorts, as (input, dim, descending). topkvalue/topkindex only bind
-# fp16/fp32, so the decomposition sorts integers as fp32 and casts the values
-# back; the indices come from the fp32 sort, so they are exact.
-_SORT_INT_CASES = {
-    "int64_negative_dim0": (
-        ((torch.arange(64 * 8) * 7 % 11) - 5).reshape(64, 8),
-        0,
-        False,
-    ),
-    "int32_dim0_desc": (_sort_ties((64, 8), 11, torch.int32), 0, True),
-    # n=192 peels as 128 + 64.
-    "int64_peeling_n192_dim0": (_sort_ties((192, 32), 11, torch.int64), 0, False),
+    "stick_dim_peeling": (lambda dt: _sort_ties((16, 192), 11, dt), 1, False),
+    # The pad for an unsplittable sort dim is -inf in topk's key space and sits
+    # at the back, so it loses every tie with a real +-inf element. The indices
+    # show it: a pad winning a tie would put an index past the end.
+    "unsplittable_with_inf_dim0": (lambda dt: _sort_inf_input(0, dt), 0, False),
+    "unsplittable_with_inf_dim1": (lambda dt: _sort_inf_input(1, dt), 1, False),
 }
 
 
@@ -2514,6 +2473,23 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     256,
                     0,
                 ),
+                # k=165 peels as 128 + 37, and 37 is padded to 40 so the last
+                # chunk splits across cores. fp16, along the non-stick dim.
+                "2d_k165_dim_0_peeling_padded_fp16": (
+                    unique_randn_along_dim((256, 64), dim=0),
+                    165,
+                    0,
+                ),
+                # 1-D inputs: spyre_topk views them as (1, n) so back-padding and
+                # peeled masking have an outer dim to carry the stick.
+                "1d_k4": (unique_randn_along_dim((256,), dim=0), 4, 0),
+                "1d_k35_n35_padded": (unique_randn_along_dim((35,), dim=0), 35, 0),
+                "1d_k192_peeling": (unique_randn_along_dim((320,), dim=0), 192, 0),
+                "1d_k165_peeling_padded_fp32": (
+                    unique_randn_along_dim((256,), dim=0, dtype=torch.float32),
+                    165,
+                    0,
+                ),
                 "2d_k8_dim1_fp16": (
                     unique_randn_along_dim((128, 64), dim=1),
                     8,
@@ -2672,51 +2648,54 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             },
         },
         ("test_sort", "test_sort_cpu"): {
-            # fp32: checks both values and indices. fp16 runs in test_sort_values.
             "param_sets": {
-                **_sort_params(torch.float32),
-                **_SORT_INT_CASES,
-                **_SORT_SIZES_FP32,
-                # The pad for an unsplittable sort dim is -inf in topk's key
-                # space and sits at the back, so it loses every tie with a real
-                # +-inf element. The indices show it: a pad winning a tie would
-                # put an index past the end.
-                "unsplittable_with_inf_dim0_fp32": (
-                    _sort_inf_input(0, torch.float32),
+                **{
+                    f"{name}_{suffix}": (make(dtype), dim, descending)
+                    for dtype, suffix in _SORT_DTYPES
+                    for name, (make, dim, descending) in _SORT_CASES.items()
+                },
+                # Sort-dim sizes 999 (unsplittable remainder) and 1024 (the fp16
+                # limit, FP16_TOPK_MAX_DIM). 1-D and sort along the stick dim are
+                # fp32 only: a 1-D fp16 sort of 1024 exceeds the per-core span.
+                **{
+                    f"2d_dim0_n{n}_{suffix}": (
+                        _sort_ties((n, 32), 11, dtype),
+                        0,
+                        False,
+                    )
+                    for n in (999, 1024)
+                    for dtype, suffix in _SORT_DTYPES
+                },
+                **{
+                    f"{ndim}d_n{n}_fp32": (
+                        _sort_ties((n,) if ndim == 1 else (32, n), 11, torch.float32),
+                        ndim - 1,
+                        False,
+                    )
+                    for n in (999, 1024)
+                    for ndim in (1, 2)
+                },
+                # Two sticks of columns at the largest size.
+                "2d_dim0_n1024_c64_fp32": (
+                    _sort_ties((1024, 64), 11, torch.float32),
                     0,
                     False,
                 ),
-                "unsplittable_with_inf_dim1_fp32": (
-                    _sort_inf_input(1, torch.float32),
-                    1,
+                # topkvalue/topkindex only bind fp16/fp32, so the decomposition
+                # sorts integers as fp32 and casts the values back; the indices
+                # come from the fp32 sort, so they are exact.
+                "int64_negative_dim0": (
+                    ((torch.arange(64 * 8) * 7 % 11) - 5).reshape(64, 8),
+                    0,
                     False,
                 ),
-            },
-        },
-        # fp16, values only: topkindex returns indices in the input dtype and
-        # the int64 cast via staggered fp32 comes back wrong (#4393).
-        ("test_sort_values", "test_sort_values_cpu"): {
-            "param_sets": {
-                **_sort_params(torch.float16),
-                **_SORT_SIZES_FP16,
-                "stick_dim_peeling": (
-                    (torch.arange(16 * 192) * 7 % 11).reshape(16, 192).half(),
-                    1,
+                "int32_dim0_desc": (_sort_ties((64, 8), 11, torch.int32), 0, True),
+                # n=192 peels as 128 + 64.
+                "int64_peeling_n192_dim0": (
+                    _sort_ties((192, 32), 11, torch.int64),
+                    0,
                     False,
                 ),
-                # n=35 cannot be split across cores, so spyre_topk pads it with
-                # -inf.
-                "1d_unsplittable": (cached_randn((35,)), 0, False),
-                # The same inf inputs in fp16, values only (fp32 is in test_sort).
-                "unsplittable_with_inf_dim0": (_sort_inf_input(0), 0, False),
-                "unsplittable_with_inf_dim1": (_sort_inf_input(1), 1, False),
-                # Sort along the stick dim: values are exact, indices are not.
-                "2d_ties_dim1_desc_fp16": (
-                    _sort_ties((8, 64), 5, torch.float16),
-                    1,
-                    True,
-                ),
-                "1d_ties_fp16": (_sort_ties((64,), 4, torch.float16), 0, False),
             },
         },
         ("test_topk_indices", "test_topk_indices_cpu"): {
@@ -12066,24 +12045,18 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         )
 
     def test_sort_cpu(self, x, dim: int, descending: bool):
-        # Indices are compared too: the decomposition is always stable, so
-        # they must match CPU's stable sort exactly, ties included. A sort only
-        # permutes its input, so values and indices are compared exactly (the
-        # default tolerance would let integer indices through off by ~10%).
-        self.compare_with_cpu(
-            lambda x: torch.sort(x, dim=dim, descending=descending, stable=True),
-            x,
-            atol=0,
-            rtol=0,
-        )
-
-    def test_sort_values_cpu(self, x, dim: int, descending: bool):
-        # Values only, so the sort is still checked while the int64 index
-        # cast is an expected failure in test_sort.
+        # A sort only permutes its input, so values and indices are compared
+        # exactly (the default tolerance would let integer indices through off by
+        # ~10%). The decomposition is always stable, so the indices must match
+        # CPU's stable sort, ties included.
         def fn(x):
-            return torch.sort(x, dim=dim, descending=descending, stable=True)[0]
+            return torch.sort(x, dim=dim, descending=descending, stable=True)
 
-        if x.dtype == torch.float16 and torch.isinf(x).any():
+        if x.dtype != torch.float16:
+            self.compare_with_cpu(fn, x, atol=0, rtol=0)
+        elif torch.isinf(x).any():
+            # fp16 is values only: topkindex returns indices in the input dtype and
+            # the int64 cast via staggered fp32 comes back wrong (#4393, #3999).
             # Host infinities are finite +/-2^32 on device. The sort preserves
             # them, but the additional LX arithmetic may overflow to NINF.
             ref_input = x.to(torch.float64)
@@ -12093,19 +12066,23 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ref_input,
             )
             self.compare_with_cpu(
-                fn, x, dlfloat16_reference=fn(ref_input), run_eager=False
+                lambda x: fn(x)[0],
+                x,
+                dlfloat16_reference=fn(ref_input)[0],
+                run_eager=False,
             )
         else:
-            self.compare_with_cpu(fn, x, run_eager=False)
+            self.compare_with_cpu(lambda x: fn(x)[0], x, run_eager=False)
 
     @expects_raise
-    def test_sort_fp16_index_range_rejected(self):
-        # topkindex yields indices in the input dtype, and Spyre's fp16 holds
-        # integers exactly only up to FP16_TOPK_MAX_DIM, so a longer fp16
-        # sort dim must be rejected.
-        x = unique_randn_along_dim((1025, 8), dim=0)
-        with pytest.raises(Exception, match="the indices are held in float16"):
-            _compile_and_run(lambda x: torch.sort(x, dim=0), [x], "spyre")
+    def test_sort_index_range_rejected(self):
+        # topkindex yields indices in the input dtype, which holds integers
+        # exactly only up to FP16_TOPK_MAX_DIM (1024) for fp16 and
+        # BF16_TOPK_MAX_DIM (256) for bf16, so a longer sort dim must be rejected.
+        for dtype, max_dim in ((torch.float16, 1024), (torch.bfloat16, 256)):
+            x = torch.randn(max_dim + 1, 8).to(dtype)
+            with pytest.raises(Exception, match="the indices are held in"):
+                _compile_and_run(lambda x: torch.sort(x, dim=0), [x], "spyre")
 
     def test_masking_ops_cpu(self, op, x, k: int, dim: int, fill_value: float):
         _, indices = torch.topk(x, k, dim=dim, largest=True)

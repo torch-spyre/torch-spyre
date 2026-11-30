@@ -1917,7 +1917,7 @@ def spyre_topk(
     # returns wrong indices without an error (#5847). The way around it is to
     # search in float32, but the device float16 to float32 cast is not reliable
     # yet (it permutes elements within a stick pair, #5856), so reject instead.
-    
+
     max_dim = {
         torch.float16: FP16_TOPK_MAX_DIM,
         torch.bfloat16: BF16_TOPK_MAX_DIM,
