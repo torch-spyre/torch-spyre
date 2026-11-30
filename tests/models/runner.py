@@ -76,6 +76,20 @@ def parse_py_value(expr: str):
     return eval(compile(node, "<py>", "eval"), {"__builtins__": {}}, allowed_names)
 
 
+def _decode_value_string(val: str) -> Any:
+    """Decode a `value:` string: a Python literal, or an index such as
+    'slice(None, 9, None)', which ast.literal_eval rejects. Anything else
+    (a device, a dtype name) is returned unchanged."""
+    try:
+        return ast.literal_eval(val)
+    except (ValueError, SyntaxError):
+        pass
+    try:
+        return parse_py_value(val)
+    except (ValueError, SyntaxError, TypeError):
+        return val
+
+
 # ---------- tensor construction (deterministic) ----------
 def make_tensor_from_conf(
     tconf: Dict[str, Any], *, dtype: torch.dtype, seed: Optional[int]
@@ -399,10 +413,7 @@ def make_SampleInput(
                     elif test_device is not None and "cuda" in val:
                         val = test_device
                 else:
-                    try:
-                        val = ast.literal_eval(val)
-                    except (ValueError, SyntaxError):
-                        pass
+                    val = _decode_value_string(val)
             cpu_args.append(val)  # python scalar or list, etc.
         elif "py" in inp:
             cpu_args.append(parse_py_value(inp["py"]))
