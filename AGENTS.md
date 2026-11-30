@@ -137,6 +137,7 @@ them with `PARAMS`, and `pr-review` checks them.
 | `TORCH_SPYRE_FFT_DIRECT_MAX` | Largest FFT length run as one direct `(2n, 2n)` matmul (`torch_spyre.ops.fft`); longer lengths use the four-step factorization (default 32768) |
 | `TORCH_SPYRE_FFT_W_CACHE_BYTES` | Byte budget for the cached fp16 DFT matrices (`torch_spyre.ops.fft`); LRU-evicted when exceeded (default: forward+inverse at the direct ceiling) |
 | `TORCH_SPYRE_NARROWING_CHECK` | Guards that split a `dynamic=` range: `warn` (default), `error`, `off` |
+| `TORCH_SPYRE_CHECK_INDEX_BOUNDS` | Host-side check of gather/scatter indices before launch, once per graph call per index input, raising `IndexError` instead of faulting the device (default `1`; `0`, or Inductor's `assert_indirect_indexing = False`, skips the device-to-host copy) |
 | `TORCH_SPYRE_RECOMPILE_CHECK` | Recompiles that break a `dynamic=` range: `warn` (default), `error`, `all`, `off` |
 
 ## Spyre Hardware Basics
