@@ -31,10 +31,11 @@ A sum stays linear, so no table crosses two of its terms. A product that divides
 one table, divided once. Any other product of several operands is a switch on one of
 them where that has fewer entries than its one table, so no table crosses that factor
 and the rest. Any other node is one table over its inputs, refused when they do not
-fit the cap together. Its list
-is the numpy core's function of its sympy class (``cost_expr_numpy.py``, which the
-CP-SAT printer evaluates its candidates with) applied to its operands' tables; a
-class the core has no function for is refused. Nothing imports the module yet.
+fit the cap together. Its list is the node computed from its operands' tables as
+lambdify computes it (lambdify_value): a product and a power by their structure, any
+other class by the numpy core's function of it (``cost_expr_numpy.py``, which the
+CP-SAT printer evaluates its candidates with); a class the core has no function for
+is refused. Nothing imports the module yet.
 """
 
 from __future__ import annotations
@@ -52,12 +53,7 @@ from ortools.sat.python import cp_model
 from sympy.logic.boolalg import Boolean
 from sympy.printing.printer import Printer
 
-from torch_spyre._inductor.scratchpad.cost_expr_numpy import (
-    divides,
-    factors,
-    numpy_eval,
-    operands,
-)
+from torch_spyre._inductor.scratchpad.cost_expr_numpy import numpy_eval
 
 # One cost unit is COST_SCALE objective units: a table entry is
 # rint(COST_SCALE * value).
@@ -482,6 +478,74 @@ def _is_condition(expr: sympy.Basic) -> bool:
     return isinstance(expr, Boolean) and not isinstance(expr, sympy.Symbol)
 
 
+def divides(factor: sympy.Basic) -> bool:
+    """Whether factor, a factor of a Mul, is one lambdify prints it dividing by: a
+    power with a negative rational exponent. A rational coefficient is not: lambdify
+    prints a/49 as (1/49)*a."""
+    return (
+        isinstance(factor, sympy.Pow)
+        and bool(factor.exp.is_Rational)
+        and bool(factor.exp.is_negative)
+    )
+
+
+def factors(expr: sympy.Mul) -> Sequence[sympy.Basic]:
+    """expr's factors in the order lambdify multiplies them, as_ordered_factors(), for
+    three or more: two give the same product either way, and the sort costs."""
+    return expr.as_ordered_factors() if len(expr.args) > 2 else expr.args
+
+
+def operands(expr: sympy.Basic) -> list[sympy.Basic]:
+    """The nodes whose values lambdify_value(expr, ...) takes, in order: a Piecewise's
+    arms' values and conditions, value then condition; a Mul's factors in the order
+    lambdify multiplies them (factors), one it divides by (divides) as its base; any
+    other node's arguments."""
+    if isinstance(expr, sympy.Piecewise):
+        return [part for pair in expr.args for part in pair.args]
+    if isinstance(expr, sympy.Mul):
+        return [factor.base if divides(factor) else factor for factor in factors(expr)]
+    return list(expr.args)
+
+
+def lambdify_value(expr: sympy.Basic, values: Sequence[Any]) -> Any:
+    """expr's value from values, the values of operands(expr) in order, as lambdify
+    computes it: a Mul (_product) and a Pow (_power) by their structure, any other
+    node by the numpy core's function of its class (numpy_eval)."""
+    if isinstance(expr, sympy.Mul):
+        return _product(expr, values)
+    if isinstance(expr, sympy.Pow):
+        base, exp = values
+        return _power(base, expr.exp, exp)
+    return numpy_eval(expr, values)
+
+
+def _power(base: Any, exp: sympy.Basic, value: Any) -> Any:
+    """base raised to exp, a sympy exponent of value value, as lambdify prints it: a
+    power of one half is sqrt(base) and one of minus a half 1/sqrt(base), where
+    base**0.5 is not always the correctly rounded root."""
+    if exp == sympy.S.Half:
+        return np.sqrt(np.asarray(base, dtype=float))[()]
+    if exp == -sympy.S.Half:
+        return 1 / np.sqrt(np.asarray(base, dtype=float))[()]
+    return base**value
+
+
+def _product(expr: sympy.Mul, values: Sequence[Any]) -> Any:
+    """A Mul from the values of operands(expr), as lambdify prints it: the product of
+    the factors it does not divide by, in its printed order, divided once by the
+    product of the bases of those it does, each raised to minus its exponent. 98/a is
+    2 at a = 49, where 98 * (1/a) is under 2; a/49 is (1/49) * a."""
+    above: list[Any] = []
+    below: list[Any] = []
+    for factor, value in zip(factors(expr), values):
+        if divides(factor):
+            exp = -factor.exp
+            below.append(_power(value, exp, int(exp) if exp.is_Integer else float(exp)))
+        else:
+            above.append(value)
+    return math.prod(above) / math.prod(below) if below else math.prod(above)
+
+
 class TableLowering(Printer):
     """A sympy Printer whose print of a node is its realization. A print method
     returns None to decline a node, which is then one table over its inputs.
@@ -571,7 +635,7 @@ class TableLowering(Printer):
 
     def _print_Mul(self, expr: sympy.Mul) -> AbstractRealization | None:
         """A product that divides (divides), 98*k/a, is declined: one table, divided
-        once in the numpy core as lambdify prints it, and no table of 1/a, so 98*k/a
+        once (lambdify_value) as lambdify prints it, and no table of 1/a, so 98*k/a
         is 2k at a = 49, where k times 98 * (1/49) is under 2k. Any other product of
         several operands is a switch (_switch) on the one with the fewest distinct
         values among those whose table fits the cap, the first in expr's order on a
@@ -617,7 +681,7 @@ class TableLowering(Printer):
             return TableRealization(values=[_constant(expr)], index=UNIT)
         index, grid = self._position(expr)
         arguments = [_on(self._table(operand), index, grid) for operand in operands]
-        values = _values(expr, index.size, lambda: numpy_eval(expr, arguments))
+        values = _values(expr, index.size, lambda: lambdify_value(expr, arguments))
         return TableRealization(values=values, index=index)
 
     def _position(self, expr: sympy.Basic) -> tuple[Index, dict[Index, np.ndarray]]:
