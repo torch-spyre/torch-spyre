@@ -42,7 +42,7 @@ from torch._prims_common import (
 from .constants import (
     DEVICE_NAME,
     FP16_TOPK_MAX_DIM,
-    BF16_TOPK_MAX_DIM
+    BF16_TOPK_MAX_DIM,
     FP8_E4M3FN_MAX,
     FP8_E4M3FN_MIN,
     TOPK_MAX_K,
@@ -1866,15 +1866,13 @@ def spyre_topk(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if not largest:
         raise Unsupported("topk with largest=False")
-    if input.dim() == 1:
-        # 1-D back-padding and peeled mask_by_index need an outer dim to carry
-        # the stick during restickification. View as (1, n) along dim 1 and
-        # squeeze the results back.
-        values, indices = spyre_topk(
-            input.unsqueeze(0), k, dim=1, largest=largest, sorted=sorted
-        )
-        return values.squeeze(0), indices.squeeze(0)
-    if dim is None:
+    squeeze_1d = input.dim() == 1
+    if squeeze_1d:
+        # Back-padding needs an outer dim to carry the stick through
+        # restickification. Run as (1, n) along dim 1 and squeeze at the end.
+        input = input.unsqueeze(0)
+        dim = 1
+    elif dim is None:
         dim = -1
     dim = dim % input.dim()
 
@@ -1962,6 +1960,8 @@ def spyre_topk(
     if padded_k != k:
         values = values.narrow(dim, 0, k)
         indices = indices.narrow(dim, 0, k)
+    if squeeze_1d:
+        values, indices = values.squeeze(0), indices.squeeze(0)
     return values, indices
 
 
