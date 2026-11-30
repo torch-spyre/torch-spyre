@@ -211,10 +211,10 @@ def _legal_split_factors(
 
 
 def _has_span_floors(op: Operation) -> bool:
-    """Whether ``op`` is divided at all: a ``Pointwise`` or ``Reduction``
+    """Whether ``op`` is divided at all: a ``Pointwise``, ``Scan`` or ``Reduction``
     ``ComputedBuffer`` with a device layout. Any other op has no span floors."""
     if not isinstance(op, ComputedBuffer) or not isinstance(
-        op.data, (Pointwise, Reduction)
+        op.data, (Pointwise, Scan, Reduction)
     ):
         return False
     layout = op.maybe_get_layout()

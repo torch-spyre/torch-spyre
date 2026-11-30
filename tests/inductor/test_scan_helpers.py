@@ -161,7 +161,7 @@ class _RecordLoads:
         self.loads.append(name)
 
 
-def test_graph_editor_swaps_names_in_every_scan_inner_fn():
+def test_graph_editor_swaps_names_in_a_scan_loader():
     from torch._inductor.virtualized import V
 
     from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
@@ -173,7 +173,7 @@ def test_graph_editor_swaps_names_in_every_scan_inner_fn():
         V.ops.load("a", index)
 
     object.__setattr__(scan, "inner_fn", load_a)
-    object.__setattr__(scan, "inner_fns", (load_a, load_a))
+    object.__setattr__(scan, "inner_fns", (load_a,))
     # The rebuild copies every dataclass field, so the bare Scan needs them all.
     for name in Scan.__dataclass_fields__:
         if not hasattr(scan, name):
@@ -185,7 +185,9 @@ def test_graph_editor_swaps_names_in_every_scan_inner_fn():
 
     new = editor._create_loop_hack_inner_fn(scan, {"a": "b"})
     assert isinstance(new, Scan)
-    for fn in (new.inner_fn, *new.inner_fns):
+    # store_reduction loads through inner_fns, so it must be the swapped loader.
+    assert new.inner_fns == (new.inner_fn,)
+    for fn in new.inner_fns:
         rec = _RecordLoads()
         with V.set_ops_handler(rec):
             fn([0, 0])

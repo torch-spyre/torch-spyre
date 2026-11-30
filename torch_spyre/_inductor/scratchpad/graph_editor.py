@@ -54,7 +54,7 @@ from torch_spyre._inductor.loop_node import (
     move_before,
     top_level_entry,
 )
-from torch_spyre._inductor.pass_utils import origin_in_graph
+from torch_spyre._inductor.pass_utils import origin_in_graph, scan_inner_fns
 
 # In-place collectives whose codegen reads exactly one tensor operand,
 # ``inputs[0]``, and only through ``codegen_reference``/``get_layout``.  The
@@ -630,9 +630,8 @@ class GraphEditor:
         kwargs = {k: getattr(old_loop, k) for k in old_loop.__dataclass_fields__.keys()}
         kwargs["inner_fn"] = swap(old_loop.inner_fn)
         if isinstance(old_loop, Scan):
-            # Scan.store_reduction loads through ``inner_fns`` (one per output
-            # dtype), not ``inner_fn``, so swap the names in every one of them.
-            kwargs["inner_fns"] = tuple(swap(fn) for fn in old_loop.inner_fns)
+            # Validates the scan before any field is changed.
+            kwargs["inner_fns"] = scan_inner_fns(old_loop, kwargs["inner_fn"])
         new_loop = old_loop.__class__(**kwargs)
         # Additional attr that are not included in dataclass_fields. NOTE it relies on a
         # special method to force reset attrs of a frozen dataclas, see ir.Loops.create()

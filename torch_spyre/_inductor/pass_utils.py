@@ -4177,7 +4177,13 @@ def redirect_computed_buffer_reads(
         with V.set_ops_handler(NameSwapHandler(V.ops, _map)):
             return _orig_inner(*args)
 
+    # Validate before assigning, so a rejected scan is not left half-rewritten.
+    inner_fns = (
+        scan_inner_fns(op.data, new_inner_fn) if isinstance(op.data, Scan) else None
+    )
     object.__setattr__(op.data, "inner_fn", new_inner_fn)
+    if inner_fns is not None:
+        object.__setattr__(op.data, "inner_fns", inner_fns)
     if isinstance(op.data, Scatter):
         orig_indexer = op.data.output_indexer
 
@@ -4644,6 +4650,19 @@ def is_topk(op: Operation) -> bool:
 def is_scan(op: Operation) -> bool:
     """Return True iff ``op`` is a ``ComputedBuffer`` computing an ``ir.Scan``."""
     return isinstance(op, ComputedBuffer) and isinstance(op.data, Scan)
+
+
+def scan_inner_fns(data: Scan, inner_fn: Any) -> tuple[Any, ...]:
+    """The ``inner_fns`` of ``data`` once its ``inner_fn`` is replaced by ``inner_fn``.
+
+    ``Scan.store_reduction`` loads through ``inner_fns``, not ``inner_fn``, so a
+    pass that wraps ``inner_fn`` must re-point ``inner_fns`` too. ``Scan.create``
+    makes the two the same loader for a single-output scan, which is all Spyre
+    lowers; a scan with one loader per output is rejected.
+    """
+    if len(data.inner_fns) != 1:
+        raise Unsupported(f"scan with {len(data.inner_fns)} inputs")
+    return (inner_fn,)
 
 
 def _scan_reindexed(data: Scan) -> tuple[list[sympy.Expr], sympy.Symbol]:

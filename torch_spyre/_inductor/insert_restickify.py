@@ -36,6 +36,7 @@ from .pass_utils import (
     loop_induction_symbols,
     loop_var_ranges_from_dim_hints,
     patch_env,
+    scan_inner_fns,
     undeclared_maximum_message,
 )
 from torch._inductor.dependencies import MemoryDep, index_vars_squeeze
@@ -748,18 +749,14 @@ def insert_restickify_on_node_inputs(
             else (canonical_idx,)
         )
 
-    def redirect(fn):
-        return make_per_edge_inner_fn(
-            fn, edge_swaps, name_map, canonical_args, moved_terms
-        )
-
-    object.__setattr__(op.data, "inner_fn", redirect(op.data.inner_fn))
-    if isinstance(op.data, Scan):
-        # Scan.store_reduction loads through ``inner_fns`` (one per output dtype),
-        # not ``inner_fn``, so the per-edge redirect must wrap every one of them.
-        object.__setattr__(
-            op.data, "inner_fns", tuple(redirect(fn) for fn in op.data.inner_fns)
-        )
+    inner_fn = make_per_edge_inner_fn(
+        op.data.inner_fn, edge_swaps, name_map, canonical_args, moved_terms
+    )
+    # Validate before assigning, so a rejected scan is not left half-rewritten.
+    inner_fns = scan_inner_fns(op.data, inner_fn) if isinstance(op.data, Scan) else None
+    object.__setattr__(op.data, "inner_fn", inner_fn)
+    if inner_fns is not None:
+        object.__setattr__(op.data, "inner_fns", inner_fns)
     # op now reads the restickify buffers: an extraction memoized before this
     # (e.g. by optimize_restickify_locations) names the old inputs.
     invalidate_op_read_writes(op)

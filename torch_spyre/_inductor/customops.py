@@ -199,6 +199,8 @@ def non_zero_pos_to_idx_cpu(
     # value and the counter increments; each zero input gets ``padval``.
     # Integer counters are exact in fp16 only up to 2048, so tests keep the
     # scan dim within that.
+    if x.ndim == 0:
+        raise ValueError("non_zero_pos_to_idx: input must have at least 1 dim")
     dim = dim % x.ndim
     nz = x != 0
     counter = torch.cumsum(nz.to(torch.int64), dim=dim) - 1
