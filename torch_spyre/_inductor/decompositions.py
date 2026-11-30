@@ -1904,11 +1904,6 @@ def spyre_topk(
         # element it ties with: the pads are always the last results, even
         # when the input holds infinities, and real indices are unchanged.
         pad = max(padded_k - n, 0)
-        if pad == 1:
-            # A single pad element is written at a constant stick coordinate,
-            # which the backend rejects. Add a second one: topk returns only
-            # padded_k results, so the extra pad is never among them.
-            pad = 2
         if pad:
             input = torch.constant_pad_nd(
                 input, [0, 0] * (input.dim() - 1 - dim) + [0, pad], float("-inf")
