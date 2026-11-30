@@ -1528,12 +1528,24 @@ class SpyreKernel(Kernel[CSEVariable]):
                 raise Unsupported(f"invalid {value.op} arguments {value.arguments}")
             x = value.arguments[0]
             y = value.arguments[1]
+            # A gather fused into the matmul: its index tensors lead the args,
+            # as in the pointwise and single-input reduction branches.
+            # The backend reads the two matmul operands at positions 0 and 1 and
+            # the output last, so the index tensors go between w and the output.
+            index_args = self._indirect_index_args(
+                _indirect_syms_used(value, self.indirect_vars)
+            )
             args = [
                 self.create_tensor_arg(True, x.name, x),
                 self.create_tensor_arg(True, y.name, y),
+                *index_args,
                 self.create_tensor_arg(False, real_dst_name, dst),
             ]
-            self.op_specs.append(self.create_op_spec(value.op, True, args, op_info))
+            self.op_specs.append(
+                self.create_op_spec(
+                    value.op, True, args, op_info, self.indirect_var_names()
+                )
+            )
         elif value.op in DEPTHWISE_CONV_REDUCTION_OPS:
             if (
                 len(value.arguments) < 2

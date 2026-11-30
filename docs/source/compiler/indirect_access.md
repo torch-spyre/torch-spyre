@@ -357,6 +357,10 @@ the rest are realized into buffers. So:
   would put two indirect accesses in one op.
 - `x[y[i]]`, `x[i]` feeding a matmul or a scatter: the inner gather is an
   `identity` copy.
+- `x[i].float()`, `x[i].sin()` (which decomposes into casts): the gather is
+  realized first, as an `identity` copy. Fusing a gather into a dtype cast gives
+  wrong values (`x[i].float()` is off by about 1), so `_run_node` gives a cast a
+  budget of zero.
 
 Scatters and matmuls are not fused into a gather here.
 

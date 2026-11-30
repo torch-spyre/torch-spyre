@@ -111,11 +111,35 @@ def _inputs(node) -> list:
     return found
 
 
+# Dtype casts. A gather fused into a cast gives wrong values (``x[i].float()`` is off
+# by about 1), so the gather is realized first. The ops are fx-level names because
+# the spyre cast lowering is registered by target.
+_DTYPE_CAST_TARGETS = frozenset(
+    {"prims.convert_element_type.default", "aten._to_copy.default"}
+)
+
+
+def _is_dtype_cast(node) -> bool:
+    return str(node.target) in _DTYPE_CAST_TARGETS
+
+
 def _is_elementwise_or_reduction(node) -> bool:
     """Whether ``node`` is a pointwise or reduction op, which has no indirect access
     of its own and so can inline one gather."""
     tags = node.target.tags if isinstance(node.target, torch._ops.OpOverload) else ()
     return torch.Tag.pointwise in tags or torch.Tag.reduction in tags
+
+
+# Matmul-family targets, by name: the spyre ops are registered after this module
+# loads. They lower to a two-input reduction and may inline one gather into their
+# left operand (see ``_run_node``).
+_MATMUL_TARGETS = frozenset(
+    {"aten.mm.default", "aten.bmm.default", "spyre.batched_matmul.default"}
+)
+
+
+def _is_matmul(node) -> bool:
+    return str(node.target) in _MATMUL_TARGETS
 
 
 def _unrealized_pointwise(box, through_views: bool = True):
@@ -192,6 +216,14 @@ def _reduces_index_dims(reduction, box) -> bool:
     return any(loop_vars[d % len(loop_vars)] in index_vars for d in dims)
 
 
+def keep_gather_inlined(box) -> None:
+    """Realize ``box`` unless it is an unrealized gather, which a matmul consumer
+    may inline (``_run_node`` realizes it again if the matmul's budget is spent)."""
+    pw = _unrealized_pointwise(box)
+    if pw is None or _indirect_symbols(pw) == 0:
+        box.realize()
+
+
 def _is_integer(dtype: torch.dtype) -> bool:
     return not (dtype.is_floating_point or dtype.is_complex or dtype == torch.bool)
 
@@ -243,7 +275,11 @@ def _gather_fusion_patches():
     def _run_node(self, n):
         # An elementwise op or reduction may inline one indirect access. Any other
         # op (a gather, a scatter, a matmul, ...) may inline none.
-        budget = int(_is_elementwise_or_reduction(n))
+        budget = (
+            0
+            if _is_dtype_cast(n)
+            else int(_is_elementwise_or_reduction(n) or _is_matmul(n))
+        )
         is_reduction = (
             isinstance(n.target, torch._ops.OpOverload)
             and torch.Tag.reduction in n.target.tags

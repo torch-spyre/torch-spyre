@@ -2722,10 +2722,12 @@ def _matmul_axis_parse(op: Operation) -> dict[str, tuple[sympy.Symbol, int, int]
     """
     rw = op_read_writes(op)
     write = next(iter(rw.writes)).index
-    read = next((dep.index for dep in rw.reads), write)
     iter_syms = iteration_space_from_op(op)
     out_syms = _output_axis_symbols(write, iter_syms)
-    k_syms = {sym for sym in iter_syms if sym in read.free_symbols}
+    # K appears in the operand reads. A fused gather adds its index tensor as a
+    # read, which uses output symbols only, so it adds nothing here.
+    read_syms = set().union(*(dep.index.free_symbols for dep in rw.reads))
+    k_syms = {sym for sym in iter_syms if sym in read_syms}
     k_syms -= write.free_symbols
     if not k_syms:
         raise ValueError(f"matmul {op.get_name()} has no reduction axis")

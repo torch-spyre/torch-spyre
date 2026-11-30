@@ -522,6 +522,15 @@ class _GatherScenarios:
         self._stage_and_e2e(kernel, x, y, i, j, expect=GATHER_OP_SPEC)
         self._assert_one_gather_fused_into_add(kernel, x, y, i, j)
 
+    def test_gather_fused_into_matmul_lhs_e2e(self):
+        """x[i] @ w with the gather fused into the batchmatmul op spec. Runs the
+        real backend and compares against CPU (reproduces the dbo-opt
+        "no suitable dimension mapping" failure)."""
+        x, i = self._xi(P=32)
+        w = self.to_spyre(torch.rand(256, 64, dtype=torch.float16))
+        self.name_dims(w, {"N": 256, "Q": 64})
+        run_e2e(self, lambda x, i, w: x[i] @ w, x, i, w)
+
     def test_paged_kv(self):
         """Paged KV-cache gather: keys[slot_idxs] with 3D cache and 2D int64 slot index."""
         cache, H, Dh, B, Lk = 32768, 8, 128, 2, 256

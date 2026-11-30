@@ -1782,6 +1782,11 @@ def _matmul_layouts(
        2. For both input args, find a required STL with the correct stick symbol
        3. Compute the output STL and construct the FixedInOutNode cost function
     """
+    # An index tensor of a fused gather is not a matmul operand: x and y are the
+    # two remaining args, in order.
+    ind_names, _, _ = indirect_info_from_op(op)
+    if ind_names:
+        args = [a for a in args if a.dep.name not in ind_names]
     data = op.data
     _check_supported_input_sticks(args, data.reduction_type)
     out_coords = host_coordinates(output, output_dep, None)

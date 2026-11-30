@@ -510,7 +510,9 @@ def _get_layout_label(
             and layout["stick_size"] == stick_size
         ):
             return label
-    label = layout_labels[len(layouts)]
+    # The first label not yet taken. Counting entries is wrong once an indirect
+    # access has reserved a label out of order (KERNEL_IDX, OUTPUT).
+    label = next(lbl for lbl in layout_labels if lbl not in layouts)
     layouts[label] = {
         "dim_order": dim_order,
         "stick_dim_order": stick_dim_order,
@@ -1923,7 +1925,9 @@ def _create_sdsc_tensors(
                 # positional behaviour.
                 effective_stick = dim_order[-2:]
 
-        if has_indirect_access:
+        # Matmul labels its value operand INPUT, not OUTPUT, so only the index
+        # tensor takes the indirect label there; the rest use the matmul labels.
+        if has_indirect_access and (not is_matmul or i in index_tensor_indices):
             label = get_indirect_layout_label(
                 i,
                 index_tensor_indices,
