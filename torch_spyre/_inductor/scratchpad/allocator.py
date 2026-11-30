@@ -3328,7 +3328,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # entry point requires the core-division interface.
         self.layout_planning: Optional[type[CoreDivisionLayoutSolver]] = layout_planning
         self.prune = prune
-        self._relayout_pair_costs: dict[tuple, Optional[float]] = {}
         self._decides_lx_relayouts = layout_planning.decides_lx_relayouts()
         self._tilings_from_menu = layout_planning.tilings_from_menu()
         if config.lx_planner_relayout and not self._decides_lx_relayouts:
@@ -4429,6 +4428,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # Per-plan interning of relayout destination views (see
         # _cd_parent_relayouts): group ids are only meaningful within one plan.
         self._relayout_view_groups: dict[str, dict[object, int]] = {}
+        # Relayout prices by geometry, shared by every consumer of this plan
+        # (see _cd_parent_relayouts).
+        relayout_pair_costs: dict[tuple, Optional[float]] = {}
         lifetimes = calculate_liveness(graph)
         lifetime_start_overrides, lifetime_end_overrides = (
             counted_loop_lifetime_overrides(graph)
@@ -4687,6 +4689,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 residency_by_buf,
                 cd_parent_matches,
                 carry_writers=carry_writers,
+                pair_costs=relayout_pair_costs,
             )
             for storage_name in carry_storage_names:
                 if storage_name not in parent_proj:
@@ -5393,6 +5396,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         cd_parent_matches: Optional[dict[str, list[tuple[int, int]]]] = None,
         *,
         carry_writers: Mapping[str, Sequence[str]],
+        pair_costs: dict[tuple, Optional[float]],
     ) -> dict[str, list[RelayoutCandidate]]:
         """Priced relayout candidates for each divided producer this op reads.
 
@@ -5417,6 +5421,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         gives a coarse-tiled parent's cap-and-rank step the other parents'
         already-free divisions, so it won't drop the one group that would let
         this parent join them.
+
+        ``pair_costs`` caches ``solver_relayout_pair_cost`` by geometry for the
+        whole plan; the caller owns it.
         """
         if (
             not self._decides_lx_relayouts
@@ -5537,11 +5544,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                         spans[view] = None
                 return spans[view]
 
-            # Graph-wide cache: the same (source view, destination view, cores,
-            # tensor geometry) recurs across structurally identical ops (the
-            # unrolled KV blocks of attention), and pricing it re-runs the movement
-            # gate's per-core owner comparison each time.
-            pair_cost = self._relayout_pair_costs
             candidates: list[RelayoutCandidate] = []
             # Destination views are interned per parent across every consumer
             # of this solve: two consumers whose candidates land on the same
@@ -5621,6 +5623,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                         or destination_span > self.size
                     ):
                         continue
+                    # The same (source view, destination view, cores, tensor
+                    # geometry) recurs across structurally identical ops (the
+                    # unrolled KV blocks of attention).
                     key = (
                         pv,
                         cv,
@@ -5630,8 +5635,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                         out_elems,
                         dtype_bytes,
                     )
-                    if key not in pair_cost:
-                        pair_cost[key] = solver_relayout_pair_cost(
+                    if key not in pair_costs:
+                        pair_costs[key] = solver_relayout_pair_cost(
                             pv,
                             cv,
                             ncores,
@@ -5640,10 +5645,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                             dtype_bytes,
                             destination_num_cores=dst_cores,
                         )
-                    cost = pair_cost[key]
+                    cost = pair_costs[key]
                     if cost is None:
                         continue
-                    # pair_cost is a graph-wide cache keyed on geometry alone
+                    # pair_costs is a plan-wide cache keyed on geometry alone
                     # (shared across parents), so the trip multiplier is
                     # applied to this candidate's own cost, never written
                     # back into the cached value.
