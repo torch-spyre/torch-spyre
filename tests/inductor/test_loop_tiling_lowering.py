@@ -30,6 +30,8 @@ import torch  # noqa: F401  (must precede torch_spyre._inductor imports)
 from torch._inductor.ir import ComputedBuffer
 
 from torch_spyre._inductor import config, passes
+from torch_spyre._inductor.scratchpad import allocator as allocator_module
+from torch_spyre._inductor.scratchpad import coarse_tiling
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.wsr.loop_tiling_lowering import (
     LoopTilingGroup,
@@ -39,7 +41,7 @@ from torch_spyre._inductor.wsr.loop_tiling_lowering import (
     build_loop_tiling_plan,
 )
 
-from utils_inductor import expects_raise
+from utils_inductor import expects_raise, loop_member_view
 from test_span_overflow_gate import (
     _relative_error,
     CASES,
@@ -77,14 +79,26 @@ def test_the_plan_types_are_frozen_and_hold_only_positions():
 @contextlib.contextmanager
 def _before_tile_groups(before):
     """Call ``before(operations, groups, group_idx_offset)`` at every call of
-    ``tile_groups`` (the graph is still undivided), then let the lowering run."""
-    original = passes.tile_groups
+    ``tile_groups`` (the graph is still undivided), then let the lowering run.
+
+    The pass keeps every group here, so each op takes the planner's tiling and
+    the graph is still undivided. Under CP-SAT the solve would otherwise take
+    some groups (``bmm_output_tiled``) and pick their tilings itself."""
+    original = coarse_tiling.tile_groups
 
     def spy(graph, groups, group_idx_offset=0):
         before(graph.operations, groups, group_idx_offset)
         return original(graph, groups, group_idx_offset)
 
-    with mock.patch.object(passes, "tile_groups", spy):
+    with (
+        mock.patch.object(coarse_tiling, "tile_groups", spy),
+        # The one switch for who runs the planner: the pass and the allocator ask it.
+        mock.patch.object(
+            allocator_module,
+            "allocator_plans_span_overflow",
+            lambda allocator, g: False,
+        ),
+    ):
         yield
 
 
@@ -212,14 +226,14 @@ def test_the_group_index_counts_from_the_offset():
 
 @expects_raise
 def test_a_group_holding_an_op_with_loop_info_is_refused():
-    from torch_spyre._inductor.loop_info import CoarseTileInfo
+    from torch_spyre._inductor.loop_node import LoopMember
 
     fn, shapes, limit, *_ = CASES["pointwise_copy_out"]
     args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
-    original = passes.tile_groups
+    original = coarse_tiling.tile_groups
 
     def spy(graph, groups, group_idx_offset=0):
-        groups[0][0][0].loop_info = CoarseTileInfo(
+        groups[0][0][0].loop_member = LoopMember(
             loop_group_id=(9,),
             loop_count=[2],
             loop_tiled_dims=[[0]],
@@ -228,16 +242,16 @@ def test_a_group_holding_an_op_with_loop_info_is_refused():
         return original(graph, groups=groups, group_idx_offset=group_idx_offset)
 
     with (
-        mock.patch.object(passes, "tile_groups", spy),
-        pytest.raises(Exception, match="existing loop_info"),
+        mock.patch.object(coarse_tiling, "tile_groups", spy),
+        pytest.raises(Exception, match="existing loop_member"),
     ):
         compile_span_overflow(fn, args, limit)
 
 
 @pytest.mark.parametrize("case", ["pointwise_copy_out", "pointwise_chain"])
-def test_the_new_lowering_stamps_a_shim_and_no_stored_lists(case):
-    """Every looped op carries a LoopShim: nothing keeps a stored per-read record."""
-    from torch_spyre._inductor.loop_info import CoarseTileInfo, LoopShim
+def test_the_new_lowering_stamps_strict_loop_info_and_no_stored_lists(case):
+    """Every looped op carries a strict LoopMember: nothing keeps a stored per-read
+    record."""
     from torch_spyre._inductor.loop_node import all_ops
 
     fn, shapes, limit, *_ = CASES[case]
@@ -247,9 +261,9 @@ def test_the_new_lowering_stamps_a_shim_and_no_stored_lists(case):
 
     def spy(graph):
         infos.extend(
-            getattr(op, "loop_info", None)
+            loop_member_view(op)
             for op in all_ops(graph.operations)
-            if getattr(op, "loop_info", None) is not None
+            if loop_member_view(op) is not None
         )
         return original(graph)
 
@@ -257,8 +271,7 @@ def test_the_new_lowering_stamps_a_shim_and_no_stored_lists(case):
         mock.patch.object(passes, "_hand_off_loop_nodes", spy),
     ):
         compile_span_overflow(fn, args, limit)
-    assert infos and all(isinstance(i, LoopShim) for i in infos), infos
-    assert not any(isinstance(i, CoarseTileInfo) for i in infos)
+    assert infos and all(i.strict_loop_vars for i in infos), infos
 
 
 def _carries(fn, args, limit):
@@ -342,7 +355,7 @@ def _allocator_post_call_state():
                         bool(getattr(op, JOINT_TILING_AND_DIVISION_ATTR, False)),
                     )
                     for op in all_ops(graph.operations)
-                    if getattr(op, "loop_info", None) is not None
+                    if loop_member_view(op) is not None
                 }
             )
 
@@ -392,13 +405,12 @@ def _mixed_graph():
     return fn, [_shaped(shape, seed) for seed, shape in enumerate(shapes)], 4 * MB
 
 
-def test_no_for_each_tile_op_has_a_loop_shim():
+def test_no_for_each_tile_op_has_strict_loop_vars():
     """A graph with a ``for_each_tile`` loop and a span-overflow loop, compiled under
-    the plan: each loop node holds one kind of record, the ``for_each_tile`` one a
-    ``CoarseTileInfo`` and the span-overflow one a ``LoopShim``, never the reverse."""
+    the plan: each loop node holds one kind of record, the ``for_each_tile`` one with
+    ``strict_loop_vars`` False and the span-overflow one True, never the reverse."""
     from test_span_overflow_loop_terms import _nodes_of
 
-    from torch_spyre._inductor.loop_info import CoarseTileInfo, LoopShim
     from torch_spyre._inductor.loop_node import all_ops
 
     fn, args, limit = _mixed_graph()
@@ -407,7 +419,7 @@ def test_no_for_each_tile_op_has_a_loop_shim():
 
     def spy(graph):
         kinds.extend(
-            {type(getattr(op, "loop_info", None)) for op in all_ops(node.body)}
+            {loop_member_view(op).strict_loop_vars for op in all_ops(node.body)}
             for node in _nodes_of(graph.operations)
         )
         return original(graph)
@@ -416,11 +428,7 @@ def test_no_for_each_tile_op_has_a_loop_shim():
         mock.patch.object(passes, "_hand_off_loop_nodes", spy),
     ):
         compiled = compile_span_overflow(fn, args, limit)
-    assert sorted(map(sorted, ([t.__name__ for t in k] for k in kinds))) == [
-        ["CoarseTileInfo"],
-        ["LoopShim"],
-    ], kinds
-    assert CoarseTileInfo and LoopShim
+    assert sorted(map(sorted, kinds)) == [[False], [True]], kinds
     x, y, a, b = (t.float() for t in args)
     assert _relative_error(compiled.outputs, (x @ y, a + b)) < 2e-2
 
@@ -499,7 +507,7 @@ def test_a_member_the_loop_does_not_tile_may_not_read_a_tiled_members_tile():
 
 def _compile_with_menu(fn, args, menu):
     """Compile ``fn`` under the plan with the allocator offered ``menu(op)`` for each
-    op; returns ``(device result, cpu result, {op: loop_info}, {op: per-read advances})``."""
+    op; returns ``(device result, cpu result, {op: loop_member}, {op: per-read advances})``."""
     from test_solver_auto_coarse_tiling import CollectTilingPasses
     from torch._inductor import config as t_inductor_config
 
@@ -670,12 +678,12 @@ def test_a_loop_member_may_not_read_a_reductions_partial_result():
 
 
 def test_both_callers_tile_through_tile_groups():
-    """The span-overflow pass and the allocator's ``apply_tilings`` reach the lowering
-    through one entry point, ``tile_groups``, and both pass it the groups they built."""
-    from torch_spyre._inductor.scratchpad import coarse_tiling
+    """The planner's tilings (``apply_planner_tilings``) and the allocator's
+    ``apply_tilings`` reach the lowering through one entry point, ``tile_groups``,
+    and both pass it the groups they built."""
     from torch_spyre._inductor.wsr import loop_tiling_lowering as lowering
 
-    seen = {"passes": [], "coarse_tiling": []}
+    seen = {"planner": [], "apply_tilings": []}
 
     def recording(where):
         original = lowering.tile_groups
@@ -688,7 +696,7 @@ def test_both_callers_tile_through_tile_groups():
 
     fn, shapes, limit, *_ = CASES["pointwise_copy_out"]
     args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
-    with mock.patch.object(passes, "tile_groups", recording("passes")):
+    with mock.patch.object(coarse_tiling, "tile_groups", recording("planner")):
         compile_span_overflow(fn, args, limit)
 
     from test_solver_auto_coarse_tiling import TileAxis, TileSpec
@@ -696,10 +704,10 @@ def test_both_callers_tile_through_tile_groups():
     x = torch.randn(64, 64, 128, dtype=torch.float16)
     y = torch.randn(64, 64, 128, dtype=torch.float16)
     by_four = TileSpec((TileAxis(host_dim=0, count=4),))
-    with mock.patch.object(coarse_tiling, "tile_groups", recording("coarse_tiling")):
+    with mock.patch.object(coarse_tiling, "tile_groups", recording("apply_tilings")):
         _compile_with_menu(lambda x, y: (x + y) * 2, (x, y), lambda op: [by_four])
-    assert seen["passes"] and all(n >= 1 for n in seen["passes"]), seen
-    assert seen["coarse_tiling"] and all(n >= 1 for n in seen["coarse_tiling"]), seen
+    assert seen["planner"] and all(n >= 1 for n in seen["planner"]), seen
+    assert seen["apply_tilings"] and all(n >= 1 for n in seen["apply_tilings"]), seen
 
 
 def test_a_plain_int_range_is_a_range():
