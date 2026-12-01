@@ -11,6 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Minimal allreduce example: a range input, a bit-exact / tolerance check, and a
+# pass/fail exchange so no rank hangs after a failure. It is not a test suite.
+# For full coverage (exact patterns, integer and chunking cases, 1D-4D shapes,
+# large tensors, async, non-zero root, forced algorithms) run
+# tests/distributed/test_allreduce.py.
 import argparse
 from datetime import timedelta
 import math
