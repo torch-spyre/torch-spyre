@@ -57,12 +57,41 @@ from torch._inductor.ir import Operation
 
 from .loop_facts import (
     in_built_node,
-    output_advance,
+    is_looped,
     pending_levels,
     runs_once_outside_loops,
+    strict_loop_vars,
 )
 from .loop_node import LoopNode, OpsView
 from .pass_utils import op_read_writes, trip_count_estimate
+
+
+def _advancing_level(op: Operation, dep: MemoryDep | None, depth: int) -> int | None:
+    """Index into the op's loops of the outermost one whose variable the write
+    ``dep`` uses, or ``None`` when the write does not move with any loop.
+
+    Liveness only needs to know whether the write depends on a level's variable,
+    not its affine step, so this never raises: a non-affine use is still a per-trip
+    dependence. The variables are the ``dim_hints`` entries that carry a
+    ``loop_var_range``, outermost first, as in ``loop_facts._index_advance``. When
+    their count differs from ``depth`` the pairing of variable to level is unknown,
+    and so is a strict op that lists none (a compiler bug that codegen reports with
+    its own message): both widen to the outermost loop, the safe direction. A
+    non-strict op with no variable has none in its index and does not widen.
+    """
+    if dep is None or depth == 0 or not is_looped(op):
+        return None
+    variables = [
+        h.loop_var
+        for h in getattr(op, "dim_hints", None) or ()
+        if h.loop_var is not None and h.loop_var_range is not None
+    ]
+    if not variables:
+        return 0 if strict_loop_vars(op) else None
+    if len(variables) != depth:
+        return 0
+    used = dep.index.free_symbols
+    return next((i for i, v in enumerate(variables) if v in used), None)
 
 
 @dataclass(eq=False, frozen=True)
@@ -283,13 +312,11 @@ class LoopProgram:
             if leaf.loops:
                 # A write that moves to the next tile each trip leaves the earlier
                 # tiles to survive the rest of the loop: the buffer is live over the
-                # outermost loop whose trips advance it. Only the first MemoryDep
-                # write is read by output_advance. A level past the end of ``loops``
-                # is a mismatch of membership and placement; skip it.
-                advance = output_advance(op)
-                k = next((i for i, a in enumerate(advance) if a != 0), None)
+                # outermost loop whose variable the write index uses. Only the first
+                # MemoryDep write is judged, as in loop_facts.output_advance.
                 dep = next((d for d in rw.writes if isinstance(d, MemoryDep)), None)
-                if k is not None and k < len(leaf.loops) and dep is not None:
+                k = _advancing_level(op, dep, len(leaf.loops))
+                if k is not None and dep is not None:
                     advancing.setdefault(dep.name, []).append(leaf.loops[k])
             for name in read:
                 index.readers.setdefault(name, []).append(op)
@@ -356,9 +383,15 @@ class LoopProgram:
         holds the read but not the buffer's birth (a value read again every trip
         must survive the back edge), for a carry to the span of its own loop, the
         node whose body holds its update directly (the back edge it crosses), and for
-        a write that advances to the span of the outermost loop whose trips advance
-        it (each trip writes the next tile; the earlier tiles must survive the rest
-        of the loop). A write that overwrites the whole buffer every trip does not
-        widen. Only an op's first ``MemoryDep`` write is judged, as in
-        ``loop_facts.output_advance``."""
+        a write that advances to the span of the outermost loop whose variable the
+        write index uses (each trip writes the next tile; the earlier tiles must
+        survive the rest of the loop). A write that overwrites the whole buffer
+        every trip does not widen. Only an op's first ``MemoryDep`` write is judged,
+        as in ``loop_facts.output_advance``; one whose variables cannot be paired
+        with its loops widens to the outermost loop.
+
+        The interval is per buffer name. An in-place write
+        (``MutationLayoutSHOULDREMOVE``) is named for its own op, so it widens that
+        alias and never the storage it mutates; merging an alias with its storage
+        is the caller's job."""
         return self._buffers().intervals.get(buffer)

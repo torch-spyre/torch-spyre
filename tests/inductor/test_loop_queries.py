@@ -24,6 +24,7 @@ from torch._inductor.ir import ExternKernel
 from torch.utils._ordered_set import OrderedSet
 
 from torch_spyre._inductor.loop_node import (
+    collapse,
     LoopCarryRecord,
     LoopMember,
     LoopNode,
@@ -47,10 +48,23 @@ class _Op:
     """A stub op: a name, reads/writes and an optional ``loop_member``."""
 
     def __init__(
-        self, name, gid=None, counts=None, reads=(), writes=None, advance=None
+        self,
+        name,
+        gid=None,
+        counts=None,
+        reads=(),
+        writes=None,
+        advance=None,
+        index=None,
+        hints=None,
+        strict=False,
+        device="cpu",
     ):
         """``advance`` is the loop variable of each level that the write index
-        moves with (``{level: step}``); the op then lists a ``DimHint`` per level."""
+        moves with (``{level: step}``); the op then lists a ``DimHint`` per level.
+        ``index`` replaces the write index, ``hints`` keeps only that many hints
+        (a variable/depth mismatch), ``strict`` marks the loop-tiling lowering."""
+        self._device = device
         self._name = name
         if gid is not None:
             self.loop_member = LoopMember(
@@ -58,6 +72,7 @@ class _Op:
                 loop_count=list(counts),
                 loop_tiled_dims=[[] for _ in gid],
                 loop_tiled_reduction_dims=[[] for _ in gid],
+                strict_loop_vars=strict,
             )
         self._reads = [_dep(r) for r in reads]
         self._writes = [_dep(w) for w in (writes if writes is not None else [name])]
@@ -71,9 +86,10 @@ class _Op:
                     loop_var_range=n,
                 )
                 for i, n in enumerate(counts)
-            ]
+            ][:hints]
             if advance:
                 index = sum((_U[i] * step for i, step in advance.items()), start=0)
+            if index is not None:
                 first = self._writes[0]
                 self._writes[0] = MemoryDep(first.name, index, (), ())
 
@@ -84,7 +100,7 @@ class _Op:
         return self._name
 
     def get_device(self):
-        return torch.device("cpu")
+        return torch.device(self._device)
 
     def get_outputs(self):
         return [self]
@@ -101,8 +117,9 @@ class _Op:
 class _Extern(ExternKernel):
     """A stub extern kernel (not an allocation)."""
 
-    def __init__(self, name):  # noqa: D107 - the dataclass init is not wanted
+    def __init__(self, name, device=None):  # noqa: D107 - dataclass init unwanted
         self._name = name
+        self._device = device
 
     def get_name(self):
         return self._name
@@ -111,7 +128,7 @@ class _Extern(ExternKernel):
         return self._name
 
     def get_device(self):
-        return None  # unknown device counts as Spyre
+        return self._device  # None (unknown) counts as Spyre
 
     def get_read_writes(self):
         return ReadWrites(OrderedSet(), OrderedSet([_dep(self._name)]), OrderedSet())
@@ -482,3 +499,124 @@ def test_one_advancing_writer_decides_the_widening():
     w3 = _Op("w3", gid=(0,), counts=[4], writes=["A", "B"], advance={0: 64})
     q = LoopProgram([k2, w3, _Op("r", reads=["A", "B"])], input_names=())
     assert q.live_interval("A") == (0, 2) and q.live_interval("B") == (1, 2)
+
+
+# A write that cannot be read as an affine step still depends on the loop.
+def test_a_non_affine_write_widens_and_does_not_raise():
+    k = _Op("k", gid=(0,), counts=[4])
+    # 64 * floor(u0 / 2): output_advance refuses this index.
+    w = _Op(
+        "w",
+        gid=(0,),
+        counts=[4],
+        writes=["OUT"],
+        index=64 * sympy.floor(_U[0] / 2),
+    )
+    other = _Op("o", writes=["other"])
+    p = LoopProgram([other, k, w, _Op("r", reads=["OUT"])], input_names=())
+    assert p.live_interval("OUT") == (1, 3)
+    # One bad op does not make a query on an unrelated buffer raise.
+    assert p.live_interval("other") == (0, 0)
+    assert p.uses("other") == [0] and p.runtime_reads("other") == 0
+
+
+def test_a_variable_and_depth_mismatch_widens_to_the_outermost_loop():
+    a = _Op("a", gid=(0,), counts=[2])
+    w = _Op(
+        "w",
+        gid=(0, 1),
+        counts=[2, 3],
+        writes=["OUT"],
+        advance={1: 64},
+        hints=1,  # one loop variable listed for two levels
+    )
+    p = LoopProgram([_Op("pre"), a, w, _Op("r", reads=["OUT"])], input_names=())
+    assert p.live_interval("OUT") == (1, 3)
+    assert p.live_interval("pre") == (0, 0)
+
+
+def test_a_strict_op_that_lists_no_variable_widens_to_the_outermost_loop():
+    k = _Op("k", gid=(0,), counts=[4])
+    w = _Op("w", gid=(0,), counts=[4], writes=["OUT"], hints=0, strict=True)
+    p = LoopProgram([k, w, _Op("r", reads=["OUT"])], input_names=())
+    assert p.live_interval("OUT") == (0, 2)
+    # A loop that is not strict, with no variable listed, does not advance.
+    w2 = _Op("w", gid=(0,), counts=[4], writes=["OUT"], hints=0)
+    q = LoopProgram(
+        [_Op("k", gid=(0,), counts=[4]), w2, _Op("r", reads=["OUT"])], input_names=()
+    )
+    assert q.live_interval("OUT") == (1, 2)
+
+
+# Intervals are per buffer name: an in-place write widens the alias, not its target.
+def test_an_advancing_in_place_write_widens_its_alias_not_the_target():
+    k = _Op("k", gid=(0,), counts=[4])
+    init = _Op("target", writes=["target"])
+    # The alias op's write dep is its own name; layout.target is "target".
+    w = _Op("alias", gid=(0,), counts=[4], writes=["alias"], advance={0: 64})
+    r = _Op("r", reads=["target"])
+    p = LoopProgram([init, k, w, r], input_names=())
+    assert p.live_interval("alias") == (1, 2)
+    assert p.live_interval("target") == (0, 3)  # its own uses only
+
+
+# A built node: facts recorded and the chain set, not a pending loop.
+def test_an_advancing_write_in_a_built_node_widens():
+    k = _Op("k", gid=(0,), counts=[4])
+    w = _Op("w", gid=(0,), counts=[4], writes=["OUT"], advance={0: 64})
+    r = _Op("r", reads=["OUT"])
+    graph = SimpleNamespace(operations=[_Op("pre"), k, w, r], graph_input_names=[])
+    collapse(graph, inductions={0: _U[0]})
+    assert isinstance(graph.operations[1], LoopNode)
+    assert w._loop_chain and w._loop_chain[0].facts_recorded
+    p = LoopProgram(graph)
+    assert p.live_interval("OUT") == (1, 3)
+    # The same loop with a whole-buffer overwrite does not widen.
+    k2 = _Op("k", gid=(0,), counts=[4])
+    w2 = _Op("w", gid=(0,), counts=[4], writes=["OUT"])
+    g2 = SimpleNamespace(
+        operations=[_Op("pre"), k2, w2, _Op("r", reads=["OUT"])], graph_input_names=[]
+    )
+    collapse(g2, inductions={0: _U[0]})
+    assert LoopProgram(g2).live_interval("OUT") == (2, 3)
+
+
+# An extern on another device in a body is in its loops.
+def test_a_cpu_extern_in_a_body_is_in_its_loops_and_runs_every_trip():
+    ext = _Extern("ext", device=torch.device("cpu"))
+    n1 = _node("n1", [ext], trip=2)
+    p = LoopProgram([_node("n0", [_Op("k0"), n1], trip=4)], input_names=())
+    assert [lp.node.get_name() for lp in p.loops_of(ext)] == ["n0", "n1"]
+    assert p.executions(ext) == 8
+
+
+# A carry whose update also advances: the union, nothing narrows.
+def test_a_carry_whose_update_advances_takes_the_union():
+    init = _Op("init", writes=["acc"])
+    k = _Op("k", gid=(0,), counts=[4])
+    upd = _Op(
+        "upd", gid=(0,), counts=[4], reads=["acc"], writes=["acc"], advance={0: 64}
+    )
+    rec = LoopCarryRecord(storage_name="acc", update_name="upd")
+    # The carry's own loop is a built node; the advance widens the same loop, and
+    # an advance at an outer pending loop would widen further.
+    graph = SimpleNamespace(operations=[init, k, upd, _Op("z")], graph_input_names=[])
+    collapse(graph, inductions={0: _U[0]})
+    node = graph.operations[1]
+    node.carries = (rec,)
+    p = LoopProgram(graph)
+    assert p.live_interval("acc") == (0, 2)
+    # Carry alone covers its loop; the advancing update adds no narrowing.
+    plain = _Op("upd", gid=(0,), counts=[4], reads=["acc"], writes=["acc"])
+    g2 = SimpleNamespace(
+        operations=[
+            _Op("init", writes=["acc"]),
+            _Op("k", gid=(0,), counts=[4]),
+            plain,
+            _Op("z"),
+        ],
+        graph_input_names=[],
+    )
+    collapse(g2, inductions={0: _U[0]})
+    g2.operations[1].carries = (rec,)
+    assert LoopProgram(g2).live_interval("acc") == p.live_interval("acc")
