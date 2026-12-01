@@ -3029,8 +3029,9 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
         else len(args)
     )
 
-    if _is_topk(op_spec.op):
-        num_inputs = 1  # topk has exactly 1 input tensor and 1 output tensor
+    if _is_topk(op_spec.op) or op_spec.op in COUNT_NON_ZERO_OPS:
+        # topk and the count ops have exactly 1 input tensor and 1 output tensor
+        num_inputs = 1
 
     if _is_index_masking_op(op_spec.op):
         # keep/mask_by_index have exactly 2 input tensors (values, indices)
