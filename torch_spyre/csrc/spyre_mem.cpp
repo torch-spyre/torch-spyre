@@ -2004,7 +2004,9 @@ std::optional<ShardedBox> sharded_box(const at::Tensor& sharded,
     return std::nullopt;
   }
   // The base of sharded storage is contiguous (spyre_empty_sharded makes it
-  // so; resize_ and set_ are rejected), so its strides follow from its shape.
+  // so; resize_ reallocates fresh sharded storage whose sizes are its own
+  // global shape, and set_ admits only the recorded geometry), so its
+  // strides follow from its shape.
   std::vector<int64_t> base_strides(rank);
   int64_t stride = 1;
   for (size_t i = rank; i-- > 0;) {
@@ -2117,18 +2119,55 @@ at::Tensor& spyre_set_storage(at::Tensor& result, at::Storage storage,
                               int64_t storage_offset, c10::IntArrayRef size,
                               c10::IntArrayRef stride) {
   SPYRE_RUNTIME_DEBUG() << "set method";
-  // Same hazard as resize_: reinterpreting sharded storage with new sizes
-  // would leave the sharding record describing the old shape. A Spyre
-  // storage's DataPtr context is always a SharedOwnerCtx (a shard view's
-  // context points at its SharedOwnerCtx subobject, with no sharding).
-  TORCH_CHECK(!spyre_is_sharded(result),
-              "set_ is not supported on sharded Spyre tensors");
+  // A Spyre storage's DataPtr context is always a SharedOwnerCtx (a shard
+  // view's context points at its SharedOwnerCtx subobject, with no
+  // sharding). A sharded storage may be set only onto the exact geometry it
+  // was allocated for (#5825): offset 0, the recorded global shape,
+  // contiguous strides, and the recorded dtype. Within those bounds the
+  // rebinding is a metadata-only no-op on the per-shard allocations, which
+  // is what set_(source) of an identically-shaped sharded tensor and the
+  // aliasing patterns built on it need.
   if (storage.device().is_privateuseone() &&
       storage.data_ptr().get_context() != nullptr) {
     auto* ctx = static_cast<SharedOwnerCtx*>(storage.data_ptr().get_context());
-    TORCH_CHECK(!ctx->sharding.has_value(),
-                "set_ is not supported on sharded Spyre storage");
+    if (ctx->sharding.has_value()) {
+      const ShardedStorageInfo& info = *ctx->sharding;
+      bool geometry_ok = storage_offset == 0 &&
+                         result.scalar_type() == info.dtype &&
+                         size.equals(c10::IntArrayRef(info.global_shape));
+      if (geometry_ok) {
+        // The base of sharded storage is contiguous, so the expected
+        // strides follow from the shape.
+        int64_t expected = 1;
+        for (size_t d = size.size(); d-- > 0;) {
+          geometry_ok = geometry_ok && stride[d] == expected;
+          expected *= std::max<int64_t>(size[d], 1);
+        }
+      }
+      TORCH_CHECK(geometry_ok,
+                  "set_ on sharded Spyre storage requires the storage's "
+                  "exact geometry: shape ",
+                  info.global_shape, ", contiguous, offset 0, dtype ",
+                  info.dtype, " (got shape ", size, ", strides ", stride,
+                  ", offset ", storage_offset, ")");
+      auto& out = at::cpu::set_(result, storage, storage_offset, size, stride);
+      // The tensor's device layout describes one shard; a plain (unified)
+      // tensor set onto sharded storage takes it over now.
+      auto* impl = static_cast<SpyreTensorImpl*>(out.unsafeGetTensorImpl());
+      std::vector<int64_t> shard_size = info.global_shape;
+      shard_size[info.shard_dim] /= info.num_shards;
+      impl->spyre_layout = SpyreTensorLayout(shard_size, info.dtype);
+      impl->dma_sizes = size.vec();
+      impl->dma_strides = impl->strides().vec();
+      return out;
+    }
   }
+  // A sharded tensor set onto non-sharded storage would silently convert
+  // it to unified storage; keep failing closed.
+  TORCH_CHECK(!spyre_is_sharded(result),
+              "set_ of non-sharded storage onto a sharded Spyre tensor is "
+              "not supported (it would silently convert the tensor to "
+              "unified storage)");
   return at::cpu::set_(result, storage, storage_offset, size, stride);
 }
 
@@ -2620,12 +2659,6 @@ const at::Tensor& spyre_resize_(
   if (self.sizes() == size_int && self.is_contiguous()) {
     return self;
   }
-  // In-place reinterpretation would leave the sharding record (shard dim,
-  // count, per-shard bytes) describing the old shape, so per-shard copies
-  // would gather the wrong rows; reallocation would silently convert the
-  // tensor to unified storage. Fail closed instead.
-  TORCH_CHECK(!spyre_is_sharded(self),
-              "resize_ is not supported on sharded Spyre tensors");
   TORCH_CHECK(memory_format_opt != c10::MemoryFormat::Preserve,
               "aten::resize_ does not support MemoryFormat::Preserve");
   TORCH_CHECK(!memory_format_opt.has_value() ||
@@ -2634,6 +2667,53 @@ const at::Tensor& spyre_resize_(
   const auto dtype = c10::typeMetaToScalarType(self.dtype());
   TORCH_CHECK(spyre::is_supported_dtype(dtype),
               "Spyre backend does not support dtype ", dtype);
+  // A sharded tensor's storage is one allocation per shard, so it cannot be
+  // reinterpreted in place: the sharding record (shard dim, count, per-shard
+  // bytes, global shape) would keep describing the old shape. Instead
+  // reallocate as sharded storage with the same placement (shard dim and
+  // count) and a recomputed shard-local layout, when the new shape still
+  // divides into non-empty shards (#5825). Contents are undefined, as
+  // resize_ allows; the tensor never silently becomes unified storage.
+  // Shape admissibility beyond divisibility (whole sticks, one device dim
+  // divided) is the compiler's check and fails closed at compile, before
+  // any launch.
+  if (spyre_is_sharded(self)) {
+    auto* self_impl = static_cast<SpyreTensorImpl*>(self.unsafeGetTensorImpl());
+    TORCH_CHECK(self_impl->reserved_dims.empty(),
+                "resize_ on a sharded Spyre tensor with a max reservation is "
+                "not supported");
+    const ShardedStorageInfo& info = *sharding_of(self)->sharding;
+    const int64_t rank = static_cast<int64_t>(size_int.size());
+    TORCH_CHECK(rank > 0 && info.shard_dim < rank,
+                "resize_ of a sharded Spyre tensor to shape ", size_int,
+                " leaves its shard dim ", info.shard_dim, " out of range");
+    TORCH_CHECK(size_int[info.shard_dim] > 0 &&
+                    size_int[info.shard_dim] % info.num_shards == 0,
+                "resize_ of a sharded Spyre tensor to shape ", size_int,
+                " would not divide into ", info.num_shards,
+                " non-empty shards along dim ", info.shard_dim);
+    std::vector<int64_t> shard_size = size_int.vec();
+    shard_size[info.shard_dim] /= info.num_shards;
+    SpyreTensorLayout shard_layout(shard_size, dtype);
+    const uint64_t shard_device_bytes = get_device_size_in_bytes(shard_layout);
+    c10::DataPtr data_ptr = SpyreAllocator::allocateShardedStorage(
+        info.shard_dim, info.num_shards, shard_device_bytes);
+    auto* new_ctx = static_cast<SharedOwnerCtx*>(data_ptr.get_context());
+    new_ctx->sharding->global_shape = size_int.vec();
+    new_ctx->sharding->dtype = dtype;
+    const size_t total_bytes = new_ctx->composite_addr.total_size();
+    auto storage_impl = c10::make_intrusive<SpyreStorageImpl>(
+        c10::StorageImpl::use_byte_size_t(), static_cast<int64_t>(total_bytes),
+        std::move(data_ptr), &SpyreAllocator::instance());
+    self_impl->set_storage_keep_dtype(c10::Storage(std::move(storage_impl)));
+    self_impl->set_sizes_contiguous(size_int);
+    self_impl->spyre_layout = shard_layout;
+    self_impl->dma_sizes = size_int.vec();
+    self_impl->dma_strides = self_impl->strides().vec();
+    SPYRE_RUNTIME_DEBUG() << "sharded resize to shape=" << size_int
+                          << " shard layout=" << shard_layout.toString();
+    return self;
+  }
 
   auto* self_impl = spyre_impl_or_reject(self, "resize_",
                                          "Resize the original tensor instead.");
@@ -2915,10 +2995,19 @@ at::Tensor spyre_fill_tensor(const at::Tensor& self, double value) {
   return self;
 }
 
+at::Tensor& spyre_set_source_tensor(at::Tensor& result,
+                                    const at::Tensor& source) {
+  // set_(source_tensor) is set_ of the source's storage with its metadata;
+  // the geometry rules in spyre_set_storage apply unchanged.
+  return spyre_set_storage(result, source.storage(), source.storage_offset(),
+                           source.sizes(), source.strides());
+}
+
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("empty.memory_format", TORCH_FN(spyre_empty));
   m.impl("empty_strided", TORCH_FN(spyre_empty_strided));
   m.impl("set_.source_Storage_storage_offset", TORCH_FN(spyre_set_storage));
+  m.impl("set_.source_Tensor", TORCH_FN(spyre_set_source_tensor));
   m.impl("resize_", TORCH_FN(spyre_resize_));
 }
 

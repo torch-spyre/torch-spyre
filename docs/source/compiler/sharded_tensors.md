@@ -327,8 +327,18 @@ implements:
   per-shard bytes against what the kernel was compiled for, so a stale
   kernel or a differently-sharded tensor fails at launch, not silently. It
   also requires the whole tensor: a box view starts elsewhere in the shards.
-* Fail-closed guards: `set_` and `resize_` reject sharded storage (they
-  would reinterpret it); the view constructors and
+* `resize_` / `set_` semantics (#5825): `resize_` to the same shape is a
+  no-op. Any other shape reallocates as sharded storage with the same
+  placement (shard dim and count) and a recomputed shard-local layout,
+  provided the new shape still divides into non-empty shards along the
+  shard dim — contents are undefined, as `resize_` allows, and the tensor
+  never silently becomes unified storage. `set_` onto sharded storage is
+  allowed only at the storage's exact recorded geometry (offset 0, the
+  global shape, contiguous strides, the recorded dtype); setting
+  non-sharded storage onto a sharded tensor stays rejected. The rules are
+  documented next to `ShardedStorageInfo` in
+  [spyre_allocator.h](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/csrc/spyre_allocator.h).
+* Fail-closed guards: the view constructors and
   in-place `as_strided_` reject any view of sharded storage that keeps no
   mapping from its elements onto the shards (`check_sharded_view` in
   [spyre_views.cpp](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/csrc/spyre_views.cpp)).
