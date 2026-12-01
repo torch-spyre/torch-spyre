@@ -66,6 +66,16 @@ The `torch_spyre.*` namespace is only for the `TORCH_LOGS` environment variable.
 |---|---|
 | `SENCORES=<1..32>` | Number of Spyre cores to target (default 32) |
 
+## Declared-range checks
+
+Report when a size range declared with `tensor.to("spyre", dynamic=...)` is not
+served by one compiled program. An unknown value falls back to `warn`.
+
+| Variable | Effect |
+|---|---|
+| `TORCH_SPYRE_NARROWING_CHECK` | After each compile, report guards that reject some declared sizes. `warn` (default), `error` (stop the compile), `off` |
+| `TORCH_SPYRE_RECOMPILE_CHECK` | Report a recompile while a declared input has a declared size. `warn` (default), `error` (stop the recompile), `all` (every recompile of user code), `off` |
+
 ## Compile-time timing
 
 Measures how long the compiler frontend takes, per pass pipeline and per
@@ -103,6 +113,7 @@ The `stage:` regions are:
 | `stage:CustomPreSchedulingPasses:finalize_work_division` | Work-division ownership handoff to the scheduler |
 | `stage:CustomPreSchedulingPasses:log_before` / `:log_after` | The IR dumps, only when INFO logging is on |
 | `validate:CustomPreSchedulingPasses:<pass>` | The operation-order check after one pass, only with `SPYRE_VALIDATE_EVERY_PASS=1` |
+| `stage:CoOptimizingAllocator:span_overflow_tilings` | Under CP-SAT with span-overflow tiling on: the span-overflow planner and the menus it gives the solve, before the allocator reads the graph (`meta` counts the ops with a menu and the groups left to the solve or kept from it) |
 | `stage:GraphLowering:update_scheduler` | Upstream scheduler construction |
 | `stage:SpyreAsyncCompile:generate_bundle` / `:generate_ktir` | Backend-input generation, per kernel |
 | `stage:SpyreAsyncCompile:kernel_provenance` | Kernel provenance descriptor, per kernel |
