@@ -8873,12 +8873,12 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             # The EA shuffle that writes the upcast into d writes one float32 stick
             # past d's last stick, so the result is right or wrong depending on what
             # lies behind d's buffer (#6693). A strict xfail would turn that into
-            # a flaky failure, so these are non-strict. Only the 68- and 100-element
+            # a flaky failure, so these are non-strict. Only the 65- and 68-element
             # 1D shapes are listed.
             "expect_fail_unstable": {
                 f"{dtype}_to_float32_{n}": "the EA shuffle writes past d, #6693"
                 for dtype in ("float16", "bfloat16")
-                for n in (68, 100)
+                for n in (65, 68)
             },
         },
         (
