@@ -450,8 +450,12 @@ def _patch_tensor_for_spyre():
 
             from torch_spyre._C import spyre_empty_with_layout
 
+            # As empty_like - no overlapping dst for an expanded self.
+            stride = self.stride()
+            if not self.is_contiguous():
+                stride = torch.empty_like(self, device="meta").stride()
             dst = spyre_empty_with_layout(
-                self.size(), self.stride(), dtype, device_layout, device=device
+                self.size(), stride, dtype, device_layout, device=device
             )
 
             if self.device.type == "cpu":

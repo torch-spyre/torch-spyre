@@ -1804,7 +1804,12 @@ def lower_spyre_from_d2d(src, dst, src_off, dst_off):
     src = _reoffset(src, src_off)
     dst = _reoffset(dst, dst_off)
     if list(src.get_size()) != list(dst.get_size()):
-        src = lowering.expand(src, dst.get_size())  # see spyre__copy_from
+        # Broadcast src (narrowed in copy_from_d2d, or an unexpanded copy_ source).
+        if src_off != 0:
+            # Copy a slice out first.
+            # The broadcast split can't start mid stick group.
+            src = clone(src)
+        src = lowering.expand(src, dst.get_size())
     lowering.mutate_to(dst, src)
 
 

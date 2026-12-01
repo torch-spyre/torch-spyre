@@ -1239,12 +1239,19 @@ def _clone_input_for_padding(
         insert_before=next(iter(op.origins)),
     )
     _move_ops_before(graph.operations, new_ops, op)
+    # The clone of a sliced input starts at 0, not at the offset: shift op's reads.
+    clone_read = next(
+        r for r in op_read_writes(clone_buf).reads if getattr(r, "name", None)
+    )
+    shift = sympy.expand(clone_read.index - _write_dep(clone_buf).index)
+    index_shift = {in_dep.name: shift} if shift != 0 and shift.is_number else None
     redirect_computed_buffer_reads(
         op,
         {in_dep.name: clone_buf.get_name()},
         graph.operations,
         pass_name=pass_name,
         reason="redirect consumer to padded input",
+        index_shift=index_shift,
     )
     logger.debug(
         "%s: inserted clone %s for input of %s",
