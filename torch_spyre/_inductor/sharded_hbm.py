@@ -57,6 +57,7 @@ from torch._inductor.ir import (
 from torch._inductor.virtualized import V
 
 from . import config
+from .constants import BATCH_MATMUL_OP
 from .errors import Unsupported
 from .ir import SpyreConstantFallback
 from .pass_utils import op_read_writes
@@ -261,17 +262,18 @@ def verify_mixed_args(sdsc_spec, shard_kernel_args) -> None:
     - a cross-shard (ring) reduction reads sharded storage (non-unified, one
       start per core) and writes an ordinary tensor that the ring chain's end
       core fills: the one ordinary argument is the output;
-    - a pointwise op writes a sharded output and may also read ordinary
-      inputs (a scalar constant or a unified tensor, see ``plan_sharded_hbm``).
-      Those are addressed as in any unified kernel, so only the output is
-      constrained.
+    - a pointwise op, or a row-sharded mm with a plain weight (#6177), writes
+      a sharded output and may also read ordinary inputs (a scalar constant
+      or a unified tensor, see ``plan_sharded_hbm``). Those are addressed as
+      in any unified kernel, so only the output is constrained.
 
     A tensor kept in the bundle (HBM pool or LX) is unified storage, sharded
     or not, and is not an ordinary argument here.
 
     This is only a backstop: any ordinary input is accepted when the output is
-    sharded. The planner is the real gate; see ``_require_replica_source`` and
-    ``_require_replica_read``.
+    sharded. The planner is the real gate; see ``_require_replica_source``,
+    ``_require_replica_read`` and the reduction planner's unsharded-read
+    checks.
     """
     # SDSC args list inputs first and the output last. (For a reduction,
     # ``num_inputs`` counts the output too, because it is also the
@@ -369,9 +371,19 @@ def verify_non_unified_split(sdsc_spec, shard_kernel_args) -> None:
 # is the same on every core because the reduced dims are not split.
 _SHARD_LOCAL_REDUCTIONS = ("sum", "mean", "max", "min")
 
+# Two-read reductions: only the matmul family reads two sharded operands
+# (a fused multiply-accumulate over the contraction dim). Everything else
+# with several reads (fused epilogues over sharded intermediates) stays
+# rejected until #6631 lands.
+_MULTI_READ_REDUCTIONS = (BATCH_MATMUL_OP,)
+
 
 def _reduced_input_dims(
-    name: str, read: MemoryDep, write: MemoryDep, in_size: list[int]
+    name: str,
+    read: MemoryDep,
+    write: MemoryDep,
+    in_size: list[int],
+    shared_iteration_space: bool,
 ) -> tuple[list[int], dict[int, sympy.Symbol], dict[int, sympy.Symbol]]:
     """Which input dims a reduction reduces, the kept dims' symbols, and
     every dim's symbol.
@@ -382,6 +394,17 @@ def _reduced_input_dims(
     Returns the reduced dims, for each kept dim its symbol, and the full
     dim -> symbol map (the cross-shard planner needs the reduced dims'
     symbols too).
+
+    ``read.ranges`` is the reduction's shared iteration space, so with
+    several reads it also carries the other reads' symbols; the one-symbol-
+    per-dim check then runs against the symbols this read's index actually
+    walks. With no other read, it stays the strict form -- every loop
+    symbol must be one of this input's dims -- so a loop symbol the read
+    never walks (a reduced broadcast/expand dim) is rejected: it would
+    never land in ``reduced``, and a cross-shard plan could send a
+    multi-dim reduction to the ring, which the backend does not support.
+    TODO(#6175): share one symbol finder with
+    spyre_kernel._non_unified_shard_dim instead of per-call sites.
     """
     strides = [math.prod(in_size[d + 1 :]) for d in range(len(in_size))]
     dim_symbol: dict[int, sympy.Symbol] = {}
@@ -400,7 +423,10 @@ def _reduced_input_dims(
                 f"{read.index} (ranges {read.ranges})"
             )
         dim_symbol[d] = matches[0]
-    if len(set(dim_symbol.values())) != len(dim_symbol) or set(read.ranges) != set(
+    walked = (
+        set(read.index.free_symbols) if shared_iteration_space else set(read.ranges)
+    )
+    if len(set(dim_symbol.values())) != len(dim_symbol) or walked != set(
         dim_symbol.values()
     ):
         raise Unsupported(
@@ -411,6 +437,38 @@ def _reduced_input_dims(
     reduced = [d for d, sym in dim_symbol.items() if sym not in write_symbols]
     kept = {d: sym for d, sym in dim_symbol.items() if sym in write_symbols}
     return reduced, kept, dim_symbol
+
+
+def _check_reduction_family(
+    name: str, data: object, n_sharded_reads: int, unsharded_reads: list
+) -> None:
+    """Gate a reduction's op family against how many operands it reads.
+
+    One sharded read and nothing else is the Phase-2 set
+    (``sum``/``mean``/``max``/``min``). Anything more -- a second sharded
+    read (batch-sharded bmm) or an unsharded read (row-sharded mm's plain
+    weight, #6177) -- is the matmul family only. An unsharded operand of
+    a single-operand reduction gets its own message naming the operand,
+    not the generic family one.
+    """
+    kind = getattr(data, "reduction_type", type(data).__name__)
+    if unsharded_reads and kind not in _MULTI_READ_REDUCTIONS:
+        raise Unsupported(
+            f"{name}: non-unified kernels admit an unsharded operand in "
+            f"matmul reductions only; this {kind} reduction also reads "
+            f"{unsharded_reads[0].name}"
+        )
+    allowed = (
+        _SHARD_LOCAL_REDUCTIONS
+        if n_sharded_reads == 1 and not unsharded_reads
+        else _MULTI_READ_REDUCTIONS
+    )
+    if kind not in allowed:
+        raise Unsupported(
+            f"{name}: non-unified kernels support shard-local "
+            f"{', '.join(allowed)} reductions over {n_sharded_reads} sharded "
+            f"operand(s) only; got {kind}"
+        )
 
 
 def _plan_cross_shard_reduction(
@@ -452,57 +510,134 @@ def _plan_cross_shard_reduction(
 def _plan_shard_local_reduction(
     graph: GraphLowering,
     op: ComputedBuffer,
-    read: MemoryDep,
+    reads: list[MemoryDep],
+    unsharded_reads: list[MemoryDep],
     write: MemoryDep,
     placement: ShardedPlacement,
 ) -> ShardedPlacement | None:
-    """Admit a reduction of one sharded operand; return the result placement.
+    """Admit a reduction of sharded operands; return the result placement.
 
-    If the shard dim is kept, every core reduces only its own shard, so the
-    result is sharded along the shard dim's position in the output, and each
-    output shard is written by the core that read the matching input shard.
+    One sharded read and nothing else is the Phase-2 case
+    (``sum``/``mean``/``max``/``min`` of one sharded operand). More reads
+    than that are the matmul family (#6174, #6177): a fused
+    multiply-accumulate whose contraction symbol is shared by every read
+    (torch-spyre lowers ``bmm``/``mm`` as one ``Reduction`` node with two
+    loaders, not a matmul template). The extra reads are either sharded on
+    the same dim with the same shard count (batch-sharded bmm), or
+    unsharded read-only replicas (row-sharded mm with a plain weight: an
+    unsharded graph input or scalar constant, per
+    ``_require_replica_source``). An unsharded read must not walk the
+    shard dim -- every core reads all of it through ordinary unified
+    addressing while the pinned split divides only the row dim.
+
+    If the shard dim is kept in every sharded read, each core reduces only
+    its own shards, so the result is sharded along the shard dim's position
+    in the output and each output shard is written by the core that read
+    the matching input shards.
 
     If the shard dim is reduced, the reduction is cross-shard and is planned
     for the ring (``_plan_cross_shard_reduction``); the result is unsharded
-    and None is returned.
+    and None is returned. Only the single-read case is planned for the ring;
+    a multi-read cross-shard reduction (e.g. summing a batch-sharded matmul
+    result over the batch) stays rejected.
     """
     name = op.get_name()
-    if (
-        not isinstance(op.data, Reduction)
-        or op.data.reduction_type not in _SHARD_LOCAL_REDUCTIONS
-    ):
-        kind = getattr(op.data, "reduction_type", type(op.data).__name__)
-        raise Unsupported(
-            f"{name}: non-unified kernels support shard-local "
-            f"{', '.join(_SHARD_LOCAL_REDUCTIONS)} reductions only; got {kind}"
-        )
-    in_buf = graph.get_buffer(read.name)
-    in_size = [int(s) for s in in_buf.get_size()]
-    out_size = [int(s) for s in op.get_size()]
-    if in_buf.get_dtype() != op.get_dtype():
-        raise Unsupported(
-            f"{name}: non-unified kernels need operands and result of one "
-            f"dtype; got {in_buf.get_dtype()} -> {op.get_dtype()}"
-        )
-    reduced, kept, dim_symbol = _reduced_input_dims(name, read, write, in_size)
+    _check_reduction_family(name, op.data, len(reads), unsharded_reads)
     s = placement.shard_dim
-    if in_size[s] % placement.num_shards:
-        raise Unsupported(
-            f"{name}: non-unified kernels need the shard dim to divide evenly"
+    out_size = [int(s) for s in op.get_size()]
+    # Per-read dim/symbol analysis over the shared iteration space: the write
+    # index carries the kept symbols of every read, so each read's dims are
+    # identified against it separately. TODO(#6175): share one symbol finder
+    # with spyre_kernel._non_unified_shard_dim instead of per-call sites.
+    per_read = []
+    for read in reads:
+        in_buf = graph.get_buffer(read.name)
+        in_size = [int(s) for s in in_buf.get_size()]
+        if in_buf.get_dtype() != op.get_dtype():
+            raise Unsupported(
+                f"{name}: non-unified kernels need operands and result of one "
+                f"dtype; got {in_buf.get_dtype()} -> {op.get_dtype()}"
+            )
+        if in_size[s] % placement.num_shards:
+            raise Unsupported(
+                f"{name}: non-unified kernels need the shard dim to divide evenly"
+            )
+        reduced, kept, dim_symbol = _reduced_input_dims(
+            name, read, write, in_size, len(reads) + len(unsharded_reads) > 1
         )
-    if s not in kept:
+        per_read.append((read, in_size, reduced, kept, dim_symbol))
+    # The one-dtype rule covers the unsharded reads too: an unsharded weight
+    # of another dtype is caught here (type promotion usually makes the op
+    # dtype differ first, but a cast folded into a loader would not).
+    for dep in unsharded_reads:
+        buf = graph.get_buffer(dep.name)
+        if buf is not None and buf.get_dtype() != op.get_dtype():
+            raise Unsupported(
+                f"{name}: non-unified kernels need operands and result of one "
+                f"dtype; got {buf.get_dtype()} -> {op.get_dtype()}"
+            )
+    shard_extents = {in_size[s] for _, in_size, _, _, _ in per_read}
+    if len(shard_extents) != 1:
+        raise Unsupported(
+            f"{name}: non-unified kernels need every operand's shard dim to "
+            f"have the same extent; got {sorted(shard_extents)}"
+        )
+    if any(s not in kept for _, _, _, kept, _ in per_read):
+        if len(reads) > 1 or unsharded_reads:
+            raise Unsupported(
+                f"{name}: cross-shard reductions over several operands "
+                "are not supported (only one sharded operand may be reduced "
+                "across the ring)"
+            )
+        _, in_size, reduced, _, dim_symbol = per_read[0]
         _plan_cross_shard_reduction(op, name, in_size, reduced, dim_symbol, placement)
         return None
-    stick_dim = len(in_size) - 1
-    if stick_dim in reduced:
+    if len(reads) == 1 and not unsharded_reads:
+        _, in_size, reduced, _, _ = per_read[0]
+        stick_dim = len(in_size) - 1
+        if stick_dim in reduced:
+            raise Unsupported(
+                f"{name}: non-unified reductions over the stick dim are not "
+                "supported (they change the device layout of each shard)"
+            )
+    # For bmm-on-B the contraction dim of one operand is that operand's stick
+    # dim: the input shard's layout is untouched (inputs are only read), and
+    # the output keeps its own full stick dim, so the output's default shard
+    # layout check below is the load-bearing one.
+    # The shard dim must be the SAME iteration symbol in every read, so the
+    # one pinned split divides every operand's batch on the shard boundaries.
+    shard_syms = {kept[s] for _, _, _, kept, _ in per_read}
+    if len(shard_syms) != 1:
         raise Unsupported(
-            f"{name}: non-unified reductions over the stick dim are not "
-            "supported (they change the device layout of each shard)"
+            f"{name}: non-unified reductions need every operand's shard dim to "
+            f"be the same iteration symbol; got {sorted(map(str, shard_syms))}"
         )
+    (shard_sym,) = shard_syms
+    # An unsharded read (row-sharded mm's weight) is addressed as in any
+    # unified kernel: the pinned split divides only the row dim, which the
+    # read's index must not walk, so every core reads all of it. Its source
+    # was already checked (graph input or scalar constant,
+    # _require_replica_source in plan_sharded_hbm).
+    for dep in unsharded_reads:
+        if shard_sym in dep.index.free_symbols:
+            raise Unsupported(
+                f"{name}: non-unified reductions read an unsharded operand "
+                f"({dep.name}) only whole; its index walks the shard dim, so "
+                "cores would need different slices of it"
+            )
+        # Defense in depth (no known failing case): an indirect read's
+        # index can carry symbols from outside the iteration space; the
+        # pointwise path's replica check rejects those, so does this.
+        if not dep.index.free_symbols <= set(dep.ranges):
+            raise Unsupported(
+                f"{name}: non-unified reductions read an unsharded operand "
+                f"({dep.name}) only through the kernel's own iteration "
+                "variables (no indirect reads)"
+            )
+    _, in_size, reduced, _, _ = per_read[0]
     # Output position of the shard dim: kept dims appear in the write index
     # in input order, and keepdim inserts size-1 dims for reduced ones.
     out_strides = [math.prod(out_size[d + 1 :]) for d in range(len(out_size))]
-    shard_sym = kept[s]
     coeff = write.index.coeff(shard_sym)
     out_dims = [
         d
@@ -521,6 +656,22 @@ def _plan_shard_local_reduction(
             f"{name}: reduction result puts shard dim {s} at {out_shard_dim}, "
             f"expected {expected}"
         )
+    if unsharded_reads and out_shard_dim != 0:
+        # The mixed matmul shape (#6177): input sharded on its row dim, the
+        # weight an unsharded replica read whole. A shard on any other
+        # output dim also passes the read-whole check -- the unsharded
+        # input walks none of the split candidates -- but the work division
+        # does not honor a non-leading pin for matmuls (measured: a column
+        # pin re-divides to {mb: 2, out: 4} and the codegen guard rejects
+        # the result). Fail closed here with the real reason; the
+        # column-sharded weight case is #6176.
+        last = out_shard_dim == len(out_size) - 1
+        raise Unsupported(
+            f"{name}: non-unified matmuls with an unsharded operand are "
+            "supported with the input sharded on its leading dim (the "
+            f"output's first dim) only; this one shards output dim "
+            f"{out_shard_dim}" + (" (a column-sharded weight: #6176)" if last else "")
+        )
     out_placement = ShardedPlacement(
         shard_dim=out_shard_dim,
         num_shards=placement.num_shards,
@@ -528,7 +679,13 @@ def _plan_shard_local_reduction(
             out_size, op.get_dtype(), out_shard_dim, placement.num_shards
         ),
     )
-    _check_shard_layout(name, in_size, op.get_dtype(), placement)
+    for read, in_size, _, _, _ in per_read:
+        # The placement's shard dim and count agree with every sharded
+        # read's (checked in plan_sharded_hbm); only the per-shard byte
+        # size differs per shape, which this check does not read.
+        _check_shard_layout(
+            f"{name} (operand {read.name})", in_size, op.get_dtype(), placement
+        )
     _check_shard_layout(name, out_size, op.get_dtype(), out_placement)
     op.shard_pinned_splits = {shard_sym: placement.num_shards}
     return out_placement
@@ -546,7 +703,8 @@ def _describe_placements(placements: set[ShardedPlacement]) -> str:
 
 
 def _require_replica_source(graph: GraphLowering, name: str, dep: MemoryDep) -> None:
-    """An unsharded operand of a sharded pointwise op must be a read-only
+    """An unsharded operand of a sharded op -- a pointwise op's broadcast
+    input, or a row-sharded mm's weight (#6177) -- must be a read-only
     replica that exists before the kernel runs: a scalar constant or a graph
     input. Anything computed in the graph would be placed (LX, HBM pool) by
     planning passes that know nothing about the shard plan, so it fails closed.
@@ -613,8 +771,11 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
       operands as read-only replicas (see ``_require_replica_source`` and
       ``_require_replica_read``): a scalar constant, or a graph input of the
       op's shape or broadcast to it;
-    - shard-local reductions (see ``_plan_shard_local_reduction``) of one
-      sharded operand; the output gets the remapped placement.
+    - shard-local reductions (see ``_plan_shard_local_reduction``) of sharded
+      operands; the output gets the remapped placement. The matmul family
+      may read several sharded operands (batch-sharded bmm) and unsharded
+      replicas (row-sharded mm with a plain weight, #6177); single-read
+      reductions keep rejecting unsharded reads.
 
     The output is allocated sharded. The split is ``{shard_dim: num_shards}``;
     ``work_distribution`` commits it instead of choosing one, and LX planning
@@ -664,18 +825,25 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
                 "dynamic=False"
             )
         placement = sharded[0]
-        if len(set(sharded)) > 1:
+        # Placement agreement is on (shard dim, shard count): operands of a
+        # reduction may have different shapes, so their per-shard byte sizes
+        # legitimately differ. The pointwise path below additionally requires
+        # every operand to have the op's shape, which implies equal bytes.
+        if any(
+            (p.shard_dim, p.num_shards) != (placement.shard_dim, placement.num_shards)
+            for p in sharded
+        ):
             raise Unsupported(
                 f"{name}: non-unified kernels cannot combine operands sharded "
                 f"differently ({_describe_placements(set(sharded))}); moving "
                 "data between placements is not supported"
             )
         unsharded = [dep for dep in reads if dep.name not in placements]
-        if unsharded and is_reduction:
-            raise Unsupported(
-                f"{name}: non-unified kernels admit an unsharded operand only "
-                f"in pointwise ops; this reduction also reads {unsharded[0].name}"
-            )
+        # Unsharded reads (pointwise replicas, or row-sharded mm's weight)
+        # must exist before the kernel runs. Whether a reduction may carry
+        # one is decided by the matmul-family gate in
+        # _plan_shard_local_reduction; single-read reductions reject them
+        # there with their own message.
         for dep in unsharded:
             _require_replica_source(graph, name, dep)
         if any(not isinstance(dep, MemoryDep) for dep in rw.reads):
@@ -693,12 +861,14 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
         _check_core_match(placement)
         if is_reduction:
             write = next(iter(rw.writes))
-            if len(reads) != 1 or not isinstance(write, MemoryDep):
+            sharded_reads = [dep for dep in reads if dep.name in placements]
+            if not sharded_reads or not isinstance(write, MemoryDep):
                 raise Unsupported(
-                    f"{name}: non-unified reductions need exactly one sharded operand"
+                    f"{name}: non-unified reductions need a plain write of a "
+                    "plain buffer"
                 )
             out_placement = _plan_shard_local_reduction(
-                graph, op, reads[0], write, placement
+                graph, op, sharded_reads, unsharded, write, placement
             )
             if out_placement is not None:
                 placements[name] = out_placement
