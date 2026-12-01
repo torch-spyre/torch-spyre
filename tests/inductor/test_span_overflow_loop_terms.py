@@ -272,7 +272,7 @@ def test_a_storage_that_is_a_loop_member_is_left_whole():
     from types import SimpleNamespace
 
     storage, partial, combine = _k_tiled_group()
-    storage.loop_info = SimpleNamespace(loop_group_id=(3,), loop_count=[4])
+    storage.loop_member = SimpleNamespace(loop_group_id=(3,), loop_count=[4])
     # a ComputedBuffer in a counted loop has a loop path; the stub stands for one
     with mock.patch(
         "torch_spyre._inductor.wsr.loop_tiling_lowering.counted_loop_path",
@@ -297,6 +297,7 @@ from torch._inductor.dependencies import MemoryDep  # noqa: E402
 from torch._inductor.ir import Pointwise  # noqa: E402
 
 from torch_spyre._inductor import config, passes  # noqa: E402
+from torch_spyre._inductor.scratchpad import coarse_tiling  # noqa: E402
 from torch_spyre._inductor.wsr import loop_tiling_lowering as slt  # noqa: E402
 
 from test_span_overflow_gate import (  # noqa: E402
@@ -309,7 +310,7 @@ from test_span_overflow_gate import (  # noqa: E402
     compile_span_overflow,
     normalise,
 )
-from utils_inductor import expects_raise  # noqa: E402
+from utils_inductor import expects_raise, loop_member_view  # noqa: E402
 
 # The gate's cases that write each tile through a copy-out, and all of them (the
 # K-tiled matmul carries an accumulator instead, stage 7a.3).
@@ -336,28 +337,31 @@ class _Looped:
             for h in getattr(op, "dim_hints", None) or ()
             if h.loop_var_range is not None
         ]
-        self.group = op.loop_info.loop_group_id[0]
+        self.group = op.loop_member.loop_group_id[0]
 
 
 def _recording(run):
     """Run ``run()`` (a compile) with a spy on the lowering. Returns
-    ``(result, [_Looped])``."""
+    ``(result, [_Looped])``.
+
+    The spy sits at ``coarse_tiling.tile_groups``, which the pass, the
+    allocator and the solve's apply all reach."""
     seen: list[_Looped] = []
-    original = passes.tile_groups
+    original = coarse_tiling.tile_groups
 
     def spy(graph, groups, group_idx_offset=0):
         result = original(graph, groups=groups, group_idx_offset=group_idx_offset)
         seen.extend(
             _Looped(op)
             for op in graph.operations
-            if getattr(op, "loop_info", None) is not None
+            if loop_member_view(op) is not None
             and hasattr(op, "data")
-            and op.loop_info.loop_group_id[0] >= group_idx_offset
+            and op.loop_member.loop_group_id[0] >= group_idx_offset
         )
         return result
 
     patches = [
-        mock.patch.object(passes, "tile_groups", spy),
+        mock.patch.object(coarse_tiling, "tile_groups", spy),
     ]
     with contextlib_exit_stack(patches):
         return run(), seen
@@ -385,14 +389,6 @@ _STEP_SYMBOLS = (
     (r"_tile_adv_\w+?_lvl\d+", "SYM"),
     (r"\bu\d+\b", "SYM"),
     (r"floor\(([^()]*SYM)\)", r"\1"),
-    # A comment in the generated file: the fused kernel's list of fx placeholders. The
-    # full output buffer the copy-out mutates (``empty_default``) is listed as an input
-    # of the flat loop, and not of the LoopSchedulerNode, which orders itself after the
-    # allocation through a dependency it carries itself. No kernel code differs.
-    (
-        r"(?m)^#\s+%empty_default\w* : Tensor .*PlaceHolder\[target=empty_default\w*\]\n",
-        "",
-    ),
 )
 
 
@@ -478,16 +474,16 @@ def test_the_memoized_read_writes_see_the_term():
     reading the old index would not see the loop."""
     from torch_spyre._inductor.pass_utils import op_read_writes
 
-    original = passes.tile_groups
+    original = coarse_tiling.tile_groups
     memoized: dict[str, str] = {}
 
     def fill_the_memo_then_tile(graph, groups, group_idx_offset=0):
         for op in graph.operations:
-            if getattr(op, "loop_info", None) is not None and hasattr(op, "data"):
+            if loop_member_view(op) is not None and hasattr(op, "data"):
                 op_read_writes(op)
         result = original(graph, groups, group_idx_offset)
         for op in graph.operations:
-            if getattr(op, "loop_info", None) is not None and hasattr(op, "data"):
+            if loop_member_view(op) is not None and hasattr(op, "data"):
                 reads_writes = op_read_writes(op)
                 memoized[op.get_operation_name()] = " ".join(
                     str(d.index)
@@ -498,7 +494,7 @@ def test_the_memoized_read_writes_see_the_term():
 
     fn, shapes, limit, *_ = CASES["pointwise_copy_out"]
     args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
-    with mock.patch.object(passes, "tile_groups", fill_the_memo_then_tile):
+    with mock.patch.object(coarse_tiling, "tile_groups", fill_the_memo_then_tile):
         compile_span_overflow(fn, args, limit)
     assert memoized
     assert any(regex.search(r"\bu\d+\b", text) for text in memoized.values()), memoized
@@ -516,12 +512,12 @@ def test_a_for_each_tile_loop_and_a_span_overflow_group_have_distinct_variables(
     shapes = [(256, 256), (256, 64), (4096, 1024), (4096, 1024)]
     args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
     seen: dict[int, set[str]] = {}
-    original = passes.tile_groups
+    original = coarse_tiling.tile_groups
 
     def spy(graph, groups, group_idx_offset=0):
         result = original(graph, groups=groups, group_idx_offset=group_idx_offset)
         for op in graph.operations:
-            info = getattr(op, "loop_info", None)
+            info = loop_member_view(op)
             if info is None:
                 continue
             for hint in getattr(op, "dim_hints", None) or ():
@@ -532,7 +528,7 @@ def test_a_for_each_tile_loop_and_a_span_overflow_group_have_distinct_variables(
         return result
 
     with (
-        mock.patch.object(passes, "tile_groups", spy),
+        mock.patch.object(coarse_tiling, "tile_groups", spy),
     ):
         compiled = compile_span_overflow(fn, args, 4 * 1024 * 1024)
     assert compiled.groups, "no span-overflow group formed"
