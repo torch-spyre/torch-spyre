@@ -62,8 +62,10 @@ static bool is_sharded_box(const at::Tensor& self, const SizeVec& sizes,
 // A view over sharded storage must keep a mapping from its elements onto the
 // shards. The storage's DataPtr context carries the sharding record of the
 // base tensor, and the sharded copy path maps view elements onto shards
-// through that record. Two kinds of view keep it:
+// through that record. Three kinds of view keep it:
 // - identity views (alias, detach, as_strided of the tensor itself);
+// - empty views, such as x[64:] or x[:, 5:5]: they address no element
+//   (see the check below);
 // - box views: a block of the base in the same dimension order (unit steps,
 //   the base's strides), such as x[8:16] or x[:, 64:128], possibly dropping
 //   dimensions of extent 1, such as x[3] or x[:, -1]. See sharded_box.

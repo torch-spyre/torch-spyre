@@ -1615,6 +1615,7 @@ def test_box_views_of_sharded_fail_in_other_consumers():
         lambda t: t[5:5],
         lambda t: t[:, t.shape[1] :],
         lambda t: t[2:2, 1:9],
+        lambda t: t[3, 0:0],  # an empty slice of a select
     ],
 )
 def test_empty_views_of_sharded_copy_to_cpu(dim, view):
