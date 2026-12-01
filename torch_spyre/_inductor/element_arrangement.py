@@ -26,6 +26,8 @@ so layouts are not re-propagated. It first marks all such ops, then inserts the
 shuffles.
 """
 
+import sympy
+
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
@@ -37,6 +39,7 @@ from torch._inductor.ir import (
     StorageBox,
     TensorBox,
 )
+from torch._inductor.ops_handler import WrapperHandler
 from torch._inductor.virtualized import V
 from torch_spyre._C import DataFormats, ElementArrangement, SpyreTensorLayout
 
@@ -44,6 +47,13 @@ from .constants import STAGGERED_EAS, is_ea_compatible
 from .errors import Unsupported
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger
+from .insert_restickify import (
+    RestickifyArgInfo,
+    _give_copy_the_loop_term,
+    _moved_loop_term,
+    _transfer_loop_info,
+)
+from .loop_facts import counted_loop_path, enclosing_loops, is_looped
 from .loop_node import move_before
 from .pass_utils import (
     indirect_info_from_op,
@@ -465,21 +475,96 @@ def _mark_mismatched_ea(
 # ---------------------------------------------------------------------------
 # insert the shuffles at the marked locations
 # ---------------------------------------------------------------------------
+class _DropLoopTermHandler(WrapperHandler):
+    """Drop a moved loop term from every load of ``terms``' buffers.
+
+    The shuffle copy now carries the per-trip advance, so the consumer reads the
+    shuffled buffer at a fixed address.
+    """
+
+    def __init__(self, inner, terms: dict):
+        super().__init__(inner)
+        self._terms = terms
+
+    def load(self, name, index):
+        term = self._terms.get(name)
+        if term is not None:
+            index = sympy.sympify(index) - term
+        return super().load(name, index)
+
+
+def _loop_info_for_shuffle(
+    graph: GraphLowering, op, src: str, shuffle_buf: ComputedBuffer
+):
+    """Make ``shuffle_buf`` a member of ``op``'s loops; return the term it takes.
+
+    Mirrors ``insert_restickify``: the copy tiles what the consumer tiles when its
+    source is a tiled stage of a shared loop, and otherwise is a fixed whole-operand
+    copy. When the consumer's read of ``src`` advances with a shared loop, that
+    term moves to the copy. Returns None when no term moves.
+    """
+    if not enclosing_loops(op):
+        return None
+    reads = [d for d in _memory_reads(op) if d.name == src]
+    if len(reads) > 1 and len({sympy.sympify(d.index) for d in reads}) > 1:
+        raise Unsupported(
+            f"Cannot shuffle {src} for {op.get_name()} inside a loop: it is read "
+            "at several indices, so its per-trip advance cannot be assigned to "
+            "one read"
+        )
+    src_buf = graph.try_get_buffer(src)
+    shared_depth = 0
+    for src_level, op_level in zip(
+        counted_loop_path(src_buf, include_extern=True),
+        counted_loop_path(op, include_extern=True),
+        strict=False,
+    ):
+        if src_level != op_level:
+            break
+        shared_depth += 1
+    info = RestickifyArgInfo(src, None, 0, shuffle_buf.layout)
+    _transfer_loop_info(shuffle_buf, src_buf, op, info, shared_depth)
+    term = _moved_loop_term(
+        op, info, shuffle_buf, len(enclosing_loops(op)), shared_depth
+    )
+    if term is not None:
+        _give_copy_the_loop_term(shuffle_buf, op, src, term)
+    return term
+
+
 def insert_ea_shuffle(graph: GraphLowering) -> None:
     """Insert a shuffle before every op marked by ``_mark_mismatched_ea``.
 
     A (buffer, EA) pair is shuffled once and the shuffle is shared by all the
-    ops that read it.
+    ops that read it. A consumer inside a loop gets its own shuffle, which joins
+    the consumer's loops (see ``_loop_info_for_shuffle``).
     """
     marked = _mark_mismatched_ea(graph)
-    shuffles: dict[tuple[str, ElementArrangement], str] = {}
+    shuffles: dict[tuple, str] = {}
     for op, targets in marked:
+        looped = is_looped(op)
+        name_map: dict[str, str] = {}
+        moved_terms: dict = {}
         for src, ea in targets.items():
-            if (src, ea) not in shuffles:
-                shuffles[(src, ea)] = _insert_shuffle_op(graph, src, ea, op).get_name()
+            key = (src, ea, op.get_name() if looped else None)
+            if key not in shuffles:
+                shuffle_buf = _insert_shuffle_op(graph, src, ea, op)
+                shuffles[key] = shuffle_buf.get_name()
+                term = _loop_info_for_shuffle(graph, op, src, shuffle_buf)
+                if term is not None:
+                    moved_terms[src] = term
+            name_map[src] = shuffles[key]
+        if moved_terms:
+            orig = op.data.inner_fn
+
+            def inner(*args, _orig=orig, _terms=moved_terms):
+                with V.set_ops_handler(_DropLoopTermHandler(V.ops, _terms)):
+                    return _orig(*args)
+
+            object.__setattr__(op.data, "inner_fn", inner)
         redirect_computed_buffer_reads(
             op,
-            {src: shuffles[(src, ea)] for src, ea in targets.items()},
+            name_map,
             graph.operations,
             pass_name=_PASS_NAME,
             reason="read EA-shuffled operands",

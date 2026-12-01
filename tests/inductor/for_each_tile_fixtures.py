@@ -1066,6 +1066,41 @@ def upcast_add_tiled_reference(A: torch.Tensor) -> torch.Tensor:
     return (A.float() + 1.0).half()
 
 
+def mixed_ea_add_tiled_fn(
+    A: torch.Tensor, B: torch.Tensor, tile_size: int, upcast_in_body: bool
+) -> torch.Tensor:
+    """Map mode: a staggered fp16 -> fp32 upcast added to a STANDARD fp32 operand.
+
+    The add mixes element arrangements, so ``insert_ea_shuffle`` shuffles the
+    staggered operand inside the loop body. With ``upcast_in_body`` the upcast is
+    a stage of the same loop; otherwise it runs once before the loop and the body
+    reads a tile of it.
+    """
+    if upcast_in_body:
+
+        def body(_, ops):
+            a_tile, b_tile = ops
+            return None, a_tile.float() + b_tile
+
+        _, out = for_each_tile(
+            body, (A, B), dims=(0, 0), tile_size=tile_size, out_dim=0
+        )
+    else:
+
+        def body(_, ops):
+            a_tile, b_tile = ops
+            return None, a_tile + b_tile
+
+        _, out = for_each_tile(
+            body, (A.float(), B), dims=(0, 0), tile_size=tile_size, out_dim=0
+        )
+    return out.half()
+
+
+def mixed_ea_add_tiled_reference(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+    return (A.float() + B).half()
+
+
 def abs_add_mul_tiled_fn(
     A: torch.Tensor, B: torch.Tensor, C: torch.Tensor, tile_size: int
 ) -> torch.Tensor:
