@@ -120,7 +120,7 @@ class Index(ABC):
         """The entries of the lookups it is read through."""
 
     @abstractmethod
-    def inputs(self) -> tuple[InputIndex | LocateIndex, ...]:
+    def inputs(self) -> tuple[InputIndex, ...]:
         """The input positions it is made from."""
 
     @abstractmethod
@@ -141,39 +141,11 @@ class InputIndex(Index):
     def entries(self) -> int:
         return 0
 
-    def inputs(self) -> tuple[InputIndex | LocateIndex, ...]:
+    def inputs(self) -> tuple[InputIndex, ...]:
         return (self,)
 
     def cp_expr(self, model: cp_model.CpModel) -> CpExpr:
         return self.var - self.lo if self.lo else self.var
-
-    def on_grid(self, grid: Mapping[Index, np.ndarray]) -> Any:
-        return grid[self]
-
-
-@dataclass(frozen=True)
-class LocateIndex(Index):
-    """A leaf: the position of a variable whose domain has gaps, one lookup,
-    values[position] == var, values the domain's, lowest first."""
-
-    var: cp_model.IntVar
-    values: tuple[int, ...]
-    size: int = field(init=False, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "size", len(self.values))
-
-    def entries(self) -> int:
-        return self.size
-
-    def inputs(self) -> tuple[InputIndex | LocateIndex, ...]:
-        return (self,)
-
-    @memoize_method
-    def cp_expr(self, model: cp_model.CpModel) -> CpExpr:
-        position = model.new_int_var(0, self.size - 1, "locate")
-        model.add_element(position, list(self.values), self.var)
-        return position
 
     def on_grid(self, grid: Mapping[Index, np.ndarray]) -> Any:
         return grid[self]
@@ -188,7 +160,7 @@ class UnitIndex(Index):
     def entries(self) -> int:
         return 0
 
-    def inputs(self) -> tuple[InputIndex | LocateIndex, ...]:
+    def inputs(self) -> tuple[InputIndex, ...]:
         return ()
 
     def cp_expr(self, model: cp_model.CpModel) -> CpExpr:
@@ -212,7 +184,7 @@ class CombineIndex(Index):
     def entries(self) -> int:
         return self.left.entries() + self.right.entries()
 
-    def inputs(self) -> tuple[InputIndex | LocateIndex, ...]:
+    def inputs(self) -> tuple[InputIndex, ...]:
         return self.left.inputs() + self.right.inputs()
 
     @memoize_method
@@ -238,7 +210,7 @@ class CompactIndex(Index):
     def entries(self) -> int:
         return len(self.remap) + self.parent.entries()
 
-    def inputs(self) -> tuple[InputIndex | LocateIndex, ...]:
+    def inputs(self) -> tuple[InputIndex, ...]:
         return self.parent.inputs()
 
     @memoize_method
@@ -264,7 +236,7 @@ class ExtremeIndex(Index):
     def entries(self) -> int:
         return sum(rung.entries() for rung in self.rungs)
 
-    def inputs(self) -> tuple[InputIndex | LocateIndex, ...]:
+    def inputs(self) -> tuple[InputIndex, ...]:
         return tuple(i for rung in self.rungs for i in rung.inputs())
 
     @memoize_method
@@ -882,8 +854,7 @@ class TableLowering(Printer):
         raise NotImplementedError("TableLowering prints realizations: call print")
 
     def _print_Symbol(self, expr: sympy.Symbol) -> AbstractRealization:
-        """A symbol's column on its variable: its own position, or one looked up
-        (LocateIndex) where its domain has gaps."""
+        """A symbol's column on its variable. A domain with gaps is refused."""
         if expr not in self.inputs:
             raise TableLoweringError(expr, "a symbol with no input")
         var, values = self.inputs[expr]
@@ -891,20 +862,16 @@ class TableLowering(Printer):
             raise TableLoweringError(
                 expr, f"a variable that is not an IntVar ({type(var).__name__})"
             )
-        intervals = _intervals(var)
-        count = sum(hi - lo + 1 for lo, hi in intervals)
-        if len(values) != count:
+        domain = list(var.proto.domain)  # its intervals, flattened: lowest first
+        if len(domain) != 2:
+            raise TableLoweringError(expr, "a variable whose domain has gaps")
+        lo, hi = domain
+        if len(values) != hi - lo + 1:
             raise TableLoweringError(
                 expr,
-                f"{len(values)} values for a variable with {count}, "
-                f"{intervals[0][0]} to {intervals[-1][1]}",
+                f"{len(values)} values for a variable with {hi - lo + 1}, {lo} to {hi}",
             )
-        index: Index
-        if len(intervals) == 1:
-            index = InputIndex(var, size=count, lo=intervals[0][0])
-        else:
-            domain = tuple(v for lo, hi in intervals for v in range(lo, hi + 1))
-            index = LocateIndex(var, domain)
+        index = InputIndex(var, size=len(values), lo=lo)
         try:
             column = TableRealization(values=values, index=index)
         except (TypeError, ValueError) as exc:
