@@ -53,7 +53,6 @@ from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
     ExtremeRealization,
     Index,
     InputIndex,
-    LocateIndex,
     NUMPY_FUNC_MAP,
     SumRealization,
     SwitchRealization,
@@ -341,7 +340,7 @@ def test_the_printer_makes_a_symbols_position_on_its_variable():
     for refused, match in (
         ((division, [1.0, 2.0]), "2 values for a variable with 3, 0 to 2"),
         ((division, [1.0, "two", 4.0]), "values that are not one number each"),
-        ((gapped, [1.0, 2.0, 3.0, 4.0]), "4 values for a variable with 3, 1 to 4"),
+        ((gapped, [1.0, 2.0, 3.0, 4.0]), "a variable whose domain has gaps"),
         ((~literal, [1.0, 2.0]), "a variable that is not an IntVar"),
     ):
         printer = TableLowering({d0: refused}, cap=CAP)  # type: ignore[dict-item]
@@ -2177,22 +2176,6 @@ def _maps(case: Case) -> tuple[dict[str, Any], dict[str, Any]]:
         else:
             sym_map[symbol.name] = var
     return sym_map, buffer_map
-
-
-def test_a_variable_whose_domain_has_gaps_is_read_through_its_position():
-    """Its position is one lookup, values[position] == var, and a table on it is
-    exact."""
-    case = Case()
-    domain = [1, 2, 5, 9]
-    var = case.model.new_int_var_from_domain(cp_model.Domain.from_values(domain), "g")
-    g = sympy.Symbol("g", integer=True)
-    case.inputs[g] = (var, [float(v) for v in domain])
-    case.variables.append(var)
-    case.values[var] = domain
-    case.add_input("a", a=[1.0, 3.0])
-    column = TableLowering(case.inputs, cap=CAP).table(g)
-    assert column.index == LocateIndex(var, tuple(domain))
-    case.assert_exact(g**0.5 * case.symbol("a") + sympy.log(g))
 
 
 def test_the_maps_give_each_symbol_its_variable_and_values():
