@@ -129,6 +129,7 @@ from torch_spyre._C import (
     copy_tensor,
     get_device_dtype,
     get_elem_in_stick,
+    spyre_empty_with_layout,
 )
 from torch_spyre._inductor.constants import FP8_E4M3FN_MAX, FP8_E4M3FN_MIN
 from torch_spyre.model_utils import zeros_qfp8wt
@@ -2610,6 +2611,33 @@ class TestFp8Qfp8wtBatchTransfer:
         # Scores reach ~8 and fp8 rounding of Q costs ~0.15; a transfer that
         # permutes the batch or N-strip order is off by ~10.
         torch.testing.assert_close(result.cpu(), expected, atol=3e-1, rtol=0.0)
+
+    @pytest.mark.parametrize("shape", [(2, 128, 128), (3, 2, 128, 64), (128, 128, 128)])
+    def test_batch_dims_not_outermost_is_rejected(self, shape):
+        """A layout without the batch dims first on the device is refused.
+
+        ``(128, 128, 128)`` has a batch extent equal to K, so only the strides
+        tell the layouts apart.
+        """
+        host = torch.zeros(shape, dtype=torch.float8_e4m3fn)
+        layout = SpyreTensorLayout(
+            list(shape),
+            list(host.stride()),
+            torch.float8_e4m3fn,
+            list(range(len(shape))),
+            ElementArrangement.QFP8WT,
+        )
+        dev = spyre_empty_with_layout(
+            host.size(),
+            host.stride(),
+            torch.float8_e4m3fn,
+            layout,
+            device=zeros_qfp8wt((128, 128)).device,
+        )
+        with pytest.raises(RuntimeError, match="batch dimensions outermost"):
+            copy_tensor(host, dev, non_blocking=False)
+        with pytest.raises(RuntimeError, match="batch dimensions outermost"):
+            dev.cpu()
 
     @pytest.mark.parametrize("shape", [(128, 128), (2, 128, 128), (3, 2, 128, 64)])
     def test_non_contiguous_host_is_read_in_logical_order(self, shape):
