@@ -33,6 +33,7 @@ unsharded tensors too).
 
 from __future__ import annotations
 
+import glob
 import json
 import math
 import os
@@ -466,6 +467,125 @@ def test_chained_compiled_adds(launched):
     assert torch.equal(d.cpu(), expected_d)
 
 
+def _sdsc_tensors(code_dir: str) -> list[list[tuple[str, bool]]]:
+    """Each SDSC's tensors in a launched bundle: (storage, chunk-addressed).
+
+    Storage is the allocation suffix in the SDSC: ``hbm`` (a kernel argument
+    or the HBM pool) or ``lx``.
+    """
+    result = []
+    for i in range(len(glob.glob(os.path.join(code_dir, "sdsc_*.json")))):
+        with open(os.path.join(code_dir, f"sdsc_{i}.json")) as f:
+            sdsc = json.load(f)
+        op = sdsc[next(iter(sdsc))]
+        dsc = op["dscs_"][0][next(iter(op["dscs_"][0]))]
+        result.append(
+            [
+                (t["name_"].rsplit("_", 1)[1], t.get("nonUnifiedAllocInHBM_") is True)
+                for t in dsc["scheduleTree_"]
+                if t["nodeType_"] == "allocate"
+            ]
+        )
+    return result
+
+
+# Where the intermediate of a sharded chain lives:
+# storage -> (lx_planning, hbm_pool_planning, shard tensors in the launch).
+_INTERMEDIATE_STORAGE = {
+    # In the bundle's HBM pool: unified storage; x, y and the output are shards.
+    "hbm_pool": (False, True, 3),
+    # In LX: unified storage; x, y and the output are shards.
+    "lx": (True, True, 3),
+    # Neither: allocated sharded by the wrapper, a fourth shard argument.
+    "wrapper": (False, False, 4),
+}
+
+
+@requires_emulation
+@pytest.mark.parametrize("storage", sorted(_INTERMEDIATE_STORAGE))
+def test_sharded_intermediate_compiles_as_one_graph(launched, storage):
+    """(x + y) * y on Shard(0) tensors is one graph and one kernel.
+
+    In the HBM pool or LX, the intermediate x + y is unified storage, so only
+    the graph inputs and output are chunk-addressed (nonUnifiedAllocInHBM_):
+    the launch resolves shard addresses for x, y and the output, and nothing
+    else. With both planners off, the wrapper allocates it sharded, and it is
+    a chunk-addressed kernel argument too.
+    """
+    from torch_spyre._C import SymbolicArgKind
+
+    lx_planning, hbm_pool_planning, shard_tensors = _INTERMEDIATE_STORAGE[storage]
+    n = num_shards()
+    torch.manual_seed(0)
+    a_cpu = torch.randn(4 * n, 64, dtype=torch.float16)
+    b_cpu = torch.randn(4 * n, 64, dtype=torch.float16)
+    a, b = _sharded(a_cpu, 0, n), _sharded(b_cpu, 0, n)
+
+    def fn(x, y):
+        return (x + y) * y
+
+    with spyre_config.patch(
+        lx_planning=lx_planning, hbm_pool_planning=hbm_pool_planning
+    ):
+        c = torch.compile(fn, dynamic=False)(a, b)
+
+    # One launch: the whole chain ran as one compiled kernel.
+    assert len(launched) == 1, [d for d, _ in launched]
+    code_dir, symbolic_args = launched[0]
+    # The shard tensors are kernel args 0..k-1, one shard address per core.
+    assert [(arg.kind, arg.tensor_id, arg.dim_index) for arg in symbolic_args] == [
+        (SymbolicArgKind.kShardAddress, t, core)
+        for t in range(shard_tensors)
+        for core in range(n)
+    ]
+    # Every tensor that is not a shard is where this storage mode puts it, so
+    # the lx case cannot silently test the pool again.
+    unified = [
+        where for s in _sdsc_tensors(code_dir) for where, chunk in s if not chunk
+    ]
+    if storage == "wrapper":
+        assert unified == []
+    else:
+        assert unified and set(unified) == {"lx" if storage == "lx" else "hbm"}
+    assert torch.spyre.is_sharded(c)
+    expected = fn(a_cpu.to("spyre"), b_cpu.to("spyre")).cpu()
+    assert torch.equal(c.cpu(), expected)
+
+
+@requires_emulation
+@pytest.mark.parametrize("lx_planning", [False, True], ids=["hbm_pool", "lx"])
+def test_sharded_intermediate_with_an_unsharded_operand(launched, lx_planning):
+    """(x + bias) * 2 with x sharded and bias an ordinary device tensor.
+
+    The bias is an unsharded read-only replica that every core reads whole
+    (a row bias on a Shard(0) activation). The intermediate x + bias keeps
+    x's placement, so both ops are pinned to the shard split, and stays in
+    the bundle (the HBM pool, or LX in the lx case) as unified storage. The
+    second op scales it by a scalar constant: one kernel, sharded result.
+    """
+    n = num_shards()
+    torch.manual_seed(0)
+    x_cpu = torch.randn(8 * n, 64, dtype=torch.float16)
+    bias_cpu = torch.randn(64, dtype=torch.float16)
+    x = _sharded(x_cpu, 0, n)
+
+    def fn(x, bias):
+        return (x + bias) * 2
+
+    with spyre_config.patch(lx_planning=lx_planning):
+        c = torch.compile(fn, dynamic=False)(x, bias_cpu.to("spyre"))
+
+    assert len(launched) == 1, [d for d, _ in launched]
+    # The lx case keeps x + bias in LX, so it does not test the pool again.
+    uses_lx = any(
+        where == "lx" for s in _sdsc_tensors(launched[0][0]) for where, _ in s
+    )
+    assert uses_lx == lx_planning
+    assert torch.spyre.is_sharded(c)
+    expected = fn(x_cpu.to("spyre"), bias_cpu.to("spyre")).cpu()
+    assert torch.equal(c.cpu(), expected)
+
+
 @requires_emulation
 @pytest.mark.parametrize("dim", [0, 1])
 def test_each_core_writes_only_its_own_shard(launched, dim):
@@ -755,12 +875,6 @@ def test_non_unified_shard_dim_rejects_an_ambiguous_shard_dim(monkeypatch):
         ),
         # TODO: in-place writes into sharded storage.
         (lambda x, y: x.add_(y), "shard0", "in-place writes into sharded"),
-        # TODO: sharded intermediates.
-        (
-            lambda x, y: (x + y) * y,
-            "shard0",
-            "every sharded result to be a graph output",
-        ),
     ],
 )
 @expects_raise
@@ -778,6 +892,50 @@ def test_unsupported_ops_fail_at_compile(fn, other, match):
 
     with pytest.raises(RuntimeError, match=match):
         torch.compile(fn, dynamic=False)(a, b)
+
+
+def _write_back(b, c):
+    b.copy_(c)
+    return c
+
+
+# Ways to write a sharded value into an unsharded tensor in place. Each one
+# functionalizes to the sharded result (an intermediate) plus a MutationLayout
+# op that writes it back into b's storage.
+_SHARDED_WRITE_INTO_REPLICA = {
+    "add_then_use": lambda b, a: (b.add_(a), b * 2)[1],
+    "add_return_b": lambda b, a: (b.add_(a), b)[1],
+    "add_no_return": lambda b, a: b.add_(a),
+    "explicit_copy": lambda b, a: _write_back(b, b + a),
+}
+
+
+@requires_emulation
+@expects_raise
+@pytest.mark.parametrize("lx_planning", [False, True], ids=["hbm_pool", "lx"])
+@pytest.mark.parametrize("variant", sorted(_SHARDED_WRITE_INTO_REPLICA))
+def test_in_place_write_of_sharded_data_into_unsharded_fails(variant, lx_planning):
+    """b.add_(x_sharded) with b an ordinary device tensor fails at compile.
+
+    An unsharded operand is a read-only replica. Writing sharded data into
+    one has no defined semantics yet, so the planner rejects the write-back,
+    and b is left untouched.
+    TODO: positive once writes into replicas are designed (#5820).
+    """
+    n = num_shards()
+    torch.manual_seed(0)
+    a = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
+    b_cpu = torch.randn(4 * n, 64, dtype=torch.float16)
+    b = b_cpu.to("spyre")
+    b_before = b.cpu()
+
+    with spyre_config.patch(lx_planning=lx_planning):
+        with pytest.raises(
+            RuntimeError,
+            match=r"in-place writes of sharded data into an unsharded tensor",
+        ):
+            torch.compile(_SHARDED_WRITE_INTO_REPLICA[variant], dynamic=False)(b, a)
+    assert torch.equal(b.cpu(), b_before)
 
 
 @requires_emulation
