@@ -231,6 +231,11 @@ dxp_lx_frac_avail: float = float(os.environ.get("DXP_LX_FRAC_AVAIL", "0.2"))
 
 sencores: int = int(os.getenv("SENCORES", "32"))
 
+# Compiling for Spyre 1p5 (the backend compiler reads the same SENARCH). Its
+# matmul takes BFLOAT16 inputs only, so a matmul input must already be BFLOAT16
+# on the device: see spyre_kernel._check_sen1p5_matmul_inputs.
+sen1p5: bool = os.environ.get("SENARCH", "").lower() == "sen1p5"
+
 # Symbolic-dim knobs consumed by compute_granularity in pass_utils.py.
 # The pointwise work-division PR (#2499) wires that helper into the
 # compilation pipeline; until then these knobs are read only by the
@@ -342,6 +347,9 @@ read_copy_elision: bool = os.getenv("SPYRE_READ_COPY_ELISION", "1").lower() in (
 # after specific passes. Set via SPYRE_LOG_PASSES env var or programmatically.
 log_passes: str = os.environ.get("SPYRE_LOG_PASSES", "")
 
+# Destination for kernel_cost.<pid>.jsonl; empty is off, set also prices quietly.
+kernel_cost_dir: str = os.environ.get("TORCH_SPYRE_KERNEL_COST_DIR", "")
+
 # Structured per-compile timing records (timing_recorder.py).  Off by default;
 # when off, a timed region records nothing and allocates no event, but the call
 # site still builds its name and keyword arguments and this flag is still read,
@@ -407,23 +415,6 @@ ignore_span_overflow_hints: bool = (
     os.environ.get("SPYRE_INDUCTOR_IGNORE_SPAN_OVERFLOW_HINTS", "1") == "1"
 )
 
-
-# Which lowering tiles span-overflow and allocator-driven groups. "legacy" is the
-# CoarseTileInfo transform; "plan" is wsr/loop_tiling_lowering.py, which builds
-# a LoopTilingPlan and keeps every advance in the index. "legacy" stays until
-# the CoarseTileInfo transform is deleted.
-def _choose_loop_tiling_lowering(value: str) -> str:
-    if value not in ("legacy", "plan"):
-        raise ValueError(
-            f"SPYRE_INDUCTOR_LOOP_TILING_LOWERING={value!r}: expected 'legacy' or "
-            "'plan'"
-        )
-    return value
-
-
-loop_tiling_lowering: str = _choose_loop_tiling_lowering(
-    os.environ.get("SPYRE_INDUCTOR_LOOP_TILING_LOWERING", "plan")
-)
 
 # Enable reduction-dim (Lk-style) coarse tiling. Defaults to enabled — this
 # capability is exercised by passing tests today. Disabling it (or a future
@@ -595,7 +586,7 @@ enable_uniqueness_check: bool = (
 # direct read, no staging op between them). With it, every such edge is priced,
 # which can enumerate and cost a large number of candidate divisions on a graph
 # with many eligible same-group edges -- see #5609's compile-time report.
-# This is not for_each_tile-specific: loop_group_id/CoarseTileInfo is stamped
+# This is not for_each_tile-specific: loop_group_id/LoopMember is stamped
 # by for_each_tile_lowering.py AND by the separate declarative coarse-tiling
 # path (scratchpad/coarse_tiling.py, wsr/coarse_tile.py), so the flag affects
 # any graph with coarse-tiled ops sharing a loop_group_id with their consumer,
@@ -633,6 +624,7 @@ _cache_config_ignore_prefix: list[str] = [
     # prefix matches.
     "timing",
     "dump_cost_expr_file",
+    "kernel_cost_dir",
     "spyre_kernel_cache",
     # Read at call time; the generated code is the same for every value.
     "precomputed_kernel_key",
