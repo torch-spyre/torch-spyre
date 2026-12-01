@@ -412,7 +412,7 @@ def test_deferred_division_when_the_solve_fails(case, request):
         # Nothing the pass recorded is left undecided.
         assert not work_division.deferred_work_division(graph)
 
-    def fail(self, solver, graph):
+    def fail(self, solver, graph, **kwargs):
         raise allocator_module.SolveError("forced by the test")
 
     @contextlib.contextmanager

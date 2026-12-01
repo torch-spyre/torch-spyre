@@ -259,7 +259,7 @@ through `tile_groups(graph, groups, group_idx_offset)`:
   `scratchpad/coarse_tiling.py`), for ops whose per-core span would exceed the
   hardware limit. It is opt-in (`config.ignore_span_overflow_hints = False`).
   The span-overflow pass (`_maybe_coarse_tile_span_overflow`) calls it. Under
-  CP-SAT the pass does nothing: the co-optimizing allocator runs the planner
+  CP-SAT the pass does nothing: `scratchpad_planning` runs the planner
   instead, before the solve, so that the solve picks the tilings, and calls it
   for the groups the solve cannot take
   ([Span-overflow tiling in the solve](scratchpad_planning.md#span-overflow-tiling-in-the-solve));
