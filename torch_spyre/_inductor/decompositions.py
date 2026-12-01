@@ -1866,14 +1866,18 @@ def spyre_topk(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if not largest:
         raise Unsupported("topk with largest=False")
+    if dim is None:
+        dim = -1
+    if input.size(dim) == 1:
+        # The only element is the top one, at index 0. Skip the reduction:
+        # topkindex returns the element itself as the index for a size-1 dim.
+        return input.clone(), torch.zeros_like(input, dtype=torch.int64)
     squeeze_1d = input.dim() == 1
     if squeeze_1d:
         # Back-padding needs an outer dim to carry the stick through
         # restickification. Run as (1, n) along dim 1 and squeeze at the end.
         input = input.unsqueeze(0)
         dim = 1
-    elif dim is None:
-        dim = -1
     dim = dim % input.dim()
 
     # topk splits k across cores, and k > TOPK_MAX_K is peeled into chunks of

@@ -1371,6 +1371,19 @@ _SORT_CASES = {
     "unsplittable_with_inf_dim1": (lambda dt: _sort_inf_input(1, dt), 1, False),
 }
 
+# fp16 topk and sort indices come out tagged DL16_TO_FP32 (they
+# are cast through fp32), and when that index tensor is small enough to be
+# allocated a single stick along its stick dim, the D2H copy rejects it (#6685).
+# The values are correct. Any tiny fp16 -> fp32 result returned to the host
+# does the same, so this is not topk specific
+_TOPK_INDEX_D2H_REASON = (
+    "fp16 topk and sort indices come out tagged DL16_TO_FP32 (they are cast "
+    "through fp32), and when that index tensor is small enough to be allocated a "
+    "single stick along its stick dim, the D2H copy rejects it (#6685). The "
+    "values are correct. Any tiny fp16 -> fp32 result returned to the host does "
+    "the same, so this is not topk specific"
+)
+
 
 # keep_by_index / mask_by_index cases, as (shape, k, dim, fill value). Each runs
 # in fp16 (plain names) and fp32 (names suffixed _fp32) - see _masking_ops_params.
@@ -2646,6 +2659,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     0,
                 ),
             },
+            "expect_fail": {"3d_k8_dim2_fp16": _TOPK_INDEX_D2H_REASON},
         },
         ("test_sort", "test_sort_cpu"): {
             "param_sets": {
@@ -2697,24 +2711,15 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     False,
                 ),
             },
-        },
-        ("test_topk_indices", "test_topk_indices_cpu"): {
-            "param_sets": {
-                "2d_k4_dim0": (unique_randn_along_dim((64, 256), dim=0), 4, 0),
-                "2d_batch1_k4_dim1_lt64": (
-                    unique_randn_along_dim((1, 32), dim=1),
-                    4,
-                    1,
-                ),
-                # Degenerate (1, N) case with N > 64: unlike the lt64 variant
-                # above, this needs an actual restickify (multi-stick input ->
-                # synthetic-stick output), so it exercises index correctness
-                # through EdgeCostMap's forbidden-stick size-1 target.
-                "2d_batch1_k4_dim1_gt64": (
-                    unique_randn_along_dim((1, 128), dim=1),
-                    4,
-                    1,
-                ),
+            "expect_fail": {
+                "2d_dim0_n999_fp16": _TOPK_INDEX_D2H_REASON,
+                "2d_dim0_n1024_fp16": _TOPK_INDEX_D2H_REASON,
+                "2d_ties_dim1_desc_fp16": _TOPK_INDEX_D2H_REASON,
+                "2d_ties_last_dim_w60_fp16": _TOPK_INDEX_D2H_REASON,
+                "2d_ties_peeling_n165_dim0_desc_fp16": _TOPK_INDEX_D2H_REASON,
+                "2d_ties_unsplittable_n127_last_dim_fp16": _TOPK_INDEX_D2H_REASON,
+                "unsplittable_with_inf_dim0_fp16": _TOPK_INDEX_D2H_REASON,
+                "unsplittable_with_inf_dim1_fp16": _TOPK_INDEX_D2H_REASON,
             },
         },
         ("test", "test_masking_ops_cpu"): {
@@ -10948,6 +10953,21 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             kwargs["cpu_compile_result"] = ref
         return utils_inductor.compare_with_cpu(*args, **kwargs)
 
+    def compare_values_and_indices(self, fn, x, ref=None):
+        """Compare a ``(values, int64 indices)`` function with CPU.
+
+        This allows tighter tolerance for indices while allowing floating point
+        precision errors for values. fp16 values round through DLFloat16, so
+        they need the default tolerance; the indices are integers and must match
+        exactly, which the default tolerance would not enforce.
+        """
+        ref_values, ref_indices = fn(x) if ref is None else ref
+        values, indices = _compile_and_run(fn, [x], utils_inductor.DEVICE)
+        torch.testing.assert_close(
+            values, ref_values, atol=0.1, rtol=0.1, equal_nan=True
+        )
+        torch.testing.assert_close(indices, ref_indices, atol=0, rtol=0)
+
     def compare(self, *args, **kwargs):
         return utils_inductor.compare(*args, **kwargs)
 
@@ -11991,24 +12011,14 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     )
 
     def test_topk_cpu(self, x, k: int, dim: int):
-        # torch.topk returns (values, indices); only compare values since
-        # index tie-breaking can differ between backends.
+        # Values and indices both. The inputs are unique along dim, so there is
+        # a single correct index (tie-breaking can differ between backends).
         # aten::topk is not registered for Spyre eager dispatch.
-        self.compare_with_cpu(
-            lambda x: torch.topk(x, k, dim=dim)[0], x, run_eager=False
-        )
-
-    def test_topk_indices_cpu(self, x, k: int, dim: int):
-        # Companion to test_topk_cpu: also checks indices. Restricted to a
-        # couple of param_sets using unique_randn_along_dim, which avoids
-        # tied values, so there's a single unambiguous correct index to
-        # compare against (unlike the general case, where tie-breaking can
-        # legitimately differ between backends).
         def fn(x):
             values, indices = torch.topk(x, k, dim=dim)
             return values, indices.to(torch.int64)
 
-        self.compare_with_cpu(fn, x, run_eager=False)
+        self.compare_values_and_indices(fn, x)
 
     @expects_raise
     def test_topk_largest_false_rejected(self):
@@ -12027,22 +12037,30 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         # rightmost device coord). topk.ddl does not accept sparse inputs
         # (#4732), so the input is restickified onto a size-1 dim first.
         x = unique_randn_along_dim((32, 32, 64), dim=-1)
-        self.compare_with_cpu(
-            lambda x: torch.topk(torch.amax(x, dim=-1), 4, dim=-1)[0],
-            x,
-            run_eager=False,
+
+        def fn(x):
+            values, indices = torch.topk(torch.amax(x, dim=-1), 4, dim=-1)
+            return values, indices.to(torch.int64)
+
+        # The amax outputs tie, so CPU topk's indices are not defined. Take them
+        # from a stable descending sort, which keeps the lowest index first among
+        # ties, as topk does.
+        values, indices = torch.sort(
+            torch.amax(x, dim=-1), dim=-1, descending=True, stable=True
         )
+        self.compare_values_and_indices(fn, x, (values[..., :4], indices[..., :4]))
 
     def test_topk_fused_softmax_router(self, width: int):
         # Fused softmax->topk: the producer's layout reaches topk through the
         # restickify graph, so the reduction dim must be pushed off the stick
         # instead of inherited. Stick-aligned and unaligned widths both covered.
         x = unique_randn_along_dim((64, width), dim=-1)
-        self.compare_with_cpu(
-            lambda x: torch.topk(torch.softmax(x, dim=-1), 4, dim=-1)[0],
-            x,
-            run_eager=False,
-        )
+
+        def fn(x):
+            values, indices = torch.topk(torch.softmax(x, dim=-1), 4, dim=-1)
+            return values, indices.to(torch.int64)
+
+        self.compare_values_and_indices(fn, x)
 
     def test_sort_cpu(self, x, dim: int, descending: bool):
         # A sort only permutes its input, so values and indices are compared
@@ -12054,25 +12072,19 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
 
         if x.dtype != torch.float16:
             self.compare_with_cpu(fn, x, atol=0, rtol=0)
-        elif torch.isinf(x).any():
-            # fp16 is values only: topkindex returns indices in the input dtype and
-            # the int64 cast via staggered fp32 comes back wrong (#4393, #3999).
-            # Host infinities are finite +/-2^32 on device. The sort preserves
-            # them, but the additional LX arithmetic may overflow to NINF.
-            ref_input = x.to(torch.float64)
-            ref_input = torch.where(
-                torch.isinf(ref_input),
-                ref_input.sign() * DLFLOAT16_INF_SENTINEL,
-                ref_input,
-            )
-            self.compare_with_cpu(
-                lambda x: fn(x)[0],
-                x,
-                dlfloat16_reference=fn(ref_input)[0],
-                run_eager=False,
-            )
-        else:
-            self.compare_with_cpu(lambda x: fn(x)[0], x, run_eager=False)
+            return
+        # fp16 values go through DLFloat16, so they get a tolerance (the indices
+        # are still exact). Host infinities are finite +/-2^32 on device. The sort
+        # preserves them, but the additional LX arithmetic may overflow to NINF.
+        ref_input = x.to(torch.float64)
+        ref_input = torch.where(
+            torch.isinf(ref_input),
+            ref_input.sign() * DLFLOAT16_INF_SENTINEL,
+            ref_input,
+        )
+        ref_values, ref_indices = fn(ref_input)
+        ref_values = _dlfloat16_saturating_ref(ref_values).to(torch.float16)
+        self.compare_values_and_indices(fn, x, (ref_values, ref_indices))
 
     @expects_raise
     def test_sort_index_range_rejected(self):
