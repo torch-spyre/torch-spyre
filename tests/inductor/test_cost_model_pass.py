@@ -208,6 +208,43 @@ def test_kernel_is_priced_once_not_per_op(monkeypatch):
     assert parts_us > bundle_us * 1.1
 
 
+def test_per_op_hbm_bytes_sum_to_the_fused_totals():
+    """The de-dup decomposition the kernel sidecar splits a bundle's bytes with.
+
+    A shared external input is charged ONCE for the bundle, so it has to land on
+    exactly one op; the fixture shares ``arg0``, which is what makes it possible to
+    get this wrong in either direction.
+    """
+    from torch_spyre._inductor.cost_model import (
+        _fused_hbm_bytes,
+        _fused_hbm_bytes_per_op,
+    )
+
+    feats = [_feats("a", extra_reads=3), _feats("b"), _feats("c", write_mb=5)]
+    per_op = _fused_hbm_bytes_per_op(feats)
+
+    assert len(per_op) == len(feats)
+    assert (sum(r for r, _ in per_op), sum(w for _, w in per_op)) == _fused_hbm_bytes(
+        feats
+    )
+    # Charged once, not once per reader: the naive per-op sum is strictly larger.
+    assert sum(_fused_hbm_bytes([f])[0] for f in feats) > sum(r for r, _ in per_op)
+
+
+def test_priced_ops_carry_the_buffer_a_kernel_joins_on(monkeypatch):
+    """Without OpCost.buffer a kernel cannot be matched to the ops it holds."""
+    feats = [_feats("a"), _feats("b")]
+    for i, f in enumerate(feats):
+        f.get_name = lambda i=i: f"buf{i}"
+    report = cmp.build_report(_ops(feats, monkeypatch))
+    group = report.groups[0]
+
+    assert [o.buffer for o in group.ops] == ["buf0", "buf1"]
+    for key in ("hbm_read_bytes", "hbm_write_bytes", "macs"):
+        assert sum(getattr(o, key) for o in group.ops) == getattr(group, key)
+    assert max(o.cores for o in group.ops) == group.cores
+
+
 def test_attribution_sums_to_the_kernel_total(monkeypatch):
     """The printed parts must add up to the printed total."""
     ops = _ops(
