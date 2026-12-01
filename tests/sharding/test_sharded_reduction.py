@@ -41,6 +41,9 @@ associative).
 
 from __future__ import annotations
 
+import glob
+import json
+import os
 
 import pytest
 import torch
@@ -383,15 +386,35 @@ def test_cross_shard_result_feeds_an_unsharded_op():
     assert torch.equal(z.cpu(), src.sum(1) + other)
 
 
+def _uses_lx(code_dir: str) -> bool:
+    """Whether any SDSC of a launched bundle places a tensor in LX."""
+    for path in glob.glob(os.path.join(code_dir, "sdsc_*.json")):
+        with open(path) as f:
+            sdsc = json.load(f)
+        op = sdsc[next(iter(sdsc))]
+        dsc = op["dscs_"][0][next(iter(op["dscs_"][0]))]
+        if any(
+            t["nodeType_"] == "allocate" and t["name_"].endswith("_lx")
+            for t in dsc["scheduleTree_"]
+        ):
+            return True
+    return False
+
+
 @requires_emulation
 @pytest.mark.parametrize("lx_planning", [False, True], ids=["hbm_pool", "lx"])
 @pytest.mark.parametrize(
-    "fn",
-    [lambda x: (x + x).sum(0), lambda x: x.sum(0) * 2],
+    "fn, lx_takes_it",
+    [
+        (lambda x: (x + x).sum(0), True),
+        # LX planning keeps the ring's result in the HBM pool, so both cases
+        # of this one test the pool path.
+        (lambda x: x.sum(0) * 2, False),
+    ],
     ids=["sharded_intermediate_in", "result_used_in_graph"],
 )
 def test_cross_shard_reduction_with_an_intermediate_in_one_graph(
-    launched, fn, lx_planning
+    launched, fn, lx_takes_it, lx_planning
 ):
     """A cross-shard reduction and its neighbours compile as one kernel.
 
@@ -407,6 +430,9 @@ def test_cross_shard_reduction_with_an_intermediate_in_one_graph(
         y = torch.compile(fn, dynamic=False)(x)
 
     assert len(launched) == 1, launched
+    # Pin where the intermediate lives, so an lx case cannot silently test
+    # the pool again.
+    assert _uses_lx(launched[0]) == (lx_planning and lx_takes_it)
     assert not torch.spyre.is_sharded(y)
     assert torch.equal(y.cpu(), fn(src))
 

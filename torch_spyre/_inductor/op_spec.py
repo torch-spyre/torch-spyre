@@ -354,10 +354,6 @@ class TensorArg:
     non_unified_shard_dim: Symbol | None = None
     stride_map: list[int] | None = None
 
-    @property
-    def non_unified(self) -> bool:
-        return self.non_unified_shard_bytes > 0
-
 
 def is_lx_relayout_identity(
     op: str,
