@@ -9836,12 +9836,13 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             },
         },
         # F.unfold / nn.Unfold dispatch to aten::im2col; spyre_im2col
-        # (decompositions.py) gathers the taps as conv2d does (#5642).
+        # (decompositions.py) gathers the taps as conv2d does (#5642), or in
+        # two copies when the windows tile the input ("tiled" below).
         # (x, kernel_size, dilation, padding, stride)
         ("test_im2col", "test_im2col_cpu"): {
             "param_sets": {
                 # Mistral-Small-3.2 patch merger: the patch conv's channel-last
-                # output, 2x2 windows, stride 2.
+                # output, 2x2 windows, stride 2. Tiled.
                 "mistral_bf16": (
                     cached_randn((1, 1024, 28, 38), dtype=torch.bfloat16).contiguous(
                         memory_format=torch.channels_last
@@ -9861,7 +9862,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     (0, 0),
                     (2, 2),
                 ),
-                # C is not a whole stick: padded to one inside the op.
+                # Tiled, C not a whole stick.
                 "small_c_fp16": (
                     cached_randn((1, 3, 8, 8)),
                     (2, 2),
@@ -9869,13 +9870,71 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     (0, 0),
                     (2, 2),
                 ),
-                # Batch of two, C of two sticks, 4x4 windows.
+                # Tiled: batch of two, C of two sticks, 4x4 windows.
                 "batch2_k4_bf16": (
                     cached_randn((2, 128, 8, 8), dtype=torch.bfloat16),
                     (4, 4),
                     (1, 1),
                     (0, 0),
                     (4, 4),
+                ),
+                # Tiled in fp32 (32 elements to a stick), kH != kW.
+                "tile_2x4_fp32": (
+                    cached_randn((1, 64, 8, 16), dtype=torch.float32),
+                    (2, 4),
+                    (1, 1),
+                    (0, 0),
+                    (2, 4),
+                ),
+                # Tiled, W of one and a half sticks: the channel-last
+                # restickify pads W to two.
+                "tile_wide_bf16": (
+                    cached_randn((1, 64, 4, 96), dtype=torch.bfloat16),
+                    (2, 2),
+                    (1, 1),
+                    (0, 0),
+                    (2, 2),
+                ),
+                # Tiled: a ViT patch embedding's 16x16 patches of an RGB image.
+                "tile16_rgb_fp16": (
+                    cached_randn((1, 3, 32, 48)),
+                    (16, 16),
+                    (1, 1),
+                    (0, 0),
+                    (16, 16),
+                ),
+                # Windows that tile the input but stay on the tap path: a width
+                # of 3 does not divide a stick, a single channel cannot carry
+                # the stick, and one tap per row is not a gather.
+                "tile3_fp16": (
+                    cached_randn((1, 64, 12, 12)),
+                    (3, 3),
+                    (1, 1),
+                    (0, 0),
+                    (3, 3),
+                ),
+                "tile_c1_fp16": (
+                    cached_randn((1, 1, 8, 8)),
+                    (2, 2),
+                    (1, 1),
+                    (0, 0),
+                    (2, 2),
+                ),
+                "tile_kw1_fp16": (
+                    cached_randn((1, 64, 8, 4)),
+                    (2, 1),
+                    (1, 1),
+                    (0, 0),
+                    (2, 1),
+                ),
+                # Tap path with a batch of two and C not a whole stick: C is
+                # padded to one inside the op and trimmed at the end.
+                "batch2_small_c_overlap_fp16": (
+                    cached_randn((2, 3, 8, 8)),
+                    (3, 3),
+                    (1, 1),
+                    (0, 0),
+                    (1, 1),
                 ),
                 # 1x1 kernel: one tap per axis, so neither phase concatenates.
                 "k1_fp16": (
@@ -9919,7 +9978,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     (1, 0),
                     (1, 3),
                 ),
-                # L is a whole number of sticks (128), so its pad is a full stick.
+                # Tiled, L a whole number of sticks (128).
                 "l128_fp16": (
                     cached_randn((1, 64, 32, 16)),
                     (2, 2),
@@ -9927,7 +9986,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     (0, 0),
                     (2, 2),
                 ),
-                # Unbatched (C, H, W) input.
+                # Tiled, unbatched (C, H, W) input.
                 "input_3d_fp16": (
                     cached_randn((64, 8, 8)),
                     (2, 2),
@@ -9935,7 +9994,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     (0, 0),
                     (2, 2),
                 ),
-                # aten.im2col takes floating-point and bool inputs only.
+                # aten.im2col takes floating-point and bool inputs only. Tiled.
                 "bool": (
                     cached_randn((1, 64, 8, 8)) > 0,
                     (2, 2),
@@ -9959,6 +10018,14 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     (1, 1),
                     (1, 1),
                     (1, 1),
+                ),
+                # Tap path with an unbatched bool input; the padding is False.
+                "padded_3d_bool": (
+                    cached_randn((64, 8, 8)) > 0,
+                    (2, 2),
+                    (1, 1),
+                    (1, 1),
+                    (2, 2),
                 ),
             },
         },
@@ -15758,9 +15825,9 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
     def test_im2col_cpu(self, x, kernel_size, dilation, padding, stride):
         """F.unfold (aten::im2col) against the CPU reference.
 
-        The op only moves data, so bf16 and fp32 are compared exactly; fp16
-        differs by one ulp where the device's dlfloat16 rounding does, so it
-        keeps the default tolerance.
+        The op only moves data, so bf16, fp32 and bool are compared exactly.
+        fp16 differs by at most one ulp where the device's dlfloat16 rounding
+        does: 2**-10 relative, and absolute below the smallest normal (2**-14).
         """
 
         def fn(a):
@@ -15772,8 +15839,8 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 stride=stride,
             )
 
-        exact = {} if x.dtype == torch.float16 else {"atol": 0, "rtol": 0}
-        self.compare_with_cpu(fn, x, **exact)
+        one_ulp = (2**-14, 2**-10) if x.dtype == torch.float16 else (0, 0)
+        self.compare_with_cpu(fn, x, atol=one_ulp[0], rtol=one_ulp[1])
 
     def test_im2col_resized_input(self):
         """One compiled F.unfold called with three input sizes.
@@ -15781,14 +15848,14 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         After the first size Dynamo makes the shape dynamic. spyre_im2col
         specializes on it, so each size recompiles; without that the pad
         amounts are symbolic and lower_constant_pad_nd rejects them. Compiled
-        without dynamic=False on purpose.
+        without dynamic=False on purpose. The odd grid takes the tap path.
         """
 
         def fn(a):
             return F.unfold(a, kernel_size=2, stride=2)
 
         compiled = torch.compile(fn)
-        for h, w in ((8, 12), (6, 10), (8, 12)):
+        for h, w in ((8, 12), (7, 11), (8, 12)):
             x = cached_randn((1, 64, h, w), dtype=torch.bfloat16)
             out = compiled(x.to(utils_inductor.DEVICE)).cpu()
             torch.testing.assert_close(out, fn(x), rtol=0, atol=0)
@@ -15799,19 +15866,131 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         tokens (h*w, d) -> grid (1, d, h, w) -> F.unfold k=2 s=2 -> (d*4, L).t()
         -> Linear(d*4 -> d). The unfold's input is a view of a merged dim and its
         output feeds a transpose and a matmul, which is what the op's final
-        copy exists for (see spyre_im2col). Tolerance: the Linear accumulates
-        over K = 4096 in bf16; the op itself is exact (test_im2col_mistral_bf16).
+        copy exists for (see spyre_im2col). The even grids are the model's and
+        are tiled, the second at a full 4096 patches; the odd one takes the tap
+        path.
+
+        Tolerance: the op itself is exact (test_im2col_mistral_bf16); the
+        Linear accumulates over K = 4096 in bf16 on both sides. Outputs reach
+        |4|, where a bf16 ulp is 2**-5. Against an fp32 result the device
+        measured within about one ulp (0.033) and the CPU reference within a
+        half (0.015), so 0.1 allows three.
         """
-        h, w, d = 28, 38, 1024
-        tokens = cached_randn((h * w, d), dtype=torch.bfloat16)
+        d = 1024
         weight = cached_randn((d, d * 4), dtype=torch.bfloat16, scale=1 / 64)
+        for h, w in ((28, 38), (64, 64), (27, 37)):
+            tokens = cached_randn((h * w, d), dtype=torch.bfloat16)
 
-        def fn(t, wt):
-            grid = t.view(h, w, d).permute(2, 0, 1).unsqueeze(0)
-            cols = F.unfold(grid, kernel_size=2, stride=2)
-            return F.linear(cols.view(d * 4, -1).t(), wt)
+            def fn(t, wt, h=h, w=w):
+                grid = t.view(h, w, d).permute(2, 0, 1).unsqueeze(0)
+                cols = F.unfold(grid, kernel_size=2, stride=2)
+                return F.linear(cols.view(d * 4, -1).t(), wt)
 
-        self.compare_with_cpu(fn, tokens, weight)
+            with self.subTest(grid=(h, w)):
+                self.compare_with_cpu(fn, tokens, weight, atol=0.1, rtol=0)
+
+    def test_im2col_path_selection(self):
+        """Which of spyre_im2col's two paths a call takes, and that both agree
+        with aten on the host.
+
+        Nothing else tells the paths apart: a guard that sent the patch merger
+        to the tap path would still return the right values, more slowly.
+        """
+        from torch_spyre._inductor import decompositions
+
+        tiled = {
+            "mistral": ((1, 1024, 28, 38), (2, 2)),
+            "channel-last": ((1, 64, 8, 8), (2, 2)),
+            "kH != kW": ((1, 64, 8, 16), (2, 4)),
+            "16x16 patches": ((1, 3, 32, 48), (16, 16)),
+        }
+        taps = {
+            "window of 3": ((1, 64, 12, 12), (3, 3)),
+            "one channel": ((1, 1, 8, 8), (2, 2)),
+            "one tap per row": ((1, 64, 8, 4), (2, 1)),
+            "one tap per column": ((1, 64, 4, 8), (1, 2)),
+            "one window column": ((1, 64, 8, 2), (2, 2)),
+            "odd grid": ((1, 64, 7, 11), (2, 2)),
+        }
+        for expect_tiled, cases in ((True, tiled), (False, taps)):
+            for name, (shape, kernel) in cases.items():
+                x = cached_randn(shape, dtype=torch.float32)
+                if name == "channel-last":
+                    x = x.contiguous(memory_format=torch.channels_last)
+                with (
+                    self.subTest(name),
+                    mock.patch.object(
+                        decompositions,
+                        "_im2col_tiled",
+                        wraps=decompositions._im2col_tiled,
+                    ) as tiled_path,
+                ):
+                    out = decompositions.spyre_im2col(x, kernel, (1, 1), (0, 0), kernel)
+                    self.assertEqual(tiled_path.called, expect_tiled)
+                    self.assertTrue(
+                        torch.equal(out, F.unfold(x, kernel_size=kernel, stride=kernel))
+                    )
+        # A slice or an expand of a buffer is not read in place.
+        x = cached_randn((2, 64, 8, 12), dtype=torch.float32)
+        for name, view in (
+            ("offset", x[1:, :, :, 2:10]),
+            ("prefix", x[:1, :, :, :8]),
+            ("expand", x[:1, :1, :, :8].expand(1, 64, 8, 8)),
+        ):
+            with (
+                self.subTest(name),
+                mock.patch.object(decompositions, "_im2col_tiled") as tiled_path,
+            ):
+                out = decompositions.spyre_im2col(view, (2, 2), (1, 1), (0, 0), (2, 2))
+                tiled_path.assert_not_called()
+                self.assertTrue(
+                    torch.equal(out, F.unfold(view, kernel_size=2, stride=2))
+                )
+
+    def test_im2col_sliced_input(self):
+        """F.unfold of a slice taken in the same graph: the op reads a view at
+        an offset, which the tap path copies first."""
+        x = cached_randn((1, 64, 12, 12), dtype=torch.bfloat16)
+        self.compare_with_cpu(
+            lambda a: F.unfold(a[:, :, 2:10, 4:], kernel_size=2, stride=2),
+            x,
+            atol=0,
+            rtol=0,
+        )
+
+    def test_im2col_columns_into_matmul(self):
+        """unfold -> transpose -> matmul with a column count that is not a whole
+        number of sticks (C*kH*kW = 48 tiled, 27 on the tap path): the op's
+        final copy must leave the consumer's restickify a whole-stick buffer.
+        Tolerance: an fp16 dot product over at most 48 terms.
+        """
+        for (shape, k), cols in ((((1, 3, 16, 16), 4), 48), (((1, 3, 12, 12), 3), 27)):
+            x = cached_randn(shape)
+            w = cached_randn((cols, 64), scale=1 / 8)
+            with self.subTest(columns=cols):
+                self.compare_with_cpu(
+                    lambda a, b, k=k: F.unfold(a, k, stride=k).transpose(1, 2) @ b,
+                    x,
+                    w,
+                )
+
+    @expects_raise
+    def test_im2col_rejects_invalid_arguments(self):
+        """spyre_im2col repeats aten.im2col's argument checks, with its errors."""
+        x = cached_randn((1, 64, 8, 8)).to(utils_inductor.DEVICE)
+        for kwargs, message in (
+            ({"kernel_size": 9}, "is too small"),
+            ({"kernel_size": 0}, "kernel_size must be positive"),
+            ({"kernel_size": 2, "dilation": 0}, "dilation must be positive"),
+            ({"kernel_size": 2, "padding": -1}, "padding must be non-negative"),
+            ({"kernel_size": 2, "stride": 0}, "stride must be positive"),
+        ):
+            with self.subTest(**kwargs), pytest.raises(RuntimeError, match=message):
+                F.unfold(x, **kwargs)
+        with pytest.raises(RuntimeError, match="expected 3D or 4D input"):
+            F.unfold(x[0, 0], kernel_size=2)
+        with pytest.raises(RuntimeError, match="kernel_size to have 2 elements"):
+            torch._C._nn.im2col(x, (2, 2, 2), (1, 1), (0, 0), (1, 1))
 
     def test_unbind_cpu(self, dim: int, x):
         self.compare_with_cpu(lambda a: torch.unbind(a, dim=dim), x)

@@ -3933,21 +3933,149 @@ def spyre_conv2d_with_bias_decomp(
     return output
 
 
-def _materialize(x: torch.Tensor, dim: int, rows: int = STICK) -> torch.Tensor:
+def _materialize(x: torch.Tensor, dim: int, rows: Optional[int] = None) -> torch.Tensor:
     """Write ``x`` through a real kernel by padding ``dim`` and slicing it back.
 
-    Inductor elides ``.contiguous()`` and ``clone()`` of a view, so a layout
-    change that needs a real buffer between two reads silently does not
-    happen (see ``_conv2d_im2col_matmul``).  ``dim`` must not be the stick dim.
-    The pad defaults to a whole stick of rows: ``insert_restickify_padding``
-    cannot grow a pad buffer (it is allocated empty and filled by mutation),
-    so the allocation must already cover a whole-stick window should ``dim``
-    later become the stick.  Pass ``rows=1`` when it never does.
+    A clone of a contiguous view is dropped, so a layout change that needs a
+    real buffer between two reads silently does not happen (see
+    ``_conv2d_im2col_matmul``).  ``dim`` must not be the stick dim.  By
+    default the pad takes ``dim`` up to the next whole number of sticks:
+    ``insert_restickify_padding`` cannot grow a pad buffer (it is allocated
+    empty and filled by mutation), so the allocation must already cover
+    whole-stick windows should ``dim`` later become the stick.  Pass
+    ``rows=1`` when it never does.
     """
+    if rows is None:
+        rows = STICK - x.shape[dim] % STICK
     nd = x.dim()
     pad = [0, 0] * nd
     pad[2 * (nd - 1 - dim) + 1] = rows  # constant_pad_nd lists pads last-dim-first
     return torch.constant_pad_nd(x, pad).narrow(dim, 0, x.shape[dim])
+
+
+def _im2col_tiled(
+    input: torch.Tensor,
+    N: int,
+    C: int,
+    H_out: int,
+    W_out: int,
+    K_h: int,
+    K_w: int,
+) -> torch.Tensor:
+    """im2col for windows that tile the input exactly, in two copies.
+
+    Kernel equals stride with no padding or dilation (a ViT-style patchify, and
+    the Mistral patch merger), so no element is shared, padded or dropped, and
+    H and W stay off the stick throughout.  An input that is already
+    channel-last on the device (the patch merger's) is read in place; for any
+    other, layout propagation restickifies it so C carries the stick
+    (``_clone_layout``).
+
+    Returns (N, C*K_h*K_w, L) over a buffer whose column dim is (C, K_h*K_w).
+    """
+    x = input.permute(0, 2, 3, 1)  # (N, H, W, C)
+    windows = x.reshape(N, H_out, K_h, W_out, K_w, C).permute(0, 1, 3, 2, 4, 5)
+    # Copy 1 gathers the windows with C on the stick.
+    windows = windows.reshape(N, H_out * W_out, K_h * K_w, C)
+    # Copy 2 moves L onto the stick, the columns already in aten's
+    # ``c*K_h*K_w + a*K_w + b`` order.
+    return windows.permute(0, 3, 2, 1).reshape(N, C * K_h * K_w, H_out * W_out)
+
+
+def _im2col_taps(
+    input: torch.Tensor,
+    N: int,
+    C: int,
+    H: int,
+    W: int,
+    H_out: int,
+    W_out: int,
+    kernel_size: Sequence[int],
+    dilation: Sequence[int],
+    padding: Sequence[int],
+    stride: Sequence[int],
+) -> torch.Tensor:
+    """im2col for any kernel, stride, padding and dilation, tap by tap.
+
+    A tap can be read as a plain view only along a dim that is not the stick,
+    so:
+
+    1. Copy the input channel-last, so C carries the stick and H and W are
+       outer dims, and pad H and W to whole strides.
+    2. View H as (Hq, stride_h) and W as (Wq, stride_w): tap ``(a, b)`` is the
+       slice ``[qa:qa+H_out, ra, qb:qb+W_out, rb]`` with
+       ``q, r = divmod(dil*tap, stride)`` (the tap gather of
+       ``_conv2d_im2col_matmul``'s channel-last branch).  Concatenate the taps
+       on the stick: (N, H_out, W_out, K_h*K_w*C), columns ordered (a, b, c).
+       When the windows do not overlap, every tap is its own slot of one
+       stride group and the gather is a single permute.
+    3. Transpose so L carries the stick, then reorder the column dim to
+       aten's ``c*K_h*K_w + a*K_w + b`` -- an outer-dim permute, which is free.
+
+    C and L are padded to whole sticks so every concatenation and the
+    transpose land on stick boundaries; the padding is sliced off at the end.
+    The copies are written through ``_materialize`` or a real pad, or Inductor
+    fuses the steps back into the one read the backend cannot express.
+
+    Returns (N, C*K_h*K_w, L) over a buffer whose column dim is (C, K_h*K_w).
+    """
+    K_h, K_w = kernel_size
+    dil_h, dil_w = dilation
+    pad_h, pad_w = padding
+    stride_h, stride_w = stride
+    # A whole fp16/bf16 stick, and two fp32 sticks. get_elem_in_stick cannot
+    # be traced here.
+    stick = STICK
+    C_p = _round_up(C, stick)
+    x = input
+    if C_p != C:
+        x = torch.constant_pad_nd(x, (0, 0, 0, 0, 0, C_p - C))
+
+    # Start from a real channel-last buffer (C on the stick). The input may be
+    # a view that splits a merged dim, or have W on the stick; the taps below
+    # must read a plain buffer.
+    x = _materialize(x.permute(0, 2, 3, 1), dim=1, rows=1)  # (N, H, W, C_p)
+
+    # Padded extents: whole strides covering the input and every tap.
+    Hq = max(-(-(H + 2 * pad_h) // stride_h), H_out + dil_h * (K_h - 1) // stride_h)
+    Wq = max(-(-(W + 2 * pad_w) // stride_w), W_out + dil_w * (K_w - 1) // stride_w)
+    pad_w_total = Wq * stride_w - W
+    pad_h_total = Hq * stride_h - H
+    if pad_w_total or pad_h_total:
+        x = torch.constant_pad_nd(
+            x, (0, 0, pad_w, pad_w_total - pad_w, pad_h, pad_h_total - pad_h)
+        )
+
+    # With C on the stick, H and W are outer dims, so each tap is a plain view.
+    xv = x.view(N, Hq, stride_h, Wq, stride_w, C_p)
+    if dil_h * (K_h - 1) < stride_h and dil_w * (K_w - 1) < stride_w:
+        # No tap reaches into the next stride group (windows do not overlap),
+        # so the whole gather is one outer-dim permute and needs no cat.
+        windows = xv[
+            :,
+            :H_out,
+            0 : dil_h * (K_h - 1) + 1 : dil_h,
+            :W_out,
+            0 : dil_w * (K_w - 1) + 1 : dil_w,
+        ]
+        patches = windows.permute(0, 1, 3, 2, 4, 5)  # (N, H_out, W_out, K_h, K_w, C_p)
+    else:
+        taps = []
+        for a in range(K_h):
+            qa, ra = divmod(dil_h * a, stride_h)
+            for b in range(K_w):
+                qb, rb = divmod(dil_w * b, stride_w)
+                taps.append(xv[:, qa : qa + H_out, ra, qb : qb + W_out, rb])
+        patches = torch.cat(taps, dim=-1)  # (N, H_out, W_out, K_h*K_w*C_p)
+
+    # Put L on the stick, then reorder the columns. The transpose reads a real
+    # buffer whose allocation covers whole sticks of L; L is sliced back
+    # before the transpose so the stick dim is never sliced afterwards.
+    L = H_out * W_out
+    flat = _materialize(patches.reshape(N, L, K_h * K_w * C_p), dim=1)
+    cols = flat.transpose(1, 2).contiguous()  # (N, K_h*K_w*C_p, L), L on the stick
+    cols = cols.view(N, K_h * K_w, C_p, L).permute(0, 2, 1, 3)  # (N, C_p, K_h*K_w, L)
+    return cols[:, :C].reshape(N, C * K_h * K_w, L)
 
 
 @register_spyre_decompositions([torch.ops.aten.im2col.default])
@@ -3958,29 +4086,14 @@ def spyre_im2col(
     padding: Sequence[int],
     stride: Sequence[int],
 ) -> torch.Tensor:
-    """Gather sliding windows as columns: (N, C, H, W) -> (N, C*kH*kW, L).
+    """Gather sliding windows as columns: (N, C, H, W) -> (N, C*K_h*K_w, L).
 
     ``torch.nn.functional.unfold`` lowers to this op.  Inductor's default
     decomposition is a two-index gather, which the backend rejects, and a
     single reshape/permute into aten's column order needs a strided read
-    within the stick (the check behind #2346).  A tap can be read as a plain
-    view only along a dim that is not the stick, so:
-
-    1. Copy the input channel-last, so C carries the stick and H and W are
-       outer dims, and pad H and W to whole strides.
-    2. View H as (Hq, sH) and W as (Wq, sW): tap ``(a, b)`` is the slice
-       ``[qa:qa+H_out, ra, qb:qb+W_out, rb]`` with ``q, r = divmod(d*tap, s)``
-       (the tap gather of ``_conv2d_im2col_matmul``'s channel-last branch).
-       Concatenate the taps on the stick: (N, H_out, W_out, kH*kW*C), columns
-       ordered (a, b, c).  When the windows do not overlap, every tap is its
-       own slot of one stride group and the gather is a single permute.
-    3. Transpose so L carries the stick, then reorder the column dim to
-       aten's ``c*kH*kW + a*kW + b`` -- an outer-dim permute, which is free.
-
-    C and L are padded to whole sticks so every concatenation and the final
-    transpose land on stick boundaries; the padding is sliced off at the end.
-    The copies are written through ``_materialize`` or a real pad, or Inductor
-    fuses the steps back into the one read the backend cannot express.
+    within the stick (the check behind #2346).  Windows that tile the input
+    exactly take ``_im2col_tiled``; any other kernel, stride, padding or
+    dilation takes ``_im2col_taps``.
 
     Every shape is handled here: Inductor keeps a fallback for
     ``aten.im2col``, so a decomposition cannot decline with ``NotImplemented``
@@ -3999,18 +4112,22 @@ def spyre_im2col(
             raise RuntimeError(
                 f"im2col: expected {name} to have 2 elements, got {len(value)}"
             )
-    kH, kW = kernel_size
-    dH, dW = dilation
-    pH, pW = padding
-    sH, sW = stride
-    if kH <= 0 or kW <= 0:
-        raise RuntimeError(f"im2col: kernel_size must be positive, got ({kH}, {kW})")
-    if dH <= 0 or dW <= 0:
-        raise RuntimeError(f"im2col: dilation must be positive, got ({dH}, {dW})")
-    if pH < 0 or pW < 0:
-        raise RuntimeError(f"im2col: padding must be non-negative, got ({pH}, {pW})")
-    if sH <= 0 or sW <= 0:
-        raise RuntimeError(f"im2col: stride must be positive, got ({sH}, {sW})")
+    K_h, K_w = kernel_size
+    dil_h, dil_w = dilation
+    pad_h, pad_w = padding
+    stride_h, stride_w = stride
+    if K_h <= 0 or K_w <= 0:
+        raise RuntimeError(f"im2col: kernel_size must be positive, got ({K_h}, {K_w})")
+    if dil_h <= 0 or dil_w <= 0:
+        raise RuntimeError(f"im2col: dilation must be positive, got ({dil_h}, {dil_w})")
+    if pad_h < 0 or pad_w < 0:
+        raise RuntimeError(
+            f"im2col: padding must be non-negative, got ({pad_h}, {pad_w})"
+        )
+    if stride_h <= 0 or stride_w <= 0:
+        raise RuntimeError(
+            f"im2col: stride must be positive, got ({stride_h}, {stride_w})"
+        )
 
     batched = input.dim() == 4
     if input.dim() == 3:
@@ -4022,69 +4139,45 @@ def spyre_im2col(
     # lower_constant_pad_nd cannot take a symbolic pad. A new input size then
     # recompiles instead of failing in the lowering.
     N, C, H, W = (int(size) for size in input.shape)
-    H_out = (H + 2 * pH - dH * (kH - 1) - 1) // sH + 1
-    W_out = (W + 2 * pW - dW * (kW - 1) - 1) // sW + 1
+    H_out = (H + 2 * pad_h - dil_h * (K_h - 1) - 1) // stride_h + 1
+    W_out = (W + 2 * pad_w - dil_w * (K_w - 1) - 1) // stride_w + 1
     if H_out < 1 or W_out < 1:
         raise RuntimeError(
             f"im2col: calculated output size ({H_out}, {W_out}) is too small "
             f"for input ({H}, {W}), kernel {list(kernel_size)}, dilation "
             f"{list(dilation)}, padding {list(padding)}, stride {list(stride)}"
         )
-    # A whole fp16/bf16 stick, and two fp32 sticks. get_elem_in_stick cannot
-    # be traced here.
-    stick = STICK
-    C_p = _round_up(C, stick)
-    x = input
-    if C_p != C:
-        x = torch.constant_pad_nd(x, (0, 0, 0, 0, 0, C_p - C))
 
-    # Start from a real channel-last buffer (C on the stick). The input may be
-    # a view that splits a merged dim, or have W on the stick; the taps below
-    # must read a plain buffer.
-    x = _materialize(x.permute(0, 2, 3, 1), dim=1, rows=1)  # (N, H, W, C_p)
-
-    # Padded extents: whole strides covering the input and every tap.
-    Hq = max(-(-(H + 2 * pH) // sH), H_out + dH * (kH - 1) // sH)
-    Wq = max(-(-(W + 2 * pW) // sW), W_out + dW * (kW - 1) // sW)
-    pad_w_total = Wq * sW - W
-    pad_h_total = Hq * sH - H
-    if pad_w_total or pad_h_total:
-        x = torch.constant_pad_nd(x, (0, 0, pW, pad_w_total - pW, pH, pad_h_total - pH))
-
-    # With C on the stick, H and W are outer dims, so each tap is a plain view.
-    xv = x.view(N, Hq, sH, Wq, sW, C_p)
-    if dH * (kH - 1) < sH and dW * (kW - 1) < sW:
-        # No tap reaches into the next stride group (windows do not overlap),
-        # so the whole gather is one outer-dim permute and needs no cat.
-        taps = xv[
-            :, :H_out, 0 : dH * (kH - 1) + 1 : dH, :W_out, 0 : dW * (kW - 1) + 1 : dW
-        ]
-        patches = taps.permute(0, 1, 3, 2, 4, 5)  # (N, H_out, W_out, kH, kW, C_p)
+    tiled = (
+        (dil_h, dil_w) == (1, 1)
+        and (pad_h, pad_w) == (0, 0)
+        and (K_h, K_w) == (stride_h, stride_w)
+        and (H, W) == (H_out * K_h, W_out * K_w)
+        # The gather must stay a copy of its own. With one tap per axis or one
+        # window column it folds into the copy before or after it, which then
+        # reads strided or lands on a padded dim.
+        and K_h > 1
+        and K_w > 1
+        and W_out > 1
+        # C carries the stick; a single channel leaves it no dim to sit on.
+        and C > 1
+        # The gather reads the input in place, so the input must be a whole
+        # buffer in NCHW or channel-last order, not a slice or an expand.
+        and input.storage_offset() == 0
+        and (input.is_contiguous() or input.permute(0, 2, 3, 1).is_contiguous())
+        # An input with W on the stick is restickified channel-last first,
+        # which pads W to whole sticks. A window view of the padded dim needs
+        # the window to divide it, which a divisor of the stick always does.
+        and STICK % K_w == 0
+    )
+    if tiled:
+        out = _im2col_tiled(input, N, C, H_out, W_out, K_h, K_w)
     else:
-        taps = []
-        for a in range(kH):
-            qa, ra = divmod(dH * a, sH)
-            for b in range(kW):
-                qb, rb = divmod(dW * b, sW)
-                taps.append(xv[:, qa : qa + H_out, ra, qb : qb + W_out, rb])
-        patches = torch.cat(taps, dim=-1)  # (N, H_out, W_out, kH*kW*C_p)
-
-    # Put L on the stick, then reorder the columns. L is padded to whole
-    # sticks so the transpose reads a real buffer whose allocation covers a
-    # whole-stick window, and sliced back before the transpose so the stick
-    # dim is never sliced afterwards.
-    L = H_out * W_out
-    KK = kH * kW
-    L_p = _round_up(L, stick)
-    if L_p == L:
-        L_p += stick  # keep the pad real
-    flat = patches.reshape(N, L, KK * C_p)
-    flat = torch.constant_pad_nd(flat, (0, 0, 0, L_p - L))[:, :L]
-    cols = flat.transpose(1, 2).contiguous()  # (N, KK*C_p, L), L on the stick
-    out = cols.view(N, KK, C_p, L).permute(0, 2, 1, 3)  # (N, C_p, KK, L)
-    out = out[:, :C].reshape(N, C * KK, L)
+        out = _im2col_taps(
+            input, N, C, H, W, H_out, W_out, kernel_size, dilation, padding, stride
+        )
     # A consumer that restickifies this output (a transpose into a matmul)
-    # needs a plain buffer, not the reorder's view chain.
+    # needs a plain buffer whose column dim is one dim.
     out = _materialize(out, dim=1)
     return out if batched else out.squeeze(0)
 
