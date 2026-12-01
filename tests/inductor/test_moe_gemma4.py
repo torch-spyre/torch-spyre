@@ -159,8 +159,13 @@ def _xfail(raises, reason, match):
 _XFAILS_RUN = set()
 
 
+# Passed as a decode_* mark of _cases to run the T=1 cases as positive tests when
+# the T=12 cases carry an xfail. None cannot say this: it means "use eager/compiled".
+NO_XFAIL = ()
+
+
 def _keep(mode, mark, case_id, sentinel=None):
-    if mark is None:
+    if not mark:
         return True
     key = (mode, mark.kwargs["reason"])
     if key in _XFAILS_RUN and case_id != sentinel:
@@ -177,34 +182,13 @@ def _modes(eager=None, compiled=None):
     return cases
 
 
-# Marks "argument not given" for the decode_* arguments of _cases. It cannot be
-# None, because None has to mean something else there: "run T=1 with no xfail".
-# With a plain None default, a scenario whose T=12 cases fail but whose T=1 cases
-# pass (test_G4_GM_001_sort_dispatch) could not say so, since a left-out argument
-# and an explicit "no xfail" would look the same. A fresh object() cannot be equal
-# to any mark a caller passes, so `is _INHERIT` tells the two apart.
-_INHERIT = object()
-
-
 def _cases(
-    eager=None,
-    compiled=None,
-    decode_eager=_INHERIT,
-    decode_compiled=_INHERIT,
-    sentinel=None,
+    eager=None, compiled=None, decode_eager=None, decode_compiled=None, sentinel=None
 ):
     """cpu, eager and compiled cases at T=12 and T=1.
 
-    ``eager`` and ``compiled`` are the xfail marks of the T=12 (prefill) cases.
-    ``decode_eager`` and ``decode_compiled`` are the marks of the T=1 (decode)
-    cases, and each takes one of three values:
-
-    * left out: T=1 gets the same mark as T=12, which is right when both sizes
-      fail the same way;
-    * a mark: T=1 gets that mark instead, for a scenario whose T=1 cases fail
-      differently, as ``SORT_AT_DECODE`` does;
-    * ``None``: T=1 has no xfail and runs as a positive test, for a scenario that
-      fails at T=12 but passes at T=1.
+    T=1 uses ``decode_eager`` and ``decode_compiled`` when given (``NO_XFAIL`` for
+    no xfail), otherwise the same marks as T=12.
 
     ``sentinel`` (for example ``"eager-decode1"``) names one xfail case to keep even
     if its failure already runs elsewhere, so the scenario still fails loudly when
@@ -213,14 +197,10 @@ def _cases(
     cases = []
     for T, name in ((PREFILL_T, "prefill12"), (DECODE_T, "decode1")):
         decode = T == DECODE_T
-        # T=12 always uses eager/compiled. T=1 uses them too, unless the caller
-        # passed a decode_* value (a mark, or None for no xfail).
         marks = {
-            "eager": eager if not decode or decode_eager is _INHERIT else decode_eager,
+            "eager": decode_eager if decode and decode_eager is not None else eager,
             "compiled": (
-                compiled
-                if not decode or decode_compiled is _INHERIT
-                else decode_compiled
+                decode_compiled if decode and decode_compiled is not None else compiled
             ),
         }
         cases.append(pytest.param("cpu", T, id=f"cpu-{name}"))
@@ -1058,7 +1038,7 @@ def test_G4_RT_004_router_from_hidden_states(execution_mode, T):
 
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
-    _cases(**GROUPED_MM_SORT, decode_eager=None, decode_compiled=None),
+    _cases(**GROUPED_MM_SORT, decode_eager=NO_XFAIL, decode_compiled=NO_XFAIL),
 )
 def test_G4_GM_001_sort_dispatch(execution_mode, T):
     """torch.sort by expert, then gather rows with perm // K."""
