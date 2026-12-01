@@ -79,7 +79,7 @@ from .core_mapping import (
 )
 from .constants import (
     ELIDED_COPY_BACK_ATTR,
-    KEEP_BY_INDEX_OP,
+    INDEX_MASKING_OPS,
     MATMUL_REDUCTION_OPS,
     REDUCTIONS_NON_STICK_DIM_ONLY,
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
@@ -133,6 +133,10 @@ _SPYRE_METADATA_ATTRS = (
     # work_division_constraints.JOINT_TILING_AND_DIVISION_ATTR, spelled out
     # since that module imports this one (through pass_utils).
     "_work_division_chosen_with_tiling",
+    # Marks an element-arrangement shuffle copy inserted by insert_ea_shuffle;
+    # passes find them by this tag, and must still see it after any
+    # rebuild of the buffer (e.g. when its input is redirected).
+    "ea_shuffle",
 )
 
 
@@ -2803,7 +2807,7 @@ def select_work_division_transport_indexes(
     if write is None:
         raise Unsupported(f"{op.get_name()} has no MemoryDep write for work division")
     write_index = write.index
-    if is_keep_by_index(op):
+    if is_index_masking_op(op):
         reduction_vars = set(it_space) - write_index.free_symbols
         read_index = read_with_max_reduction_overlap(rw.reads, reduction_vars)
         if read_index is not None:
@@ -4629,12 +4633,12 @@ def is_topk(op: Operation) -> bool:
     )
 
 
-def is_keep_by_index(op: Operation) -> bool:
-    """Return True iff ``op`` is a ``ComputedBuffer`` computing a keep_by_index reduction."""
+def is_index_masking_op(op: Operation) -> bool:
+    """Return True iff ``op`` is a keep_by_index or mask_by_index reduction."""
     return (
         isinstance(op, ComputedBuffer)
         and isinstance(op.data, Reduction)
-        and op.data.reduction_type == KEEP_BY_INDEX_OP
+        and op.data.reduction_type in INDEX_MASKING_OPS
     )
 
 
