@@ -204,6 +204,23 @@ never averaged into another. CPU kernels are backend `cpu`, the rest `spyre`. v2
 (`--run-id`, `--gha-run-id` or `--jenkins-run-key`) for every file of a run; without one, the files
 of a single invocation share a run and a second invocation is a second run.
 
+## The model is part of a benchmark's identity (history break)
+
+A model record is named for the model it measured: its `model` tag, else the model in a
+`granite_<model>_bs..` op name, else `granite-8b-fms` for a report that names none. The bare family
+`granite` is no longer written, because it put every granite model of a report into one series.
+
+**A benchmark id derives from that name, so every id written under the bare `granite` name stops
+receiving points, and the same measurement starts a new series under a new id.** Nothing migrates
+or aliases the old ids: a verdict, trend or baseline read on an old id ends at the last run written
+before the switch, and the new id starts with no history. The old rows are not deleted and stay
+readable by their old id. Changing this needs a migration (see
+[Changing an identity function](#changing-an-identity-function)); this change does not make one.
+
+A reader that names a model record by hand must use the ingest's name.
+`benchmarks/tools/run_kernel_case.py` does, and still accepts the family `granite` for a report
+that names no model.
+
 ## Moving off ingest_xml.py
 
 `.github/scripts/ingest_xml.py` only forwards to `python -m spyre_clickhouse_ingest results`
