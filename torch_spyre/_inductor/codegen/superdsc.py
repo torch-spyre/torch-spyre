@@ -1454,6 +1454,113 @@ def _check_qfp8wt_offset(arg: TensorArg, reject_column_offset: bool) -> None:
         )
 
 
+def _qfp8wt_k_sticks(rows: int, what: str) -> int:
+    """K rows of a QFP8WT 2D-stick layout, in the sticks its device_size counts.
+
+    The layout's device_size holds one 128-element stick per K row, but a
+    [2, 64] stick holds 2 K rows, so a K start offset (#6212) or a loop advance
+    (#6741) read from the layout is twice the physical one. An odd row count
+    starts inside a stick and cannot be addressed.
+    """
+    if rows % _QFP8WT_ROWS_PER_STICK:
+        raise Unsupported(
+            f"{what} of {rows} rows into a QFP8WT weight; it must be a multiple "
+            f"of {_QFP8WT_ROWS_PER_STICK} rows"
+        )
+    return rows // _QFP8WT_ROWS_PER_STICK
+
+
+def _check_qfp8wt_loop_layout(arg: TensorArg) -> None:
+    """Reject a loop step over a QFP8WT layout whose per-trip address is not modelled.
+
+    The K step is converted only when K is the device dim directly outside the
+    stick, the position #6212's offset also assumes. The 128-column group step
+    is the layout's own only for an unbatched weight: the device interleaves
+    the matrices of a batched [..., K, N] weight inside each 64-column strip
+    (spyre_mem.cpp, generate_dci), which device_size does not record (#5761).
+    A device dim outside [N/128, K, 128] of extent > 1 is taken as a batch dim
+    and refused. A batch dim the layout puts in the N/128 position, as the tile
+    of a loop over the batch dim can, looks like a 128-column group here and is
+    not refused. stride_map is not used: it holds host strides, which a
+    transposed host weight (p.t(), as the model loader passes it) makes larger
+    than a K row's for the column groups.
+    """
+    sizes = [int(s) for s in arg.device_size]
+    k_coord = arg.device_coordinates[-2] if len(sizes) >= 3 else None
+    if (
+        k_coord is None
+        or isinstance(k_coord, IndirectAccess)
+        or sizes[-2] <= 1
+        or len(k_coord.free_symbols) != 1
+    ):
+        raise Unsupported(
+            "a loop step over a QFP8WT weight whose K dim is not the device dim "
+            f"directly outside the stick (device_size {sizes})"
+        )
+    if any(size > 1 for size in sizes[:-3]):
+        raise Unsupported(
+            "a loop step over a batched QFP8WT weight; its matrices interleave "
+            f"inside each 64-column strip (device_size {sizes}, see #5761)"
+        )
+
+
+def _qfp8wt_tile_advance(arg: TensorArg, op_spec: OpSpec) -> Expr | None:
+    """arg's per-trip advance with its K step in physical sticks (#6741).
+
+    device_tile_advance_expr has one ``coeff * level_symbol`` term per loop
+    level, in device elements of the layout [..., N/128, K, 128]. A level that
+    runs once never applies its advance and is left unchanged. Any other
+    advance needs a layout _check_qfp8wt_loop_layout accepts; its coeff is then
+    split over the layout (the inverse of tiling_expr_to_device_expr): whole
+    128-column groups are already physical and kept, the K step is converted
+    by _qfp8wt_k_sticks, and a step inside the stick (less than 128 columns) or
+    of groups and rows at once has no verified address and is rejected.
+    """
+    expr = arg.device_tile_advance_expr
+    if expr is None:
+        return None
+    symbols = sorted(expr.free_symbols, key=str)
+    moving = [
+        sym
+        for sym in symbols
+        if op_spec.tiled_symbol_trip_counts.get(sym) != 1
+        and coeff_through_floor(expr, sym)
+    ]
+    if not moving:
+        return expr
+    _check_qfp8wt_loop_layout(arg)
+    sizes = [int(s) for s in arg.device_size]
+    stick, k_extent = sizes[-1], sizes[-2]
+    groups = math.prod(sizes[:-2])
+    result = expr.subs({sym: 0 for sym in symbols})
+    for sym in symbols:
+        coeff = int(coeff_through_floor(expr, sym))
+        if sym not in moving:
+            result += coeff * sym
+            continue
+        column_step = coeff % stick
+        k_rows = coeff // stick % k_extent
+        group_step = coeff // (stick * k_extent)
+        if column_step:
+            raise Unsupported(
+                f"a loop step of {column_step} columns inside a 128-column group "
+                "of a QFP8WT weight; step whole 128-column groups"
+            )
+        if group_step >= groups:
+            raise Unsupported(
+                f"a loop step of {group_step} 128-column groups over a QFP8WT "
+                f"weight of {groups} groups"
+            )
+        if group_step and k_rows:
+            raise Unsupported(
+                f"a loop step of {group_step} 128-column groups and {k_rows} rows "
+                "at once over a QFP8WT weight; step one of them per loop"
+            )
+        k_sticks = _qfp8wt_k_sticks(k_rows, "a loop step")
+        result += (group_step * k_extent + k_sticks) * stick * sym
+    return result
+
+
 def _create_sdsc_tensors(
     op_spec: OpSpec,
     symbol_mapping: dict,
@@ -1514,6 +1621,11 @@ def _create_sdsc_tensors(
         is_qfp8wt_2d_stick = _is_qfp8wt_2d_stick(arg, op_spec)
         if is_qfp8wt_2d_stick:
             _check_qfp8wt_offset(arg, op_spec.op != IDENTITY_OP)
+        tile_advance = (
+            _qfp8wt_tile_advance(arg, op_spec)
+            if is_qfp8wt_2d_stick
+            else arg.device_tile_advance_expr
+        )
         # Step 1: Determine dimension order and stick dimension.
         # Index tensors use their pre-computed layout (their coords have no IndirectAccess).
         if has_indirect_access and i in index_tensor_layouts:
@@ -1830,7 +1942,7 @@ def _create_sdsc_tensors(
                 coord_without_offset = dim_coord.as_coeff_Add()[1]
                 n_coords = len(arg.device_coordinates)
                 if is_qfp8wt_2d_stick and coord_idx % n_coords == n_coords - 2:
-                    dim_offset //= _QFP8WT_ROWS_PER_STICK
+                    dim_offset = _qfp8wt_k_sticks(dim_offset, "a slice start")
                 offsets[dim] = dim_offset * dim_device_stride
                 # conv2d addresses the difference between device and iteration space sizes
                 # through the window/padding machinery in _conv2d_sdsc_fields, which already
@@ -2057,7 +2169,7 @@ def _create_sdsc_tensors(
             arg_index=arg.arg_index,
             is_index_tensor=is_idx_tensor,
             related_value_tensor_idx=related_val_idx,
-            device_tile_advance_expr=arg.device_tile_advance_expr,
+            device_tile_advance_expr=tile_advance,
             element_arrangement=arg.element_arrangement,
             stick_device_size=stick_device_size,
             non_unified_shard_bytes=arg.non_unified_shard_bytes,
