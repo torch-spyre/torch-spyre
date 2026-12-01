@@ -411,7 +411,7 @@ def test_symbolic_cpsat_picks_measured_fast_division(n, trips):
         )
         model.add_element(division, values, variable)
         variables[symbol.name] = variable
-        tables[symbol.name] = (None, values)
+        tables[symbol.name] = (SimpleNamespace(division=division), values)
     model.minimize(lower_cost_with_tables(model, variables, tables, expr, cap=8192))
     solver = cp_model.CpSolver()
     assert solver.solve(model) == cp_model.OPTIMAL
