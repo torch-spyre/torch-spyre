@@ -220,8 +220,13 @@ class TestReduce(TestCase):
             dst: Destination rank for reduce
             async_op: If True, launch the collective asynchronously
         """
+        # Impulse source differs from dst, so the data must cross the collective.
         own, expected = _exact_collective_case(
-            pattern, math.prod(shape), self.comm_rank, self.comm_size
+            pattern,
+            math.prod(shape),
+            self.comm_rank,
+            self.comm_size,
+            src=(dst + 1) % self.comm_size,
         )
         x = own.reshape(shape).to(DEVICE)
 
@@ -315,7 +320,7 @@ class TestReduce(TestCase):
         self._test_reduce_exact_helper("sign_cancellation", shape=(128,))
 
     def test_reduce_single_rank_impulse(self):
-        """Only rank 0 contributes (values 1..1021, wrapping); others send zeros."""
+        """Only rank 1 contributes (values 1..1021, wrapping) and dst is 0."""
         self._test_reduce_exact_helper("single_rank_impulse", shape=(128,))
 
     def test_reduce_single_rank_impulse_rank_non_zero(self):
