@@ -47,7 +47,7 @@ The ledger records every user compile whatever the mode.
 
 import inspect
 import os
-import re
+import regex as re
 import time
 import warnings
 
