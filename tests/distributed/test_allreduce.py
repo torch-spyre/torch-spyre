@@ -136,7 +136,7 @@ class TestAllReduce(TestCase):
 
         # Bounded float16 values for this rank to avoid overflow during SUM.
         input_tensor, expected, atol = _ramp_case(
-            num_elements, self.comm_rank, self.comm_size, dtype
+            num_elements, self.comm_rank, self.comm_size, dtype, "allreduce"
         )
         input_device = input_tensor.reshape(shape).to(DEVICE)
 
@@ -234,7 +234,8 @@ class TestAllReduce(TestCase):
         must be within accumulation depth * DLFloat16 ULP.
 
         Args:
-            case: "range" (rank r sends r*n .. (r+1)*n - 1) or "random"
+            case: "range" (rank r sends r*n .. (r+1)*n - 1), "random", or
+                "large" (inputs in [512, 1023), so sums exceed 1024 even at 2 ranks)
             shape: Tensor shape
             async_op: If True, launch the collective asynchronously
         """
@@ -250,6 +251,7 @@ class TestAllReduce(TestCase):
             expected,
             self.comm_size,
             f"Rank {self.comm_rank}: allreduce {case} {shape}",
+            "allreduce",
         )
 
     # --- Always correct: exact results (atol=0) ---
@@ -335,6 +337,14 @@ class TestAllReduce(TestCase):
         """Integer range with async_op=True."""
         self._test_allreduce_integer_helper("range", shape=(128,), async_op=True)
 
+    def test_allreduce_integer_large_sums(self):
+        """Exact inputs whose sums exceed 1024 reach the tolerance region at any world size."""
+        self._test_allreduce_integer_helper("large", shape=(128,))
+
+    def test_allreduce_integer_large_sums_async(self):
+        """Large sums with async_op=True."""
+        self._test_allreduce_integer_helper("large", shape=(128,), async_op=True)
+
     def test_allreduce_chunk_one_stick_per_rank(self):
         """Exactly one 64-element stick per rank (reduce-scatter chunking)."""
         self._test_allreduce_integer_helper(
@@ -370,22 +380,32 @@ class TestAllReduce(TestCase):
     def test_reduction_check_rejects_corruption(self):
         """The exact/tolerance check must not accept a corrupted result."""
         expected = torch.tensor([1.0, 1000.0, 2000.0, 4000.0])
-        tol = _calculate_collective_tolerance(self.comm_size, 4000.0, min_floor=0.0)
-        _assert_reduction_close(expected.clone(), expected, self.comm_size, "clean")
+        tol = _calculate_collective_tolerance(
+            self.comm_size, 4000.0, "allreduce", min_floor=0.0
+        )
+        _assert_reduction_close(
+            expected.clone(), expected, self.comm_size, "clean", "allreduce"
+        )
 
         in_exact_region = expected.clone()
         in_exact_region[1] += 1.0
         with self.assertRaises(pytest.fail.Exception):
-            _assert_reduction_close(in_exact_region, expected, self.comm_size, "exact")
+            _assert_reduction_close(
+                in_exact_region, expected, self.comm_size, "exact", "allreduce"
+            )
 
         beyond_tolerance = expected.clone()
         beyond_tolerance[3] += 2.0 * tol
         with self.assertRaises(pytest.fail.Exception):
-            _assert_reduction_close(beyond_tolerance, expected, self.comm_size, "tol")
+            _assert_reduction_close(
+                beyond_tolerance, expected, self.comm_size, "tol", "allreduce"
+            )
 
         within_tolerance = expected.clone()
         within_tolerance[3] += tol / 2.0
-        _assert_reduction_close(within_tolerance, expected, self.comm_size, "in tol")
+        _assert_reduction_close(
+            within_tolerance, expected, self.comm_size, "in tol", "allreduce"
+        )
 
     @parametrize("shape", [(128,), (4, 64), (2, 2, 64), (2, 1, 2, 64), (4, 96)])
     @parametrize("async_op", [False, True])

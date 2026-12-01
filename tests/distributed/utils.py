@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import math
+import os
 import unittest
 
 import pytest
@@ -137,19 +138,42 @@ def _dlfloat16_ulp(value: float) -> float:
     return 2.0 ** (math.floor(math.log2(magnitude)) - 9)
 
 
+# Algorithms that accumulate rank by rank (a chain N - 1 deep) instead of in a
+# tree of depth ceil(log2 N). Names are upper-cased: spyre-comms upper-cases
+# both the env value and the algorithm name before matching (collenv.cpp).
+_SEQUENTIAL_ALGOS = {
+    "reduce": ("COLL_REDUCE_ALGO", frozenset({"PROGRESSIVE"})),
+    "allreduce": ("COLL_ALLREDUCE_ALGO", frozenset({"LINEARBCAST", "PIPELINELINEAR"})),
+}
+
+
+def _accumulation_depth(comm_size: int, op: str) -> int:
+    """Longest chain of DLFloat16 additions for the algorithm selected for ``op``.
+
+    ``op`` is "reduce" or "allreduce". A forced sequential algorithm
+    (COLL_REDUCE_ALGO / COLL_ALLREDUCE_ALGO) gives N - 1, everything else a
+    tree of depth ceil(log2 N).
+    """
+    if comm_size <= 1:
+        return 1
+    env_var, sequential = _SEQUENTIAL_ALGOS[op]
+    if os.environ.get(env_var, "").upper() in sequential:
+        return comm_size - 1
+    return math.ceil(math.log2(comm_size))
+
+
 def _calculate_collective_tolerance(
-    comm_size: int, max_expected: float, min_floor: float = 0.1
+    comm_size: int, max_expected: float, op: str, min_floor: float = 0.1
 ) -> float:
     """Calculate calibrated tolerance for reductions in DLFloat16 across world size.
 
-    Each level of the addition tree introduces at most 1 ULP of rounding error
-    at the partial-sum magnitude. Tolerance scales with tree depth * DLFloat16 ULP,
-    with a minimum floor for small values.
+    Each level of the addition chain introduces at most 1 ULP of rounding error
+    at the partial-sum magnitude. Tolerance scales with accumulation depth *
+    DLFloat16 ULP, with a minimum floor for small values.
     """
     if max_expected <= 0.0:
         return min_floor
-    depth = 1 if comm_size <= 1 else math.ceil(math.log2(comm_size))
-    calculated_tol = depth * _dlfloat16_ulp(max_expected)
+    calculated_tol = _accumulation_depth(comm_size, op) * _dlfloat16_ulp(max_expected)
     return max(min_floor, calculated_tol)
 
 
@@ -235,18 +259,28 @@ def _integer_range_inputs_exact(numel, world_size):
     return numel * world_size - 1 <= _DLFLOAT16_EXACT_INT_LIMIT
 
 
-def _random_ints_case(numel, rank, world_size):
-    """Deterministic per-rank integers in [0, 512): exact inputs, exact float32 sum."""
+def _random_ints_case(numel, rank, world_size, low=0, high=512):
+    """Deterministic per-rank integers in [low, high): exact inputs, exact float32 sum."""
 
     def ints(r):
         gen = torch.Generator().manual_seed(1_234_567 + 7_919 * r + numel)
-        return torch.randint(0, 512, (numel,), generator=gen, dtype=torch.int64)
+        return torch.randint(low, high, (numel,), generator=gen, dtype=torch.int64)
 
     expected = sum(ints(r) for r in range(world_size)).float()
     return ints(rank).to(torch.float16), expected
 
 
-def _ramp_case(numel, rank, world_size, dtype):
+def _large_ints_case(numel, rank, world_size):
+    """Per-rank integers in [512, 1023): exact inputs whose sums exceed 1024.
+
+    Every input is exact in DLFloat16, but with 2 ranks the sums fall in
+    [1024, 2044], where the ULP is 2. Odd sums must round, so this reaches the
+    tolerance region of ``_assert_reduction_close`` even at 2 ranks.
+    """
+    return _random_ints_case(numel, rank, world_size, low=512, high=1023)
+
+
+def _ramp_case(numel, rank, world_size, dtype, op):
     """(input, expected, atol) for rank r sending ``i / 10 + (r + 1)``.
 
     The inputs are not exact in the device format, so this is a tolerance
@@ -263,7 +297,7 @@ def _ramp_case(numel, rank, world_size, dtype):
     )
     atol = (
         _calculate_collective_tolerance(
-            world_size, float(expected.abs().max()), min_floor=0.1
+            world_size, float(expected.abs().max()), op, min_floor=0.1
         )
         if dtype == torch.float16
         else 0.2
@@ -274,13 +308,16 @@ def _ramp_case(numel, rank, world_size, dtype):
 def _integer_case(case, numel, rank, world_size):
     """(input, expected) for a non-negative integer reduction.
 
-    ``case`` is "range" or "random". Skips the test when a "range" case would
-    hold integers DLFloat16 cannot represent at this world size.
+    ``case`` is "range", "random" or "large" (sums above 1024 at any world
+    size). Skips the test when a "range" case would hold integers DLFloat16
+    cannot represent at this world size.
     """
     if case == "range":
         if not _integer_range_inputs_exact(numel, world_size):
             raise unittest.SkipTest("inputs not exact in DLFloat16 at this world size")
         return _integer_range_case(numel, rank, world_size)
+    if case == "large":
+        return _large_ints_case(numel, rank, world_size)
     return _random_ints_case(numel, rank, world_size)
 
 
@@ -300,7 +337,7 @@ def _chunk_numel(kind, world_size):
     return 64 * sticks
 
 
-def _assert_reduction_close(result, expected, world_size, message_prefix):
+def _assert_reduction_close(result, expected, world_size, message_prefix, op):
     """Check a SUM of non-negative, DLFloat16-exact inputs against the exact sum.
 
     Two regions, so a tolerance never hides a bug that must be exact:
@@ -323,7 +360,7 @@ def _assert_reduction_close(result, expected, world_size, message_prefix):
         )
     if (~exact).any():
         atol = _calculate_collective_tolerance(
-            world_size, float(expected.max()), min_floor=0.0
+            world_size, float(expected.max()), op, min_floor=0.0
         )
         _assert_tensor_equal(
             result[~exact],
