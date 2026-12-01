@@ -64,6 +64,7 @@ auto get_dim_map(c10::IntArrayRef sizes, c10::IntArrayRef strides,
     -> std::vector<int> {
   const int host_rank = strides.size();
   const int device_rank = stride_map.size();
+  const int stick_dim_index = device_rank > 2 ? device_rank - 3 : 0;
 
   std::vector<int64_t> max_stride_le(device_rank, 0);
   std::vector<int> dim_map(device_rank, -1);
@@ -89,29 +90,8 @@ auto get_dim_map(c10::IntArrayRef sizes, c10::IntArrayRef strides,
     }
   }
 
-  // The dim that counts the sticks of the innermost device dim is the nearest
-  // outer dim whose stride equals one innermost-dim extent. It tiles the same
-  // host dim as the innermost dim, even when a host stride falls between the
-  // two (a folded or padded host dim). Found from the layout, not from a fixed
-  // position, so layouts with a multi-dim stick are not assumed to be rank-3.
-  if (device_rank > 1 && stride_map[device_rank - 1] > 0 &&
-      dim_map[device_rank - 1] != -1) {
-    const int64_t tile_stride =
-        device_sizes[device_rank - 1] * stride_map[device_rank - 1];
-    for (int j = device_rank - 2; j >= 0; j--) {
-      // A size-1 dim is never the stick count.
-      if (device_sizes[j] == 1) continue;
-      if (stride_map[j] == tile_stride) {
-        // A dim the loop above mapped to a host dim of the same stride is a
-        // real row dim (e.g. the row dim of a [1, N, 64] layout) and keeps it.
-        // A folded or padded host dim (stride below the device stride) gives
-        // way to the stick's host dim.
-        if (dim_map[j] != -1 && strides[dim_map[j]] != stride_map[j]) {
-          dim_map[j] = dim_map[device_rank - 1];
-        }
-        break;
-      }
-    }
+  if (dim_map[stick_dim_index] != -1) {
+    dim_map[stick_dim_index] = dim_map[device_rank - 1];
   }
 
   return dim_map;

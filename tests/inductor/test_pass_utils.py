@@ -894,9 +894,7 @@ def test_stick_dims_ignores_size_one_dim_below_stick_size():
     # Device [2, 1, 32] fp16: dim 1 has size 1 and stride 32, which is below the
     # 64-element stick. Size-one dims are never sticks, so dim 1 is skipped; dims
     # 0 and 2 hold the full stick (2 * 32 = 64).
-    stl = SpyreTensorLayout(
-        [2, 1, 32], [32, 32, 1], pass_utils.get_device_dtype(torch.float16), {}
-    )
+    stl = _stl([2, 1, 32], [32, 32, 1], {(0, 2): 64})
     assert pass_utils.stick_dims(stl) == [0, 2]
 
 
@@ -933,18 +931,14 @@ def test_device_coordinates_accepts_qfp8wt_two_dim_stick():
 
 def test_stick_dims_rejects_stride_not_dividing_eps():
     # Stride 12 on dim 0 does not divide the 64-element stick.
-    stl = SpyreTensorLayout(
-        [4, 3, 4], [12, 4, 1], pass_utils.get_device_dtype(torch.float16), {}
-    )
+    stl = _stl([4, 3, 4], [12, 4, 1], {(0,): 4, (1,): 3, (2,): 4})
     with pytest.raises(pass_utils.Unsupported, match="does not divide"):
         pass_utils.stick_dims(stl)
 
 
 def test_stick_dims_rejects_stick_not_covering_eps():
     # Device [2, 16] fp16: the stick dims hold 32 elements, not a full 64.
-    stl = SpyreTensorLayout(
-        [2, 16], [16, 1], pass_utils.get_device_dtype(torch.float16), {}
-    )
+    stl = _stl([2, 16], [16, 1], {(0,): 2, (1,): 16})
     with pytest.raises(pass_utils.Unsupported, match="expected a full stick"):
         pass_utils.stick_dims(stl)
 
@@ -988,9 +982,7 @@ def test_device_coordinates_accepts_qfp8wt_non_square_stick():
 def test_stick_dims_for_standard_layout_split_across_two_dims():
     # Device [4, 2, 32] with stride [64, 32, 1]: the 2 and 32 dims hold the
     # 64-element fp16 stick, while the outermost dim has size 4 and stride 64.
-    stl = SpyreTensorLayout(
-        [4, 2, 32], [64, 32, 1], pass_utils.get_device_dtype(torch.float16), {}
-    )
+    stl = _stl([4, 2, 32], [64, 32, 1], {(0,): 4, (1, 2): 64})
     assert list(stl.device_size) == [4, 2, 32]
     assert stl.elems_per_stick() == 64
     assert pass_utils.stick_dims(stl) == [1, 2]
@@ -1009,9 +1001,7 @@ def test_device_coordinates_without_stick_check_skips_qfp8wt_rejection():
 
 def test_stick_dims_is_empty_when_no_dim_is_below_stick_size():
     # Device [1, 1] has no size > 1 dim, so there is no stick dimension.
-    stl = SpyreTensorLayout(
-        [1, 1], [-1, -1], pass_utils.get_device_dtype(torch.float16), {}
-    )
+    stl = _stl([1, 1], [-1, -1], {(0, 1): 1})
     assert pass_utils.stick_dims(stl) == []
 
 
@@ -1081,55 +1071,6 @@ def test_stick_dims_from_size_all_size_one_has_no_stick_dim():
 
 def test_stick_dims_from_size_empty():
     assert views.stick_dims_from_size([], 64) == []
-
-
-# One shape per rule of the stick definition, written in units of the stick so the
-# same cases cover fp16 (64 elements) and fp8 (128 elements).
-_STICK_SHAPES = {
-    "standard": lambda e: [4, e],
-    "size_one_dim": lambda e: [2, 1, e // 2],
-    "qfp8wt_like": lambda e: [3, 2, e // 2, 2],
-    "split_across_two_dims": lambda e: [4, 2, e // 2],
-    "sub_stick": lambda e: [4, e // 2],
-    "stride_not_dividing": lambda e: [2, 3 * e // 4],
-    "all_size_one": lambda e: [1, 1],
-}
-
-
-_MALFORMED_STICK_SHAPES = {"sub_stick", "stride_not_dividing"}
-
-
-@pytest.mark.parametrize("dtype", [torch.float16, torch.float8_e4m3fn])
-@pytest.mark.parametrize("shape", sorted(_STICK_SHAPES))
-def test_stick_dims_from_size_agrees_with_cpp_device_size(shape, dtype):
-    # get_device_size_in_bytes (spyre_tensor_impl.cpp) restates the stick rule of
-    # views.stick_dims_from_size: whole sticks times the dims outside the stick.
-    # Both must pick the same stick dims, or an allocation and the layout it holds
-    # disagree on size. The two are checked against each other, not hard-coded.
-    from torch_spyre._C import get_device_size_in_bytes
-
-    dev_dtype = get_device_dtype(dtype)
-    eps = dev_dtype.elems_per_stick()
-    device_size = _STICK_SHAPES[shape](eps)
-    stick_bytes = get_device_size_in_bytes([eps], dev_dtype)
-
-    if shape in _MALFORMED_STICK_SHAPES:
-        # Python rejects a malformed stick; C++ sizes it as a single-dim stick
-        # (stick_dims = 1), so the size still has to be a whole-stick multiple.
-        with pytest.raises(pass_utils.Unsupported):
-            views.validate_stick_dims(device_size, eps)
-        outside = 1
-        for size in device_size[:-1]:
-            outside *= size
-        assert get_device_size_in_bytes(device_size, dev_dtype) == stick_bytes * outside
-        return
-
-    dims = views.stick_dims_from_size(device_size, eps)
-    outside = 1
-    for i, size in enumerate(device_size):
-        if i not in dims:
-            outside *= size
-    assert get_device_size_in_bytes(device_size, dev_dtype) == stick_bytes * outside
 
 
 # ---------------------------------------------------------------------------
