@@ -30,7 +30,11 @@ from torch_spyre._inductor.loop_node import (
     OpsView,
 )
 from torch_spyre._inductor.loop_queries import LoopProgram
+from torch_spyre._inductor.propagate_hints import DimHint
 from torch_spyre._inductor.pass_utils import trip_count_estimate
+
+
+_U = [sympy.Symbol(f"u{i}", integer=True, nonnegative=True) for i in range(3)]
 
 
 def _dep(name):
@@ -42,7 +46,11 @@ def _dep(name):
 class _Op:
     """A stub op: a name, reads/writes and an optional ``loop_member``."""
 
-    def __init__(self, name, gid=None, counts=None, reads=(), writes=None):
+    def __init__(
+        self, name, gid=None, counts=None, reads=(), writes=None, advance=None
+    ):
+        """``advance`` is the loop variable of each level that the write index
+        moves with (``{level: step}``); the op then lists a ``DimHint`` per level."""
         self._name = name
         if gid is not None:
             self.loop_member = LoopMember(
@@ -53,6 +61,21 @@ class _Op:
             )
         self._reads = [_dep(r) for r in reads]
         self._writes = [_dep(w) for w in (writes if writes is not None else [name])]
+        if gid is not None:
+            self.dim_hints = [
+                DimHint(
+                    dim_names=[f"d{i}"],
+                    split_count=1,
+                    loop_var=_U[i],
+                    is_reduction=False,
+                    loop_var_range=n,
+                )
+                for i, n in enumerate(counts)
+            ]
+            if advance:
+                index = sum((_U[i] * step for i, step in advance.items()), start=0)
+                first = self._writes[0]
+                self._writes[0] = MemoryDep(first.name, index, (), ())
 
     def get_name(self):
         return self._name
@@ -407,3 +430,55 @@ def test_executions_is_a_sympy_integer_with_no_loops():
     p = LoopProgram([_Op("a")])
     assert isinstance(p.executions(_Op_in(p, "a")), sympy.Integer)
     assert p.executions(_Op_in(p, "a")) == 1
+
+
+# A buffer written tile by tile lives over the loop whose trips advance the write.
+def test_a_buffer_written_tile_by_tile_lives_over_its_loop():
+    # Loop x4 [ k0, k1, w -> OUT[tile u0] ]; r reads OUT after the loop.
+    k0, k1 = _Op("k0", gid=(0,), counts=[4]), _Op("k1", gid=(0,), counts=[4])
+    w = _Op("w", gid=(0,), counts=[4], writes=["OUT"], advance={0: 64})
+    r = _Op("r", reads=["OUT"])
+    p = LoopProgram([k0, k1, w, r], input_names=())
+    assert p.span(p.loops_of(w)[0]) == (0, 2)
+    assert p.live_interval("OUT") == (0, 3)  # the narrower rule gave (2, 3)
+
+
+def test_a_whole_buffer_overwrite_each_trip_still_does_not_widen():
+    k0, k1 = _Op("k0", gid=(0,), counts=[4]), _Op("k1", gid=(0,), counts=[4])
+    w = _Op("w", gid=(0,), counts=[4], writes=["OUT"])  # index has no u0
+    r = _Op("r", reads=["OUT"])
+    p = LoopProgram([k0, k1, w, r], input_names=())
+    assert p.live_interval("OUT") == (2, 3)
+
+
+def test_an_inner_level_advance_widens_to_the_inner_loop_only():
+    a = _Op("a", gid=(0,), counts=[2])
+    k = _Op("k", gid=(0, 1), counts=[2, 3])
+    w = _Op("w", gid=(0, 1), counts=[2, 3], writes=["OUT"], advance={1: 64})
+    z = _Op("z", gid=(0,), counts=[2])
+    p = LoopProgram([a, k, w, z, _Op("r", reads=["OUT"])], input_names=())
+    inner = p.loops_of(w)[1]
+    assert p.span(inner) == (1, 2)
+    assert p.live_interval("OUT") == (1, 4)
+    assert p.span(p.loops_of(w)[0]) == (0, 3)  # the outer loop is wider
+
+
+def test_the_outermost_advancing_level_decides():
+    a = _Op("a", gid=(0,), counts=[2])
+    w = _Op("w", gid=(0, 1), counts=[2, 3], writes=["OUT"], advance={0: 128, 1: 64})
+    p = LoopProgram([_Op("pre"), a, w, _Op("r", reads=["OUT"])], input_names=())
+    assert p.live_interval("OUT") == (1, 3)
+
+
+def test_one_advancing_writer_decides_the_widening():
+    k = _Op("k", gid=(0,), counts=[4])
+    w1 = _Op("w1", gid=(0,), counts=[4], writes=["OUT"])  # whole-buffer overwrite
+    w2 = _Op("w2", gid=(0,), counts=[4], writes=["OUT"], advance={0: 64})
+    r = _Op("r", reads=["OUT"])
+    p = LoopProgram([k, w1, w2, r], input_names=())
+    assert p.live_interval("OUT") == (0, 3)
+    # Only the buffer that is the op's first write is widened.
+    k2 = _Op("k", gid=(0,), counts=[4])
+    w3 = _Op("w3", gid=(0,), counts=[4], writes=["A", "B"], advance={0: 64})
+    q = LoopProgram([k2, w3, _Op("r", reads=["A", "B"])], input_names=())
+    assert q.live_interval("A") == (0, 2) and q.live_interval("B") == (1, 2)

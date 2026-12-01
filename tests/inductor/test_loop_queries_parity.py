@@ -36,7 +36,7 @@ import pytest
 
 from torch_spyre._inductor import config
 from torch_spyre._inductor import passes as ts_passes
-from torch_spyre._inductor.loop_facts import counted_loop_path
+from torch_spyre._inductor.loop_facts import counted_loop_path, output_advance
 from torch_spyre._inductor.loop_node import LoopNode, OpsView
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import op_read_writes
@@ -108,6 +108,10 @@ def classified(program: LoopProgram, name: str) -> str | None:
       allocation for a pad target). It runs every trip where it is placed, so the
       model counts it in its loops; today's liveness treats it as outside them.
 
+    * ``"advancing-write"``: an op whose write advances per trip (``output_advance``
+      has a nonzero level) writes the buffer. The model keeps the buffer live over
+      that loop (earlier tiles survive); today's liveness does not.
+
     Stage A3 uses this to tell an expected difference from one it must classify."""
     for op in program.ops():
         placement = program.placement(op)
@@ -118,6 +122,12 @@ def classified(program: LoopProgram, name: str) -> str | None:
             continue
         if counted_loop_path(op) != tuple(loop.node.group_id for loop in placement):
             return "non-member-in-body"
+    # Checked after the non-member case, so a buffer with both is named by that.
+    for op in program.ops():
+        if any(a != 0 for a in output_advance(op)) and name in {
+            d.name for d in op_read_writes(op).writes
+        }:
+            return "advancing-write"
     return None
 
 
@@ -131,13 +141,15 @@ def difference_is_expected(
 
     * ``"non-member-in-body"``: the op runs every trip, so the model's interval
       covers today's (the loop widening can only add).
+    * ``"advancing-write"``: the tile-by-tile write widens, so the model's interval
+      covers today's.
 
     Anything else, including an unclassified difference, is not expected."""
     if model == legacy:
         return True
     if model is None or legacy is None:
         return False
-    if classification == "non-member-in-body":
+    if classification in ("non-member-in-body", "advancing-write"):
         return model[0] <= legacy[0] and model[1] >= legacy[1]
     return False
 
@@ -250,6 +262,8 @@ def test_difference_is_expected_accepts_only_the_predicted_direction():
     assert difference_is_expected("non-member-in-body", (0, 5), (1, 4))
     assert not difference_is_expected("non-member-in-body", (2, 4), (1, 4))
     assert not difference_is_expected("non-member-in-body", (1, 3), (1, 4))
+    assert difference_is_expected("advancing-write", (0, 5), (2, 5))
+    assert not difference_is_expected("advancing-write", (2, 4), (2, 5))
 
 
 def test_classified_names_a_non_member_op_in_a_body():
@@ -267,3 +281,11 @@ def test_classified_names_an_allocation_in_a_body_a_non_member():
     reader = _Op("r", gid=(0,), counts=[4], reads=["buf"])
     program = LoopProgram([_body(_Alloc("buf"), reader)])
     assert classified(program, "buf") == "non-member-in-body"
+
+
+def test_classified_names_an_advancing_write():
+    w = _Op("w", gid=(0,), counts=[4], writes=["OUT"], advance={0: 64})
+    whole = _Op("whole", gid=(0,), counts=[4], writes=["T"])
+    program = LoopProgram([w, whole, _Op("r", reads=["OUT"])], input_names=())
+    assert classified(program, "OUT") == "advancing-write"
+    assert classified(program, "T") is None

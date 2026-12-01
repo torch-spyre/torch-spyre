@@ -397,7 +397,7 @@ linear walk into a quadratic one.
 | `shared_loops(a, b)`, `same_iteration(a, b)` | the loops two ops both run in, and whether they run in the same iteration of all of them |
 | `span(loop)`, `loop_for(node)` | the slots a loop covers, and the loop of a `LoopNode` |
 | `slot(op)` | the op's position in program order |
-| `uses(buffer)`, `runtime_reads(buffer)`, `live_interval(buffer)` | the slots of the ops that touch a buffer, how many times it is read when run, and the slots it is live over |
+| `uses(buffer)`, `runtime_reads(buffer)`, `live_interval(buffer)` | the slots of the ops that touch a buffer, how many times it is read when run, and the slots it is live over (widened over a loop for a carry, a read of a value born outside, and a write that advances each trip) |
 
 Node build keeps Spyre extern kernels out of loop bodies (`runs_once_outside_loops`),
 so where an op is placed is how it runs.

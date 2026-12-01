@@ -52,9 +52,15 @@ from collections.abc import Iterable
 from typing import Any
 
 import sympy
+from torch._inductor.dependencies import MemoryDep
 from torch._inductor.ir import Operation
 
-from .loop_facts import in_built_node, pending_levels, runs_once_outside_loops
+from .loop_facts import (
+    in_built_node,
+    output_advance,
+    pending_levels,
+    runs_once_outside_loops,
+)
 from .loop_node import LoopNode, OpsView
 from .pass_utils import op_read_writes, trip_count_estimate
 
@@ -238,7 +244,7 @@ class LoopProgram:
             raise KeyError(node.get_name())
         return loop
 
-    # Buffer queries. The index is built lazily on the first one; The index
+    # Buffer queries. The index is built lazily on the first one. The index
     # belongs to this program; after an edit, build a new program (a stale one is not
     # detected).
 
@@ -258,26 +264,38 @@ class LoopProgram:
             return self._index
         inputs = self._known_inputs()
         index = _BufferIndex()
-        first: dict[str, tuple[int, Operation, bool]] = {}  # time, op, is a write
-        times: dict[str, set[int]] = {}
+        first: dict[str, tuple[int, Operation, bool]] = {}  # slot, op, is a write
+        slots: dict[str, set[int]] = {}
+        advancing: dict[str, list[Loop]] = {}
         for leaf in self._leaves:
             op = leaf.op
-            t = leaf.slot
+            slot = leaf.slot
             rw = op_read_writes(op)
             written = {d.name for d in rw.writes}
             read = {d.name for d in rw.reads}
             for name in written | read:
-                times.setdefault(name, set()).add(t)
+                slots.setdefault(name, set()).add(slot)
                 # The earliest leaf makes the buffer (the first one on a tie); one
                 # op that reads and writes it counts as a write.
                 cur = first.get(name)
-                if cur is None or t < cur[0]:
-                    first[name] = (t, op, name in written)
+                if cur is None or slot < cur[0]:
+                    first[name] = (slot, op, name in written)
+            if leaf.loops:
+                # A write that moves to the next tile each trip leaves the earlier
+                # tiles to survive the rest of the loop: the buffer is live over the
+                # outermost loop whose trips advance it. Only the first MemoryDep
+                # write is read by output_advance. A level past the end of ``loops``
+                # is a mismatch of membership and placement; skip it.
+                advance = output_advance(op)
+                k = next((i for i, a in enumerate(advance) if a != 0), None)
+                dep = next((d for d in rw.writes if isinstance(d, MemoryDep)), None)
+                if k is not None and k < len(leaf.loops) and dep is not None:
+                    advancing.setdefault(dep.name, []).append(leaf.loops[k])
             for name in read:
                 index.readers.setdefault(name, []).append(op)
         for name in inputs:
-            times.setdefault(name, set())
-        index.uses = {name: sorted(ts) for name, ts in times.items()}
+            slots.setdefault(name, set())
+        index.uses = {name: sorted(ts) for name, ts in slots.items()}
         # A carry crosses the back edge of its own loop: the node whose body holds
         # its update directly. A node also lists a carry when only the storage's
         # initial value is made directly in its body (an outer node around an inner
@@ -306,7 +324,7 @@ class LoopProgram:
             # A graph input is born outside every loop, whoever writes it later.
             born_in = wrote and name not in inputs
             birth = self._leaf(writer).loops if born_in else ()
-            widen = list(carried.get(name, ()))
+            widen = list(carried.get(name, ())) + advancing.get(name, [])
             for op in index.readers.get(name, ()):
                 for loop in self._leaf(op).loops:
                     if not any(loop is b for b in birth):
@@ -336,6 +354,11 @@ class LoopProgram:
 
         The uses' range, widened for a read to the span of the outermost loop that
         holds the read but not the buffer's birth (a value read again every trip
-        must survive the back edge), and for a carry to the span of its own loop, the
-        node whose body holds its update directly (the back edge it crosses)."""
+        must survive the back edge), for a carry to the span of its own loop, the
+        node whose body holds its update directly (the back edge it crosses), and for
+        a write that advances to the span of the outermost loop whose trips advance
+        it (each trip writes the next tile; the earlier tiles must survive the rest
+        of the loop). A write that overwrites the whole buffer every trip does not
+        widen. Only an op's first ``MemoryDep`` write is judged, as in
+        ``loop_facts.output_advance``."""
         return self._buffers().intervals.get(buffer)
