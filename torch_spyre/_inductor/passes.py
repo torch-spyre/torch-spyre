@@ -55,7 +55,7 @@ from .temp_passes import (
     mm_to_bmm_pass,
     strided_stick_slice_to_index_select,
 )
-from .wsr.coarse_tile import reject_nested_loops, validate_coarse_tile_groups
+from .wsr.coarse_tile import validate_coarse_tile_groups
 from .wsr.coarse_tile_span_overflow import span_overflow_groups
 from .wsr.for_each_tile_lowering import clear_marker_maps, splice_while_loops
 from . import config
@@ -90,26 +90,25 @@ from .work_division import (
 from .pass_utils import format_operations, finalize_work_division_for_scheduler
 from .scratchpad.allocator import (
     scratchpad_planning,
+    solve_decides_span_overflow_tiling,
     solve_decides_work_division,
 )
+from .scratchpad.coarse_tiling import apply_planner_tilings
 from .scratchpad.lx_relayout import anchor_lx_relayout_ownership
 from .fusion import sink_collective_waits, spyre_fuse_nodes
 from .scheduler import (
-    build_loop_scheduler_nodes,
     prepare_spyre_kernels,
 )
 from .constants import DEVICE_NAME
 from .deadcode_elimination import deadcode_elimination
 from .loop_carries import apply_loop_carries
 from .loop_checker import check_loops
-from .loop_facts import counted_loop_path
 from .loop_node import (
     OpsView,
     all_ops,
     build_pending_loop_nodes,
     expand,
     has_loop_nodes,
-    request_loop_nodes,
 )
 from . import loop_scheduler
 from .dedup_constants import dedup_and_promote_constants
@@ -123,7 +122,11 @@ from .dump_cost_model import dump_cost_model
 # ``from .cost_model_pass import LAST_REPORT`` would bind one thread's value forever.
 from . import cost_model_pass as cost_model_pass_module
 from .cost_model_pass import CostReport, cost_model_pass
-from .split_multi_ops import split_multi_ops, validate_ops
+from .split_multi_ops import split_multi_ops
+from .element_arrangement import (
+    insert_ea_shuffle,
+    validate_ops,
+)
 
 
 logger = get_inductor_logger("passes")
@@ -334,18 +337,11 @@ class CustomPreFusionPasses(_SpyreNodePassPipeline):
     The returned list of nodes must also be in topological order.
     """
 
-    # build_loop_scheduler_nodes runs unconditionally: it is a no-op when
-    # no ops carry loop_group_id attributes (i.e. no spyre_hint annotations).
-    # Running here (before Inductor's fusion pass) ensures CountedLoopSchedulerNodes
-    # are visible to SuperDSCScheduling.can_fuse_vertical/horizontal (which return
-    # False), so loop groups survive Inductor fusion intact.
+    # A counted loop reaches the scheduler already as one LoopSchedulerNode (a
+    # CountedLoopSchedulerNode), which SuperDSCScheduling.can_fuse_vertical/horizontal
+    # refuse to fuse, so loops survive Inductor's fusion intact.
     def __init__(self):
-        super().__init__(
-            [
-                propagate_mutation_layouts,
-                build_loop_scheduler_nodes,
-            ]
-        )
+        super().__init__([propagate_mutation_layouts])
 
 
 class CustomPostFusionPasses(_SpyreNodePassPipeline):
@@ -394,6 +390,7 @@ def _runs(*passes: Callable) -> Callable[[Callable], Callable]:
     span_overflow_groups,
     validate_coarse_tile_groups,
     tile_groups,
+    apply_planner_tilings,
 )
 def _maybe_coarse_tile_span_overflow(graph: GraphLowering) -> None:
     """Span-overflow coarse tiling only.  Runs POST-stickification.
@@ -406,39 +403,16 @@ def _maybe_coarse_tile_span_overflow(graph: GraphLowering) -> None:
     committed every op's device layout by this point, so a read-copy here
     would only produce an HBM-to-HBM copy with no layout-reconciliation
     benefit.
+
+    Under CP-SAT (``solve_decides_span_overflow_tiling``) the pass does nothing:
+    the LX planning allocator runs the planner instead, before the solve
+    (``CoOptimizingAllocator._plan_span_overflow``), so that the solve picks the
+    tilings.
     """
-    if config.ignore_span_overflow_hints:
+    if config.ignore_span_overflow_hints or solve_decides_span_overflow_tiling(graph):
         return
     groups, dim_hint_assignments = span_overflow_groups(graph)
-    if not groups:
-        return
-    # span_overflow_groups is a pure planning step: it decides each op's
-    # dim_hints but does not set them.  Apply them now, before
-    # validate_coarse_tile_groups/tile_groups run, since dim_hints is an input
-    # those consume (the plan's hint lookups), not something they produce.
-    for op, dim_hints in dim_hint_assignments:
-        op.dim_hints = dim_hints  # type: ignore[attr-defined]
-    # Compute offset to avoid loop_group_id collision with any groups already
-    # stamped by splice_while_loops (for_each_tile).
-    # E.g. if those used groups 0 and 1, span-overflow groups start at 2.
-    used_ids = [
-        counted_loop_path(op, include_extern=True)[0]
-        for op in graph.operations
-        if counted_loop_path(op, include_extern=True)
-    ]
-    group_idx_offset = max(used_ids, default=-1) + 1
-    op_order = {id(op): idx for idx, op in enumerate(graph.operations)}
-    groups.sort(key=lambda group: op_order.get(id(group[0][0]), len(op_order)))
-    validate_coarse_tile_groups(groups)
-    reject_nested_loops(groups, "span-overflow coarse tiling")
-    request_loop_nodes(
-        graph,
-        tile_groups(
-            graph,
-            groups=groups,
-            group_idx_offset=group_idx_offset,
-        ),
-    )
+    apply_planner_tilings(graph, groups, dim_hint_assignments)
 
 
 @_runs(cost_model_matmul_division, work_distribution)
@@ -463,6 +437,16 @@ def _maybe_scratchpad_planning(graph: GraphLowering) -> None:
     # scratchpad_planning -> select_allocator; no allocator wiring here.
     plans = anchor_lx_relayout_ownership(graph)
     scratchpad_planning(graph, lx_relayout_plans=plans)
+
+
+def _log_after_pass(graph: GraphLowering, pass_name: str) -> None:
+    """The per-pass IR dump (``SPYRE_LOG_PASSES``), of the real nested list.
+
+    Called once the pass has returned and ``graph.operations`` is the real list
+    again, so a ``LoopNode`` prints its body indented under it.
+    """
+    if logger.isEnabledFor(logging.DEBUG) and _should_log_pass(pass_name):
+        logger.debug("AFTER %s\n%s", pass_name, format_operations(graph.operations))
 
 
 @contextlib.contextmanager
@@ -505,17 +489,11 @@ def _hand_off_loop_nodes(graph: GraphLowering) -> None:
 
     On any other release a graph that holds a ``LoopNode`` is refused here,
     with ``Unsupported`` naming the release: flattening it would compile the
-    loop through the old path without saying that the release is
-    unsupported (decided policy: fail loudly outside the supported set). A
-    graph with no loop is unaffected on every release.
-
-    ``loop_scheduler.SCHEDULE_LOOP_NODES`` off (the equivalence test only)
-    expands the nodes as before, whatever the release.
+    loop without saying that the release is unsupported (decided policy: fail
+    loudly outside the supported set). A graph with no loop is unaffected on
+    every release.
     """
     if not has_loop_nodes(graph.operations):
-        return
-    if not loop_scheduler.SCHEDULE_LOOP_NODES:
-        expand(graph)
         return
     if not loop_scheduler.loop_scheduler_supported():
         expand(graph)
@@ -618,18 +596,19 @@ class CustomPreSchedulingPasses:
             reorder_nonstick_dims,
             finalize_layouts,
             # insert_restickify's advance-transfer logic (see its own
-            # docstring) branches on whether old_name already has
-            # `loop_member` stamped, to decide whether the per-trip advance
-            # belongs on the restickify stage or stays on the consumer.
-            # splice_while_loops runs first in this list and stamps every
-            # for_each_tile level's LoopMember in one deferred final
-            # phase, so by the time insert_restickify runs, every tiled
-            # stage's loop_member is already in place. If this pass ever
-            # moved ahead of splice_while_loops' stamping, that check would
-            # silently take the "not yet tiled" branch and emit an empty
-            # loop_member for a stage that is actually tiled -- a
-            # wrong-answer, not a crash.
+            # docstring) branches on whether old_name is already in a loop
+            # (`is_looped`), to decide whether the per-trip advance belongs
+            # on the restickify stage or stays on the consumer.
+            # splice_while_loops runs first in this list and the pass loop
+            # builds its loops' nodes once it returns, so by the time
+            # insert_restickify runs, every tiled stage is in its loop. If
+            # this pass ever moved ahead of splice_while_loops, that check
+            # would silently take the "not yet tiled" branch and leave a
+            # stage that is actually tiled out of its loop -- a wrong
+            # answer, not a crash.
             insert_restickify,
+            # Insert shuffle nodes to apply or restore element arrangement.
+            insert_ea_shuffle,
             validate_no_restickify_on_mutation_targets,
             enforce_indirect_access_layout,
             reorder_nonstick_dims_mutation,
@@ -641,7 +620,8 @@ class CustomPreSchedulingPasses:
             #
             # Working Set Reduction (device-layout-aware, post-stickification)
             # These passes require FixedTiledLayout.device_layout (device_size,
-            # stride_map, elems_per_stick) for physical span arithmetic.
+            # stride_map, elems_per_stick) for physical span arithmetic. Under
+            # CP-SAT the planner runs in LX planning instead (see the pass).
             _maybe_coarse_tile_span_overflow,
             #
             # Core Division
@@ -755,6 +735,9 @@ class CustomPreSchedulingPasses:
             # Loops a pass lowered (span-overflow tiling) become nodes here, once
             # the view is back and the pass has stopped iterating the list.
             build_pending_loop_nodes(graph)
+            # The nested list, so a loop's body prints indented under its node.
+            # Before the checker, so a violation still comes with the dump.
+            _log_after_pass(graph, pass_name)
             # After the view is put back: the checker reads the real tree, and a
             # violation then names the pass that left it.
             check_loops(graph, where=pass_name)
@@ -795,12 +778,6 @@ class CustomPreSchedulingPasses:
                 "elapsed %5dms  %s",
                 elapsed_ms,
                 pass_name,
-            )
-        if logger.isEnabledFor(logging.DEBUG) and _should_log_pass(pass_name):
-            logger.debug(
-                "AFTER %s\n%s",
-                pass_name,
-                format_operations(list(all_ops(graph.operations))),
             )
 
     def uuid(self) -> Any | None:
