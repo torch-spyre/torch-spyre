@@ -21,6 +21,7 @@
 #include <ATen/detail/PrivateUse1HooksInterface.h>
 #include <ATen/native/Resize.h>
 #include <ATen/ops/as_strided_cpu_dispatch.h>
+#include <ATen/ops/as_strided_native.h>
 #include <c10/core/MemoryFormat.h>
 #include <c10/core/TensorOptions.h>
 #include <c10/util/ArrayRef.h>
@@ -30,9 +31,82 @@
 
 #include <vector>
 
+#include "spyre_mem.h"
 #include "spyre_tensor_impl.h"
 
 namespace spyre {
+
+// Whether a view of sharded storage is a box view (see sharded_box_start).
+// Symbolic sizes, strides or offsets are never a box: sharded tensors are
+// static-shape only.
+template <typename SizeVec, typename StrideVec>
+static bool is_sharded_box(const at::Tensor& self, const SizeVec& sizes,
+                           const StrideVec& strides,
+                           const c10::SymInt& storage_offset) {
+  std::vector<int64_t> int_sizes, int_strides;
+  for (const auto& s : sizes) {
+    auto v = c10::SymInt(s).maybe_as_int();
+    if (!v) return false;
+    int_sizes.push_back(*v);
+  }
+  for (const auto& s : strides) {
+    auto v = c10::SymInt(s).maybe_as_int();
+    if (!v) return false;
+    int_strides.push_back(*v);
+  }
+  auto offset = storage_offset.maybe_as_int();
+  return offset.has_value() &&
+         sharded_box_start(self, int_sizes, int_strides, *offset).has_value();
+}
+
+// A view over sharded storage must keep a mapping from its elements onto the
+// shards. The storage's DataPtr context carries the sharding record of the
+// base tensor, and the sharded copy path maps view elements onto shards
+// through that record. Two kinds of view keep it:
+// - identity views (alias, detach, as_strided of the tensor itself);
+// - box views: a block of the base in the same dimension order (the base's
+//   rank, unit steps, the base's strides), such as x[8:16] or x[:, 64:128].
+//   See sharded_box_start. Only copies to the CPU accept a box view so far;
+//   kernels, fills and the other consumers still reject it.
+// Any other view (a transpose, a strided slice, a flattened slice, a
+// broadcast) is rejected here, before it can reach a consumer.
+//
+// Templated over both int64_t and SymInt element types so the symbolic
+// alias path is guarded too; the identity comparisons stay symbolic and are
+// guarded by expect_true, and only concrete views are checked for a box.
+//
+// In-place as_strided_ passes allow_box = false: it rewrites the tensor
+// itself, so a sharded tensor must keep its whole shape.
+template <typename SizeVec, typename StrideVec>
+static void check_sharded_view(const at::Tensor& self, const SizeVec& sizes,
+                               const StrideVec& strides,
+                               const c10::SymInt& storage_offset,
+                               bool allow_box = true) {
+  if (!spyre_is_sharded(self)) return;
+  if (allow_box && is_sharded_box(self, sizes, strides, storage_offset)) {
+    return;
+  }
+  // Rank mismatch must fail before the comparison loop: SymBool's operator&
+  // does not short-circuit, so folding the rank check into the chain below
+  // would let a rank-increasing view (e.g. unsqueeze) index past the base
+  // tensor's sizes/strides, and SymIntArrayRef::operator[] is unchecked in
+  // release builds.
+  const bool same_rank = static_cast<int64_t>(sizes.size()) == self.dim() &&
+                         static_cast<int64_t>(strides.size()) == self.dim();
+  c10::SymBool identity = storage_offset == self.sym_storage_offset();
+  if (same_rank) {
+    for (const auto i : c10::irange(self.dim())) {
+      identity = identity & (c10::SymInt(sizes[i]) == self.sym_sizes()[i]) &
+                 (c10::SymInt(strides[i]) == self.sym_strides()[i]);
+    }
+  }
+  TORCH_CHECK(same_rank && identity.expect_true(__FILE__, __LINE__),
+              "views of sharded Spyre tensors are not supported: only views "
+              "that reproduce the base tensor exactly, or a block of it in "
+              "the same dimension order (unit-step slices such as x[8:16] or "
+              "x[:, 64:128]), keep the element-to-shard mapping. Copy the "
+              "tensor to the CPU and take the view there instead.");
+}
 
 //
 // templated for ArrayRef<int64_t> and SmallVector<int64_t> use cases
@@ -44,6 +118,7 @@ static at::Tensor spyre_alias_with_sizes_and_strides(const at::Tensor& self,
   // caller should make sure that sizes and strides are valid for self
   // (storage is sufficient, strides are non-negative, strides and sizes array
   // size is the same)
+  check_sharded_view(self, sizes, strides, self.storage_offset());
   auto orig_impl = static_cast<SpyreTensorImpl*>(self.unsafeGetTensorImpl());
   SpyreTensorLayout stl = orig_impl->spyre_layout;
   at::Tensor self_;
@@ -57,6 +132,11 @@ static at::Tensor spyre_alias_with_sizes_and_strides(const at::Tensor& self,
   spyre_tensor_impl_->spyre_layout = stl;
   spyre_tensor_impl_->dma_sizes = orig_impl->dma_sizes;
   spyre_tensor_impl_->dma_strides = orig_impl->dma_strides;
+  // Same as shallow_copy_and_detach_core. A view that changed the geometry
+  // carries the map too; has_intact_reservation() is what then rejects it:
+  // get_reserved_dims() returns nullopt and resize_ raises (spyre_resize_
+  // checks the raw map first, then has_intact_reservation()).
+  spyre_tensor_impl_->reserved_dims = orig_impl->reserved_dims;
   return self_;
 }
 
@@ -70,6 +150,7 @@ static at::Tensor spyre_alias_with_sizes_and_strides(
   // caller should make sure that sizes and strides are valid for self
   // (storage is sufficient, strides are non-negative, strides and sizes array
   // size is the same)
+  check_sharded_view(self, sizes, strides, self.sym_storage_offset());
   auto orig_impl = static_cast<SpyreTensorImpl*>(self.unsafeGetTensorImpl());
   SpyreTensorLayout stl = orig_impl->spyre_layout;
   at::Tensor self_;
@@ -83,6 +164,7 @@ static at::Tensor spyre_alias_with_sizes_and_strides(
   spyre_tensor_impl_->spyre_layout = stl;
   spyre_tensor_impl_->dma_sizes = orig_impl->dma_sizes;
   spyre_tensor_impl_->dma_strides = orig_impl->dma_strides;
+  spyre_tensor_impl_->reserved_dims = orig_impl->reserved_dims;
   return self_;
 }
 
@@ -121,12 +203,25 @@ at::Tensor spyre_as_strided(const at::Tensor& self, c10::IntArrayRef size,
   return as_strided_with_layout(self, size, stride, storage_offset_, stl);
 }
 
+// In-place as_strided_ changes tensor metadata without going through the
+// view constructors, so it needs its own guard; the copy path additionally
+// validates the tensor against the recorded allocation shape.
+const at::Tensor& spyre_as_strided_(
+    const at::Tensor& self, c10::SymIntArrayRef size,
+    c10::SymIntArrayRef stride, std::optional<c10::SymInt> storage_offset_) {
+  check_sharded_view(self, size, stride,
+                     storage_offset_.value_or(self.sym_storage_offset()),
+                     /*allow_box=*/false);
+  return at::native::as_strided__symint(self, size, stride, storage_offset_);
+}
+
 at::Tensor as_strided_with_layout(const at::Tensor& self, c10::IntArrayRef size,
                                   c10::IntArrayRef stride,
                                   std::optional<int64_t> storage_offset_,
                                   SpyreTensorLayout device_layout) {
   auto orig_impl = static_cast<SpyreTensorImpl*>(self.unsafeGetTensorImpl());
   auto storage_offset = storage_offset_.value_or(self.storage_offset());
+  check_sharded_view(self, size, stride, storage_offset);
   auto result = at::detail::make_tensor<SpyreTensorImpl>(
       c10::TensorImpl::VIEW, c10::Storage(self.storage()), self.key_set(),
       self.dtype());
@@ -136,6 +231,10 @@ at::Tensor as_strided_with_layout(const at::Tensor& self, c10::IntArrayRef size,
   if (device_layout == orig_impl->spyre_layout) {
     spyre_impl->dma_sizes = orig_impl->dma_sizes;
     spyre_impl->dma_strides = orig_impl->dma_strides;
+    // Only here: dma_sizes/dma_strides still describe the original allocation,
+    // so has_intact_reservation() stays meaningful. In the else branch they
+    // are reset to this view's own shape and the check would pass trivially.
+    spyre_impl->reserved_dims = orig_impl->reserved_dims;
   } else {
     spyre_impl->dma_sizes = size.vec();
     spyre_impl->dma_strides = stride.vec();
@@ -175,6 +274,8 @@ at::Tensor reinterpret_tensor_with_layout(const at::Tensor& self,
   }
   auto orig_impl = static_cast<SpyreTensorImpl*>(self.unsafeGetTensorImpl());
   SpyreTensorLayout orig_stl = orig_impl->spyre_layout;
+  check_sharded_view(self, size, stride,
+                     self.sym_storage_offset() + offset_increment);
   at::Tensor self_ = at::detail::make_tensor<SpyreTensorImpl>(
       c10::Storage(self.storage()), self.key_set(), self.dtype());
   auto* spyre_tensor_impl_ =
@@ -186,6 +287,9 @@ at::Tensor reinterpret_tensor_with_layout(const at::Tensor& self,
   if (stl == orig_stl) {
     spyre_tensor_impl_->dma_sizes = orig_impl->dma_sizes;
     spyre_tensor_impl_->dma_strides = orig_impl->dma_strides;
+    // As in as_strided_with_layout: only here do dma_sizes/dma_strides still
+    // describe the original allocation, so the intact check stays meaningful.
+    spyre_tensor_impl_->reserved_dims = orig_impl->reserved_dims;
   } else {
     spyre_tensor_impl_->dma_sizes = size.vec();
     spyre_tensor_impl_->dma_strides = stride.vec();
@@ -225,6 +329,7 @@ at::Tensor spyre_unfold(const at::Tensor& self, int64_t dimension, int64_t size,
   new_strides.push_back(original_stride);
 
   auto orig_impl = static_cast<SpyreTensorImpl*>(self.unsafeGetTensorImpl());
+  check_sharded_view(self, new_sizes, new_strides, self.storage_offset());
   at::Tensor result = at::detail::make_tensor<SpyreTensorImpl>(
       c10::TensorImpl::VIEW, c10::Storage(self.storage()), self.key_set(),
       self.dtype());
@@ -246,6 +351,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("_reshape_alias", TORCH_FN(spyre_reshape_alias));
   m.impl("alias", TORCH_FN(spyre_alias));
   m.impl("as_strided", TORCH_FN(spyre_as_strided));
+  m.impl("as_strided_", TORCH_FN(spyre_as_strided_));
   m.impl("unfold", TORCH_FN(spyre_unfold));
 }
 

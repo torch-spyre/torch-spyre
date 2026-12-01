@@ -31,6 +31,7 @@ from torch_spyre._C import (
     SpyreTensorLayout,
     reinterpret_tensor_with_layout,
 )
+from torch_spyre.constants import DEVICE_NAME
 
 import unittest
 from typing import Any, TYPE_CHECKING
@@ -39,7 +40,17 @@ if TYPE_CHECKING:
     from torch_spyre._inductor.work_division import OpSplitSpace
     from torch_spyre._inductor.wsr.enumerate_tilings import TilingSpace
 
-DEVICE = torch.device("spyre")
+# A string, not ``torch.device("spyre")``: that call fails until the backend has
+# registered the device, and conftests import this module in the xdist
+# controller, which runs with autoload off (#6672).
+DEVICE = DEVICE_NAME
+
+try:
+    from ortools.sat.python import cp_model as _cp_model  # noqa: F401
+
+    HAS_ORTOOLS = True
+except ImportError:
+    HAS_ORTOOLS = False
 
 
 def _make_generator(*args) -> torch.Generator:
@@ -88,6 +99,23 @@ def cached_randn(
     gen = _make_generator(shape, differentiation, abs, dtype, scale)
     out = torch.randn(shape, dtype=dtype, generator=gen) * scale
     return out if not abs else torch.abs(out)
+
+
+@functools.lru_cache(maxsize=None)
+def cached_randint(
+    shape,
+    differentiation=None,
+    low=0,
+    high=512,
+    dtype=torch.int32,
+):
+    """Return a cached integer tensor with the given shape and dtype.
+
+    Uses a stable seed derived from the arguments so results are identical
+    across processes regardless of PYTHONHASHSEED.
+    """
+    gen = _make_generator(shape, differentiation, low, high, dtype)
+    return torch.randint(low, high, shape, dtype=dtype, generator=gen)
 
 
 @functools.lru_cache(maxsize=None)
@@ -461,6 +489,13 @@ def make_param_dict(cases, rand_type="randn"):
     }
 
 
+def _safe_test_name(name: str) -> str:
+    # PyTorch >= 2.14 rejects generated test names containing "." (pytorch#192648),
+    # since unittest.TestLoader.loadTestsFromName splits on it. Param keys built
+    # from floats (e.g. "alpha_0.5") are spelled with "p" instead ("alpha_0p5").
+    return name.replace(".", "p")
+
+
 # ParameterizedTestMeta injects parameterized test methods
 # based on PARAMS of the subclass.
 # The metaclass looks through the keys in the PARAMS dict,
@@ -509,6 +544,8 @@ def make_param_dict(cases, rand_type="randn"):
 # - If parameterization is not needed for a concrete test case,
 #   simply implement it in TestOps without adding an item
 #   to PARAMS. It will be executed by unittests.
+# - Any "." in a materialized name is replaced with "p"
+#   (e.g. "alpha_0.5" -> "alpha_0p5"); see _safe_test_name.
 def _generated_names(cases):
     """The case names one PARAMS item can be addressed by: ``case`` or ``op_case``."""
     ops = cases.get("ops_dict") or {}
@@ -648,7 +685,9 @@ class ParameterizedTestMeta(type):
                                 )
                             return test
 
-                        test_name = f"{test_name_prefix}_{op_name}_{test_case}"
+                        test_name = _safe_test_name(
+                            f"{test_name_prefix}_{op_name}_{test_case}"
+                        )
                         assert test_name not in namespace, (
                             f"Test name conflict: {test_name}"
                         )
@@ -725,7 +764,7 @@ class ParameterizedTestMeta(type):
                             )
                         return test
 
-                    test_name = f"{test_name_prefix}_{test_case}"
+                    test_name = _safe_test_name(f"{test_name_prefix}_{test_case}")
                     assert test_name not in namespace, (
                         f"Test name conflict: {test_name}"
                     )
@@ -806,7 +845,7 @@ def _compile_and_run(
     if compile:
         comp_func = torch.compile(fn, backend=backend)
 
-        if source_check is not None and device == "spyre":
+        if source_check is not None and device.type == "spyre":
             result, source_codes = run_and_get_code(
                 comp_func, *device_args, **device_kwargs
             )
@@ -1050,8 +1089,8 @@ def capture_backend_output_dirs():
     output_dirs = []
     get_output_dir = async_compile_module.get_output_dir
 
-    def capture(kernel_name):
-        output_dir = get_output_dir(kernel_name)
+    def capture(kernel_name, sdsc_bundle_dir_prefix=None):
+        output_dir = get_output_dir(kernel_name, sdsc_bundle_dir_prefix)
         output_dirs.append(Path(output_dir))
         return output_dir
 
@@ -1266,3 +1305,26 @@ class patch_tiling_helper:
 
     def __exit__(self, *exc_info: Any) -> None:
         self.stop()
+
+
+def loop_member_view(op):
+    """The loop facts of ``op`` as a ``LoopMember``, read from the nodes around it
+    (``enclosing_loops``), or ``None`` for an op in no loop.
+
+    The lowering's ``op.loop_member`` is spent when the nodes are built (stage
+    9.4.3), so a test that inspects an op after the pipeline asks the nodes."""
+    from torch_spyre._inductor.loop_facts import enclosing_loops, strict_loop_vars
+    from torch_spyre._inductor.loop_node import LoopMember
+
+    levels = enclosing_loops(op)
+    if not levels:
+        return None
+    return LoopMember(
+        loop_group_id=levels[-1].group_path,
+        loop_count=[level.trip_count for level in levels],
+        loop_tiled_dims=[list(level.tiled_dims) for level in levels],
+        loop_tiled_reduction_dims=[
+            list(level.tiled_reduction_dims) for level in levels
+        ],
+        strict_loop_vars=strict_loop_vars(op),
+    )
