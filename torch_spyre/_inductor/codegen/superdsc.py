@@ -1458,6 +1458,101 @@ def _check_qfp8wt_offset(arg: TensorArg, reject_column_offset: bool) -> None:
         )
 
 
+def _qfp8wt_k_sticks(rows: int, what: str) -> int:
+    """K rows of a QFP8WT layout as sticks: a [2, 64] stick holds 2 rows.
+
+    Shared by the slice start (#6212) and the loop step (#6741). An odd row
+    count starts inside a stick and is refused.
+    """
+    if rows % _QFP8WT_ROWS_PER_STICK:
+        raise Unsupported(
+            f"{what} of {rows} rows into a QFP8WT weight; it must be a multiple "
+            f"of {_QFP8WT_ROWS_PER_STICK} rows"
+        )
+    return rows // _QFP8WT_ROWS_PER_STICK
+
+
+def _check_qfp8wt_loop_layout(arg: TensorArg) -> None:
+    """Refuse a loop step whose QFP8WT address is not modelled.
+
+    Refused: K not directly outside the stick, and any dim of extent > 1
+    outside [N/128, K, 128] (a batched weight's matrices interleave inside each
+    64-column strip, which device_size does not record, #5761). Not refused: a
+    batch dim in the N/128 slot, which looks like a column group here.
+    stride_map is not used: a p.t() weight's host strides would look batched.
+    """
+    sizes = [int(s) for s in arg.device_size]
+    k_coord = arg.device_coordinates[-2] if len(sizes) >= 3 else None
+    if (
+        k_coord is None
+        or isinstance(k_coord, IndirectAccess)
+        or sizes[-2] <= 1
+        or len(k_coord.free_symbols) != 1
+    ):
+        raise Unsupported(
+            "a loop step over a QFP8WT weight whose K dim is not the device dim "
+            f"directly outside the stick (device_size {sizes})"
+        )
+    if any(size > 1 for size in sizes[:-3]):
+        raise Unsupported(
+            "a loop step over a batched QFP8WT weight; its matrices interleave "
+            f"inside each 64-column strip (device_size {sizes}, see #5761)"
+        )
+
+
+def _qfp8wt_tile_advance(arg: TensorArg, op_spec: OpSpec) -> Expr | None:
+    """arg's per-trip advance with the K part halved (#6741).
+
+    The layout counts one stick per K row but a stick holds two, so a K step is
+    halved; 128-column group steps are already right. Loops that run once are
+    left as they are. Refused: a step inside a 128-column group, past the last
+    group, or of groups and rows at once.
+    """
+    expr = arg.device_tile_advance_expr
+    if expr is None:
+        return None
+    symbols = sorted(expr.free_symbols, key=str)
+    moving = [
+        sym
+        for sym in symbols
+        if op_spec.tiled_symbol_trip_counts.get(sym) != 1
+        and coeff_through_floor(expr, sym)
+    ]
+    if not moving:
+        return expr
+    _check_qfp8wt_loop_layout(arg)
+    sizes = [int(s) for s in arg.device_size]
+    stick, k_extent = sizes[-1], sizes[-2]
+    groups = math.prod(sizes[:-2])
+    result = expr.subs({sym: 0 for sym in symbols})
+    for sym in symbols:
+        coeff = int(coeff_through_floor(expr, sym))
+        if sym not in moving:
+            result += coeff * sym
+            continue
+        column_step = coeff % stick
+        k_rows = coeff // stick % k_extent
+        group_step = coeff // (stick * k_extent)
+        if column_step:
+            raise Unsupported(
+                f"a loop step of {column_step} columns inside a 128-column group "
+                "of a QFP8WT weight; step whole 128-column groups"
+            )
+        if group_step >= groups:
+            raise Unsupported(
+                f"a loop step of {group_step} 128-column groups over a QFP8WT "
+                f"weight of {groups} groups"
+            )
+        if group_step and k_rows:
+            raise Unsupported(
+                f"a loop step of {group_step} 128-column groups and {k_rows} rows "
+                "at once over a QFP8WT weight; step one of them per loop"
+            )
+        k_sticks = _qfp8wt_k_sticks(k_rows, "a loop step")
+        result += (group_step * k_extent + k_sticks) * stick * sym
+    return result
+
+
 def _create_sdsc_tensors(
     op_spec: OpSpec,
     symbol_mapping: dict,
@@ -1529,6 +1624,11 @@ def _create_sdsc_tensors(
         is_qfp8wt_2d_stick = _is_qfp8wt_2d_stick(arg, op_spec)
         if is_qfp8wt_2d_stick:
             _check_qfp8wt_offset(arg, op_spec.op != IDENTITY_OP)
+        tile_advance = (
+            _qfp8wt_tile_advance(arg, op_spec)
+            if is_qfp8wt_2d_stick
+            else arg.device_tile_advance_expr
+        )
         # Step 1: Determine dimension order and stick dimension.
         # Index tensors use their pre-computed layout (their coords have no IndirectAccess).
         if has_indirect_access and i in index_tensor_layouts:
@@ -1870,7 +1970,7 @@ def _create_sdsc_tensors(
                 coord_without_offset = dim_coord.as_coeff_Add()[1]
                 n_coords = len(arg.device_coordinates)
                 if is_qfp8wt_2d_stick and coord_idx % n_coords == n_coords - 2:
-                    dim_offset //= _QFP8WT_ROWS_PER_STICK
+                    dim_offset = _qfp8wt_k_sticks(dim_offset, "a slice start")
                 offsets[dim] = dim_offset * dim_device_stride
                 # conv2d addresses the difference between device and iteration space sizes
                 # through the window/padding machinery in _conv2d_sdsc_fields, which already
@@ -2102,7 +2202,7 @@ def _create_sdsc_tensors(
             arg_index=arg.arg_index,
             is_index_tensor=is_idx_tensor,
             related_value_tensor_idx=related_val_idx,
-            device_tile_advance_expr=arg.device_tile_advance_expr,
+            device_tile_advance_expr=tile_advance,
             element_arrangement=arg.element_arrangement,
             non_unified_shard_bytes=arg.non_unified_shard_bytes,
             non_unified_offset_bytes=arg.non_unified_offset_bytes,
