@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import itertools
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from dataclasses import dataclass
 
@@ -42,6 +42,7 @@ from ..pass_utils import (
 )
 from ..work_division import MAX_SPAN_BYTES
 from .coarse_tile import _loop_var_hinted_ranges, _stick_host_dim
+from .loop_tiling_common import _non_stick_host_dims
 from .tile import compute_tile_stride
 
 
@@ -215,6 +216,7 @@ def _post_tile_layout_for_splits(
     split_by_host_dim: dict[int, int],
     op_name: str,
     stick_host_dim: int | None,
+    non_stick_host_dims: Mapping[int, int] | None = None,
 ) -> FixedTiledLayout:
     """Build the actual per-tile Spyre layout for one or more host splits.
 
@@ -269,6 +271,7 @@ def _post_tile_layout_for_splits(
             stick_host_dim=stick_host_dim,
             old_host_stride=[int(s) for s in original_layout.stride],
             new_host_stride=[int(s) for s in new_stride],
+            non_stick_host_dims=non_stick_host_dims,
         )
     except RuntimeError as exc:
         raise Unsupported(
@@ -352,7 +355,11 @@ def _post_tile_stick_alignment_error(
 
 
 def _post_tile_resize_error(
-    op: ComputedBuffer, host_dim: int, split_count: int, stick_host_dim: int | None
+    op: ComputedBuffer,
+    host_dim: int,
+    split_count: int,
+    stick_host_dim: int | None,
+    non_stick_host_dims: Mapping[int, int] | None = None,
 ) -> str | None:
     """Why the apply could not lay out ``op``'s tile for ``host_dim`` split
     ``split_count`` ways, or ``None``. Makes ``_divide_ranges``'s
@@ -383,6 +390,7 @@ def _post_tile_resize_error(
             stick_host_dim=stick_host_dim,
             old_host_stride=full_stride,
             new_host_stride=[int(s) for s in tile_stride],
+            non_stick_host_dims=non_stick_host_dims,
         )
     except RuntimeError as exc:
         return str(exc)
@@ -1695,6 +1703,11 @@ def _split_candidates_for_host_dim(
         if isinstance(op.layout, FixedTiledLayout)
         else None
     )
+    non_stick_host_dims = (
+        _non_stick_host_dims(op, op.layout.device_layout)
+        if isinstance(op.layout, FixedTiledLayout)
+        else None
+    )
     legal_candidates = [
         split
         for split in candidates
@@ -1712,7 +1725,10 @@ def _split_candidates_for_host_dim(
             and split <= _MAX_AUTO_TILE_SPLIT_COUNT
             and _post_tile_stick_alignment_error(op.layout, host_dim, split) is None
             and _input_stick_alignment_error(op, host_dim, split) is None
-            and _post_tile_resize_error(op, host_dim, split, stick_host_dim) is None
+            and _post_tile_resize_error(
+                op, host_dim, split, stick_host_dim, non_stick_host_dims
+            )
+            is None
         )
     ]
     capped_candidates = _cap_split_candidates(legal_candidates, required_count)
@@ -1849,6 +1865,7 @@ def _remaining_span_candidates_after_tile(
         split_by_host_dim,
         op.get_name(),
         _stick_host_dim(op, op.layout.device_layout),
+        _non_stick_host_dims(op, op.layout.device_layout),
     )
     remaining = _output_span_candidates_from_op(
         op,
