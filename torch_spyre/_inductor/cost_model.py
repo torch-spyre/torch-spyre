@@ -1119,7 +1119,8 @@ def coarse_underfill_eff(
     p = params or CostParams()
     if _is_sym(cols):
         return 1.0  # a dynamic-shape width, not a solver variable: no derate
-    if rpc == 0.0 or cols <= 0:
+    # rpc == 0 is the exact "untiled" sentinel, never a computed value.
+    if rpc == 0.0 or cols <= 0:  # NOSONAR
         return 1.0
     raw = (rpc / p.coarse_underfill_rfull) ** p.coarse_underfill_exp * (
         cols / p.coarse_underfill_col_ref
@@ -1165,7 +1166,8 @@ def coarse_underfill_eff_matmul(rpc: float, params: CostParams | None = None) ->
     one scores worse there. ``rpc<=0`` (untiled/unknown) -> 1.0.
     """
     p = params or CostParams()
-    if rpc == 0.0:
+    # rpc == 0 is the exact "untiled" sentinel, never a computed value.
+    if rpc == 0.0:  # NOSONAR
         return 1.0
     h0, ceil_ = p.coarse_underfill_h0_matmul, p.coarse_underfill_cap_matmul
     r_full, exp = p.coarse_underfill_rfull_matmul, p.coarse_underfill_exp_matmul

@@ -4056,7 +4056,7 @@ def propagate_spyre_tensor_layouts(
             # their inputs keep their layouts.  Out-of-place collectives own
             # their output buffer.
             if isinstance(op.layout, NoneLayout):
-                pass
+                pass  # in-place: inputs keep their layouts (see above)
             elif isinstance(op, BroadcastKernel):
                 # Same shape as the input; broadcast_run allocates it alike.
                 input_buf = V.graph.get_buffer(op.inputs[0].get_name())

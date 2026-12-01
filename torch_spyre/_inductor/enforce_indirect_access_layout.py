@@ -456,4 +456,3 @@ def enforce_indirect_access_layout(graph: GraphLowering) -> None:
             if op is not original_op:
                 requirement = _get_indirect_access_dim_order_requirements(op)
                 assert requirement is not None
-                dep_names = requirement[0]
