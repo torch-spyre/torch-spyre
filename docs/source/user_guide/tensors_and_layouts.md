@@ -728,7 +728,7 @@ The count must be:
 - a float32 tensor on the same device as the operands, and not one of the
   operands the loop tiles;
 - one 128-byte stick per row (32 float32 values, the count in the first), in
-  standard element order;
+  standard element order and the default device layout for its shape;
 - written by a Spyre op in the same compiled kernel as the loop. A count passed
   in straight from the host is not supported yet; compute it with one device op,
   for example `active_count=cnt.abs()`.
@@ -743,6 +743,12 @@ naming the count.
 The count's value is only read at run time, so it is not checked: keeping it a
 whole number is the producer's job. A fractional value rounds up, so 2.5 runs
 three trips.
+
+Runnable examples, run by hand on a card (pytest does not run them), are in
+[tests/dynamic_shapes/dynamic_data_dependent_loop_count](https://github.com/torch-spyre/torch-spyre/blob/main/tests/dynamic_shapes/dynamic_data_dependent_loop_count/):
+`decode_small.py` and `decode_real_size.py` (one loop over the experts a batch
+picked), `prefill_small.py` and `prefill_real_size.py` (an expert loop with an
+inner loop over each expert's own tile count).
 
 #### Data Semantics
 
