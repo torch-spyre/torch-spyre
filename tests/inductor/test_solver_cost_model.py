@@ -26,6 +26,8 @@ and the clone's one load is priced separately, outside the readers' bundle turna
 No Spyre device or backend compiler is required; features are built directly.
 """
 
+import dataclasses
+import itertools
 import logging
 from types import SimpleNamespace
 
@@ -63,7 +65,7 @@ def test_matmul_time_does_not_charge_unused_available_cores(shared_weight, k_spl
     assert _matmul_execution_cost(*axes, 32, **options) == pytest.approx(estimate)
     split = sympy.Symbol("k_split", integer=True, positive=True)
     symbolic = _matmul_execution_cost(*axes[:3], (256, split), 32, **options)
-    assert float(symbolic.subs(split, k_split)) == pytest.approx(estimate)
+    assert float(symbolic.xreplace({split: k_split})) == pytest.approx(estimate)
     assert _matmul_split_cost(*axes, 32, **options) > _matmul_split_cost(
         *axes, used, **options
     )
@@ -84,7 +86,7 @@ def test_split_sum_matmul_prices_one_corelet(shared_weight):
     for k in (1, 2, 4):
         compute = (2 * 128 * 256 * 1024) / (8 * k) / wd._PEAK_MACS_US_CORE
         expected = compute * (2 if k > 1 else 1) + (k - 1) * 8192 * coefficient
-        assert float(price.subs(split, k)) == pytest.approx(expected)
+        assert float(price.xreplace({split: k})) == pytest.approx(expected)
         assert wd._matmul_execution_cost(
             *axes[:3], (1024, k), 32, shared_weight=shared_weight, include_hbm=False
         ) == pytest.approx(expected)
@@ -156,7 +158,7 @@ def test_fused_reduction_compute_keeps_core_count_symbolic():
     compute = cost_model._fused_reduction_compute_ns([op], CostParams())
 
     assert compute.free_symbols == {heads, rows}
-    assert float(compute.subs({heads: 4, rows: 8})) == pytest.approx(256)
+    assert float(compute.xreplace({heads: 4, rows: 8})) == pytest.approx(256)
 
 
 def test_fused_reduction_compute_skips_independent_boundary_reductions():
@@ -233,7 +235,7 @@ def test_matmul_split_cost_over_symbolic_splits_matches_concrete_in_budget():
         )
         assert not wd.isinf(concrete)
         point = {m: m_split, n: n_split, k: k_split}
-        assert float(symbolic.subs(point)) == pytest.approx(concrete)
+        assert float(symbolic.xreplace(point)) == pytest.approx(concrete)
 
 
 def _issue_4387_matmul(cores, m_split, n_split, k_split):
@@ -257,8 +259,8 @@ def _issue_4387_matmul(cores, m_split, n_split, k_split):
     )
 
 
-def test_upstream_matmul_price_rejects_an_over_budget_split(monkeypatch):
-    monkeypatch.setattr(cost_model.config, "sencores", 32)
+@cost_model.config.patch(sencores=32)
+def test_upstream_matmul_price_rejects_an_over_budget_split():
     params = cost_model.CostParams(use_bundled_cost_model=False)
     priced = cost_model._matmul_ns_upstream([_issue_4387_matmul(32, 4, 4, 2)], params)
     assert priced > 0
@@ -267,8 +269,8 @@ def test_upstream_matmul_price_rejects_an_over_budget_split(monkeypatch):
 
 
 @pytest.mark.parametrize("infinity", [float("inf"), sympy.oo, sympy.zoo])
+@cost_model.config.patch(sencores=32)
 def test_upstream_matmul_price_rejects_a_symbolic_infinity(monkeypatch, infinity):
-    monkeypatch.setattr(cost_model.config, "sencores", 32)
     monkeypatch.setattr(
         cost_model, "_matmul_execution_cost", lambda *args, **kwargs: infinity
     )
@@ -944,7 +946,9 @@ def test_store_symbolic_cost_matches_concrete():
     expression = cost_model._store_core_excess_ns([feature], params)
     for cores in (1, 2, 4, 5, 8, 16, 32):
         expected = cost_model._store_core_excess_ns([_indirect_store(cores)], params)
-        assert float(expression.subs(cores_symbol, cores)) == pytest.approx(expected)
+        assert float(expression.xreplace({cores_symbol: cores})) == pytest.approx(
+            expected
+        )
 
 
 def test_store_cost_composes_with_bundle_and_is_reported(monkeypatch):
@@ -1036,3 +1040,121 @@ def test_an_unresolvable_target_falls_back_rather_than_raising(monkeypatch, capl
     assert "buf_gone" in caplog.text
     # Keyed on the target, so the second helper's identical failure stays quiet.
     assert len(caplog.records) == 1
+
+
+# ------------------------------------------- effective bandwidth under residency
+
+
+def _bw_arg(name, role, logical, *, broadcast=False):
+    elems = 1
+    for size in logical:
+        elems *= size
+    return ArgTraffic(
+        name=name,
+        role=role,
+        is_lx=False,
+        elems=elems,
+        broadcast=broadcast,
+        dims=list(logical),
+        logical=list(logical),
+        is_boundary=False,
+    )
+
+
+def _bw_op(name, args, **kwargs):
+    out = next(a for a in args if a.role == "output")
+    return OpFeatures(
+        name=name,
+        is_reduction=False,
+        out_elems=out.elems,
+        cores=32,
+        dtype_bytes=DTYPE,
+        args=args,
+        **kwargs,
+    )
+
+
+def _restickify():
+    return [
+        _bw_op(
+            "clone",
+            [_bw_arg("x", "input", [512, 256]), _bw_arg("y", "output", [256, 512])],
+            hbm_pattern="restickify",
+        )
+    ]
+
+
+def _row_broadcast():
+    return [
+        _bw_op(
+            "add",
+            [
+                _bw_arg("x", "input", [256, 512]),
+                _bw_arg("b", "input", [1, 512], broadcast=True),
+                _bw_arg("y", "output", [256, 512]),
+            ],
+        )
+    ]
+
+
+def _cat1():
+    return [
+        _bw_op(
+            "cat",
+            [_bw_arg("x", "input", [256, 512]), _bw_arg("y", "output", [256, 4, 512])],
+        )
+    ]
+
+
+def _broadcast_then_pointwise():
+    # The broadcast op's override replaces the whole bundle's model, so whether it
+    # applies decides between the per-op and the fused bundle-level pricing.
+    return _row_broadcast() + [
+        _bw_op(
+            "mul",
+            [
+                _bw_arg("y", "input", [256, 512]),
+                _bw_arg("z", "input", [256, 512]),
+                _bw_arg("w", "output", [256, 512]),
+            ],
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "bundle", [_restickify, _row_broadcast, _cat1, _broadcast_then_pointwise]
+)
+def test_effective_bandwidth_under_symbolic_residency_matches_every_placement(bundle):
+    """An undecided residency must price exactly what the decided one does.
+
+    The per-op bandwidth overrides (a restickify's, a broadcast operand's, a stick-plane
+    transport's) once gave up on any symbolic ``is_lx`` and fell back to the peak-rate
+    model, so the solver's objective priced these ops differently from the concrete
+    model. Some overrides only apply while particular args are in HBM, so every 0/1
+    placement is checked, not just one."""
+    _check_every_placement(bundle())
+
+
+def _check_every_placement(ops):
+    params = CostParams()
+    names = list(dict.fromkeys(a.name for op in ops for a in op.args))
+    symbols = {
+        n: sympy.Symbol(f"is_lx_{n}", integer=True, nonnegative=True) for n in names
+    }
+
+    def placed(residency):
+        return [
+            dataclasses.replace(
+                op,
+                args=[dataclasses.replace(a, is_lx=residency[a.name]) for a in op.args],
+            )
+            for op in ops
+        ]
+
+    symbolic = sympy.sympify(cost_model.predict_ops(placed(symbols), params=params))
+    assert symbolic.free_symbols, "residency should stay a decision in the price"
+    for bits in itertools.product((False, True), repeat=len(names)):
+        residency = dict(zip(names, bits))
+        concrete = cost_model.predict_ops(placed(residency), params=params)
+        value = float(symbolic.subs({symbols[n]: int(v) for n, v in residency.items()}))
+        assert value == pytest.approx(concrete, rel=1e-12), residency

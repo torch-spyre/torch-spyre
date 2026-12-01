@@ -143,7 +143,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
     _check_in_place_relationships,
 )
-from torch_spyre._inductor import config
+from torch_spyre._inductor import config, timing_recorder
 
 __all__ = ["CpSatLayoutSolver"]
 
@@ -726,8 +726,11 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         placement-only wrapper, whose footprint is ``size`` as given."""
         units = ceil_div(buffer.size, self.alignment)
         if isinstance(buffer, CoreDivisionBuffer) and buffer.core_divisions:
+            # A fresh ``chosen_relayouts``: a shallow copy would share the
+            # caller's dict, so the solve would write into it and keep entries
+            # from before.
             return _CoreDivisionBufferWithCpVars(
-                buffer=replace(buffer, size=units),
+                buffer=replace(buffer, size=units, chosen_relayouts={}),
                 capacity_units=self._capacity_units,
                 model=model,
             )
@@ -912,7 +915,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
         A cut is a tiled op whose value has to be published into a full-sized
         buffer because some consumer sits outside its loop nest -- the
-        ``kind="copy_out"`` classification ``_plan_tiling_propagation`` makes
+        ``kind="copy_out"`` classification the lowering makes
         later, expressed over the solver's own division variables so it can be
         ranked *while* the tiling is being chosen rather than discovered after.
 
@@ -937,9 +940,10 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         splits the output alone.
 
         Adds nothing when no buffer carries a non-empty spec, which is every
-        path except the joint solve with ``auto_coarse_tiling`` on; the tiling
-        variables then stay ``None`` and every method that reads them is a
-        no-op.
+        path except the joint solve with ``auto_coarse_tiling`` on, or with
+        span-overflow menus (``coarse_tiling.span_overflow_tilings``); the
+        tiling variables then stay ``None`` and every method that reads them is
+        a no-op.
         """
         UNTILED_ID = 0
         divided = {
@@ -1185,8 +1189,9 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         and cannot move the sum.
 
         Returns an empty list when nothing carries a choice of tiling, which is
-        every path except the joint solve with ``auto_coarse_tiling`` on, so the
-        tile-count stage below vanishes there.
+        every path except the joint solve with ``auto_coarse_tiling`` on, or a
+        span-overflow menu of several tilings, so the tile-count stage below
+        vanishes there.
         """
         terms = []
         for name, sb in tensors.items():
@@ -1343,7 +1348,24 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         Nothing else in the pipeline records this, so "why was that compile
         slow" currently has no artifact behind it.
         """
-        status = solver.Solve(model)
+        # The solver's own wall time, separated from the Python that built the
+        # model. Without this split a slow solve and a slow model build are the
+        # same number, and they need opposite fixes: a search bound (a time or
+        # stall limit) helps only the first.
+        with timing_recorder.stage(
+            "stage:Scratchpad:cpsat_solve",
+            # The input size beside the model size. Without it a bigger model and
+            # more variables per buffer read the same, and the fallback ladder
+            # sums both over the same solves, so variables/buffers holds however
+            # many stages ran.
+            buffers=len(self.buffers),
+            variables=len(model.proto.variables),
+            constraints=len(model.proto.constraints),
+            objective=objective,
+        ) as event:
+            status = solver.Solve(model)
+        event.meta["status"] = solver.StatusName(status)
+        event.meta["solver_wall_s"] = round(solver.WallTime(), 3)
         self.last_solve_stats = {
             "status": solver.StatusName(status),
             "solve_s": round(solver.WallTime(), 3),
