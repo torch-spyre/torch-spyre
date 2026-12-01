@@ -21,11 +21,13 @@ No device needed: the IR is stand-ins. The device runs are in
 test_active_count_e2e.py.
 """
 
+import dataclasses
 import unittest
 from types import SimpleNamespace
 
 import sympy
 import torch
+from torch._inductor.utils import IndentedBuffer
 from torch._inductor.dependencies import MemoryDep, ReadWrites, StarDep
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
@@ -38,8 +40,11 @@ from torch_spyre._inductor.ir import AllReduceKernel, FixedTiledLayout
 from torch_spyre._inductor.loop_checker import find_violations
 from torch_spyre._inductor.loop_node import LoopCountSource, LoopNode, OpsView
 from torch_spyre._inductor.op_spec import CountSource, LoopSpec
-from torch_spyre._inductor.scheduler import _resolve_count_source
-from torch_spyre._inductor.spyre_kernel import SpyreKernel
+from torch_spyre._inductor.scheduler import (
+    _resolve_count_source,
+    resolve_count_sources,
+)
+from torch_spyre._inductor.spyre_kernel import SpyreKernel, _codegen_op_spec_list
 from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
 from torch_spyre._inductor.wsr.for_each_tile_lowering import _take_active_counts
 
@@ -272,12 +277,42 @@ class TestCountedLoop(unittest.TestCase):
     def test_the_source_waits_on_the_loop_spec(self):
         source = LoopCountSource("cnt", 32 * U0, 4)
         loop = SpyreKernel.counted_loop(sympy.Integer(4), [], source, (U0,))
-        self.assertEqual(loop._pending_count_source, (source, (U0,)))
+        self.assertEqual(loop.pending_count_source, (source, (U0,)))
         self.assertIsNone(loop.count_from_buffer)
 
     def test_an_ordinary_loop_has_none(self):
         loop = SpyreKernel.counted_loop(sympy.Integer(4), [])
-        self.assertFalse(hasattr(loop, "_pending_count_source"))
+        self.assertIsNone(loop.pending_count_source)
+
+    def test_a_copy_keeps_the_source(self):
+        """A declared field survives dataclasses.replace; an attribute set
+        after construction would be dropped, and the loop would run its
+        maximum without a word."""
+        source = LoopCountSource("cnt", 32 * U0, 4)
+        loop = SpyreKernel.counted_loop(sympy.Integer(4), [], source, (U0,))
+        copy = dataclasses.replace(loop, body=[])
+        self.assertEqual(copy.pending_count_source, (source, (U0,)))
+
+    def test_the_resolver_clears_the_source(self):
+        source = LoopCountSource("buf_count", sympy.Integer(0), 4)
+        loop = SpyreKernel.counted_loop(sympy.Integer(4), [], source, (U0,))
+        layout = TestTheResolver()._layout()
+        graph = SimpleNamespace(
+            try_get_buffer=lambda name: SimpleNamespace(get_layout=lambda: layout)
+        )
+        with V.set_graph_handler(graph):
+            resolve_count_sources([loop])
+        self.assertIsNone(loop.pending_count_source)
+        self.assertEqual(
+            loop.count_from_buffer,
+            CountSource(pool_offset=4096, max_value=4, outer_strides=()),
+        )
+
+    def test_codegen_refuses_an_unresolved_source(self):
+        source = LoopCountSource("cnt", 32 * U0, 4)
+        loop = SpyreKernel.counted_loop(sympy.Integer(4), [], source, (U0,))
+        with self.assertRaisesRegex(RuntimeError, "unresolved device-read count"):
+            _codegen_op_spec_list([loop], IndentedBuffer(), str)
 
 
 class TestTheResolver(unittest.TestCase):

@@ -1668,9 +1668,10 @@ class SpyreKernel(Kernel[CSEVariable]):
             count=count,
             body=body,
             count_symbol_bounds=symbolic_count_bounds(count),
+            pending_count_source=(
+                None if source is None else (source, tuple(enclosing))
+            ),
         )
-        if source is not None:
-            loop._pending_count_source = (source, tuple(enclosing))
         return loop
 
     def check_op_specs(self) -> None:
@@ -2013,6 +2014,13 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
         if isinstance(op_spec, LoopSpec):
             if logger.isEnabledFor(logging.DEBUG):
                 logger.debug(f"op_spec: LoopSpec(count={op_spec.count})")
+            if op_spec.pending_count_source is not None:
+                # Written out as is, the loop would run its maximum every time.
+                raise RuntimeError(
+                    f"LoopSpec(count={op_spec.count}) reached codegen with an "
+                    "unresolved device-read count; resolve_count_sources must "
+                    "run after pooling"
+                )
             buf.writeline("LoopSpec(")
             with buf.indent():
                 buf.writeline(f"count={sympy_str(op_spec.count)},")

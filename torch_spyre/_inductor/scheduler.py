@@ -200,9 +200,9 @@ def resolve_count_sources(specs: list) -> None:
 
     for spec in specs:
         if isinstance(spec, LoopSpec):
-            pending = getattr(spec, "_pending_count_source", None)
-            if pending is not None:
-                _resolve_count_source(spec, *pending)
+            if spec.pending_count_source is not None:
+                _resolve_count_source(spec, *spec.pending_count_source)
+                spec.pending_count_source = None
             resolve_count_sources(spec.body)
 
 
