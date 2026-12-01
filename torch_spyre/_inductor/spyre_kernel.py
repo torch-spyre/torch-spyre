@@ -2123,7 +2123,7 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                                 buf.writeline("kernel_local=True,")
                             if arg.replicated_scalar:
                                 buf.writeline("replicated_scalar=True,")
-                            if arg.non_unified:
+                            if arg.non_unified_shard_bytes:
                                 buf.writeline(
                                     "non_unified_shard_bytes="
                                     f"{arg.non_unified_shard_bytes},"
