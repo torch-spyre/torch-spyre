@@ -128,6 +128,32 @@ def test_device_coordinates_are_memoized_on_the_op(monkeypatch):
     assert len(calls) == 4
 
 
+def test_memoized_device_coordinates_match_a_fresh_derivation():
+    """The memo key must hold every input ``device_coordinates`` reads; if it
+    missed one, a hit would return a stale answer. Check each hit, and each
+    change the key exists for, against the real, uncached function."""
+    d0, d1 = sympy.symbols("d0 d1", integer=True, nonnegative=True)
+    u0 = sympy.Symbol("u0", integer=True)
+    read = MemoryDep("buf0", 128 * d0 + d1 + 1024 * u0, (d0, d1), (8, 128))
+    layout = SpyreTensorLayout([32, 128], torch.float16)
+    restickified = SpyreTensorLayout([32, 128], [128, 1], torch.float16, [1, 0])
+    op = SimpleNamespace(dim_hints=[])
+
+    def check(src):
+        cached = dcm._read_device_coordinates(src, read, op)
+        assert cached == dcm.device_coordinates(src, read, None, op=op)
+        return cached
+
+    first = check(layout)
+    assert check(layout) == first  # a hit
+    # What loop lowering does: declare the splice trip counter on the op.
+    op.dim_hints = [SimpleNamespace(loop_var=u0, loop_var_range=4)]
+    check(layout)
+    # What a stick pass does: replace the read buffer's device layout.
+    assert check(restickified) != first
+    assert check(layout) == first
+
+
 def test_reads_follow_the_shared_memo(monkeypatch):
     """Feature extraction reads an op's dependencies through ``op_read_writes``
     for every caller, the post-pass report included. An in-place edit of an op's reads therefore reaches it only once
