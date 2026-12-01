@@ -1276,7 +1276,8 @@ def align_tensors_pure(
                 raise Unsupported(
                     f"Work division {op_it_space_splits.get(var, 1)} of {var} "
                     f"cannot be preserved when splitting it into "
-                    f"{[(v, bases[v]) for v in remap[var]]}"
+                    f"{[(v, bases[v]) for v in remap[var]]} "
+                    f"(factor {div} fits no segment)"
                 )
             work_division_remap[var] = tuple((v, bases[v]) for v in remap[var])
         else:
