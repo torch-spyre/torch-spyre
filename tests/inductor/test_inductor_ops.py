@@ -10993,11 +10993,15 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         precision errors for values. fp16 values round through DLFloat16, so
         they need the default tolerance; the indices are integers and must match
         exactly, which the default tolerance would not enforce.
+
+        ``ref`` is the reference ``(values, indices)``. Its values may be fp64,
+        which is cast to the device dtype only for the comparison, so that a
+        subclass can run more ops on it first.
         """
         ref_values, ref_indices = fn(x) if ref is None else ref
         values, indices = _compile_and_run(fn, [x], utils_inductor.DEVICE)
         torch.testing.assert_close(
-            values, ref_values, atol=0.1, rtol=0.1, equal_nan=True
+            values, ref_values.to(values.dtype), atol=0.1, rtol=0.1, equal_nan=True
         )
         torch.testing.assert_close(indices, ref_indices, atol=0, rtol=0)
 
@@ -12108,7 +12112,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             ref_input,
         )
         ref_values, ref_indices = fn(ref_input)
-        ref_values = _dlfloat16_saturating_ref(ref_values).to(torch.float16)
+        ref_values = _dlfloat16_saturating_ref(ref_values)
         self.compare_values_and_indices(fn, x, (ref_values, ref_indices))
 
     @expects_raise
