@@ -1378,6 +1378,44 @@ def test_shards_larger_than_one_dma_slice_round_trip(shape_per_shard, dim, dtype
 
 
 @requires_emulation
+@pytest.mark.parametrize(
+    "shape_per_shard, dim, dtype",
+    [
+        # The LLM-style activation shape [tokens, hidden]: each shard is a
+        # strided column block, so every host slice is non-contiguous.
+        ((128, 4096), 1, torch.float16),
+        # A 3-D tensor sharded on its last axis.
+        ((8, 4, 512), 2, torch.float16),
+    ],
+    ids=["tokens-hidden-shard1", "3d-shard2"],
+)
+def test_noncontiguous_axis_round_trip(shape_per_shard, dim, dtype):
+    """H2D scatter and D2H gather of Shard(d>0) match the reference (#5832).
+
+    A shard on a non-contiguous axis is the case the compiled-op layout rules
+    reject (#5827); copies must be unaffected by the axis; the host slices
+    are strided on both directions.
+    """
+    n = num_shards()
+    shape = list(shape_per_shard)
+    shape[dim] *= n
+    cpu = _exact_source(shape, dtype)
+
+    x = _sharded(cpu, dim, n)
+
+    # Control: if the unsharded round trip fails too, the fault is not in
+    # the sharded path.
+    assert torch.equal(cpu.to("spyre").cpu(), cpu)
+    # H2D scatter happened inside to_sharded; gather it back and compare
+    # against the host original, then repeat the scatter from the gathered
+    # tensor so both directions are exercised twice.
+    gathered = x.cpu()
+    assert torch.equal(gathered, cpu)
+    x2 = _sharded(gathered, dim, n)
+    assert torch.equal(x2.cpu(), cpu)
+
+
+@requires_emulation
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("dim", [0, 1])
 @pytest.mark.parametrize("box", [False, True], ids=["whole", "box_view"])
