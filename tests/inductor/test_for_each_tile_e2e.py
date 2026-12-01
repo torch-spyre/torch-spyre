@@ -920,8 +920,7 @@ class TestForEachTilePointwiseE2E(_DynamoResetTestCase):
     def test_upcast_add_in_body_downcast_after_loop(self):
         self._check_upcast_add_tiled(downcast_in_body=False)
 
-    @pytest.mark.parametrize("upcast_in_body", [True, False], ids=["stage", "outside"])
-    def test_mixed_ea_add_tiled(self, upcast_in_body):
+    def _check_mixed_ea_add_tiled(self, upcast_in_body):
         """A mixed-EA add in a loop body: the shuffle joins the consumer's loop.
 
         Multiples of 1/64 below 5 are exact in fp16 and fp32, so a staggered
@@ -939,6 +938,12 @@ class TestForEachTilePointwiseE2E(_DynamoResetTestCase):
         torch.testing.assert_close(
             out.cpu(), mixed_ea_add_tiled_reference(A, B), atol=0, rtol=0
         )
+
+    def test_mixed_ea_add_tiled_upcast_in_body(self):
+        self._check_mixed_ea_add_tiled(upcast_in_body=True)
+
+    def test_mixed_ea_add_tiled_upcast_before_loop(self):
+        self._check_mixed_ea_add_tiled(upcast_in_body=False)
 
     def test_abs_add_mul_tiled_small(self):
         A = cached_randn((ROWS, COLS))
