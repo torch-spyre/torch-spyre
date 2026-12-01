@@ -456,7 +456,8 @@ class _ScatterPositionRecorder(DefaultHandler):
     Index arithmetic goes through Inductor's ``SymPyOps``, the typed sympy ops of its
     index propagation, and ``indirect_indexing`` returns the expression. A load of
     one of ``buffers``, the small Pointwise buffers the body computes the position
-    in, is evaluated through that buffer's ``inner_fn``. Any other load is recorded
+    in, is evaluated through that buffer's ``inner_fn``, and a load of the cached
+    ``arange`` ramp among them is its index. Any other load is recorded
     and returns a fresh symbol, so a position read from a buffer comes back in terms
     of that load. An op ``SymPyOps`` cannot express is recorded in ``unexpected``.
     """
@@ -470,6 +471,8 @@ class _ScatterPositionRecorder(DefaultHandler):
         if name == "load":
             buffer = self.buffers.get(args[0])
             if buffer is not None:
+                if _is_ramp(buffer):
+                    return TypedExpr(args[1], buffer.get_dtype())
                 value = buffer.data.inner_fn([args[1]] if buffer.get_size() else [])
                 return getattr(value, "value", value)  # an OpsValue from ops.*
             symbol = sympy.Symbol(f"__load{len(self.loads)}__", integer=True)
@@ -490,16 +493,26 @@ class _ScatterPositionRecorder(DefaultHandler):
         return symbol if name == "indirect_indexing" else TypedExpr(symbol, torch.int64)
 
 
+def _is_ramp(buffer) -> bool:
+    """Whether ``buffer`` is the cached ``[0, length)`` ramp, which holds its index."""
+    from torch_spyre._inductor.ir import SpyreArangeFallback
+
+    return isinstance(buffer, SpyreArangeFallback) and len(buffer.get_size()) == 1
+
+
 def _index_buffers(body_graph) -> dict[str, Any]:
-    """The body's 0-d and 1-d dense Pointwise buffers, by name.
+    """The body's 0-d and 1-d dense Pointwise buffers and its ramps, by name.
 
     The frontend computes an ``out_dim=int`` write's rows, ``step * extent +
-    arange(extent)``, in such buffers.
+    arange(extent)``, in such buffers; the arange reads the cached ramp.
     """
     from torch._inductor import ir
 
     buffers = {}
     for op in body_graph.operations:
+        if _is_ramp(op):
+            buffers[op.get_name()] = op
+            continue
         data = getattr(op, "data", None)
         if not isinstance(op, ir.ComputedBuffer) or type(data) is not ir.Pointwise:
             continue
