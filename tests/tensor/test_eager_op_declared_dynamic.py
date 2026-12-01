@@ -44,9 +44,9 @@ SIZES = [128, 64, 32, 128]  # the last repeats a size: a cache hit, not a new tr
 MARKS = ("_dynamo_dynamic_indices", "_dynamo_dynamic_range")
 
 
-def _declared(rows):
-    cpu = torch.rand(rows, COLS, dtype=torch.float16)
-    return cpu, cpu.to(DEVICE, dynamic=DECLARATION)
+def _declared(rows, dtype=torch.float16, cols=COLS, declaration=DECLARATION):
+    cpu = torch.rand(rows, cols, dtype=dtype)
+    return cpu, cpu.to(DEVICE, dynamic=declaration)
 
 
 def _is_marked(t):
@@ -196,15 +196,29 @@ class TestOtherEagerOpsOnDeclaredTensor(TestCase):
 
 
 class TestDtypeConversionBelowMax(TestCase):
-    """An fp32 conversion of a declared tensor resized below its maximum. Before
-    the fix its result kept the layout of the maximum, and the copy to the host
-    crashed with SIGSEGV, or returned NaN once the tensor had been converted at
-    its maximum (#6728). Read back as ``.float().cpu()``, as the issue does.
+    """A dtype conversion of a declared tensor holding fewer rows than its
+    maximum. Before the fix its result kept the layout of the maximum, and the
+    copy to the host crashed with SIGSEGV, or returned NaN once the tensor had
+    been converted at its maximum (#6728, #6774). Read back as
+    ``.float().cpu()``, as the issue does.
     """
 
-    # The host-to-device copy rounds fp16 to the device's DLFloat16, 9 mantissa
-    # bits, so by at most 2**-10 relative; the fp32 conversion is exact.
+    # Spyre holds 16-bit floats as DLFloat16, 9 mantissa bits, so fp16 rounds
+    # by at most 2**-10 relative on the way in, and fp32 by as much when cast to
+    # fp16 on the device. bf16 (8 bits) and the casts to fp32 are exact.
     RTOL, ATOL = 2.0**-9, 1e-6
+
+    # (source, target): the casts of #6774, at its 128 columns and maximum of 512
+    # rows. With a maximum of 128 the fp32 -> fp16 cast read back correctly even
+    # before the fix, though its result kept the layout of the maximum.
+    CAST_DECLARATION = {0: {"min": 64, "max": 512, "granularity": 64}}
+    CAST_COLS = 128
+    CAST_SIZES = [512, 128, 64, 512]
+    CASTS = [
+        (torch.float16, torch.float32),
+        (torch.bfloat16, torch.float32),
+        (torch.float32, torch.float16),
+    ]
 
     def _check(self, got, cpu):
         torch.testing.assert_close(
@@ -232,6 +246,24 @@ class TestDtypeConversionBelowMax(TestCase):
             with self.subTest(rows=rows):
                 x.resize_(rows, COLS)
                 self._check(x.float(), cpu[:rows])
+
+    def test_cast_of_tensor_transferred_below_max_matches_cpu(self) -> None:
+        # A tensor moved at fewer rows than its maximum reserves the maximum too,
+        # without any resize_ (#6774).
+        for src, dst in self.CASTS:
+            for rows in self.CAST_SIZES:
+                with self.subTest(src=src, dst=dst, rows=rows):
+                    cpu, x = _declared(rows, src, self.CAST_COLS, self.CAST_DECLARATION)
+                    self._check(x.to(dst).float(), cpu.float())
+
+    def test_cast_of_resized_tensor_matches_cpu(self) -> None:
+        top = self.CAST_DECLARATION[0]["max"]
+        for src, dst in self.CASTS:
+            for rows in self.CAST_SIZES:
+                with self.subTest(src=src, dst=dst, rows=rows):
+                    cpu, x = _declared(top, src, self.CAST_COLS, self.CAST_DECLARATION)
+                    x.resize_(rows, self.CAST_COLS)
+                    self._check(x.to(dst).float(), cpu[:rows].float())
 
 
 class TestUserCompileStaysStrict(TestCase):
