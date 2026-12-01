@@ -1869,8 +1869,6 @@ def spyre_topk(
     if dim is None:
         dim = -1
     if input.size(dim) == 1:
-        # The only element is the top one, at index 0. Skip the reduction:
-        # topkindex returns the element itself as the index for a size-1 dim.
         return input.clone(), torch.zeros_like(input, dtype=torch.int64)
     squeeze_1d = input.dim() == 1
     if squeeze_1d:

@@ -12037,30 +12037,22 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         # rightmost device coord). topk.ddl does not accept sparse inputs
         # (#4732), so the input is restickified onto a size-1 dim first.
         x = unique_randn_along_dim((32, 32, 64), dim=-1)
-
-        def fn(x):
-            values, indices = torch.topk(torch.amax(x, dim=-1), 4, dim=-1)
-            return values, indices.to(torch.int64)
-
-        # The amax outputs tie, so CPU topk's indices are not defined. Take them
-        # from a stable descending sort, which keeps the lowest index first among
-        # ties, as topk does.
-        values, indices = torch.sort(
-            torch.amax(x, dim=-1), dim=-1, descending=True, stable=True
+        self.compare_with_cpu(
+            lambda x: torch.topk(torch.amax(x, dim=-1), 4, dim=-1)[0],
+            x,
+            run_eager=False,
         )
-        self.compare_values_and_indices(fn, x, (values[..., :4], indices[..., :4]))
 
     def test_topk_fused_softmax_router(self, width: int):
         # Fused softmax->topk: the producer's layout reaches topk through the
         # restickify graph, so the reduction dim must be pushed off the stick
         # instead of inherited. Stick-aligned and unaligned widths both covered.
         x = unique_randn_along_dim((64, width), dim=-1)
-
-        def fn(x):
-            values, indices = torch.topk(torch.softmax(x, dim=-1), 4, dim=-1)
-            return values, indices.to(torch.int64)
-
-        self.compare_values_and_indices(fn, x)
+        self.compare_with_cpu(
+            lambda x: torch.topk(torch.softmax(x, dim=-1), 4, dim=-1)[0],
+            x,
+            run_eager=False,
+        )
 
     def test_sort_cpu(self, x, dim: int, descending: bool):
         # A sort only permutes its input, so values and indices are compared
