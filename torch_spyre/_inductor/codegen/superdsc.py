@@ -1619,6 +1619,24 @@ def _create_sdsc_tensors(
                 ]
                 dim_order = dim_order + reduced_dims
 
+        # Step 2b: an indirect store's data input is broadcast over the
+        # destination dims it lacks: take the destination's dim order and
+        # read those dims with scale -1 (#6719).
+        dest = op_spec.args[-1]
+        if (
+            has_indirect_access
+            and is_indirect_value_tensor(dest)
+            and i not in index_tensor_indices
+            and not is_indirect_value_tensor(arg)
+        ):
+            dest_order, _ = _get_device_dim_order(
+                dest, symbol_mapping, op_spec, tensor_position=len(op_spec.args) - 1
+            )
+            broadcast_dims = [d for d in dest_order if d not in dim_order]
+            if broadcast_dims:
+                dim_order = dest_order + [d for d in dim_order if d not in dest_order]
+                reduced_dims = reduced_dims + broadcast_dims
+
         if is_matmul and i == 0 and matmul_x_reuse_dims:
             # Two cases for reuse dims on x:
             #

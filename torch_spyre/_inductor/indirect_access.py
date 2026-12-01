@@ -191,6 +191,11 @@ def compute_indirect_max_dim_sizes(
         idx_size = _get_index_tensor_device_size_at(index_arg, stride_idx)
         if idx_size is None:
             return -1
+        # One row per index along the index's own stick dim, however many
+        # index sticks a row spans (#6719).
+        stick_syms = getattr(index_arg.device_coordinates[-1], "free_symbols", ())
+        if dim in {symbol_mapping.get(s, s) for s in stick_syms}:
+            return 1
         active_dims = _get_index_active_dims_for_value(index_arg, symbol_mapping)
         if len(active_dims) > 1 and dim != active_dims[-1]:
             # A tiled index-table row can retain the full table's physical

@@ -65,6 +65,7 @@ from .pass_utils import (
     device_coordinates,
     finite_upper_or_none,
     get_mem_deps_from_rw,
+    indirect_store_entry_syms,
     input_layout_for_operation,
     invert_per_core_view,
     is_restickify_coords,
@@ -1183,6 +1184,8 @@ def work_division_context_for_op(
         for v in e.free_symbols
         if isinstance(v, Symbol)
     }
+    # A scatter's entry dims each write their own row: not reductions (#6719).
+    coord_vars |= indirect_store_entry_syms(op)
     reduction_vars = [v for v in it_space_adjusted if v not in coord_vars]
     constraint_ctx = WorkDivConstraintContext(
         op=op,

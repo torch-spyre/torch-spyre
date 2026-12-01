@@ -39,6 +39,7 @@ from torch._inductor.ir import (
     Operation,
     Pointwise,
     Reduction,
+    Scatter,
     ScatterFallback,
     StorageBox,
     TensorBox,
@@ -4160,7 +4161,9 @@ def _real_layout_matches_op_size(
     layout built below.
     """
     logical_size = list(node.data.get_size())
-    if len(logical_size) != len(real.size):
+    # A Scatter's size is its iteration space, but it stores into the target
+    # buffer, so the target's layout applies whatever its rank (#6719).
+    if len(logical_size) != len(real.size) and not isinstance(node.data, Scatter):
         return False
     if list(node.get_layout().size) == list(real.size):
         return True
