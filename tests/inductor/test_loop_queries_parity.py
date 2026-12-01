@@ -58,8 +58,9 @@ from test_loop_scheduler_review import (
 )
 
 # The review file's cases, plus cumsum_split_k (kept as a cumsum graph; since #4647
-# it has no extern kernel in a loop body), and the two-scan paged gather, whose LX input clones the allocator hoists before their
-# loops (``test_lx_input_clone_hoisted_before_a_loop_runs_once``; placement-only LX
+# it has no extern kernel in a loop body), and the two-scan paged gather, whose
+# LX input clones the allocator hoists before their loops
+# (``test_lx_input_clone_hoisted_before_a_loop_runs_once``; placement-only LX
 # planning, as there, because the co-optimizing solve varies between compiles).
 _CASES = {
     **_REVIEW_CASES,
