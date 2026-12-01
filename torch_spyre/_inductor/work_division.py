@@ -60,6 +60,7 @@ from .pass_utils import (
     PerCoreView,
     SchedNodeArg,
     compute_granularity,
+    stick_dims,
     compute_max_size,
     concretize_expr,
     device_coordinates,
@@ -493,6 +494,20 @@ def adjust_it_space_for_sticks(
                 fp8_stick_elems = td.layout.device_layout.elems_per_stick()
                 if stick_var not in max_elems or fp8_stick_elems > max_elems[stick_var]:
                     max_elems[stick_var] = fp8_stick_elems
+            continue
+
+        # A stick can span several device dims: each stick dim's variable is
+        # atomic at the full stick size.
+        stick_coords = [
+            td.device_coords[d] for d in stick_dims(td.layout.device_layout)
+        ]
+        if len(stick_coords) > 1:
+            for coord in stick_coords:
+                if len(coord.free_symbols) == 1:
+                    stick_var = next(iter(coord.free_symbols))
+                    if stick_var in adjusted_space:
+                        elems = td.layout.device_layout.elems_per_stick()
+                        max_elems[stick_var] = max(max_elems.get(stick_var, 0), elems)
             continue
 
         stick_expr = td.device_coords[-1]

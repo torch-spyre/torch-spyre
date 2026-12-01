@@ -220,12 +220,15 @@ class TestSpyreConfig(InductorTestCase):
         This is a follow up work.
         """
         s0 = sympy.Symbol("s0", integer=True, positive=True)
-        # Minimal TensorDep stand-in: the function only reads
-        # device_coords[-1], dep.name, and layout.device_layout.elems_per_stick().
+        # Minimal TensorDep stand-in: the function only reads dep.name,
+        # device_coords, and the layout's device_size and elems_per_stick()
+        # (to find the stick dims).
         fake_td = SimpleNamespace(
             dep=SimpleNamespace(name="fake_buf"),
             layout=SimpleNamespace(
-                device_layout=SimpleNamespace(elems_per_stick=lambda: 64)
+                device_layout=SimpleNamespace(
+                    device_size=[64], elems_per_stick=lambda: 64
+                )
             ),
             device_coords=[s0],
         )

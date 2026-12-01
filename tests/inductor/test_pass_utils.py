@@ -33,6 +33,8 @@ from torch.utils._ordered_set import OrderedSet
 from torch_spyre._C import ElementArrangement, SpyreTensorLayout, get_device_dtype
 
 import torch_spyre._inductor.pass_utils as pass_utils
+import torch_spyre._inductor.views as views
+from torch_spyre._inductor.views import align_tensors
 from torch_spyre._inductor.propagate_layouts import PropArg
 from torch_spyre._inductor.patches import _unique_operation_names
 from torch_spyre._inductor.pass_utils import (
@@ -852,3 +854,330 @@ def test_compute_size1_restickify_layout_indirect_access():
     # maps to no host stride.
     assert list(result.device_size) == [512, 64]
     assert list(result.stride_map) == [1, 0]
+
+
+def test_stick_dims_is_last_dim_for_padded_2d_host_tensor():
+    # The constructor pads a [4, 64] tensor to [1, 4, 64]: stick is the last dim.
+    stl = SpyreTensorLayout([4, 64], torch.float16)
+    assert list(stl.device_size) == [1, 4, 64]
+    assert pass_utils.stick_dims(stl) == [2]
+
+
+def test_stick_dims_for_host_qfp8wt_layout_is_single_stick():
+    # The host-shape constructor does not expand QFP8WT: its device shape is a
+    # single 128-element stick. The [2, 64] split is applied in spyre_mem.cpp.
+    stl = SpyreTensorLayout(
+        [256, 128], [128, 1], torch.float8_e4m3fn, [0, 1], ElementArrangement.QFP8WT
+    )
+    assert list(stl.device_size) == [1, 256, 128]
+    assert pass_utils.stick_dims(stl) == [2]
+
+
+def test_device_coordinates_returns_stick_coord_at_stick_dim():
+    d0, d1 = sympy.symbols("d0 d1", integer=True, nonnegative=True)
+    stl = SpyreTensorLayout([4, 64], [64, 1], torch.float16, [0, 1])
+    dep = MemoryDep("x", d0 * 64 + d1, (d0, d1), (4, 64))
+    coords = pass_utils.device_coordinates(stl, dep, None)
+    assert coords[2] == d1
+
+
+def test_device_coordinates_rejects_unsupported_stick_expr():
+    d0, d1 = sympy.symbols("d0 d1", integer=True, nonnegative=True)
+    stl = SpyreTensorLayout([4, 64], [64, 1], torch.float16, [0, 1])
+    dep = MemoryDep("x", d0 * 64 + d1 * 2, (d0, d1), (4, 32))
+    with pytest.raises(pass_utils.Unsupported, match="Unexpected stick expression"):
+        pass_utils.device_coordinates(stl, dep, None)
+    assert pass_utils.try_device_coordinates(stl, dep, None) is None
+
+
+def test_stick_dims_ignores_size_one_dim_below_stick_size():
+    # Device [2, 1, 32] fp16: dim 1 has size 1 and stride 32, which is below the
+    # 64-element stick. Size-one dims are never sticks, so dim 1 is skipped; dims
+    # 0 and 2 hold the full stick (2 * 32 = 64).
+    stl = SpyreTensorLayout(
+        [2, 1, 32], [32, 32, 1], pass_utils.get_device_dtype(torch.float16), {}
+    )
+    assert pass_utils.stick_dims(stl) == [0, 2]
+
+
+def _qfp8wt_layout(k, n):
+    # Hand-built 2D-stick layout of a row-major [K, N] fp8 weight: device
+    # [N/64, K/2, 64, 2]; the 64-wide dim walks N (stride 1), the 2-wide dim K
+    # (stride N). The 2D stick is the last two device dims.
+    return SpyreTensorLayout(
+        [n // 64, k // 2, 64, 2],
+        [64, 2 * n, 1, n],
+        get_device_dtype(torch.float8_e4m3fn),
+        {(0, 2): n, (1, 3): k},
+        ElementArrangement.QFP8WT,
+    )
+
+
+def test_stick_dims_returns_both_dims_of_qfp8wt_stick():
+    stl = _qfp8wt_layout(256, 128)
+    assert list(stl.device_size) == [2, 128, 64, 2]
+    assert stl.elems_per_stick() == 128
+    assert pass_utils.stick_dims(stl) == [2, 3]
+
+
+def test_device_coordinates_accepts_qfp8wt_two_dim_stick():
+    # The QFP8WT stick spans two device dims, each driven by its own variable:
+    # N -> the 64-wide dim (Mod(n, 64)), K -> the 2-wide dim (Mod(k, 2)).
+    k, n = sympy.symbols("k n", integer=True, nonnegative=True)
+    stl = _qfp8wt_layout(256, 128)
+    dep = MemoryDep("x", k * 128 + n, (k, n), (256, 128))
+    coords = pass_utils.device_coordinates(stl, dep, None)
+    assert coords[2] == sympy.Mod(n, 64)
+    assert coords[3] == sympy.Mod(k, 2)
+
+
+def test_stick_dims_rejects_stride_not_dividing_eps():
+    # Stride 12 on dim 0 does not divide the 64-element stick.
+    stl = SpyreTensorLayout(
+        [4, 3, 4], [12, 4, 1], pass_utils.get_device_dtype(torch.float16), {}
+    )
+    with pytest.raises(pass_utils.Unsupported, match="does not divide"):
+        pass_utils.stick_dims(stl)
+
+
+def test_stick_dims_rejects_stick_not_covering_eps():
+    # Device [2, 16] fp16: the stick dims hold 32 elements, not a full 64.
+    stl = SpyreTensorLayout(
+        [2, 16], [16, 1], pass_utils.get_device_dtype(torch.float16), {}
+    )
+    with pytest.raises(pass_utils.Unsupported, match="expected a full stick"):
+        pass_utils.stick_dims(stl)
+
+
+def test_device_coordinates_rejects_qfp8wt_wrong_modulus_on_two_wide_dim():
+    # Index k*64 + n over [256, 128] gives the 2-wide dim floor(Mod(k, 4) / 2),
+    # not Mod(k, 2), so the stick check rejects it.
+    k, n = sympy.symbols("k n", integer=True, nonnegative=True)
+    stl = _qfp8wt_layout(256, 128)
+    dep = MemoryDep("x", k * 64 + n, (k, n), (256, 128))
+    with pytest.raises(pass_utils.Unsupported, match="Unexpected stick expression"):
+        pass_utils.device_coordinates(stl, dep, None)
+    assert pass_utils.try_device_coordinates(stl, dep, None) is None
+
+
+def test_device_coordinates_rejects_qfp8wt_scaled_coord_on_64_wide_dim():
+    # Index k*128 + 2*n over [256, 64] gives the 64-wide dim 2*Mod(n, 32), not
+    # Mod(n, 64), so the stick check rejects it.
+    k, n = sympy.symbols("k n", integer=True, nonnegative=True)
+    stl = _qfp8wt_layout(256, 128)
+    dep = MemoryDep("x", k * 128 + 2 * n, (k, n), (256, 64))
+    with pytest.raises(pass_utils.Unsupported, match="Unexpected stick expression"):
+        pass_utils.device_coordinates(stl, dep, None)
+    assert pass_utils.try_device_coordinates(stl, dep, None) is None
+
+
+def test_device_coordinates_accepts_qfp8wt_non_square_stick():
+    # K=512, N=256 expands to [256, 4, 2, 64]: the stick coordinates are
+    # Mod(k, 2) and Mod(n, 64), and the outer coordinates are floor(k/2), floor(n/64).
+    k, n = sympy.symbols("k n", integer=True, nonnegative=True)
+    stl = _qfp8wt_layout(512, 256)
+    assert list(stl.device_size) == [4, 256, 64, 2]
+    dep = MemoryDep("x", k * 256 + n, (k, n), (512, 256))
+    coords = pass_utils.device_coordinates(stl, dep, None)
+    assert coords[0] == sympy.floor(n / 64)
+    assert coords[1] == sympy.floor(k / 2)
+    assert coords[2] == sympy.Mod(n, 64)
+    assert coords[3] == sympy.Mod(k, 2)
+
+
+def test_stick_dims_for_standard_layout_split_across_two_dims():
+    # Device [4, 2, 32] with stride [64, 32, 1]: the 2 and 32 dims hold the
+    # 64-element fp16 stick, while the outermost dim has size 4 and stride 64.
+    stl = SpyreTensorLayout(
+        [4, 2, 32], [64, 32, 1], pass_utils.get_device_dtype(torch.float16), {}
+    )
+    assert list(stl.device_size) == [4, 2, 32]
+    assert stl.elems_per_stick() == 64
+    assert pass_utils.stick_dims(stl) == [1, 2]
+
+
+def test_device_coordinates_without_stick_check_skips_qfp8wt_rejection():
+    # Same wrong-modulus index as the two-wide-dim case: with the check disabled
+    # the coordinates are returned rather than raising.
+    k, n = sympy.symbols("k n", integer=True, nonnegative=True)
+    stl = _qfp8wt_layout(256, 128)
+    dep = MemoryDep("x", k * 64 + n, (k, n), (256, 128))
+    coords = pass_utils.device_coordinates(stl, dep, None, check_stick_expr=False)
+    assert len(coords) == 4
+    assert coords[3] == sympy.floor(sympy.Mod(k, 4) / 2)
+
+
+def test_stick_dims_is_empty_when_no_dim_is_below_stick_size():
+    # Device [1, 1] has no size > 1 dim, so there is no stick dimension.
+    stl = SpyreTensorLayout(
+        [1, 1], [-1, -1], pass_utils.get_device_dtype(torch.float16), {}
+    )
+    assert pass_utils.stick_dims(stl) == []
+
+
+def test_align_tensors_keeps_qfp8wt_two_dim_stick_unsplit():
+    # QFP8WT weight [N/64, K/2, 64, 2]: the stick is the trailing dims [64, 2],
+    # carrying Mod(n, 64) and Mod(k, 2). align_tensors must keep that run
+    # unsplit and leave the device size and coordinates of the stick intact.
+    k, n = sympy.symbols("k n")
+    iteration_space = {k: (sympy.Integer(8), 1), n: (sympy.Integer(128), 1)}
+    tensor = {
+        "size": [
+            sympy.Integer(2),
+            sympy.Integer(4),
+            sympy.Integer(64),
+            sympy.Integer(2),
+        ],
+        "coordinates": [
+            sympy.floor(n / 64),
+            sympy.floor(k / 2),
+            sympy.Mod(n, 64),
+            sympy.Mod(k, 2),
+        ],
+        # fp8 stick: 128 bytes = 128 elements, i.e. [64, 2].
+        "elems_per_stick": 128,
+    }
+    _, tensors, _ = align_tensors(iteration_space, [tensor])
+    (aligned,) = tensors
+    # The stick run is the last two device dims: size 64 then 2, unsplit.
+    assert aligned["size"][-2:] == [64, 2]
+    assert aligned["coordinates"][-2:] == [sympy.Mod(n, 64), sympy.Mod(k, 2)]
+
+
+# ---------------------------------------------------------------------------
+# stick_dims_from_size
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "device_size, elems_per_stick, expected",
+    [
+        ([1, 4, 64], 64, [2]),  # standard: one stick dim
+        ([2, 128, 64, 2], 128, [2, 3]),  # QFP8WT: the [64, 2] stick
+        ([2, 1, 32], 64, [0, 2]),  # a size-1 dim is never a stick dim
+        ([64], 64, [0]),
+    ],
+)
+def test_stick_dims_from_size_valid(device_size, elems_per_stick, expected):
+    assert views.stick_dims_from_size(device_size, elems_per_stick) == expected
+
+
+@pytest.mark.parametrize(
+    "device_size",
+    [
+        [2, 16],  # 2 * 16 != 64: not a full stick
+        [4, 3, 4],  # 3 * 4 * 4 != 64 and the strides do not divide 64
+    ],
+)
+def test_stick_dims_from_size_rejects_malformed(device_size):
+    # One behavior: a malformed stick is rejected, never read as a single stick.
+    with pytest.raises(pass_utils.Unsupported):
+        views.validate_stick_dims(device_size, 64)
+
+
+def test_stick_dims_from_size_all_size_one_has_no_stick_dim():
+    assert views.stick_dims_from_size([1, 1], 64) == []
+
+
+def test_stick_dims_from_size_empty():
+    assert views.stick_dims_from_size([], 64) == []
+
+
+# One shape per rule of the stick definition, written in units of the stick so the
+# same cases cover fp16 (64 elements) and fp8 (128 elements).
+_STICK_SHAPES = {
+    "standard": lambda e: [4, e],
+    "size_one_dim": lambda e: [2, 1, e // 2],
+    "qfp8wt_like": lambda e: [3, 2, e // 2, 2],
+    "split_across_two_dims": lambda e: [4, 2, e // 2],
+    "sub_stick": lambda e: [4, e // 2],
+    "stride_not_dividing": lambda e: [2, 3 * e // 4],
+    "all_size_one": lambda e: [1, 1],
+}
+
+
+_MALFORMED_STICK_SHAPES = {"sub_stick", "stride_not_dividing"}
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("shape", sorted(_STICK_SHAPES))
+def test_stick_dims_from_size_agrees_with_cpp_device_size(shape, dtype):
+    # get_device_size_in_bytes (spyre_tensor_impl.cpp) restates the stick rule of
+    # views.stick_dims_from_size: whole sticks times the dims outside the stick.
+    # Both must pick the same stick dims, or an allocation and the layout it holds
+    # disagree on size. The two are checked against each other, not hard-coded.
+    from torch_spyre._C import get_device_size_in_bytes
+
+    dev_dtype = get_device_dtype(dtype)
+    eps = dev_dtype.elems_per_stick()
+    device_size = _STICK_SHAPES[shape](eps)
+    stick_bytes = get_device_size_in_bytes([eps], dev_dtype)
+
+    if shape in _MALFORMED_STICK_SHAPES:
+        # Python rejects a malformed stick; C++ sizes it as a single-dim stick
+        # (stick_dims = 1), so the size still has to be a whole-stick multiple.
+        with pytest.raises(pass_utils.Unsupported):
+            views.validate_stick_dims(device_size, eps)
+        outside = 1
+        for size in device_size[:-1]:
+            outside *= size
+        assert get_device_size_in_bytes(device_size, dev_dtype) == stick_bytes * outside
+        return
+
+    dims = views.stick_dims_from_size(device_size, eps)
+    outside = 1
+    for i, size in enumerate(device_size):
+        if i not in dims:
+            outside *= size
+    assert get_device_size_in_bytes(device_size, dev_dtype) == stick_bytes * outside
+
+
+# ---------------------------------------------------------------------------
+# stick_compatible
+# ---------------------------------------------------------------------------
+
+_m, _n, _k = sympy.symbols("m n k", integer=True, nonnegative=True)
+_ZERO = sympy.S.Zero
+
+
+def _fp16_stl():
+    # device [1, 4, 64]: one stick dim (the last)
+    return SpyreTensorLayout([4, 64], [64, 1], torch.float16, [0, 1])
+
+
+def test_stick_compatible_no_rule_only_counts_stick_vars():
+    stl = _fp16_stl()
+    # Two different stick vars across single-stick tensors exceed one variable.
+    assert not pass_utils.stick_compatible(
+        [[_ZERO, _m, _n], [_ZERO, _n, _m]], [stl, stl]
+    )
+    assert pass_utils.stick_compatible([[_ZERO, _m, _n], [_ZERO, _k, _n]], [stl, stl])
+
+
+def test_stick_compatible_no_rule_stick_var_may_not_index_other_rows():
+    # The original disjointness rule: tensor 1's stick var n
+    # indexes tensor 0's rows, so the two cannot share a stick.
+    stl = _fp16_stl()
+    assert not pass_utils.stick_compatible(
+        [[_ZERO, _n, _m], [_ZERO, _k, _n]], [stl, stl]
+    )
+    # A tensor's own stick variable never counts against it.
+    assert pass_utils.stick_compatible([[_ZERO, _m, _n], [_ZERO, _m, _n]], [stl, stl])
+
+
+def test_stick_compatible_allows_one_variable_per_stick_dim():
+    # A two-dim stick [.., 64, 2] has two stick variables; together with a
+    # single-stick tensor the count stays within the largest stick-dim count.
+    fp16 = _fp16_stl()
+    w_stl = _qfp8wt_layout(256, 128)
+    assert pass_utils.stick_compatible(
+        [[_ZERO, _m, _k], [_ZERO, _ZERO, _n, _k]], [fp16, w_stl]
+    )
+    # Three distinct stick variables exceed the two stick dims.
+    assert not pass_utils.stick_compatible(
+        [[_ZERO, _m, _k], [_ZERO, _ZERO, _n, _m]], [fp16, w_stl]
+    )
+    # The disjointness check still applies: k may not index x's rows.
+    assert not pass_utils.stick_compatible(
+        [[_ZERO, _k, _n], [_ZERO, _ZERO, _n, _k]], [fp16, w_stl]
+    )

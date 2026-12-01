@@ -101,6 +101,7 @@ from .views import (
     AlignmentInputs,
     build_alignment_inputs,
     compute_coordinates,
+    validate_stick_dims,
 )
 
 
@@ -2125,10 +2126,13 @@ def _is_stick_expr_with_offset(stick_expr: sympy.Expr, elems_per_stick: int) -> 
     )
 
 
-def _check_stick_expr_supported(stick_expr: sympy.Expr, elems_per_stick: int) -> None:
-    """Raise Unsupported for stick expressions may be valid but are not yet supported."""
-    offset_free = is_stick_expr_offset_free(stick_expr, elems_per_stick)
-    has_offset = _is_stick_expr_with_offset(stick_expr, elems_per_stick)
+def _check_stick_expr_supported(stick_expr: sympy.Expr, modulus: int) -> None:
+    """Raise Unsupported for stick expressions may be valid but are not yet supported.
+
+    ``modulus`` is the size of the stick dimension the expression indexes.
+    """
+    offset_free = is_stick_expr_offset_free(stick_expr, modulus)
+    has_offset = _is_stick_expr_with_offset(stick_expr, modulus)
     if not (offset_free or has_offset):
         # Check for the sub-stick-aligned view pattern: Mod(var, N) where N is
         # smaller than the required elems_per_stick. This arises
@@ -2142,21 +2146,35 @@ def _check_stick_expr_supported(stick_expr: sympy.Expr, elems_per_stick: int) ->
             isinstance(stick_expr, sympy.Mod)
             and len(stick_expr.args[0].free_symbols) == 1
             and isinstance(stick_expr.args[1], sympy.Integer)
-            and int(stick_expr.args[1]) < elems_per_stick
+            and int(stick_expr.args[1]) < modulus
         ):
             actual_stride = int(stick_expr.args[1])
             _sub_stick_hint = (
                 f"The expression may result from a sub-stick-aligned allocation "
                 f"being viewed into a wider shape. The innermost allocation "
                 f"stride ({actual_stride}) is smaller than elems_per_stick "
-                f"({elems_per_stick}). Ensure the innermost allocation "
-                f"dimension is aligned to elems_per_stick ({elems_per_stick})."
+                f"({modulus}). Ensure the innermost allocation "
+                f"dimension is aligned to elems_per_stick ({modulus})."
             )
         raise Unsupported(
             f"Unexpected stick expression {stick_expr!r}: expected "
-            f"Mod(var, {elems_per_stick}), a bare variable, 0, or any of those "
+            f"Mod(var, {modulus}), a bare variable, 0, or any of those "
             f"with a constant offset.{_sub_stick_hint}"
         )
+
+
+def stick_dims(stl: SpyreTensorLayout) -> list[int]:
+    """Indices of the stick device dimensions of ``stl``, outermost first.
+
+    A layout with a multi-dim stick, such as ``[N/64, K/2, 64, 2]``, has two stick
+    dimensions, ``[64, 2]`` in its trailing dims. Returns an empty list when no
+    dimension is below the stick size. See ``views.stick_dims_from_size`` for the
+    definition.
+
+    Raises:
+        Unsupported: the stick dimensions do not hold exactly one stick.
+    """
+    return validate_stick_dims(stl.device_size, stl.elems_per_stick())
 
 
 def device_coordinates(
@@ -2192,7 +2210,12 @@ def device_coordinates(
     index = per_trip_index(op, dep.index) if op is not None else dep.index
     coords = alignment_coordinates(stl, index, dep.ranges, indirect_sizes)
     if check_stick_expr:
-        _check_stick_expr_supported(coords[-1], stl.elems_per_stick())
+        dims = stick_dims(stl)
+        if dims:
+            for d in dims:
+                _check_stick_expr_supported(coords[d], stl.device_size[d])
+        else:
+            _check_stick_expr_supported(coords[-1], stl.elems_per_stick())
     return coords
 
 
@@ -2264,6 +2287,7 @@ def build_operation_alignment_inputs(
     tensors = [
         {
             "size": list(access.device_layout.device_size),
+            "elems_per_stick": access.device_layout.elems_per_stick(),
             "coordinates": alignment_coordinates(
                 access.device_layout,
                 access.index,
@@ -3248,24 +3272,37 @@ def compute_size1_restickify_layout(
     return SpyreTensorLayout(device_size, stride_map, stl.device_dtype, new_ve)
 
 
-def stick_compatible(coords: "list[list[sympy.Expr]]") -> bool:
+def stick_compatible(
+    coords: "list[list[sympy.Expr]]", stls: "list[SpyreTensorLayout]"
+) -> bool:
     """Return True if all tensors are stick-compatible.
 
     coords: list of device_coordinates() results, one per tensor.
+    stls: the layout of each tensor, in the same order, used to find its stick
+        dims. A stick can span several device dims, so a tensor may contribute
+        several stick variables.
 
-    Compatible means: the union of stick variables (free symbols in the last
-    device coordinate) across all tensors has at most one element, and is
-    disjoint from the union of nonstick variables (free symbols in all other
-    device coordinates, excluding each tensor's own stick variable).
+    Compatible means: the union of stick variables (free symbols in the stick-dim
+    coordinates) across all tensors has at most as many elements as the largest
+    stick-dim count of any tensor (at least one), and is disjoint from the union
+    of nonstick variables (free symbols in all other device coordinates,
+    excluding each tensor's own stick variables). For single-dim sticks this is
+    the original rule: at most one stick variable, disjoint from the others.
     """
     stick_vars: set[sympy.Symbol] = set()
     nonstick_vars: set[sympy.Symbol] = set()
-    for dc in coords:
-        tensor_stick_vars = dc[-1].free_symbols
+    max_stick_dims = 1
+    for dc, stl in zip(coords, stls):
+        sticks = set(stick_dims(stl)) or {len(dc) - 1}
+        max_stick_dims = max(max_stick_dims, len(sticks))
+        tensor_stick_vars: set[sympy.Symbol] = set()
+        for d in sticks:
+            tensor_stick_vars |= dc[d].free_symbols
         stick_vars |= tensor_stick_vars
-        for coord in dc[:-1]:
-            nonstick_vars |= coord.free_symbols - tensor_stick_vars
-    return len(stick_vars) <= 1 and stick_vars.isdisjoint(nonstick_vars)
+        for d, coord in enumerate(dc):
+            if d not in sticks:
+                nonstick_vars |= coord.free_symbols - tensor_stick_vars
+    return len(stick_vars) <= max_stick_dims and stick_vars.isdisjoint(nonstick_vars)
 
 
 def is_sparse_stl(stl) -> bool:
@@ -3737,7 +3774,7 @@ def compute_restickify_needed(
             if (
                 dense_idc is not None
                 and out_idc is not None
-                and stick_compatible([dense_idc, out_idc])
+                and stick_compatible([dense_idc, out_idc], [dense, out_stl])
             ):
                 return True, dense
         sparse = sparse_target_for_unservable_read(
@@ -3775,14 +3812,25 @@ def compute_restickify_needed(
     assert idc, "device_coordinates returned empty list for input"
     assert out_idc, "device_coordinates returned empty list for output"
     # Input stick with an offset always needs restickify to remove the offset.
-    in_stick_offset_free = is_stick_expr_offset_free(idc[-1], in_stl.elems_per_stick())
+    in_sticks = stick_dims(in_stl)
+    if in_sticks:
+        in_stick_offset_free = all(
+            is_stick_expr_offset_free(idc[d], in_stl.device_size[d]) for d in in_sticks
+        )
+    else:
+        in_stick_offset_free = is_stick_expr_offset_free(
+            idc[-1], in_stl.elems_per_stick()
+        )
     # A factorized layout places the stick variable on outer axes as well as the
     # stick; the backend would see two contraction dimensions and produce wrong output.
     # Such a layout is not truly compatible with any target that has a clean stick,
     # so skip the stick_compatible short-circuit when the layouts differ.
-    stick_syms = idc[-1].free_symbols
+    stick_axes = set(in_sticks) or {len(idc) - 1}
+    stick_syms = set().union(*(idc[d].free_symbols for d in stick_axes))
     outer_axes_with_stick_var = [
-        c for c in idc[:-1] if bool(c.free_symbols & stick_syms)
+        c
+        for d, c in enumerate(idc)
+        if d not in stick_axes and bool(c.free_symbols & stick_syms)
     ]
     is_factorized = (
         _is_matmul_op(op)
@@ -3795,7 +3843,7 @@ def compute_restickify_needed(
     if (
         not factorized_layout_mismatch
         and in_stick_offset_free
-        and stick_compatible([idc, out_idc])
+        and stick_compatible([idc, out_idc], [in_stl, out_stl])
     ):
         return False, None
 
@@ -3827,7 +3875,9 @@ def compute_restickify_needed(
         # queries this function with that canonical result.
         return True, out_stl
     ic = host_coordinates(in_host, in_dep, ind_sizes, op=op)
-    target_stick = out_idc[-1]
+    # The target stick is the innermost stick dim's coordinate.
+    out_sticks = stick_dims(out_stl)
+    target_stick = out_idc[out_sticks[-1] if out_sticks else -1]
 
     if target_stick == sympy.S.Zero and in_stick_offset_free and _is_matmul_op(op):
         # The output stick is 0 (sparse) and the input is clean-dense.  For
@@ -3912,7 +3962,9 @@ def compute_restickify_needed(
             expanded_idc = try_device_coordinates(
                 expanded_stl, in_dep, ind_sizes, op=op
             )
-            if expanded_idc is not None and stick_compatible([expanded_idc, out_idc]):
+            if expanded_idc is not None and stick_compatible(
+                [expanded_idc, out_idc], [expanded_stl, out_stl]
+            ):
                 return True, expanded_stl
             sparse_target = expanded_stl
 
