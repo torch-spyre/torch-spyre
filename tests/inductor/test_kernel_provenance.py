@@ -34,6 +34,7 @@ from torch_spyre._C import (
 )
 from torch_spyre._inductor.codegen.compute_ops import SymbolKind
 from torch_spyre._inductor.op_spec import (
+    CountSource,
     DebugHandle,
     IndirectAccess,
     LoopSpec,
@@ -158,6 +159,29 @@ class TestKernelProvenanceDescriptor:
         )
 
         assert result.completed_producer_cores == producers
+
+    def test_device_read_count_changes_bundle_identity(self):
+        def key(source):
+            loop = LoopSpec(
+                count=Integer(4), body=[_op(None)], count_from_buffer=source
+            )
+            return build_kernel_provenance_descriptor([_op(None), loop]).key
+
+        plain = key(None)
+        at_0 = key(CountSource(pool_offset=0, max_value=4))
+        at_128 = key(CountSource(pool_offset=128, max_value=4))
+
+        assert len({plain, at_0, at_128}) == 3
+
+    def test_device_read_count_strides_change_bundle_identity(self):
+        def key(strides):
+            source = CountSource(pool_offset=0, max_value=4, outer_strides=strides)
+            loop = LoopSpec(
+                count=Integer(4), body=[_op(None)], count_from_buffer=source
+            )
+            return build_kernel_provenance_descriptor([_op(None), loop]).key
+
+        assert len({key(()), key((128,)), key((512, 128))}) == 3
 
     def test_builds_bundle_identity_without_handles(self):
         specs = [
@@ -700,6 +724,7 @@ class TestKernelProvenancePropagation:
                 "sdsc_fused_mm_0",
                 "/tmp/kernel",
                 kernel_provenance=descriptor,
+                sdsc_bundle_dir_prefix=None,
             )
             assert runner.jobplan == "jobplan"
         assert runner.kernel_provenance is descriptor
@@ -710,7 +735,8 @@ class TestKernelProvenancePropagation:
         )
         prepare_kernel.assert_called_once_with(
             "/tmp/kernel/spyreCodeDir",
-            profiler_name=_event_name(descriptor),
+            profiler_event_name=_event_name(descriptor),
+            sdsc_bundle_dir_prefix="",
         )
 
     def test_runner_preserves_legacy_prepare_call_without_descriptor(self):
@@ -728,7 +754,10 @@ class TestKernelProvenancePropagation:
             assert runner.jobplan == "jobplan"
         assert runner.kernel_provenance is None
         assert runner.profiler_event_name is None
-        prepare_kernel.assert_called_once_with("/tmp/kernel/spyreCodeDir")
+        prepare_kernel.assert_called_once_with(
+            "/tmp/kernel/spyreCodeDir",
+            sdsc_bundle_dir_prefix="",
+        )
         register_kernel_provenance.assert_not_called()
 
 
