@@ -23,6 +23,7 @@ need a Spyre device and the ``dynamic=`` reservation of #5179.
 
 import inspect
 import os
+import types
 import unittest
 import warnings
 from unittest import mock
@@ -242,6 +243,27 @@ class TestRecompileCheckCPU(_Base):
         guard = "8/0: kwargs['num_seqs'] == 32          # q = x.index_select(0, r)"
         self.assertFalse(failed_on("x", 0, [guard]))
         self.assertTrue(failed_on("num_seqs", 0, [guard]))
+        # A string literal is not a reference to the argument.
+        self.assertFalse(failed_on("x", 0, ["kwargs['mode'] == 'x'"]))
+        self.assertFalse(failed_on("x", 0, ['mode == "x"']))
+        self.assertTrue(failed_on("mode", 0, ["kwargs['mode'] == 'x'"]))
+
+    def test_broken_promise_ignores_a_guard_on_another_input(self):
+        # The guard text from the vLLM start-up warning: the declared
+        # chunk_page_ids is at a promised size, but num_seqs is what changed.
+        frame = types.SimpleNamespace(
+            f_locals={"chunk_page_ids": torch.zeros(128, COLS), "num_seqs": 32}
+        )
+        guard = (
+            "8/0: kwargs['num_seqs'] == 32          "
+            "# q = query.index_select(0, rep_row_ids)  # batched_decode.py:137"
+        )
+        with _declared_on_cpu():
+            self.assertIsNone(recompile_check._broken_promise(frame, [guard]))
+            self.assertIn(
+                "chunk_page_ids",
+                recompile_check._broken_promise(frame, []),
+            )
 
     def test_cpu_tensor_never_reaches_the_runtime(self):
         # Only a Spyre tensor can be declared, so a CPU tensor is answered

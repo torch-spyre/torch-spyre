@@ -159,7 +159,8 @@ _SIZE_MISMATCH = re.compile(
     r"tensor '(?P<name>.+)' size mismatch at index (?P<dim>\d+)"
 )
 _SOURCE_COMMENT = re.compile(r"\s+#\s.*$", re.DOTALL)
-_GUARD_ROOT = re.compile(r"^(?:L|kwargs)\['([^']+)'\]")
+_GUARD_ROOT = re.compile(r"\b(?:L|kwargs)\['([^']+)'\]")
+_STRING_LITERAL = re.compile(r"'[^']*'|\"[^\"]*\"")
 
 
 def _is_input(guard_name, arg):
@@ -178,8 +179,9 @@ def _failed_on(arg, dim, reasons):
     A tensor-size guard is matched by tensor name and dimension, so a change
     in another dimension, or another input, does not count. A guard that does
     not parse as one (a scalar or expression guard) is matched conservatively:
-    it counts if the argument name appears in the guard expression, ignoring
-    the trailing source-line comment, which names unrelated variables.
+    it counts if the argument name appears in the guard expression as a
+    variable. The trailing source-line comment and string literals, which can
+    hold any text, are ignored.
     """
     for reason in reasons:
         found = _SIZE_MISMATCH.search(reason)
@@ -188,6 +190,7 @@ def _failed_on(arg, dim, reasons):
                 return True
             continue
         expression = _SOURCE_COMMENT.sub("", reason)
+        expression = _STRING_LITERAL.sub("", _GUARD_ROOT.sub(r"\1", expression))
         if re.search(rf"\b{re.escape(arg)}\b", expression):
             return True
     return False
