@@ -1308,6 +1308,11 @@ def _clone_layout(
       - hence, restickify the input onto a size-1 stick before the clone
       - clone op then becomes an identity broadcast fill upto interleaved value.
 
+    Case 1c: Input stick cannot serve the read (the clone copies a view that
+      walks or splits the stick dim, e.g. a window gather of an NCHW tensor)
+      - restickify the input onto a dim the view leaves alone
+        (``dense_relocation_serves_read``); the clone copies from that buffer
+
     Case 2: Input has unsupported stick expression (due to offset)
       - Insert restickify before clone to swap stick with non-stick dimension
       - Clone op also becomes restickify op to swap dimensions back
@@ -1320,6 +1325,18 @@ def _clone_layout(
 
     in_dep = args[0].dep
     in_stl = next(iter(args[0].layouts))
+    relocated_in_stl = None
+    if try_device_coordinates(in_stl, in_dep, None) is None:
+        # As in _default_pointwise_layout: a dense relocation of the stick
+        # serves the read, so the cases below are derived from it.
+        relocated_in_stl = (
+            None
+            if output_is_indirectly_mutated(op)
+            else dense_relocation_serves_read(in_stl, args[0].layout, in_dep)
+        )
+        if relocated_in_stl is not None:
+            in_stl = relocated_in_stl
+    # Raises Unsupported for a read that no layout of the input serves.
     in_device_coords = device_coordinates(in_stl, in_dep, None)
     stick_expr = in_device_coords[-1]
 
@@ -1339,11 +1356,14 @@ def _clone_layout(
     )
 
     if is_stick_expr_offset_free(stick_expr, stick_size):
-        required_in_stl = _clone_absent_stick_input_target(
-            args[0], stick_expr, out_stl, output_dep
-        )
+        required_in_stl = relocated_in_stl
+        if required_in_stl is None:
+            required_in_stl = _clone_absent_stick_input_target(
+                args[0], stick_expr, out_stl, output_dep
+            )
         if required_in_stl is not None:
             # Case 1b: move the input stick onto a size-1 dim (target stick 0).
+            # Case 1c: move it onto the dim the relocation picked.
             op.restick_cost_fn = FixedInOutNode.from_args(
                 args, out_stl, [required_in_stl], op, output_dep
             )
