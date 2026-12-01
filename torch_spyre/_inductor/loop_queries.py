@@ -24,7 +24,8 @@ Three relations are kept apart:
   modelling it as happening every trip, where it is placed, changes no answer about
   when its buffer holds a value. Node build keeps every Spyre extern kernel out of
   loop bodies (``loop_facts.runs_once_outside_loops``), so for an op in a node,
-  execution equals placement;
+  execution equals placement; a Spyre extern kernel found in a body raises
+  ``RuntimeError``, since a pass bypassed the ``loop_node`` helpers;
 * *membership*: whether a node holds a tiling entry for the op (what it tiles, how
   its accesses advance). This stays ``loop_facts``'s domain (``enclosing_loops``,
   ``counted_loop_path``) and is not what these queries answer.
@@ -58,6 +59,7 @@ from torch._inductor.ir import MutationLayoutSHOULDREMOVE, Operation
 from .loop_facts import (
     in_built_node,
     is_looped,
+    loop_depth,
     pending_levels,
     runs_once_outside_loops,
     strict_loop_vars,
@@ -66,21 +68,23 @@ from .loop_node import LoopNode, OpsView
 from .pass_utils import op_read_writes, trip_count_estimate
 
 
-def _advancing_level(op: Operation, dep: MemoryDep | None, depth: int) -> int | None:
+def _advancing_level(op: Operation, dep: MemoryDep) -> int | None:
     """Index into the op's loops of the outermost one whose variable the write
     ``dep`` uses, or ``None`` when the write does not move with any loop.
 
     Liveness only needs to know whether the write depends on a level's variable,
     not its affine step, so this never raises: a non-affine use is still a per-trip
     dependence. The variables are the ``dim_hints`` entries that carry a
-    ``loop_var_range``, outermost first, as in ``loop_facts._index_advance``. When
-    their count differs from ``depth`` the pairing of variable to level is unknown,
-    and so is a strict op that lists none (a compiler bug that codegen reports with
-    its own message): both widen to the outermost loop, the safe direction. A
-    non-strict op with no variable has none in its index and does not widen.
+    ``loop_var_range``, outermost first, paired with the op's ``loop_depth`` levels
+    as in ``loop_facts._index_advance``. When their count differs from the depth the
+    pairing of variable to level is unknown, and so is a strict op that lists none
+    (a compiler bug that codegen reports with its own message): both widen to the
+    outermost loop, the safe direction. A non-strict op with no variable has none in
+    its index and does not widen.
     """
-    if dep is None or depth == 0 or not is_looped(op):
+    if not is_looped(op):
         return None
+    depth = loop_depth(op)
     variables = [
         h.loop_var
         for h in getattr(op, "dim_hints", None) or ()
@@ -196,10 +200,22 @@ class LoopProgram:
                 self._node_loops[id(op)] = loop
                 self._walk(op.body, stack + (loop,))
                 continue
+            if stack and runs_once_outside_loops(op):
+                inner = stack[-1].node
+                assert inner is not None  # a body's loops are all nodes
+                raise RuntimeError(
+                    f"extern kernel {op.get_name()} in the body of "
+                    f"{inner.get_name()}: node build keeps Spyre extern "
+                    "kernels out of loop bodies, so a pass bypassed the loop_node "
+                    "helpers"
+                )
             slot = len(self._leaves)
             for loop in stack:
                 self._record(loop, slot)
             if stack:
+                # Rule 6 of the loop checker keeps loop_member off every op in
+                # pipeline-built nodes, so an op in a built body has no pending
+                # levels of its own.
                 loops = stack
             elif (
                 not in_built_node(op)
@@ -326,14 +342,28 @@ class LoopProgram:
                 cur = first.get(name)
                 if cur is None or slot < cur[0]:
                     first[name] = (slot, op, name in written)
+            if is_looped(op) and not runs_once_outside_loops(op):
+                depth = loop_depth(op)
+                if depth != len(leaf.loops):
+                    # The write's loop variables are paired with the op's levels;
+                    # with the levels not the loops it runs in, a variable could
+                    # name the wrong loop.
+                    raise RuntimeError(
+                        f"{op.get_name()}: {depth} loop level(s) recorded "
+                        f"(loop_depth) but it runs in {len(leaf.loops)} loop(s): "
+                        "its membership and its placement disagree"
+                    )
             if leaf.loops:
                 # A write that moves to the next tile each trip leaves the earlier
                 # tiles to survive the rest of the loop: the buffer is live over the
-                # outermost loop whose variable the write index uses. Only the first
-                # MemoryDep write is judged, as in loop_facts.output_advance.
-                dep = next((d for d in rw.writes if isinstance(d, MemoryDep)), None)
-                k = _advancing_level(op, dep, len(leaf.loops))
-                if k is not None and dep is not None:
+                # outermost loop whose variable the write index uses. Every
+                # MemoryDep write is judged.
+                for dep in rw.writes:
+                    if not isinstance(dep, MemoryDep):
+                        continue
+                    k = _advancing_level(op, dep)
+                    if k is None:
+                        continue
                     names = [dep.name]
                     if dep.name == op.get_name():
                         # An in-place write: each trip's tile lands in the storage
@@ -419,14 +449,15 @@ class LoopProgram:
         a write that advances to the span of the outermost loop whose variable the
         write index uses (each trip writes the next tile; the earlier tiles must
         survive the rest of the loop). A write that overwrites the whole buffer
-        every trip does not widen. Only an op's first ``MemoryDep`` write is judged,
-        as in ``loop_facts.output_advance``; one whose variables cannot be paired
-        with its loops widens to the outermost loop.
+        every trip does not widen. Every ``MemoryDep`` write of an op is judged; one
+        whose variables cannot be paired with its loops widens to the outermost
+        loop. An op whose ``loop_depth`` is not the number of loops it runs in
+        raises ``RuntimeError`` when the index is built.
 
         The interval is per buffer name, with one exception. An in-place write
         (``MutationLayoutSHOULDREMOVE``) is named for its own op, but its tiles land
-        in the storage it mutates: when such a write advances (its first
-        ``MemoryDep`` write is the op's own name), the same loop span widens the
+        in the storage it mutates: when such a write advances (a ``MemoryDep``
+        write that is the op's own name), the same loop span widens the
         alias and every buffer down its target chain, so the storage is live over
         the loop. A storage no op names is then live over that span alone. The
         widening only adds span and never adds uses. Nothing else merges an alias

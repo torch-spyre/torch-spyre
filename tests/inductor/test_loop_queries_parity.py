@@ -21,8 +21,10 @@ buffer: the model's ``live_interval`` and ``uses``, and today's
 ``calculate_liveness`` with ``counted_loop_lifetime_overrides`` applied. They must
 agree, except where :func:`classified` names a difference the design expects: the
 model answers *execution*, today's liveness answers *membership* (the design's
-"Three relations, kept apart"). A classified difference must still go the expected
-way (:func:`difference_is_expected`), and ``uses`` must agree for every buffer.
+"Three relations, kept apart"). A classified difference must still be the one its
+class predicts (:func:`difference_is_expected`; for an advancing write, exactly
+today's interval widened over the write's loop), and ``uses`` must agree for every
+buffer.
 
 The hand-off is after the pass loop, so the graphs include what LX planning added
 (clones, pad buffers, relayouts).
@@ -33,11 +35,16 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+from torch._inductor.dependencies import MemoryDep
 from torch._inductor.ir import MutationLayoutSHOULDREMOVE
 
 from torch_spyre._inductor import config
 from torch_spyre._inductor import passes as ts_passes
-from torch_spyre._inductor.loop_facts import counted_loop_path, output_advance
+from torch_spyre._inductor.loop_facts import (
+    _index_advance,
+    counted_loop_path,
+    is_looped,
+)
 from torch_spyre._inductor.loop_node import LoopNode, OpsView
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import op_read_writes
@@ -50,7 +57,7 @@ from for_each_tile_fixtures import (
     paged_gather_kv_inputs,
     paged_gather_kv_one_hinted_fn,
 )
-from test_loop_queries import _Alloc, _mutation, _Op, _storage
+from test_loop_queries import _Alloc, _mutation, _Op, _storage, _U
 from test_loop_scheduler_review import (
     _CASES as _REVIEW_CASES,
     _compile,
@@ -109,11 +116,12 @@ def classified(program: LoopProgram, name: str) -> str | None:
       allocation for a pad target). It runs every trip where it is placed, so the
       model counts it in its loops; today's liveness treats it as outside them.
 
-    * ``"advancing-write"``: an op whose write advances per trip (``output_advance``
-      has a nonzero level) writes the buffer, or the op is an in-place write
-      (``MutationLayoutSHOULDREMOVE``) and the buffer is the storage down its
-      target chain, where its tiles land. The model keeps the buffer live over
-      that loop (earlier tiles survive); today's liveness does not.
+    * ``"advancing-write"``: some op's write of the buffer advances per trip, or
+      an in-place write (``MutationLayoutSHOULDREMOVE``) of the op's own name
+      advances and the buffer is the storage down its target chain, where its
+      tiles land (:func:`advancing_spans` is not empty). The model keeps the
+      buffer live over that loop (earlier tiles survive); today's liveness does
+      not.
 
     Stage A3 uses this to tell an expected difference from one it must classify."""
     for op in program.ops():
@@ -126,12 +134,37 @@ def classified(program: LoopProgram, name: str) -> str | None:
         if counted_loop_path(op) != tuple(loop.node.group_id for loop in placement):
             return "non-member-in-body"
     # Checked after the non-member case, so a buffer with both is named by that.
-    for op in program.ops():
-        if any(a != 0 for a in output_advance(op)) and name in {
-            d.name for d in op_read_writes(op).writes
-        } | set(_storages_written_through(op)):
-            return "advancing-write"
+    if advancing_spans(program, name):
+        return "advancing-write"
     return None
+
+
+def advancing_spans(program: LoopProgram, name: str) -> list[tuple[int, int]]:
+    """The spans an advancing write keeps ``name`` live over, one per write.
+
+    For every ``MemoryDep`` write of every op that advances at some level (a
+    nonzero ``_index_advance`` coefficient), the span of the outermost loop it
+    advances in, when the write is ``name``, or when the write is the op's own
+    name and ``name`` is down its target chain (:func:`_storages_written_through`).
+    Read with ``loop_facts``' affine reading, apart from the model's own check."""
+    spans = []
+    for op in program.ops():
+        loops = program.loops_of(op)
+        if not loops or not is_looped(op):
+            continue
+        for dep in op_read_writes(op).writes:
+            if not isinstance(dep, MemoryDep):
+                continue
+            levels = [i for i, a in enumerate(_index_advance(op, dep)) if a != 0]
+            if not levels:
+                continue
+            names = {dep.name}
+            if dep.name == op.get_name():
+                names |= set(_storages_written_through(op))
+            span = program.span(loops[levels[0]])
+            if name in names and span is not None:
+                spans.append(span)
+    return spans
 
 
 def _storages_written_through(op) -> list[str]:
@@ -150,21 +183,29 @@ def difference_is_expected(
     classification: str | None,
     model: tuple[int, int] | None,
     legacy: tuple[int, int] | None,
+    spans: list[tuple[int, int]] | tuple = (),
 ) -> bool:
     """Whether the model's lifetime differs from today's the way ``classification``
     predicts (equal is always fine).
 
     * ``"non-member-in-body"``: the op runs every trip, so the model's interval
       covers today's (the loop widening can only add).
-    * ``"advancing-write"``: the tile-by-tile write widens, so the model's interval
-      covers today's.
+    * ``"advancing-write"``: the tile-by-tile write widens today's interval over
+      the loop it advances in, and nothing more: the model's interval is exactly
+      the hull of today's and of ``spans`` (:func:`advancing_spans`), so a model
+      that widens too far is rejected as well as one that does not cover.
 
     Anything else, including an unclassified difference, is not expected."""
     if model == legacy:
         return True
+    if classification == "advancing-write":
+        parts = list(spans) + ([legacy] if legacy is not None else [])
+        if not parts:
+            return False
+        return model == (min(p[0] for p in parts), max(p[1] for p in parts))
     if model is None or legacy is None:
         return False
-    if classification in ("non-member-in-body", "advancing-write"):
+    if classification == "non-member-in-body":
         return model[0] <= legacy[0] and model[1] >= legacy[1]
     return False
 
@@ -191,6 +232,7 @@ def _answers(graph) -> dict:
             "model_uses": program.uses(name),
             "legacy_uses": legacy_uses,
             "classification": classified(program, name),
+            "spans": advancing_spans(program, name),
         }
     return out
 
@@ -222,22 +264,29 @@ def _at_hand_off(case: str) -> list[dict]:
 
 
 def _diffs_at_hand_off(case: str) -> dict:
-    """``{name: (model, legacy, classification)}`` for every buffer whose live
-    interval differs, over the graphs ``case`` hands off."""
+    """``{name: (model, legacy, classification, spans)}`` for every buffer whose
+    live interval differs, over the graphs ``case`` hands off."""
     diffs = {}
     for i, graph in enumerate(_at_hand_off(case)):
         for name, a in graph.items():
             if a["model"] != a["legacy"]:
-                diffs[f"{i}:{name}"] = (a["model"], a["legacy"], a["classification"])
+                diffs[f"{i}:{name}"] = (
+                    a["model"],
+                    a["legacy"],
+                    a["classification"],
+                    a["spans"],
+                )
     return diffs
 
 
 @pytest.mark.parametrize("case", sorted(_CASES))
 def test_live_intervals_match_todays_liveness_except_classified_differences(case):
-    # A classified difference must still go the way its classification predicts.
+    # A classified difference must be exactly the one its classification predicts.
     diffs = _diffs_at_hand_off(case)
     wrong = {
-        n: d for n, d in diffs.items() if not difference_is_expected(d[2], d[0], d[1])
+        n: d
+        for n, d in diffs.items()
+        if not difference_is_expected(d[2], d[0], d[1], d[3])
     }
     assert not wrong, wrong
 
@@ -277,8 +326,16 @@ def test_difference_is_expected_accepts_only_the_predicted_direction():
     assert difference_is_expected("non-member-in-body", (0, 5), (1, 4))
     assert not difference_is_expected("non-member-in-body", (2, 4), (1, 4))
     assert not difference_is_expected("non-member-in-body", (1, 3), (1, 4))
-    assert difference_is_expected("advancing-write", (0, 5), (2, 5))
-    assert not difference_is_expected("advancing-write", (2, 4), (2, 5))
+    # An advancing write: exactly today's interval widened over the write's loops.
+    assert difference_is_expected("advancing-write", (0, 5), (2, 5), [(0, 3)])
+    assert difference_is_expected("advancing-write", (0, 9), (2, 5), [(0, 3), (4, 9)])
+    assert not difference_is_expected("advancing-write", (2, 4), (2, 5), [(0, 3)])
+    # Widened past the write's loop, or with no loop to widen over: rejected.
+    assert not difference_is_expected("advancing-write", (0, 9), (2, 5), [(0, 3)])
+    assert not difference_is_expected("advancing-write", (0, 5), (2, 5))
+    # A storage no op names is live over the write's loop alone.
+    assert difference_is_expected("advancing-write", (1, 2), None, [(1, 2)])
+    assert not difference_is_expected("advancing-write", (0, 2), None, [(1, 2)])
 
 
 def test_classified_names_a_non_member_op_in_a_body():
@@ -316,3 +373,21 @@ def test_classified_names_the_storage_of_an_advancing_alias_write():
     assert classified(program, "mid") == "advancing-write"
     assert classified(program, "alias") == "advancing-write"
     assert classified(program, "other") is None  # its write does not advance
+
+
+def test_advancing_spans_takes_the_outermost_advancing_loop_of_every_write():
+    # Two pending loops; the second write of w advances at the inner level only,
+    # and the alias write lands in its target.
+    w = _Op("w", gid=(0, 1), counts=[2, 3], writes=["A", "B"])
+    w._writes[1] = MemoryDep("B", _U[1] * 64, (), ())
+    k = _Op("k", gid=(0,), counts=[2])
+    alias = _Op("alias", gid=(2,), counts=[4], writes=["alias"], advance={0: 64})
+    alias.layout = _mutation(_storage("target"))
+    ops = [_Op("target"), k, w, _Op("z", gid=(0,), counts=[2]), alias]
+    program = LoopProgram(ops, input_names=())
+    assert advancing_spans(program, "A") == []  # A's index has no loop variable
+    assert advancing_spans(program, "B") == [(2, 2)]  # the inner loop, not (1, 3)
+    assert advancing_spans(program, "target") == [(4, 4)]
+    assert advancing_spans(program, "alias") == [(4, 4)]
+    assert classified(program, "B") == "advancing-write"
+    assert classified(program, "A") is None

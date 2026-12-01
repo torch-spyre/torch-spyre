@@ -397,10 +397,25 @@ linear walk into a quadratic one.
 | `shared_loops(a, b)`, `same_iteration(a, b)` | the loops two ops both run in, and whether they run in the same iteration of all of them |
 | `span(loop)`, `loop_for(node)` | the slots a loop covers, and the loop of a `LoopNode` |
 | `slot(op)` | the op's position in program order |
-| `uses(buffer)`, `runtime_reads(buffer)`, `live_interval(buffer)` | the slots of the ops that touch a buffer, how many times it is read when run, and the slots it is live over (widened over a loop for a carry, a read of a value born outside, and a write that advances each trip); an advancing in-place write (`MutationLayoutSHOULDREMOVE`) widens its alias and every storage down its target chain, and any other merging of an alias with its storage (a read through the alias, say) is the caller's job |
+| `uses(buffer)`, `runtime_reads(buffer)`, `live_interval(buffer)` | the slots of the ops that touch a buffer, how many times it is read when run, and the slots it is live over |
+
+`live_interval` starts from the range of the buffer's uses and widens it over a
+whole loop in three cases:
+
+- a carry: the span of its own loop, the node whose body holds its update;
+- a read of a value born outside a loop: the outermost loop that holds the read
+  but not the birth;
+- a write that advances each trip: the outermost loop whose variable the write's
+  index uses. Every `MemoryDep` write of an op is judged.
+
+An advancing in-place write (`MutationLayoutSHOULDREMOVE`) also widens every
+storage down its target chain, where its tiles land. Any other merging of an alias
+with its storage, such as a read through the alias, is the caller's job.
 
 Node build keeps Spyre extern kernels out of loop bodies (`runs_once_outside_loops`),
-so where an op is placed is how it runs.
+so where an op is placed is how it runs. A program built over a Spyre extern kernel
+in a body raises `RuntimeError`, as does a buffer query on an op whose `loop_depth`
+is not the number of loops it runs in.
 
 ### The advance comes from the index
 

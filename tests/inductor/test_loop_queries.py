@@ -204,12 +204,25 @@ def test_an_allocation_and_a_non_member_in_a_body_run_every_trip():
     assert p.executions(alloc) == 4 and p.executions(clone) == 4
 
 
-def test_an_extern_in_a_body_runs_like_any_body_op():
-    pre, ext = _Op("pre"), _Extern("ext")
+def test_a_cpu_extern_in_a_body_runs_every_trip():
+    # Spyre's rule does not cover an extern kernel on another device: it stays where
+    # it is placed and runs like any body op.
+    pre, ext = _Op("pre"), _Extern("ext", device=torch.device("cpu"))
     n1 = _node("n1", [ext], trip=2)
     p = LoopProgram([pre, _node("n0", [_Op("k0"), n1], trip=4)], input_names=())
     assert [lp.node.get_name() for lp in p.loops_of(ext)] == ["n0", "n1"]
     assert p.executions(ext) == 8 and not hasattr(p, "time")
+
+
+@pytest.mark.parametrize("device", [torch.device("spyre"), None])
+def test_a_spyre_or_unknown_device_extern_in_a_body_raises(device):
+    # Node build keeps a Spyre extern kernel out of bodies; one in a body means a
+    # pass bypassed the loop_node helpers. An unknown device counts as Spyre.
+    ext = _Extern("ext", device=device)
+    n1 = _node("n1", [ext], trip=2)
+    tree = [_Op("pre"), _node("n0", [_Op("k0"), n1], trip=4)]
+    with pytest.raises(RuntimeError, match=r"extern kernel ext in the body of n1:"):
+        LoopProgram(tree, input_names=())
 
 
 def test_shared_loops_and_same_iteration():
@@ -457,7 +470,7 @@ def test_a_buffer_query_without_input_names_raises_but_loop_queries_work():
 
 
 def test_placement_and_execution_agree_for_a_built_body():
-    k, ext = _Op("k"), _Extern("ext")
+    k, ext = _Op("k"), _Extern("ext", device=torch.device("cpu"))
     n = _node("n0", [k, ext], trip=4)
     p = LoopProgram([n], input_names=())
     assert p.placement(ext) == p.loops_of(ext) == (p.loop_for(n),)
@@ -514,7 +527,7 @@ def test_one_advancing_writer_decides_the_widening():
     r = _Op("r", reads=["OUT"])
     p = LoopProgram([k, w1, w2, r], input_names=())
     assert p.live_interval("OUT") == (0, 3)
-    # Only the buffer that is the op's first write is widened.
+    # Only a write that advances widens: B's index has no loop variable.
     k2 = _Op("k", gid=(0,), counts=[4])
     w3 = _Op("w3", gid=(0,), counts=[4], writes=["A", "B"], advance={0: 64})
     q = LoopProgram([k2, w3, _Op("r", reads=["A", "B"])], input_names=())
@@ -686,3 +699,31 @@ def test_a_carry_and_an_advancing_write_take_the_union():
     assert p.uses("acc") == [2, 5]
     # The carry adds the start of loop A, the advance the end of loop B.
     assert p.live_interval("acc") == (1, 6)
+
+
+# Every MemoryDep write of an op is judged, not only the first.
+def test_a_later_write_that_advances_widens_its_buffer():
+    k = _Op("k", gid=(0,), counts=[4])
+    w = _Op("w", gid=(0,), counts=[4], writes=["A", "B"])
+    w._writes[1] = MemoryDep("B", _U[0] * 64, (), ())  # only the second advances
+    p = LoopProgram([k, w, _Op("r", reads=["A", "B"])], input_names=())
+    assert p.live_interval("A") == (1, 2)
+    assert p.live_interval("B") == (0, 2)
+    # A later write that is the op's own in-place write widens its storage too.
+    init = _Op("target", writes=["target"])
+    a = _Op("alias", gid=(0,), counts=[4], writes=["other", "alias"])
+    a._writes[1] = MemoryDep("alias", _U[0] * 64, (), ())
+    a.layout = _mutation(_storage("target"))
+    q = LoopProgram([init, _Op("k", gid=(0,), counts=[4]), a], input_names=())
+    assert q.live_interval("alias") == (1, 2) and q.live_interval("target") == (0, 2)
+    assert q.live_interval("other") == (2, 2)
+
+
+# Membership and placement must agree on an op's depth.
+def test_a_member_whose_loop_depth_is_not_its_placement_raises():
+    # Two levels recorded, one node around it: which loop a variable names is
+    # unknown, and pipeline-built nodes never get here (loop checker rule 6).
+    w = _Op("w", gid=(0, 1), counts=[2, 3], writes=["OUT"], advance={1: 64})
+    p = LoopProgram([_Op("pre"), _node("n0", [_Op("k"), w], trip=2)], input_names=())
+    with pytest.raises(RuntimeError, match=r"w: 2 loop level\(s\).* 1 loop"):
+        p.live_interval("OUT")
