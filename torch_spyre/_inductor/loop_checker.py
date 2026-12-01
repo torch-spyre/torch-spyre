@@ -39,7 +39,9 @@ What it checks:
 7. A loop whose trip count is read on the device (``count_source``) reads a
    buffer an op writes before the loop, outside its body, or a graph input.
    A pass that renames or removes the count buffer leaves the loop reading a
-   buffer that no longer exists.
+   buffer that no longer exists. Its read index uses only the induction
+   variables of the loops around it: the count is read before the loop's first
+   trip, so its own variable has no value yet.
 
 A loop no node covers is not checked: a loop-tiling lowering requests its
 nodes and the pass loop builds them once the pass has returned. So rule 4 fires
@@ -320,14 +322,22 @@ def _count_source_problems(
         for buf in op.get_outputs():
             order.setdefault(buf.get_name(), i)
 
-    def visit(entries: list[ir.Operation]) -> None:
+    def visit(entries: list[ir.Operation], outer: frozenset) -> None:
         for node in entries:
             if not isinstance(node, LoopNode):
                 continue
-            visit(node.body)
+            mine = {node.induction} if node.induction is not None else set()
+            visit(node.body, outer | mine)
             source = node.count_source
             if source is None:
                 continue
+            stray = sympy.sympify(source.index).free_symbols - outer
+            if stray:
+                problems.append(
+                    f"{node.get_name()}: reads its trip count at {source.buffer}"
+                    f"[{source.index}], which uses {sorted(map(str, stray))}, not "
+                    "only the variables of loops around it"
+                )
             leaves = [position[id(op)] for op in all_ops(node.body)]
             first = min(leaves, default=None)
             writer = order.get(source.buffer)
@@ -344,7 +354,7 @@ def _count_source_problems(
                     "inside the loop or after it; it must be written before the loop"
                 )
 
-    visit(operations)
+    visit(operations, frozenset())
 
 
 def find_violations(

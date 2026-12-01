@@ -265,6 +265,26 @@ class TestTheReadEdges(unittest.TestCase):
         problems = find_violations([_counted("loop", [_Op("t")])], inputs=set())
         self.assertTrue(any("no op writes" in p for p in problems))
 
+    def test_a_count_read_by_the_outer_loop_variable_is_fine(self):
+        """Prefill: the expert loop (u0) picks the tile loop's count row."""
+        inner = _counted("tiles", [_Op("t")], index=32 * U0, induction=U1)
+        ops = [_Op("cnt"), _node("experts", [inner], induction=U0)]
+        self.assertEqual(find_violations(ops, inputs=set()), [])
+
+    def test_a_count_read_by_its_own_loop_variable_is_flagged(self):
+        """The count is read before the first trip: u1 has no value yet."""
+        inner = _counted("tiles", [_Op("t")], index=32 * U1, induction=U1)
+        ops = [_Op("cnt"), _node("experts", [inner], induction=U0)]
+        problems = find_violations(ops, inputs=set())
+        self.assertTrue(any("not only the variables of loops" in p for p in problems))
+
+    def test_a_count_read_by_a_variable_no_loop_has_is_flagged(self):
+        """A pass removed or renamed the loop the index still names."""
+        stale = sympy.Symbol("u5", integer=True)
+        ops = [_Op("cnt"), _counted("loop", [_Op("t")], index=32 * stale)]
+        problems = find_violations(ops, inputs=set())
+        self.assertTrue(any("['u5']" in p for p in problems))
+
     def test_a_graph_input_count_is_not_a_structure_error(self):
         """It is refused at codegen instead, with a message for the user."""
         ops = [_counted("loop", [_Op("t")])]
