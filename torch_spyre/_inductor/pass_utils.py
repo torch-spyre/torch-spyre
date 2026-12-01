@@ -2990,7 +2990,14 @@ def _host_size_stride_for_expr(
     label: str,
     stick_size: int,
 ) -> "tuple[int, int] | None":
-    """Return (host_size, host_stride) for the host dim group that expr maps to.
+    """Return (size, host_stride) of the host dim group that expr maps to.
+
+    The size is how many elements the whole tensor holds along expr's variable,
+    not the variable's loop range, so a sliced read still gets the full size.  It
+    is the host dim's size when the variable owns the whole dim.  When the host
+    dim is read through multiple loop variables (e.g. 64*d0 + d2), it is the
+    variable's own part (64 for d2), so the restickified layout is not sized as
+    if the variable spanned the whole host dim.
 
     Uses ``_factorized_chain`` to discover all host dims that carry the
     expression's variable.  Multi-dim results represent a factorized layout
@@ -3032,6 +3039,23 @@ def _host_size_stride_for_expr(
     offset_diff = (coord - expr).xreplace({var: 0})
     if sympy.Mod(offset_diff, stick_size) != 0:
         return None
+    if len(coord.free_symbols) > 1:
+        # This host dim is read through multiple loop variables (e.g. 64*d0 + d2),
+        # so var covers only part of it: its size is the next larger coefficient
+        # divided by its own (64 for d2), and its stride is scaled by its own
+        # coefficient.  Callers use this size for the device dim var moves to, so
+        # the whole host dim would allocate that dim far bigger than var needs.
+        # A coordinate that is not of this form keeps the whole host dim, as
+        # before: oversized, but the kernels only index var's own positions.
+        coeffs = {v: sympy.expand(coord).coeff(v) for v in coord.free_symbols}
+        rest = sympy.expand(coord - sum(c * v for v, c in coeffs.items()))
+        if not rest.free_symbols and all(
+            c.is_Integer and c > 0 for c in coeffs.values()
+        ):
+            c_var = int(coeffs[var])
+            bigger = [int(c) for v, c in coeffs.items() if v != var and c > c_var]
+            if bigger and min(bigger) % c_var == 0:
+                return min(bigger) // c_var, host_stride[d] * c_var
     return host_size[d], host_stride[d]
 
 
