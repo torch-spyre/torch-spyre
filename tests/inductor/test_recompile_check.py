@@ -103,6 +103,58 @@ class TestRecompileCheckCPU(_Base):
         self.assertIn("Declared range broken: input 'x' dim 0 is 192", reports[0])
         self.assertIn("expected 128, actual 192", reports[0])
 
+    def test_recompile_from_another_dimension_is_silent(self):
+        # Only dim 0 is declared. Dim 1 changes while dim 0 stays at a promised
+        # size, so the declared dimension did not cause the recompile.
+        with _declared_on_cpu(), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            block = self._block()
+            block(torch.randn(128, COLS))
+            block(torch.randn(128, 2 * COLS))
+        (row,) = [r for n, r in compile_ledger().items() if "block" in n]
+        self.assertEqual(row["compiles"], 2)
+        self.assertEqual(_reports(caught), [])
+
+    def test_declared_dimension_change_is_reported_with_another_input_present(self):
+        # The opposite case: x's declared dim moves and y is unchanged.
+        @torch.compile(backend="eager")
+        def block(x, y):
+            return x.relu() + y.sum()
+
+        with _declared_on_cpu(), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            block(torch.randn(128, COLS), torch.randn(4))
+            block(torch.randn(192, COLS), torch.randn(4))
+        reports = _reports(caught)
+        self.assertEqual(len(reports), 1)
+        self.assertIn("Declared range broken: input 'x' dim 0 is 192", reports[0])
+
+    def test_recompile_from_another_input_is_silent(self):
+        # x is declared and at a promised size, but only y's size changed: the
+        # failed guard is on y, so the declared range is not what broke.
+        @torch.compile(backend="eager")
+        def block(x, y):
+            return x.relu() + y.sum()
+
+        with _declared_on_cpu(), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            block(torch.randn(128, COLS), torch.randn(4))
+            block(torch.randn(128, COLS), torch.randn(8))
+        self.assertEqual(_reports(caught), [])
+
+    def test_recompile_from_another_input_still_warns_in_all_mode(self):
+        @torch.compile(backend="eager")
+        def block(x, y):
+            return x.relu() + y.sum()
+
+        with _mode("all"), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            block(torch.randn(128, COLS), torch.randn(4))
+            block(torch.randn(128, COLS), torch.randn(8))
+        reports = _reports(caught)
+        self.assertEqual(len(reports), 1)
+        self.assertNotIn("Declared range broken", reports[0])
+
     def test_declared_recompile_outside_promised_sizes_is_silent(self):
         # 100 is not one of the declared sizes; the declaration refuses it
         # elsewhere, and it is not a broken promise.
@@ -173,6 +225,23 @@ class TestRecompileCheckCPU(_Base):
         ):
             self.assertEqual(recompile_check._mode(), "warn")
         self.assertIn("not-a-mode", log.output[0])
+
+    def test_failed_on_reads_the_guard_wording(self):
+        failed_on = recompile_check._failed_on
+        size = "tensor '{}' size mismatch at index {}. expected 512, actual 1"
+        # The name and dimension must both match.
+        self.assertTrue(failed_on("x", 0, ["3/0: " + size.format("x", 0)]))
+        self.assertFalse(failed_on("x", 0, ["3/0: " + size.format("x", 1)]))
+        self.assertFalse(failed_on("x", 0, ["3/0: " + size.format("xs", 0)]))
+        self.assertFalse(failed_on("x", 0, ["3/0: " + size.format("y", 0)]))
+        # Dynamo's spellings of an argument, a keyword argument, a list element.
+        for name in ("kwargs['x']", "L['x']", "x[1]"):
+            self.assertTrue(failed_on("x", 0, [size.format(name, 0)]), name)
+        # An expression guard counts only if it names the argument; the source
+        # line Dynamo appends is ignored.
+        guard = "8/0: kwargs['num_seqs'] == 32          # q = x.index_select(0, r)"
+        self.assertFalse(failed_on("x", 0, [guard]))
+        self.assertTrue(failed_on("num_seqs", 0, [guard]))
 
     def test_cpu_tensor_never_reaches_the_runtime(self):
         # Only a Spyre tensor can be declared, so a CPU tensor is answered
