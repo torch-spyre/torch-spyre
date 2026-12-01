@@ -46,7 +46,6 @@ import torch.nn.functional as F
 from torch._inductor.ir import (
     ComputedBuffer,
     ExternKernel,
-    FallbackKernel,
     FlexibleLayout,
     Pointwise,
 )
@@ -810,9 +809,15 @@ def test_extern_inside_a_loop_node_trips_the_scheduler_assertion_on_a_real_compi
     assert seen["body_externs"], "no extern op was put inside a LoopNode"
 
 
-def test_the_cumsum_mask_extern_sits_before_its_loop_at_the_hand_off():
-    """cumsum's ``triu`` mask is a ``FallbackKernel``.  At the hand-off no
-    LoopNode body holds an extern kernel, and the mask precedes its loop."""
+def test_no_extern_kernel_is_in_a_loop_body_at_the_hand_off():
+    """At the hand-off no LoopNode body holds an extern kernel (node build moves
+    one before its loop), and the values are right.
+
+    This graph used to be the one real compile with an extern in a loop body:
+    cumsum's ``triu`` mask, a ``FallbackKernel``.  Since #4647 the mask is
+    computed on the device, so the move is exercised by ``test_loop_node``'s
+    stub trees and by the injected extern of
+    ``test_extern_inside_a_loop_node_trips_the_scheduler_assertion_on_a_real_compile``."""
     X, Y = _matmul_inputs()
     seen: dict = {}
     real = ts_passes._hand_off_loop_nodes
@@ -827,10 +832,6 @@ def test_the_cumsum_mask_extern_sits_before_its_loop_at_the_hand_off():
             for op in all_ops(loop.body)
             if isinstance(op, ExternKernel)
         ]
-        first_loop = next(i for i, op in enumerate(ops) if isinstance(op, LoopNode))
-        seen["fallbacks_before"] = [
-            op.get_name() for op in ops[:first_loop] if isinstance(op, FallbackKernel)
-        ]
         real(graph)
 
     def patch():
@@ -839,7 +840,6 @@ def test_the_cumsum_mask_extern_sits_before_its_loop_at_the_hand_off():
     nodes = _compile(_cumsum_split_k_fn, (X, Y), patch)
     assert seen["loops"], "no LoopNode at the hand-off"
     assert seen["body_externs"] == [], seen
-    assert seen["fallbacks_before"], "the mask FallbackKernel is not before the loop"
     torch.testing.assert_close(
         nodes["out"].float(),
         torch.cumsum(_split_k_reference(X, Y), dim=0),
