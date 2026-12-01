@@ -1547,6 +1547,15 @@ MATMUL_NAN_PAD_CASES = {
     "broadcast_heads": ((2, 1, 64, 128), (2, 3, 128, 100)),
 }
 
+# (activation shape, kernel shape) with both K and N not a multiple of the
+# stick, so the activation carries K padding and the kernel N padding.
+MATMUL_K_AND_N_NAN_PAD_CASES = {
+    "2d": ((64, 100), (100, 130)),
+    "one_lane_each": ((64, 63), (63, 62)),
+    "3d": ((3, 64, 100), (3, 100, 100)),
+    "3d_shared_weight": ((3, 64, 100), (100, 130)),
+}
+
 MATMUL_NAN_PAD_CORES = [1, 4, 32]
 
 MATMUL_NAN_PAD_DTYPES = [torch.float16]
@@ -1708,6 +1717,28 @@ class TestMatmulCoordinateMaskingNaN(unittest.TestCase):
         self._assert_close_to_cpu(
             result, fn(a_cpu.float(), w_cpu.float(), y_cpu.float())
         )
+
+    @parametrize("dtype", MATMUL_NAN_PAD_DTYPES)
+    @parametrize("cores", MATMUL_NAN_PAD_CORES)
+    @parametrize("case", list(MATMUL_K_AND_N_NAN_PAD_CASES))
+    def test_padded_activation_and_kernel(self, case, cores, dtype) -> None:
+        """NaN in the activation's K padding and the kernel's N padding.
+
+        Both K and N are padded, so the matmul masks both: the activation's
+        padding lanes would otherwise meet the kernel's zero-padded K rows as
+        NaN * 0 and turn every valid output NaN.
+        """
+        a_shape, w_shape = MATMUL_K_AND_N_NAN_PAD_CASES[case]
+        a_spyre, a_cpu = _nan_padded_kernel(a_shape, dtype)
+        w_spyre, w_cpu = _nan_padded_kernel(w_shape, dtype)
+
+        def fn(x, w):
+            return x @ w
+
+        with ts_inductor_config.patch({"sencores": cores}):
+            result = torch.compile(fn, fullgraph=True, dynamic=False)(a_spyre, w_spyre)
+        self._assert_close_to_cpu(result, fn(a_cpu.float(), w_cpu.float()))
+        self._assert_padding_is_zero(result)
 
 
 if __name__ == "__main__":

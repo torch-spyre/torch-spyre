@@ -1503,12 +1503,16 @@ class TestMatmulCoordinateMask(InductorTestCase):
         for spec in self._compiled_matmul_specs(lambda a, b: a @ b, x, w):
             self._assert_masks_columns(spec, 100, 128)
 
-    def test_batched_unaligned_n_and_k_masks_only_n(self):
-        # The backend masks one dim at a time; N wins over K.
+    def test_batched_unaligned_n_and_k_masks_both(self):
+        # N masks the kernel's and output's padding columns, K the
+        # activation's padding lanes, which against the kernel's zero-padded
+        # K rows would give NaN when they hold inf.
         x = torch.randn(3, 64, 100, dtype=torch.float16)
         w = torch.randn(3, 100, 100, dtype=torch.float16)
         for spec in self._compiled_matmul_specs(lambda a, b: a @ b, x, w):
-            self._assert_masks_columns(spec, 100, 128)
+            masks = {str(dim): m for dim, m in spec.coordinate_masking.items()}
+            self.assertEqual(masks, {"out": [[100, 28]], "in": [[100, 28]]})
+            self.assertEqual(spec.constants["samv-maskvalue"], 0.0)
 
     def test_unaligned_k_is_masked(self):
         # The activation's K padding lanes hold whatever its producer left
