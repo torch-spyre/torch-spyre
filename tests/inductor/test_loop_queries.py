@@ -20,7 +20,12 @@ import pytest
 import sympy
 import torch
 from torch._inductor.dependencies import MemoryDep, ReadWrites
-from torch._inductor.ir import ExternKernel
+from torch._inductor.ir import (
+    Buffer,
+    ExternKernel,
+    FixedLayout,
+    MutationLayoutSHOULDREMOVE,
+)
 from torch.utils._ordered_set import OrderedSet
 
 from torch_spyre._inductor.loop_node import (
@@ -147,6 +152,21 @@ class _Alloc(_Extern):
 
     def is_no_op(self):
         return True
+
+
+def _mutation(target):
+    """A ``MutationLayoutSHOULDREMOVE`` onto ``target`` (a ``Buffer``), built
+    without the ``V.graph`` its constructor marks the mutation on."""
+    layout = MutationLayoutSHOULDREMOVE.__new__(MutationLayoutSHOULDREMOVE)
+    layout.target = target
+    return layout
+
+
+def _storage(name, layout=None):
+    """A buffer an in-place write can target; ``layout`` makes it an alias too."""
+    if layout is None:
+        layout = FixedLayout(torch.device("cpu"), torch.float16, [4])
+    return Buffer(name=name, layout=layout)
 
 
 def _node(name, body, trip=4, induction=None, carries=()):
@@ -548,16 +568,55 @@ def test_a_strict_op_that_lists_no_variable_widens_to_the_outermost_loop():
     assert q.live_interval("OUT") == (1, 2)
 
 
-# Intervals are per buffer name: an in-place write widens the alias, not its target.
-def test_an_advancing_in_place_write_widens_its_alias_not_the_target():
-    k = _Op("k", gid=(0,), counts=[4])
+# An advancing in-place write widens its alias and the storage it lands in.
+def test_an_advancing_in_place_write_widens_its_alias_and_the_target():
+    # Loop x4 [ k, alias -> target[tile u0] ]; nothing reads target after the loop,
+    # as on a real compile, so its own uses end at its birth.
     init = _Op("target", writes=["target"])
-    # The alias op's write dep is its own name; layout.target is "target".
+    k = _Op("k", gid=(0,), counts=[4])
+    # The alias op's write dep is its own name; its layout lands it in "target".
     w = _Op("alias", gid=(0,), counts=[4], writes=["alias"], advance={0: 64})
-    r = _Op("r", reads=["target"])
-    p = LoopProgram([init, k, w, r], input_names=())
+    w.layout = _mutation(_storage("target"))
+    p = LoopProgram([init, k, w], input_names=())
+    assert p.span(p.loops_of(w)[0]) == (1, 2)
     assert p.live_interval("alias") == (1, 2)
-    assert p.live_interval("target") == (0, 3)  # its own uses only
+    assert p.live_interval("target") == (0, 2)  # its own uses give (0, 0)
+    assert p.uses("target") == [0]  # widening adds span, not uses
+
+
+def test_an_advancing_write_through_a_chain_of_aliases_widens_every_name():
+    # alias -> mid -> target: mid is itself an in-place write into target.
+    init = _Op("target", writes=["target"])
+    k = _Op("k", gid=(0,), counts=[4])
+    w = _Op("alias", gid=(0,), counts=[4], writes=["alias"], advance={0: 64})
+    w.layout = _mutation(_storage("mid", _mutation(_storage("target"))))
+    p = LoopProgram([init, k, w, _Op("z")], input_names=())
+    assert p.live_interval("target") == (0, 2)
+    # No op names mid, yet the write lands in it every trip.
+    assert p.live_interval("mid") == (1, 2) and p.uses("mid") == []
+    # A graph input that no op names is live over the loop that writes it.
+    w2 = _Op("alias", gid=(0,), counts=[4], writes=["alias"], advance={0: 64})
+    w2.layout = _mutation(_storage("arg"))
+    q = LoopProgram(
+        [_Op("pre"), _Op("k", gid=(0,), counts=[4]), w2], input_names=["arg"]
+    )
+    assert q.live_interval("arg") == (1, 2)
+
+
+def test_a_non_advancing_in_place_write_does_not_widen_the_target():
+    init = _Op("target", writes=["target"])
+    k = _Op("k", gid=(0,), counts=[4])
+    w = _Op("alias", gid=(0,), counts=[4], writes=["alias"])  # index has no u0
+    w.layout = _mutation(_storage("target"))
+    p = LoopProgram([init, k, w], input_names=())
+    assert p.live_interval("target") == (0, 0)
+    assert p.live_interval("alias") == (2, 2)
+    # Nor does an advancing write whose first write is not the op's own buffer.
+    w2 = _Op("alias", gid=(0,), counts=[4], writes=["other"], advance={0: 64})
+    w2.layout = _mutation(_storage("target"))
+    init2 = _Op("target", writes=["target"])
+    q = LoopProgram([init2, _Op("k", gid=(0,), counts=[4]), w2], input_names=())
+    assert q.live_interval("target") == (0, 0) and q.live_interval("other") == (1, 2)
 
 
 # A built node: facts recorded and the chain set, not a pending loop.
@@ -581,42 +640,49 @@ def test_an_advancing_write_in_a_built_node_widens():
     assert LoopProgram(g2).live_interval("OUT") == (2, 3)
 
 
-# An extern on another device in a body is in its loops.
-def test_a_cpu_extern_in_a_body_is_in_its_loops_and_runs_every_trip():
-    ext = _Extern("ext", device=torch.device("cpu"))
-    n1 = _node("n1", [ext], trip=2)
-    p = LoopProgram([_node("n0", [_Op("k0"), n1], trip=4)], input_names=())
-    assert [lp.node.get_name() for lp in p.loops_of(ext)] == ["n0", "n1"]
-    assert p.executions(ext) == 8
+# A pending extern on another device stays in its loops; on Spyre it is hoisted.
+def test_a_pending_cpu_extern_is_in_its_loops_and_runs_every_trip():
+    def pending(device):
+        ext = _Extern("ext", device=device)
+        ext.loop_member = LoopMember(
+            loop_group_id=(0,),
+            loop_count=[5],
+            loop_tiled_dims=[[]],
+            loop_tiled_reduction_dims=[[]],
+        )
+        k = _Op("k", gid=(0,), counts=[5])
+        return ext, LoopProgram([_Op("a"), k, ext], input_names=())
+
+    ext, p = pending(torch.device("cpu"))
+    (loop,) = p.loops_of(ext)
+    assert loop.node is None and loop.path == (0,)
+    assert p.span(loop) == (1, 2) and p.executions(ext) == 5
+    # The same extern on Spyre runs once outside the loop.
+    spyre_ext, q = pending(torch.device("spyre"))
+    assert q.loops_of(spyre_ext) == () and q.executions(spyre_ext) == 1
 
 
-# A carry whose update also advances: the union, nothing narrows.
-def test_a_carry_whose_update_advances_takes_the_union():
-    init = _Op("init", writes=["acc"])
-    k = _Op("k", gid=(0,), counts=[4])
-    upd = _Op(
-        "upd", gid=(0,), counts=[4], reads=["acc"], writes=["acc"], advance={0: 64}
-    )
-    rec = LoopCarryRecord(storage_name="acc", update_name="upd")
-    # The carry's own loop is a built node; the advance widens the same loop, and
-    # an advance at an outer pending loop would widen further.
-    graph = SimpleNamespace(operations=[init, k, upd, _Op("z")], graph_input_names=[])
-    collapse(graph, inductions={0: _U[0]})
-    node = graph.operations[1]
-    node.carries = (rec,)
+# A carry and an advancing write on one buffer, in different loops: the union.
+def test_a_carry_and_an_advancing_write_take_the_union():
+    # Loop A x4 [ ka, upd(acc), kb ]  then  Loop B x4 [ kc, w -> acc[tile u0], kd ].
+    upd = _Op("upd", gid=(0,), counts=[4], reads=["acc"], writes=["acc"])
+    w = _Op("w", gid=(1,), counts=[4], writes=["acc"], advance={0: 64})
+    ops = [
+        _Op("pre"),
+        _Op("ka", gid=(0,), counts=[4]),
+        upd,
+        _Op("kb", gid=(0,), counts=[4]),
+        _Op("kc", gid=(1,), counts=[4]),
+        w,
+        _Op("kd", gid=(1,), counts=[4]),
+    ]
+    graph = SimpleNamespace(operations=ops, graph_input_names=[])
+    collapse(graph, inductions={0: _U[0], 1: _U[0]})
+    loop_a, loop_b = graph.operations[1], graph.operations[2]
+    loop_a.carries = (LoopCarryRecord(storage_name="acc", update_name="upd"),)
     p = LoopProgram(graph)
-    assert p.live_interval("acc") == (0, 2)
-    # Carry alone covers its loop; the advancing update adds no narrowing.
-    plain = _Op("upd", gid=(0,), counts=[4], reads=["acc"], writes=["acc"])
-    g2 = SimpleNamespace(
-        operations=[
-            _Op("init", writes=["acc"]),
-            _Op("k", gid=(0,), counts=[4]),
-            plain,
-            _Op("z"),
-        ],
-        graph_input_names=[],
-    )
-    collapse(g2, inductions={0: _U[0]})
-    g2.operations[1].carries = (rec,)
-    assert LoopProgram(g2).live_interval("acc") == p.live_interval("acc")
+    assert p.span(p.loop_for(loop_a)) == (1, 3)
+    assert p.span(p.loop_for(loop_b)) == (4, 6)
+    assert p.uses("acc") == [2, 5]
+    # The carry adds the start of loop A, the advance the end of loop B.
+    assert p.live_interval("acc") == (1, 6)

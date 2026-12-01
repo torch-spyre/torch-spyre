@@ -53,7 +53,7 @@ from typing import Any
 
 import sympy
 from torch._inductor.dependencies import MemoryDep
-from torch._inductor.ir import Operation
+from torch._inductor.ir import MutationLayoutSHOULDREMOVE, Operation
 
 from .loop_facts import (
     in_built_node,
@@ -92,6 +92,23 @@ def _advancing_level(op: Operation, dep: MemoryDep | None, depth: int) -> int | 
         return 0
     used = dep.index.free_symbols
     return next((i for i, v in enumerate(variables) if v in used), None)
+
+
+def _mutated_storages(op: Operation) -> list[str]:
+    """Names of the storage an in-place write by ``op`` lands in, nearest first: the
+    ``MutationLayoutSHOULDREMOVE`` target (``get_buffer`` unwraps views and boxes),
+    then that buffer's own target while it is itself an in-place write. Empty for
+    an op that writes its own buffer. Read from the ops' layouts on every call."""
+    names: list[str] = []
+    layout = getattr(op, "layout", None)
+    while isinstance(layout, MutationLayoutSHOULDREMOVE):
+        buf = layout.get_buffer()
+        name = buf.get_name()
+        if name == op.get_name() or name in names:
+            break  # a cycle is malformed; stop rather than loop
+        names.append(name)
+        layout = getattr(buf, "layout", None)
+    return names
 
 
 @dataclass(eq=False, frozen=True)
@@ -317,7 +334,13 @@ class LoopProgram:
                 dep = next((d for d in rw.writes if isinstance(d, MemoryDep)), None)
                 k = _advancing_level(op, dep, len(leaf.loops))
                 if k is not None and dep is not None:
-                    advancing.setdefault(dep.name, []).append(leaf.loops[k])
+                    names = [dep.name]
+                    if dep.name == op.get_name():
+                        # An in-place write: each trip's tile lands in the storage
+                        # the alias mutates, so that storage is live over the loop.
+                        names += _mutated_storages(op)
+                    for name in names:
+                        advancing.setdefault(name, []).append(leaf.loops[k])
             for name in read:
                 index.readers.setdefault(name, []).append(op)
         for name in inputs:
@@ -362,6 +385,16 @@ class LoopProgram:
                 if span is not None:
                     lo, hi = min(lo, span[0]), max(hi, span[1])
             index.intervals[name] = (lo, hi)
+        # A storage that only an in-place write reaches (no op names it, as for an
+        # intermediate alias in a chain or an otherwise unused input) is live over
+        # the loops that write it.
+        for name, loops in advancing.items():
+            if index.uses.get(name):
+                continue
+            spans = [s for s in map(self.span, loops) if s is not None]
+            if spans:
+                lo = min(s[0] for s in spans)
+                index.intervals[name] = (lo, max(s[1] for s in spans))
         self._index = index
         return index
 
@@ -390,8 +423,13 @@ class LoopProgram:
         as in ``loop_facts.output_advance``; one whose variables cannot be paired
         with its loops widens to the outermost loop.
 
-        The interval is per buffer name. An in-place write
-        (``MutationLayoutSHOULDREMOVE``) is named for its own op, so it widens that
-        alias and never the storage it mutates; merging an alias with its storage
-        is the caller's job."""
+        The interval is per buffer name, with one exception. An in-place write
+        (``MutationLayoutSHOULDREMOVE``) is named for its own op, but its tiles land
+        in the storage it mutates: when such a write advances (its first
+        ``MemoryDep`` write is the op's own name), the same loop span widens the
+        alias and every buffer down its target chain, so the storage is live over
+        the loop. A storage no op names is then live over that span alone. The
+        widening only adds span and never adds uses. Nothing else merges an alias
+        with its storage: a read or a non-advancing write through an alias touches
+        only the alias name, and merging those is the caller's job."""
         return self._buffers().intervals.get(buffer)

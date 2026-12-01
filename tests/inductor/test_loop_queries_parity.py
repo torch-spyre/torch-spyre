@@ -33,6 +33,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+from torch._inductor.ir import MutationLayoutSHOULDREMOVE
 
 from torch_spyre._inductor import config
 from torch_spyre._inductor import passes as ts_passes
@@ -49,7 +50,7 @@ from for_each_tile_fixtures import (
     paged_gather_kv_inputs,
     paged_gather_kv_one_hinted_fn,
 )
-from test_loop_queries import _Alloc, _Op
+from test_loop_queries import _Alloc, _mutation, _Op, _storage
 from test_loop_scheduler_review import (
     _CASES as _REVIEW_CASES,
     _compile,
@@ -109,7 +110,9 @@ def classified(program: LoopProgram, name: str) -> str | None:
       model counts it in its loops; today's liveness treats it as outside them.
 
     * ``"advancing-write"``: an op whose write advances per trip (``output_advance``
-      has a nonzero level) writes the buffer. The model keeps the buffer live over
+      has a nonzero level) writes the buffer, or the op is an in-place write
+      (``MutationLayoutSHOULDREMOVE``) and the buffer is the storage down its
+      target chain, where its tiles land. The model keeps the buffer live over
       that loop (earlier tiles survive); today's liveness does not.
 
     Stage A3 uses this to tell an expected difference from one it must classify."""
@@ -126,9 +129,21 @@ def classified(program: LoopProgram, name: str) -> str | None:
     for op in program.ops():
         if any(a != 0 for a in output_advance(op)) and name in {
             d.name for d in op_read_writes(op).writes
-        }:
+        } | set(_storages_written_through(op)):
             return "advancing-write"
     return None
+
+
+def _storages_written_through(op) -> list[str]:
+    """The buffers an in-place write by ``op`` lands in: its target, then that
+    buffer's target while it is itself an in-place write."""
+    names = []
+    layout = getattr(op, "layout", None)
+    while isinstance(layout, MutationLayoutSHOULDREMOVE) and len(names) < 8:
+        buf = layout.get_buffer()
+        names.append(buf.get_name())
+        layout = getattr(buf, "layout", None)
+    return names
 
 
 def difference_is_expected(
@@ -289,3 +304,15 @@ def test_classified_names_an_advancing_write():
     program = LoopProgram([w, whole, _Op("r", reads=["OUT"])], input_names=())
     assert classified(program, "OUT") == "advancing-write"
     assert classified(program, "T") is None
+
+
+def test_classified_names_the_storage_of_an_advancing_alias_write():
+    w = _Op("alias", gid=(0,), counts=[4], writes=["alias"], advance={0: 64})
+    w.layout = _mutation(_storage("mid", _mutation(_storage("target"))))
+    plain = _Op("plain", gid=(0,), counts=[4], writes=["plain"])
+    plain.layout = _mutation(_storage("other"))
+    program = LoopProgram([_Op("target"), _Op("other"), w, plain], input_names=())
+    assert classified(program, "target") == "advancing-write"
+    assert classified(program, "mid") == "advancing-write"
+    assert classified(program, "alias") == "advancing-write"
+    assert classified(program, "other") is None  # its write does not advance
