@@ -248,7 +248,9 @@ implements:
   keeps the parent storage alive. Copies are blocking by contract. A box
   view (below) is copied to the CPU from only the shards it overlaps: each
   is copied whole into a CPU buffer and the part inside the box is taken
-  from there. Copies into a box view are rejected.
+  from there (copying only the box's part of each shard is a planned
+  optimization; until then a column box under `Shard(0)` copies every shard
+  whole). Copies into a box view are rejected.
 * `fill_sharded` — eager `fill_`/`zero_`, one shard at a time through
   `spyre_shard_view`; it accepts only the whole tensor, so fills of box
   views are rejected.
@@ -264,13 +266,21 @@ implements:
   mapping from its elements onto the shards (`check_sharded_view` in
   [spyre_views.cpp](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/csrc/spyre_views.cpp)).
   Two kinds of view are allowed: identity views such as `detach`, and
-  *box views* — a block of the base in the same dimension order (the
-  base's rank, unit steps and strides), such as `x[8:16]` or
-  `x[:, 64:128]` (`sharded_box_start` in spyre_mem.cpp works out where the
-  block starts from the recorded `global_shape`). Transposes, strided
-  slices, flattened slices, broadcasts and reshapes stay rejected. Box views
-  can only be copied to the CPU (and printed) so far: kernels, fills,
-  copies into them and `sharding_info` reject them (#5817);
+  *box views*: any view, with no more dimensions than the base, whose
+  elements map onto a block of the base in the base's order (`sharded_box`
+  in spyre_mem.cpp works this out from the recorded `global_shape`). Each
+  view dimension of extent greater than 1 is a base dimension with unit
+  step, in the base's order; dimensions of extent 1 may be dropped or added. So `x[8:16]`,
+  `x[:, 64:128]`, selects such as `x[3]`, `logits[:, -1]` and the scalar
+  `x[3, 5]` are box views, and so are other ways to write the row `x[3]`:
+  `x[3:4].squeeze(0)`, `x[3:4].t()`, `x[3].unsqueeze(0)` and
+  `x[3:4].reshape(64)`. What is accepted depends on where the elements are,
+  not on which op made the view. Views that reorder or interleave elements
+  (a transpose of more than one row, a strided slice, a flattened slice, a
+  broadcast) or that have more dimensions than the base stay rejected. Box
+  views can only be copied to the CPU (and printed, at any size: printing
+  formats a CPU copy) so far: kernels, fills, copies into them and
+  `sharding_info` reject them (#5817);
   [spyre_composite_address.cpp](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/csrc/spyre_composite_address.cpp)
   rejects sharded storage anywhere a single `CompositeAddress` is
   consumed (kernels, fills, device copies).
