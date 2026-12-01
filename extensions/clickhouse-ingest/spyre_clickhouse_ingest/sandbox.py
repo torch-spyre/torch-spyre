@@ -146,10 +146,29 @@ class Sandbox:
         ("result_uploads", "ts >= now() - INTERVAL {days} DAY", "(upload_id, ts)"),
         ("ops_audit_events", "ts >= now() - INTERVAL {days} DAY", "(event_id)"),
         ("ci_access_audit", "ts >= now() - INTERVAL {days} DAY", "(event_id)"),
+        ("insight_reports", "ts >= now() - INTERVAL {days} DAY", "(report_id, ts)"),
+        ("chat_turns", "ts >= now() - INTERVAL {days} DAY", "(turn_id, ts)"),
+        ("chat_turn_retention", "ts >= now() - INTERVAL {days} DAY", "(actor, ts)"),
+        ("model_priority_events", "ts >= now() - INTERVAL {days} DAY", "(event_id)"),
         (
             "dispatch_targets",
             "published_at >= now() - INTERVAL {days} DAY",
             "(published_at, target_type, target_prefix)",
+        ),
+        ("environments", "1", "(name, spec_digest)"),
+        ("node_classes", "1", "(name, spec_digest)"),
+        ("environment_fingerprints", "1", "(env_id, fingerprint_version)"),
+        ("environment_nodes", "1", "(node, valid_from)"),
+        (
+            "environment_qualifications",
+            "ts >= now() - INTERVAL {days} DAY",
+            "(env_id, node, qualified_at)",
+        ),
+        ("run_placements", "{runs}", "(run_id, repeat)"),
+        (
+            "result_invalidations",
+            "ts >= now() - INTERVAL {days} DAY",
+            "(invalidation_id, ts)",
         ),
     )
 
@@ -411,7 +430,7 @@ def main() -> None:
         )
         sys.exit(1 if steps or extra else 0)
 
-    client = ClickHouse.connect(database="default")
+    client = ClickHouse.connect(database="default", role="schema")
     if args.cmd == "bootstrap":
         pw = ClickHouseEnv.get("SANDBOX_SOURCE_PASS")
         if not pw:
@@ -479,7 +498,7 @@ def main() -> None:
         try:
             steps = Sandbox.build(
                 client,
-                lambda d: ClickHouse.connect(database=d),
+                lambda d: ClickHouse.connect(database=d, role="schema"),
                 args.name,
                 args.schema_dir,
             )

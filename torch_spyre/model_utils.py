@@ -322,6 +322,63 @@ def _dma_to_spyre_fp8_kernel(
     return dst
 
 
+def zeros_qfp8wt(
+    shape: tuple[int, ...] | list[int] | torch.Size,
+    device: torch.device | str | int | None = None,
+) -> torch.Tensor:
+    """Allocate a zero-filled ``torch.float8_e4m3fn`` tensor in QFP8WT layout.
+
+    Use this for a persistent cache (such as a paged-attention K cache) that a
+    compiled graph writes into with ``index_copy_`` or ``index_put_`` and that
+    ``spyre.scaled_bmm`` reads.  A graph input keeps the device layout it was
+    allocated with, so a cache that receives QFP8WT data must be allocated as
+    QFP8WT; scattering into a STANDARD cache is rejected at compile time.
+
+    The last two dims are the weight's ``[K, N]`` matrix (``K`` divisible by 2,
+    ``N`` by 64).  Any leading dims (pages, heads, ...) stay outermost on the
+    device, giving ``[..., K, 1, N]`` for rank 3 and above.  A rank-2 ``[K, N]``
+    tensor takes the default 2D-stick weight layout, as
+    ``_dma_to_spyre_fp8_kernel`` does.
+    """
+    shape = tuple(shape)
+    if len(shape) < 2:
+        raise ValueError(f"QFP8WT needs at least 2 dims [K, N], got shape {shape}")
+    k, n = shape[-2], shape[-1]
+    if k % 2 != 0:
+        raise ValueError(f"QFP8WT K={k} must be divisible by 2 (shape {shape})")
+    if n % 64 != 0:
+        raise ValueError(f"QFP8WT N={n} must be divisible by 64 (shape {shape})")
+
+    target = _normalize_spyre_device(device)
+    host = torch.zeros(shape, dtype=torch.float8_e4m3fn)
+    if len(shape) == 2:
+        layout = SpyreTensorLayout(
+            list(shape),
+            list(host.stride()),
+            torch.float8_e4m3fn,
+            [0, 1],
+            ElementArrangement.QFP8WT,
+        )
+    else:
+        lead = list(shape[:-1])
+        valid_elements: dict[tuple[int, ...], int] = {
+            (d,): shape[d] for d in range(len(lead))
+        }
+        valid_elements[(len(lead), len(lead) + 1)] = n
+        layout = SpyreTensorLayout(
+            lead + [1, n],
+            list(host.stride()[:-1]) + [n, 1],
+            SpyreTensorLayout(list(shape), torch.float8_e4m3fn).device_dtype,
+            valid_elements,
+            ElementArrangement.QFP8WT,
+        )
+    dst = spyre_empty_with_layout(
+        host.size(), host.stride(), torch.float8_e4m3fn, layout, device=target
+    )
+    copy_tensor(host, dst, non_blocking=False)
+    return dst
+
+
 def dma_moe_expert_weight_to_spyre(
     weight: torch.Tensor,
     target_dtype: torch.dtype | None = None,
@@ -414,10 +471,14 @@ class _Upload(NamedTuple):
 
     module: nn.Module
     name: str
+    # Dotted path, as in ``named_parameters``, for logs.
+    path: str
     # None for a buffer, else the requires_grad of the parameter.
     requires_grad: bool | None
     # Uploads the tensor and returns (device tensor, kind for the log counts).
     run: Callable[[], tuple[torch.Tensor, str]]
+    # The other (module, name) slots holding the same parameter (tied weights).
+    ties: list[tuple[nn.Module, str]]
 
 
 def _transfer_module(
@@ -434,11 +495,17 @@ def _transfer_module(
     ``_apply`` is delegated to and pruned from the walk; its tensors are moved
     right away, one at a time. For all other modules, each parameter and buffer
     is added to ``uploads``; ``_run_uploads`` moves them. A module reachable by
-    two paths (such as ``torch.compile``'s ``_orig_mod``) is visited once.
-    Tensors already on Spyre are skipped (idempotent). ``prefix`` is the
-    module's dotted path (as in ``named_modules``) for logs.
+    two paths (such as ``torch.compile``'s ``_orig_mod``) is visited once. A
+    parameter shared by two modules (tied weights) is listed once, in the layout
+    of the first module that holds it, so it stays one tensor as with
+    ``nn.Module.to``; a tied LM head after its embedding gets the indirect-access
+    layout rather than ``dim_order=[1, 0]``. Tensors already on Spyre are skipped
+    (idempotent). ``prefix`` is the module's dotted path (as in
+    ``named_modules``) for logs.
     """
     # Keyed on id(): a module that overrides __eq__ must not hide a sibling.
+    # Holds module and parameter ids alike; the model keeps both alive, so
+    # they cannot collide.
     if seen is None:
         seen = set()
     if id(module) in seen:
@@ -463,6 +530,20 @@ def _transfer_module(
     for name, param in list(module._parameters.items()):
         if param is None or param.device.type == DEVICE_NAME:
             continue
+        path = f"{prefix}.{name}" if prefix else name
+        # Each upload swaps into the one shared object, so a second would race it.
+        if id(param) in seen:
+            first = next(
+                u for u in uploads if u.module._parameters.get(u.name) is param
+            )
+            first.ties.append((module, name))
+            logger.warning(
+                "load_model_to_spyre: %s is tied to %s and shares its layout",
+                path,
+                first.path,
+            )
+            continue
+        seen.add(id(param))
         # Checked here so the fallback warning comes from the caller's thread.
         indirect = (
             is_embedding
@@ -483,13 +564,14 @@ def _transfer_module(
             prefix,
             use_fp8_weights,
         )
-        uploads.append(_Upload(module, name, param.requires_grad, run))
+        uploads.append(_Upload(module, name, path, param.requires_grad, run, []))
 
     for name, buf in list(module._buffers.items()):
         if buf is None or buf.device.type == DEVICE_NAME:
             continue
         run = functools.partial(_upload_buffer, buf, dtype)
-        uploads.append(_Upload(module, name, None, run))
+        path = f"{prefix}.{name}" if prefix else name
+        uploads.append(_Upload(module, name, path, None, run, []))
 
 
 def _upload_parameter(
@@ -593,14 +675,38 @@ def _start_upload_thread(device_index: int) -> None:
 def _put_upload(
     upload: _Upload, result: tuple[torch.Tensor, str], counts: dict[str, int]
 ) -> None:
+    """Put an uploaded tensor into its module.
+
+    A parameter keeps its Python object, as ``nn.Module.to`` keeps it, so a caller
+    holding it (an optimizer, an attention impl, a weight loader) sees the device
+    tensor, and its class and attributes stay. ``param.data = dev`` is refused:
+    ``set_data`` rejects a tensor with a different backend key set.
+    ``swap_tensors`` refuses a parameter that has a view or another strong
+    reference; this swaps the impl without that check, so a view of the old
+    parameter keeps the host tensor. Grad hooks and ``.grad`` are not carried
+    over. A parameter the swap still refuses (a C++ weakref) is replaced, as
+    before, with a warning, in every module that holds it.
+    """
     dev, kind = result
     counts[kind] += 1
     if upload.requires_grad is None:
         upload.module._buffers[upload.name] = dev
-    else:
-        upload.module._parameters[upload.name] = nn.Parameter(
-            dev, requires_grad=upload.requires_grad
+        return
+    param = upload.module._parameters[upload.name]
+    assert param is not None, "the walk lists only parameters that are set"
+    new = nn.Parameter(dev, requires_grad=upload.requires_grad)
+    try:
+        torch._C._swap_tensor_impl(param, new)
+    except RuntimeError as e:
+        logger.warning(
+            "load_model_to_spyre: could not keep %s as the same object (%s); "
+            "replacing it, so a holder outside the model keeps the host tensor",
+            upload.path,
+            e,
         )
+        upload.module._parameters[upload.name] = new
+        for module, name in upload.ties:
+            module._parameters[name] = new
 
 
 def _run_uploads(
@@ -663,6 +769,10 @@ def load_model_to_spyre(
     default layout with a warning.
 
     All other parameters and buffers use the default Spyre layout.
+
+    Each parameter stays the same Python object, as with ``nn.Module.to``; only
+    its tensor moves. This does not hold under a submodule that overrides
+    ``_apply``, whose own ``_apply`` decides. Buffers are replaced.
 
     Submodules that override ``_apply`` are honored, matching ``nn.Module.to``
     semantics.  Idempotent: parameters already on Spyre are skipped.

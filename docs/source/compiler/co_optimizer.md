@@ -326,7 +326,8 @@ and for what happens with a non-core-division-capable `layout_solver` and the
 `ExhaustiveSearchSolver` fallback. Those two are all (a) needs; (b) adds one more on top,
 `config.auto_coarse_tiling` (env `AUTO_COARSE_TILING`, off by default) — the dedicated switch
 for adding coarse tiling to the pair in (a), inert unless `layout_solver` is `"cpsat"` or
-`"simulated_annealing"`.
+`"simulated_annealing"`. The search offers one loop level only (a nested tiling is refused when
+applied, #6088), so an op whose best tiling needs two levels is tiled once or not at all.
 
 ### a) LX placement and work division
 
@@ -353,7 +354,7 @@ full size can fit one tile at a time. The analogy to work division is direct: wo
 splits in *space* (across cores, at the same time); coarse tiling splits in *time* (across
 loop iterations, on the same core). The underlying loop-IR mechanism — how a tiled run is
 represented and survives scheduling and codegen — is implemented and documented in
-[Coarse-Tiling Loop IR for the Spyre Backend](coarse_tiling_loops.md); that document also
+[Counted Loops in the Spyre Compiler](loop_nodes.md); that document also
 points to the design RFC. What's described here is specifically the *solver's* ability to
 choose a coarse tiling as part of the joint search, which is a separate, newer effort.
 
@@ -401,6 +402,11 @@ the tiled graph's ops, and the placement stands.
   committed, keeping the anneal's placement. A tiling the apply refuses raises rather than
   falling back, since `OpSplitSpace.admits` is meant to offer only tilings the apply can build.
   See [The apply round](sa_co_optimization.md#the-apply-round) for the mechanics.
+
+- **Span-overflow tilings (CP-SAT)**: the allocator runs the span-overflow planner itself,
+  before the solve. Each op it tiles is offered a menu of the tilings the solve can take, for now the
+  planner's alone, and the solve picks one with the split. `cost_expr` prices a one-tiling menu with its concrete tile counts.
+  See [Span-overflow tiling in the solve](scratchpad_planning.md#span-overflow-tiling-in-the-solve).
 
 `scratchpad_planning.md`'s "Current limitations"/"Future work" coarse-tiling items now point
 here for current status, rather than carrying their own stale claim.
@@ -668,5 +674,5 @@ Open items from drafting this page that are worth resolving before calling it do
   objective, and test fixtures in full detail
 - [Simulated Annealing Layout Planner](simulated_annealing_layout.md) — the placement-only
   annealer, a different class from the joint SA co-optimizer
-- [Coarse-Tiling Loop IR for the Spyre Backend](coarse_tiling_loops.md) — how a tiled run is
+- [Counted Loops in the Spyre Compiler](loop_nodes.md) — how a tiled run is
   represented and survives scheduling and codegen, independent of who chooses the tiling

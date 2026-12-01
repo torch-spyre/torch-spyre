@@ -18,14 +18,20 @@ from typing import Any
 
 from sympy import Symbol
 
-from torch_spyre._C import DataFormats, encode_constant
+from torch_spyre._C import DataFormats, ElementArrangement, encode_constant
 from torch_spyre._inductor.constants import (
     CONV2D_DIM_LABELS,
     DEPTHWISE_CONV2D_OP,
     DLFLOAT16_MAX,
     FP8_2D_STICK_OPS,
+    POOL_OPS,
+    STAGGERED_EAS,
 )
 from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.sharded_hbm import (
+    verify_mixed_args,
+    verify_non_unified_split,
+)
 from torch_spyre._inductor.op_spec import TensorWorkDivision
 from torch_spyre._inductor.pass_utils import coeff_through_floor
 
@@ -34,7 +40,7 @@ from torch_spyre._inductor.pass_utils import coeff_through_floor
 class SymbolKind:
     """Classifies a symbol registered in the bundle symbol table.
 
-    Five variants (constructed via class methods):
+    Six variants (constructed via class methods):
       - ``kernel(arg_index)``:               raw HBM base address of a kernel tensor arg;
                                              emitted as a ``!sdscbundle.input_arg`` param
                                              named ``%arg_{arg_index}``.  Value =
@@ -93,6 +99,10 @@ class SymbolKind:
                                              ``dimToSymbolMapping_`` entry.  Registered
                                              before address symbols so their negative IDs
                                              never collide with address symbol IDs.
+      - ``loop_dimension(...)``:             a bundle loop bound, read from a launch
+                                             tensor's shape.  Never reaches an SDSC.
+                                             Distinct from ``dimension`` on purpose, see
+                                             its own docstring.
     """
 
     kind: str
@@ -105,6 +115,9 @@ class SymbolKind:
     # Only meaningful for the kernel_derived_symbolic variant.
     core_idx: int = -1
     split_count: int = 0
+    # Only meaningful for the loop_dimension variant: which dim of which launch
+    # tensor the runtime reads this symbol's value from.
+    dim_index: int = -1
 
     @classmethod
     def kernel(cls, arg_index: int) -> "SymbolKind":
@@ -151,6 +164,26 @@ class SymbolKind:
         )
 
     @classmethod
+    def shard_kernel(
+        cls, arg_index: int, core_idx: int, num_shards: int, shard_bytes: int
+    ) -> "SymbolKind":
+        """Start address of core ``core_idx``'s own shard of a sharded tensor.
+
+        Non-unified kernels give every core an independent start address
+        (``nonUnifiedAllocInHBM_``); the runtime resolves this one to the
+        chunk holding shard ``core_idx`` of kernel arg ``arg_index``, after
+        checking the tensor has ``num_shards`` (``split_count``) shards of
+        ``shard_bytes`` (``offset``) device bytes.
+        """
+        return cls(
+            kind="shard_kernel",
+            arg_index=arg_index,
+            core_idx=core_idx,
+            split_count=num_shards,
+            offset=shard_bytes,
+        )
+
+    @classmethod
     def pool(cls) -> "SymbolKind":
         return cls(kind="pool")
 
@@ -165,6 +198,40 @@ class SymbolKind:
             pytorch_sym=pytorch_sym,
         )
 
+    @classmethod
+    def loop_dimension(
+        cls,
+        granularity: int,
+        max_value: int,
+        pytorch_sym: str,
+        arg_index: int,
+        dim_index: int,
+    ) -> "SymbolKind":
+        """A bundle-level loop bound, read from a launch tensor's shape.
+
+        Deliberately a different variant from ``dimension``. That one lives in an
+        SDSC's ``dimToSymbolMapping_``, the symbolic-SDSC route where the symbol
+        stays inside one op's iteration space. This one never reaches an SDSC at
+        all: the loop is explicit, the body is a static tile, and the dimension
+        exists only as a bundle parameter whose value the runtime reads from
+        ``inputs_outputs[arg_index].size(dim_index)`` on every launch, via
+        ``SymbolicArgKind::kDimension``.
+
+        ``is_dimension`` stays False for this variant on purpose. The guard in
+        ``execution/async_compile`` refuses SDSC dimension symbols because that
+        route's runtime payload was never built, and a bundle carrying one would
+        reach the backend with a mismatched ``inputSym_`` slot count. That guard
+        should keep refusing the old route, and should not refuse this one.
+        """
+        return cls(
+            kind="loop_dimension",
+            granularity=granularity,
+            max_value=max_value,
+            pytorch_sym=pytorch_sym,
+            arg_index=arg_index,
+            dim_index=dim_index,
+        )
+
     @property
     def is_derived(self) -> bool:
         return self.kind == "kernel_derived"
@@ -174,12 +241,22 @@ class SymbolKind:
         return self.kind == "kernel_derived_symbolic"
 
     @property
+    def is_shard_kernel(self) -> bool:
+        return self.kind == "shard_kernel"
+
+    @property
     def is_pool(self) -> bool:
         return self.kind == "pool"
 
     @property
     def is_dimension(self) -> bool:
+        # The old symbolic-SDSC route only. See loop_dimension for why this must
+        # not also answer True for a loop bound.
         return self.kind == "dimension"
+
+    @property
+    def is_loop_dimension(self) -> bool:
+        return self.kind == "loop_dimension"
 
 
 def core_idx_to_slice_offset(
@@ -309,12 +386,13 @@ def _layout_info_for_tensor(sdsc_spec, tensor, tensor_idx: int) -> dict:
         and tensor.data_format == DataFormats.SEN143_FP8
         and layout_info["stick_size"] == _FP8_FLAT_STICK_SIZE
     ):
-        # After device-size flattening a rank-4+ tensor produces a 3-element
-        # dim_order (one collapsed leading dim + the two trailing stick dims).
-        # The [-2:] slice always selects the two stick dims regardless of how
-        # many leading dims were collapsed, because flattening only touches
-        # leading dims and the trailing stick dims are preserved as-is by
-        # _flatten_device_size (keep_trailing_dims=2). Ranks above 3 are safe.
+        # stickDimOrder_ must contain exactly the two QFP8WT stick dims (K and
+        # N), never the outer batch dim(s).  For a rank-3 KERNEL (no batch dims)
+        # dim_order is already ["in", "mb"] so [-2:] is a no-op.  For a rank-4+
+        # KERNEL (one or more batch dims collapsed into the leading positions by
+        # _flatten_device_size) dim_order is e.g. ["out","in","mb"] or
+        # ["x","in","mb"]; taking [-2:] strips the batch prefix and leaves only
+        # the 2D-stick pair that a 2D-stick tensor requires.
         dim_order = layout_info["dim_order"]
         if len(dim_order) < 2:
             raise ValueError(
@@ -323,10 +401,101 @@ def _layout_info_for_tensor(sdsc_spec, tensor, tensor_idx: int) -> dict:
             )
         return {
             **layout_info,
-            "stick_dim_order": list(dim_order),
+            "stick_dim_order": list(dim_order[-2:]),
             "stick_size": [2, 64],
         }
     return layout_info
+
+
+def shuffle_stick_levels(
+    size: int,
+    elems_per_stick: int,
+    ea: ElementArrangement,
+    device_size: int | None = None,
+) -> list[tuple[int, int]]:
+    """Element arrangement shuffle: compute nested levels for stick dimension
+
+    Returns a list of levels (dimension size and step multiplier) based on
+    the element arrangement and elements per stick, filtering out trivial
+    levels of size 1.
+
+    Args:
+        size: Logical size of the stick dim per core.
+        device_size: Size of the stick dim per core as laid out on the device,
+            which is padded to whole sticks (and, for DL16_TO_FP32, to whole
+            stick pairs). Defaults to ``size`` when not given.
+    """
+    # The layout pads the stick dim, so count sticks from the device size.
+    padded = max(size, device_size) if device_size is not None else size
+    if ea not in STAGGERED_EAS:
+        levels = [
+            (elems_per_stick, 1),
+            (-(-padded // elems_per_stick), elems_per_stick),
+        ]
+    elif elems_per_stick == 64:
+        levels = [(4, 1), (2, 32), (8, 4), (-(-padded // 64), 64)]
+    elif elems_per_stick == 32:
+        # The stagger unit is a pair of sticks.
+        sticks = -(-padded // 32)
+        if sticks % 2:
+            raise Unsupported(
+                f"shuffle: {ea.name} requires whole stick pairs, got "
+                f"{sticks} stick(s) for a stick dim of {padded} per core"
+            )
+        levels = [(4, 1), (8, 8), (2, 4), (sticks // 2, 64)]
+    else:
+        raise Unsupported(
+            f"shuffle: {ea.name} is not defined for {elems_per_stick} "
+            f"elements per stick"
+        )
+    return [lvl for i, lvl in enumerate(levels) if i == 0 or lvl[0] != 1]
+
+
+def shuffle_stick_coord_info(
+    size: int,
+    nsplits: int,
+    elems_per_stick: int,
+    padding: str,
+    ea: ElementArrangement,
+    device_size: int | None = None,
+) -> dict:
+    """Coordinate info of the stick dim of a `shuffle` tensor, in arrangement `ea`.
+
+    `device_size` is the whole (all cores) device size of the stick dim.
+    """
+    levels = shuffle_stick_levels(
+        size,
+        elems_per_stick,
+        ea,
+        None if device_size is None else -(-device_size // nsplits),
+    )
+    zero = {"Affine": {"alpha_": 0, "beta_": 0}}
+    return {
+        "spatial": 3,
+        "temporal": 0,
+        "elemArr": len(levels),
+        "padding": padding,
+        "folds": {
+            "dim_prop_func": [
+                {"Affine": {"alpha_": size, "beta_": 0}},
+                zero,
+                zero,
+                *(
+                    {"Affine": {"alpha_": alpha, "beta_": 0}}
+                    for _, alpha in reversed(levels)
+                ),
+            ],
+            "dim_prop_attr": [
+                {"factor_": nsplits, "label_": "core_fold"},
+                {"factor_": 1, "label_": "corelet_fold"},
+                {"factor_": 1, "label_": "row_fold"},
+                *(
+                    {"factor_": card, "label_": f"elem_arr_{i}"}
+                    for i, (card, _) in reversed(list(enumerate(levels)))
+                ),
+            ],
+        },
+    }
 
 
 def gen_coord_info_value(
@@ -340,9 +509,16 @@ def gen_coord_info_value(
     tensor_idx: int = -1,
     opfunc: str = "",
     core_stride: int | None = None,
+    element_arrangement: ElementArrangement = ElementArrangement.STANDARD,
+    is_ea_shuffle: bool = False,
+    stick_device_size: int | None = None,
 ):
     """
     Args:
+        is_ea_shuffle: True for a `shuffle` that changes the element arrangement.
+        stick_device_size: Device size of the stick dim over all cores; a
+        `shuffle` counts sticks from it, as the device pads it to whole sticks
+        (and stick pairs).
         conv_params: Dict with padding info for convolution ops; contains 'conv_padding' (pad type) and 'total_size' (per-core slice size for padding dims).
         If conv_params is not specified, pad type should default to "nopad" and total_size to size.
     """
@@ -403,6 +579,15 @@ def gen_coord_info_value(
                 ],
             },
         }
+    elif is_stick_dim and is_ea_shuffle:
+        return shuffle_stick_coord_info(
+            size,
+            nsplits,
+            elems_per_stick,
+            padding,
+            element_arrangement,
+            stick_device_size,
+        )
     elif is_stick_dim and tensor_idx == 0 and opfunc == "batchmatmulfp8":
         return {
             "spatial": 3,
@@ -722,7 +907,7 @@ def generate_sdsc(
     out_idx = len(sdsc_spec.args) - 1
     core_id_to_wk_slice = {
         str(c): {
-            str(dim): int(expr.subs({Symbol("core_id"): c}))
+            str(dim): int(expr.xreplace({Symbol("core_id"): c}))
             for dim, expr in sdsc_spec.core_id_to_work_slice.items()
         }
         for c in range(sdsc_spec.num_cores)
@@ -808,6 +993,8 @@ def generate_sdsc(
             key = ("kernel", kind.arg_index)
         elif kind.kind == "kernel_slice":
             key = ("kernel_slice", kind.arg_index, kind.offset)
+        elif kind.is_shard_kernel:
+            key = ("shard_kernel", kind.arg_index, kind.core_idx)
         elif kind.is_derived_symbolic:
             # Per-core symbolic address: key by (tensor, core) so every
             # (arg_index, core_idx) is a distinct registration and never
@@ -871,7 +1058,40 @@ def generate_sdsc(
     # the symbols at that level that advance tensor i.  Empty list of dicts
     # (i.e. [{}] * n_levels or []) for non-tiled tensors.
     affine_strides: list[list[dict]] = []
+    non_unified_args = [t for t in sdsc_spec.args if t.non_unified]
+    if non_unified_args:
+        if len(non_unified_args) != len(sdsc_spec.args):
+            # A sharded pointwise output with ordinary (replicated) inputs, or
+            # a cross-shard (ring) reduction: sharded inputs and one ordinary
+            # output written by the chain's end core.
+            verify_mixed_args(sdsc_spec, non_unified_args)
+        verify_non_unified_split(sdsc_spec, non_unified_args)
     for tensor in sdsc_spec.args:
+        if tensor.non_unified:
+            # Sharded storage: core c owns chunk c, addressed from its own
+            # start (no base + per-core offset).
+            if tensor.arg_index < 0 or any(
+                _tensor_tiled_by_symbol(tensor, s)
+                for level_syms in tiled_symbols
+                for s in level_syms
+            ):
+                raise Unsupported(
+                    "non-unified kernels support untiled HBM kernel arguments "
+                    f"only (arg {tensor.arg_index}, allocation {tensor.allocation})"
+                )
+            shard_bytes = tensor.non_unified_shard_bytes
+            for c in range(sdsc_spec.num_cores):
+                offset_as_symbol(
+                    tensor.arg_index,
+                    SymbolKind.shard_kernel(
+                        arg_index=tensor.arg_index,
+                        core_idx=c,
+                        num_shards=sdsc_spec.num_cores,
+                        shard_bytes=shard_bytes,
+                    ),
+                )
+            affine_strides.append([{} for _ in tiled_symbols])
+            continue
         if "lx" in tensor.allocation:
             # LX addresses are never registered as symbols in the SDSC JSON
             # (isStartAddrSymbolic_ is always unset for lx, and bundle.py's
@@ -921,7 +1141,7 @@ def generate_sdsc(
             #
             # Minted-symbol path (spyre_kernel._get_or_mint_level_symbol):
             # a minted symbol names a loop-nesting *level*, not a
-            # dimension -- _general_tile_advance (spyre_kernel.py) sums
+            # dimension -- _index_tile_advance (spyre_kernel.py) sums
             # every host dim tiled at a level into ONE combined
             # coefficient on that level's minted symbol before this
             # tensor's device_tile_advance_expr is ever built, so by the
@@ -1110,6 +1330,13 @@ def generate_sdsc(
     def _start_addr_data(tensor):
         # All per-core addresses were already registered by the per-tensor loop
         # above. Look them up using the same key scheme as offset_as_symbol.
+        if tensor.non_unified:
+            return {
+                f"[{c}, 0, 0]": str(
+                    local_symbols[("shard_kernel", tensor.arg_index, c)]
+                )
+                for c in range(sdsc_spec.num_cores)
+            }
         if "lx" in tensor.allocation:
             return {
                 f"[{c}, 0, 0]": str(tensor.start_address)
@@ -1168,6 +1395,11 @@ def generate_sdsc(
                 key = addr
             result[f"[{c}, 0, 0]"] = str(local_symbols[key])
         return result
+
+    # `shuffle` with staggered tensors re-arranges the elements to standard.
+    is_ea_shuffle = sdsc_spec.opfunc == "shuffle" and any(
+        a.element_arrangement in STAGGERED_EAS for a in sdsc_spec.args
+    )
 
     def _build_coord_info(op, tensor, tensor_idx: int) -> dict:
         """Builds the coordinate information for all dimensions of a tensor.
@@ -1233,6 +1465,9 @@ def generate_sdsc(
                 core_stride=(
                     _coord_core_stride(dim, is_input, nsplits) if is_tiled else None
                 ),
+                element_arrangement=tensor.element_arrangement,
+                is_ea_shuffle=is_ea_shuffle,
+                stick_device_size=tensor.stick_device_size,
             )
         return result
 
@@ -1296,16 +1531,36 @@ def generate_sdsc(
         each core.  Dividing the *total* padded input span by the core count
         instead (the plain path) undercounts for an overlapping window
         (stride < kernel): e.g. in=8, cores=6 gives 1 < kernel, so the ki loop
-        has nothing to distribute.  Conv-only: avgpool keeps the plain path (for
-        its non-overlapping stride==kernel windows the two coincide anyway).
+        has nothing to distribute.
+
+        Applies to every windowed op -- conv2d and the pools alike.
         """
         ps = sdsc_spec.padding_sizes.get(str(dim)) if is_input else None
-        if sdsc_spec.opfunc == "conv2d" and ps is not None and "windowDim_" in ps:
+        if ps is not None and "windowDim_" in ps:
             out_per_core = sdsc_spec.iteration_space[dim] // nsplits
             stride = int(ps.get("stride_", 1))
             dilation = int(ps.get("dilation_", 1))
             k = int(sdsc_spec.iteration_space.get(Symbol(ps["windowDim_"]), 1))
-            return (out_per_core - 1) * stride + dilation * (k - 1) + 1
+            span = (out_per_core - 1) * stride + dilation * (k - 1) + 1
+            # The window span is what each core READS, and it equals the axis
+            # extent only when the windows tile it exactly.  When stride > kernel
+            # the span UNDERRUNS the declared extent (k=4 s=6 on 8: span 4 of 8),
+            # and on an unsplit axis the coordinate fold must still expose the
+            # whole extent -- elem_arr_0 factor 8, not 4, alongside totalSize_ 8.
+            # Exposing only the span there reads a short extent and returns
+            # elements from the wrong window.  Only widen when unsplit: with
+            # nsplits > 1 the span is deliberately the per-core read (see
+            # _coord_core_stride).
+            # elem_arr_0 must expose the extent this stage addresses, which is
+            # the window span PLUS any declared slack -- for a split strided pool
+            # (e.g. 1x64x16x16 k4 s5, i split 3 ways) that is elem_arr_0 factor
+            # 6 = span 4 + unneededPad_ 2, not the bare span.  Exposing only the
+            # span reads a short extent per core and returns elements from the
+            # wrong window.
+            declared = int(ps.get("totalSize_", span))
+            if nsplits == 1:
+                return max(span, declared)
+            return max(span, span + int(ps.get("unneededPad_", 0)))
         return (
             _coord_size(str(dim), sdsc_spec.iteration_space[dim], is_input) // nsplits
         )
@@ -1314,14 +1569,19 @@ def generate_sdsc(
         """Core-fold stride (advance per core) for a windowed input spatial dim.
 
         Returns ``out_per_core * stride`` -- how far the input window origin moves
-        between adjacent cores -- so overlapping windows (conv stride < kernel)
-        step correctly while each core still reads the full window span
-        (_coord_per_core_size).  Returns None for non-windowed dims (and for
-        avgpool), where gen_coord_info_value defaults the core stride to the
-        per-core size -- so avgpool's original behavior is unchanged.
+        between adjacent cores -- so overlapping windows (stride < kernel) step
+        correctly while each core still reads the full window span
+        (_coord_per_core_size).  Returns None for non-windowed dims, where
+        gen_coord_info_value defaults the core stride to the per-core size.
+
+        Must stay in lockstep with _coord_per_core_size: that helper widens each
+        core's read to the window span, which for an overlapping window is wider
+        than the stride between cores.  Defaulting the stride to the (now wider)
+        per-core size would over-advance and skip input rows, so both helpers
+        cover the same ops -- conv2d and the pools.
         """
         ps = sdsc_spec.padding_sizes.get(str(dim)) if is_input else None
-        if sdsc_spec.opfunc == "conv2d" and ps is not None and "windowDim_" in ps:
+        if ps is not None and "windowDim_" in ps:
             out_per_core = sdsc_spec.iteration_space[dim] // nsplits
             return out_per_core * int(ps.get("stride_", 1))
         return None
@@ -1379,8 +1639,20 @@ def generate_sdsc(
                 "numWkSlicesPerDim_": {
                     str(dim): num_wk_slices
                     for dim, num_wk_slices in sdsc_spec.work_slices.items()
+                    if sdsc_spec.opfunc not in POOL_OPS
+                    or str(dim) not in sdsc_spec.window_dims
                 },
-                "coreIdToWkSlice_": core_id_to_wk_slice,
+                # Window dims (ki/kj) are not real dims of any tensor for pool
+                # operations and hence should not be emitted
+                "coreIdToWkSlice_": {
+                    core: {
+                        dim: slc
+                        for dim, slc in slices.items()
+                        if sdsc_spec.opfunc not in POOL_OPS
+                        or dim not in sdsc_spec.window_dims
+                    }
+                    for core, slices in core_id_to_wk_slice.items()
+                },
                 "coreIdToDscSchedule": {
                     str(c): [[-1, 0, 0, 0]] for c in active_core_ids
                 },
@@ -1528,6 +1800,11 @@ def generate_sdsc(
                                         if "lx" not in tensor.allocation
                                         else {}
                                     ),
+                                    **(
+                                        {"nonUnifiedAllocInHBM_": True}
+                                        if tensor.non_unified
+                                        else {}
+                                    ),
                                     "layoutDimOrder_": [
                                         str(dim)
                                         for dim in _tensor_sched_layout_dims(
@@ -1611,6 +1888,7 @@ def generate_sdsc(
                                                 or int(core) in active_core_ids
                                             }
                                             if sdsc_spec.opfunc == "shuffle"
+                                            and not is_ea_shuffle
                                             and tensor.work_division is not None
                                             else {}
                                         ),
