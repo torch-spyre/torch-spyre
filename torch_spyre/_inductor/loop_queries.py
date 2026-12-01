@@ -22,9 +22,9 @@ Three relations are kept apart:
   allocation (a zero-element buffer, ``is_no_op()``): an allocation computes
   nothing and the loop's kernel is emitted with its buffers already reserved, so
   modelling it as happening every trip, where it is placed, changes no answer about
-  when its buffer holds a value. The one exception today is an extern kernel
-  in a body, which the loop scheduler moves before its outermost loop because
-  Spyre's codegen cannot run one inside a counted loop;
+  when its buffer holds a value. Node build keeps every Spyre extern kernel out of
+  loop bodies (``loop_facts.runs_once_outside_loops``), so for an op in a node,
+  execution equals placement;
 * *membership*: whether a node holds a tiling entry for the op (what it tiles, how
   its accesses advance). This stays ``loop_facts``'s domain (``enclosing_loops``,
   ``counted_loop_path``) and is not what these queries answer.
@@ -52,9 +52,9 @@ from collections.abc import Iterable
 from typing import Any
 
 import sympy
-from torch._inductor.ir import ExternKernel, Operation
+from torch._inductor.ir import Operation
 
-from .loop_facts import in_built_node, pending_levels
+from .loop_facts import in_built_node, pending_levels, runs_once_outside_loops
 from .loop_node import LoopNode, OpsView
 from .pass_utils import op_read_writes, trip_count_estimate
 
@@ -71,15 +71,6 @@ class Loop:
     node: LoopNode | None
     path: tuple[int, ...]
     trip_count: Any
-
-
-def _runs_once(op: Operation) -> bool:
-    """An extern kernel runs once, before its outermost loop; an allocation
-    (``is_no_op()``) does not."""
-    if not isinstance(op, ExternKernel):
-        return False
-    is_no_op = getattr(op, "is_no_op", None)
-    return not (is_no_op and is_no_op())
 
 
 class _Leaf:
@@ -100,7 +91,7 @@ class _BufferIndex:
     __slots__ = ("uses", "readers", "intervals")
 
     def __init__(self) -> None:
-        self.uses: dict[str, list[int]] = {}  # buffer -> sorted distinct times
+        self.uses: dict[str, list[int]] = {}  # buffer -> sorted distinct slots
         self.readers: dict[str, list[Operation]] = {}  # each reading op once
         self.intervals: dict[str, tuple[int, int] | None] = {}
 
@@ -156,11 +147,13 @@ class LoopProgram:
             slot = len(self._leaves)
             for loop in stack:
                 self._record(loop, slot)
-            if _runs_once(op):
-                loops: tuple[Loop, ...] = ()
-            elif stack:
+            if stack:
                 loops = stack
-            elif not in_built_node(op) and (levels := pending_levels(op)):
+            elif (
+                not in_built_node(op)
+                and not runs_once_outside_loops(op)  # node build hoists it out
+                and (levels := pending_levels(op))
+            ):
                 made = []
                 for level in levels:
                     path = tuple(level.group_path)
@@ -195,8 +188,7 @@ class LoopProgram:
 
     def placement(self, op: Operation) -> tuple[Loop, ...]:
         """The node loops whose bodies hold ``op``, outermost first. It differs from
-        ``loops_of`` for an op that does not run every trip where it is placed
-        (today, an extern kernel in a body)."""
+        ``loops_of`` only for an op of a loop no node holds yet (pending)."""
         return self._leaf(op).placement
 
     def outermost(self, op: Operation) -> Loop | None:
@@ -240,22 +232,15 @@ class LoopProgram:
     def same_iteration(self, a: Operation, b: Operation) -> bool:
         return self.loops_of(a) == self.loops_of(b)
 
-    def time(self, op: Operation) -> int:
-        """The slot ``op`` takes effect at: its own, except for an extern kernel in
-        a body, which runs before its outermost placement loop."""
-        leaf = self._leaf(op)
-        if leaf.placement and _runs_once(op):
-            return self._span[id(leaf.placement[0])][0]
-        return leaf.slot
-
     def loop_for(self, node: LoopNode) -> Loop:
         loop = self._node_loops.get(id(node))
         if loop is None:
             raise KeyError(node.get_name())
         return loop
 
-    # Buffer queries. The index is built lazily on the first one; it is a function
-    # of this program object only, so nothing outlives an edit of the graph.
+    # Buffer queries. The index is built lazily on the first one; The index
+    # belongs to this program; after an edit, build a new program (a stale one is not
+    # detected).
 
     def input_names(self) -> tuple[str, ...]:
         return self._known_inputs()
@@ -277,7 +262,7 @@ class LoopProgram:
         times: dict[str, set[int]] = {}
         for leaf in self._leaves:
             op = leaf.op
-            t = self.time(op)
+            t = leaf.slot
             rw = op_read_writes(op)
             written = {d.name for d in rw.writes}
             read = {d.name for d in rw.reads}
@@ -336,7 +321,7 @@ class LoopProgram:
         return index
 
     def uses(self, buffer: str) -> list[int]:
-        """Sorted distinct ``time`` of the ops that read or write ``buffer``."""
+        """Sorted distinct slots of the ops that read or write ``buffer``."""
         return list(self._buffers().uses.get(buffer, ()))
 
     def runtime_reads(self, buffer: str) -> int:

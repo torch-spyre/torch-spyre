@@ -396,13 +396,11 @@ linear walk into a quadratic one.
 | `loops_of(op)`, `outermost(op)` | the loops `op` runs in, outermost first, and the outermost one |
 | `shared_loops(a, b)`, `same_iteration(a, b)` | the loops two ops both run in, and whether they run in the same iteration of all of them |
 | `span(loop)`, `loop_for(node)` | the slots a loop covers, and the loop of a `LoopNode` |
-| `slot(op)`, `time(op)` | the op's position in program order, and the slot it takes effect at |
-| `uses(buffer)`, `runtime_reads(buffer)`, `live_interval(buffer)` | the times of the ops that touch a buffer, how many times it is read when run, and the slots it is live over |
+| `slot(op)` | the op's position in program order |
+| `uses(buffer)`, `runtime_reads(buffer)`, `live_interval(buffer)` | the slots of the ops that touch a buffer, how many times it is read when run, and the slots it is live over |
 
-An extern kernel placed in a body is answered as running once, before its outermost
-loop: Spyre cannot run one inside a counted loop, and the loop scheduler moves it
-there. Moving such kernels out of bodies in the IR itself, so that where an op sits
-always says how it runs, is planned in #6675.
+Node build keeps Spyre extern kernels out of loop bodies (`runs_once_outside_loops`),
+so where an op is placed is how it runs.
 
 ### The advance comes from the index
 

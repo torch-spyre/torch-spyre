@@ -87,6 +87,9 @@ class _Extern(ExternKernel):
     def get_operation_name(self):
         return self._name
 
+    def get_device(self):
+        return None  # unknown device counts as Spyre
+
     def get_read_writes(self):
         return ReadWrites(OrderedSet(), OrderedSet([_dep(self._name)]), OrderedSet())
 
@@ -141,11 +144,12 @@ def test_an_allocation_and_a_non_member_in_a_body_run_every_trip():
     assert p.executions(alloc) == 4 and p.executions(clone) == 4
 
 
-def test_an_extern_in_a_body_runs_once_before_its_outermost_loop():
+def test_an_extern_in_a_body_runs_like_any_body_op():
     pre, ext = _Op("pre"), _Extern("ext")
-    p = LoopProgram([pre, _node("n0", [_Op("k0"), _node("n1", [ext], trip=2)], trip=4)])
-    assert p.loops_of(ext) == () and p.executions(ext) == 1
-    assert p.time(ext) == p.span(p.outermost(_Op_in(p, "k0")))[0] == 1
+    n1 = _node("n1", [ext], trip=2)
+    p = LoopProgram([pre, _node("n0", [_Op("k0"), n1], trip=4)], input_names=())
+    assert [lp.node.get_name() for lp in p.loops_of(ext)] == ["n0", "n1"]
+    assert p.executions(ext) == 8 and not hasattr(p, "time")
 
 
 def test_shared_loops_and_same_iteration():
@@ -165,7 +169,7 @@ def test_a_pending_loop_is_answered_from_the_lowerings_record():
     assert p.span(loop) == (1, 2) and p.executions(x) == 5
 
 
-# Review Focus 1-3
+# Spans, symbolic counts and unknown ops.
 def test_an_empty_node_has_no_span():
     n = _node("n0", [])
     p = LoopProgram([_Op("a"), n])
@@ -184,8 +188,8 @@ def test_an_op_not_in_the_program_raises_with_its_name():
         LoopProgram([_Op("a")]).slot(_Op("ghost"))
 
 
-# Task 1 review follow-ups
-def test_a_top_level_extern_with_a_pending_member_runs_once_outside_loops():
+# Pending loops: a top-level op carrying a lowering's record.
+def test_a_pending_spyre_extern_runs_once_outside_loops():
     ext = _Extern("ext")
     ext.loop_member = LoopMember(
         loop_group_id=(0,),
@@ -392,12 +396,11 @@ def test_a_buffer_query_without_input_names_raises_but_loop_queries_work():
         p.input_names()
 
 
-def test_placement_and_execution_differ_only_for_an_extern_in_a_body():
+def test_placement_and_execution_agree_for_a_built_body():
     k, ext = _Op("k"), _Extern("ext")
     n = _node("n0", [k, ext], trip=4)
     p = LoopProgram([n], input_names=())
-    assert p.placement(k) == p.loops_of(k) == (p.loop_for(n),)
-    assert p.placement(ext) == (p.loop_for(n),) and p.loops_of(ext) == ()
+    assert p.placement(ext) == p.loops_of(ext) == (p.loop_for(n),)
 
 
 def test_executions_is_a_sympy_integer_with_no_loops():

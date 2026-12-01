@@ -22,8 +22,7 @@ buffer: the model's ``live_interval`` and ``uses``, and today's
 agree, except where :func:`classified` names a difference the design expects: the
 model answers *execution*, today's liveness answers *membership* (the design's
 "Three relations, kept apart"). A classified difference must still go the expected
-way (:func:`difference_is_expected`), and ``uses`` must agree for every buffer once
-an extern kernel in a body is timed at its loop's start.
+way (:func:`difference_is_expected`), and ``uses`` must agree for every buffer.
 
 The hand-off is after the pass loop, so the graphs include what LX planning added
 (clones, pad buffers, relayouts).
@@ -50,7 +49,7 @@ from for_each_tile_fixtures import (
     paged_gather_kv_inputs,
     paged_gather_kv_one_hinted_fn,
 )
-from test_loop_queries import _Alloc, _Extern, _Op
+from test_loop_queries import _Alloc, _Op
 from test_loop_scheduler_review import (
     _CASES as _REVIEW_CASES,
     _compile,
@@ -58,9 +57,8 @@ from test_loop_scheduler_review import (
     _matmul_inputs,
 )
 
-# The review file's cases, plus the one real graph with an extern kernel (the
-# FallbackKernel behind cumsum's triu mask) in a loop body at the hand-off, and the
-# two-scan paged gather, whose LX input clones the allocator hoists before their
+# The review file's cases, plus cumsum_split_k (kept as a cumsum graph; since #4647
+# it has no extern kernel in a loop body), and the two-scan paged gather, whose LX input clones the allocator hoists before their
 # loops (``test_lx_input_clone_hoisted_before_a_loop_runs_once``; placement-only LX
 # planning, as there, because the co-optimizing solve varies between compiles).
 _CASES = {
@@ -104,9 +102,6 @@ def classified(program: LoopProgram, name: str) -> str | None:
     for an op whose execution is not its membership, so a buffer that such an op
     reads or writes is classified by the first such op, in program order:
 
-    * ``"extern-in-body"``: an extern kernel placed in a ``LoopNode`` body. The loop
-      scheduler runs it once, before its outermost loop, so the model times it
-      there; today's liveness times it at its position in the body.
     * ``"non-member-in-body"``: an op placed in a body whose membership differs from
       its placement (an LX clone the allocator puts beside a body consumer, an
       allocation for a pad target). It runs every trip where it is placed, so the
@@ -120,8 +115,6 @@ def classified(program: LoopProgram, name: str) -> str | None:
         rw = op_read_writes(op)
         if name not in {d.name for d in rw.reads | rw.writes}:
             continue
-        if not program.loops_of(op):  # placed in a body, runs once before it
-            return "extern-in-body"
         if counted_loop_path(op) != tuple(loop.node.group_id for loop in placement):
             return "non-member-in-body"
     return None
@@ -137,8 +130,6 @@ def difference_is_expected(
 
     * ``"non-member-in-body"``: the op runs every trip, so the model's interval
       covers today's (the loop widening can only add).
-    * ``"extern-in-body"``: the op runs once, before the loop, so the model's
-      interval can only move earlier: neither end later than today's.
 
     Anything else, including an unclassified difference, is not expected."""
     if model == legacy:
@@ -147,8 +138,6 @@ def difference_is_expected(
         return False
     if classification == "non-member-in-body":
         return model[0] <= legacy[0] and model[1] >= legacy[1]
-    if classification == "extern-in-body":
-        return model[0] <= legacy[0] and model[1] <= legacy[1]
     return False
 
 
@@ -165,13 +154,6 @@ def _answers(graph) -> dict:
     for op in program.ops():
         rw = op_read_writes(op)
         names |= {d.name for d in rw.reads | rw.writes}
-    # Today's liveness times an extern kernel in a body at its slot; the model, at
-    # its outermost loop's start. Everything else has the same time in both.
-    moved = {
-        program.slot(op): program.time(op)
-        for op in program.ops()
-        if program.placement(op) and not program.loops_of(op)
-    }
     out = {}
     for name in sorted(names):
         legacy_uses = list(liveness.get(name, ()))
@@ -180,7 +162,6 @@ def _answers(graph) -> dict:
             "legacy": legacy_interval(liveness, starts, ends, name),
             "model_uses": program.uses(name),
             "legacy_uses": legacy_uses,
-            "expected_uses": sorted({moved.get(u, u) for u in legacy_uses}),
             "classification": classified(program, name),
         }
     return out
@@ -234,21 +215,19 @@ def test_live_intervals_match_todays_liveness_except_classified_differences(case
 
 
 @pytest.mark.parametrize("case", sorted(_CASES))
-def test_uses_match_calculate_liveness_with_externs_timed_at_their_loop(case):
-    # Every buffer, classified or not: the model's uses are today's, with an extern
-    # kernel in a body timed at its outermost loop's start.
+def test_uses_match_calculate_liveness(case):
+    # Every buffer, classified or not: the model's uses are today's.
     mismatched = {
-        f"{i}:{name}": (a["model_uses"], a["expected_uses"])
+        f"{i}:{name}": (a["model_uses"], a["legacy_uses"])
         for i, graph in enumerate(_at_hand_off(case))
         for name, a in graph.items()
-        if a["model_uses"] != a["expected_uses"]
+        if a["model_uses"] != a["legacy_uses"]
     }
     assert not mismatched, mismatched
 
 
-# The helpers on hand-built trees (CPU, stub ops). Of the compiled cases above only
-# cumsum_split_k has an op the classifications name (an extern kernel in a body),
-# and none has a non-member op in a body, so these exercise the rest.
+# The helpers on hand-built trees (CPU, stub ops). None of the compiled cases above
+# has a non-member op in a body, so these exercise it.
 
 
 def _body(*ops):
@@ -270,18 +249,6 @@ def test_difference_is_expected_accepts_only_the_predicted_direction():
     assert difference_is_expected("non-member-in-body", (0, 5), (1, 4))
     assert not difference_is_expected("non-member-in-body", (2, 4), (1, 4))
     assert not difference_is_expected("non-member-in-body", (1, 3), (1, 4))
-    # An extern runs once, before the loop: the model may only move earlier.
-    assert difference_is_expected("extern-in-body", (0, 3), (2, 6))
-    assert not difference_is_expected("extern-in-body", (2, 7), (2, 6))
-    assert not difference_is_expected("extern-in-body", (3, 6), (2, 6))
-    assert not difference_is_expected("extern-in-body", None, (2, 6))
-
-
-def test_classified_names_an_extern_kernel_in_a_body():
-    member = _Op("m", gid=(0,), counts=[4], reads=["e"])
-    program = LoopProgram([_body(_Extern("e"), member)])
-    assert classified(program, "e") == "extern-in-body"
-    assert classified(program, "m") is None
 
 
 def test_classified_names_a_non_member_op_in_a_body():
