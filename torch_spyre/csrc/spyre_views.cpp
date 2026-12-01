@@ -105,7 +105,8 @@ static void check_sharded_view(const at::Tensor& self, const SizeVec& sizes,
               "views of sharded Spyre tensors are not supported: only views "
               "that reproduce the base tensor exactly, or a block of it in "
               "the same dimension order (unit-step slices such as x[8:16] or "
-              "x[:, 64:128]), keep the element-to-shard mapping. Copy the "
+              "x[:, 64:128], or selects such as x[3] or x[:, -1]), keep the "
+              "element-to-shard mapping. Copy the "
               "tensor to the CPU and take the view there instead.");
 }
 
