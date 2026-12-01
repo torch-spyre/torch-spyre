@@ -106,14 +106,21 @@ def _small_ints(shape, dtype=torch.float16, seed=0) -> torch.Tensor:
         lambda x: x.sum(0),
         lambda x: x.amax(0),
         lambda x: x.amin(0),
+        lambda x: x.sum(0, keepdim=True),
+        lambda x: x.amax(0, keepdim=True),
+        lambda x: x.amin(0, keepdim=True),
     ],
-    ids=["sum", "amax", "amin"],
+    ids=["sum", "amax", "amin", "sum_keepdim", "amax_keepdim", "amin_keepdim"],
 )
 def test_shard_local_reduction_matches_cpu(launched, fn):
     """Reducing a dim before the shard dim keeps the result sharded.
 
     Input [3, 4n, 64] is Shard(1); reducing dim 0 leaves [4n, 64] sharded on
-    dim 0 (the shard dim moves down by one), one shard per core.
+    dim 0 (the shard dim moves down by one), one shard per core. With
+    keepdim=True the result is [1, 4n, 64], still sharded on dim 1 (the shard
+    dim keeps its position): the size-1 reduced dim stays in the output, and
+    the layout chosen for it places that size-1 device dim elsewhere than the
+    default layout does -- same bytes, so sharded storage admits it (#6170).
     """
     n = num_shards()
     src = _small_ints((3, 4 * n, 64))
@@ -124,8 +131,11 @@ def test_shard_local_reduction_matches_cpu(launched, fn):
     assert len(launched) == 1, launched
     assert torch.spyre.is_sharded(y)
     info = torch.spyre.sharding_info(y)
-    assert info.placement == Shard(0) and info.num_shards == n
-    assert tuple(y.shape) == (4 * n, 64)
+    keepdim = fn(src).dim() == 3
+    expected_dim = 1 if keepdim else 0
+    expected_shape = (1, 4 * n, 64) if keepdim else (4 * n, 64)
+    assert info.placement == Shard(expected_dim) and info.num_shards == n
+    assert tuple(y.shape) == expected_shape
     assert torch.equal(y.cpu(), fn(src))
 
 
@@ -206,7 +216,8 @@ def test_each_core_reduces_only_its_own_shard():
 
 
 @requires_emulation
-def test_shard_local_mean_close_to_cpu():
+@pytest.mark.parametrize("keepdim", [False, True], ids=["plain", "keepdim"])
+def test_shard_local_mean_close_to_cpu(keepdim):
     """mean is shard-local too: every core divides by the same reduced count.
 
     Two references, each covering the other's blind spot:
@@ -222,17 +233,23 @@ def test_shard_local_mean_close_to_cpu():
       this equality while fitting inside the CPU tolerance above. It cannot
       catch an error the unsharded kernel shares, which is what the CPU
       reference is for.
+
+    keepdim=True keeps the size-1 reduced dim in the output, so the result
+    stays sharded on the input's shard dim (#6170).
     """
     n = num_shards()
     src = _small_ints((3, 4 * n, 64), seed=2)
     x = _sharded(src, 1, n)
+    fn = lambda t: t.mean(0, keepdim=keepdim)  # noqa: E731
 
-    y = torch.compile(lambda t: t.mean(0), dynamic=False)(x)
+    y = torch.compile(fn, dynamic=False)(x)
 
     info = torch.spyre.sharding_info(y)
-    assert info.placement == Shard(0)
-    assert torch.allclose(y.cpu().float(), src.float().mean(0), rtol=2e-2, atol=2e-2)
-    device_ref = torch.compile(lambda t: t.mean(0), dynamic=False)(src.to("spyre"))
+    assert info.placement == Shard(1 if keepdim else 0)
+    assert torch.allclose(
+        y.cpu().float(), src.float().mean(0, keepdim=keepdim), rtol=2e-2, atol=2e-2
+    )
+    device_ref = torch.compile(fn, dynamic=False)(src.to("spyre"))
     assert torch.equal(y.cpu(), device_ref.cpu())
 
 
@@ -474,12 +491,8 @@ def test_cross_shard_result_is_one_ordinary_chunk():
         # A real limit for now: reducing the stick dim changes each shard's
         # device layout.
         (lambda x: x.sum(-1), "reductions over the stick dim"),
-        # TODO(#6170): positive once the shard-local keepdim output layout
-        # matches the default shard layout (it gets a size-1 outer device dim
-        # today).
-        (lambda x: x.sum(0, keepdim=True), "default device layout"),
     ],
-    ids=["full", "includes_shard_dim", "stick_dim", "local_keepdim"],
+    ids=["full", "includes_shard_dim", "stick_dim"],
 )
 def test_unsupported_reductions_fail_at_compile(fn, match):
     n = num_shards()
