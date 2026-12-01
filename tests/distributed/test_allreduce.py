@@ -206,8 +206,13 @@ class TestAllReduce(TestCase):
             shape: Tensor shape
             async_op: If True, launch the collective asynchronously
         """
+        # Impulse source is the last rank, so rank 0 must receive it.
         own, expected = _exact_collective_case(
-            pattern, math.prod(shape), self.comm_rank, self.comm_size
+            pattern,
+            math.prod(shape),
+            self.comm_rank,
+            self.comm_size,
+            src=self.comm_size - 1,
         )
         x = own.reshape(shape).to(DEVICE)
 
@@ -294,7 +299,7 @@ class TestAllReduce(TestCase):
         self._test_allreduce_exact_helper("sign_cancellation", shape=(128,))
 
     def test_allreduce_single_rank_impulse(self):
-        """Only rank 0 contributes (values 1..1021, wrapping); others send zeros."""
+        """Only the last rank contributes (values 1..1021, wrapping); others send zeros."""
         self._test_allreduce_exact_helper("single_rank_impulse", shape=(128,))
 
     def test_allreduce_single_rank_impulse_async(self):

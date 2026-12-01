@@ -258,17 +258,19 @@ def generate_test_tensors(
         atol = 0.0
 
     elif pattern == "single_rank":
-        # Impulse: Only rank 0 contributes non-zero values, others contribute 0.0
+        # Impulse: only the last rank contributes non-zero values, others
+        # contribute 0.0. The destination (rank 0) starts with zeros, so the
+        # values must cross the collective to pass.
         # Values wrap in 1..1021 (prime): exact in fp16/DLFloat16, and never
         # aligned with power-of-two chunk sizes.
-        if comm_rank == 0:
-            input_tensor = (
-                (torch.arange(num_elements) % 1021 + 1).to(torch.float16).reshape(shape)
-            )
-            expected_tensor = input_tensor.clone()
+        impulse = (
+            (torch.arange(num_elements) % 1021 + 1).to(torch.float16).reshape(shape)
+        )
+        if comm_rank == comm_size - 1:
+            input_tensor = impulse.clone()
         else:
             input_tensor = torch.zeros(shape, dtype=torch.float16)
-            expected_tensor = None
+        expected_tensor = impulse if comm_rank == 0 else None
         atol = 0.0
 
     elif pattern == "cancellation":

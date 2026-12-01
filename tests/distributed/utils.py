@@ -162,12 +162,15 @@ _DLFLOAT16_EXACT_INT_LIMIT = 1024.0
 NUMEL_512KB = 262144
 
 
-def _exact_collective_case(pattern, numel, rank, world_size):
+def _exact_collective_case(pattern, numel, rank, world_size, src=0):
     """(input, expected) float16 vectors whose SUM over ranks is exact.
 
     Every partial sum is representable, so any reduction order and any
     algorithm must reproduce ``expected`` bit for bit (assert with atol=0).
     ``disjoint_shards`` needs ``numel`` divisible by ``world_size``.
+    ``src`` is the rank that contributes data in ``single_rank_impulse``;
+    pick it different from the reduce destination so the data must cross
+    the collective.
     """
     if pattern == "zeros":
         return torch.zeros(numel, dtype=torch.float16), torch.zeros(
@@ -195,9 +198,10 @@ def _exact_collective_case(pattern, numel, rank, world_size):
         )
     if pattern == "single_rank_impulse":
         # Values wrap in 1..1021 (prime), so they never align with
-        # power-of-two chunk sizes. Rank 0 contributes, the rest send zeros.
+        # power-of-two chunk sizes. Rank ``src`` contributes, the rest send
+        # zeros.
         impulse = (torch.arange(numel) % 1021 + 1).to(torch.float16)
-        own = impulse if rank == 0 else torch.zeros(numel, dtype=torch.float16)
+        own = impulse if rank == src else torch.zeros(numel, dtype=torch.float16)
         return own.clone(), impulse
     if pattern == "disjoint_shards":
         # Each rank owns one slice, so a wrong chunk boundary or offset shows
