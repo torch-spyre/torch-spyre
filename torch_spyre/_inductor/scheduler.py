@@ -15,6 +15,7 @@
 from typing import Iterator, Sequence, Union
 
 import sympy
+import torch
 
 from torch._inductor.utils import IndentedBuffer
 from torch._inductor.utils import (
@@ -99,7 +100,9 @@ def _resolve_count_source(loop, source, enclosing: tuple) -> None:
     pooling has placed the count buffer. Only a count in this bundle's pool is
     supported, as the first value of a stick, in a buffer whose rows are one
     stick each (so an element offset times the item size is a device byte
-    offset), stored in STANDARD order.
+    offset), stored as IEEE_FP32 in STANDARD order and in the default device
+    layout for its shape (any other layout moves the values, so the offset
+    would point at the wrong one).
 
     A count passed straight in from the host (a graph input) is a kernel
     input, which ``CountSource`` has no field for yet: it is refused here.
@@ -122,21 +125,32 @@ def _resolve_count_source(loop, source, enclosing: tuple) -> None:
             "the count must be written earlier in the same bundle (a fallback op "
             "between the count and the loop splits them)"
         )
-    from torch_spyre._C import ElementArrangement
+    from torch_spyre._C import DataFormats, ElementArrangement, SpyreTensorLayout
 
-    if layout.dtype.itemsize != 4 or layout.dtype.is_floating_point is False:
+    device_layout = layout.device_layout
+    if (
+        layout.dtype != torch.float32
+        or device_layout.device_dtype != DataFormats.IEEE_FP32
+    ):
         raise Unsupported(
-            f"active_count buffer {name} is {layout.dtype}; the device reads FP32"
+            f"active_count buffer {name} is {layout.dtype} stored as "
+            f"{device_layout.device_dtype.name}; the device reads IEEE_FP32"
         )
-    arrangement = layout.device_layout.element_arrangement
+    arrangement = device_layout.element_arrangement
     if arrangement != ElementArrangement.STANDARD:
         raise Unsupported(
             f"active_count buffer {name} is stored {arrangement.name}: its first "
             "physical value is not its first logical value"
         )
-    itemsize = layout.dtype.itemsize
-    per_stick = layout.device_layout.elems_per_stick()
     size = [int(s) for s in layout.size]
+    expected = SpyreTensorLayout(size, layout.dtype)
+    if device_layout != expected:
+        raise Unsupported(
+            f"active_count buffer {name} must use the default device layout "
+            f"({expected}) so element i sits at byte i x 4; got {device_layout}"
+        )
+    itemsize = layout.dtype.itemsize
+    per_stick = device_layout.elems_per_stick()
     stride = [int(s) for s in layout.stride]
     contiguous = stride[-1] == 1 and all(
         stride[i] == stride[i + 1] * size[i + 1] for i in range(len(size) - 1)

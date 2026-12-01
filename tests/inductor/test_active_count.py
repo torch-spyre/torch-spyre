@@ -30,7 +30,7 @@ from torch._inductor.dependencies import MemoryDep, ReadWrites, StarDep
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
-from torch_spyre._C import ElementArrangement, SpyreTensorLayout
+from torch_spyre._C import DataFormats, ElementArrangement, SpyreTensorLayout
 
 from torch_spyre._inductor.deadcode_elimination import live_operations
 from torch_spyre._inductor.errors import Unsupported
@@ -343,6 +343,33 @@ class TestTheResolver(unittest.TestCase):
     def test_a_staggered_count_is_refused(self):
         layout = self._layout(arrangement=ElementArrangement.DL16_TO_FP32)
         with self.assertRaisesRegex(Unsupported, "stored DL16_TO_FP32"):
+            self._resolve(0, layout=layout)
+
+    def test_a_non_default_device_layout_is_refused(self):
+        """Columns first on the device: row r's count sits at byte 4 * r, not
+        at the start of stick r, so the offset formula would read the wrong
+        value."""
+        stl = SpyreTensorLayout([self.ROWS, 32], [32, 1], torch.float32, [1, 0])
+        layout = FixedTiledLayout(
+            torch.device("cpu"), torch.float32, [self.ROWS, 32], [32, 1], stl
+        )
+        layout.allocation["hbm_pool"] = 4096
+        with self.assertRaisesRegex(Unsupported, "default device layout"):
+            self._resolve(32 * U0, enclosing=[U0], layout=layout)
+
+    def test_a_count_stored_as_fp16_on_the_device_is_refused(self):
+        default = SpyreTensorLayout([self.ROWS, 32], torch.float32)
+        stl = SpyreTensorLayout(
+            list(default.device_size),
+            list(default.stride_map),
+            DataFormats.SEN169_FP16,
+            dict(default.valid_elements),
+        )
+        layout = FixedTiledLayout(
+            torch.device("cpu"), torch.float32, [self.ROWS, 32], [32, 1], stl
+        )
+        layout.allocation["hbm_pool"] = 4096
+        with self.assertRaisesRegex(Unsupported, "the device reads IEEE_FP32"):
             self._resolve(0, layout=layout)
 
     def test_a_mid_stick_read_is_refused(self):
