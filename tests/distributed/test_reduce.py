@@ -116,7 +116,7 @@ class TestReduce(TestCase):
 
         # Bounded float16 values for this rank to avoid overflow during SUM.
         input_tensor, expected, atol = _ramp_case(
-            num_elements, self.comm_rank, self.comm_size, dtype
+            num_elements, self.comm_rank, self.comm_size, dtype, "reduce"
         )
         input_device = input_tensor.reshape(shape).to(DEVICE)
 
@@ -249,7 +249,8 @@ class TestReduce(TestCase):
         must be within accumulation depth * DLFloat16 ULP.
 
         Args:
-            case: "range" (rank r sends r*n .. (r+1)*n - 1) or "random"
+            case: "range" (rank r sends r*n .. (r+1)*n - 1), "random", or
+                "large" (inputs in [512, 1023), so sums exceed 1024 even at 2 ranks)
             shape: Tensor shape
             dst: Destination rank for reduce
             async_op: If True, launch the collective asynchronously
@@ -267,6 +268,7 @@ class TestReduce(TestCase):
                 expected,
                 self.comm_size,
                 f"Rank {self.comm_rank}: reduce {case} {shape} at rank {dst}",
+                "reduce",
             )
 
     # --- Always correct: exact results (atol=0) ---
@@ -373,6 +375,16 @@ class TestReduce(TestCase):
     def test_reduce_integer_range_async(self):
         """Integer range with async_op=True."""
         self._test_reduce_integer_helper("range", shape=(128,), async_op=True)
+
+    def test_reduce_integer_large_sums(self):
+        """Exact inputs whose sums exceed 1024 reach the tolerance region at any world size."""
+        self._test_reduce_integer_helper("large", shape=(128,))
+
+    def test_reduce_integer_large_sums_rank_non_zero(self):
+        """Large sums reduced to a non-zero destination rank."""
+        self._test_reduce_integer_helper(
+            "large", shape=(128,), dst=min(1, self.comm_size - 1)
+        )
 
     def test_reduce_chunk_one_stick_per_rank(self):
         """Exactly one 64-element stick per rank (reduce-scatter chunking)."""
