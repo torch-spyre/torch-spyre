@@ -2150,9 +2150,13 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
                            bool non_blocking) {
   // Gate async transfers with SPYRE_DISABLE_ASYNC_H2D for debugging and
   // stabilizing CI. Checked once and cached for performance.
+  // Disabled (off) by default; set SPYRE_DISABLE_ASYNC_H2D=0 to opt-in.
   static const bool disable_async_h2d = []() {
     const char* env = std::getenv("SPYRE_DISABLE_ASYNC_H2D");
-    return env && std::strcmp(env, "1") == 0;
+    if (!env) {
+      return true;  // Off by default
+    }
+    return std::strcmp(env, "0") != 0;
   }();
 
   if (disable_async_h2d) {
