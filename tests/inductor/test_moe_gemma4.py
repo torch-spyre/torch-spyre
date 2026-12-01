@@ -287,16 +287,12 @@ FLOAT_IDS_AS_INDEX_EAGER = _xfail(
     "tensors used as indices must be long, int, byte or bool",
 )
 # With #5831 fixed, the compiled grouped_mm sort gets past split_multi_ops and
-# stops at the restickify of its gather (T=12) or at the routing flatten (T=1).
+# stops at the restickify of its gather (T=12). At T=1 the routing flatten now
+# compiles and the sort stops at the stable sort, as it does eager.
 SORT_RESTICKIFY = _xfail(
     InductorError,
     "#4327: restickify op_spec has 3 args",
     "restickify op_spec has 3 args",
-)
-SORT_STICK_INCOMPATIBILITY = _xfail(
-    InductorError,
-    "#3193: compiled grouped_mm sort raises no mechanism to resolve stick incompatibility",
-    "no mechanism to resolve stick incompatibility",
 )
 # At T=1 the tied topk runs, but selects experts outside the tied pool.
 TIED_TOPK_COMPILED = _xfail(
@@ -318,12 +314,10 @@ REPEAT_INTERLEAVE = _xfail(
     r"aten::repeat_interleave\.Tensor",
 )
 # The grouped_mm MoE stops at its sort eager (no stable-sort kernel); compiled it
-# stops at a restickify (T=12) or at the routing flatten (T=1). _modes takes no
+# stops at a restickify (T=12) or, at T=1, at the stable sort. _modes takes no
 # decode marks, so the _cases scenarios use GROUPED_MM_SORT_CASES.
 GROUPED_MM_SORT = dict(eager=STABLE_SORT, compiled=SORT_RESTICKIFY)
-GROUPED_MM_SORT_CASES = dict(
-    GROUPED_MM_SORT, decode_compiled=SORT_STICK_INCOMPATIBILITY
-)
+GROUPED_MM_SORT_CASES = dict(GROUPED_MM_SORT, decode_compiled=STABLE_SORT)
 
 
 def _seed() -> None:
