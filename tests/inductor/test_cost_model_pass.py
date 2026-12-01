@@ -743,6 +743,11 @@ def _relayout_feats(bytes_, cores, run_bytes, split):
     return f
 
 
+# The per-kernel overhead is charged once per bundle whatever its ops; the LX-only
+# assertions below are about the op-level terms, so they set it aside.
+_NO_KERNEL_OVERHEAD = cost_model.CostParams(kernel_overhead=False)
+
+
 @pytest.mark.parametrize(
     ("bytes_", "cores", "run_bytes", "split", "measured_us"),
     [
@@ -761,8 +766,11 @@ def test_relayout_term_reproduces_measured_rows(
     f = _relayout_feats(bytes_, cores, run_bytes, split)
     pred_us = cost_model.relayout_ns(f) / 1000.0
     assert abs(pred_us - measured_us) / measured_us < 0.20
-    # The term is the whole price of an LX-only op: predict_ops == relayout_ns.
-    assert cost_model.predict_ops([f]) == pytest.approx(cost_model.relayout_ns(f))
+    # The term is the whole op-level price of an LX-only op: predict_ops ==
+    # relayout_ns once the per-kernel overhead (a bundle-level constant) is set aside.
+    assert cost_model.predict_ops([f], _NO_KERNEL_OVERHEAD) == pytest.approx(
+        cost_model.relayout_ns(f)
+    )
 
 
 def test_relayout_term_is_zero_for_everything_else():
@@ -771,7 +779,7 @@ def test_relayout_term_is_zero_for_everything_else():
     # category's calibration rests on LX being free.
     f = _feats("lxonly", write_mb=0, lx_mb=1, shared_input=False)
     assert cost_model.relayout_ns(f) == 0.0
-    assert cost_model.predict_ops([f]) == 0.0
+    assert cost_model.predict_ops([f], _NO_KERNEL_OVERHEAD) == 0.0
 
 
 def test_relayout_fields_survive_schema_roundtrip_and_old_records():
@@ -786,7 +794,8 @@ def test_relayout_fields_survive_schema_roundtrip_and_old_records():
         "relayout_split",
     ):
         d.pop(key)
-    assert cost_model.predict_ops([cost_model.op_from_dict(d)]) == 0.0
+    old = cost_model.op_from_dict(d)
+    assert cost_model.predict_ops([old], _NO_KERNEL_OVERHEAD) == 0.0
 
 
 def test_relayout_split_clamps_to_fitted_range():

@@ -552,6 +552,39 @@ class CostParams:
     """
 
     fill_ns: float = 0.0  # golden kernel has ~no fixed term (section A: intercept ~0)
+    # FIXED PER-KERNEL OVERHEAD (ns), added once per bundle OUTSIDE the compute/memory
+    # overlap: T = overhead + max(compute, memory) + .... Unlike ``fill_ns`` (inside the
+    # overlap, fitted ~0 on the large-size sweep), this is the fixed part of a kernel's
+    # execution measured directly from the AIU per-kernel cycle counters (TS3 -> TS4)
+    # on the spyre_bench add/mul/bmm/linear sweeps (see the prof_sim repository,
+    # docs/kernel_perf_report.md):
+    # it is what small kernels cost when their bytes and MACs are ~0. Keyed by the
+    # bundle's kind (``_kernel_kind``); kinds without a measurement use the pointwise
+    # value as the per-kernel floor. ``kernel_overhead=False`` restores T without it.
+    kernel_overhead: bool = True
+    kernel_overhead_pointwise_ns: float = 1914.0  # add / mul
+    kernel_overhead_linear_ns: float = 7732.0  # shared-weight projection x @ W^T
+    kernel_overhead_bmm_qk_ns: float = 4365.0  # bmm whose bundle restickifies k
+    kernel_overhead_bmm_pv_ns: float = 3008.0  # other bmm (e.g. attention P @ V)
+    kernel_overhead_other_ns: float = 1914.0  # unmeasured kinds: pointwise floor
+    # MATMUL OPERAND RE-READ AT THE SHARED BANDWIDTH. A core split on a dim an operand
+    # does not index makes every slice of that split read the operand again
+    # (``ArgTraffic.replication``: M-split -> B, N-split -> A, batch-split -> neither).
+    # With this on, every replicated matmul operand -- broadcast (a shared projection
+    # weight) or not (a bmm operand) -- is charged ``replication`` full reads in the
+    # shared HBM term at BW_PEAK with the read/write turnaround, i.e. the one base read
+    # plus (replication - 1) re-reads as plain bytes (prof_sim: R = x + W * row_slices).
+    # It REPLACES the two alternative prices of the same traffic: the per-core replica
+    # ceiling (``_replicated_operand_reads``, ``mm_replicated_read_gbps_per_core``) and
+    # the broadcast multicast penalty (``_shared_operand_read_excess``). Off restores both.
+    mm_operand_reread_shared_bw: bool = True
+    # A small-M DECODE weight (``_decode_weight``: a shared fp16 weight reused over 2-32
+    # rows, single-pass bundle) has its own measured delivery law,
+    # ``_decode_weight_delivery_excess``, which already prices how m row slices share
+    # it (the decode gate/up sweep measured sharing by 4 fastest, ~270 us ahead of 8).
+    # Like the multicast penalty, the generic re-read yields to that measurement for
+    # this one operand unless this is set; True charges its re-reads as well.
+    mm_operand_reread_includes_decode_weight: bool = False
     bw_peak_gbps: float = 150.0  # one-directional peak HBM BW (read-only / write-only)
     # Read/write turnaround penalty (ns per overlapping byte). HBM is a shared bus that
     # must switch between read and write; the cost falls on the overlap min(R,W). Solved
@@ -1438,6 +1471,115 @@ def _replicated_operand_reads(ops: list, p: "CostParams") -> tuple:
         total_bytes += b
         ns += b / cores / p.mm_replicated_read_gbps_per_core
     return total_bytes, ns
+
+
+def _broadcast_reread_elems(arg: "ArgTraffic"):
+    """Device elements a BROADCAST matmul operand re-reads beyond its one shared load.
+
+    ``hbm_elems`` counts a broadcast operand once whatever its ``replication``; with
+    ``CostParams.mm_operand_reread_shared_bw`` every slice of the split it does not
+    index reads it again, so this is the ``(replication - 1)`` extra loads. Zero for a
+    non-broadcast operand (``hbm_elems`` already counts all its replicas), an
+    unreplicated one, or a resident one. Linear in ``is_lx`` and ``replication`` so it
+    stays a valid solver expression when either is a decision variable."""
+    if arg.role != "input" or not arg.broadcast:
+        return 0
+    if isinstance(arg.replication, int) and arg.replication == 1:
+        return 0
+    is_lx = int(arg.is_lx) if isinstance(arg.is_lx, bool) else arg.is_lx
+    return arg.elems * arg.loop_factor * (arg.replication - 1) * (1 - is_lx)
+
+
+def _operand_reread_bytes(ops: list, p: "CostParams | None" = None):
+    """Extra HBM read bytes of broadcast matmul operands re-read by every core slice of
+    a split they do not index (``_broadcast_reread_elems``), for a bundle. Graph-input
+    operands are de-duplicated by name with the same ``max`` rule as
+    ``_fused_hbm_bytes``, so a boundary input read by several fused ops is re-read at
+    its largest replication once, not once per op. A decode weight, whose sharing the
+    measured ``_decode_weight_delivery_excess`` prices, is skipped unless
+    ``CostParams.mm_operand_reread_includes_decode_weight`` is set."""
+    p = p or CostParams()
+    skip_decode = not p.mm_operand_reread_includes_decode_weight and all(
+        _is_single_pass(o) for o in ops
+    )
+    total = 0
+    ext: dict = {}
+    for o in ops:
+        if not getattr(o, "is_matmul", False):
+            continue
+        decode = _decode_weight(o) if skip_decode else None
+        for a in o.args:
+            if decode is not None and a is decode[0]:
+                continue
+            b = _broadcast_reread_elems(a)
+            if isinstance(b, int) and b == 0:
+                continue
+            b = b * o.dtype_bytes
+            if a.is_graph_boundary:
+                ext[a.name] = max(ext[a.name], b) if a.name in ext else b
+            else:
+                total += b
+    return total + sum(ext.values())
+
+
+def _op_mem_read_bytes(o: "OpFeatures", p: "CostParams"):
+    """HBM read bytes of one op for the per-op memory term (the effective-bandwidth
+    path of ``predict_ops``), under the active operand re-read rule: every replica at
+    the shared rate (``mm_operand_reread_shared_bw``), or the non-broadcast replicas
+    moved out to the per-core replica ceiling priced by ``_replicated_operand_reads``."""
+    ro = o.read_bytes()
+    if p.mm_operand_reread_shared_bw:
+        return ro + _operand_reread_bytes([o], p)
+    return (
+        ro
+        - sum(a.replicated_hbm_elems() for a in o.args if a.role == "input")
+        * o.dtype_bytes
+    )
+
+
+def _is_shared_weight_matmul(o: "OpFeatures") -> bool:
+    """Whether a matmul's weight is shared across its batch (a projection), by the
+    feature-level rule of ``_matmul_axes_for_split_cost``: a broadcast input, or one
+    batch (``out_elems == M * N``). Decided from concrete features only; with symbolic
+    or missing extents only the broadcast tag counts."""
+    if any(a.role == "input" and a.broadcast for a in o.args):
+        return True
+    m_dim = o.matmul_rows_per_core * max(1, o.matmul_m_split)
+    n_dim = o.matmul_cols_per_core * max(1, o.matmul_n_split)
+    if _is_sym(m_dim, n_dim, o.out_elems) or not m_dim or not n_dim:
+        return False
+    return round(o.out_elems / (m_dim * n_dim)) == 1
+
+
+def _kernel_kind(ops: list) -> str:
+    """Kind of the kernel a bundle compiles to, for its fixed overhead:
+    ``linear`` (a matmul whose weight is shared across the batch -- a projection),
+    ``bmm_qk`` (a batched matmul fused with a ``restickify``, e.g. attention scores
+    ``Q @ K^T`` restickifying ``K``), ``bmm_pv`` (any other batched matmul),
+    ``pointwise`` (no matmul and no reduction) or ``other``. The kind is a property of
+    the kernel, not of its work division, so a symbolic split never changes it."""
+    mm = [o for o in ops if getattr(o, "is_matmul", False)]
+    if mm:
+        if _is_shared_weight_matmul(mm[0]):
+            return "linear"
+        if any(getattr(o, "hbm_pattern", "") == "restickify" for o in ops):
+            return "bmm_qk"
+        return "bmm_pv"
+    if any(o.is_reduction for o in ops):
+        return "other"
+    return "pointwise"
+
+
+def kernel_overhead_ns(ops: list, p: "CostParams") -> float:
+    """Fixed per-kernel overhead (ns) of a bundle (``CostParams.kernel_overhead*``)."""
+    if not p.kernel_overhead or not ops:
+        return 0.0
+    return {
+        "pointwise": p.kernel_overhead_pointwise_ns,
+        "linear": p.kernel_overhead_linear_ns,
+        "bmm_qk": p.kernel_overhead_bmm_qk_ns,
+        "bmm_pv": p.kernel_overhead_bmm_pv_ns,
+    }.get(_kernel_kind(ops), p.kernel_overhead_other_ns)
 
 
 def _decode_delivery_price(weight_bytes, p: "CostParams"):
@@ -2705,13 +2847,24 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
     the bundle before the turnaround term (shared bus). ``eff_underfill`` derates the
     bandwidth term when OUTPUT-dim (coarse) tiling shrinks each core's per-tile stream
     (``coarse_underfill_eff``, keyed on per-core rows per tile AND the row width).
+
+    Two terms come from prof_sim's per-kernel measurements (see ``CostParams``):
+    ``kernel_overhead_ns`` -- a fixed per-kernel cost added outside the overlap -- and,
+    with ``mm_operand_reread_shared_bw``, every replicated matmul operand read charged
+    as plain HBM bytes at the shared rate (``_operand_reread_bytes``).
     """
     p = params or CostParams()
     r, w = _fused_hbm_bytes(ops)
-    # Replicated matmul operand loads leave the shared-bandwidth pool and are priced
-    # at the per-core ceiling (CostParams.mm_replicated_read_gbps_per_core).
-    rep_bytes, rep_ns = _replicated_operand_reads(ops, p)
-    r = r - rep_bytes
+    if p.mm_operand_reread_shared_bw:
+        # Every replica is a plain HBM read at the shared rate: non-broadcast replicas
+        # are already counted by _fused_hbm_bytes; add the broadcast operands' re-reads.
+        rep_bytes, rep_ns = 0, 0
+        r = r + _operand_reread_bytes(ops, p)
+    else:
+        # Replicated matmul operand loads leave the shared-bandwidth pool and are
+        # priced at the per-core ceiling (CostParams.mm_replicated_read_gbps_per_core).
+        rep_bytes, rep_ns = _replicated_operand_reads(ops, p)
+        r = r - rep_bytes
     # HBM. Pointwise/reduction/transport keep the single-BW turnaround model.
     _pat_bw = {
         "restickify": p.bw_restickify_gbps,
@@ -2744,12 +2897,7 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
         # single-BW + turnaround.
         mem = 0.0
         for o in ops:
-            ro, wo = o.read_bytes(), o.write_bytes()
-            ro = (
-                ro
-                - sum(a.replicated_hbm_elems() for a in o.args if a.role == "input")
-                * o.dtype_bytes
-            )
+            ro, wo = _op_mem_read_bytes(o, p), o.write_bytes()
             bw = _eff_bw(o)
             if bw:
                 mem += (ro + wo) / bw
@@ -2812,10 +2960,12 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
     # Both matmul models use this input-delivery cost. The bundled model's
     # separate output-tile reread estimate is unchanged, not recalibrated here.
     # A partitioned operand streamed by too few cores is likewise slower to deliver.
+    # With mm_operand_reread_shared_bw a shared operand's re-reads are already plain
+    # bytes in R, which replaces the multicast penalty as the price of that sharing.
     mem = (
         mem
         + rep_ns
-        + _shared_operand_read_excess(ops, p)
+        + (0 if p.mm_operand_reread_shared_bw else _shared_operand_read_excess(ops, p))
         + _partitioned_operand_read_excess(ops, p)
         + _decode_weight_delivery_excess(ops, p)
     )
@@ -2916,6 +3066,8 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
         compute
         + mem_t
         - p.overlap_gamma * _lazy_min(compute, mem_t)
+        # Fixed per-kernel cost, outside the compute/memory overlap (CostParams).
+        + kernel_overhead_ns(ops, p)
         + rel_ns
         + clone_ns
         + transport_dma_ns
@@ -2948,8 +3100,15 @@ def _explain_matmul_bundled(lines: list, ops: list, p: CostParams) -> str:
     underfill/compute/split-shape breakdown and returns the joined string.
     """
     R, W = _fused_hbm_bytes(ops)  # external input counted once (fused kernel)
-    rep_bytes, rep_ns = _replicated_operand_reads(ops, p)
-    R = R - rep_bytes
+    reread_bytes = 0
+    if p.mm_operand_reread_shared_bw:
+        rep_bytes, rep_ns = 0, 0
+        reread_bytes = _operand_reread_bytes(ops, p)
+        R = R + reread_bytes
+    else:
+        rep_bytes, rep_ns = _replicated_operand_reads(ops, p)
+        R = R - rep_bytes
+    overhead = kernel_overhead_ns(ops, p)
     base = R / p.mm_bw_read_gbps + W / p.mm_bw_write_gbps
     turn = p.rw_turnaround_ns_per_byte * min(R, W)
     # Underfill derate (output-dim tiling): smallest per-core tile governs.
@@ -2994,8 +3153,20 @@ def _explain_matmul_bundled(lines: list, ops: list, p: CostParams) -> str:
         parts = (
             f"{parts} + replicated_bytes/cores/{p.mm_replicated_read_gbps_per_core:g}"
         )
+    if overhead:
+        parts = f"overhead + {parts}"
     lines.append(f"  -- prediction (turnaround, bundled matmul model): T = {parts} --")
     lines.append(f"     R={R}B (read)   W={W}B (write)")
+    if overhead:
+        lines.append(
+            f"     overhead = {_kernel_kind(ops)} fixed per-kernel cost = "
+            f"{overhead / 1000:.2f} us"
+        )
+    if reread_bytes:
+        lines.append(
+            f"     operand re-reads = {reread_bytes} B of broadcast operands read again "
+            f"by every slice of a split they do not index (in R, shared BW)"
+        )
     lines.extend(mm_lines)
     blab = f"R/{p.mm_bw_read_gbps:.0f} + W/{p.mm_bw_write_gbps:.0f}"
     lines.append(f"     base = {blab} = {base / 1000:.2f} us")
@@ -3323,8 +3494,16 @@ def explain(ops: list, params: CostParams | None = None) -> str:
         parts = f"{parts} + CLONE_IN/BW_PEAK"
     if restickify_extra:
         parts = f"{parts} + TRANSPORT_DMA"
+    overhead = kernel_overhead_ns(ops, p)
+    if overhead:
+        parts = f"overhead + {parts}"
     lines.append(f"  -- prediction (turnaround): T = {parts} --")
     lines.append(f"     R={R}B (read)   W={W}B (write)")
+    if overhead:
+        lines.append(
+            f"     overhead = {_kernel_kind(ops)} fixed per-kernel cost = "
+            f"{overhead / 1000:.2f} us"
+        )
     if not (isinstance(clone, int) and clone == 0):
         lines.append(
             f"     clone_in = {clone}/{p.bw_peak_gbps:.0f} = "

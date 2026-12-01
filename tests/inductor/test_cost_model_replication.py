@@ -199,7 +199,9 @@ def _matmul(*inputs, out_elems=64, cores=32):
 
 
 def test_replicated_operand_reads_are_priced_at_the_per_core_ceiling():
-    p = CostParams()
+    # The per-core replica price is the model with the shared-bandwidth operand
+    # re-read switched off (test_cost_model_overhead_reread.py covers it on).
+    p = CostParams(mm_operand_reread_shared_bw=False)
     rep = _matmul(_arg(1, resident=False), _arg(8, resident=False))
     flat = _matmul(_arg(1, resident=False), _arg(1, resident=False))
     # The replicated operand leaves the shared pool (one load at the peak) and is
