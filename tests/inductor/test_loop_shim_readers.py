@@ -29,7 +29,7 @@ from torch_spyre._inductor.scratchpad import coarse_tiling
 from torch_spyre._inductor.cost_features import extract_op_features
 from torch_spyre._inductor.loop_node import all_ops
 
-from test_span_overflow_gate import CASES, _shaped, compile_span_overflow
+from test_span_overflow_gate import case_inputs, compile_span_overflow
 from unittest import mock
 
 
@@ -58,8 +58,7 @@ def _features_of_the_looped_ops(case):
                 )
         return result
 
-    fn, shapes, limit, *_ = CASES[case]
-    args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
+    fn, args, limit = case_inputs(case)
     with mock.patch.object(coarse_tiling, "tile_groups", spy):
         compile_span_overflow(fn, args, limit)
     return rows
