@@ -533,13 +533,12 @@ class SpyreKernelOpsHandler(DefaultHandler):
             # dynamic=) resolves to its declared maximum: a table length
             # bounds the index values, it is never a trip count.
             self.kernel.indirect_sizes[sym] = indirect_index_range(size)
-            # Loop ranges of the index read, so the bounds check covers only
-            # the elements the kernel reads (see call_kernel).
-            # Inductor passes check=False when it has proven the index in range.
-            self.kernel.indirect_checks[sym] = bool(check)
-            self.kernel.indirect_loop_ranges[sym] = _index_loop_ranges(
-                self.kernel, index_var
-            )
+            # Bounds-check the index on the host before launch (see
+            # call_kernel) unless Inductor proved it in range (check=False)
+            # or the kernel reads only part of it: values past a slice are
+            # often padding and must not be rejected.
+            if check and _reads_whole_buffer(self.kernel, index_var.name):
+                self.kernel.indirect_bounds_checked.add(sym)
             return sym
         return sympy_index_symbol(str(index_var))
 
@@ -695,11 +694,8 @@ class SpyreKernel(Kernel[CSEVariable]):
         self.spyre_kernel_args: list[Tuple[str, TensorArg]] = []
         self.indirect_vars: dict[sympy.Symbol, TensorAccess] = {}
         self.indirect_sizes: dict[sympy.Symbol, int] = {}
-        # Per indirect symbol: {loop symbol: range} for the loop symbols in
-        # its index read, or None when the ranges are not concrete.
-        self.indirect_loop_ranges: dict[sympy.Symbol, dict | None] = {}
-        # Per indirect symbol: the ``check`` flag Inductor passed.
-        self.indirect_checks: dict[sympy.Symbol, bool] = {}
+        # Indirect symbols whose index tensor call_kernel bounds-checks.
+        self.indirect_bounds_checked: set[sympy.Symbol] = set()
         self._indirect_var_count: int = 0
         self._tile_advance_seen: dict[str, int] = {}
         # (node, its read/writes): the tile-advance builders run once per
@@ -1855,10 +1851,7 @@ class SpyreKernel(Kernel[CSEVariable]):
         )
         call_args.extend(self._live_call_arg_names)
 
-        if (
-            _spyre_config.check_indirect_index_bounds
-            and torch._inductor.config.assert_indirect_indexing
-        ):
+        if torch._inductor.config.assert_indirect_indexing:
             self._emit_indirect_index_bounds_checks(wrapper, name)
 
         call_args_str = ", ".join(call_args)
@@ -1869,59 +1862,27 @@ class SpyreKernel(Kernel[CSEVariable]):
     def _emit_indirect_index_bounds_checks(self, wrapper, name: str) -> None:
         """Emit a host-side bounds check for each index tensor this kernel reads.
 
-        ``indirect_indexing()`` records the indexed extent but the device
-        never checks an index against it, so an out-of-range value faults
-        the device (issue #6763). The index buffer is often a kernel-local
-        intermediate (``slots.long()`` fused into the scatter), so it is
-        traced back through value-preserving casts to a launch argument that
-        exists in the wrapper; see ``_index_source_in_wrapper``.
-
-        Only the elements the kernel reads are checked, as a ``(sizes,
-        strides, offset)`` pattern derived from the index read; a kernel
-        reading ``idx[:n]`` ignores the rest of ``idx``. When that pattern
-        cannot be derived exactly the check is skipped rather than risk
-        rejecting a valid program.
-
-        An index that Inductor marked ``check=False`` (proven in range) is not
-        checked. A graph input the graph never mutates is checked once per
-        graph call, at the first kernel that reads it: every later kernel
-        indexing through it (each layer's KV-cache write through the same
-        ``slots``) sees the same values, so a second check would only add
-        another device-to-host sync.
+        The device does not bounds-check indirect addresses, so an
+        out-of-range index faults it (issue #6763). The index buffer is often
+        a kernel-local cast (``slots.long()`` fused into the scatter), so it
+        is traced back to a launch argument; when none is found the check is
+        skipped. An unmutated graph input is checked once per graph call: every
+        later kernel indexing through it (each layer's KV-cache write through
+        the same ``slots``) sees the same values.
         """
         live = set(self._live_call_arg_names or ())
-        seen: set[tuple] = _graph_checked_indices(wrapper)
-        local_seen: set[tuple] = set()
-        for sym, access in self.indirect_vars.items():
-            size = self.indirect_sizes.get(sym)
-            if size is None or not self.indirect_checks.get(sym, True):
+        checked = wrapper.__dict__.setdefault("_spyre_checked_indices", set())
+        for sym in self.indirect_bounds_checked:
+            source = _index_source_in_wrapper(self.indirect_vars[sym].name, live)
+            if source is None:
                 continue
-            source = _index_source_in_wrapper(access.name, live)
-            pattern = (
-                _affine_access_pattern(access.index, self.indirect_loop_ranges.get(sym))
-                if source is not None
-                and _is_dense_from_zero(V.graph.try_get_buffer(source))
-                else None
-            )
-            if source is None or pattern is None:
-                logger.debug(
-                    "%s: cannot map index buffer %s (index %s) to a wrapper "
-                    "tensor; skipping its bounds check",
-                    name,
-                    access.name,
-                    access.index,
-                )
-                continue
-            key = (source, int(size), pattern)
-            # Graph-wide dedup only for an unmutated graph input; any other
-            # buffer can change between kernels, so it is deduped per kernel.
-            shared = _is_unmutated_graph_input(source)
-            if key in (seen if shared else local_seen):
-                continue
-            (seen if shared else local_seen).add(key)
+            size = int(self.indirect_sizes[sym])
+            if source in V.graph.graph_inputs and source not in V.graph.mutated_inputs:
+                if (source, size) in checked:
+                    continue
+                checked.add((source, size))
             wrapper.writeline(
-                f"check_indirect_index_bounds({source}, {int(size)}, {name!r}, "
-                f"{pattern!r})"
+                f"check_indirect_index_bounds({source}, {size}, {name!r})"
             )
 
     def emit_layout_restores(self, restores) -> None:
@@ -1949,11 +1910,6 @@ _VALUE_PRESERVING_INDEX_OPS = frozenset(
 )
 
 
-def _is_value_preserving_origin(node) -> bool:
-    target = str(getattr(node, "target", ""))
-    return target.removesuffix(".default") in _VALUE_PRESERVING_INDEX_OPS
-
-
 def _index_source_in_wrapper(buf_name: str, live: set[str]) -> str | None:
     """Name of a wrapper-visible tensor holding the same values as ``buf_name``,
     element for element.
@@ -1973,7 +1929,11 @@ def _index_source_in_wrapper(buf_name: str, live: set[str]) -> str | None:
         if buf is None:
             return None
         origins = getattr(buf, "origins", None)
-        if not origins or not all(_is_value_preserving_origin(n) for n in origins):
+        if not origins or not all(
+            str(getattr(n, "target", "")).removesuffix(".default")
+            in _VALUE_PRESERVING_INDEX_OPS
+            for n in origins
+        ):
             return None
         reads = list(buf.get_read_writes().reads)
         if len(reads) != 1 or not isinstance(reads[0], MemoryDep):
@@ -1989,85 +1949,20 @@ def _index_source_in_wrapper(buf_name: str, live: set[str]) -> str | None:
     return None
 
 
-def _graph_checked_indices(wrapper) -> set[tuple]:
-    """Index checks already emitted into this graph's wrapper.
-
-    Kernels are emitted into the wrapper in launch order, so a check recorded
-    here runs before every later kernel of the same graph call.
-    """
-    checked = getattr(wrapper, "_spyre_checked_indirect_indices", None)
-    if checked is None:
-        checked = set()
-        wrapper._spyre_checked_indirect_indices = checked
-    return checked
-
-
-def _is_unmutated_graph_input(name: str) -> bool:
-    """True if ``name`` is a graph input that no op in the graph writes to."""
-    return name in V.graph.graph_inputs and name not in V.graph.mutated_inputs
-
-
-def _index_loop_ranges(kernel, access: "TensorAccess") -> dict | None:
-    """``{loop symbol: int range}`` for the loop symbols in ``access.index``.
-
-    None when the current node's iteration space is unavailable or a range
-    is not a concrete integer (a dynamic dimension).
-    """
+def _reads_whole_buffer(kernel, name: str) -> bool:
+    """True if every read of ``name`` by the current node is a contiguous read
+    of all its elements."""
     node = getattr(kernel, "current_node", None)
-    if node is None:
-        return None
-    try:
-        space = iteration_space(node)
-    except Unsupported:
-        return None
-    ranges = {}
-    for s in access.index.free_symbols:
-        if s not in space or not sympy.sympify(space[s]).is_Integer:
-            return None
-        ranges[s] = int(space[s])
-    return ranges
-
-
-def _affine_access_pattern(
-    index: sympy.Expr, ranges: dict | None
-) -> tuple[tuple[int, ...], tuple[int, ...], int] | None:
-    """``(sizes, strides, offset)`` for ``index = offset + sum(stride * d)``.
-
-    None unless ``index`` is affine in loop symbols whose ranges are all
-    known, with integer coefficients, so the read set is exactly an
-    ``as_strided`` view.
-    """
-    if ranges is None:
-        return None
-    syms = sorted(index.free_symbols, key=str)
-    if any(s not in ranges for s in syms):
-        return None
-    expr = sympy.expand(index)
-    offset = expr.subs({s: 0 for s in syms})
-    if not offset.is_Integer or int(offset) < 0:
-        return None
-    sizes, strides = [], []
-    for s in syms:
-        coeff = sympy.diff(expr, s)
-        if not coeff.is_Integer or int(coeff) < 0:
-            return None
-        sizes.append(ranges[s])
-        strides.append(int(coeff))
-    if sympy.expand(expr - offset - sum(c * s for c, s in zip(strides, syms))) != 0:
-        return None  # not affine (e.g. a product of loop symbols)
-    return tuple(sizes), tuple(strides), int(offset)
-
-
-def _is_dense_from_zero(buf) -> bool:
-    """True if ``buf``'s flat storage index equals its contiguous element order,
-    so a pattern over the buffer's index space applies to a contiguous copy."""
-    if buf is None:
+    buf = V.graph.try_get_buffer(name)
+    if node is None or buf is None:
         return False
-    try:
-        layout = buf.get_layout()
-        return bool(layout.is_contiguous()) and int(layout.offset) == 0
-    except (AttributeError, TypeError, ValueError, NotImplementedError):
-        return False
+    deps = [d for d in node.read_writes.reads if d.name == name]
+    return bool(deps) and all(
+        isinstance(d, MemoryDep)
+        and d.is_contiguous()
+        and d.get_numel() == buf.get_numel()
+        for d in deps
+    )
 
 
 def _indirect_syms_used(

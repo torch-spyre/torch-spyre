@@ -333,19 +333,6 @@ ignore_work_division_hints: bool = (
     os.environ.get("SPYRE_INDUCTOR_IGNORE_WORK_DIV_HINTS", "0") == "1"
 )
 
-# Check gather/scatter index tensors against the indexed dimension's size on
-# the host before each kernel launch that uses them, raising IndexError like
-# eager ATen does. The device does not bounds-check indirect addresses, so an
-# out-of-range index is a stray HBM access that faults the device and leaves
-# the stream unusable (issue #6763). Each check copies the index tensor to the
-# host and synchronizes; a graph input is checked once per graph call however
-# many kernels index through it. Set to 0 to skip it on a hot path whose indices
-# are known to be in range. Inductor's own
-# torch._inductor.config.assert_indirect_indexing = False also turns it off.
-check_indirect_index_bounds: bool = os.getenv(
-    "TORCH_SPYRE_CHECK_INDEX_BOUNDS", "1"
-).lower() in ("1", "true", "yes")
-
 # Temporary kill switch for removing a proven-redundant read copy after LX
 # planning.  A failed proof leaves the original graph unchanged.
 read_copy_elision: bool = os.getenv("SPYRE_READ_COPY_ELISION", "1").lower() in (

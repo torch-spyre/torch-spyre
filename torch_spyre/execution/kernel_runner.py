@@ -36,56 +36,27 @@ logger = get_inductor_logger("kernel_runner")
 
 
 def check_indirect_index_bounds(
-    index: torch.Tensor,
-    size: int,
-    kernel_name: str,
-    access: tuple[tuple[int, ...], tuple[int, ...], int] | None = None,
+    index: torch.Tensor, size: int, kernel_name: str
 ) -> None:
-    """Raise IndexError if a value the kernel reads from ``index`` is outside
-    ``[0, size)``.
+    """Raise IndexError if a value in ``index`` is outside ``[0, size)``.
 
     The generated wrapper calls this before launching a kernel that gathers
     or scatters through ``index``. The device does not bounds-check indirect
-    addresses: an out-of-range value reads or writes outside the indexed
-    tensor, which faults the device and leaves the stream in an error state
-    (issue #6763).
-
-    ``access`` is the kernel's ``(sizes, strides, offset)`` read pattern into
-    ``index``'s flat storage. Only those elements are checked: a kernel that
-    reads ``idx[:n]`` must not be rejected for values past ``n``, which are
-    often padding. The pattern is applied to the host copy, so no extra
-    device op runs.
-
-    The check copies ``index`` to the host. It stays on the host because
-    Spyre has no integer min/max reduction; an on-device compare-and-``any``
-    measured 3-10x slower than the copy for index tensors of 32-1024 elements.
-
-    Negative values are rejected too. Python-style wrapping (``-1`` meaning
-    the last row) is not applied on the compiled path, so a negative index
-    would address memory before the start of the tensor.
+    addresses, so an out-of-range value faults it and leaves the stream in an
+    error state (issue #6763). Negative values are rejected too: the compiled
+    path does not wrap them. The check runs on a host copy because Spyre has
+    no integer min/max reduction.
     """
     if index.numel() == 0:
         return
-    host = index.detach().to("cpu").contiguous().reshape(-1)
-    if access is not None:
-        sizes, strides, offset = access
-        host = host.as_strided(sizes, strides, offset)
-        if host.numel() == 0:
-            return
-    lo = int(host.min())
-    hi = int(host.max())
-    if lo >= 0 and hi < size:
-        return
-    bad = hi if hi >= size else lo
-    hint = (
-        " (negative indices are not supported by compiled Spyre gather/scatter)"
-        if bad < 0
-        else ""
-    )
-    raise IndexError(
-        f"index {bad} is out of bounds for dimension with size {size}{hint} "
-        f"[kernel {kernel_name}]"
-    )
+    host = index.detach().cpu()
+    lo, hi = int(host.min()), int(host.max())
+    if lo < 0 or hi >= size:
+        bad = hi if hi >= size else lo
+        raise IndexError(
+            f"index {bad} is out of bounds for dimension with size {size} "
+            f"[kernel {kernel_name}]"
+        )
 
 
 def _symbolic_arg(sk: SymbolKind, arg_offset: int) -> SymbolicArg:
