@@ -164,7 +164,8 @@ transpose_outer and cat1 SHARE one form, clamp(a - b*log2(sp) - d*log2(R), floor
 with per-op constants (``tx_*``): cat0 a steep untiled gather, transpose_outer a gentle tiled
 block-transpose (calibrated at its best middle dim M=8; M!=8 flagged), cat1 nearly flat
 (copies stored outermost -> contiguous). ``transpose`` is a hardware restickify (stick
-swapped) -> flat ``bw_restickify_gbps`` ~116; "reduce_outer" sumcol (cross-row reduce) ~113.
+swapped) -> flat ``bw_restickify_gbps`` ~116; "reduce_outer" sumcol (cross-row reduce) ~113,
+except a reduce_outer topk, whose rate steps up with the cores (``bw_topk_outer_gbps``).
 cat0/transpose carry an ``OpFeatures.hbm_pattern`` from the extractor; cat1/transpose_outer
 are detected structurally from the logical reshape (``_transport_kind``). (A dependent multi-op
 chain like add3/add4 costs more than its byte count -- a read-after-write ACROSS op
@@ -918,6 +919,21 @@ class CostParams:
     #: enough to bound the derate, non-zero so the tile still orders configurations.
     coarse_underfill_gamma: float = 0.1
     bw_reduce_outer_gbps: float = 113.0  # cross-row (dim0) reduction (sumcol)
+    # A reduce_outer TOPK (topkvalue/topkindex over a non-stick dim) runs far below
+    # the sumcol rate, and its rate rises with the core count in steps, not smoothly:
+    # {minimum cores: GB/s}, the entry with the largest key <= cores applies. Measured
+    # on the card (issue #6753) with torch.topk(x, 1, dim=1) of [8, L, 1024], fp16
+    # and fp32, L = 512 and 2048, every split shape of rows x sticks up to 32 cores,
+    # as (R+W)/time like the sumcol rate, so the turnaround is folded in: 6.5-6.7
+    # at 1 core, 10.4-14.6 from 2 to 16 cores whatever the split shape, 20-41 at 32.
+    # Known misfits, deliberately not modelled: fp16 at 16 cores with one stick per
+    # core ran at 25 GB/s, and L = 128 runs about 2x faster per byte at every core
+    # count. The cause of the 2-16 plateau is not known. sumcol keeps the flat rate
+    # above: its core-count dependence is unmeasured. An empty dict restores the
+    # flat rate for topk too.
+    bw_topk_outer_gbps: dict = dataclasses.field(
+        default_factory=lambda: {1: 6.6, 2: 12.5, 32: 30.0}
+    )
     # Row-reduction READ rate falls with ROWS (the read pipeline degrades as each core
     # streams more rows), op-independent, saturating. Fit on the reduction-rows sweep
     # (read/sumrow/amax/mean/sumall collapse to one curve): effBW = floor +
@@ -2715,6 +2731,30 @@ def _read_burst_excess_ns(ops: list, p: "CostParams"):
     return total
 
 
+_TOPK_OPS = frozenset({"topkvalue", "topkindex"})
+
+
+def _topk_outer_bw_cases(o, p: CostParams) -> list[tuple] | None:
+    """``(rate, condition)`` cases of ``CostParams.bw_topk_outer_gbps`` over ``o``'s
+    core count, for a reduce_outer topk; None for any other op, or when the table
+    is empty. Ordered from the most cores down, each condition a lower bound on
+    the cores, the last one True: read in order, as ``_cases_piecewise`` does. A
+    decided core count is one case."""
+    rates = p.bw_topk_outer_gbps
+    if (
+        not rates
+        or getattr(o, "hbm_pattern", "") != "reduce_outer"
+        or o.name not in _TOPK_OPS
+    ):
+        return None
+    steps = sorted(rates.items(), reverse=True)
+    if not _is_sym(o.cores):
+        rate = next((r for least, r in steps if o.cores >= least), steps[-1][1])
+        return [(rate, sympy.true)]
+    cases = [(rate, sympy.Ge(o.cores, least)) for least, rate in steps[:-1]]
+    return cases + [(steps[-1][1], sympy.true)]
+
+
 def _eff_bw(o, p: CostParams):
     """``o``'s per-op effective-BW override, or None for the default turnaround
     model. Every arg's ``is_lx`` must be decided (see :func:`_eff_bw_cases`)."""
@@ -2723,7 +2763,7 @@ def _eff_bw(o, p: CostParams):
         return transport_bw(o, p, "cat0")
     if pat == "restickify":  # transpose
         return p.bw_restickify_gbps
-    if pat == "reduce_outer":  # sumcol
+    if pat == "reduce_outer":  # sumcol; _eff_bw_cases takes a topk before this
         return p.bw_reduce_outer_gbps
     if _is_broadcast_op(o):
         return broadcast_bw(o, p)
@@ -2751,7 +2791,7 @@ def _eff_bw_cases(o, p: CostParams) -> list[tuple]:
     """
     pat = getattr(o, "hbm_pattern", "")
     if pat == "restickify" or pat == "reduce_outer":
-        return [(_eff_bw(o, p), sympy.true)]
+        return _topk_outer_bw_cases(o, p) or [(_eff_bw(o, p), sympy.true)]
     undecided = list(dict.fromkeys(a.is_lx for a in o.args if _is_sym(a.is_lx)))
     if not undecided:
         decided = [

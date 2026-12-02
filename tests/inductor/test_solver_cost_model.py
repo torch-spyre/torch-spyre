@@ -967,6 +967,87 @@ def test_store_cost_composes_with_bundle_and_is_reported(monkeypatch):
     )
 
 
+# ------------------------------------------- a topk over a non-stick dim (#6753)
+
+
+def _outer_reduction(name, cores=1):
+    """``[8, 128, 1024]`` fp16 reduced over dim 1, as ``torch.topk(x, 1, dim=1)``."""
+    return OpFeatures(
+        name=name,
+        is_reduction=True,
+        out_elems=8 * 1024,
+        cores=cores,
+        dtype_bytes=2,
+        hbm_pattern="reduce_outer",
+        args=[
+            ArgTraffic("buf0", "output", False, 8 * 1024, is_boundary=True),
+            ArgTraffic("arg0_1", "input", False, 8 * 128 * 1024, is_boundary=True),
+        ],
+    )
+
+
+@pytest.mark.parametrize("name", ["topkvalue", "topkindex"])
+def test_outer_topk_rate_steps_up_with_the_cores(name):
+    params = CostParams()
+    assert params.bw_topk_outer_gbps == {1: 6.6, 2: 12.5, 32: 30.0}
+    rates = {1: 6.6, 2: 12.5, 3: 12.5, 4: 12.5, 8: 12.5, 16: 12.5, 31: 12.5, 32: 30.0}
+    for cores, rate in rates.items():
+        op = _outer_reduction(name, cores)
+        assert cost_model.predict_ops([op], params) == pytest.approx(
+            (op.read_bytes() + op.write_bytes()) / rate
+        )
+
+
+def test_outer_topk_never_gets_slower_with_more_cores():
+    """The flat rate made every split a tie, and the short-burst charge then
+    made the fastest ones look slower (#6753)."""
+    prices = [
+        cost_model.predict_ops([_outer_reduction("topkvalue", cores)])
+        for cores in (1, 2, 4, 8, 16, 32)
+    ]
+    assert prices == sorted(prices, reverse=True)
+    assert prices[0] > prices[1] > prices[-1]
+
+
+def test_outer_topk_symbolic_cost_matches_concrete():
+    cores_symbol = sympy.symbols("cores", integer=True, positive=True)
+    expression = cost_model.predict_ops([_outer_reduction("topkvalue", cores_symbol)])
+    assert expression.free_symbols == {cores_symbol}
+    for cores in (1, 2, 3, 4, 8, 16, 31, 32):
+        expected = cost_model.predict_ops([_outer_reduction("topkvalue", cores)])
+        assert float(expression.xreplace({cores_symbol: cores})) == pytest.approx(
+            expected
+        )
+
+
+def test_the_topk_rate_leaves_other_outer_reductions_on_the_flat_rate():
+    params = CostParams()
+    cores_symbol = sympy.symbols("cores", integer=True, positive=True)
+    for cores in (1, 8, 32, cores_symbol):
+        op = _outer_reduction("sum", cores)
+        assert cost_model.predict_ops([op], params) == pytest.approx(
+            (op.read_bytes() + op.write_bytes()) / params.bw_reduce_outer_gbps
+        )
+
+
+def test_an_empty_topk_table_restores_the_flat_rate():
+    params = CostParams(bw_topk_outer_gbps={})
+    cores_symbol = sympy.symbols("cores", integer=True, positive=True)
+    for cores in (1, 32, cores_symbol):
+        op = _outer_reduction("topkvalue", cores)
+        assert cost_model.predict_ops([op], params) == pytest.approx(
+            (op.read_bytes() + op.write_bytes()) / params.bw_reduce_outer_gbps
+        )
+
+
+def test_a_topk_that_is_not_an_outer_reduction_keeps_its_model():
+    op = _outer_reduction("topkvalue", 8)
+    op.hbm_pattern = ""
+    assert cost_model.predict_ops([op]) == cost_model.predict_ops(
+        [op], CostParams(bw_topk_outer_gbps={})
+    )
+
+
 # ------------------------------------------- sizing and placing a mutating write
 
 
