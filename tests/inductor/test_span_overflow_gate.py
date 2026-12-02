@@ -331,10 +331,12 @@ def case_inputs(case):
     return fn, [_shaped(shape, seed) for seed, shape in enumerate(shapes)], limit
 
 
-def _compile_and_check(case, **kwargs):
-    """Compile a case, and check its groups, the ops added and the result."""
+def _compile_and_check(case, *, patterns=None, **kwargs):
+    """Compile a case, and check its groups, the ops added (the case's own
+    patterns, unless ``patterns`` is given) and the result."""
     fn, args, limit = case_inputs(case)
-    *_, groups, patterns = CASES[case]
+    *_, groups, case_patterns = CASES[case]
+    patterns = patterns or case_patterns
     compiled = compile_span_overflow(fn, args, limit, **kwargs)
     assert compiled.groups == groups, (compiled.groups, compiled.kept)
     assert _matches(compiled.added, patterns), (compiled.added, patterns)
@@ -346,18 +348,28 @@ def _compile_and_check(case, **kwargs):
     return compiled
 
 
-# The cases whose groups the CP-SAT solve takes; the pass applies the others'.
-# The pass keeps a K tile and a tiling of the stick dim, which the solve cannot
-# take. The planner tiles every 2-D case on its stick dim (dim 1, the outermost
-# device dim of (M, N); see the steps in test_span_overflow_loop_terms.py), so
-# only the 3-D cases, tiled on M, go to the solve. A case missing here that the
-# solve takes fails the test below, which checks every case.
-SOLVE_CASES = {"pointwise_chain_3d", "bmm_output_tiled"}
+# The cases whose groups the CP-SAT solve takes; the others would get the
+# planner's tilings before the solve. That is every case here. The planner tiles
+# every 2-D case on its stick dim (dim 1, the outermost device dim of (M, N); see
+# the steps in test_span_overflow_loop_terms.py), or the K-tiled matmul on K. The
+# solve can take neither, but each of those cases also has M tilings that fit, so
+# the solve takes it with one of those. A case missing here that the solve takes
+# fails the test below, which checks every case.
+SOLVE_CASES = set(CASES)
+
+# The ops the solve's tiling adds, where they differ from the planner's (CASES):
+# an output tile of the matmul the planner tiles on K has a copy-out, and no
+# accumulator.
+SOLVE_ADDED = {"matmul_k_tiled": ["op", r"coarse_tile_copy_"]}
 
 _CPSAT = {
     "lx_planning": True,
     "co_optimizing_lx_planning": True,
     "layout_solver": "cpsat",
+    # Raise, not warn, when the cost objective cannot be built or lowered. A
+    # menu of several tilings is priced with symbolic tile counts, and the
+    # fallback solve would still tile, so the test would pass without it.
+    "_cpsat_warn_on_cost_expr": False,
 }
 
 needs_ortools = pytest.mark.skipif(
@@ -371,11 +383,21 @@ needs_ortools = pytest.mark.skipif(
 )
 @pytest.mark.parametrize("case", sorted(CASES))
 def test_the_solve_takes_the_groups_it_can_and_builds_the_same_loops(case, in_solve):
-    """The same planner groups, the same ops added and the same result, whether
-    the pass applies a group before the solve or the solve applies it after."""
-    with config.patch(_CPSAT if in_solve else {}):
-        compiled = _compile_and_check(case, in_solve=in_solve)
+    """The same groups and the same result, whether the pass applies the planner's
+    tilings before the solve or the solve picks its own. The same ops are added
+    too, except where the solve tiles another kind of dim (``SOLVE_ADDED``).
+
+    The solve picks among every tiling that fits, not only the planner's, so it
+    may tile another dim (M for the 2-D cases). The groups record trip counts,
+    not dims, so they can still agree. More tiles must never look cheaper: a
+    pointwise op costs the same whatever the count, so the tie goes to the fewest
+    tiles, and a matmul tiled on M reads its second input again on every trip, so
+    it costs more with each tile. The solve therefore takes the fewest tiles that
+    fit, as the planner did."""
     tiled_by = "solve" if in_solve and case in SOLVE_CASES else "pass"
+    patterns = SOLVE_ADDED.get(case) if tiled_by == "solve" else None
+    with config.patch(_CPSAT if in_solve else {}):
+        compiled = _compile_and_check(case, in_solve=in_solve, patterns=patterns)
     assert compiled.paths == [tiled_by] * len(compiled.groups), (
         compiled.paths,
         compiled.kept,
@@ -484,17 +506,15 @@ _D0, _D1 = (TileSpec((TileAxis(host_dim=dim, count=2),)) for dim in (0, 1))
 
 def _menu_of(candidates, *, op_refusal=None, tiling_refusals=None):
     """``_span_overflow_menu`` on a stand-in op, with the planner's tiling ``_D0``,
-    the given candidates and the given refusals."""
+    the given candidates and the given refusals. ``candidates`` may be a
+    function, called in place of the generator."""
     tiling_refusals = tiling_refusals or {}
+    generate = candidates if callable(candidates) else lambda *args: candidates
     with (
         mock.patch.object(
             coarse_tiling, "_planner_tiling", lambda op, hints: (_D0, None)
         ),
-        mock.patch.object(
-            coarse_tiling,
-            "_span_overflow_candidates",
-            lambda op, planned: candidates,
-        ),
+        mock.patch.object(coarse_tiling, "_span_overflow_candidates", generate),
         mock.patch.object(coarse_tiling, "_op_refusal", lambda op, ctx: op_refusal),
         mock.patch.object(
             coarse_tiling,
@@ -507,25 +527,94 @@ def _menu_of(candidates, *, op_refusal=None, tiling_refusals=None):
 
 def test_the_menu_keeps_each_candidate_the_solve_can_take():
     """Each candidate is checked on its own and the menu keeps their order. A
-    refusal on the op drops every candidate, whatever the tiling checks say."""
+    refusal on the op drops every tiling, so it is checked before any candidate
+    is generated."""
     stick = {_D0: "the stick dim"}
     assert _menu_of([_D0, _D1], tiling_refusals=stick) == (
         [_D1],
         ["d0:2: the stick dim"],
     )
     assert _menu_of([_D1, _D0]) == ([_D1, _D0], [])
-    assert _menu_of([_D0, _D1], op_refusal="a restickify") == (
+
+    def generate(*args):
+        raise AssertionError("candidates generated for an op the solve refuses")
+
+    assert _menu_of(generate, op_refusal="a restickify") == (
         [],
-        ["d0:2: a restickify", "d1:2: a restickify"],
+        ["the op: a restickify"],
     )
 
 
-def test_the_candidates_are_the_planners_tiling_alone():
-    """The generator is a TODO: it offers the planner's tiling, or nothing when
-    the planner's hints name no single axis."""
-    op = _stand_in("buf0")
-    assert coarse_tiling._span_overflow_candidates(op, _D0) == [_D0]
-    assert coarse_tiling._span_overflow_candidates(op, None) == []
+_D0_BY_4 = TileSpec((TileAxis(host_dim=0, count=4),))
+_D2 = TileSpec((TileAxis(host_dim=2, count=2),))
+_K = TileSpec((TileAxis(host_dim=0, count=2, is_reduction=True),))
+
+
+def _candidates(planned=_D0, *, untiled=False, fits=None, evaluable=True, options=None):
+    """``_span_overflow_candidates`` on a stand-in op that auto tiling's
+    enumeration offers ``options``: by default untiled, ``_D1``, ``_D0`` (the
+    planner's), ``_D0_BY_4``, ``_D2`` and a K tile, in that order.
+
+    The span check is stubbed: its verdict on the untiled op is ``untiled``,
+    and on each tiling the one ``fits`` gives (``None``, cannot evaluate, where
+    it gives none). ``evaluable`` says whether the op's spans can be evaluated
+    at all. ``options`` may be an exception, which the enumeration raises."""
+    from torch_spyre._inductor.wsr import enumerate_tilings
+
+    fits = fits or {}
+    if options is None:
+        options = [TileSpec(), _D1, _D0, _D0_BY_4, _D2, _K]
+
+    def enumerate_options(op, *, max_dims, readers):
+        assert max_dims == MAX_SEARCH_TILE_DEPTH
+        if isinstance(options, Exception):
+            raise options
+        return options
+
+    def verdict(op, spec, max_cores):
+        assert spec != planned, "the planner's tiling is checked again"
+        return untiled if spec.is_untiled else fits.get(spec)
+
+    with (
+        mock.patch.object(
+            enumerate_tilings, "enumerate_tile_options", enumerate_options
+        ),
+        mock.patch.object(allocator_module, "_read_distance_verdict", verdict),
+        mock.patch.object(
+            allocator_module, "_op_read_span_is_evaluable", lambda op: evaluable
+        ),
+    ):
+        return coarse_tiling._span_overflow_candidates(
+            _stand_in("buf0"), planned, SimpleNamespace(readers={})
+        )
+
+
+def test_the_candidates_are_the_planners_tiling_then_every_other_that_fits():
+    """The planner's tiling comes first, once, whatever its place in auto
+    tiling's enumeration. Then come the others in that order, each only where
+    the span check says it fits: one that overflows (``_D0_BY_4``) or that the
+    check cannot evaluate (``_D2``) is left out. Untiled is never a candidate,
+    and neither is a K tile, which auto tiling's ``is_clean`` drops too."""
+    fits = {_D1: True, _D0_BY_4: False, _K: True}
+    assert _candidates(fits=fits) == [_D0, _D1]
+    assert _candidates(fits={**fits, _D2: True}) == [_D0, _D1, _D2]
+
+
+def test_the_planners_tiling_stands_alone_where_the_check_cannot_rank_tilings():
+    """Where the span check finds the untiled op within the limit (a plan a test
+    forces on a small graph), cannot evaluate it, or cannot evaluate the op at
+    all, it cannot tell a tiling that fits from one that does not. The same goes
+    for an enumeration that refuses the op."""
+    every = {spec: True for spec in (_D1, _D0_BY_4, _D2)}
+    assert _candidates(untiled=True, fits=every) == [_D0]
+    assert _candidates(untiled=None, fits=every) == [_D0]
+    assert _candidates(evaluable=False, fits=every) == [_D0]
+    assert _candidates(fits=every, options=Unsupported("refused")) == [_D0]
+
+
+def test_no_candidate_when_the_planners_hints_name_no_single_axis():
+    """The op's group then gets the planner's tilings before the solve."""
+    assert _candidates(planned=None, fits={_D1: True}) == []
 
 
 def test_a_k_tile_is_refused_before_anything_reads_the_op():
@@ -804,10 +893,11 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
 def test_no_third_enumerator_call_in_the_allocator_escapes_the_bound():
     """The test above covers the two known call sites. This is the structural
     backstop for a new one: every call to the enumerator in ``allocator.py`` must
-    pass ``max_dims=MAX_SEARCH_TILE_DEPTH``, and so must the one in
-    ``coarse_tiling.py``, which builds the tiling space the span-overflow menus
-    are checked against. (``enumerate_tilings.py`` calls itself with the bound it
-    was given, and these two modules are its only other callers.)"""
+    pass ``max_dims=MAX_SEARCH_TILE_DEPTH``, and so must the two in
+    ``coarse_tiling.py``: the one that builds the tiling space the span-overflow
+    menus are checked against, and the one that generates their candidates.
+    (``enumerate_tilings.py`` calls itself with the bound it was given, and
+    these two modules are its only other callers.)"""
     import ast
     import inspect
 
@@ -825,7 +915,7 @@ def test_no_third_enumerator_call_in_the_allocator_escapes_the_bound():
     calls = enumerator_calls(allocator)
     assert len(calls) == 2, [ast.unparse(c)[:60] for c in calls]
     menu_calls = enumerator_calls(coarse_tiling)
-    assert len(menu_calls) == 1, [ast.unparse(c)[:60] for c in menu_calls]
+    assert len(menu_calls) == 2, [ast.unparse(c)[:60] for c in menu_calls]
     for call in calls + menu_calls:
         bound = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}.get("max_dims")
         assert bound == "MAX_SEARCH_TILE_DEPTH", ast.unparse(call)

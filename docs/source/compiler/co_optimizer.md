@@ -404,9 +404,12 @@ the tiled graph's ops, and the placement stands.
   See [The apply round](sa_co_optimization.md#the-apply-round) for the mechanics.
 
 - **Span-overflow tilings (CP-SAT)**: `scratchpad_planning` runs the span-overflow planner
-  before the solve. Each op it tiles is offered a menu of the tilings the solve can take, for now the
-  planner's alone, and the solve picks one with the split. `cost_expr` prices a one-tiling menu with its concrete tile counts.
-  See [Span-overflow tiling in the solve](scratchpad_planning.md#span-overflow-tiling-in-the-solve).
+  before the solve. Each op it tiles is offered a menu of the tilings the solve can take: the
+  planner's, and every other tiling auto tiling offers whose spans fit. The solve picks one with
+  the split. Unlike under `auto_coarse_tiling`, `cost_expr` stays the objective. It prices each
+  candidate by its tile counts, with the cut copies' HBM traffic added, which it does not see.
+  The ties it leaves go to the fewest cuts, then the fewest tiles. See
+  [Span-overflow tiling in the solve](scratchpad_planning.md#span-overflow-tiling-in-the-solve).
 
 `scratchpad_planning.md`'s "Current limitations"/"Future work" coarse-tiling items now point
 here for current status, rather than carrying their own stale claim.

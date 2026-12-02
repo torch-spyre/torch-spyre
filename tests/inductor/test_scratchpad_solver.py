@@ -1961,6 +1961,218 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             cd_parent_matches={parent: [(0, 0)]},
         )
 
+    # The cost objective with tilings on the menus: the span-overflow menus,
+    # which never hold untiled. Residency is barred in these, so it cannot make
+    # the choice instead.
+    _BARRED = "keep residency out of the choice"
+
+    def test_a_tiling_choice_under_the_cost_takes_the_fewest_tiles_it_allows(self):
+        # The cost picks the two-core divisions and is flat between their two
+        # tilings, so the tile-count stage after it takes d0:4. It does not take
+        # d0:8, nor d0:2, which has fewer tiles but costs twice as much.
+        x = sympy.Symbol("x")
+        d2, d4, d8 = (TileSpec((TileAxis(host_dim=0, count=c),)) for c in (2, 4, 8))
+        buf = CoreDivisionBuffer(
+            "out",
+            128,
+            [0, 1],
+            core_divisions=[
+                CoreDivision(splits={x: 2}, tiling=d8),
+                CoreDivision(splits={x: 2}, tiling=d4),
+                CoreDivision(splits={x: 1}, tiling=d2),
+            ],
+            residency_reason=self._BARRED,
+        )
+        solver = self.solver_class([buf], size=1 << 20, alignment=1)
+        (result,) = solver.plan_layout_and_core_divisions(
+            sympy.Integer(1000) / buf.sym_cores
+        )
+
+        self.assertEqual(result.chosen_division, 1)
+        self.assertTrue(solver.last_solve_stats["objective_used"])
+        self.assertEqual(
+            solver.last_solve_stats["tiebreaks"],
+            {"cut tiebreak": "OPTIMAL", "tile count": "OPTIMAL"},
+        )
+
+    def test_a_tiling_choice_under_the_cost_keeps_a_consumer_in_its_nest(self):
+        # a can only be tiled d0:4. Its consumer c may take d0:4 and share a's
+        # nest, or d0:2: a nest of its own. That cuts a: a copy drains a into a
+        # full buffer for c to read. The expression prefers d0:2 by half what
+        # the copy costs, and does not see the copy. With the copy's traffic
+        # added, c takes d0:4.
+        d2, d4 = (TileSpec((TileAxis(host_dim=0, count=c),)) for c in (2, 4))
+        a = CoreDivisionBuffer(
+            "a",
+            128,
+            [0, 1],
+            core_divisions=[CoreDivision(tiling=d4)],
+            residency_reason=self._BARRED,
+        )
+        c = CoreDivisionBuffer(
+            "c",
+            128,
+            [1, 2],
+            core_divisions=[CoreDivision(tiling=d2), CoreDivision(tiling=d4)],
+            parents=["a"],
+            cd_parent_matches={"a": [(0, 0), (0, 1)]},
+            residency_reason=self._BARRED,
+        )
+        solver = self.solver_class([a, c], size=1 << 20, alignment=1)
+        # Spilled, a cut tile is written to HBM and read back by its copy:
+        # twice its size.
+        copy_ns = 2 * 128 * solver._ns_per_unit()
+        # 4 tiles cost half the copy more than 2 tiles.
+        cost = 10 + sympy.Float(copy_ns / 4) * c.sym_tile_counts[(0, False)]
+        result = {buf.name: buf for buf in solver.plan_layout_and_core_divisions(cost)}
+
+        self.assertEqual(result["c"].chosen_division, 1)
+        # Only c is cut then: nothing reads it, so its tile is copied out.
+        self.assertEqual(
+            solver.off_expression_ns(), {"cut copies": pytest.approx(copy_ns)}
+        )
+
+    def test_a_single_tiling_menu_prices_its_cut_and_breaks_no_tie(self):
+        # Every candidate tiles alike (the planner's tiling only), so there is
+        # no tiling to choose and no stage runs after the cost. The op is still
+        # cut, so its copy's traffic is in the objective, and reported.
+        x = sympy.Symbol("x")
+        d4 = TileSpec((TileAxis(host_dim=0, count=4),))
+        buf = CoreDivisionBuffer(
+            "out",
+            128,
+            [0, 1],
+            core_divisions=[
+                CoreDivision(splits={x: 2}, tiling=d4),
+                CoreDivision(splits={x: 1}, tiling=d4),
+            ],
+            residency_reason=self._BARRED,
+        )
+        solver = self.solver_class([buf], size=1 << 20, alignment=1)
+        (result,) = solver.plan_layout_and_core_divisions(
+            sympy.Integer(1000) / buf.sym_cores
+        )
+
+        self.assertEqual(result.chosen_division, 0)
+        self.assertNotIn("tiebreaks", solver.last_solve_stats)
+        self.assertEqual(
+            solver.off_expression_ns(),
+            {"cut copies": pytest.approx(2 * 128 * solver._ns_per_unit())},
+        )
+
+    def test_an_untiled_graph_adds_nothing_to_the_cost(self):
+        # With no tiling on any menu there is no cut, so the cost objective is
+        # the expression alone, as before span-overflow menus existed.
+        x = sympy.Symbol("x")
+        buf = CoreDivisionBuffer(
+            "out",
+            128,
+            [0, 1],
+            core_divisions=[CoreDivision(splits={x: 2}), CoreDivision(splits={x: 1})],
+            residency_reason=self._BARRED,
+        )
+        solver = self.solver_class([buf], size=1 << 20, alignment=1)
+        (result,) = solver.plan_layout_and_core_divisions(
+            sympy.Integer(1000) / buf.sym_cores
+        )
+
+        self.assertEqual(result.chosen_division, 0)
+        self.assertEqual(solver.off_expression_ns(), {})
+        self.assertNotIn("tiebreaks", solver.last_solve_stats)
+
+    def test_a_tie_break_stage_starts_from_the_held_plan(self):
+        # Each stage after the cost is given the plan it holds as a complete
+        # hint, so a time limit cannot leave it without a plan.
+        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+
+        hinted = []
+        original = ilp_solver_ortools._hint_current_plan
+
+        def record(model, solver):
+            original(model, solver)
+            hinted.append(
+                (len(model.proto.solution_hint.vars), len(model.proto.variables))
+            )
+
+        with mock.patch.object(ilp_solver_ortools, "_hint_current_plan", record):
+            self.test_a_tiling_choice_under_the_cost_takes_the_fewest_tiles_it_allows()
+        self.assertEqual(len(hinted), 2)
+        self.assertTrue(all(hints == variables for hints, variables in hinted))
+
+    def test_holding_a_float_objective_keeps_a_later_stage_at_its_optimum(self):
+        # The cheapest plan with x + y >= 7 is x = 7, y = 0 (cost 2.1). Every
+        # plan with y > 0 costs at least 2.5, so a later stage that maximizes y
+        # under the hold must keep y = 0. CP-SAT takes no float coefficient in a
+        # constraint, so the hold is stated in scaled integers.
+        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+            _hold_objective,
+        )
+
+        model = cp_model.CpModel()
+        x = model.new_int_var(0, 10, "x")
+        y = model.new_int_var(0, 10, "y")
+        model.add(x + y >= 7)
+        objective = 0.3 * x + 0.7 * y
+        model.minimize(objective)
+        solver = cp_model.CpSolver()
+        self.assertEqual(solver.Solve(model), cp_model.OPTIMAL)
+        _hold_objective(model, solver, objective)
+        model.maximize(y)
+        self.assertEqual(solver.Solve(model), cp_model.OPTIMAL)
+        self.assertEqual((solver.Value(x), solver.Value(y)), (7, 0))
+
+    def test_holding_a_large_float_objective_keeps_it_in_range(self):
+        # A copy of an 8 MB buffer costs about 82,000 ns. The hold scales the
+        # coefficients by the largest value the objective can take, so that they
+        # fit CP-SAT's 64-bit integers. With a wrong largest value (0, say), these
+        # overflow: the constraint raises TypeError, or the model is invalid.
+        # Every domain starts at 0, as the solver's literals do, so only the
+        # upper bound gives the largest value.
+        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+            _hold_objective,
+        )
+
+        for unit in (5120.5, 81920.5, 1e9 + 0.5):
+            with self.subTest(unit=unit):
+                model = cp_model.CpModel()
+                x = model.new_int_var(0, 5, "x")
+                cut = model.new_bool_var("cut")
+                model.add(x + 4 * cut >= 2)
+                objective = unit * x + 10 * unit * cut
+                model.minimize(objective)
+                solver = cp_model.CpSolver()
+                self.assertEqual(solver.Solve(model), cp_model.OPTIMAL)
+                self.assertEqual((solver.Value(x), solver.Value(cut)), (2, 0))
+                _hold_objective(model, solver, objective)
+                model.maximize(cut)
+                self.assertEqual(solver.Solve(model), cp_model.OPTIMAL)
+                self.assertEqual((solver.Value(x), solver.Value(cut)), (2, 0))
+
+    def test_a_tiling_tie_takes_the_fewest_tiles_at_real_buffer_sizes(self):
+        # The cost is flat in the tile count, so the tie-break stages choose. They
+        # hold a cost of realistic size: the copy of a cut buffer of up to 8 MB.
+        x = sympy.Symbol("x")
+        counts = (64, 8, 2)
+        for size in (512 * 1024, 8 * 1024 * 1024):
+            with self.subTest(size=size):
+                buf = CoreDivisionBuffer(
+                    "out",
+                    size,
+                    [0, 1],
+                    core_divisions=[
+                        CoreDivision(
+                            splits={x: 32},
+                            tiling=TileSpec((TileAxis(host_dim=0, count=count),)),
+                        )
+                        for count in counts
+                    ],
+                )
+                solver = self.solver_class([buf], size=2 * 1024 * 1024, alignment=128)
+                (result,) = solver.plan_layout_and_core_divisions(
+                    sympy.Float(167772.5) - sympy.Float(0.1) * buf.sym_is_lx
+                )
+                self.assertEqual(counts[result.chosen_division], 2)
+
     def test_a_cut_tile_resides_though_its_reader_is_outside_the_nest(self):
         # p can only be tiled and its reader c only untiled, so c reads p's
         # copied-out full buffer from HBM and asks nothing of the tile. The
