@@ -762,9 +762,37 @@ def test_a_retry_with_no_ci_coordinate_is_the_same_run(monkeypatch, tmp_path, re
     }
 
 
-def test_the_run_key_comes_from_the_summary_and_is_stable_across_file_order(reports):
+def test_the_run_key_is_stable_across_file_order(reports):
     paths = list(reports.values())
-    assert multi_aiu.run_key(paths) == multi_aiu.run_key(list(reversed(paths)))
+    assert multi_aiu.run_key(paths, 2, "m") == multi_aiu.run_key(
+        list(reversed(paths)), 2, "m"
+    )
+
+
+def test_runs_with_the_same_stamp_but_other_traces_are_other_runs(tmp_path):
+    # Was: the key was the summary's timestamp, so two runs stamped alike merged.
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir(), b.mkdir()
+    one = _write(a, "report_rank_0.xml", _latency(0))
+    two = _write(
+        b,
+        "report_rank_0.xml",
+        _latency(0).replace('name="pid" value="41000"', 'name="pid" value="41001"'),
+    )
+    assert multi_aiu.run_key([one], 2, "m") != multi_aiu.run_key([two], 2, "m")
+
+
+def test_the_card_count_and_the_model_are_part_of_the_run_key(reports):
+    paths = list(reports.values())
+    base = multi_aiu.run_key(paths, 2, "m")
+    assert multi_aiu.run_key(paths, 4, "m") != base
+    assert multi_aiu.run_key(paths, 2, "other") != base
+
+
+def test_a_subset_of_a_runs_files_is_another_run(reports):
+    # Documented: the derived key covers the files it is given.
+    paths = list(reports.values())
+    assert multi_aiu.run_key(paths[:1], 2, "m") != multi_aiu.run_key(paths, 2, "m")
 
 
 def test_a_different_run_gets_a_different_key(tmp_path):
