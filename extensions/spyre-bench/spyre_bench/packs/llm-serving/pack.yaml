@@ -18,7 +18,7 @@ spec:
       levels: [service]
       runner: vllm-bench
       load: [closed, open, batch, ramp]
-      default_metrics: [llm.ttft.p99, llm.itl.median, llm.output_throughput]
+      default_metrics: [llm.ttft.p99, llm.itl.median, llm.output_throughput, core.host_mem.peak]
       scenarios:
         single_stream: {executor: closed, concurrency: 1, requests: 1024}
         multi_stream: {executor: closed, concurrency: 8, requests: 1024}
