@@ -26,9 +26,10 @@ works out which entry of a table applies: ``value == values[index]``. Three laye
   the model. Only ``cp_expr`` methods touch the model.
 
 A sum stays linear, so no table crosses two of its terms. Any other node is one table
-over its inputs, refused when they do not fit the cap together. Its list
-is the numpy core's function of its sympy class (``cost_expr_numpy.py``, which the
-CP-SAT printer evaluates its candidates with) applied to its operands' tables; a
+over its inputs, refused when they do not fit the cap together. Its list is the node
+computed from its operands' tables as lambdify computes it (lambdify_value): a product
+and a power by their structure, any other class by the numpy core's function of it
+(``cost_expr_numpy.py``, which the CP-SAT printer evaluates its candidates with); a
 class the core has no function for is refused. Nothing imports the module yet.
 """
 
@@ -321,9 +322,16 @@ def _on(
 # ---------------------------------------------------------------------- the printer
 
 
-def _divides(factor: sympy.Basic) -> bool:
-    """Whether factor, a factor of a Mul, has a negative rational exponent, which
-    lambdify prints as a division."""
+def _is_condition(expr: sympy.Basic) -> bool:
+    """Whether expr is a condition: a relational, a logical operation, true or false,
+    and not a symbol."""
+    return isinstance(expr, Boolean) and not isinstance(expr, sympy.Symbol)
+
+
+def divides(factor: sympy.Basic) -> bool:
+    """Whether factor, a factor of a Mul, is one lambdify prints it dividing by: a
+    power with a negative rational exponent. A rational coefficient is not: lambdify
+    prints a/49 as (1/49)*a."""
     return (
         isinstance(factor, sympy.Pow)
         and bool(factor.exp.is_Rational)
@@ -331,10 +339,60 @@ def _divides(factor: sympy.Basic) -> bool:
     )
 
 
-def _is_condition(expr: sympy.Basic) -> bool:
-    """Whether expr is a condition: a relational, a logical operation, true or false,
-    and not a symbol."""
-    return isinstance(expr, Boolean) and not isinstance(expr, sympy.Symbol)
+def factors(expr: sympy.Mul) -> Sequence[sympy.Basic]:
+    """expr's factors in the order lambdify multiplies them, as_ordered_factors(), for
+    three or more: two give the same product either way, and the sort costs."""
+    return expr.as_ordered_factors() if len(expr.args) > 2 else expr.args
+
+
+def operands(expr: sympy.Basic) -> list[sympy.Basic]:
+    """The nodes whose values lambdify_value(expr, ...) takes, in order: a Piecewise's
+    arms' values and conditions, value then condition; a Mul's factors in the order
+    lambdify multiplies them (factors), one it divides by (divides) as its base; any
+    other node's arguments."""
+    if isinstance(expr, sympy.Piecewise):
+        return [part for pair in expr.args for part in pair.args]
+    if isinstance(expr, sympy.Mul):
+        return [factor.base if divides(factor) else factor for factor in factors(expr)]
+    return list(expr.args)
+
+
+def lambdify_value(expr: sympy.Basic, values: Sequence[Any]) -> Any:
+    """expr's value from values, the values of operands(expr) in order, as lambdify
+    computes it: a Mul (_product) and a Pow (_power) by their structure, any other
+    node by the numpy core's function of its class (numpy_eval)."""
+    if isinstance(expr, sympy.Mul):
+        return _product(expr, values)
+    if isinstance(expr, sympy.Pow):
+        base, exp = values
+        return _power(base, expr.exp, exp)
+    return numpy_eval(expr, values)
+
+
+def _power(base: Any, exp: sympy.Basic, value: Any) -> Any:
+    """base raised to exp, a sympy exponent of value value, as lambdify prints it: a
+    power of minus a half is 1/sqrt(base). numpy computes base**0.5 as sqrt(base)
+    itself, as value is broadcast (_on) or a Python float, but has no such path for
+    -0.5."""
+    if exp == -sympy.S.Half:
+        return 1 / np.sqrt(np.asarray(base, dtype=float))[()]
+    return base**value
+
+
+def _product(expr: sympy.Mul, values: Sequence[Any]) -> Any:
+    """A Mul from the values of operands(expr), as lambdify prints it: the product of
+    the factors it does not divide by, in its printed order, divided once by the
+    product of the bases of those it does, each raised to minus its exponent. 98/a is
+    2 at a = 49, where 98 * (1/a) is under 2; a/49 is (1/49) * a."""
+    above: list[Any] = []
+    below: list[Any] = []
+    for factor, value in zip(factors(expr), values):
+        if divides(factor):
+            exp = -factor.exp
+            below.append(_power(value, exp, int(exp) if exp.is_Integer else float(exp)))
+        else:
+            above.append(value)
+    return math.prod(above) / math.prod(below) if below else math.prod(above)
 
 
 class TableLowering(Printer):
@@ -376,7 +434,7 @@ class TableLowering(Printer):
             try:
                 realization = super()._print(expr, **kwargs)
                 if realization is None:
-                    realization = self._operation(expr, expr.args)
+                    realization = self._operation(expr, operands(expr))
             except TableLoweringError as exc:
                 if exc.node is not None:
                     raise
@@ -443,43 +501,18 @@ class TableLowering(Printer):
         return SumRealization(constant, terms, tuple(self._inputs(expr)))
 
     def _print_Mul(self, expr: sympy.Mul) -> AbstractRealization | None:
-        """A quotient is one table (_quotient). A constant times one operand is the
-        operand scaled in float. Any other product is declined."""
-        if any(_divides(factor) for factor in expr.args):
-            return self._quotient(expr)
-        constants = [factor for factor in expr.args if not factor.free_symbols]
-        operands = [factor for factor in expr.args if factor.free_symbols]
-        if len(operands) != 1:
+        """A constant times one operand is the operand scaled in float, as lambdify
+        prints a/49: (1/49)*a. A product that divides (divides), 98/a, is declined:
+        its table divides once (lambdify_value), as lambdify prints it, so 98/a is 2
+        at a = 49, where 98 times the table of 1/a is under 2. Any other product is
+        declined."""
+        printed = factors(expr)
+        constants = [factor for factor in printed if not factor.free_symbols]
+        symbolic = [factor for factor in printed if factor.free_symbols]
+        if len(symbolic) != 1 or any(divides(factor) for factor in expr.args):
             return None
         coefficient = math.prod(float(self._table(c).values[0]) for c in constants)
-        return self._print(operands[0]).scaled(coefficient)
-
-    def _quotient(self, expr: sympy.Mul) -> TableRealization:
-        """expr as one table: the product of its other factors divided by the product
-        of the bases of its factors with a negative rational exponent, each raised to
-        minus that exponent, as lambdify prints a quotient: 98/a, where 98*(1/a)
-        floors one low at a = 49. A factor it divides by is still printed, refusing
-        its own value that is not finite."""
-        index, grid = self._position(expr)
-        numerator: list[np.ndarray] = []
-        denominator: list[tuple[np.ndarray, float]] = []
-        for factor in expr.args:
-            if _divides(factor):
-                self._table(factor)
-                base, exp = factor.args
-                denominator.append((_on(self._table(base), index, grid), float(-exp)))
-            else:
-                numerator.append(_on(self._table(factor), index, grid))
-        values = _values(
-            expr,
-            index.size,
-            lambda: math.prod(numerator) / math.prod(b**e for b, e in denominator),
-        )
-        return TableRealization(values=values, index=index)
-
-    def _print_Piecewise(self, expr: sympy.Piecewise) -> AbstractRealization:
-        """Over its arms' values and conditions: an ExprCondPair is not printed."""
-        return self._operation(expr, [part for pair in expr.args for part in pair.args])
+        return self._print(symbolic[0]).scaled(coefficient)
 
     def emptyPrinter(self, expr: sympy.Basic) -> None:
         """Any other node is declined. sympy's own returns str(expr)."""
@@ -496,7 +529,7 @@ class TableLowering(Printer):
             return TableRealization(values=[_constant(expr)], index=UNIT)
         index, grid = self._position(expr)
         arguments = [_on(self._table(operand), index, grid) for operand in operands]
-        values = _values(expr, index.size, lambda: numpy_eval(expr, arguments))
+        values = _values(expr, index.size, lambda: lambdify_value(expr, arguments))
         return TableRealization(values=values, index=index)
 
     def _position(self, expr: sympy.Basic) -> tuple[Index, dict[Index, np.ndarray]]:
