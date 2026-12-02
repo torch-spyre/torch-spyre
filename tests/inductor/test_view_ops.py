@@ -50,8 +50,15 @@ CONSUMERS = ["pointwise", "sum_last"]
 CONSUMERS_SCALAR = ["pointwise"]  # 0D scalar output: sum(dim=-1) is undefined
 
 
+# The consumers the CPU runs of the test function applied since the list was last
+# cleared: how _compare_modes knows that the case sums.
+_consumers_on_cpu: list[str] = []
+
+
 def _apply_consumer(t, consumer):
     """Apply the named consumer to tensor t."""
+    if t.device.type == "cpu":
+        _consumers_on_cpu.append(consumer)
     if consumer == "pointwise":
         return t * 1.0
     return t.sum(dim=-1)
@@ -62,12 +69,27 @@ _ATOL_BF16 = 2e-2
 _ATOL_F32 = 1e-5
 _RTOL = 1e-2
 
+# A float16 or bfloat16 sum. The device adds in DL16 (nine fraction bits) for both
+# dtypes and rounds its running sum after every add, where the CPU accumulates wide and
+# rounds once. A float16 input is also rounded on its way into DL16; a bfloat16 input
+# converts exactly. So a sum lands further from the CPU's than a pointwise result does,
+# and where it lands follows the grouping of the adds: the core division regroups them,
+# and eager and compiled mode can group them differently.
+#
+# Sized for the sums in this file (up to 2048 values; the rows of 1032 need the most),
+# at about 1.5 times the largest tolerance a case needed. Over 20 random inputs for
+# each of 400 sum cases that was 0.22 for float16 and 0.24 for bfloat16. With the core
+# division of 54 cases held to each of its candidates in turn, on the fixed inputs, it
+# was 0.124 and 0.166.
+_ATOL_SUM_F16 = 0.35
+_ATOL_SUM_BF16 = 0.35
 
-def _get_tolerances(dtype):
+
+def _get_tolerances(dtype, sums=False):
     if dtype == torch.float16:
-        return _ATOL_F16, _RTOL
+        return (_ATOL_SUM_F16 if sums else _ATOL_F16), _RTOL
     elif dtype == torch.bfloat16:
-        return _ATOL_BF16, _RTOL
+        return (_ATOL_SUM_BF16 if sums else _ATOL_BF16), _RTOL
     elif dtype == torch.float32:
         return _ATOL_F32, _RTOL
     return _ATOL_F16, _RTOL
@@ -78,7 +100,9 @@ def _compare_modes(execution_mode, fn, *args, atol=None, rtol=None):
         dtype = next(
             (a.dtype for a in args if isinstance(a, torch.Tensor)), torch.float32
         )
-        def_atol, def_rtol = _get_tolerances(dtype)
+        _consumers_on_cpu.clear()
+        fn(*args)
+        def_atol, def_rtol = _get_tolerances(dtype, "sum_last" in _consumers_on_cpu)
         atol = def_atol if atol is None else atol
         rtol = def_rtol if rtol is None else rtol
 
@@ -178,18 +202,8 @@ class TestReshapeUnaligned:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_reshape_unaligned_2d_to_1d(self, request, execution_mode, dtype, consumer):
+    def test_reshape_unaligned_2d_to_1d(self, execution_mode, dtype, consumer):
         """[8,65]→reshape(-1)→[520]. 1D output; sum_last reduces to scalar (valid)."""
-        if (
-            consumer == "sum_last"
-            and dtype == torch.bfloat16
-            and execution_mode == "eager"
-        ):
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: eager bfloat16 sum reduction mismatch after unaligned reshape, #6464",
-            )
         x = cached_randn(
             (8, 65), dtype=dtype, differentiation=f"reshape_2d_to_1d_{dtype}"
         )
@@ -208,16 +222,8 @@ class TestReshapeUnaligned:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_reshape_unaligned_3d_to_4d_260(
-        self, request, execution_mode, dtype, consumer
-    ):
+    def test_reshape_unaligned_3d_to_4d_260(self, execution_mode, dtype, consumer):
         """[1,32,2080]→reshape(1,32,8,260)→[1,32,8,260]. Output inner 260: 260%64=4. Both consumers."""
-        if consumer == "sum_last" and dtype in (torch.float16, torch.bfloat16):
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close, reshape across unaligned inner dimension reads wrong values, #5320",
-            )
         x = cached_randn(
             (1, 32, 2080), dtype=dtype, differentiation=f"reshape_3d_to_4d_260_{dtype}"
         )
@@ -228,16 +234,8 @@ class TestReshapeUnaligned:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_reshape_unaligned_4d_to_3d_129(
-        self, request, execution_mode, dtype, consumer
-    ):
+    def test_reshape_unaligned_4d_to_3d_129(self, execution_mode, dtype, consumer):
         """[1,32,8,129]→reshape(1,32,1032)→[1,32,1032]. Inner 1032; 1032%64=8. Both consumers."""
-        if consumer == "sum_last" and dtype in (torch.float16, torch.bfloat16):
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close, reshape across unaligned inner dimension reads wrong values, #5320",
-            )
         x = cached_randn(
             (1, 32, 8, 129),
             dtype=dtype,
@@ -260,17 +258,8 @@ class TestReshapeUnaligned:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_reshape_unaligned_6d_to_3d(self, request, execution_mode, dtype, consumer):
+    def test_reshape_unaligned_6d_to_3d(self, execution_mode, dtype, consumer):
         """[1,2,4,8,4,7]→reshape(1,8,224)→[1,8,224]. Inner 224: 224%64=32. Both consumers."""
-        if consumer == "sum_last":
-            if (dtype == torch.float16 and execution_mode == "eager") or (
-                dtype == torch.bfloat16 and execution_mode == "compiled"
-            ):
-                strict_xfail(
-                    request,
-                    AssertionError,
-                    "AssertionError: Tensor-likes are not close, reshape across unaligned inner dimension reads wrong values, #5320",
-                )
         x = cached_randn(
             (1, 2, 4, 8, 4, 7), dtype=dtype, differentiation=f"reshape_6d_to_3d_{dtype}"
         )
@@ -708,14 +697,8 @@ class TestSqueezeSize1:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_squeeze_5d_size1_inner(self, request, execution_mode, dtype, consumer):
+    def test_squeeze_5d_size1_inner(self, execution_mode, dtype, consumer):
         """[2,1,32,1,256]→squeeze()→[2,32,256]. Inner 256 unchanged. Both consumers."""
-        if consumer == "sum_last" and dtype == torch.float16:
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5374",
-            )
         x = cached_randn(
             (2, 1, 32, 1, 256),
             dtype=dtype,
@@ -726,20 +709,8 @@ class TestSqueezeSize1:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_squeeze_6d_size1_to_3d(self, request, execution_mode, dtype, consumer):
+    def test_squeeze_6d_size1_to_3d(self, execution_mode, dtype, consumer):
         """[1,1,4,1,8,256]→squeeze()→[4,8,256]. Inner 256 unchanged. Both consumers."""
-        if consumer == "sum_last" and dtype == torch.float16:
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5301",
-            )
-        if consumer == "sum_last" and dtype == torch.bfloat16:
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5374",
-            )
         x = cached_randn(
             (1, 1, 4, 1, 8, 256),
             dtype=dtype,
@@ -750,16 +721,8 @@ class TestSqueezeSize1:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_squeeze_chain_multi_then_reshape(
-        self, request, execution_mode, dtype, consumer
-    ):
+    def test_squeeze_chain_multi_then_reshape(self, execution_mode, dtype, consumer):
         """[1,8,1,256]→squeeze(0).squeeze(1).reshape(-1)→[2048]. Both consumers."""
-        if consumer == "sum_last" and dtype == torch.bfloat16:
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5374",
-            )
         x = cached_randn(
             (1, 8, 1, 256),
             dtype=dtype,
@@ -877,23 +840,8 @@ class TestUnsqueezeUnaligned:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_unsqueeze_4d_to_5d_gqa_unaligned_65(
-        self, request, execution_mode, dtype, consumer
-    ):
+    def test_unsqueeze_4d_to_5d_gqa_unaligned_65(self, execution_mode, dtype, consumer):
         """[2,8,32,65]→unsqueeze(2)→[2,8,1,32,65]. Non-trailing; inner 65 unchanged. Both consumers."""
-        if consumer == "sum_last" and dtype == torch.float16:
-            if execution_mode == "eager":
-                strict_xfail(
-                    request,
-                    AssertionError,
-                    "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5317",
-                )
-            else:
-                strict_xfail(
-                    request,
-                    AssertionError,
-                    "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5318",
-                )
         x = cached_randn(
             (2, 8, 32, 65),
             dtype=dtype,
@@ -1008,14 +956,8 @@ class TestUnsqueezeSize1:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_unsqueeze_5d_to_6d_aligned(self, request, execution_mode, dtype, consumer):
+    def test_unsqueeze_5d_to_6d_aligned(self, execution_mode, dtype, consumer):
         """[1,2,4,8,256]→unsqueeze(3)→[1,2,4,1,8,256]. Non-trailing (dim 3); inner 256 unchanged. Both consumers."""
-        if consumer == "sum_last" and dtype == torch.float16:
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5318",
-            )
         x = cached_randn(
             (1, 2, 4, 8, 256),
             dtype=dtype,
@@ -1187,14 +1129,8 @@ class TestExpandUnaligned:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_expand_5d_gqa_unaligned_65(self, request, execution_mode, dtype, consumer):
+    def test_expand_5d_gqa_unaligned_65(self, execution_mode, dtype, consumer):
         """[1,8,1,32,65]→expand(1,8,2,32,65)→[1,8,2,32,65]. Inner 65 unchanged. Both consumers."""
-        if consumer == "sum_last" and dtype in (torch.float16, torch.bfloat16):
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #6477",
-            )
         x = cached_randn(
             (1, 8, 1, 32, 65), dtype=dtype, differentiation=f"expand_5d_gqa_65_{dtype}"
         )
@@ -1417,14 +1353,8 @@ class TestExpandSize1:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_expand_6d_aligned(self, request, execution_mode, dtype, consumer):
+    def test_expand_6d_aligned(self, execution_mode, dtype, consumer):
         """[1,2,1,4,1,256]→expand(8,2,4,4,16,256)→[8,2,4,4,16,256]. 6D aligned; inner 256 unchanged. Both consumers."""
-        if consumer == "sum_last" and dtype == torch.bfloat16:
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #6477",
-            )
         x = cached_randn(
             (1, 2, 1, 4, 1, 256),
             dtype=dtype,
@@ -1453,16 +1383,8 @@ class TestTransposeUnaligned:
     """2D–6D inputs with unaligned innermost dimension."""
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_transpose_2d_unaligned_inner_swap(
-        self, request, execution_mode, dtype, consumer
-    ):
+    def test_transpose_2d_unaligned_inner_swap(self, execution_mode, dtype, consumer):
         """[65,256]→transpose(0,1)→[256,65]. Inner changes 256→65; 65%64=1. Both consumers."""
-        if consumer == "sum_last" and dtype == torch.float16:
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5319",
-            )
         x = cached_randn(
             (65, 256),
             dtype=dtype,
@@ -1473,16 +1395,8 @@ class TestTransposeUnaligned:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_transpose_3d_last_two_unaligned(
-        self, request, execution_mode, dtype, consumer
-    ):
+    def test_transpose_3d_last_two_unaligned(self, execution_mode, dtype, consumer):
         """[4,32,70]→transpose(1,2)→[4,70,32]. Inner changes 70→32; input inner 70 unaligned. Both consumers."""
-        if consumer == "sum_last" and dtype in (torch.float16, torch.bfloat16):
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5319",
-            )
         x = cached_randn(
             (4, 32, 70),
             dtype=dtype,
@@ -1493,16 +1407,8 @@ class TestTransposeUnaligned:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_transpose_4d_key_unaligned_65(
-        self, request, execution_mode, dtype, consumer
-    ):
+    def test_transpose_4d_key_unaligned_65(self, execution_mode, dtype, consumer):
         """[1,16,32,65]→transpose(2,3)→[1,16,65,32]. Inner changes 65→32. Both consumers."""
-        if consumer == "sum_last" and dtype == torch.float16:
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5319",
-            )
         x = cached_randn(
             (1, 16, 32, 65), dtype=dtype, differentiation=f"transpose_4d_key_65_{dtype}"
         )
@@ -1512,15 +1418,9 @@ class TestTransposeUnaligned:
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
     def test_transpose_4d_head_swap_unaligned_inner(
-        self, request, execution_mode, dtype, consumer
+        self, execution_mode, dtype, consumer
     ):
         """[2,32,8,70]→transpose(1,2)→[2,8,32,70]. Inner 70 unchanged; 70%64=6. Both consumers."""
-        if consumer == "sum_last" and dtype == torch.float16:
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5319",
-            )
         x = cached_randn(
             (2, 32, 8, 70),
             dtype=dtype,
@@ -1531,14 +1431,8 @@ class TestTransposeUnaligned:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_transpose_5d_unaligned(self, request, execution_mode, dtype, consumer):
+    def test_transpose_5d_unaligned(self, execution_mode, dtype, consumer):
         """[1,8,1,32,65]→transpose(1,3)→[1,32,1,8,65]. Inner 65 unchanged. Both consumers."""
-        if consumer == "sum_last" and dtype == torch.float16:
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5319",
-            )
         x = cached_randn(
             (1, 8, 1, 32, 65),
             dtype=dtype,
@@ -1655,16 +1549,8 @@ class TestTUnaligned:
         _compare_modes(execution_mode, lambda t: _apply_consumer(t.t(), consumer), x)
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_t_2d_unaligned_inner_to_outer(
-        self, request, execution_mode, dtype, consumer
-    ):
+    def test_t_2d_unaligned_inner_to_outer(self, execution_mode, dtype, consumer):
         """[65,256].t()→[256,65]. New inner 65; 65%64=1. Both consumers."""
-        if consumer == "sum_last" and dtype == torch.float16:
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5302",
-            )
         x = cached_randn(
             (65, 256),
             dtype=dtype,
@@ -1673,34 +1559,16 @@ class TestTUnaligned:
         _compare_modes(execution_mode, lambda t: _apply_consumer(t.t(), consumer), x)
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_t_2d_both_unaligned(self, request, execution_mode, dtype, consumer):
+    def test_t_2d_both_unaligned(self, execution_mode, dtype, consumer):
         """[33,70].t()→[70,33]. New inner 33 < 64; both dims unaligned. Both consumers."""
-        if consumer == "sum_last" and dtype == torch.float16:
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5302",
-            )
-        if consumer == "sum_last" and dtype == torch.bfloat16:
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #6275",
-            )
         x = cached_randn(
             (33, 70), dtype=dtype, differentiation=f"t_2d_both_unaligned_{dtype}"
         )
         _compare_modes(execution_mode, lambda t: _apply_consumer(t.t(), consumer), x)
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_t_2d_aligned_swap(self, request, execution_mode, dtype, consumer):
+    def test_t_2d_aligned_swap(self, execution_mode, dtype, consumer):
         """[128,64].t()→[64,128]. New inner 128; both aligned; inner changes. Both consumers."""
-        if consumer == "sum_last" and dtype in (torch.float16, torch.bfloat16):
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5302",
-            )
         x = cached_randn(
             (128, 64), dtype=dtype, differentiation=f"t_2d_aligned_swap_{dtype}"
         )
@@ -2011,14 +1879,8 @@ class TestCatUnaligned:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_cat_3d_seq_dim_unaligned(self, request, execution_mode, dtype, consumer):
+    def test_cat_3d_seq_dim_unaligned(self, execution_mode, dtype, consumer):
         """[1,33,256] + [1,33,256] → cat(dim=1) → [1,66,256]. Seq dim unaligned; inner 256 unchanged. Both consumers."""
-        if consumer == "sum_last" and dtype in (torch.float16, torch.bfloat16):
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5300",
-            )
         a = cached_randn(
             (1, 33, 256), dtype=dtype, differentiation=f"cat_3d_seq_unaligned_a_{dtype}"
         )
@@ -2033,16 +1895,8 @@ class TestCatUnaligned:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_cat_4d_unaligned_inner_halves(
-        self, request, execution_mode, dtype, consumer
-    ):
+    def test_cat_4d_unaligned_inner_halves(self, execution_mode, dtype, consumer):
         """[1,16,32,33] × 2 → cat(dim=-1) → [1,16,32,66]. Unaligned inputs → unaligned output. Both consumers."""
-        if consumer == "sum_last" and dtype in (torch.float16, torch.bfloat16):
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5300",
-            )
         a = cached_randn(
             (1, 16, 32, 33),
             dtype=dtype,
@@ -2061,14 +1915,8 @@ class TestCatUnaligned:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_cat_5d_seq_unaligned(self, request, execution_mode, dtype, consumer):
+    def test_cat_5d_seq_unaligned(self, execution_mode, dtype, consumer):
         """[1,8,1,33,256] × 2 → cat(dim=3) → [1,8,1,66,256]. Seq dim unaligned; inner 256 unchanged. Both consumers."""
-        if consumer == "sum_last" and dtype in (torch.float16, torch.bfloat16):
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5300",
-            )
         a = cached_randn(
             (1, 8, 1, 33, 256),
             dtype=dtype,
@@ -2087,14 +1935,8 @@ class TestCatUnaligned:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_cat_6d_inner_unaligned(self, request, execution_mode, dtype, consumer):
+    def test_cat_6d_inner_unaligned(self, execution_mode, dtype, consumer):
         """[1,2,4,8,16,13] × 2 → cat(dim=-1) → [1,2,4,8,16,26]. 6D; inner 26 < 64. Both consumers."""
-        if consumer == "sum_last" and dtype in (torch.float16, torch.bfloat16):
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5300",
-            )
         a = cached_randn(
             (1, 2, 4, 8, 16, 13),
             dtype=dtype,
@@ -2125,18 +1967,8 @@ class TestCatSize1:
     """Size-1 dimension interactions."""
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_cat_3d_size1_seq_expand(self, request, execution_mode, dtype, consumer):
+    def test_cat_3d_size1_seq_expand(self, execution_mode, dtype, consumer):
         """[1,1,256] + [1,32,256] → cat(dim=1) → [1,33,256]. Size-1 seq prepended. Both consumers."""
-        if (
-            execution_mode == "eager"
-            and consumer == "sum_last"
-            and dtype in (torch.float16, torch.bfloat16)
-        ):
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (eager spyre <-> cpu mismatch beyond tolerance), #6443",
-            )
         a = cached_randn(
             (1, 1, 256), dtype=dtype, differentiation=f"cat_3d_size1_seq_a_{dtype}"
         )
@@ -2171,14 +2003,8 @@ class TestCatSize1:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_cat_5d_gqa_kv_cache(self, request, execution_mode, dtype, consumer):
+    def test_cat_5d_gqa_kv_cache(self, execution_mode, dtype, consumer):
         """[1,8,1,32,256] × 2 → cat(dim=2) → [1,8,2,32,256]. GQA-like cache; inner 256 unchanged. Both consumers."""
-        if consumer == "sum_last" and dtype in (torch.float16, torch.bfloat16):
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #6253",
-            )
         a = cached_randn(
             (1, 8, 1, 32, 256), dtype=dtype, differentiation=f"cat_5d_gqa_kv_a_{dtype}"
         )
@@ -2344,14 +2170,8 @@ class TestSelectSize1:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_select_5d_size1_dim(self, request, execution_mode, dtype, consumer):
+    def test_select_5d_size1_dim(self, execution_mode, dtype, consumer):
         """[1,8,1,32,256] → select(2,0) → [1,8,32,256]. Select the size-1 dim; inner 256 unchanged. Both consumers."""
-        if consumer == "sum_last" and dtype in (torch.float16, torch.bfloat16):
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5322",
-            )
         x = cached_randn(
             (1, 8, 1, 32, 256),
             dtype=dtype,
@@ -2443,14 +2263,8 @@ class TestNarrowUnaligned:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_narrow_3d_inner_unaligned(self, request, execution_mode, dtype, consumer):
+    def test_narrow_3d_inner_unaligned(self, execution_mode, dtype, consumer):
         """[1,32,128]→narrow(2,0,70)→[1,32,70]. Inner changes 128→70; 70%64=6. Both consumers."""
-        if consumer == "sum_last" and dtype == torch.float16:
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5377",
-            )
         x = cached_randn(
             (1, 32, 128),
             dtype=dtype,
@@ -2461,22 +2275,8 @@ class TestNarrowUnaligned:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_narrow_4d_head_dim_unaligned(
-        self, request, execution_mode, dtype, consumer
-    ):
+    def test_narrow_4d_head_dim_unaligned(self, execution_mode, dtype, consumer):
         """[1,16,32,256]→narrow(3,0,65)→[1,16,32,65]. Inner changes 256→65. Both consumers."""
-        if consumer == "sum_last" and dtype == torch.float16:
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5299",
-            )
-        if consumer == "sum_last" and dtype == torch.bfloat16:
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5377",
-            )
         x = cached_randn(
             (1, 16, 32, 256),
             dtype=dtype,
@@ -2730,9 +2530,7 @@ class TestSplitUnaligned:
 
     @expects_raise
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_split_3d_unaligned_trailing(
-        self, request, execution_mode, dtype, consumer
-    ):
+    def test_split_3d_unaligned_trailing(self, execution_mode, dtype, consumer):
         """[4,32,140]→split(70,dim=-1)→[4,32,70] × 2. Inner 70; 70%64=6. Both consumers."""
         x = cached_randn(
             (4, 32, 140),
@@ -2767,16 +2565,6 @@ class TestSplitUnaligned:
                     x,
                 )
             return
-        if (
-            execution_mode == "compiled"
-            and consumer == "sum_last"
-            and dtype in (torch.float16, torch.bfloat16)
-        ):
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #6274",
-            )
         _compare_modes(
             execution_mode,
             lambda t: torch.stack(
@@ -2787,7 +2575,7 @@ class TestSplitUnaligned:
 
     @expects_raise
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_split_4d_unaligned_inner(self, request, execution_mode, dtype, consumer):
+    def test_split_4d_unaligned_inner(self, execution_mode, dtype, consumer):
         """[1,16,32,130]→split(65,dim=-1)→[1,16,32,65] × 2. Inner 65 unaligned. Both consumers."""
         x = cached_randn(
             (1, 16, 32, 130),
@@ -2822,16 +2610,6 @@ class TestSplitUnaligned:
                     x,
                 )
             return
-        if (
-            execution_mode == "compiled"
-            and consumer == "sum_last"
-            and dtype == torch.float16
-        ):
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #6274",
-            )
         x = cached_randn(
             (1, 16, 32, 130),
             dtype=dtype,
@@ -2846,16 +2624,8 @@ class TestSplitUnaligned:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_split_5d_unaligned_non_trailing(
-        self, request, execution_mode, dtype, consumer
-    ):
+    def test_split_5d_unaligned_non_trailing(self, execution_mode, dtype, consumer):
         """[1,2,4,8,256]→split(2,dim=2)→[1,2,2,8,256] × 2. Non-trailing split; inner 256 unchanged. Both consumers."""
-        if consumer == "sum_last" and dtype in (torch.float16, torch.bfloat16):
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5378",
-            )
         x = cached_randn(
             (1, 2, 4, 8, 256),
             dtype=dtype,
@@ -2918,14 +2688,8 @@ class TestSplitSize1:
                 )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_split_4d_size1_dim(self, request, execution_mode, dtype, consumer):
+    def test_split_4d_size1_dim(self, execution_mode, dtype, consumer):
         """[1,8,32,256]→split(1,dim=0)→([1,8,32,256],). Single chunk. Both consumers."""
-        if consumer == "sum_last" and dtype in (torch.float16, torch.bfloat16):
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5378",
-            )
         x = cached_randn(
             (1, 8, 32, 256), dtype=dtype, differentiation=f"split_4d_size1_dim_{dtype}"
         )
@@ -2936,14 +2700,8 @@ class TestSplitSize1:
         )
 
     @pytest.mark.parametrize("consumer", CONSUMERS)
-    def test_split_5d_size1_head_chunks(self, request, execution_mode, dtype, consumer):
+    def test_split_5d_size1_head_chunks(self, execution_mode, dtype, consumer):
         """[1,8,1,32,256]→split(4,dim=1)→[1,4,1,32,256] × 2. GQA-like chunks; inner 256 unchanged. Both consumers."""
-        if consumer == "sum_last" and dtype in (torch.float16, torch.bfloat16):
-            strict_xfail(
-                request,
-                AssertionError,
-                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #5378",
-            )
         x = cached_randn(
             (1, 8, 1, 32, 256),
             dtype=dtype,
