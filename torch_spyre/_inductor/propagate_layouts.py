@@ -3194,12 +3194,15 @@ def _fresh_allocation_layout(
 ) -> SpyreTensorLayout:
     """Device layout of a no-op allocation, tagged with what its writers store.
 
-    An Inductor ``empty`` (the output of ``cat`` or ``constant_pad_nd``) has no
-    inputs, so its layout is fixed here, before any of its mutation writers is
-    visited, and each writer then adopts it. The sources of ``cat`` and
-    ``constant_pad_nd`` writers are lowered before the allocation, so they are
-    already laid out, and a staggered element arrangement among them is carried
-    onto the allocation rather than written into a buffer tagged STANDARD.
+    An Inductor ``empty`` (the output of ``cat`` or ``constant_pad_nd``, or the
+    stacked output of a ``for_each_tile`` loop) has no inputs, so its layout is
+    fixed before any of its mutation writers is visited, and each writer then
+    adopts it. A staggered element arrangement among the writers' sources is
+    carried onto the allocation rather than written into a buffer tagged
+    STANDARD. The sources must already be laid out; the walk defers such an
+    allocation to its first reader or writer when they are not (see
+    ``_has_unplaced_source``). A source still unplaced by then, a writer later
+    in the walk than the first touch, keeps its arrangement lost as before.
     """
     stl = generic_layout(op)
     name = op.get_name()
@@ -3210,9 +3213,6 @@ def _fresh_allocation_layout(
             for r in op_read_writes(writer).reads
             if r.name != name and _carries_element_arrangement(r, op.get_dtype())
         ]
-        # TODO: a source computed after the allocation, as in
-        # torch.empty(...).index_copy_(0, idx, x.float()), has no layout yet and
-        # is left out, so its arrangement is lost.
         for arg in _get_prop_args(reads, strict=False):
             source_eas.update(s.element_arrangement for s in arg.layouts)
     staggered_eas = source_eas & STAGGERED_EAS
@@ -3229,6 +3229,42 @@ def _fresh_allocation_layout(
     for writer in writers:
         _check_whole_stagger_units(writer, op.get_layout(), stl)
     return stl
+
+
+def _has_unplaced_source(op: Operation, writers: list[ComputedBuffer]) -> bool:
+    """Whether a writer of the allocation ``op`` stores a value not laid out yet.
+
+    Such a source is computed after the allocation, as a ``for_each_tile``
+    body's value copied into the loop's stacked output, or ``x.float()`` in
+    ``torch.empty(...).index_copy_(0, idx, x.float())``. Its element
+    arrangement cannot be read at the allocation's own position in the walk,
+    so the walk defers the allocation instead (see
+    ``propagate_spyre_tensor_layouts``).
+    """
+    name = op.get_name()
+    return any(
+        not _get_prop_args([r], strict=False)
+        for writer in writers
+        for r in op_read_writes(writer).reads
+        if r.name != name and _carries_element_arrangement(r, op.get_dtype())
+    )
+
+
+def _lay_out_fresh_allocation(op: Operation, writers: list[ComputedBuffer]) -> None:
+    op.layouts = [_fresh_allocation_layout(op, writers)]
+    op.restick_cost_fn = AnyInNode.from_args()
+
+
+def _touched_buffer_names(op: ComputedBuffer) -> set[str]:
+    """Buffers ``op`` reads, plus its target when it is a mutation."""
+    names = {r.name for r in op_read_writes(op).reads}
+    if isinstance(op.layout, MutationLayoutSHOULDREMOVE):
+        target = op.layout.target
+        while isinstance(target, ReinterpretView):
+            target = target.data
+        if hasattr(target, "get_name"):
+            names.add(target.get_name())
+    return names
 
 
 def _carries_element_arrangement(read, dtype: torch.dtype) -> bool:
@@ -3860,13 +3896,29 @@ def propagate_spyre_tensor_layouts(
     # Operations are in topological order (guaranteed by GraphLowering).
     # Visit them and use the input SpyreTensorLayouts and the operation being
     # performed to compute the set of possible output SpyreTensorLayouts.
+    #
+    # An allocation whose writers store a value computed after it (a
+    # ``for_each_tile`` body's output, or the source of an ``index_copy_``)
+    # is laid out when the first op that reads or writes it is reached, by
+    # which point that value has its layout. Every reader of the allocation
+    # is then laid out against its final element arrangement, not a STANDARD
+    # tag retagged after the fact -- a retag leaves readers two or more ops
+    # away (e.g. ``(out * 2 + 3).half()`` after a loop) on the stale tag.
+    deferred_allocations: dict[str, Operation] = {}
     for op in operations:
         if op.is_no_op():
-            op.layouts = [
-                _fresh_allocation_layout(op, mutation_writers.get(op.get_name(), []))
-            ]
-            op.restick_cost_fn = AnyInNode.from_args()
-        elif isinstance(op, ComputedBuffer):
+            writers = mutation_writers.get(op.get_name(), [])
+            if _has_unplaced_source(op, writers):
+                deferred_allocations[op.get_name()] = op
+            else:
+                _lay_out_fresh_allocation(op, writers)
+            continue
+        if deferred_allocations and isinstance(op, ComputedBuffer):
+            for name in _touched_buffer_names(op) & deferred_allocations.keys():
+                _lay_out_fresh_allocation(
+                    deferred_allocations.pop(name), mutation_writers.get(name, [])
+                )
+        if isinstance(op, ComputedBuffer):
             layout = op.maybe_get_layout()
             if layout is None or layout.device.type != DEVICE_NAME:
                 continue
@@ -4124,6 +4176,11 @@ def propagate_spyre_tensor_layouts(
             logger.warning(f"unhandled node type {type(op)}")
         else:
             logger.warning(f"unhandled operation type {type(op)}")
+
+    # A deferred allocation nothing touched (dead writers removed after the
+    # up-front scan, say) still needs a layout for the passes after this one.
+    for name, alloc in deferred_allocations.items():
+        _lay_out_fresh_allocation(alloc, mutation_writers.get(name, []))
 
     _resolve_copy_back_candidates(operations)
 

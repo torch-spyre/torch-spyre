@@ -1066,6 +1066,46 @@ def upcast_add_tiled_reference(A: torch.Tensor) -> torch.Tensor:
     return (A.float() + 1.0).half()
 
 
+def upcast_add_chain_tiled_fn(A: torch.Tensor, tile_size: int) -> torch.Tensor:
+    """``upcast_add_tiled_fn`` with ``downcast_in_body`` false, plus fp32
+    pointwise ops between the loop's stacked fp32 output and the final
+    ``.half()``.
+
+    The ``* 2 + 3`` readers sit two ops away from the stacked output, so they
+    check that the output's staggered element arrangement reaches ops beyond
+    the first reader after the loop (issue #6462).
+    """
+
+    def body(_, ops):
+        (a_tile,) = ops
+        return None, a_tile.float() + 1.0
+
+    _, out = for_each_tile(body, (A,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return (out * 2.0 + 3.0).half()
+
+
+def upcast_add_chain_tiled_reference(A: torch.Tensor) -> torch.Tensor:
+    return ((A.float() + 1.0) * 2.0 + 3.0).half()
+
+
+def upcast_add_fp32_out_tiled_fn(A: torch.Tensor, tile_size: int) -> torch.Tensor:
+    """``upcast_add_tiled_fn`` with ``downcast_in_body`` false, keeping the
+    fp32 output: the loop's staggered stacked output is read back to the host
+    directly, one fp32 pointwise op after the loop (issue #6462).
+    """
+
+    def body(_, ops):
+        (a_tile,) = ops
+        return None, a_tile.float() + 1.0
+
+    _, out = for_each_tile(body, (A,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return out * 2.0
+
+
+def upcast_add_fp32_out_tiled_reference(A: torch.Tensor) -> torch.Tensor:
+    return (A.float() + 1.0) * 2.0
+
+
 def abs_add_mul_tiled_fn(
     A: torch.Tensor, B: torch.Tensor, C: torch.Tensor, tile_size: int
 ) -> torch.Tensor:
