@@ -129,6 +129,9 @@ _SPYRE_METADATA_ATTRS = (
     # added to this tuple, because copy_op_metadata only copies attrs
     # listed here.
     "tile_marker_dim",
+    # Stamped by lower_active_count_marker; splice_while_loops
+    # (_take_active_counts) records it on the loop and removes the marker.
+    "active_count_max",
     # work_division_constraints.JOINT_TILING_AND_DIVISION_ATTR, spelled out
     # since that module imports this one (through pass_utils).
     "_work_division_chosen_with_tiling",
@@ -1856,7 +1859,7 @@ def broadcast_batch_vars(op: Operation, x_dep: MemoryDep, out_dep: MemoryDep) ->
     raw_to_squeezed: dict[int, int] = {}
     it_idx = 0
     for host_idx, r in enumerate(ranges):
-        if int(r) != 1:
+        if r != 1:
             raw_to_squeezed[host_idx] = it_idx
             it_idx += 1
 
@@ -3640,7 +3643,9 @@ def compute_restickify_needed(
         and bool(stick_syms)
         and len(outer_axes_with_stick_var) > 1
     )
-    layouts_differ = in_stl != out_stl
+    # Geometry only: valid_elements does not change where the stick variable
+    # lands, so a pair differing only in valid extents is not a mismatch.
+    layouts_differ = not in_stl.equals_ignoring_valid_elements(out_stl)
     factorized_layout_mismatch = is_factorized and layouts_differ
     if (
         not factorized_layout_mismatch
