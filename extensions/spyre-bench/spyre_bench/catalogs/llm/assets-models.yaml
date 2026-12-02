@@ -58,6 +58,28 @@ spec:
 ---
 apiVersion: bench/v1alpha1
 kind: Asset
+metadata: {name: granite-4.2-8b-weights}
+spec:
+  type: fileset
+  format: safetensors
+  license: Apache-2.0
+  visibility: public
+  source: {uri: 'hf://models/ibm-granite/granite-4.2-8b', revision: a7042144125ce5ae64f89610e8289647fc000b9a}
+  integrity: {revision_pinned: true}
+---
+apiVersion: bench/v1alpha1
+kind: Asset
+metadata: {name: granite-4.2-8b-fp8-weights}
+spec:
+  type: fileset
+  format: safetensors
+  license: Apache-2.0
+  visibility: public
+  source: {uri: 'hf://models/ibm-granite/granite-4.2-8b-fp8', revision: 6eb3735036ce2010f4ec8319820172a1c06508d7}
+  integrity: {revision_pinned: true}
+---
+apiVersion: bench/v1alpha1
+kind: Asset
 metadata: {name: gemma-4-26b-a4b-weights}
 spec:
   type: fileset
@@ -80,6 +102,17 @@ spec:
 ---
 apiVersion: bench/v1alpha1
 kind: Asset
+metadata: {name: llama-3.1-8b-instruct-weights}
+spec:
+  type: fileset
+  format: safetensors
+  license: llama3.1
+  visibility: public
+  source: {uri: 'hf://models/meta-llama/Llama-3.1-8B-Instruct', revision: 0e9e39f249a16976918f6564b8830bc894c89659}
+  integrity: {revision_pinned: true}
+---
+apiVersion: bench/v1alpha1
+kind: Asset
 metadata: {name: ministral-3-14b-instruct-bf16-weights, annotations: {revision.state: unpinned}}
 spec:
   type: fileset
@@ -87,6 +120,17 @@ spec:
   license: apache-2.0
   visibility: public
   source: {uri: 'hf://models/mistralai/Ministral-3-14B-Instruct-2512-BF16', revision: '0000000000000000000000000000000000000000'}
+  integrity: {revision_pinned: true}
+---
+apiVersion: bench/v1alpha1
+kind: Asset
+metadata: {name: mistral-small-3.2-24b-instruct-weights}
+spec:
+  type: fileset
+  format: safetensors
+  license: apache-2.0
+  visibility: public
+  source: {uri: 'hf://models/mistralai/Mistral-Small-3.2-24B-Instruct-2506', revision: 95a6d26c4bfb886c58daf9d3f7332c857cb27b43}
   integrity: {revision_pinned: true}
 ---
 apiVersion: bench/v1alpha1
