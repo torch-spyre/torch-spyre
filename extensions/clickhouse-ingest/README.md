@@ -201,8 +201,13 @@ is `duration_ms` (`n_flex`, a span count, is stored as `n_flex`). Its `card_rank
 `metric` and `kernel` tags are identity, so each card and step has its own trend and a card is
 never averaged into another. CPU kernels are backend `cpu`, the rest `spyre`. v2 only: without
 `--schema v2` and `CLICKHOUSE_DB_V2` nothing is written. Pass the same run coordinate
-(`--run-id`, `--gha-run-id` or `--jenkins-run-key`) for every file of a run; without one, the files
-of a single invocation share a run and a second invocation is a second run.
+(`--run-id`, `--gha-run-id` or `--jenkins-run-key`) for every file of a run. Without one, the run
+id is derived from the files: a digest of every rank suite's `timestamp`, `card_rank`,
+`source_trace` and `pid`, plus the card count and the model. Ingesting the same report directory
+again is therefore the same run (rows already stored are skipped), while two runs that differ in
+any rank's trace or process, in card count or in model are two runs. The derived id covers only
+the files it is given: a retry that is given a subset of the files is a different run, so pass a
+run coordinate whenever a run's files can be ingested in more than one invocation.
 
 ## The model is part of a benchmark's identity (history break)
 

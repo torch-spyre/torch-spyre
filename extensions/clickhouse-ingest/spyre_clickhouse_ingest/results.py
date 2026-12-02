@@ -2262,6 +2262,7 @@ def main(argv=None, assigned_trust=""):
         None  # the run's card count, read from all its files on first need
     )
     multi_aiu_model = None  # the run's model, likewise
+    _flag_props = _run_level_props(args)  # run.purpose and the model list, fixed per ingest
     # The run's workload description. Read before any file is written, so a bad
     # --workload-json fails the ingest up front and not part-way through.
     multi_aiu_workload = _workload_description(getattr(args, "workload_json", ""))
@@ -2280,12 +2281,14 @@ def main(argv=None, assigned_trust=""):
             # Counted at dispatch, like the kernel and benchmark XML: a file that parses to
             # nothing must still trip the perf-zero guard below.
             benchmark_xmls += 1
-            if multi_aiu_local_id is None:
-                multi_aiu_local_id = multi_aiu.run_key(xml_files)
             if multi_aiu_cards is None:
                 multi_aiu_cards = multi_aiu.num_cards_of(xml_files)
             if multi_aiu_model is None:
                 multi_aiu_model = multi_aiu.model_of(xml_files) or args.model.strip()
+            if multi_aiu_local_id is None:
+                multi_aiu_local_id = multi_aiu.run_key(
+                    xml_files, multi_aiu_cards, multi_aiu_model
+                )
             entries = multi_aiu.parse(
                 xml_path, multi_aiu_cards, multi_aiu_model, multi_aiu_workload
             )
@@ -2295,7 +2298,6 @@ def main(argv=None, assigned_trust=""):
                 continue
             parsed_benchmarks += len(entries)
             # run.purpose and the model list, on every row like the kernel and benchmark XML.
-            _flag_props = _run_level_props(args)
             if _flag_props:
                 for _entry in entries:
                     _entry["run_props"] = {**_entry.get("run_props", {}), **_flag_props}
@@ -2315,6 +2317,7 @@ def main(argv=None, assigned_trust=""):
                 args, multi_aiu_local_id, args.platform or "", "perf"
             )
             _stored = False
+            _deduped = False
             if not _v2_run_id:
                 print("  [warn] v2 skipped: run_id not derivable", file=sys.stderr)
                 v2_failed_files.append(xml_path.name)
@@ -2335,6 +2338,7 @@ def main(argv=None, assigned_trust=""):
             ) is None:
                 _purpose_skipped(args, "its v2 dedup read failed")
             elif _dedup:
+                _deduped = True
                 print(
                     f"  v2: already ingested multi-AIU report for "
                     f"run_id={_v2_run_id} — skipping"
@@ -2388,7 +2392,7 @@ def main(argv=None, assigned_trust=""):
                 )
             if _stored:
                 total_benchmarks += len(entries)
-            else:
+            elif not _deduped:
                 print(
                     f"  No benchmark rows stored from {xml_path.name} (see the v2 lines above)"
                 )

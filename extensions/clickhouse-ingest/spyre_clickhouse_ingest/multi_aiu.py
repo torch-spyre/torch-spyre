@@ -106,37 +106,47 @@ def _utc(stamp: str) -> str:
     )
 
 
-def run_key(paths) -> str:
-    """A key for the run these files make, the same on every ingest of them.
+def run_key(paths, num_cards: int = 0, model: str = "") -> str:
+    """A key for the run these files make, the same on every ingest of the same files.
 
     With no CI coordinate the run is told apart by a local id, and a random one makes a retry of
-    a half-failed ingest a second run. This one is a digest of what the producer wrote: the
-    summary's timestamp (the summary is the one file that names the whole run), else the
-    earliest timestamp of any file, with that suite's `source_trace` and `pid`. A run whose files
-    carry no timestamp has nothing stable to derive it from, so it gets a random id.
+    a half-failed ingest a second run. This one is a digest of what the producer wrote about each
+    rank: its suite's `timestamp`, `card_rank`, `source_trace` and `pid`, over every rank suite
+    of the run (the trace file and the process are what differ between ranks and between runs;
+    the timestamp is the generator's and is shared by every file of one run). The card count and
+    the model are hashed in too, so the same files measured as another run size or another model
+    are another run. Files with no rank identity (a summary alone) fall back to their timestamps;
+    files with neither a rank identity nor a timestamp have nothing stable to derive a key from
+    and get a random id.
+
+    The key covers the files it is given: a retry has to be given the same files (the whole
+    report directory), or pass a CI coordinate (--run-id / --jenkins-run-key), which wins.
     """
-    best = None
+    ranked, dated = set(), set()
     for path in paths:
         root = etree.parse(str(path)).getroot()
         if not is_multi_aiu_xml(root):
             continue
-        summary = root.get("name", "") == "spyre-multi-aiu-summary"
         for ts in root.findall("testsuite"):
             stamp = ts.get("timestamp", "")
-            if not stamp:
-                continue
             props = _properties(ts)
-            cand = (
-                0 if summary else 1,
+            ident = (
                 stamp,
+                props.get("card_rank", ""),
                 props.get("source_trace", ""),
                 props.get("pid", ""),
             )
-            if best is None or cand < best:
-                best = cand
-    if best is None:
+            if any(ident[1:]):
+                ranked.add(ident)
+            if stamp:
+                dated.add(ident)
+    parts = ranked or dated
+    if not parts:
         return str(uuid.uuid4().int >> 64)
-    digest = hashlib.sha256("|".join(best[1:]).encode()).digest()
+    text = "\n".join(
+        ["|".join(p) for p in sorted(parts)] + [f"cards={num_cards}", f"model={model}"]
+    )
+    digest = hashlib.sha256(text.encode()).digest()
     return str(int.from_bytes(digest[:8], "big"))
 
 
