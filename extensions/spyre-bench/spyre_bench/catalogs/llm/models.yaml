@@ -64,6 +64,14 @@ spec:
 ---
 apiVersion: bench/v1alpha1
 kind: Model
+metadata: {name: granite-vision-4.1-4b}
+spec:
+  assets: [{role: weights, asset: granite-vision-4.1-4b-weights}]
+  family: granite
+  architecture: decoder-only
+---
+apiVersion: bench/v1alpha1
+kind: Model
 metadata: {name: gemma-4-26b-a4b}
 spec:
   assets: [{role: weights, asset: gemma-4-26b-a4b-weights}]
