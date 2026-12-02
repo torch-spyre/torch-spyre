@@ -75,11 +75,17 @@ def _spyre_inner_compile(*args: Any, **kwargs: Any) -> Any:
     ``parallel_precompile.compile_reusing_pool_graph``).
     """
     from torch._inductor.compile_fx import compile_fx_inner
+    from torch_spyre._inductor import cost_model_pass
     from torch_spyre._inductor.decompositions import get_spyre_decomp_table
     from torch_spyre._inductor.parallel_precompile import compile_reusing_pool_graph
 
     kwargs["get_decomp_fn"] = get_spyre_decomp_table
-    return compile_reusing_pool_graph(compile_fx_inner, *args, **kwargs)
+    try:
+        return compile_reusing_pool_graph(compile_fx_inner, *args, **kwargs)
+    finally:
+        # Per GRAPH: buffer names restart at buf0, so a replayed graph that runs no
+        # cost model pass must find no report, not the previous graph's.
+        cost_model_pass._STATE.report = None
 
 
 def _declared_dims_of(
@@ -189,7 +195,7 @@ def enable_spyre_compile_fx_wrapper():
         patch_inductor_fusions()
 
         _orig = cfx.compile_fx
-        from torch_spyre._inductor import timing_recorder
+        from torch_spyre._inductor import cost_model_pass, timing_recorder
         from torch_spyre._inductor.logging_utils import get_inductor_logger
 
         logger = get_inductor_logger("compile_fx_wrapper")
@@ -301,6 +307,9 @@ def enable_spyre_compile_fx_wrapper():
                                 return compiled
                     finally:
                         _compile_state.in_spyre_compile = _prev_in_spyre
+                        if not _prev_in_spyre:
+                            # Backstop; _spyre_inner_compile clears it per graph.
+                            cost_model_pass._STATE.report = None
 
                 # Non-Spyre graphs: no FFDC — avoids capturing unrelated CPU
                 # compiles.
