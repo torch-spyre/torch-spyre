@@ -327,6 +327,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
     emitRuntime(AIUPTI_RUNTIME_TRACE_CBID_BUNDLE_GENERATE, 45, 7);
     emitRuntime(AIUPTI_RUNTIME_TRACE_CBID_COLL_ALLREDUCE_SETUP, 46, 7);
     emitRuntime(AIUPTI_RUNTIME_TRACE_CBID_COLL_ALLREDUCE, 47, 7);
+    emitRuntime(AIUPTI_RUNTIME_TRACE_CBID_COLL_REDUCE_SCATTER, 50, 8);
     // An artifact load tagged with the collective that triggered it (0 is a
     // valid ID), and one that is not.
     emitRuntime(AIUPTI_RUNTIME_TRACE_CBID_ARTIFACT_LOAD_TO_DEVICE, 48, 4096);
