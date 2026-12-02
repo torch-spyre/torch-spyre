@@ -1468,9 +1468,15 @@ def test_pad_multi_consumer_producer_fuses_with_coreader():
 def _shared_producer_two_restickify_case():
     """The (inputs, fn) for a producer ``p = x * 2`` whose sole consumers are two
     transposes taking different new stick dims -- so p fans out to two restickify
-    nodes with different paddings.  Shared by the two tests below, which assert
-    different things about it (fusion + correctness vs the two-node graph shape)."""
-    x = torch.randn((67, 53, 128), dtype=torch.float16)
+    nodes with different paddings.  Shared by the tests below, which assert
+    different things about it (fusion + correctness vs the two-node graph shape).
+
+    p is broadcast along its last dim (size 1) into za and zb, so p is much smaller
+    than either of them.  Restickifying p is then clearly cheaper than restickifying
+    za and zb.  With full-size p the two routes cost the same (each moves the same
+    pair of layouts, in opposite directions) and the choice would depend on
+    candidate order, not cost."""
+    x = torch.randn((67, 53, 1), dtype=torch.float16)
     za = torch.randn((128, 53, 67), dtype=torch.float16)
     zb = torch.randn((67, 128, 53), dtype=torch.float16)
 
@@ -1540,6 +1546,73 @@ def test_shared_producer_gets_two_restickify_nodes():
         "expected one producer read by >=2 restickify nodes, got "
         f"{ {s: r for s, r in by_source.items()} }"
     )
+
+
+def _priced_restickify_edges(fn, *args):
+    """Compile ``fn`` and return every feasible restickify edge the beam search
+    priced, as ``(cost, input_bytes, target_bytes)`` with both sizes weighted by
+    their device dtype, the same weight the cost uses."""
+    from torch_spyre._C import get_device_size_in_bytes
+    from torch_spyre._inductor import optimize_restickify as opt
+    from torch_spyre._inductor.constants import RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT
+
+    def weighted(stl):
+        weight = RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT[stl.device_dtype]
+        return get_device_size_in_bytes(stl) * weight
+
+    compute = opt.EdgeCostMap._compute_and_cache_cost
+    edges = []
+
+    def recording(self, in_stl, target_stl):
+        compute(self, in_stl, target_stl)
+        tgt = self._layout[in_stl][target_stl]
+        if tgt is not None and tgt is not opt.EdgeCostMap.INFEASIBLE:
+            cost = self._cost[in_stl][target_stl]
+            edges.append((cost, weighted(in_stl), weighted(tgt)))
+
+    with patch.object(opt.EdgeCostMap, "_compute_and_cache_cost", recording):
+        _compile_and_run(fn, args, DEVICE)
+    return edges
+
+
+# A restickify reads the input and writes the target, so its edge cost is the larger
+# of the two device sizes.  The cost used to count only the input, so a target that
+# grew past it (padding, or a size-1 stick at 64x) was priced like one that did not.
+# "dense" pads or un-pads a stick; "sparse" puts a size-1 dim in or out of the stick,
+# making one side a sparse layout 64 times larger at fp16.
+_TRANSPOSE_ADD = (lambda x, y: x.transpose(0, 1) + y, [(67, 130), (130, 67)])
+_SPARSE_TARGET = (
+    lambda x, y: torch.matmul(x, y.transpose(1, 2)),
+    [(32, 1, 128), (32, 1, 128)],
+)
+_SPARSE_INPUT = (lambda a, b: a.min(-1)[0] + b, [(128, 128, 128), (128, 128)])
+
+
+@pytest.mark.parametrize(
+    "graph,grows,sparse_ratio",
+    [
+        pytest.param(_TRANSPOSE_ADD, True, None, id="dense_grow"),
+        pytest.param(_TRANSPOSE_ADD, False, None, id="dense_shrink"),
+        pytest.param(_SPARSE_TARGET, True, 64, id="sparse_grow"),
+        pytest.param(_SPARSE_INPUT, False, 64, id="sparse_shrink"),
+    ],
+)
+def test_restickify_edge_cost_is_the_larger_side(graph, grows, sparse_ratio):
+    """Every priced edge costs max(input, target), whichever side is bigger."""
+    fn, shapes = graph
+    args = [torch.randn(s, dtype=torch.float16) * 0.1 for s in shapes]
+    edges = _priced_restickify_edges(fn, *args)
+
+    for cost, in_bytes, tgt_bytes in edges:
+        assert cost == max(in_bytes, tgt_bytes), (cost, in_bytes, tgt_bytes)
+
+    # Not vacuous: an edge of the direction under test was priced.
+    chosen = [(i, t) for _, i, t in edges if (t > i if grows else t < i)]
+    assert chosen, edges
+    if sparse_ratio:  # the sparse side really is 64x the dense one
+        for in_bytes, tgt_bytes in chosen:
+            big, small = (tgt_bytes, in_bytes) if grows else (in_bytes, tgt_bytes)
+            assert big == sparse_ratio * small, (in_bytes, tgt_bytes)
 
 
 def _stale_read_writes_memos(run, prefill_before=()):
