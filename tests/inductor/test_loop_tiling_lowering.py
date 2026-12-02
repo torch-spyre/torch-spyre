@@ -92,7 +92,7 @@ def _before_tile_groups(before):
 
     with (
         mock.patch.object(coarse_tiling, "tile_groups", spy),
-        # The one switch for who runs the planner: the pass and the allocator ask it.
+        # The one switch for who runs the planner: the pass and LX planning ask it.
         mock.patch.object(
             allocator_module,
             "allocator_plans_span_overflow",

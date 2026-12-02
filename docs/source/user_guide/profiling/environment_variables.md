@@ -252,6 +252,49 @@ the other compile's work, and a negative delta means another compile reset the
 store mid-pass. Profile with a single compiling thread to get per-compile
 figures.
 
+## Kernel cost sidecar
+
+`TORCH_SPYRE_KERNEL_COST_DIR=dir` appends one JSON line per compiled kernel to
+`dir/kernel_cost.<pid>.jsonl`, joining the kernel's `provenance_key` -- the key
+the device trace carries -- to the analytical cost model's prediction for it.
+Off by default, at the cost of one attribute read per kernel.
+
+Each line carries `kernel`, `aten_ops`, and under `cost`: `predicted_us`,
+`hbm_read_bytes`, `hbm_write_bytes`, `lx_bytes`, `macs`, `cores`, the `groups`
+it was priced from, `ops`/`buffers` (how many of the kernel's buffers got
+priced, out of how many it has) and `floor_inputs` (`bw_peak_gbps`,
+`mac_peak_per_core_ns`, `fill_ns` -- the roofline constants).
+
+These are **model outputs, not measurements**: they say what the cost model
+predicted, which is the point of comparing them against a measured trace.
+
+Join on `provenance_key`, not `kernel`: kernel names repeat across the graphs
+of one process, and the key is what the device trace carries.
+
+Each kernel is priced from the ops it actually holds, summed by buffer name,
+not from the whole cost group those ops were grouped into. A cost group is the
+kernel the backend was *predicted* to fuse; the backend can split one across
+several real kernels, and crediting each of them the whole group would count
+the same microseconds and bytes more than once.
+
+`reason` says what happened:
+
+| `reason` | Meaning |
+|---|---|
+| `ok` | Every buffer in the kernel was priced |
+| `partial` | Some were not -- `ops` of `buffers`; the rest were unmodellable |
+| `no_report` | No cost model report for this graph: a replay from the FX graph cache |
+| `no_buffers` | The kernel's OpSpecs carry no IR provenance to join on |
+| `unmatched` | A report exists, but none of its priced ops is this kernel's |
+| `unattributed` | Its group was priced but the per-op breakdown could not be built |
+
+`cost` is `null` for every reason but `ok` and `partial`, never a fabricated
+zero.
+
+Setting the directory runs the cost model pass quietly; `SPYRE_DUMP_COST` still
+controls whether the report is printed. The setting is kept out of the FX graph
+cache key, so turning it on does not invalidate cached kernels.
+
 ## FFDC (First Failure Data Capture)
 
 | Variable | Effect |
