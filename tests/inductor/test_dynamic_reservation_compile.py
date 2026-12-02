@@ -336,3 +336,33 @@ def test_a_cat_over_declared_tensors_outside_a_loop_is_refused(case):
 
     with pytest.raises(InductorError, match="outside any for_each_tile loop"):
         compiled(a1, a2, w)
+
+
+def test_a_cat_on_the_host_with_the_combined_tensor_declared():
+    """The first form that works: join on the host, declare the joined tensor.
+
+    One loop over the combined rows, right at every size pair, one compile.
+    """
+    a1_cpu = torch.randn(CAT_MAX, CAT_FEATURES, dtype=CAT_DTYPE)
+    a2_cpu = torch.randn(CAT_MAX, CAT_FEATURES, dtype=CAT_DTYPE)
+    w_cpu = torch.randn(CAT_FEATURES, CAT_OUT, dtype=CAT_DTYPE) * 0.125
+    w = w_cpu.to(DEVICE)
+    compiled = torch.compile(loop_over_combined, fullgraph=True)
+
+    for index, r1 in enumerate(CAT_ROWS):
+        r2 = CAT_ROWS[-1 - index]
+        host = torch.cat((a1_cpu[:r1], a2_cpu[:r2]), dim=0)
+        x = host.to(DEVICE, dynamic={0: CAT_COMBINED_SPEC})
+        out = compiled(x, w).cpu().float()
+        torch.testing.assert_close(
+            out,
+            torch.matmul(host.float(), w_cpu.float()),
+            atol=CAT_ATOL,
+            rtol=CAT_RTOL,
+            msg=f"rows ({r1}, {r2})",
+        )
+
+    entries = torch._dynamo.eval_frame._debug_get_cache_entry_list(
+        loop_over_combined.__code__
+    )
+    assert len(entries) == 1
