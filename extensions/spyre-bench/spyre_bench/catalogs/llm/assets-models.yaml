@@ -80,6 +80,17 @@ spec:
 ---
 apiVersion: bench/v1alpha1
 kind: Asset
+metadata: {name: granite-vision-4.1-4b-weights}
+spec:
+  type: fileset
+  format: safetensors
+  license: Apache-2.0
+  visibility: public
+  source: {uri: 'hf://models/ibm-granite/granite-vision-4.1-4b', revision: 12e928afb004ac65a44effbf50ca3a70375fa0bd}
+  integrity: {revision_pinned: true}
+---
+apiVersion: bench/v1alpha1
+kind: Asset
 metadata: {name: gemma-4-26b-a4b-weights}
 spec:
   type: fileset
