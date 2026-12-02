@@ -278,6 +278,12 @@ struct SymbolicArg {
   // not checked.
   int64_t granularity = -1;
   int64_t max_value = -1;
+  // kDimension only: set by the compiler when no loop the backend keeps
+  // encloses the loops over this dimension (_outermost_kept_loop_dims in
+  // codegen/bundle.py), so their correction holds its copies outermost by this
+  // dimension's trip and a launch may upload only the copies it runs. False,
+  // the default and every hand-built payload, uploads the correction whole.
+  bool outermost_kept_loop = false;
 };
 
 /**
@@ -651,7 +657,8 @@ class JobPlanStepHostCompute final : public JobPlanStep {
    * flits per candidate iteration, max_value / granularity copies. The device
    * reads copy k at iteration k, so a launch running n iterations needs the
    * table and the first n copies only. Returns true when this step is that
-   * loop correction (its definitions read the loop dimension input and its
+   * loop correction (the compiler marked the dimension as enclosed by no loop
+   * the backend keeps, its definitions read the loop dimension input, and its
    * blob divides into stick-aligned copies) and sets *bytes to that prefix.
    * Returns false, leaving *bytes alone, for every other correction.
    */
@@ -680,6 +687,7 @@ class JobPlanStepHostCompute final : public JobPlanStep {
   /// slower than the whole one from a few dozen iterations up (the serving
   /// decode kernel, declared at 512 and 1024 pages, DeepTools master.515), and
   /// at or below it faster at every count (declared at 256 pages, 852 KB).
+  /// TODO(#3629): goes with the cut once the correction arena lands.
   static constexpr size_t kMaxPrefixCorrectionBytes = size_t{1} << 20;
   std::unique_ptr<flex::HostComputeHandle>
       handle_;  ///< handle to the host compute operation

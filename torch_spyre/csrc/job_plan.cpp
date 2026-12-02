@@ -245,6 +245,8 @@ std::vector<flex::HostComputeArg> JobPlanStepHostCompute::resolveSymbolicArgs(
 
 bool JobPlanStepHostCompute::loopCorrectionPrefix(const LaunchContext& ctx,
                                                   size_t* bytes) const {
+  // TODO(#3629): move the correction upload to the per-stream correction
+  // arena once it lands, re-measure this cut there, and most likely drop it.
   if (!prefix_candidate_) {
     return false;
   }
@@ -255,6 +257,12 @@ bool JobPlanStepHostCompute::loopCorrectionPrefix(const LaunchContext& ctx,
   // iteration, so the first n copies hold every inner copy those iterations
   // run. Two different dimensions multiply the slots in an order this step
   // does not know, so they stay whole.
+  //
+  // A loop the backend keeps around the dimension's loops would put its own
+  // trips outermost in this correction, and the first n copies would then be
+  // the wrong ones. The metadata does not carry the loop levels, so the
+  // compiler marks the argument instead (outermost_kept_loop), and an argument
+  // without the mark stays whole.
   int dimensions = 0;
   size_t slot = 0;
   int64_t count = 0;
@@ -266,6 +274,9 @@ bool JobPlanStepHostCompute::loopCorrectionPrefix(const LaunchContext& ctx,
     }
     ++dimensions;
     slot = i;
+    if (!arg.outermost_kept_loop) {
+      return false;
+    }
     if (arg.granularity <= 0 || arg.max_value <= 0 || arg.tensor_id < 0 ||
         static_cast<size_t>(arg.tensor_id) >= ctx.inputs_outputs.size()) {
       return false;

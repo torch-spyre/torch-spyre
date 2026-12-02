@@ -140,6 +140,55 @@ def _merge_loop_symbol_maps(specs, attr: str) -> dict:
     return merged
 
 
+def _count_dims(count) -> set[str]:
+    """The names of the dimensions a loop's trip count varies with."""
+    return {str(sym) for sym in getattr(count, "free_symbols", ())}
+
+
+def _outermost_kept_loop_dims(specs, backend_unrolls: bool) -> set[str]:
+    """The loop dimensions, by name, that no loop the backend keeps encloses.
+
+    A symbolic loop's program correction holds one copy of its body's flits per
+    candidate trip, and the launch uploads only the copies the current trip
+    count reaches (``JobPlanStepHostCompute::loopCorrectionPrefix`` in
+    ``csrc/job_plan.cpp``). That is right when the dimension's trip is the
+    outermost index of the copies, so that n trips read the first n of them.
+
+    A loop above the outermost loop over the dimension breaks that only if the
+    backend keeps it as a loop. With its loop unrolling on
+    (``config.backend_loop_unroll``, passed as ``--enable-loop-unroll``), the
+    backend unrolls every loop with a constant count before program correction,
+    and each unrolled trip carries a correction of its own for the inner loop. A
+    loop it keeps (a symbolic count, a count read from device memory, or a
+    constant count with unrolling off) puts its trips and the inner loop's in
+    one correction with its own trips outermost, so a prefix of it would send
+    the wrong copies. Loops below the outermost loop over the dimension, of any
+    kind, only multiply what each of its copies holds.
+    """
+    dims: set[str] = set()
+    kept_above: set[str] = set()
+
+    def kept(loop) -> bool:
+        constant = isinstance(loop.count, (sympy.Integer, int))
+        return not (constant and loop.count_from_buffer is None and backend_unrolls)
+
+    def walk(entries, enclosing: list) -> None:
+        for entry in entries:
+            if not isinstance(entry, LoopSpec):
+                continue
+            for dim in _count_dims(entry.count):
+                dims.add(dim)
+                outermost = not any(
+                    dim in _count_dims(loop.count) for loop in enclosing
+                )
+                if outermost and any(kept(loop) for loop in enclosing):
+                    kept_above.add(dim)
+            walk(entry.body, [*enclosing, entry])
+
+    walk(specs, [])
+    return dims - kept_above
+
+
 def generate_bundle(
     kernel_name: str,
     output_dir: str,
@@ -378,6 +427,10 @@ def generate_bundle(
     loop_dim_ssa: dict[str, str] = {
         sym_name: f"%dim_{sym_name}" for sym_name in loop_dim_bounds
     }
+    # The dimensions whose correction upload the launch may cut to the trip
+    # count. The unroll setting is the one async_compile passes to the backend
+    # compiler in this same compile and keys the kernel cache on.
+    cut_dims = _outermost_kept_loop_dims(specs_list, _spyre_config.backend_loop_unroll)
 
     with open(os.path.join(output_dir, "bundle.mlir"), "w") as f:
         logger.info(f"Generating {f.name}")
@@ -463,6 +516,7 @@ def generate_bundle(
                     pytorch_sym=sym_name,
                     arg_index=arg_index,
                     dim_index=dim_index,
+                    outermost_kept_loop=sym_name in cut_dims,
                 )
                 params.append(
                     f"{loop_dim_ssa[sym_name]}_base: {_dim_input_arg_type(dim_kind)}"

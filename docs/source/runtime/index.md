@@ -306,7 +306,14 @@ step recognises the loop's correction from the compiler's metadata (its symbol
 definitions read the loop dimension input and the blob divides into
 stick-aligned copies) and uploads every other correction whole, as before. A
 loop correction above 1 MiB, and a launch at the maximum, also upload whole: a
-partial upload of a larger region measured slower than the whole one.
+partial upload of a larger region measured slower than the whole one. So does
+a loop the backend keeps around the declared loop, a constant-count loop with
+`SPYRE_BACKEND_LOOP_UNROLL=0` or a loop whose count is read from device
+memory: its trips sit outermost in the same correction, so the first `n`
+copies are not the ones the launch reads. The compiler marks the loop
+dimension when no such loop encloses it, and the cut needs that mark. A
+constant-count loop is unrolled by default, and each unrolled trip carries a
+correction of its own that is cut as above.
 `torch_spyre._C._correction_upload_stats()` reports the launches, the cut
 uploads and the bytes held and sent.
 

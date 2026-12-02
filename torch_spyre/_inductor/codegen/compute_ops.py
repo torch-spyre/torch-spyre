@@ -118,6 +118,11 @@ class SymbolKind:
     # Only meaningful for the loop_dimension variant: which dim of which launch
     # tensor the runtime reads this symbol's value from.
     dim_index: int = -1
+    # Only meaningful for the loop_dimension variant: no loop the backend keeps
+    # encloses the loops over this dimension, so their program correction holds
+    # its copies outermost by this dimension's trip and the launch may upload
+    # only the copies the current trip count reaches. False uploads it whole.
+    outermost_kept_loop: bool = False
 
     @classmethod
     def kernel(cls, arg_index: int) -> "SymbolKind":
@@ -206,6 +211,7 @@ class SymbolKind:
         pytorch_sym: str,
         arg_index: int,
         dim_index: int,
+        outermost_kept_loop: bool = False,
     ) -> "SymbolKind":
         """A bundle-level loop bound, read from a launch tensor's shape.
 
@@ -222,6 +228,10 @@ class SymbolKind:
         route's runtime payload was never built, and a bundle carrying one would
         reach the backend with a mismatched ``inputSym_`` slot count. That guard
         should keep refusing the old route, and should not refuse this one.
+
+        ``outermost_kept_loop`` is set by ``generate_bundle`` from the loop nest
+        and the backend's loop unrolling (``_outermost_kept_loop_dims``), and the
+        launch requires it before cutting the dimension's correction upload.
         """
         return cls(
             kind="loop_dimension",
@@ -230,6 +240,7 @@ class SymbolKind:
             pytorch_sym=pytorch_sym,
             arg_index=arg_index,
             dim_index=dim_index,
+            outermost_kept_loop=outermost_kept_loop,
         )
 
     @property

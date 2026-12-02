@@ -33,24 +33,50 @@ fresh kernel whose first launch is below the maximum, so most of its correction
 region has never been written, and an attention whose query and key loops are
 nested over one declared size. The counters confirm that the loop corrections
 below the maximum were cut and that a static correction stays whole, as does a
-loop correction above 1 MiB. A host-only test feeds canned metadata to the
-gate's input.
+loop correction above 1 MiB.
+
+A static loop around the declared loop (heads around pages) is cut when the
+backend unrolls it, one correction per head, and uploads whole when backend
+unrolling is off and the static loop stays a loop around the declared one in a
+single correction. A static loop inside the declared loop is cut either way.
+Host-only tests cover the compiler's mark for each loop nest, its round trip
+through the kernel cache's serializer, and the gate's input read from canned
+metadata.
 
 The body's ops share one correction step per loop (a pointwise kernel and an
 extern matmul inside one loop give one step), and a kernel beside the loop is
 a step of its own that never reads the dimension slot.
 """
 
+import dataclasses
 import json
+import os
+import tempfile
 import unittest
 
+import sympy
 import torch
+from torch.utils._sympy.functions import FloorDiv
 
 import torch_spyre  # noqa: F401  registers the "spyre" device
-from torch_spyre._C import _correction_reads_inputs, _correction_upload_stats
+from torch_spyre._C import (
+    SymbolicArg,
+    SymbolicArgKind,
+    _correction_reads_inputs,
+    _correction_upload_stats,
+)
 from torch_spyre._inductor import config as spyre_config
+from torch_spyre._inductor.codegen.bundle import _outermost_kept_loop_dims
+from torch_spyre._inductor.codegen.compute_ops import SymbolKind
+from torch_spyre._inductor.op_spec import CountSource, LoopSpec
 from torch_spyre._inductor.wsr import for_each_tile
 from torch_spyre.constants import DEVICE_NAME
+from torch_spyre.execution.kernel_cache import (
+    _SYMBOL_KINDS_FILE,
+    load_symbol_kinds,
+    save_symbol_kinds,
+)
+from torch_spyre.execution.kernel_runner import _symbolic_arg
 
 COLS = 64
 TILE = 64
@@ -214,6 +240,68 @@ def ref_attention(q, k, v):
     return torch.matmul(torch.softmax(scores, dim=-1), v.float())
 
 
+# A static loop around the declared loop, heads around pages as in a decode
+# kernel, and the same two loops the other way round. Each head's weight tile
+# multiplies every page tile of the declared tensor.
+HEADS = 4
+NEST_TILES = [MAX_TILES, 3, 1, 9, MAX_TILES, 2]
+
+
+def tiled_heads_over_pages(x, w):
+    """out[h] = sum over pages k of x[k] * w[h], heads outside, pages inside."""
+    _checks(x)
+
+    def head_body(_carry, tiles):
+        w_t, x_whole = tiles
+
+        def page_body(acc, page_tiles):
+            x_t, w_head = page_tiles
+            return acc + x_t * w_head, None
+
+        init = torch.zeros((TILE, COLS), dtype=w_t.dtype, device=w_t.device)
+        acc, _ = for_each_tile(
+            page_body, (x_whole, w_t), dims=(0, None), tile_size=TILE, init=init
+        )
+        return None, acc
+
+    return for_each_tile(head_body, (w, x), dims=(0, None), tile_size=TILE, out_dim=0)[
+        1
+    ]
+
+
+def tiled_pages_over_heads(x, w):
+    """out[k] = sum over heads h of x[k] * w[h], pages outside, heads inside."""
+    _checks(x)
+
+    def page_body(_carry, tiles):
+        x_t, w_whole = tiles
+
+        def head_body(acc, head_tiles):
+            w_t, x_page = head_tiles
+            return acc + x_page * w_t, None
+
+        init = torch.zeros((TILE, COLS), dtype=x_t.dtype, device=x_t.device)
+        acc, _ = for_each_tile(
+            head_body, (w_whole, x_t), dims=(0, None), tile_size=TILE, init=init
+        )
+        return None, acc
+
+    return for_each_tile(page_body, (x, w), dims=(0, None), tile_size=TILE, out_dim=0)[
+        1
+    ]
+
+
+def ref_heads_over_pages(x, w):
+    pages = x.view(-1, TILE, COLS).sum(dim=0)
+    return (pages.unsqueeze(0) * w.view(HEADS, TILE, COLS)).reshape(-1, COLS)
+
+
+def ref_pages_over_heads(x, w):
+    return (x.view(-1, TILE, COLS) * w.view(HEADS, TILE, COLS).sum(dim=0)).reshape(
+        -1, COLS
+    )
+
+
 def static_gelu(x):
     return torch.nn.functional.gelu(x)
 
@@ -260,10 +348,14 @@ def _delta(before, after):
 class TestCorrectionUploadFollowsTheCount(unittest.TestCase):
     def setUp(self):
         torch._dynamo.reset()
-        # The static reference kernel recompiles once per distinct size.
-        for name in ("recompile_limit", "cache_size_limit"):
-            if hasattr(torch._dynamo.config, name):
-                setattr(torch._dynamo.config, name, 64)
+        # The static reference kernel recompiles once per distinct size. Patched
+        # for this test only, so nothing that runs next in the process sees it.
+        limit = (
+            "recompile_limit"
+            if hasattr(torch._dynamo.config, "recompile_limit")
+            else "cache_size_limit"
+        )
+        self.enterContext(torch._dynamo.config.patch({limit: 64}))
         self.w = torch.randn(
             COLS, COLS, dtype=torch.float16, generator=torch.Generator().manual_seed(7)
         )
@@ -439,6 +531,76 @@ class TestCorrectionUploadFollowsTheCount(unittest.TestCase):
         )
         self.assertEqual(delta["prefixed"], loop_only["prefixed"])
 
+    def _launch_nest(self, fn, ref, unroll):
+        """Launch a loop nest of a static head loop and the declared page loop
+        under the given backend unrolling, check every launch against the same
+        function compiled static and against the CPU, and return the counters'
+        delta."""
+        w = torch.randn(
+            HEADS * TILE,
+            COLS,
+            dtype=torch.float16,
+            generator=torch.Generator().manual_seed(11),
+        )
+        with spyre_config.patch({"backend_loop_unroll": unroll}):
+            compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+            static = torch.compile(
+                fn, backend="inductor", fullgraph=True, dynamic=False
+            )
+            w_dev = w.to(DEVICE_NAME)
+            before = _correction_upload_stats()
+            for step, count in enumerate(NEST_TILES):
+                rows = count * TILE
+                host, on_device = _fresh_declared(rows, seed=4000 + step)
+                out = compiled(on_device, w_dev)
+                expected = static(host[:rows].to(DEVICE_NAME), w_dev)
+                self.assertTrue(
+                    torch.equal(out.cpu(), expected.cpu()),
+                    f"step {step} at {count} tiles differs from the static kernel",
+                )
+                torch.testing.assert_close(
+                    out.cpu().float(),
+                    ref(host[:rows].float(), w.float()),
+                    atol=MATMUL_ATOL,
+                    rtol=RTOL,
+                    msg=f"step {step} at {count} tiles",
+                )
+            torch.spyre.synchronize()
+        return _delta(before, _correction_upload_stats())
+
+    def test_a_static_outer_loop_unrolled_cuts_every_head(self):
+        # Review item: a static loop around the declared loop. The backend
+        # unrolls it, so every head is a declared loop with a correction of its
+        # own, and each is cut below the maximum.
+        delta = self._launch_nest(
+            tiled_heads_over_pages, ref_heads_over_pages, unroll=True
+        )
+        below_max = sum(1 for c in NEST_TILES if c < MAX_TILES)
+        self.assertEqual(delta["prefixed"], HEADS * below_max)
+        self.assertLess(delta["bytes_sent"], delta["bytes_full"])
+
+    def test_a_static_outer_loop_kept_uploads_whole(self):
+        # With backend unrolling off the head loop stays a loop around the page
+        # loop, one correction holds every head's pages with the heads
+        # outermost, and its first n copies are not the ones n pages read. The
+        # compiler leaves the dimension unmarked and nothing is cut.
+        delta = self._launch_nest(
+            tiled_heads_over_pages, ref_heads_over_pages, unroll=False
+        )
+        self.assertEqual(delta["prefixed"], 0)
+        self.assertEqual(delta["bytes_sent"], delta["bytes_full"])
+
+    def test_a_static_inner_loop_kept_is_still_cut(self):
+        # A loop below the declared loop only makes each page's copy bigger, so
+        # the cut stays right with the head loop kept inside the page loop.
+        delta = self._launch_nest(
+            tiled_pages_over_heads, ref_pages_over_heads, unroll=False
+        )
+        below_max = sum(1 for c in NEST_TILES if c < MAX_TILES)
+        self.assertGreaterEqual(delta["prefixed"], below_max)
+        self.assertEqual(delta["prefixed"] % below_max, 0)
+        self.assertLess(delta["bytes_sent"], delta["bytes_full"])
+
     @staticmethod
     def _loop_steps(delta):
         return delta["prefixed"] // BELOW_MAX
@@ -485,6 +647,148 @@ class TestTheGateReadsTheMetadata(unittest.TestCase):
     def test_a_string_symbol_is_matched_as_written(self):
         hcm = {"vdci": {"inputSym_": ["V-5"], "variableDefs_": [["V-9", -5, "V-5"]]}}
         self.assertEqual(_correction_reads_inputs(json.dumps(hcm)), [True])
+
+    def test_the_defined_symbol_is_not_a_read(self):
+        # A definition is ["V<sym>", <op>, operands...]: element 0 is the symbol
+        # it defines, so only V-3 is read here, not V-4.
+        hcm = {
+            "vdci": {
+                "inputSym_": [-3, -4],
+                "variableDefs_": [["V-4", -9, "64", "128", "1", "V-3"]],
+            }
+        }
+        self.assertEqual(_correction_reads_inputs(json.dumps(hcm)), [True, False])
+
+
+S = sympy.Symbol("s0", integer=True, positive=True)
+T = sympy.Symbol("s1", integer=True, positive=True)
+
+
+def _declared(*body, sym=S):
+    return LoopSpec(count=FloorDiv(sym, TILE), body=list(body))
+
+
+def _static(*body, count=HEADS):
+    return LoopSpec(count=sympy.Integer(count), body=list(body))
+
+
+def _device_read(*body):
+    return LoopSpec(
+        count=sympy.Integer(8),
+        body=list(body),
+        count_from_buffer=CountSource(pool_offset=0, max_value=8),
+    )
+
+
+class TestTheMarkFollowsTheLoopNest(unittest.TestCase):
+    """Host only: which loop dimensions the compiler marks for the cut."""
+
+    def _marked(self, specs):
+        return {
+            unroll: _outermost_kept_loop_dims(specs, backend_unrolls=unroll)
+            for unroll in (True, False)
+        }
+
+    def test_a_loop_with_nothing_around_it(self):
+        self.assertEqual(self._marked([_declared()]), {True: {"s0"}, False: {"s0"}})
+
+    def test_a_static_loop_around_it_counts_only_when_kept(self):
+        self.assertEqual(
+            self._marked([_static(_declared())]), {True: {"s0"}, False: set()}
+        )
+
+    def test_a_static_loop_inside_it_never_counts(self):
+        self.assertEqual(
+            self._marked([_declared(_static())]), {True: {"s0"}, False: {"s0"}}
+        )
+
+    def test_loops_nested_over_one_dimension(self):
+        self.assertEqual(
+            self._marked([_declared(_declared())]), {True: {"s0"}, False: {"s0"}}
+        )
+        # Only the loops above the outermost loop over the dimension count.
+        self.assertEqual(
+            self._marked([_declared(_static(_declared()))]),
+            {True: {"s0"}, False: {"s0"}},
+        )
+        self.assertEqual(
+            self._marked([_static(_declared(_static(_declared())))]),
+            {True: {"s0"}, False: set()},
+        )
+
+    def test_a_count_read_from_device_memory_is_always_kept(self):
+        self.assertEqual(
+            self._marked([_device_read(_declared())]), {True: set(), False: set()}
+        )
+
+    def test_another_declared_loop_around_it_is_kept(self):
+        self.assertEqual(
+            self._marked([_declared(_declared(sym=S), sym=T)]),
+            {True: {"s1"}, False: {"s1"}},
+        )
+
+    def test_one_kept_loop_unmarks_the_dimension_everywhere(self):
+        # The bundle has one parameter per dimension, so one loop under a kept
+        # loop unmarks every loop over that dimension.
+        self.assertEqual(
+            self._marked([_declared(), _static(_declared())]),
+            {True: {"s0"}, False: set()},
+        )
+
+    def test_the_reloaded_spellings(self):
+        # Through the generated-code reload a count comes back as floor(s/G) and
+        # a constant as a plain int; the mark reads both the same way.
+        reloaded = [
+            LoopSpec(
+                count=4,
+                body=[LoopSpec(count=sympy.floor(S / TILE), body=[])],
+            )
+        ]
+        self.assertEqual(self._marked(reloaded), {True: {"s0"}, False: set()})
+
+
+class TestTheMarkReachesTheLaunch(unittest.TestCase):
+    """Host only: the mark survives the kernel cache and reaches the payload."""
+
+    def _loop_dimension(self, marked):
+        return SymbolKind.loop_dimension(
+            granularity=TILE,
+            max_value=MAX_ROWS,
+            pytorch_sym="s0",
+            arg_index=0,
+            dim_index=0,
+            outermost_kept_loop=marked,
+        )
+
+    def test_the_kernel_cache_round_trip(self):
+        kinds = [
+            SymbolKind.kernel(0),
+            self._loop_dimension(True),
+            self._loop_dimension(False),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            save_symbol_kinds(tmp, kinds)
+            loaded = load_symbol_kinds(tmp)
+        self.assertEqual(loaded, kinds)
+        self.assertIs(loaded[1].outermost_kept_loop, True)
+        self.assertIs(loaded[2].outermost_kept_loop, False)
+
+    def test_an_entry_saved_without_the_mark_loads_unmarked(self):
+        entry = dataclasses.asdict(self._loop_dimension(True))
+        del entry["outermost_kept_loop"]
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, _SYMBOL_KINDS_FILE), "w") as f:
+                json.dump([entry], f)
+            (loaded,) = load_symbol_kinds(tmp)
+        self.assertFalse(loaded.outermost_kept_loop)
+
+    def test_the_payload_carries_the_mark(self):
+        for marked in (True, False):
+            arg = _symbolic_arg(self._loop_dimension(marked), 0)
+            self.assertEqual(arg.kind, SymbolicArgKind.kDimension)
+            self.assertIs(arg.outermost_kept_loop, marked)
+        bare = SymbolicArg(kind=SymbolicArgKind.kDimension, tensor_id=0, dim_index=0)
+        self.assertFalse(bare.outermost_kept_loop)
 
 
 if __name__ == "__main__":

@@ -417,11 +417,12 @@ std::unique_ptr<JobPlanStep> JobPlanBuilder::translateComputeOnHost(
 
 // Which host-compute input slots a correction's symbol definitions read, from
 // the Hcm's variable data conversion info: inputSym_ holds one symbol id per
-// input slot and every definition is an array whose terms name a symbol as the
-// letter V followed by the signed id, the spelling the backend writes
-// ("V" + std::to_string(sym) in deeptools' VariableDefinition.cpp), so slot
-// id -3 is the token "V-3". An empty result means the metadata did not have
-// this shape, and the launch then uploads the whole correction.
+// input slot and every definition is an array ["V<sym>", <op>, operands...]
+// whose operands name a symbol as the letter V followed by the signed id, the
+// spelling the backend writes ("V" + std::to_string(sym) in deeptools'
+// VariableDefinition.cpp), so slot id -3 is the token "V-3". Element 0 is the
+// symbol being defined, not a read. An empty result means the metadata did not
+// have this shape, and the launch then uploads the whole correction.
 std::vector<bool> correctionReadsInputs(const nlohmann::json& hcm) {
   std::vector<bool> reads;
   try {
@@ -448,7 +449,9 @@ std::vector<bool> correctionReadsInputs(const nlohmann::json& hcm) {
       if (!definition.is_array()) {
         continue;
       }
-      for (const auto& term : definition) {
+      // The operands start after the defined symbol and the op code.
+      for (size_t t = 2; t < definition.size(); ++t) {
+        const nlohmann::json& term = definition[t];
         if (!term.is_string()) {
           continue;
         }
