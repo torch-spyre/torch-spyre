@@ -2672,6 +2672,28 @@ def test_broadcast_new_stick_clone_bool():
     _strict(lambda x: x.unsqueeze(1).expand(T, K).clone(), x)
 
 
+def test_broadcast_new_stick_clone_sliced_input():
+    """Compiled, sliced graph input: the padding clone starts at 0, so the
+    consumer's reads shift back by the slice offset (one int32 stick)."""
+    import torch_spyre._inductor.padding as _padding
+
+    x = _arange(128, dtype=torch.int32)
+    shifts = []
+    orig = _padding.redirect_computed_buffer_reads
+
+    def capturing(*args, index_shift=None, **kwargs):
+        shifts.append(index_shift)
+        return orig(*args, index_shift=index_shift, **kwargs)
+
+    def fn(v):
+        return v.unsqueeze(1).expand(64, 8).clone()
+
+    with patch.object(_padding, "redirect_computed_buffer_reads", capturing):
+        spyre = _compile_and_run(fn, (x.to(DEVICE)[32:96],), DEVICE)
+    assert torch.equal(spyre.cpu(), fn(x[32:96]))
+    assert any(s and list(s.values()) == [32] for s in shifts), shifts
+
+
 @expects_raise
 def test_broadcast_new_stick_clone_offset():
     """Broadcast clone of an offset view (x[3:]).

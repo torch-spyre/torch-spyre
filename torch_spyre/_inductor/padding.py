@@ -1244,7 +1244,9 @@ def _clone_input_for_padding(
         r for r in op_read_writes(clone_buf).reads if getattr(r, "name", None)
     )
     shift = sympy.expand(clone_read.index - _write_dep(clone_buf).index)
-    index_shift = {in_dep.name: shift} if shift != 0 and shift.is_number else None
+    # The clone keeps the input's strides, so only the offset differs.
+    assert shift.is_number, f"{pass_name}: non-constant clone read shift {shift}"
+    index_shift = {in_dep.name: shift} if shift != 0 else None
     redirect_computed_buffer_reads(
         op,
         {in_dep.name: clone_buf.get_name()},
