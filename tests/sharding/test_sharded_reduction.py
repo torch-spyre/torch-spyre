@@ -555,3 +555,80 @@ def test_cross_shard_reduction_with_unequal_local_strides(launched):
     assert len(launched) == 1, launched
     assert not torch.spyre.is_sharded(y)
     assert torch.equal(y.cpu(), src.sum(1))
+
+
+def test_layout_addresses_same_bytes():
+    """Unit test of the keepdim layout predicate (review: it needs no device,
+    so CI runs it -- every positive keepdim test is @requires_emulation).
+
+    The predicate decides whether a tensor's committed layout may use chunk
+    addressing: only the position (and stride) of size-1 device dims may
+    differ from the default layout of the same shape.
+    """
+    from torch_spyre._C import SpyreTensorLayout
+    from torch_spyre._inductor.spyre_kernel import _layout_addresses_same_bytes
+
+    default = SpyreTensorLayout([1, 32, 64], torch.float16)
+    dtype = default.device_dtype
+
+    # The #6170 case: the reduction's committed layout for [1, 32, 64] puts
+    # the size-1 reduced dim first (device_size [1, 1, 32, 64], strides
+    # [0, 64, 64, 1]) where the default puts it in the middle
+    # ([32, 1, 1, 64], [64, 64, 0, 1]). Same bytes.
+    moved = SpyreTensorLayout(
+        [1, 1, 32, 64],
+        [0, 64, 64, 1],
+        dtype,
+        {(0,): 1, (2,): 32, (1, 3): 64},
+    )
+    assert _layout_addresses_same_bytes(default, moved)
+
+    # Different non-size-1 strides (sizes drop to the same (32, 64)):
+    # not the same bytes.
+    assert not _layout_addresses_same_bytes(
+        default,
+        SpyreTensorLayout(
+            [32, 1, 1, 64],
+            [128, 128, 0, 1],
+            dtype,
+            {(0,): 32, (1, 3): 64, (2,): 1},
+        ),
+    )
+    # Different non-size-1 sizes (a 64-row dim where the default has 32):
+    # not the same bytes.
+    assert not _layout_addresses_same_bytes(
+        default,
+        SpyreTensorLayout(
+            [64, 1, 1, 64],
+            [64, 64, 0, 1],
+            dtype,
+            {(0,): 64, (1, 3): 64, (2,): 1},
+        ),
+    )
+    # Different dtype: not the same bytes.
+    assert not _layout_addresses_same_bytes(
+        default, SpyreTensorLayout([1, 32, 64], torch.float32)
+    )
+    # Different element arrangement: not the same bytes.
+    from torch_spyre._C import ElementArrangement
+
+    assert not _layout_addresses_same_bytes(
+        default,
+        default.with_element_arrangement(ElementArrangement.FP32_TO_DL16),
+    )
+
+    # The stick-dim valid extent must still be compared (review finding): a
+    # stick host dim maps to two device dims, and with a 64-element stick the
+    # stick-count dim is size 1 -- the group must not be dropped wholesale.
+    # Two layouts differing only in that extent are NOT the same bytes. (On
+    # the pre-fix canonicalization both groups were dropped and these
+    # compared equal.)
+    assert not _layout_addresses_same_bytes(
+        default,
+        SpyreTensorLayout(
+            [32, 1, 1, 64],
+            [64, 64, 0, 1],
+            dtype,
+            {(0,): 32, (1, 3): 48, (2,): 1},
+        ),
+    )

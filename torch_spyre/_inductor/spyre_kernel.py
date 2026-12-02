@@ -590,13 +590,14 @@ def _tile_advance_expr_from_dep(
 
 
 def _layout_addresses_same_bytes(stl, other) -> bool:
-    """Whether two SpyreTensorLayouts address the same bytes for every tensor.
+    """Whether the two layouts place every element at the same device byte
+    offset.
 
-    A device dim of size 1 is never advanced (its index is always 0), so it
-    contributes nothing to any element's offset whatever its stride, and two
-    layouts that differ only in where their size-1 device dims sit (or what
-    stride they carry) address the same bytes. Every other part -- the sizes,
-    strides, valid-element groups, dtype and element arrangement of the
+    A device dim of size 1 is never advanced (its index is always 0),
+    so it contributes nothing to any element's offset whatever its stride, and
+    two layouts that differ only in where their size-1 device dims sit (or
+    what stride they carry) address the same bytes. Every other part -- the
+    sizes, strides, valid-element groups, dtype and element arrangement of the
     remaining dims -- must match exactly.
     """
 
@@ -611,10 +612,19 @@ def _layout_addresses_same_bytes(stl, other) -> bool:
             remap[dim] = len(sizes)
             sizes.append(size)
             strides.append(stride)
+        # Keep the group's non-size-1 members, not drop the whole group when
+        # one member is size 1: a stick host dim maps to two device dims (the
+        # stick count and the 64-wide inner dim), and for a stick dim of <= 64
+        # elements the stick count is size 1 -- dropping the whole group would
+        # skip comparing that stick dim's extent, which is exactly the shape
+        # class this predicate guards. Keys cannot collide after this: each
+        # device dim belongs to exactly one host dim, so two groups cannot
+        # produce the same key. A group made only of size-1 dims is a host dim
+        # of size 1 (extent 1); dropping it is safe.
         valid = {
-            tuple(remap[dim] for dim in group): extent
+            key: extent
             for group, extent in layout.valid_elements.items()
-            if all(dim in remap for dim in group)
+            if (key := tuple(remap[dim] for dim in group if dim in remap))
         }
         return (
             tuple(sizes),
