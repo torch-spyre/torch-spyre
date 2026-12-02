@@ -66,7 +66,6 @@ auto get_dim_map(c10::IntArrayRef sizes, c10::IntArrayRef strides,
     -> std::vector<int> {
   const int host_rank = strides.size();
   const int device_rank = stride_map.size();
-  const int stick_dim_index = device_rank > 2 ? device_rank - 3 : 0;
 
   std::vector<int64_t> max_stride_le(device_rank, 0);
   std::vector<int> dim_map(device_rank, -1);
@@ -92,8 +91,29 @@ auto get_dim_map(c10::IntArrayRef sizes, c10::IntArrayRef strides,
     }
   }
 
-  if (dim_map[stick_dim_index] != -1) {
-    dim_map[stick_dim_index] = dim_map[device_rank - 1];
+  // The dim that counts the sticks of the innermost device dim is the nearest
+  // outer dim whose stride equals one innermost-dim extent. It tiles the same
+  // host dim as the innermost dim, even when a host stride falls between the
+  // two (a folded or padded host dim). Found from the layout, not from a fixed
+  // position, so layouts with a multi-dim stick are not assumed to be rank-3.
+  if (device_rank > 1 && stride_map[device_rank - 1] > 0 &&
+      dim_map[device_rank - 1] != -1) {
+    const int64_t tile_stride =
+        device_sizes[device_rank - 1] * stride_map[device_rank - 1];
+    for (int j = device_rank - 2; j >= 0; j--) {
+      // A size-1 dim is never the stick count.
+      if (device_sizes[j] == 1) continue;
+      if (stride_map[j] == tile_stride) {
+        // A dim the loop above mapped to a host dim of the same stride is a
+        // real row dim (e.g. the row dim of a [1, N, 64] layout) and keeps it.
+        // A folded or padded host dim (stride below the device stride) gives
+        // way to the stick's host dim.
+        if (dim_map[j] != -1 && strides[dim_map[j]] != stride_map[j]) {
+          dim_map[j] = dim_map[device_rank - 1];
+        }
+        break;
+      }
+    }
   }
 
   return dim_map;
@@ -1115,200 +1135,68 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
       cpu_strides = dma_strides;
     }
   }
-  // FP8 multi-dim stick layout uses specialized DCI generation
-  if (stl.element_arrangement == ElementArrangement::QFP8WT) {
-    // Reverse PyTorch ordering before reading N/K from cpu_sizes.
-    // For a 2D weight [K, N] this gives [N, K] after reversal, so cpu_sizes[0]
-    // = N and cpu_sizes[1] = K.  For higher-rank tensors (3D paged KV cache
-    // [BATCH, K, N] or 4D [BATCH0, BATCH1, K, N]) the two innermost dims after
-    // reversal are still [N, K]; the remaining leading dims are outer batch
-    // dimensions over which we emit one DataConversionStrideInfo each.
-    //
-    // Host element addresses come from the host tensor's own strides, so
-    // transposed or otherwise non-contiguous host views are read and written
-    // in logical order.
-    const std::vector<int64_t> host_tensor_sizes = cpu_tensor->sizes().vec();
-    const std::vector<int64_t> host_tensor_strides =
-        cpu_tensor->strides().vec();
-    TORCH_CHECK(host_tensor_sizes.size() >= 2,
-                "QFP8WT tensor must have at least 2 dimensions");
-    cpu_sizes = host_tensor_sizes;
-    std::reverse(cpu_sizes.begin(), cpu_sizes.end());
-    std::reverse(device_sizes.begin(), device_sizes.end());
-
-    const int64_t eps = stl.elems_per_stick();
-    const int64_t si = 2;
-    const int64_t so = eps / si;
-    // After reversal: cpu_sizes[0] = N (columns), cpu_sizes[1] = K (rows).
-    // Any cpu_sizes[2..] are outer batch dimensions.
-    const int64_t N = cpu_sizes[0];
-    const int64_t K = cpu_sizes[1];
-
-    // Expanded device shape per [K, N] matrix: [si, so, K/si, N/so]
-    TORCH_CHECK(K % si == 0, "QFP8WT K=", K, " must be divisible by si=", si);
-    TORCH_CHECK(N % so == 0, "QFP8WT N=", N, " must be divisible by so=", so);
-    const int64_t dim2 = K / si;
-    const int64_t dim3 = N / so;
-
-    // Host strides for the expanded 4D index space [si, so, dim2, dim3]:
-    //   element [k,n]: k = d2*si + a,  n = d3*so + b
-    //   host element = k*sK + n*sN = a*sK + b*sN + d2*(si*sK) + d3*(so*sN)
-    //   where sK, sN are the host strides of K and N (N, 1 when contiguous)
-    //   → stride_src = [sK, sN, si*sK, so*sN]
-    const int64_t sK = host_tensor_strides[host_tensor_strides.size() - 2];
-    const int64_t sN = host_tensor_strides[host_tensor_strides.size() - 1];
-    const int64_t dst2 = si * so;  // = eps = 128 (one full [2,64] stick)
-    const std::vector<int64_t> host_strides = {sK, sN, si * sK, so * sN};
-
-    // The device interleaves the matrices of a batched tensor with their
-    // N-strips, in this order (outermost first):
-    //   [outer batch dims] [N-strip] [last batch dim] [K/si] [stick]
-    // ignoring batch dims of extent 1, so one [K, N] matrix is not contiguous:
-    // consecutive N-strips of it are dst3 apart.  The allocation's own sizes
-    // (dma_sizes) give the batch geometry, so a view such as ``dev[b]``
-    // addresses the right matrices.
-    const size_t full_rank = dma_sizes.size();
-    TORCH_CHECK(full_rank >= 2 && full_rank <= 4,
-                "QFP8WT host transfers support tensors of rank 2 to 4, got ",
-                full_rank);
-    const int64_t full_K = dma_sizes[full_rank - 2];
-    const int64_t full_N = dma_sizes[full_rank - 1];
-    TORCH_CHECK(full_K == K && full_N == N,
-                "QFP8WT host transfers of a view must cover whole [K, N] "
-                "matrices: view is [",
-                K, ", ", N, "], allocation is [", full_K, ", ", full_N, "]");
-    const int64_t matrix_elems = K * N;
-    const int64_t matrix_stride = dim2 * eps;  // one matrix's share of a strip
-    // Batch dims of extent 1 take no part in the interleave.
-    int64_t last_batch_extent = 1;
-    for (size_t d = 0; d + 2 < full_rank; ++d) {
-      if (dma_sizes[d] > 1) last_batch_extent = dma_sizes[d];
-    }
-    const int64_t dst3 = last_batch_extent * matrix_stride;  // strip stride
-    const std::vector<int64_t> device_strides = {1, si, dst2, dst3};
-
-    // Batch geometry of the view (row-major over its leading dims).
-    const size_t host_batch_rank = host_tensor_sizes.size() - 2;
-    // dev_strides was inflated above for sliced views; use the view's own.
-    const std::vector<int64_t> view_strides = dev_tensor->strides().vec();
-    TORCH_CHECK(view_strides.size() == host_tensor_sizes.size(),
-                "QFP8WT host transfer: device and host ranks differ");
-    const int64_t dev_storage_offset = dev_tensor->storage_offset();
-    TORCH_CHECK(dev_storage_offset % matrix_elems == 0,
-                "QFP8WT host transfers must start on a whole [K, N] matrix, "
-                "got storage offset ",
-                dev_storage_offset);
-    int64_t batch = 1;
-    for (size_t d = 0; d < host_batch_rank; ++d) {
-      batch *= host_tensor_sizes[d];
-      TORCH_CHECK(view_strides[d] % matrix_elems == 0,
-                  "QFP8WT host transfers require whole-matrix batch strides");
-    }
-
-    // Emit one DataConversionStrideInfo per batch element so each independent
-    // [K, N] QFP8WT matrix is transferred with the correct 2D-stick interleave.
-    // For the common 2D case (batch==1) this produces a single entry.
-    dci.dcsi_.reserve(static_cast<size_t>(batch));
-    for (int64_t b = 0; b < batch; ++b) {
-      // Unravel b over the view's batch dims (row-major) to get the host
-      // element offset and the matrix's index in the allocation.
-      int64_t host_batch_offset = 0;
-      int64_t dev_matrix_index = dev_storage_offset / matrix_elems;
-      int64_t rem = b;
-      for (size_t d = host_batch_rank; d-- > 0;) {
-        const int64_t idx = rem % host_tensor_sizes[d];
-        host_batch_offset += idx * host_tensor_strides[d];
-        dev_matrix_index += idx * (view_strides[d] / matrix_elems);
-        rem /= host_tensor_sizes[d];
-      }
-      const int64_t outer = dev_matrix_index / last_batch_extent;
-      const int64_t last = dev_matrix_index % last_batch_extent;
-      const int64_t device_matrix_offset =
-          outer * dim3 * dst3 + last * matrix_stride;
-      DataConversionStrideInfo dcsi;
-      dcsi.size_ = {si, so, dim2, dim3};
-      dcsi.stride_src_ = host2device ? host_strides : device_strides;
-      dcsi.stride_dst_ = host2device ? device_strides : host_strides;
-      dcsi.offset_src_ =
-          host2device ? cpu_offset + host_batch_offset : device_matrix_offset;
-      dcsi.offset_dst_ =
-          host2device ? device_matrix_offset : cpu_offset + host_batch_offset;
-      dci.dcsi_.push_back(dcsi);
-    }
-
-    // For H2D, output (device) shape is the expanded form including batch dims.
-    // For D2H, output (host) shape is the original cpu_sizes (all dims
-    // reversed). The batch dims are appended after the four expanded dims in
-    // reversed (innermost-first) order.
-    std::vector<int64_t> expanded_dev_shape = {si, so, dim2, dim3};
-    for (size_t i = 2; i < cpu_sizes.size(); ++i)
-      expanded_dev_shape.push_back(cpu_sizes[i]);
-    dci.output_shape_ = host2device ? expanded_dev_shape : cpu_sizes;
-    dci.input_shape_ = host2device ? cpu_sizes : device_sizes;
-  } else {
-    // EA shuffle: dimwise_ea is filled only for copies of staggered layouts.
-    std::vector<perdim_element_arrangement> dimwise_ea;
-    EaPairBoundary ea_boundary;
-    dci.dcsi_ = get_device_stride_infos(cpu_sizes, cpu_strides, cpu_offset,
-                                        device_offset, stl, host2device,
-                                        dimwise_ea, ea_boundary);
-    if (!dimwise_ea.empty()) {
-      // The shapes of the DCI are innermost first, so the per-dim EA is too.
-      std::reverse(dimwise_ea.begin(), dimwise_ea.end());
-      // The device side carries the arrangement: the input of a D2H copy
-      // (restore STANDARD) or the output of a H2D copy (apply staggered).
-      if (host2device) {
-        dci.output_dimwise_ea_ = std::move(dimwise_ea);
-      } else {
-        dci.input_dimwise_ea_ = std::move(dimwise_ea);
-      }
-    }
-
-    // Host shape with the stick dim widened to the pair-aligned extent. The
-    // main dcsi_ walks this extent, so the buffer on the host side of the
-    // shuffle (the pre-expand output for H2D, the intermediate buffer for D2H)
-    // must be allocated at this size, not the real one.
-    std::vector<int64_t> padded_cpu_sizes = cpu_sizes;
-    if (ea_boundary.needed) {
-      padded_cpu_sizes[ea_boundary.stick_host_dim] = ea_boundary.padded_width;
-    }
-
-    // Reverse PyTorch ordering
-    std::reverse(cpu_sizes.begin(), cpu_sizes.end());
-    std::reverse(padded_cpu_sizes.begin(), padded_cpu_sizes.end());
-    std::reverse(device_sizes.begin(), device_sizes.end());
-
-    if (ea_boundary.needed) {
-      if (host2device) {
-        // The main dcsi_ reads from the intermediate padded buffer (offset 0),
-        // not the real host buffer.  Move cpu_offset to the pre_expand step,
-        // which reads from the real host buffer.
-        for (auto& dcsi : dci.dcsi_) dcsi.offset_src_ -= cpu_offset;
-        ea_boundary.boundary_dcsi.offset_src_ = cpu_offset;
-        // Zero-pad the real-width host tensor before the shuffle runs.
-        dci.pre_expand_dcsi_ = {ea_boundary.boundary_dcsi};
-        dci.pre_input_shape_ = cpu_sizes;  // real, unpadded
-        dci.usePadVal_ = true;
-        dci.inputPadVal_ = 0.0;
-        dci.input_shape_ = padded_cpu_sizes;
-        dci.output_shape_ = device_sizes;
-      } else {
-        // The main dcsi_ writes to the intermediate padded buffer (offset 0),
-        // not the real host buffer.  Move cpu_offset to the post_slice step,
-        // which writes to the real host buffer.
-        for (auto& dcsi : dci.dcsi_) dcsi.offset_dst_ -= cpu_offset;
-        ea_boundary.boundary_dcsi.offset_dst_ = cpu_offset;
-        // Slice the padded, now-unstaggered intermediate down to the host's
-        // real width.
-        dci.post_slice_dcsi_ = {ea_boundary.boundary_dcsi};
-        dci.post_output_shape_ = cpu_sizes;  // real, unpadded
-        dci.input_shape_ = device_sizes;
-        dci.output_shape_ = padded_cpu_sizes;
-      }
+  // EA shuffle: dimwise_ea is filled only for copies of staggered layouts.
+  std::vector<perdim_element_arrangement> dimwise_ea;
+  EaPairBoundary ea_boundary;
+  dci.dcsi_ =
+      get_device_stride_infos(cpu_sizes, cpu_strides, cpu_offset, device_offset,
+                              stl, host2device, dimwise_ea, ea_boundary);
+  if (!dimwise_ea.empty()) {
+    // The shapes of the DCI are innermost first, so the per-dim EA is too.
+    std::reverse(dimwise_ea.begin(), dimwise_ea.end());
+    // The device side carries the arrangement: the input of a D2H copy
+    // (restore STANDARD) or the output of a H2D copy (apply staggered).
+    if (host2device) {
+      dci.output_dimwise_ea_ = std::move(dimwise_ea);
     } else {
-      dci.input_shape_ = host2device ? cpu_sizes : device_sizes;
-      dci.output_shape_ = host2device ? device_sizes : cpu_sizes;
+      dci.input_dimwise_ea_ = std::move(dimwise_ea);
     }
+  }
+
+  // Host shape with the stick dim widened to the pair-aligned extent. The
+  // main dcsi_ walks this extent, so the buffer on the host side of the
+  // shuffle (the pre-expand output for H2D, the intermediate buffer for D2H)
+  // must be allocated at this size, not the real one.
+  std::vector<int64_t> padded_cpu_sizes = cpu_sizes;
+  if (ea_boundary.needed) {
+    padded_cpu_sizes[ea_boundary.stick_host_dim] = ea_boundary.padded_width;
+  }
+
+  // Reverse PyTorch ordering
+  std::reverse(cpu_sizes.begin(), cpu_sizes.end());
+  std::reverse(padded_cpu_sizes.begin(), padded_cpu_sizes.end());
+  std::reverse(device_sizes.begin(), device_sizes.end());
+
+  if (ea_boundary.needed) {
+    if (host2device) {
+      // The main dcsi_ reads from the intermediate padded buffer (offset 0),
+      // not the real host buffer.  Move cpu_offset to the pre_expand step,
+      // which reads from the real host buffer.
+      for (auto& dcsi : dci.dcsi_) dcsi.offset_src_ -= cpu_offset;
+      ea_boundary.boundary_dcsi.offset_src_ = cpu_offset;
+      // Zero-pad the real-width host tensor before the shuffle runs.
+      dci.pre_expand_dcsi_ = {ea_boundary.boundary_dcsi};
+      dci.pre_input_shape_ = cpu_sizes;  // real, unpadded
+      dci.usePadVal_ = true;
+      dci.inputPadVal_ = 0.0;
+      dci.input_shape_ = padded_cpu_sizes;
+      dci.output_shape_ = device_sizes;
+    } else {
+      // The main dcsi_ writes to the intermediate padded buffer (offset 0),
+      // not the real host buffer.  Move cpu_offset to the post_slice step,
+      // which writes to the real host buffer.
+      for (auto& dcsi : dci.dcsi_) dcsi.offset_dst_ -= cpu_offset;
+      ea_boundary.boundary_dcsi.offset_dst_ = cpu_offset;
+      // Slice the padded, now-unstaggered intermediate down to the host's
+      // real width.
+      dci.post_slice_dcsi_ = {ea_boundary.boundary_dcsi};
+      dci.post_output_shape_ = cpu_sizes;  // real, unpadded
+      dci.input_shape_ = device_sizes;
+      dci.output_shape_ = padded_cpu_sizes;
+    }
+  } else {
+    dci.input_shape_ = host2device ? cpu_sizes : device_sizes;
+    dci.output_shape_ = host2device ? device_sizes : cpu_sizes;
   }
   if (SPYRE_LOG_ENABLED("spyre.runtime",
                         torch_spyre::logging::LogLevel::DEBUG)) {

@@ -75,6 +75,7 @@ from .constants import (
     ELIDED_COPY_BACK_ATTR,
     MASK_BY_INDEX_OP,
     MATMUL_REDUCTION_OPS,
+    QFP8WT_STICK_N,
     REDUCTIONS_NON_STICK_DIM_ONLY,
     STAGGERED_EAS,
 )
@@ -89,6 +90,7 @@ from .ir import (
 from .loop_node import remove_op
 from .pass_utils import (
     collapse_valid_elements,
+    qfp8wt_layout,
     compute_restickify_target_layout,
     compute_size1_restickify_target,
     concretize_expr,
@@ -101,6 +103,7 @@ from .pass_utils import (
     identify_matmul_inputs,
     host_coordinates,
     device_coordinates,
+    stick_dims,
     try_device_coordinates,
     indirect_info_from_op,
     is_index_masking_op,
@@ -115,6 +118,8 @@ from .pass_utils import (
 )
 from .optimize_restickify import AllSameNode, AnyInNode, FixedInOutNode
 from .views import compute_coordinates, matching_dim
+
+_QFP8WT_ROWS_PER_STICK = 2  # a QFP8WT stick holds two K rows
 
 # ---------------------------------------------------------------------------
 # TODO(issue#1371): once SpyreTensorLayout is migrated to c10::SymInt, all
@@ -431,13 +436,17 @@ def _check_supported_input_sticks(args: list[PropArg], op_label: str) -> None:
                 # aborting — another candidate for this input may be valid.
                 continue
             representable += 1
-            stick_expr = coords[-1]
-            if not is_stick_expr_offset_free(stick_expr, stl.elems_per_stick()):
-                raise Unsupported(
-                    f"{op_label}: input arg{i} has stick expression with offset "
-                    f"{stick_expr!r} (likely from slicing the stick dimension); "
-                    f"this op requires a fixed input layout and double-restickify is not yet supported"
-                )
+            # Each stick dim is checked against its own size: a QFP8WT stick is
+            # [N/64, K/2, 64, 2] (see qfp8wt_layout), so its stick coordinates are
+            # Mod(n, 64) and Mod(k, 2), not one Mod(var, elems_per_stick).
+            for d in stick_dims(stl):
+                stick_expr = coords[d]
+                if not is_stick_expr_offset_free(stick_expr, stl.device_size[d]):
+                    raise Unsupported(
+                        f"{op_label}: input arg{i} has stick expression with offset "
+                        f"{stick_expr!r} (likely from slicing the stick dimension); "
+                        f"this op requires a fixed input layout and double-restickify is not yet supported"
+                    )
         if arg.layouts and representable == 0:
             # Every candidate layout for this input was unrepresentable. This
             # is not fatal here, but the downstream layout selection will fail
@@ -684,7 +693,10 @@ def _typecast_layouts(
         # This input layout cannot address the read, e.g. a row read of a layout
         # whose stick runs along the rows; another candidate of the input may.
         return []
-    in_stick_expr = in_device_coords[-1]
+    # The stick is the input's stick dim: its outermost one, which for a QFP8WT
+    # input is N (the 64-wide dim), not the 2-wide K that comes last.
+    in_sticks = stick_dims(stl)
+    in_stick_expr = in_device_coords[in_sticks[0] if in_sticks else -1]
     input_ea = stl.element_arrangement
     ea_src_dtype = in_layout.dtype
     if ea_src_dtype == torch.bool:
@@ -740,7 +752,12 @@ def _typecast_layouts(
     layouts: list[SpyreTensorLayout] = []
     for source_stl in sources:
         candidate: SpyreTensorLayout | None
-        if _can_rescale_input_stl(in_layout, output, dep, output_dep, source_stl):
+        # A multi-dim stick (QFP8WT's [N, K]) cannot be rescaled as one stick: the
+        # rescale would keep its 2-wide K as the output stick.
+        multi_dim_source = len(stick_dims(source_stl)) > 1
+        if not multi_dim_source and _can_rescale_input_stl(
+            in_layout, output, dep, output_dep, source_stl
+        ):
             # Keeps every device dim of the source; only the elements per stick
             # and the num-sticks count change.
             # TODO(#6238): support slices in rescale_stl_for_dtype, so a sliced read
@@ -759,10 +776,15 @@ def _typecast_layouts(
             source_device_coords = try_device_coordinates(source_stl, dep, None)
             if source_device_coords is None:
                 continue
-            source_stick_expr = source_device_coords[-1]
-            if not is_stick_expr_offset_free(
-                source_stick_expr, source_stl.elems_per_stick()
-            ):
+            source_sticks = stick_dims(source_stl)
+            source_stick_dim = source_sticks[0] if source_sticks else -1
+            source_stick_expr = source_device_coords[source_stick_dim]
+            stick_extent = (
+                int(source_stl.device_size[source_stick_dim])
+                if multi_dim_source
+                else source_stl.elems_per_stick()
+            )
+            if not is_stick_expr_offset_free(source_stick_expr, stick_extent):
                 continue
             stick_dim = _pick_stick_dim(source_stick_expr, out_coords)
             if source_stick_expr.free_symbols and stick_dim < 0:
@@ -781,40 +803,50 @@ def _typecast_layouts(
     return layouts
 
 
-def qfp8wt_dim_order(rank: int) -> list[int]:
-    """Default host dim order for a QFP8WT tensor [..., K, N]: [K, L0, .., N].
+def _qfp8wt_candidates(
+    output: FixedLayout,
+    in_layout: FixedLayout,
+) -> list[SpyreTensorLayout]:
+    """QFP8WT output layouts, one per possible K host dim.
 
-    The 2D stick pairs K with N, but the device layout records only a 1D stick
-    of N, so readers (codegen, work division) take K from device coordinate -2.
-    This default places host dim -2 there, giving the device order
-    [L0, .., N-tile, K, stick]; it assumes the tensor is [..., K, N]. When a
-    matmul reads the tensor, nonstick_dim_order takes K from the matmul's
-    reduction variable instead and reorders this layout if they disagree.
-    Rank 2 stays [0, 1].
+    K is the matmul's reduction dim, which the producer cannot see. The default
+    (host dim -2) comes first; the other even host dims follow, so a consumer
+    matmul can pick the candidate whose 2-wide stick carries its K. Dims that do
+    not hold an even K are skipped.
     """
-    if rank < 2:
-        return list(range(rank))
-    return [rank - 2, *range(rank - 2), rank - 1]
+    rank = len(output.size)
+    default = rank - 2
+    order = [default] + [d for d in range(rank - 1) if d != default]
+    candidates = []
+    for k_dim in order:
+        try:
+            candidates.append(_qfp8wt_stl(output, in_layout, k_dim))
+        except Unsupported:
+            continue
+    if not candidates:
+        raise Unsupported(
+            f"QFP8WT output of size {list(output.size)} has no host dim that "
+            "holds an even K for its [2, 64] stick"
+        )
+    return candidates
 
 
 def _qfp8wt_stl(
     output: FixedLayout,
     in_layout: FixedLayout,
+    k_dim: int | None = None,
 ) -> SpyreTensorLayout:
-    """Propagate special FP8 tensor with 2D stick [2, 64]
+    """Propagate the QFP8WT output layout with its 2D [2, 64] stick.
 
-    The QFP8WT weight (KERNEL) tensor requires stick dimensions of [2, 64].  This
-    function propagates the output layout for both aligned and unaligned input tensors.
-
-    Outer dimensions and strides are preserved from output layout, with the innermost
-    stride always set to 1. For unaligned inputs where input stick size is not a
-    multiple of input stick size, the last dimension is padded to the stick size.  For
-    aligned inputs, it retains the concrete output size. The device order puts K
-    directly outside the stick (see ``qfp8wt_dim_order``).
+    Outer dimensions and strides are preserved from the output layout, and the
+    innermost stride is set to 1. For unaligned inputs the last dimension is
+    padded to the stick size; for aligned inputs it keeps the concrete output
+    size. See ``qfp8wt_layout`` for the device shape.
 
     Args:
         output: Inductor ``FixedLayout`` for the op's output tensor.
         in_layout: Inductor ``FixedLayout`` for the op's input tensor.
+        k_dim: Host dim holding K; defaults to -2.
     """
     in_eps = get_elem_in_stick(in_layout.dtype)
     stick_dim_size = concretize_expr(in_layout.size[-1])
@@ -822,14 +854,11 @@ def _qfp8wt_stl(
     outer_sizes = [concretize_expr(s) for s in output.size[:-1]]
     outer_strides = [concretize_expr(s) for s in output.stride[:-1]]
     last_dim = in_eps if unaligned > 0 else concretize_expr(output.size[-1])
-    c_size = outer_sizes + [last_dim]
-    c_stride = outer_strides + [1]
-    return SpyreTensorLayout(
-        c_size,
-        c_stride,
+    return qfp8wt_layout(
+        outer_sizes + [last_dim],
+        outer_strides + [1],
         output.dtype,
-        qfp8wt_dim_order(len(c_size)),
-        ElementArrangement.QFP8WT,
+        k_dim,
     )
 
 
@@ -1177,7 +1206,7 @@ def _single_arg_op_layout(
 
         case spyreop.qfp8wt.default:
             # fp16 -> fp8 weight quantization with 2D-stick layout [2, 64].
-            return [_qfp8wt_stl(output, in_layout)]
+            return _qfp8wt_candidates(output, in_layout)
 
     return _default_pointwise_layout(
         stl, dep, in_layout, output, output_dep, aten_op, op
@@ -1268,7 +1297,27 @@ def _clone_layout(
     in_dep = args[0].dep
     in_stl = next(iter(args[0].layouts))
     in_device_coords = device_coordinates(in_stl, in_dep, None)
-    stick_expr = in_device_coords[-1]
+    in_stick_dims = stick_dims(in_stl)
+    multi_dim_stick = len(in_stick_dims) > 1
+    if multi_dim_stick:
+        # A QFP8WT input's stick is two device dims. The stick that carries the
+        # innermost host element (the variable with stride 1 in the read index)
+        # is the one the clone's element order depends on; its extent is its own
+        # device size, not the whole fp8 stick.
+        inner_vars = [
+            v for v in in_dep.index.free_symbols if in_dep.index.coeff(v) == 1
+        ]
+        stick_dim = next(
+            (
+                d
+                for d in in_stick_dims
+                if inner_vars and inner_vars[0] in in_device_coords[d].free_symbols
+            ),
+            in_stick_dims[-1],
+        )
+        stick_expr = in_device_coords[stick_dim]
+    else:
+        stick_expr = in_device_coords[-1]
 
     # Clone preserves physical format, so a bool output must match its
     # input's -- substitute the equivalent logical dtype since
@@ -1278,12 +1327,19 @@ def _clone_layout(
     else:
         dtype_for_layout = output.dtype
     stick_size = get_elem_in_stick(dtype_for_layout)
+    if multi_dim_stick:
+        stick_size = int(in_stl.device_size[stick_dim])
 
     c_size = [concretize_expr(s) for s in output.size]
     c_stride = [concretize_expr(s) for s in output.stride]
-    out_stl = SpyreTensorLayout(
-        c_size, c_stride, dtype_for_layout, list(range(len(output.size)))
-    )
+    if in_stl.element_arrangement == ElementArrangement.QFP8WT:
+        # Clone preserves the physical format: a QFP8WT input yields a QFP8WT
+        # output for the (contiguous) output shape, not a standard layout.
+        out_stl = qfp8wt_layout(c_size, c_stride, dtype_for_layout)
+    else:
+        out_stl = SpyreTensorLayout(
+            c_size, c_stride, dtype_for_layout, list(range(len(output.size)))
+        )
 
     if is_stick_expr_offset_free(stick_expr, stick_size):
         required_in_stl = _clone_absent_stick_input_target(
@@ -1697,10 +1753,25 @@ def _parseable_candidates(
     ]
 
 
+def _carries_n_stick_var(
+    stl: "SpyreTensorLayout", dev_coords: list, stick_var: sympy.Symbol
+) -> bool:
+    """True if stick_var indexes the 64-wide (N) stick dim of a QFP8WT weight.
+
+    The 2-wide stick dim is K, so N must sit on the 64-wide dim. A candidate
+    with N on the 2-wide dim is rejected here, and layout selection fails.
+    """
+    return any(
+        stl.device_size[d] == QFP8WT_STICK_N and stick_var in dev_coords[d].free_symbols
+        for d in stick_dims(stl)
+    )
+
+
 def _find_quantized_candidate(
     candidates: "list[tuple[SpyreTensorLayout, list]]",
     stick_var: sympy.Symbol,
     reduction_type: str,
+    k_var: sympy.Symbol | None = None,
 ) -> "SpyreTensorLayout | None":
     """Return the first non-STANDARD candidate that is usable, or None.
 
@@ -1716,12 +1787,31 @@ def _find_quantized_candidate(
         ea = stl.element_arrangement
         if ea == ElementArrangement.STANDARD:
             continue
-        if (
+        if reduction_type == BATCH_MATMUL_FP8_OP and ea == ElementArrangement.QFP8WT:
+            # The fp8 weight's N must be on its 64-wide stick dim, and its K (the
+            # matmul's reduction var) on the 2-wide one.
+            if not _carries_n_stick_var(stl, dev_coords, stick_var):
+                continue
+            k_coord = dev_coords[stick_dims(stl)[-1]]
+            if k_var is not None and k_var not in k_coord.free_symbols:
+                continue
+        elif (
             reduction_type == BATCH_MATMUL_FP8_OP or ea in STAGGERED_EAS
-        ) and stick_var not in dev_coords[-1].free_symbols:
+        ) and not _carries_stick_var(stl, dev_coords, stick_var):
             continue
         return stl
     return None
+
+
+def _carries_stick_var(
+    stl: "SpyreTensorLayout", dev_coords: list, stick_var: sympy.Symbol
+) -> bool:
+    """True if stick_var indexes any stick dim of the layout.
+
+    A stick can span several device dims (QFP8WT's [N/64, K/2, 64, 2]), so the
+    variable may sit on any of them, not only the last.
+    """
+    return any(stick_var in dev_coords[d].free_symbols for d in stick_dims(stl))
 
 
 def _prepare_for_restickify(
@@ -1770,7 +1860,7 @@ def _find_existing_candidate(
     for stl, dev_coords in candidates:
         if stl.element_arrangement != ElementArrangement.STANDARD:
             continue
-        if stick_var not in dev_coords[-1].free_symbols:
+        if not _carries_stick_var(stl, dev_coords, stick_var):
             continue
         if reduction_type == BATCH_MATMUL_OP and _violates_matmul_outer_dim_constraints(
             dev_coords, stick_var, nosplit_var
@@ -1854,7 +1944,9 @@ def generate_stl_with_required_stick(
     """
     candidates = _parseable_candidates(arg)
 
-    stl = _find_quantized_candidate(candidates, stick_var, reduction_type)
+    stl = _find_quantized_candidate(
+        candidates, stick_var, reduction_type, k_var=nosplit_var
+    )
     if stl is not None:
         return stl
 
@@ -1870,6 +1962,16 @@ def generate_stl_with_required_stick(
     if stl is not None:
         return stl
 
+    if reduction_type == BATCH_MATMUL_FP8_OP and nosplit_var is not None:
+        # A QFP8WT weight's layout is fixed where it is a graph input, so no
+        # candidate can move its K.
+        if arg.dep.name in V.graph.graph_input_names:
+            raise Unsupported(
+                f"{reduction_type}: QFP8WT weight {arg.dep.name} is a graph input "
+                f"with K ({nosplit_var}) away from its 2-wide stick dim; its "
+                "layout cannot be rebuilt here. Produce it with K at the "
+                "matmul's reduction dim."
+            )
     raise Unsupported(
         f"{reduction_type}: cannot restickify any input layout of {label} "
         f"to carry {label}_var={stick_var}"
@@ -1958,29 +2060,13 @@ def _matmul_layouts(
         x_req_stl = generate_stl_with_required_stick(
             x, stick_var, data.reduction_type, "x"
         )
-        # If y already carries a QFP8WT EA (e.g. from a KV-cache gather), pass
-        # it through directly.  The hardware's batchmatmulfp8 op understands the
-        # 2D-stick weight layout regardless of N size; building a STANDARD
-        # sparse-stick STL here would produce a dense→sparse scatter
-        # incompatibility in the beam search.
-        _y_qfp8wt = next(
-            (
-                stl
-                for stl in y.layouts
-                if stl.element_arrangement == ElementArrangement.QFP8WT
-            ),
-            None,
+        y_dim_order = list(range(len(y.layout.size))) + [-1]
+        y_req_stl = SpyreTensorLayout(
+            [concretize_expr(s) for s in y.layout.size],
+            [concretize_expr(s) for s in y.layout.stride],
+            y.layout.dtype,
+            y_dim_order,
         )
-        if _y_qfp8wt is not None:
-            y_req_stl = _y_qfp8wt
-        else:
-            y_dim_order = list(range(len(y.layout.size))) + [-1]
-            y_req_stl = SpyreTensorLayout(
-                [concretize_expr(s) for s in y.layout.size],
-                [concretize_expr(s) for s in y.layout.stride],
-                y.layout.dtype,
-                y_dim_order,
-            )
         # Output stick is on the last host dim (N=1 collapses N to a scalar position).
         out_dims = len(output.size)
         out_stick_dim = out_dims - 1
@@ -2803,6 +2889,27 @@ def compute_layouts(
                         f"\n    d_coords={d_coords_str}"
                     )
 
+    # A same-dtype copy of a QFP8WT tensor keeps QFP8WT: the output is the QFP8WT
+    # layout of its contiguous shape. This covers index_put and scatter writes into
+    # a KV cache, whose other operands are indices. A standard output would need a
+    # restickify of FP8 data, which the backend does not lower.
+    if isinstance(data, Pointwise) and any(a.layouts for a in args):
+        qfp8wt_src = next(
+            (
+                a
+                for a in args
+                if a.layouts
+                and a.layouts[0].element_arrangement == ElementArrangement.QFP8WT
+                and a.layout.dtype == output.dtype
+            ),
+            None,
+        )
+        if qfp8wt_src is not None:
+            c_size = [concretize_expr(s) for s in output.size]
+            c_stride = [concretize_expr(s) for s in output.stride]
+            op.restick_cost_fn = AnyInNode.from_args()
+            return [qfp8wt_layout(c_size, c_stride, output.dtype)]
+
     if len(args) > 1 and isinstance(data, Pointwise):
         return _multi_arg_pointwise_layouts(op, output, output_dep, args)
 
@@ -3089,18 +3196,6 @@ def _align_single_source_producer(
         return
     if not isinstance(producer.data, Pointwise):
         return
-    # Do not overwrite a producer whose layout already carries a non-STANDARD
-    # element arrangement (e.g. QFP8WT 2D-stick from qfp8wt).  The alt_stl for
-    # the mutation target is always STANDARD; forcing it onto the producer strips
-    # the arrangement and causes the codegen to misread the HBM layout.  The
-    # caller then gives the target the same QFP8WT arrangement (see
-    # source_is_qfp8wt there), so producer and target still agree.
-    if any(
-        getattr(stl, "element_arrangement", ElementArrangement.STANDARD)
-        != ElementArrangement.STANDARD
-        for stl in getattr(producer, "layouts", [])
-    ):
-        return
     producer.layouts = [alt_stl]
 
 
@@ -3331,8 +3426,29 @@ def _find_alt_target_stl(
     """
     dtype_for_layout = _mutation_layout_dtype(target_layout, target_stl)
     stick_size = get_elem_in_stick(dtype_for_layout)
-    write_stick = device_coordinates(target_stl, output_dep, None)[-1]
-    if is_stick_expr_offset_free(write_stick, stick_size) and not (
+    write_coords = device_coordinates(target_stl, output_dep, None)
+    write_stick = write_coords[-1]
+    if target_stl.element_arrangement == ElementArrangement.QFP8WT:
+        # A QFP8WT stick is two device dims, [N/64, K/2, 64, 2]. Each stick dim is
+        # offset-free against its own size; the last coordinate is only K's 2-wide
+        # dim, so it cannot stand for the stick (see _check_supported_input_sticks).
+        if all(
+            is_stick_expr_offset_free(write_coords[d], int(target_stl.device_size[d]))
+            for d in stick_dims(target_stl)
+        ):
+            return None
+        # A write that starts inside a 2-row stick cannot be moved to another stick:
+        # the rows of one stick are not separable. Reject it, as the codegen guard
+        # does for a QFP8WT row slice.
+        if not is_stick_expr_offset_free(
+            write_coords[stick_dims(target_stl)[-1]],
+            int(target_stl.device_size[stick_dims(target_stl)[-1]]),
+        ):
+            raise Unsupported(
+                "a slice starting at an odd row of a QFP8WT weight; a row slice "
+                f"must start on a multiple of {_QFP8WT_ROWS_PER_STICK} rows"
+            )
+    elif is_stick_expr_offset_free(write_stick, stick_size) and not (
         _is_substick_write(write_stick, target_layout, output_dep, stick_size)
     ):
         return None
@@ -3924,7 +4040,6 @@ def propagate_spyre_tensor_layouts(
                 rw = op_read_writes(op)
                 output_dep = next(iter(rw.writes))
                 args = _get_prop_args(rw.reads)
-                caller_target_stl = target_stl
 
                 # An unsupported write stick expression (an offset like v+32, or
                 # an offset-free sub-stick write) needs the stick dim relocated
@@ -3971,53 +4086,18 @@ def propagate_spyre_tensor_layouts(
                     op._restickify_plan = (target_name, target_stl, alt_stl)
                     target_stl = alt_stl
 
-                # When the scatter source carries QFP8WT EA (i.e. the value
-                # being written was produced by quantize_weight_fp8_with_scale),
-                # the destination must be QFP8WT too so that:
-                #   1. reorder_nonstick_dims sees QFP8WT on k_cache and the
-                #      deferred IA-rotate entry records QFP8WT EA.
-                #   2. _ia_rotate_stl (with EA preservation) propagates QFP8WT
-                #      into the required_stl of the _DeferredReorder.
-                #   3. reorder_nonstick_dims_mutation rewrites the target's layout
-                #      in place to that required_stl, so the scatter writes in
-                #      2D-stick addressing with no copy-in / copy-back.
-                # A graph input must already be QFP8WT: the caller's tensor keeps
-                # the layout it was allocated with, so relabelling a STANDARD
-                # input here would leave its device_tensor_layout() wrong for
-                # every later reader.  Internal buffers are promoted.
-                # Only an indirect scatter is a QFP8WT scatter.  A plain copy
-                # (e.g. the clone of a QFP8WT weight) keeps its own layouts.
-                source_is_qfp8wt = output_dep.is_indirect() and any(
-                    any(
-                        stl.element_arrangement == ElementArrangement.QFP8WT
-                        for stl in a.layouts
-                    )
-                    for a in args
-                    if a.dep.name != target_name
-                )
-                if (
-                    source_is_qfp8wt
-                    and graph_input is not None
-                    and caller_target_stl.element_arrangement
-                    != ElementArrangement.QFP8WT
-                ):
-                    raise Unsupported(
-                        f"QFP8WT scatter into graph input {target_name} requires "
-                        f"a QFP8WT destination; allocate it with "
-                        f"torch_spyre.model_utils.zeros_qfp8wt "
-                        f"(got {caller_target_stl.element_arrangement})"
-                    )
-                if source_is_qfp8wt:
-                    qfp8wt_stl = target_stl.with_element_arrangement(
-                        ElementArrangement.QFP8WT
-                    )
-                    if graph_input is not None:
-                        graph_input.layouts = [qfp8wt_stl]
-                    elif target_buf is not None:
-                        target_buf.layouts = [qfp8wt_stl]
-                    target_stl = qfp8wt_stl
-
                 op.layouts = [target_stl]
+                if (
+                    args
+                    and args[0].layouts
+                    and len(stick_dims(next(iter(args[0].layouts)))) > 1
+                ):
+                    # A copy from a multi-dim-stick input (QFP8WT's [K/2, 64]) cannot
+                    # restickify that input, and AllSameNode would demand the input
+                    # match the target's stick. The copy's data conversion repacks
+                    # the elements, so no edge is needed.
+                    op.restick_cost_fn = AnyInNode.from_args()
+                    continue
                 op.restick_cost_fn = AllSameNode.from_args(
                     args, [target_stl], output_dep, op
                 )

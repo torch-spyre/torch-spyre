@@ -530,6 +530,60 @@ def _patch_tensor_for_spyre():
     torch.Tensor.device_tensor_layout = device_tensor_layout
     torch.Tensor._spyre_tensor_patched = True
     torch.Tensor.to = spyre_to
+
+    # Clone preserves the physical format. A QFP8WT Spyre tensor is cloned into
+    # a QFP8WT destination (the contiguous shape's qfp8wt layout); PyTorch's
+    # default clone would allocate a standard layout instead, which the FP8
+    # kernels cannot read.
+    #
+    # This is a Python-level workaround, not the right home: the fix belongs in
+    # the dispatcher (an aten::clone / empty_like kernel for the PrivateUse1
+    # key that carries the source layout). TODO(follow-up, separate from the
+    # multi-dim stick work): move it there and delete this patch.
+    #
+    # It only takes the QFP8WT case it can do correctly and defers everything
+    # else to PyTorch: a non-default memory_format, a non-contiguous source (the
+    # contiguous destination would not preserve its strides), and a source that
+    # takes part in autograd (copy_ into a fresh tensor drops the graph).
+    orig_clone = torch.Tensor.clone
+
+    def spyre_clone(self, *, memory_format=torch.preserve_format):
+        # Under tracing the tensor is a FakeTensor/FunctionalTensor with no device
+        # layout to read; dynamo traces the original clone, so leave it alone.
+        if (
+            torch.compiler.is_compiling()
+            or self.device.type != DEVICE_NAME
+            or isinstance(self, torch._subclasses.FakeTensor)
+            or memory_format not in (torch.preserve_format, torch.contiguous_format)
+            or (torch.is_grad_enabled() and self.requires_grad)
+        ):
+            return orig_clone(self, memory_format=memory_format)
+        from torch_spyre._C import ElementArrangement, spyre_empty_with_layout
+        from torch_spyre._inductor.pass_utils import qfp8wt_layout
+
+        src_layout = device_tensor_layout(self)
+        if (
+            src_layout is None
+            or src_layout.element_arrangement != ElementArrangement.QFP8WT
+        ):
+            return orig_clone(self, memory_format=memory_format)
+        # The clone is contiguous: PyTorch's preserve_format already returns a
+        # contiguous result for a non-dense source (such as a column slice), so the
+        # destination takes contiguous strides whatever the source's strides are.
+        size = list(self.size())
+        stride = [1] * len(size)
+        for d in range(len(size) - 2, -1, -1):
+            stride[d] = stride[d + 1] * size[d + 1]
+        dst = spyre_empty_with_layout(
+            self.size(),
+            stride,
+            self.dtype,
+            qfp8wt_layout(size, stride, self.dtype),
+        )
+        dst.copy_(self)
+        return dst
+
+    torch.Tensor.clone = spyre_clone
     # Dynamo cannot trace INTO the Python ``spyre_to``: it inlines the wrapper,
     # hits the C++ ``orig_to`` call, and graph-breaks — forcing the whole region
     # to run eager, where D2D dtype casts (e.g. fp16<->bf16) are wrong. Mark

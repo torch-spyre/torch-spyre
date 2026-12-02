@@ -83,7 +83,6 @@ from torch import nn
 
 from torch_spyre._C import (
     DataFormats,
-    ElementArrangement,
     SpyreTensorLayout,
     copy_tensor,
     current_device,
@@ -94,6 +93,7 @@ from torch_spyre._C import (
     spyre_empty_with_layout,
 )
 from torch_spyre._inductor.logging_utils import get_inductor_logger
+from torch_spyre._inductor.pass_utils import qfp8wt_layout
 from torch_spyre.constants import DEVICE_NAME
 
 logger = get_inductor_logger("model_utils")
@@ -304,17 +304,17 @@ def _dma_to_spyre_fp8_kernel(
 
     _ensure_spyre_runtime()
 
-    # Note: contiguity is NOT required here. The QFP8WT branch in generate_dci
-    # (spyre_mem.cpp) derives host strides analytically from K and N — it does
-    # not use the CPU tensor's actual strides. This means a non-contiguous view
-    # (e.g. p.t()) is safe to pass directly, avoiding a CPU memcpy.
-    layout = SpyreTensorLayout(
-        list(weight.shape),  # host_size: [K, N] = [in_features, out_features]
-        list(weight.stride()),  # host_strides: row-major [N, 1]
-        torch.float8_e4m3fn,
-        [0, 1],  # dim_order: identity, matches _qfp8wt_stl in propagate_layouts
-        ElementArrangement.QFP8WT,  # 2D stick [2, 64] for KERNEL tensor
-    )
+    # The device layout comes from the same helper as the compiler's
+    # _qfp8wt_stl, so the uploaded weight and the compiled kernel agree on the
+    # [2, 64] stick. The generic host/device copy derives its geometry from the
+    # CPU tensor's strides and the layout's stride_map, so the two must agree.
+    # Make a transposed view (e.g. p.t()) row-major [N, 1] first. This costs a
+    # CPU copy for non-contiguous weights, which the former dedicated QFP8WT
+    # copy path avoided.
+    if not weight.is_contiguous():
+        weight = weight.contiguous()
+    K, N = weight.shape
+    layout = qfp8wt_layout([K, N], [N, 1], torch.float8_e4m3fn)
     dst = spyre_empty_with_layout(
         weight.size(), weight.stride(), torch.float8_e4m3fn, layout
     )
@@ -332,13 +332,12 @@ def zeros_qfp8wt(
     compiled graph writes into with ``index_copy_`` or ``index_put_`` and that
     ``spyre.scaled_bmm`` reads.  A graph input keeps the device layout it was
     allocated with, so a cache that receives QFP8WT data must be allocated as
-    QFP8WT; scattering into a STANDARD cache is rejected at compile time.
+    QFP8WT.
 
     The last two dims are the weight's ``[K, N]`` matrix (``K`` divisible by 2,
     ``N`` by 64).  Any leading dims (pages, heads, ...) stay outermost on the
-    device, giving ``[..., K, 1, N]`` for rank 3 and above.  A rank-2 ``[K, N]``
-    tensor takes the default 2D-stick weight layout, as
-    ``_dma_to_spyre_fp8_kernel`` does.
+    device, giving ``[..., N/64, K/2, 64, 2]`` (``qfp8wt_layout``), the same
+    layout ``_dma_to_spyre_fp8_kernel`` uses for a rank-2 weight.
     """
     shape = tuple(shape)
     if len(shape) < 2:
@@ -351,27 +350,7 @@ def zeros_qfp8wt(
 
     target = _normalize_spyre_device(device)
     host = torch.zeros(shape, dtype=torch.float8_e4m3fn)
-    if len(shape) == 2:
-        layout = SpyreTensorLayout(
-            list(shape),
-            list(host.stride()),
-            torch.float8_e4m3fn,
-            [0, 1],
-            ElementArrangement.QFP8WT,
-        )
-    else:
-        lead = list(shape[:-1])
-        valid_elements: dict[tuple[int, ...], int] = {
-            (d,): shape[d] for d in range(len(lead))
-        }
-        valid_elements[(len(lead), len(lead) + 1)] = n
-        layout = SpyreTensorLayout(
-            lead + [1, n],
-            list(host.stride()[:-1]) + [n, 1],
-            SpyreTensorLayout(list(shape), torch.float8_e4m3fn).device_dtype,
-            valid_elements,
-            ElementArrangement.QFP8WT,
-        )
+    layout = qfp8wt_layout(list(shape), list(host.stride()), torch.float8_e4m3fn)
     dst = spyre_empty_with_layout(
         host.size(), host.stride(), torch.float8_e4m3fn, layout, device=target
     )
@@ -614,8 +593,8 @@ def _upload_parameter(
         )
         # nn.Linear stores weight as [out_features, in_features] = [N, K].
         # The fp8_linear_kernel expects [K, N] on Spyre (see _kernel_weight_splits).
-        # Pass p.t() directly — no .contiguous() needed since the QFP8WT DMA
-        # path ignores the CPU tensor's actual strides (see _dma_to_spyre_fp8_kernel).
+        # p.t() is a strided view; _dma_to_spyre_fp8_kernel makes it row-major
+        # because the host/device copy reads the CPU strides.
         return _dma_to_spyre_fp8_kernel(p.t()), "fp8_kernel"
     if is_linear and name == "weight" and p.ndim == 2:
         logger.debug(

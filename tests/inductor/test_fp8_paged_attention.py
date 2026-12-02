@@ -52,11 +52,9 @@ The tests cover two approaches for handling K at decode time:
 
   V is still stored as QFP8CH and dequantized to FP16 for the P·V matmul.
 
-  This requires ``spyre.scaled_bmm`` (``torch.ops.spyre.scaled_bmm``) and the
-  QFP8WT 2D-stick scatter fix in the compiler (``index_copy_`` emits 2D-stick
-  HBM layout for QFP8WT destinations).  The cache must be allocated as QFP8WT
-  (``torch_spyre.model_utils.zeros_qfp8wt``): the caller's tensor keeps the
-  layout it was allocated with, so a STANDARD cache is rejected at compile time.
+  This requires ``spyre.scaled_bmm`` (``torch.ops.spyre.scaled_bmm``).  The
+  cache must be allocated as QFP8WT (``torch_spyre.model_utils.zeros_qfp8wt``):
+  the caller's tensor keeps the layout it was allocated with.
 
 Test classes
 ------------
@@ -1839,8 +1837,12 @@ class TestFp8ScaledBmmQKT:
                 # K quantized to QFP8WT with unit input scale (same as Q path).
                 k_fp8 = torch.ops.spyre.quantize_weight_fp8_with_scale(k, sq)
                 # scale_k: per-tensor amax recovery scale derived from the FP8
-                # K values themselves — amax(|K_fp8|) / FP8_MAX.
-                sk = torch.amax(torch.abs(k_fp8.to(torch.float16))) / FP8_E4M3FN_MAX
+                # K values themselves — amax(|K_fp8|) / FP8_MAX. A QFP8WT tensor
+                # can only be read by a matmul (an element-wise fp8todl16 read is
+                # rejected), so the amax is taken over the same FP8 values in the
+                # standard layout: same input, same unit scale, same encoding.
+                k_fp8_std = torch.ops.spyre.quantize_fp8_with_scale(k, sq)
+                sk = torch.amax(torch.abs(k_fp8_std.to(torch.float16))) / FP8_E4M3FN_MAX
                 v_fp8 = torch.ops.spyre.quantize_fp8_with_scale(v, sv)
                 scores = torch.ops.spyre.scaled_bmm(
                     q_fp8, k_fp8, out_dtype=torch.float16
@@ -2108,12 +2110,14 @@ class TestFp8KvCacheWriteQFP8WT:
         cache = zeros_qfp8wt(shape)
         stl = cache.device_tensor_layout()
         assert stl.element_arrangement == ElementArrangement.QFP8WT
+        # [outer..., N/64, K/2, 64, 2] with K = HEAD_SIZE and N = BLOCK_SIZE.
         assert list(stl.device_size) == [
             NUM_BLOCKS,
             NUM_KV_HEADS,
-            HEAD_SIZE,
-            1,
-            BLOCK_SIZE,
+            BLOCK_SIZE // 64,
+            HEAD_SIZE // 2,
+            64,
+            2,
         ]
         assert tuple(cache.shape) == shape
         assert not cache.cpu().view(torch.uint8).any()
@@ -2122,31 +2126,6 @@ class TestFp8KvCacheWriteQFP8WT:
     def test_zeros_qfp8wt_rejects_bad_shape(self, shape):
         with pytest.raises(ValueError, match="QFP8WT"):
             zeros_qfp8wt(shape)
-
-    @expects_raise
-    def test_standard_layout_cache_is_rejected(self):
-        """Scattering a QFP8WT value into a STANDARD cache fails loudly.
-
-        The caller's tensor keeps its STANDARD layout, so compiling the write as
-        QFP8WT would leave every other reader of the tensor misreading it.
-        """
-        k_cache_d = torch.zeros(
-            (NUM_BLOCKS, NUM_KV_HEADS, HEAD_SIZE, BLOCK_SIZE),
-            dtype=torch.float8_e4m3fn,
-        ).to(DEVICE)
-        k_d = torch.zeros(
-            (BLOCK_SIZE, NUM_KV_HEADS, HEAD_SIZE), dtype=torch.float16
-        ).to(DEVICE)
-        sk_d = torch.ones(1, dtype=torch.float16).to(DEVICE)
-        block_d = torch.tensor([1], dtype=torch.int32).to(DEVICE)
-
-        def fill(k, sk, block, k_cache):
-            k_perm = k.permute(1, 2, 0).contiguous()
-            k_fp8 = torch.ops.spyre.quantize_weight_fp8_with_scale(k_perm, sk)
-            k_cache.index_copy_(0, block, k_fp8.unsqueeze(0))
-
-        with pytest.raises(InductorError, match="requires a QFP8WT destination"):
-            torch.compile(fill, dynamic=False)(k_d, sk_d, block_d, k_cache_d)
 
     @pytest.mark.parametrize("block", [1, NUM_BLOCKS - 1])
     def test_fill_and_decode_in_separate_graphs(self, block):
