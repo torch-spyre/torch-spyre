@@ -295,6 +295,33 @@ Setting the directory runs the cost model pass quietly; `SPYRE_DUMP_COST` still
 controls whether the report is printed. The setting is kept out of the FX graph
 cache key, so turning it on does not invalidate cached kernels.
 
+### Where the records go
+
+A bench run sets the variable for you: `run_kernel_case.py` points it at
+`<suite dir>/kernel_cost/`, beside the perf report, so the sidecars travel with
+the run's artifacts (`BENCH_KERNEL_COST=0` turns that off). `make
+bench-kernel-cost` then folds them into one results file and, with
+`BENCH_INGEST=1`, records it in spyre_v2:
+
+```bash
+make bench-run bench-kernel-cost BENCH_INGEST=1 BENCH_SUBJECT_ID=<artifact uuid>
+```
+
+The rows land in `benchmarks` / `benchmark_runs` as `record_type` `kernel_cost`,
+one per `provenance_key`, and are read by the Perf Lab's Calibration page
+("Stored cost model") against the measured kernel of the same key. Because the
+key is a content hash, one row describes that kernel in every run that compiled
+it; no trend or verdict view counts these rows, since a prediction is not a
+measurement.
+
+To do it by hand from any directory of sidecars:
+
+```bash
+python -m spyre_clickhouse_ingest.kernel_cost <dir> --out /tmp/kc
+python -m spyre_clickhouse_ingest results --kind benchmarks --benchmarks-dir /tmp/kc \
+    --component torch-spyre --artifact-id <uuid> --arch x86_64 --trigger-type perf
+```
+
 ## FFDC (First Failure Data Capture)
 
 | Variable | Effect |

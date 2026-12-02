@@ -1,7 +1,7 @@
 # Thin wrappers over the spyre-bench CLI. Settings are BENCH_* variables the CLI also reads from the
 # environment; nothing here depends on the architecture, card count or queue. Advisory only.
 #   make bench-validate | bench-list | bench-explain CASE=... | bench-plan | bench-run | bench-verdict
-#        bench-smoke | bench-report | bench-nightly-smoke
+#        bench-smoke | bench-report | bench-nightly-smoke | bench-kernel-cost
 
 BENCH ?= spyre-bench
 BENCH_DIR ?= benchmarks
@@ -36,6 +36,10 @@ BENCH_QUIET ?= $(if $(CI),1,0)
 BENCH_ENGINE_REF ?= main
 BENCH_RESULTS_DIR ?= bench-results
 BENCH_PLAN_FILE ?= $(BENCH_RESULTS_DIR)/plan/plan.json
+# Where run_kernel_case.py pointed TORCH_SPYRE_KERNEL_COST_DIR, and where bench-kernel-cost writes
+# the results file it folds those sidecars into.
+BENCH_KERNEL_COST_DIR ?= $(BENCH_RESULTS_DIR)/suite/kernel_cost
+BENCH_KERNEL_COST_OUT ?= $(BENCH_RESULTS_DIR)/kernel-cost
 BENCH_STUB ?= python3 $(BENCH_DIR)/tools/bench_stub.py
 CASE ?=
 
@@ -58,7 +62,7 @@ _bench_if = if command -v $(firstword $(BENCH)) >/dev/null 2>&1 && $(BENCH) --he
 _bench_plan_cmd = $(BENCH) plan --catalog '$(BENCH_DIR)' $(_bench_central) --out '$(BENCH_PLAN_FILE)'
 
 .PHONY: bench-validate bench-list bench-explain bench-plan bench-run bench-verdict bench-smoke bench-report \
-	bench-nightly-smoke
+	bench-nightly-smoke bench-kernel-cost
 
 bench-validate: ## Validate benchmarks/ (BENCH_BASE=<ref> or BENCH_BASE_DIR=<dir holding benchmarks/ at the merge base> adds the identity diff); skipped with a notice when the engine lacks it unless BENCH_REQUIRED is set.
 	@$(call _bench_if,validate,$(BENCH) validate '$(BENCH_DIR)' $(_bench_central)$(if $(BENCH_BASE), --base-ref '$(BENCH_BASE)')$(if $(BENCH_BASE_DIR), --base-dir '$(BENCH_BASE_DIR)'))
@@ -85,6 +89,28 @@ bench-smoke: ## Selection 'smoke': one case, one repeat, never ingested.
 
 bench-report: ## Summarise BENCH_RESULTS_DIR (counts and validity; no values when BENCH_QUIET=1).
 	@$(call _bench_if,report,$(BENCH) report '$(BENCH_RESULTS_DIR)')
+
+bench-kernel-cost: ## Fold the suite's per-kernel cost sidecars into one results file (record_type kernel_cost); BENCH_INGEST=1 records it, needing BENCH_SUBJECT_ID. Run after bench-run.
+	@if [ ! -d '$(BENCH_KERNEL_COST_DIR)' ]; then \
+		echo "bench: no $(BENCH_KERNEL_COST_DIR): the suite ran with BENCH_KERNEL_COST=0, or compiled no kernel" >&2; \
+		exit 0; \
+	fi; \
+	python3 -c 'import spyre_clickhouse_ingest' 2>/dev/null || { \
+		echo "bench: 'kernel-cost' skipped: spyre-clickhouse-ingest is not installed. Install it: uv pip install ./extensions/clickhouse-ingest" >&2; \
+		test -n '$(_bench_soft)' || exit 2; exit 0; \
+	}; \
+	python3 -m spyre_clickhouse_ingest.kernel_cost '$(BENCH_KERNEL_COST_DIR)' --out '$(BENCH_KERNEL_COST_OUT)' --force || exit $$?; \
+	if [ '$(BENCH_INGEST)' != '1' ]; then \
+		echo "bench: wrote $(BENCH_KERNEL_COST_OUT) (BENCH_INGEST=1 to record it in spyre_v2)"; \
+		exit 0; \
+	fi; \
+	if [ -z '$(BENCH_SUBJECT_ID)' ]; then \
+		echo "bench-kernel-cost: recording needs BENCH_SUBJECT_ID (the subject artifact)" >&2; \
+		exit 2; \
+	fi; \
+	python3 -m spyre_clickhouse_ingest results --kind benchmarks --benchmarks-dir '$(BENCH_KERNEL_COST_OUT)' \
+		--component torch-spyre --artifact-id '$(BENCH_SUBJECT_ID)' --arch '$(or $(BENCH_ARCH),$(shell uname -m))' \
+		--trigger-type perf
 
 bench-nightly-smoke: ## The nightly's plan -> run -> verdict -> report with a card-free stub; nothing is measured or ingested.
 	@$(MAKE) --no-print-directory bench-run bench-verdict bench-report BENCH='$(BENCH_STUB)' BENCH_REQUIRED=1 \
