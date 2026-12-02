@@ -88,7 +88,8 @@ static void check_sharded_view(const at::Tensor& self, const SizeVec& sizes,
   if (!spyre_is_sharded(self)) return;
   // An empty view, such as x[64:] or x[:, 5:5], addresses no element, so it
   // keeps the mapping trivially. Its consumers see numel() == 0: copies
-  // return at once, and fills reject empty tensors as for unsharded ones.
+  // return at once; fills reject empty tensors, a current limitation for
+  // every Spyre tensor (#6268).
   if (allow_box) {
     for (const auto& s : sizes) {
       auto v = c10::SymInt(s).maybe_as_int();

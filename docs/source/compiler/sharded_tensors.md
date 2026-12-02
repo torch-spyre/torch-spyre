@@ -268,8 +268,9 @@ implements:
   Three kinds of view are allowed: identity views such as `detach`, empty
   views, and box views. *Empty views*, such as `x[64:]`, `x[:, 5:5]` or
   `x[3, 0:0]`, address no element, so the mapping holds trivially; their
-  consumers see `numel() == 0` (copies return at once, fills raise "cannot
-  fill empty tensor" as for unsharded tensors). *Box views* are any view,
+  consumers see `numel() == 0` (copies return at once; fills raise "cannot
+  fill empty tensor", a current limitation for every Spyre tensor, #6268).
+  *Box views* are any view,
   with no more dimensions than the base, whose elements map onto a block of
   the base in the base's order (`sharded_box` in spyre_mem.cpp works this
   out from the recorded `global_shape`). Each view dimension of extent

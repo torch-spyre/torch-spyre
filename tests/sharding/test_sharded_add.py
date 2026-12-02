@@ -1639,17 +1639,35 @@ def test_empty_views_of_sharded_copy_to_cpu(dim, view):
 
 
 @requires_emulation
-@expects_raise
-def test_empty_views_of_sharded_reject_fills_and_in_place_as_strided():
+@pytest.mark.xfail(
+    raises=RuntimeError,
+    strict=True,
+    reason="spyre_fill_tensor rejects empty tensors, #6268",
+)
+@pytest.mark.parametrize("op", ["fill", "zero"])
+def test_empty_views_of_sharded_fill(op):
+    """Filling an empty view is a no-op in PyTorch. Spyre rejects fills of
+    empty tensors, sharded or not (#6268); this XPASSes once that is fixed."""
     n = num_shards()
     cpu = _box_source((4 * n, 64), torch.float16)
     x = _sharded(cpu, 0, n)
     v = x[5:5]
 
-    with pytest.raises(RuntimeError, match="cannot fill empty tensor"):
+    if op == "fill":
         v.fill_(0)
-    with pytest.raises(RuntimeError, match="cannot fill empty tensor"):
+    else:
         v.zero_()
+    assert torch.equal(x.cpu(), cpu)
+
+
+@requires_emulation
+@expects_raise
+def test_empty_views_of_sharded_reject_in_place_as_strided():
+    n = num_shards()
+    cpu = _box_source((4 * n, 64), torch.float16)
+    x = _sharded(cpu, 0, n)
+    v = x[5:5]
+
     # In-place as_strided_ must keep the whole shape, even an empty one.
     with pytest.raises(
         RuntimeError, match="views of sharded Spyre tensors are not supported"
