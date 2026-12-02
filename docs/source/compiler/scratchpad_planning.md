@@ -199,15 +199,14 @@ Two ordering constraints fix this slot:
 
 ### Span-overflow tiling in the solve
 
-Under CP-SAT with ortools, the span-overflow pass does nothing. The
-co-optimizing allocator runs the planner instead, before it first reads the
-graph (`CoOptimizingAllocator._plan_span_overflow`, at the start of
-`_prepare_buffers`). The pass and the allocator ask one switch,
-`allocator_plans_span_overflow`, so they agree on who runs it. One function in
-`coarse_tiling.py`, `span_overflow_tilings(graph)`, does the work. It runs the planner, which
-decides which ops tile and groups them into loop nests. Each op of a group then
-gets a menu of the tilings the solve can take (`_span_overflow_menu`), in two
-steps:
+Under CP-SAT with ortools, the span-overflow pass does nothing.
+`scratchpad_planning` runs the planner instead (`_plan_span_overflow`), before
+the co-optimizing allocator reads the graph. The pass and `scratchpad_planning`
+ask one switch, `allocator_plans_span_overflow`, so they agree on who runs it.
+One function in `coarse_tiling.py`, `span_overflow_tilings(graph)`, does the
+work. It runs the planner, which decides which ops tile and groups them into
+loop nests. Each op of a group then gets a menu of the tilings the solve can
+take (`_span_overflow_menu`), in two steps:
 
 1. Generate the candidates (`_span_overflow_candidates`). For now that is the
    planner's tiling alone; generating every tiling that fits is the next step.
@@ -217,18 +216,19 @@ steps:
    solver's tiling space does not admit (the stick dim), and one that leaves no
    legal core split per tile.
 
-A group whose every op has a non-empty menu is left to the solve. The allocator
-keeps the menus as a dict from op name to tilings (`span_overflow_menus`), and
-`_tiling_candidates` offers an op its menu, as it offers auto tiling's options.
-Each op's candidates are the divisions of each menu tiling's per-tile frame, so
+A group whose every op has a non-empty menu is left to the solve. The menus, a
+dict from op name to tilings, are passed to the allocator
+(`plan_allocation(span_overflow_menus=...)`), which does not store them.
+`_enumerate_core_divisions` offers an op its menu in place of auto tiling's
+options. Each op's candidates are the divisions of each menu tiling's per-tile frame, so
 the solve picks a tiling with the split, and `apply_chosen_tilings` applies it
 after the solve. The cost objective prices a one-tiling menu with its concrete
 tile counts, and a menu of several with the symbolic counts
 `auto_coarse_tiling` uses. Every other group is tiled with the planner's
 tilings right away (`apply_planner_tilings`), so the solve plans the graph the
-pass would have built for those groups. If the solve fails, the groups left to
-it get the planner's tilings before greedy placement
-(`tile_span_overflow_left`).
+pass would have built for those groups. If the solve fails,
+`scratchpad_planning` tiles the groups left to it with the planner's tilings
+before greedy placement.
 
 The tiling of a group the solve cannot take now runs after `plan_sharded_hbm`,
 work division and `report_output_layouts`, not before them. Under CP-SAT work

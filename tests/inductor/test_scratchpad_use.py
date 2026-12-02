@@ -1773,7 +1773,9 @@ class TestSolveErrorFallback(unittest.TestCase):
                     graph, failing, lx_relayout_plans=[]
                 )
 
-        failed.assert_called_once_with(graph, lx_relayout_plans=[])
+        failed.assert_called_once_with(
+            graph, lx_relayout_plans=[], span_overflow_menus={}
+        )
         fallback.assert_called_once()
         greedy, replanned = fallback.call_args.args
         self.assertIs(type(greedy), allocator_module.ScratchpadAllocator)
