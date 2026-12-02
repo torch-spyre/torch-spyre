@@ -243,6 +243,15 @@ declaration, works and returns a regular tensor. It runs a fixed-size kernel
 compiled for the current size, so it compiles once per distinct size. Keep
 size-varying work inside the compiled function.
 
+A dtype conversion is the exception today. `.float()` or `.to(torch.float32)`
+on such a tensor while it holds fewer rows than its declared maximum can end the
+process. Clone it first:
+
+```python
+out = compiled(y)
+out_fp32 = out.clone().float()
+```
+
 ## Cost: the Declared Maximum and the Tile Size
 
 The compiled program carries one slot per candidate trip, `max / tile_size` of
@@ -264,6 +273,8 @@ tile of 256.
 - An op over the declared size outside a loop, such as `torch.cat`.
 - `out_dim` other than 0, and a new axis above the tile's rows in the body.
 - A declared size that is produced on the device.
+- An eager dtype conversion of a declared tensor below its maximum. Clone it
+  first.
 - A launch cost that follows the trip count and not the declared maximum.
 
 A loop whose trip count is read from device memory at run time is a separate
