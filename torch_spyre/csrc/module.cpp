@@ -537,6 +537,41 @@ PYBIND11_MODULE(_C, m) {
       },
       py::arg("pool"));
 
+  // Start of Shared Metadata bindings
+  py::enum_<flex::SlotStatus>(m, "SlotStatus")
+      .value("EMPTY", flex::SlotStatus::EMPTY)
+      .value("RESERVED", flex::SlotStatus::RESERVED)
+      .value("VALID", flex::SlotStatus::VALID);
+
+  py::class_<flex::SlotRef>(m, "SlotRef")
+      .def_readonly("pool_id", &flex::SlotRef::poolId)
+      .def_readonly("slot_id", &flex::SlotRef::slotId);
+
+  py::class_<flex::SlotUtilized>(m, "SlotUtilized")
+      .def_readonly("slot", &flex::SlotUtilized::slot)
+      .def_readonly("status", &flex::SlotUtilized::status);
+
+  py::class_<flex::SlotReserved>(m, "SlotReserved")
+      .def_readonly("slot", &flex::SlotReserved::slot)
+      .def_readonly("status", &flex::SlotReserved::status)
+      .def_readonly("generation", &flex::SlotReserved::generation);
+
+  py::class_<flex::PoolFull>(m, "PoolFull")
+      .def_readonly("pool_id", &flex::PoolFull::poolId);
+
+  // Empty struct
+  py::class_<flex::PoolUnavailable>(m, "PoolUnavailable")
+      .def(py::init<>());  // default constructor binding for testing
+
+  // Callers need to supply chunks, so we add the constructor binding
+  py::class_<flex::ChunkEntry>(m, "ChunkEntry")
+      .def(py::init<uint32_t, uint64_t>(), py::arg("domain_id"),
+           py::arg("size"))
+      .def_readonly("domain_id", &flex::ChunkEntry::domainId)
+      .def_readonly("size", &flex::ChunkEntry::size);
+
+  // End of Shared Metadata bindings
+
   dci_cls.def_readonly("device_size", &spyre::SpyreTensorLayout::device_size)
       .def_readonly("stride_map", &spyre::SpyreTensorLayout::stride_map)
       .def_readonly("device_dtype", &spyre::SpyreTensorLayout::device_dtype)
