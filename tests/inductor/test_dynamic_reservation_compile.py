@@ -313,3 +313,26 @@ def one_loop_per_input(a1, a2, w):
         tiled_matmul(a1, w, CAT_MIN, CAT_MAX),
         tiled_matmul(a2, w, CAT_MIN, CAT_MAX),
     )
+
+
+# Experiments C (both inputs declared) and D (only the first declared) of #6745.
+CAT_REFUSED_CASES = ("both_declared", "one_declared")
+
+
+@pytest.mark.parametrize("case", CAT_REFUSED_CASES)
+@expects_raise
+def test_a_cat_over_declared_tensors_outside_a_loop_is_refused(case):
+    a1 = torch.randn(CAT_MAX, CAT_FEATURES, dtype=CAT_DTYPE).to(
+        DEVICE, dynamic={0: CAT_SPEC}
+    )
+    a2 = torch.randn(CAT_MAX, CAT_FEATURES, dtype=CAT_DTYPE)
+    a2 = (
+        a2.to(DEVICE, dynamic={0: CAT_SPEC})
+        if case == "both_declared"
+        else a2.to(DEVICE)
+    )
+    w = (torch.randn(CAT_FEATURES, CAT_OUT, dtype=CAT_DTYPE) * 0.125).to(DEVICE)
+    compiled = torch.compile(cat_then_loop, fullgraph=True)
+
+    with pytest.raises(InductorError, match="outside any for_each_tile loop"):
+        compiled(a1, a2, w)
