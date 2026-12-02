@@ -22,9 +22,10 @@ Three relations are kept apart:
   allocation (a zero-element buffer, ``is_no_op()``): an allocation computes
   nothing and the loop's kernel is emitted with its buffers already reserved, so
   modelling it as happening every trip, where it is placed, changes no answer about
-  when its buffer holds a value. The one exception today is an extern kernel
-  in a body, which the loop scheduler moves before its outermost loop because
-  Spyre's codegen cannot run one inside a counted loop;
+  when its buffer holds a value. Node build keeps every Spyre extern kernel out of
+  loop bodies (``loop_facts.runs_once_outside_loops``), so for an op in a node,
+  execution equals placement; a Spyre extern kernel found in a body raises
+  ``RuntimeError``, since a pass bypassed the ``loop_node`` helpers;
 * *membership*: whether a node holds a tiling entry for the op (what it tiles, how
   its accesses advance). This stays ``loop_facts``'s domain (``enclosing_loops``,
   ``counted_loop_path``) and is not what these queries answer.
@@ -52,11 +53,66 @@ from collections.abc import Iterable
 from typing import Any
 
 import sympy
-from torch._inductor.ir import ExternKernel, Operation
+from torch._inductor.dependencies import MemoryDep
+from torch._inductor.ir import MutationLayoutSHOULDREMOVE, Operation
 
-from .loop_facts import in_built_node, pending_levels
+from .loop_facts import (
+    in_built_node,
+    is_looped,
+    loop_depth,
+    pending_levels,
+    runs_once_outside_loops,
+    strict_loop_vars,
+)
 from .loop_node import LoopNode, OpsView
 from .pass_utils import op_read_writes, trip_count_estimate
+
+
+def _advancing_level(op: Operation, dep: MemoryDep) -> int | None:
+    """Index into the op's loops of the outermost one whose variable the write
+    ``dep`` uses, or ``None`` when the write does not move with any loop.
+
+    Liveness only needs to know whether the write depends on a level's variable,
+    not its affine step, so this never raises: a non-affine use is still a per-trip
+    dependence. The variables are the ``dim_hints`` entries that carry a
+    ``loop_var_range``, outermost first, paired with the op's ``loop_depth`` levels
+    as in ``loop_facts._index_advance``. When their count differs from the depth the
+    pairing of variable to level is unknown, and so is a strict op that lists none
+    (a compiler bug that codegen reports with its own message): both widen to the
+    outermost loop, the safe direction. A non-strict op with no variable has none in
+    its index and does not widen.
+    """
+    if not is_looped(op):
+        return None
+    depth = loop_depth(op)
+    variables = [
+        h.loop_var
+        for h in getattr(op, "dim_hints", None) or ()
+        if h.loop_var is not None and h.loop_var_range is not None
+    ]
+    if not variables:
+        return 0 if strict_loop_vars(op) else None
+    if len(variables) != depth:
+        return 0
+    used = dep.index.free_symbols
+    return next((i for i, v in enumerate(variables) if v in used), None)
+
+
+def _mutated_storages(op: Operation) -> list[str]:
+    """Names of the storage an in-place write by ``op`` lands in, nearest first: the
+    ``MutationLayoutSHOULDREMOVE`` target (``get_buffer`` unwraps views and boxes),
+    then that buffer's own target while it is itself an in-place write. Empty for
+    an op that writes its own buffer. Read from the ops' layouts on every call."""
+    names: list[str] = []
+    layout = getattr(op, "layout", None)
+    while isinstance(layout, MutationLayoutSHOULDREMOVE):
+        buf = layout.get_buffer()
+        name = buf.get_name()
+        if name == op.get_name() or name in names:
+            break  # a cycle is malformed; stop rather than loop
+        names.append(name)
+        layout = getattr(buf, "layout", None)
+    return names
 
 
 @dataclass(eq=False, frozen=True)
@@ -71,15 +127,6 @@ class Loop:
     node: LoopNode | None
     path: tuple[int, ...]
     trip_count: Any
-
-
-def _runs_once(op: Operation) -> bool:
-    """An extern kernel runs once, before its outermost loop; an allocation
-    (``is_no_op()``) does not."""
-    if not isinstance(op, ExternKernel):
-        return False
-    is_no_op = getattr(op, "is_no_op", None)
-    return not (is_no_op and is_no_op())
 
 
 class _Leaf:
@@ -100,7 +147,7 @@ class _BufferIndex:
     __slots__ = ("uses", "readers", "intervals")
 
     def __init__(self) -> None:
-        self.uses: dict[str, list[int]] = {}  # buffer -> sorted distinct times
+        self.uses: dict[str, list[int]] = {}  # buffer -> sorted distinct slots
         self.readers: dict[str, list[Operation]] = {}  # each reading op once
         self.intervals: dict[str, tuple[int, int] | None] = {}
 
@@ -153,14 +200,28 @@ class LoopProgram:
                 self._node_loops[id(op)] = loop
                 self._walk(op.body, stack + (loop,))
                 continue
+            if stack and runs_once_outside_loops(op):
+                inner = stack[-1].node
+                assert inner is not None  # a body's loops are all nodes
+                raise RuntimeError(
+                    f"extern kernel {op.get_name()} in the body of "
+                    f"{inner.get_name()}: node build keeps Spyre extern "
+                    "kernels out of loop bodies, so a pass bypassed the loop_node "
+                    "helpers"
+                )
             slot = len(self._leaves)
             for loop in stack:
                 self._record(loop, slot)
-            if _runs_once(op):
-                loops: tuple[Loop, ...] = ()
-            elif stack:
+            if stack:
+                # Rule 6 of the loop checker keeps loop_member off every op in
+                # pipeline-built nodes, so an op in a built body has no pending
+                # levels of its own.
                 loops = stack
-            elif not in_built_node(op) and (levels := pending_levels(op)):
+            elif (
+                not in_built_node(op)
+                and not runs_once_outside_loops(op)  # node build hoists it out
+                and (levels := pending_levels(op))
+            ):
                 made = []
                 for level in levels:
                     path = tuple(level.group_path)
@@ -195,8 +256,7 @@ class LoopProgram:
 
     def placement(self, op: Operation) -> tuple[Loop, ...]:
         """The node loops whose bodies hold ``op``, outermost first. It differs from
-        ``loops_of`` for an op that does not run every trip where it is placed
-        (today, an extern kernel in a body)."""
+        ``loops_of`` only for an op of a loop no node holds yet (pending)."""
         return self._leaf(op).placement
 
     def outermost(self, op: Operation) -> Loop | None:
@@ -240,22 +300,15 @@ class LoopProgram:
     def same_iteration(self, a: Operation, b: Operation) -> bool:
         return self.loops_of(a) == self.loops_of(b)
 
-    def time(self, op: Operation) -> int:
-        """The slot ``op`` takes effect at: its own, except for an extern kernel in
-        a body, which runs before its outermost placement loop."""
-        leaf = self._leaf(op)
-        if leaf.placement and _runs_once(op):
-            return self._span[id(leaf.placement[0])][0]
-        return leaf.slot
-
     def loop_for(self, node: LoopNode) -> Loop:
         loop = self._node_loops.get(id(node))
         if loop is None:
             raise KeyError(node.get_name())
         return loop
 
-    # Buffer queries. The index is built lazily on the first one; it is a function
-    # of this program object only, so nothing outlives an edit of the graph.
+    # Buffer queries. The index is built lazily on the first one. The index
+    # belongs to this program; after an edit, build a new program (a stale one is not
+    # detected).
 
     def input_names(self) -> tuple[str, ...]:
         return self._known_inputs()
@@ -273,26 +326,56 @@ class LoopProgram:
             return self._index
         inputs = self._known_inputs()
         index = _BufferIndex()
-        first: dict[str, tuple[int, Operation, bool]] = {}  # time, op, is a write
-        times: dict[str, set[int]] = {}
+        first: dict[str, tuple[int, Operation, bool]] = {}  # slot, op, is a write
+        slots: dict[str, set[int]] = {}
+        advancing: dict[str, list[Loop]] = {}
         for leaf in self._leaves:
             op = leaf.op
-            t = self.time(op)
+            slot = leaf.slot
             rw = op_read_writes(op)
             written = {d.name for d in rw.writes}
             read = {d.name for d in rw.reads}
             for name in written | read:
-                times.setdefault(name, set()).add(t)
+                slots.setdefault(name, set()).add(slot)
                 # The earliest leaf makes the buffer (the first one on a tie); one
                 # op that reads and writes it counts as a write.
                 cur = first.get(name)
-                if cur is None or t < cur[0]:
-                    first[name] = (t, op, name in written)
+                if cur is None or slot < cur[0]:
+                    first[name] = (slot, op, name in written)
+            if is_looped(op) and not runs_once_outside_loops(op):
+                depth = loop_depth(op)
+                if depth != len(leaf.loops):
+                    # The write's loop variables are paired with the op's levels;
+                    # with the levels not the loops it runs in, a variable could
+                    # name the wrong loop.
+                    raise RuntimeError(
+                        f"{op.get_name()}: {depth} loop level(s) recorded "
+                        f"(loop_depth) but it runs in {len(leaf.loops)} loop(s): "
+                        "its membership and its placement disagree"
+                    )
+            if leaf.loops:
+                # A write that moves to the next tile each trip leaves the earlier
+                # tiles to survive the rest of the loop: the buffer is live over the
+                # outermost loop whose variable the write index uses. Every
+                # MemoryDep write is judged.
+                for dep in rw.writes:
+                    if not isinstance(dep, MemoryDep):
+                        continue
+                    k = _advancing_level(op, dep)
+                    if k is None:
+                        continue
+                    names = [dep.name]
+                    if dep.name == op.get_name():
+                        # An in-place write: each trip's tile lands in the storage
+                        # the alias mutates, so that storage is live over the loop.
+                        names += _mutated_storages(op)
+                    for name in names:
+                        advancing.setdefault(name, []).append(leaf.loops[k])
             for name in read:
                 index.readers.setdefault(name, []).append(op)
         for name in inputs:
-            times.setdefault(name, set())
-        index.uses = {name: sorted(ts) for name, ts in times.items()}
+            slots.setdefault(name, set())
+        index.uses = {name: sorted(ts) for name, ts in slots.items()}
         # A carry crosses the back edge of its own loop: the node whose body holds
         # its update directly. A node also lists a carry when only the storage's
         # initial value is made directly in its body (an outer node around an inner
@@ -321,7 +404,7 @@ class LoopProgram:
             # A graph input is born outside every loop, whoever writes it later.
             born_in = wrote and name not in inputs
             birth = self._leaf(writer).loops if born_in else ()
-            widen = list(carried.get(name, ()))
+            widen = list(carried.get(name, ())) + advancing.get(name, [])
             for op in index.readers.get(name, ()):
                 for loop in self._leaf(op).loops:
                     if not any(loop is b for b in birth):
@@ -332,11 +415,21 @@ class LoopProgram:
                 if span is not None:
                     lo, hi = min(lo, span[0]), max(hi, span[1])
             index.intervals[name] = (lo, hi)
+        # A storage that only an in-place write reaches (no op names it, as for an
+        # intermediate alias in a chain or an otherwise unused input) is live over
+        # the loops that write it.
+        for name, loops in advancing.items():
+            if index.uses.get(name):
+                continue
+            spans = [s for s in map(self.span, loops) if s is not None]
+            if spans:
+                lo = min(s[0] for s in spans)
+                index.intervals[name] = (lo, max(s[1] for s in spans))
         self._index = index
         return index
 
     def uses(self, buffer: str) -> list[int]:
-        """Sorted distinct ``time`` of the ops that read or write ``buffer``."""
+        """Sorted distinct slots of the ops that read or write ``buffer``."""
         return list(self._buffers().uses.get(buffer, ()))
 
     def runtime_reads(self, buffer: str) -> int:
@@ -351,6 +444,23 @@ class LoopProgram:
 
         The uses' range, widened for a read to the span of the outermost loop that
         holds the read but not the buffer's birth (a value read again every trip
-        must survive the back edge), and for a carry to the span of its own loop, the
-        node whose body holds its update directly (the back edge it crosses)."""
+        must survive the back edge), for a carry to the span of its own loop, the
+        node whose body holds its update directly (the back edge it crosses), and for
+        a write that advances to the span of the outermost loop whose variable the
+        write index uses (each trip writes the next tile; the earlier tiles must
+        survive the rest of the loop). A write that overwrites the whole buffer
+        every trip does not widen. Every ``MemoryDep`` write of an op is judged; one
+        whose variables cannot be paired with its loops widens to the outermost
+        loop. An op whose ``loop_depth`` is not the number of loops it runs in
+        raises ``RuntimeError`` when the index is built.
+
+        The interval is per buffer name, with one exception. An in-place write
+        (``MutationLayoutSHOULDREMOVE``) is named for its own op, but its tiles land
+        in the storage it mutates: when such a write advances (a ``MemoryDep``
+        write that is the op's own name), the same loop span widens the
+        alias and every buffer down its target chain, so the storage is live over
+        the loop. A storage no op names is then live over that span alone. The
+        widening only adds span and never adds uses. Nothing else merges an alias
+        with its storage: a read or a non-advancing write through an alias touches
+        only the alias name, and merging those is the caller's job."""
         return self._buffers().intervals.get(buffer)

@@ -168,7 +168,7 @@ def compile_span_overflow(fn, args, limit_bytes, *, in_solve=True):
         )
         return result
 
-    # The one switch for who runs the planner: the pass and the allocator ask it.
+    # The one switch for who runs the planner: the pass and LX planning ask it.
     in_pass = mock.patch.object(
         allocator_module, "allocator_plans_span_overflow", lambda allocator, g: False
     )
@@ -564,46 +564,74 @@ def test_tiling_with_the_planner_defers_the_ops_it_adds():
     assert deferred == {"buf1", "buf2", "coarse_tile_copy_buf2"}
 
 
-@needs_ortools
-def test_the_allocator_runs_the_planner_and_tiles_what_the_solve_cannot_take():
-    """Under CP-SAT the allocator runs the span-overflow step itself. It tiles
-    the kept groups with the planner's tilings and keeps the menus of the
-    others. After a failed solve it tiles the groups left to the solve, once."""
+_TILINGS = coarse_tiling.SpanOverflowTilings(
+    menus={"buf0": (_D0,)},
+    left=[("left",)],
+    kept=[("kept",)],
+    dim_hint_assignments=[("op", [])],
+)
+
+
+@contextlib.contextmanager
+def _planning_steps(plans_span_overflow, *, solve_fails):
+    """Stand in for every step of ``scratchpad_planning``, and yield the
+    allocator and the list of the steps it runs, in order."""
     with config.patch(_CPSAT):
         allocator = allocator_module.select_allocator()
-    tilings = coarse_tiling.SpanOverflowTilings(
-        menus={"buf0": (_D0,)},
-        left=[("left",)],
-        kept=[("kept",)],
-        dim_hint_assignments=[("op", [])],
-    )
-    graph = object()
-    tiled = []
+    steps = []
+
+    def plan(graph, *, lx_relayout_plans, span_overflow_menus):
+        steps.append(("solve", graph, span_overflow_menus))
+        if solve_fails:
+            raise SolveError("failed by the test")
+
+    def tile(graph, groups, hints):
+        steps.append(("tile", graph, groups, hints))
+
     with (
         mock.patch.object(
-            allocator_module, "allocator_plans_span_overflow", lambda a, g: True
+            allocator_module,
+            "allocator_plans_span_overflow",
+            lambda a, g: plans_span_overflow,
         ),
-        mock.patch.object(allocator_module, "span_overflow_tilings", lambda g: tilings),
+        mock.patch.object(
+            allocator_module, "span_overflow_tilings", lambda g: _TILINGS
+        ),
+        mock.patch.object(allocator_module, "apply_planner_tilings", tile),
+        mock.patch.object(allocator, "plan_allocation", plan),
         mock.patch.object(
             allocator_module,
-            "apply_planner_tilings",
-            lambda g, groups, hints: tiled.append((g, groups, hints)),
+            "divide_deferred_ops",
+            lambda graph: steps.append(("divide", graph)),
+        ),
+        mock.patch.object(
+            allocator_module.ScratchpadAllocator,
+            "plan_allocation",
+            lambda self, graph: steps.append(("greedy", graph)),
         ),
     ):
-        allocator._plan_span_overflow(graph)
-        assert allocator.span_overflow_menus == {"buf0": (_D0,)}
-        assert tiled == [(graph, tilings.kept, tilings.dim_hint_assignments)]
-        allocator.tile_span_overflow_left(graph)
-        allocator.tile_span_overflow_left(graph)
-    assert tiled[1:] == [(graph, tilings.left, tilings.dim_hint_assignments)]
-    assert allocator.span_overflow_menus == {}
+        yield allocator, steps
 
-    # When the pass runs the planner, the allocator does not.
-    with mock.patch.object(
-        allocator_module, "allocator_plans_span_overflow", lambda a, g: False
-    ):
-        allocator._plan_span_overflow(graph)
-    assert allocator.span_overflow_menus == {} and len(tiled) == 2
+
+@needs_ortools
+def test_lx_planning_tiles_what_the_solve_cannot_take_and_passes_the_menus():
+    """Under CP-SAT ``scratchpad_planning`` runs the span-overflow planner. It
+    tiles the kept groups with the planner's tilings, then passes the menus of
+    the others to ``plan_allocation``. It stores nothing on the allocator."""
+    graph = object()
+    with _planning_steps(True, solve_fails=False) as (allocator, steps):
+        before = dict(vars(allocator))
+        allocator_module.scratchpad_planning(graph, allocator, lx_relayout_plans=[])
+        assert vars(allocator) == before
+    assert steps == [
+        ("tile", graph, _TILINGS.kept, _TILINGS.dim_hint_assignments),
+        ("solve", graph, _TILINGS.menus),
+    ]
+
+    # When the pass runs the planner, LX planning does not.
+    with _planning_steps(False, solve_fails=False) as (allocator, steps):
+        allocator_module.scratchpad_planning(graph, allocator, lx_relayout_plans=[])
+    assert steps == [("solve", graph, {})]
 
 
 @needs_ortools
@@ -611,34 +639,46 @@ def test_a_failed_solve_tiles_what_was_left_to_it_then_divides():
     """If the solve fails, the groups left to it are tiled with the planner's
     tilings, then the work division the solve left is done, then greedy
     placement runs."""
-    with config.patch(_CPSAT):
-        allocator = allocator_module.select_allocator()
     graph = object()
-    order = []
-    with (
-        mock.patch.object(
-            allocator, "plan_allocation", side_effect=SolveError("failed by the test")
-        ),
-        mock.patch.object(
-            allocator,
-            "tile_span_overflow_left",
-            side_effect=lambda graph: order.append(("tile", graph)),
-        ),
-        mock.patch.object(
-            allocator_module,
-            "divide_deferred_ops",
-            side_effect=lambda graph: order.append(("divide", graph)),
-        ),
-        mock.patch.object(
-            allocator_module.ScratchpadAllocator,
-            "plan_allocation",
-            autospec=True,
-            side_effect=lambda *args, **kwargs: order.append(("greedy",)),
-        ),
-    ):
+    with _planning_steps(True, solve_fails=True) as (allocator, steps):
         allocator_module.scratchpad_planning(graph, allocator, lx_relayout_plans=[])
 
-    assert order == [("tile", graph), ("divide", graph), ("greedy",)]
+    hints = _TILINGS.dim_hint_assignments
+    assert steps == [
+        ("tile", graph, _TILINGS.kept, hints),
+        ("solve", graph, _TILINGS.menus),
+        ("tile", graph, _TILINGS.left, hints),
+        ("divide", graph),
+        ("greedy", graph),
+    ]
+
+
+@needs_ortools
+def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
+    """The menus reach ``_division_map``, which builds the candidates, and
+    ``_solve``, which prices them."""
+    with config.patch(_CPSAT):
+        allocator = allocator_module.select_allocator()
+    menus = {"buf0": (_D0,)}
+    division_map = allocator_module._DivisionMap({}, set())
+    with (
+        mock.patch.object(allocator_module, "validated_drain_plans", return_value={}),
+        mock.patch.object(
+            allocator, "_determine_in_place_division_invariant", return_value={}
+        ),
+        mock.patch.object(
+            allocator, "_division_map", return_value=division_map
+        ) as divide,
+        mock.patch.object(allocator, "_build_cd_bound_buffers", return_value=[]),
+        mock.patch.object(allocator, "_build_solver"),
+        mock.patch.object(allocator, "_solve", side_effect=StopIteration) as solve,
+        pytest.raises(StopIteration),
+    ):
+        allocator.plan_allocation(
+            SimpleNamespace(operations=[]), span_overflow_menus=menus
+        )
+    assert divide.call_args.kwargs["span_overflow_menus"] is menus
+    assert solve.call_args.kwargs["span_overflow_menus"] is menus
 
 
 @needs_ortools
@@ -650,7 +690,6 @@ def test_a_candidate_off_the_menu_fails_the_solve_instead_of_the_compile():
 
     with config.patch(_CPSAT):
         allocator = allocator_module.select_allocator()
-    allocator.span_overflow_menus = {"buf0": (_D0,)}
     op = SimpleNamespace(name="buf0", get_name=lambda: "buf0")
     pins = allocator_module._DivisionPins
     with (
@@ -672,22 +711,52 @@ def test_a_candidate_off_the_menu_fails_the_solve_instead_of_the_compile():
         pytest.raises(SolveError, match="buf0: candidates off its span-overflow menu"),
     ):
         allocator._division_map(
-            SimpleNamespace(operations=[op]), allow_deferred_read_candidates=True
+            SimpleNamespace(operations=[op]),
+            allow_deferred_read_candidates=True,
+            span_overflow_menus={"buf0": (_D0,)},
         )
 
 
 def test_an_op_with_a_menu_is_offered_its_menu():
-    """Whatever ``auto_coarse_tiling`` says, and with no untiled option."""
-    from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+    """Whatever ``auto_coarse_tiling`` says, and with no untiled option: neither
+    the untiled frame nor auto tiling's options are enumerated."""
+    from torch._inductor.ir import ComputedBuffer, Pointwise
+    from torch_spyre._inductor.scratchpad.plan_solver import CoreDivision
 
-    op = SimpleNamespace(
-        loop_member=None, get_operation_name=lambda: "op0", get_name=lambda: "buf0"
-    )
-    owner = SimpleNamespace(span_overflow_menus={"buf0": (_D0, _D1)})
-    for auto in (False, True):
-        with config.patch({"auto_coarse_tiling": auto}):
-            candidates = CoOptimizingAllocator._tiling_candidates(owner, op, 4)
-            assert candidates == [_D0, _D1]
+    op = MagicMock(spec=ComputedBuffer, data=MagicMock(spec=Pointwise))
+    owner = MagicMock(spec=allocator_module.CoOptimizingAllocator)
+    enumerated = []
+
+    def enumerate_splits(op, max_cores, tiling=None):
+        enumerated.append(tiling)
+        return [{}]
+
+    with (
+        mock.patch.object(
+            allocator_module, "enumerate_work_division_candidates", enumerate_splits
+        ),
+        mock.patch.object(
+            coarse_tiling,
+            "try_resolve_tile_axis_loop_vars",
+            lambda op, spec: (["d"] * len(spec.axes), None),
+        ),
+        mock.patch.object(
+            allocator_module,
+            "_core_division",
+            lambda op, splits, tiling, tile_splits: CoreDivision(splits, tiling=tiling),
+        ),
+    ):
+        for auto in (False, True):
+            enumerated.clear()
+            with config.patch({"auto_coarse_tiling": auto}):
+                divisions, _ = (
+                    allocator_module.CoOptimizingAllocator._enumerate_core_divisions(
+                        owner, op, 4, tiling_menu=(_D0, _D1)
+                    )
+                )
+            assert [d.tiling for d in divisions] == [_D0, _D1]
+            assert enumerated == [_D0, _D1]
+    owner._tiling_candidates.assert_not_called()
 
 
 @expects_raise
@@ -798,7 +867,6 @@ def test_the_allocator_asks_the_enumerator_for_one_level_only():
         _readers_by_name={},
         _get_op_name=lambda o: "pointwise",
         _solver_chooses_tilings=True,
-        span_overflow_menus={},
     )
     with (
         config.patch({"auto_coarse_tiling": True}),

@@ -253,6 +253,58 @@ class TestSpyre(TestCase):
         p.zero_()
         self.assertTrue((p.cpu().view(torch.uint8) == 0).all())
 
+    @parametrize("direction", [subtest("d2h", name="d2h"), subtest("h2d", name="h2d")])
+    def test_copy_dtype_view_rejected(self, direction):
+        # view(dtype) shares the storage but not the device layout, so a copy
+        # has no layout to read. It must raise (not crash) and leave the tensor
+        # unchanged.
+        expected = (torch.arange(64 * 64) % 1024).reshape(64, 64).to(torch.float16)
+        d = expected.to("spyre")
+        v = d.view(torch.uint8)
+        with self.assertRaisesRegex(RuntimeError, "without a device layout"):
+            if direction == "d2h":
+                v.cpu()
+            else:
+                v.copy_(torch.zeros(v.shape, dtype=torch.uint8))
+        self.assertTrue(torch.equal(d.cpu(), expected))
+
+    @parametrize(
+        "dtype",
+        [
+            subtest(torch.float16, name="fp16"),
+            subtest(torch.float8_e4m3fn, name="fp8"),
+        ],
+    )
+    def test_copy_dtype_view_of_kv_layout_page_rejected(self, dtype):
+        # Copying a uint8 view of a KV-cache page (a layout with
+        # valid_elements) segfaulted in spyre_copy_from. It must raise, and
+        # the page itself must still copy to the CPU.
+        from torch_spyre._C import (
+            SpyreTensorLayout,
+            get_device_dtype,
+            get_elem_in_stick,
+        )
+
+        num_blocks, kv_heads, block_size, head_size = 2, 2, 64, 128
+        eps = get_elem_in_stick(dtype)
+        num_pages = num_blocks * kv_heads
+        layout = SpyreTensorLayout(
+            device_size=[num_pages, block_size, (head_size + eps - 1) // eps, eps],
+            stride_map=[block_size * head_size, head_size, eps, 1],
+            device_dtype=get_device_dtype(dtype),
+            valid_elements={(0,): num_pages, (1,): block_size, (2, 3): head_size},
+        )
+        p = torch.empty(
+            (num_blocks, kv_heads, block_size, head_size),
+            dtype=dtype,
+            device=torch.device("spyre"),
+            device_layout=layout,
+        )
+        p.zero_()
+        with self.assertRaisesRegex(RuntimeError, "without a device layout"):
+            p.view(torch.uint8).cpu()
+        self.assertTrue((p.cpu().view(torch.uint8) == 0).all())
+
     @parametrize(
         "view",
         [
@@ -758,6 +810,35 @@ class TestSpyre(TestCase):
         layout = SpyreTensorLayout([64, 128], torch.float16)
         dev = src.to("spyre", device_layout=layout, copy=True)
         torch.testing.assert_close(dev.cpu(), src, rtol=0, atol=0)
+
+    def test_d2d_to_with_device_layout_compares_valid_elements(self):
+        # .to(device_layout=) on a device tensor returns it unchanged only when
+        # the requested layout is its own, valid_elements included (#5905). A
+        # layout with the same geometry but other valid extents gets a copy
+        # that carries the requested layout.
+        from torch_spyre._C import SpyreTensorLayout
+
+        src = torch.arange(64 * 128, dtype=torch.float16).reshape(64, 128)
+        dev = src.to("spyre")
+        own = dev.device_tensor_layout()
+        self.assertIs(dev.to("spyre", device_layout=own), dev)
+
+        unknown = SpyreTensorLayout(
+            list(own.device_size),
+            list(own.stride_map),
+            own.device_dtype,
+            {},
+            own.element_arrangement,
+        )
+        self.assertNotEqual(own.valid_elements, {})
+        self.assertTrue(unknown.equals_ignoring_valid_elements(own))
+
+        moved = dev.to("spyre", device_layout=unknown)
+        self.assertIsNot(moved, dev)
+        self.assertEqual(moved.device_tensor_layout(), unknown)
+        # Against dev, not src: the device fp16 format rounds some of these
+        # integers on the way in.
+        torch.testing.assert_close(moved.cpu(), dev.cpu(), rtol=0, atol=0)
 
     @parametrize("form", ["keyword", "positional"])
     @parametrize("entry", ["to_layout", "to_dynamic"])
