@@ -352,11 +352,6 @@ class SpyreTensorLayout {
     return copy;
   }
 
-  /** Equality ignoring the padding state. */
-  bool same_layout_ignoring_padding(const SpyreTensorLayout& other) const {
-    return without_padding() == other.without_padding();
-  }
-
   void init(std::vector<int64_t> host_size, c10::ScalarType dtype);
 
   void init(std::vector<int64_t> host_size, std::vector<int64_t> host_strides,
@@ -368,10 +363,12 @@ class SpyreTensorLayout {
     return spyre::elems_per_stick(this->device_dtype);
   }
 
+  /**
+   * Full equality, valid_elements included, matching std::hash below. An
+   * unknown map ({}) does not equal a populated one: unknown extents are not
+   * known to match. The padding state is not compared yet; see the TODO.
+   */
   bool operator==(const SpyreTensorLayout& other) const {
-    // Include valid_elements (and update std::hash) after deprecated
-    // constructor call sites have migrated to the valid_elements overload.
-    //
     // TODO(mbayser): Compare padding and padding_value too (and update
     // std::hash to match). The Dynamo recompile guard in _monkey_patch.py
     // compares layouts with ==, so including the padding state makes a compiled
@@ -381,12 +378,24 @@ class SpyreTensorLayout {
     // but the extra recompilations affect users and have to be introduced
     // carefully. Until then a graph compiled for one padding state can be
     // reused for another.
+    return equals_ignoring_valid_elements(other) &&
+           this->valid_elements == other.valid_elements;
+    //     && this->padding == other.padding &&
+    //     this->padding_value == other.padding_value;
+  }
+
+  /**
+   * Equality of device geometry alone: device_size, stride_map, device_dtype
+   * and element_arrangement, but neither valid_elements nor the padding
+   * state. Use it where the question is where the elements are, not which of
+   * them are meaningful or what the padding holds (for example, whether a
+   * view can reuse its parent's DMA description).
+   */
+  bool equals_ignoring_valid_elements(const SpyreTensorLayout& other) const {
     return this->device_size == other.device_size &&
            this->stride_map == other.stride_map &&
            this->device_dtype == other.device_dtype &&
            this->element_arrangement == other.element_arrangement;
-    //     && this->padding == other.padding &&
-    //     this->padding_value == other.padding_value;
   }
 };
 
@@ -510,6 +519,12 @@ struct hash<spyre::SpyreTensorLayout> {
         seed, std::hash<size_t>{}(static_cast<size_t>(layout.device_dtype)));
     seed = c10::hash_combine(
         seed, std::hash<int>{}(static_cast<int>(layout.element_arrangement)));
+    for (const auto& [dims, count] : layout.valid_elements) {
+      seed = c10::hash_combine(seed, std::hash<size_t>{}(dims.size()));
+      for (int64_t d : dims)
+        seed = c10::hash_combine(seed, std::hash<int64_t>{}(d));
+      seed = c10::hash_combine(seed, std::hash<int64_t>{}(count));
+    }
     // TODO(mbayser): Hash padding and padding_value once operator== compares
     // them; see the TODO there. The hash must not depend on fields equality
     // ignores.

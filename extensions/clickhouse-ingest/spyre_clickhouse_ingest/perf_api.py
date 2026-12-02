@@ -25,6 +25,19 @@ from datetime import datetime, timedelta, timezone
 
 NIL = "00000000-0000-0000-0000-000000000000"
 EXCL = "(SELECT record_type FROM benchmark_excluded_record_types)"
+# The same set as EXCL, for the checks made in process rather than in SQL. Mirrors
+# benchmark_excluded_record_types (schema 60): a record type that is not a measurement series of
+# its own -- a comparison target, a run's internal trace, or the cost model's prediction.
+TRACE_TYPES = {
+    "reference",
+    "step_trace",
+    "span",
+    "trace_phase",
+    "trace_step",
+    "trace_kernel",
+    "compile_pass",
+    "kernel_cost",
+}
 GATE_RANK = {"fail": 0, "warn": 1, "no_baseline": 2, "pass": 3}
 RESERVED = ("step_index", "step_kind", "cold")
 POLICY_LABEL = "cpu_pinning"
@@ -714,15 +727,7 @@ def series(run, benchmark_id, now=None, metric=None, arch=None, backend=None, so
     if not bm:
         raise ApiError(404, "unknown_benchmark", "no such benchmark", benchmark_id=bid)
     rtype = (bm["props"] or {}).get("record_type", "")
-    if rtype in {
-        "reference",
-        "step_trace",
-        "span",
-        "trace_phase",
-        "trace_step",
-        "trace_kernel",
-        "compile_pass",
-    }:
+    if rtype in TRACE_TYPES:
         raise ApiError(
             422,
             "not_a_measurement_series",
@@ -1725,16 +1730,10 @@ def _outliers(ranks, stepl, kind, cold, total, wait, comp, names, zcut):
 
 # ---------------------------------------------------------------------------------------------------------------
 # L6 spans
-
-TRACE_TYPES = {
-    "reference",
-    "step_trace",
-    "span",
-    "trace_phase",
-    "trace_step",
-    "trace_kernel",
-    "compile_pass",
-}
+#
+# The record types this section excludes are TRACE_TYPES, declared beside EXCL at the top of the
+# module: one definition, since a second copy that drifts would quietly let a prediction or a
+# trace row count as a measurement.
 
 
 def _span_source(run, rid):
