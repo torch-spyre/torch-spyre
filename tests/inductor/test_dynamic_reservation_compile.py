@@ -127,22 +127,25 @@ def _write_mid_stick(x, y):
 
 
 # The x and y shapes, and the refusal. In 2D the relayout moves the stick onto
-# dim 0, the declared dim. In 3D it moves onto dim 1, and the op is refused for
-# iterating over the declared dim outside a for_each_tile loop. The 2D guard is
-# on the route #5890 removes; the for_each_tile refusal then covers 2D as well.
+# dim 0, the declared dim, refused today as a symbolic stick dim. That guard is
+# on the route #5890 removes, after which the for_each_tile refusal covers 2D
+# too, so 2D accepts either. In 3D the stick moves onto dim 1, and the op is
+# refused for iterating over the declared dim outside a for_each_tile loop.
+_NO_LOOP = "outside any for_each_tile loop"
 MUTATED_INPUT_CASES = {
-    "2d": ((560, 256), (560, 64), "symbolic stick dim"),
-    "3d": ((140, 192, 256), (140, 192, 64), "outside any for_each_tile loop"),
+    "2d": ((560, 256), (560, 64), f"symbolic stick dim|{_NO_LOOP}"),
+    "3d": ((140, 192, 256), (140, 192, 64), _NO_LOOP),
 }
 
 
 @pytest.mark.parametrize("case", sorted(MUTATED_INPUT_CASES))
 @expects_raise
 def test_a_relayout_of_a_mutated_declared_input_is_refused(case):
-    """set_spyre_tensor_layout on a declared input is refused at runtime (#6684).
+    """A graph that would relayout a declared input is refused at compile.
 
-    A graph that would emit it is refused at compile first, so the runtime check
-    is only a backstop. The same graph on an undeclared input does emit it.
+    On an undeclared input the same graph emits set_spyre_tensor_layout. The
+    runtime check in set_spyre_tensor_layout (#6684) is a backstop, tested
+    directly in test_set_layout_on_declared_tensor_is_refused.
     """
     x_shape, y_shape, refusal = MUTATED_INPUT_CASES[case]
     spec = {"min": 70, "max": 630, "granularity": 70}

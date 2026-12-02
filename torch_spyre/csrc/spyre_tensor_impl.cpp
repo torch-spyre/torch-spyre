@@ -340,7 +340,8 @@ void set_spyre_tensor_layout(const at::Tensor& tensor,
     // keeps it. has_intact_reservation() does not compare layouts, so a new
     // layout would leave the reservation reported over a layout it does not
     // describe. Inductor emits this call after relayouting a mutated graph
-    // input; for a declared input that compile fails first today.
+    // input; for a declared input that compile is refused. Strict ==, unlike
+    // the view checks: new valid extents change what the tensor reports.
     TORCH_CHECK(impl->reserved_dims.empty() || stl == impl->spyre_layout,
                 "set_spyre_tensor_layout: changing the device layout of a "
                 "Spyre tensor declared with to(\"spyre\", dynamic=...) is not "
