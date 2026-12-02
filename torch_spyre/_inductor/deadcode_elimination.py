@@ -22,8 +22,9 @@ from torch._inductor.ir import (
 from torch._inductor.dependencies import ReadWrites
 from torch._inductor.graph import GraphLowering
 
-from .loop_info import LoopCarryRecord
-from .loop_node import LoopNode, all_ops
+from .loop_node import LoopCarryRecord
+from .loop_node import LoopNode, all_ops, remove_op
+from .loop_node import _nodes_in as loop_nodes_in
 
 
 def live_operations(graph: GraphLowering) -> frozenset[str]:
@@ -43,6 +44,12 @@ def live_operations(graph: GraphLowering) -> frozenset[str]:
     live_bufs: set[str] = set(graph.get_output_names())
     live_bufs |= set(graph.graph_inputs)
     live_bufs |= set(graph.constants)
+    # A pass's flat view (OpsView) shows no LoopNode, so a loop's read of its
+    # device-read trip count is in no op's reads: keep each count buffer.
+    for node in loop_nodes_in(getattr(operations, "real", operations)):
+        source = getattr(node, "count_source", None)
+        if source is not None:
+            live_bufs.add(source.buffer)
     live_ops: set[str] = set()
     # Nothing edits an op while liveness is computed, so trace each op once
     # rather than once per fixed-point iteration.
@@ -155,6 +162,10 @@ def _has_side_effects(op: Operation) -> bool:
     """
     if isinstance(op, LoopNode):
         return op.has_side_effects()
+    # An active_count marker is nobody's input until the splice records it on
+    # its loop (and removes it); keep it until then.
+    if getattr(op, "active_count_max", None) is not None:
+        return True
     if _mutation_targets(op):
         return True
     if isinstance(op, FallbackKernel):
@@ -193,4 +204,4 @@ def deadcode_elimination(graph: GraphLowering) -> None:
             rw = leaf.get_read_writes()
             for dep in rw.writes:
                 graph.removed_buffers.add(dep.name)
-        operations.remove(op)
+        remove_op(operations, op)

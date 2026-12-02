@@ -521,6 +521,51 @@ satisfies these rules by construction, so giving
 `SpyreTensorLayout(max_shape, dtype)` explicitly gives the same layout and
 contract as the call without `device_layout=`.
 
+#### Fast partial transfers
+
+In the derived layout the reserved dimension sits inside the other outer
+device dimensions: `(n, 512, 128)` fp16 with `max=256` is laid out as
+`[512, 2, 256, 64]`. A transfer of fewer than `max` rows leaves a gap at each of
+the 1024 outer positions, and the runtime sends one DMA per position: about
+15 to 17 ms whatever the row count, against about 1.7 ms for a plain `.to()` of
+the same rows. Reading fewer than `max` rows back costs the same.
+
+This is a workaround, and a runtime change that sends a gapped prefix as one DMA
+would make it unnecessary. Until then, a tensor of rank 3, or of rank 4 and up
+whose last dimension is a whole number of sticks (a multiple of 64 at fp16), can
+request a layout with the reserved dimension outermost by giving the dim order
+`[1, 0, 2, ...]`. The first rows are then one contiguous block of the buffer,
+and a partial transfer goes over in one DMA:
+
+```python
+from torch_spyre._C import SpyreTensorLayout
+
+masks = torch.rand(9, 512, 128, dtype=torch.float16)
+spec = {0: {"min": 8, "max": 256, "granularity": 1}}
+# The buffer at max, with host dim 0 placed outermost.
+layout = SpyreTensorLayout(
+    (256, 512, 128), (512 * 128, 128, 1), torch.float16, [1, 0, 2]
+)
+d = masks.to("spyre", device_layout=layout, dynamic=spec)  # [256, 2, 512, 64]
+```
+
+In a measurement of 9 of 256 rows, this took about 1.8 ms each way, against
+about 15 ms with the derived layout.
+
+- A rank-2 tensor cannot be given this layout: no dim order places dimension 0
+  outside the stick-count dimension.
+- With a rank of 4 or more and a last dimension that is not a whole number of
+  sticks, the transfer is still slow, because the remainder stick adds a second
+  set of ranges that the runtime does not merge.
+- The source tensor must be contiguous, because the layout is built from
+  contiguous strides. Call `.contiguous()` on a strided source before `.to()`.
+  A `copy_` from a strided source into a tensor that already has this layout
+  works.
+- Only tensors transferred with this layout benefit. A compiled output over a
+  declared dimension gets its layout from the compiler, and reading it back at
+  fewer than `max` rows is still slow
+  ([#6026](https://github.com/torch-spyre/torch-spyre/issues/6026)).
+
 #### Restrictions
 
 - `dynamic=` applies only to an eager, CPU to `"spyre"` call of `to()`. Make the
@@ -528,7 +573,8 @@ contract as the call without `device_layout=`.
   given with it, as a layout for the tensor at `max` (see "Declaring with an
   explicit device layout"). `dtype=` is honoured (the conversion happens on the
   host before the transfer); a non-default `memory_format` is rejected.
-  `non_blocking=True` is accepted, but the transfer is always synchronous.
+  `non_blocking=True` returns before the transfer completes (see "Non-blocking
+  host-to-device copies" in the runtime docs).
 - Only dimension 0, the outermost dimension, can be reserved, and only one
   dimension per tensor. Negative dimensions are accepted if they resolve to
   dimension 0 (`-2` on a 2-D tensor). Reserving any other dimension raises an
@@ -559,6 +605,13 @@ contract as the call without `device_layout=`.
 - A declared dimension reaches a compiled graph only as a `for_each_tile` loop
   over it. An op whose own iteration space depends on the declared dimension
   outside any loop is refused at compile time, see the next section.
+- Eager ops (`x.clone()`, `x + 1`, `x.copy_(...)`, ...) work on a declared tensor
+  but do not use the declaration: each one runs a fixed-size kernel, compiled
+  once for every distinct size, and returns a regular tensor of the current
+  size. The dimension is dynamic only inside a `torch.compile` function that you
+  write yourself (see the next section). Carrying the declaration over to the
+  result is tracked in
+  [#6490](https://github.com/torch-spyre/torch-spyre/issues/6490).
 
 #### Compiled graphs over a declared dimension
 
@@ -642,6 +695,64 @@ error is raised. Keeping every index below the current size is the caller's
 contract. Only one declared dimension per pool is supported, since a tensor
 declares only dimension 0 today (see the reservation rules above).
 
+#### A trip count read on the device: `active_count`
+
+Some loops run fewer trips than their static count, and only the device knows
+how many: the experts a batch picked in a mixture-of-experts layer, or how many
+tiles of tokens one expert received. `for_each_tile(..., active_count=cnt)`
+makes the loop read its trip count from the tensor `cnt` on the device, right
+before the loop, so the host never waits for the value:
+
+```
+def fn(x, routing):
+    cnt = routing_count(routing)      # [1, 32] float32, written on the device
+
+    def body(_carry, tiles):
+        (tile,) = tiles
+        return None, tile + 1.0
+
+    _carry, out = for_each_tile(
+        body, (x,), dims=(0,), tile_size=G, out_dim=0, active_count=cnt
+    )
+    return out
+```
+
+- The loop runs the first `cnt[0, 0]` tiles, at least one and at most its
+  static trip count; a larger value runs every tile, a value below one runs one.
+- The loop is still written for its static trip count, which is what runs on
+  CPU and in eager mode. Trips past the count must therefore be harmless: read a
+  pad row and write to a row nobody reads.
+- In a nested loop the count may move with the outer loops: each outer trip can
+  read its own row, as in `for_each_tile(outer, (x, cnt), dims=(0, Slice(0, 1)),
+  ...)` with an inner loop passed `active_count=` the outer tile of `cnt`.
+
+The count must be:
+
+- a float32 tensor on the same device as the operands, and not one of the
+  operands the loop tiles;
+- one 128-byte stick per row (32 float32 values, the count in the first), in
+  standard element order and the default device layout for its shape;
+- written by a Spyre op in the same compiled kernel as the loop. A count passed
+  in straight from the host is not supported yet; compute it with one device op,
+  for example `active_count=cnt.abs()`.
+
+The loop must have a static trip count (it may not walk a dimension declared
+with `dynamic=`) and `reverse=False`, and it may not hold a collective such as
+`all_reduce`: under tensor parallelism each rank reads its own count, so the
+ranks could run different numbers of trips around it. Reduce once before or
+after the loop instead. Each of these is refused at compile time with an error
+naming the count.
+
+The count's value is only read at run time, so it is not checked: keeping it a
+whole number is the producer's job. A fractional value rounds up, so 2.5 runs
+three trips.
+
+Runnable examples, run by hand on a card (pytest does not run them), are in
+[tests/dynamic_shapes/dynamic_data_dependent_loop_count](https://github.com/torch-spyre/torch-spyre/blob/main/tests/dynamic_shapes/dynamic_data_dependent_loop_count/):
+`decode_small.py` and `decode_real_size.py` (one loop over the experts a batch
+picked), `prefill_small.py` and `prefill_real_size.py` (an expert loop with an
+inner loop over each expert's own tile count).
+
 #### Data Semantics
 
 - **Round trip:** `.to("cpu")` (or `.cpu()`) copies only the tensor's current
@@ -657,11 +768,23 @@ declares only dimension 0 today (see the reservation rules above).
 #### Views and In-place Reshapes
 
 The reservation describes a specific dimension of a specific tensor, so it does
-not follow a reshaped view. `detach()` of the full tensor keeps it. Other views
-(`t()`, `view()`, slices) are ordinary Spyre tensors with no reservation. If a
-reserved tensor is reshaped in place (`t_()`, `squeeze_()`, `unsqueeze_()`,
-`as_strided_()`), its reservation is no longer valid: `resize_` raises an error
-instead of resizing the wrong axis.
+not follow a reshaped view. A tensor keeps it while its storage offset, sizes
+and strides still match the allocation. `detach()` of the full tensor does, and
+so does a `view()`, `alias()` or `as_strided()` that reproduces the tensor's own
+size and strides. A view that changes any of them (`t()`, a `view()` to another
+shape, a slice such as `x[1:]`) has no valid reservation: `get_reserved_dims`
+returns `None`. If a reserved tensor is reshaped in place (`t_()`, `squeeze_()`,
+`unsqueeze_()`, `as_strided_()`), or you call `resize_` on a view that changed
+the geometry (`x[1:].resize_(...)`, `x.view(280, 2048).resize_(...)`), its
+reservation is no longer valid: `resize_` raises an error instead of resizing
+the wrong axis.
+
+A view or `detach()` result is a new tensor object, so it does not carry the
+`torch._dynamo.mark_dynamic` that `to(dynamic=...)` placed on the original.
+Without that mark, the first compile treats the tensor as static, even though
+it keeps its reservation; the next distinct size recompiles with the dimension
+dynamic and picks up the declared range. Call `torch._dynamo.mark_dynamic` on
+it yourself to skip that first compile.
 
 To inspect a tensor's reservation, use `get_reserved_dims` (it returns `None`
 when there is no valid reservation):

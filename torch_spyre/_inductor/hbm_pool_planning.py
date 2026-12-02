@@ -362,9 +362,25 @@ def hbm_pool_planning(nodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]
     # whole allocation when any name on it is read outside its writer.
     alloc_id_reader_bundles: dict[int, set[str]] = {}
 
+    def _count_reads(node_list: list[BaseSchedulerNode]):
+        """The buffers counted loops read their trip count from (a LoopNode's
+        ``count_source``): the loop reads it, no node of its body does."""
+        for n in node_list:
+            if isinstance(n, FusedSchedulerNode):
+                loop_node = getattr(n, "loop_node", None)
+                source = getattr(loop_node, "count_source", None)
+                if source is not None:
+                    yield source.buffer
+                yield from _count_reads(n.get_nodes())
+
     for bundle in nodes:
         bundle_name = bundle.get_name()
         bundle_flat = list(_iter_all_nodes([bundle]))
+        for name in _count_reads([bundle]):
+            if name not in graph_inputs:
+                buffer_reader_bundles.setdefault(name, set()).add(bundle_name)
+                if (alloc_id := _alloc_id(name)) is not None:
+                    alloc_id_reader_bundles.setdefault(alloc_id, set()).add(bundle_name)
         bundle_non_kernel = [
             n for n in bundle_flat if not isinstance(n, _kernel_arg_types)
         ]
@@ -457,6 +473,23 @@ def hbm_pool_planning(nodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]
     def _alloc_sort_key(item: tuple[str, tuple[int, int]]) -> tuple[int, int, str]:
         name, (start, end) = item
         return (start, end, name)
+
+    # A cat/pad output buffer is an empty NopKernelSchedulerNode whose storage the
+    # copy kernels (MutationLayoutSHOULDREMOVE aliases) write into; they share the
+    # nop's layout.allocation dict. The nop itself is never a pool candidate, so map
+    # each nop by that dict's id: when the dict is pooled below, the nop's own
+    # standalone allocation becomes dead and is dropped. Nops are top-level nodes
+    # (never inside a bundle), so this scans all flat nodes once.
+    nop_names_by_alloc_id: dict[int, list[str]] = {}
+    for snode in all_flat_nodes:
+        if not isinstance(snode, NopKernelSchedulerNode):
+            continue
+        for out in snode.get_outputs():
+            nop_name = out.get_name()
+            aid = _alloc_id(nop_name)
+            if aid is None or aid in io_alloc_ids:
+                continue
+            nop_names_by_alloc_id.setdefault(aid, []).append(nop_name)
 
     for bundle in nodes:
         bundle_name = bundle.get_name()
@@ -603,6 +636,23 @@ def hbm_pool_planning(nodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]
                     # V.graph.removed_buffers before iterating, so adding the
                     # name here keeps it out of codegen entirely.
                     V.graph.removed_buffers.add(name)
+
+            # A nop sharing this (now pooled) allocation dict -- the output buffer
+            # of a cat/pad -- has its storage relocated into the pool by the write
+            # above, so its own wrapper allocation would be dead. removed_buffers
+            # (not should_allocate) drops both its AllocateLine and any
+            # FreeIfNotReusedLine at wrapper plan time. This is safe here: kernel
+            # load()/store() already ran in prepare_spyre_kernels, and pooled
+            # layouts never reach KernelArgs.input/output.
+            for nop_name in nop_names_by_alloc_id.get(id(layout.allocation), ()):
+                V.graph.removed_buffers.add(nop_name)
+                logger.debug(
+                    "hbm_pool_planning: bundle=%s  nop %s shares pooled allocation "
+                    "of %s -- dropping its standalone allocation",
+                    bundle_name,
+                    nop_name,
+                    rep_name,
+                )
 
         peak = allocator.get_peak_usage()
         pool_extent = allocator.get_pool_end()

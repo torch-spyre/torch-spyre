@@ -98,7 +98,7 @@ def _ops(feats_list, monkeypatch, loop_infos=None):
     monkeypatch.setattr(cmp, "ComputedBuffer", OpFeatures)
     for f, li in zip(feats_list, loop_infos or [None] * len(feats_list)):
         if li is not None:
-            f.loop_info = li
+            f.loop_member = li
     return feats_list
 
 
@@ -169,7 +169,7 @@ def test_loop_ids_are_recorded_for_labelling(monkeypatch):
     group = cmp.build_report(ops).groups[0]
     assert group.loop_group_ids == [(0,)]
     assert group.has_loop
-    assert group.loop_trip == 1  # loop_trip comes from OpFeatures, not loop_info
+    assert group.loop_trip == 1  # loop_trip comes from OpFeatures, not loop_member
 
 
 def test_a_malformed_loop_id_does_not_raise(monkeypatch):
@@ -206,6 +206,43 @@ def test_kernel_is_priced_once_not_per_op(monkeypatch):
     assert report.groups[0].predicted_us == pytest.approx(bundle_us, rel=1e-9)
     # The fixture must actually distinguish the two, or this guards nothing.
     assert parts_us > bundle_us * 1.1
+
+
+def test_per_op_hbm_bytes_sum_to_the_fused_totals():
+    """The de-dup decomposition the kernel sidecar splits a bundle's bytes with.
+
+    A shared external input is charged ONCE for the bundle, so it has to land on
+    exactly one op; the fixture shares ``arg0``, which is what makes it possible to
+    get this wrong in either direction.
+    """
+    from torch_spyre._inductor.cost_model import (
+        _fused_hbm_bytes,
+        _fused_hbm_bytes_per_op,
+    )
+
+    feats = [_feats("a", extra_reads=3), _feats("b"), _feats("c", write_mb=5)]
+    per_op = _fused_hbm_bytes_per_op(feats)
+
+    assert len(per_op) == len(feats)
+    assert (sum(r for r, _ in per_op), sum(w for _, w in per_op)) == _fused_hbm_bytes(
+        feats
+    )
+    # Charged once, not once per reader: the naive per-op sum is strictly larger.
+    assert sum(_fused_hbm_bytes([f])[0] for f in feats) > sum(r for r, _ in per_op)
+
+
+def test_priced_ops_carry_the_buffer_a_kernel_joins_on(monkeypatch):
+    """Without OpCost.buffer a kernel cannot be matched to the ops it holds."""
+    feats = [_feats("a"), _feats("b")]
+    for i, f in enumerate(feats):
+        f.get_name = lambda i=i: f"buf{i}"
+    report = cmp.build_report(_ops(feats, monkeypatch))
+    group = report.groups[0]
+
+    assert [o.buffer for o in group.ops] == ["buf0", "buf1"]
+    for key in ("hbm_read_bytes", "hbm_write_bytes", "macs"):
+        assert sum(getattr(o, key) for o in group.ops) == getattr(group, key)
+    assert max(o.cores for o in group.ops) == group.cores
 
 
 def test_attribution_sums_to_the_kernel_total(monkeypatch):
@@ -670,7 +707,8 @@ def test_a_broken_attribution_keeps_the_price(monkeypatch):
 def test_ops_that_run_different_numbers_of_times_are_grouped_apart(monkeypatch):
     """A coarse_tile_fill sits OUTSIDE the loop and runs once beside ops that do not.
 
-    coarse_tiling_loops.md: the fill op is inserted "outside the loop, no loop_info".
+    The fill writes the identity once, before the loop, and is in no loop
+    (``_insert_fill`` in ``wsr/loop_tiling_lowering.py``).
     A kernel therefore has no single iteration count, so the count is stated per loop
     rather than in one column beside every op in the kernel.
     """
