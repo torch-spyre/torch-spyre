@@ -554,7 +554,7 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         own read's index, resolved by name and index. The input is passed twice
         because one tile read twice in a body is a separate gap (#6479).
         """
-        from torch_spyre._inductor import insert_restickify as restickify
+        from torch_spyre._inductor import pass_utils
 
         X = cached_xavier((M, K))
         ref = dl16_round(X.float()) @ dl16_round(X.float()).T
@@ -579,7 +579,7 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         with (
             torch._inductor.config.patch(force_disable_caches=True),
             patch.object(
-                restickify, "_moved_loop_term", wraps=restickify._moved_loop_term
+                pass_utils, "moved_loop_term", wraps=pass_utils.moved_loop_term
             ) as moved_loop_term,
         ):
             compiled = torch.compile(self_split_k, backend="inductor", fullgraph=True)
@@ -1771,7 +1771,7 @@ class TestForEachTileGraphShapesE2E(_DynamoResetTestCase):
         to build a full, untiled relayout copy of `table` inside the loop
         body -- a copy whose per-core span (403 MB) only clears the 256 MB
         hardware limit if the work-division planner is free to split its row
-        dim across cores. Before the fix, _transfer_loop_info left the
+        dim across cores. Before the fix, place_copy_in_consumer_loops left the
         embedding consumer's own loop_tiled_dims on that copy's deep-copied
         LoopMember, which coarse_tile_local_dim_split_domains misread as
         "the copy's row dim is loop-tiled" and pinned its core split to 1,
@@ -1793,7 +1793,7 @@ class TestForEachTileGraphShapesE2E(_DynamoResetTestCase):
         shared ``_check`` helper: ``_check``'s ``ops=`` check looks for a
         literal ``op='ReStickifyOpHBM'`` in the generated SDSC source, which
         is how restickify shows up for the *other* tests in this class (a
-        per-trip relayout handled by ``_transfer_loop_info``'s first
+        per-trip relayout handled by ``place_copy_in_consumer_loops``'s first
         branch). The copy this test exercises is the *loop-invariant*
         full-table case handled by that function's ``elif hasattr(op,
         "loop_member")`` branch -- the one the fix touches -- which SDSC
