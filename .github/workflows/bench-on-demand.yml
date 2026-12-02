@@ -386,6 +386,57 @@ jobs:
           clickhouse-db-v2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV))
             }}
 
+      # What the cost model predicted for each kernel the suite compiled, beside what the suite measured. Folded and
+      # ingested separately from the perf report: these are model outputs, so they are a benchmarks-dir kind
+      # (record_type kernel_cost), and both steps are advisory -- a cost-model problem must not fail a perf run.
+      #
+      # Cadence, not every run: a prediction is keyed by a content hash of the kernel and readers take the NEWEST row
+      # per key, so a row written from a PR-comment request would become the stored prediction the Perf Lab shows for
+      # every build sharing that kernel -- unmerged code silently answering for main. Only the scheduled cells
+      # (BENCH_PURPOSE nightly/weekly, set by the Jenkins bench preset) write the catalog; an on-demand run still
+      # produces the sidecars for whoever asked, it just does not record them.
+      - name: Fold the per-kernel cost sidecars
+        id: kernel_cost
+        if: ${{ steps.collect.outputs.ready == 'true' && contains(fromJSON('["nightly","weekly"]'), env.BENCH_PURPOSE) }}
+        continue-on-error: true
+        run: |
+          make bench-kernel-cost BENCH_INGEST=0 \
+            BENCH_KERNEL_COST_PY="${GITHUB_WORKSPACE}/.bench-venv/bin/python"
+          if [ -f "${BENCH_RESULTS_DIR}/kernel-cost/kernel_cost.json" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::no per-kernel cost records (the suite compiled none, or BENCH_KERNEL_COST=0)"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ingest the per-kernel cost model into ClickHouse (${{ env.BENCH_CLICKHOUSE_ENV }})
+        if: ${{ steps.kernel_cost.outputs.ready == 'true' }}
+        continue-on-error: true
+        uses: ./.github/actions/ingest-xml-to-clickhouse
+        with:
+          benchmarks-dir: ${{ env.BENCH_RESULTS_DIR }}/kernel-cost
+          workflow: bench-on-demand
+          branch: ${{ inputs.pr_number != '' && format('pr-{0}', inputs.pr_number) || inputs.ref || github.ref_name }}
+          sha: ${{ inputs.ref || github.sha }}
+          run-id: ${{ inputs.run_id || steps.collect.outputs.run_id }}
+          gha-run-id: ${{ github.run_id }}
+          component: torch-spyre
+          trigger-type: ${{ inputs.test_type || 'perf' }}
+          platform: x86_64
+          artifact-id: ${{ needs.artifact_identity.outputs.record }}
+          torch-spyre-dir: ${{ github.workspace }}
+          clickhouse-v2-host: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
+            || secrets.CLICKHOUSE_HOST_DEV)) }}
+          clickhouse-v2-port: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
+            && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
+            && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
+          clickhouse-v2-user: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV))
+            }}
+          clickhouse-v2-pass: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV))
+            }}
+          clickhouse-db-v2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV))
+            }}
+
       # The verdict only SELECTs: it takes the read-only login when VERDICT_RO_SET, else the ingest connection.
       - name: Verdict
         id: verdict
