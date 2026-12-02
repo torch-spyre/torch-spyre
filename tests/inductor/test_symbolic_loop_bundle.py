@@ -62,7 +62,7 @@ def _sdsc_json(sdsc_idx: int = 0) -> dict:
     return {
         f"{sdsc_idx}_fused_test": {
             "numCoresUsed_": 1,
-            "dscs_": [{"op": {"dimToSymbolMapping_": {}, "scheduleTree_": []}}],
+            "dscs_": [{"op": {"scheduleTree_": []}}],
         }
     }
 
@@ -301,7 +301,6 @@ class TestEveryPassScalesANestedLevelTheSameWay(_BundleHarness):
                 "dscs_": [
                     {
                         "op": {
-                            "dimToSymbolMapping_": {},
                             "scheduleTree_": [
                                 {
                                     "component_": "hbm",
