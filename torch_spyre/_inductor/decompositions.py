@@ -3264,12 +3264,26 @@ def spyre_cumsum(
 
     if dtype in _CUMSUM_MATMUL_DTYPES:
         # matmul sums along the last dim, so the scan dim goes there and comes
-        # back. Both swaps do nothing when it is already last.
+        # back. Both swaps do nothing when it is already last. The contraction
+        # is padded to whole sticks with explicit zeros on both operands: the
+        # activation's padding lanes are otherwise uninitialised, and a mask
+        # cannot cover them when the other input stick dim is unaligned too.
+        eps = get_elem_in_stick(dtype)
+        k = -(-n // eps) * eps
         upper = torch.triu(torch.ones(n, n, dtype=dtype, device=x.device))
         operand = torch.ops.aten.clone.default(
             x.to(dtype).transpose(dim, -1), memory_format=torch.contiguous_format
         )
-        return torch.ops.aten.matmul(operand, upper).transpose(dim, -1)
+        # A 1-D operand's only dim is the stick, and a pad needs an outer dim to
+        # offset into, so it is padded as a (1, n) row.
+        rank1 = operand.dim() == 1
+        if rank1:
+            operand = operand.unsqueeze(0)
+        if k != n:
+            operand = torch.ops.aten.constant_pad_nd(operand, [0, k - n], 0)
+            upper = torch.ops.aten.constant_pad_nd(upper, [0, 0, 0, k - n], 0)
+        result = torch.ops.aten.matmul(operand, upper)
+        return (result.squeeze(0) if rank1 else result).transpose(dim, -1)
 
     # Shifting only works off the innermost dim. A 1-D input has no other dim,
     # so it gets one.
