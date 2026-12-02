@@ -163,11 +163,20 @@ class InputTensorSpec(BaseModel):
                 raise ValueError(
                     f"randperm requires low < high, got low={self.init_args.low} high={self.init_args.high}"
                 )
-            numel = math.prod(self.shape)
-            if numel > self.init_args.high - self.init_args.low:
+            if self.stride is not None:
+                needed = (
+                    self.storage_offset
+                    + sum((s - 1) * st for s, st in zip(self.shape, self.stride))
+                    + 1
+                    if self.shape
+                    else 1
+                )
+            else:
+                needed = self.storage_offset + math.prod(self.shape)
+            available = self.init_args.high - self.init_args.low
+            if needed > available:
                 raise ValueError(
-                    f"randperm requires numel <= high - low: {numel} > "
-                    f"{self.init_args.high} - {self.init_args.low}"
+                    f"randperm requires needed elements ({needed}) <= high - low ({available})"
                 )
         if self.init == "cumsum_offsets" and self.init_args.total is None:
             raise ValueError("init_args.total is required when init: cumsum_offsets")
@@ -414,7 +423,7 @@ class InputTensorSpec(BaseModel):
         elif init == "ones":
             return torch.ones(shape, dtype=dtype)
 
-        # Use make_tensor for random tensors (rand, randn, randint, randperm)
+        # Use make_tensor for random tensors (rand, randn, randint)
         # make_tensor signature: make_tensor(*shape, dtype, device, low, high, requires_grad, noncontiguous, exclude_zero, memory_format)
         with torch.random.fork_rng(devices=[]):
             if seed is not None:
@@ -432,13 +441,7 @@ class InputTensorSpec(BaseModel):
                     *shape, dtype=dtype, device="cpu", low=ia.low, high=ia.high
                 )
             elif init == "randperm":
-                assert ia.high is not None
-                n = math.prod(shape)
-                t = (
-                    (torch.randperm(int(ia.high) - int(ia.low))[:n] + int(ia.low))
-                    .to(dtype)
-                    .reshape(shape)
-                )
+                t = self._randperm_values(ia, math.prod(shape), dtype).reshape(shape)
             else:
                 raise ValueError(f"Unknown init strategy: {init!r}")
 
@@ -475,13 +478,7 @@ class InputTensorSpec(BaseModel):
                         )
                     )
                 elif init == "randperm":
-                    assert ia.high is not None
-                    backing.copy_(
-                        (
-                            torch.randperm(int(ia.high) - int(ia.low))[:needed]
-                            + int(ia.low)
-                        ).to(dtype)
-                    )
+                    backing.copy_(self._randperm_values(ia, needed, dtype))
             t = torch.as_strided(backing, shape, stride, offset)  # view created after
 
         return t
@@ -513,13 +510,7 @@ class InputTensorSpec(BaseModel):
             elif init == "randint":
                 t = torch.randint(ia.low, ia.high, shape, dtype=dtype)
             elif init == "randperm":
-                assert ia.high is not None
-                n = math.prod(shape)
-                t = (
-                    (torch.randperm(int(ia.high) - int(ia.low))[:n] + int(ia.low))
-                    .to(dtype)
-                    .reshape(shape)
-                )
+                t = self._randperm_values(ia, math.prod(shape), dtype).reshape(shape)
             elif init == "cumsum_offsets":
                 assert ia.total is not None  # enforced by validate_cross_fields
                 total = ia.total
@@ -556,15 +547,17 @@ class InputTensorSpec(BaseModel):
                 elif init == "randint":
                     backing.copy_(torch.randint(ia.low, ia.high, [needed], dtype=dtype))
                 elif init == "randperm":
-                    assert ia.high is not None
-                    backing.copy_(
-                        (
-                            torch.randperm(int(ia.high) - int(ia.low))[:needed]
-                            + int(ia.low)
-                        ).to(dtype)
-                    )
+                    backing.copy_(self._randperm_values(ia, needed, dtype))
 
         return t
+
+    @staticmethod
+    def _randperm_values(ia: InputInitArgs, n: int, dtype: torch.dtype) -> torch.Tensor:
+        """Distinct integer values in [low, high) of length n."""
+        assert ia.high is not None
+        low = int(ia.low)
+        high = int(ia.high)
+        return (torch.randperm(high - low)[:n] + low).to(dtype)
 
     def _load_from_file(self) -> torch.Tensor:
         """Load a tensor from disk (.pt, .npy, .safetensors)."""
