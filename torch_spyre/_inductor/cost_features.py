@@ -32,6 +32,7 @@ from .cost_model import (
     max,
 )
 from .loop_facts import enclosing_loops, is_looped
+from .loop_queries import LoopProgram
 from .logging_utils import get_logger, warn_once
 from .pass_utils import (
     _build_indirect_store_subs,
@@ -257,21 +258,27 @@ def _input_traffic(name: str):
     return None, None, None, None
 
 
-def _loop_features(op):
-    """(loop_trip, tiles_reduction_dim, tiles_output_dim) from the op's enclosing
-    loops (``loop_facts.enclosing_loops``). ``loop_trip`` = product of the levels'
-    trip counts (1 if not tiled). tiles_reduction_dim = some level's
-    ``tiled_reduction_dims`` is non-empty (reduction-dim tiling); tiles_output_dim =
-    some level's ``tiled_dims`` is non-empty (output / pointwise-dim tiling). NOTE the
-    fill/combine ops are in the same loops but tile NEITHER (both empty), so their
-    accumulators stay fixed (factor L); a genuinely tiled op's args advance (factor
-    1)."""
+def _loop_features(op, program: LoopProgram | None):
+    """(loop_trip, tiles_reduction_dim, tiles_output_dim) for one op.
+
+    ``loop_trip`` is ``program.executions_estimate(op)``, the product of the trip
+    counts of the loops the op is placed in, member or not. Without a program it is
+    the product over the op's membership levels (``loop_facts.enclosing_loops``), and
+    1 if not tiled. The tiling flags always come from membership:
+    tiles_reduction_dim = some level's ``tiled_reduction_dims`` is non-empty
+    (reduction-dim tiling); tiles_output_dim = some level's ``tiled_dims`` is
+    non-empty (output / pointwise-dim tiling). NOTE the fill/combine ops are in the
+    same loops but tile NEITHER (both empty), so their accumulators stay fixed
+    (factor L); a genuinely tiled op's args advance (factor 1)."""
     levels = enclosing_loops(op)
+    if program is not None:
+        trip = program.executions_estimate(op)
+    else:
+        trip = 1
+        for level in levels:
+            trip *= trip_count_estimate(level.trip_count)
     if not levels:
-        return 1, False, False
-    trip = 1
-    for level in levels:
-        trip *= trip_count_estimate(level.trip_count)
+        return max(1, trip), False, False
     return (
         max(1, trip),
         any(bool(level.tiled_reduction_dims) for level in levels),
@@ -1367,6 +1374,7 @@ def extract_op_features(
     op,
     work_slices=None,
     *,
+    program: LoopProgram | None = None,
     is_lx: Optional[Mapping[str, bool]] = None,
     sym_tiling: Optional[Mapping] = None,
     candidate_work_slices: Optional[Sequence[Mapping[sympy.Symbol, int]]] = None,
@@ -1384,7 +1392,10 @@ def extract_op_features(
     ``sym_tiling`` is a candidate coarse tiling of the (untiled) op during LX
     planning: loop variable -> trip count, concrete or the solver's symbols, as
     ``work_slices`` is for the core split (see :func:`_candidate_tiling`).
-    Otherwise the op's committed loops (``enclosing_loops``) supply the tiling. The op's
+    Otherwise the op's committed loops supply the tiling flags (membership,
+    ``enclosing_loops``) and ``program``, when given, the trip count
+    (``LoopProgram.executions_estimate``); the caller builds it from the operations
+    tree. The op's
     sizes are then the whole loop's, not one tile's, so each LX arg is cut to
     its per-tile size, as a committed tiling allocates it; an HBM arg keeps
     its full extent either way.
@@ -1410,7 +1421,7 @@ def extract_op_features(
             _candidate_tiling(op, sym_tiling)
         )
     else:
-        loop_trip, tiles_red_dim, tiles_out_dim = _loop_features(op)
+        loop_trip, tiles_red_dim, tiles_out_dim = _loop_features(op, program)
         _levels = _tiled_symbols_per_level(op)
     # An arg ADVANCES (factor 1, walks the full tensor once across tiles) when this op
     # tiles a dim the arg traverses: an OUTPUT (pointwise) dim -> all args advance; a
@@ -1765,13 +1776,18 @@ def extract_op_features(
     return features
 
 
-def extract_features(operations: list) -> list:
-    """Build OpFeatures for every ComputedBuffer op in the graph."""
+def extract_features(operations: list, program: LoopProgram | None = None) -> list:
+    """Build OpFeatures for every ComputedBuffer op in the graph.
+
+    ``program`` supplies the loop trips; when ``None`` it is built from
+    ``operations``, which must then be the operations tree."""
+    if program is None:
+        program = LoopProgram(operations, input_names=())
     feats = []
     for op in operations:
         if isinstance(op, ComputedBuffer):
             try:
-                feats.append(extract_op_features(op))
+                feats.append(extract_op_features(op, program=program))
             except Exception:  # noqa: BLE001 - skip ops we can't model
                 continue
     return feats

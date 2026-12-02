@@ -361,7 +361,7 @@ class TestCoarseTileLoopTripCount(TestCase):
         with mock.patch(
             "torch_spyre._inductor.pass_utils.concretize_expr", return_value=32
         ):
-            self.assertEqual(_loop_features(op)[0], 32)
+            self.assertEqual(_loop_features(op, None)[0], 32)
 
 
 class TestTripCountEstimate(TestCase):

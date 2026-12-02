@@ -767,3 +767,28 @@ class SymbolicTileCountCostTest(TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------------------
+# The loop trip comes from the program model
+# ---------------------------------------------------------------------------
+
+
+def test_loop_trip_counts_a_non_member_in_a_built_body():
+    from test_loop_queries import _Op, _node
+
+    from torch_spyre._inductor.cost_features import _loop_features
+    from torch_spyre._inductor.loop_queries import LoopProgram
+
+    op = _Op("clone")  # no loop_member: the membership answer is 1
+    outer = _node("n1", [_node("n0", [op], trip=4)], trip=2)
+    assert _loop_features(op, LoopProgram([outer]))[0] == 8
+
+
+def test_loop_trip_without_a_program_keeps_a_pending_op_s_levels():
+    from test_loop_queries import _Op
+
+    from torch_spyre._inductor.cost_features import _loop_features
+
+    op = _Op("p", gid=(0, 1), counts=[2, 4])
+    assert _loop_features(op, None)[0] == 8

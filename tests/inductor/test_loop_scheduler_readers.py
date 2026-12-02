@@ -280,7 +280,7 @@ class TestCostReaders(_Graph):
         flat, nested = self._nested()
         seen = []
 
-        def extract(op):
+        def extract(op, program=None):
             seen.append(op.get_name())
             return mock.MagicMock(name=op.get_name())
 
@@ -311,7 +311,9 @@ class TestCostReaders(_Graph):
         with (
             mock.patch.object(dcm, "cost_dump_enabled", lambda: True),
             mock.patch.object(
-                dcm, "extract_features", lambda ops: got.append(list(ops)) or []
+                dcm,
+                "extract_features",
+                lambda ops, program=None: got.append(list(ops)) or [],
             ),
             mock.patch("torch_spyre._inductor.dump_common.emit", lambda text: None),
         ):
@@ -319,6 +321,23 @@ class TestCostReaders(_Graph):
             dcm.dump_cost_model(nested)
         self.assertEqual(got[1], got[0])
         self.assertEqual([op.get_name() for op in got[1]], ["a", "b", "c", "d"])
+
+    def test_dump_cost_model_builds_the_program_from_the_tree(self):
+        _flat, nested = self._nested()
+        member = next(op for op in all_ops(nested) if op.get_name() == "b")
+        trips = []
+        with (
+            mock.patch.object(dcm, "cost_dump_enabled", lambda: True),
+            mock.patch.object(
+                dcm,
+                "extract_features",
+                lambda ops, program=None: trips.append(program.executions(member))
+                or [],
+            ),
+            mock.patch("torch_spyre._inductor.dump_common.emit", lambda text: None),
+        ):
+            dcm.dump_cost_model(nested)
+        self.assertEqual(trips, [4])
 
 
 # ---------------------------------------------------------------------------
