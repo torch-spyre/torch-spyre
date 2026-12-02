@@ -301,7 +301,25 @@ A bench run sets the variable for you: `run_kernel_case.py` points it at
 `<suite dir>/kernel_cost/`, beside the perf report, so the sidecars travel with
 the run's artifacts (`BENCH_KERNEL_COST=0` turns that off). `make
 bench-kernel-cost` then folds them into one results file and, with
-`BENCH_INGEST=1`, records it in spyre_v2:
+`BENCH_INGEST=1`, records it in spyre_v2.
+
+In CI this is two advisory steps, so a cost-model problem never fails a perf
+run, and only the **scheduled** cells write the catalog:
+
+- `bench-on-demand` folds and ingests when `BENCH_PURPOSE` is `nightly` or
+  `weekly` — the purpose the Jenkins bench preset passes. A PR-comment request
+  (`on-demand`) still produces the sidecars for whoever asked, but records
+  nothing: readers take the newest row per key, so a prediction written from
+  unmerged code would otherwise answer for every build sharing that kernel.
+- `_test_matrix`'s perf job does the same on the bench mirror path
+  (`bench_mode: side-by-side` or `replace`). That job is weekly-only by policy
+  and never runs on a pull request; with `bench_mode` off it still writes the
+  sidecars, it just does not record them.
+
+Point `BENCH_KERNEL_COST_PY` at the interpreter that has
+`spyre-clickhouse-ingest` when it is not the ambient `python3`.
+
+Locally, both steps for a run of your own:
 
 ```bash
 make bench-run bench-kernel-cost BENCH_INGEST=1 BENCH_SUBJECT_ID=<artifact uuid>
@@ -314,7 +332,7 @@ key is a content hash, one row describes that kernel in every run that compiled
 it; no trend or verdict view counts these rows, since a prediction is not a
 measurement.
 
-To do it by hand from any directory of sidecars:
+Or from any directory of sidecars, without the bench engine:
 
 ```bash
 python -m spyre_clickhouse_ingest.kernel_cost <dir> --out /tmp/kc

@@ -40,6 +40,9 @@ BENCH_PLAN_FILE ?= $(BENCH_RESULTS_DIR)/plan/plan.json
 # the results file it folds those sidecars into.
 BENCH_KERNEL_COST_DIR ?= $(BENCH_RESULTS_DIR)/suite/kernel_cost
 BENCH_KERNEL_COST_OUT ?= $(BENCH_RESULTS_DIR)/kernel-cost
+# The interpreter that has spyre-clickhouse-ingest. CI installs it in its own venv, so a job points
+# this at that python rather than relying on what `python3` happens to resolve to.
+BENCH_KERNEL_COST_PY ?= python3
 BENCH_STUB ?= python3 $(BENCH_DIR)/tools/bench_stub.py
 CASE ?=
 
@@ -95,11 +98,11 @@ bench-kernel-cost: ## Fold the suite's per-kernel cost sidecars into one results
 		echo "bench: no $(BENCH_KERNEL_COST_DIR): the suite ran with BENCH_KERNEL_COST=0, or compiled no kernel" >&2; \
 		exit 0; \
 	fi; \
-	python3 -c 'import spyre_clickhouse_ingest' 2>/dev/null || { \
-		echo "bench: 'kernel-cost' skipped: spyre-clickhouse-ingest is not installed. Install it: uv pip install ./extensions/clickhouse-ingest" >&2; \
+	$(BENCH_KERNEL_COST_PY) -c 'import spyre_clickhouse_ingest' 2>/dev/null || { \
+		echo "bench: 'kernel-cost' skipped: $(BENCH_KERNEL_COST_PY) has no spyre-clickhouse-ingest. Install it: uv pip install ./extensions/clickhouse-ingest, or set BENCH_KERNEL_COST_PY" >&2; \
 		test -n '$(_bench_soft)' || exit 2; exit 0; \
 	}; \
-	python3 -m spyre_clickhouse_ingest.kernel_cost '$(BENCH_KERNEL_COST_DIR)' --out '$(BENCH_KERNEL_COST_OUT)' --force || exit $$?; \
+	$(BENCH_KERNEL_COST_PY) -m spyre_clickhouse_ingest.kernel_cost '$(BENCH_KERNEL_COST_DIR)' --out '$(BENCH_KERNEL_COST_OUT)' --force || exit $$?; \
 	if [ '$(BENCH_INGEST)' != '1' ]; then \
 		echo "bench: wrote $(BENCH_KERNEL_COST_OUT) (BENCH_INGEST=1 to record it in spyre_v2)"; \
 		exit 0; \
@@ -108,7 +111,7 @@ bench-kernel-cost: ## Fold the suite's per-kernel cost sidecars into one results
 		echo "bench-kernel-cost: recording needs BENCH_SUBJECT_ID (the subject artifact)" >&2; \
 		exit 2; \
 	fi; \
-	python3 -m spyre_clickhouse_ingest results --kind benchmarks --benchmarks-dir '$(BENCH_KERNEL_COST_OUT)' \
+	$(BENCH_KERNEL_COST_PY) -m spyre_clickhouse_ingest results --kind benchmarks --benchmarks-dir '$(BENCH_KERNEL_COST_OUT)' \
 		--component torch-spyre --artifact-id '$(BENCH_SUBJECT_ID)' --arch '$(or $(BENCH_ARCH),$(shell uname -m))' \
 		--trigger-type perf
 
