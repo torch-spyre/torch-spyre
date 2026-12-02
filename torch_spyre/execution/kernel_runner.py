@@ -62,7 +62,7 @@ def _symbolic_arg(sk: SymbolKind, arg_offset: int) -> SymbolicArg:
             dim_index=sk.dim_index,
             granularity=sk.granularity,
             max_value=sk.max_value,
-            outermost_kept_loop=sk.outermost_kept_loop,
+            outermost_loop=sk.outermost_loop,
         )
     return SymbolicArg(
         kind=SymbolicArgKind.kAddress, tensor_id=sk.arg_index + arg_offset

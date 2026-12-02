@@ -508,7 +508,7 @@ class SymbolicArg:
     num_shards: int
     granularity: int
     max_value: int
-    outermost_kept_loop: bool
+    outermost_loop: bool
     def __init__(
         self,
         kind: SymbolicArgKind,
@@ -518,7 +518,7 @@ class SymbolicArg:
         num_shards: int = -1,
         granularity: int = -1,
         max_value: int = -1,
-        outermost_kept_loop: bool = False,
+        outermost_loop: bool = False,
     ) -> None: ...
     def __repr__(self) -> str: ...
 

@@ -260,9 +260,10 @@ bool JobPlanStepHostCompute::loopCorrectionPrefix(const LaunchContext& ctx,
   //
   // A loop the backend keeps around the dimension's loops would put its own
   // trips outermost in this correction, and the first n copies would then be
-  // the wrong ones. The metadata does not carry the loop levels, so the
-  // compiler marks the argument instead (outermost_kept_loop), and an argument
-  // without the mark stays whole.
+  // the wrong ones. The metadata does not carry the loop levels, and which
+  // loops the backend keeps is its own choice, so the compiler marks the
+  // argument only when no loop at all encloses the dimension's loops
+  // (outermost_loop), and an argument without the mark stays whole.
   int dimensions = 0;
   size_t slot = 0;
   int64_t count = 0;
@@ -274,7 +275,7 @@ bool JobPlanStepHostCompute::loopCorrectionPrefix(const LaunchContext& ctx,
     }
     ++dimensions;
     slot = i;
-    if (!arg.outermost_kept_loop) {
+    if (!arg.outermost_loop) {
       return false;
     }
     if (arg.granularity <= 0 || arg.max_value <= 0 || arg.tensor_id < 0 ||
@@ -310,13 +311,13 @@ bool JobPlanStepHostCompute::loopCorrectionPrefix(const LaunchContext& ctx,
   // One stick-aligned copy per candidate iteration behind the table, whose
   // own alignment was checked at construction. Any other layout stays whole.
   //
-  // The bytes past copy n stay as the previous launch left them. The device
-  // reads a fixed window from each copy's start, and the entries past a
-  // copy's own flits go to dummy addresses by construction, so the stale
-  // bytes never reach the program. That is backend-internal: an explicit
-  // marker on the Hcm (slot count and bytes per slot) would replace this
-  // inference, and is the follow-up asked of the DeepTools team (DeepTools
-  // issue 5016).
+  // The bytes past copy n stay as an earlier launch left them, or as the
+  // region was before the kernel's first launch. The device reads a fixed
+  // window from each copy's start, and the entries past a copy's own flits go
+  // to dummy addresses by construction, so those bytes never reach the
+  // program. That is backend-internal: an explicit marker on the Hcm (slot
+  // count and bytes per slot) would replace this inference. The backend-side
+  // follow-up on this correction's launch cost is DeepTools issue 5016.
   const size_t copies = static_cast<size_t>(max_count);
   if (copies_bytes_ % copies != 0) {
     return false;
@@ -329,7 +330,7 @@ bool JobPlanStepHostCompute::loopCorrectionPrefix(const LaunchContext& ctx,
   return true;
 }
 
-void JobPlanStepHostCompute::uploadPrefix(const SpyreStream& stream,
+bool JobPlanStepHostCompute::uploadPrefix(const SpyreStream& stream,
                                           const flex::HostComputeBuffer& buffer,
                                           size_t bytes) const {
   // The gate admits a one-chunk destination only (the constructor), so this
@@ -347,7 +348,18 @@ void JobPlanStepHostCompute::uploadPrefix(const SpyreStream& stream,
               " bytes)");
   auto* allocator =
       static_cast<SpyrePinnedAllocator*>(GetSpyrePinnedAllocator());
-  c10::DataPtr staging = allocator->allocate(bytes);
+  // A backend with no pinned staging cache (the mock device), or a cache that
+  // cannot give a buffer now, keeps the whole upload, as the tensor copy path
+  // falls back to its unstaged path in the same case.
+  c10::DataPtr staging;
+  try {
+    staging = allocator->allocate(bytes);
+  }
+  catch (const std::exception& error) {
+    TORCH_WARN_ONCE("Spyre correction upload: no pinned staging buffer (",
+                    error.what(), "); uploading the whole correction instead.");
+    return false;
+  }
   std::memcpy(staging.get(), buffer.data(), bytes);
   PinnedAllocation pinned = allocator->retain(staging.get());
   TORCH_CHECK(pinned, "the pinned staging buffer is not registered");
@@ -355,9 +367,8 @@ void JobPlanStepHostCompute::uploadPrefix(const SpyreStream& stream,
   // flex sizes a DMA from the address it is given, so the destination is a
   // prefix-sized view of the region. As in the tensor copy path, the
   // allocation state rides along as the host lifetime so the bytes outlive
-  // the transfer, and nothing else keeps a reference to the staging buffer,
-  // or the cache sees two owners at release. The address rides with it
-  // because flex keeps a pointer to it, not a copy.
+  // the transfer. The address rides with it, so it stays valid for as long
+  // as the transfer may refer to it.
   const auto& region = device_address_.chunks()[0];
   struct Lifetime {
     std::shared_ptr<PinnedAllocationState> owner;
@@ -367,11 +378,12 @@ void JobPlanStepHostCompute::uploadPrefix(const SpyreStream& stream,
       Lifetime{pinned.owner, flex::CompositeAddress(flex::Chunk(
                                  region.addr, bytes, region.domain_id))});
   auto* dma_params = flex::createDmaParamsWithPinnedBuffer(
-      pinned.buffer, pinned.offset, pinned.capacity, bytes,
+      pinned.buffer, pinned.offset, /*host_capacity=*/bytes, bytes,
       /*to_device=*/true, &lifetime->address,
       /*dci=*/nullptr, /*use_compute_pipeline=*/false,
       /*pipeline_barrier=*/pipeline_barrier_, /*skip_hazard=*/false,
       std::static_pointer_cast<void>(lifetime));
+  // The transfer and its lifetime hold the staging buffer from here on.
   pinned = PinnedAllocation{};
   try {
     stream.launchH2D(dma_params);
@@ -381,6 +393,7 @@ void JobPlanStepHostCompute::uploadPrefix(const SpyreStream& stream,
     throw;
   }
   flex::destroyDmaParams(dma_params);
+  return true;
 }
 
 void JobPlanStepHostCompute::construct(LaunchContext& ctx,
@@ -433,11 +446,17 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
   CorrectionUploadCounters& counters = correction_upload_counters();
   counters.launches++;
   counters.bytes_full += host_buffer->size();
-  // A launch at the maximum runs every copy, so it takes the whole path below
-  // and keeps the correction batching where the stream offers it.
+  // A launch at the maximum runs every copy, so it takes the whole path
+  // below. So does a correction the stream batches with its compute launch:
+  // the cut was measured against a separate upload only, and a batched
+  // correction keeps the path it has.
   size_t upload_bytes = host_buffer->size();
-  const bool cut = symbolic && loopCorrectionPrefix(ctx, &upload_bytes) &&
-                   upload_bytes < host_buffer->size();
+  bool cut = symbolic && !ctx.batch_program_corrections &&
+             loopCorrectionPrefix(ctx, &upload_bytes) &&
+             upload_bytes < host_buffer->size();
+  if (cut) {
+    cut = uploadPrefix(stream, *host_buffer, upload_bytes);
+  }
   if (!cut) {
     upload_bytes = host_buffer->size();
   }
@@ -447,7 +466,6 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
                         << " bytes";
   if (cut) {
     counters.prefixed++;
-    uploadPrefix(stream, *host_buffer, upload_bytes);
     return;
   }
 

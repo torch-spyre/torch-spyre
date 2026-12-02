@@ -278,12 +278,12 @@ struct SymbolicArg {
   // not checked.
   int64_t granularity = -1;
   int64_t max_value = -1;
-  // kDimension only: set by the compiler when no loop the backend keeps
-  // encloses the loops over this dimension (_outermost_kept_loop_dims in
-  // codegen/bundle.py), so their correction holds its copies outermost by this
-  // dimension's trip and a launch may upload only the copies it runs. False,
-  // the default and every hand-built payload, uploads the correction whole.
-  bool outermost_kept_loop = false;
+  // kDimension only: set by the compiler when no other loop encloses the
+  // loops over this dimension (_outermost_loop_dims in codegen/bundle.py), so
+  // their correction holds its copies outermost by this dimension's trip and
+  // a launch may upload only the copies it runs. False, the default and every
+  // hand-built payload, uploads the correction whole.
+  bool outermost_loop = false;
 };
 
 /**
@@ -652,15 +652,16 @@ class JobPlanStepHostCompute final : public JobPlanStep {
   /**
    * @brief The bytes of this correction the device reads at this launch.
    *
-   * A kernel with one symbolic loop level carries, in the loop's own
-   * correction step, the address table followed by one copy of the body's
-   * flits per candidate iteration, max_value / granularity copies. The device
-   * reads copy k at iteration k, so a launch running n iterations needs the
-   * table and the first n copies only. Returns true when this step is that
-   * loop correction (the compiler marked the dimension as enclosed by no loop
-   * the backend keeps, its definitions read the loop dimension input, and its
-   * blob divides into stick-aligned copies) and sets *bytes to that prefix.
-   * Returns false, leaving *bytes alone, for every other correction.
+   * A loop over a declared dimension carries, in its own correction step, the
+   * address table followed by one copy of the body's flits per candidate
+   * iteration, max_value / granularity copies (each copy holding every trip
+   * of the loops nested inside it). The device reads copy k at iteration k,
+   * so a launch running n iterations needs the table and the first n copies
+   * only. Returns true when this step is such a loop correction (the compiler
+   * marked the dimension's loops as enclosed by no other loop, its
+   * definitions read the loop dimension input, and its blob divides into
+   * stick-aligned copies) and sets *bytes to that prefix. Returns false,
+   * leaving *bytes alone, for every other correction.
    */
   bool loopCorrectionPrefix(const LaunchContext& ctx, size_t* bytes) const;
 
@@ -668,9 +669,11 @@ class JobPlanStepHostCompute final : public JobPlanStep {
    * @brief Upload the first @p bytes of @p buffer to the correction region
    * through a buffer from the pinned staging cache, so the DMA reads
    * pre-mapped memory instead of going through flex's shadow copy of a raw
-   * host pointer.
+   * host pointer. Returns false, having uploaded nothing, when no pinned
+   * staging buffer can be had, and the caller then uploads the whole
+   * correction.
    */
-  void uploadPrefix(const SpyreStream& stream,
+  bool uploadPrefix(const SpyreStream& stream,
                     const flex::HostComputeBuffer& buffer, size_t bytes) const;
 
   size_t correction_size_;  ///< byte count of the correction blob
