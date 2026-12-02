@@ -69,14 +69,20 @@ _ATOL_BF16 = 2e-2
 _ATOL_F32 = 1e-5
 _RTOL = 1e-2
 
-# A float16 or bfloat16 sum. The device rounds its running sum after every add, where
-# the CPU accumulates wide and rounds once, so a sum lands further from the CPU's than
-# a pointwise result does, and where it lands follows the core division, which
-# regroups the adds. With the core division of 54 sum cases held to each of its
-# candidates in turn, the largest tolerance one needed was 0.124 for float16 and 0.166
-# for bfloat16.
-_ATOL_SUM_F16 = 0.2
-_ATOL_SUM_BF16 = 0.25
+# A float16 or bfloat16 sum. The device adds in DL16 (nine fraction bits) for both
+# dtypes and rounds its running sum after every add, where the CPU accumulates wide and
+# rounds once. A float16 input is also rounded on its way into DL16; a bfloat16 input
+# converts exactly. So a sum lands further from the CPU's than a pointwise result does,
+# and where it lands follows the grouping of the adds: the core division regroups them,
+# and eager and compiled mode can group them differently.
+#
+# Sized for the sums in this file (up to 2048 values; the rows of 1032 need the most),
+# at about 1.5 times the largest tolerance a case needed. Over 20 random inputs for
+# each of 400 sum cases that was 0.22 for float16 and 0.24 for bfloat16. With the core
+# division of 54 cases held to each of its candidates in turn, on the fixed inputs, it
+# was 0.124 and 0.166.
+_ATOL_SUM_F16 = 0.35
+_ATOL_SUM_BF16 = 0.35
 
 
 def _get_tolerances(dtype, sums=False):
