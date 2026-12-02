@@ -111,6 +111,7 @@ from .pass_utils import (
     output_is_indirectly_mutated,
     op_read_writes,
     sparse_stl_from_host,
+    sparse_stl_from_sizes_strides,
     sparse_target_for_unservable_read,
 )
 from .optimize_restickify import AllSameNode, AnyInNode, FixedInOutNode
@@ -367,16 +368,13 @@ def _make_sparse_output_stl(
     (issue #3916).  It costs ``stick_size`` times the memory of a dense layout,
     so it is offered only after every real dim has failed.
 
-    The dim order follows ``sparse_stl_from_host`` in pass_utils.py: dims sorted
-    by decreasing host stride, with the former stick dim outermost so the
-    padding the sparse sticks imply sits at the end of the buffer.
+    The layout itself is built by ``sparse_stl_from_sizes_strides`` in
+    pass_utils.py, shared with ``sparse_stl_from_host``, which owns the
+    dim_order convention.
 
     Returns None when the access cannot be coordinatized on the layout at all.
     """
-    outer_first = sorted(range(len(c_size)), key=lambda d: -int(c_stride[d]))
-    if len(outer_first) > 2:
-        outer_first = [outer_first[0], outer_first[-1]] + outer_first[1:-1]
-    stl = SpyreTensorLayout(c_size, c_stride, dtype, outer_first + [-1])
+    stl = sparse_stl_from_sizes_strides(c_size, c_stride, dtype)
     coords = try_device_coordinates(stl, output_dep, None)
     if coords is None:
         return None
@@ -393,16 +391,19 @@ def _candidate_output_stls(
     skip_stick_expr: sympy.Expr,
     dtype,
     *,
-    allow_sparse_stick: bool = True,
+    allow_sparse_stick: bool = False,
 ) -> list[SpyreTensorLayout]:
     """Enumerate candidate output STLs by trying each dim as the stick.
 
-    Skip the dim that already produces an unsupported stick.  A tensor with no
-    usable real dim (a 1-D target, say) falls back to a synthetic size-1 stick
-    dim: one element per stick, offset-free at any access offset (see
-    ``_make_sparse_output_stl`` and issue #3916).  ``allow_sparse_stick=False``
-    withholds that fallback, for a mutation target whose storage the caller
-    owns and sized for the original layout (see ``_find_alt_target_stl``).
+    Skip the dim that already produces an unsupported stick.  Only real dims
+    are offered by default.  ``allow_sparse_stick=True`` additionally offers a
+    synthetic size-1 stick dim -- one element per stick, offset-free at any
+    access offset (see ``_make_sparse_output_stl`` and issue #3916) -- as a
+    last resort for a tensor with no usable real dim (a 1-D target, say).
+    It costs ``stick_size`` times the memory, so only ``_find_alt_target_stl``
+    opts in, for an internal mutation target whose buffer the compiler
+    allocates in the alt layout; a graph input's storage is caller-owned and
+    sized for the original layout, so it must not take one.
     """
     skip_dim = _pick_stick_dim(skip_stick_expr, out_coords)
 
@@ -3391,7 +3392,9 @@ def _find_alt_target_stl(
     so a degenerate ``stick=0`` candidate cannot displace a real dim; a target
     with no usable real dim at all (a 1-D ``torch.cat`` buffer, say) takes the
     synthetic size-1 stick of ``_make_sparse_output_stl`` instead (issue #3916).
-    Falls back to the first offset-free candidate.
+    This is the only caller that opts into that fallback
+    (``allow_sparse_stick`` below).  Falls back to the first offset-free
+    candidate.
 
     The synthetic size-1 stick needs ``stick_size`` times the target's dense
     memory, so it is offered only for an internal target: the compiler

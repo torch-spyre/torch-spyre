@@ -1968,7 +1968,6 @@ class TestCatCPUTraced:
 class TestCatUnaligned:
     """1D–6D inputs with unaligned innermost dimension."""
 
-    @expects_raise
     @pytest.mark.parametrize("consumer", CONSUMERS)
     def test_cat_1d_unaligned_halves(self, execution_mode, dtype, consumer):
         """[33] + [33] → cat(dim=0) → [66]. Output inner 66; 66%64=2. Both consumers."""
