@@ -769,6 +769,23 @@ TO_DTYPE_OP_PARAMS_SETS = {
 }
 
 
+# After type conversion elements are staggered on device, in DCI path they are restored
+# to STANDARD format except for these cases.  fp16/bf16 -> fp32: a 16-bit stick dim
+# of at most 32 elements is converted to a single fp32 stick, so half of each stick
+# pair has nowhere to go and the EA DCI rejects it instead of reading back wrong
+# data. Wider dims are padded to whole stick pairs (#5048).
+_WHOLE_STICK_PAIRS = "requires whole stick pairs"
+_WHOLE_STICK_PAIRS_SHAPES = ("4x16", "4x32")
+TO_DTYPE_OP_WHOLE_STICK_PAIRS_REJECTED = {
+    f"{src}_to_float32_{shape}"
+    for src in ("float16", "bfloat16")
+    for shape in _WHOLE_STICK_PAIRS_SHAPES
+}
+
+TO_DTYPE_OP_EXPECT_RAISE = {
+    **dict.fromkeys(TO_DTYPE_OP_WHOLE_STICK_PAIRS_REJECTED, _WHOLE_STICK_PAIRS),
+}
+
 TO_DTYPE_OP_ROUND_TRIP_PARAMS_SETS = {
     f"{_dtype_name(src)}_to_{_dtype_name(dst)}_{shapes2key((shape,))}": (
         cached_randn(shape, dtype=src),
@@ -1073,11 +1090,6 @@ def _floordiv_inplace(x, y):
     x = x.clone()
     x //= y
     return x
-
-
-# The element-arrangement shuffle still refuses a staggered stick dim of one
-# fp32 stick per core (#6685); the host copy reads such a value back.
-_WHOLE_STICK_PAIRS = "requires whole stick pairs"
 
 
 def _attention_fn(q, k, v, scale=True):
@@ -8655,10 +8667,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         },
         ("test_where_self", "test_where_eager"): {
             "ops_dict": {"where": torch.where},
-            "expect_raise": {
-                # The shuffle rejects a (4, 32) row: one 32-element fp32 stick per core.
-                "int32_2d": _WHOLE_STICK_PAIRS,
-            },
             "param_sets": {
                 "fp16_2d": (
                     cached_randn((10, 10), dtype=torch.float16) > 1,
@@ -8726,12 +8734,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         },
         ("test_where_scalarself", "test_where_eager"): {
             "ops_dict": {"where": torch.where},
-            # int64 values are promoted to fp32, so a host bool mask is converted
-            # to a staggered fp32 here as well. Pending de-staggering support
-            # (#5495).
-            "expect_fail": {
-                "int64_1x24": "host bool mask with fp32/int values is refused as mixed EA, pending #5495",
-            },
             "param_sets": {
                 "fp16_2d": (
                     cached_randn((10, 10), dtype=torch.float16) > 1,
@@ -8809,12 +8811,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "masked_fill": lambda x, mask, value: x.masked_fill(mask, value),
                 "masked_fill_": lambda x, mask, value: x.masked_fill_(mask, value),
             },
-            # The shuffle rejects rows of one 32-element fp32 stick per core:
-            # (2, 8, 32) fp32 and (4, 32) int32.
-            "expect_raise": {
-                "fp32_3d": _WHOLE_STICK_PAIRS,
-                "int32_2d": _WHOLE_STICK_PAIRS,
-            },
             "param_sets": {
                 "fp16_2d_zero": (
                     cached_randn((4, 64), dtype=torch.float16) > 0,
@@ -8872,6 +8868,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         },
         ("test_to_dtype", "test_to_dtype_cpu"): {
             "param_sets": TO_DTYPE_OP_PARAMS_SETS,
+            "expect_raise": TO_DTYPE_OP_EXPECT_RAISE,
         },
         ("test_round_trip_to_dtype", "test_round_trip_to_dtype_cpu"): {
             "ops_dict": {"add": torch.add},
@@ -9092,21 +9089,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         },
         ("test_round_trip_to_dtype_copy", "test_round_trip_to_dtype_copy_cpu"): {
             "param_sets": TO_DTYPE_OP_ROUND_TRIP_PARAMS_SETS,
-            # TODO(#6685): positive once the shuffle that writes the float32 step
-            # pads a stick dim of one fp32 stick to a whole pair.
-            "expect_raise": {
-                f"{src}_to_float32_{shape}": _WHOLE_STICK_PAIRS
-                for src in ("float16", "bfloat16")
-                for shape in ("4x16", "4x32")
-            },
-            # The EA shuffle that writes the upcast into d writes one float32 stick
-            # past d's 3 sticks, so the result is right or wrong depending on what
-            # lies behind d's buffer (#6693). A strict xfail would turn that into
-            # a flaky failure, so these are non-strict.
-            "expect_fail_unstable": {
-                f"{dtype}_to_float32_68": "the EA shuffle writes past d, #6693"
-                for dtype in ("float16", "bfloat16")
-            },
         },
         (
             "test_round_trip_to_dtype_implicit",

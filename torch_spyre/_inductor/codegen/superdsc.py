@@ -101,10 +101,6 @@ class SDSCArgs:
     element_arrangement: ElementArrangement = dataclasses.field(
         default_factory=lambda: ElementArrangement.STANDARD
     )
-    # Elements in the tensor's stick dim as laid out on the device (padded to
-    # whole sticks, and to whole stick pairs for DL16_TO_FP32), summed over all
-    # cores. None when the stick dim is not part of dim_order.
-    stick_device_size: int | None = None
     # Sharded storage: each core addresses its own chunk (see sharded_hbm.py).
     non_unified_shard_bytes: int = 0
     # SDSC-dim symbol of the shard dim (already mapped to the dim label),
@@ -1695,7 +1691,6 @@ def _create_sdsc_tensors(
             d for d in dim_order if d not in reduced_dims
         ] + reduced_dims
 
-        stick_device_size = None
         # The K axis of a QFP8WT 2D stick is device coordinate -2.
         qfp8wt_k_sym = None
         if is_qfp8wt_2d_stick and len(arg.device_coordinates) >= 2:
@@ -1795,8 +1790,6 @@ def _create_sdsc_tensors(
                     stick_size = arg.device_dtype.elems_per_stick()
                     dev_dim_size *= stick_size
                     it_dim_size = ((it_dim_size - 1) // stick_size + 1) * stick_size
-            if dim == stick_dim:
-                stick_device_size = dev_dim_size
 
             if has_indirect_access:
                 max_dim_sizes[dim] = compute_indirect_max_dim_sizes(
@@ -2064,7 +2057,6 @@ def _create_sdsc_tensors(
             related_value_tensor_idx=related_val_idx,
             device_tile_advance_expr=arg.device_tile_advance_expr,
             element_arrangement=arg.element_arrangement,
-            stick_device_size=stick_device_size,
             non_unified_shard_bytes=arg.non_unified_shard_bytes,
             non_unified_shard_dim=(
                 # Map the planner's raw pinned symbol to the emitted dim
@@ -2319,37 +2311,6 @@ def _extend_restickify_to_padded(
         _round_up_to_stick(
             sdsc_iteration_space, stick_sym, stick_size, "_extend_restickify_to_padded"
         )
-
-
-def extend_shuffle_to_padded(
-    op_spec: OpSpec,
-    sdsc_iteration_space: dict,
-    symbol_mapping: dict,
-) -> None:
-    """Extend sdsc_iteration_space[stick_sym] to the largest stick extent of any arg.
-
-    A staggered operand (DL16_TO_FP32) is padded to whole stick pairs, e.g. 4
-    fp32 sticks for 68 elements, while the stick-aligned iteration space only
-    covers 3. The staggered element order is only defined over whole pairs, so a
-    shuffle must iterate the full padded extent of its widest operand.
-    """
-    for arg in op_spec.args:
-        _, stick_sym = _get_device_dim_order(arg, symbol_mapping)
-        if stick_sym is None or stick_sym not in sdsc_iteration_space:
-            continue
-        extent = math.prod(
-            size
-            for size, coord in zip(arg.device_size, arg.device_coordinates)
-            if stick_sym in coord.subs(symbol_mapping).free_symbols
-        )
-        if extent > sdsc_iteration_space[stick_sym]:
-            logger.debug(
-                "extend_shuffle_to_padded: extending %s %d -> %d",
-                stick_sym,
-                sdsc_iteration_space[stick_sym],
-                extent,
-            )
-            sdsc_iteration_space[stick_sym] = extent
 
 
 def _inject_implicit_conv_kernel_dims(
@@ -2830,8 +2791,6 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
         )
     elif is_restickify:
         _extend_restickify_to_padded(op_spec, sdsc_iteration_space, symbol_mapping)
-    elif is_ea_shuffle:
-        extend_shuffle_to_padded(op_spec, sdsc_iteration_space, symbol_mapping)
 
     injected_dims = {"mb_sym": mb_sym} if mb_sym else {}
     if reinstated_unit_spatial:
