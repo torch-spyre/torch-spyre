@@ -475,6 +475,20 @@ class TestCommitReplacesIncompleteEntry(unittest.TestCase):
                 os.path.exists(os.path.join(get_cache_root_dir(), "failed"))
             )
 
+    def test_rename_oserror_falls_back_to_tmp_dir(self):
+        with fresh_cache():
+            key = "f" + "d" * 63
+            tmp_dir = allocate_compile_dir(key)
+            _populate_entry(tmp_dir)
+            with unittest.mock.patch(
+                "os.rename", side_effect=OSError(13, "Permission denied")
+            ):
+                res = commit_compile_dir(tmp_dir, key)
+                self.assertEqual(res, tmp_dir)
+                self.assertFalse(
+                    os.path.exists(os.path.join(get_cache_root_dir(), "failed"))
+                )
+
 
 class TestMergeKernelNames(unittest.TestCase):
     """Unit tests of _merge_kernel_names, the race-loser name rescue."""

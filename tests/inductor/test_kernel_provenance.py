@@ -715,9 +715,6 @@ class TestKernelProvenancePropagation:
         ]
         assert len(provenance_warnings) == 1
 
-        # warning.assert_called_once()
-        # assert "continuing without kernel provenance" in warning.call_args.args[0]
-
     def test_async_compile_aggregates_provenance_failures(self):
         specs = [_op(_handle(9), op_info={"future_value": object()})]
         runner = object()
@@ -763,8 +760,6 @@ class TestKernelProvenancePropagation:
             compiler.wait({})
 
         base_wait.assert_called_once_with({})
-        # assert warning.call_count == 2
-        # assert warning.call_args_list[0].kwargs["exc_info"] is True
         # Two provenance failures (one per sdsc call) + one aggregation summary.
         provenance_warnings = [
             c for c in warning.call_args_list if "provenance" in c.args[0]

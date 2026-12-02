@@ -1047,7 +1047,10 @@ def commit_compile_dir(tmp_dir: str, cache_key: str) -> str:
             os.rename(tmp_dir, cached_dir)  # Atomic on POSIX (same filesystem)
             logger.info("Saved compiled kernel to cache: %s", cached_dir)
             return cached_dir
-        except OSError:
+        except OSError as e:
+            if not os.path.isdir(cached_dir):
+                logger.warning("Could not rename %s to %s: %s", tmp_dir, cached_dir, e)
+                break
             reason = _incomplete_reason(cached_dir)
             if reason is None:
                 _merge_kernel_names(tmp_dir, cached_dir)
@@ -1064,8 +1067,10 @@ def commit_compile_dir(tmp_dir: str, cache_key: str) -> str:
             )
             _quarantine_incomplete_dir(cached_dir)
 
-    # Both attempts lost to something that was not a complete entry. tmp_dir is
-    # complete and lives in the cache root, so load from it rather than fail.
+    # If the rename could not complete (e.g. persistent filesystem race,
+    # read-only cache, or cross-device move), fall back to loading from tmp_dir
+    # in place rather than failing compilation. The leftover .tmp. directory is
+    # ignored by get_cache_stats() and removed by clear_cache().
     logger.warning(
         "Could not commit %s to the kernel cache; using it in place.", tmp_dir
     )
