@@ -3378,7 +3378,7 @@ def _find_alt_target_stl(
     output_dep: MemoryDep,
     in_arg: PropArg | None = None,
     *,
-    allow_sparse_stick: bool = True,
+    allow_sparse_stick: bool = False,
 ) -> SpyreTensorLayout | None:
     """Alt SpyreTensorLayout with an offset-free stick expression for a mutation
     target, or None if the current layout already works; raises Unsupported if no
@@ -3391,17 +3391,17 @@ def _find_alt_target_stl(
     only generated when no other dim yields one (see _candidate_output_stls),
     so a degenerate ``stick=0`` candidate cannot displace a real dim; a target
     with no usable real dim at all (a 1-D ``torch.cat`` buffer, say) takes the
-    synthetic size-1 stick of ``_make_sparse_output_stl`` instead (issue #3916).
-    This is the only caller that opts into that fallback
-    (``allow_sparse_stick`` below).  Falls back to the first offset-free
-    candidate.
+    synthetic size-1 stick of ``_make_sparse_output_stl`` instead (issue #3916)
+    -- but only when the caller opts in with ``allow_sparse_stick=True``.
+    Falls back to the first offset-free candidate.
 
     The synthetic size-1 stick needs ``stick_size`` times the target's dense
     memory, so it is offered only for an internal target: the compiler
     allocates that buffer itself, in the alt layout.  A graph input keeps its
     caller-owned storage, and the copy-back that restores it would write past
-    the allocation, so ``allow_sparse_stick=False`` leaves those targets with
-    today's Unsupported.
+    the allocation.  The default is therefore False, so a caller that leaves
+    the argument out cannot give a graph input a sparse layout;
+    ``_scan_mutation_layout_inputs`` passes ``not is_graph_input`` explicitly.
     """
     dtype_for_layout = _mutation_layout_dtype(target_layout, target_stl)
     stick_size = get_elem_in_stick(dtype_for_layout)

@@ -4941,6 +4941,29 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ),
             },
         },
+        (
+            "test_cat_int64_pad_offsets",
+            "test_cat_int64_pad_offsets_cpu",
+        ): {
+            # Regression test for #4754: the Gemma 4 MoE tile-metadata
+            # construction, cat([zeros(1), padded.cumsum(0)]) into a [129]
+            # int64 target.  The cumsum piece starts 1 element into a stick
+            # (the issue's write stick Mod(d0, 32) + 1; int64 is stored as
+            # IEEE_INT32, a 32-element stick), and the 1-D target has no
+            # alternative stick dim, so it takes the synthetic size-1 stick.
+            # counts is built inline to match the issue's repro (first 8
+            # experts get 8 rows, the rest 0) without mutating a shared cache.
+            "param_sets": {
+                "issue_repro": (
+                    torch.cat(
+                        [
+                            torch.full((8,), 8, dtype=torch.int64),
+                            torch.zeros(120, dtype=torch.int64),
+                        ]
+                    ),
+                ),
+            },
+        },
         # A cat piece that needs a restickify is written straight into a slice of
         # the cat buffer; the padding pass cannot pad such a write in place.
         # This is case 1 of #6163; the yolo26 Detect head, where three views of
@@ -13043,6 +13066,33 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             return torch.stack([c.sum(dim=-1) for c in torch.chunk(t[i], 4, dim=-1)])
 
         self.compare_with_cpu(fn, t, i, run_eager=False)
+
+    @pytest.mark.filterwarnings("ignore::torch_spyre.ops.fallbacks.FallbackWarning")
+    @pytest.mark.filterwarnings("ignore:Backend Spyre does not support int64")
+    def test_cat_int64_pad_offsets_cpu(self, counts):
+        """``cat([zeros(1), padded.cumsum(0)])`` tile-metadata offsets (#4754).
+
+        The Gemma 4 MoE pad-offset construction the issue reports: the cumsum
+        piece is written 1 element into a stick of the flat [129] target (write
+        stick ``Mod(d0, 32) + 1``), which has no alternative stick dim, so the
+        target takes the synthetic size-1 stick.  The values are integer
+        metadata offsets that index tiles, so the match must be exact.
+
+        Eager is skipped: ``aten::floor_divide`` has no eager Spyre kernel (the
+        compiled path falls back per-op instead).
+        """
+
+        def fn(counts):
+            tiles = (counts + 31) // 32
+            padded = tiles * 32
+            return torch.cat(
+                [
+                    torch.zeros(1, dtype=counts.dtype, device=counts.device),
+                    padded.cumsum(0),
+                ]
+            )
+
+        self.compare_with_cpu(fn, counts, run_eager=False, atol=0, rtol=0)
 
     def test_pad_cpu(self, x, pad):
         """Compiled torch.nn.functional.pad (constant zero) on Spyre matches CPU."""
