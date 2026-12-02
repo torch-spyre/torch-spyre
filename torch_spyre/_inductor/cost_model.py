@@ -21,6 +21,7 @@ Model (per fused bundle / single-op kernel):
 
     T       = compute + mem - overlap_gamma * min(compute, mem) + split
     compute = matmul_compute + reduction_elems / (cores * reduction_rate)
+              + pointwise_elems * pointwise_ns / cores
     mem     = HBM / (eff * s_lx)
 
     HBM = [ (R+W)/BW + alpha*min(R,W) ] + spill + write_extra
@@ -31,7 +32,9 @@ Model (per fused bundle / single-op kernel):
   (pointwise) coarse-tiling that shrinks each core's per-tile height; ``s_lx`` (<=1) further
   derates it when the per-core working set overflows LX (spilled traffic runs slower).
   ``compute`` includes matmul work (see below) and the element-throughput bound of a
-  dependent fused reduction pipeline. A genuine-reduction cross-core ring term,
+  dependent fused reduction pipeline, and the per-core work of the pointwise ops
+  measured to be compute-bound (``pointwise_core_ns_per_elem``: int32 mul and add,
+  float16 div). A genuine-reduction cross-core ring term,
   and a per-iteration coarse-tiling loop overhead (c_loop*L), once lived here but are dropped
   (the ring is <=~5ns sub-noise; c_loop had no current op to validate it). For a normal untiled
   non-matmul kernel eff = 1, s_lx = 1 and compute = 0, so this reduces to the bandwidth model.
@@ -404,6 +407,10 @@ class OpFeatures:
     # (cross-row reduction: reduced var read with coeff!=1). "" -> default
     # 150+turnaround.
     hbm_pattern: str = ""
+    # What a pointwise op computes, as "<inductor op>:<dtype>" ("mul:int32"), the
+    # key of ``CostParams.pointwise_core_ns_per_elem``. "" for a reduction, a
+    # matmul, a plain copy, or a body with more than one arithmetic op.
+    compute_op: str = ""
     # Proven DL16 transport: contiguous source bytes owned by one core,
     # and elements actually visited per invocation (not the backing allocation).
     # None means unavailable/unsupported geometry; legacy records keep the old BW.
@@ -698,6 +705,30 @@ class CostParams:
     # This is compute-side execution throughput, not another byte stream: applying
     # the LX spill/underfill derates to it would count the same bottleneck twice.
     fused_reduction_elems_per_core_ns: float = 1.5
+    # POINTWISE compute: ns one core takes per output element, by
+    # ``OpFeatures.compute_op``. The memory terms price a pointwise op as byte
+    # traffic alone, so an op whose intermediates stay in LX looked free on any
+    # number of cores, and the solver gave compute-bound ops 1 to 4 of them
+    # (issue #6330). Charged on the compute side, ``out_elems * ns / cores``, so
+    # it only ever raises a prediction, and only where it exceeds the memory time.
+    # Measured on the card: one op on [8, 131072], forced onto 1, 2, 4, 8, 16 and
+    # 32 cores, as twice the 1-core to 2-core time difference per element; [32,
+    # 131072] and [8, 32768] give the same values within 3 %. The time then
+    # follows ``ns / cores`` until the memory time takes over: at 32 cores for
+    # int32 mul, at 4 for int32 add and float16 div.
+    # Only ops that are compute-bound beyond 1 core are listed. The other float16
+    # ops measured (mul, add, exp, tanh, gelu, sigmoid, relu, rsqrt, log, maximum,
+    # sqrt) cost about 0.08 and are memory-bound from 2 cores up; float32 mul and
+    # exp about 0.17. They are deliberately left out: listing them would put a
+    # compute/memory ``min`` in every pointwise kernel's objective for a term
+    # that only binds on 1 core. An empty dict disables the term.
+    pointwise_core_ns_per_elem: dict = dataclasses.field(
+        default_factory=lambda: {
+            "mul:int32": 1.87,
+            "add:int32": 0.43,
+            "truediv:float16": 0.44,
+        }
+    )
     # LX relayout cost: serial descriptor cost plus a stride-limited walk.
     # relayout_ns = runs_per_core * (a + b*log2(split)) + span_per_core / K
     # runs_per_core = bytes/cores / run_bytes
@@ -2102,6 +2133,20 @@ def _fused_reduction_compute_ns(ops: list, p: CostParams) -> float | sympy.Expr:
     return costs[0] if len(costs) == 1 else max(*costs)
 
 
+def _pointwise_compute_ns(ops: list, p: CostParams) -> float | sympy.Expr:
+    """Compute time (ns) of the bundle's compute-bound pointwise ops: each one's
+    output elements at ``CostParams.pointwise_core_ns_per_elem`` over its cores.
+    The ops of a bundle run one after another, so their times add. ``cores`` may
+    be symbolic, as in :func:`_fused_reduction_compute_ns`."""
+    rates = p.pointwise_core_ns_per_elem
+    total: float | sympy.Expr = 0.0
+    for op in ops:
+        rate = rates.get(getattr(op, "compute_op", ""))
+        if rate:
+            total = total + op.out_elems * rate / op.cores
+    return total
+
+
 def _matmul_axes_for_split_cost(o) -> tuple | None:
     """Recover the ``(B,b),(M,m),(N,n),(K,k)`` axis pairs, the ``shared_weight`` flag,
     and the cores actually used -- everything ``work_division._matmul_execution_cost``
@@ -3034,6 +3079,7 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
         # while the co-optimizer's calibrated partial-overlap objective can still
         # see the cost of spilling otherwise-LX-resident intermediates to HBM.
         compute += _fused_reduction_compute_ns(ops, p)
+    compute += _pointwise_compute_ns(ops, p)
     # compute/HBM OVERLAP: the engine streams operands while the systolic array works,
     # so a kernel takes the LONGER of the two rather than their sum. For a non-matmul
     # bundle compute=0 -> t = mem_t (unchanged). The split re-read is charged AFTER the
