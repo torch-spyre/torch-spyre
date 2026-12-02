@@ -922,6 +922,45 @@ class TestGatherBoundaryNumericsAndAPIForms:
             rtol=0,
         )
 
+    def test_take_2d_source_1d_index(self, execution_mode):
+        """torch.take on 2-D source with 1-D index (#3732)."""
+        inp = (torch.arange(256, dtype=torch.float16) / 7.0 - 1.5).reshape(4, 64)
+        idx = torch.tensor([0, 64, 128, 255], dtype=torch.int64)
+        compare_mode(
+            execution_mode,
+            lambda x, i: torch.take(x, i),
+            inp,
+            idx,
+            atol=0,
+            rtol=0,
+        )
+
+    def test_take_3d_source_flat_index(self, execution_mode):
+        """torch.take on 3-D source with flat 1-D index (#3732)."""
+        x = cached_randn((2, 4, 32), differentiation="take_3d_01", dtype=torch.float16)
+        idx = torch.tensor([0, 31, 32, 64, 128, 255], dtype=torch.int64)
+        compare_mode(
+            execution_mode,
+            lambda x, i: torch.take(x, i),
+            x,
+            idx,
+            atol=0,
+            rtol=0,
+        )
+
+    def test_take_2d_source_2d_index(self, execution_mode):
+        """torch.take on 2-D source with 2-D index (#3732)."""
+        inp = (torch.arange(256, dtype=torch.float16) / 7.0 - 1.5).reshape(4, 64)
+        idx = torch.tensor([[0, 64], [128, 255]], dtype=torch.int64)
+        compare_mode(
+            execution_mode,
+            lambda x, i: torch.take(x, i),
+            inp,
+            idx,
+            atol=0,
+            rtol=0,
+        )
+
     def test_masked_select_float32(self, execution_mode):
         """masked_select on float32 tensor; gathers elements where alternating mask is True."""
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4371
