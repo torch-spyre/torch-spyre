@@ -330,7 +330,7 @@ class TestCoordinates(TestCase):
         indirect = sympy.Symbol("indirect", integer=True, nonnegative=True)
         tensors = [
             {
-                "elems_per_stick": 64,
+                "elems_per_stick": 32,
                 "size": [2, 32],
                 "coordinates": [
                     sympy.floor(entry / 32),
@@ -378,7 +378,7 @@ class TestCoordinates(TestCase):
         )
         tensors = [
             {
-                "elems_per_stick": 64,
+                "elems_per_stick": 32,
                 "size": [3, 32],
                 "coordinates": [
                     sympy.floor(entry / 32),
@@ -430,7 +430,7 @@ class TestCoordinates(TestCase):
         )
         tensors = [
             {
-                "elems_per_stick": 64,
+                "elems_per_stick": 32,
                 "size": [2, 32],
                 "coordinates": [
                     sympy.floor(entry / 32),
@@ -455,6 +455,69 @@ class TestCoordinates(TestCase):
         )
 
         self.assertTrue(all(size > 0 for tensor in aligned for size in tensor["size"]))
+        # The int32 tensor has one stick dim (eps 32), so its stick coordinate
+        # is the whole in-stick index.
+        self.assertEqual(aligned[0]["size"][-1], 32)
+        self.assertEqual(aligned[0]["coordinates"][-1].free_symbols, {entry})
+
+    def test_align_tensors_two_dim_stick_coordinates(self):
+        """A QFP8WT [.., 64, 2] stick keeps Mod(n, 64) and Mod(k, 2)."""
+        n, k = sympy.symbols("n k", integer=True, nonnegative=True)
+        _, aligned, _ = align_tensors(
+            {n: (256, 1), k: (16, 1)},
+            [
+                {
+                    "elems_per_stick": 128,
+                    "size": [4, 8, 64, 2],
+                    "coordinates": [
+                        sympy.floor(n / 64),
+                        sympy.floor(k / 2),
+                        sympy.Mod(n, 64),
+                        sympy.Mod(k, 2),
+                    ],
+                }
+            ],
+        )
+
+        self.assertEqual(aligned[0]["size"][-2:], [64, 2])
+        self.assertEqual(aligned[0]["coordinates"][-2:], [n % 64, k % 2])
+
+    def test_align_tensors_rejects_two_dim_stick_with_nonunit_den(self):
+        """A partial two-dim run [2, 32] at eps 64 has den 32; reject it."""
+        entry = sympy.Symbol("entry", integer=True, nonnegative=True)
+        with self.assertRaisesRegex(Unsupported, "den == 1"):
+            align_tensors(
+                {entry: (64, 1)},
+                [
+                    {
+                        "elems_per_stick": 64,
+                        "size": [2, 32],
+                        "coordinates": [
+                            sympy.floor(entry / 32),
+                            sympy.Mod(entry, 32),
+                        ],
+                    }
+                ],
+            )
+
+    def test_align_tensors_rejects_non_trailing_stick_run(self):
+        """[2, 1, 32] at eps 64 has stick dims [0, 2]; reject it."""
+        entry = sympy.Symbol("entry", integer=True, nonnegative=True)
+        with self.assertRaisesRegex(Unsupported, "trailing"):
+            align_tensors(
+                {entry: (64, 1)},
+                [
+                    {
+                        "elems_per_stick": 64,
+                        "size": [2, 1, 32],
+                        "coordinates": [
+                            sympy.floor(entry / 32),
+                            sympy.S.Zero,
+                            sympy.Mod(entry, 32),
+                        ],
+                    }
+                ],
+            )
 
     def test_align_tensors_accepts_partial_stick_endpoint(self):
         """A short final stick is legal because its endpoint is not a split."""
@@ -463,7 +526,7 @@ class TestCoordinates(TestCase):
             {entry: (7, 1)},
             [
                 {
-                    "elems_per_stick": 64,
+                    "elems_per_stick": 32,
                     "size": [1, 32],
                     "coordinates": [
                         sympy.floor(entry / 32),

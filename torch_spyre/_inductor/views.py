@@ -771,8 +771,10 @@ def stick_dims_from_size(device_size: Sequence, elems_per_stick: int) -> list[in
     uses the last dim.
 
     This only classifies dims. Checking that a layout's stick dims hold exactly
-    one stick is validation, done by ``pass_utils.stick_dims``. Partial and
-    mixed-radix sticks are valid inputs to alignment, so this helper accepts them.
+    one stick is validation, done by ``pass_utils.stick_dims``. This helper accepts
+    partial and mixed-radix sticks. ``align_tensors_pure`` accepts a multi-dim run
+    only when it is trailing and each dim is one term with ``den == 1`` (see
+    ``_check_multi_dim_stick_run``).
 
     NOTE: keep in sync with the stick-extent loop in ``get_device_size_in_bytes``
     (spyre_tensor_impl.cpp).
@@ -1175,6 +1177,46 @@ def _concrete_alignment_value(expr: sympy.Expr) -> int | float:
     return int(expr)
 
 
+def _check_multi_dim_stick_run(size: Sequence, run: list[int]) -> None:
+    """Reject a multi-dim stick run that alignment cannot express.
+
+    Alignment maps the last ``len(run)`` terms onto the run dims one to one, so
+    the run must be the trailing, contiguous device dims. A one-dim run is not
+    checked here.
+    """
+    n = len(run)
+    if n > 1 and run != list(range(len(size) - n, len(size))):
+        raise Unsupported(
+            f"stick dims {run} of {list(size)} are not the trailing device dims; "
+            "alignment supports a multi-dim stick only as a trailing run"
+        )
+
+
+def _check_multi_dim_stick_terms(
+    size: Sequence, run: list[int], terms: "list[Term]"
+) -> None:
+    """Check the stick-run terms are one per run dim, each with ``den == 1``.
+
+    The aligned coordinate of a run dim is ``var % dim_size + offset``, which
+    drops ``den``; it is only right for ``den == 1``.
+    """
+    n = len(run)
+    if n <= 1:
+        return
+    tail = terms[-n:]
+    for dim, term in zip(run, tail):
+        ok = term.dim_size == size[dim] and (
+            term.var is None or (term.den == 1 and term.num == 1)
+        )
+        if not ok:
+            raise Unsupported(
+                f"stick dim {dim} of {list(size)} normalizes to {term}; alignment "
+                "supports a multi-dim stick only when each dim is one term with "
+                "den == 1 (partial and mixed-radix multi-dim sticks are not "
+                "supported)"
+            )
+
+
 def align_tensors_pure(
     inputs: AlignmentInputs,
 ) -> tuple[
@@ -1226,6 +1268,7 @@ def align_tensors_pure(
         run = stick_dims_from_size(tensor["size"], tensor["elems_per_stick"]) or [
             len(tensor["size"]) - 1
         ]
+        _check_multi_dim_stick_run(tensor["size"], run)
         terms = normalize_coordinates(
             var_ranges,
             tensor["size"],
@@ -1235,6 +1278,7 @@ def align_tensors_pure(
             _concrete_alignment_value,
             stick_dims=run,
         )
+        _check_multi_dim_stick_terms(tensor["size"], run, terms)
         stick_dim.append(terms[-1].var)
         stick_size.append(terms[-1].dim_size)
         stick_counts.append(len(run))
@@ -1424,7 +1468,9 @@ def align_tensors_pure(
             # normalize_coordinates realizes any stride (num > 1) on a
             # non-stick dim as an explicit gap term, so nothing is left here.
             assert num == 1, f"unexpected stride {num} on non-stick term for {var}"
-        # add the stick run, outermost first; a standard stick is one term
+        # add the stick run, outermost first; a standard stick is one term. A
+        # multi-dim run was checked to have den == 1 per term, so ``var % dim_size``
+        # is the whole coordinate.
         for num, den, var, mod, dim_size, offset in [
             astuple(term) for term in terms[-n_stick:]
         ]:

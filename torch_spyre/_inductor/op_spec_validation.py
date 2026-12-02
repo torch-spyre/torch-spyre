@@ -650,6 +650,23 @@ def _arg_stick_syms(arg: TensorArg) -> set[sympy.Symbol]:
     return set().union(*(arg.device_coordinates[d].free_symbols for d in dims))
 
 
+def _stick_coords_str(op_spec: OpSpec) -> str:
+    """Stick coordinates of every arg, all stick dims of a multi-dim stick."""
+    parts = []
+    for arg in op_spec.args:
+        if not arg.device_coordinates:
+            continue
+        dims = stick_dims_from_size(
+            arg.device_size, arg.device_dtype.elems_per_stick()
+        ) or [len(arg.device_coordinates) - 1]
+        parts.append(
+            "[" + ", ".join(str(arg.device_coordinates[d]) for d in dims) + "]"
+            if len(dims) > 1
+            else str(arg.device_coordinates[dims[0]])
+        )
+    return ", ".join(parts)
+
+
 def _indirect_index_tensor_names(op_spec: OpSpec) -> set[str]:
     """Return names of index tensors referenced via IndirectAccess in any arg's coords.
 
@@ -723,11 +740,7 @@ def _check_stick_all_same(op_spec: OpSpec, stage: str) -> None:
             stick_vars.add(min(syms, key=str))
 
     if len(stick_vars) > max(_max_stick_dims(op_spec), 1):
-        coords_str = ", ".join(
-            str(arg.device_coordinates[-1])
-            for arg in op_spec.args
-            if arg.device_coordinates
-        )
+        coords_str = _stick_coords_str(op_spec)
         raise OpSpecValidationError(
             op_spec,
             "args have different stick loop variables",
@@ -745,11 +758,7 @@ def _check_stick_restickify(op_spec: OpSpec, stage: str) -> None:
             stick_vars.add(min(syms, key=str))
 
     if len(stick_vars) < 2:
-        coords_str = ", ".join(
-            str(arg.device_coordinates[-1])
-            for arg in op_spec.args
-            if arg.device_coordinates
-        )
+        coords_str = _stick_coords_str(op_spec)
         raise OpSpecValidationError(
             op_spec,
             "ReStickifyOpHBM input and output must have different stick loop variables",
