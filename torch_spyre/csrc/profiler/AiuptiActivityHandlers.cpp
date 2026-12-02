@@ -593,6 +593,26 @@ inline void addRuntimeCollIdMetadata(trace_activity_type& trace_activity,
   }
 }
 
+// A spyre-comms collective invocation span (aiuCommsColl* for _applyTensor or
+// barrier, not *Setup). Its correlation is the collective ID from
+// makeCollectiveId(), the value device records carry as collective_id, while
+// a device record's own correlation is its batch ID.
+inline bool isCollectiveInvocationCbid(uint32_t cbid) {
+  switch (cbid) {
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_ALLGATHER:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_ALLREDUCE:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_BARRIER:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_BROADCAST:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_GATHER:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_GATHERV:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_REDUCE:
+    case AIUPTI_RUNTIME_TRACE_CBID_COLL_REDUCE_SCATTER:
+      return true;
+    default:
+      return false;
+  }
+}
+
 void AiuptiActivityProfilerSession::handleRuntimeActivity(
     const AIUpti_ActivityAPI* activity, libkineto::ActivityLogger* logger) {
   traceBuffer_.span.opCount += 1;
@@ -657,6 +677,10 @@ void AiuptiActivityProfilerSession::handleRuntimeActivity(
   runtime_activity->addMetadata("correlation", activity->correlation_id);
   addRuntimeDetailMetadata(runtime_activity, activity);
   addRuntimeCollIdMetadata(runtime_activity, activity);
+  // Same key as on device records, so one name joins both sides.
+  if (isCollectiveInvocationCbid(activity->cbid)) {
+    runtime_activity->addMetadata("collective_id", activity->correlation_id);
+  }
 
   if (activity->cbid == AIUPTI_RUNTIME_TRACE_CBID_SUBMIT_TO_HARDWARE &&
       !calibration && linked && linked->deviceId() == activity->process_id &&

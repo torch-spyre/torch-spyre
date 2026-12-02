@@ -163,6 +163,14 @@ def test_runtime_data_metadata(native_traces):
     assert unicast["args"]["bytes"] == 1024
     for correlation in (45, 46, 47):
         assert spans[correlation]["args"]["wsi_id"] == 7
+    # Only invocation spans carry collective_id, equal to their correlation.
+    assert spans[47]["args"]["collective_id"] == 47
+    assert "collective_id" not in spans[45]["args"]
+    assert "collective_id" not in spans[46]["args"]
+    reduce_scatter = spans[50]
+    assert reduce_scatter["name"] == "aiuCommsCollReduceScatter"
+    assert reduce_scatter["args"]["wsi_id"] == 8
+    assert reduce_scatter["args"]["collective_id"] == 50
     tagged, untagged = spans[48], spans[49]
     assert tagged["name"] == "aiuCommsArtifactLoad"
     assert tagged["args"]["coll_id"] == 0
