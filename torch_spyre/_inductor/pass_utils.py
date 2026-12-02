@@ -3916,15 +3916,9 @@ def compute_restickify_needed(
                 return True, expanded_stl
             sparse_target = expanded_stl
 
-    # Local import avoids circular dependency (propagate_layouts imports pass_utils).
-    from .propagate_layouts import PropArg  # noqa: PLC0415
-
-    arg = PropArg(in_dep, in_host, [in_stl])
-    target = compute_restickify_target_layout(
-        in_stl, in_host, target_stick, ic, idc, arg=arg
-    )
     if (
-        target is None
+        bool(target_stick.free_symbols)
+        and target_stick.free_symbols.isdisjoint(in_dep.index.free_symbols)
         and sparse_target is None
         and in_stick_offset_free
         and not is_sparse_stl(in_stl)
@@ -3932,16 +3926,21 @@ def compute_restickify_needed(
         # dep, so this case is not expected, and none was found to reach it.
         and not _is_matmul_op(op)
     ):
-        # No dense target: the output's stick var is not a coordinate of this
-        # input (it is broadcast along that dim), so no device dim of the input
-        # can take it. Put the input's stick on a size-1 dim instead: every
-        # lane of the output stick then reads the same input element. Use it
-        # only if it is stick-compatible with the output.
-        size1 = compute_size1_restickify_target(in_stl, in_host, in_dep, op)
-        if size1 is not None:
-            size1_idc = try_device_coordinates(size1, in_dep, ind_sizes, op=op)
-            if size1_idc is not None and stick_compatible([size1_idc, out_idc]):
-                target = size1
+        # Size-1 stick: the output stick is a variable that no device dim of the input
+        # carries (the input is broadcast along it). Target a size-1 stick instead
+        # (target_stick = 0), which compute_restickify_target_layout delegates to
+        # compute_size1_restickify_layout. Because target_stick's variable does not
+        # appear in in_dep.index, the resulting size-1 layout is guaranteed to be
+        # stick-compatible with the output.
+        target_stick = sympy.S.Zero
+
+    # Local import avoids circular dependency (propagate_layouts imports pass_utils).
+    from .propagate_layouts import PropArg  # noqa: PLC0415
+
+    arg = PropArg(in_dep, in_host, [in_stl])
+    target = compute_restickify_target_layout(
+        in_stl, in_host, target_stick, ic, idc, arg=arg
+    )
     return True, sparse_target if target is None else target
 
 
