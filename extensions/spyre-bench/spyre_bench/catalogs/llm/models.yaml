@@ -48,6 +48,22 @@ spec:
 ---
 apiVersion: bench/v1alpha1
 kind: Model
+metadata: {name: granite-4.2-8b}
+spec:
+  assets: [{role: weights, asset: granite-4.2-8b-weights}]
+  family: granite
+  architecture: decoder-only
+---
+apiVersion: bench/v1alpha1
+kind: Model
+metadata: {name: granite-4.2-8b-fp8}
+spec:
+  assets: [{role: weights, asset: granite-4.2-8b-fp8-weights}]
+  family: granite
+  architecture: decoder-only
+---
+apiVersion: bench/v1alpha1
+kind: Model
 metadata: {name: gemma-4-26b-a4b}
 spec:
   assets: [{role: weights, asset: gemma-4-26b-a4b-weights}]
@@ -64,9 +80,25 @@ spec:
 ---
 apiVersion: bench/v1alpha1
 kind: Model
+metadata: {name: llama-3.1-8b-instruct}
+spec:
+  assets: [{role: weights, asset: llama-3.1-8b-instruct-weights}]
+  family: llama
+  architecture: decoder-only
+---
+apiVersion: bench/v1alpha1
+kind: Model
 metadata: {name: ministral-3-14b-instruct-bf16}
 spec:
   assets: [{role: weights, asset: ministral-3-14b-instruct-bf16-weights}]
+  family: mistral
+  architecture: decoder-only
+---
+apiVersion: bench/v1alpha1
+kind: Model
+metadata: {name: mistral-small-3.2-24b-instruct}
+spec:
+  assets: [{role: weights, asset: mistral-small-3.2-24b-instruct-weights}]
   family: mistral
   architecture: decoder-only
 ---
