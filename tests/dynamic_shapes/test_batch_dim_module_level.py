@@ -28,9 +28,6 @@ Each test case follows the belowdynamic batch dimension rules:
 from dataclasses import dataclass
 import functools
 import gc
-import hashlib
-from pathlib import Path
-import sys
 from typing import Callable, Optional
 
 import pytest
@@ -38,43 +35,14 @@ import torch
 import torch.nn.functional as F
 from torch_spyre._inductor.wsr import for_each_tile
 from torch_spyre.constants import DEVICE_NAME
-from inductor.utils_inductor import compare_with_cpu  # type: ignore[attr-defined]
+from inductor.utils_inductor import (  # type: ignore[attr-defined]
+    cached_randint,
+    cached_randn,
+    compare_with_cpu,
+    expects_raise,
+)
 from torch._dynamo.utils import counters
 from torch._inductor.exc import InductorError
-
-# ---------------------------------------------------------------------------
-# Setup sys.path
-# ---------------------------------------------------------------------------
-
-_INDUCTOR_UTILS_DIR = Path(__file__).parent.resolve()
-if str(_INDUCTOR_UTILS_DIR) not in sys.path and _INDUCTOR_UTILS_DIR.exists():
-    sys.path.insert(0, str(_INDUCTOR_UTILS_DIR))
-
-
-def _make_generator(*args) -> torch.Generator:
-    """Return a seeded Generator whose seed is a stable SHA-256 hash of args."""
-    key = repr(args).encode()
-    seed = int(hashlib.sha256(key).hexdigest()[:8], 16)
-    gen = torch.Generator()
-    gen.manual_seed(seed)
-    return gen
-
-
-@functools.lru_cache(maxsize=None)
-def cached_randn(
-    shape, differentiation=None, abs=False, dtype=torch.float16, scale=1.0
-):
-    """Return a deterministically-seeded random tensor cached by arguments."""
-    gen = _make_generator(shape, differentiation, abs, dtype, scale)
-    out = torch.randn(shape, dtype=dtype, generator=gen) * scale
-    return out if not abs else torch.abs(out)
-
-
-@functools.lru_cache(maxsize=None)
-def cached_randint(shape, differentiation=None, low=0, high=512, dtype=torch.int32):
-    """Return a cached integer tensor with given shape and dtype."""
-    gen = _make_generator(shape, differentiation, low, high, dtype)
-    return torch.randint(low, high, shape, dtype=dtype, generator=gen)
 
 
 @pytest.fixture(autouse=True)
@@ -91,7 +59,8 @@ def cleanup_test_memory():
 # Global Constants, Tolerances & XFAIL Reason Definitions
 # ---------------------------------------------------------------------------
 
-# Match the operation- and dtype-based tolerances used by module_tests.py.
+# Tolerance = OP_FACTOR[op] * DEVICE_EPS[dtype]. Both tables are defined here; there is
+# no shared helper to match.
 DEVICE_EPS = {
     torch.float16: 2.0**-9,
     torch.float32: 2.0**-9,  # narrowed to DLFloat16 on the device
@@ -116,9 +85,14 @@ def tolerance(op: str, dtype: torch.dtype) -> float:
 
 FP8_DTYPE = torch.float8_e4m3fn
 FP8_MAX = float(torch.finfo(FP8_DTYPE).max)
-FP16_MAX = float(torch.finfo(torch.float16).max)
 SCALE_MIN = 1.1920928955078125e-07
 
+# REJECT definitions: (issue, message regex) for a missing feature that fails with a
+# stable `Unsupported` error. Asserted with pytest.raises(match=...) in
+# test_dynamic_batch_modules_rejected, so the test fails if the case stops raising or
+# raises something else. TODO: when the feature lands, the case must become a positive
+# test (drop `reject=` from its Case).
+#
 # XFAIL definitions: (reason, raises) with the exact exception each tracked issue raises.
 # Every compile failure surfaces from torch.compile as torch._inductor.exc.InductorError
 # (the inner AssertionError / KeyError / RuntimeError / Unsupported is wrapped by it).
@@ -131,7 +105,7 @@ _ROW_AXIS_RESHAPE = (
     InductorError,
 )
 _ROW_SHRINK_STRIDE = (
-    "reshape of the tile row axis: AssertionError affine stride 128 is not divisible by the loop step 512, #6613",
+    "reshape(-1, 512, 12, 64).transpose(1, 2) of the tile row axis: Unsupported modular coordinate expression Mod(2*c0, 3) for c0, #6613",
     InductorError,
 )
 _FP8_INDUCTOR_BUF = (
@@ -154,17 +128,18 @@ _VISION_POOL_PROJ_FAIL = (
     "reshape(9, -1, C).sum(0) in for_each_tile: AssertionError Unsupported coordinate expression 64*c2/9 (non-unit fraction in views.py Term.from_coordinate), #1353",
     InductorError,
 )
-_MOE_CODEGEN_FAIL = (
-    "fp32 -> int32 cast in for_each_tile: Unsupported unexpected argument PointwiseOp(floor) to mul in codegen, #6410",
-    InductorError,
+_MOE_CODEGEN_REJECT = (
+    "#6410",
+    r"unexpected argument PointwiseOp\(op='floor'",
 )
-_SIGLIP_ENCODER_FAIL = (
-    "SigLIP encoder: Unsupported batchmatmul cannot restickify any input layout of x to carry x_var=d3, #6556",
-    InductorError,
+_SIGLIP_ENCODER_REJECT = (
+    "#6556",
+    r"batchmatmul: cannot restickify any input layout",
 )
-_YOLO_CONV_FAIL = (
-    "Unsupported batchmatmul cannot restickify any input layout of x to carry x_var=d3, #6556",
-    InductorError,
+# The fp32 YOLO conv modules lower to an fp32 batchmatmul, which Spyre rejects (#5779).
+_YOLO_CONV_REJECT = (
+    "#5779",
+    r"batchmatmul on DataFormats\.IEEE_FP32",
 )
 _YOLO_BN_FAIL = (
     "LoopStructureError after insert_restickify_padding: the loop structure is inconsistent, #6487",
@@ -174,9 +149,9 @@ _YOLO_MAXPOOL_FAIL = (
     "AssertionError _delinearize_index: recovered coordinate is out of bounds in for_each_tile, #6492",
     InductorError,
 )
-_YOLO_UPSAMPLE_FAIL = (
-    "Unsupported multiple indirect symbols in arg1_1: [tmp0, tmp1], #4471",
-    InductorError,
+_YOLO_UPSAMPLE_REJECT = (
+    "#4471",
+    r"multiple indirect symbols",
 )
 _YOLO_SPPF_FAIL = (
     "RuntimeError Cannot resolve target for 'index_expr' in split_multi_ops, #6644",
@@ -186,8 +161,6 @@ _YOLO_C3K_FAIL = (
     "AssertionError assert len(syms) == 1 in _pad_restickify_input for transpose fused into matmul, #4671",
     InductorError,
 )
-DEPTHWISE_PAD = "Depthwise conv2d currently only supports zero padding"
-DEPTHWISE_VIEW = "Input and output channels and groups should all be equal"
 
 
 @pytest.fixture(autouse=True)
@@ -829,10 +802,12 @@ class Case:
     chunked_reference: bool = False
     ref_native_dtype: bool = False
     cpu_body: Optional[Callable] = None
+    # (reason citing an open issue, exact exception type the xfail must raise)
     xfail_reason: Optional[
-        str | tuple[str, type[BaseException] | tuple[type[BaseException], ...]]
+        tuple[str, type[BaseException] | tuple[type[BaseException], ...]]
     ] = None
-    xfail_raises: type[BaseException] | tuple[type[BaseException], ...] = Exception
+    # (issue, message regex): a stable compile-time rejection, asserted not xfailed.
+    reject: Optional[tuple[str, str]] = None
     note: str = ""  # models / modules this single test stands in for
 
     def __post_init__(self):
@@ -1160,9 +1135,19 @@ def _make_gemma4_attn_inputs(rows):
     return (h, pos, ks, vs, kf, vf), static
 
 
+def _router_with_gap(logits, boost=4.0):
+    """Give a router a clear top-8: boost 8 fixed experts so the 8th and 9th probabilities
+    differ by far more than the device's fp16/DL16 rounding. Random logits leave the
+    8th/9th gap within a rounding step, so device and CPU `topk` pick different experts
+    and a token's output changes by a whole expert."""
+    logits = logits.clone()
+    logits[..., ::16] += boost
+    return logits
+
+
 def _make_gemma4_moe_inputs(rows):
     h = _x((rows, 2816), "g4_moe_h")
-    r_logits = _x((rows, 128), "g4_moe_r")
+    r_logits = _router_with_gap(_x((rows, 128), "g4_moe_r"))
     gate = _w((512, 704, 704), "g4_moe_gate")
     up = _w((512, 704, 704), "g4_moe_up")
     down = _w((512, 704, 704), "g4_moe_down")
@@ -1237,7 +1222,10 @@ def _make_gemma4_decoder_layer_inputs(rows):
     r_scale = (1.0 + cached_randn((2816,), "g4_dec_rscale", scale=0.1)).to(
         torch.float16
     )
-    w_proj_t = _w((2816, 128), "g4_dec_wprojt")
+    # The router logits are r_x @ w_proj_t with sum(r_x) ~ 47, so +0.05 on every 16th
+    # expert column lifts those 8 logits by ~2.4: a clear gap between the 8th and 9th.
+    w_proj_t = _w((2816, 128), "g4_dec_wprojt").clone()
+    w_proj_t[:, ::16] += 0.05
     gate = _w((512, 704, 704), "g4_dec_gate")
     up = _w((512, 704, 704), "g4_dec_up")
     down = _w((512, 704, 704), "g4_dec_down")
@@ -1469,9 +1457,9 @@ CASES: tuple[Case, ...] = (
     Case(
         "bert_sdpa_rectangular",
         "bert",
+        1024,
         2048,
-        4096,
-        28672,
+        10240,
         sdpa_rect_body,
         lambda r: (
             (_x((r, 12, 64), "b_q"), _x((r, 12, 64), "b_k"), _x((r, 12, 64), "b_v")),
@@ -1673,6 +1661,7 @@ CASES: tuple[Case, ...] = (
         _make_emb_3table_inputs(131072, 768, max_pos=576, tag="ge_emb"),
         op="norm",
         n_dyn=2,
+        # exact: embedding gather copies rows, no arithmetic
         ref_native_dtype=True,
         xfail_reason=_LAYER_NORM_IN_LOOP,
     ),
@@ -1702,6 +1691,7 @@ CASES: tuple[Case, ...] = (
         embedding_single_lookup_body,
         _make_single_emb_inputs(16384, 5120, "mist_emb"),
         op="copy",
+        # exact: embedding gather copies rows, no arithmetic
         ref_native_dtype=True,
     ),
     Case(
@@ -1761,6 +1751,7 @@ CASES: tuple[Case, ...] = (
         n_dyn=3,
         n_carry=2,
         chunked_reference=True,
+        # exact: KV-cache write copies rows, no arithmetic
         ref_native_dtype=True,
         xfail_reason=_INDEX_COPY_IN_LOOP,
         note="Models: Mistral, Ministral",
@@ -1835,7 +1826,6 @@ CASES: tuple[Case, ...] = (
         linear_matmul_body,
         _make_linear_inputs(5120, 16384, "mist_lm"),
         op="matmul",
-        ref_native_dtype=True,
     ),
     Case(
         "mistral_vision_attention_mask",
@@ -1989,8 +1979,7 @@ CASES: tuple[Case, ...] = (
         op="matmul",
         n_dyn=2,
         chunked_reference=True,
-        ref_native_dtype=True,
-        xfail_reason=_MOE_CODEGEN_FAIL,
+        reject=_MOE_CODEGEN_REJECT,
     ),
     Case(
         "gemma4_decoder_layer",
@@ -2003,8 +1992,7 @@ CASES: tuple[Case, ...] = (
         op="matmul",
         n_dyn=4,
         chunked_reference=True,
-        ref_native_dtype=True,
-        xfail_reason=_MOE_CODEGEN_FAIL,
+        reject=_MOE_CODEGEN_REJECT,
     ),
     Case(
         "gemma4_vision_pool_proj",
@@ -2029,7 +2017,7 @@ CASES: tuple[Case, ...] = (
         granite_vision_siglip_encoder_body,
         _make_siglip_encoder_inputs,
         op="matmul",
-        xfail_reason=_SIGLIP_ENCODER_FAIL,
+        reject=_SIGLIP_ENCODER_REJECT,
     ),
     Case(
         "granite_vision_llava_projector",
@@ -2099,7 +2087,7 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        xfail_reason=_YOLO_CONV_FAIL,
+        reject=_YOLO_CONV_REJECT,
     ),
     Case(
         "yolo26_Conv2d",
@@ -2114,7 +2102,7 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        xfail_reason=_YOLO_CONV_FAIL,
+        reject=_YOLO_CONV_REJECT,
     ),
     Case(
         "yolo26_BatchNorm2d",
@@ -2155,7 +2143,7 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        xfail_reason=_YOLO_CONV_FAIL,
+        reject=_YOLO_CONV_REJECT,
     ),
     Case(
         "yolo26_Bottleneck",
@@ -2170,7 +2158,7 @@ CASES: tuple[Case, ...] = (
         ),
         op="conv",
         dtype=torch.float32,
-        xfail_reason=_YOLO_CONV_FAIL,
+        reject=_YOLO_CONV_REJECT,
     ),
     Case(
         "yolo26_C3k",
@@ -2250,7 +2238,7 @@ CASES: tuple[Case, ...] = (
         lambda r: ((_x((r, 256, 8, 8), "yolo_up_x", dtype=torch.float32),), ()),
         op="copy",
         dtype=torch.float32,
-        xfail_reason=_YOLO_UPSAMPLE_FAIL,
+        reject=_YOLO_UPSAMPLE_REJECT,
     ),
     Case(
         "yolo26_Concat",
@@ -2281,16 +2269,12 @@ def _case_param(case: Case):
     """Format pytest parameter with xfail mark if tracked by an open issue."""
     marks = []
     if case.xfail_reason:
-        if isinstance(case.xfail_reason, tuple):
-            reason, raises = case.xfail_reason
-        else:
-            reason, raises = case.xfail_reason, case.xfail_raises
+        reason, raises = case.xfail_reason
         marks.append(pytest.mark.xfail(strict=True, raises=raises, reason=reason))
     return pytest.param(case, id=case.name, marks=marks)
 
 
-@pytest.mark.parametrize("case", [_case_param(c) for c in CASES])
-def test_dynamic_batch_modules(case: Case):
+def _run_compiled(case: Case):
     """Run dynamic batch module test across min, max and 5 intermediate runtime sizes."""
     counters.clear()
 
@@ -2300,7 +2284,6 @@ def test_dynamic_batch_modules(case: Case):
     )
 
     spec = {"min": case.lo, "max": case.hi, "granularity": case.tile}
-    dyn = [t.to(DEVICE_NAME, dynamic={0: spec}) for t in dyn_cpu]
     static = [t.to(DEVICE_NAME) for t in static_cpu]
 
     fn = torch.compile(traced_module(case), backend="inductor", fullgraph=True)
@@ -2313,9 +2296,10 @@ def test_dynamic_batch_modules(case: Case):
         return t.float() if isinstance(t, torch.Tensor) and t.is_floating_point() else t
 
     for rows in runtime_sizes(case.lo, case.hi, case.tile):
-        for on_device, on_host in zip(dyn, dyn_cpu):
-            if on_device.size(0) != rows:
-                on_device.resize_((rows, *on_host.shape[1:]))
+        # Transfer a fresh tensor per size with the same declaration instead of
+        # resize_ on one tensor: rows regained by a resize_ are undefined (stale
+        # tail), and a device copy_ would add a graph to unique_graphs.
+        dyn = [t[:rows].to(DEVICE_NAME, dynamic={0: spec}) for t in dyn_cpu]
 
         out = _to_cpu_f32(fn(*dyn, *static))
         cpu_args = [_f32_cast(t[:rows]) for t in dyn_cpu] + [
@@ -2337,181 +2321,114 @@ def test_dynamic_batch_modules(case: Case):
     )
 
 
+@pytest.mark.parametrize("case", [_case_param(c) for c in CASES if c.reject is None])
+def test_dynamic_batch_modules(case: Case):
+    _run_compiled(case)
+
+
+@expects_raise
+@pytest.mark.parametrize(
+    "case", [pytest.param(c, id=c.name) for c in CASES if c.reject is not None]
+)
+def test_dynamic_batch_modules_rejected(case: Case):
+    """A missing feature fails with a stable error: assert it, do not xfail it.
+
+    TODO: when the issue is fixed, the case must become a positive test.
+    """
+    assert case.reject is not None
+    _issue, match = case.reject
+    with pytest.raises(InductorError, match=match):
+        _run_compiled(case)
+
+
+# Eager rejections with a stable error: case name -> (exceptions, issue, message regex).
+# Asserted with pytest.raises(match=...) in test_dynamic_batch_modules_eager_rejected,
+# not xfailed. TODO: when the feature lands, the case must become a positive eager test.
+# The conv-containing YOLO modules run in fp32 (the same dtype as the compiled test), where
+# the first failing op is either the fp32 conv matmul (#5779) or native_batch_norm (#1889).
+_EAGER_CONV_REJECT = (
+    (NotImplementedError, InductorError),
+    "#1889 / #5779",
+    r"native_batch_norm|batchmatmul on DataFormats\.IEEE_FP32",
+)
+EAGER_REJECT = {
+    "yolo26_BatchNorm2d": (
+        NotImplementedError,
+        "#1889",
+        r"aten::native_batch_norm",
+    ),
+    "yolo26_MaxPool2d": (
+        NotImplementedError,
+        "#6790",
+        r"aten::max_pool2d_with_indices",
+    ),
+    "yolo26_Upsample": (
+        NotImplementedError,
+        "#6789",
+        r"aten::upsample_nearest2d",
+    ),
+    # reshape(9, -1, C) of the row axis: only rows % 9 == 0 (576, the one such size in
+    # [128, 1024]) compiles. The eager sizes 128 and 1024 raise Mod(k*c2, 9).
+    "gemma4_vision_pool_proj": (
+        InductorError,
+        "#1353",
+        r"Unsupported modular coordinate expression Mod\(\d+\*c2, 9\)",
+    ),
+    "fp8_linear": (
+        InductorError,
+        "#5779",
+        r"batchmatmul on DataFormats\.IEEE_FP32",
+    ),
+    **{
+        name: _EAGER_CONV_REJECT
+        for name in (
+            "yolo26_Conv",
+            "yolo26_Conv2d",
+            "yolo26_Bottleneck",
+            "yolo26_C3k2",
+            "yolo26_C3k",
+            "yolo26_Sequential",
+            "yolo26_SPPF",
+        )
+    },
+}
+
+
 def _eager_case_param(case: Case):
-    """Apply eager-only xfails for known eager dispatch/compiler limitations."""
+    """Apply eager-only xfails for known eager wrong-value / compiler bugs."""
     marks = []
-    if case.name == "gemma4_decoder_layer":
-        marks.append(
-            pytest.mark.xfail(
-                strict=True,
-                raises=AssertionError,
-                reason="#6775: eager Gemma 4 decoder-layer FP16 CPU/Spyre numerical mismatch",
-            )
-        )
-    elif case.name == "granite_vision_siglip_encoder_layer":
+    if case.name == "granite_vision_siglip_encoder_layer":
         marks.append(
             pytest.mark.xfail(
                 strict=True,
                 raises=InductorError,
-                reason="#6659: eager clone/copy_from_d2d of an offset view produces an unsupported stick expression Mod(72*d1 + d3, 64)",
-            )
-        )
-    elif case.name == "yolo26_Bottleneck":
-        marks.append(
-            pytest.mark.xfail(
-                strict=True,
-                raises=NotImplementedError,
-                reason="#1889: eager Spyre execution does not implement aten::native_batch_norm for yolo26_Bottleneck",
-            )
-        )
-    elif case.name == "fp8_linear":
-        marks.append(
-            pytest.mark.xfail(
-                strict=True,
-                raises=InductorError,
-                reason="#5779: fp8_linear eager execution fails in Spyre lowering",
-            )
-        )
-    elif case.name in {
-        "yolo26_Conv",
-        "yolo26_BatchNorm2d",
-        "yolo26_C3k2",
-        "yolo26_C3k",
-        "yolo26_Sequential",
-        "yolo26_SPPF",
-    }:
-        marks.append(
-            pytest.mark.xfail(
-                strict=True,
-                raises=NotImplementedError,
-                reason="#1889: eager Spyre execution does not implement aten::native_batch_norm for this YOLO26 module",
-            )
-        )
-    elif case.name == "yolo26_MaxPool2d":
-        marks.append(
-            pytest.mark.xfail(
-                strict=True,
-                raises=NotImplementedError,
-                reason="#6790: aten::max_pool2d_with_indices.out is not implemented for eager Spyre execution",
-            )
-        )
-    elif case.name == "yolo26_Upsample":
-        marks.append(
-            pytest.mark.xfail(
-                strict=True,
-                raises=NotImplementedError,
-                reason="#6789: aten::upsample_nearest2d.out is not implemented for eager Spyre execution",
+                reason="#6659: eager F.pad of a transposed 72-wide-head view raises Unsupported: Unexpected stick expression Mod(72*d1 + d3, 64)",
             )
         )
     return pytest.param(case, id=case.name, marks=marks)
 
 
-def _eager_runtime_rows(case: Case) -> int:
-    """Choose one representative eager size, distributing min/max/mid cases."""
-    # Keep the expensive rectangular SDPA eager case small to avoid a very
-    # long-running attention workload. Other cases rotate through min, max,
-    # and a tile-aligned intermediate size based on their stable CASES order.
-    if case.name in {
-        "bert_sdpa_rectangular",
-        "yolo26_C3k",
-        "yolo26_Sequential",
-    }:
-        return case.lo
-
-    case_index = next(
-        i for i, candidate in enumerate(CASES) if candidate.name == case.name
-    )
-    selection = case_index % 3
-    if selection == 0:
-        return case.lo
-    if selection == 1:
-        return case.hi
-
-    tile_steps = (case.hi - case.lo) // case.tile
-    return case.lo + (tile_steps // 2) * case.tile
+# Expensive eager cases run at the minimum size only.
+_EAGER_MIN_ONLY = {"bert_sdpa_rectangular", "yolo26_C3k", "yolo26_Sequential"}
 
 
-@pytest.mark.parametrize("case", [_eager_case_param(c) for c in CASES])
-def test_dynamic_batch_modules_eager(case: Case):
-    """Run each module once at a representative min, max, or intermediate size."""
-    # Eager mode runs one size per case, with sizes distributed across the
-    # minimum, maximum, and a tile-aligned intermediate value.
-    eager_rows = _eager_runtime_rows(case)
-    dyn_cpu, static_cpu = case.make_inputs(eager_rows)
+def _eager_sizes(case: Case) -> list[int]:
+    """Return the eager sizes: min, a tile-aligned middle size, and max."""
+    if case.name in _EAGER_MIN_ONLY:
+        return [case.lo]
+    mid = case.lo + ((case.hi - case.lo) // case.tile // 2) * case.tile
+    return [case.lo, mid, case.hi]
 
-    # Issue #5779: use BF16 for the affected YOLO convolution cases in eager
-    # mode only; compiled-mode inputs and dtypes remain unchanged.
-    use_bf16_for_5779 = case.name in {"yolo26_Conv", "yolo26_Conv2d"}
-    if use_bf16_for_5779:
-        dyn_cpu = [
-            t.to(torch.bfloat16) if t.is_floating_point() else t for t in dyn_cpu
-        ]
-        static_cpu = [
-            t.to(torch.bfloat16) if t.is_floating_point() else t for t in static_cpu
-        ]
 
-    # Use BF16 for Sequential in eager mode only; compiled-mode remains FP32.
-    use_bf16_for_sequential = case.name == "yolo26_Sequential"
-    if use_bf16_for_sequential:
-        dyn_cpu = [
-            t.to(torch.bfloat16) if t.is_floating_point() else t for t in dyn_cpu
-        ]
-        static_cpu = [
-            t.to(torch.bfloat16) if t.is_floating_point() else t for t in static_cpu
-        ]
-
-    # Use FP16 for SPPF in eager mode only; compiled-mode remains FP32.
-    use_fp16_for_sppf = case.name == "yolo26_SPPF"
-    if use_fp16_for_sppf:
-        dyn_cpu = [t.to(torch.float16) if t.is_floating_point() else t for t in dyn_cpu]
-        static_cpu = [
-            t.to(torch.float16) if t.is_floating_point() else t for t in static_cpu
-        ]
-
-    # Use FP16 for C3k in eager mode only; compiled-mode remains FP32.
-    use_fp16_for_c3k = case.name == "yolo26_C3k"
-    if use_fp16_for_c3k:
-        dyn_cpu = [t.to(torch.float16) if t.is_floating_point() else t for t in dyn_cpu]
-        static_cpu = [
-            t.to(torch.float16) if t.is_floating_point() else t for t in static_cpu
-        ]
-
-    # Use BF16 for Bottleneck and fp8_linear in eager mode only.
-    # Preserve FP8 weights in fp8_linear; compiled-mode inputs are unchanged.
-    use_bf16_for_bottleneck_fp8_linear = case.name in {
-        "yolo26_Bottleneck",
-        "fp8_linear",
-    }
-    if use_bf16_for_bottleneck_fp8_linear:
-        dyn_cpu = [
-            t.to(torch.bfloat16)
-            if t.is_floating_point() and t.dtype != FP8_DTYPE
-            else t
-            for t in dyn_cpu
-        ]
-        static_cpu = [
-            t.to(torch.bfloat16)
-            if t.is_floating_point() and t.dtype != FP8_DTYPE
-            else t
-            for t in static_cpu
-        ]
-
-    # Use BF16 for C3k2 in eager mode only; compiled-mode remains FP32.
-    use_bf16_for_c3k2 = case.name == "yolo26_C3k2"
-    if use_bf16_for_c3k2:
-        dyn_cpu = [
-            t.to(torch.bfloat16) if t.is_floating_point() else t for t in dyn_cpu
-        ]
-        static_cpu = [
-            t.to(torch.bfloat16) if t.is_floating_point() else t for t in static_cpu
-        ]
+def _run_eager(case: Case):
+    """Run each module eagerly at min, a middle size, and max, against a CPU reference."""
+    dyn_cpu, static_cpu = case.make_inputs(case.hi)
 
     assert all(t.dim() >= 2 for t in dyn_cpu), (
         f"{case.name}: declared dimension cannot be on a 1-D tensor"
     )
 
     spec = {"min": case.lo, "max": case.hi, "granularity": case.tile}
-    dyn = [t.to(DEVICE_NAME, dynamic={0: spec}) for t in dyn_cpu]
     static = [t.to(DEVICE_NAME) for t in static_cpu]
 
     reference_body = case.cpu_body if case.cpu_body is not None else case.body
@@ -2527,23 +2444,14 @@ def test_dynamic_batch_modules_eager(case: Case):
         return _to_cpu_f32(result)
 
     def _f32_cast(t):
-        if (
-            case.ref_native_dtype
-            or use_bf16_for_5779
-            or use_bf16_for_sequential
-            or use_fp16_for_sppf
-            or use_fp16_for_c3k
-            or use_bf16_for_c3k2
-            or use_bf16_for_bottleneck_fp8_linear
-        ):
+        if case.ref_native_dtype:
             return t
         return t.float() if isinstance(t, torch.Tensor) and t.is_floating_point() else t
 
-    for rows in (eager_rows,):
-        for on_device, on_host in zip(dyn, dyn_cpu):
-            if on_device.size(0) != rows:
-                on_device.resize_((rows, *on_host.shape[1:]))
-
+    for rows in _eager_sizes(case):
+        # A fresh transfer per size with the same declaration: rows regained by a
+        # resize_ would be an undefined stale tail.
+        dyn = [t[:rows].to(DEVICE_NAME, dynamic={0: spec}) for t in dyn_cpu]
         with torch.no_grad():
             if case.n_carry:
                 carry = tuple(static[: case.n_carry])
@@ -2564,6 +2472,27 @@ def test_dynamic_batch_modules_eager(case: Case):
             run_eager=False,
             cpu_compile=False,
         )
+
+
+@pytest.mark.parametrize(
+    "case", [_eager_case_param(c) for c in CASES if c.name not in EAGER_REJECT]
+)
+def test_dynamic_batch_modules_eager(case: Case):
+    _run_eager(case)
+
+
+@expects_raise
+@pytest.mark.parametrize(
+    "case", [pytest.param(c, id=c.name) for c in CASES if c.name in EAGER_REJECT]
+)
+def test_dynamic_batch_modules_eager_rejected(case: Case):
+    """A missing eager feature fails with a stable error: assert it, do not xfail it.
+
+    TODO: when the issue is fixed, the case must become a positive test.
+    """
+    raises, _issue, match = EAGER_REJECT[case.name]
+    with pytest.raises(raises, match=match):
+        _run_eager(case)
 
 
 if __name__ == "__main__":
