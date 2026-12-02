@@ -611,6 +611,20 @@ def _cached_randint(shape, dtype):
 
 
 @functools.lru_cache(maxsize=None)
+def _counts_4754():
+    """The #4754 repro's counts input, verbatim: 128 experts, the first 8
+    with a count of 8 rows each, the rest 0.
+
+    The slice assignment runs on a fresh tensor before it is shared with any
+    test, so the no-mutation-of-shared-inputs invariant holds; the lru_cache
+    matches the other param-input builders.
+    """
+    counts = torch.zeros(128, dtype=torch.int64)
+    counts[:8] = 8
+    return counts
+
+
+@functools.lru_cache(maxsize=None)
 def _cached_fp32_for_int32_cast(shape):
     """Generate fp32 tensor from truncated int32 values for testing fp32->int32.
 
@@ -4951,17 +4965,8 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             # (the issue's write stick Mod(d0, 32) + 1; int64 is stored as
             # IEEE_INT32, a 32-element stick), and the 1-D target has no
             # alternative stick dim, so it takes the synthetic size-1 stick.
-            # counts is built inline to match the issue's repro (first 8
-            # experts get 8 rows, the rest 0) without mutating a shared cache.
             "param_sets": {
-                "issue_repro": (
-                    torch.cat(
-                        [
-                            torch.full((8,), 8, dtype=torch.int64),
-                            torch.zeros(120, dtype=torch.int64),
-                        ]
-                    ),
-                ),
+                "experts128_first8_count8": (_counts_4754(),),
             },
         },
         # A cat piece that needs a restickify is written straight into a slice of
