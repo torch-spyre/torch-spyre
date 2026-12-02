@@ -27,6 +27,8 @@
 #include <torch/library.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -2188,6 +2190,21 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
 
 at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
                            bool non_blocking) {
+  // Gate async transfers with SPYRE_DISABLE_ASYNC_H2D for debugging and
+  // stabilizing CI. Checked once and cached for performance.
+  // Disabled (off) by default; set SPYRE_DISABLE_ASYNC_H2D=0 to opt-in.
+  static const bool disable_async_h2d = []() {
+    const char* env = std::getenv("SPYRE_DISABLE_ASYNC_H2D");
+    if (!env) {
+      return true;  // Off by default
+    }
+    return std::strcmp(env, "0") != 0;
+  }();
+
+  if (disable_async_h2d) {
+    non_blocking = false;
+  }
+
   // As aten::_copy_from does; the DMA path below has no zero-size transfer.
   if (self.numel() == 0) {
     return dst;
