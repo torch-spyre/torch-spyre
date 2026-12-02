@@ -689,11 +689,8 @@ def _bmm_op_spec(op: str) -> OpSpec:
 
 
 @pytest.mark.parametrize("op", [BATCH_MATMUL_OP, BATCH_MATMUL_FP8_OP])
-@pytest.mark.parametrize("reduction_contiguous", [False, True])
 @pytest.mark.parametrize("dim_splits", [(2, 4, 4), (1, 1, 4)])
-def test_planner_and_sdsc_use_the_same_mapping(
-    monkeypatch, op, reduction_contiguous, dim_splits
-):
+def test_planner_and_sdsc_use_the_same_mapping(monkeypatch, op, dim_splits):
     class FakeReduction:
         def __init__(self, reduction_type):
             self.reduction_type = reduction_type
@@ -704,72 +701,63 @@ def test_planner_and_sdsc_use_the_same_mapping(
 
     monkeypatch.setattr(pass_utils_module, "Reduction", FakeReduction)
     monkeypatch.setattr(pass_utils_module, "ComputedBuffer", FakeComputedBuffer)
-    # config.patch rather than monkeypatch.setattr: monkeypatch records a config
-    # option's old value as unset (it is not in the module __dict__), so its undo
-    # deletes the option and hides it from every later test. superdsc's
-    # _spyre_config is the same module, so one patch covers both.
-    with pass_utils_module.config.patch(core_id_k_fast_emission=reduction_contiguous):
-        op_spec = _bmm_op_spec(op)
-        dims = tuple(op_spec.iteration_space)
-        splits = dict(zip(dims, dim_splits))
-        op_spec.iteration_space = {
-            dim: (extent, splits[dim])
-            for dim, (extent, _) in op_spec.iteration_space.items()
-        }
-        monkeypatch.setattr(
-            pass_utils_module,
-            "iteration_space_from_op",
-            lambda _: {
-                dim: extent for dim, (extent, _) in op_spec.iteration_space.items()
-            },
-        )
-        writes = SimpleNamespace(writes=[SimpleNamespace(index=dims[0] + dims[1])])
-        monkeypatch.setattr(pass_utils_module, "op_read_writes", lambda _: writes)
-        ownership = pass_utils_module.make_iteration_space_ownership(
-            FakeComputedBuffer(op), splits
-        )
-        assert ownership.num_cores == math.prod(dim_splits)
-        assert dataclasses.replace(
-            ownership, num_cores=None
-        ).physical_core_count == math.prod(dim_splits)
-        prep = _view_prep(
-            iter_space={
-                dim: extent for dim, (extent, _) in op_spec.iteration_space.items()
-            },
-            write_index=dims[0],
-            dep_coeff={dims[0]: 1, dims[1]: 2, dims[2]: 0},
-            dep_device_coordinates=(dims[0], dims[1]),
-            device_size=[2, 4],
-            stride_map=[1, 2],
-            device_stride_to_dim={1: 0, 2: 1},
-            k_fast=pass_utils_module._is_k_fast_op(FakeComputedBuffer(op)),
-        )
-        planner_view, partial, representable = (
-            pass_utils_module._per_core_view_from_prep(
-                prep,
-                ownership.work_slices,
-                {dims[2]: dim_splits[2]},
-                ownership=ownership,
-            )
-        )
+    op_spec = _bmm_op_spec(op)
+    dims = tuple(op_spec.iteration_space)
+    splits = dict(zip(dims, dim_splits))
+    op_spec.iteration_space = {
+        dim: (extent, splits[dim])
+        for dim, (extent, _) in op_spec.iteration_space.items()
+    }
+    monkeypatch.setattr(
+        pass_utils_module,
+        "iteration_space_from_op",
+        lambda _: {dim: extent for dim, (extent, _) in op_spec.iteration_space.items()},
+    )
+    writes = SimpleNamespace(writes=[SimpleNamespace(index=dims[0] + dims[1])])
+    monkeypatch.setattr(pass_utils_module, "op_read_writes", lambda _: writes)
+    ownership = pass_utils_module.make_iteration_space_ownership(
+        FakeComputedBuffer(op), splits
+    )
+    assert ownership.num_cores == math.prod(dim_splits)
+    assert dataclasses.replace(
+        ownership, num_cores=None
+    ).physical_core_count == math.prod(dim_splits)
+    prep = _view_prep(
+        iter_space={
+            dim: extent for dim, (extent, _) in op_spec.iteration_space.items()
+        },
+        write_index=dims[0],
+        dep_coeff={dims[0]: 1, dims[1]: 2, dims[2]: 0},
+        dep_device_coordinates=(dims[0], dims[1]),
+        device_size=[2, 4],
+        stride_map=[1, 2],
+        device_stride_to_dim={1: 0, 2: 1},
+        k_fast=pass_utils_module._is_k_fast_op(FakeComputedBuffer(op)),
+    )
+    planner_view, partial, representable = pass_utils_module._per_core_view_from_prep(
+        prep,
+        ownership.work_slices,
+        {dims[2]: dim_splits[2]},
+        ownership=ownership,
+    )
 
-        op_spec.core_id_to_work_slice = derive_operation_mapping(
-            op_spec.iteration_space,
-            contiguous_dim=dims[-1] if reduction_contiguous else None,
-        )
-        sdsc_spec, renamed = parse_op_spec(op_spec)
-        sdsc_output_mapping = {
-            device_dim: sdsc_spec.core_id_to_work_slice[renamed[dim]]
-            for device_dim, dim in enumerate(dims[:2])
-            if splits[dim] > 1
-        }
-        assert representable
-        assert partial
-        assert planner_view.num_cores == ownership.num_cores
-        assert dict(planner_view.core_to_slot) == sdsc_output_mapping
-        if dim_splits[:2] == (1, 1):
-            assert planner_view.work_slice_dims == ()
-            assert not planner_view.same_partition(PerCoreView((), (), num_cores=1))
+    op_spec.core_id_to_work_slice = derive_operation_mapping(
+        op_spec.iteration_space,
+        contiguous_dim=dims[-1],
+    )
+    sdsc_spec, renamed = parse_op_spec(op_spec)
+    sdsc_output_mapping = {
+        device_dim: sdsc_spec.core_id_to_work_slice[renamed[dim]]
+        for device_dim, dim in enumerate(dims[:2])
+        if splits[dim] > 1
+    }
+    assert representable
+    assert partial
+    assert planner_view.num_cores == ownership.num_cores
+    assert dict(planner_view.core_to_slot) == sdsc_output_mapping
+    if dim_splits[:2] == (1, 1):
+        assert planner_view.work_slice_dims == ()
+        assert not planner_view.same_partition(PerCoreView((), (), num_cores=1))
 
 
 def _plain_reduction_op_spec(op: str, restored_loop: bool) -> OpSpec:
@@ -823,7 +811,7 @@ def test_split_reduction_gets_one_core_order_in_planner_and_codegen(
     monkeypatch.setattr(pass_utils_module, "Reduction", FakeReduction)
     monkeypatch.setattr(pass_utils_module, "ComputedBuffer", FakeComputedBuffer)
     # spyre_kernel's _spyre_config is the same module, so one patch covers both.
-    with pass_utils_module.config.patch(core_id_k_fast_emission=k_fast):
+    with pass_utils_module.config.patch(k_fast_plain_reductions=k_fast):
         op_spec = _plain_reduction_op_spec(op, restored_loop)
         dims = tuple(op_spec.iteration_space)[:3]
         batch, stick, reduction = dims
@@ -901,7 +889,7 @@ def test_two_loop_reduction_gets_one_core_order_in_planner_and_codegen(
     monkeypatch.setattr(pass_utils_module, "iteration_space_from_op", lambda _: sizes)
     writes = SimpleNamespace(writes=[SimpleNamespace(index=stick)])
     monkeypatch.setattr(pass_utils_module, "op_read_writes", lambda _: writes)
-    with pass_utils_module.config.patch(core_id_k_fast_emission=True):
+    with pass_utils_module.config.patch(k_fast_plain_reductions=True):
         spyre_kernel_module._finalize_core_mapping(op_spec)
         ownership = pass_utils_module.make_iteration_space_ownership(
             FakeComputedBuffer(), splits
@@ -963,7 +951,6 @@ def _bmm_op_spec_on_a_slice(op: str, restored_loops: int) -> OpSpec:
     "restored_loops,labels",
     [(1, ["x", "mb", "out", "in"]), (2, ["y", "x", "mb", "out", "in"])],
 )
-@pass_utils_module.config.patch(core_id_k_fast_emission=True)
 def test_restored_loops_go_in_front_of_k(op, restored_loops, labels):
     """Every reader that takes K as the last loop sees K after alignment."""
     op_spec = _bmm_op_spec_on_a_slice(op, restored_loops)

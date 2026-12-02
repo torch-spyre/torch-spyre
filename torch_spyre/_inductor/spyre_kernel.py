@@ -2595,10 +2595,11 @@ def _finalize_core_mapping(
     """Assign physical cores from an OpSpec's final aligned dimensions."""
 
     contiguous_dim = None
-    if op_spec.iteration_space and _spyre_config.core_id_k_fast_emission:
+    plain = _spyre_config.k_fast_plain_reductions and op_spec.op in K_FAST_REDUCTION_OPS
+    if op_spec.iteration_space:
         if op_spec.op in MATMUL_REDUCTION_OPS:
             contiguous_dim = next(reversed(op_spec.iteration_space))
-        elif op_spec.op in K_FAST_REDUCTION_OPS:
+        elif plain:
             # The planner's rule (pass_utils._k_fast_dim), so the two maps agree.
             output = next(arg for arg in op_spec.args if not arg.is_input)
             indexed = {

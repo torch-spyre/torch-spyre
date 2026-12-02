@@ -4619,12 +4619,11 @@ def _is_matmul_op(op: Operation) -> bool:
 
 
 def _is_k_fast_op(op: Operation) -> bool:
-    """Whether the split reduction loop of ``op`` varies fastest over core ids."""
-    return (
-        config.core_id_k_fast_emission
-        and isinstance(op, ComputedBuffer)
-        and isinstance(op.data, Reduction)
-        and op.data.reduction_type in MATMUL_REDUCTION_OPS | K_FAST_REDUCTION_OPS
+    if not isinstance(op, ComputedBuffer) or not isinstance(op.data, Reduction):
+        return False
+    reduction = op.data.reduction_type
+    return reduction in MATMUL_REDUCTION_OPS or (
+        config.k_fast_plain_reductions and reduction in K_FAST_REDUCTION_OPS
     )
 
 
