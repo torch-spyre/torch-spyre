@@ -484,9 +484,12 @@ def test_non_unified_shards_stay_on_matching_dense_cores_with_clamshell_enabled(
             index,
             DataFormats.SEN169_FP16,
             [1, 8, 64],
+            # The codegen guard requires each non-unified arg to record its
+            # shard dim; this split is row (mb) divided 8 ways.
             coords,
             {"hbm": 0},
             non_unified_shard_bytes=128,
+            non_unified_shard_dim=row,
         )
         for is_input, index in ((True, 0), (True, 1), (False, 2))
     ]
