@@ -936,6 +936,7 @@ def _lower_count_non_zero(x, constant, dim, op, constant_name):
 
     The reduced dim is kept with size 1, as topk keeps `k`, so the topk kwargs
     builder is reused with size 1. The constant travels as an SDSC op constant.
+
     """
     dtype = x.get_dtype()
     if dtype not in (torch.float16, torch.float32):
@@ -944,7 +945,10 @@ def _lower_count_non_zero(x, constant, dim, op, constant_name):
         raise Unsupported(f"{op}: {constant_name}={constant} must be a power of two")
     if dtype == torch.float16:
         n = x.get_size()[dim % len(x.get_size())]
-        if n > FP16_COUNT_NON_ZERO_MAX_REDUCED:
+        # `n` may be symbolic; reject unless it is provably within the limit.
+        if not V.graph.sizevars.statically_known_leq(
+            n, FP16_COUNT_NON_ZERO_MAX_REDUCED
+        ):
             raise Unsupported(
                 f"{op} along a float16 dim of size {n}: at most "
                 f"{FP16_COUNT_NON_ZERO_MAX_REDUCED} elements can be reduced; "
