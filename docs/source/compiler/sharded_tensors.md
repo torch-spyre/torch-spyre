@@ -52,8 +52,9 @@ everything outside it fails at compile time with a specific message:
   non-shard dims. Every core reads it with ordinary unified addressing;
   the result takes the sharded operand's placement. An unsharded operand
   computed inside the graph, or read by a reduction, is rejected, and so is
-  one mutated in place from a sharded value (for now: the sharded
-  intermediate that mutation produces is not supported). The
+  one mutated in place from a sharded value (`plan_sharded_hbm` has an
+  explicit guard: replicas are read-only, and writing sharded data into one
+  has no defined semantics yet). The
   one-dtype rule below applies to replicas too, so an fp16 sharded tensor
   times an fp32 scale (including a 0-d one) is rejected: cast the scale to
   fp16 first.

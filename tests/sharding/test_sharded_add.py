@@ -1228,16 +1228,20 @@ def test_permuted_unsharded_operand_fails_at_compile():
 )
 def test_in_place_write_into_unsharded_operand_fails_at_compile(fn):
     """Mutating an unsharded operand from a sharded value is rejected, not
-    admitted as a replica write: functionalization routes the mutation through
-    an intermediate that is not a graph output, so the sharded-intermediate
-    guard fires. Whoever lifts that guard (sharded intermediates, #5818) must
-    keep this case failing closed some other way."""
+    admitted as a replica write: functionalization writes the sharded result
+    back into the operand's storage through a mutation layout, and the
+    in-place-write guard in plan_sharded_hbm (sharded_hbm.py) fires. Sharded
+    intermediates are allowed (#5818), so that guard is what keeps this case
+    failing closed."""
     n = num_shards()
     torch.manual_seed(0)
     a = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
     b = torch.randn(4 * n, 64, dtype=torch.float16).to("spyre")
 
-    with pytest.raises(RuntimeError, match="every sharded result to be a graph output"):
+    with pytest.raises(
+        RuntimeError,
+        match="in-place writes of sharded data into an unsharded tensor",
+    ):
         torch.compile(fn, dynamic=False)(a, b)
 
 

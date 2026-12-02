@@ -565,6 +565,8 @@ def test_device_mark_replicated_rejects_a_view_of_unified_storage():
     base = _source((16, 64)).to("spyre")
     with pytest.raises(RuntimeError, match="zero storage offset"):
         _C._spyre_mark_replicated(base[4:8])
+    with pytest.raises(RuntimeError, match="whole Spyre tensor"):
+        _C._spyre_mark_replicated(base[:4])
     assert not torch.spyre.is_replicated(base)
 
 

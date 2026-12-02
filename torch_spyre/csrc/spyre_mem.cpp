@@ -1885,6 +1885,18 @@ void spyre_mark_replicated(const at::Tensor& tensor) {
   TORCH_CHECK(tensor.storage_offset() == 0 && tensor.is_contiguous(),
               "only a contiguous Spyre tensor with zero storage offset can be "
               "marked as replicated (the mark applies to the whole storage)");
+  // A leading slice such as base[:4] has offset 0 and is contiguous too, so
+  // also require the tensor to span its whole storage. The storage holds the
+  // device bytes of the default layout of the tensor's own shape (or the host
+  // bytes, if larger), as allocated by spyre_empty_strided.
+  const size_t whole_bytes =
+      std::max<size_t>(get_device_size_in_bytes(SpyreTensorLayout(
+                           tensor.sizes().vec(), tensor.scalar_type())),
+                       tensor.nbytes());
+  TORCH_CHECK(tensor.storage().nbytes() == whole_bytes,
+              "only a whole Spyre tensor can be marked as replicated, not a "
+              "view of a larger storage (the mark applies to the whole "
+              "storage)");
   auto* ctx =
       static_cast<SharedOwnerCtx*>(tensor.storage().data_ptr().get_context());
   TORCH_CHECK(ctx != nullptr, "cannot mark empty Spyre storage as replicated");
