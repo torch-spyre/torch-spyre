@@ -265,3 +265,51 @@ def test_a_loop_over_a_dim_declared_with_an_explicit_layout_is_right_at_every_si
 
     assert counters["stats"]["unique_graphs"] == 1
     assert _kernel_cache_entries() == 1
+
+
+# #6745: torch.cat over declared tensors, then a for_each_tile loop over the
+# result. The cat copies each input over its declared size outside any loop, so
+# it is refused. Two forms that keep each declared size inside a loop work.
+CAT_DTYPE = torch.bfloat16
+CAT_TILE = 38
+CAT_MIN, CAT_MAX = 76, 608
+CAT_FEATURES, CAT_OUT = 64, 48
+CAT_SPEC = {"min": CAT_MIN, "max": CAT_MAX, "granularity": CAT_TILE}
+CAT_COMBINED_SPEC = {
+    "min": 2 * CAT_MIN,
+    "max": 2 * CAT_MAX,
+    "granularity": CAT_TILE,
+}
+# Rows of the first input; the second takes them in reverse order.
+CAT_ROWS = (342, 608, 76, 152, 532, 266, 418)
+# bf16 results against an fp32 reference: the measured max error is 0.016.
+CAT_ATOL = CAT_RTOL = 5e-2
+
+
+def tiled_matmul(x, w, lo, hi):
+    """x @ w, one tile of CAT_TILE rows per trip of a for_each_tile loop."""
+    torch._check(x.shape[0] >= lo)
+    torch._check(x.shape[0] <= hi)
+    torch._check(x.shape[0] % CAT_TILE == 0)
+
+    def body(_carry, tiles):
+        (tile,) = tiles
+        return None, torch.matmul(tile, w)
+
+    _carry, out = for_each_tile(body, (x,), dims=(0,), tile_size=CAT_TILE, out_dim=0)
+    return out
+
+
+def cat_then_loop(a1, a2, w):
+    return tiled_matmul(torch.cat((a1, a2), dim=0), w, 2 * CAT_MIN, 2 * CAT_MAX)
+
+
+def loop_over_combined(x, w):
+    return tiled_matmul(x, w, 2 * CAT_MIN, 2 * CAT_MAX)
+
+
+def one_loop_per_input(a1, a2, w):
+    return (
+        tiled_matmul(a1, w, CAT_MIN, CAT_MAX),
+        tiled_matmul(a2, w, CAT_MIN, CAT_MAX),
+    )
