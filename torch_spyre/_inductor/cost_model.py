@@ -957,6 +957,15 @@ class CostParams:
     red_bw_cores_g: dict = dataclasses.field(
         default_factory=lambda: {1: 0.11, 2: 0.22, 4: 0.43, 8: 0.54, 16: 0.54, 32: 1.0}
     )
+    # NOT a latency: the solver's tie-break among plans the model prices equally
+    # (issues #6330, #6753). Most terms of this model do not depend on the core
+    # count, so plans that differ only in an op's cores cost the same and the
+    # solver would land on any of them, 1 core as readily as 32. The co-optimizing
+    # allocator adds this many ns to its objective for every core an op leaves
+    # idle, so the tie goes to the plan with more cores: at most 1 ns per op at 32
+    # cores, far below any difference the model does price. Never part of
+    # ``predict_ops``; 0 disables it.
+    idle_core_tiebreak_ns: float = 1.0 / 32
     # Initial rate for contiguous indirect row stores, in GB/s per writing core.
     # Fitted to FP16 cache writes (256/512 rows, 128 values per row). This captures
     # the large 1-to-many-core gain, not the smaller measured 4-vs-16 ranking.
