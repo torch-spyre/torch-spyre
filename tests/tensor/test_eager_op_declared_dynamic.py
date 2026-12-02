@@ -21,7 +21,9 @@ frame (``compile_once`` in ``ops/eager.py`` and ``_OPWrapper`` in
 tensor used to make it raise ``ConstraintViolationError``, or reach the Spyre
 lowering as a symbolic dim. Both sites now hand the kernel an unmarked
 ``detach()`` of every marked tensor. A user ``torch.compile`` over the same
-tensor is untouched, and the last class checks that it is still strict.
+tensor is untouched, and ``TestUserCompileStaysStrict`` checks that it is still
+strict. The output of a compiled for_each_tile over a declared dim carries a
+mark Dynamo sets itself, and is covered the same way (#6729).
 """
 
 import torch
@@ -30,6 +32,8 @@ from torch.fx.experimental.symbolic_shapes import ConstraintViolationError
 from torch.testing._internal.common_utils import run_tests, TestCase
 
 import torch_spyre  # noqa: F401
+from torch_spyre import _C
+from torch_spyre._inductor.wsr import for_each_tile
 from torch_spyre.ops.eager import (
     _DYNAMO_DYNAMIC_MARKS,
     _has_dynamo_marks,
@@ -215,12 +219,127 @@ class TestUserCompileStaysStrict(TestCase):
             compiled(x)
 
 
+TILED_MIN, TILED_MAX, TILE = 64, 512, 64
+TILED_DECLARATION = {0: {"min": TILED_MIN, "max": TILED_MAX, "granularity": TILE}}
+# fp16 lands on device as DLFLOAT16 (SEN169_FP16, 9 mantissa bits): each
+# rounding is off by at most 2**-10 (half-ULP). `out + 1` rounds twice, on the
+# upload of x and on the store of the sum (`* 2` is exact).
+DLFLOAT16_ONE_ROUNDING_RTOL = 2**-10
+DLFLOAT16_TWO_ROUNDINGS_RTOL = 2**-9
+
+
+def _doubled_per_tile(x):
+    torch._check(x.shape[0] >= TILED_MIN)
+    torch._check(x.shape[0] <= TILED_MAX)
+    torch._check(x.shape[0] % TILE == 0)
+    _carry, out = for_each_tile(
+        lambda _c, tiles: (None, tiles[0] * 2.0),
+        (x,),
+        dims=(0,),
+        tile_size=TILE,
+        out_dim=0,
+    )
+    return out
+
+
+class TestEagerOpOnCompiledDeclaredOutput(TestCase):
+    """Eager ops on the output of a compiled for_each_tile over a declared dim
+    (#6729). The output keeps the declaration and carries
+    ``_dynamo_propagated_dynamic_indices``. Before the fix that mark was not
+    stripped, and ``out + 1`` raised ``InductorError: Spyre backend does not
+    support: add ... outside any for_each_tile loop``.
+
+    ``setUp`` resets Dynamo so that an eager kernel cached by an earlier test
+    cannot hide the failure.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        torch._dynamo.reset()
+        self.compiled = torch.compile(_doubled_per_tile, fullgraph=True)
+
+    def _output(self, rows):
+        # Returns (fp32 reference, compiled output).
+        cpu = torch.rand(rows, COLS, dtype=torch.float16)
+        x = cpu.to(DEVICE, dynamic=TILED_DECLARATION)
+        return cpu.float() * 2.0, self.compiled(x)
+
+    def _assert_plus_one(self, got, ref):
+        torch.testing.assert_close(
+            got.cpu().float(), ref + 1, rtol=DLFLOAT16_TWO_ROUNDINGS_RTOL, atol=0
+        )
+
+    def test_compiled_output_marks_are_all_known(self) -> None:
+        # Drift guard for the marks Dynamo sets on a compiled output, which
+        # test_mark_attributes_are_all_known does not create.
+        _, out = self._output(TILED_MAX)
+        self.assertIsNotNone(_C.get_reserved_dims(out))
+        added = {n for n in vars(out) if n.startswith("_dynamo")}
+        self.assertIn("_dynamo_propagated_dynamic_indices", added)
+        self.assertLessEqual(added, set(_DYNAMO_DYNAMIC_MARKS))
+        self.assertTrue(_has_dynamo_marks(out))
+
+    def test_out_of_place_op_matches_cpu(self) -> None:
+        for rows in (TILED_MAX, 2 * TILE):
+            with self.subTest(rows=rows):
+                ref, out = self._output(rows)
+                y = out + 1
+                self._assert_plus_one(y, ref)
+                # The result is a regular tensor; out keeps its mark and
+                # declaration.
+                self.assertEqual(tuple(y.shape), (rows, COLS))
+                self.assertFalse(_has_dynamo_marks(y))
+                self.assertIsNone(_C.get_reserved_dims(y))
+                self.assertTrue(_has_dynamo_marks(out))
+                self.assertIsNotNone(_C.get_reserved_dims(out))
+
+    def test_decomposed_op_matches_cpu(self) -> None:
+        # gelu goes through _OPWrapper, not compile_once.
+        ref, out = self._output(TILED_MAX)
+        torch.testing.assert_close(
+            F.gelu(out).cpu().float(), F.gelu(ref), rtol=1e-2, atol=1e-2
+        )
+
+    def test_inplace_op_returns_the_callers_tensor(self) -> None:
+        ref, out = self._output(TILED_MAX)
+        self.assertIs(out.add_(1), out)
+        self.assertTrue(_has_dynamo_marks(out))
+        self._assert_plus_one(out, ref)
+
+    def test_float_at_the_maximum_matches_cpu(self) -> None:
+        # Goes through to_dtype_d2d. Only at the maximum: below it the
+        # conversion crashes (#6728).
+        ref, out = self._output(TILED_MAX)
+        y = out.float()
+        self.assertEqual(y.dtype, torch.float32)
+        torch.testing.assert_close(
+            y.cpu(), ref, rtol=DLFLOAT16_ONE_ROUNDING_RTOL, atol=0
+        )
+
+
 class TestStaticShapeCall(TestCase):
     """The stripping helper on CPU tensors, with a stand-in for the kernel."""
 
+    def test_propagated_mark_is_stripped(self) -> None:
+        # Dynamo sets this mark on a compiled output (#6729).
+        t = torch.zeros(4, 3)
+        t._dynamo_propagated_dynamic_indices = {0}
+        self.assertTrue(_has_dynamo_marks(t))
+        self.assertFalse(_has_dynamo_marks(t.detach()))
+
+        def kernel(arg):
+            self.assertFalse(_has_dynamo_marks(arg))
+            return arg + 1
+
+        result = _static_shape_call(kernel)(t)
+        self.assertEqual(result.sum().item(), 12)
+        self.assertTrue(_has_dynamo_marks(t))
+
     def test_mark_attributes_are_all_known(self) -> None:
         # Drift guard: the mark names are private torch API. If an upgrade adds
-        # or renames one, fail here and not by a silent return of #6030.
+        # or renames one, fail here and not by a silent return of #6030. The
+        # marks Dynamo sets on a compiled output are checked by
+        # test_compiled_output_marks_are_all_known.
         decorators = torch._dynamo.decorators
         # Set next to the marks (torch >= 2.14) as an optional size hint for a
         # marked dim. It does not make a dim symbolic, so it is no mark.

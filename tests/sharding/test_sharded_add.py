@@ -1397,6 +1397,22 @@ _BOX_VIEWS = {
         ("columns", lambda t, e: t[:, 16:48]),
         ("block", lambda t, e: t[e - 1 : 2 * e + 1, 5:37]),
         ("slice_of_slice", lambda t, e: t[e // 2 :][1 : 2 * e, 8:]),
+        # Rank-reducing selects: the box with the selected dimension dropped.
+        ("select_row", lambda t, e: t[3 * e + 1]),
+        ("select_last_row", lambda t, e: t[-1]),
+        ("select_column", lambda t, e: t[:, 5]),
+        ("select_last_column", lambda t, e: t[:, -1]),
+        ("select_in_block", lambda t, e: t[e - 1 : 2 * e + 1, 7]),
+        ("select_row_part", lambda t, e: t[e + 2, 8:40]),
+        # Other ways to write a row: acceptance depends on where the
+        # elements are, not on which op made the view.
+        ("row_squeezed", lambda t, e: t[3 * e + 1 : 3 * e + 2].squeeze(0)),
+        ("row_transposed", lambda t, e: t[3 * e + 1 : 3 * e + 2].t()),
+        ("select_unsqueezed", lambda t, e: t[3 * e + 1].unsqueeze(0)),
+        ("row_reshaped", lambda t, e: t[3 * e + 1 : 3 * e + 2].reshape(64)),
+        # A scalar select: a box with every extent 1.
+        ("scalar", lambda t, e: t[e + 1, 5]),
+        ("scalar_last", lambda t, e: t[-1, -1]),
     ],
     1: [
         ("inside_one_shard", lambda t, e: t[:, 1 : e - 1]),
@@ -1405,6 +1421,12 @@ _BOX_VIEWS = {
         ("rows", lambda t, e: t[3:11]),
         ("block", lambda t, e: t[2:9, e - 3 : 2 * e + 3]),
         ("slice_of_slice", lambda t, e: t[:, e // 2 :][1:, 1 : 2 * e]),
+        ("select_row", lambda t, e: t[3]),
+        ("select_column", lambda t, e: t[:, e + 2]),  # on the shard dimension
+        ("select_last_column", lambda t, e: t[:, -1]),
+        ("select_column_part", lambda t, e: t[2:9, e]),
+        ("row_squeezed", lambda t, e: t[3:4].squeeze(0)),
+        ("scalar", lambda t, e: t[1, e + 2]),  # in shard 1
     ],
 }
 
@@ -1442,16 +1464,84 @@ def test_box_view_of_sharded_prints_its_values():
 
 
 @requires_emulation
+@pytest.mark.parametrize(
+    "view",
+    [
+        lambda t: t,  # 16384 elements
+        lambda t: t[1],  # a 2048-element select
+        lambda t: t[2:4],  # a 4096-element box
+    ],
+)
+def test_large_box_view_of_sharded_prints_its_values(view):
+    # Above 1000 elements, print() summarizes, which indexes the tensor and
+    # concatenates the pieces. torch-spyre's __repr__ formats a CPU copy, so
+    # that never runs on the device, and large sharded views print too.
+    n = num_shards()
+    cpu = _box_source((8, 64 * n * 4), torch.float16)
+    x = _sharded(cpu, 1, n)
+
+    assert view(cpu).numel() > 1000
+    assert str(view(x)).replace(", device='spyre:0'", "") == str(view(cpu))
+
+
+@requires_emulation
+@pytest.mark.parametrize("dim", [0, 1])
+def test_scalar_select_of_sharded_reads_its_element(dim):
+    n = num_shards()
+    shape = (4 * n, 64) if dim == 0 else (16, 64 * n)
+    cpu = _box_source(shape, torch.float16)
+    x = _sharded(cpu, dim, n)
+    idx = (shape[0] - 3, shape[1] // n + 5)  # not in shard 0
+
+    assert x[idx].dim() == 0
+    assert x[idx].item() == cpu[idx].item()
+
+
+@requires_emulation
+@pytest.mark.parametrize(
+    "name, view",
+    [
+        ("select_batch", lambda t, e: t[1]),
+        ("select_sequence", lambda t, e: t[:, e + 1]),
+        ("select_hidden", lambda t, e: t[:, :, 3]),
+        ("select_batch_box", lambda t, e: t[1, e - 2 : 2 * e + 2]),
+        ("box", lambda t, e: t[1:2, e : 3 * e, 8:40]),
+    ],
+)
+def test_box_view_of_rank3_sharded_copies_to_cpu(name, view):
+    # A [B, S, H] tensor sharded on S (a middle dimension).
+    n = num_shards()
+    cpu = _box_source((2, 4 * n, 64), torch.float16)
+    x = _sharded(cpu, 1, n)
+    extent = 4
+
+    v = view(x, extent)
+
+    assert torch.spyre.is_sharded(v)
+    assert torch.equal(v.cpu(), view(cpu, extent))
+    assert torch.equal(x.cpu(), cpu)
+
+
+@requires_emulation
+def test_box_view_of_sharded_on_dim1_prints_its_values():
+    n = num_shards()
+    cpu = _box_source((16, 64 * n), torch.float16)
+    x = _sharded(cpu, 1, n)
+    assert str(x[2:7, 60:70]).replace(", device='spyre:0'", "") == str(cpu[2:7, 60:70])
+    assert str(x[3]).replace(", device='spyre:0'", "") == str(cpu[3])
+
+
+@requires_emulation
 @expects_raise
 @pytest.mark.parametrize(
     "view",
     [
-        lambda t: t[1],  # rank-reducing select
         lambda t: t[:, ::2],  # strided slice of the stick dimension
         lambda t: t[1:5].t(),  # a box, then transposed
         lambda t: t.view(-1)[3:70],  # flattened slice
         lambda t: t[:1].expand(4, 64),  # broadcast
         lambda t: t[2:4].unsqueeze(0),  # rank-increasing
+        lambda t: t[3:4].view(1, 1, 64),  # more dimensions than the base
     ],
 )
 def test_views_of_sharded_that_are_not_boxes_fail(view):
@@ -1481,8 +1571,22 @@ def test_box_views_of_sharded_fail_in_other_consumers():
         v.fill_(0)
     with pytest.raises(RuntimeError, match="only support whole-tensor fills"):
         v.zero_()
-    with pytest.raises(TypeError, match="does not support views of sharded"):
+    with pytest.raises(NotImplementedError, match="does not support views of sharded"):
         torch.spyre.sharding_info(v)
+    with pytest.raises(RuntimeError, match="no views, slices or reshapes"):
+        v + 1
+    # A rank-reducing select is a box view too, with the same limits.
+    s = x[3]
+    with pytest.raises(RuntimeError, match="copies into a view of a sharded"):
+        s.copy_(torch.zeros(s.shape, dtype=s.dtype))
+    with pytest.raises(RuntimeError, match="only support whole-tensor fills"):
+        s.fill_(0)
+    with pytest.raises(NotImplementedError, match="does not support views of sharded"):
+        torch.spyre.sharding_info(s)
+    with pytest.raises(RuntimeError, match="no views, slices or reshapes"):
+        s + 1
+    with pytest.raises(RuntimeError, match="no views, slices or reshapes"):
+        torch.compile(lambda a, b: a + b, dynamic=False)(s, s)
     with pytest.raises(RuntimeError, match="no views, slices or reshapes"):
         torch.compile(lambda a, b: a + b, dynamic=False)(v, v)
     # A detached block view has no _base, so the compile check must look at
