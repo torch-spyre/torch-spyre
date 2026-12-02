@@ -38,7 +38,7 @@ from torch._inductor.ir import (
     TensorBox,
 )
 from torch._inductor.virtualized import V
-from torch_spyre._C import ElementArrangement, SpyreTensorLayout
+from torch_spyre._C import DataFormats, ElementArrangement, SpyreTensorLayout
 
 from .constants import STAGGERED_EAS, is_ea_compatible
 from .errors import Unsupported
@@ -200,7 +200,8 @@ def _insert_shuffle_op(
     The copy is an ``aten.clone`` lowered from the buffer itself (one FX node
     can lower to several buffers, so the FX node is not a reliable source). Its
     layout is the committed input layout with the EA changed, because a shuffle
-    only reorders elements within sticks. Codegen emits a ``shuffle`` because
+    only reorders elements within sticks, padded to whole stick pairs when either
+    side is ``DL16_TO_FP32`` so both sides have the same device size. Codegen emits a ``shuffle`` because
     input and output arrangements differ. The copy is tagged ``ea_shuffle``.
     """
     from .lowering import clone as lower_clone
@@ -228,6 +229,16 @@ def _insert_shuffle_op(
     if src_name not in shuffle_buf.get_read_names():
         raise _fail("the copy does not read it")
     shuffle_buf.layout = _with_ea(src_layout, target_ea)
+    if EA.DL16_TO_FP32 in (src_layout.device_layout.element_arrangement, target_ea):
+        # insert_staggered_ea_padding pads the DL16_TO_FP32 side to whole stick
+        # pairs; the shuffle only reorders within sticks, so both sides must match.
+        from .padding import _pad_upcast_output
+
+        _pad_upcast_output(
+            shuffle_buf,
+            shuffle_buf.layout,
+            DataFormats.SEN169_FP16.elems_per_stick(),
+        )
     shuffle_buf.ea_shuffle = True  # type: ignore[attr-defined]
     if isinstance(src, ComputedBuffer):
         decompose_provenance(
