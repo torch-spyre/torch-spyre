@@ -380,8 +380,10 @@ class SuperDSCScheduling(BaseScheduling):
         n_iter = len(snode._body.iter_vars)
         if isinstance(snode.node.data, Scan):
             # The scan symbol is the reduction-style group. ``find_scan_var``
-            # takes it as the last write loop; move it out of the pointwise
-            # group so the body sees (pointwise, [scan]).
+            # finds it from the host coordinates; move it out of the pointwise
+            # group so the body sees (pointwise, [scan]). The pointwise loops keep
+            # the write dep's order, which is how Inductor pairs them with
+            # ``body.iter_vars``.
             scan_sym = find_scan_var(snode.node, snode.read_writes)  # type: ignore[arg-type]
             pointwise = [sym for sym in symbols if sym != scan_sym]
             if len(pointwise) != n_iter:

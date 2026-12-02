@@ -113,7 +113,7 @@ from .pass_utils import (
     output_is_indirectly_mutated,
     op_read_writes,
     scan_axis,
-    find_scan_var,
+    scan_var_from_coordinates,
     sparse_stl_from_host,
     sparse_target_for_unservable_read,
 )
@@ -2702,12 +2702,16 @@ def _scan_layouts(
 
     The hardware cannot scan along the stick. Unlike a reduction var, the scan
     var is present in the output index, so ``find_reduction_var`` does not
-    apply; ``find_scan_var`` identifies it. An input whose stick carries the scan
+    apply; ``scan_var_from_coordinates`` identifies it. An input whose stick carries the scan
     var is restickified (``forbidden_stick_sym``) onto another dim.
     """
     _check_supported_input_sticks(args, "scan")
     x = args[0]
-    sym = find_scan_var(op)  # type: ignore[arg-type]
+    # The loop symbol comes from this call's own output layout and write dep, the
+    # ones ``x.dep`` and the stick pin below are in (a mutated output's are not
+    # ``op``'s own).
+    out_coords = host_coordinates(output, output_dep, None)
+    sym = scan_var_from_coordinates(op, output_dep, out_coords)  # type: ignore[arg-type]
     axis = scan_axis(op)  # type: ignore[arg-type]
     # The scan symbol must name the same iteration variable in the input and
     # output deps, or the stick pin below would silently match nothing.
@@ -2716,7 +2720,6 @@ def _scan_layouts(
             f"{op.get_name()} (scan): scan symbol {sym} is not shared by the input "
             f"index {x.dep.index} and output index {output_dep.index}"
         )
-    out_coords = host_coordinates(output, output_dep, None)
     stick_size = get_elem_in_stick(output.dtype)
 
     # Candidate output stick dims: a stick that is already off the scan dim

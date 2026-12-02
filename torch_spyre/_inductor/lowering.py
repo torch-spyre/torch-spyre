@@ -19,7 +19,6 @@ import logging
 import math
 import threading
 from contextlib import contextmanager
-from unittest import mock
 from typing import Any, Callable, Union
 from warnings import warn
 
@@ -913,19 +912,28 @@ def _scan_feature_enabled():
     """Let ``ir.Scan.create`` run for this lowering only.
 
     ``Scan.create`` returns ``None`` unless the backend advertises
-    ``BackendFeature.SCAN``. Advertising it globally would also turn stock
-    ``cumprod``/``logcumsumexp`` lowerings into scans Spyre cannot emit, where
-    they now fall back to aten.
+    ``BackendFeature.SCAN``. Advertising it for the whole graph would let stock
+    lowerings such as ``cumprod`` and ``logcumsumexp`` build scans that Spyre
+    cannot emit. Today they fall back to aten, so the feature is switched on
+    only while this op's scan is built.
     """
     graph = V.graph
     original = graph.has_feature
+    had_override = "has_feature" in vars(graph)
 
     def has_feature(device, feature):
         return feature == BackendFeature.SCAN or original(device, feature)
 
-    # patch.object restores (or removes) the instance override on exit.
-    with mock.patch.object(graph, "has_feature", has_feature):
+    graph.has_feature = has_feature  # type: ignore[method-assign]
+    try:
         yield
+    finally:
+        # Put back the earlier instance override, or drop ours so the class
+        # method shows through again.
+        if had_override:
+            graph.has_feature = original  # type: ignore[method-assign]
+        else:
+            del graph.has_feature
 
 
 @register_spyre_lowering(torch.ops.spyre.non_zero_pos_to_idx)
@@ -956,13 +964,13 @@ def lower_non_zero_pos_to_idx(x, dim, padval):
         (result,) = ir.Scan.create(
             **kwargs, combine_fn=combine_fn, can_fallback_to_aten=False
         )
-    # Deliberately rejected: Scan.create returns a Pointwise copy for a length-1
-    # scan dim, and this op's per-element semantics are not known to be an
-    # identity there, so it is not lowered as a copy. A SplitScan is also not a
-    # single scan and is rejected.
-    # ``Scan.create`` realizes a scan into a ComputedBuffer holding the ``Scan``,
-    # but returns a bare ``Pointwise`` (no ``.data``) for a length-1 dim.
-    scan = getattr(result.data.data, "data", None) if result is not None else None
+    # ``Scan.create`` realizes a scan into a ComputedBuffer holding the ``Scan``.
+    # Two other results are rejected. For a length-1 scan dim it returns a
+    # ``Pointwise`` that copies the input, which is the wrong answer here (a
+    # non-zero element must become 0 and a zero one ``padval``), and it is not
+    # lowered as ``where(x != 0, 0, padval)`` yet. A ``SplitScan`` is not a
+    # single scan.
+    scan = getattr(getattr(getattr(result, "data", None), "data", None), "data", None)
     if type(scan) is not ir.Scan:
         raise Unsupported(
             f"non_zero_pos_to_idx: dim {dim} of size {x.get_size()} did not lower "

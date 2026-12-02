@@ -182,6 +182,21 @@ def _(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
 def non_zero_pos_to_idx(
     x: torch.Tensor, dim: int, padval: torch.types.Number
 ) -> torch.Tensor:
+    """Number the non-zero elements of ``x`` along ``dim``.
+
+    A counter starts at 0 along ``dim``. Each non-zero element gets the counter
+    value and advances it; each zero element gets ``padval``. The output has the
+    shape and dtype of ``x``: ``[0, 5, 0, 3]`` along dim 0 with ``padval=-1``
+    gives ``[-1, 0, -1, 1]``.
+
+    Compiled (``torch.compile``) only, run as a scan on Spyre. Needs at least 2
+    dims, a static ``dim`` extent of 2 to 2048 (the largest integer counter exact
+    in fp16; a length-1 ``dim`` is rejected for now), and ``dim`` off the stick
+    (the compiler moves it). Inputs are
+    compared as fp16 on the device, so a value that rounds to zero when
+    downcast (for example an fp32 ``1e-8``) counts as zero there but not in the
+    CPU reference.
+    """
     pass
 
 

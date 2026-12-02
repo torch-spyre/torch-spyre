@@ -1304,14 +1304,14 @@ def _build_fp32_proxy_cpu_refs(
     return kwargs
 
 
-def _nonzero_pattern(shape, density, seed):
-    """Non-zero fp16 integers at ``density`` of positions, zeros elsewhere.
+def _nonzero_pattern(shape, density, seed, dtype=torch.float16):
+    """Non-zero integers in ``dtype`` at ``density`` of positions, zeros elsewhere.
 
     Integer values keep the counter exact; the zero pattern is what the scan
     depends on, so ``density`` 0 and 1 give the all-zero and all-non-zero cases.
     """
     g = torch.Generator().manual_seed(seed)
-    vals = torch.randint(1, 100, shape, generator=g).to(torch.float16)
+    vals = torch.randint(1, 100, shape, generator=g).to(dtype)
     keep = torch.rand(shape, generator=g) < density
     return torch.where(keep, vals, torch.zeros_like(vals))
 
@@ -2644,9 +2644,65 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     1,
                     -1.0,
                 ),
+                # The only off-scan dim (200) is not a multiple of the stick, so the
+                # stick moves there and is padded (_dims_by_alignment's fallback).
+                "2d_dim0_padded_stick": (
+                    _nonzero_pattern((64, 200), 0.5, seed=14),
+                    0,
+                    -1.0,
+                ),
+                "3d_dim1_padded_stick": (
+                    _nonzero_pattern((4, 64, 100), 0.5, seed=15),
+                    1,
+                    0.0,
+                ),
+                # fp32 input: compared as fp16 on the device, so the counter is
+                # exact and matches the fp32 CPU reference.
+                "2d_dim0_fp32": (
+                    _nonzero_pattern((64, 256), 0.5, seed=31, dtype=torch.float32),
+                    0,
+                    -1.0,
+                ),
+                "2d_dim1_fp32": (
+                    _nonzero_pattern((64, 256), 0.5, seed=32, dtype=torch.float32),
+                    1,
+                    0.0,
+                ),
+                "3d_dim1_fp32": (
+                    _nonzero_pattern((4, 64, 128), 0.5, seed=33, dtype=torch.float32),
+                    1,
+                    -1.0,
+                ),
+                "2d_dim0_padded_stick_fp32": (
+                    _nonzero_pattern((64, 200), 0.5, seed=34, dtype=torch.float32),
+                    0,
+                    -1.0,
+                ),
+                # A length-1 scan dim is rejected: Scan.create would copy the input.
+                # TODO: lower it as where(x != 0, 0, padval) and make this positive.
+                "dim_len1": (
+                    _nonzero_pattern((64, 1), 0.5, seed=17),
+                    1,
+                    -1.0,
+                ),
             },
             "expect_raise": {
                 "dim_over_fp16_exact": "largest exact fp16 counter",
+                "dim_len1": "did not lower to a single scan",
+            },
+        },
+        ("test_non_zero_pos_to_idx_fused", "test_non_zero_pos_to_idx_fused_cpu"): {
+            # A producer feeds the scan and a consumer reads it, so the loader
+            # rewrites (restickify, dedup, scratchpad) run on a Scan.
+            "param_sets": {
+                "2d_dim0": (_nonzero_pattern((64, 256), 0.5, seed=21), 0, -1.0),
+                "2d_dim1": (_nonzero_pattern((64, 256), 0.5, seed=22), 1, -1.0),
+                "3d_dim1": (_nonzero_pattern((4, 64, 128), 0.5, seed=23), 1, 0.0),
+                "2d_dim0_fp32": (
+                    _nonzero_pattern((64, 256), 0.5, seed=24, dtype=torch.float32),
+                    0,
+                    -1.0,
+                ),
             },
         },
         ("test", "test_masking_ops_cpu"): {
@@ -11993,6 +12049,14 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         # is an integer no larger than the scan dim (well under fp16's 2048).
         def fn(x):
             return torch.ops.spyre.non_zero_pos_to_idx(x, dim, padval)
+
+        self.compare_with_cpu(fn, x, run_eager=False, atol=0, rtol=0)
+
+    def test_non_zero_pos_to_idx_fused_cpu(self, x, dim: int, padval: float):
+        # Doubling keeps the zero pattern and stays exact in fp16 (at most 198);
+        # the consumer adds 1 to every counter and pad value.
+        def fn(x):
+            return torch.ops.spyre.non_zero_pos_to_idx(x * 2, dim, padval) + 1
 
         self.compare_with_cpu(fn, x, run_eager=False, atol=0, rtol=0)
 

@@ -63,7 +63,6 @@ from torch.utils._sympy.functions import FloorDiv
 from torch._inductor.dependencies import (
     MemoryDep,
     ReadWrites,
-    index_vars_squeeze,
     is_indirect,
 )
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
@@ -4177,13 +4176,7 @@ def redirect_computed_buffer_reads(
         with V.set_ops_handler(NameSwapHandler(V.ops, _map)):
             return _orig_inner(*args)
 
-    # Validate before assigning, so a rejected scan is not left half-rewritten.
-    inner_fns = (
-        scan_inner_fns(op.data, new_inner_fn) if isinstance(op.data, Scan) else None
-    )
-    object.__setattr__(op.data, "inner_fn", new_inner_fn)
-    if inner_fns is not None:
-        object.__setattr__(op.data, "inner_fns", inner_fns)
+    set_inner_fn(op.data, new_inner_fn)
     if isinstance(op.data, Scatter):
         orig_indexer = op.data.output_indexer
 
@@ -4665,90 +4658,128 @@ def scan_inner_fns(data: Scan, inner_fn: Any) -> tuple[Any, ...]:
     return (inner_fn,)
 
 
-def _scan_reindexed(data: Scan) -> tuple[list[sympy.Expr], sympy.Symbol]:
-    """A ``Scan``'s full output-ordered index and its scan symbol.
+def inner_fn_fields(data: Any, inner_fn: Any) -> dict[str, Any]:
+    """The loader fields of ``data`` once its ``inner_fn`` becomes ``inner_fn``.
 
-    ``Scan.reindex(pointwise_index, scan_index)`` is the IR's own map from the
-    two loop groups to the host-ordered index handed to ``inner_fn``. It is fed
-    the dep-style symbols ``index_vars_squeeze`` mints (as ``insert_restickify``
-    does), where a unit dim is a literal 0, so the result has one entry per host
-    dim and the scan symbol sits at the scan axis.
+    ``{"inner_fn": inner_fn}`` for a Pointwise or Reduction. A ``Scan`` also
+    loads through ``inner_fns``, so it gets that too. Raises ``Unsupported``
+    before anything is changed if the scan cannot be rewritten. Use this to
+    build a replacement node; ``set_inner_fn`` rewrites a node in place.
     """
-    if len(data.scan_ranges) != 1:
-        raise Unsupported(f"scan with {len(data.scan_ranges)} scan dims")
-    (pointwise, scan), _ = index_vars_squeeze(
-        data.get_pointwise_size(), data.get_reduction_size(), prefix="d"
-    )
-    full = list(data.reindex(pointwise, scan))
-    sym = scan[0]
-    if not isinstance(sym, sympy.Symbol) or full.count(sym) != 1:
-        raise Unsupported(f"scan reindex {full} does not place scan index {scan}")
-    return full, sym
+    fields: dict[str, Any] = {"inner_fn": inner_fn}
+    if isinstance(data, Scan):
+        fields["inner_fns"] = scan_inner_fns(data, inner_fn)
+    return fields
+
+
+def set_inner_fn(data: Any, inner_fn: Any) -> None:
+    """Replace ``data.inner_fn`` in place, keeping a ``Scan``'s ``inner_fns`` in step.
+
+    Every pass that wraps a loader must go through this (or ``inner_fn_fields``)
+    rather than assigning ``inner_fn`` directly: a ``Scan`` that keeps a stale
+    ``inner_fns`` still loads the old buffers and silently computes the wrong thing.
+    All fields are validated before the first is assigned.
+    """
+    for name, value in inner_fn_fields(data, inner_fn).items():
+        object.__setattr__(data, name, value)
 
 
 def scan_axis(op: ComputedBuffer) -> int:
-    """Output dim a ``Scan`` runs along, from the node's own ``reindex``."""
-    if not isinstance(op.data, Scan):
-        raise Unsupported(f"{op.get_name()} is not a scan")
-    full, sym = _scan_reindexed(op.data)
-    return full.index(sym)
+    """Output dim a ``Scan`` runs along, from the node's own ``reindex``.
 
-
-def scan_space_position(op: ComputedBuffer) -> int:
-    """Position of the scan dim among the output's non-unit dims.
-
-    The iteration space has no entry for a unit dim (``index_vars_squeeze``
-    drops it), so this is the scan axis minus the unit dims before it.
-    """
-    if not isinstance(op.data, Scan):
-        raise Unsupported(f"{op.get_name()} is not a scan")
-    full, sym = _scan_reindexed(op.data)
-    return sum(1 for e in full[: full.index(sym)] if e != 0)
-
-
-def find_scan_var(op: ComputedBuffer, rw: "ReadWrites | None" = None) -> sympy.Symbol:
-    """Iteration symbol of the dim a ``Scan`` scans, in the namespace of ``rw``.
-
-    The analogue of ``find_reduction_var`` for a scan, resting on the same
-    convention the repo uses for reductions: ``index_vars_squeeze`` drops unit
-    dims, then numbers the pointwise loops before the scan loop, and Spyre never
-    merges loops (``noop_simplify_loops_impl``), so the scan loop is the last
-    one of the write dep. Its extent must be the scan extent and the loop count
-    must be the non-unit pointwise dims plus one; anything else is rejected.
+    ``ir.Scan`` keeps no axis field: ``Scan.create`` folds it into ``reindex``,
+    the map from the (pointwise, scan) loop groups to the output-ordered index
+    given to ``inner_fn``. Running it on sentinel objects shows where the scan
+    entry lands, by identity. No symbol, name or numbering convention is used.
     """
     data = op.data
     if not isinstance(data, Scan):
         raise Unsupported(f"{op.get_name()} is not a scan")
     if len(data.scan_ranges) != 1:
-        raise Unsupported(f"{op.get_name()}: scan with {len(data.scan_ranges)} dims")
-    loops = list(next(iter((rw or op_read_writes(op)).writes)).ranges.items())
-    n_pointwise = sum(1 for r in data.ranges if r != 1)
-    if len(loops) != n_pointwise + 1 or loops[-1][1] != data.scan_ranges[0]:
         raise Unsupported(
-            f"{op.get_name()}: write loops {loops} are not {n_pointwise} pointwise "
-            f"loops followed by the scan loop of extent {data.scan_ranges[0]}"
+            f"{op.get_name()}: scan with {len(data.scan_ranges)} scan dims"
         )
-    return loops[-1][0]
+    scan = object()
+    full = list(data.reindex([object() for _ in data.ranges], [scan]))
+    hits = [i for i, entry in enumerate(full) if entry is scan]
+    if len(hits) != 1:
+        raise Unsupported(
+            f"{op.get_name()}: scan reindex does not place the scan index exactly once"
+        )
+    return hits[0]
 
 
-def scan_ordered_space(
-    space: dict[sympy.Symbol, Any], scan_sym: sympy.Symbol, position: int
-) -> dict[sympy.Symbol, Any]:
-    """Order a Scan's iteration space by output dim, outermost first.
+def _scan_write_coordinates(
+    op: ComputedBuffer,
+    rw: "ReadWrites | None",
+    layout: "FixedLayout | None" = None,
+) -> tuple[MemoryDep, list[sympy.Expr]]:
+    """The write dep of ``op`` and its host-space coordinate per output dim."""
+    write = next(iter((rw if rw is not None else op_read_writes(op)).writes))
+    return write, host_coordinates(layout or op.get_layout(), write, None)
 
-    A Scan's write dep lists its pointwise vars before the scan var, so the
-    iteration-space order is not the output dim order unless the scan dim is
-    last. Positional SDSC labels follow this order. The pointwise vars keep
-    their relative order, so the scan var is moved to ``position`` (from
-    ``scan_space_position``: the scan axis among the non-unit output dims).
+
+def _loop_axes(
+    op: ComputedBuffer, write: MemoryDep, coords: list[sympy.Expr]
+) -> dict[sympy.Symbol, int]:
+    """Output dim of each write loop; a loop in two dims (merged/split) raises."""
+    axes: dict[sympy.Symbol, int] = {}
+    for dim, coord in enumerate(coords):
+        for sym in coord.free_symbols:
+            if sym not in write.ranges:
+                continue
+            if sym in axes:
+                raise Unsupported(
+                    f"{op.get_name()}: write loop {sym} is in host dims "
+                    f"{axes[sym]} and {dim} (coordinates {coords})"
+                )
+            axes[sym] = dim
+    return axes
+
+
+def scan_var_from_coordinates(
+    op: ComputedBuffer,
+    write: MemoryDep,
+    coords: list[sympy.Expr],
+    axis: int | None = None,
+) -> sympy.Symbol:
+    """The write loop of the dim ``op`` scans, from the host coordinates of ``write``.
+
+    Read off ``host_coordinates``, which layout propagation, padding and
+    restickify already use to answer "which loop makes up each host dim". No loop
+    order, symbol name or numbering is involved. For a caller that already holds
+    the output layout and write dep it is working with (layout propagation does,
+    and for a mutated output they are not ``op``'s own), so the symbol is in the
+    namespace of that dep. ``scan_axis`` gives the output dim and ``coords`` gives
+    that dim's loop. The scan dim is never tiled or split, so its coordinate must
+    be exactly one loop symbol, used by no other dim. ``axis`` is
+    ``scan_axis(op)`` when the caller has it.
     """
-    if scan_sym not in space:
-        raise Unsupported(f"scan symbol {scan_sym} is not in {list(space)}")
-    rest = [sym for sym in space if sym != scan_sym]
-    if not 0 <= position <= len(rest):
-        raise Unsupported(f"scan position {position} out of range for {list(space)}")
-    rest.insert(position, scan_sym)
-    return {sym: space[sym] for sym in rest}
+    if axis is None:
+        axis = scan_axis(op)
+    sym = coords[axis]
+    if sym not in write.ranges:
+        raise Unsupported(
+            f"{op.get_name()}: host coordinate {sym} of scan dim {axis} is not a "
+            f"single write loop (coordinates {coords})"
+        )
+    _loop_axes(op, write, coords)  # rejects a loop shared by two dims
+    return sym
+
+
+def find_scan_var(
+    op: ComputedBuffer,
+    rw: "ReadWrites | None" = None,
+    layout: "FixedLayout | None" = None,
+) -> sympy.Symbol:
+    """Iteration symbol of the dim a ``Scan`` scans, in the namespace of ``rw``.
+
+    The analogue of ``find_reduction_var`` for a scan, on ``op``'s own layout
+    unless ``layout`` is given.
+    """
+    axis = scan_axis(op)  # validates ``op`` is a single-dim scan first
+    write, coords = _scan_write_coordinates(op, rw, layout)
+    return scan_var_from_coordinates(op, write, coords, axis)
 
 
 def is_index_masking_op(op: Operation) -> bool:

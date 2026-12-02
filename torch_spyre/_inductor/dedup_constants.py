@@ -17,14 +17,14 @@ from collections import defaultdict
 
 import torch
 from torch._inductor.graph import GraphLowering
-from torch._inductor.ir import ComputedBuffer, Operation, Scan
+from torch._inductor.ir import ComputedBuffer, Operation
 from torch._inductor.virtualized import V
 
 from .ir import SpyreConstantFallback
 from .logging_utils import get_inductor_logger
 from .read_copy_elision import ReadCopyElisionRecord
 from .loop_node import OpsView, remove_op
-from .pass_utils import NameSwapHandler, invalidate_op_read_writes, scan_inner_fns
+from .pass_utils import NameSwapHandler, invalidate_op_read_writes, set_inner_fn
 from .provenance import merge_provenance
 
 logger = get_inductor_logger("dedup_constants")
@@ -66,15 +66,7 @@ def _patch_inner_fn(consumer: ComputedBuffer, name_map: dict[str, str]) -> None:
             direct_inner_fn=_new_direct_inner,
         )
 
-    # Validate before assigning, so a rejected scan is not left half-rewritten.
-    inner_fns = (
-        scan_inner_fns(consumer.data, _new_inner)
-        if isinstance(consumer.data, Scan)
-        else None
-    )
-    object.__setattr__(consumer.data, "inner_fn", _new_inner)
-    if inner_fns is not None:
-        object.__setattr__(consumer.data, "inner_fns", inner_fns)
+    set_inner_fn(consumer.data, _new_inner)
     ComputedBuffer.get_default_sizes_body.clear_cache(consumer)
     # consumer's reads changed (D -> C): drop any memoized op_read_writes so
     # later passes (e.g. work_division.work_distribution) re-trace instead of

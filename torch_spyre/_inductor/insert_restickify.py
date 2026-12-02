@@ -36,7 +36,7 @@ from .pass_utils import (
     loop_induction_symbols,
     loop_var_ranges_from_dim_hints,
     patch_env,
-    scan_inner_fns,
+    set_inner_fn,
     undeclared_maximum_message,
 )
 from torch._inductor.dependencies import MemoryDep, index_vars_squeeze
@@ -752,11 +752,7 @@ def insert_restickify_on_node_inputs(
     inner_fn = make_per_edge_inner_fn(
         op.data.inner_fn, edge_swaps, name_map, canonical_args, moved_terms
     )
-    # Validate before assigning, so a rejected scan is not left half-rewritten.
-    inner_fns = scan_inner_fns(op.data, inner_fn) if isinstance(op.data, Scan) else None
-    object.__setattr__(op.data, "inner_fn", inner_fn)
-    if inner_fns is not None:
-        object.__setattr__(op.data, "inner_fns", inner_fns)
+    set_inner_fn(op.data, inner_fn)
     # op now reads the restickify buffers: an extraction memoized before this
     # (e.g. by optimize_restickify_locations) names the old inputs.
     invalidate_op_read_writes(op)

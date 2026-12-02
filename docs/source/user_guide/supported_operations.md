@@ -103,7 +103,7 @@ host. `torch.fft.*` itself is not supported on the device (it is complex).
 | `torch.max` | Y | Y | Spyre | `max.dim` via custom decomposition; int64 falls back to CPU |
 | `torch.min` | | Y | Spyre | `min.dim` via custom decomposition; eager `aten::min.dim_min` is not yet supported; int64 falls back to CPU |
 | `torch.topk` | | Y | Spyre | Custom decomposition + custom ops (`spyre::topkvalue`, `spyre::topkindex`) |
-| `spyre::non_zero_pos_to_idx` | | Y | Spyre | Compiled only; custom op; needs at least 2 dims and a static scan dim of 2 to 2048 |
+| `spyre::non_zero_pos_to_idx` | | Y | Spyre | Compiled only; custom op; needs at least 2 dims and a static scan dim of 2 to 2048 (a length-1 scan dim is rejected) |
 | `torch.linalg.vector_norm` | | Y | Spyre | Compiled only; eager misroutes the `ord` argument |
 | `torch.linalg.matrix_norm` | | Y | Spyre | Compiled only; eager misroutes the `ord` argument |
 | `torch.linalg.norm` | | Y | Spyre | Compiled only; eager misroutes the `ord` argument |

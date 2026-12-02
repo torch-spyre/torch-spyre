@@ -30,7 +30,7 @@ from torch._inductor.codegen.common import (
     REMOVED,
 )
 from torch_spyre._inductor.dtype_ops import DtypeOpTable
-from torch._inductor.ir import ComputedBuffer, Pointwise, Scan
+from torch._inductor.ir import ComputedBuffer, Pointwise
 from torch._inductor.dependencies import MemoryDep, ReadWrites
 from torch._inductor.ops_handler import DefaultHandler, StoreMode
 from torch._inductor.utils import IndentedBuffer, sympy_index_symbol, sympy_subs
@@ -83,8 +83,6 @@ from .pass_utils import (
     max_trip_count,
     require_declared_count,
     find_scan_var,
-    scan_ordered_space,
-    scan_space_position,
     symbolic_count_bounds,
     with_shape_env_replacements,
     finite_upper_or_none,
@@ -566,7 +564,6 @@ class SpyreKernelOpsHandler(DefaultHandler):
         """
         if len(values) != 1:
             raise Unsupported(f"scan with {len(values)} inputs")
-        self.kernel.num_reduction += 1
         (combined,) = combine_fn(values, values)
         # ``ops.<name>(...)`` in the combiner returns an OpsValue wrapper.
         combined = getattr(combined, "value", combined)
@@ -1208,14 +1205,6 @@ class SpyreKernel(Kernel[CSEVariable]):
         it_space_extended = iteration_space_with_splits(
             ir_node, self.current_node.read_writes, it_space
         )
-        if isinstance(ir_node.data, Scan):
-            # Positional SDSC labels follow output dim order, not the write
-            # dep's pointwise-then-scan order.
-            it_space_extended = scan_ordered_space(
-                it_space_extended,
-                find_scan_var(ir_node, self.current_node.read_writes),  # type: ignore[arg-type]
-                scan_space_position(ir_node),  # type: ignore[arg-type]
-            )
         # Build per-level tiled_symbols (innermost first) for this op.
         # loop_tiled_dims / loop_tiled_reduction_dims are lists of per-level
         # dim-index lists, outermost first — so we build outermost-first then
