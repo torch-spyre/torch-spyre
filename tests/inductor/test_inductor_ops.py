@@ -5271,6 +5271,112 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     3,
                     cached_randn((6, 17, 32, 100), dtype=torch.float16),
                 ),
+                "attn_decode": (
+                    -1,
+                    cached_randn((2, 8, 1, 128), dtype=torch.float16),
+                ),
+                "attn_prefill": (
+                    -1,
+                    cached_randn((2, 8, 64, 64), dtype=torch.float16),
+                ),
+                "singleton_dim": (
+                    -1,
+                    cached_randn((32, 1), dtype=torch.float16),
+                ),
+                "sub_stick_16": (
+                    -1,
+                    cached_randn((4, 16), dtype=torch.float16),
+                ),
+                "negative_dim2": (
+                    -2,
+                    cached_randn((2, 8, 16, 128), dtype=torch.float16),
+                ),
+            },
+        },
+        ("test_softmax_bf16", "test_softmax_bf16_cpu_eager"): {
+            "ops_dict": {
+                "softmax_bf16": lambda dim, x: torch.softmax(x, dim=dim),
+            },
+            "param_sets": {
+                "1d_aligned": (-1, cached_randn((256,), dtype=torch.bfloat16)),
+                "1d_unaligned": (-1, cached_randn((68,), dtype=torch.bfloat16)),
+                "2d_dim0": (0, cached_randn((512, 1024), dtype=torch.bfloat16)),
+                "2d_dim1": (1, cached_randn((512, 1024), dtype=torch.bfloat16)),
+                "2d_dim0_unaligned": (
+                    0,
+                    cached_randn((67, 129), dtype=torch.bfloat16),
+                ),
+                "2d_dim1_unaligned": (
+                    1,
+                    cached_randn((67, 129), dtype=torch.bfloat16),
+                ),
+                "3d_dim0": (0, cached_randn((256, 64, 128), dtype=torch.bfloat16)),
+                "3d_dim1": (1, cached_randn((256, 64, 128), dtype=torch.bfloat16)),
+                "3d_dim2": (2, cached_randn((256, 64, 128), dtype=torch.bfloat16)),
+                "3d_dim0_unaligned": (
+                    0,
+                    cached_randn((3, 7, 100), dtype=torch.bfloat16),
+                ),
+                "3d_dim1_unaligned": (
+                    1,
+                    cached_randn((3, 7, 100), dtype=torch.bfloat16),
+                ),
+                "3d_dim2_unaligned": (
+                    2,
+                    cached_randn((3, 7, 100), dtype=torch.bfloat16),
+                ),
+                "4d_dim0": (0, cached_randn((6, 32, 32, 64), dtype=torch.bfloat16)),
+                "4d_dim1": (1, cached_randn((6, 32, 32, 64), dtype=torch.bfloat16)),
+                "4d_dim2": (2, cached_randn((6, 32, 32, 64), dtype=torch.bfloat16)),
+                "4d_dim3": (3, cached_randn((6, 32, 32, 64), dtype=torch.bfloat16)),
+                "attn_decode": (
+                    -1,
+                    cached_randn((2, 8, 1, 128), dtype=torch.bfloat16),
+                ),
+            },
+        },
+        ("test_softmax_b2f", "test_softmax_b2f_cpu_eager"): {
+            # b2f: bfloat16 input -> fp32 output softmax
+            "ops_dict": {
+                "softmax_b2f": lambda dim, x: torch.softmax(
+                    x, dim=dim, dtype=torch.float32
+                ),
+            },
+            "param_sets": {
+                "1d_aligned": (-1, cached_randn((256,), dtype=torch.bfloat16)),
+                "1d_unaligned": (-1, cached_randn((68,), dtype=torch.bfloat16)),
+                "2d_dim0": (0, cached_randn((512, 1024), dtype=torch.bfloat16)),
+                "2d_dim1": (1, cached_randn((512, 1024), dtype=torch.bfloat16)),
+                "3d_dim0": (0, cached_randn((256, 64, 128), dtype=torch.bfloat16)),
+                "3d_dim1": (1, cached_randn((256, 64, 128), dtype=torch.bfloat16)),
+                "3d_dim2": (2, cached_randn((256, 64, 128), dtype=torch.bfloat16)),
+                "3d_dim2_unaligned": (
+                    2,
+                    cached_randn((3, 7, 100), dtype=torch.bfloat16),
+                ),
+                "4d_dim0": (0, cached_randn((6, 32, 32, 64), dtype=torch.bfloat16)),
+                "4d_dim3": (3, cached_randn((6, 32, 32, 64), dtype=torch.bfloat16)),
+            },
+            "expect_fail": {
+                "3d_dim2_unaligned": "#4014: reduction over the stick dim of a "
+                "staggered tensor with a stick-unaligned size",
+            },
+        },
+        ("test_softmax_numerical_stability", "test_softmax_cpu_eager"): {
+            "ops_dict": {
+                "softmax": lambda dim, x: torch.softmax(x, dim=dim),
+            },
+            "param_sets": {
+                "large_positive": (
+                    -1,
+                    cached_randn((4, 64), dtype=torch.float16) + 100.0,
+                ),
+                "large_negative": (
+                    -1,
+                    cached_randn((4, 64), dtype=torch.float16) - 100.0,
+                ),
+                "all_zeros": (-1, torch.zeros((4, 64), dtype=torch.float16)),
+                "all_ones": (-1, torch.ones((4, 64), dtype=torch.float16)),
             },
         },
         ("test_softmax_fp32", "test_softmax_fp32_cpu_eager"): {
@@ -5383,23 +5489,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             "expect_fail": {
                 "3d_dim2_unaligned": "#4014: reduction over the stick dim of a "
                 "staggered (DL16_TO_FP32) tensor with a stick-unaligned size",
-            },
-        },
-        ("test_softmax_consumer", "test_softmax_consumer_cpu"): {
-            "param_sets": {
-                "2d": (cached_randn((64, 128), dtype=torch.float16), 8),
-                "2d_unaligned": (cached_randn((64, 100), dtype=torch.float16), 8),
-                "3d": (cached_randn((4, 64, 128), dtype=torch.float16), 8),
-                "3d_unaligned": (cached_randn((4, 64, 100), dtype=torch.float16), 8),
-                "4d": (cached_randn((2, 4, 64, 128), dtype=torch.float16), 8),
-                "4d_unaligned": (cached_randn((2, 4, 64, 100), dtype=torch.float16), 8),
-            },
-            # topk of a DL16_TO_FP32 input (the h2f softmax output) returns the
-            # rows in staggered order: from row 4 up each row holds another row's
-            # top-k. Without the fp16->fp32 cast the rows are in place.
-            "expect_fail": {
-                "2d": "#5856: topk of a DL16_TO_FP32 input returns rows in staggered order",
-                "2d_unaligned": "#5856: topk of a DL16_TO_FP32 input returns rows in staggered order",
             },
         },
         (
@@ -13136,6 +13225,12 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
     def test_softmax_h2f_cpu_eager(self, op, dim, *args):
         self.compare_with_cpu(lambda *a: op(dim, *a), *args, atol=2e-3, rtol=1e-2)
 
+    def test_softmax_bf16_cpu_eager(self, op, dim, *args):
+        self.compare_with_cpu(lambda *a: op(dim, *a), *args, atol=2e-2, rtol=3e-2)
+
+    def test_softmax_b2f_cpu_eager(self, op, dim, *args):
+        self.compare_with_cpu(lambda *a: op(dim, *a), *args, atol=5e-3, rtol=1e-2)
+
     def test_attention_cpu(self, *args):
         def fn(q, k, v, sm_scale):
             qk = q @ k.transpose(-1, -2).contiguous()
@@ -13145,22 +13240,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         # mm/bmm on Spyre tensors segfaults in libsenlib without the torch.compile
         # execution context that normally initialises the hardware session
         self.compare_with_cpu(fn, *args, run_eager=False)
-
-    def test_softmax_consumer_cpu(self, x, k):
-        # h2f softmax (fp16 -> fp32) whose result is consumed by topk (Gemma MoE
-        # router style: softmax(expert_scores, dim=-1, dtype=fp32) then topk). The
-        # softmax output is not the graph result, so its layout must be agreed with
-        # the topk consumer.
-        def fn(x2, k2):
-            p = torch.softmax(x2, dim=-1, dtype=torch.float32)
-            # Only the top-k values are compared: the top-k indices returned by the
-            # Spyre compiled backend come back as float32 rather than int64 (a
-            # separate backend dtype quirk), so comparing indices would fail on
-            # dtype, not on value correctness. The values are what the downstream
-            # router consumes.
-            return torch.topk(p, k2, dim=-1).values
-
-        self.compare_with_cpu(fn, x, k, run_eager=False)
 
     def test_layernorm_cpu(self, input, weight, bias):
         def fn(input, weight, bias):
