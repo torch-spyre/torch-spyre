@@ -368,9 +368,16 @@ class TestSpyreConfig(InductorTestCase):
         (8, "dense", tuple(range(8))),
         (8, "clamshell", (28, 29, 30, 31, 0, 1, 2, 3)),
         (24, "clamshell", tuple(range(20, 32)) + tuple(range(12))),
+        (9, "clamshell", (28, 29, 30, 31, 0, 1, 2, 3, 4)),
         (32, "clamshell", tuple(range(32))),
     ],
-    ids=["dense-eight", "clamshell-eight", "clamshell-twenty-four", "clamshell-full"],
+    ids=[
+        "dense-eight",
+        "clamshell-eight",
+        "clamshell-twenty-four",
+        "clamshell-nine",
+        "clamshell-full",
+    ],
 )
 def test_sdsc_dispatch_respects_physical_core_placement(logical, mode, expected):
     row, lane = sympy.symbols("row lane")

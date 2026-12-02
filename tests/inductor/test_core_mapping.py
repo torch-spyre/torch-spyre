@@ -150,6 +150,9 @@ def test_default_mapping_preserves_existing_core_order():
         (8, 32, 3, -2, (3, 1, 31, 29, 27, 25, 23, 21)),
         (8, 32, 0, 4, (0, 4, 8, 12, 16, 20, 24, 28)),
         (24, 32, -12, 1, tuple(range(20, 32)) + tuple(range(12))),
+        # Odd logical count: clamshell shift -(n//2) rounds toward zero, so
+        # the window is off-center by one (4 below the wrap, 5 above).
+        (9, 32, -4, 1, (28, 29, 30, 31, 0, 1, 2, 3, 4)),
     ],
     ids=[
         "dense",
@@ -158,6 +161,7 @@ def test_default_mapping_preserves_existing_core_order():
         "negative-step",
         "step-four",
         "half-twenty-four",
+        "half-nine",
     ],
 )
 def test_core_placement_maps_logical_owners_in_physical_order(
