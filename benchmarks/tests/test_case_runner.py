@@ -258,6 +258,34 @@ def test_a_finished_run_is_copied_instead_of_run_again(suite, tmp_path, monkeypa
     assert not count.exists()
 
 
+def test_a_finished_run_brings_its_kernel_cost_sidecars_along(
+    suite, tmp_path, monkeypatch
+):
+    """BENCH_SUITE_FROM skips the suite, so the sidecars must come from there or be lost."""
+    suite_dir, _ = suite
+    done = tmp_path / "done"
+    (done / runner.KERNEL_COST_DIR).mkdir(parents=True)
+    (done / "report.xml").write_text(REPORT)
+    (done / "kernels.xml").write_text(KERNELS)
+    (done / runner.KERNEL_COST_DIR / "kernel_cost.7.jsonl").write_text('{"v": 2}\n')
+    monkeypatch.setenv("BENCH_SUITE_FROM", str(done))
+    assert run_case(suite_dir, tmp_path / "raw", "softmax", SM) == 0
+    copied = suite_dir / runner.KERNEL_COST_DIR / "kernel_cost.7.jsonl"
+    assert copied.read_text() == '{"v": 2}\n'
+
+
+def test_the_suite_writes_its_kernel_cost_sidecars_beside_its_report(suite, tmp_path):
+    suite_dir, _ = suite
+    env = runner.suite_env(suite_dir)
+    assert env["TORCH_SPYRE_KERNEL_COST_DIR"] == str(suite_dir / runner.KERNEL_COST_DIR)
+
+
+def test_the_sidecar_can_be_turned_off_for_one_run(suite, monkeypatch):
+    suite_dir, _ = suite
+    monkeypatch.setenv("BENCH_KERNEL_COST", "0")
+    assert "TORCH_SPYRE_KERNEL_COST_DIR" not in runner.suite_env(suite_dir)
+
+
 def test_the_ingest_parser_reads_a_collected_case_as_its_stored_id(suite, tmp_path):
     pytest.importorskip("lxml")
     pytest.importorskip("clickhouse_connect")
