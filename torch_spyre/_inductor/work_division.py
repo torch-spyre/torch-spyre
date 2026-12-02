@@ -670,8 +670,8 @@ def fits_span_without_tiling(op: ComputedBuffer, max_cores: int) -> bool:
             ctx.stick_vars,
             max_cores,
             ctx.symbol_meta,
-            ctx.constraints.allowed_splits,
-            ctx.constraints.blocked,
+            allowed_splits=ctx.constraints.allowed_splits,
+            blocked=ctx.constraints.blocked,
         )
         raise_if_per_core_overflow(
             ctx.tensor_deps, ctx.it_space, splits, op.get_name(), ctx.symbol_meta
