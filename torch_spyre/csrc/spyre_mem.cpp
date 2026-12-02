@@ -460,16 +460,16 @@ auto get_device_stride_infos(
   // completed by insert_staggered_ea_padding (_pad_num_sticks), which prepends
   // an outermost device dim of size 2 with stride_map 0, tiled from no host
   // dim: the second stick of the pair, which counts the sticks of the stick
-  // dim. Only that exact dim is taken, and only for a stick dim with host
-  // stride 1; any other layout is still refused.
-  // TODO(#6685): a stick dim with a larger host stride (the stick on an outer
-  // host dim, after a reshape) reads back permuted along the other dims here.
+  // dim. Only that exact dim is taken; any other layout is still refused.
+  // EXPERIMENT (#6685): the host stride of the stick dim is not restricted to
+  // 1, so a stick on an outer host dim (a topk result) is taken too. The #6848
+  // restriction `strides[stick_host_dim] == 1` is removed; whether such a
+  // layout reads back in the right order is what the test of this change shows.
   int pair_dev_dim = -1;
   if (shuffle_ea && stick_host_dim >= 0 && stick_count_dev_dim < 0 &&
       !stick_ambiguous &&
       stl.element_arrangement == ElementArrangement::DL16_TO_FP32 &&
-      strides[stick_host_dim] == 1 && device_rank > 1 &&
-      stl.device_size[0] == 2 && stl.stride_map[0] == 0) {
+      device_rank > 1 && stl.device_size[0] == 2 && stl.stride_map[0] == 0) {
     bool tiled = false;
     for (const auto& tiles : tile_map) {
       tiled |= std::find(tiles.begin(), tiles.end(), 0) != tiles.end();
@@ -615,6 +615,25 @@ auto get_device_stride_infos(
       }
       for (int k = 0; k < device_rank; k++) {
         if (stl.stride_map[k] > 0) host_strides[k] = rescale(host_strides[k]);
+      }
+
+      // Rebuild the boundary slice/expand over the whole host shape. The one
+      // ea_shuffle built treats the stick host dim as the innermost, contiguous
+      // one (strides {1, padded}); with the stick dim on a row, as for a topk
+      // result, that reads the wrong elements. Between the padded staging
+      // buffer, which the main dcsi_ walks with walk_strides, and the real host
+      // buffer, every host dim keeps its own size and stride. Dims of size 1 or
+      // stride 0 are left out. Innermost first, like the other DCSIs.
+      DataConversionStrideInfo& b = ea_boundary.boundary_dcsi;
+      b.size_.clear();
+      b.stride_src_.clear();
+      b.stride_dst_.clear();
+      const bool padded_is_src = !host2device;
+      for (int i = host_rank - 1; i > -1; i--) {
+        if (sizes[i] == 1 || strides[i] == 0) continue;
+        b.size_.push_back(sizes[i]);
+        b.stride_src_.push_back(padded_is_src ? walk_strides[i] : strides[i]);
+        b.stride_dst_.push_back(padded_is_src ? strides[i] : walk_strides[i]);
       }
     }
   }

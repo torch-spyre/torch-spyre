@@ -767,9 +767,19 @@ def _typecast_layouts(
     # before the conversion instead. Not for a relocated input: the input edge is
     # restickified to the relocation (compute_restickify_needed), so an output
     # derived from any other stick dim could not be fed.
+    # An fp32 input is restickified only for a conversion down to a 16-bit type,
+    # whose staggered output a following op (topk) must shuffle (#5856). A bool
+    # stored in the fp32 format is not such an input.
     if (
         relocated is None
-        and stl.device_dtype == DataFormats.SEN169_FP16
+        and (
+            stl.device_dtype == DataFormats.SEN169_FP16
+            or (
+                stl.device_dtype == DataFormats.IEEE_FP32
+                and in_layout.dtype == torch.float32
+                and output.dtype in DtypeOpTable.fp16_types()
+            )
+        )
         and input_ea == ElementArrangement.STANDARD
     ):
         in_coords = host_coordinates(in_layout, dep, None)
