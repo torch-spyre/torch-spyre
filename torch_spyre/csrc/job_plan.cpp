@@ -23,6 +23,7 @@
 #include <variant>
 #include <vector>
 
+#include "spyre_allocator.h"
 #include "spyre_composite_address.h"
 #include "spyre_mem.h"
 #include "spyre_stream.h"
@@ -35,6 +36,11 @@ void JobPlanStepH2D::construct(LaunchContext&,
       flex::createDmaParams(host_address_, device_address_.total_size(),
                             /*to_device=*/true, &device_address_);
   params->pipeline_barrier = pipeline_barrier_;
+  // The DMA reads host_buffer_ after this returns; the callback's reference
+  // keeps the buffer alive until the transfer completes, even if the JobPlan
+  // is destroyed first.
+  params->callback = [host_buffer = host_buffer_](
+                         void*, const flex::FlexCallbackMetadata*) {};
   stream.launchH2D(params);
   flex::destroyDmaParams(params);
 }
@@ -56,6 +62,10 @@ void JobPlanStepD2H::construct(LaunchContext& ctx,
         flex::createDmaParams(host_address_, device_address.total_size(),
                               /*to_device=*/false, &device_address);
     params->pipeline_barrier = pipeline_barrier_;
+    // The DMA writes host_buffer_ after this returns; keep it alive until the
+    // transfer completes (see JobPlanStepH2D::construct).
+    params->callback = [host_buffer = host_buffer_](
+                           void*, const flex::FlexCallbackMetadata*) {};
     stream.launchD2H(params);
     flex::destroyDmaParams(params);
   } else {
@@ -87,8 +97,10 @@ void JobPlanStepD2H::construct(LaunchContext& ctx,
         flex::createDmaParams(host_address_, device_address->total_size(),
                               /*to_device=*/false, device_address.get());
     params->pipeline_barrier = pipeline_barrier_;
-    params->callback = [device_address](void*,
-                                        const flex::FlexCallbackMetadata*) {};
+    // Both the device address and the host buffer the DMA writes must outlive
+    // the transfer, which completes after this returns.
+    params->callback = [device_address, host_buffer = host_buffer_](
+                           void*, const flex::FlexCallbackMetadata*) {};
     stream.launchD2H(params);
     flex::destroyDmaParams(params);
   }
@@ -115,13 +127,32 @@ void JobPlanStepCompute::construct(LaunchContext& ctx,
       tensor_allocs.push_back(get_composite_address(tensor));
     }
   }
+  // Bind the job's per-launch dynamic region, if it has one. Every Compute step
+  // in the plan shares the same region and each captures the allocation in its
+  // completion callback, so the region outlives the last compute op to finish
+  // and no step has to know whether it is the last. This is safe because all
+  // Compute steps are Dev-role: per-stream FIFO serializes them, so two are
+  // never live in the region at once.
+  const flex::CompositeAddress* dynamic_address = nullptr;
+  if (ctx.dynamic_alloc) {
+    dynamic_address =
+        &(static_cast<SharedOwnerCtx*>(ctx.dynamic_alloc->get_context())
+              ->composite_addr);
+  }
+
   std::unique_ptr<flex::ComputeParams, decltype(&flex::destroyComputeParams)>
-      params(
-          flex::createComputeParams(&program_address_, std::move(tensor_allocs),
-                                    name_, bootstrap_offset_),
-          flex::destroyComputeParams);
+      params(flex::createComputeParams(
+                 &program_address_, std::move(tensor_allocs), name_,
+                 bootstrap_offset_, {}, /*op_name=*/"", dynamic_address),
+             flex::destroyComputeParams);
   params->program_corrections = std::move(ctx.program_corrections);
   params->pipeline_barrier = pipeline_barrier_;
+  if (ctx.dynamic_alloc) {
+    // Keeps the allocation alive until flex runs the completion callback for
+    // this op.
+    params->callback = [alloc = ctx.dynamic_alloc](
+                           void*, const flex::FlexCallbackMetadata*) {};
+  }
   stream.launchCompute(params.get());
 }
 
@@ -290,12 +321,17 @@ std::ostream& operator<<(std::ostream& os, const JobPlan& plan) {
   size_t addr_idx = 0;
   for (const auto& addr : plan.job_allocation) {
     if (addr_idx == 0) {
-      os << "Job allocation: " << addr << "\n";
+      os << "Static job allocation: " << addr << "\n";
     } else {
       os << "Program " << addr_idx - 1 << ": " << addr << "\n";
     }
     ++addr_idx;
   }
+
+  // The dynamic region has no CompositeAddress to print here: it is allocated
+  // per launch in SpyreStream::launch(), so only its size is known at this
+  // point.
+  os << "Dynamic size: " << plan.dynamic_size << " bytes\n";
 
   // Expected input shapes
   if (!plan.expected_input_shapes.empty()) {
@@ -315,8 +351,8 @@ std::ostream& operator<<(std::ostream& os, const JobPlan& plan) {
   os << "Pinned buffers: " << plan.pinned_buffers.size() << "\n";
   for (size_t i = 0; i < plan.pinned_buffers.size(); ++i) {
     const auto& buf = plan.pinned_buffers[i];
-    os << "  Buffer " << i << ": ptr=" << buf.data() << ", size=" << buf.size()
-       << " bytes\n";
+    os << "  Buffer " << i << ": ptr=" << buf->data()
+       << ", size=" << buf->size() << " bytes\n";
   }
 
   // Detailed step information
