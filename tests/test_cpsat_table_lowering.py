@@ -1244,7 +1244,9 @@ def test_a_product_that_divides_is_one_table_and_no_switch():
 
 # Forms lambdify prints by their node: a Mul with a negative power as one division and
 # a rational coefficient as a factor, (1/49)*x; a power of a half as sqrt(x) and of
-# minus a half as 1/sqrt(x).
+# minus a half as 1/sqrt(x). A Float exponent is printed as written, x**0.5 and
+# x**(-0.5): numpy computes the first as sqrt(x) only for a broadcast exponent (_on),
+# and the second is pow, not 1/sqrt(x), at x = 7.
 PRINTED_FORMS = [
     lambda x, y: 98 / x,
     lambda x, y: x / 49,
@@ -1257,6 +1259,8 @@ PRINTED_FORMS = [
     lambda x, y: x ** sympy.Rational(-1, 2),
     lambda x, y: x ** sympy.Rational(3, 2),
     lambda x, y: x**-2,
+    lambda x, y: x ** sympy.Float(0.5),
+    lambda x, y: x ** sympy.Float(-0.5),
 ]
 
 
@@ -1264,9 +1268,10 @@ def test_a_mul_or_a_pow_is_computed_as_lambdify_prints_it():
     """98/x is Mul(98, Pow(x, -1)): from the list of 1/x it would be 98 * (1/x), one
     ulp under 2 at x = 49. A Mul reads a power with a negative exponent as its base
     (operands) and divides once by it, and multiplies by a rational, as lambdify
-    prints x/49; a power of a half is sqrt(x), which x**0.5 is not at x = 2921, and a
-    lone x**(-1/2) is 1/sqrt(x). Each list is lambdify's to the bit."""
-    assert math.floor(98 * (1 / 49)) == 1 and 2921**0.5 != math.sqrt(2921)
+    prints x/49; a power of a half is sqrt(x), which numpy's pow is not at x = 2921
+    unless the exponent is broadcast, and a lone x**(-1/2) is 1/sqrt(x). Each list is
+    lambdify's to the bit."""
+    assert math.floor(98 * (1 / 49)) == 1
     x, y = sympy.symbols("x y", positive=True)
     assert lowering.operands(98 / x) == [98, x]
     assert lowering.operands(x / 49) == [sympy.Rational(1, 49), x]
