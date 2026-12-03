@@ -956,7 +956,10 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         """Compile ``fn`` as though the solve had tiled every op ``d0:4``.
 
         Bypasses the solve's own pairing, so what is left to split an
-        out-of-step group is ``apply_tilings`` itself.
+        out-of-step group is ``apply_tilings`` itself. The solve is offered no
+        tiling: it places every buffer untiled, and a tiling it chose itself
+        would place each buffer at that tiling's footprint, which ``d0:4``
+        then does not fit.
         """
 
         def chosen(graph, allocation):
@@ -966,7 +969,13 @@ class TileOwnershipGroupingTests(unittest.TestCase):
                 if isinstance(op, ComputedBuffer)
             }
 
-        with patch(_CHOSEN_TILINGS, chosen):
+        def offered(alloc, op, max_cores):
+            return [TileSpec()]
+
+        with (
+            patch.object(CoOptimizingAllocator, "_tiling_candidates", offered),
+            patch(_CHOSEN_TILINGS, chosen),
+        ):
             return self._compile(fn, args)
 
     def _assert_group_split(self, fn):
