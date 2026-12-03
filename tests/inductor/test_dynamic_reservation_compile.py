@@ -283,6 +283,12 @@ CAT_COMBINED_SPEC = {
 }
 # Rows of the first input; the second takes them in reverse order.
 CAT_ROWS = (342, 608, 76, 152, 532, 266, 418)
+# The issue's 7 pairs, plus the joined tensor's declared edges: 76 + 76 = 152
+# rows (4 trips) and 608 + 608 = 1216 rows (32 trips).
+CAT_EDGE_PAIRS = tuple(zip(CAT_ROWS, reversed(CAT_ROWS))) + (
+    (CAT_MIN, CAT_MIN),
+    (CAT_MAX, CAT_MAX),
+)
 # bf16 results against an fp32 reference: the measured max error is 0.016.
 CAT_ATOL = CAT_RTOL = 5e-2
 
@@ -354,8 +360,7 @@ def test_a_cat_on_the_host_with_the_combined_tensor_declared():
     w = w_cpu.to(DEVICE)
     compiled = torch.compile(loop_over_combined, fullgraph=True)
 
-    for index, r1 in enumerate(CAT_ROWS):
-        r2 = CAT_ROWS[-1 - index]
+    for r1, r2 in CAT_EDGE_PAIRS:
         host = torch.cat((a1_cpu[:r1], a2_cpu[:r2]), dim=0)
         x = host.to(DEVICE, dynamic={0: CAT_COMBINED_SPEC})
         out = compiled(x, w).cpu().float()
