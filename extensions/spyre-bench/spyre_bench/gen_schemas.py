@@ -792,6 +792,11 @@ SPECS = {
                                     "enum": ["enforced", "clean", "any"],
                                     "description": "enforced = run.clean.exclusive enforced; clean = enforced, or observed + load_clean + devices_exclusive enforced",
                                 },
+                                "throttle": {
+                                    "enum": ["none", "any"],
+                                    "description": "none = an observed CPU-bandwidth throttle caps the result at suspect; "
+                                    "any (default) ignores it. An unobservable cgroup never caps either way",
+                                },
                                 "min_repeats": integer(minimum=1),
                                 "max_cv_pct": num(minimum=0),
                                 "discard_warmup": integer(minimum=0),

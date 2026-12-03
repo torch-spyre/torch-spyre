@@ -7,6 +7,7 @@ benchmarks, not where or when they run. The catalog is advisory; nothing here ga
 |---|---|
 | `project.yaml` | Project, the `ops` and `models` Suites, the `one-device` Environment request and the named Selections (`perf-core` is what one perf-suite report holds) |
 | `systems.yaml` | the operator library under test |
+| `validity-policy.yaml` | ValidityPolicy: per purpose, the gates a result must pass to be `valid`. `nightly`, `weekly`, `release`, `reference` and `qualification` set `throttle: none`, so a run the kernel throttled for CPU bandwidth is capped at `suspect` and cannot anchor a series; `pr`, `on-demand` and `investigate` record the readings without capping |
 | `ops/<operation>.yaml` | one Benchmark per operation name, expanded over input shapes into cases (`<operation>_<shape token>`) |
 | `models/<model>.yaml` | one Benchmark per model name, expanded over config (`full_model`, `one_block`) and mode into cases |
 | `ingest-ids.golden.tsv` | ids the ingest writes for each case's report, kernel and total rows (kernel names are synthetic) |
