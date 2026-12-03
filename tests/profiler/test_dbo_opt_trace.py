@@ -297,3 +297,79 @@ def test_a_failure_never_fails_the_export(tmp_path, fresh_hook, caplog):
         prof.export_chrome_trace(str(trace))
     assert any(e.get("name") == "aten::add" for e in _read(trace))
     assert "dbo-opt runs not added" in caplog.text
+
+
+def test_install_never_fails_when_torch_cannot_be_wrapped(
+    monkeypatch, fresh_hook, caplog
+):
+    """A torch whose profiler is laid out otherwise: a warning, no exception, and
+    no retry on the next compile."""
+    monkeypatch.setattr(torch_profiler, "_KinetoProfile", type("Other", (), {}))
+    with caplog.at_level(logging.WARNING, logger=_dbo_opt_trace.__name__):
+        _dbo_opt_trace.install(lambda: None)
+        _dbo_opt_trace.install(lambda: None)
+    assert caplog.text.count("will not be added to profiler traces") == 1
+
+
+def test_an_interrupted_rewrite_leaves_the_trace_as_it_was(tmp_path, monkeypatch):
+    root, trace = tmp_path / "spyre-pass-timing", tmp_path / "trace.json"
+    _trace(trace)
+    _span(root, "k", "b", "0", 1.0, 2.0)
+    before = trace.read_bytes()
+
+    def interrupted(obj, fh, *args, **kwargs):
+        fh.write('{"baseTime')  # part of the trace, then the interruption
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(_dbo_opt_trace.json, "dump", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        _dbo_opt_trace.add_backend_runs(str(trace), str(root), "0")
+    assert trace.read_bytes() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "spyre-pass-timing",
+        "trace.json",
+    ]
+
+
+def test_the_rewrite_keeps_the_trace_file_mode(tmp_path):
+    root, trace = tmp_path / "spyre-pass-timing", tmp_path / "trace.json"
+    _trace(trace)
+    trace.chmod(0o640)
+    _span(root, "k", "b", "0", 1.0, 2.0)
+    assert _dbo_opt_trace.add_backend_runs(str(trace), str(root), "0") == 1
+    assert trace.stat().st_mode & 0o777 == 0o640
+
+
+def test_trace_not_read_when_no_run_can_be_in_it(tmp_path, monkeypatch):
+    """With the profile's start known, records of earlier runs alone do not make
+    the export read (or rewrite) the trace, nor any pass trace."""
+    root = tmp_path / "spyre-pass-timing"
+    _span(root, "old", "b", "0", 1.0, 2.0)  # long before the profile
+    _passes(root, "old", "b", "0", 1.1)
+    trace = tmp_path / "not-even-json.json"
+    trace.write_text("not json")
+    loaded = []
+    monkeypatch.setattr(_dbo_opt_trace, "_load_passes", loaded.append)
+    since = BASE_NS + 3600 * S
+    assert _dbo_opt_trace.add_backend_runs(str(trace), str(root), "0", since) == 0
+    assert loaded == []
+    assert trace.read_text() == "not json"
+
+
+def test_pass_traces_are_read_only_for_runs_in_the_trace(tmp_path, monkeypatch):
+    root, trace = tmp_path / "spyre-pass-timing", tmp_path / "trace.json"
+    _trace(trace)
+    _span(root, "inside", "b1", "0", 1.0, 2.0)
+    _passes(root, "inside", "b1", "0", 1.1)
+    _span(root, "before", "b2", "0", -100.0, -90.0)
+    _passes(root, "before", "b2", "0", -99.0)
+    loaded = []
+    real = _dbo_opt_trace._load_passes
+
+    def spy(path):
+        loaded.append(Path(path).parent.parent.name)
+        return real(path)
+
+    monkeypatch.setattr(_dbo_opt_trace, "_load_passes", spy)
+    assert _dbo_opt_trace.add_backend_runs(str(trace), str(root), "0") == 1
+    assert loaded == ["inside"]

@@ -38,6 +38,19 @@ from torch_spyre.execution import kernel_cache
 FIXED_UUID_HEX = "ab12cd34ef56ab12cd34ef56ab12cd34"
 
 
+@pytest.fixture(autouse=True)
+def _backend_pass_timing_off():
+    """A SPYRE_BACKEND_PASS_TIMING in the environment must not reach these tests:
+    no real dbo-opt probe, no records in the real cache dir, and no profiler hook
+    left installed for the rest of the session. A test that wants it on turns it
+    on itself."""
+    with (
+        spyre_config.patch(backend_pass_timing=False),
+        patch.object(async_compile_mod._dbo_opt_trace, "install"),
+    ):
+        yield
+
+
 class _RecordingPool:
     def __init__(self) -> None:
         self.calls: list[tuple[Any, tuple[Any, ...]]] = []
