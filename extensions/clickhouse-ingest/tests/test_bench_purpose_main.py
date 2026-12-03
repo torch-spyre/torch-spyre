@@ -72,7 +72,7 @@ def ingest(monkeypatch, tmp_path, xml, client, *args, db_v2="spyre_v2", tier="pe
         monkeypatch.setenv("CLICKHOUSE_DB_V2", db_v2)
     else:
         monkeypatch.delenv("CLICKHOUSE_DB_V2", raising=False)
-    monkeypatch.setattr(results, "get_client", lambda: client)
+    monkeypatch.setattr(results, "get_client", lambda **_: client)
     argv = [
         "--xml-dir",
         str(tmp_path),
