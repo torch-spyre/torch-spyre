@@ -33,6 +33,7 @@ from torch_spyre._inductor.constants import (
     ABSMAX_OP,
     BATCH_MATMUL_FP8_OP,
     BATCH_MATMUL_OP,
+    CONV2D_FWD_OP,
     K_FAST_REDUCTION_OPS,
 )
 from torch_spyre._inductor.core_mapping import (
@@ -905,6 +906,56 @@ def test_two_loop_reduction_gets_one_core_order_in_planner_and_codegen(
     split_loop = dims.index(outer if split_outer else inner)
     count = splits[dims[split_loop]]
     assert [coords[split_loop] for coords in codegen[:count]] == list(range(count))
+
+
+@pytest.mark.parametrize("k_fast", [False, True])
+def test_split_conv_in_channel_gets_one_core_order_in_planner_and_codegen(
+    monkeypatch, k_fast
+):
+    """A direct 3x3 conv2d of (1, 8, 8, 256), split 2 ways on rows and 4 on C_in.
+
+    The output does not index the window loops either, but they never split, so
+    K-fast puts the 4 in-channel slices of each output slice on adjacent cores.
+    """
+
+    class FakeReduction:
+        reduction_type = CONV2D_FWD_OP
+
+    class FakeComputedBuffer:
+        data = FakeReduction()
+
+    out, i, j, channel, ki, kj = sympy.symbols("out i j in ki kj")
+    sizes = {out: 64, i: 6, j: 6, channel: 256, ki: 3, kj: 3}
+    splits = {out: 1, i: 2, j: 1, channel: 4, ki: 1, kj: 1}
+    out_tile, out_lane = sympy.floor(out / 64), sympy.Mod(out, 64)
+    x_coordinates = [i, ki, j, kj, sympy.floor(channel / 64), sympy.Mod(channel, 64)]
+    w_coordinates = [out_tile, 0, ki, kj, channel, out_lane]
+    out_coordinates = [out_tile, 0, 0, i, j, out_lane]
+    fp16 = DataFormats.SEN169_FP16
+    args = [
+        TensorArg(True, 0, fp16, [8, 1, 8, 1, 4, 64], x_coordinates, {}),
+        TensorArg(True, 1, fp16, [1, 1, 3, 3, 256, 64], w_coordinates, {}),
+        TensorArg(False, 2, fp16, [1, 1, 1, 6, 6, 64], out_coordinates, {}),
+    ]
+    space = {dim: (size, splits[dim]) for dim, size in sizes.items()}
+    op_spec = OpSpec(CONV2D_FWD_OP, True, space, args, {})
+    monkeypatch.setattr(pass_utils_module, "Reduction", FakeReduction)
+    monkeypatch.setattr(pass_utils_module, "ComputedBuffer", FakeComputedBuffer)
+    monkeypatch.setattr(pass_utils_module, "iteration_space_from_op", lambda _: sizes)
+    writes = SimpleNamespace(writes=[SimpleNamespace(index=out + 64 * j + 384 * i)])
+    monkeypatch.setattr(pass_utils_module, "op_read_writes", lambda _: writes)
+    with pass_utils_module.config.patch(k_fast_conv2d=k_fast):
+        spyre_kernel_module._finalize_core_mapping(op_spec)
+        ownership = pass_utils_module.make_iteration_space_ownership(
+            FakeComputedBuffer(), splits
+        )
+    codegen = _mapping_coordinates(op_spec.core_id_to_work_slice, (i, channel), 8)
+    planned = _mapping_coordinates(ownership.core_id_to_work_slice, (i, channel), 8)
+    assert planned == codegen
+    if k_fast:
+        assert codegen == [(c // 4, c % 4) for c in range(8)]
+    else:
+        assert codegen == [(c % 2, c // 2) for c in range(8)]
 
 
 def test_matmul_reduction_dim_is_found_by_identity():
