@@ -105,7 +105,7 @@ spec:
 A reference purpose needs `floor: valid`, `qualification: current`, a real clean requirement (not `any`) and
 `baseline: true`. One ValidityPolicy normally lives in a central catalog; a catalog's own policy wins over a central
 one, and with several loaded the Project must name one with `validity_policy`. Purposes are the registered vocabulary
-(`pr`, `nightly`, `weekly`, `release`, `reference`, `qualification`, `investigate`).
+(`pr`, `nightly`, `weekly`, `release`, `reference`, `qualification`, `investigate`, `on-demand`).
 
 ## Expectation: judging one metric
 

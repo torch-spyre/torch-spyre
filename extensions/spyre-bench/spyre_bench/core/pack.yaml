@@ -14,7 +14,8 @@ spec:
   vocabularies:
     test_types: [perf, quality]
     levels: [service]
-    purposes: [pr, nightly, weekly, release, reference, qualification, investigate]
+    # on-demand: a hand-requested run, never a baseline; CI has recorded it for a while.
+    purposes: [pr, nightly, weekly, release, reference, qualification, investigate, on-demand]
   device_classes:
     - name: cpu/socket
       kind: cpu
