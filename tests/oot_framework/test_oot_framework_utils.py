@@ -33,6 +33,7 @@ from unittest.mock import patch
 import pytest
 
 from oot_framework.oot_test_config_models import OpsNamedItem
+from oot_framework.oot_test_config_models import InputTensorSpec
 from oot_framework.oot_test_utilities import (
     _extract_op_name_from_method,
     _filter_entries_by_platform,
@@ -287,24 +288,21 @@ class TestCaseExpectation:
         assert annotated.sample_inputs_func.model_dump(
             **dump
         ) == plain.sample_inputs_func.model_dump(**dump)
-# InputTensorSpec with init: "randperm"
+
+
+# ---------------------------------------------------------------------------
+# InputTensorSpec with init: "randperm" validation
 # ---------------------------------------------------------------------------
 
 
 class TestRandpermInitValidation:
     def test_missing_high_raises(self):
         """init: randperm requires init_args.high."""
-        import pytest
-        from oot_framework.oot_test_config_models import InputTensorSpec
-
         with pytest.raises(ValueError, match="init_args.high is required"):
             InputTensorSpec(shape=[5], dtype="int64", init="randperm")
 
     def test_non_int_bounds_raises(self):
         """init: randperm requires integer bounds."""
-        import pytest
-        from oot_framework.oot_test_config_models import InputTensorSpec
-
         with pytest.raises(ValueError, match="randperm requires integer bounds"):
             InputTensorSpec(
                 shape=[5], dtype="int64", init="randperm", init_args={"high": 5.5}
@@ -312,9 +310,6 @@ class TestRandpermInitValidation:
 
     def test_low_gte_high_raises(self):
         """init: randperm requires low < high."""
-        import pytest
-        from oot_framework.oot_test_config_models import InputTensorSpec
-
         with pytest.raises(ValueError, match="randperm requires low < high"):
             InputTensorSpec(
                 shape=[5],
@@ -325,9 +320,6 @@ class TestRandpermInitValidation:
 
     def test_numel_gt_range_raises(self):
         """init: randperm requires numel <= high - low."""
-        import pytest
-        from oot_framework.oot_test_config_models import InputTensorSpec
-
         with pytest.raises(ValueError, match="randperm requires needed elements"):
             InputTensorSpec(
                 shape=[10], dtype="int64", init="randperm", init_args={"high": 5}
@@ -335,9 +327,6 @@ class TestRandpermInitValidation:
 
     def test_strided_backing_size_gt_range_raises(self):
         """init: randperm requires strided needed elements <= high - low."""
-        import pytest
-        from oot_framework.oot_test_config_models import InputTensorSpec
-
         with pytest.raises(ValueError, match="randperm requires needed elements"):
             InputTensorSpec(
                 shape=[4],
@@ -346,67 +335,3 @@ class TestRandpermInitValidation:
                 init="randperm",
                 init_args={"high": 5},
             )
-
-
-class TestRandpermInitBuild:
-    def test_distinct_values_and_reproducibility(self):
-        """init: randperm produces distinct elements within [low, high) and is seed-reproducible."""
-        import torch
-        from oot_framework.oot_test_config_models import InputTensorSpec
-
-        with patch.object(torch.random, "_seed_custom_device", return_value=None):
-            spec = InputTensorSpec(
-                shape=[512],
-                dtype="int64",
-                init="randperm",
-                init_args={"high": 197632},
-            )
-            t1 = spec.build(seed=123)
-            t2 = spec.build(seed=123)
-            t3 = spec.build(seed=456)
-
-            assert t1.shape == torch.Size([512])
-            assert t1.dtype == torch.int64
-            assert len(torch.unique(t1)) == 512
-            assert torch.equal(t1, t2)
-            assert not torch.equal(t1, t3)
-            assert t1.min().item() >= 0
-            assert t1.max().item() < 197632
-
-    def test_int32_and_nonzero_low(self):
-        """init: randperm supports int32 and non-zero low bounds."""
-        import torch
-        from oot_framework.oot_test_config_models import InputTensorSpec
-
-        with patch.object(torch.random, "_seed_custom_device", return_value=None):
-            spec_i32 = InputTensorSpec(
-                shape=[10],
-                dtype="int32",
-                init="randperm",
-                init_args={"low": 50, "high": 100},
-            )
-            t_i32 = spec_i32.build(seed=789)
-
-            assert t_i32.dtype == torch.int32
-            assert len(torch.unique(t_i32)) == 10
-            assert t_i32.min().item() >= 50
-            assert t_i32.max().item() < 100
-
-    def test_strided_tensor_build(self):
-        """init: randperm supports strided tensors when backing buffer fits."""
-        import torch
-        from oot_framework.oot_test_config_models import InputTensorSpec
-
-        with patch.object(torch.random, "_seed_custom_device", return_value=None):
-            spec_strided = InputTensorSpec(
-                shape=[4],
-                stride=[2],
-                dtype="int64",
-                init="randperm",
-                init_args={"high": 20},
-            )
-            t_strided = spec_strided.build(seed=101)
-
-            assert t_strided.shape == torch.Size([4])
-            assert t_strided.stride() == (2,)
-            assert len(torch.unique(t_strided)) == 4

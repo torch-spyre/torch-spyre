@@ -179,7 +179,7 @@ class InputTensorSpec(BaseModel):
                 raise ValueError(
                     f"randperm requires needed elements ({needed}) <= high - low ({available})"
                 )
-2222        if self.init == "cumsum_offsets" and self.init_args.total is None:
+        if self.init == "cumsum_offsets" and self.init_args.total is None:
             raise ValueError("init_args.total is required when init: cumsum_offsets")
         if self.init == "full" and self.init_args.fill_value is None:
             raise ValueError("init_args.fill_value is required when init: full")
