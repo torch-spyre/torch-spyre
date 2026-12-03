@@ -263,6 +263,12 @@ def _torch_ge(a, b):
     return a.__ge__(b)
 
 
+def _torch_histc(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    histc_input = x.float() if x.device == torch.device("cpu") else x.int()
+    print("###x.device", x.device)
+    return torch.histc(histc_input, *args, **kwargs)
+
+
 def _tensor_truediv(x: torch.Tensor, other) -> torch.Tensor:
     return x.__truediv__(other)
 
@@ -521,7 +527,7 @@ OP_REGISTRY: Dict[str, OpAdapter] = {
     ),
     "torch.full_like": OpAdapter("torch.full_like", torch.full_like),
     "torch.ge": OpAdapter("torch.ge", _torch_ge),
-    "torch.histc": OpAdapter("torch.histc", torch.histc),
+    "torch.histc": OpAdapter("torch.histc", _torch_histc),
     "torch.clamp_": OpAdapter("torch.clamp_", _tensor_clamp_, is_inplace=True),
     "torch.Tensor.truediv": OpAdapter("torch.Tensor.truediv", _tensor_truediv),
     "torch._grouped_mm": OpAdapter("torch._grouped_mm", torch._grouped_mm),
