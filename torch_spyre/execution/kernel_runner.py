@@ -98,6 +98,7 @@ def record_uploaded_index_range(src: torch.Tensor, dst: torch.Tensor) -> None:
     """Remember the value range of ``src`` for ``dst`` after a host-to-Spyre
     copy, so a bounds check of ``dst`` needs no device-to-host copy."""
     regions = _regions(dst, create=True)
+    assert regions is not None  # create=True always returns a dict
     start, end = dst.storage_offset(), dst.storage_offset() + dst.numel()
     for key in [k for k in regions if start < k[0] + k[1] and k[0] < end]:
         del regions[key]  # overwritten, at least in part
