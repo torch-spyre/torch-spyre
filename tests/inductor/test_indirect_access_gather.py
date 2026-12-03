@@ -47,7 +47,8 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from torch._inductor.utils import run_and_get_code
+from torch._dynamo.utils import counters
+from torch._inductor.utils import fresh_cache, run_and_get_code
 
 sys.path.insert(0, os.path.dirname(__file__))
 from indirect_access_common import (  # noqa: E402
@@ -474,6 +475,38 @@ class _GatherScenarios:
         # relaid out to outermost or the gather reads only the first stick --
         # check() asserts that (assert_indirect_source_indexed_dim_outermost).
         self._stage_and_e2e(lambda k, i: k[i], keys, slot_idxs, expect=GATHER_OP_SPEC)
+
+    def test_gather_dim1_broadcast_index(self):
+        """logits.gather(1, pos.view(-1, 1, 1).expand(-1, 1, V)) -- #4840.
+
+        Decode-step last-token extraction, logits[b, pos[b], :]. Inductor drops
+        the expanded (stride-0) index dims, so the value is read at
+        x[b, IndirectAccess(pos[b]), v]: the batch dim b drives the index load
+        and also addresses the value directly.
+        """
+        B, T, V = 12, 4, 512
+        x = self.to_spyre(torch.rand(B, T, V, dtype=torch.float16))
+        pos = torch.randint(0, T, (B,), dtype=torch.int64).to("spyre")
+        self.name_dims(x, {"B": B, "T": T, "V": V})
+        self.name_dims(pos, {"B": B})
+
+        def kernel(x, pos):
+            idx = pos.view(-1, 1, 1).expand(-1, 1, x.shape[-1])
+            return x.gather(1, idx).squeeze(1)
+
+        self._stage_and_e2e(kernel, x, pos, expect=GATHER_OP_SPEC)
+
+    def test_gather_dim0_broadcast_index(self):
+        """x.gather(0, idx.expand(P, N)) with idx[P, 1] -- whole rows, no prefix."""
+        M, N, P = 64, 256, 8
+        x = self.to_spyre(torch.rand(M, N, dtype=torch.float16))
+        idx = torch.randint(0, M, (P, 1), dtype=torch.int64).to("spyre")
+        self.name_dims(x, {"M": M, "N": N})
+
+        def kernel(x, idx):
+            return x.gather(0, idx.expand(-1, x.shape[-1]))
+
+        self._stage_and_e2e(kernel, x, idx, expect=GATHER_OP_SPEC)
 
     def test_gather_multistick_source_indexed_dim_outermost(self):
         """Gather whose source rows span several sticks: the source relayout must
@@ -1276,6 +1309,44 @@ class _GatherMulticoreScenarios:
     def test_gather_index_padding_past_table_fp32(self):
         self._gather_with_index_padding(torch.float32, 1000)
 
+    # -- partial-stick gather output: same layout as a fresh tensor --------
+    def _gather_feeds_graph_compiled_on_fresh_tensor(self, entries):
+        """A partial-stick gather output reuses a graph compiled on a fresh tensor.
+
+        The consumer is compiled first on a fresh tensor of the output's shape,
+        as a decoder block is during warmup. The Dynamo layout guard compares
+        whole device layouts, so a gather output padded past its entry count
+        recompiles the consumer. The table is two sticks wide, so an output whose
+        layout does not describe its allocation reads the second stick column
+        from the wrong addresses.
+        """
+        cols = 128
+        table = torch.rand(300, cols, dtype=torch.float16).to("spyre")
+        rows = torch.randint(0, 300, (entries,), dtype=torch.int32)
+        expected = table.cpu()[rows.long()]
+        gather = torch.compile(lambda t, i: torch.index_select(t, 0, i), dynamic=False)
+        consumer = torch.compile(lambda hidden: hidden * 2.0, dynamic=False)
+        with fresh_cache():
+            gathered = gather(table, rows.to("spyre"))
+            consumer(torch.zeros(entries, cols, dtype=torch.float16).to("spyre"))
+            counters.clear()
+            doubled = consumer(gathered)
+        self.assertEqual(
+            counters["stats"]["unique_graphs"],
+            0,
+            "the consumer recompiled for the gather output's layout",
+        )
+        torch.testing.assert_close(gathered.cpu(), expected, atol=0, rtol=0)
+        torch.testing.assert_close(doubled.cpu(), expected * 2.0, atol=0, rtol=0)
+
+    def test_gather_one_partial_stick_feeds_graph_compiled_on_fresh_tensor(self):
+        """P=4: a single partial index stick, as in a small decode bucket."""
+        self._gather_feeds_graph_compiled_on_fresh_tensor(4)
+
+    def test_gather_partial_last_stick_feeds_graph_compiled_on_fresh_tensor(self):
+        """P=40: one full index stick plus a partial second."""
+        self._gather_feeds_graph_compiled_on_fresh_tensor(40)
+
     # -- shared value table: cross-core read correctness ------------------
     def test_gather_cross_core_shared_value(self):
         """Every output row gathers a value row in a DIFFERENT core's work slice,
@@ -1324,8 +1395,7 @@ class _EmbeddingAllIndexBucketsScenario:
     The index is int32 (32 entries/stick), so ceil(N/32) is the number of index
     sticks. For each count s:
       N = s*32 - offset  (offset ∈ [1,31] seeded from s)
-      → N is non-stick-aligned, _pad_output_for_stick_aligned_split fires
-      → the partial-stick entry dim stays on one core
+      → N is non-stick-aligned, so the entry dim stays on one core
       → classified as GATHER_OP_SPEC, then validated end-to-end on the backend.
     """
 

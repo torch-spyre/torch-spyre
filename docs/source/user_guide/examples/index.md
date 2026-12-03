@@ -16,6 +16,7 @@ common Torch-Spyre use cases.
 | `mul.py` | Element-wise multiplication on Spyre |
 | `softplus.py` | Computing softplus activation on Spyre |
 | `for_each_tile.py` | Tiling a computation into a loop with `for_each_tile` (a map over M, a split-K carry) |
+| `dynamic_shapes.py` | One compiled graph for a tensor whose row count changes from call to call (see [Dynamic Shapes](../dynamic_shapes.md)) |
 | `profile_ops.py` | Measuring one operation's device time with the PyTorch profiler (see [the cost model](../../compiler/cost_model.md)) |
 | `run_cost_model_sweep.py` | Re-measuring every configuration in the cost-model database |
 | `attention.py` | Scaled dot-product attention from matmul and softmax (compile-only) |
@@ -26,6 +27,8 @@ common Torch-Spyre use cases.
 | `tensor_layout.py` | Moving a tensor to Spyre with an explicit on-device layout |
 | `custom_op.py` | Registering a custom op with a Spyre lowering |
 | `flash_attention.py` | Block-wise flash attention with online softmax |
+| `linear_attention.py` | Chunkwise causal linear attention with a normalizer and a carried state (`torch.ops.spyre.linear_attention`) |
+| `fft.py` | Discrete Fourier transform (`fft`/`fft2`/`fftn`) as a device matmul |
 | `hf_model.py` | Running a HuggingFace causal LM through hf-adapters |
 
 ## Distributed Examples
@@ -42,6 +45,9 @@ common Torch-Spyre use cases.
 | `distributed/compiled/all_gather_demo_multirank.py` | Multi-rank all-gather walkthrough |
 | `distributed/compiled/all_reduce_demo_multirank.py` | Multi-rank allreduce via `torch.compile`'s plan/run collective ops |
 | `distributed/compiled/all_reduce_demo_multicalls_multirank.py` | Multi-rank allreduce with multiple compiled calls sharing one plan |
+| `distributed/compiled/all_reduce_coalesced_demo_multirank.py` | Multi-rank coalesced allreduce, decomposed into per-tensor allreduce plans |
+| `distributed/compiled/all_gather_coalesced_demo_multirank.py` | Multi-rank coalesced all-gather, decomposed into per-tensor all-gather plans |
+| `distributed/compiled/reduce_scatter_demo_multirank.py` | Multi-rank reduce-scatter via `torch.compile`'s plan/run collective ops |
 
 ## Scratchpad Planning Examples
 

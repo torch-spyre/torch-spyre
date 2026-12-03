@@ -31,6 +31,7 @@ from torch_spyre._C import (
     SpyreTensorLayout,
     reinterpret_tensor_with_layout,
 )
+from torch_spyre.constants import DEVICE_NAME
 
 import unittest
 from typing import Any, TYPE_CHECKING
@@ -39,7 +40,17 @@ if TYPE_CHECKING:
     from torch_spyre._inductor.work_division import OpSplitSpace
     from torch_spyre._inductor.wsr.enumerate_tilings import TilingSpace
 
-DEVICE = torch.device("spyre")
+# A string, not ``torch.device("spyre")``: that call fails until the backend has
+# registered the device, and conftests import this module in the xdist
+# controller, which runs with autoload off (#6672).
+DEVICE = DEVICE_NAME
+
+try:
+    from ortools.sat.python import cp_model as _cp_model  # noqa: F401
+
+    HAS_ORTOOLS = True
+except ImportError:
+    HAS_ORTOOLS = False
 
 
 def _make_generator(*args) -> torch.Generator:
@@ -1294,3 +1305,26 @@ class patch_tiling_helper:
 
     def __exit__(self, *exc_info: Any) -> None:
         self.stop()
+
+
+def loop_member_view(op):
+    """The loop facts of ``op`` as a ``LoopMember``, read from the nodes around it
+    (``enclosing_loops``), or ``None`` for an op in no loop.
+
+    The lowering's ``op.loop_member`` is spent when the nodes are built (stage
+    9.4.3), so a test that inspects an op after the pipeline asks the nodes."""
+    from torch_spyre._inductor.loop_facts import enclosing_loops, strict_loop_vars
+    from torch_spyre._inductor.loop_node import LoopMember
+
+    levels = enclosing_loops(op)
+    if not levels:
+        return None
+    return LoopMember(
+        loop_group_id=levels[-1].group_path,
+        loop_count=[level.trip_count for level in levels],
+        loop_tiled_dims=[list(level.tiled_dims) for level in levels],
+        loop_tiled_reduction_dims=[
+            list(level.tiled_reduction_dims) for level in levels
+        ],
+        strict_loop_vars=strict_loop_vars(op),
+    )

@@ -67,6 +67,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
     CoreDivision,
     CoreDivisionBuffer,
+    RelayoutCharge,
     TileAxis,
     TileSpec,
     cost_expr_record,
@@ -144,17 +145,14 @@ def _all_cases_incl_synthetic():
 
 def _primed(buffers, capacity):
     """A solver primed to the seed state (seed configs, FirstFit ``pi``): the
-    prefix of ``plan_layout_and_core_divisions`` up to the anneal, so a unit test
-    can drive the move / snapshot machinery -- or read the seed score -- directly.
+    prefix of ``plan_layout_and_core_divisions`` up to the first restart's
+    anneal, through the solver's own ``_prepare`` and ``_begin_restart`` so it
+    cannot drift from them, so a unit test can drive the move / snapshot
+    machinery -- or read the seed score -- directly.
     """
     solver = SaCoOptimizingSolver(buffers, capacity, 128)
-    solver._rng = rnd.Random(0)
-    solver._precompute_topology()
-    solver.chosen = solver._seed_configs()
-    solver.packer = solver._build_seed_packer()
-    solver._flippable_ops = solver._flippable()
-    solver._best_score = solver._score()
-    solver._best_snap = solver._snapshot()
+    solver._prepare(None)
+    solver._begin_restart(0)
     return solver
 
 
@@ -365,6 +363,20 @@ class BaselineGuaranteeTest(TestCase):
                     solver._score(), solver.best_score, f"{case}[{gi}] cap={cap}"
                 )
 
+    @ts_config.patch(sa_coopt_restarts=3)
+    def test_never_worse_than_baseline_with_restarts(self):
+        """Every restart starts from the seed state, so the best of them is no
+        worse than it either -- and the winner installed is the state scored."""
+        for case, gi, buffers in _all_cases_incl_synthetic():
+            for cap in _capacities(buffers):
+                tag = f"{case}[{gi}] cap={cap}"
+                solver = SaCoOptimizingSolver(copy.deepcopy(buffers), cap, 128)
+                solver.plan_layout_and_core_divisions()
+                self.assertLessEqual(
+                    solver.best_score, _baseline_score(buffers, cap), tag
+                )
+                self.assertEqual(solver._score(), solver.best_score, tag)
+
 
 class SeedPermutationTest(TestCase):
     """``pi`` is *ordered* over the buffers that can ever be resident.
@@ -543,6 +555,172 @@ class GoldenSolveTest(TestCase):
                 expected,
                 f"{case} cap=1/{fraction}",
             )
+
+
+def _synth_cost_expr(buffers):
+    """A deterministic cost expression over every buffer's residency symbol and
+    every split symbol, with distinct integer coefficients. Under it the seeds
+    disagree on far more graphs than under the memory-only objective, where
+    most graphs have one optimum that every seed reaches."""
+    expr = 0
+    for i, b in enumerate(buffers):
+        expr += (7 * i + 11) * 1000 * (1 - b.sym_is_lx)
+        for j, sym in enumerate(b.sym_core_divs.values()):
+            expr += (3 * j + 5) * 100 * sym
+    return expr
+
+
+def _solved_view(solver, out):
+    """Everything a solve writes back, plus its score."""
+    return (
+        solver.best_score,
+        [
+            (
+                b.name,
+                b.chosen_division,
+                b.address,
+                b.spill_reason,
+                len(b.core_divisions),
+            )
+            for b in out
+        ],
+    )
+
+
+def _solve_cost(buffers, cap):
+    """Solve a copy of ``buffers`` under :func:`_synth_cost_expr`; returns the
+    solver and :func:`_solved_view`."""
+    solver = SaCoOptimizingSolver(copy.deepcopy(buffers), cap, 128)
+    out = solver.plan_layout_and_core_divisions(_synth_cost_expr(solver._bufs))
+    return solver, _solved_view(solver, out)
+
+
+class MultiStartDecompositionTest(TestCase):
+    """Restart k of a multi-start solve is exactly a one-restart solve with
+    ``_SEED = k``, and the solve keeps the lowest ``(score, seed)``.
+
+    This is the invariant the restarts rest on. It fails if restoring the seed
+    state leaks one restart's state into the next, if a memo cache the restarts
+    share returns a value that depends on which restart filled it, or if a
+    restart other than the winner writes anything back."""
+
+    _N = 3
+
+    def test_restarts_decompose_into_single_seed_solves(self):
+        compared = moved = 0
+        for case, gi, buffers in _all_cases_incl_synthetic():
+            for cap in _capacities(buffers):
+                tag = f"{case}[{gi}] cap={cap}"
+                singles = []
+                for seed in range(self._N):
+                    with mock.patch.object(sa_module, "_SEED", seed):
+                        singles.append((_solve_cost(buffers, cap)[1], seed))
+                expected, expected_seed = min(singles, key=lambda s: (s[0][0], s[1]))
+                with ts_config.patch(sa_coopt_restarts=self._N):
+                    solver, got = _solve_cost(buffers, cap)
+                self.assertEqual(got, expected, tag)
+                self.assertEqual(
+                    solver.last_solve_stats["winner_seed"], expected_seed, tag
+                )
+                self.assertEqual(
+                    sorted(
+                        (r["seed"], r["score_ns"])
+                        for r in solver.last_solve_stats["restarts"]
+                    ),
+                    [(seed, sa_module._fixed_to_ns(view[0])) for view, seed in singles],
+                    tag,
+                )
+                compared += 1
+                moved += expected_seed != 0
+        # Vacuous unless some graph's winner is not the base seed.
+        self.assertGreater(compared, 0)
+        self.assertGreater(moved, 0, "no graph where a later seed won")
+
+
+class MultiStartTieBreakTest(TestCase):
+    """Equal scores go to the lowest seed, whatever order the restarts come
+    back in."""
+
+    def test_ties_go_to_the_lowest_seed(self):
+        checked = 0
+        for case, gi, buffers in _all_cases_incl_synthetic():
+            # Unbounded capacity under the memory-only objective: every
+            # eligible buffer is resident, so every restart scores the same.
+            single = SaCoOptimizingSolver(copy.deepcopy(buffers), 1 << 30, 128)
+            want = _solved_view(single, single.plan_layout_and_core_divisions())
+
+            solver = SaCoOptimizingSolver(copy.deepcopy(buffers), 1 << 30, 128)
+            in_order = solver._solve_restarts
+            with (
+                ts_config.patch(sa_coopt_restarts=3),
+                mock.patch.object(
+                    solver,
+                    "_solve_restarts",
+                    lambda seeds: in_order(seeds)[::-1],
+                ),
+            ):
+                got = _solved_view(solver, solver.plan_layout_and_core_divisions())
+            tag = f"{case}[{gi}]"
+            scores = {r["score_ns"] for r in solver.last_solve_stats["restarts"]}
+            self.assertEqual(len(scores), 1, f"{tag}: the restarts do not tie")
+            self.assertEqual(
+                solver.last_solve_stats["winner_seed"], sa_module._SEED, tag
+            )
+            self.assertEqual(got, want, tag)
+            checked += 1
+        self.assertGreater(checked, 0)
+
+
+class MultiStartStatsTest(TestCase):
+    """``last_solve_stats`` describes every restart, winner first."""
+
+    @ts_config.patch(sa_coopt_restarts=3)
+    def test_stats_rank_every_restart(self):
+        for case, gi, buffers in _all_cases_incl_synthetic():
+            for cap in _capacities(buffers):
+                tag = f"{case}[{gi}] cap={cap}"
+                solver, _ = _solve_cost(buffers, cap)
+                stats = solver.last_solve_stats
+                ranked = [(r["score_ns"], r["seed"]) for r in stats["restarts"]]
+                self.assertEqual(len(ranked), 3, tag)
+                self.assertEqual(ranked, sorted(ranked), tag)
+                self.assertEqual(
+                    sorted(seed for _, seed in ranked),
+                    [sa_module._SEED + k for k in range(3)],
+                    tag,
+                )
+                self.assertEqual(stats["restarts"][0]["score_ns"], solver.score_ns())
+                self.assertEqual(stats["winner_seed"], ranked[0][1], tag)
+                budget = _step_budget(solver._n_decisions())
+                self.assertEqual(stats["steps_per_restart"], budget, tag)
+                self.assertTrue(
+                    all(0 <= r["steps"] <= budget for r in stats["restarts"]), tag
+                )
+                self.assertEqual(stats["workers"], 1, tag)
+                self.assertGreaterEqual(stats["wall_s"], 0.0, tag)
+
+    def test_an_empty_solve_records_nothing(self):
+        solver = SaCoOptimizingSolver([], 1024, 128)
+        self.assertEqual(solver.plan_layout_and_core_divisions(), [])
+        self.assertEqual(solver.last_solve_stats, {})
+
+
+class SearchConfigValidationTest(TestCase):
+    """The two search knobs must be at least 1, and are checked when the
+    solver runs, so a ``config.patch`` value is checked too."""
+
+    def test_non_positive_knobs_are_rejected(self):
+        buffers = _chain()
+        for knob in ("sa_coopt_restarts", "sa_coopt_steps_per_buffer"):
+            for value in (0, -1):
+                with (
+                    self.subTest(knob=knob, value=value),
+                    ts_config.patch({knob: value}),
+                    self.assertRaisesRegex(ValueError, knob),
+                ):
+                    SaCoOptimizingSolver(
+                        copy.deepcopy(buffers), 1 << 30, 128
+                    ).plan_layout_and_core_divisions()
 
 
 class ImprovementSmokeTest(TestCase):
@@ -724,7 +902,8 @@ def _chain_caps(buffers):
 
 def _live_state(solver):
     """The observable joint state: layout addresses, packer quality, divisions,
-    and the eligible count ``W`` implies (tracked, so a restore must rewind it)."""
+    the eligible count and mask ``W`` implies, and the relayout copies switched
+    on and eligible (tracked, so a restore must rewind them)."""
     return (
         list(solver.packer.addresses),
         solver.packer.quality(),
@@ -733,6 +912,9 @@ def _live_state(solver):
         # otherwise pass -- and duplicated menu entries are real.
         [(c.key, c.menu_index) for c in solver.chosen],
         solver._n_eligible,
+        bytes(solver._eligible_mask),
+        sorted(solver._relayout_on),
+        sorted(solver._eligible_copies),
     )
 
 
@@ -774,6 +956,17 @@ class StepBudgetTest(TestCase):
     def test_ceiling_caps_large_graphs(self):
         self.assertEqual(_step_budget(250), 50_000)
         self.assertEqual(_step_budget(251), 50_000)
+
+    @ts_config.patch(sa_coopt_steps_per_buffer=300)
+    def test_rate_comes_from_config(self):
+        self.assertEqual(_step_budget(1), 300)
+        self.assertEqual(_step_budget(166), 49_800)
+        self.assertEqual(_step_budget(167), 50_000)
+
+    def test_clamp_is_logged(self):
+        with self.assertLogs(sa_module.logger, "DEBUG") as logs:
+            _step_budget(251)
+        self.assertIn("clamped to 50000", "\n".join(logs.output))
 
     def test_ceiling_is_higher_than_the_layout_only_annealer(self):
         """The joint engine searches divisions too, so it wants a larger budget
@@ -947,6 +1140,7 @@ print("RESULT " + json.dumps({{
     "chosen": [b.chosen_division for b in out],
     "addr": [b.address for b in out],
     "best": s.best_score,
+    "restarts": s.last_solve_stats["restarts"],
 }}))
 """
 
@@ -955,9 +1149,15 @@ _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")
 _HELPER_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
-def _solve_with_hashseed(hs, case="sdpa"):
-    """Solve ``case`` in a subprocess with ``PYTHONHASHSEED=hs``."""
-    env = dict(os.environ, PYTHONHASHSEED=str(hs), TORCH_DEVICE_BACKEND_AUTOLOAD="0")
+def _solve_with_hashseed(hs, case="sdpa", restarts=1):
+    """Solve ``case`` in a subprocess with ``PYTHONHASHSEED=hs`` and
+    ``restarts`` restarts, set through the environment variable."""
+    env = dict(
+        os.environ,
+        PYTHONHASHSEED=str(hs),
+        TORCH_DEVICE_BACKEND_AUTOLOAD="0",
+        SPYRE_SA_COOPT_RESTARTS=str(restarts),
+    )
     proc = subprocess.run(
         [
             sys.executable,
@@ -990,6 +1190,19 @@ class CrossProcessDeterminismTest(TestCase):
             for hs in (1, 2):
                 self.assertEqual(
                     _solve_with_hashseed(hs, case), base, f"{case} PYTHONHASHSEED={hs}"
+                )
+
+    def test_pythonhashseed_independent_with_restarts(self):
+        """The same with three restarts: the winner, and every restart's score,
+        are independent of the hash seed too."""
+        for case in ("sdpa", "big_chain"):
+            base = _solve_with_hashseed(0, case, restarts=3)
+            self.assertEqual(len(base["restarts"]), 3, case)
+            for hs in (1, 2):
+                self.assertEqual(
+                    _solve_with_hashseed(hs, case, restarts=3),
+                    base,
+                    f"{case} PYTHONHASHSEED={hs} restarts=3",
                 )
 
 
@@ -1320,6 +1533,33 @@ class CostExprScoringTest(TestCase):
             solver._score_fn([tiled], frozenset()),
             utils.to_fixed_us((4 * 10 + 100) / 1000),
         )
+
+    def test_the_division_symbol_binds_a_generated_choice_to_its_menu_position(
+        self,
+    ):
+        # A table term over candidates (the relayout price) is indexed by menu
+        # position. A generated config carries no ``menu_index``, so it must be
+        # resolved by choice; one the menu does not carry (here, any tiled one)
+        # has no position and must read as unpriced, never as some entry.
+        buf = _cdbuf("A", [], {}, divisions=_TWO_AXIS_MENU)
+        buf.division_space = _two_axis_space(tiling=_tiling_space())
+        prices = [1000 * (position + 1) for position in range(len(_TWO_AXIS_MENU))]
+        cost_expr = RelayoutCharge(1, buf.sym_division, *prices)
+        solver = SaCoOptimizingSolver([buf], 1 << 30, 128)
+        solver.plan_layout_and_core_divisions(cost_expr)
+        self.assertIsNotNone(solver._score_fn)
+        source = solver._sources[0]
+        on_menu = source.config_for(_axis_div(d0=4, d1=2))
+        self.assertIsNone(on_menu.menu_index)
+        position = [d.label for d in _TWO_AXIS_MENU].index(on_menu.division.label)
+        self.assertEqual(
+            solver._score_fn([on_menu], frozenset()),
+            utils.to_fixed_us(prices[position] / 1000),
+        )
+        tiled = source.config_for(
+            CoreDivision(splits=dict(on_menu.splits), tiling=_TILE_4)
+        )
+        self.assertEqual(solver._score_fn([tiled], frozenset()), 0)
 
     def test_a_space_without_tilings_declares_no_tile_symbol(self):
         # Every engine but this one, and this one with auto_coarse_tiling off.
@@ -1678,6 +1918,34 @@ class TilingInTheConfigTest(TestCase):
             mock.patch.object(source, "_draw_tiling", return_value=_TILE_4),
         ):
             self.assertIsNone(source.anchor(tiled, rnd.Random(0)))
+
+    def test_an_anchor_draws_from_the_tilings_own_domain(self):
+        """A tiling's per-tile frame computes its own span floors, so its
+        domain can hold a factor below the untiled floor. The anchor redraws
+        from the kept tiling's domain, or that split is never proposed."""
+        # Untiled, axis 0 has a span floor of 4; the tiling lowers it to 2.
+        space = mock_op_split_space(
+            {_AXIS_0: [4], _AXIS_1: [1, 2]},
+            {_AXIS_0, _AXIS_1},
+            tiling=_tiling_space(),
+        )
+        untiled = space.context
+        tiled = mock.MagicMock()
+        tiled.axes = untiled.axes
+        tiled.is_legal.side_effect = lambda splits: True
+        tiled.factor_domain.side_effect = {_AXIS_0: [2, 4], _AXIS_1: [1, 2]}.get
+        space._context = lambda tiling: untiled if tiling.is_untiled else tiled
+        source = _GeneratedDivisions(space, _menu_seed())
+        seed = source.config_for(space.division({_AXIS_0: 4}))
+        rng = rnd.Random(0)
+        with mock.patch.object(source, "_draw_tiling", return_value=_TILE_2):
+            anchors = [source.anchor(seed, rng) for _ in range(40)]
+        self.assertNotIn(None, anchors)
+        self.assertEqual({anchor.division.tiling for anchor in anchors}, {_TILE_2})
+        # 2 lies below the untiled floor and is only in the tiled domain.
+        self.assertEqual(
+            {anchor.division.splits.get(_AXIS_0, 1) for anchor in anchors}, {2, 4}
+        )
 
 
 class GeneratedWriteBackTest(TestCase):
@@ -2220,7 +2488,7 @@ class ApplyGroupAgreementTest(TestCase):
         # [KT] [S, V] [O]: KT escapes to S, S and V to O; each pays the copy's
         # write and one full-extent read while resident. One run would pay 0.
         solver = self._solver(_attention_ops())
-        self.assertEqual(solver._companion_bytes([0] * 4), 3 * 2 * 1024)
+        self.assertEqual(solver._companion_bytes({0, 1, 2, 3}), 3 * 2 * 1024)
 
 
 class CompanionBufferPricingTest(TestCase):
@@ -2233,17 +2501,13 @@ class CompanionBufferPricingTest(TestCase):
 
     SIZE = 1024  # ``_cdbuf``'s
 
-    @staticmethod
-    def _addresses(solver, resident):
-        return [0 if i in resident else None for i in range(len(solver._bufs))]
-
     def test_an_untiled_state_prices_no_companions(self):
         solver = _run_solver("AB", parents={"B": ["A"]})
-        self.assertEqual(solver._companion_bytes(self._addresses(solver, {0, 1})), 0)
+        self.assertEqual(solver._companion_bytes({0, 1}), 0)
 
     def test_a_search_with_no_tiling_space_prices_no_companions(self):
         solver = _run_solver("AB", parents={"B": ["A"]}, untiled="AB")
-        self.assertEqual(solver._companion_bytes(self._addresses(solver, {0, 1})), 0)
+        self.assertEqual(solver._companion_bytes({0, 1}), 0)
 
     def test_a_consumer_inside_the_run_costs_nothing(self):
         # Nothing escapes, so the apply keeps the buffer as loop-internal
@@ -2253,7 +2517,7 @@ class CompanionBufferPricingTest(TestCase):
         for idx in (0, 1):
             solver.chosen[idx] = _tiled(solver, idx)
         self.assertEqual(solver._run_bounds(0), (0, 1))
-        self.assertEqual(solver._companion_bytes(self._addresses(solver, {0, 1})), 0)
+        self.assertEqual(solver._companion_bytes({0, 1}), 0)
 
     def test_the_search_tiles_a_run_its_output_stays_inside(self):
         # A feeds B and nothing else. Untiled, no per-core footprint fits beside
@@ -2312,7 +2576,7 @@ class CompanionBufferPricingTest(TestCase):
         solver.chosen[0] = _tiled(solver, 0)
         self.assertEqual(solver._run_bounds(0), (0, 0))
         self.assertEqual(
-            solver._companion_bytes(self._addresses(solver, {0})),
+            solver._companion_bytes({0}),
             3 * self.SIZE,  # the copy's write + two full-extent reads
         )
 
@@ -2322,9 +2586,7 @@ class CompanionBufferPricingTest(TestCase):
         # Independent of how many readers there are.
         solver = _run_solver("ABC", parents={"B": ["A"], "C": ["A"]})
         solver.chosen[0] = _tiled(solver, 0)
-        self.assertEqual(
-            solver._companion_bytes(self._addresses(solver, set())), 2 * self.SIZE
-        )
+        self.assertEqual(solver._companion_bytes(set()), 2 * self.SIZE)
 
     def test_a_resident_tiled_graph_output_pays_nothing(self):
         # The copy's write IS the externally visible write, which the model
@@ -2333,7 +2595,7 @@ class CompanionBufferPricingTest(TestCase):
         solver = _run_solver("A")
         solver._bufs[0].boundary = BufferType.Output
         solver.chosen[0] = _tiled(solver, 0)
-        self.assertEqual(solver._companion_bytes(self._addresses(solver, {0})), 0)
+        self.assertEqual(solver._companion_bytes({0}), 0)
 
     def test_a_consumer_with_no_operation_position_counts_as_outside(self):
         # Nothing can carry a tiling to a buffer in no run, so a group
@@ -2344,9 +2606,7 @@ class CompanionBufferPricingTest(TestCase):
         solver._precompute_topology()
         solver.chosen = solver._seed_configs()
         solver.chosen[0] = _tiled(solver, 0)
-        self.assertEqual(
-            solver._companion_bytes(self._addresses(solver, {0})), 2 * self.SIZE
-        )
+        self.assertEqual(solver._companion_bytes({0}), 2 * self.SIZE)
 
     def test_the_score_carries_the_companion_traffic(self):
         solver = _run_solver("AB", parents={"B": ["A"]})
