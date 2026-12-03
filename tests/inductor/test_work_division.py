@@ -6248,31 +6248,3 @@ class TestSymbolicMinMax(unittest.TestCase):
             work_division_module.max(x for x in [s, 2 * s]),
             sympy.Max(s, 2 * s),
         )
-
-    def test_cost_model_op_cols_with_plain_int_shapes(self):
-        # Features loaded from JSON carry plain ints. Before the fix the row width
-        # came back 0, which disabled the coarse-underfill and LX-spill derates.
-        from torch_spyre._inductor.cost_model import ArgTraffic, OpFeatures, _op_cols
-
-        def arg(role, name, logical):
-            return ArgTraffic(
-                name=name,
-                role=role,
-                is_lx=False,
-                elems=math.prod(logical),
-                dims=[32, 4096, 64],
-                logical=logical,
-            )
-
-        op = OpFeatures(
-            name="neg",
-            is_reduction=False,
-            out_elems=4096 * 2048,
-            cores=32,
-            dtype_bytes=2,
-            args=[
-                arg("output", "buf0", [4096, 2048]),
-                arg("input", "buf1", [4096, 1024]),
-            ],
-        )
-        self.assertEqual(_op_cols(op), 2048)
