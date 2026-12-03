@@ -338,6 +338,18 @@ class TestCostReaders(_Graph):
         ):
             dcm.dump_cost_model(nested)
         self.assertEqual(trips, [4])
+        # The features the dump prices carry the program's trips: c runs
+        # 4 * 2 = 8 times, where its membership record says 4 * 4.
+        with (
+            mock.patch.object(dcm, "cost_dump_enabled", lambda: True),
+            mock.patch.object(dcm, "LAST_FEATS", None),
+            mock.patch.object(dcm, "LAST_IO", None),
+            mock.patch("torch_spyre._inductor.dump_common.emit", lambda text: None),
+        ):
+            dcm.dump_cost_model(nested)
+            loop_trips = [f.loop_trip for f in dcm.LAST_FEATS]
+        # One feature per op, in program order: a, b, c, d.
+        self.assertEqual(loop_trips, [1, 4, 8, 1])
 
 
 # ---------------------------------------------------------------------------
