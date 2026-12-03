@@ -76,12 +76,12 @@ def decompose_index_for_tiling(index, var_ranges):
     symbols. Tiling of indexes with ModularIndexing is not supported. Tiling of
     indexes with negative coefficients is not supported.
     """
-    vars = set(var_ranges.keys())
+    var_set = set(var_ranges.keys())
     vars_found = set()
     offset = sympy.S.Zero
     atoms = []
     for term in index.as_ordered_terms():
-        term_vars = list(set(term.free_symbols) & vars)
+        term_vars = list(set(term.free_symbols) & var_set)
         if len(term_vars) == 0:
             offset += term
             continue
@@ -142,7 +142,9 @@ def compute_tile_index(index, var_ranges, size, stride, tile_stride):
     dims = [d for d, (s, t) in enumerate(zip(size, stride)) if s != 1 and t != 0]
     stride = [stride[d] for d in dims]
     tile_stride = [tile_stride[d] for d in dims]
-    paired_strides = list(reversed(sorted(zip(stride, tile_stride))))
+    # Not sorted(reverse=True): that compares in a different order, and comparing
+    # symbolic strides can raise, so the two forms can fail on different inputs.
+    paired_strides = list(reversed(sorted(zip(stride, tile_stride))))  # NOSONAR
     tile_index = compute_tile_offset(offset, paired_strides)
     # handle iteration variables
     for atom in atoms:

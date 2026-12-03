@@ -548,7 +548,7 @@ class SpyreEmptyFallback(ir.ExternKernel):
     """
 
     def codegen(self, wrapper: PythonWrapperCodegen) -> None:
-        pass
+        pass  # The allocation is the result; there is no kernel to emit.
 
     def should_allocate(self) -> bool:
         layout = self.get_layout()
