@@ -408,6 +408,12 @@ All of the above apply to any rank, and to both directions (restore on D2H,
 apply on H2D): the stick dim is the last dim and the other dims get an
 identity entry.
 
+### Ops that require STANDARD inputs
+
+`topk` and `spyre::non_zero_pos_to_idx` (a scan) only accept STANDARD operands.
+`insert_ea_shuffle` shuffles every staggered operand of these ops back to
+STANDARD, even when the op has a single operand.
+
 ### Known limitations
 
 * **Slices of a staggered tensor:** the shuffle assumes that the copy starts at
