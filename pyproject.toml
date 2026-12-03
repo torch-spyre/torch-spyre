@@ -65,8 +65,8 @@ ortools-oob = [
     "immutabledict",
     "protobuf",
     "typing-extensions",
-    # pandas 3.1.0's sdist does not compile on s390x: xtensor-stack/xsimd#954
-    "pandas<3.1.0",
+    # pandas 3.1.0's sdist does not compile on s390x (xtensor-stack/xsimd#954); 3.1.1+ does
+    "pandas!=3.1.0",
 ]
 build = [ # no-isolation build
     # any change here should be reflected in the build system above
