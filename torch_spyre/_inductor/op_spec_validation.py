@@ -621,8 +621,9 @@ def _arg_free_syms(arg: TensorArg) -> set[sympy.Symbol]:
 def _arg_stick_dim_count(arg: TensorArg) -> int:
     """Number of stick dims of ``arg`` (2 for a ``[.., 64, 2]`` stick, else 1).
 
-    A malformed stick run raises ``Unsupported`` (see ``stick_dims_from_size``);
-    it is not read as a single stick. An all-size-1 arg has none (0).
+    ``stick_dims_from_size`` only classifies dims and does not validate; a
+    malformed stick run is rejected by ``validate_stick_dims``, which raises
+    ``Unsupported``. An all-size-1 arg has none (0).
     """
     return len(
         stick_dims_from_size(arg.device_size, arg.device_dtype.elems_per_stick())

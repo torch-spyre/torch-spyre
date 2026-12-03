@@ -779,9 +779,6 @@ def stick_dims_from_size(device_size: Sequence, elems_per_stick: int) -> list[in
     partial and mixed-radix sticks. ``align_tensors_pure`` accepts a multi-dim run
     only when it is trailing and each dim is one term with ``den == 1`` (see
     ``_check_multi_dim_stick_run``).
-
-    NOTE: keep in sync with the stick-extent loop in ``get_device_size_in_bytes``
-    (spyre_tensor_impl.cpp).
     """
     size = [int(s) for s in device_size]
     stride = [1] * len(size)
@@ -1451,7 +1448,17 @@ def align_tensors_pure(
             )
             # decompose dimension according to splits and tiling of stick dim
             low = 0 if stick_term else splits[var].index(den)
-            high = 0 if mod not in splits[var] else splits[var].index(mod)
+            if mod in splits[var]:
+                high = splits[var].index(mod)
+            elif stick_term:
+                high = 0
+            else:
+                # A non-stick coordinate whose mod is not a split point cannot be
+                # decomposed; dropping it would silently lose the mod.
+                raise Unsupported(
+                    f"coordinate for {var} has mod {mod} that is not a split point "
+                    f"{sorted(splits[var])}"
+                )
             if low == high:
                 size.append(dim_size)
                 coordinates.append(var + offset)

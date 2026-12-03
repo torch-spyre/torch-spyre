@@ -1059,7 +1059,7 @@ def test_stick_dims_from_size_valid(device_size, elems_per_stick, expected):
         [4, 3, 4],  # 3 * 4 * 4 != 64 and the strides do not divide 64
     ],
 )
-def test_stick_dims_from_size_rejects_malformed(device_size):
+def test_validate_stick_dims_rejects_malformed(device_size):
     # One behavior: a malformed stick is rejected, never read as a single stick.
     with pytest.raises(pass_utils.Unsupported):
         views.validate_stick_dims(device_size, 64)
