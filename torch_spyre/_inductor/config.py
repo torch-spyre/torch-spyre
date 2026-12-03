@@ -347,6 +347,9 @@ read_copy_elision: bool = os.getenv("SPYRE_READ_COPY_ELISION", "1").lower() in (
 # after specific passes. Set via SPYRE_LOG_PASSES env var or programmatically.
 log_passes: str = os.environ.get("SPYRE_LOG_PASSES", "")
 
+# Destination for kernel_cost.<pid>.jsonl; empty is off, set also prices quietly.
+kernel_cost_dir: str = os.environ.get("TORCH_SPYRE_KERNEL_COST_DIR", "")
+
 # Structured per-compile timing records (timing_recorder.py).  Off by default;
 # when off, a timed region records nothing and allocates no event, but the call
 # site still builds its name and keyword arguments and this flag is still read,
@@ -464,7 +467,8 @@ sdsc_cache: bool = os.environ.get("SPYRE_INDUCTOR_SDSC_CACHE", "1") == "1"
 # joint-ness is selected by ``co_optimizing_lx_planning``; for the gap-based
 # solvers, co-optimization instead requires wrapping them in
 # ExhaustiveSearchSolver -- see ``allow_exhaustive_search`` below, which gates
-# that wrapping.
+# that wrapping. The joint "simulated_annealing" solver's search effort is set
+# by ``sa_coopt_restarts`` and ``sa_coopt_steps_per_buffer`` below.
 
 layout_solver: Literal[
     "greedy", "bestfit", "firstfit", "cpsat", "simulated_annealing"
@@ -488,6 +492,19 @@ allow_exhaustive_search: bool = os.environ.get("ALLOW_EXHAUSTIVE_SEARCH", "0") =
 # the limit.
 cpsat_time_limit_seconds: float = float(
     os.environ.get("CPSAT_TIME_LIMIT_SECONDS", "60")
+)
+
+# Independent SA co-optimizer anneals per solve (layout_solver
+# "simulated_annealing" with co_optimizing_lx_planning). Each starts from the
+# same seed state with seed sa_cooptimizer._SEED + k; the lowest-energy plan
+# wins, ties to the lowest seed, so the result is still reproducible. Must be
+# at least 1. (#4857)
+sa_coopt_restarts: int = int(os.environ.get("SPYRE_SA_COOPT_RESTARTS", "1"))
+
+# Anneal steps per buffer that carries a division decision, per restart; capped
+# by sa_cooptimizer._MAX_STEPS. Must be at least 1.
+sa_coopt_steps_per_buffer: int = int(
+    os.environ.get("SPYRE_SA_COOPT_STEPS_PER_BUFFER", "200")
 )
 
 
@@ -626,6 +643,7 @@ _cache_config_ignore_prefix: list[str] = [
     # prefix matches.
     "timing",
     "dump_cost_expr_file",
+    "kernel_cost_dir",
     "spyre_kernel_cache",
     # Read at call time; the generated code is the same for every value.
     "precomputed_kernel_key",
