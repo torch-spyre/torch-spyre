@@ -15,7 +15,6 @@
 import io
 import itertools
 import math
-import warnings
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -87,8 +86,8 @@ from .constants import (
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger, warn_once
-from .loop_facts import enclosing_loops
-from .loop_node import LoopNode, all_ops, replace_op
+from .loop_facts import counted_loop_path, enclosing_loops, is_looped
+from .loop_node import LoopNode, all_ops, record_member, replace_op
 from .pass_counters import (
     COUNTERS,
     DEVICE_COORDINATES,
@@ -130,6 +129,9 @@ _SPYRE_METADATA_ATTRS = (
     # added to this tuple, because copy_op_metadata only copies attrs
     # listed here.
     "tile_marker_dim",
+    # Stamped by lower_active_count_marker; splice_while_loops
+    # (_take_active_counts) records it on the loop and removes the marker.
+    "active_count_max",
     # work_division_constraints.JOINT_TILING_AND_DIVISION_ATTR, spelled out
     # since that module imports this one (through pass_utils).
     "_work_division_chosen_with_tiling",
@@ -183,8 +185,6 @@ def copy_op_metadata(
         dst._member_like = src  # type: ignore[attr-defined]
 
 
-# PyTorch's default lower bound for size symbols (sizes 0/1 are specialised).
-_SHAPE_ENV_DEFAULT_LOWER = 2
 logger = get_inductor_logger("pass_utils")
 
 
@@ -481,8 +481,7 @@ def concretize_expr(expr: Union[Expr, int]) -> int:
     Key invariant: only structural parameters (sizes, strides, split
     counts) are concretized.  Symbolic loop variables inside coordinate
     output expressions are never touched, so the generated coordinate
-    expressions remain symbolic and will carry through to the SDSC when
-    symbolic SDSC generation is implemented.
+    expressions remain symbolic.
 
     A structural parameter that depends on a DECLARED dimension, one the caller
     moved with ``tensor.to("spyre", dynamic={d: {min, max, granularity}})``,
@@ -677,33 +676,6 @@ def declared_max_or_none(expr) -> Optional[int]:
     return None
 
 
-def _user_min_or_none(expr: Expr) -> Optional[int]:
-    """Return the user-supplied ``mark_dynamic(min=...)``, or ``None``.
-
-    PyTorch initialises the lower bound for size symbols to 2 (sizes 0
-    and 1 are specialised), so a recorded lower bound of 2 is
-    indistinguishable from "user did not pass min". We treat
-    ``lower == 2`` as "no min provided".
-
-    Known limitation: a user who legitimately passes
-    ``mark_dynamic(min=2, max=...)`` will be silently treated as if
-    they had not passed min at all. The call site in
-    ``compute_granularity`` will then take the default-divisor branch
-    (and emit the "defaulting granularity to ..." warning) instead of
-    honouring the user value. There is no way to disambiguate the two
-    cases from the ShapeEnv alone -- resolving this needs PyTorch to
-    expose the user-provided min separately from the bound. See #2284
-    for the design discussion.
-    """
-    vr = V.graph.sizevars.shape_env.bound_sympy(expr)
-    if not isinstance(vr.lower, sympy.Integer):
-        return None
-    lower = int(vr.lower)
-    # min=2 collides with PyTorch's default lower bound and is treated
-    # as "unset" here
-    return None if lower == _SHAPE_ENV_DEFAULT_LOWER else lower
-
-
 def finite_upper_or_none(expr: Expr) -> Optional[int]:
     """Return the finite upper bound for ``expr``, or ``None``.
 
@@ -735,8 +707,7 @@ def decompose_tiled_count(count) -> "tuple[sympy.Symbol, int] | None":
     This is how the granularity is RECOVERED rather than inferred.
     ``for_each_tile(tile_size=G)`` puts G into the count itself, so reading it
     back here means the granularity a bundle declares and the step its loop
-    takes come from one expression and cannot disagree. Not to be confused with
-    ``compute_granularity``, which picks a divisor for the SDSC route.
+    takes come from one expression and cannot disagree.
 
     Both spellings of the division are accepted, at this one point. A trip count
     reaches codegen as ``FloorDiv(s, G)``, but the kernel serializer writes
@@ -972,99 +943,6 @@ def undeclared_maximum_message(subject: str, expr) -> str:
     )
 
 
-def compute_granularity(expr: Expr, max_size: int) -> int:
-    """Return the granularity for a symbolic dimension. SDSC route only.
-
-    Deprecated. The explicit-loop route supersedes this one and never calls it:
-    there G comes from ``for_each_tile(tile_size=G)`` through the trip count, so
-    the bundle's declared granularity and the loop's own step cannot disagree.
-    TODO(issue#5890): remove with the rest of the symbolic-SDSC route.
-
-    Admissible runtime values are ``{G, 2G, ..., max_size}``. If the
-    user passed ``mark_dynamic(min=...)`` we honour it after validation;
-    otherwise we pick the smallest divisor of ``max_size`` that
-    satisfies ``config.max_buckets`` and ``config.min_default_granularity``.
-
-    Callers must only invoke this for symbolic ``expr``. See #2284,
-    #2287, #2288, #2289 for the full design.
-
-    Deferred: when the symbolic dim is the stick dim of its tensor the
-    granularity also needs to be a multiple of ``elems_per_stick(dtype)``.
-    Handled in a follow-up once the stick-dim symbolic path is enabled.
-    """
-    assert hasattr(expr, "free_symbols") and expr.free_symbols, (
-        f"compute_granularity called on non-symbolic expr={expr!r}"
-    )
-
-    max_buckets = config.max_buckets
-    min_default_g = config.min_default_granularity
-
-    # When ShapeEnv has no finite upper bound, max_size came from
-    # optimization_hint (via compute_max_size below, merged in #2003), not from
-    # mark_dynamic(max=...). The granularity is then only as trustworthy
-    # as that hint -- warn the user so they can pin it explicitly with
-    # mark_dynamic(max=...).
-    if finite_upper_or_none(expr) is None:
-        warnings.warn(
-            f"max for symbolic dim {expr} came from optimization_hint, not from "
-            f"mark_dynamic(max=...). Proceeding with max={max_size} as a "
-            f"best-effort estimate. Set max explicitly via mark_dynamic to "
-            f"lock the bucket structure.",
-            stacklevel=2,
-        )
-
-    user_min = _user_min_or_none(expr)
-    if user_min is not None and max_size % user_min != 0:
-        # "min divides max" only holds for a literal mark_dynamic(min=G),
-        # where min IS the granularity. A reserved_dims contract writes its
-        # own, independent min into the same ShapeEnv slot with no such
-        # requirement. Recognize that case via graph._spyre_dim_contracts
-        # (only that pass populates it) and fall back to auto-picking
-        # instead of raising. This whole disambiguation goes away once the
-        # symbolic-SDSC route it's guarding against is removed (TODO(issue#5890),
-        # tracked for a follow-up cleanup PR).
-        from .reserved_dims_contract import get_dim_contracts
-
-        if expr.free_symbols & get_dim_contracts(V.graph).keys():
-            user_min = None
-        else:
-            raise Unsupported(
-                f"mark_dynamic(min={user_min}) must divide max={max_size}; "
-                f"got {max_size} % {user_min} = {max_size % user_min}"
-            )
-    if user_min is not None:
-        if max_size // user_min > max_buckets:
-            raise Unsupported(
-                f"mark_dynamic(min={user_min}) produces {max_size // user_min} "
-                f"buckets, exceeds max_buckets={max_buckets}. Increase min "
-                f"to reduce the bucket count, or raise config.max_buckets."
-            )
-        return user_min
-
-    # No user min: pick the smallest divisor d of max_size where
-    # d >= min_default_g and max_size / d <= max_buckets.
-    for divisor in sorted(sympy.divisors(max_size)):
-        if divisor < min_default_g:
-            continue
-        if max_size // divisor <= max_buckets:
-            warnings.warn(
-                f"mark_dynamic(min=...) not provided for symbolic dim "
-                f"{expr}; defaulting granularity to {divisor} "
-                f"(max={max_size}, {max_size // divisor} buckets). "
-                f"Set min explicitly to override.",
-                stacklevel=2,
-            )
-            return divisor
-
-    # Unreachable for sane inputs: max_size is always a divisor of
-    # itself and gives 1 bucket, so the loop above always finds a hit.
-    # Kept as a defensive raise.
-    raise Unsupported(
-        f"No valid granularity for max={max_size} under "
-        f"max_buckets={max_buckets}, min_default_granularity={min_default_g}"
-    )
-
-
 def loop_induction_symbols(
     index: sympy.Expr, iteration_vars: "set | dict"
 ) -> list[sympy.Symbol]:
@@ -1088,6 +966,42 @@ def loop_induction_symbols(
     )
 
 
+def _refuse_declared_start_offset(index: sympy.Expr, size_syms: set) -> None:
+    """Refuse an index whose start offset follows a declared dimension.
+
+    One binary serves every size in a declared range because the size reaches
+    only a loop's trip count; every address is built once (see
+    :func:`concretize_expr`). A read that starts at ``n - 64`` of a declared
+    ``n`` has no such build: ``concretize_index`` would bake the warm-up call's
+    start into the binary, and the declared maximum is no better, so every other
+    size reads the wrong rows with no error and no recompile. Measured on
+    device: compiled at 256 rows, a read of the last 64 rows at 128 and 192 rows
+    returned rows 192 to 255.
+
+    The start offset is the index with every non-size symbol (loop variables,
+    loop induction and indirect symbols) at zero. A stride that carries the
+    symbol, ``s0 * x0``, has a loop variable in its term and vanishes there, so
+    only a start position is refused. An undeclared symbol keeps the hint, as
+    before: its layout guard recompiles every size.
+
+    Raises:
+        Unsupported: the start offset depends on a declared dimension.
+    """
+    offset = index.xreplace(dict.fromkeys(index.free_symbols - size_syms, 0))
+    declared = declared_dims_in(offset)
+    if declared:
+        names = ", ".join(sorted(map(str, declared)))
+        raise Unsupported(
+            "A start position computed from a declared size is not supported. "
+            f"This access starts at {offset}, which depends on the declared "
+            f'dimension {names} (set by tensor.to("spyre", dynamic=...)). For '
+            "example, x.narrow(0, n - 64, 64) or x[-1] does this. A declared size "
+            "may only set a for_each_tile loop's trip count, so reach that part "
+            "of the tensor through a for_each_tile over the declared dimension "
+            "instead."
+        )
+
+
 def concretize_index(index: sympy.Expr, loop_vars: set) -> sympy.Expr:
     """Replace non-loop symbolic variables in an index expression with concrete values.
 
@@ -1097,6 +1011,12 @@ def concretize_index(index: sympy.Expr, loop_vars: set) -> sympy.Expr:
     is also zeroed.  This function replaces size symbols with their concrete
     hints so that coordinate expressions are structurally identical to static-shape
     compilation while loop variable symbols are preserved.
+
+    Raises:
+        Unsupported: the index's start offset, the part left when every loop
+            variable is zero, depends on a dimension declared with
+            ``tensor.to("spyre", dynamic=...)``. See
+            :func:`_refuse_declared_start_offset`.
     """
 
     # Handle non-symbolic index (e.g., scalar tensors with index=0)
@@ -1129,6 +1049,7 @@ def concretize_index(index: sympy.Expr, loop_vars: set) -> sympy.Expr:
     }
     if not size_syms:
         return index
+    _refuse_declared_start_offset(index, size_syms)
     # Try each symbol individually
     subs = {}
     for s in size_syms:
@@ -1143,31 +1064,6 @@ def concretize_index(index: sympy.Expr, loop_vars: set) -> sympy.Expr:
         return index  # No symbols concretized, return original
     result = index.xreplace(subs)
     return result
-
-
-def compute_max_size(expr: Union[Expr, int]) -> int:
-    """Return the maximum value a symbolic size expression can take.
-
-    Uses the ShapeEnv upper bound when one is recorded (i.e. the symbol was
-    created with an explicit ``max=`` constraint using mark_dynamic API). Falls
-    back to ``optimization_hint`` when no finite upper bound exists.
-
-    Needed for dynamic shape support.
-    """
-    if isinstance(expr, int):
-        return expr
-    if isinstance(expr, sympy.Integer):
-        return int(expr)
-    if not (hasattr(expr, "free_symbols") and expr.free_symbols):
-        return int(expr)
-    bound = finite_upper_or_none(expr)
-    if bound is not None:
-        return bound
-    # No finite ShapeEnv bound: fall back to the permissive hint. size_hint was
-    # removed in PT 2.12; optimization_hint is its replacement and keeps the
-    # intended "best-effort max estimate" semantics (a heuristic/fallback for
-    # unbacked symbols) rather than raising.
-    return V.graph.sizevars.optimization_hint(expr)
 
 
 def get_mem_deps_from_rw(read_writes: ReadWrites) -> list[SchedNodeArg]:
@@ -2006,7 +1902,7 @@ def broadcast_batch_vars(op: Operation, x_dep: MemoryDep, out_dep: MemoryDep) ->
     raw_to_squeezed: dict[int, int] = {}
     it_idx = 0
     for host_idx, r in enumerate(ranges):
-        if int(r) != 1:
+        if r != 1:
             raw_to_squeezed[host_idx] = it_idx
             it_idx += 1
 
@@ -3324,15 +3220,12 @@ def expand_sparse(in_stl, output: FixedLayout) -> tuple[bool, SpyreTensorLayout]
     return restick, out_stl
 
 
-def sparse_stl_from_host(
-    host: FixedLayout, dtype: "torch.dtype | None" = None
+def sparse_stl_from_sizes_strides(
+    sizes: list, strides: list, dtype
 ) -> SpyreTensorLayout:
-    """Build a SpyreTensorLayout from the host shape of ``host``: the stick moves
-    onto a new size-1 dim and the other host dims are kept.  The former stick dim
-    becomes the outermost device dim.
-
-    Used only when no device layout of the input can be restickified, so the host
-    shape is the only source of dims (see ``propagate_layouts``).
+    """Build a sparse SpyreTensorLayout from concrete host sizes and strides: the
+    stick moves onto a new size-1 dim (the ``-1`` ``dim_order`` sentinel) and the
+    host dims are kept.  The former stick dim becomes the outermost device dim.
 
     dim_order convention (``SpyreTensorLayout`` in spyre_tensor_impl.cpp): the
     C++ constructor puts ``dim_order[1]`` in the OUTERMOST device slot, the entry
@@ -3346,17 +3239,31 @@ def sparse_stl_from_host(
     padding is added at the end of that dim.  Only when it is outermost does the
     padding sit at the end of the buffer, where a consumer that reads the sparse
     tensor as one run of sticks expects it; inside another dim larger than 1 it
-    would fall between the slices of that dim.
+    would fall between the slices of that dim."""
+    outer_first = sorted(range(len(sizes)), key=lambda d: -strides[d])
+    if len(outer_first) > 2:
+        outer_first = [outer_first[0], outer_first[-1]] + outer_first[1:-1]
+    return SpyreTensorLayout(sizes, strides, dtype, outer_first + [-1])
+
+
+def sparse_stl_from_host(
+    host: FixedLayout, dtype: "torch.dtype | None" = None
+) -> SpyreTensorLayout:
+    """Build a SpyreTensorLayout from the host shape of ``host``: the stick moves
+    onto a new size-1 dim and the other host dims are kept.  The former stick dim
+    becomes the outermost device dim.
+
+    Used only when no device layout of the input can be restickified, so the host
+    shape is the only source of dims (see ``propagate_layouts``).  The layout
+    itself is built by ``sparse_stl_from_sizes_strides``, which owns the
+    dim_order convention.
 
     ``dtype`` overrides ``host.dtype`` for an op whose layout dtype differs from
     its host dtype (for example a bool output)."""
     sizes = [int(concretize_expr(v)) for v in host.size]
     strides = [int(concretize_expr(v)) for v in host.stride]
-    outer_first = sorted(range(len(sizes)), key=lambda d: -strides[d])
-    if len(outer_first) > 2:
-        outer_first = [outer_first[0], outer_first[-1]] + outer_first[1:-1]
-    return SpyreTensorLayout(
-        sizes, strides, host.dtype if dtype is None else dtype, outer_first + [-1]
+    return sparse_stl_from_sizes_strides(
+        sizes, strides, host.dtype if dtype is None else dtype
     )
 
 
@@ -3790,7 +3697,9 @@ def compute_restickify_needed(
         and bool(stick_syms)
         and len(outer_axes_with_stick_var) > 1
     )
-    layouts_differ = in_stl != out_stl
+    # Geometry only: valid_elements does not change where the stick variable
+    # lands, so a pair differing only in valid extents is not a mismatch.
+    layouts_differ = not in_stl.equals_ignoring_valid_elements(out_stl)
     factorized_layout_mismatch = is_factorized and layouts_differ
     if (
         not factorized_layout_mismatch
@@ -3931,16 +3840,24 @@ def compute_size1_restickify_target(
     in_host: FixedLayout,
     in_dep: MemoryDep,
     op: "ComputedBuffer | None" = None,
+    indirect_sizes: "dict[sympy.Symbol, int] | None" = None,
 ) -> "SpyreTensorLayout | None":
     """Target STL that moves in_stl's stick onto a dim of size 1.
 
     Used when the input's stick var must leave the stick (e.g. topk's
     reduction var) and no other dim can take it.
+
+    ``indirect_sizes`` overrides the sizes recovered from ``op``. A scatter
+    destination needs it: ``indirect_info_from_op`` cannot recover the
+    scattered dim's size from the op alone, and without it the indirect
+    symbol is dropped from the coordinates.
     """
     # Local import avoids circular dependency (propagate_layouts imports pass_utils).
     from .propagate_layouts import PropArg  # noqa: PLC0415
 
     _, _, ind_sizes = indirect_info_from_op(op)
+    if indirect_sizes is not None:
+        ind_sizes = indirect_sizes
     idc = try_device_coordinates(in_stl, in_dep, ind_sizes, op=op)
     if idc is None:
         return None
@@ -5555,3 +5472,355 @@ def format_operations(operations: list[Operation]) -> str:
             buf.write(f"\n  {_strip_stack_traces(str(op.data))}")
         buf.write("\n\n")
     return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# Placing a copy of an operand into the loops of the op that reads it
+#
+# A pass that inserts a copy beside a looped consumer (a restickify, an EA shuffle,
+# a relayout of a mutation target) makes the copy a member of the consumer's loops
+# and, when the consumer's read advances per trip, moves that advance onto the copy
+# so the consumer reads at a fixed address. ``place_copy_in_consumer_loops`` does
+# that for a copy of an operand; ``join_consumer_loops`` is the membership part
+# alone, for a copy with no read to move.
+# ---------------------------------------------------------------------------
+
+
+class AddLoopTermHandler(WrapperHandler):
+    """Add a loop term to every load of ``name`` (the copy's source)."""
+
+    def __init__(self, inner, name: str, term: sympy.Expr):
+        super().__init__(inner)
+        self._name = name
+        self._term = term
+
+    def load(self, name, index):
+        if name == self._name:
+            index = sympy.sympify(index) + self._term
+        return super().load(name, index)
+
+
+def give_copy_the_loop_term(
+    copy: ComputedBuffer,
+    consumer: ComputedBuffer,
+    source_name: str,
+    term: sympy.Expr,
+) -> None:
+    """Make the copy read ``source_name`` at ``term`` more per trip.
+
+    A loop variable in an index is only understood by ``per_trip_index`` and
+    ``op_out_coords`` when the op declares it in ``dim_hints`` (a ``DimHint`` with
+    ``loop_var_range``); otherwise the kernel's coordinate computation raises
+    "indirect symbol not found". The copy gets the consumer's loop-variable hints.
+    """
+    loop_hints = [
+        hint
+        for hint in getattr(consumer, "dim_hints", None) or []
+        if getattr(hint, "loop_var_range", None) is not None
+    ]
+    if loop_hints:
+        # One hint per loop variable: cost_features pairs a loop variable to each
+        # level by position and pairs nothing when the counts differ.
+        existing = getattr(copy, "dim_hints", None) or []
+        have = {hint.loop_var for hint in existing}
+        copy.dim_hints = [  # type: ignore[attr-defined]
+            *existing,
+            *(hint for hint in loop_hints if hint.loop_var not in have),
+        ]
+    original = copy.data.inner_fn
+
+    def inner(*args, _original=original):
+        with V.set_ops_handler(AddLoopTermHandler(V.ops, source_name, term)):
+            return _original(*args)
+
+    object.__setattr__(copy.data, "inner_fn", inner)
+    invalidate_op_read_writes(copy)
+
+
+def moved_loop_term(
+    op: ComputedBuffer,
+    read: MemoryDep,
+    copy: ComputedBuffer,
+    n_levels: int,
+    shared_loop_depth: int,
+) -> sympy.Expr | None:
+    """The loop term the copy takes over from ``op``'s ``read``, or None.
+
+    When the swapped read advances with a loop the copy shares with the consumer,
+    the copy's read gains the term and the consumer's read of the new buffer, which
+    sits at a fixed address, loses it.
+
+    Only when every level of the consumer's loop is shared (``shared_loop_depth ==
+    n_levels``) is every loop term in the read the copy's, so no level-to-variable
+    mapping is needed. When only some levels are shared the term of a shared level
+    cannot be moved without that mapping, which raises ``Unsupported`` rather than
+    leave a fixed-address read advancing. With no shared level the consumer keeps
+    its term.
+    """
+    if not is_looped(op) or not is_looped(copy):
+        return None
+    if not n_levels or shared_loop_depth == 0:
+        return None
+    index = sympy.sympify(read.index)
+    symbols = loop_induction_symbols(index, set())
+    if shared_loop_depth != n_levels:
+        hinted = list(loop_var_ranges_from_dim_hints(op))
+        shared = (
+            set(hinted[:shared_loop_depth]) if len(hinted) == n_levels else set(symbols)
+        )
+        if shared & set(symbols):
+            raise Unsupported(
+                f"place_copy_in_consumer_loops: the read of {read.name} advances "
+                f"with a loop the copy shares with {op.get_name()} but "
+                "the consumer's loop is deeper, so its loop term cannot be moved"
+            )
+        return None
+    term = sympy.S.Zero
+    for symbol in symbols:
+        term += index.coeff(symbol) * symbol
+    if any(symbol in (index - term).free_symbols for symbol in symbols):
+        # ``coeff`` reads only the linear part: floor(u / 2) or Mod(u, 2) would
+        # leave the variable in the consumer's index while the copy took nothing.
+        raise Unsupported(
+            f"place_copy_in_consumer_loops: the loop variable of {read.name} "
+            f"is used non-linearly in {index}, so its advance cannot move to the "
+            "copy"
+        )
+    return term if term != 0 else None
+
+
+def shared_loop_depth(a: Operation, b: Operation) -> int:
+    """How many outermost counted loops ``a`` and ``b`` share.
+
+    The length of the common prefix of their counted-loop paths. An extern kernel
+    runs once, outside its loop, so its path is empty and it shares none.
+    """
+    depth = 0
+    for level_a, level_b in zip(
+        counted_loop_path(a), counted_loop_path(b), strict=False
+    ):
+        if level_a != level_b:
+            break
+        depth += 1
+    return depth
+
+
+def join_consumer_loops(
+    copy: ComputedBuffer, consumer: Operation, *, tiled: bool
+) -> None:
+    """Make ``copy``, just placed beside ``consumer``, a member of its loops.
+
+    ``copy`` is in the same loop nodes as the consumer (it was placed with
+    ``move_before`` or ``move_after``) and must say what it tiles. ``tiled=True``:
+    what the consumer tiles at each level, which keeps a per-trip copy contiguous
+    in the loop's node. ``tiled=False``: nothing, because the copy moves a fixed
+    whole operand on every trip and the consumer's tiled dims would be misread
+    against the copy's own unrelated dims at the same index. A no-op when the
+    consumer is in no loop.
+    """
+    levels = enclosing_loops(consumer)
+    if not levels:
+        return
+    if tiled:
+        tiling = [(level.tiled_dims, level.tiled_reduction_dims) for level in levels]
+    else:
+        tiling = [((), ()) for _ in levels]
+    record_member(copy, tiling)
+
+
+def place_copy_in_consumer_loops(
+    copy: ComputedBuffer,
+    source: str,
+    consumer: ComputedBuffer,
+    read: MemoryDep | None,
+) -> sympy.Expr | None:
+    """Make ``copy`` a member of ``consumer``'s loops; return the loop term moved to it.
+
+    ``copy`` reads buffer ``source`` and ``consumer`` reads ``copy`` in its place at
+    ``read`` (the consumer's read of ``source``; None when the caller found none,
+    which moves no term). The caller places ``copy`` beside the consumer and
+    redirects the consumer's load; this does the loop part:
+
+    - ``source`` is a tiled stage of a loop the consumer shares: ``copy`` tiles what
+      the consumer tiles. When ``read`` advances with a shared loop, that term moves
+      to ``copy`` (``copy`` reads ``source`` at the advance) and the caller drops it
+      from the consumer's read of ``copy``, which sits at a fixed address
+      (``drop_loop_terms``).
+    - otherwise ``copy`` is a fixed whole-operand copy: it tiles nothing, and a
+      symbolic extent is pinned at its declared maximum
+      (``pin_fixed_copy_extent_to_declared_max``).
+
+    No-op (returns None) when the consumer is in no loop.
+
+    TODO(#5863 8.3): that fixed full copy sits inside the loop body and runs on
+    every trip. Placing it before the node (insert_before) would run it once;
+    test_embedding_restickify_table_no_span_overflow is the acceptance case.
+    """
+    levels = enclosing_loops(consumer)
+    if not levels:
+        return None
+    source_buf = V.graph.try_get_buffer(source)
+    depth = shared_loop_depth(source_buf, consumer)
+    tiled = is_looped(source_buf) and depth > 0
+    join_consumer_loops(copy, consumer, tiled=tiled)
+    if not tiled:
+        # Only this case needs the pin: a tiled-stage copy advances per trip and
+        # takes its extent from the tile, while this fixed copy takes the whole
+        # operand's, which may be symbolic (a reserved pool).
+        pin_fixed_copy_extent_to_declared_max(copy)
+    if read is None:
+        return None
+    term = moved_loop_term(consumer, read, copy, len(levels), depth)
+    if term is not None:
+        give_copy_the_loop_term(copy, consumer, source, term)
+    return term
+
+
+def drop_moved_term(terms: dict[str, sympy.Expr], name: str, index):
+    """``index`` of a load of ``name`` without the loop term that moved to its copy.
+
+    The one place a moved term is subtracted: ``DropLoopTermHandler`` and
+    ``InputEdgeSwapHandler`` both call it.
+    """
+    term = terms.get(name)
+    return index if term is None else sympy.sympify(index) - term
+
+
+class DropLoopTermHandler(WrapperHandler):
+    """Drop a moved loop term from every load of ``terms``' buffers.
+
+    The copy now carries the per-trip advance, so the consumer reads the copy at a
+    fixed address. ``terms`` maps the buffer a load names to the term to subtract.
+    """
+
+    def __init__(self, inner, terms: dict[str, sympy.Expr]):
+        super().__init__(inner)
+        self._terms = terms
+
+    def load(self, name, index):
+        return super().load(name, drop_moved_term(self._terms, name, index))
+
+
+def drop_loop_terms(op: ComputedBuffer, terms: dict[str, sympy.Expr]) -> None:
+    """Wrap ``op``'s ``inner_fn`` so its loads of ``terms``' buffers lose the term.
+
+    ``terms`` is keyed by the name the load carries when ``inner_fn`` runs, so call
+    this before redirecting the loads to the copy, or key by the copy's name after.
+    """
+    if not terms:
+        return
+    original = op.data.inner_fn
+
+    def inner(*args, _original=original, _terms=dict(terms)):
+        with V.set_ops_handler(DropLoopTermHandler(V.ops, _terms)):
+            return _original(*args)
+
+    object.__setattr__(op.data, "inner_fn", inner)
+    invalidate_op_read_writes(op)
+
+
+def pin_fixed_copy_extent_to_declared_max(copy: ComputedBuffer) -> None:
+    """Size a loop-invariant whole-operand copy at the declared maximum.
+
+    A copy (restickify, EA shuffle) that makes a FIXED full copy inside a loop (its
+    source is not a
+    tiled stage, so neither its read nor its write advances per trip) copies the
+    whole operand on every trip. When that operand has a symbolic extent, e.g. a
+    gathered page pool reserved with ``.to("spyre", dynamic=...)``, the copy
+    would carry the symbol into the loop body, where every extent must be
+    static: the body is one compiled tile, and the symbol may live only in a
+    loop trip count.
+
+    So the symbolic extent is replaced by its declared maximum. That is valid at
+    every runtime size because the source buffer is reserved at that maximum:
+    the copy reads rows past the logical extent, which exist in the reservation,
+    and its consumer (a gather) only ever indexes rows below the real size. So
+    only a declared dimension is pinned: a ``mark_dynamic(max=...)`` or
+    ``torch._check`` bound reserves nothing, and the copy would read past it.
+
+    Mutated in place because ``copy`` was created by this pass a moment
+    ago and nothing else holds a reference to it yet. Changing ``ranges``
+    changes the iteration space itself, so every cache derived from it is
+    dropped, and the list below is complete, not just sufficient. The derived
+    state lives in three places:
+
+    - the ``@cache_on_self`` methods of the two mutated objects. On the
+      ``Pointwise`` data those are ``get_free_symbol_uses``, ``inner_fn_str``
+      and ``inner_fn_opcount`` (all from ``Loops``); on the ``ComputedBuffer``
+      they are ``get_free_symbol_uses`` and ``get_default_sizes_body``. That is
+      every cached method either class has, all five are cleared, and
+      ``TestPinFixedCopyExtent.test_clears_every_cached_method`` in
+      ``tests/inductor/test_symbolic_gather.py`` derives the set from the IR
+      classes, so a cached method added upstream fails it instead of going
+      stale here;
+    - the memoized read/writes (``invalidate_op_read_writes``);
+    - the layout, which is rebuilt rather than mutated and so carries no cache.
+
+    This is the same list the loop tiling clears after its own ``ranges``
+    rewrite (``loop_tiling_common._divide_ranges``), the other place that
+    rewrites a ``Loops``' ranges in place. A stale entry would surface as a wrong
+    extent in the
+    emitted copy rather than as an error.
+
+    Raises:
+        Unsupported: an extent is symbolic and not a declared dimension.
+    """
+    # Deferred import: coarse_tile and the passes that call this avoid importing
+    # each other at load time (see coarse_tile._NameSwapHandler).
+    from .wsr.coarse_tile import (
+        _COMPUTED_BUF_FREE_SYMS_KEY,
+        _COMPUTED_BUF_SIZES_KEY,
+        _LOOPS_FREE_SYMS_KEY,
+        _LOOPS_INNER_FN_OPCOUNT_KEY,
+        _LOOPS_INNER_FN_STR_KEY,
+        _clear_cache,
+    )
+
+    ranges = list(copy.data.ranges)
+    syms = set()
+    for r in ranges:
+        syms |= set(getattr(r, "free_symbols", ()) or ())
+    if not syms:
+        return
+    subs: dict = {}
+    for sym in syms:
+        upper = declared_max_or_none(sym)
+        if upper is None:
+            raise Unsupported(
+                undeclared_maximum_message(
+                    f"copy {copy.get_name()}, a fixed copy inside a "
+                    f"loop with extent {ranges},",
+                    sym,
+                )
+            )
+        subs[sym] = sympy.Integer(upper)
+
+    def pinned(exprs):
+        return [sympy.sympify(e).xreplace(subs) for e in exprs]
+
+    object.__setattr__(copy.data, "ranges", pinned(ranges))
+    _clear_cache(copy.data, _LOOPS_FREE_SYMS_KEY)
+    _clear_cache(copy.data, _LOOPS_INNER_FN_STR_KEY)
+    _clear_cache(copy.data, _LOOPS_INNER_FN_OPCOUNT_KEY)
+    _clear_cache(copy, _COMPUTED_BUF_SIZES_KEY)
+    _clear_cache(copy, _COMPUTED_BUF_FREE_SYMS_KEY)
+    invalidate_op_read_writes(copy)
+    layout = copy.layout
+    if isinstance(layout, FixedTiledLayout):
+        pinned_layout = FixedTiledLayout(
+            layout.device,
+            layout.dtype,
+            pinned(layout.size),
+            pinned(layout.stride),
+            layout.device_layout,
+            offset=layout.offset,
+        )
+        pinned_layout.allocation = layout.allocation
+        copy.layout = pinned_layout
+    logger.info(
+        "[symbolic-gather] fixed in-loop copy %s sized at the declared maximum: "
+        "%s -> %s",
+        copy.get_name(),
+        ranges,
+        list(copy.data.ranges),
+    )
