@@ -219,27 +219,6 @@ STABLE_SORT = _xfail(
     "#4500: aten::sort.values_stable has no Spyre kernel",
     r"aten::sort\.values_stable",
 )
-TILE_OFFSET_CUMSUM = _xfail(
-    InductorError,
-    "#4754: no offset-free alternative stick dim for mutation target",
-    "no offset-free alternative stick dim for mutation target",
-)
-# Eager: the fp16/bf16 -> fp32 cast now keeps its DL16_TO_FP32 layout, and topk over
-# that staggered input stops at the compiler: buf0 (Reduction) has no way to resolve
-# the stick incompatibility between the staggered input and the topk output.
-EAGER_TOPK_STAGGERED_STICK = _xfail(
-    InductorError,
-    "#3193: eager topk of a DL16_TO_FP32 input raises no mechanism to resolve "
-    "stick incompatibility",
-    "no mechanism to resolve stick incompatibility",
-)
-# At T=1 eager topk over the tied candidates runs, but its values or tied-pool count
-# differ from CPU (1 of 1 element wrong, max abs difference 4.0).
-EAGER_TOPK_TIED_MISMATCH = _xfail(
-    AssertionError,
-    "#4639: eager tied topk returns a different tied-pool count than CPU",
-    r"eager spyre <-> cpu\[1\] mismatch",
-)
 TOPK_FLOAT_IDS = _xfail(
     AssertionError,
     "#5847: topk returns float32 indices",
@@ -1555,7 +1534,7 @@ def test_G4_E2E_003_decoder_layer_full(execution_mode, T):
 
 
 @pytest.mark.parametrize(
-    "execution_mode", _modes(eager=TILE_OFFSET_CUMSUM, compiled=TILE_OFFSET_CUMSUM)
+    "execution_mode", _modes(eager=REPEAT_INTERLEAVE, compiled=REPEAT_INTERLEAVE)
 )
 def test_G4_AB_003_pad_expert_segments_to_tile32(execution_mode):
     counts = torch.tensor([0, 1, 31, 32, 33, 63, 64] + [0] * 121)
