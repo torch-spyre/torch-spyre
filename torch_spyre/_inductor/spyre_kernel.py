@@ -1869,6 +1869,11 @@ class SpyreKernel(Kernel[CSEVariable]):
         if torch._inductor.config.assert_indirect_indexing:
             self._emit_indirect_index_bounds_checks(wrapper, name)
 
+        # The recorded upload range of a graph input is stale once a kernel
+        # writes it (see forget_uploaded_range).
+        for arg in self._live_call_arg_names:
+            if arg in V.graph.mutated_inputs:
+                wrapper.writeline(f"forget_uploaded_range({arg})")
         call_args_str = ", ".join(call_args)
         wrapper.writeline(f"{name}.run({call_args_str})")
         if emit_pool_tensor:
