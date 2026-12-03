@@ -98,6 +98,7 @@ from ..errors import Unsupported
 
 
 logger = get_inductor_logger("wsr.tile_prediction")
+_DROP_TILING_MSG = "dropping tiling %s on %s: %s"
 
 
 @dataclass
@@ -220,7 +221,7 @@ def _predict_output_layout(
                 int(s) for s in compute_tile_stride(cur_size, cur_stride, new_size)
             ]
         except Unsupported as exc:
-            logger.debug("dropping tiling %s on %s: %s", tiling, op.get_name(), exc)
+            logger.debug(_DROP_TILING_MSG, tiling, op.get_name(), exc)
             return None
         try:
             cur_dev = _resize_device_layout(
@@ -232,7 +233,7 @@ def _predict_output_layout(
                 new_host_stride=new_stride,
             )
         except RuntimeError as exc:
-            logger.debug("dropping tiling %s on %s: %s", tiling, op.get_name(), exc)
+            logger.debug(_DROP_TILING_MSG, tiling, op.get_name(), exc)
             return None
         cur_size, cur_stride = new_size, new_stride
     return FixedTiledLayout(
@@ -318,7 +319,7 @@ def predict_frame(op: ComputedBuffer, tiling: TileSpec) -> PredictedFrame | None
     """
     reason = _rejection_reason(op, tiling)
     if reason is not None:
-        logger.debug("dropping tiling %s on %s: %s", tiling, op.get_name(), reason)
+        logger.debug(_DROP_TILING_MSG, tiling, op.get_name(), reason)
         return None
 
     output_counts, reduction_counts = _output_and_reduction_counts(op, tiling)
