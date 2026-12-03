@@ -1081,12 +1081,6 @@ class TestExpandUnaligned:
         self, request, execution_mode, dtype, consumer
     ):
         """[]→expand(1,16,32,70)→[1,16,32,70]. Inner 70: 70%64=6. Both consumers."""
-        if consumer == "sum_last":
-            strict_xfail(
-                request,
-                InductorError,
-                "AssertionError: sum(map(len, sizes)) == sum(map(len, index_vars)), #5219",
-            )
         x = torch.tensor(1.0, dtype=dtype)
         _compare_modes(
             execution_mode,
@@ -1199,12 +1193,6 @@ class TestExpandSize1:
         self, request, execution_mode, dtype, consumer
     ):
         """[]→expand(1,16,32,256)→[1,16,32,256]. 0D broadcast; inner 256 unchanged. Both consumers."""
-        if consumer == "sum_last":
-            strict_xfail(
-                request,
-                InductorError,
-                "AssertionError: sum(map(len, sizes)) == sum(map(len, index_vars)), #5219",
-            )
         x = torch.tensor(1.0, dtype=dtype)
         _compare_modes(
             execution_mode,
@@ -1225,12 +1213,6 @@ class TestExpandSize1:
     @pytest.mark.parametrize("consumer", CONSUMERS)
     def test_expand_1d_size1_to_aligned(self, request, execution_mode, dtype, consumer):
         """[1]→expand(256)→[256]. 1D size-1 broadcast to aligned 256. Both consumers."""
-        if consumer == "sum_last":
-            strict_xfail(
-                request,
-                InductorError,
-                "AssertionError: sum(map(len, sizes)) == sum(map(len, index_vars)), #5219",
-            )
         x = cached_randn(
             (1,), dtype=dtype, differentiation=f"expand_1d_size1_to_aligned_{dtype}"
         )
@@ -1243,11 +1225,11 @@ class TestExpandSize1:
         self, request, execution_mode, dtype, consumer
     ):
         """[32,1]→expand(32,2816)→[32,2816]. Size-1 innermost broadcast to aligned 2816. Both consumers."""
-        if consumer == "sum_last":
+        if consumer == "sum_last" and dtype == torch.bfloat16:
             strict_xfail(
                 request,
-                InductorError,
-                "AssertionError: sum(map(len, sizes)) == sum(map(len, index_vars)), #5219",
+                AssertionError,
+                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #6477",
             )
         x = cached_randn(
             (32, 1), dtype=dtype, differentiation=f"expand_2d_size1_to_2816_{dtype}"
@@ -1261,11 +1243,11 @@ class TestExpandSize1:
         self, request, execution_mode, dtype, consumer
     ):
         """[32,8,1]→expand(32,8,2816)→[32,8,2816]. MoE routing trailing-1 broadcast. Both consumers."""
-        if consumer == "sum_last":
+        if consumer == "sum_last" and dtype in (torch.float16, torch.bfloat16):
             strict_xfail(
                 request,
-                InductorError,
-                "AssertionError: sum(map(len, sizes)) == sum(map(len, index_vars)), #5219",
+                AssertionError,
+                "AssertionError: Tensor-likes are not close (spyre <-> cpu mismatch beyond tolerance), #6477",
             )
         x = cached_randn(
             (32, 8, 1), dtype=dtype, differentiation=f"expand_3d_moe_trailing1_{dtype}"
@@ -1309,12 +1291,6 @@ class TestExpandSize1:
         self, request, execution_mode, dtype, consumer
     ):
         """[16,1,4,16,1]→expand(16,8,4,16,256)→[16,8,4,16,256]. 5D; size-1 inner → aligned 256. Both consumers."""
-        if consumer == "sum_last":
-            strict_xfail(
-                request,
-                InductorError,
-                "AssertionError: sum(map(len, sizes)) == sum(map(len, index_vars)), #5219",
-            )
         x = cached_randn(
             (16, 1, 4, 16, 1),
             dtype=dtype,

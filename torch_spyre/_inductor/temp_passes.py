@@ -30,6 +30,16 @@ from .pass_utils import copy_fx_custom_meta
 
 aten = torch.ops.aten
 
+_REDUCTION_OPS = (
+    aten.sum.default,
+    aten.sum.dim_IntList,
+    aten.mean.default,
+    aten.mean.dim,
+    aten.amax.default,
+    aten.amin.default,
+    aten.prod.dim_int,
+)
+
 logger = get_inductor_logger("work_division")
 
 _RESHAPE_OPS = (
@@ -475,5 +485,87 @@ def strided_stick_slice_to_index_select(graph: torch.fx.Graph) -> None:
             gather = view(permute(picked), list(out_val.shape))
         node.replace_all_uses_with(gather)
         graph.erase_node(node)
+
+    graph.lint()
+
+
+def _reduced_axis_has_zero_stride(node: torch.fx.Node, val: torch.Tensor) -> bool:
+    """Return True if a *reduced* axis of val (the input of node) has stride 0.
+
+    ``node`` is one of ``_REDUCTION_OPS``.  Which axes it reduces:
+
+    * ``sum.default`` / ``mean.default`` / ``amax.default`` / ``amin.default``
+      (no ``dim`` argument), or an empty ``dim`` list: every axis.
+    * ``dim`` an int or a list of ints: those axes (negative values wrapped).
+    """
+    ndim = val.dim()
+    dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim")
+    dims: tuple[int, ...]
+    if dim is None or (isinstance(dim, (list, tuple)) and len(dim) == 0):
+        dims = tuple(range(ndim))
+    elif isinstance(dim, int):
+        dims = (dim % ndim,) if ndim else ()
+    else:
+        dims = tuple(d % ndim for d in dim) if ndim else ()
+    strides = val.stride()
+    return any(strides[d] == 0 for d in dims)
+
+
+def materialize_expanded_reduction_inputs(graph: torch.fx.Graph) -> None:
+    """Insert ``aten.clone`` before reductions over a broadcast-expanded axis.
+
+    When a tensor has zero strides (from ``aten.expand`` or eager broadcast),
+    Inductor fuses the virtual stride-0 view directly into the reduction loop
+    without materializing it into HBM.  If a *reduced* axis is one of the
+    stretched ones, the Spyre DDC reduction kernels (summeanmaxexx2.ddl) fail
+    in dbo-opt with "None of the dimensions is mapped" (or, for some shapes,
+    silently return the sum of the unstretched data), because the reduction
+    needs a physical input buffer along that axis.
+
+    This pass detects a reduction whose first tensor argument has a zero
+    stride on a reduced axis and inserts a
+    ``clone(memory_format=contiguous_format)`` to materialize it into a
+    physical HBM buffer.  A zero stride on an axis that is *not* reduced is
+    left alone: that axis is just an outer loop and compiles correctly.  Two
+    cases are handled:
+
+    1. ``aten.expand -> reduction``: the expand node is the direct predecessor.
+    2. Eager broadcast: ``expand`` was applied before graph capture so the
+       graph sees a placeholder (or other node) with stride-0 strides.
+
+    Temporary: remove once DDC lowering can consume zero-stride inputs directly.
+    """
+    for node in list(graph.nodes):
+        if node.op != "call_function" or node.target not in _REDUCTION_OPS:
+            continue
+
+        if not node.args:
+            continue
+        src = node.args[0]
+        if not isinstance(src, torch.fx.Node):
+            continue
+
+        src_val = src.meta.get("val")
+        if src_val is None or not isinstance(src_val, torch.Tensor):
+            continue
+
+        # Insert clone only when a reduced axis is a zero-stride (broadcast) one.
+        if not _reduced_axis_has_zero_stride(node, src_val):
+            continue
+
+        # Insert clone(contiguous_format) to materialize the broadcast tensor.
+        # copy_fx_custom_meta propagates Spyre hints from the node being cloned
+        # (src), not from the reduction (node) which is not being replaced here.
+        with graph.inserting_before(node):
+            clone_node = graph.call_function(
+                aten.clone.default,
+                args=(src,),
+                kwargs={"memory_format": torch.contiguous_format},
+            )
+            clone_node.meta["val"] = src_val.contiguous()
+            copy_fx_custom_meta(src, clone_node)
+
+        # Redirect the reduction's first argument to the cloned tensor.
+        node.args = (clone_node,) + node.args[1:]
 
     graph.lint()
