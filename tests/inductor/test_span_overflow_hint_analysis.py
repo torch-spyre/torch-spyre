@@ -7557,8 +7557,9 @@ class TestSpanOverflowNumericValidation(InductorTestCase):
         of 8 (measured: ``[4]`` at 512 KB, ``[2]`` from 1 MB). The nested loop is
         refused (#6088), so this regression has no coverage until that is fixed:
         ``test_span_overflow_gate.py::test_a_forced_one_level_plan_of_a_buffer_is_right``
-        covers the permuted buffer at 4 tiles, and
-        ``..._tiled_eight_ways_at_one_level_is_right`` the coincidence at one level.
+        covers the permuted buffer at 4 tiles, and ``test_span_overflow_loop_terms.py``'s
+        ``test_a_permuted_buffer_tiled_eight_ways_uses_its_own_stride`` the
+        coincidence at one level.
         """
         torch.manual_seed(0xAFFE)
         x = torch.randn(8, 8, 64, 512, dtype=torch.float16).permute(1, 0, 2, 3)
