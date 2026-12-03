@@ -128,7 +128,7 @@ class TestGatherComposedChainsAndEndToEndPipelines:
         idx = torch.randint(0, 256, (32,), dtype=torch.int64)
         compare_mode(
             execution_mode,
-            lambda e, w, i: e[i] @ w,
+            lambda e, w, i: (e[i] @ w),
             emb,
             w,
             idx,
