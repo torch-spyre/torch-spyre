@@ -45,6 +45,9 @@ _MAX_EXACT_OWNERSHIP_POINTS = 1024
 
 _MAX_EXACT_DIRECT_AXIS_POINTS = 1 << 16
 _LOOP_POINT = Symbol("direct_axis_loop", integer=True, nonnegative=True)
+_PARTITION_CROSSES_SLICES = (
+    "ownership mismatch: one loop partition crosses physical slices"
+)
 # Evaluating symbolic coordinates can fail in many ways; each is a rejected
 # proof, never a compiler crash.
 _EVALUATION_ERRORS = (
@@ -306,7 +309,7 @@ def direct_axis_ownership_failure(
         signatures = []
         for ((low, high),) in regions:
             if low // width != high // width:
-                return "ownership mismatch: one loop partition crosses physical slices"
+                return _PARTITION_CROSSES_SLICES
             signatures.append(low // width)
         if len(set(signatures)) != split:
             return "ownership mismatch: loop partitions do not cover distinct physical slices"
@@ -470,7 +473,7 @@ def decompose_fused_split_view(
             for row in origins
         )
         if any(lo % width for row in origins for lo, width in zip(row, widths)):
-            reject("ownership mismatch: one loop partition crosses physical slices")
+            reject(_PARTITION_CROSSES_SLICES)
             return None
         for order in permutations(driven):
             mapping = core_to_slice_mapping(
@@ -1314,9 +1317,7 @@ def work_division_from_view(
             for region in bounds
             for (low, high), width in zip(region, widths)
         ):
-            raise ValueError(
-                "ownership mismatch: one loop partition crosses physical slices"
-            )
+            raise ValueError(_PARTITION_CROSSES_SLICES)
         if len(set(signatures)) != split:
             raise ValueError(
                 "ownership mismatch: loop partitions do not cover distinct physical slices"
