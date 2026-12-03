@@ -1119,7 +1119,8 @@ def coarse_underfill_eff(
     p = params or CostParams()
     if _is_sym(cols):
         return 1.0  # a dynamic-shape width, not a solver variable: no derate
-    if rpc == 0.0 or cols <= 0:
+    # rpc == 0 is the exact "untiled" sentinel, never a computed value.
+    if rpc == 0.0 or cols <= 0:  # NOSONAR
         return 1.0
     raw = (rpc / p.coarse_underfill_rfull) ** p.coarse_underfill_exp * (
         cols / p.coarse_underfill_col_ref
@@ -1165,7 +1166,8 @@ def coarse_underfill_eff_matmul(rpc: float, params: CostParams | None = None) ->
     one scores worse there. ``rpc<=0`` (untiled/unknown) -> 1.0.
     """
     p = params or CostParams()
-    if rpc == 0.0:
+    # rpc == 0 is the exact "untiled" sentinel, never a computed value.
+    if rpc == 0.0:  # NOSONAR
         return 1.0
     h0, ceil_ = p.coarse_underfill_h0_matmul, p.coarse_underfill_cap_matmul
     r_full, exp = p.coarse_underfill_rfull_matmul, p.coarse_underfill_exp_matmul
@@ -1387,6 +1389,33 @@ def _fused_hbm_bytes(ops: list) -> tuple:
                 w += b
     r += sum(ext_in.values())
     return r, w
+
+
+def _fused_hbm_bytes_per_op(ops: list) -> list[tuple]:
+    """``_fused_hbm_bytes`` decomposed per op: ``sum(per_op) == _fused_hbm_bytes(ops)``.
+
+    Same de-dup rule, not a second one: a distinct external input is still charged
+    once, placed on the op whose read the ``max`` there keeps (ties to the first).
+    Kept separate because the solver calls that one per candidate; edit both together
+    -- ``test_per_op_hbm_bytes_sum_to_the_fused_totals`` fails if they drift.
+    """
+    r = [0] * len(ops)
+    w = [0] * len(ops)
+    ext_in: dict = {}  # external input name -> (its one-load bytes, owning op index)
+    for i, o in enumerate(ops):
+        for a in o.args:
+            b = a.hbm_elems() * o.dtype_bytes
+            if a.role == "input" and a.is_graph_boundary:
+                prev = ext_in.get(a.name)
+                if prev is None or b > prev[0]:
+                    ext_in[a.name] = (b, i)
+            elif a.role == "input":
+                r[i] += b
+            else:
+                w[i] += b
+    for b, i in ext_in.values():
+        r[i] += b
+    return list(zip(r, w))
 
 
 def _clone_in_bytes(ops: list):
