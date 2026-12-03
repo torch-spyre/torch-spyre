@@ -1211,8 +1211,10 @@ class ScratchpadAllocator:
         self._run_passes(self.pre_optimization_passes, graph)
         # The state the solve prices: built once, after the pre-passes, and passed
         # down as an argument (never kept on ``self``). Nothing edits the graph
-        # between here and the solve.
-        program = LoopProgram(graph.operations, input_names=())
+        # between here and the solve (measured over 419 plan_allocation runs for
+        # loop queries A1); a stale program is not detected (an open question
+        # for #6675 A2/A3), though an op it does not hold raises ``KeyError``.
+        program = LoopProgram(graph)
         buffers = self._prepare_buffers(
             graph,
             program=program,

@@ -465,7 +465,8 @@ def build_report(operations: list, params: CostParams | None = None) -> CostRepo
     # (fusion.py returns the node list untouched), so every op is its own kernel.
     fuses = bool(getattr(config, "bundle_symbolic_args", True))
 
-    program = LoopProgram(operations, input_names=())
+    # Loop queries only, so no input names: a buffer query would raise.
+    program = LoopProgram(operations)
     for op in all_ops(operations):
         feats = None
         if _is_modellable(op):

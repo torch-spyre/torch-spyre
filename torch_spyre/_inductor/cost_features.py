@@ -258,6 +258,15 @@ def _input_traffic(name: str):
     return None, None, None, None
 
 
+class LoopProgramRequired(LookupError):
+    """An op in a built loop node was priced without its graph's ``LoopProgram``.
+
+    A ``LookupError``, like the ``KeyError`` ``LoopProgram`` raises for an op it
+    does not hold, so the allocator's best-effort handlers (``ValueError``,
+    ``RuntimeError``, ``TypeError``) cannot turn a missing program into a
+    silently unpriced solve."""
+
+
 def _loop_features(
     op, program: LoopProgram | None, stands_in_for: Operation | None = None
 ):
@@ -267,7 +276,8 @@ def _loop_features(
     product of the trip counts of the loops the op is placed in, member or not.
     ``stands_in_for`` is the op the graph holds when ``op`` is a projected stand-in
     for it, which runs where that op runs. Without a program, an op in a built loop
-    node raises ``ValueError``; any other op answers from a one-op program, the
+    node raises :class:`LoopProgramRequired`; any other op answers from a one-op
+    program, the
     product over its pending levels, and 1 if it has none. The tiling flags always
     come from ``op``'s membership (``loop_facts.enclosing_loops``):
     tiles_reduction_dim = some level's ``tiled_reduction_dims`` is non-empty
@@ -279,11 +289,11 @@ def _loop_features(
     subject = op if stands_in_for is None else stands_in_for
     if program is None:
         if in_built_node(subject):
-            raise ValueError(
+            raise LoopProgramRequired(
                 f"{subject.get_name()}: in a built loop node; pass the LoopProgram "
                 "of its graph"
             )
-        program = LoopProgram([subject], input_names=())
+        program = LoopProgram([subject])
     trip = program.executions_estimate(subject)
     if not levels:
         return max(1, trip), False, False
@@ -1407,7 +1417,8 @@ def extract_op_features(
     tree. The op's sizes are then the whole loop's, not one tile's, so each LX arg
     is cut to its per-tile size, as a committed tiling allocates it; an HBM arg
     keeps its full extent either way. Without a program, an op in a built loop node
-    raises ``ValueError``, and any other op answers from a one-op program.
+    raises :class:`LoopProgramRequired`, and any other op answers from a one-op
+    program.
 
     ``stands_in_for`` is the op the graph holds when ``op`` is a projected stand-in
     for it, such as a direct read from ``project_transport_read_copies``: the

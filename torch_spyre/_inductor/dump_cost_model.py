@@ -135,7 +135,9 @@ def dump_cost_model(operations: list) -> None:
 
     try:
         feats = extract_features(
-            list(all_ops(operations)), program=LoopProgram(operations, input_names=())
+            # Loop queries only, so no input names: a buffer query would raise.
+            list(all_ops(operations)),
+            program=LoopProgram(operations),
         )
         _record_last_io(feats)
         bar = banner("Cost model features + prediction (after pre-scheduling)")

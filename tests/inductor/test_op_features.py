@@ -814,15 +814,18 @@ def _built(*ops):
 def test_loop_trip_without_a_program_raises_for_a_built_node_member():
     from test_loop_queries import _Op
 
-    from torch_spyre._inductor.cost_features import _loop_features
+    from torch_spyre._inductor.cost_features import LoopProgramRequired, _loop_features
     from torch_spyre._inductor.loop_facts import in_built_node
 
     member = _Op("m", gid=(0,), counts=[4])
     _graph, program = _built(_Op("pre"), member)
     assert in_built_node(member)
     assert _loop_features(member, program)[0] == 4
-    with pytest.raises(ValueError, match="pass the LoopProgram"):
+    with pytest.raises(LoopProgramRequired, match="pass the LoopProgram"):
         _loop_features(member, None)
+    # The allocator's best-effort handlers catch these; a missing program must not
+    # hide behind them as an unpriced solve.
+    assert not issubclass(LoopProgramRequired, (ValueError, RuntimeError, TypeError))
 
 
 def test_a_stand_in_is_priced_as_the_op_it_stands_in_for():
@@ -833,7 +836,7 @@ def test_a_stand_in_is_priced_as_the_op_it_stands_in_for():
 
     from test_loop_queries import _Op
 
-    from torch_spyre._inductor.cost_features import _loop_features
+    from torch_spyre._inductor.cost_features import LoopProgramRequired, _loop_features
 
     member = _Op("m", gid=(0,), counts=[4])
     _graph, program = _built(_Op("pre"), member)
@@ -841,7 +844,7 @@ def test_a_stand_in_is_priced_as_the_op_it_stands_in_for():
     with pytest.raises(KeyError):
         _loop_features(stand_in, program)
     assert _loop_features(stand_in, program, stands_in_for=member)[0] == 4
-    with pytest.raises(ValueError, match="pass the LoopProgram"):
+    with pytest.raises(LoopProgramRequired, match="pass the LoopProgram"):
         _loop_features(_Op("pending"), None, stands_in_for=member)
 
 
