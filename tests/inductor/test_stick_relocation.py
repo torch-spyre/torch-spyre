@@ -534,6 +534,62 @@ class TestStickRelocation(unittest.TestCase):
                 dynamic=False,
             )(a, b)
 
+    @expects_raise
+    def test_cat_of_reshapes_of_offset_views_is_rejected(self):
+        # A reshape that cuts the stick dim of an offset view reads wrong values
+        # through a relocated or sparse layout (the offset-view defect: main is
+        # wrong for x[1].reshape(1, 8, -1) * 2 too). Such a cat was refused before
+        # #6163 and still is, rather than compiling to wrong values (4800 of 4800
+        # for the first case, 3200 of 4800 for the second). A cat off the stick
+        # dim is refused later, by the padding pass. TODO: a positive test once a
+        # reshape of an offset view is read right.
+        def offset_view(*shape):
+            return torch.randn(2, *shape, dtype=torch.float16).to("spyre")[1]
+
+        cases = {
+            "both pieces offset, cat on the stick dim": (
+                lambda: (offset_view(1, 8, 4, 100), offset_view(1, 8, 2, 100)),
+                lambda a, b: torch.cat([a.reshape(1, 8, -1), b.reshape(1, 8, -1)], -1)
+                * 2,
+            ),
+            "one piece offset, cat on the stick dim": (
+                lambda: (
+                    offset_view(1, 8, 4, 100),
+                    torch.randn(1, 8, 2, 100, dtype=torch.float16).to("spyre"),
+                ),
+                lambda a, b: torch.cat([a.reshape(1, 8, -1), b.reshape(1, 8, -1)], -1)
+                * 2,
+            ),
+            "second piece offset, cat on the stick dim": (
+                lambda: (
+                    torch.randn(1, 8, 4, 100, dtype=torch.float16).to("spyre"),
+                    offset_view(1, 8, 2, 100),
+                ),
+                lambda a, b: torch.cat([a.reshape(1, 8, -1), b.reshape(1, 8, -1)], -1)
+                * 2,
+            ),
+            "both pieces offset, cat off the stick dim": (
+                lambda: (offset_view(1, 4, 8, 7), offset_view(1, 4, 8, 7)),
+                lambda a, b: torch.cat([a.reshape(1, 4, 56), b.reshape(1, 4, 56)], 1)
+                * 2,
+            ),
+        }
+        for name, (make, fn) in cases.items():
+            with self.subTest(name):
+                a, b = make()
+                torch.compiler.reset()
+                with (
+                    inductor_config.patch(force_disable_caches=True),
+                    pytest.raises(
+                        InductorError,
+                        match=(
+                            "stick expression|storage offset its layout cannot"
+                            "|writes a restickify into a slice"
+                        ),
+                    ),
+                ):
+                    torch.compile(fn, dynamic=False)(a, b)
+
 
 def _check_values_on_host(fn, shape, dtype):
     """Compare a compiled ``fn`` with the fp32 CPU reference, holding no device

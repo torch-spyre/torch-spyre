@@ -277,10 +277,10 @@ class TestIndexFillEagerCompile:
 
         Compiled: the re-tile (#4399) now succeeds, and the copy-back restickify,
         written into a mutation target, is rejected by insert_restickify_padding
-        (#6163).
+        (#6730).
         """
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4414
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6163
+        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6730
         _xfail_existing(
             execution_mode,
             eager=rejection(
@@ -289,7 +289,7 @@ class TestIndexFillEagerCompile:
                 r"Could not run 'aten::index_fill_.int_Scalar'",
             ),
             compiled=rejection(
-                6163,
+                6730,
                 "compile index_fill_ on an fp16 dest [8, 16] at dim=1: insert_restickify_padding cannot pad the copy-back restickify written into a slice of another buffer.",
                 r"insert_restickify_padding: restickify written into a slice of another buffer",
             ),
@@ -310,10 +310,10 @@ class TestIndexFillEagerCompile:
 
         Compiled: the re-tile (#4399) now succeeds, and the copy-back restickify,
         written into a mutation target, is rejected by insert_restickify_padding
-        (#6163).
+        (#6730).
         """
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4414
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6163
+        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6730
         _xfail_existing(
             execution_mode,
             eager=rejection(
@@ -322,7 +322,7 @@ class TestIndexFillEagerCompile:
                 r"Could not run 'aten::index_fill_.int_Scalar'",
             ),
             compiled=rejection(
-                6163,
+                6730,
                 "compile index_fill_ on a 1-D fp16 dest [8]: insert_restickify_padding cannot pad the copy-back restickify written into a slice of another buffer.",
                 r"insert_restickify_padding: restickify written into a slice of another buffer",
             ),
@@ -604,11 +604,11 @@ class TestScatterRouterMaps:
 
         Compiled: the re-tile (#4399) now succeeds, and the copy-back restickify,
         written into a mutation target, is rejected by insert_restickify_padding
-        (#6163).
+        (#6730).
         """
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/1002
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4404
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6163
+        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6730
         _xfail_existing(
             execution_mode,
             eager=rejection(
@@ -617,7 +617,7 @@ class TestScatterRouterMaps:
                 r"Could not run 'aten::scatter.src_out'",
             ),
             compiled=rejection(
-                6163,
+                6730,
                 "compile torch.scatter dim=1 K=1 on an fp16 dest (192, 128): insert_restickify_padding cannot pad the copy-back restickify written into a slice of another buffer.",
                 r"insert_restickify_padding: restickify written into a slice of another buffer",
             ),
@@ -644,11 +644,11 @@ class TestScatterRouterMaps:
 
         Compiled: the re-tile (#4399) now succeeds, and the copy-back restickify,
         written into a mutation target, is rejected by insert_restickify_padding
-        (#6163).
+        (#6730).
         """
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/1002
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4404
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6163
+        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6730
         _xfail_existing(
             execution_mode,
             eager=rejection(
@@ -657,7 +657,7 @@ class TestScatterRouterMaps:
                 r"Could not run 'aten::scatter.src_out'",
             ),
             compiled=rejection(
-                6163,
+                6730,
                 "compile torch.scatter dim=1 K=8 on an fp16 dest (192, 128): insert_restickify_padding cannot pad the copy-back restickify written into a slice of another buffer.",
                 r"insert_restickify_padding: restickify written into a slice of another buffer",
             ),
@@ -764,10 +764,10 @@ class TestScatter1DDestRestickify:
         is the stick, so the dest is re-tiled to one entry per stick (the #4399
         re-tile rejection no longer applies to this case) and the copy-back
         restickify, written into a mutation target, is rejected by
-        insert_restickify_padding (#6163).
+        insert_restickify_padding (#6730).
         """
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/1002
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6163
+        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6730
         _xfail_existing(
             execution_mode,
             eager=rejection(
@@ -776,7 +776,7 @@ class TestScatter1DDestRestickify:
                 r"Could not run 'aten::scatter.src_out'",
             ),
             compiled=rejection(
-                6163,
+                6730,
                 "compile scatter_ on a 1-D fp32 dest [5]: insert_restickify_padding cannot pad the copy-back restickify written into a slice of another buffer.",
                 r"insert_restickify_padding: restickify written into a slice of another buffer",
             ),
@@ -1030,16 +1030,16 @@ class TestScatterReduceTwoColliding:
 
         Compiled: the re-tile (#4399) now succeeds, and the copy-back restickify,
         written into a mutation target, is rejected by insert_restickify_padding
-        (#6163).
+        (#6730).
         """
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4361
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/1796
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6163
+        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6730
         _xfail_existing(
             execution_mode,
             eager=_SR_TWO,
             compiled=rejection(
-                6163,
+                6730,
                 "compile scatter_reduce sum dim=1 on an fp32 dest (4, 64): insert_restickify_padding cannot pad the copy-back restickify written into a slice of another buffer.",
                 r"insert_restickify_padding: restickify written into a slice of another buffer",
             ),

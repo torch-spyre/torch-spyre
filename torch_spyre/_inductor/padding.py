@@ -53,7 +53,7 @@ M=1 (decode phase) correctly.
 import sympy
 import torch
 from sympy import Expr
-from torch._inductor.dependencies import MemoryDep
+from torch._inductor.dependencies import MemoryDep, StarDep
 from torch._inductor.graph import GraphLowering
 from torch._inductor.utils import ceildiv
 from torch._inductor.ir import (
@@ -726,9 +726,11 @@ def _split_sliced_restickify(op: Operation, graph: GraphLowering) -> None:
     sides of it have the stick on the same dim, so it is a plain copy, like a cat
     of operands that need no restickify.
 
-    Raises ``Unsupported`` for what cannot be split this way: an indirect write
-    (a scatter whose index tensor is its only named read, so the "restickify" is
-    not a copy of one tensor into another), and an op inside a loop.
+    Raises ``Unsupported`` for what cannot be split this way: a write into a
+    buffer other than a fresh allocation (the copy-back of a ``scatter_`` into
+    its destination, #6730), an indirect write (a scatter whose index tensor is
+    its only named read, so the "restickify" is not a copy of one tensor into
+    another), and an op inside a loop.
     """
     if not isinstance(op, ComputedBuffer) or not isinstance(op.data, Pointwise):
         return
@@ -755,6 +757,25 @@ def _split_sliced_restickify(op: Operation, graph: GraphLowering) -> None:
     elided = bool(in_coords[-1].free_symbols) != bool(out_coords[-1].free_symbols)
     if not elided and _covers_whole_target(layout, real):
         return
+    if (
+        not _writes_a_fresh_allocation(layout)
+        or _written_indirectly(layout.get_buffer().get_name(), graph)
+        or _written_indirectly(in_dep.name, graph)
+        or _writes_indirectly(write_dep)
+        or is_looped(op)
+    ):
+        # TODO(#6730): only a piece of a torch.cat or constant_pad_nd is split:
+        # a copy into a fresh allocation, neither filled nor read through an
+        # index.  A scatter's copy-back -- into its destination, or into an
+        # ``empty`` it fills (``inv[perm] = arange``) -- gets a fresh buffer and
+        # copy that the passes after this one do not support; and an indirect
+        # write has no iteration shape of its own to restickify into.  Both keep
+        # the error they had before #6163.
+        raise Unsupported(
+            f"insert_restickify_padding: restickify written into a slice of "
+            f"another buffer on {op.get_name()} (for example torch.cat of "
+            f"tensors that need a restickify) cannot be padded in place"
+        )
     stick = _new_stick_device_dims(in_coords, out_coords)
     if stick is not None and not _is_one_dense_run(in_coords, *stick):
         # TODO(#6558): a sliced restickify whose new stick spans two input dims
@@ -768,9 +789,7 @@ def _split_sliced_restickify(op: Operation, graph: GraphLowering) -> None:
             f"copy (for example torch.cat of a reshaped tensor and a plain one)"
         )
     fresh_layout = _fresh_restickify_layout(op, write_dep, out_coords)
-    if fresh_layout is None or is_looped(op):
-        # TODO(#6730): an indirect write (scatter_ / index_fill_ copy-back) has no
-        # iteration shape of its own to restickify into.
+    if fresh_layout is None:
         raise Unsupported(
             f"insert_restickify_padding: restickify written into a slice of "
             f"another buffer on {op.get_name()} (for example torch.cat of "
@@ -792,6 +811,43 @@ def _split_sliced_restickify(op: Operation, graph: GraphLowering) -> None:
         copy.get_name(),
         layout.get_buffer().get_name(),
     )
+
+
+def _writes_a_fresh_allocation(layout: MutationLayoutSHOULDREMOVE) -> bool:
+    """Whether ``layout``'s target is a no-op allocation, the ``empty`` that the
+    pieces of a ``torch.cat`` or ``constant_pad_nd`` are copied into."""
+    target = layout.get_buffer()
+    return isinstance(target, Operation) and target.is_no_op()
+
+
+def _written_indirectly(name: str, graph: GraphLowering) -> bool:
+    """Whether an operation writes buffer ``name`` (its own output, or through
+    a mutation layout) at an indirect index, or at an index the dependency
+    analysis cannot state (a ``StarDep``): ``name`` is filled by a scatter."""
+    for op in graph.operations:
+        if not isinstance(op, ComputedBuffer):
+            continue
+        layout = op.get_layout()
+        target = (
+            layout.get_buffer().get_name()
+            if isinstance(layout, MutationLayoutSHOULDREMOVE)
+            else op.get_name()
+        )
+        if target != name:
+            continue
+        if any(
+            isinstance(w, StarDep)
+            or (isinstance(w, MemoryDep) and _writes_indirectly(w))
+            for w in op_read_writes(op).writes
+        ):
+            return True
+    return False
+
+
+def _writes_indirectly(write_dep: MemoryDep) -> bool:
+    """Whether ``write_dep`` indexes through a symbol that is not one of its own
+    loop variables: a scatter's indirect index."""
+    return not write_dep.index.free_symbols <= set(write_dep.ranges.keys())
 
 
 def _new_stick_device_dims(
