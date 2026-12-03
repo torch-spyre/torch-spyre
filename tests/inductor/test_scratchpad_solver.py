@@ -2664,8 +2664,16 @@ class TestSympyExprToCpSatPrinter(TestCase):
         self.assertAlmostEqual(solver.ObjectiveValue(), 50.0, places=6)
 
     def test_unreplicated_choice_in_a_product_of_splits(self):
+        from torch_spyre._inductor import cost_model
         from torch_spyre._inductor.cost_model import ArgTraffic, OpFeatures, predict_ops
 
+        # The bmm below carries no matmul shape, so the compute term cannot price
+        # it; the test is about the replication term, so compute is zero.
+        patcher = mock.patch.object(
+            cost_model, "_matmul_ns_upstream", lambda ops, p: 0.0
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         b, m = sympy.symbols("b m", integer=True, positive=True)
 
         def price(replication):

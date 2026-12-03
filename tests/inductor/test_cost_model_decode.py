@@ -212,7 +212,7 @@ def test_single_output_matmul_is_priced_by_the_upstream_model(monkeypatch):
         (2048, 4),
         True,
     )
-    ns = _matmul_ns_upstream([record], CostParams(use_bundled_cost_model=False))
+    ns = _matmul_ns_upstream([record], CostParams())
     assert 0 < ns < float("inf")
 
 
@@ -852,29 +852,18 @@ def test_a_mixed_nest_scales_only_the_level_that_re_writes(monkeypatch):
     assert factors["arg1"] == 2  # re-read by the row loop, walked by the inner loop
 
 
-# ------------------- the same work on both matmul models (allocator and report)
+# ------------------- the work of a whole loop on the matmul model
 #
-# The scratchpad allocator prices with ``use_bundled_cost_model=False``: the UPSTREAM
-# model rebuilds per-trip M/N/K axes from the features and calls
-# ``work_division._matmul_execution_cost``. The report (``cost_model_pass``) uses the
-# default BUNDLED model, which reads ``matmul_macs``. Both must charge the work of
-# the whole loop, and neither may multiply a buffer that already spans the trips.
+# The matmul model rebuilds per-trip M/N/K axes from the features and calls
+# ``work_division._matmul_execution_cost``. It must charge the work of the whole
+# loop, and must not multiply a buffer that already spans the trips.
 
 
 def _allocator_compute_ns(feature):
     from torch_spyre._inductor import cost_model
     from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
 
-    assert _COST_PARAMS.use_bundled_cost_model is False
     return cost_model._matmul_ns_upstream([feature], _COST_PARAMS)
-
-
-def _report_compute_ns(feature):
-    from torch_spyre._inductor import cost_model
-
-    params = cost_model.CostParams()
-    assert params.use_bundled_cost_model is True
-    return cost_model._matmul_ns_bundled([feature], params)
 
 
 def _passes(feature):
@@ -946,9 +935,7 @@ def test_loop_passes_do_not_multiply_the_batch_split_penalty_twice(monkeypatch):
     assert _allocator_compute_ns(body) == pytest.approx(_allocator_compute_ns(stacked))
 
 
-def test_both_matmul_models_charge_every_trip_of_a_stationary_output_loop(
-    monkeypatch,
-):
+def test_matmul_model_charges_every_trip_of_a_stationary_output_loop(monkeypatch):
     """Review of #4996 (cyang49): the allocator's model ignored the corrected work.
 
     A 128-expert loop whose body matmul re-writes one ``[T, N]`` buffer each trip
@@ -960,15 +947,12 @@ def test_both_matmul_models_charge_every_trip_of_a_stationary_output_loop(
     assert _allocator_compute_ns(stationary) == pytest.approx(
         128 * _allocator_compute_ns(one), rel=1e-12
     )
-    assert _report_compute_ns(stationary) == pytest.approx(
-        128 * _report_compute_ns(one), rel=1e-12
-    )
 
 
-def test_both_matmul_models_charge_a_stacked_output_loop_once(monkeypatch):
+def test_matmul_model_charges_a_stacked_output_loop_once(monkeypatch):
     """The stacked write ``out[u0, m, n]`` into ``[E, T, N]``: ``B`` already spans the
-    128 trips, so neither model multiplies again. It is the same 128 experts of work
-    as the stationary-output loop, on both models."""
+    128 trips, so the model does not multiply again. It is the same 128 experts of work
+    as the stationary-output loop."""
     one, _ = _expert_matmuls(monkeypatch, 1)
     stationary, stacked = _expert_matmuls(monkeypatch, 128)
     assert _passes(stacked) == 1
@@ -978,12 +962,9 @@ def test_both_matmul_models_charge_a_stacked_output_loop_once(monkeypatch):
     assert _allocator_compute_ns(stacked) == pytest.approx(
         128 * _allocator_compute_ns(one), rel=1e-12
     )
-    assert _report_compute_ns(stacked) == pytest.approx(
-        _report_compute_ns(stationary), rel=1e-12
-    )
 
 
-def test_both_matmul_models_charge_a_page_loop_and_a_reduction_tiled_loop_per_trip(
+def test_matmul_model_charges_a_page_loop_and_a_reduction_tiled_loop_per_trip(
     monkeypatch,
 ):
     """Non-expert shapes. An attention-score step over one KV page per trip (16 pages)
@@ -1037,9 +1018,9 @@ def test_both_matmul_models_charge_a_page_loop_and_a_reduction_tiled_loop_per_tr
     )
 
 
-def test_both_matmul_models_charge_a_mixed_nest_level_by_level(monkeypatch):
+def test_matmul_model_charges_a_mixed_nest_level_by_level(monkeypatch):
     """Outer row loop (walks the output, 2 trips) around an inner ``for_each_tile``
-    loop that re-writes it (4 trips): 1 x 4 passes on both models."""
+    loop that re-writes it (4 trips): 1 x 4 passes."""
     m, n, r0 = sympy.symbols("m n r0", integer=True)
     common = dict(
         size=[64, 128],
@@ -1066,9 +1047,6 @@ def test_both_matmul_models_charge_a_mixed_nest_level_by_level(monkeypatch):
     assert (_passes(single), _passes(nest)) == (1, 4)
     assert _allocator_compute_ns(nest) == pytest.approx(
         4 * _allocator_compute_ns(single), rel=1e-12
-    )
-    assert _report_compute_ns(nest) == pytest.approx(
-        4 * _report_compute_ns(single), rel=1e-12
     )
 
 

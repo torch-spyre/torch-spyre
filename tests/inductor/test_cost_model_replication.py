@@ -198,7 +198,16 @@ def _matmul(*inputs, out_elems=64, cores=32):
     )
 
 
-def test_replicated_operand_reads_are_priced_at_the_per_core_ceiling():
+@pytest.fixture
+def no_matmul_compute(monkeypatch):
+    """``_matmul`` carries no matmul shape, so the compute term cannot price it;
+    these tests compare memory terms only, so it is zero."""
+    monkeypatch.setattr(cost_model, "_matmul_ns_upstream", lambda ops, p: 0.0)
+
+
+def test_replicated_operand_reads_are_priced_at_the_per_core_ceiling(
+    no_matmul_compute,
+):
     p = CostParams()
     rep = _matmul(_arg(1, resident=False), _arg(8, resident=False))
     flat = _matmul(_arg(1, resident=False), _arg(1, resident=False))
@@ -240,7 +249,9 @@ def test_a_resident_operand_has_no_per_core_reads():
     assert _replicated_operand_reads([_matmul(a)], p) == (0, 0)
 
 
-def test_per_core_pricing_is_symbolic_and_matches_the_numeric_path():
+def test_per_core_pricing_is_symbolic_and_matches_the_numeric_path(
+    no_matmul_compute,
+):
     """The co-optimizer scores this expression with the solver's split and
     residency symbols; at the chosen point it must equal the committed-path
     number, and ``replication / cores`` must cancel to the inverse of the split
