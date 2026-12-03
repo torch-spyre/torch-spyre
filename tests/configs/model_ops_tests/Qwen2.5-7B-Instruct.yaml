@@ -1,5 +1,13 @@
+#%%% start parameters
+#parameters : {
+# batch_size : 1
+# input_token_length : 39
+# output_token_length : 16
+#}
+#%%% end parameters
 test_suite_config:
-  labels: [trunk]
+  labels:
+    - trunk
   global:
     supported_dtypes:
       - name: float16
@@ -84,7 +92,6 @@ test_suite_config:
           mode: xfail
           tags:
             - model__Qwen2.5-7B-Instruct
-            - exclude__plat_ppc64le
           edits:
             ops:
               include:
@@ -112,80 +119,12 @@ test_suite_config:
                       - value: 2.0
                       - value: false
                       - value: false
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L356 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L348 in forward,
                     code: inputs_embeds = self.embed_tokens(input_ids)'
                   tags:
                     - bf16operation
                     - constant
                     - torch.nn.functional.embedding.1
-                - name: torch.getitem
-                  sample_inputs_func:
-                    args:
-                      - tensor:
-                          shape: [64]
-                          stride: [1]
-                          storage_offset: 0
-                          dtype: torch.float32
-                          device: cuda:0
-                          init: rand
-                      - py: (None, slice(None, None, None), None)
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L92 in forward,
-                    code: inv_freq_expanded = self.inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1).to(x.device)'
-                  tags:
-                    - fp32operation
-                    - constant
-                    - torch.getitem.1
-                - name: torch.float
-                  sample_inputs_func:
-                    args:
-                      - tensor:
-                          shape: [1, 64, 1]
-                          stride: [64, 1, 1]
-                          storage_offset: 0
-                          dtype: torch.float32
-                          device: cuda:0
-                          init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L92 in forward,
-                    code: inv_freq_expanded = self.inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1).to(x.device)'
-                  tags:
-                    - fp32operation
-                    - torch.float.1
-                - name: torch.Tensor.expand
-                  sample_inputs_func:
-                    args:
-                      - tensor:
-                          shape: [1, 64, 1]
-                          stride: [64, 1, 1]
-                          storage_offset: 0
-                          dtype: torch.float32
-                          device: cuda:0
-                          init: rand
-                      - value: 1
-                      - value: -1
-                      - value: 1
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L92 in forward,
-                    code: inv_freq_expanded = self.inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1).to(x.device)'
-                  tags:
-                    - fp32operation
-                    - constant
-                    - torch.Tensor.expand.1
-                - name: torch.to
-                  sample_inputs_func:
-                    args:
-                      - tensor:
-                          shape: [1, 64, 1]
-                          stride: [64, 1, 1]
-                          storage_offset: 0
-                          dtype: torch.float32
-                          device: cuda:0
-                          init: rand
-                      - value: cuda:0
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L92 in forward,
-                    code: inv_freq_expanded = self.inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1).to(x.device)'
-                  tags:
-                    - fp32operation
-                    - constant
-                    - torch.to.1
                 - name: torch.getitem
                   sample_inputs_func:
                     args:
@@ -198,102 +137,87 @@ test_suite_config:
                           init: randint
                           init_args:
                             high: 1000
-                      - py: (slice(None, None, None), None, slice(None, None, None))
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L93 in forward,
-                    code: position_ids_expanded = position_ids[:, None, :].float()'
+                      - value: (Ellipsis, None)
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L89 in forward,
+                    code: freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)'
                   tags:
                     - constant
-                    - torch.getitem.2
+                    - torch.getitem.1
                 - name: torch.float
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 1, 39]
-                          stride: [39, 39, 1]
+                          shape: [1, 39, 1]
+                          stride: [39, 1, 1]
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
                           init: randint
                           init_args:
                             high: 1000
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L93 in forward,
-                    code: position_ids_expanded = position_ids[:, None, :].float()'
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L89 in forward,
+                    code: freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)'
                   tags:
-                    - torch.float.2
-                - name: torch.float
+                    - torch.float.1
+                - name: torch.to
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 1, 39]
-                          stride: [39, 39, 1]
+                          shape: [64]
+                          stride: [1]
                           storage_offset: 0
                           dtype: torch.float32
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L97 in forward,
-                    code: freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)'
+                    kwargs:
+                      device: cuda:0
+                      dtype: torch.float32
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L89 in forward,
+                    code: freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)'
                   tags:
                     - fp32operation
-                    - torch.float.3
-                - name: torch.matmul
+                    - torch.to.1
+                - name: torch.mul
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 64, 1]
-                          stride: [64, 1, 1]
-                          storage_offset: 0
-                          dtype: torch.float32
-                          device: cuda:0
-                          init: xavier
-                      - tensor:
-                          shape: [1, 1, 39]
-                          stride: [39, 39, 1]
-                          storage_offset: 0
-                          dtype: torch.float32
-                          device: cuda:0
-                          init: xavier
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L97 in forward,
-                    code: freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)'
-                  tags:
-                    - fp32operation
-                    - torch.matmul.1
-                - name: torch.transpose
-                  sample_inputs_func:
-                    args:
-                      - tensor:
-                          shape: [1, 64, 39]
-                          stride: [2496, 39, 1]
+                          shape: [1, 39, 1]
+                          stride: [39, 1, 1]
                           storage_offset: 0
                           dtype: torch.float32
                           device: cuda:0
                           init: rand
-                      - value: 1
-                      - value: 2
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L97 in forward,
-                    code: freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)'
+                      - tensor:
+                          shape: [64]
+                          stride: [1]
+                          storage_offset: 0
+                          dtype: torch.float32
+                          device: cuda:0
+                          init: rand
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L89 in forward,
+                    code: freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)'
                   tags:
                     - fp32operation
-                    - constant
-                    - torch.transpose.1
+                    - torch.mul.1
                 - name: torch.cat
                   sample_inputs_func:
                     args:
                       - tensor_list:
                           - shape: [1, 39, 64]
-                            stride: [2496, 1, 39]
+                            stride: [2496, 64, 1]
                             storage_offset: 0
                             dtype: torch.float32
                             device: cuda:0
                             init: rand
                           - shape: [1, 39, 64]
-                            stride: [2496, 1, 39]
+                            stride: [2496, 64, 1]
                             storage_offset: 0
                             dtype: torch.float32
                             device: cuda:0
                             init: rand
                     kwargs:
                       dim: -1
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L98 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L90 in forward,
                     code: emb = torch.cat((freqs, freqs), dim=-1)'
                   tags:
                     - fp32operation
@@ -309,7 +233,7 @@ test_suite_config:
                           dtype: torch.float32
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L99 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L91 in forward,
                     code: cos = emb.cos() * self.attention_scaling'
                   tags:
                     - fp32operation
@@ -325,12 +249,12 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - value: 1.0
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L99 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L91 in forward,
                     code: cos = emb.cos() * self.attention_scaling'
                   tags:
                     - fp32operation
                     - constant
-                    - torch.mul.1
+                    - torch.mul.2
                 - name: torch.sin
                   sample_inputs_func:
                     args:
@@ -341,7 +265,7 @@ test_suite_config:
                           dtype: torch.float32
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L100 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L92 in forward,
                     code: sin = emb.sin() * self.attention_scaling'
                   tags:
                     - fp32operation
@@ -358,7 +282,7 @@ test_suite_config:
                           init: rand
                     kwargs:
                       dtype: torch.bfloat16
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L102 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L94 in forward,
                     code: return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)'
                   tags:
                     - fp32operation
@@ -367,7 +291,7 @@ test_suite_config:
                   sample_inputs_func:
                     args:
                       - value: python.nn_module
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L387 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L379 in forward,
                     code: for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):'
                   tags:
                     - constant
@@ -383,7 +307,7 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - value: torch.float32
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L249 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L241 in forward,
                     code: hidden_states = hidden_states.to(torch.float32)'
                   tags:
                     - bf16operation
@@ -400,7 +324,7 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - value: 2
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L250 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L242 in forward,
                     code: variance = hidden_states.pow(2).mean(-1, keepdim=True)'
                   tags:
                     - fp32operation
@@ -419,7 +343,7 @@ test_suite_config:
                       - value: -1
                     kwargs:
                       keepdim: true
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L250 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L242 in forward,
                     code: variance = hidden_states.pow(2).mean(-1, keepdim=True)'
                   tags:
                     - fp32operation
@@ -436,7 +360,7 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - value: 1.0e-06
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L251 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L243 in forward,
                     code: hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)'
                   tags:
                     - fp32operation
@@ -452,7 +376,7 @@ test_suite_config:
                           dtype: torch.float32
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L251 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L243 in forward,
                     code: hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)'
                   tags:
                     - fp32operation
@@ -474,11 +398,11 @@ test_suite_config:
                           dtype: torch.float32
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L251 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L243 in forward,
                     code: hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)'
                   tags:
                     - fp32operation
-                    - torch.mul.2
+                    - torch.mul.3
                 - name: torch.to
                   sample_inputs_func:
                     args:
@@ -490,7 +414,7 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - value: torch.bfloat16
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L252 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L244 in forward,
                     code: return self.weight * hidden_states.to(input_dtype)'
                   tags:
                     - fp32operation
@@ -513,11 +437,11 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L252 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L244 in forward,
                     code: return self.weight * hidden_states.to(input_dtype)'
                   tags:
                     - bf16operation
-                    - torch.mul.3
+                    - torch.mul.4
                 - name: torch.nn.functional.linear
                   sample_inputs_func:
                     args:
@@ -542,7 +466,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L206 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L198 in forward,
                     code: query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
                   tags:
                     - bf16operation
@@ -558,7 +482,7 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - value: (1, 39, -1, 128)
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L206 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L198 in forward,
                     code: query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
                   tags:
                     - bf16operation
@@ -576,12 +500,12 @@ test_suite_config:
                           init: rand
                       - value: 1
                       - value: 2
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L206 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L198 in forward,
                     code: query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
                   tags:
                     - bf16operation
                     - constant
-                    - torch.transpose.2
+                    - torch.transpose.1
                 - name: torch.nn.functional.linear
                   sample_inputs_func:
                     args:
@@ -606,7 +530,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L207 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L199 in forward,
                     code: key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
                   tags:
                     - bf16operation
@@ -622,7 +546,7 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - value: (1, 39, -1, 128)
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L207 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L199 in forward,
                     code: key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
                   tags:
                     - bf16operation
@@ -640,12 +564,12 @@ test_suite_config:
                           init: rand
                       - value: 1
                       - value: 2
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L207 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L199 in forward,
                     code: key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
                   tags:
                     - bf16operation
                     - constant
-                    - torch.transpose.3
+                    - torch.transpose.2
                 - name: torch.unsqueeze
                   sample_inputs_func:
                     args:
@@ -657,7 +581,7 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - value: 1
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L131 in apply_rotary_pos_emb,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L123 in apply_rotary_pos_emb,
                     code: cos = cos.unsqueeze(unsqueeze_dim)'
                   tags:
                     - bf16operation
@@ -680,11 +604,11 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L133 in apply_rotary_pos_emb,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L125 in apply_rotary_pos_emb,
                     code: q_embed = (q * cos) + (rotate_half(q) * sin)'
                   tags:
                     - bf16operation
-                    - torch.mul.4
+                    - torch.mul.5
                 - name: torch.getitem
                   sample_inputs_func:
                     args:
@@ -696,12 +620,12 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - py: (Ellipsis, slice(None, 64, None))
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L107 in rotate_half,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L99 in rotate_half,
                     code: x1 = x[..., : x.shape[-1] // 2]'
                   tags:
                     - bf16operation
                     - constant
-                    - torch.getitem.3
+                    - torch.getitem.2
                 - name: torch.neg
                   sample_inputs_func:
                     args:
@@ -712,7 +636,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L109 in rotate_half,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L101 in rotate_half,
                     code: return torch.cat((-x2, x1), dim=-1)'
                   tags:
                     - bf16operation
@@ -735,7 +659,7 @@ test_suite_config:
                             init: rand
                     kwargs:
                       dim: -1
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L109 in rotate_half,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L101 in rotate_half,
                     code: return torch.cat((-x2, x1), dim=-1)'
                   tags:
                     - bf16operation
@@ -758,11 +682,11 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L133 in apply_rotary_pos_emb,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L125 in apply_rotary_pos_emb,
                     code: q_embed = (q * cos) + (rotate_half(q) * sin)'
                   tags:
                     - bf16operation
-                    - torch.mul.5
+                    - torch.mul.6
                 - name: torch.add
                   sample_inputs_func:
                     args:
@@ -780,7 +704,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L133 in apply_rotary_pos_emb,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L125 in apply_rotary_pos_emb,
                     code: q_embed = (q * cos) + (rotate_half(q) * sin)'
                   tags:
                     - bf16operation
@@ -802,11 +726,11 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L134 in apply_rotary_pos_emb,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L126 in apply_rotary_pos_emb,
                     code: k_embed = (k * cos) + (rotate_half(k) * sin)'
                   tags:
                     - bf16operation
-                    - torch.mul.6
+                    - torch.mul.7
                 - name: torch.getitem
                   sample_inputs_func:
                     args:
@@ -818,12 +742,12 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - py: (Ellipsis, slice(None, 64, None))
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L107 in rotate_half,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L99 in rotate_half,
                     code: x1 = x[..., : x.shape[-1] // 2]'
                   tags:
                     - bf16operation
                     - constant
-                    - torch.getitem.4
+                    - torch.getitem.3
                 - name: torch.neg
                   sample_inputs_func:
                     args:
@@ -834,7 +758,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L109 in rotate_half,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L101 in rotate_half,
                     code: return torch.cat((-x2, x1), dim=-1)'
                   tags:
                     - bf16operation
@@ -857,7 +781,7 @@ test_suite_config:
                             init: rand
                     kwargs:
                       dim: -1
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L109 in rotate_half,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L101 in rotate_half,
                     code: return torch.cat((-x2, x1), dim=-1)'
                   tags:
                     - bf16operation
@@ -880,11 +804,11 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L134 in apply_rotary_pos_emb,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L126 in apply_rotary_pos_emb,
                     code: k_embed = (k * cos) + (rotate_half(k) * sin)'
                   tags:
                     - bf16operation
-                    - torch.mul.7
+                    - torch.mul.8
                 - name: torch.add
                   sample_inputs_func:
                     args:
@@ -902,7 +826,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L134 in apply_rotary_pos_emb,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L126 in apply_rotary_pos_emb,
                     code: k_embed = (k * cos) + (rotate_half(k) * sin)'
                   tags:
                     - bf16operation
@@ -914,7 +838,7 @@ test_suite_config:
                     kwargs:
                       dtype: torch.bfloat16
                       device: cuda:0
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L432 in lazy_initialization, code:
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L438 in lazy_initialization, code:
                     self.keys = torch.zeros('
                   tags:
                     - constant
@@ -932,7 +856,7 @@ test_suite_config:
                           init_args:
                             high: 1000
                       - value: cuda:0
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L442 in lazy_initialization, code:
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L448 in lazy_initialization, code:
                     self.cumulative_length = self.cumulative_length.to(self.device)'
                   tags:
                     - constant
@@ -944,7 +868,7 @@ test_suite_config:
                       - value: 39
                     kwargs:
                       device: cuda:0
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L474 in update, code: cache_position
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L480 in update, code: cache_position
                     = torch.arange(kv_length, device=self.device) + self.cumulative_length'
                   tags:
                     - constant
@@ -970,7 +894,7 @@ test_suite_config:
                           init: randint
                           init_args:
                             high: 1000
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L474 in update, code: cache_position
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L480 in update, code: cache_position
                     = torch.arange(kv_length, device=self.device) + self.cumulative_length'
                   tags:
                     - torch.add.4
@@ -987,7 +911,7 @@ test_suite_config:
                           init_args:
                             high: 1000
                       - value: 39
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L476 in update, code: self.cumulative_length.add_(kv_length)'
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L482 in update, code: self.cumulative_length.add_(kv_length)'
                   tags:
                     - constant
                     - torch.add_.1
@@ -1008,9 +932,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 2048
+                            numel: 39
                       - tensor:
                           shape: [1, 4, 39, 128]
                           stride: [19968, 128, 512, 1]
@@ -1018,7 +943,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L480 in update, code: self.keys.index_copy_(2,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L486 in update, code: self.keys.index_copy_(2,
                     cache_position, key_states)'
                   tags:
                     - bf16operation
@@ -1035,12 +960,12 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - py: (slice(None, None, None), slice(None, None, None), slice(None, 39, None), slice(None, None, None))
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L142 in sdpa_attention_forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L181 in sdpa_attention_forward,
                     code: key = key[:, :, :q_length, :]'
                   tags:
                     - bf16operation
                     - constant
-                    - torch.getitem.5
+                    - torch.getitem.4
                 - name: torch.nn.functional.scaled_dot_product_attention
                   sample_inputs_func:
                     args:
@@ -1050,31 +975,48 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.bfloat16
                           device: cuda:0
-                          init: rand
+                          init: xavier
                       - tensor:
                           shape: [1, 4, 39, 128]
                           stride: [1048576, 262144, 128, 1]
                           storage_offset: 0
                           dtype: torch.bfloat16
                           device: cuda:0
-                          init: rand
+                          init: xavier
                       - tensor:
                           shape: [1, 4, 39, 128]
                           stride: [1048576, 262144, 128, 1]
                           storage_offset: 0
                           dtype: torch.bfloat16
                           device: cuda:0
-                          init: rand
+                          init: xavier
                     kwargs:
                       dropout_p: 0.0
                       scale: 0.08838834764831845
                       is_causal: true
                       enable_gqa: true
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L154 in sdpa_attention_forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L193 in sdpa_attention_forward,
                     code: attn_output = torch.nn.functional.scaled_dot_product_attention('
                   tags:
                     - bf16operation
                     - torch.nn.functional.scaled_dot_product_attention.1
+                - name: torch.reshape
+                  sample_inputs_func:
+                    args:
+                      - tensor:
+                          shape: [1, 28, 39, 128]
+                          stride: [139776, 4992, 128, 1]
+                          storage_offset: 0
+                          dtype: torch.bfloat16
+                          device: cuda:0
+                          init: rand
+                      - value: (1, -1, 39, 128)
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L205 in sdpa_attention_forward,
+                    code: attn_output = attn_output.reshape(attn_output.shape[0], -1, q_length, value.shape[-1])'
+                  tags:
+                    - bf16operation
+                    - constant
+                    - torch.reshape.1
                 - name: torch.transpose
                   sample_inputs_func:
                     args:
@@ -1087,12 +1029,12 @@ test_suite_config:
                           init: rand
                       - value: 1
                       - value: 2
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L206 in sdpa_attention_forward,
                     code: attn_output = attn_output.transpose(1, 2).contiguous()'
                   tags:
                     - bf16operation
                     - constant
-                    - torch.transpose.4
+                    - torch.transpose.3
                 - name: torch.Tensor.contiguous
                   sample_inputs_func:
                     args:
@@ -1103,7 +1045,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L206 in sdpa_attention_forward,
                     code: attn_output = attn_output.transpose(1, 2).contiguous()'
                   tags:
                     - bf16operation
@@ -1119,12 +1061,12 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - value: (1, 39, -1)
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L232 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L224 in forward,
                     code: attn_output = attn_output.reshape(*input_shape, -1).contiguous()'
                   tags:
                     - bf16operation
                     - constant
-                    - torch.reshape.1
+                    - torch.reshape.2
                 - name: torch.Tensor.contiguous
                   sample_inputs_func:
                     args:
@@ -1135,7 +1077,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L232 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L224 in forward,
                     code: attn_output = attn_output.reshape(*input_shape, -1).contiguous()'
                   tags:
                     - bf16operation
@@ -1158,7 +1100,7 @@ test_suite_config:
                           device: cuda:0
                           init: xavier
                       - value: null
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L233 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L225 in forward,
                     code: attn_output = self.o_proj(attn_output)'
                   tags:
                     - bf16operation
@@ -1181,7 +1123,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L291 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L283 in forward,
                     code: hidden_states = residual + hidden_states'
                   tags:
                     - bf16operation
@@ -1204,7 +1146,7 @@ test_suite_config:
                           device: cuda:0
                           init: xavier
                       - value: null
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L47 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L46 in forward,
                     code: down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))'
                   tags:
                     - bf16operation
@@ -1220,7 +1162,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/activations.py#L103 in forward, code: return nn.functional.silu(input)'
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/activations.py#L103 in forward, code: return nn.functional.silu(input)'
                   tags:
                     - bf16operation
                     - torch.nn.functional.silu.1
@@ -1241,11 +1183,11 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L47 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L46 in forward,
                     code: down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))'
                   tags:
                     - bf16operation
-                    - torch.mul.8
+                    - torch.mul.9
                 - name: torch.nn.functional.linear
                   sample_inputs_func:
                     args:
@@ -1264,7 +1206,7 @@ test_suite_config:
                           device: cuda:0
                           init: xavier
                       - value: null
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L47 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L46 in forward,
                     code: down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))'
                   tags:
                     - bf16operation
@@ -1281,12 +1223,12 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - py: (slice(None, None, None), slice(-1, None, None), slice(None, None, None))
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L465 in forward,
-                    code: logits = self.lm_head(hidden_states[:, slice_indices, :])'
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/modeling_utils.py#L5118 in slice_logits_to_keep,
+                    code: return hidden_states[:, logits_to_keep, :]'
                   tags:
                     - bf16operation
                     - constant
-                    - torch.getitem.6
+                    - torch.getitem.5
                 - name: torch.nn.functional.linear
                   sample_inputs_func:
                     args:
@@ -1305,8 +1247,8 @@ test_suite_config:
                           device: cuda:0
                           init: xavier
                       - value: null
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L465 in forward,
-                    code: logits = self.lm_head(hidden_states[:, slice_indices, :])'
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L456 in forward,
+                    code: logits = self.lm_head(hidden_states)'
                   tags:
                     - bf16operation
                     - constant
@@ -1335,7 +1277,7 @@ test_suite_config:
                       - value: 2.0
                       - value: false
                       - value: false
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L356 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L348 in forward,
                     code: inputs_embeds = self.embed_tokens(input_ids)'
                   tags:
                     - bf16operation
@@ -1353,12 +1295,12 @@ test_suite_config:
                           init: randint
                           init_args:
                             high: 1000
-                      - py: (slice(None, None, None), None, slice(None, None, None))
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L93 in forward,
-                    code: position_ids_expanded = position_ids[:, None, :].float()'
+                      - value: (Ellipsis, None)
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L89 in forward,
+                    code: freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)'
                   tags:
                     - constant
-                    - torch.getitem.7
+                    - torch.getitem.6
                 - name: torch.float
                   sample_inputs_func:
                     args:
@@ -1371,11 +1313,11 @@ test_suite_config:
                           init: randint
                           init_args:
                             high: 1000
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L93 in forward,
-                    code: position_ids_expanded = position_ids[:, None, :].float()'
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L89 in forward,
+                    code: freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)'
                   tags:
-                    - torch.float.4
-                - name: torch.float
+                    - torch.float.2
+                - name: torch.mul
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -1385,70 +1327,37 @@ test_suite_config:
                           dtype: torch.float32
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L97 in forward,
-                    code: freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)'
-                  tags:
-                    - fp32operation
-                    - torch.float.5
-                - name: torch.matmul
-                  sample_inputs_func:
-                    args:
                       - tensor:
-                          shape: [1, 64, 1]
-                          stride: [64, 1, 1]
-                          storage_offset: 0
-                          dtype: torch.float32
-                          device: cuda:0
-                          init: xavier
-                      - tensor:
-                          shape: [1, 1, 1]
-                          stride: [1, 1, 1]
-                          storage_offset: 0
-                          dtype: torch.float32
-                          device: cuda:0
-                          init: xavier
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L97 in forward,
-                    code: freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)'
-                  tags:
-                    - fp32operation
-                    - torch.matmul.2
-                - name: torch.transpose
-                  sample_inputs_func:
-                    args:
-                      - tensor:
-                          shape: [1, 64, 1]
-                          stride: [64, 1, 1]
+                          shape: [64]
+                          stride: [1]
                           storage_offset: 0
                           dtype: torch.float32
                           device: cuda:0
                           init: rand
-                      - value: 1
-                      - value: 2
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L97 in forward,
-                    code: freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(1, 2)'
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L89 in forward,
+                    code: freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)'
                   tags:
                     - fp32operation
-                    - constant
-                    - torch.transpose.5
+                    - torch.mul.10
                 - name: torch.cat
                   sample_inputs_func:
                     args:
                       - tensor_list:
                           - shape: [1, 1, 64]
-                            stride: [64, 1, 1]
+                            stride: [64, 64, 1]
                             storage_offset: 0
                             dtype: torch.float32
                             device: cuda:0
                             init: rand
                           - shape: [1, 1, 64]
-                            stride: [64, 1, 1]
+                            stride: [64, 64, 1]
                             storage_offset: 0
                             dtype: torch.float32
                             device: cuda:0
                             init: rand
                     kwargs:
                       dim: -1
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L98 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L90 in forward,
                     code: emb = torch.cat((freqs, freqs), dim=-1)'
                   tags:
                     - fp32operation
@@ -1464,7 +1373,7 @@ test_suite_config:
                           dtype: torch.float32
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L99 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L91 in forward,
                     code: cos = emb.cos() * self.attention_scaling'
                   tags:
                     - fp32operation
@@ -1480,12 +1389,12 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - value: 1.0
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L99 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L91 in forward,
                     code: cos = emb.cos() * self.attention_scaling'
                   tags:
                     - fp32operation
                     - constant
-                    - torch.mul.9
+                    - torch.mul.11
                 - name: torch.sin
                   sample_inputs_func:
                     args:
@@ -1496,7 +1405,7 @@ test_suite_config:
                           dtype: torch.float32
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L100 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L92 in forward,
                     code: sin = emb.sin() * self.attention_scaling'
                   tags:
                     - fp32operation
@@ -1513,7 +1422,7 @@ test_suite_config:
                           init: rand
                     kwargs:
                       dtype: torch.bfloat16
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L102 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L94 in forward,
                     code: return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)'
                   tags:
                     - fp32operation
@@ -1529,7 +1438,7 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - value: torch.float32
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L249 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L241 in forward,
                     code: hidden_states = hidden_states.to(torch.float32)'
                   tags:
                     - bf16operation
@@ -1546,7 +1455,7 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - value: 2
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L250 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L242 in forward,
                     code: variance = hidden_states.pow(2).mean(-1, keepdim=True)'
                   tags:
                     - fp32operation
@@ -1565,7 +1474,7 @@ test_suite_config:
                       - value: -1
                     kwargs:
                       keepdim: true
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L250 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L242 in forward,
                     code: variance = hidden_states.pow(2).mean(-1, keepdim=True)'
                   tags:
                     - fp32operation
@@ -1582,7 +1491,7 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - value: 1.0e-06
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L251 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L243 in forward,
                     code: hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)'
                   tags:
                     - fp32operation
@@ -1598,7 +1507,7 @@ test_suite_config:
                           dtype: torch.float32
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L251 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L243 in forward,
                     code: hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)'
                   tags:
                     - fp32operation
@@ -1620,11 +1529,11 @@ test_suite_config:
                           dtype: torch.float32
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L251 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L243 in forward,
                     code: hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)'
                   tags:
                     - fp32operation
-                    - torch.mul.10
+                    - torch.mul.12
                 - name: torch.to
                   sample_inputs_func:
                     args:
@@ -1636,7 +1545,7 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - value: torch.bfloat16
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L252 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L244 in forward,
                     code: return self.weight * hidden_states.to(input_dtype)'
                   tags:
                     - fp32operation
@@ -1659,11 +1568,11 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L252 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L244 in forward,
                     code: return self.weight * hidden_states.to(input_dtype)'
                   tags:
                     - bf16operation
-                    - torch.mul.11
+                    - torch.mul.13
                 - name: torch.nn.functional.linear
                   sample_inputs_func:
                     args:
@@ -1688,7 +1597,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L206 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L198 in forward,
                     code: query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
                   tags:
                     - bf16operation
@@ -1704,7 +1613,7 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - value: (1, 1, -1, 128)
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L206 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L198 in forward,
                     code: query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
                   tags:
                     - bf16operation
@@ -1722,12 +1631,12 @@ test_suite_config:
                           init: rand
                       - value: 1
                       - value: 2
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L206 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L198 in forward,
                     code: query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
                   tags:
                     - bf16operation
                     - constant
-                    - torch.transpose.6
+                    - torch.transpose.4
                 - name: torch.nn.functional.linear
                   sample_inputs_func:
                     args:
@@ -1752,7 +1661,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L207 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L199 in forward,
                     code: key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
                   tags:
                     - bf16operation
@@ -1768,7 +1677,7 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - value: (1, 1, -1, 128)
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L207 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L199 in forward,
                     code: key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
                   tags:
                     - bf16operation
@@ -1786,12 +1695,12 @@ test_suite_config:
                           init: rand
                       - value: 1
                       - value: 2
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L207 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L199 in forward,
                     code: key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
                   tags:
                     - bf16operation
                     - constant
-                    - torch.transpose.7
+                    - torch.transpose.5
                 - name: torch.unsqueeze
                   sample_inputs_func:
                     args:
@@ -1803,7 +1712,7 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - value: 1
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L131 in apply_rotary_pos_emb,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L123 in apply_rotary_pos_emb,
                     code: cos = cos.unsqueeze(unsqueeze_dim)'
                   tags:
                     - bf16operation
@@ -1826,11 +1735,11 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L133 in apply_rotary_pos_emb,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L125 in apply_rotary_pos_emb,
                     code: q_embed = (q * cos) + (rotate_half(q) * sin)'
                   tags:
                     - bf16operation
-                    - torch.mul.12
+                    - torch.mul.14
                 - name: torch.getitem
                   sample_inputs_func:
                     args:
@@ -1842,12 +1751,12 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - py: (Ellipsis, slice(None, 64, None))
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L107 in rotate_half,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L99 in rotate_half,
                     code: x1 = x[..., : x.shape[-1] // 2]'
                   tags:
                     - bf16operation
                     - constant
-                    - torch.getitem.8
+                    - torch.getitem.7
                 - name: torch.neg
                   sample_inputs_func:
                     args:
@@ -1858,7 +1767,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L109 in rotate_half,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L101 in rotate_half,
                     code: return torch.cat((-x2, x1), dim=-1)'
                   tags:
                     - bf16operation
@@ -1881,7 +1790,7 @@ test_suite_config:
                             init: rand
                     kwargs:
                       dim: -1
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L109 in rotate_half,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L101 in rotate_half,
                     code: return torch.cat((-x2, x1), dim=-1)'
                   tags:
                     - bf16operation
@@ -1904,11 +1813,11 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L133 in apply_rotary_pos_emb,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L125 in apply_rotary_pos_emb,
                     code: q_embed = (q * cos) + (rotate_half(q) * sin)'
                   tags:
                     - bf16operation
-                    - torch.mul.13
+                    - torch.mul.15
                 - name: torch.add
                   sample_inputs_func:
                     args:
@@ -1926,7 +1835,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L133 in apply_rotary_pos_emb,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L125 in apply_rotary_pos_emb,
                     code: q_embed = (q * cos) + (rotate_half(q) * sin)'
                   tags:
                     - bf16operation
@@ -1948,11 +1857,11 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L134 in apply_rotary_pos_emb,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L126 in apply_rotary_pos_emb,
                     code: k_embed = (k * cos) + (rotate_half(k) * sin)'
                   tags:
                     - bf16operation
-                    - torch.mul.14
+                    - torch.mul.16
                 - name: torch.getitem
                   sample_inputs_func:
                     args:
@@ -1964,12 +1873,12 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - py: (Ellipsis, slice(None, 64, None))
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L107 in rotate_half,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L99 in rotate_half,
                     code: x1 = x[..., : x.shape[-1] // 2]'
                   tags:
                     - bf16operation
                     - constant
-                    - torch.getitem.9
+                    - torch.getitem.8
                 - name: torch.neg
                   sample_inputs_func:
                     args:
@@ -1980,7 +1889,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L109 in rotate_half,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L101 in rotate_half,
                     code: return torch.cat((-x2, x1), dim=-1)'
                   tags:
                     - bf16operation
@@ -2003,7 +1912,7 @@ test_suite_config:
                             init: rand
                     kwargs:
                       dim: -1
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L109 in rotate_half,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L101 in rotate_half,
                     code: return torch.cat((-x2, x1), dim=-1)'
                   tags:
                     - bf16operation
@@ -2026,11 +1935,11 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L134 in apply_rotary_pos_emb,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L126 in apply_rotary_pos_emb,
                     code: k_embed = (k * cos) + (rotate_half(k) * sin)'
                   tags:
                     - bf16operation
-                    - torch.mul.15
+                    - torch.mul.17
                 - name: torch.add
                   sample_inputs_func:
                     args:
@@ -2048,7 +1957,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L134 in apply_rotary_pos_emb,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L126 in apply_rotary_pos_emb,
                     code: k_embed = (k * cos) + (rotate_half(k) * sin)'
                   tags:
                     - bf16operation
@@ -2074,7 +1983,7 @@ test_suite_config:
                           init: randint
                           init_args:
                             high: 1000
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L474 in update, code: cache_position
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L480 in update, code: cache_position
                     = torch.arange(kv_length, device=self.device) + self.cumulative_length'
                   tags:
                     - torch.add.9
@@ -2095,9 +2004,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 2048
+                            numel: 1
                       - tensor:
                           shape: [1, 4, 1, 128]
                           stride: [512, 128, 128, 1]
@@ -2105,7 +2015,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L480 in update, code: self.keys.index_copy_(2,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L486 in update, code: self.keys.index_copy_(2,
                     cache_position, key_states)'
                   tags:
                     - bf16operation
@@ -2128,9 +2038,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 2048
+                            numel: 1
                       - tensor:
                           shape: [1, 4, 1, 128]
                           stride: [512, 128, 512, 1]
@@ -2138,7 +2049,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L481 in update, code: self.values.index_copy_(2,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L487 in update, code: self.values.index_copy_(2,
                     cache_position, value_states)'
                   tags:
                     - bf16operation
@@ -2159,12 +2070,12 @@ test_suite_config:
                       - value: 7
                       - value: 2048
                       - value: 128
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L23 in repeat_kv,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L28 in repeat_kv,
                     code: hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)'
                   tags:
                     - bf16operation
                     - constant
-                    - torch.Tensor.expand.2
+                    - torch.Tensor.expand.1
                 - name: torch.reshape
                   sample_inputs_func:
                     args:
@@ -2176,12 +2087,12 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - value: (1, 28, 2048, 128)
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L24 in repeat_kv,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L29 in repeat_kv,
                     code: return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)'
                   tags:
                     - bf16operation
                     - constant
-                    - torch.reshape.2
+                    - torch.reshape.3
                 - name: torch.nn.functional.scaled_dot_product_attention
                   sample_inputs_func:
                     args:
@@ -2191,30 +2102,47 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.bfloat16
                           device: cuda:0
-                          init: rand
+                          init: xavier
                       - tensor:
                           shape: [1, 28, 2048, 128]
                           stride: [7340032, 262144, 128, 1]
                           storage_offset: 0
                           dtype: torch.bfloat16
                           device: cuda:0
-                          init: rand
+                          init: xavier
                       - tensor:
                           shape: [1, 28, 2048, 128]
                           stride: [7340032, 262144, 128, 1]
                           storage_offset: 0
                           dtype: torch.bfloat16
                           device: cuda:0
-                          init: rand
+                          init: xavier
                     kwargs:
                       dropout_p: 0.0
                       scale: 0.08838834764831845
                       is_causal: false
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L154 in sdpa_attention_forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L193 in sdpa_attention_forward,
                     code: attn_output = torch.nn.functional.scaled_dot_product_attention('
                   tags:
                     - bf16operation
                     - torch.nn.functional.scaled_dot_product_attention.2
+                - name: torch.reshape
+                  sample_inputs_func:
+                    args:
+                      - tensor:
+                          shape: [1, 28, 1, 128]
+                          stride: [3584, 128, 128, 1]
+                          storage_offset: 0
+                          dtype: torch.bfloat16
+                          device: cuda:0
+                          init: rand
+                      - value: (1, -1, 1, 128)
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L205 in sdpa_attention_forward,
+                    code: attn_output = attn_output.reshape(attn_output.shape[0], -1, q_length, value.shape[-1])'
+                  tags:
+                    - bf16operation
+                    - constant
+                    - torch.reshape.4
                 - name: torch.transpose
                   sample_inputs_func:
                     args:
@@ -2227,12 +2155,12 @@ test_suite_config:
                           init: rand
                       - value: 1
                       - value: 2
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L206 in sdpa_attention_forward,
                     code: attn_output = attn_output.transpose(1, 2).contiguous()'
                   tags:
                     - bf16operation
                     - constant
-                    - torch.transpose.8
+                    - torch.transpose.6
                 - name: torch.Tensor.contiguous
                   sample_inputs_func:
                     args:
@@ -2243,7 +2171,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L206 in sdpa_attention_forward,
                     code: attn_output = attn_output.transpose(1, 2).contiguous()'
                   tags:
                     - bf16operation
@@ -2259,12 +2187,12 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - value: (1, 1, -1)
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L232 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L224 in forward,
                     code: attn_output = attn_output.reshape(*input_shape, -1).contiguous()'
                   tags:
                     - bf16operation
                     - constant
-                    - torch.reshape.3
+                    - torch.reshape.5
                 - name: torch.Tensor.contiguous
                   sample_inputs_func:
                     args:
@@ -2275,7 +2203,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L232 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L224 in forward,
                     code: attn_output = attn_output.reshape(*input_shape, -1).contiguous()'
                   tags:
                     - bf16operation
@@ -2298,7 +2226,7 @@ test_suite_config:
                           device: cuda:0
                           init: xavier
                       - value: null
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L233 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L225 in forward,
                     code: attn_output = self.o_proj(attn_output)'
                   tags:
                     - bf16operation
@@ -2321,7 +2249,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L291 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L283 in forward,
                     code: hidden_states = residual + hidden_states'
                   tags:
                     - bf16operation
@@ -2344,7 +2272,7 @@ test_suite_config:
                           device: cuda:0
                           init: xavier
                       - value: null
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L47 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L46 in forward,
                     code: down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))'
                   tags:
                     - bf16operation
@@ -2360,7 +2288,7 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/activations.py#L103 in forward, code: return nn.functional.silu(input)'
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/activations.py#L103 in forward, code: return nn.functional.silu(input)'
                   tags:
                     - bf16operation
                     - torch.nn.functional.silu.2
@@ -2381,11 +2309,11 @@ test_suite_config:
                           dtype: torch.bfloat16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L47 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L46 in forward,
                     code: down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))'
                   tags:
                     - bf16operation
-                    - torch.mul.16
+                    - torch.mul.18
                 - name: torch.nn.functional.linear
                   sample_inputs_func:
                     args:
@@ -2404,7 +2332,7 @@ test_suite_config:
                           device: cuda:0
                           init: xavier
                       - value: null
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L47 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L46 in forward,
                     code: down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))'
                   tags:
                     - bf16operation
@@ -2421,12 +2349,12 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - py: (slice(None, None, None), slice(-1, None, None), slice(None, None, None))
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L465 in forward,
-                    code: logits = self.lm_head(hidden_states[:, slice_indices, :])'
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/modeling_utils.py#L5118 in slice_logits_to_keep,
+                    code: return hidden_states[:, logits_to_keep, :]'
                   tags:
                     - bf16operation
                     - constant
-                    - torch.getitem.10
+                    - torch.getitem.9
                 - name: torch.nn.functional.linear
                   sample_inputs_func:
                     args:
@@ -2445,8 +2373,8 @@ test_suite_config:
                           device: cuda:0
                           init: xavier
                       - value: null
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/qwen2/modeling_qwen2.py#L465 in forward,
-                    code: logits = self.lm_head(hidden_states[:, slice_indices, :])'
+                  description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/qwen2/modeling_qwen2.py#L456 in forward,
+                    code: logits = self.lm_head(hidden_states)'
                   tags:
                     - bf16operation
                     - constant

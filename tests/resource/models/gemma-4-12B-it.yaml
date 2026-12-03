@@ -1,3 +1,10 @@
+#%%% start parameters
+#parameters : {
+# batch_size : 1
+# input_token_length : 24
+# output_token_length : 36
+#}
+#%%% end parameters
 model: gemma-4-12B-it
 defaults:
   dtype: fp16
@@ -7,6 +14,7 @@ defaults:
 dtypes:
   - name: bfloat16
     precision:
+      atol: 0.005
       # rtol 0.008 (> 2^-7 = 0.0078125, the max relative size of one bf16 step):
       # device results, computed via DLFloat16, can differ from the CPU reference
       # by one bf16 step.
@@ -25,11 +33,11 @@ cases:
           init_args:
             high: 1000
       - value: 258880
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L965 in get_placeholder_mask,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1012 in get_placeholder_mask,
       code: special_image_mask = input_ids == self.config.image_token_id'
     marks: constant
-  - name: torch.or_.1
-    op: torch.or_
+  - name: torch.bitwise_or.1
+    op: torch.bitwise_or
     inputs:
       - tensor:
           shape: [1, 24]
@@ -43,7 +51,7 @@ cases:
           storage_offset: 0
           dtype: torch.bool
           device: cuda:0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1024 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1081 in forward,
       code: multimodal_mask = image_mask | video_mask | audio_mask'
   - name: torch.clone.1
     op: torch.clone
@@ -57,7 +65,7 @@ cases:
           init: randint
           init_args:
             high: 1000
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1029 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1086 in forward,
       code: llm_input_ids = input_ids.clone()'
   - name: torch.where.1
     op: torch.where
@@ -78,7 +86,7 @@ cases:
           init: randint
           init_args:
             high: 1000
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1030 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1087 in forward,
       code: llm_input_ids = torch.where(multimodal_mask, self.config.text_config.pad_token_id, llm_input_ids)'
     marks: constant
   - name: torch.nn.functional.embedding.1
@@ -105,7 +113,7 @@ cases:
       - value: 2.0
       - value: false
       - value: false
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L550 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L523 in forward,
       code: return super().forward(input_ids) * self.embed_scale.to(self.weight.dtype)'
     marks:
       - bf16operation
@@ -121,7 +129,7 @@ cases:
           device: cuda:0
           init: rand
       - value: torch.bfloat16
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L550 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L523 in forward,
       code: return super().forward(input_ids) * self.embed_scale.to(self.weight.dtype)'
     marks: constant
   - name: torch.mul.1
@@ -141,60 +149,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L550 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L523 in forward,
       code: return super().forward(input_ids) * self.embed_scale.to(self.weight.dtype)'
     marks: bf16operation
   - name: torch.getitem.1
-    op: torch.getitem
-    inputs:
-      - tensor:
-          shape: [256]
-          stride: [1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: rand
-      - py: (None, slice(None, None, None), None)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L263 in forward,
-      code: inv_freq[None, :, None].expand(position_ids.shape[0], -1, 1).to(dtype=torch.float, device=x.device)'
-    marks:
-      - fp32operation
-      - constant
-  - name: torch.Tensor.expand.1
-    op: torch.Tensor.expand
-    inputs:
-      - tensor:
-          shape: [1, 256, 1]
-          stride: [256, 1, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: rand
-      - value: 1
-      - value: -1
-      - value: 1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L263 in forward,
-      code: inv_freq[None, :, None].expand(position_ids.shape[0], -1, 1).to(dtype=torch.float, device=x.device)'
-    marks:
-      - fp32operation
-      - constant
-  - name: torch.to.2
-    op: torch.to
-    inputs:
-      - tensor:
-          shape: [1, 256, 1]
-          stride: [256, 1, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L263 in forward,
-      code: inv_freq[None, :, None].expand(position_ids.shape[0], -1, 1).to(dtype=torch.float, device=x.device)'
-    marks: fp32operation
-    kwmap:
-      dtype: torch.float32
-      device: cuda:0
-  - name: torch.getitem.2
     op: torch.getitem
     inputs:
       - tensor:
@@ -206,78 +164,77 @@ cases:
           init: randint
           init_args:
             high: 1000
-      - py: (slice(None, None, None), None, slice(None, None, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L265 in forward,
-      code: position_ids_expanded = position_ids[:, None, :].float()'
+      - value: (Ellipsis, None)
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L247 in forward,
+      code: freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)'
     marks: constant
   - name: torch.float.1
     op: torch.float
     inputs:
       - tensor:
-          shape: [1, 1, 24]
-          stride: [24, 24, 1]
+          shape: [1, 24, 1]
+          stride: [24, 1, 1]
           storage_offset: 0
           dtype: torch.int64
           device: cuda:0
           init: randint
           init_args:
             high: 1000
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L265 in forward,
-      code: position_ids_expanded = position_ids[:, None, :].float()'
-  - name: torch.matmul.1
-    op: torch.matmul
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L247 in forward,
+      code: freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)'
+  - name: torch.to.2
+    op: torch.to
     inputs:
       - tensor:
-          shape: [1, 256, 1]
-          stride: [256, 1, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: xavier
-      - tensor:
-          shape: [1, 1, 24]
-          stride: [24, 24, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L270 in forward,
-      code: freqs = (inv_freq_expanded @ position_ids_expanded).transpose(1, 2)'
-    marks: fp32operation
-  - name: torch.transpose.1
-    op: torch.transpose
-    inputs:
-      - tensor:
-          shape: [1, 256, 24]
-          stride: [6144, 24, 1]
+          shape: [128]
+          stride: [1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
-      - value: 1
-      - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L270 in forward,
-      code: freqs = (inv_freq_expanded @ position_ids_expanded).transpose(1, 2)'
-    marks:
-      - fp32operation
-      - constant
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L247 in forward,
+      code: freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)'
+    marks: fp32operation
+    kwmap:
+      device: cuda:0
+      dtype: torch.float32
+  - name: torch.mul.2
+    op: torch.mul
+    inputs:
+      - tensor:
+          shape: [1, 24, 1]
+          stride: [24, 1, 1]
+          storage_offset: 0
+          dtype: torch.float32
+          device: cuda:0
+          init: rand
+      - tensor:
+          shape: [128]
+          stride: [1]
+          storage_offset: 0
+          dtype: torch.float32
+          device: cuda:0
+          init: rand
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L247 in forward,
+      code: freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)'
+    marks: fp32operation
   - name: torch.cat.1
     op: torch.cat
     inputs:
       - tensor_list:
-          - shape: [1, 24, 256]
-            stride: [6144, 1, 24]
+          - shape: [1, 24, 128]
+            stride: [3072, 128, 1]
             storage_offset: 0
             dtype: torch.float32
             device: cuda:0
             init: rand
-          - shape: [1, 24, 256]
-            stride: [6144, 1, 24]
+          - shape: [1, 24, 128]
+            stride: [3072, 128, 1]
             storage_offset: 0
             dtype: torch.float32
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L271 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L248 in forward,
       code: emb = torch.cat((freqs, freqs), dim=-1)'
     marks:
       - fp32operation
@@ -288,180 +245,13 @@ cases:
     op: torch.cos
     inputs:
       - tensor:
-          shape: [1, 24, 512]
-          stride: [12288, 512, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L272 in forward,
-      code: cos = emb.cos() * attention_scaling'
-    marks: fp32operation
-  - name: torch.mul.2
-    op: torch.mul
-    inputs:
-      - tensor:
-          shape: [1, 24, 512]
-          stride: [12288, 512, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: rand
-      - value: 1.0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L272 in forward,
-      code: cos = emb.cos() * attention_scaling'
-    marks:
-      - fp32operation
-      - constant
-  - name: torch.sin.1
-    op: torch.sin
-    inputs:
-      - tensor:
-          shape: [1, 24, 512]
-          stride: [12288, 512, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L273 in forward,
-      code: sin = emb.sin() * attention_scaling'
-    marks: fp32operation
-  - name: torch.to.3
-    op: torch.to
-    inputs:
-      - tensor:
-          shape: [1, 24, 512]
-          stride: [12288, 512, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L275 in forward,
-      code: return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)'
-    marks: fp32operation
-    kwmap:
-      dtype: torch.bfloat16
-  - name: torch.getitem.3
-    op: torch.getitem
-    inputs:
-      - tensor:
-          shape: [128]
-          stride: [1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: rand
-      - py: (None, slice(None, None, None), None)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L263 in forward,
-      code: inv_freq[None, :, None].expand(position_ids.shape[0], -1, 1).to(dtype=torch.float, device=x.device)'
-    marks:
-      - fp32operation
-      - constant
-  - name: torch.Tensor.expand.2
-    op: torch.Tensor.expand
-    inputs:
-      - tensor:
-          shape: [1, 128, 1]
-          stride: [128, 1, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: rand
-      - value: 1
-      - value: -1
-      - value: 1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L263 in forward,
-      code: inv_freq[None, :, None].expand(position_ids.shape[0], -1, 1).to(dtype=torch.float, device=x.device)'
-    marks:
-      - fp32operation
-      - constant
-  - name: torch.to.4
-    op: torch.to
-    inputs:
-      - tensor:
-          shape: [1, 128, 1]
-          stride: [128, 1, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L263 in forward,
-      code: inv_freq[None, :, None].expand(position_ids.shape[0], -1, 1).to(dtype=torch.float, device=x.device)'
-    marks: fp32operation
-    kwmap:
-      dtype: torch.float32
-      device: cuda:0
-  - name: torch.matmul.2
-    op: torch.matmul
-    inputs:
-      - tensor:
-          shape: [1, 128, 1]
-          stride: [128, 1, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: xavier
-      - tensor:
-          shape: [1, 1, 24]
-          stride: [24, 24, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L270 in forward,
-      code: freqs = (inv_freq_expanded @ position_ids_expanded).transpose(1, 2)'
-    marks: fp32operation
-  - name: torch.transpose.2
-    op: torch.transpose
-    inputs:
-      - tensor:
-          shape: [1, 128, 24]
-          stride: [3072, 24, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: rand
-      - value: 1
-      - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L270 in forward,
-      code: freqs = (inv_freq_expanded @ position_ids_expanded).transpose(1, 2)'
-    marks:
-      - fp32operation
-      - constant
-  - name: torch.cat.2
-    op: torch.cat
-    inputs:
-      - tensor_list:
-          - shape: [1, 24, 128]
-            stride: [3072, 1, 24]
-            storage_offset: 0
-            dtype: torch.float32
-            device: cuda:0
-            init: rand
-          - shape: [1, 24, 128]
-            stride: [3072, 1, 24]
-            storage_offset: 0
-            dtype: torch.float32
-            device: cuda:0
-            init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L271 in forward,
-      code: emb = torch.cat((freqs, freqs), dim=-1)'
-    marks:
-      - fp32operation
-      - constant
-    kwmap:
-      dim: -1
-  - name: torch.cos.2
-    op: torch.cos
-    inputs:
-      - tensor:
           shape: [1, 24, 256]
           stride: [6144, 256, 1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L272 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L249 in forward,
       code: cos = emb.cos() * attention_scaling'
     marks: fp32operation
   - name: torch.mul.3
@@ -475,12 +265,12 @@ cases:
           device: cuda:0
           init: rand
       - value: 1.0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L272 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L249 in forward,
       code: cos = emb.cos() * attention_scaling'
     marks:
       - fp32operation
       - constant
-  - name: torch.sin.2
+  - name: torch.sin.1
     op: torch.sin
     inputs:
       - tensor:
@@ -490,10 +280,10 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L273 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L250 in forward,
       code: sin = emb.sin() * attention_scaling'
     marks: fp32operation
-  - name: torch.to.5
+  - name: torch.to.3
     op: torch.to
     inputs:
       - tensor:
@@ -503,7 +293,123 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L275 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L252 in forward,
+      code: return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)'
+    marks: fp32operation
+    kwmap:
+      dtype: torch.bfloat16
+  - name: torch.to.4
+    op: torch.to
+    inputs:
+      - tensor:
+          shape: [256]
+          stride: [1]
+          storage_offset: 0
+          dtype: torch.float32
+          device: cuda:0
+          init: rand
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L247 in forward,
+      code: freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)'
+    marks: fp32operation
+    kwmap:
+      device: cuda:0
+      dtype: torch.float32
+  - name: torch.mul.4
+    op: torch.mul
+    inputs:
+      - tensor:
+          shape: [1, 24, 1]
+          stride: [24, 1, 1]
+          storage_offset: 0
+          dtype: torch.float32
+          device: cuda:0
+          init: rand
+      - tensor:
+          shape: [256]
+          stride: [1]
+          storage_offset: 0
+          dtype: torch.float32
+          device: cuda:0
+          init: rand
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L247 in forward,
+      code: freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)'
+    marks: fp32operation
+  - name: torch.cat.2
+    op: torch.cat
+    inputs:
+      - tensor_list:
+          - shape: [1, 24, 256]
+            stride: [6144, 256, 1]
+            storage_offset: 0
+            dtype: torch.float32
+            device: cuda:0
+            init: rand
+          - shape: [1, 24, 256]
+            stride: [6144, 256, 1]
+            storage_offset: 0
+            dtype: torch.float32
+            device: cuda:0
+            init: rand
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L248 in forward,
+      code: emb = torch.cat((freqs, freqs), dim=-1)'
+    marks:
+      - fp32operation
+      - constant
+    kwmap:
+      dim: -1
+  - name: torch.cos.2
+    op: torch.cos
+    inputs:
+      - tensor:
+          shape: [1, 24, 512]
+          stride: [12288, 512, 1]
+          storage_offset: 0
+          dtype: torch.float32
+          device: cuda:0
+          init: rand
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L249 in forward,
+      code: cos = emb.cos() * attention_scaling'
+    marks: fp32operation
+  - name: torch.mul.5
+    op: torch.mul
+    inputs:
+      - tensor:
+          shape: [1, 24, 512]
+          stride: [12288, 512, 1]
+          storage_offset: 0
+          dtype: torch.float32
+          device: cuda:0
+          init: rand
+      - value: 1.0
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L249 in forward,
+      code: cos = emb.cos() * attention_scaling'
+    marks:
+      - fp32operation
+      - constant
+  - name: torch.sin.2
+    op: torch.sin
+    inputs:
+      - tensor:
+          shape: [1, 24, 512]
+          stride: [12288, 512, 1]
+          storage_offset: 0
+          dtype: torch.float32
+          device: cuda:0
+          init: rand
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L250 in forward,
+      code: sin = emb.sin() * attention_scaling'
+    marks: fp32operation
+  - name: torch.to.5
+    op: torch.to
+    inputs:
+      - tensor:
+          shape: [1, 24, 512]
+          stride: [12288, 512, 1]
+          storage_offset: 0
+          dtype: torch.float32
+          device: cuda:0
+          init: rand
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L252 in forward,
       code: return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)'
     marks: fp32operation
     kwmap:
@@ -512,7 +418,7 @@ cases:
     op: torch._C._log_api_usage_once
     inputs:
       - value: python.nn_module
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L670 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L645 in forward,
       code: for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):'
     marks: constant
   - name: torch.float.2
@@ -525,7 +431,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L190 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L177 in forward,
       code: normed_output = self._norm(hidden_states.float())'
     marks: bf16operation
   - name: torch.pow.1
@@ -539,7 +445,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -555,7 +461,7 @@ cases:
           device: cuda:0
           init: rand
       - value: -1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -573,7 +479,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1.0e-06
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -589,12 +495,12 @@ cases:
           device: cuda:0
           init: rand
       - value: -0.5
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L187 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L174 in _norm,
       code: return hidden_states * torch.pow(mean_squared, -0.5)'
     marks:
       - fp32operation
       - constant
-  - name: torch.mul.4
+  - name: torch.mul.6
     op: torch.mul
     inputs:
       - tensor:
@@ -611,7 +517,7 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L187 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L174 in _norm,
       code: return hidden_states * torch.pow(mean_squared, -0.5)'
     marks: fp32operation
   - name: torch.float.3
@@ -624,10 +530,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L192 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L179 in forward,
       code: normed_output = normed_output * self.weight.float()'
     marks: bf16operation
-  - name: torch.mul.5
+  - name: torch.mul.7
     op: torch.mul
     inputs:
       - tensor:
@@ -644,7 +550,7 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L192 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L179 in forward,
       code: normed_output = normed_output * self.weight.float()'
     marks: fp32operation
   - name: torch.type_as.1
@@ -664,7 +570,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L193 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L180 in forward,
       code: return normed_output.type_as(hidden_states)'
     marks:
       - fp32operation
@@ -687,7 +593,7 @@ cases:
           device: cuda:0
           init: xavier
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L419 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L393 in forward,
       code: query_states = self.q_proj(hidden_states).view(hidden_shape)'
     marks:
       - bf16operation
@@ -703,7 +609,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 24, -1, 256)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L419 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L393 in forward,
       code: query_states = self.q_proj(hidden_states).view(hidden_shape)'
     marks:
       - bf16operation
@@ -718,7 +624,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L190 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L177 in forward,
       code: normed_output = self._norm(hidden_states.float())'
     marks: bf16operation
   - name: torch.pow.3
@@ -732,7 +638,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -748,7 +654,7 @@ cases:
           device: cuda:0
           init: rand
       - value: -1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -766,7 +672,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1.0e-06
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -782,12 +688,12 @@ cases:
           device: cuda:0
           init: rand
       - value: -0.5
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L187 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L174 in _norm,
       code: return hidden_states * torch.pow(mean_squared, -0.5)'
     marks:
       - fp32operation
       - constant
-  - name: torch.mul.6
+  - name: torch.mul.8
     op: torch.mul
     inputs:
       - tensor:
@@ -804,7 +710,7 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L187 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L174 in _norm,
       code: return hidden_states * torch.pow(mean_squared, -0.5)'
     marks: fp32operation
   - name: torch.float.5
@@ -817,10 +723,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L192 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L179 in forward,
       code: normed_output = normed_output * self.weight.float()'
     marks: bf16operation
-  - name: torch.mul.7
+  - name: torch.mul.9
     op: torch.mul
     inputs:
       - tensor:
@@ -837,7 +743,7 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L192 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L179 in forward,
       code: normed_output = normed_output * self.weight.float()'
     marks: fp32operation
   - name: torch.type_as.2
@@ -857,7 +763,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L193 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L180 in forward,
       code: return normed_output.type_as(hidden_states)'
     marks:
       - fp32operation
@@ -873,12 +779,12 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L302 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L279 in apply_rotary_pos_emb,
       code: cos = cos.unsqueeze(unsqueeze_dim)'
     marks:
       - bf16operation
       - constant
-  - name: torch.mul.8
+  - name: torch.mul.10
     op: torch.mul
     inputs:
       - tensor:
@@ -895,10 +801,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L304 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L281 in apply_rotary_pos_emb,
       code: return (x * cos) + (rotate_half(x) * sin)'
     marks: bf16operation
-  - name: torch.getitem.4
+  - name: torch.getitem.2
     op: torch.getitem
     inputs:
       - tensor:
@@ -909,7 +815,7 @@ cases:
           device: cuda:0
           init: rand
       - py: (Ellipsis, slice(None, 128, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L280 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L257 in rotate_half,
       code: x1 = x[..., : x.shape[-1] // 2]'
     marks:
       - bf16operation
@@ -924,7 +830,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L282 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L259 in rotate_half,
       code: return torch.cat((-x2, x1), dim=-1)'
     marks: bf16operation
   - name: torch.cat.3
@@ -943,7 +849,7 @@ cases:
             dtype: torch.bfloat16
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L282 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L259 in rotate_half,
       code: return torch.cat((-x2, x1), dim=-1)'
     marks:
       - bf16operation
@@ -967,10 +873,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L304 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L281 in apply_rotary_pos_emb,
       code: return (x * cos) + (rotate_half(x) * sin)'
     marks: bf16operation
-  - name: torch.transpose.3
+  - name: torch.transpose.1
     op: torch.transpose
     inputs:
       - tensor:
@@ -982,7 +888,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L422 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L396 in forward,
       code: query_states = query_states.transpose(1, 2)'
     marks:
       - bf16operation
@@ -1005,7 +911,7 @@ cases:
           device: cuda:0
           init: xavier
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L433 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L405 in forward,
       code: key_states = self.k_proj(hidden_states).view(hidden_shape)'
     marks:
       - bf16operation
@@ -1021,7 +927,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 24, -1, 256)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L433 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L405 in forward,
       code: key_states = self.k_proj(hidden_states).view(hidden_shape)'
     marks:
       - bf16operation
@@ -1036,7 +942,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L190 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L177 in forward,
       code: normed_output = self._norm(hidden_states.float())'
     marks: bf16operation
   - name: torch.pow.5
@@ -1050,7 +956,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -1066,7 +972,7 @@ cases:
           device: cuda:0
           init: rand
       - value: -1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -1084,7 +990,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1.0e-06
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -1100,12 +1006,12 @@ cases:
           device: cuda:0
           init: rand
       - value: -0.5
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L187 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L174 in _norm,
       code: return hidden_states * torch.pow(mean_squared, -0.5)'
     marks:
       - fp32operation
       - constant
-  - name: torch.mul.9
+  - name: torch.mul.11
     op: torch.mul
     inputs:
       - tensor:
@@ -1122,10 +1028,10 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L187 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L174 in _norm,
       code: return hidden_states * torch.pow(mean_squared, -0.5)'
     marks: fp32operation
-  - name: torch.mul.10
+  - name: torch.mul.12
     op: torch.mul
     inputs:
       - tensor:
@@ -1142,7 +1048,7 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L192 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L179 in forward,
       code: normed_output = normed_output * self.weight.float()'
     marks: fp32operation
   - name: torch.type_as.3
@@ -1162,12 +1068,12 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L193 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L180 in forward,
       code: return normed_output.type_as(hidden_states)'
     marks:
       - fp32operation
       - bf16operation
-  - name: torch.mul.11
+  - name: torch.mul.13
     op: torch.mul
     inputs:
       - tensor:
@@ -1184,10 +1090,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L304 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L281 in apply_rotary_pos_emb,
       code: return (x * cos) + (rotate_half(x) * sin)'
     marks: bf16operation
-  - name: torch.getitem.5
+  - name: torch.getitem.3
     op: torch.getitem
     inputs:
       - tensor:
@@ -1198,7 +1104,7 @@ cases:
           device: cuda:0
           init: rand
       - py: (Ellipsis, slice(None, 128, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L280 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L257 in rotate_half,
       code: x1 = x[..., : x.shape[-1] // 2]'
     marks:
       - bf16operation
@@ -1213,7 +1119,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L282 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L259 in rotate_half,
       code: return torch.cat((-x2, x1), dim=-1)'
     marks: bf16operation
   - name: torch.cat.4
@@ -1232,7 +1138,7 @@ cases:
             dtype: torch.bfloat16
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L282 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L259 in rotate_half,
       code: return torch.cat((-x2, x1), dim=-1)'
     marks:
       - bf16operation
@@ -1256,10 +1162,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L304 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L281 in apply_rotary_pos_emb,
       code: return (x * cos) + (rotate_half(x) * sin)'
     marks: bf16operation
-  - name: torch.transpose.4
+  - name: torch.transpose.2
     op: torch.transpose
     inputs:
       - tensor:
@@ -1271,7 +1177,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L438 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L410 in forward,
       code: key_states = key_states.transpose(1, 2)'
     marks:
       - bf16operation
@@ -1280,7 +1186,7 @@ cases:
     op: torch.zeros
     inputs:
       - value: (1, 8, 1024, 256)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L432 in lazy_initialization, code: self.keys
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L438 in lazy_initialization, code: self.keys
       = torch.zeros('
     marks: constant
     kwmap:
@@ -1299,7 +1205,7 @@ cases:
           init_args:
             high: 1000
       - value: cuda:0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L442 in lazy_initialization, code: self.cumulative_length
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L448 in lazy_initialization, code: self.cumulative_length
       = self.cumulative_length.to(self.device)'
     marks:
       - constant
@@ -1308,7 +1214,7 @@ cases:
     op: torch.arange
     inputs:
       - value: 24
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L583 in update, code: cache_position = torch.arange(kv_length,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L589 in update, code: cache_position = torch.arange(kv_length,
       device=self.device) + self.cumulative_length'
     marks: constant
     kwmap:
@@ -1334,7 +1240,7 @@ cases:
           init: randint
           init_args:
             high: 1000
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L583 in update, code: cache_position = torch.arange(kv_length,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L589 in update, code: cache_position = torch.arange(kv_length,
       device=self.device) + self.cumulative_length'
   - name: torch.index_copy_.1
     op: torch.index_copy_
@@ -1353,9 +1259,10 @@ cases:
           storage_offset: 0
           dtype: torch.int64
           device: cuda:0
-          init: randint
+          init: randperm
           init_args:
             high: 1024
+            numel: 24
       - tensor:
           shape: [1, 8, 24, 256]
           stride: [49152, 256, 2048, 1]
@@ -1363,7 +1270,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L585 in update, code: self.keys.index_copy_(2,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L591 in update, code: self.keys.index_copy_(2,
       cache_position, key_states)'
     marks:
       - bf16operation
@@ -1381,9 +1288,9 @@ cases:
           init_args:
             high: 1000
       - value: 24
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L593 in update, code: self.cumulative_length.add_(kv_length)'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L599 in update, code: self.cumulative_length.add_(kv_length)'
     marks: constant
-  - name: torch.getitem.6
+  - name: torch.getitem.4
     op: torch.getitem
     inputs:
       - tensor:
@@ -1394,12 +1301,12 @@ cases:
           device: cuda:0
           init: rand
       - py: (slice(None, None, None), slice(None, None, None), None, slice(None, None, None), slice(None, None, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L23 in repeat_kv, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L28 in repeat_kv, code: hidden_states
       = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)'
     marks:
       - bf16operation
       - constant
-  - name: torch.Tensor.expand.3
+  - name: torch.Tensor.expand.1
     op: torch.Tensor.expand
     inputs:
       - tensor:
@@ -1414,7 +1321,7 @@ cases:
       - value: 2
       - value: 1024
       - value: 256
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L23 in repeat_kv, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L28 in repeat_kv, code: hidden_states
       = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)'
     marks:
       - bf16operation
@@ -1430,7 +1337,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 16, 1024, 256)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L24 in repeat_kv, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L29 in repeat_kv, code: return
       hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)'
     marks:
       - bf16operation
@@ -1459,14 +1366,30 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L154 in sdpa_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L193 in sdpa_attention_forward,
       code: attn_output = torch.nn.functional.scaled_dot_product_attention('
     marks: bf16operation
     kwmap:
       dropout_p: 0.0
       scale: 1.0
       is_causal: false
-  - name: torch.transpose.5
+  - name: torch.reshape.2
+    op: torch.reshape
+    inputs:
+      - tensor:
+          shape: [1, 16, 24, 256]
+          stride: [98304, 6144, 256, 1]
+          storage_offset: 0
+          dtype: torch.bfloat16
+          device: cuda:0
+          init: rand
+      - value: (1, -1, 24, 256)
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L205 in sdpa_attention_forward,
+      code: attn_output = attn_output.reshape(attn_output.shape[0], -1, q_length, value.shape[-1])'
+    marks:
+      - bf16operation
+      - constant
+  - name: torch.transpose.3
     op: torch.transpose
     inputs:
       - tensor:
@@ -1478,7 +1401,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L206 in sdpa_attention_forward,
       code: attn_output = attn_output.transpose(1, 2).contiguous()'
     marks:
       - bf16operation
@@ -1493,10 +1416,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L206 in sdpa_attention_forward,
       code: attn_output = attn_output.transpose(1, 2).contiguous()'
     marks: bf16operation
-  - name: torch.reshape.2
+  - name: torch.reshape.3
     op: torch.reshape
     inputs:
       - tensor:
@@ -1507,7 +1430,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 24, -1)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L464 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L437 in forward,
       code: attn_output = attn_output.reshape(*input_shape, -1).contiguous()'
     marks:
       - bf16operation
@@ -1522,7 +1445,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L464 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L437 in forward,
       code: attn_output = attn_output.reshape(*input_shape, -1).contiguous()'
     marks: bf16operation
   - name: torch.nn.functional.linear.3
@@ -1543,7 +1466,7 @@ cases:
           device: cuda:0
           init: xavier
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L465 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L438 in forward,
       code: attn_output = self.o_proj(attn_output)'
     marks:
       - bf16operation
@@ -1565,7 +1488,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L526 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L499 in forward,
       code: hidden_states = residual + hidden_states'
     marks: bf16operation
   - name: torch.nn.functional.linear.4
@@ -1586,7 +1509,7 @@ cases:
           device: cuda:0
           init: xavier
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L484 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L457 in forward,
       code: down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))'
     marks:
       - bf16operation
@@ -1601,11 +1524,11 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/activations.py#L51 in forward, code: return self.act(input)'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/activations.py#L51 in forward, code: return self.act(input)'
     marks: bf16operation
     kwmap:
       approximate: tanh
-  - name: torch.mul.12
+  - name: torch.mul.14
     op: torch.mul
     inputs:
       - tensor:
@@ -1622,7 +1545,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L484 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L457 in forward,
       code: down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))'
     marks: bf16operation
   - name: torch.nn.functional.linear.5
@@ -1643,7 +1566,7 @@ cases:
           device: cuda:0
           init: xavier
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L484 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L457 in forward,
       code: down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))'
     marks:
       - bf16operation
@@ -1665,7 +1588,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L535 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L508 in forward,
       code: hidden_states *= self.layer_scalar'
     marks: bf16operation
   - name: torch.nn.functional.linear.6
@@ -1686,7 +1609,7 @@ cases:
           device: cuda:0
           init: xavier
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L419 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L393 in forward,
       code: query_states = self.q_proj(hidden_states).view(hidden_shape)'
     marks:
       - bf16operation
@@ -1702,7 +1625,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 24, -1, 512)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L419 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L393 in forward,
       code: query_states = self.q_proj(hidden_states).view(hidden_shape)'
     marks:
       - bf16operation
@@ -1717,7 +1640,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L190 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L177 in forward,
       code: normed_output = self._norm(hidden_states.float())'
     marks: bf16operation
   - name: torch.pow.7
@@ -1731,7 +1654,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -1747,14 +1670,14 @@ cases:
           device: cuda:0
           init: rand
       - value: -1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
       - constant
     kwmap:
       keepdim: true
-  - name: torch.mul.13
+  - name: torch.mul.15
     op: torch.mul
     inputs:
       - tensor:
@@ -1771,7 +1694,7 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L187 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L174 in _norm,
       code: return hidden_states * torch.pow(mean_squared, -0.5)'
     marks: fp32operation
   - name: torch.float.8
@@ -1784,10 +1707,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L192 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L179 in forward,
       code: normed_output = normed_output * self.weight.float()'
     marks: bf16operation
-  - name: torch.mul.14
+  - name: torch.mul.16
     op: torch.mul
     inputs:
       - tensor:
@@ -1804,7 +1727,7 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L192 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L179 in forward,
       code: normed_output = normed_output * self.weight.float()'
     marks: fp32operation
   - name: torch.type_as.4
@@ -1824,7 +1747,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L193 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L180 in forward,
       code: return normed_output.type_as(hidden_states)'
     marks:
       - fp32operation
@@ -1840,12 +1763,12 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L302 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L279 in apply_rotary_pos_emb,
       code: cos = cos.unsqueeze(unsqueeze_dim)'
     marks:
       - bf16operation
       - constant
-  - name: torch.mul.15
+  - name: torch.mul.17
     op: torch.mul
     inputs:
       - tensor:
@@ -1862,10 +1785,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L304 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L281 in apply_rotary_pos_emb,
       code: return (x * cos) + (rotate_half(x) * sin)'
     marks: bf16operation
-  - name: torch.getitem.7
+  - name: torch.getitem.5
     op: torch.getitem
     inputs:
       - tensor:
@@ -1876,7 +1799,7 @@ cases:
           device: cuda:0
           init: rand
       - py: (Ellipsis, slice(None, 256, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L280 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L257 in rotate_half,
       code: x1 = x[..., : x.shape[-1] // 2]'
     marks:
       - bf16operation
@@ -1891,7 +1814,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L282 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L259 in rotate_half,
       code: return torch.cat((-x2, x1), dim=-1)'
     marks: bf16operation
   - name: torch.cat.5
@@ -1910,7 +1833,7 @@ cases:
             dtype: torch.bfloat16
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L282 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L259 in rotate_half,
       code: return torch.cat((-x2, x1), dim=-1)'
     marks:
       - bf16operation
@@ -1934,10 +1857,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L304 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L281 in apply_rotary_pos_emb,
       code: return (x * cos) + (rotate_half(x) * sin)'
     marks: bf16operation
-  - name: torch.transpose.6
+  - name: torch.transpose.4
     op: torch.transpose
     inputs:
       - tensor:
@@ -1949,7 +1872,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L422 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L396 in forward,
       code: query_states = query_states.transpose(1, 2)'
     marks:
       - bf16operation
@@ -1972,7 +1895,7 @@ cases:
           device: cuda:0
           init: xavier
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L433 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L405 in forward,
       code: key_states = self.k_proj(hidden_states).view(hidden_shape)'
     marks:
       - bf16operation
@@ -1988,7 +1911,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 24, -1, 512)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L433 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L405 in forward,
       code: key_states = self.k_proj(hidden_states).view(hidden_shape)'
     marks:
       - bf16operation
@@ -2003,7 +1926,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L190 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L177 in forward,
       code: normed_output = self._norm(hidden_states.float())'
     marks: bf16operation
   - name: torch.pow.8
@@ -2017,7 +1940,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -2033,7 +1956,7 @@ cases:
           device: cuda:0
           init: rand
       - value: -1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -2051,7 +1974,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1.0e-06
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -2067,12 +1990,12 @@ cases:
           device: cuda:0
           init: rand
       - value: -0.5
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L187 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L174 in _norm,
       code: return hidden_states * torch.pow(mean_squared, -0.5)'
     marks:
       - fp32operation
       - constant
-  - name: torch.mul.16
+  - name: torch.mul.18
     op: torch.mul
     inputs:
       - tensor:
@@ -2089,10 +2012,10 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L187 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L174 in _norm,
       code: return hidden_states * torch.pow(mean_squared, -0.5)'
     marks: fp32operation
-  - name: torch.mul.17
+  - name: torch.mul.19
     op: torch.mul
     inputs:
       - tensor:
@@ -2109,7 +2032,7 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L192 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L179 in forward,
       code: normed_output = normed_output * self.weight.float()'
     marks: fp32operation
   - name: torch.type_as.5
@@ -2129,12 +2052,12 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L193 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L180 in forward,
       code: return normed_output.type_as(hidden_states)'
     marks:
       - fp32operation
       - bf16operation
-  - name: torch.mul.18
+  - name: torch.mul.20
     op: torch.mul
     inputs:
       - tensor:
@@ -2151,10 +2074,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L304 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L281 in apply_rotary_pos_emb,
       code: return (x * cos) + (rotate_half(x) * sin)'
     marks: bf16operation
-  - name: torch.getitem.8
+  - name: torch.getitem.6
     op: torch.getitem
     inputs:
       - tensor:
@@ -2165,7 +2088,7 @@ cases:
           device: cuda:0
           init: rand
       - py: (Ellipsis, slice(None, 256, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L280 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L257 in rotate_half,
       code: x1 = x[..., : x.shape[-1] // 2]'
     marks:
       - bf16operation
@@ -2180,7 +2103,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L282 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L259 in rotate_half,
       code: return torch.cat((-x2, x1), dim=-1)'
     marks: bf16operation
   - name: torch.cat.6
@@ -2199,7 +2122,7 @@ cases:
             dtype: torch.bfloat16
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L282 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L259 in rotate_half,
       code: return torch.cat((-x2, x1), dim=-1)'
     marks:
       - bf16operation
@@ -2223,10 +2146,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L304 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L281 in apply_rotary_pos_emb,
       code: return (x * cos) + (rotate_half(x) * sin)'
     marks: bf16operation
-  - name: torch.transpose.7
+  - name: torch.transpose.5
     op: torch.transpose
     inputs:
       - tensor:
@@ -2238,7 +2161,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L438 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L410 in forward,
       code: key_states = key_states.transpose(1, 2)'
     marks:
       - bf16operation
@@ -2247,7 +2170,7 @@ cases:
     op: torch.zeros
     inputs:
       - value: (1, 1, 2048, 512)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L432 in lazy_initialization, code: self.keys
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L438 in lazy_initialization, code: self.keys
       = torch.zeros('
     marks: constant
     kwmap:
@@ -2270,9 +2193,10 @@ cases:
           storage_offset: 0
           dtype: torch.int64
           device: cuda:0
-          init: randint
+          init: randperm
           init_args:
             high: 2048
+            numel: 24
       - tensor:
           shape: [1, 1, 24, 512]
           stride: [12288, 512, 512, 1]
@@ -2280,12 +2204,12 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L480 in update, code: self.keys.index_copy_(2,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L486 in update, code: self.keys.index_copy_(2,
       cache_position, key_states)'
     marks:
       - bf16operation
       - constant
-  - name: torch.getitem.9
+  - name: torch.getitem.7
     op: torch.getitem
     inputs:
       - tensor:
@@ -2296,12 +2220,12 @@ cases:
           device: cuda:0
           init: rand
       - py: (slice(None, None, None), slice(None, None, None), None, slice(None, None, None), slice(None, None, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L23 in repeat_kv, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L28 in repeat_kv, code: hidden_states
       = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)'
     marks:
       - bf16operation
       - constant
-  - name: torch.Tensor.expand.4
+  - name: torch.Tensor.expand.2
     op: torch.Tensor.expand
     inputs:
       - tensor:
@@ -2316,12 +2240,12 @@ cases:
       - value: 16
       - value: 2048
       - value: 512
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L23 in repeat_kv, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L28 in repeat_kv, code: hidden_states
       = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)'
     marks:
       - bf16operation
       - constant
-  - name: torch.reshape.3
+  - name: torch.reshape.4
     op: torch.reshape
     inputs:
       - tensor:
@@ -2332,12 +2256,12 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 16, 2048, 512)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L24 in repeat_kv, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L29 in repeat_kv, code: return
       hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)'
     marks:
       - bf16operation
       - constant
-  - name: torch.getitem.10
+  - name: torch.getitem.8
     op: torch.getitem
     inputs:
       - tensor:
@@ -2348,7 +2272,7 @@ cases:
           device: cuda:0
           init: rand
       - py: (slice(None, None, None), slice(None, None, None), slice(None, 24, None), slice(None, None, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L142 in sdpa_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L181 in sdpa_attention_forward,
       code: key = key[:, :, :q_length, :]'
     marks:
       - bf16operation
@@ -2377,14 +2301,30 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L154 in sdpa_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L193 in sdpa_attention_forward,
       code: attn_output = torch.nn.functional.scaled_dot_product_attention('
     marks: bf16operation
     kwmap:
       dropout_p: 0.0
       scale: 1.0
       is_causal: true
-  - name: torch.transpose.8
+  - name: torch.reshape.5
+    op: torch.reshape
+    inputs:
+      - tensor:
+          shape: [1, 16, 24, 512]
+          stride: [196608, 12288, 512, 1]
+          storage_offset: 0
+          dtype: torch.bfloat16
+          device: cuda:0
+          init: rand
+      - value: (1, -1, 24, 512)
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L205 in sdpa_attention_forward,
+      code: attn_output = attn_output.reshape(attn_output.shape[0], -1, q_length, value.shape[-1])'
+    marks:
+      - bf16operation
+      - constant
+  - name: torch.transpose.6
     op: torch.transpose
     inputs:
       - tensor:
@@ -2396,7 +2336,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L206 in sdpa_attention_forward,
       code: attn_output = attn_output.transpose(1, 2).contiguous()'
     marks:
       - bf16operation
@@ -2411,10 +2351,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L206 in sdpa_attention_forward,
       code: attn_output = attn_output.transpose(1, 2).contiguous()'
     marks: bf16operation
-  - name: torch.reshape.4
+  - name: torch.reshape.6
     op: torch.reshape
     inputs:
       - tensor:
@@ -2425,7 +2365,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 24, -1)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L464 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L437 in forward,
       code: attn_output = attn_output.reshape(*input_shape, -1).contiguous()'
     marks:
       - bf16operation
@@ -2440,7 +2380,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L464 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L437 in forward,
       code: attn_output = attn_output.reshape(*input_shape, -1).contiguous()'
     marks: bf16operation
   - name: torch.nn.functional.linear.8
@@ -2461,12 +2401,12 @@ cases:
           device: cuda:0
           init: xavier
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L465 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L438 in forward,
       code: attn_output = self.o_proj(attn_output)'
     marks:
       - bf16operation
       - constant
-  - name: torch.getitem.11
+  - name: torch.getitem.9
     op: torch.getitem
     inputs:
       - tensor:
@@ -2477,8 +2417,8 @@ cases:
           device: cuda:0
           init: rand
       - py: (slice(None, None, None), slice(-1, None, None), slice(None, None, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1325 in forward,
-      code: logits = self.lm_head(hidden_states[:, slice_indices, :])'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/modeling_utils.py#L5118 in slice_logits_to_keep, code: return
+      hidden_states[:, logits_to_keep, :]'
     marks:
       - bf16operation
       - constant
@@ -2500,8 +2440,8 @@ cases:
           device: cuda:0
           init: xavier
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1325 in forward,
-      code: logits = self.lm_head(hidden_states[:, slice_indices, :])'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1435 in forward,
+      code: logits = self.lm_head(hidden_states)'
     marks:
       - bf16operation
       - constant
@@ -2516,7 +2456,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 30.0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1327 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1437 in forward,
       code: logits = logits / final_logit_softcapping'
     marks:
       - bf16operation
@@ -2531,10 +2471,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1328 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1438 in forward,
       code: logits = torch.tanh(logits)'
     marks: bf16operation
-  - name: torch.mul.19
+  - name: torch.mul.21
     op: torch.mul
     inputs:
       - tensor:
@@ -2545,7 +2485,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 30.0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1329 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1439 in forward,
       code: logits = logits * final_logit_softcapping'
     marks:
       - bf16operation
@@ -2563,11 +2503,11 @@ cases:
           init_args:
             high: 1000
       - value: 258880
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L965 in get_placeholder_mask,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1012 in get_placeholder_mask,
       code: special_image_mask = input_ids == self.config.image_token_id'
     marks: constant
-  - name: torch.or_.2
-    op: torch.or_
+  - name: torch.bitwise_or.2
+    op: torch.bitwise_or
     inputs:
       - tensor:
           shape: [1, 1]
@@ -2581,7 +2521,7 @@ cases:
           storage_offset: 0
           dtype: torch.bool
           device: cuda:0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1024 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1081 in forward,
       code: multimodal_mask = image_mask | video_mask | audio_mask'
   - name: torch.clone.2
     op: torch.clone
@@ -2595,7 +2535,7 @@ cases:
           init: randint
           init_args:
             high: 1000
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1029 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1086 in forward,
       code: llm_input_ids = input_ids.clone()'
   - name: torch.where.2
     op: torch.where
@@ -2616,7 +2556,7 @@ cases:
           init: randint
           init_args:
             high: 1000
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1030 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1087 in forward,
       code: llm_input_ids = torch.where(multimodal_mask, self.config.text_config.pad_token_id, llm_input_ids)'
     marks: constant
   - name: torch.nn.functional.embedding.2
@@ -2643,12 +2583,12 @@ cases:
       - value: 2.0
       - value: false
       - value: false
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L550 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L523 in forward,
       code: return super().forward(input_ids) * self.embed_scale.to(self.weight.dtype)'
     marks:
       - bf16operation
       - constant
-  - name: torch.mul.20
+  - name: torch.mul.22
     op: torch.mul
     inputs:
       - tensor:
@@ -2665,10 +2605,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L550 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L523 in forward,
       code: return super().forward(input_ids) * self.embed_scale.to(self.weight.dtype)'
     marks: bf16operation
-  - name: torch.getitem.12
+  - name: torch.getitem.10
     op: torch.getitem
     inputs:
       - tensor:
@@ -2680,9 +2620,9 @@ cases:
           init: randint
           init_args:
             high: 1000
-      - py: (slice(None, None, None), None, slice(None, None, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L265 in forward,
-      code: position_ids_expanded = position_ids[:, None, :].float()'
+      - value: (Ellipsis, None)
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L247 in forward,
+      code: freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)'
     marks: constant
   - name: torch.float.10
     op: torch.float
@@ -2696,62 +2636,45 @@ cases:
           init: randint
           init_args:
             high: 1000
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L265 in forward,
-      code: position_ids_expanded = position_ids[:, None, :].float()'
-  - name: torch.matmul.3
-    op: torch.matmul
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L247 in forward,
+      code: freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)'
+  - name: torch.mul.23
+    op: torch.mul
     inputs:
-      - tensor:
-          shape: [1, 256, 1]
-          stride: [256, 1, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: xavier
       - tensor:
           shape: [1, 1, 1]
           stride: [1, 1, 1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
-          init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L270 in forward,
-      code: freqs = (inv_freq_expanded @ position_ids_expanded).transpose(1, 2)'
-    marks: fp32operation
-  - name: torch.transpose.9
-    op: torch.transpose
-    inputs:
+          init: rand
       - tensor:
-          shape: [1, 256, 1]
-          stride: [256, 1, 1]
+          shape: [128]
+          stride: [1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
-      - value: 1
-      - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L270 in forward,
-      code: freqs = (inv_freq_expanded @ position_ids_expanded).transpose(1, 2)'
-    marks:
-      - fp32operation
-      - constant
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L247 in forward,
+      code: freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)'
+    marks: fp32operation
   - name: torch.cat.7
     op: torch.cat
     inputs:
       - tensor_list:
-          - shape: [1, 1, 256]
-            stride: [256, 1, 1]
+          - shape: [1, 1, 128]
+            stride: [128, 128, 1]
             storage_offset: 0
             dtype: torch.float32
             device: cuda:0
             init: rand
-          - shape: [1, 1, 256]
-            stride: [256, 1, 1]
+          - shape: [1, 1, 128]
+            stride: [128, 128, 1]
             storage_offset: 0
             dtype: torch.float32
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L271 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L248 in forward,
       code: emb = torch.cat((freqs, freqs), dim=-1)'
     marks:
       - fp32operation
@@ -2762,27 +2685,27 @@ cases:
     op: torch.cos
     inputs:
       - tensor:
-          shape: [1, 1, 512]
-          stride: [512, 512, 1]
+          shape: [1, 1, 256]
+          stride: [256, 256, 1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L272 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L249 in forward,
       code: cos = emb.cos() * attention_scaling'
     marks: fp32operation
-  - name: torch.mul.21
+  - name: torch.mul.24
     op: torch.mul
     inputs:
       - tensor:
-          shape: [1, 1, 512]
-          stride: [512, 512, 1]
+          shape: [1, 1, 256]
+          stride: [256, 256, 1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
       - value: 1.0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L272 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L249 in forward,
       code: cos = emb.cos() * attention_scaling'
     marks:
       - fp32operation
@@ -2791,84 +2714,67 @@ cases:
     op: torch.sin
     inputs:
       - tensor:
-          shape: [1, 1, 512]
-          stride: [512, 512, 1]
+          shape: [1, 1, 256]
+          stride: [256, 256, 1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L273 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L250 in forward,
       code: sin = emb.sin() * attention_scaling'
     marks: fp32operation
   - name: torch.to.7
     op: torch.to
     inputs:
       - tensor:
-          shape: [1, 1, 512]
-          stride: [512, 512, 1]
+          shape: [1, 1, 256]
+          stride: [256, 256, 1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L275 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L252 in forward,
       code: return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)'
     marks: fp32operation
     kwmap:
       dtype: torch.bfloat16
-  - name: torch.matmul.4
-    op: torch.matmul
+  - name: torch.mul.25
+    op: torch.mul
     inputs:
-      - tensor:
-          shape: [1, 128, 1]
-          stride: [128, 1, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: xavier
       - tensor:
           shape: [1, 1, 1]
           stride: [1, 1, 1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
-          init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L270 in forward,
-      code: freqs = (inv_freq_expanded @ position_ids_expanded).transpose(1, 2)'
-    marks: fp32operation
-  - name: torch.transpose.10
-    op: torch.transpose
-    inputs:
+          init: rand
       - tensor:
-          shape: [1, 128, 1]
-          stride: [128, 1, 1]
+          shape: [256]
+          stride: [1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
-      - value: 1
-      - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L270 in forward,
-      code: freqs = (inv_freq_expanded @ position_ids_expanded).transpose(1, 2)'
-    marks:
-      - fp32operation
-      - constant
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L247 in forward,
+      code: freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)'
+    marks: fp32operation
   - name: torch.cat.8
     op: torch.cat
     inputs:
       - tensor_list:
-          - shape: [1, 1, 128]
-            stride: [128, 1, 1]
+          - shape: [1, 1, 256]
+            stride: [256, 256, 1]
             storage_offset: 0
             dtype: torch.float32
             device: cuda:0
             init: rand
-          - shape: [1, 1, 128]
-            stride: [128, 1, 1]
+          - shape: [1, 1, 256]
+            stride: [256, 256, 1]
             storage_offset: 0
             dtype: torch.float32
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L271 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L248 in forward,
       code: emb = torch.cat((freqs, freqs), dim=-1)'
     marks:
       - fp32operation
@@ -2879,27 +2785,27 @@ cases:
     op: torch.cos
     inputs:
       - tensor:
-          shape: [1, 1, 256]
-          stride: [256, 256, 1]
+          shape: [1, 1, 512]
+          stride: [512, 512, 1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L272 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L249 in forward,
       code: cos = emb.cos() * attention_scaling'
     marks: fp32operation
-  - name: torch.mul.22
+  - name: torch.mul.26
     op: torch.mul
     inputs:
       - tensor:
-          shape: [1, 1, 256]
-          stride: [256, 256, 1]
+          shape: [1, 1, 512]
+          stride: [512, 512, 1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
       - value: 1.0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L272 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L249 in forward,
       code: cos = emb.cos() * attention_scaling'
     marks:
       - fp32operation
@@ -2908,26 +2814,26 @@ cases:
     op: torch.sin
     inputs:
       - tensor:
-          shape: [1, 1, 256]
-          stride: [256, 256, 1]
+          shape: [1, 1, 512]
+          stride: [512, 512, 1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L273 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L250 in forward,
       code: sin = emb.sin() * attention_scaling'
     marks: fp32operation
   - name: torch.to.8
     op: torch.to
     inputs:
       - tensor:
-          shape: [1, 1, 256]
-          stride: [256, 256, 1]
+          shape: [1, 1, 512]
+          stride: [512, 512, 1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L275 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L252 in forward,
       code: return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)'
     marks: fp32operation
     kwmap:
@@ -2942,7 +2848,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L190 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L177 in forward,
       code: normed_output = self._norm(hidden_states.float())'
     marks: bf16operation
   - name: torch.pow.10
@@ -2956,7 +2862,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -2972,7 +2878,7 @@ cases:
           device: cuda:0
           init: rand
       - value: -1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -2990,7 +2896,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1.0e-06
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -3006,12 +2912,12 @@ cases:
           device: cuda:0
           init: rand
       - value: -0.5
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L187 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L174 in _norm,
       code: return hidden_states * torch.pow(mean_squared, -0.5)'
     marks:
       - fp32operation
       - constant
-  - name: torch.mul.23
+  - name: torch.mul.27
     op: torch.mul
     inputs:
       - tensor:
@@ -3028,10 +2934,10 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L187 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L174 in _norm,
       code: return hidden_states * torch.pow(mean_squared, -0.5)'
     marks: fp32operation
-  - name: torch.mul.24
+  - name: torch.mul.28
     op: torch.mul
     inputs:
       - tensor:
@@ -3048,7 +2954,7 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L192 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L179 in forward,
       code: normed_output = normed_output * self.weight.float()'
     marks: fp32operation
   - name: torch.type_as.6
@@ -3068,7 +2974,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L193 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L180 in forward,
       code: return normed_output.type_as(hidden_states)'
     marks:
       - fp32operation
@@ -3091,7 +2997,7 @@ cases:
           device: cuda:0
           init: xavier
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L419 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L393 in forward,
       code: query_states = self.q_proj(hidden_states).view(hidden_shape)'
     marks:
       - bf16operation
@@ -3107,7 +3013,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 1, -1, 256)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L419 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L393 in forward,
       code: query_states = self.q_proj(hidden_states).view(hidden_shape)'
     marks:
       - bf16operation
@@ -3122,7 +3028,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L190 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L177 in forward,
       code: normed_output = self._norm(hidden_states.float())'
     marks: bf16operation
   - name: torch.pow.12
@@ -3136,7 +3042,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -3152,7 +3058,7 @@ cases:
           device: cuda:0
           init: rand
       - value: -1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -3170,7 +3076,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1.0e-06
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -3186,12 +3092,12 @@ cases:
           device: cuda:0
           init: rand
       - value: -0.5
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L187 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L174 in _norm,
       code: return hidden_states * torch.pow(mean_squared, -0.5)'
     marks:
       - fp32operation
       - constant
-  - name: torch.mul.25
+  - name: torch.mul.29
     op: torch.mul
     inputs:
       - tensor:
@@ -3208,10 +3114,10 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L187 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L174 in _norm,
       code: return hidden_states * torch.pow(mean_squared, -0.5)'
     marks: fp32operation
-  - name: torch.mul.26
+  - name: torch.mul.30
     op: torch.mul
     inputs:
       - tensor:
@@ -3228,7 +3134,7 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L192 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L179 in forward,
       code: normed_output = normed_output * self.weight.float()'
     marks: fp32operation
   - name: torch.type_as.7
@@ -3248,7 +3154,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L193 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L180 in forward,
       code: return normed_output.type_as(hidden_states)'
     marks:
       - fp32operation
@@ -3264,12 +3170,12 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L302 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L279 in apply_rotary_pos_emb,
       code: cos = cos.unsqueeze(unsqueeze_dim)'
     marks:
       - bf16operation
       - constant
-  - name: torch.mul.27
+  - name: torch.mul.31
     op: torch.mul
     inputs:
       - tensor:
@@ -3286,10 +3192,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L304 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L281 in apply_rotary_pos_emb,
       code: return (x * cos) + (rotate_half(x) * sin)'
     marks: bf16operation
-  - name: torch.getitem.13
+  - name: torch.getitem.11
     op: torch.getitem
     inputs:
       - tensor:
@@ -3300,7 +3206,7 @@ cases:
           device: cuda:0
           init: rand
       - py: (Ellipsis, slice(None, 128, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L280 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L257 in rotate_half,
       code: x1 = x[..., : x.shape[-1] // 2]'
     marks:
       - bf16operation
@@ -3315,7 +3221,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L282 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L259 in rotate_half,
       code: return torch.cat((-x2, x1), dim=-1)'
     marks: bf16operation
   - name: torch.cat.9
@@ -3334,7 +3240,7 @@ cases:
             dtype: torch.bfloat16
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L282 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L259 in rotate_half,
       code: return torch.cat((-x2, x1), dim=-1)'
     marks:
       - bf16operation
@@ -3358,10 +3264,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L304 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L281 in apply_rotary_pos_emb,
       code: return (x * cos) + (rotate_half(x) * sin)'
     marks: bf16operation
-  - name: torch.transpose.11
+  - name: torch.transpose.7
     op: torch.transpose
     inputs:
       - tensor:
@@ -3373,7 +3279,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L422 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L396 in forward,
       code: query_states = query_states.transpose(1, 2)'
     marks:
       - bf16operation
@@ -3396,7 +3302,7 @@ cases:
           device: cuda:0
           init: xavier
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L433 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L405 in forward,
       code: key_states = self.k_proj(hidden_states).view(hidden_shape)'
     marks:
       - bf16operation
@@ -3412,7 +3318,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 1, -1, 256)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L433 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L405 in forward,
       code: key_states = self.k_proj(hidden_states).view(hidden_shape)'
     marks:
       - bf16operation
@@ -3427,7 +3333,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L190 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L177 in forward,
       code: normed_output = self._norm(hidden_states.float())'
     marks: bf16operation
   - name: torch.pow.14
@@ -3441,7 +3347,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -3457,7 +3363,7 @@ cases:
           device: cuda:0
           init: rand
       - value: -1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -3475,7 +3381,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1.0e-06
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -3491,12 +3397,12 @@ cases:
           device: cuda:0
           init: rand
       - value: -0.5
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L187 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L174 in _norm,
       code: return hidden_states * torch.pow(mean_squared, -0.5)'
     marks:
       - fp32operation
       - constant
-  - name: torch.mul.28
+  - name: torch.mul.32
     op: torch.mul
     inputs:
       - tensor:
@@ -3513,10 +3419,10 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L187 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L174 in _norm,
       code: return hidden_states * torch.pow(mean_squared, -0.5)'
     marks: fp32operation
-  - name: torch.mul.29
+  - name: torch.mul.33
     op: torch.mul
     inputs:
       - tensor:
@@ -3533,7 +3439,7 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L192 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L179 in forward,
       code: normed_output = normed_output * self.weight.float()'
     marks: fp32operation
   - name: torch.type_as.8
@@ -3553,12 +3459,12 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L193 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L180 in forward,
       code: return normed_output.type_as(hidden_states)'
     marks:
       - fp32operation
       - bf16operation
-  - name: torch.mul.30
+  - name: torch.mul.34
     op: torch.mul
     inputs:
       - tensor:
@@ -3575,10 +3481,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L304 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L281 in apply_rotary_pos_emb,
       code: return (x * cos) + (rotate_half(x) * sin)'
     marks: bf16operation
-  - name: torch.getitem.14
+  - name: torch.getitem.12
     op: torch.getitem
     inputs:
       - tensor:
@@ -3589,7 +3495,7 @@ cases:
           device: cuda:0
           init: rand
       - py: (Ellipsis, slice(None, 128, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L280 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L257 in rotate_half,
       code: x1 = x[..., : x.shape[-1] // 2]'
     marks:
       - bf16operation
@@ -3604,7 +3510,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L282 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L259 in rotate_half,
       code: return torch.cat((-x2, x1), dim=-1)'
     marks: bf16operation
   - name: torch.cat.10
@@ -3623,7 +3529,7 @@ cases:
             dtype: torch.bfloat16
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L282 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L259 in rotate_half,
       code: return torch.cat((-x2, x1), dim=-1)'
     marks:
       - bf16operation
@@ -3647,10 +3553,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L304 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L281 in apply_rotary_pos_emb,
       code: return (x * cos) + (rotate_half(x) * sin)'
     marks: bf16operation
-  - name: torch.transpose.12
+  - name: torch.transpose.8
     op: torch.transpose
     inputs:
       - tensor:
@@ -3662,7 +3568,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L438 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L410 in forward,
       code: key_states = key_states.transpose(1, 2)'
     marks:
       - bf16operation
@@ -3688,7 +3594,7 @@ cases:
           init: randint
           init_args:
             high: 1000
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L583 in update, code: cache_position = torch.arange(kv_length,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L589 in update, code: cache_position = torch.arange(kv_length,
       device=self.device) + self.cumulative_length'
   - name: torch.index_copy_.3
     op: torch.index_copy_
@@ -3707,9 +3613,10 @@ cases:
           storage_offset: 0
           dtype: torch.int64
           device: cuda:0
-          init: randint
+          init: randperm
           init_args:
             high: 1024
+            numel: 1
       - tensor:
           shape: [1, 8, 1, 256]
           stride: [2048, 256, 2048, 1]
@@ -3717,7 +3624,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L585 in update, code: self.keys.index_copy_(2,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L591 in update, code: self.keys.index_copy_(2,
       cache_position, key_states)'
     marks:
       - bf16operation
@@ -3746,14 +3653,30 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L154 in sdpa_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L193 in sdpa_attention_forward,
       code: attn_output = torch.nn.functional.scaled_dot_product_attention('
     marks: bf16operation
     kwmap:
       dropout_p: 0.0
       scale: 1.0
       is_causal: false
-  - name: torch.transpose.13
+  - name: torch.reshape.7
+    op: torch.reshape
+    inputs:
+      - tensor:
+          shape: [1, 16, 1, 256]
+          stride: [4096, 256, 256, 1]
+          storage_offset: 0
+          dtype: torch.bfloat16
+          device: cuda:0
+          init: rand
+      - value: (1, -1, 1, 256)
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L205 in sdpa_attention_forward,
+      code: attn_output = attn_output.reshape(attn_output.shape[0], -1, q_length, value.shape[-1])'
+    marks:
+      - bf16operation
+      - constant
+  - name: torch.transpose.9
     op: torch.transpose
     inputs:
       - tensor:
@@ -3765,7 +3688,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L206 in sdpa_attention_forward,
       code: attn_output = attn_output.transpose(1, 2).contiguous()'
     marks:
       - bf16operation
@@ -3780,10 +3703,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L206 in sdpa_attention_forward,
       code: attn_output = attn_output.transpose(1, 2).contiguous()'
     marks: bf16operation
-  - name: torch.reshape.5
+  - name: torch.reshape.8
     op: torch.reshape
     inputs:
       - tensor:
@@ -3794,7 +3717,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 1, -1)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L464 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L437 in forward,
       code: attn_output = attn_output.reshape(*input_shape, -1).contiguous()'
     marks:
       - bf16operation
@@ -3809,7 +3732,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L464 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L437 in forward,
       code: attn_output = attn_output.reshape(*input_shape, -1).contiguous()'
     marks: bf16operation
   - name: torch.nn.functional.linear.12
@@ -3830,7 +3753,7 @@ cases:
           device: cuda:0
           init: xavier
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L465 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L438 in forward,
       code: attn_output = self.o_proj(attn_output)'
     marks:
       - bf16operation
@@ -3852,7 +3775,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L526 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L499 in forward,
       code: hidden_states = residual + hidden_states'
     marks: bf16operation
   - name: torch.nn.functional.linear.13
@@ -3873,7 +3796,7 @@ cases:
           device: cuda:0
           init: xavier
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L484 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L457 in forward,
       code: down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))'
     marks:
       - bf16operation
@@ -3888,11 +3811,11 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/activations.py#L51 in forward, code: return self.act(input)'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/activations.py#L51 in forward, code: return self.act(input)'
     marks: bf16operation
     kwmap:
       approximate: tanh
-  - name: torch.mul.31
+  - name: torch.mul.35
     op: torch.mul
     inputs:
       - tensor:
@@ -3909,7 +3832,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L484 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L457 in forward,
       code: down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))'
     marks: bf16operation
   - name: torch.nn.functional.linear.14
@@ -3930,7 +3853,7 @@ cases:
           device: cuda:0
           init: xavier
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L484 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L457 in forward,
       code: down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))'
     marks:
       - bf16operation
@@ -3952,7 +3875,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L535 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L508 in forward,
       code: hidden_states *= self.layer_scalar'
     marks: bf16operation
   - name: torch.nn.functional.linear.15
@@ -3973,7 +3896,7 @@ cases:
           device: cuda:0
           init: xavier
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L419 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L393 in forward,
       code: query_states = self.q_proj(hidden_states).view(hidden_shape)'
     marks:
       - bf16operation
@@ -3989,7 +3912,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 1, -1, 512)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L419 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L393 in forward,
       code: query_states = self.q_proj(hidden_states).view(hidden_shape)'
     marks:
       - bf16operation
@@ -4004,7 +3927,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L190 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L177 in forward,
       code: normed_output = self._norm(hidden_states.float())'
     marks: bf16operation
   - name: torch.pow.16
@@ -4018,7 +3941,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -4034,14 +3957,14 @@ cases:
           device: cuda:0
           init: rand
       - value: -1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
       - constant
     kwmap:
       keepdim: true
-  - name: torch.mul.32
+  - name: torch.mul.36
     op: torch.mul
     inputs:
       - tensor:
@@ -4058,10 +3981,10 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L187 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L174 in _norm,
       code: return hidden_states * torch.pow(mean_squared, -0.5)'
     marks: fp32operation
-  - name: torch.mul.33
+  - name: torch.mul.37
     op: torch.mul
     inputs:
       - tensor:
@@ -4078,7 +4001,7 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L192 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L179 in forward,
       code: normed_output = normed_output * self.weight.float()'
     marks: fp32operation
   - name: torch.type_as.9
@@ -4098,7 +4021,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L193 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L180 in forward,
       code: return normed_output.type_as(hidden_states)'
     marks:
       - fp32operation
@@ -4114,12 +4037,12 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L302 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L279 in apply_rotary_pos_emb,
       code: cos = cos.unsqueeze(unsqueeze_dim)'
     marks:
       - bf16operation
       - constant
-  - name: torch.mul.34
+  - name: torch.mul.38
     op: torch.mul
     inputs:
       - tensor:
@@ -4136,10 +4059,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L304 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L281 in apply_rotary_pos_emb,
       code: return (x * cos) + (rotate_half(x) * sin)'
     marks: bf16operation
-  - name: torch.getitem.15
+  - name: torch.getitem.13
     op: torch.getitem
     inputs:
       - tensor:
@@ -4150,7 +4073,7 @@ cases:
           device: cuda:0
           init: rand
       - py: (Ellipsis, slice(None, 256, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L280 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L257 in rotate_half,
       code: x1 = x[..., : x.shape[-1] // 2]'
     marks:
       - bf16operation
@@ -4165,7 +4088,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L282 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L259 in rotate_half,
       code: return torch.cat((-x2, x1), dim=-1)'
     marks: bf16operation
   - name: torch.cat.11
@@ -4184,7 +4107,7 @@ cases:
             dtype: torch.bfloat16
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L282 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L259 in rotate_half,
       code: return torch.cat((-x2, x1), dim=-1)'
     marks:
       - bf16operation
@@ -4208,10 +4131,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L304 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L281 in apply_rotary_pos_emb,
       code: return (x * cos) + (rotate_half(x) * sin)'
     marks: bf16operation
-  - name: torch.transpose.14
+  - name: torch.transpose.10
     op: torch.transpose
     inputs:
       - tensor:
@@ -4223,7 +4146,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L422 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L396 in forward,
       code: query_states = query_states.transpose(1, 2)'
     marks:
       - bf16operation
@@ -4246,7 +4169,7 @@ cases:
           device: cuda:0
           init: xavier
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L433 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L405 in forward,
       code: key_states = self.k_proj(hidden_states).view(hidden_shape)'
     marks:
       - bf16operation
@@ -4262,7 +4185,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 1, -1, 512)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L433 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L405 in forward,
       code: key_states = self.k_proj(hidden_states).view(hidden_shape)'
     marks:
       - bf16operation
@@ -4277,7 +4200,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L190 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L177 in forward,
       code: normed_output = self._norm(hidden_states.float())'
     marks: bf16operation
   - name: torch.pow.17
@@ -4291,7 +4214,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -4307,7 +4230,7 @@ cases:
           device: cuda:0
           init: rand
       - value: -1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -4325,7 +4248,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1.0e-06
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L185 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L172 in _norm,
       code: mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.eps'
     marks:
       - fp32operation
@@ -4341,12 +4264,12 @@ cases:
           device: cuda:0
           init: rand
       - value: -0.5
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L187 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L174 in _norm,
       code: return hidden_states * torch.pow(mean_squared, -0.5)'
     marks:
       - fp32operation
       - constant
-  - name: torch.mul.35
+  - name: torch.mul.39
     op: torch.mul
     inputs:
       - tensor:
@@ -4363,10 +4286,10 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L187 in _norm,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L174 in _norm,
       code: return hidden_states * torch.pow(mean_squared, -0.5)'
     marks: fp32operation
-  - name: torch.mul.36
+  - name: torch.mul.40
     op: torch.mul
     inputs:
       - tensor:
@@ -4383,7 +4306,7 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L192 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L179 in forward,
       code: normed_output = normed_output * self.weight.float()'
     marks: fp32operation
   - name: torch.type_as.10
@@ -4403,12 +4326,12 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L193 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L180 in forward,
       code: return normed_output.type_as(hidden_states)'
     marks:
       - fp32operation
       - bf16operation
-  - name: torch.mul.37
+  - name: torch.mul.41
     op: torch.mul
     inputs:
       - tensor:
@@ -4425,10 +4348,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L304 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L281 in apply_rotary_pos_emb,
       code: return (x * cos) + (rotate_half(x) * sin)'
     marks: bf16operation
-  - name: torch.getitem.16
+  - name: torch.getitem.14
     op: torch.getitem
     inputs:
       - tensor:
@@ -4439,7 +4362,7 @@ cases:
           device: cuda:0
           init: rand
       - py: (Ellipsis, slice(None, 256, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L280 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L257 in rotate_half,
       code: x1 = x[..., : x.shape[-1] // 2]'
     marks:
       - bf16operation
@@ -4454,7 +4377,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L282 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L259 in rotate_half,
       code: return torch.cat((-x2, x1), dim=-1)'
     marks: bf16operation
   - name: torch.cat.12
@@ -4473,7 +4396,7 @@ cases:
             dtype: torch.bfloat16
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L282 in rotate_half,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L259 in rotate_half,
       code: return torch.cat((-x2, x1), dim=-1)'
     marks:
       - bf16operation
@@ -4497,10 +4420,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L304 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L281 in apply_rotary_pos_emb,
       code: return (x * cos) + (rotate_half(x) * sin)'
     marks: bf16operation
-  - name: torch.transpose.15
+  - name: torch.transpose.11
     op: torch.transpose
     inputs:
       - tensor:
@@ -4512,7 +4435,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L438 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L410 in forward,
       code: key_states = key_states.transpose(1, 2)'
     marks:
       - bf16operation
@@ -4534,9 +4457,10 @@ cases:
           storage_offset: 0
           dtype: torch.int64
           device: cuda:0
-          init: randint
+          init: randperm
           init_args:
             high: 2048
+            numel: 1
       - tensor:
           shape: [1, 1, 1, 512]
           stride: [512, 512, 512, 1]
@@ -4544,7 +4468,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L480 in update, code: self.keys.index_copy_(2,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L486 in update, code: self.keys.index_copy_(2,
       cache_position, key_states)'
     marks:
       - bf16operation
@@ -4573,14 +4497,30 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L154 in sdpa_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L193 in sdpa_attention_forward,
       code: attn_output = torch.nn.functional.scaled_dot_product_attention('
     marks: bf16operation
     kwmap:
       dropout_p: 0.0
       scale: 1.0
       is_causal: false
-  - name: torch.transpose.16
+  - name: torch.reshape.9
+    op: torch.reshape
+    inputs:
+      - tensor:
+          shape: [1, 16, 1, 512]
+          stride: [8192, 512, 512, 1]
+          storage_offset: 0
+          dtype: torch.bfloat16
+          device: cuda:0
+          init: rand
+      - value: (1, -1, 1, 512)
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L205 in sdpa_attention_forward,
+      code: attn_output = attn_output.reshape(attn_output.shape[0], -1, q_length, value.shape[-1])'
+    marks:
+      - bf16operation
+      - constant
+  - name: torch.transpose.12
     op: torch.transpose
     inputs:
       - tensor:
@@ -4592,7 +4532,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L206 in sdpa_attention_forward,
       code: attn_output = attn_output.transpose(1, 2).contiguous()'
     marks:
       - bf16operation
@@ -4607,10 +4547,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L206 in sdpa_attention_forward,
       code: attn_output = attn_output.transpose(1, 2).contiguous()'
     marks: bf16operation
-  - name: torch.reshape.6
+  - name: torch.reshape.10
     op: torch.reshape
     inputs:
       - tensor:
@@ -4621,7 +4561,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 1, -1)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L464 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L437 in forward,
       code: attn_output = attn_output.reshape(*input_shape, -1).contiguous()'
     marks:
       - bf16operation
@@ -4636,7 +4576,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L464 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L437 in forward,
       code: attn_output = attn_output.reshape(*input_shape, -1).contiguous()'
     marks: bf16operation
   - name: torch.nn.functional.linear.17
@@ -4657,12 +4597,12 @@ cases:
           device: cuda:0
           init: xavier
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L465 in forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L438 in forward,
       code: attn_output = self.o_proj(attn_output)'
     marks:
       - bf16operation
       - constant
-  - name: torch.getitem.17
+  - name: torch.getitem.15
     op: torch.getitem
     inputs:
       - tensor:
@@ -4673,8 +4613,8 @@ cases:
           device: cuda:0
           init: rand
       - py: (slice(None, None, None), slice(-1, None, None), slice(None, None, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1325 in forward,
-      code: logits = self.lm_head(hidden_states[:, slice_indices, :])'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/modeling_utils.py#L5118 in slice_logits_to_keep, code: return
+      hidden_states[:, logits_to_keep, :]'
     marks:
       - bf16operation
       - constant
@@ -4696,8 +4636,8 @@ cases:
           device: cuda:0
           init: xavier
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1325 in forward,
-      code: logits = self.lm_head(hidden_states[:, slice_indices, :])'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/gemma4_unified/modeling_gemma4_unified.py#L1435 in forward,
+      code: logits = self.lm_head(hidden_states)'
     marks:
       - bf16operation
       - constant
