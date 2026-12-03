@@ -2541,12 +2541,7 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
         # Depthwise conv2d (#3510): size-based label matching. Forward conv2d is
         # handled by the CONV2D_FWD_OP branch above; matmul/elementwise stay
         # positional (falls through to the None-guard below).
-        if (
-            symbol_mapping is None
-            and is_conv2d
-            and op_spec.op_info
-            and "conv_params" in op_spec.op_info
-        ):
+        if is_conv2d and op_spec.op_info and "conv_params" in op_spec.op_info:
             symbol_mapping = _build_conv2d_symbol_mapping(op_spec, dim_labels)
     # Forward conv (structural recovery) and depthwise (above) may already have
     # set symbol_mapping; everything else gets a positional mapping.
