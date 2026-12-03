@@ -50,16 +50,11 @@ DEVICE = torch.device("spyre")
 DECLARATION = {0: {"min": 8, "max": 128, "granularity": 8}}
 COLS = 64
 SIZES = [128, 64, 32, 128]  # the last repeats a size: a cache hit, not a new trace
-MARKS = ("_dynamo_dynamic_indices", "_dynamo_dynamic_range")
 
 
 def _declared(rows):
     cpu = torch.rand(rows, COLS, dtype=torch.float16)
     return cpu, cpu.to(DEVICE, dynamic=DECLARATION)
-
-
-def _is_marked(t):
-    return any(getattr(t, name, None) for name in MARKS)
 
 
 class TestCloneDeclaredDynamic(TestCase):
@@ -107,7 +102,7 @@ class TestCloneDeclaredDynamic(TestCase):
         _, x = _declared(128)
         y = x.clone()
         self.assertIn(0, x._dynamo_dynamic_indices)
-        self.assertFalse(_is_marked(y))
+        self.assertFalse(_has_dynamo_marks(y))
 
 
 class TestOtherEagerOpsOnDeclaredTensor(TestCase):
@@ -230,13 +225,16 @@ class TestFp8OpsOnDeclaredTensor(TestCase):
                 cpu, x = self._declared(rows)
                 scale = torch.ops.spyre.quantscalepertokenfp8(x)
                 self.assertIn(0, x._dynamo_dynamic_indices)
-                self.assertFalse(_is_marked(scale))
+                self.assertFalse(_has_dynamo_marks(scale))
                 expected = (
-                    cpu.abs().amax(dim=-1, keepdim=True) / FP8_E4M3FN_MAX
+                    cpu.float().abs().amax(dim=-1, keepdim=True) / FP8_E4M3FN_MAX
                 ).clamp(min=QUANTSCALEPERTOKENFP8_CLIP_MIN)
-                # The device FP16-encodes mulConst = 1 / 448: up to one ULP
-                # (as in test_quantscalepertokenfp8_eager_mode).
-                torch.testing.assert_close(scale.cpu(), expected, atol=1e-3, rtol=0)
+                # Each per-token scale is amax / 448, about 0.005 to 0.01, so a
+                # fixed atol would be loose; compare relatively. The device
+                # rounds three times in DLFloat16, about 0.3% error in all.
+                torch.testing.assert_close(
+                    scale.cpu().float(), expected, atol=0, rtol=2**-8
+                )
 
     def test_quantize_dequantize_roundtrip_matches_cpu(self) -> None:
         # Read back through dequantize on the device: an fp8 result has no
@@ -249,7 +247,7 @@ class TestFp8OpsOnDeclaredTensor(TestCase):
                 cpu, x = self._declared(rows)
                 q = torch.ops.spyre.quantize_fp8_with_scale(x, scale)
                 self.assertIn(0, x._dynamo_dynamic_indices)
-                self.assertFalse(_is_marked(q))
+                self.assertFalse(_has_dynamo_marks(q))
                 torch._dynamo.mark_dynamic(q, 0, min=16, max=64)
                 out = torch.ops.spyre.dequantize_fp8_with_scale(q, scale)
                 self.assertIn(0, q._dynamo_dynamic_indices)
@@ -272,7 +270,7 @@ class TestFp8OpsOnDeclaredTensor(TestCase):
                 self.assertEqual(q.dtype, torch.float8_e4m3fn)
                 self.assertEqual(tuple(q.shape), (rows, self.COLS))
                 self.assertIn(0, w._dynamo_dynamic_indices)
-                self.assertFalse(_is_marked(q))
+                self.assertFalse(_has_dynamo_marks(q))
 
 
 class TestUserCompileStaysStrict(TestCase):
