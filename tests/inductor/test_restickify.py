@@ -2715,7 +2715,7 @@ def test_unsqueeze_expand_broadcast_dense_pointwise():
     """a.unsqueeze(-1).expand(S, S) + b - unsqueeze+expand broadcast followed by pointwise."""
     a = torch.randn((S,), dtype=torch.float16)
     b = torch.randn((S, S), dtype=torch.float16)
-    # Same as above: the sparse restickify of `a` (S host elements) beats S * S.
+    # The sparse restickify of `a` (S host elements) is cheaper than S * S.
     _compare(lambda a, b: a.unsqueeze(-1).expand(S, S) + b, a, b, optimal_cost=S)
 
 

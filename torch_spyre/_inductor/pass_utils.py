@@ -3981,8 +3981,7 @@ def compute_restickify_needed(
         and sparse_target is None
         and in_stick_offset_free
         and not is_sparse_stl(in_stl)
-        # Matmul is excluded as a precaution: its edges target the input's own
-        # dep, so this case is not expected, and none was found to reach it.
+        # Matmul edges target the input's own dep, so they are excluded.
         and not _is_matmul_op(op)
     ):
         # Size-1 stick: the output stick is a variable that no device dim of the input

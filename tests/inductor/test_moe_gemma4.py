@@ -204,9 +204,8 @@ def _cases(
 
 
 # Failures shared by every scenario that runs the full grouped MoE path.
-# The routing flatten (repeat_interleave of an expanded [T, 1] tensor) now gets past
-# the stick-incompatibility error (#3193) and stops at the scheduler rank mismatch
-# of the expanded clone (stride 0).
+# The routing flatten (repeat_interleave of an expanded [T, 1] tensor) stops at the
+# scheduler rank mismatch of the expanded clone (stride 0).
 GROUPED_MOE_EAGER = _xfail(
     InductorError,
     "#5219: routing flatten of an expanded tensor raises expected sum of sizes "
@@ -286,9 +285,8 @@ FLOAT_IDS_AS_INDEX_EAGER = _xfail(
     "#5847: float32 topk ids cannot index per_expert_scale",
     "tensors used as indices must be long, int, byte or bool",
 )
-# With #5831 fixed, the compiled grouped_mm sort gets past split_multi_ops and
-# stops at the restickify of its gather (T=12). At T=1 the routing flatten now
-# compiles and the sort stops at the stable sort, as it does eager.
+# The compiled grouped_mm sort stops at the restickify of its gather (T=12) or, at
+# T=1, at the stable sort, as it does eager.
 SORT_RESTICKIFY = _xfail(
     InductorError,
     "#4327: restickify op_spec has 3 args",
