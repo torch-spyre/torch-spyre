@@ -184,8 +184,9 @@ def _backend_pass_timing_from_env() -> bool:
 
 
 # Debug aid: record each dbo-opt run, and through its --dbo-pass-trace-to each of
-# its passes, under <Inductor cache dir>/spyre-pass-timing/ (see "Timing the
-# backend's passes" in docs/source/user_guide/profiling/environment_variables.md).
+# its passes, under <Inductor cache dir>/spyre-pass-timing/, and add them to the
+# profiler traces this process exports (see "Timing the backend's passes" in
+# docs/source/user_guide/profiling/environment_variables.md).
 # It does not change the compiled code, so it is left out of the cache key.
 backend_pass_timing: bool = _backend_pass_timing_from_env()
 

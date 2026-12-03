@@ -43,6 +43,7 @@ from torch_spyre._inductor.kernel_provenance import (
     build_kernel_provenance_descriptor,
 )
 from torch_spyre._inductor.codegen.bundle import generate_bundle
+from torch_spyre.profiler import _dbo_opt_trace
 from torch_spyre.profiler._ffdc import CATEGORY_COMPILE_BACKEND, try_collect
 from .kernel_runner import (
     SpyreFrontendOnlyRunner,
@@ -289,13 +290,24 @@ def _backend_pass_timing() -> _PassTiming | None:
     Resolved in the parent and handed to the backend compile, like the other
     settings, so a pool worker neither reads config nor probes dbo-opt. The
     worker runs dbo-opt with the parent's PATH, so it is the binary probed here.
+    Also makes the profiler traces this process exports carry the runs (see
+    ``_dbo_opt_trace``).
     """
     if not _spyre_config.backend_pass_timing:
         return None
+    _dbo_opt_trace.install(_trace_records)
     return _PassTiming(
         root=os.path.join(cache_dir(), _PASS_TIMING_DIRNAME),
         trace=_dbo_opt_supports_pass_trace(shutil.which("dbo-opt")),
     )
+
+
+def _trace_records() -> tuple[str, str] | None:
+    """Where this process's dbo-opt runs are recorded, and under which rank: what
+    an exported profiler trace is given. None when the setting is off."""
+    if not _spyre_config.backend_pass_timing:
+        return None
+    return os.path.join(cache_dir(), _PASS_TIMING_DIRNAME), os.environ.get("RANK", "0")
 
 
 def _pass_timing_record_dir(

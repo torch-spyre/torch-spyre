@@ -254,10 +254,11 @@ figures.
 
 ### Timing the backend's passes
 
-`TORCH_SPYRE_TIMING` times `dbo-opt` as one region per kernel. To see what
-it spends that time on, set `SPYRE_BACKEND_PASS_TIMING=1` (`1`/`true`/`yes`
-or `0`/`false`/`no`; anything else is an error): each `dbo-opt` run is then
-recorded in
+`dbo-opt` compiles each kernel in Inductor's compile-pool workers, which the
+PyTorch profiler cannot see: a cold compile's trace shows the process waiting in
+`async_compile.wait`, not what the backend spent that time on. To see it, set
+`SPYRE_BACKEND_PASS_TIMING=1` (`1`/`true`/`yes` or `0`/`false`/`no`; anything
+else is an error): each `dbo-opt` run is then recorded in
 
 ```text
 <Inductor cache dir>/spyre-pass-timing/<kernel>/<bundle dir name>/
@@ -279,9 +280,14 @@ clock), its duration in microseconds, and the thread it ran on, including the
 threads the programs of a bundle are compiled on.
 
 Both are on the wall clock a profiler trace is on (`baseTimeNanoseconds`, plus
-each event's `ts` in microseconds), so although `dbo-opt` runs in a
-compile-pool worker that the profiler cannot see, its runs and passes can be
-laid on the trace's timeline.
+each event's `ts` in microseconds), so a trace exported with
+`torch.profiler`'s `export_chrome_trace` (which `tensorboard_trace_handler`
+also uses) gets them added as it is written: every run of this process's rank
+that overlaps the trace becomes a process `dbo-opt: <kernel> (rank N)`, after
+the trace's own, with a `dbo-opt run` row and one row per `dbo-opt` thread
+(`main`, then `worker 1`, `worker 2`, … for the programs compiled in
+parallel). A run that failed or timed out says so in its name. Adding them
+never fails the export; a malformed record is skipped with a warning.
 
 The option is in newer deeptools only. Whether the `dbo-opt` on `PATH` has it
 is checked once per process, from its `--help`; when it does not, a warning is

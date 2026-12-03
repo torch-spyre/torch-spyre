@@ -838,7 +838,8 @@ Environment Variables
        duration and exit status as ``dbo-opt.span.rank<RANK>.json`` and,
        through ``dbo-opt``'s ``--dbo-pass-trace-to`` (newer deeptools only),
        each pass execution with its start, duration and thread as
-       ``dbo-opt.passes.rank<RANK>.json``. Debug aid;
+       ``dbo-opt.passes.rank<RANK>.json``; a profiler trace exported with
+       ``export_chrome_trace`` gets the runs it overlaps. Debug aid;
        ``1``/``true``/``yes`` or ``0``/``false``/``no`` (default ``0``), and
        not part of the cache key
    * - ``ENABLE_LX_CONTEXT_SWITCHING``
