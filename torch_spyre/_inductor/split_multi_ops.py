@@ -429,7 +429,7 @@ def _propagate_dtypes(trace, fallback):
             buf_name = kwargs["_name"]
             dtype_map[vid] = V.graph.get_buffer(buf_name).get_layout().dtype
         elif op == "store":
-            pass
+            pass  # a store yields no value to type
         else:
             in_dtypes = [dtype_map[v] for v in inputs if v in dtype_map]
             dtype_map[vid] = _infer_output_dtype(in_dtypes, kwargs, fallback)
