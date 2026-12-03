@@ -309,9 +309,6 @@ TIED_TOPK_EAGER = _xfail(
     "#4639: eager tied topk selects experts outside the tied pool",
     r"eager spyre <-> cpu\[1\] mismatch",
 )
-HISTC = _xfail(
-    NotImplementedError, "#4071: aten::histc has no Spyre kernel", "aten::histc"
-)
 REPEAT_INTERLEAVE = _xfail(
     NotImplementedError,
     "#673: repeat_interleave.Tensor has no Spyre kernel",
@@ -1056,7 +1053,7 @@ def test_G4_GM_001_sort_dispatch(execution_mode, T):
 
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
-    _cases(eager=HISTC, compiled=HISTC),
+    _cases(),
 )
 def test_G4_GM_002_histc_cumsum_offsets(execution_mode, T):
     """Per-expert row counts with histc, then int32 cumulative offsets."""
