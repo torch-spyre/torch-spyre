@@ -120,7 +120,7 @@ spec:
 
 ## Purposes, validity and trust
 
-A request has a **purpose** (`pr`, `nightly`, `weekly`, `release`, `reference`, `qualification`, `investigate`). The
+A request has a **purpose** (`pr`, `nightly`, `weekly`, `release`, `reference`, `qualification`, `investigate`, `on-demand`). The
 ValidityPolicy says, per purpose, what a result must have to be `valid`: a current node qualification, a clean node,
 enough repeats, a low enough coefficient of variation, discarded warm-up, observed placement. A result that misses a
 gate is capped at a lower validity (`shared_env`, `unqualified_env`, `suspect`, `invalid`, `external`), never silently
