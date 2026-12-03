@@ -126,44 +126,60 @@ def _write_mid_stick(x, y):
     return y + z
 
 
-# The x and y shapes, and the refusal. In 2D the relayout moves the stick onto
-# dim 0, the declared dim, refused today as a symbolic stick dim. That guard is
-# on the route #5890 removes, after which the for_each_tile refusal covers 2D
-# too, so 2D accepts either. In 3D the stick moves onto dim 1, and the op is
-# refused for iterating over the declared dim outside a for_each_tile loop.
-_NO_LOOP = "outside any for_each_tile loop"
-MUTATED_INPUT_CASES = {
-    "2d": ((560, 256), (560, 64), f"symbolic stick dim|{_NO_LOOP}"),
-    "3d": ((140, 192, 256), (140, 192, 64), _NO_LOOP),
+# The x and y shapes. The mid-stick write relayouts x in both: in 2D the stick
+# moves onto dim 0, in 3D onto dim 1.
+MUTATED_INPUT_SHAPES = {
+    "2d": ((560, 256), (560, 64)),
+    "3d": ((140, 192, 256), (140, 192, 64)),
+}
+
+# How the declared tensor reaches the graph. Each keeps the reservation map but
+# not Dynamo's mark_dynamic, so the compile is static and no declared-dim
+# refusal applies: only the relayout refusal can stop it. "row_view" drops one
+# granule of rows, so the view no longer matches the allocation and
+# get_reserved_dims() reports None for it.
+RESERVED_ALIASES = {
+    "detach": lambda x: x.detach(),
+    "row_view": lambda x: x[: x.size(0) - 70],
 }
 
 
-@pytest.mark.parametrize("case", sorted(MUTATED_INPUT_CASES))
+@pytest.mark.parametrize("alias", sorted(RESERVED_ALIASES))
+@pytest.mark.parametrize("shape", sorted(MUTATED_INPUT_SHAPES))
 @expects_raise
-def test_a_relayout_of_a_mutated_declared_input_is_refused(case):
-    """A graph that would relayout a declared input is refused at compile.
+def test_a_relayout_of_a_reserved_input_is_refused_at_compile(shape, alias):
+    """A graph that would relayout an input carrying a reservation is refused
+    at compile.
 
-    On an undeclared input the same graph emits set_spyre_tensor_layout. The
-    runtime check in set_spyre_tensor_layout (#6684) is a backstop, tested
-    directly in test_set_layout_on_declared_tensor_is_refused.
+    On a plain input the same graph emits set_spyre_tensor_layout. The wrapper
+    runs that call after the kernel has written the input in the new layout, so
+    the runtime check in set_spyre_tensor_layout (#6684) would raise too late,
+    over bytes already in the new layout. This pins that propagate_layouts
+    refuses first, so the input's data, layout and reservation are untouched.
+    The runtime check stays a backstop, tested directly in
+    test_set_layout_on_declared_tensor_is_refused.
     """
-    x_shape, y_shape, refusal = MUTATED_INPUT_CASES[case]
+    x_shape, y_shape = MUTATED_INPUT_SHAPES[shape]
     spec = {"min": 70, "max": 630, "granularity": 70}
 
     plain_x = torch.rand(x_shape, dtype=torch.float16).to(DEVICE)
     plain_y = torch.rand(y_shape, dtype=torch.float16).to(DEVICE)
-    compiled = torch.compile(_write_mid_stick, dynamic=False, fullgraph=True)
+    compiled = torch.compile(_write_mid_stick, fullgraph=True)
     _, codes = run_and_get_code(compiled, plain_x, plain_y)
     assert any("set_spyre_tensor_layout(" in code for code in codes)
 
     torch._dynamo.reset()
     x = torch.rand(x_shape, dtype=torch.float16).to(DEVICE, dynamic={0: spec})
-    y = torch.rand(y_shape, dtype=torch.float16).to(DEVICE, dynamic={0: spec})
+    x_in = RESERVED_ALIASES[alias](x)
+    y = torch.rand((x_in.size(0), *y_shape[1:]), dtype=torch.float16).to(DEVICE)
+    before = x.cpu()
     layout = str(get_spyre_tensor_layout(x))
-    with pytest.raises(InductorError, match=refusal):
-        torch.compile(_write_mid_stick, fullgraph=True)(x, y)
+    with pytest.raises(InductorError, match="carries a reservation"):
+        torch.compile(_write_mid_stick, fullgraph=True)(x_in, y)
     assert str(get_spyre_tensor_layout(x)) == layout
+    assert str(get_spyre_tensor_layout(x_in)) == layout
     assert get_reserved_dims(x) == {0: spec}
+    torch.testing.assert_close(x.cpu(), before, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("case", sorted(PLAIN_CASES))

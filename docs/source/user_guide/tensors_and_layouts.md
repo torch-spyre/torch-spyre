@@ -722,7 +722,12 @@ A view in a different device layout (`as_strided_with_layout` or
 `reinterpret_tensor_with_layout` with a layout other than the tensor's own)
 reads the same bytes through another layout, so it cannot show a reserved
 tensor's data. Creating one from a reserved tensor raises an error, and so does
-replacing a reserved tensor's layout with `set_spyre_tensor_layout`.
+replacing a reserved tensor's layout with `set_spyre_tensor_layout`. For the
+same reason, `torch.compile` refuses a graph that would have to change the
+layout of a reserved input (for example, an in-place write into it that starts
+mid-stick, such as `x[..., 32:96].copy_(y)`). It refuses at compile time, before
+any kernel writes to the tensor. This applies to the declared tensor and to any
+`detach()` or view of it.
 
 A view or `detach()` result is a new tensor object, so it does not carry the
 `torch._dynamo.mark_dynamic` that `to(dynamic=...)` placed on the original.
