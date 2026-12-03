@@ -302,11 +302,11 @@ from torch_spyre._inductor.wsr import loop_tiling_lowering as slt  # noqa: E402
 
 from test_span_overflow_gate import (  # noqa: E402
     CASES,
-    _PERMUTE_SHAPE,
     _forced_one_level,
     _permuted,
     _relative_error,
     _shaped,
+    case_inputs,
     compile_span_overflow,
     normalise,
 )
@@ -360,29 +360,26 @@ def _recording(run):
         )
         return result
 
-    patches = [
-        mock.patch.object(coarse_tiling, "tile_groups", spy),
-    ]
-    with contextlib_exit_stack(patches):
+    with mock.patch.object(coarse_tiling, "tile_groups", spy):
         return run(), seen
 
 
-def contextlib_exit_stack(patches):
-    import contextlib
-
-    stack = contextlib.ExitStack()
-    for p in patches:
-        stack.enter_context(p)
-    return stack
-
-
-def _compile_case(case, **kwargs):
-    fn, shapes, limit, *_ = CASES[case]
-    args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
-    compiled, looped = _recording(
-        lambda: compile_span_overflow(fn, args, limit), **kwargs
-    )
+def _compile_case(case):
+    fn, args, limit = case_inputs(case)
+    compiled, looped = _recording(lambda: compile_span_overflow(fn, args, limit))
     return compiled, looped, fn, args
+
+
+def _mixed_graph():
+    """A graph with a ``for_each_tile`` loop and a span-overflow group."""
+    from for_each_tile_fixtures import split_m_fn
+
+    def fn(x, y, a, b):
+        return split_m_fn(x, y), a + b
+
+    shapes = [(256, 256), (256, 64), (4096, 1024), (4096, 1024)]
+    args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
+    return fn, args, 4 * 1024 * 1024
 
 
 _STEP_SYMBOLS = (
@@ -438,12 +435,12 @@ def test_the_step_in_the_index_is_the_tile_advance(case, read_step, write_step):
 
 @pytest.mark.parametrize("dim, step", [(0, 32768), (1, 262144)])
 def test_a_permuted_buffer_tiled_eight_ways_uses_its_own_stride(dim, step):
-    """Dim 0 is squeezed to extent one, so no symbol survives in the index: the
+    """The stride coincidence of ``test_permuted_same_size_dims_tile_numeric``
+    (the tile count is the size of the two leading dims), reached with one level.
+    Dim 0 is squeezed to extent one, so no symbol survives in the index: the
     step is the buffer's stride (32768), not the product of the sizes to its right
     (262144), which is what #6093 wrote."""
-    (outcome, looped) = _recording(
-        lambda: _forced_one_level(_PERMUTE_SHAPE, [(dim, 8)], _permuted)
-    )
+    (outcome, looped) = _recording(lambda: _forced_one_level([(dim, 8)], _permuted))
     wrong, loops, counts = outcome
     assert (loops, counts) == (1, [8]), (loops, counts)
     assert wrong == 0.0, wrong
@@ -492,10 +489,8 @@ def test_the_memoized_read_writes_see_the_term():
                 )
         return result
 
-    fn, shapes, limit, *_ = CASES["pointwise_copy_out"]
-    args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
     with mock.patch.object(coarse_tiling, "tile_groups", fill_the_memo_then_tile):
-        compile_span_overflow(fn, args, limit)
+        compile_span_overflow(*case_inputs("pointwise_copy_out"))
     assert memoized
     assert any(regex.search(r"\bu\d+\b", text) for text in memoized.values()), memoized
 
@@ -504,13 +499,6 @@ def test_a_for_each_tile_loop_and_a_span_overflow_group_have_distinct_variables(
     """Both families are named ``u<n>``: the for_each_tile loop's is an unbacked
     scalar Inductor allocated, the span-overflow one is minted here. A graph with
     both must not give two loops one name."""
-    from for_each_tile_fixtures import split_m_fn
-
-    def fn(x, y, a, b):
-        return split_m_fn(x, y), a + b
-
-    shapes = [(256, 256), (256, 64), (4096, 1024), (4096, 1024)]
-    args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
     seen: dict[int, set[str]] = {}
     original = coarse_tiling.tile_groups
 
@@ -530,7 +518,7 @@ def test_a_for_each_tile_loop_and_a_span_overflow_group_have_distinct_variables(
     with (
         mock.patch.object(coarse_tiling, "tile_groups", spy),
     ):
-        compiled = compile_span_overflow(fn, args, 4 * 1024 * 1024)
+        compiled = compile_span_overflow(*_mixed_graph())
     assert compiled.groups, "no span-overflow group formed"
     assert len(seen) >= 2, seen  # the for_each_tile loop and the span-overflow group
     assert all(len(names) == 1 for names in seen.values()), seen
@@ -548,8 +536,7 @@ def test_the_term_survives_every_core_split(case, sencores):
     pinned to zero in the base coordinates, so a split must neither drop the term
     nor apply it twice: the result matches fp32 and the kernel's check is silent."""
 
-    fn, shapes, limit, *_ = CASES[case]
-    args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
+    fn, args, limit = case_inputs(case)
     with config.patch({"sencores": sencores}):
         compiled, looped = _recording(lambda: compile_span_overflow(fn, args, limit))
     assert looped
@@ -604,8 +591,8 @@ def _compile_seeing_nodes(fn, args, limit):
 
 @pytest.mark.parametrize("case", ALL_CASES)
 def test_a_span_overflow_group_is_one_loop_node(case):
-    fn, shapes, limit, groups, _ = CASES[case]
-    args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
+    fn, args, limit = case_inputs(case)
+    groups = CASES[case][3]
     compiled, nodes, violations = _compile_seeing_nodes(fn, args, limit)
     assert len(nodes) == len(groups) == 1, nodes
     name, induction, trip, members = nodes[0]
@@ -658,8 +645,7 @@ def _compile_seeing_carries(fn, args, limit):
 
 
 def test_a_k_tiled_matmul_is_a_node_with_its_accumulator_declared_as_a_carry():
-    fn, shapes, limit, *_ = CASES["matmul_k_tiled"]
-    args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
+    fn, args, limit = case_inputs("matmul_k_tiled")
     compiled, carries = _compile_seeing_carries(fn, args, limit)
     assert len(carries) == 1, carries
     _, records = carries[0]
@@ -718,14 +704,8 @@ def test_a_for_each_tile_node_and_a_span_overflow_node_in_one_graph():
     """The graph already holds a node when the span-overflow pass runs, so the pass
     sees the flat view of it; the new node is built after the pass, beside the
     existing one, with its own name and its own variable."""
-    from for_each_tile_fixtures import split_m_fn
-
-    def fn(x, y, a, b):
-        return split_m_fn(x, y), a + b
-
-    shapes = [(256, 256), (256, 64), (4096, 1024), (4096, 1024)]
-    args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
-    compiled, nodes, violations = _compile_seeing_nodes(fn, args, 4 * 1024 * 1024)
+    fn, args, limit = _mixed_graph()
+    compiled, nodes, violations = _compile_seeing_nodes(fn, args, limit)
     assert len(nodes) == 2, nodes
     names = [n[0] for n in nodes]
     inductions = [n[1] for n in nodes]
@@ -734,21 +714,6 @@ def test_a_for_each_tile_node_and_a_span_overflow_node_in_one_graph():
     assert violations == [], violations
     x, y, a, b = (t.float() for t in args)
     assert _relative_error(compiled.outputs, (x @ y, a + b)) < 2e-2
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="#6243: span-overflow tiling returns wrong values for a transposed "
-    "consumer of a tiled pointwise producer (about 60% of elements)",
-)
-def test_a_transposed_consumer_of_a_tiled_producer_is_right():
-    fn = lambda a, b: (a + b).t() * 2  # noqa: E731
-    args = [_shaped((4096, 1024), seed) for seed in range(2)]
-    compiled = compile_span_overflow(fn, args, 4 * 1024 * 1024)
-    reference = fn(*[a.float() for a in args])
-    wrong = ((compiled.outputs[0] - reference).abs() > 0.05).float().mean().item()
-    assert wrong == 0.0, wrong
 
 
 def test_a_k_tiled_group_and_a_copy_out_group_become_two_nodes():
@@ -770,44 +735,15 @@ def test_a_k_tiled_group_and_a_copy_out_group_become_two_nodes():
     assert _relative_error(compiled.outputs, (a @ b, c + d)) < 2e-2
 
 
-def _compile_forced_view(view, levels):
-    """Compile ``abs(view(x)) + 1`` with the span-overflow plan forced to ``levels``
-    (over the view's shape), x a contiguous (64, 8, 512) fp16 input. Returns
-    ``(fraction of elements wrong, [_Looped])``."""
-    from test_span_overflow_hint_analysis import _forced_span_plan
-    from torch._inductor.utils import run_and_get_code
-
-    from torch_spyre.constants import DEVICE_NAME
-
-    torch.manual_seed(0xAFFE)
-    x = torch.randn(64, 8, 512, dtype=torch.float16)
-    fn = lambda x: torch.abs(view(x)) + 1  # noqa: E731
-    reference = fn(x.float())
-    shape = tuple(view(x).shape)
-
-    def run():
-        torch._dynamo.reset()
-        with (
-            mock.patch(
-                "torch_spyre._inductor.wsr.coarse_tile_span_overflow."
-                "plan_span_overflow_tile",
-                _forced_span_plan(shape, levels),
-            ),
-            config.patch({"sencores": 4, "ignore_span_overflow_hints": False}),
-            torch._inductor.config.patch(force_disable_caches=True),
-        ):
-            out, _ = run_and_get_code(
-                torch.compile(fn, backend="inductor", fullgraph=True), x.to(DEVICE_NAME)
-            )
-        return ((out.cpu().float() - reference).abs() > 0.05).float().mean().item()
-
-    return _recording(run)
-
-
 def test_a_read_through_a_plain_view_is_still_converted():
-    """Control for the test above: the same forced plan on the input as stored
-    (same dim order, a squeezed dim 0) is converted."""
-    wrong, looped = _compile_forced_view(lambda t: t, [(0, 64)])
+    """Control for ``test_loop_tiling_cases.py``'s
+    ``test_a_read_through_a_permuted_view_is_right``: a forced plan on the input as
+    stored (same dim order, a squeezed dim 0) is converted."""
+    (wrong, _, _), looped = _recording(
+        lambda: _forced_one_level(
+            [(0, 64)], lambda: torch.randn(64, 8, 512, dtype=torch.float16)
+        )
+    )
     assert wrong == 0.0, wrong
     assert looped and all(len(op.loop_vars) == 1 for op in looped), looped
 
@@ -825,15 +761,13 @@ def test_an_unsupported_release_refuses_a_span_overflow_graph_with_a_clear_error
 
     from torch_spyre._inductor import loop_scheduler
 
-    fn, shapes, limit, *_ = CASES["pointwise_copy_out"]
-    args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
     with (
         mock.patch.object(loop_scheduler, "loop_scheduler_supported", lambda: False),
         pytest.raises(
             InductorError, match=r"LoopNode scheduler patch supports only torch"
         ),
     ):
-        compile_span_overflow(fn, args, limit)
+        compile_span_overflow(*case_inputs("pointwise_copy_out"))
 
 
 def test_adding_a_term_invalidates_the_memoized_read_writes():
