@@ -3370,15 +3370,12 @@ def expand_sparse(in_stl, output: FixedLayout) -> tuple[bool, SpyreTensorLayout]
     return restick, out_stl
 
 
-def sparse_stl_from_host(
-    host: FixedLayout, dtype: "torch.dtype | None" = None
+def sparse_stl_from_sizes_strides(
+    sizes: list, strides: list, dtype
 ) -> SpyreTensorLayout:
-    """Build a SpyreTensorLayout from the host shape of ``host``: the stick moves
-    onto a new size-1 dim and the other host dims are kept.  The former stick dim
-    becomes the outermost device dim.
-
-    Used only when no device layout of the input can be restickified, so the host
-    shape is the only source of dims (see ``propagate_layouts``).
+    """Build a sparse SpyreTensorLayout from concrete host sizes and strides: the
+    stick moves onto a new size-1 dim (the ``-1`` ``dim_order`` sentinel) and the
+    host dims are kept.  The former stick dim becomes the outermost device dim.
 
     dim_order convention (``SpyreTensorLayout`` in spyre_tensor_impl.cpp): the
     C++ constructor puts ``dim_order[1]`` in the OUTERMOST device slot, the entry
@@ -3392,17 +3389,31 @@ def sparse_stl_from_host(
     padding is added at the end of that dim.  Only when it is outermost does the
     padding sit at the end of the buffer, where a consumer that reads the sparse
     tensor as one run of sticks expects it; inside another dim larger than 1 it
-    would fall between the slices of that dim.
+    would fall between the slices of that dim."""
+    outer_first = sorted(range(len(sizes)), key=lambda d: -strides[d])
+    if len(outer_first) > 2:
+        outer_first = [outer_first[0], outer_first[-1]] + outer_first[1:-1]
+    return SpyreTensorLayout(sizes, strides, dtype, outer_first + [-1])
+
+
+def sparse_stl_from_host(
+    host: FixedLayout, dtype: "torch.dtype | None" = None
+) -> SpyreTensorLayout:
+    """Build a SpyreTensorLayout from the host shape of ``host``: the stick moves
+    onto a new size-1 dim and the other host dims are kept.  The former stick dim
+    becomes the outermost device dim.
+
+    Used only when no device layout of the input can be restickified, so the host
+    shape is the only source of dims (see ``propagate_layouts``).  The layout
+    itself is built by ``sparse_stl_from_sizes_strides``, which owns the
+    dim_order convention.
 
     ``dtype`` overrides ``host.dtype`` for an op whose layout dtype differs from
     its host dtype (for example a bool output)."""
     sizes = [int(concretize_expr(v)) for v in host.size]
     strides = [int(concretize_expr(v)) for v in host.stride]
-    outer_first = sorted(range(len(sizes)), key=lambda d: -strides[d])
-    if len(outer_first) > 2:
-        outer_first = [outer_first[0], outer_first[-1]] + outer_first[1:-1]
-    return SpyreTensorLayout(
-        sizes, strides, host.dtype if dtype is None else dtype, outer_first + [-1]
+    return sparse_stl_from_sizes_strides(
+        sizes, strides, host.dtype if dtype is None else dtype
     )
 
 
