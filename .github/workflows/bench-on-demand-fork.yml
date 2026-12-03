@@ -163,6 +163,12 @@ jobs:
           # shellcheck disable=SC1090
           source "${RUNNER_SETUP_SCRIPT}" || exit 1
           set -u
+          # A runner whose image bakes no shared venv otherwise fails inside `source` with a bare
+          # "No such file or directory" that names neither the venv nor what to ask for.
+          if [ ! -f "${PREBAKED_VENV_PATH}/bin/activate" ]; then
+            echo "::error::no shared venv at ${PREBAKED_VENV_PATH}; the benchmarks run from the image's venv, so this job needs a runner from the image_spyre_backend set (check the BENCH_FORK_RUNNER_LABEL variable if it was pointed elsewhere)"
+            exit 1
+          fi
           # shellcheck disable=SC1091
           source "${PREBAKED_VENV_PATH}/bin/activate"
           make bench-run BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
