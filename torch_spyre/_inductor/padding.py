@@ -100,6 +100,7 @@ from .constants import (
 from .errors import Unsupported
 from .ir import (
     FixedTiledLayout,
+    SpyreArangeFallback,
     SpyreConstantFallback,
     SpyreEmptyFallback,
     SpyreCollectiveKernel,
@@ -2690,6 +2691,11 @@ _ASSUMED_PADDING: dict[type, Set] = {
     SpyreCollectiveKernel: _user_values(),
     WaitKernel: _user_values(),
     SpyreEmptyFallback: _user_values(),
+    # spyre_arange_tensor returns a slice of a longer cached buffer, so a ramp
+    # whose length is not a whole number of sticks carries the ramp's next
+    # values in its padding, and the column's padding is whatever the H2D copy
+    # left there. Neither is a contract of that function.
+    SpyreArangeFallback: _user_values(),
     MultiOutput: _user_values(),
     FallbackKernel: _user_values(),
 }
