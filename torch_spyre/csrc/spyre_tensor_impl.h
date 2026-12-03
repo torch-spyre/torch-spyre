@@ -94,6 +94,24 @@ inline std::string elementArrangementToString(ElementArrangement ea) {
   }
 }
 
+// Explicit numeric values are assigned so that the integer encoding used by the
+// SpyreTensorLayout pickle in module.cpp is stable regardless of source order.
+enum class PADDING {
+  UNINITIALIZED = 0,  // padding elements may hold any value
+  CONSTANT = 1,       // every padding element holds padding_value
+};
+
+inline std::string paddingToString(PADDING p) {
+  switch (p) {
+    case PADDING::UNINITIALIZED:
+      return "UNINITIALIZED";
+    case PADDING::CONSTANT:
+      return "CONSTANT";
+    default:
+      DT_ERROR("Invalid PADDING");
+  }
+}
+
 class SpyreTensorLayout {
  public:
   /**
@@ -120,6 +138,22 @@ class SpyreTensorLayout {
    * sizes.
    */
   std::map<std::vector<int64_t>, int64_t> valid_elements;
+
+  /**
+   * Whether every padding element holds one known value. A record only: it
+   * describes the padding a kernel or a DMA left, for the padding analysis of
+   * later graphs. A DMA that fills the padding from it must also handle the
+   * element arrangement, which places the padding lanes.
+   */
+  PADDING padding = PADDING::UNINITIALIZED;
+
+  /**
+   * The value every padding element holds, when padding is
+   * PADDING::CONSTANT; 0 otherwise. Stored as a value, not as device bytes,
+   * so any device_dtype and element arrangement can record one (for example
+   * an interleaved fp8 padding that is still one constant).
+   */
+  double padding_value = 0.0;
 
   SpyreTensorLayout() = default;
   ~SpyreTensorLayout() = default;
@@ -284,6 +318,40 @@ class SpyreTensorLayout {
     return copy;
   }
 
+  /**
+   * Set padding to PADDING::CONSTANT and padding_value to value. Any
+   * device_dtype and element arrangement is accepted. For SEN169_FP16 and
+   * IEEE_FP32 value is rounded to device_dtype; other formats store it as
+   * given.
+   */
+  void set_constant_padding(double value);
+
+  /**
+   * padding_value, or std::nullopt when padding is not PADDING::CONSTANT.
+   */
+  std::optional<double> constant_padding_value() const;
+
+  /**
+   * Reset padding to PADDING::UNINITIALIZED and clear padding_value.
+   */
+  void clear_padding() {
+    padding = PADDING::UNINITIALIZED;
+    padding_value = 0.0;
+  }
+
+  /**
+   * Return a copy of this layout with the padding reset to UNINITIALIZED.
+   *
+   * For a tensor that aliases another's storage (a view or a detached
+   * tensor): the runtime records padding on the tensor it writes, so an
+   * alias's copy would go stale after a write through the other tensor.
+   */
+  SpyreTensorLayout without_padding() const {
+    SpyreTensorLayout copy = *this;
+    copy.clear_padding();
+    return copy;
+  }
+
   void init(std::vector<int64_t> host_size, c10::ScalarType dtype);
 
   void init(std::vector<int64_t> host_size, std::vector<int64_t> host_strides,
@@ -298,18 +366,30 @@ class SpyreTensorLayout {
   /**
    * Full equality, valid_elements included, matching std::hash below. An
    * unknown map ({}) does not equal a populated one: unknown extents are not
-   * known to match.
+   * known to match. The padding state is not compared yet; see the TODO.
    */
   bool operator==(const SpyreTensorLayout& other) const {
+    // TODO(mbayser): Compare padding and padding_value too (and update
+    // std::hash to match). The Dynamo recompile guard in _monkey_patch.py
+    // compares layouts with ==, so including the padding state makes a compiled
+    // graph recompile whenever an input's recorded padding changes (for
+    // example, after an in-place op clears it). That is correct, since the
+    // padding analysis of the graph trusts the recorded padding of its inputs,
+    // but the extra recompilations affect users and have to be introduced
+    // carefully. Until then a graph compiled for one padding state can be
+    // reused for another.
     return equals_ignoring_valid_elements(other) &&
            this->valid_elements == other.valid_elements;
+    //     && this->padding == other.padding &&
+    //     this->padding_value == other.padding_value;
   }
 
   /**
    * Equality of device geometry alone: device_size, stride_map, device_dtype
-   * and element_arrangement, but not valid_elements. Use it where the
-   * question is where the elements are, not which of them are meaningful
-   * (for example, whether a view can reuse its parent's DMA description).
+   * and element_arrangement, but neither valid_elements nor the padding
+   * state. Use it where the question is where the elements are, not which of
+   * them are meaningful or what the padding holds (for example, whether a
+   * view can reuse its parent's DMA description).
    */
   bool equals_ignoring_valid_elements(const SpyreTensorLayout& other) const {
     return this->device_size == other.device_size &&
@@ -397,6 +477,13 @@ uint64_t get_device_size_in_bytes(const std::vector<int64_t>& device_size,
 SpyreTensorLayout get_spyre_tensor_layout(const at::Tensor& tensor);
 void set_spyre_tensor_layout(const at::Tensor& tensor,
                              const SpyreTensorLayout& stl);
+/**
+ * Record the padding a write left in tensor: a constant value, or
+ * UNINITIALIZED when value is nullopt. When tensor is a view the base is
+ * reset to UNINITIALIZED, since its storage was written too.
+ */
+void set_tensor_padding_value(const at::Tensor& tensor,
+                              std::optional<double> value);
 std::vector<int64_t> get_spyre_tensor_sizes(const at::Tensor& tensor);
 std::vector<int64_t> get_spyre_tensor_strides(const at::Tensor& tensor);
 
@@ -438,6 +525,14 @@ struct hash<spyre::SpyreTensorLayout> {
         seed = c10::hash_combine(seed, std::hash<int64_t>{}(d));
       seed = c10::hash_combine(seed, std::hash<int64_t>{}(count));
     }
+    // TODO(mbayser): Hash padding and padding_value once operator== compares
+    // them; see the TODO there. The hash must not depend on fields equality
+    // ignores.
+    //
+    // seed = c10::hash_combine(
+    //     seed, std::hash<int>{}(static_cast<int>(layout.padding)));
+    // seed = c10::hash_combine(seed,
+    //                          std::hash<double>{}(layout.padding_value));
     return seed;
   }
 };
