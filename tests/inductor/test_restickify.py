@@ -3453,15 +3453,15 @@ def _make_extern(gid, counts):
 
 
 def test_an_extern_source_shares_no_loop_with_its_consumer():
-    from torch_spyre._inductor.insert_restickify import _shared_loop_depth
+    from torch_spyre._inductor.pass_utils import shared_loop_depth
 
     consumer = _LoopStub((0,), [4])
     extern = _make_extern((0,), [4])
-    assert _shared_loop_depth(extern, consumer) == 0
+    assert shared_loop_depth(extern, consumer) == 0
 
 
 def test_a_kernel_source_shares_its_common_loop_prefix():
-    from torch_spyre._inductor.insert_restickify import _shared_loop_depth
+    from torch_spyre._inductor.pass_utils import shared_loop_depth
 
-    assert _shared_loop_depth(_LoopStub((0, 1), [2, 3]), _LoopStub((0, 2), [2, 3])) == 1
-    assert _shared_loop_depth(_LoopStub((0,), [4]), _LoopStub((0,), [4])) == 1
+    assert shared_loop_depth(_LoopStub((0, 1), [2, 3]), _LoopStub((0, 2), [2, 3])) == 1
+    assert shared_loop_depth(_LoopStub((0,), [4]), _LoopStub((0,), [4])) == 1
