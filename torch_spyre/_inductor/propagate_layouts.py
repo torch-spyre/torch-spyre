@@ -1102,7 +1102,17 @@ def _default_pointwise_layout(
             f"layout propagation for a single-arg op with no origins and a "
             f"non-identity access (in_layout={in_layout}, output={output})"
         )
-    if is_identity_access:
+    # TODO(#6880, #6738): drop with the copies that work around them. spyre.copy
+    # gives its output a buffer of its own: a STANDARD input is laid out from its
+    # stick expression, as a read through a view is, so the stick stays on its
+    # dim but a device layout that splits a host dim (an input that is a view
+    # merging dims) is not carried over. A staggered input keeps its layout, as
+    # the stick-expression layout is tagged STANDARD (#6686).
+    retiles = (
+        aten_op == spyreop.copy.default
+        and stl.element_arrangement == ElementArrangement.STANDARD
+    )
+    if is_identity_access and not retiles:
         return [
             SpyreTensorLayout(
                 stl.device_size,
