@@ -570,7 +570,9 @@ range-1 loops after K, for example for a batch-1 matmul in a `for_each_tile`
 body. `simplify_op_spec` moves these batch loops to the front, so K stays last.
 Split plain reductions (`K_FAST_REDUCTION_OPS`: sum, mean, max, min, prod,
 exx2, absmax and quantscalepertokenfp8) get the same order unless
-`SPYRE_K_FAST_PLAIN_REDUCTIONS=0`.
+`SPYRE_K_FAST_PLAIN_REDUCTIONS=0`. So does the direct conv2d lowering
+(`SPYRE_CONV2D_DIRECT=1`) when it splits its in-channel loop, unless
+`SPYRE_K_FAST_CONV2D=0`.
 
 :::{figure} ../_static/images/work-division/core-id-k-mapping.svg
 :alt: Default core order places the two K slices of one output tile four cores apart; contiguous_dim on K places them on adjacent cores.
