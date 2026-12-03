@@ -204,10 +204,14 @@ def _cases(
 
 
 # Failures shared by every scenario that runs the full grouped MoE path.
+# The routing flatten (repeat_interleave of an expanded [T, 1] tensor) now gets past
+# the stick-incompatibility error (#3193) and stops at the scheduler rank mismatch
+# of the expanded clone (stride 0).
 GROUPED_MOE_EAGER = _xfail(
     InductorError,
-    "#3193: routing flatten raises no mechanism to resolve stick incompatibility",
-    "no mechanism to resolve stick incompatibility",
+    "#5219: routing flatten of an expanded tensor raises expected sum of sizes "
+    "to equal sum of index_vars",
+    "expected sum of sizes to equal sum of index_vars",
 )
 GROUPED_MOE_COMPILED = _xfail(
     InductorError,
@@ -1103,7 +1107,6 @@ def test_G4_GM_003_grouped_mm_expert_ffn(execution_mode, T):
             "#692: aten::_index_put_impl_ has no Spyre kernel",
             "aten::_index_put_impl_",
         ),
-        decode_eager=TOPK_STAGGERED_INPUT,
         compiled=INDIRECT_RESTICKIFY_ARGS,
         decode_compiled=SCATTER_IA_RETILE,
     ),
