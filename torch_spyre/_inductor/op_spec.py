@@ -354,10 +354,6 @@ class TensorArg:
     non_unified_shard_dim: Symbol | None = None
     stride_map: list[int] | None = None
 
-    @property
-    def non_unified(self) -> bool:
-        return self.non_unified_shard_bytes > 0
-
 
 def is_lx_relayout_identity(
     op: str,
@@ -535,6 +531,12 @@ class LoopSpec:
             read from device memory right before the loop starts. ``count``
             then stays the static maximum, so every pass that reads it is
             unchanged. None for every other loop.
+        pending_count_source: Compile time only. The ``(LoopCountSource,
+            enclosing induction variables)`` pair ``SpyreKernel.counted_loop``
+            records before pooling has placed the count buffer;
+            ``scheduler.resolve_count_sources`` turns it into
+            ``count_from_buffer`` and clears it. Always None in a finished
+            kernel: codegen refuses a loop that still has one.
 
     Each OpSpec in the body carries its own ``tiled_symbols`` list identifying
     which of its iteration-space symbols are tiled by the loop that directly
@@ -554,6 +556,9 @@ class LoopSpec:
         default_factory=dict
     )
     count_from_buffer: CountSource | None = None
+    pending_count_source: tuple | None = dataclasses.field(
+        default=None, repr=False, compare=False
+    )
 
 
 def walk_loop_specs(specs):
