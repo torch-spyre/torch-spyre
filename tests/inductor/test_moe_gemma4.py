@@ -268,8 +268,9 @@ INDIRECT_RESTICKIFY_ARGS = _xfail(
 )
 SCATTER_IA_RETILE = _xfail(
     InductorError,
-    "scatter-IA index buffer has no size-1 stick target for re-tiling",
-    "cannot re-tile .* no size-1 stick target",
+    "insert_restickify_padding cannot pad a restickify written into a slice of "
+    "another buffer (scatter-IA index buffer re-tiling)",
+    "insert_restickify_padding: restickify written into a slice of another buffer",
 )
 FLOAT_IDS_AS_INDEX = _xfail(
     RuntimeError,
