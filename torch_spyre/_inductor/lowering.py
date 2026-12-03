@@ -190,6 +190,12 @@ def _spyre_index_put_impl_(stock):
     ``index_add_``, ``x[idx] = v``) to an eager fallback Spyre has no kernel
     for. Spyre's device path is already deterministic (no atomics, fixed
     schedule), so the check is skipped for it.
+
+    Known limitation (#4411): ``index_add`` and ``index_reduce`` decompose to
+    gather + combine + this overwrite ``index_put``, so they also run here.
+    They are correct for unique indices; with duplicate indices only the last
+    write is kept and the result is wrong, as it already is outside
+    deterministic mode. Duplicates cannot be detected at compile time.
     """
 
     def impl(self, indices, values, accumulate, check, may_realize=False):
