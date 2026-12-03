@@ -59,8 +59,17 @@ def cleanup_test_memory():
 # Global Constants, Tolerances & XFAIL Reason Definitions
 # ---------------------------------------------------------------------------
 
-# Tolerance = OP_FACTOR[op] * DEVICE_EPS[dtype]. Both tables are defined here; there is
-# no shared helper to match.
+# rtol = OP_FACTOR[op] * DEVICE_EPS[dtype]. Both tables are defined here; there is no
+# shared helper to match.
+#
+# atol = min(rtol, ATOL_FACTOR[op] * DEVICE_EPS[dtype] * rms(reference)). It is scaled to
+# the output magnitude, so a small-valued output (l2_normalize: rms 0.031, attention:
+# rms ~1e-3) is not accepted at a fixed atol that exceeds a typical element. ATOL_FACTOR
+# is at least 2x the largest excess over rtol measured on Spyre for that op, in units of
+# eps * rms(reference), over all passing cases in compiled and eager: pointwise 3.7,
+# norm 1.3, matmul 9.6, attention 18, reduction 46 (copies were exact). conv and
+# fp8_matmul only appear in rejected cases, so they have no measurement and keep their
+# OP_FACTOR.
 DEVICE_EPS = {
     torch.float16: 2.0**-9,
     torch.float32: 2.0**-9,  # narrowed to DLFloat16 on the device
@@ -76,11 +85,38 @@ OP_FACTOR = {
     "conv": 50,
     "fp8_matmul": 100,
 }
+ATOL_FACTOR = {
+    "copy": 1,
+    "pointwise": 8,
+    "norm": 5,
+    "reduction": 100,
+    "attention": 40,
+    "matmul": 25,
+    "conv": 50,
+    "fp8_matmul": 100,
+}
+assert ATOL_FACTOR.keys() == OP_FACTOR.keys()
 
 
 def tolerance(op: str, dtype: torch.dtype) -> float:
-    """Return the operation- and dtype-specific absolute/relative tolerance."""
+    """Return the operation- and dtype-specific relative tolerance (and atol cap)."""
     return OP_FACTOR[op] * DEVICE_EPS[dtype]
+
+
+def _flat_f32(x) -> list[torch.Tensor]:
+    """Flatten a tensor or (nested) tuple of tensors into a list of fp32 tensors."""
+    if isinstance(x, (tuple, list)):
+        return [t for item in x for t in _flat_f32(item)]
+    return [x.detach().float()] if isinstance(x, torch.Tensor) else []
+
+
+def atol_for(op: str, dtype: torch.dtype, reference) -> float:
+    """Return atol scaled to the smallest rms among the reference outputs.
+
+    Never larger than the unscaled tolerance, so this only tightens the check.
+    """
+    rms = min(t.pow(2).mean().sqrt().item() for t in _flat_f32(reference))
+    return min(tolerance(op, dtype), ATOL_FACTOR[op] * DEVICE_EPS[dtype] * rms)
 
 
 FP8_DTYPE = torch.float8_e4m3fn
@@ -2305,15 +2341,17 @@ def _run_compiled(case: Case):
         cpu_args = [_f32_cast(t[:rows]) for t in dyn_cpu] + [
             _f32_cast(t) for t in static_cpu
         ]
+        ref = reference(*cpu_args)
 
         compare_with_cpu(
             reference,
             *cpu_args,
-            atol=case.tol,
+            atol=atol_for(case.op, case.dtype, ref),
             rtol=case.tol,
             target=out,
             run_eager=False,
             cpu_compile=False,
+            cpu_eager_result=ref,
         )
 
     assert counters["stats"]["unique_graphs"] == 1, (
@@ -2463,14 +2501,16 @@ def _run_eager(case: Case):
         cpu_args = [_f32_cast(t[:rows]) for t in dyn_cpu] + [
             _f32_cast(t) for t in static_cpu
         ]
+        ref = eager_reference(*cpu_args)
         compare_with_cpu(
             eager_reference,
             *cpu_args,
-            atol=case.tol,
+            atol=atol_for(case.op, case.dtype, ref),
             rtol=case.tol,
             target=_to_cpu_f32(out),
             run_eager=False,
             cpu_compile=False,
+            cpu_eager_result=ref,
         )
 
 
