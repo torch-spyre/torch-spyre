@@ -99,6 +99,10 @@ from for_each_tile_fixtures import (
     abs_tiled_reference,
     upcast_add_tiled_fn,
     upcast_add_tiled_reference,
+    upcast_add_chain_tiled_fn,
+    upcast_add_chain_tiled_reference,
+    upcast_add_fp32_out_tiled_fn,
+    upcast_add_fp32_out_tiled_reference,
     add_tiled_fn,
     add_tiled_reference,
     gate_up_silu_tiled_fn,
@@ -912,11 +916,36 @@ class TestForEachTilePointwiseE2E(_DynamoResetTestCase):
             out.cpu(), upcast_add_tiled_reference(A), atol=0, rtol=0
         )
 
+    def _check_upcast_tiled_exact(self, fn, reference):
+        # Same exactness contract as _check_upcast_add_tiled: the reference
+        # stays on multiples of 1/64, exact through fp16 and fp32.
+        A = (torch.arange(STICK_ROWS * STICK_COLS) % 257 / 64).to(torch.float16)
+        A = A.reshape(STICK_ROWS, STICK_COLS)
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=False)
+        out = compiled(A.to(DEVICE_NAME), 64)
+
+        torch.testing.assert_close(out.cpu(), reference(A), atol=0, rtol=0)
+
     def test_upcast_add_downcast_in_body(self):
         self._check_upcast_add_tiled(downcast_in_body=True)
 
     def test_upcast_add_in_body_downcast_after_loop(self):
         self._check_upcast_add_tiled(downcast_in_body=False)
+
+    def test_upcast_add_chain_after_loop(self):
+        # #6462: fp32 readers between the loop's stacked output and the final
+        # downcast must carry the stacked output's staggered arrangement, not
+        # only the first reader after the loop.
+        self._check_upcast_tiled_exact(
+            upcast_add_chain_tiled_fn, upcast_add_chain_tiled_reference
+        )
+
+    def test_upcast_add_fp32_out_after_loop(self):
+        # #6462: D2H of the loop's staggered fp32 stacked output, read one
+        # pointwise op after the loop, restores standard element order.
+        self._check_upcast_tiled_exact(
+            upcast_add_fp32_out_tiled_fn, upcast_add_fp32_out_tiled_reference
+        )
 
     def test_abs_add_mul_tiled_small(self):
         A = cached_randn((ROWS, COLS))
