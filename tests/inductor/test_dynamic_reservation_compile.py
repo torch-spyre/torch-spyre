@@ -268,8 +268,9 @@ def test_a_loop_over_a_dim_declared_with_an_explicit_layout_is_right_at_every_si
 
 
 # #6745: torch.cat over declared tensors, then a for_each_tile loop over the
-# result. The cat copies each input over its declared size outside any loop, so
-# it is refused. Two forms that keep each declared size inside a loop work.
+# result. The cat writes the second input starting at the first input's declared
+# size, and a start position that depends on a declared size is refused (#6651).
+# Two forms that keep each declared size inside a loop work.
 CAT_DTYPE = torch.bfloat16
 CAT_TILE = 38
 CAT_MIN, CAT_MAX = 76, 608
@@ -334,7 +335,11 @@ def test_a_cat_over_declared_tensors_outside_a_loop_is_refused(case):
     w = (torch.randn(CAT_FEATURES, CAT_OUT, dtype=CAT_DTYPE) * 0.125).to(DEVICE)
     compiled = torch.compile(cat_then_loop, fullgraph=True)
 
-    with pytest.raises(InductorError, match="outside any for_each_tile loop"):
+    # The second input's copy starts at 64 * (first input's declared rows).
+    with pytest.raises(
+        InductorError,
+        match=r"start position computed from a declared size .* starts at 64\*s\d+",
+    ):
         compiled(a1, a2, w)
 
 
