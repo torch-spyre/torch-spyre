@@ -1519,7 +1519,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 if cut_terms:
                     model.add(sum(cut_terms) <= cuts)
                 model.maximize(sum(core_terms))
-                status = _solve_stage("parallelism")
+                _solve_stage("parallelism")  # status comes from the stage below
                 occupancy = round(solver.ObjectiveValue())
 
                 # Shape balance: holding the parallelism optimum (the objective is
