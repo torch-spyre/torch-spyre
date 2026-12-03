@@ -46,6 +46,7 @@ it is rejected instead.
 """
 
 import contextlib
+import dataclasses
 from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import MagicMock
@@ -63,7 +64,12 @@ from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import coarse_tiling, ilp_solver_ortools
 from torch_spyre._inductor.scratchpad.coarse_tiling import MAX_SEARCH_TILE_DEPTH
-from torch_spyre._inductor.scratchpad.plan_solver import SolveError, TileAxis, TileSpec
+from torch_spyre._inductor.scratchpad.plan_solver import (
+    CoreDivision,
+    SolveError,
+    TileAxis,
+    TileSpec,
+)
 from torch_spyre._inductor.wsr import span_overflow_hint_analysis
 from torch_spyre._inductor.wsr.coarse_tile import reject_nested_loops
 from torch_spyre.constants import DEVICE_NAME
@@ -89,19 +95,19 @@ def _shaped(shape, seed):
     return (torch.randn(*shape, generator=generator) * 0.05).half()
 
 
+@dataclasses.dataclass
 class _Compiled:
-    def __init__(self, outputs, groups, added, code, paths, kept):
-        self.outputs = outputs
-        self.groups = groups  # [(ops in group, [data type of each], [trip counts])]
-        self.added = added  # names of ops the transform added, in order
-        self.code = code  # normalised generated code
-        # Who applied each group: "pass" (passes.py, before the solve or in a
-        # failed solve's fallback) or "solve" (apply_tilings, after the solve).
-        self.paths = paths
-        # [(op name, why each candidate tiling was dropped)] for each op whose
-        # menu came out empty, for the failure messages of the tests that check
-        # who tiles a group.
-        self.kept = kept
+    outputs: tuple
+    groups: list  # [(ops in group, [data type of each], [trip counts])]
+    added: list  # names of ops the transform added, in order
+    code: str  # normalised generated code
+    # Who applied each group: "pass" (passes.py, before the solve or in a
+    # failed solve's fallback) or "solve" (apply_tilings, after the solve).
+    paths: list
+    # [(op name, why each candidate tiling was dropped)] for each op whose
+    # menu came out empty, for the failure messages of the tests that check
+    # who tiles a group.
+    kept: list
 
 
 _RUN_SPECIFIC = (
@@ -319,19 +325,25 @@ def _matches(added, patterns):
     return True
 
 
-@pytest.mark.parametrize("case", sorted(CASES))
-def test_the_current_lowering_on_a_compiled_span_overflow_graph(case):
-    fn, shapes, limit, groups, patterns = CASES[case]
-    args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
-    compiled = compile_span_overflow(fn, args, limit)
+def case_inputs(case):
+    """A case of ``CASES`` as ``compile_span_overflow`` takes it."""
+    fn, shapes, limit, *_ = CASES[case]
+    return fn, [_shaped(shape, seed) for seed, shape in enumerate(shapes)], limit
 
-    assert compiled.groups == groups, compiled.groups
+
+def _compile_and_check(case, **kwargs):
+    """Compile a case, and check its groups, the ops added and the result."""
+    fn, args, limit = case_inputs(case)
+    *_, groups, patterns = CASES[case]
+    compiled = compile_span_overflow(fn, args, limit, **kwargs)
+    assert compiled.groups == groups, (compiled.groups, compiled.kept)
     assert _matches(compiled.added, patterns), (compiled.added, patterns)
     reference = fn(*[a.float() for a in args])
     # fp16 inputs scaled to 0.05 against an fp32 reference; the worst case here is
     # the K-tiled accumulation, about 4e-3. 2e-2 leaves headroom without hiding a
     # wrong tile or a NaN.
     assert _relative_error(compiled.outputs, reference) < 2e-2
+    return compiled
 
 
 # The cases whose groups the CP-SAT solve takes; the pass applies the others'.
@@ -354,33 +366,26 @@ needs_ortools = pytest.mark.skipif(
 )
 
 
-@needs_ortools
+@pytest.mark.parametrize(
+    "in_solve", [False, pytest.param(True, marks=needs_ortools)], ids=["pass", "solve"]
+)
 @pytest.mark.parametrize("case", sorted(CASES))
-def test_the_solve_takes_the_groups_it_can_and_builds_the_same_loops(case):
+def test_the_solve_takes_the_groups_it_can_and_builds_the_same_loops(case, in_solve):
     """The same planner groups, the same ops added and the same result, whether
     the pass applies a group before the solve or the solve applies it after."""
-    fn, shapes, limit, groups, patterns = CASES[case]
-    args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
-    with config.patch(_CPSAT):
-        solved = compile_span_overflow(fn, args, limit)
-        passed = compile_span_overflow(fn, args, limit, in_solve=False)
-
-    tiled_by = "solve" if case in SOLVE_CASES else "pass"
-    assert passed.paths == ["pass"] * len(groups), passed.paths
-    assert solved.paths == [tiled_by] * len(groups), (solved.paths, solved.kept)
-    assert solved.groups == passed.groups == groups, (solved.groups, passed.groups)
-    assert _matches(solved.added, patterns), (solved.added, patterns)
-    reference = fn(*[a.float() for a in args])
-    # As in test_the_current_lowering_on_a_compiled_span_overflow_graph.
-    assert _relative_error(solved.outputs, reference) < 2e-2
+    with config.patch(_CPSAT if in_solve else {}):
+        compiled = _compile_and_check(case, in_solve=in_solve)
+    tiled_by = "solve" if in_solve and case in SOLVE_CASES else "pass"
+    assert compiled.paths == [tiled_by] * len(compiled.groups), (
+        compiled.paths,
+        compiled.kept,
+    )
 
 
 @needs_ortools
 def test_a_failed_solve_applies_the_groups_left_to_it():
     """When the solve fails, the groups left to it are applied before greedy
     placement, by the pass's own apply, so the compile still tiles them."""
-    fn, shapes, limit, groups, patterns = CASES["pointwise_chain_3d"]
-    args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
     offered = []
 
     def fail(solver, cost_expr):
@@ -404,15 +409,11 @@ def test_a_failed_solve_applies_the_groups_left_to_it():
             fail,
         ),
     ):
-        compiled = compile_span_overflow(fn, args, limit)
+        compiled = _compile_and_check("pointwise_chain_3d")
 
     # The solve was offered the chain's two tiled ops, and failed.
     assert len(offered) == 1 and len(offered[0]) == 2, (offered, compiled.kept)
     assert compiled.paths == ["pass"], compiled.paths
-    assert compiled.groups == groups, compiled.groups
-    assert _matches(compiled.added, patterns), (compiled.added, patterns)
-    reference = fn(*[a.float() for a in args])
-    assert _relative_error(compiled.outputs, reference) < 2e-2
 
 
 @needs_ortools
@@ -464,12 +465,11 @@ def test_a_group_is_left_to_the_solve_only_whole():
         refused = ([], ["d0:2: a restickify"])
         return refused if op.get_name() == "buf1" else ([spec], [])
 
-    with (
-        mock.patch.object(
-            coarse_tiling, "span_overflow_groups", lambda graph: (groups, hints)
-        ),
-        mock.patch.object(coarse_tiling, "_SolveTilingContext", lambda graph: None),
-        mock.patch.object(coarse_tiling, "_span_overflow_menu", menu),
+    with mock.patch.multiple(
+        coarse_tiling,
+        span_overflow_groups=lambda graph: (groups, hints),
+        _SolveTilingContext=lambda graph: None,
+        _span_overflow_menu=menu,
     ):
         tilings = coarse_tiling.span_overflow_tilings(SimpleNamespace(operations=ops))
 
@@ -564,121 +564,83 @@ def test_tiling_with_the_planner_defers_the_ops_it_adds():
     assert deferred == {"buf1", "buf2", "coarse_tile_copy_buf2"}
 
 
-_TILINGS = coarse_tiling.SpanOverflowTilings(
-    menus={"buf0": (_D0,)},
-    left=[("left",)],
-    kept=[("kept",)],
-    dim_hint_assignments=[("op", [])],
-)
-
-
-@contextlib.contextmanager
-def _planning_steps(plans_span_overflow, *, solve_fails):
-    """Stand in for every step of ``scratchpad_planning``, and yield the
-    allocator and the list of the steps it runs, in order."""
+def _cpsat_allocator():
     with config.patch(_CPSAT):
-        allocator = allocator_module.select_allocator()
-    steps = []
-
-    def plan(graph, *, lx_relayout_plans, span_overflow_menus):
-        steps.append(("solve", graph, span_overflow_menus))
-        if solve_fails:
-            raise SolveError("failed by the test")
-
-    def tile(graph, groups, hints):
-        steps.append(("tile", graph, groups, hints))
-
-    with (
-        mock.patch.object(
-            allocator_module,
-            "allocator_plans_span_overflow",
-            lambda a, g: plans_span_overflow,
-        ),
-        mock.patch.object(
-            allocator_module, "span_overflow_tilings", lambda g: _TILINGS
-        ),
-        mock.patch.object(allocator_module, "apply_planner_tilings", tile),
-        mock.patch.object(allocator, "plan_allocation", plan),
-        mock.patch.object(
-            allocator_module,
-            "divide_deferred_ops",
-            lambda graph: steps.append(("divide", graph)),
-        ),
-        mock.patch.object(
-            allocator_module.ScratchpadAllocator,
-            "plan_allocation",
-            lambda self, graph: steps.append(("greedy", graph)),
-        ),
-    ):
-        yield allocator, steps
+        return allocator_module.select_allocator()
 
 
 @needs_ortools
-def test_lx_planning_tiles_what_the_solve_cannot_take_and_passes_the_menus():
+def test_lx_planning_runs_the_span_overflow_steps_in_order():
     """Under CP-SAT ``scratchpad_planning`` runs the span-overflow planner. It
-    tiles the kept groups with the planner's tilings, then passes the menus of
-    the others to ``plan_allocation``. It stores nothing on the allocator."""
-    graph = object()
-    with _planning_steps(True, solve_fails=False) as (allocator, steps):
-        before = dict(vars(allocator))
-        allocator_module.scratchpad_planning(graph, allocator, lx_relayout_plans=[])
-        assert vars(allocator) == before
-    assert steps == [
-        ("tile", graph, _TILINGS.kept, _TILINGS.dim_hint_assignments),
-        ("solve", graph, _TILINGS.menus),
+    tiles the kept groups with the planner's tilings and passes the menus of the
+    others to the solve. If the solve fails, it tiles those groups too, then
+    divides what the solve left, then runs greedy placement. The allocator
+    stores none of it: the same one then plans a graph without menus."""
+    allocator, graph, hints = _cpsat_allocator(), object(), [("op", [])]
+    stored = dict(vars(allocator))
+    tilings = coarse_tiling.SpanOverflowTilings(
+        {"buf0": (_D0,)}, left=["left"], kept=["kept"], dim_hint_assignments=hints
+    )
+
+    def steps(*, planner_in_pass=False, error=None):
+        calls = MagicMock()
+        calls.solve.side_effect = error
+        greedy = allocator_module.ScratchpadAllocator
+        with (
+            mock.patch.multiple(
+                allocator_module,
+                allocator_plans_span_overflow=lambda a, g: not planner_in_pass,
+                span_overflow_tilings=lambda g: tilings,
+                apply_planner_tilings=calls.tile,
+                divide_deferred_ops=calls.divide,
+            ),
+            mock.patch.object(allocator, "plan_allocation", calls.solve),
+            mock.patch.object(greedy, "plan_allocation", calls.greedy),
+        ):
+            allocator_module.scratchpad_planning(graph, allocator, lx_relayout_plans=[])
+        return calls.mock_calls
+
+    def solve(menus):
+        return mock.call.solve(graph, lx_relayout_plans=[], span_overflow_menus=menus)
+
+    tile_kept = mock.call.tile(graph, ["kept"], hints)
+    tile_left = mock.call.tile(graph, ["left"], hints)
+    assert steps() == [tile_kept, solve(tilings.menus)]
+    assert steps(error=SolveError("failed by the test")) == [
+        tile_kept,
+        solve(tilings.menus),
+        tile_left,
+        mock.call.divide(graph),
+        mock.call.greedy(graph),
     ]
-
-    # When the pass runs the planner, LX planning does not.
-    with _planning_steps(False, solve_fails=False) as (allocator, steps):
-        allocator_module.scratchpad_planning(graph, allocator, lx_relayout_plans=[])
-    assert steps == [("solve", graph, {})]
-
-
-@needs_ortools
-def test_a_failed_solve_tiles_what_was_left_to_it_then_divides():
-    """If the solve fails, the groups left to it are tiled with the planner's
-    tilings, then the work division the solve left is done, then greedy
-    placement runs."""
-    graph = object()
-    with _planning_steps(True, solve_fails=True) as (allocator, steps):
-        allocator_module.scratchpad_planning(graph, allocator, lx_relayout_plans=[])
-
-    hints = _TILINGS.dim_hint_assignments
-    assert steps == [
-        ("tile", graph, _TILINGS.kept, hints),
-        ("solve", graph, _TILINGS.menus),
-        ("tile", graph, _TILINGS.left, hints),
-        ("divide", graph),
-        ("greedy", graph),
-    ]
+    assert steps(planner_in_pass=True) == [solve({})]
+    assert vars(allocator) == stored
 
 
 @needs_ortools
 def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
     """The menus reach ``_division_map``, which builds the candidates, and
     ``_solve``, which prices them."""
-    with config.patch(_CPSAT):
-        allocator = allocator_module.select_allocator()
-    menus = {"buf0": (_D0,)}
-    division_map = allocator_module._DivisionMap({}, set())
+    allocator, calls, menus = _cpsat_allocator(), MagicMock(), {"buf0": (_D0,)}
+    calls.divide.return_value = allocator_module._DivisionMap({}, set())
+    calls.solve.side_effect = StopIteration
     with (
-        mock.patch.object(allocator_module, "validated_drain_plans", return_value={}),
-        mock.patch.object(
-            allocator, "_determine_in_place_division_invariant", return_value={}
+        mock.patch.object(allocator_module, "validated_drain_plans"),
+        mock.patch.multiple(
+            allocator,
+            _determine_in_place_division_invariant=MagicMock(),
+            _division_map=calls.divide,
+            _build_cd_bound_buffers=MagicMock(),
+            _build_solver=MagicMock(),
+            _solve=calls.solve,
         ),
-        mock.patch.object(
-            allocator, "_division_map", return_value=division_map
-        ) as divide,
-        mock.patch.object(allocator, "_build_cd_bound_buffers", return_value=[]),
-        mock.patch.object(allocator, "_build_solver"),
-        mock.patch.object(allocator, "_solve", side_effect=StopIteration) as solve,
         pytest.raises(StopIteration),
     ):
         allocator.plan_allocation(
             SimpleNamespace(operations=[]), span_overflow_menus=menus
         )
-    assert divide.call_args.kwargs["span_overflow_menus"] is menus
-    assert solve.call_args.kwargs["span_overflow_menus"] is menus
+    for call in (calls.divide, calls.solve):
+        assert call.call_args.kwargs["span_overflow_menus"] is menus
 
 
 @needs_ortools
@@ -686,96 +648,76 @@ def test_a_candidate_off_the_menu_fails_the_solve_instead_of_the_compile():
     """If ``_division_map`` gives an op with a menu a candidate off that menu
     (here the op became pinned after the filter ran), it raises ``SolveError``.
     The fallback then tiles with the planner's tilings, so the compile goes on."""
-    from torch_spyre._inductor.scratchpad.plan_solver import CoreDivision
-
-    with config.patch(_CPSAT):
-        allocator = allocator_module.select_allocator()
     op = SimpleNamespace(name="buf0", get_name=lambda: "buf0")
-    pins = allocator_module._DivisionPins
+    pins = MagicMock(**{"return_value.reason.return_value": "user work_div hint"})
     with (
         config.patch({"auto_coarse_tiling": False}),
-        mock.patch.object(
-            allocator_module, "_find_distinct_matmul_splits", return_value=((), ())
-        ),
-        mock.patch.object(
-            allocator_module, "_fp8_matmul_consumer_seeds", lambda graph: {}
-        ),
-        mock.patch.object(pins, "__init__", lambda self, graph, **kwargs: None),
-        mock.patch.object(pins, "reason", lambda self, op: "user work_div hint"),
-        mock.patch.object(
-            allocator_module, "_upstream_core_division", return_value=CoreDivision({})
-        ),
-        mock.patch.object(
-            allocator_module, "_legal_fixed_division", lambda op, divs, reason: divs
+        mock.patch.multiple(
+            allocator_module,
+            _DivisionPins=pins,
+            _find_distinct_matmul_splits=lambda ops: ((), ()),
+            _fp8_matmul_consumer_seeds=lambda graph: {},
+            _upstream_core_division=lambda graph, op: CoreDivision({}),
+            _legal_fixed_division=lambda op, divs, reason: divs,
         ),
         pytest.raises(SolveError, match="buf0: candidates off its span-overflow menu"),
     ):
-        allocator._division_map(
-            SimpleNamespace(operations=[op]),
-            allow_deferred_read_candidates=True,
-            span_overflow_menus={"buf0": (_D0,)},
+        _cpsat_allocator()._division_map(
+            SimpleNamespace(operations=[op]), span_overflow_menus={"buf0": (_D0,)}
         )
 
 
-def test_an_op_with_a_menu_is_offered_its_menu():
+@pytest.mark.parametrize("auto", [False, True])
+def test_an_op_with_a_menu_is_offered_its_menu(auto):
     """Whatever ``auto_coarse_tiling`` says, and with no untiled option: neither
     the untiled frame nor auto tiling's options are enumerated."""
     from torch._inductor.ir import ComputedBuffer, Pointwise
-    from torch_spyre._inductor.scratchpad.plan_solver import CoreDivision
 
     op = MagicMock(spec=ComputedBuffer, data=MagicMock(spec=Pointwise))
-    owner = MagicMock(spec=allocator_module.CoOptimizingAllocator)
-    enumerated = []
-
-    def enumerate_splits(op, max_cores, tiling=None):
-        enumerated.append(tiling)
-        return [{}]
-
+    allocator_class = allocator_module.CoOptimizingAllocator
+    owner = MagicMock(spec=allocator_class)
+    enumerate_splits = MagicMock(return_value=[{}])
     with (
-        mock.patch.object(
-            allocator_module, "enumerate_work_division_candidates", enumerate_splits
+        config.patch({"auto_coarse_tiling": auto}),
+        mock.patch.multiple(
+            allocator_module,
+            enumerate_work_division_candidates=enumerate_splits,
+            _core_division=lambda op, splits, tiling, tile_splits: CoreDivision(
+                splits, tiling=tiling
+            ),
         ),
         mock.patch.object(
             coarse_tiling,
             "try_resolve_tile_axis_loop_vars",
             lambda op, spec: (["d"] * len(spec.axes), None),
         ),
-        mock.patch.object(
-            allocator_module,
-            "_core_division",
-            lambda op, splits, tiling, tile_splits: CoreDivision(splits, tiling=tiling),
-        ),
     ):
-        for auto in (False, True):
-            enumerated.clear()
-            with config.patch({"auto_coarse_tiling": auto}):
-                divisions, _ = (
-                    allocator_module.CoOptimizingAllocator._enumerate_core_divisions(
-                        owner, op, 4, tiling_menu=(_D0, _D1)
-                    )
-                )
-            assert [d.tiling for d in divisions] == [_D0, _D1]
-            assert enumerated == [_D0, _D1]
+        divisions, _ = allocator_class._enumerate_core_divisions(
+            owner, op, 4, tiling_menu=(_D0, _D1)
+        )
+    assert [d.tiling for d in divisions] == [_D0, _D1]
+    assert enumerate_splits.mock_calls == [
+        mock.call(op, 4, tiling=tiling) for tiling in (_D0, _D1)
+    ]
     owner._tiling_candidates.assert_not_called()
-
-
-@expects_raise
-def test_a_two_level_group_is_rejected():
-    """A matmul too large for one level nests two (``[4, 4]``). The lowering builds
-    one standalone loop per group, so the group is refused (#6088).
-
-    TODO: when nested loops are supported this becomes a positive test of the
-    two-level group; the case compiled before the rejection and matched fp32 to
-    4e-3."""
-    args = [_shaped((4096, 4096), seed) for seed in range(2)]
-    with pytest.raises(
-        InductorError, match=r"nested loop tiling is not supported.*#6088"
-    ):
-        compile_span_overflow(lambda a, b: a @ b, args, 8 * MB)
 
 
 # The cases the planner already rejects, and why. A replacement keeps rejecting them.
 REJECTED = {
+    # A matmul too large for one level nests two (``[4, 4]``). The lowering builds
+    # one standalone loop per group, so the group is refused (#6088).
+    # TODO: when nested loops are supported these become positive tests of the
+    # two-level group; at 8 MB it compiled before the rejection and matched fp32 to
+    # 4e-3.
+    **{
+        f"matmul_needing_two_levels_at_{mb}mb": (
+            lambda a, b: a @ b,
+            [(4096, 4096)] * 2,
+            mb * MB,
+            r"nested loop tiling is not supported.*#6088",
+        )
+        for mb in (4, 8)
+    },
     # The second matmul's tiled dim cannot be joined to its producer's group.
     "bmm_chain": (
         lambda a, b, c: torch.bmm(torch.bmm(a, b), c),
@@ -803,84 +745,60 @@ def test_an_unsupported_graph_is_rejected(case):
         compile_span_overflow(fn, args, limit)
 
 
-class _NamedOp:
-    def __init__(self, name):
-        self._name = name
-
-    def get_name(self):
-        return self._name
-
-
-def test_one_level_groups_are_accepted_and_the_check_does_nothing():
-    ops = [_NamedOp("buf0")]
-    reject_nested_loops([], "x")
-    reject_nested_loops([(ops, [(0, 4)])], "x")
-    reject_nested_loops([(ops, [(0, 4)]), (ops, [(1, 2)])], "x")
-
-
-def test_a_group_with_two_levels_is_rejected_naming_the_caller_and_the_ops():
-    ops = [_NamedOp("buf0"), _NamedOp("buf1")]
+def test_only_groups_of_one_level_are_accepted():
+    """A nested group is refused even among flat ones, and the message names the
+    caller and the group's ops."""
+    a, b = _stand_in("buf0"), _stand_in("buf1")
+    flat = ([a], [(0, 4)])
+    for groups in ([], [flat], [flat, ([a], [(1, 2)])]):
+        reject_nested_loops(groups, "x")
     with pytest.raises(
         Unsupported, match=r"my pass: nested loop tiling.*buf0, buf1.*#6088"
     ):
-        reject_nested_loops([(ops, [(0, 4), (1, 4)])], "my pass")
-
-
-def test_one_nested_group_among_flat_ones_is_still_found():
-    flat = [_NamedOp("buf0")]
-    nested = [_NamedOp("buf1")]
+        reject_nested_loops([([a, b], [(0, 4), (1, 4)])], "my pass")
     with pytest.raises(Unsupported, match="3 levels over buf1"):
-        reject_nested_loops([(flat, [(0, 2)]), (nested, [(1, 2), (2, 2), (3, 2)])], "x")
+        reject_nested_loops([flat, ([b], [(1, 2), (2, 2), (3, 2)])], "x")
 
 
 def test_the_allocator_asks_the_enumerator_for_one_level_only():
     """The SA co-optimizer raises rather than falls back when the apply refuses a
     tiling, so the search must not offer one the lowering will refuse (#6088).
 
-    Calls the allocator's two real entry points, ``_tiling_candidates`` (the menu)
+    Runs the allocator's two real entry points, ``_tiling_candidates`` (the menu)
     and ``_division_space`` (the solver's tiling space), on a stand-in ``self``, with
-    the enumerator mocked, and checks the ``max_dims`` each one passes. The
-    enumerator's own behaviour at ``max_dims=1`` is tested in
+    the enumerator mocked. Each must reach it, and pass that bound. The enumerator's
+    own behaviour at ``max_dims=1`` is tested in
     ``test_enumerate_tilings.test_max_dims_one_gives_no_nested_specs``."""
-    from types import SimpleNamespace
-
-    from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-    from torch_spyre._inductor.scratchpad.plan_solver import TileSpec
     from torch_spyre._inductor.wsr import enumerate_tilings
-
-    calls = []
-
-    def fake_options(op, **kwargs):
-        calls.append(("enumerate_tile_options", kwargs.get("max_dims")))
-        return [TileSpec()]
-
-    def fake_space(op, **kwargs):
-        calls.append(("build_tiling_space", kwargs.get("max_dims")))
-        return None
 
     op = SimpleNamespace(
         loop_member=None, get_operation_name=lambda: "buf0", get_name=lambda: "buf0"
     )
     allocator = SimpleNamespace(
         _tilings_from_menu=True,
-        _prescribed_ops=(),
-        _readers_by_name={},
         _get_op_name=lambda o: "pointwise",
         _solver_chooses_tilings=True,
     )
+    calls = MagicMock()
+    calls.options.return_value = [TileSpec()]
+    calls.space.return_value = None
     with (
         config.patch({"auto_coarse_tiling": True}),
-        mock.patch.object(enumerate_tilings, "enumerate_tile_options", fake_options),
-        mock.patch.object(enumerate_tilings, "build_tiling_space", fake_space),
+        mock.patch.multiple(
+            enumerate_tilings,
+            enumerate_tile_options=calls.options,
+            build_tiling_space=calls.space,
+        ),
     ):
-        CoOptimizingAllocator._tiling_candidates(allocator, op, 4)
-        CoOptimizingAllocator._division_space(allocator, op)
+        allocator_class = allocator_module.CoOptimizingAllocator
+        allocator_class._tiling_candidates(allocator, op, 4)
+        allocator_class._division_space(allocator, op)
 
     assert MAX_SEARCH_TILE_DEPTH == 1
-    assert calls == [
-        ("enumerate_tile_options", MAX_SEARCH_TILE_DEPTH),
-        ("build_tiling_space", MAX_SEARCH_TILE_DEPTH),
-    ], calls
+    assert calls.mock_calls == [
+        mock.call.options(op, max_dims=1, readers=()),
+        mock.call.space(op, max_dims=1, readers=()),
+    ]
 
 
 def test_no_third_enumerator_call_in_the_allocator_escapes_the_bound():
@@ -938,8 +856,9 @@ def test_a_nested_for_each_tile_loop_is_not_affected(limit):
     assert compiled.code.count("LoopSpec(") >= 2, compiled.code.count("LoopSpec(")
 
 
-def _forced_one_level(shape, levels, make_input):
-    """Compile ``abs(x) + 1`` with the span-overflow plan forced to ``levels``.
+def _forced_one_level(levels, make_input, view=lambda x: x):
+    """Compile ``abs(view(x)) + 1`` with the span-overflow plan forced to ``levels``
+    (over the view's shape).
 
     Reads the generated code directly: ``compare_with_cpu``'s ``source_check`` is
     never called (it compares ``device == "spyre"`` where ``device`` is a
@@ -951,20 +870,19 @@ def _forced_one_level(shape, levels, make_input):
 
     torch.manual_seed(0xAFFE)
     x = make_input()
-    reference = torch.abs(x.float()) + 1
+    fn = lambda x: torch.abs(view(x)) + 1  # noqa: E731
+    reference = fn(x.float())
     torch._dynamo.reset()
     with (
         mock.patch(
             "torch_spyre._inductor.wsr.coarse_tile_span_overflow."
             "plan_span_overflow_tile",
-            _forced_span_plan(shape, levels),
+            _forced_span_plan(tuple(view(x).shape), levels),
         ),
         config.patch({"sencores": 4, "ignore_span_overflow_hints": False}),
         torch._inductor.config.patch(force_disable_caches=True),
     ):
-        compiled = torch.compile(
-            lambda x: torch.abs(x) + 1, backend="inductor", fullgraph=True
-        )
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
         out, code = run_and_get_code(compiled, x.to(DEVICE_NAME))
     source = "\n".join(code)
     counts = sorted({int(c) for c in re.findall(r"count=sympify\('(\d+)'\)", source)})
@@ -984,34 +902,16 @@ def _permuted():
 
 
 @pytest.mark.parametrize(
-    "make_input, levels, trips",
-    [
-        (_plain, [(0, 8)], [8]),
-        (_plain, [(1, 8)], [8]),
-        (_permuted, [(0, 4)], [4]),
-    ],
+    "make_input, dim, count",
+    [(_plain, 0, 8), (_plain, 1, 8), (_permuted, 0, 4)],
     ids=["plain_8_dim0", "plain_8_dim1", "permuted_4_dim0"],
 )
-def test_a_forced_one_level_plan_of_a_buffer_is_right(make_input, levels, trips):
-    """Controls for the permuted test below: the forced plan is applied (one loop
-    with the forced trip count, read from the generated code) and the result is
-    right for a plain buffer at 8 tiles and for the permuted buffer at 4."""
-    wrong, loops, counts = _forced_one_level(_PERMUTE_SHAPE, levels, make_input)
-    assert (loops, counts) == (1, trips), (loops, counts)
-    assert wrong == 0.0, wrong
-
-
-@pytest.mark.parametrize("dim", [0, 1])
-def test_a_permuted_buffer_tiled_eight_ways_at_one_level_is_right(dim):
-    """The stride coincidence of ``test_permuted_same_size_dims_tile_numeric``: the
-    tile count equals the size of the two leading dims. Reached with one level when
-    the plan is forced (the planner picks ``[4, 4]``, which is right and is that
-    test, refused today because it nests).
-
-    Host dim 0 of this buffer tiled 8 ways is squeezed to extent 1 in the copy-out.
-    Its per-trip advance was taken as the product of the sizes to its right (262144,
-    which is dim 1's stride), where the buffer's own stride is 32768, so tiles 1 to 7
-    were written to the wrong place (#6093). It is now the buffer's stride."""
-    wrong, loops, counts = _forced_one_level(_PERMUTE_SHAPE, [(dim, 8)], _permuted)
-    assert (loops, counts) == (1, [8]), (loops, counts)
+def test_a_forced_one_level_plan_of_a_buffer_is_right(make_input, dim, count):
+    """Controls for ``test_span_overflow_loop_terms.py``'s
+    ``test_a_permuted_buffer_tiled_eight_ways_uses_its_own_stride``: the forced plan
+    is applied (one loop with the forced trip count, read from the generated code)
+    and the result is right for a plain buffer at 8 tiles and for the permuted
+    buffer at 4."""
+    wrong, loops, counts = _forced_one_level([(dim, count)], make_input)
+    assert (loops, counts) == (1, [count]), (loops, counts)
     assert wrong == 0.0, wrong

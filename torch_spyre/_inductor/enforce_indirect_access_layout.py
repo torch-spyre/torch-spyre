@@ -456,6 +456,7 @@ def enforce_indirect_access_layout(graph: GraphLowering) -> None:
         if is_scatter:
             op = _materialize_unaligned_scatter_source(graph, op, dep_names)
             if op is not original_op:
+                # Check only: the materialized source must still carry the
+                # indirect-access requirement.
                 requirement = _get_indirect_access_dim_order_requirements(op)
                 assert requirement is not None
-                dep_names = requirement[0]

@@ -417,7 +417,7 @@ def _price(feats, index, params) -> GroupCost | None:
                     **_per_iteration(f),
                 )
             )
-    except Exception:  # noqa: BLE001 - keep the price, lose only the breakdown
+    except Exception:  # noqa: BLE001  # keep the price, lose only the breakdown
         logger.warning("cost model could not attribute kernel %d; price kept", index)
         ops = []
     gids: list[tuple[int, ...]] = []
