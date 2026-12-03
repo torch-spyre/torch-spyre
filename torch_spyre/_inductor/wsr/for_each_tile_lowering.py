@@ -3386,6 +3386,7 @@ def splice_while_loops(graph) -> None:
     from torch_spyre._inductor.errors import Unsupported
     from torch_spyre._inductor.wsr.while_loop_bridge import (
         carry_bindings_for,
+        elide_forwarded_carry_copies,
         splice_while_loop,
     )
 
@@ -3506,6 +3507,7 @@ def splice_while_loops(graph) -> None:
     # loop before splicing but is now an ordinary member of every counted
     # iteration.  Stream one tile through that temporary instead of copying
     # the complete K/V cache on each trip.
+    elide_forwarded_carry_copies(graph)
     _contract_exact_stride_input_materializations(graph, pending_levels)
 
     # A point read keeps its loop term in the index (not rebased to iteration 0).
