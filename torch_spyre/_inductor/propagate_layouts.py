@@ -1122,7 +1122,7 @@ def _default_pointwise_layout(
     )
 
 
-def _origin_target(data: Pointwise | Reduction):
+def _origin_target(data: Pointwise | Scan | Reduction):
     """The target of the first origin of ``data``, skipping enclosing HOPs.
 
     A buffer lowered inside a higher-order op's subgraph, such as a

@@ -47,6 +47,7 @@ from .constants import (
     FP16_MIN,
     MAXPOOL2D_OP,
     NON_ZERO_POS_TO_IDX_MAX_LEN,
+    NON_ZERO_POS_TO_IDX_MAX_LEN_FP32,
     DEVICE_NAME,
     DLFLOAT16_MAX,
     FP8_E4M3FN_MAX,
@@ -951,13 +952,18 @@ def lower_non_zero_pos_to_idx(x, dim, padval):
 
     axis = lowering._validate_dim(x, dim)
     scan_len = x.get_size()[axis]
-    # The counter is an fp16 integer, exact only up to 2048.
     if not isinstance(scan_len, (int, sympy.Integer)):
         raise Unsupported(f"non_zero_pos_to_idx: dynamic scan dim size {scan_len}")
-    if scan_len > NON_ZERO_POS_TO_IDX_MAX_LEN:
+    # The counter lives in the input dtype, so the limit is the largest integer
+    # that dtype holds exactly on the device: 1024 in fp16 (DL16), 2**24 in fp32.
+    is_fp32 = x.get_dtype() == torch.float32
+    max_len = (
+        NON_ZERO_POS_TO_IDX_MAX_LEN_FP32 if is_fp32 else NON_ZERO_POS_TO_IDX_MAX_LEN
+    )
+    if scan_len > max_len:
         raise Unsupported(
             f"non_zero_pos_to_idx: scan dim of size {scan_len} exceeds "
-            f"{NON_ZERO_POS_TO_IDX_MAX_LEN}, the largest exact fp16 counter"
+            f"{max_len}, the largest exact counter in {x.get_dtype()}"
         )
     kwargs = lowering._make_scan_inner(x, axis=axis, dtype=None)
     with _scan_feature_enabled():

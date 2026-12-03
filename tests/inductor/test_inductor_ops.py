@@ -2639,8 +2639,22 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     0,
                     -1.0,
                 ),
-                "dim_over_fp16_exact": (
-                    _nonzero_pattern((2, 2112), 0.5, seed=13),
+                # A float16 tensor is DL16 on the device (10-bit significand), so
+                # its counter is exact only up to 1024. All non-zero makes every
+                # counter 0..1023 appear, which is what catches a wrong limit.
+                "dim1_at_dl16_limit": (
+                    _nonzero_pattern((8, 1024), 1.0, seed=12),
+                    1,
+                    -1.0,
+                ),
+                "dim0_at_dl16_limit": (
+                    _nonzero_pattern((1024, 64), 1.0, seed=16),
+                    0,
+                    -1.0,
+                ),
+                # One past the limit is rejected.
+                "dim_over_dl16_limit": (
+                    _nonzero_pattern((2, 1025), 0.5, seed=13),
                     1,
                     -1.0,
                 ),
@@ -2656,8 +2670,8 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     1,
                     0.0,
                 ),
-                # fp32 input: compared as fp16 on the device, so the counter is
-                # exact and matches the fp32 CPU reference.
+                # fp32 input: the counter is exact and matches the fp32 CPU
+                # reference.
                 "2d_dim0_fp32": (
                     _nonzero_pattern((64, 256), 0.5, seed=31, dtype=torch.float32),
                     0,
@@ -2670,6 +2684,13 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ),
                 "3d_dim1_fp32": (
                     _nonzero_pattern((4, 64, 128), 0.5, seed=33, dtype=torch.float32),
+                    1,
+                    -1.0,
+                ),
+                # Past the fp16 limit of 1024 the fp32 counter is still exact (all
+                # non-zero, so every counter up to 2111 appears).
+                "dim_over_dl16_limit_fp32": (
+                    _nonzero_pattern((2, 2112), 1.0, seed=35, dtype=torch.float32),
                     1,
                     -1.0,
                 ),
@@ -2687,7 +2708,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ),
             },
             "expect_raise": {
-                "dim_over_fp16_exact": "largest exact fp16 counter",
+                "dim_over_dl16_limit": "largest exact counter",
                 "dim_len1": "did not lower to a single scan",
             },
         },
@@ -12046,7 +12067,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
 
     def test_non_zero_pos_to_idx_cpu(self, x, dim: int, padval: float):
         # Reference is the registered CPU kernel; exact match since the counter
-        # is an integer no larger than the scan dim (well under fp16's 2048).
+        # is an integer below the scan dim, which the lowering caps at 1024 for fp16.
         def fn(x):
             return torch.ops.spyre.non_zero_pos_to_idx(x, dim, padval)
 

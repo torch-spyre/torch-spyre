@@ -25,6 +25,7 @@ from torch._inductor.ir import (
     Operation,
     Pointwise,
     Reduction,
+    Scan,
     StorageBox,
     TensorBox,
 )
@@ -487,7 +488,7 @@ def _propagate_named_dims_impl(graph: GraphLowering) -> None:
                 for dep in rw.writes:
                     if isinstance(dep, MemoryDep):
                         _log_dep_debug("output", dep, ind_sizes)
-            if isinstance(op.data, (Pointwise, Reduction)):
+            if isinstance(op.data, (Pointwise, Scan, Reduction)):
                 _compute_named_dims(op, inputs)
             else:
                 logger.warning(f"unhandled node type {type(op.data)}")

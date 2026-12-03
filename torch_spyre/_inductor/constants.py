@@ -250,8 +250,11 @@ FP16_TOPK_MAX_DIM = 1024
 
 NON_ZERO_POS_TO_IDX_OP = "non_zero_pos_to_idx"
 SCAN_OPS = frozenset({NON_ZERO_POS_TO_IDX_OP})
-# Integer counters are exact in fp16 only up to 2048.
-NON_ZERO_POS_TO_IDX_MAX_LEN = 2048
+# The counter is held in the input dtype. A float16 tensor lives on the device in
+# DL16, whose 10-bit significand holds integers exactly only up to 2**10 (the
+# same limit as FP16_TOPK_MAX_DIM, #5847); float32 is exact up to 2**24.
+NON_ZERO_POS_TO_IDX_MAX_LEN = 1024
+NON_ZERO_POS_TO_IDX_MAX_LEN_FP32 = 2**24
 
 LAYOUT_LABELS = ["OUTPUT", "KERNEL", "INPUT", "KERNEL_IDX"]
 MATMUL_LAYOUT_LABELS = ["INPUT", "KERNEL", "OUTPUT", "KERNEL_IDX"]

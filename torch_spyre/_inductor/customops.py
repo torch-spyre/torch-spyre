@@ -190,12 +190,12 @@ def non_zero_pos_to_idx(
     gives ``[-1, 0, -1, 1]``.
 
     Compiled (``torch.compile``) only, run as a scan on Spyre. Needs at least 2
-    dims, a static ``dim`` extent of 2 to 2048 (the largest integer counter exact
-    in fp16; a length-1 ``dim`` is rejected for now), and ``dim`` off the stick
-    (the compiler moves it). Inputs are
-    compared as fp16 on the device, so a value that rounds to zero when
-    downcast (for example an fp32 ``1e-8``) counts as zero there but not in the
-    CPU reference.
+    dims, a static ``dim`` extent of 2 to 1024 for fp16 or 2 to 2**24 for fp32
+    (the largest integer counter the dtype holds exactly on the device, where
+    float16 is DL16 with a 10-bit significand; a length-1 ``dim`` is rejected for
+    now), and ``dim`` off the stick (the compiler moves it). The zero test is
+    made on the device value, so an input that flushes to zero when converted to
+    the device format counts as zero there but not in the CPU reference.
     """
     pass
 
@@ -212,8 +212,8 @@ def non_zero_pos_to_idx_cpu(
 ) -> torch.Tensor:
     # Along ``dim`` a counter starts at 0: each non-zero input gets the counter
     # value and the counter increments; each zero input gets ``padval``.
-    # Integer counters are exact in fp16 only up to 2048, so tests keep the
-    # scan dim within that.
+    # Integer counters are exact only up to 1024 in fp16 (DL16) and 2**24 in fp32;
+    # the lowering rejects a longer scan dim.
     if x.ndim == 0:
         raise ValueError("non_zero_pos_to_idx: input must have at least 1 dim")
     dim = dim % x.ndim
