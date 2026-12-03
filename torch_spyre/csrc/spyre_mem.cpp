@@ -1108,11 +1108,47 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
       stl.stride_map = dst_stride_map;
     }
   } else {
-    // If the device tensors is not sliced we use the original dma_sizes and
-    // dma_strides.
     if (!dev_sliced) {
-      cpu_sizes = dma_sizes;
-      cpu_strides = dma_strides;
+      if (cpu_strides == dev_strides) {
+        // The host tensor covers its storage with the same strides as the
+        // device view (a fresh .cpu() buffer, or .cpu() of a view whose
+        // strides PyTorch preserves), so the DMA can move the whole
+        // allocation in dense order using the original dma_sizes and
+        // dma_strides.
+        cpu_sizes = dma_sizes;
+        cpu_strides = dma_strides;
+      } else {
+        // The host tensor is a view with strides of its own.  Replacing
+        // cpu_strides with dma_strides here would describe the destination
+        // as the dense allocation and DMA with packed strides, spilling
+        // device data into the view's gaps (case 6403, review follow-up on
+        // PR #6403).  Instead, convert stl.stride_map from device-view
+        // units to host units with the same rule the H2D direction above
+        // uses, and keep the host tensor's own sizes and strides.
+        //
+        // Note that this update is only applied to the local copy of the
+        // SpyreTensorLayout. The SpyreTensorImpl for the dev_tensor is not
+        // modified.
+        const int host_rank = cpu_sizes.size();
+        const std::vector<std::vector<int>> tile_map = get_tile_map(
+            dev_sizes, dev_strides, stl.device_size, stl.stride_map);
+
+        std::vector<int64_t> dst_stride_map = stl.stride_map;
+        for (int i = 0; i < host_rank; i++) {
+          const int64_t dev_stride = dev_strides[i];
+          for (const int& j : tile_map[i]) {
+            const int64_t device_stride = stl.stride_map[j];
+            if (device_stride <= 0) continue;
+            TORCH_CHECK(dev_stride > 0 && device_stride % dev_stride == 0,
+                        "Invalid stride map entry ", device_stride,
+                        " for device dimension ", j, ": not a multiple of ",
+                        "host dimension ", i, "'s device stride ", dev_stride);
+            dst_stride_map[j] = device_stride / dev_stride * cpu_strides[i];
+          }
+        }
+
+        stl.stride_map = dst_stride_map;
+      }
     }
   }
   // FP8 multi-dim stick layout uses specialized DCI generation
