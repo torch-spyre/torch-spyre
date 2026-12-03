@@ -179,6 +179,25 @@ backend_compile_timeout_seconds: float = _timeout_from_env(
     "SPYRE_BACKEND_COMPILE_TIMEOUT_SECONDS", "60"
 )
 
+
+def _backend_pass_timing_from_env() -> bool:
+    value = os.environ.get("SPYRE_BACKEND_PASS_TIMING", "0")
+    normalized = value.strip().lower()
+    if normalized in ("1", "true", "yes"):
+        return True
+    if normalized in ("0", "false", "no"):
+        return False
+    raise ValueError(
+        f"SPYRE_BACKEND_PASS_TIMING must be 1/true/yes or 0/false/no, got {value!r}"
+    )
+
+
+# Debug aid: record each dbo-opt run, and through its --dbo-pass-trace-to each of
+# its passes, under <Inductor cache dir>/spyre-pass-timing/ (see "Timing the
+# backend's passes" in docs/source/user_guide/profiling/environment_variables.md).
+# It does not change the compiled code, so it is left out of the cache key.
+backend_pass_timing: bool = _backend_pass_timing_from_env()
+
 # Enable certified LX ownership changes: movement, exact fused-axis views,
 # consumer-compatible producer order, and same-core restickify residency.
 # Set SPYRE_LX_PLANNER_RELAYOUT=0 to disable these optional optimizations, not
@@ -725,6 +744,8 @@ _cache_config_ignore_prefix: list[str] = [
     # Whether the SA co-optimizer forks its restarts: the plan is the same
     # either way, only the wall time differs.
     "sa_coopt_parallel",
+    # Measures the backend compiler; the code it produces is the same.
+    "backend_pass_timing",
     # Where logs go and whether kernels are kept on disk: these do not change
     # the compiled code (spyre_kernel_cache only picks between the kernel disk
     # cache and a fresh backend compile). Without them, a run that only writes

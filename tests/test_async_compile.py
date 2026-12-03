@@ -16,8 +16,11 @@
 
 from concurrent.futures import Future
 import importlib.util
+import itertools
+import json
 import os
 from pathlib import Path
+import shutil
 import sys
 from typing import Any
 from unittest.mock import patch, MagicMock
@@ -175,6 +178,297 @@ def test_backend_compiler_forwards_loop_unroll_control(tmp_path, unroll, timeout
     assert run.call_args.kwargs["timeout"] == timeout
 
 
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (None, False),
+        ("0", False),
+        ("false", False),
+        (" NO ", False),
+        ("1", True),
+        ("TRUE", True),
+        ("yes", True),
+    ],
+)
+def test_backend_pass_timing_environment(monkeypatch, value, expected):
+    if value is None:
+        monkeypatch.delenv("SPYRE_BACKEND_PASS_TIMING", raising=False)
+    else:
+        monkeypatch.setenv("SPYRE_BACKEND_PASS_TIMING", value)
+    assert _load_config(monkeypatch).backend_pass_timing is expected
+
+
+@pytest.mark.parametrize("value", ["", "2", "on"])
+def test_backend_pass_timing_rejects_invalid_environment(monkeypatch, value):
+    monkeypatch.setenv("SPYRE_BACKEND_PASS_TIMING", value)
+    with pytest.raises(ValueError, match="SPYRE_BACKEND_PASS_TIMING must be"):
+        _load_config(monkeypatch)
+
+
+def _compiled_dir(tmp_path: Path, name: str = "abcd1234_sdsc_fused_0_xyz") -> Path:
+    """A bundle dir in the state dbo-opt leaves it after a successful run."""
+    bundle_dir = tmp_path / "cache" / name
+    (bundle_dir / "spyreCodeDir").mkdir(parents=True)
+    (bundle_dir / "spyreCodeDir" / "spyrecode.json").write_text("{}")
+    return bundle_dir
+
+
+def _pass_timing(root: Path, trace: bool = True):
+    return async_compile_mod._PassTiming(root=str(root), trace=trace)
+
+
+def _run_with_pass_timing(
+    bundle_dir: Path, env, pass_timing, run=None
+) -> tuple[list[str], RuntimeError | None]:
+    """Run the backend compile with ``subprocess.run`` faked by ``run`` (default:
+    dbo-opt exits 0); return the dbo-opt command and the error the compile
+    raised, if any. The worker must take the parent's decision, never probe
+    dbo-opt itself: a probe here fails the test."""
+
+    def ok(cmd, **kwargs):
+        return async_compile_mod.subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with (
+        patch.object(async_compile_mod, "_check_backend_compiler_on_path"),
+        patch.object(async_compile_mod, "try_collect"),
+        patch.object(
+            async_compile_mod,
+            "_dbo_opt_supports_pass_trace",
+            side_effect=AssertionError("probed in the worker"),
+        ),
+        patch.object(
+            async_compile_mod.subprocess, "run", side_effect=run or ok
+        ) as fake_run,
+    ):
+        error = None
+        try:
+            async_compile_mod._run_backend_compiler(
+                "sdsc_fused_0", str(bundle_dir), env, True, "", 60.0, pass_timing
+            )
+        except RuntimeError as exc:
+            error = exc
+    return fake_run.call_args.args[0], error
+
+
+def _trace_flags(cmd) -> list[str]:
+    return [a for a in cmd if a.startswith("--dbo-pass-trace-to")]
+
+
+def test_backend_pass_timing_off_adds_no_flags_and_writes_nothing(tmp_path):
+    bundle_dir = _compiled_dir(tmp_path)
+    cmd, error = _run_with_pass_timing(bundle_dir, {"RANK": "0"}, None)
+    assert error is None
+    assert _trace_flags(cmd) == []
+    assert not (tmp_path / "timing").exists()
+
+
+@pytest.mark.parametrize("env,rank", [({}, "0"), ({"RANK": "2"}, "2")])
+def test_backend_pass_trace_requested_in_the_record_dir(tmp_path, env, rank):
+    """dbo-opt is asked for its pass trace in the run's record dir -- under the
+    kernel name and the bundle dir's name, and the worker environment's RANK --
+    which exists before dbo-opt runs, since dbo-opt writes the file there
+    itself. The bundle dir (which may become a kernel-cache entry) is untouched."""
+    bundle_dir = _compiled_dir(tmp_path)
+    out = tmp_path / "timing" / "sdsc_fused_0" / bundle_dir.name
+    seen = {}
+
+    def run(cmd, **kwargs):
+        seen["dir_existed"] = out.is_dir()
+        return async_compile_mod.subprocess.CompletedProcess(cmd, 0, "", "")
+
+    cmd, error = _run_with_pass_timing(
+        bundle_dir, env, _pass_timing(tmp_path / "timing"), run
+    )
+    assert error is None
+    flag = f"--dbo-pass-trace-to={out / f'dbo-opt.passes.rank{rank}.json'}"
+    assert _trace_flags(cmd) == [flag]
+    # An option, so before the positional bundle path.
+    assert cmd.index(flag) < cmd.index(str(bundle_dir / "bundle.mlir"))
+    assert seen["dir_existed"]
+    assert sorted(p.name for p in bundle_dir.iterdir()) == ["spyreCodeDir"]
+
+
+def _fails(exc):
+    def run(cmd, **kwargs):
+        raise exc
+
+    return run
+
+
+@pytest.mark.parametrize(
+    "outcome,returncode,timed_out",
+    [
+        ("ok", 0, False),
+        ("exit 3", 3, False),
+        ("timeout", None, True),
+        ("no spyrecode", 0, False),
+    ],
+)
+@pytest.mark.parametrize("trace", [True, False])
+def test_backend_run_span_recorded_for_every_outcome(
+    tmp_path, outcome, returncode, timed_out, trace
+):
+    """The span is written whatever dbo-opt did, and whether or not it can
+    write a pass trace; a failed compile still fails."""
+    sp = async_compile_mod.subprocess
+    if outcome == "no spyrecode":
+        bundle_dir = tmp_path / "cache" / "abcd1234_sdsc_fused_0_xyz"
+        bundle_dir.mkdir(parents=True)
+    else:
+        bundle_dir = _compiled_dir(tmp_path)
+    run = {
+        "ok": None,
+        "exit 3": _fails(sp.CalledProcessError(3, "dbo-opt", "", "boom")),
+        "timeout": _fails(sp.TimeoutExpired("dbo-opt", 60.0)),
+        "no spyrecode": None,
+    }[outcome]
+    timing = _pass_timing(tmp_path / "timing", trace)
+    cmd, error = _run_with_pass_timing(bundle_dir, {"RANK": "1"}, timing, run)
+    assert (error is None) is (outcome == "ok")
+    assert bool(_trace_flags(cmd)) is trace
+    out = tmp_path / "timing" / "sdsc_fused_0" / bundle_dir.name
+    span = json.loads((out / "dbo-opt.span.rank1.json").read_text())
+    assert span["returncode"] == returncode
+    assert span["timed_out"] is timed_out
+    assert span["kernel"] == "sdsc_fused_0"
+    assert span["pid"] == os.getpid()
+    assert span["start_ns"] <= span["end_ns"]
+    assert span["duration_ns"] >= 0
+
+
+def test_backend_run_span_duration_is_monotonic(tmp_path):
+    """Start and end from the wall clock, the duration from the monotonic one:
+    here the wall clock steps by 1000 and the monotonic one by 150."""
+    with (
+        patch.object(
+            async_compile_mod.subprocess,
+            "run",
+            side_effect=lambda cmd, **k: async_compile_mod.subprocess.CompletedProcess(
+                cmd, 0
+            ),
+        ),
+        patch.object(
+            async_compile_mod.time, "time_ns", side_effect=itertools.count(10**6, 1000)
+        ),
+        patch.object(
+            async_compile_mod.time, "monotonic_ns", side_effect=itertools.count(0, 150)
+        ),
+    ):
+        async_compile_mod._run_recorded(["dbo-opt"], str(tmp_path), "0", "k")
+    span = json.loads((tmp_path / "dbo-opt.span.rank0.json").read_text())
+    assert span["duration_ns"] == 150
+    assert span["end_ns"] - span["start_ns"] == 1000
+
+
+def test_backend_run_unrecordable_does_not_fail_compile(tmp_path):
+    """A record dir that cannot be made: no trace flag and no span, one warning,
+    and the compile still succeeds."""
+    bundle_dir = _compiled_dir(tmp_path)
+    root = tmp_path / "timing"
+    root.write_text("not a directory")  # makes makedirs() below it fail
+    with patch.object(async_compile_mod, "logger") as logger:
+        cmd, error = _run_with_pass_timing(bundle_dir, {}, _pass_timing(root))
+    assert error is None
+    assert _trace_flags(cmd) == []
+    logger.warning.assert_called_once()
+    assert "dbo-opt run not recorded" in logger.warning.call_args.args[0]
+
+
+def test_backend_run_span_write_failure_does_not_fail_compile(tmp_path):
+    """The record dir vanishing while dbo-opt runs: a warning, no exception."""
+    bundle_dir = _compiled_dir(tmp_path)
+    root = tmp_path / "timing"
+
+    def run(cmd, **kwargs):
+        shutil.rmtree(root)
+        return async_compile_mod.subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with patch.object(async_compile_mod, "logger") as logger:
+        _, error = _run_with_pass_timing(bundle_dir, {}, _pass_timing(root), run)
+    assert error is None
+    logger.warning.assert_called_once()
+    assert "run span not saved" in logger.warning.call_args.args[0]
+
+
+def test_dbo_opt_supports_pass_trace_probe():
+    """Read from --help once per binary; a probe that fails counts as no, and
+    says so once, since only the spans are then recorded."""
+    probe = async_compile_mod._dbo_opt_supports_pass_trace
+    help_with = MagicMock(stdout="  --dbo-pass-trace-to=<filename> - Record ...\n")
+    help_without = MagicMock(stdout="  --export-dir=<string> - Export ...\n")
+    probe.cache_clear()
+    try:
+        with (
+            patch.object(async_compile_mod, "logger") as logger,
+            patch.object(
+                async_compile_mod.subprocess, "run", return_value=help_with
+            ) as run,
+        ):
+            assert probe("/new/dbo-opt") is True
+            assert probe("/new/dbo-opt") is True
+            assert run.call_count == 1  # cached
+            assert run.call_args.args[0] == ["/new/dbo-opt", "--help"]
+        logger.warning.assert_not_called()
+        for result in (help_without, OSError("no such file")):
+            with (
+                patch.object(async_compile_mod, "logger") as logger,
+                patch.object(
+                    async_compile_mod.subprocess,
+                    "run",
+                    **(
+                        {"side_effect": result}
+                        if isinstance(result, Exception)
+                        else {"return_value": result}
+                    ),
+                ),
+            ):
+                assert probe("/old/dbo-opt") is False
+                assert probe("/old/dbo-opt") is False
+            logger.warning.assert_called_once()
+            assert "no pass trace" in logger.warning.call_args.args[0]
+            probe.cache_clear()
+        with patch.object(async_compile_mod, "logger"):
+            assert probe(None) is False
+    finally:
+        probe.cache_clear()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("threads", [1, 2])
+def test_backend_pass_timing_is_resolved_in_the_parent(tmp_path, enabled, threads):
+    """The parent resolves the record root and probes dbo-opt, and passes both
+    down, inline or to a pool worker."""
+    pool = _RecordingPool()
+    compiler = async_compile_mod.SpyreAsyncCompile()
+    with (
+        torch._inductor.config.patch({"compile_threads": threads}),
+        spyre_config.patch(backend_pass_timing=enabled),
+        patch.object(async_compile_mod, "cache_dir", return_value=str(tmp_path)),
+        patch.object(async_compile_mod.shutil, "which", return_value="/bin/dbo-opt"),
+        patch.object(
+            async_compile_mod, "_dbo_opt_supports_pass_trace", return_value=True
+        ) as probe,
+        patch.object(compiler, "wait_pool_ready"),
+        patch.object(compiler, "use_process_pool", return_value=True),
+        patch.object(compiler, "process_pool", return_value=pool),
+        patch.object(async_compile_mod, "_run_backend_compiler") as compile_backend,
+    ):
+        compiler._submit_backend_compile(
+            "sdsc_0",
+            "/tmp/kernel",
+            backend_loop_unroll=True,
+            ktir_device_mlir="",
+            timeout=60.0,
+        )
+    args = pool.calls[-1][1] if threads > 1 else compile_backend.call_args.args
+    if enabled:
+        assert args[6] == _pass_timing(tmp_path / "spyre-pass-timing", True)
+        probe.assert_called_once_with("/bin/dbo-opt")
+    else:
+        assert args[6] is None
+        probe.assert_not_called()
+
+
 @pytest.mark.parametrize("unroll", [False, True])
 def test_single_worker_compiles_inline_without_starting_pool(unroll):
     compiler = async_compile_mod.SpyreAsyncCompile()
@@ -185,6 +479,7 @@ def test_single_worker_compiles_inline_without_starting_pool(unroll):
             backend_loop_unroll=unroll,
             backend_compile_timeout_seconds=123.0,
             ktir_device_mlir="/parent/device.mlir",
+            backend_pass_timing=False,
         ),
         patch.object(compiler, "wait_pool_ready") as wait_ready,
         patch.object(compiler, "process_pool") as pool,
@@ -208,6 +503,7 @@ def test_single_worker_compiles_inline_without_starting_pool(unroll):
         unroll,
         "/parent/device.mlir",
         123.0,
+        None,
     )
 
 
@@ -331,6 +627,7 @@ def test_async_cache_commit_is_deferred_until_wait():
                 "backend_loop_unroll": False,
                 "ktir_device_mlir": "/parent/device.mlir",
                 "backend_compile_timeout_seconds": 123.0,
+                "backend_pass_timing": False,
             }
         ),
         patch.object(compiler, "wait_pool_ready"),
@@ -363,6 +660,7 @@ def test_async_cache_commit_is_deferred_until_wait():
             False,
             "/parent/device.mlir",
             123.0,
+            None,
         )
         commit.assert_not_called()
 
