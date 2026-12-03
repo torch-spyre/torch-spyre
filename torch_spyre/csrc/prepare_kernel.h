@@ -162,10 +162,15 @@ class JobPlanBuilder {
   /// Device memory allocation for the job (set during preparation and moved to
   /// JobPlan in translation)
   std::vector<flex::CompositeAddress> job_allocation_;
+  /// dynamic allocation size
+  size_t dynamic_size_ = 0;
   /// Whether to bind inputs and outputs addresses for compute
   bool bind_io_addresses_;
 
-  std::unordered_map<std::string, HostBuffer> pinned_buffer_map_;
+  // Shared so a launch's DMA callbacks can keep a buffer alive past the
+  // JobPlan (see JobPlan::pinned_buffers).
+  std::unordered_map<std::string, std::shared_ptr<HostBuffer>>
+      pinned_buffer_map_;
 
   std::vector<std::string> inits_;
 

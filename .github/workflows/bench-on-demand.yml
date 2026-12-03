@@ -27,7 +27,7 @@ on:
         type: string
         default: ''
       runner_label:
-        description: Standing runner-set label to target; empty = the default one-card set
+        description: Runner-set label of the image to run in; empty = image_spyre_backend. The card label is this workflow's own.
         required: false
         type: string
         default: ''
@@ -113,11 +113,13 @@ jobs:
   artifact_identity:
     name: Derive artifact identity
     if: ${{ !inputs.smoke }}
+    # The image the bench job runs on, so the identity describes the subject under test rather than the
+    # standing image; no card, so the x0 set.
     runs-on:
       - x86_64
       - spyre_pf_x0
       - linux
-      - image_spyre_backend
+      - ${{ inputs.runner_label || 'image_spyre_backend' }}
     timeout-minutes: 10
     continue-on-error: true
     outputs:
@@ -148,8 +150,11 @@ jobs:
     name: On-demand op benchmarks (advisory)
     needs: [artifact_identity]
     if: ${{ !cancelled() }}
-    # smoke wins (hosted, card-free); then a caller-named standing set; else the default one-card set.
-    runs-on: ${{ inputs.smoke && fromJSON('["ubuntu-latest"]') || inputs.runner_label != '' && fromJSON(format('["{0}"]', inputs.runner_label)) || fromJSON('["x86_64","spyre_pf_x1","linux","image_spyre_backend"]')
+    # smoke wins (hosted, card-free); otherwise a one-card runner of the image the caller named. The
+    # label set always stays complete: runner_label is the image label, and asking for it alone matches
+    # that image's zero-card pod just as readily -- which is how every op case came back
+    # `repeats_failed` behind `IBM AIU Devices Found: 0`.
+    runs-on: ${{ inputs.smoke && fromJSON('["ubuntu-latest"]') || fromJSON(format('["x86_64","spyre_pf_x1","linux","{0}"]', inputs.runner_label || 'image_spyre_backend'))
       }}
     timeout-minutes: 240
     # Advisory: a failing benchmark never turns the workflow red or blocks anything.
@@ -171,6 +176,9 @@ jobs:
       # Prod needs a host and the scoped login; guards against a silent skip of a prod request.
       PROD_SET: ${{ (secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) != '' && secrets.CLICKHOUSE_V2_USER != '' && secrets.CLICKHOUSE_V2_PASSWORD
         != '' }}
+      # Both halves of the read-only pair must be set, or the verdict keeps the ingest connection.
+      VERDICT_RO_SET: ${{ (inputs.clickhouse_env == 'prod' && secrets.CLICKHOUSE_V2_RO_USER != '' && secrets.CLICKHOUSE_V2_RO_PASSWORD != '') || (inputs.clickhouse_env
+        != 'prod' && secrets.CLICKHOUSE_V2_RO_USER_DEV != '' && secrets.CLICKHOUSE_V2_RO_PASSWORD_DEV != '') }}
       # Non-secret names the benchmark command needs from the runner setup (the engine passes an allowlist only).
       BENCH_PASS_ENV: ${{ vars.BENCH_PASS_ENV }}
       CH_REQUIRE_V2_HOST: ${{ vars.CH_REQUIRE_V2_HOST }}
@@ -290,10 +298,40 @@ jobs:
           # shellcheck disable=SC1090
           source "${RUNNER_SETUP_SCRIPT}" || exit 1
           set -u
+          # Say so once, here: a card-less runner otherwise shows up as every case failing with
+          # `repeats_failed` and nothing naming the missing device.
+          cards="${AIU_WORLD_SIZE:-0}"
+          case "${cards}" in '' | *[!0-9]*) cards=0 ;; esac
+          if [ "${cards}" -lt 1 ] && [ -z "${SPYRE_DEVICES:-}" ]; then
+            echo "::error::no AIU device on this runner (AIU_WORLD_SIZE='${AIU_WORLD_SIZE:-unset}', SPYRE_DEVICES='${SPYRE_DEVICES:-unset}'); the op cases need one"
+            exit 1
+          fi
           # shellcheck disable=SC1091
           source "${PREBAKED_VENV_PATH}/bin/activate"
           make bench-run BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
             BENCH_PLAN="${BENCH_PLAN_FILE}" BENCH_INGEST=0
+
+      # `repeats_failed` names no cause: the exit code and the command's own stderr sit in the run tree, which
+      # nothing else in this job prints, so a failure here otherwise has to be reproduced on a card to be read.
+      - name: Why the cases failed
+        if: ${{ steps.run.outcome == 'failure' }}
+        continue-on-error: true
+        run: |
+          python3 - "${BENCH_RESULTS_DIR}" <<'PY'
+          import json, sys
+          from pathlib import Path
+
+          for status in sorted((Path(sys.argv[1]) / "cases").glob("*/repeat-*/status.json")):
+              info = json.loads(status.read_text())
+              if info.get("status") == "ok":
+                  continue
+              print(f"::group::{info.get('case')} {status.parent.name}:"
+                    f" rc={info.get('returncode')} reason={info.get('reason') or '-'}")
+              err = status.parent / "stderr.log"
+              text = err.read_text(errors="replace").splitlines() if err.is_file() else []
+              print("\n".join(text[-40:]) if text else "(no stderr.log)")
+              print("::endgroup::")
+          PY
 
       # The per-case report.xml files, flat, for the XML ingest below.
       - name: Collect reports
@@ -348,7 +386,58 @@ jobs:
           clickhouse-db-v2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV))
             }}
 
-      # The verdict only SELECTs, but reads the same connection the ingest used; it is set on this step alone.
+      # What the cost model predicted for each kernel the suite compiled, beside what the suite measured. Folded and
+      # ingested separately from the perf report: these are model outputs, so they are a benchmarks-dir kind
+      # (record_type kernel_cost), and both steps are advisory -- a cost-model problem must not fail a perf run.
+      #
+      # Cadence, not every run: a prediction is keyed by a content hash of the kernel and readers take the NEWEST row
+      # per key, so a row written from a PR-comment request would become the stored prediction the Perf Lab shows for
+      # every build sharing that kernel -- unmerged code silently answering for main. Only the scheduled cells
+      # (BENCH_PURPOSE nightly/weekly, set by the Jenkins bench preset) write the catalog; an on-demand run still
+      # produces the sidecars for whoever asked, it just does not record them.
+      - name: Fold the per-kernel cost sidecars
+        id: kernel_cost
+        if: ${{ steps.collect.outputs.ready == 'true' && contains(fromJSON('["nightly","weekly"]'), env.BENCH_PURPOSE) }}
+        continue-on-error: true
+        run: |
+          make bench-kernel-cost BENCH_INGEST=0 \
+            BENCH_KERNEL_COST_PY="${GITHUB_WORKSPACE}/.bench-venv/bin/python"
+          if [ -f "${BENCH_RESULTS_DIR}/kernel-cost/kernel_cost.json" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::no per-kernel cost records (the suite compiled none, or BENCH_KERNEL_COST=0)"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ingest the per-kernel cost model into ClickHouse (${{ env.BENCH_CLICKHOUSE_ENV }})
+        if: ${{ steps.kernel_cost.outputs.ready == 'true' }}
+        continue-on-error: true
+        uses: ./.github/actions/ingest-xml-to-clickhouse
+        with:
+          benchmarks-dir: ${{ env.BENCH_RESULTS_DIR }}/kernel-cost
+          workflow: bench-on-demand
+          branch: ${{ inputs.pr_number != '' && format('pr-{0}', inputs.pr_number) || inputs.ref || github.ref_name }}
+          sha: ${{ inputs.ref || github.sha }}
+          run-id: ${{ inputs.run_id || steps.collect.outputs.run_id }}
+          gha-run-id: ${{ github.run_id }}
+          component: torch-spyre
+          trigger-type: ${{ inputs.test_type || 'perf' }}
+          platform: x86_64
+          artifact-id: ${{ needs.artifact_identity.outputs.record }}
+          torch-spyre-dir: ${{ github.workspace }}
+          clickhouse-v2-host: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
+            || secrets.CLICKHOUSE_HOST_DEV)) }}
+          clickhouse-v2-port: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
+            && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
+            && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
+          clickhouse-v2-user: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV))
+            }}
+          clickhouse-v2-pass: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV))
+            }}
+          clickhouse-db-v2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV))
+            }}
+
+      # The verdict only SELECTs: it takes the read-only login when VERDICT_RO_SET, else the ingest connection.
       - name: Verdict
         id: verdict
         if: ${{ !inputs.smoke && steps.ingest.outcome == 'success' }}
@@ -357,9 +446,11 @@ jobs:
           CLICKHOUSE_PORT: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
             && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
             && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
-          CLICKHOUSE_USER: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV))
+          CLICKHOUSE_USER: ${{ fromJSON(env.VERDICT_RO_SET == 'true' && (env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_RO_USER) ||
+            toJSON(secrets.CLICKHOUSE_V2_RO_USER_DEV)) || (env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV)))
             }}
-          CLICKHOUSE_PASS: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV))
+          CLICKHOUSE_PASS: ${{ fromJSON(env.VERDICT_RO_SET == 'true' && (env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_RO_PASSWORD)
+            || toJSON(secrets.CLICKHOUSE_V2_RO_PASSWORD_DEV)) || (env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV)))
             }}
           CLICKHOUSE_DB_V2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV))
             }}
@@ -368,9 +459,11 @@ jobs:
           CLICKHOUSE_V2_PORT: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
             && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
             && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
-          CLICKHOUSE_V2_USER: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV))
+          CLICKHOUSE_V2_USER: ${{ fromJSON(env.VERDICT_RO_SET == 'true' && (env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_RO_USER)
+            || toJSON(secrets.CLICKHOUSE_V2_RO_USER_DEV)) || (env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV)))
             }}
-          CLICKHOUSE_V2_PASSWORD: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV))
+          CLICKHOUSE_V2_PASSWORD: ${{ fromJSON(env.VERDICT_RO_SET == 'true' && (env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_RO_PASSWORD)
+            || toJSON(secrets.CLICKHOUSE_V2_RO_PASSWORD_DEV)) || (env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV)))
             }}
           # The ingest threads --run-id verbatim (RunId.for_args), so the engine run id is the stored one; the
           # target fails loudly when no row exists under it.
