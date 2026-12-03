@@ -29,12 +29,16 @@ dbo-opt thread (``main``, then ``worker 1``, ... in the order they first ran a
 pass).
 """
 
+import contextlib
 import functools
 import gzip
 import json
 import logging
 import math
 import os
+import shutil
+import tempfile
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -91,11 +95,30 @@ def _load_passes(path: str) -> list[dict]:
     return passes
 
 
-def _collect_runs(root: str, rank: str) -> list[dict]:
-    """Every run of this rank recorded under ``root``."""
+def _collect_runs(
+    root: str,
+    rank: str,
+    lo_ns: int | None = None,
+    hi_ns: int | None = None,
+    with_passes: bool = True,
+) -> list[dict]:
+    """The runs of this rank recorded under ``root`` that overlap ``[lo_ns,
+    hi_ns]`` (ns since the epoch; an unset bound is open).
+
+    A run's pass trace is read only once its span puts it inside the window (or,
+    with no span, to find where it is), so the records earlier runs left in the
+    same cache dir cost one small read each. ``with_passes=False`` reads no pass
+    trace a span can stand in for.
+    """
     runs: list[dict] = []
     if not os.path.isdir(root):
         return runs
+
+    def inside(start_ns: int, end_ns: int) -> bool:
+        return (lo_ns is None or end_ns >= lo_ns) and (
+            hi_ns is None or start_ns <= hi_ns
+        )
+
     for kernel in sorted(os.scandir(root), key=lambda d: d.name):
         if not kernel.is_dir():
             continue
@@ -108,14 +131,20 @@ def _collect_runs(root: str, rank: str) -> list[dict]:
             ):
                 _log.warning("dbo-opt record %s skipped: no start_ns/end_ns", span_path)
                 span = None
-            passes = _load_passes(passes_path) if os.path.exists(passes_path) else []
+            has_passes = os.path.exists(passes_path)
             if span is not None:
                 start_ns, end_ns = int(span["start_ns"]), int(span["end_ns"])
-            elif passes:
+                if not inside(start_ns, end_ns):
+                    continue
+                passes = _load_passes(passes_path) if has_passes and with_passes else []
+            else:
+                passes = _load_passes(passes_path) if has_passes else []
+                if not passes:
+                    continue
                 start_ns = math.floor(min(p["ts"] for p in passes) * 1e3)
                 end_ns = math.ceil(max(p["ts"] + p["dur"] for p in passes) * 1e3)
-            else:
-                continue
+                if not inside(start_ns, end_ns):
+                    continue
             runs.append(
                 {
                     "kernel": str((span or {}).get("kernel") or kernel.name),
@@ -201,12 +230,42 @@ def _run_events(
     return events
 
 
-def add_backend_runs(trace_path: str, root: str, rank: str) -> int:
+def _replace(path: str, data: dict) -> None:
+    """Write ``data`` as JSON to ``path`` (gzipped if its name ends in ``.gz``)
+    through a temporary file beside it, so that an interrupted write leaves the
+    trace as it was."""
+    fd, tmp = tempfile.mkstemp(
+        dir=os.path.dirname(os.path.abspath(path)),
+        prefix=".dbo-opt-",
+        suffix="." + os.path.basename(path),
+    )
+    os.close(fd)
+    try:
+        with _open(tmp, "w") as fh:
+            json.dump(data, fh)
+        shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def add_backend_runs(
+    trace_path: str, root: str, rank: str, since_ns: int | None = None
+) -> int:
     """Add the dbo-opt runs under ``root`` of ``rank`` that overlap the trace.
 
     Rewrites ``trace_path`` (gzipped if its name ends in ``.gz``) and returns how
     many runs were added; the file is left as it was when there are none.
+    ``since_ns``, when known, is when the profile started (ns since the epoch): a
+    run that ended before it, or started after now, cannot be in the trace, so
+    when no recorded run is left the trace is not even read.
     """
+    if since_ns is not None and not _collect_runs(
+        root, rank, since_ns, time.time_ns(), with_passes=False
+    ):
+        return 0
     with _open(trace_path, "r") as fh:
         data = json.load(fh)
     events = data.get("traceEvents") if isinstance(data, dict) else None
@@ -220,17 +279,9 @@ def add_backend_runs(trace_path: str, root: str, rank: str) -> int:
     ]
     if not extents:
         return 0
-    lo = min(start for start, _ in extents)
-    hi = max(end for _, end in extents)
-    runs = sorted(
-        (
-            r
-            for r in _collect_runs(root, rank)
-            if (r["end_ns"] - base_ns) / 1e3 >= lo
-            and (r["start_ns"] - base_ns) / 1e3 <= hi
-        ),
-        key=lambda r: r["start_ns"],
-    )
+    lo_ns = base_ns + math.floor(min(start for start, _ in extents) * 1e3)
+    hi_ns = base_ns + math.ceil(max(end for _, end in extents) * 1e3)
+    runs = sorted(_collect_runs(root, rank, lo_ns, hi_ns), key=lambda r: r["start_ns"])
     if not runs:
         return 0
     sort_base = 1 + max(
@@ -246,35 +297,46 @@ def add_backend_runs(trace_path: str, root: str, rank: str) -> int:
     )
     for i, run in enumerate(runs):
         events.extend(_run_events(run, _PID_BASE + i, sort_base + i, rank, base_ns))
-    with _open(trace_path, "w") as fh:
-        json.dump(data, fh)
+    _replace(trace_path, data)
     return len(runs)
+
+
+def _trace_start_ns(prof: Any) -> int | None:
+    """When ``prof``'s trace started (ns since the epoch), or None if unknown."""
+    try:
+        return int(prof.profiler.kineto_results.trace_start_ns())
+    except Exception:  # noqa: BLE001 - only an optimization
+        return None
 
 
 def install(records: Callable[[], tuple[str, str] | None]) -> None:
     """Make ``export_chrome_trace`` add the dbo-opt runs to every trace it writes.
 
     ``records`` is asked at each export for ``(records root, rank)``, or None
-    when nothing is to be added. Installed once; an export never fails because
-    of it.
+    when nothing is to be added. Installed once. Neither a compile nor an export
+    ever fails because of it: if torch's profiler cannot be wrapped, that is
+    logged and traces are left as they are.
     """
     global _installed
     if _installed:
         return
-    from torch.profiler import profiler as torch_profiler
-
-    original = torch_profiler._KinetoProfile.export_chrome_trace
-
-    @functools.wraps(original)
-    def export_chrome_trace(self, path: str, *args: Any, **kwargs: Any) -> Any:
-        result = original(self, path, *args, **kwargs)
-        try:
-            where = records()
-            if where is not None and os.path.exists(path):
-                add_backend_runs(path, *where)
-        except Exception as exc:  # a measurement must never fail an export
-            _log.warning("dbo-opt runs not added to %s: %s", path, exc)
-        return result
-
-    torch_profiler._KinetoProfile.export_chrome_trace = export_chrome_trace
     _installed = True
+    try:
+        from torch.profiler import profiler as torch_profiler
+
+        original = torch_profiler._KinetoProfile.export_chrome_trace
+
+        @functools.wraps(original)
+        def export_chrome_trace(self, path: str, *args: Any, **kwargs: Any) -> Any:
+            result = original(self, path, *args, **kwargs)
+            try:
+                where = records()
+                if where is not None and os.path.exists(path):
+                    add_backend_runs(path, *where, since_ns=_trace_start_ns(self))
+            except Exception as exc:  # a measurement must never fail an export
+                _log.warning("dbo-opt runs not added to %s: %s", path, exc)
+            return result
+
+        torch_profiler._KinetoProfile.export_chrome_trace = export_chrome_trace
+    except Exception as exc:  # e.g. a torch whose profiler is laid out otherwise
+        _log.warning("dbo-opt runs will not be added to profiler traces: %s", exc)
