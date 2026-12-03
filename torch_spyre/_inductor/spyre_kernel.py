@@ -42,6 +42,9 @@ from torch._inductor.virtualized import V
 from .constants import (
     BATCH_MATMUL_OP,
     SPYRE_FP32_OPS,
+    INT16_WORDS_KEY,
+    SPYRE_INT16_OPS,
+    SPYRE_LANE_TO_FP32_OPS,
     SPYRE_INT32_OPS,
     CONV_OPS,
     DEPTHWISE_CONV_REDUCTION_OPS,
@@ -384,6 +387,22 @@ class SpyreOpFuncs:
     @staticmethod
     def sigmoid(x):
         return PointwiseOp("sigmoid", [x])
+
+    @staticmethod
+    def addi16(a, b):
+        return PointwiseOp("add", [a, b], {INT16_WORDS_KEY: True})
+
+    @staticmethod
+    def i16_low24_to_fp32(x):
+        return PointwiseOp("i16_low24_to_fp32", [x])
+
+    @staticmethod
+    def i16_top3_to_fp32(a, b, c):
+        return PointwiseOp("i16_top3_to_fp32", [a, b, c])
+
+    @staticmethod
+    def rotlxori16(x, y, n):
+        return PointwiseOp("rotlxori16", [x, y], {"constants": {"shamt": int(n)}})
 
     @staticmethod
     def softplus(x, beta, threshold):
@@ -1163,6 +1182,15 @@ class SpyreKernel(Kernel[CSEVariable]):
                 or (op in SPYRE_FP32_OPS and arg.device_dtype == DataFormats.IEEE_FP32)
                 or (
                     op in SPYRE_INT32_OPS and arg.device_dtype == DataFormats.IEEE_INT32
+                )
+                or (
+                    (op in SPYRE_INT16_OPS or op_info.get(INT16_WORDS_KEY))
+                    and arg.device_dtype == DataFormats.SENINT16
+                )
+                or (
+                    op in SPYRE_LANE_TO_FP32_OPS
+                    and arg.device_dtype
+                    in (DataFormats.IEEE_INT32, DataFormats.IEEE_FP32)
                 )
                 or arg.device_dtype == DataFormats.SEN169_FP16
                 or (
