@@ -33,6 +33,7 @@ from torch._inductor.ir import (
     MutationLayoutSHOULDREMOVE,
     Pointwise,
     Reduction,
+    Scan,
     Scatter,
     StorageBox,
     TensorBox,
@@ -409,7 +410,7 @@ def _mark_mismatched_ea(
     for op in graph.operations:
         if not (
             isinstance(op, ComputedBuffer)
-            and isinstance(op.data, (Pointwise, Reduction))
+            and isinstance(op.data, (Pointwise, Scan, Reduction))
         ):
             continue
         out_stl = _committed_stl(graph, op.get_name())

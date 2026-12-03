@@ -1347,6 +1347,18 @@ def _build_fp32_proxy_cpu_refs(
     return kwargs
 
 
+def _nonzero_pattern(shape, density, seed, dtype=torch.float16):
+    """Non-zero integers in ``dtype`` at ``density`` of positions, zeros elsewhere.
+
+    Integer values keep the counter exact; the zero pattern is what the scan
+    depends on, so ``density`` 0 and 1 give the all-zero and all-non-zero cases.
+    """
+    g = torch.Generator().manual_seed(seed)
+    vals = torch.randint(1, 100, shape, generator=g).to(dtype)
+    keep = torch.rand(shape, generator=g) < density
+    return torch.where(keep, vals, torch.zeros_like(vals))
+
+
 # keep_by_index / mask_by_index cases, as (shape, k, dim, fill value). Each runs
 # in fp16 (plain names) and fp32 (names suffixed _fp32) - see _masking_ops_params.
 _MASKING_OPS_CASES = {
@@ -2616,6 +2628,152 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "2d_batch1_k4_dim1_gt64": (
                     "the cast's fp32 value lacks the second stick of a stick pair "
                     "(#3999), so the indices come back wrong on some runs"
+                ),
+            },
+        },
+        ("test_non_zero_pos_to_idx", "test_non_zero_pos_to_idx_cpu"): {
+            "param_sets": {
+                "2d_dim0_padm1": (
+                    _nonzero_pattern((64, 256), 0.5, seed=1),
+                    0,
+                    -1.0,
+                ),
+                "2d_dim1_pad0": (
+                    _nonzero_pattern((64, 256), 0.5, seed=2),
+                    1,
+                    0.0,
+                ),
+                "2d_dimlast_padm1": (
+                    _nonzero_pattern((64, 256), 0.3, seed=3),
+                    -1,
+                    -1.0,
+                ),
+                "3d_dim1_padm1": (
+                    _nonzero_pattern((4, 64, 128), 0.5, seed=4),
+                    1,
+                    -1.0,
+                ),
+                "3d_dimlast_pad0": (
+                    _nonzero_pattern((4, 64, 128), 0.5, seed=5),
+                    -1,
+                    0.0,
+                ),
+                "2d_all_zero": (
+                    _nonzero_pattern((64, 256), 0.0, seed=6),
+                    1,
+                    -1.0,
+                ),
+                "2d_all_nonzero": (
+                    _nonzero_pattern((64, 256), 1.0, seed=7),
+                    1,
+                    -1.0,
+                ),
+                # Scan dim not a multiple of the 64-element stick.
+                "2d_dim1_unaligned": (
+                    _nonzero_pattern((64, 200), 0.5, seed=8),
+                    1,
+                    -1.0,
+                ),
+                "2d_dim0_unaligned": (
+                    _nonzero_pattern((130, 64), 0.5, seed=9),
+                    0,
+                    -1.0,
+                ),
+                # Scan dim wider than one stick.
+                "2d_dim1_wide": (
+                    _nonzero_pattern((8, 1024), 0.5, seed=10),
+                    1,
+                    -1.0,
+                ),
+                "3d_dim0_padm1": (
+                    _nonzero_pattern((64, 4, 128), 0.5, seed=11),
+                    0,
+                    -1.0,
+                ),
+                # A float16 tensor is DL16 on the device (10-bit significand), so
+                # its counter is exact only up to 1024. All non-zero makes every
+                # counter 0..1023 appear, which is what catches a wrong limit.
+                "dim1_at_dl16_limit": (
+                    _nonzero_pattern((8, 1024), 1.0, seed=12),
+                    1,
+                    -1.0,
+                ),
+                "dim0_at_dl16_limit": (
+                    _nonzero_pattern((1024, 64), 1.0, seed=16),
+                    0,
+                    -1.0,
+                ),
+                # One past the limit is rejected.
+                "dim_over_dl16_limit": (
+                    _nonzero_pattern((2, 1025), 0.5, seed=13),
+                    1,
+                    -1.0,
+                ),
+                # The only off-scan dim (200) is not a multiple of the stick, so the
+                # stick moves there and is padded (_dims_by_alignment's fallback).
+                "2d_dim0_padded_stick": (
+                    _nonzero_pattern((64, 200), 0.5, seed=14),
+                    0,
+                    -1.0,
+                ),
+                "3d_dim1_padded_stick": (
+                    _nonzero_pattern((4, 64, 100), 0.5, seed=15),
+                    1,
+                    0.0,
+                ),
+                # fp32 input: the counter is exact and matches the fp32 CPU
+                # reference.
+                "2d_dim0_fp32": (
+                    _nonzero_pattern((64, 256), 0.5, seed=31, dtype=torch.float32),
+                    0,
+                    -1.0,
+                ),
+                "2d_dim1_fp32": (
+                    _nonzero_pattern((64, 256), 0.5, seed=32, dtype=torch.float32),
+                    1,
+                    0.0,
+                ),
+                "3d_dim1_fp32": (
+                    _nonzero_pattern((4, 64, 128), 0.5, seed=33, dtype=torch.float32),
+                    1,
+                    -1.0,
+                ),
+                # Past the fp16 limit of 1024 the fp32 counter is still exact (all
+                # non-zero, so every counter up to 2111 appears).
+                "dim_over_dl16_limit_fp32": (
+                    _nonzero_pattern((2, 2112), 1.0, seed=35, dtype=torch.float32),
+                    1,
+                    -1.0,
+                ),
+                "2d_dim0_padded_stick_fp32": (
+                    _nonzero_pattern((64, 200), 0.5, seed=34, dtype=torch.float32),
+                    0,
+                    -1.0,
+                ),
+                # A length-1 scan dim is rejected: Scan.create would copy the input.
+                # TODO: lower it as where(x != 0, 0, padval) and make this positive.
+                "dim_len1": (
+                    _nonzero_pattern((64, 1), 0.5, seed=17),
+                    1,
+                    -1.0,
+                ),
+            },
+            "expect_raise": {
+                "dim_over_dl16_limit": "largest exact counter",
+                "dim_len1": "did not lower to a single scan",
+            },
+        },
+        ("test_non_zero_pos_to_idx_fused", "test_non_zero_pos_to_idx_fused_cpu"): {
+            # A producer feeds the scan and a consumer reads it, so the loader
+            # rewrites (restickify, dedup, scratchpad) run on a Scan.
+            "param_sets": {
+                "2d_dim0": (_nonzero_pattern((64, 256), 0.5, seed=21), 0, -1.0),
+                "2d_dim1": (_nonzero_pattern((64, 256), 0.5, seed=22), 1, -1.0),
+                "3d_dim1": (_nonzero_pattern((4, 64, 128), 0.5, seed=23), 1, 0.0),
+                "2d_dim0_fp32": (
+                    _nonzero_pattern((64, 256), 0.5, seed=24, dtype=torch.float32),
+                    0,
+                    -1.0,
                 ),
             },
         },
@@ -12439,6 +12597,22 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             x,
             run_eager=False,
         )
+
+    def test_non_zero_pos_to_idx_cpu(self, x, dim: int, padval: float):
+        # Reference is the registered CPU kernel; exact match since the counter
+        # is an integer below the scan dim, which the lowering caps at 1024 for fp16.
+        def fn(x):
+            return torch.ops.spyre.non_zero_pos_to_idx(x, dim, padval)
+
+        self.compare_with_cpu(fn, x, run_eager=False, atol=0, rtol=0)
+
+    def test_non_zero_pos_to_idx_fused_cpu(self, x, dim: int, padval: float):
+        # Doubling keeps the zero pattern and stays exact in fp16 (at most 198);
+        # the consumer adds 1 to every counter and pad value.
+        def fn(x):
+            return torch.ops.spyre.non_zero_pos_to_idx(x * 2, dim, padval) + 1
+
+        self.compare_with_cpu(fn, x, run_eager=False, atol=0, rtol=0)
 
     def test_masking_ops_cpu(self, op, x, k: int, dim: int, fill_value: float):
         _, indices = torch.topk(x, k, dim=dim, largest=True)

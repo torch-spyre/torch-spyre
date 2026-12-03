@@ -23,6 +23,7 @@ from torch._inductor.ir import (
     MutationLayoutSHOULDREMOVE,
     Pointwise,
     Reduction,
+    Scan,
 )
 from torch._inductor.graph import GraphLowering
 from torch.fx.traceback import NodeSource, NodeSourceAction
@@ -38,6 +39,7 @@ from .pass_utils import (
     origin_in_graph,
     patch_env,
     find_fx_node,
+    inner_fn_fields,
 )
 from .provenance import decompose_provenance
 from torch_spyre.constants import DEVICE_NAME
@@ -253,7 +255,7 @@ class _TracingHandler:
 def _is_invalid_compute_op(op) -> bool:
     if not isinstance(op, ComputedBuffer):
         return True
-    if not isinstance(op.data, (Pointwise, Reduction)):
+    if not isinstance(op.data, (Pointwise, Scan, Reduction)):
         return True
     if not isinstance(op.layout, (FixedLayout, MutationLayoutSHOULDREMOVE)):
         return True
@@ -396,6 +398,13 @@ def _trace_inner_fn(op):
                 r_syms = tuple(sympy.Symbol(f"_r{k}") for k in range(len(r_ranges)))
                 # Reduction inner_fn expects (index, rindex)
                 op.data.inner_fn(syms, r_syms)
+            elif isinstance(op.data, Scan):
+                # A Scan's inner_fn takes one full index; its reindex splices the
+                # scan symbol in among the pointwise ones.
+                s_syms = [
+                    sympy.Symbol(f"_s{k}") for k in range(len(op.data.scan_ranges))
+                ]
+                op.data.inner_fn(op.data.reindex(syms, s_syms))
             else:
                 op.data.inner_fn(syms)
     except Exception:
@@ -693,7 +702,7 @@ def _patch_original_buf(
             with V.set_ops_handler(_IntermediateOpHandler(inner, fresh_queues)):
                 return _orig(*args)
 
-    new_data = dataclasses.replace(op.data, inner_fn=new_inner_fn)
+    new_data = dataclasses.replace(op.data, **inner_fn_fields(op.data, new_inner_fn))
     # Preserve origins from the original data object (dataclasses.replace creates
     # a fresh object with empty origins; we must restore it).
     object.__setattr__(new_data, "origins", op.data.origins)
