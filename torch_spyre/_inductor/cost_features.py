@@ -34,6 +34,7 @@ from .cost_model import (
 from .loop_facts import enclosing_loops, in_built_node, is_looped
 from .loop_queries import LoopProgram
 from .logging_utils import get_logger, warn_once
+from .pass_counters import COUNTERS, DEVICE_COORDINATES_REQUESTS
 from .pass_utils import (
     _build_indirect_store_subs,
     apply_splits_from_index_coeff,
@@ -64,6 +65,8 @@ def _read_device_coordinates(src, read, op):
     the stick-expression check, which the relayout shortlist would otherwise
     repeat for the same read under each of a consumer's divisions. A call that
     raises is not memoized."""
+    if COUNTERS.enabled:
+        COUNTERS.bump(DEVICE_COORDINATES_REQUESTS)
     memo = getattr(op, "__dict__", None)
     if memo is None:
         return device_coordinates(src, read, None, op=op)
