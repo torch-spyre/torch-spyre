@@ -1091,6 +1091,42 @@ def loop_induction_symbols(
     )
 
 
+def _refuse_declared_start_offset(index: sympy.Expr, size_syms: set) -> None:
+    """Refuse an index whose start offset follows a declared dimension.
+
+    One binary serves every size in a declared range because the size reaches
+    only a loop's trip count; every address is built once (see
+    :func:`concretize_expr`). A read that starts at ``n - 64`` of a declared
+    ``n`` has no such build: ``concretize_index`` would bake the warm-up call's
+    start into the binary, and the declared maximum is no better, so every other
+    size reads the wrong rows with no error and no recompile. Measured on
+    device: compiled at 256 rows, a read of the last 64 rows at 128 and 192 rows
+    returned rows 192 to 255.
+
+    The start offset is the index with every non-size symbol (loop variables,
+    loop induction and indirect symbols) at zero. A stride that carries the
+    symbol, ``s0 * x0``, has a loop variable in its term and vanishes there, so
+    only a start position is refused. An undeclared symbol keeps the hint, as
+    before: its layout guard recompiles every size.
+
+    Raises:
+        Unsupported: the start offset depends on a declared dimension.
+    """
+    offset = index.xreplace(dict.fromkeys(index.free_symbols - size_syms, 0))
+    declared = declared_dims_in(offset)
+    if declared:
+        names = ", ".join(sorted(map(str, declared)))
+        raise Unsupported(
+            "A start position computed from a declared size is not supported. "
+            f"This access starts at {offset}, which depends on the declared "
+            f'dimension {names} (set by tensor.to("spyre", dynamic=...)). For '
+            "example, x.narrow(0, n - 64, 64) or x[-1] does this. A declared size "
+            "may only set a for_each_tile loop's trip count, so reach that part "
+            "of the tensor through a for_each_tile over the declared dimension "
+            "instead."
+        )
+
+
 def concretize_index(index: sympy.Expr, loop_vars: set) -> sympy.Expr:
     """Replace non-loop symbolic variables in an index expression with concrete values.
 
@@ -1100,6 +1136,12 @@ def concretize_index(index: sympy.Expr, loop_vars: set) -> sympy.Expr:
     is also zeroed.  This function replaces size symbols with their concrete
     hints so that coordinate expressions are structurally identical to static-shape
     compilation while loop variable symbols are preserved.
+
+    Raises:
+        Unsupported: the index's start offset, the part left when every loop
+            variable is zero, depends on a dimension declared with
+            ``tensor.to("spyre", dynamic=...)``. See
+            :func:`_refuse_declared_start_offset`.
     """
 
     # Handle non-symbolic index (e.g., scalar tensors with index=0)
@@ -1132,6 +1174,7 @@ def concretize_index(index: sympy.Expr, loop_vars: set) -> sympy.Expr:
     }
     if not size_syms:
         return index
+    _refuse_declared_start_offset(index, size_syms)
     # Try each symbol individually
     subs = {}
     for s in size_syms:
@@ -3343,15 +3386,12 @@ def expand_sparse(in_stl, output: FixedLayout) -> tuple[bool, SpyreTensorLayout]
     return restick, out_stl
 
 
-def sparse_stl_from_host(
-    host: FixedLayout, dtype: "torch.dtype | None" = None
+def sparse_stl_from_sizes_strides(
+    sizes: list, strides: list, dtype
 ) -> SpyreTensorLayout:
-    """Build a SpyreTensorLayout from the host shape of ``host``: the stick moves
-    onto a new size-1 dim and the other host dims are kept.  The former stick dim
-    becomes the outermost device dim.
-
-    Used only when no device layout of the input can be restickified, so the host
-    shape is the only source of dims (see ``propagate_layouts``).
+    """Build a sparse SpyreTensorLayout from concrete host sizes and strides: the
+    stick moves onto a new size-1 dim (the ``-1`` ``dim_order`` sentinel) and the
+    host dims are kept.  The former stick dim becomes the outermost device dim.
 
     dim_order convention (``SpyreTensorLayout`` in spyre_tensor_impl.cpp): the
     C++ constructor puts ``dim_order[1]`` in the OUTERMOST device slot, the entry
@@ -3365,17 +3405,31 @@ def sparse_stl_from_host(
     padding is added at the end of that dim.  Only when it is outermost does the
     padding sit at the end of the buffer, where a consumer that reads the sparse
     tensor as one run of sticks expects it; inside another dim larger than 1 it
-    would fall between the slices of that dim.
+    would fall between the slices of that dim."""
+    outer_first = sorted(range(len(sizes)), key=lambda d: -strides[d])
+    if len(outer_first) > 2:
+        outer_first = [outer_first[0], outer_first[-1]] + outer_first[1:-1]
+    return SpyreTensorLayout(sizes, strides, dtype, outer_first + [-1])
+
+
+def sparse_stl_from_host(
+    host: FixedLayout, dtype: "torch.dtype | None" = None
+) -> SpyreTensorLayout:
+    """Build a SpyreTensorLayout from the host shape of ``host``: the stick moves
+    onto a new size-1 dim and the other host dims are kept.  The former stick dim
+    becomes the outermost device dim.
+
+    Used only when no device layout of the input can be restickified, so the host
+    shape is the only source of dims (see ``propagate_layouts``).  The layout
+    itself is built by ``sparse_stl_from_sizes_strides``, which owns the
+    dim_order convention.
 
     ``dtype`` overrides ``host.dtype`` for an op whose layout dtype differs from
     its host dtype (for example a bool output)."""
     sizes = [int(concretize_expr(v)) for v in host.size]
     strides = [int(concretize_expr(v)) for v in host.stride]
-    outer_first = sorted(range(len(sizes)), key=lambda d: -strides[d])
-    if len(outer_first) > 2:
-        outer_first = [outer_first[0], outer_first[-1]] + outer_first[1:-1]
-    return SpyreTensorLayout(
-        sizes, strides, host.dtype if dtype is None else dtype, outer_first + [-1]
+    return sparse_stl_from_sizes_strides(
+        sizes, strides, host.dtype if dtype is None else dtype
     )
 
 
@@ -3952,16 +4006,24 @@ def compute_size1_restickify_target(
     in_host: FixedLayout,
     in_dep: MemoryDep,
     op: "ComputedBuffer | None" = None,
+    indirect_sizes: "dict[sympy.Symbol, int] | None" = None,
 ) -> "SpyreTensorLayout | None":
     """Target STL that moves in_stl's stick onto a dim of size 1.
 
     Used when the input's stick var must leave the stick (e.g. topk's
     reduction var) and no other dim can take it.
+
+    ``indirect_sizes`` overrides the sizes recovered from ``op``. A scatter
+    destination needs it: ``indirect_info_from_op`` cannot recover the
+    scattered dim's size from the op alone, and without it the indirect
+    symbol is dropped from the coordinates.
     """
     # Local import avoids circular dependency (propagate_layouts imports pass_utils).
     from .propagate_layouts import PropArg  # noqa: PLC0415
 
     _, _, ind_sizes = indirect_info_from_op(op)
+    if indirect_sizes is not None:
+        ind_sizes = indirect_sizes
     idc = try_device_coordinates(in_stl, in_dep, ind_sizes, op=op)
     if idc is None:
         return None
