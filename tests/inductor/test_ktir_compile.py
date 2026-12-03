@@ -70,6 +70,8 @@ def _prereqs_met():
     patches.append(
         mock.patch(f"{_MODULE}._dbo_opt_supports_pass_trace", return_value=False)
     )
+    # Nor is the profiler's export patched for the rest of the session.
+    patches.append(mock.patch(f"{_MODULE}._dbo_opt_trace.install"))
     return patches
 
 

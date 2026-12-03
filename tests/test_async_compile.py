@@ -448,6 +448,7 @@ def test_backend_pass_timing_is_resolved_in_the_parent(tmp_path, enabled, thread
         patch.object(
             async_compile_mod, "_dbo_opt_supports_pass_trace", return_value=True
         ) as probe,
+        patch.object(async_compile_mod._dbo_opt_trace, "install") as install,
         patch.object(compiler, "wait_pool_ready"),
         patch.object(compiler, "use_process_pool", return_value=True),
         patch.object(compiler, "process_pool", return_value=pool),
@@ -464,9 +465,24 @@ def test_backend_pass_timing_is_resolved_in_the_parent(tmp_path, enabled, thread
     if enabled:
         assert args[6] == _pass_timing(tmp_path / "spyre-pass-timing", True)
         probe.assert_called_once_with("/bin/dbo-opt")
+        # Exported profiler traces get the runs, from where they are recorded.
+        install.assert_called_once_with(async_compile_mod._trace_records)
     else:
         assert args[6] is None
         probe.assert_not_called()
+        install.assert_not_called()
+
+
+def test_trace_records_follow_the_setting(tmp_path, monkeypatch):
+    monkeypatch.setenv("RANK", "3")
+    with patch.object(async_compile_mod, "cache_dir", return_value=str(tmp_path)):
+        with spyre_config.patch(backend_pass_timing=False):
+            assert async_compile_mod._trace_records() is None
+        with spyre_config.patch(backend_pass_timing=True):
+            assert async_compile_mod._trace_records() == (
+                str(tmp_path / "spyre-pass-timing"),
+                "3",
+            )
 
 
 @pytest.mark.parametrize("unroll", [False, True])
