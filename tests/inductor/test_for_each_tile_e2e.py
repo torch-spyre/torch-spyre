@@ -97,6 +97,8 @@ from for_each_tile_fixtures import (
     abs_add_mul_tiled_reference,
     abs_tiled_fn,
     abs_tiled_reference,
+    mixed_ea_add_tiled_fn,
+    mixed_ea_add_tiled_reference,
     upcast_add_tiled_fn,
     upcast_add_tiled_reference,
     add_tiled_fn,
@@ -552,7 +554,7 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         own read's index, resolved by name and index. The input is passed twice
         because one tile read twice in a body is a separate gap (#6479).
         """
-        from torch_spyre._inductor import insert_restickify as restickify
+        from torch_spyre._inductor import pass_utils
 
         X = cached_xavier((M, K))
         ref = dl16_round(X.float()) @ dl16_round(X.float()).T
@@ -577,7 +579,7 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         with (
             torch._inductor.config.patch(force_disable_caches=True),
             patch.object(
-                restickify, "_moved_loop_term", wraps=restickify._moved_loop_term
+                pass_utils, "moved_loop_term", wraps=pass_utils.moved_loop_term
             ) as moved_loop_term,
         ):
             compiled = torch.compile(self_split_k, backend="inductor", fullgraph=True)
@@ -917,6 +919,31 @@ class TestForEachTilePointwiseE2E(_DynamoResetTestCase):
 
     def test_upcast_add_in_body_downcast_after_loop(self):
         self._check_upcast_add_tiled(downcast_in_body=False)
+
+    def _check_mixed_ea_add_tiled(self, upcast_in_body):
+        """A mixed-EA add in a loop body: the shuffle joins the consumer's loop.
+
+        Multiples of 1/64 below 5 are exact in fp16 and fp32, so a staggered
+        stick read as standard cannot hide inside a tolerance.
+        """
+        A = (torch.arange(STICK_ROWS * STICK_COLS) % 257 / 64).to(torch.float16)
+        A = A.reshape(STICK_ROWS, STICK_COLS)
+        B = (torch.arange(STICK_ROWS * STICK_COLS) % 131 / 64).float()
+        B = B.reshape(STICK_ROWS, STICK_COLS)
+        compiled = torch.compile(
+            mixed_ea_add_tiled_fn, backend="inductor", fullgraph=True, dynamic=False
+        )
+        out = compiled(A.to(DEVICE_NAME), B.to(DEVICE_NAME), 64, upcast_in_body)
+
+        torch.testing.assert_close(
+            out.cpu(), mixed_ea_add_tiled_reference(A, B), atol=0, rtol=0
+        )
+
+    def test_mixed_ea_add_tiled_upcast_in_body(self):
+        self._check_mixed_ea_add_tiled(upcast_in_body=True)
+
+    def test_mixed_ea_add_tiled_upcast_before_loop(self):
+        self._check_mixed_ea_add_tiled(upcast_in_body=False)
 
     def test_abs_add_mul_tiled_small(self):
         A = cached_randn((ROWS, COLS))
@@ -1744,7 +1771,7 @@ class TestForEachTileGraphShapesE2E(_DynamoResetTestCase):
         to build a full, untiled relayout copy of `table` inside the loop
         body -- a copy whose per-core span (403 MB) only clears the 256 MB
         hardware limit if the work-division planner is free to split its row
-        dim across cores. Before the fix, _transfer_loop_info left the
+        dim across cores. Before the fix, place_copy_in_consumer_loops left the
         embedding consumer's own loop_tiled_dims on that copy's deep-copied
         LoopMember, which coarse_tile_local_dim_split_domains misread as
         "the copy's row dim is loop-tiled" and pinned its core split to 1,
@@ -1766,7 +1793,7 @@ class TestForEachTileGraphShapesE2E(_DynamoResetTestCase):
         shared ``_check`` helper: ``_check``'s ``ops=`` check looks for a
         literal ``op='ReStickifyOpHBM'`` in the generated SDSC source, which
         is how restickify shows up for the *other* tests in this class (a
-        per-trip relayout handled by ``_transfer_loop_info``'s first
+        per-trip relayout handled by ``place_copy_in_consumer_loops``'s first
         branch). The copy this test exercises is the *loop-invariant*
         full-table case handled by that function's ``elif hasattr(op,
         "loop_member")`` branch -- the one the fix touches -- which SDSC
