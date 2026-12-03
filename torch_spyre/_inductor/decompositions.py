@@ -1871,6 +1871,17 @@ def spyre_topk(
     largest: bool = True,
     sorted: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """``topk`` along ``dim``; a k over TOPK_MAX_K is peeled in chunks of it.
+
+    Known limit: the peel masks each taken chunk to -inf, if a later chunk reaches
+    -inf keys, an already-taken element ties with a real -inf and wins (lowest
+    index first). Its index is emitted twice and the real element's index is
+    lost. The values are right; only the indices are wrong. It needs more than
+    one chunk (k or the dim over TOPK_MAX_K) and -inf in the data. Remapping the
+    mask value to finfo.min is not a clean fix: it aliases genuine finfo.min
+    values (on fp16 a whole device-rounding band), and bf16 -inf already
+    saturates to -2**32 on the device.
+    """
     if not largest:
         raise Unsupported("topk with largest=False")
     if dim is None:
@@ -1985,6 +1996,16 @@ def spyre_sort(
     ``-input`` and negates the values back. Among equal keys topk emits the
     lowest index first, which is the stable order, so sort is always stable
     and ``stable`` needs no extra work.
+
+    Known limits:
+    * Peeled infinities. A sort dim over TOPK_MAX_K is peeled (see
+      ``spyre_topk``), so a descending sort over -inf, or an ascending sort over
+      +inf (the key is negated), emits a taken element's index twice and loses
+      the real one's. The values are right; only the indices are wrong.
+    * Integer range. Integers are sorted as fp32, the same design point as the
+      integer compares and div. That is exact within fp32's 24-bit significand,
+      so past +-2**24 neighbouring values round together and the sort returns
+      the rounded values, in index order among the ties.
     """
     if input.numel() == 0:
         # Nothing to reorder, and topk rejects zero-size tensors.

@@ -2761,6 +2761,25 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     0,
                     False,
                 ),
+                # n=129 peels as 128 + 1. The last chunk reaches the real -inf and
+                # re-takes an element already taken, so the index is duplicated.
+                "2d_dim0_n129_peeled_neginf_desc_fp32": (
+                    unique_randn_along_dim(
+                        (129, 32), dim=0, dtype=torch.float32
+                    ).index_fill(0, torch.tensor([5]), float("-inf")),
+                    0,
+                    True,
+                ),
+                # Past 2**24 (fp32's exact range) neighbouring integers round
+                # together. A permutation, as 7 is coprime to 3200.
+                "int32_beyond_2e24_n3200_dim0": (
+                    (2**24 + torch.arange(3200) * 7 % 3200)
+                    .to(torch.int32)[:, None]
+                    .expand(3200, 8)
+                    .contiguous(),
+                    0,
+                    False,
+                ),
             },
             "expect_fail": {
                 "2d_dim0_n999_fp16": _TOPK_INDEX_D2H_REASON,
@@ -2771,6 +2790,15 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "2d_ties_unsplittable_n127_last_dim_fp16": _TOPK_INDEX_D2H_REASON,
                 "unsplittable_with_inf_dim0_fp16": _TOPK_INDEX_D2H_REASON,
                 "unsplittable_with_inf_dim1_fp16": _TOPK_INDEX_D2H_REASON,
+                "2d_dim0_n129_peeled_neginf_desc_fp32": (
+                    "peeled sort masks taken elements to -inf, so the last chunk "
+                    "re-takes one when it reaches a real -inf: its index is "
+                    "duplicated and the real one's lost; values are right"
+                ),
+                "int32_beyond_2e24_n3200_dim0": (
+                    "integers beyond 2**24 are sorted as fp32, so neighbours round "
+                    "together (see test_cmp_bigint)"
+                ),
             },
         },
         # (x, bins, min, max). The MoE router case is int32 expert ids with min=0,
