@@ -258,7 +258,9 @@ def _input_traffic(name: str):
     return None, None, None, None
 
 
-def _loop_features(op, program: LoopProgram | None, stands_in_for=None):
+def _loop_features(
+    op, program: LoopProgram | None, stands_in_for: Operation | None = None
+):
     """(loop_trip, tiles_reduction_dim, tiles_output_dim) for one op.
 
     ``loop_trip`` is ``program.executions_estimate(stands_in_for or op)``, the
@@ -1791,13 +1793,13 @@ def extract_op_features(
     return features
 
 
-def extract_features(operations: list, program: LoopProgram | None = None) -> list:
-    """Build OpFeatures for every ComputedBuffer op in the graph.
+def extract_features(operations: list, *, program: LoopProgram) -> list:
+    """Build OpFeatures for every ComputedBuffer op in ``operations``.
 
-    ``program`` supplies the loop trips; when ``None`` it is built from
-    ``operations``, which must then be the operations tree."""
-    if program is None:
-        program = LoopProgram(operations, input_names=())
+    ``program`` is required: it supplies the loop trips and must be built from
+    the operations tree. ``operations`` is the flat list of its ops, which holds
+    no loop nodes, so a program built from it would answer 1 for ops that are
+    members of a built loop."""
     feats = []
     for op in operations:
         if isinstance(op, ComputedBuffer):

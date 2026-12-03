@@ -969,7 +969,7 @@ def test_same_group_coarse_tiled_edge_is_offered_and_priced_per_trip(monkeypatch
     ``solver_relayout_edge_context``, torch-spyre#5057), when
     ``lx_same_tile_group_relayout`` is enabled, and that candidate's
     cost must carry the parent's execution count as its multiplier
-    (``LoopProgram.executions_estimate``, see TestCoarseTileLoopTripCount in
+    (``LoopProgram.executions_estimate``, see TestRelayoutTripMultiplier in
     test_scratchpad_solver.py) -- a relayout taken once but paid on every
     tile iteration is not priced the same as one taken once, and the fitted
     law has no loop_trip factor of its own to account for that.

@@ -274,7 +274,7 @@ def _executions(op):
     return LoopProgram([op], input_names=()).executions_estimate(op)
 
 
-class TestCoarseTileLoopTripCount(TestCase):
+class TestRelayoutTripMultiplier(TestCase):
     """The same-group relayout cost multiplier, ``LoopProgram.executions_estimate``
     (cyang49's PR #5057 review -- a same-group candidate's price must scale
     by how often the parent runs, not price one tile's worth as if it ran

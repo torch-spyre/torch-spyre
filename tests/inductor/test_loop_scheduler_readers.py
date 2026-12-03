@@ -313,7 +313,7 @@ class TestCostReaders(_Graph):
             mock.patch.object(
                 dcm,
                 "extract_features",
-                lambda ops, program=None: got.append(list(ops)) or [],
+                lambda ops, *, program: got.append(list(ops)) or [],
             ),
             mock.patch("torch_spyre._inductor.dump_common.emit", lambda text: None),
         ):
@@ -331,8 +331,7 @@ class TestCostReaders(_Graph):
             mock.patch.object(
                 dcm,
                 "extract_features",
-                lambda ops, program=None: trips.append(program.executions(member))
-                or [],
+                lambda ops, *, program: trips.append(program.executions(member)) or [],
             ),
             mock.patch("torch_spyre._inductor.dump_common.emit", lambda text: None),
         ):

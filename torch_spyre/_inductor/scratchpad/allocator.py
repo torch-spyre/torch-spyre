@@ -3512,7 +3512,12 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 
     @staticmethod
     def _direct_read_candidates_priced(
-        op, divisions, buffers, *, program: LoopProgram, stands_in_for
+        op,
+        divisions,
+        buffers,
+        *,
+        program: LoopProgram,
+        stands_in_for: Operation | None,
     ) -> bool:
         """Whether every candidate division of ``op``, the projected direct read
         standing in for ``stands_in_for`` (the graph's op), has a transport
