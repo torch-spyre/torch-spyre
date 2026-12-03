@@ -156,10 +156,10 @@ def convert_modular_indexing(expr: sympy.Expr) -> sympy.Expr:
     if isinstance(expr, ModularIndexing):
         base, divisor, modulus = expr.args
         if divisor == 1:
-            # ModularIndexing(a, 1, c) = a % c
+            # ModularIndexing(a, 1, c) is the same as a mod c
             return sympy.Mod(base, modulus)
         else:
-            # ModularIndexing(a, b, c) = (a // b) % c
+            # ModularIndexing(a, b, c) is the same as floor(a / b) mod c
             return sympy.Mod(FloorDiv(base, divisor), modulus)
     elif isinstance(expr, (sympy.Add, sympy.Mul)):
         new_args = [convert_modular_indexing(arg) for arg in expr.args]
@@ -525,8 +525,8 @@ def _compute_coordinates_uncached(
         if primary_stride > 0:
             coordinates[primary_dim] += _wrap_and_project(primary_stride)
 
-    vars = index.free_symbols
-    offset = index.xreplace(dict.fromkeys(vars, 0))
+    free_vars = index.free_symbols
+    offset = index.xreplace(dict.fromkeys(free_vars, 0))
     if offset > 0:
         index = index - offset
         # A concrete offset is decomposed positionally so a padded layout does
@@ -537,15 +537,19 @@ def _compute_coordinates_uncached(
         if not handled:
             add_term(var=offset, step=sympy.S.One, limit=sympy.oo)
 
-    if not repeat_info and _has_misaligned_step(index, vars, var_ranges, size, stride):
+    if not repeat_info and _has_misaligned_step(
+        index, free_vars, var_ranges, size, stride
+    ):
         # A step that is not a whole number of the stride it lands on leaves a
         # remainder that carries into the smaller dims, and the carry depends on
         # the other variables too, so the coordinates cannot be built one
         # variable at a time.  Decompose the whole index position instead.
         limit = sum(
-            _concretize_for_cmp(index.xreplace({v: 1, **dict.fromkeys(vars - {v}, 0)}))
+            _concretize_for_cmp(
+                index.xreplace({v: 1, **dict.fromkeys(free_vars - {v}, 0)})
+            )
             * (_concretize_for_cmp(var_ranges[v]) - 1)
-            for v in vars
+            for v in free_vars
             if v in var_ranges
         )
         for dim in range(n):
@@ -567,7 +571,7 @@ def _compute_coordinates_uncached(
             coordinates[dim] += term // st
         return coordinates
 
-    for var in vars:
+    for var in free_vars:
         # Skip symbols that are not loop variables (e.g. size symbols
         # injected by dynamic shapes that appear in the index expression
         # but are not iteration variables).
@@ -608,7 +612,7 @@ def _compute_coordinates_uncached(
             continue
 
         # isolate current var
-        term = index.xreplace(dict.fromkeys(vars - {var}, 0))
+        term = index.xreplace(dict.fromkeys(free_vars - {var}, 0))
 
         mods_with_var = [m for m in term.atoms(sympy.Mod) if m.has(var)]
         if len(mods_with_var) > 1:
@@ -731,7 +735,7 @@ class Term:
         divisor = sympy.S.One
         modulus = var_range
         if body == var:
-            pass
+            pass  # plain variable: keep divisor 1 and modulus var_range
         elif isinstance(body, FloorDiv) and body.args[0] == var:
             divisor = body.args[1]
         elif body.func == sympy.Mod:
@@ -787,10 +791,10 @@ def normalize_coordinates(
     for dim_idx, (coordinate, dim_size) in enumerate(zip(coordinates, size)):
         # sympy uses floor to encode integer divisions, remove
         expr = coordinate.replace(sympy.floor, lambda x: x)
-        vars = expr.free_symbols
-        offset = expr.xreplace(dict.fromkeys(vars, sympy.S.Zero))
+        free_vars = expr.free_symbols
+        offset = expr.xreplace(dict.fromkeys(free_vars, sympy.S.Zero))
 
-        if len(vars) == 0:
+        if len(free_vars) == 0:
             if dim_size > 1 and dim_idx != len(size) - 1:
                 # A non-stick dimension with no variables but size > 1 indicates an elided
                 # dimension with offset/gap. Create a new variable to restore this dimension.
@@ -799,13 +803,19 @@ def normalize_coordinates(
                 num = den = mod = sympy.S.One
                 terms.append(Term(num, den, var, mod, dim_size, offset))
             else:
-                assert offset == 0
-                terms.append(Term(None, None, None, None, dim_size))
+                # A constant coordinate on the last (stick) dim is valid: the offset
+                # is the HBM base address baked into the device coordinate by the
+                # layout engine.  Keep it in the Term so downstream code can use it
+                # as a constant address contribution.  Any other size-1 dim must
+                # have a zero offset: such a term is dropped when fusing, so a
+                # nonzero offset would be silently lost.
+                assert dim_idx == len(size) - 1 or offset == 0
+                terms.append(Term(None, None, None, None, dim_size, offset))
             continue
         # If any free symbols are not loop vars, check if they're indirect symbols
         # with known sizes (from indirect_sizes). If so, treat them like loop vars.
-        if not vars.issubset(var_ranges.keys()):
-            unknown_vars = vars - var_ranges.keys()
+        if not free_vars.issubset(var_ranges.keys()):
+            unknown_vars = free_vars - var_ranges.keys()
             if not (
                 indirect_sizes is not None
                 and unknown_vars.issubset(indirect_sizes.keys())
@@ -815,7 +825,7 @@ def normalize_coordinates(
                 terms.append(Term(None, None, None, None, dim_size, offset=coordinate))
                 continue
         dim_terms = []  # terms for current dimension
-        for var in vars:
+        for var in free_vars:
             # Resolve the range for this variable: loop var from var_ranges, or indirect from indirect_sizes
             if var in var_ranges:
                 var_range = var_ranges[var]
@@ -827,7 +837,7 @@ def normalize_coordinates(
                 )
 
             # extract term for each var
-            term = expr.xreplace(dict.fromkeys(vars - {var}, 0)) - offset
+            term = expr.xreplace(dict.fromkeys(free_vars - {var}, 0)) - offset
             dim_terms.append(Term.from_coordinate(term, var, var_range, dim_size))
         # sort dim_terms in increasing (num, mod) order so that z + offset
         # vars (num=1, mod=1) always sort before real iteration vars (num=1, mod=N)
@@ -1375,13 +1385,13 @@ def align_tensors_pure(
 
     # ensure stick dim var occurs twice if it occurs once using a dim of size 1
     for t in new_tensors:
-        vars = t["coordinates"][-1].free_symbols
-        if len(vars) == 1:
-            stick_dim_var = next(iter(vars))
+        free_vars = t["coordinates"][-1].free_symbols
+        if len(free_vars) == 1:
+            stick_dim_var = next(iter(free_vars))
             found = False
             for i in range(len(t["coordinates"]) - 1):
-                vars = t["coordinates"][i].free_symbols
-                if stick_dim_var in vars:
+                free_vars = t["coordinates"][i].free_symbols
+                if stick_dim_var in free_vars:
                     found = True
                     continue
             if not found:
@@ -1393,12 +1403,10 @@ def align_tensors_pure(
     # Restore original symbolic expressions wherever the algorithm left the
     # concretized value unchanged (i.e. no splits were applied to that dim).
     # Only restore when the symbol carries a finite bound (e.g. the user
-    # passed mark_dynamic(max=...)) -- downstream passes (work_division,
-    # SDSC codegen) need a bound to size buffers/loops. Auto-dynamic symbols
-    # (Dynamo promoting an int on retrace, with no finite max) have no such
-    # bound, so fall back to the concretized size-hint instead of
-    # propagating an unbounded symbol. See work_division.py's symbol_meta
-    # for the same distinction.
+    # passed mark_dynamic(max=...)) -- downstream passes need a bound to size
+    # buffers/loops. Auto-dynamic symbols (Dynamo promoting an int on retrace,
+    # with no finite max) have no such bound, so fall back to the concretized
+    # size-hint instead of propagating an unbounded symbol.
     for var, restored_expr in inputs.restored_ranges.items():
         if var not in new_var_ranges or new_var_ranges[var] != var_ranges[var]:
             continue
@@ -1452,9 +1460,9 @@ def tiling_expr_to_device_expr(
 
     out = sympy.S.Zero
     n = len(stride_map)
-    vars = index.free_symbols
+    free_vars = index.free_symbols
     terms = index.args if isinstance(index, sympy.Add) else (index,)
-    for var in vars:
+    for var in free_vars:
         # step must be var's own coefficient, not index's value at var=1 --
         # those only coincide when index has zero constant term. `index` can
         # legitimately carry one here: _index_tile_advance builds it from

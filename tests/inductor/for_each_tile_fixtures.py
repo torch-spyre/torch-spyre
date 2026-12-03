@@ -1066,6 +1066,41 @@ def upcast_add_tiled_reference(A: torch.Tensor) -> torch.Tensor:
     return (A.float() + 1.0).half()
 
 
+def mixed_ea_add_tiled_fn(
+    A: torch.Tensor, B: torch.Tensor, tile_size: int, upcast_in_body: bool
+) -> torch.Tensor:
+    """Map mode: a staggered fp16 -> fp32 upcast added to a STANDARD fp32 operand.
+
+    The add mixes element arrangements, so ``insert_ea_shuffle`` shuffles the
+    staggered operand inside the loop body. With ``upcast_in_body`` the upcast is
+    a stage of the same loop; otherwise it runs once before the loop and the body
+    reads a tile of it.
+    """
+    if upcast_in_body:
+
+        def body(_, ops):
+            a_tile, b_tile = ops
+            return None, a_tile.float() + b_tile
+
+        _, out = for_each_tile(
+            body, (A, B), dims=(0, 0), tile_size=tile_size, out_dim=0
+        )
+    else:
+
+        def body(_, ops):
+            a_tile, b_tile = ops
+            return None, a_tile + b_tile
+
+        _, out = for_each_tile(
+            body, (A.float(), B), dims=(0, 0), tile_size=tile_size, out_dim=0
+        )
+    return out.half()
+
+
+def mixed_ea_add_tiled_reference(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+    return (A.float() + B).half()
+
+
 def abs_add_mul_tiled_fn(
     A: torch.Tensor, B: torch.Tensor, C: torch.Tensor, tile_size: int
 ) -> torch.Tensor:
@@ -1085,6 +1120,30 @@ def abs_add_mul_tiled_reference(
     A: torch.Tensor, B: torch.Tensor, C: torch.Tensor
 ) -> torch.Tensor:
     return (A + B).abs() * C
+
+
+def gate_up_silu_tiled_fn(X: torch.Tensor, tile_size: int) -> torch.Tensor:
+    """Map mode: a fused gate/up activation, splitting each tile's last dim
+    with `chunk` inside the body -- the Granite-style ``silu(gate) * up``
+    pattern from issue #6329. The upper half's load index is a loop symbol
+    PLUS the chunk boundary offset within the SAME tile dimension (e.g.
+    ``d1 + cols // 2``), which used to fail to delinearize back into
+    per-dim coordinates for the marker inlining and raised instead of
+    compiling.
+    """
+
+    def body(_, ops):
+        (x_tile,) = ops
+        gate, up = x_tile.chunk(2, dim=-1)
+        return None, F.silu(gate) * up
+
+    _, out = for_each_tile(body, (X,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return out
+
+
+def gate_up_silu_tiled_reference(X: torch.Tensor) -> torch.Tensor:
+    gate, up = X.chunk(2, dim=-1)
+    return F.silu(gate) * up
 
 
 def softmax_row_tiled_fn(X: torch.Tensor, tile_size: int) -> torch.Tensor:
@@ -1680,7 +1739,7 @@ def embedding_restickify_table_fn(
     operand (dims=(None, 0)): the indirect-access layout the embedding op
     needs forces insert_restickify.py to materialize a full, untiled
     relayout copy of `table` inside the loop body. Building that copy calls
-    _transfer_loop_info's `elif hasattr(op, "loop_member")` branch, which deep-
+    the old _transfer_loop_info's `elif hasattr(op, "loop_member")` branch, which deep-
     copies the embedding consumer's LoopMember onto the copy buffer.
     Before the fix, the consumer's own `loop_tiled_dims` (its per-tile token
     axis) survived that copy onto the table buffer's unrelated row dim;

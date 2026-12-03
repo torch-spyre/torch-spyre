@@ -22,10 +22,9 @@ Covers six areas, each in its own class group:
      TestCoarseTileNested, TestRetileLoadIndexFromStrides,
      TestSqueezedRetileDims, TestIndexVarPrefix, TestConsumerOwnDimSymbol,
      TestRetileLoadIndexWithConsumer)
-  3. CountedLoopSchedulerNode, build_loop_scheduler_nodes,
+  3. CountedLoopSchedulerNode,
      _tiled_syms_for_sched_node_at_depth, and spyre_fuse_nodes loop fusion
-     (TestHelpers, TestBuildLoopSchedulerNodes, TestTiledSymsForSchedNode,
-      TestSpyreFuseNodesLoopFusion)
+     (TestTiledSymsForSchedNode, TestSpyreFuseNodesLoopFusion)
   4. generate_sdsc and compile_op_spec symbol/affine-stride paths
      (TestGenerateSdscTiledSymbols,
       TestCompileOpSpecTwoTiledSymbols, TestCompileOpSpecSymbolMapping)
@@ -118,12 +117,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 )
 from torch_spyre._inductor.op_spec import LoopSpec, OpSpec, TensorArg, UnimplementedOp
 from torch_spyre._inductor.fusion import spyre_fuse_nodes
-from torch_spyre._inductor.scheduler import (
-    CountedLoopSchedulerNode,
-    _loop_count,
-    _loop_group_id,
-    build_loop_scheduler_nodes,
-)
+from torch_spyre._inductor.scheduler import CountedLoopSchedulerNode
 from torch_spyre._inductor.spyre_kernel import (
     _codegen_op_spec_list,
     _iter_op_specs,
@@ -2754,7 +2748,8 @@ class TestCoarseTile(unittest.TestCase):
                 return self.name == other.name
 
         class _HoistedConstant(ExternKernel):
-            pass
+            def get_device(self):  # a Spyre extern: runs once, outside the loop
+                return torch.device("spyre")
 
         def _op(name, reads, writes, loop=None, cls=None):
             rw = SimpleNamespace(
@@ -2825,167 +2820,6 @@ class TestCoarseTileNested(unittest.TestCase):
         op = _make_hinted_op(data, "op0", hints=((1, 0),))
         with self.assertRaisesRegex(Unsupported, "not divisible"):
             _planned_tile_extents_per_level(op, [[0]], [[]], [(1, Integer(3))])
-
-
-# ===========================================================================
-# 3. CountedLoopSchedulerNode and build_loop_scheduler_nodes
-# ===========================================================================
-
-
-class TestHelpers(unittest.TestCase):
-    def test_loop_group_id_present(self):
-        sched = _make_scheduler()
-        op = _make_ir_op(loop_group_id=(0,), loop_count=Integer(4))
-        snode = _make_snode(sched, op)
-        self.assertEqual(_loop_group_id(snode), (0,))
-
-    def test_loop_group_id_absent(self):
-        sched = _make_scheduler()
-        op = _make_ir_op()
-        snode = _make_snode(sched, op)
-        self.assertIsNone(_loop_group_id(snode))
-
-    def test_loop_count(self):
-        sched = _make_scheduler()
-        op = _make_ir_op(loop_group_id=(0,), loop_count=Integer(8))
-        snode = _make_snode(sched, op)
-        self.assertEqual(_loop_count(snode, depth=0), Integer(8))
-
-    def test_loop_count_symbolic(self):
-        sched = _make_scheduler()
-        s = Symbol("s0")
-        op = _make_ir_op(loop_group_id=(0,), loop_count=s)
-        snode = _make_snode(sched, op)
-        self.assertEqual(_loop_count(snode, depth=0), s)
-
-
-class TestBuildLoopSchedulerNodes(unittest.TestCase):
-    def _run(self, nodes):
-        created = []
-
-        def fake_create(snodes, loop_count):
-            node = MagicMock(spec=CountedLoopSchedulerNode)
-            node.snodes = snodes
-            node.loop_count = loop_count
-            node.get_nodes.return_value = snodes
-            node.get_name.return_value = "_".join(n.get_name() for n in snodes)
-            node.scheduler = snodes[0].scheduler
-            created.append(node)
-            return node
-
-        with patch.object(
-            CountedLoopSchedulerNode, "create", staticmethod(fake_create)
-        ):
-            result = build_loop_scheduler_nodes(nodes)
-        return result, created
-
-    def test_passthrough_no_loop_group(self):
-        sched = _make_scheduler()
-        nodes = [
-            _make_snode(sched, _make_ir_op(), "a"),
-            _make_snode(sched, _make_ir_op(), "b"),
-        ]
-        result, created = self._run(nodes)
-        self.assertEqual(result, nodes)
-        self.assertEqual(created, [])
-
-    def test_single_group_two_nodes(self):
-        sched = _make_scheduler()
-        n1 = _make_snode(sched, _make_ir_op((0,), Integer(4)), "a")
-        n2 = _make_snode(sched, _make_ir_op((0,), Integer(4)), "b")
-        result, created = self._run([n1, n2])
-        self.assertEqual(len(result), 1)
-        self.assertEqual(len(created), 1)
-        self.assertEqual(created[0].loop_count, Integer(4))
-        self.assertIn(n1, created[0].snodes)
-        self.assertIn(n2, created[0].snodes)
-
-    def test_non_group_nodes_pass_through_around_group(self):
-        sched = _make_scheduler()
-        before = _make_snode(sched, _make_ir_op(), "before")
-        g1 = _make_snode(sched, _make_ir_op((0,), Integer(2)), "g1")
-        g2 = _make_snode(sched, _make_ir_op((0,), Integer(2)), "g2")
-        after = _make_snode(sched, _make_ir_op(), "after")
-        result, created = self._run([before, g1, g2, after])
-        self.assertEqual(len(result), 3)
-        self.assertIs(result[0], before)
-        self.assertIsInstance(result[1], MagicMock)
-        self.assertIs(result[2], after)
-        self.assertEqual(created[0].loop_count, Integer(2))
-
-    def test_dependency_of_later_group_member_precedes_whole_group(self):
-        """A preheader copy inserted before a later consumer stays outside.
-
-        Coarse tiling may place a loop-invariant copy between two flat loop
-        members when only the later member reads it. Scheduler regrouping must
-        move that dependency before the counted-loop unit, not split the unit.
-        """
-        sched = _make_scheduler()
-        first = _make_snode(sched, _make_ir_op((0,), Integer(4)), "first")
-        copy = _make_snode(sched, _make_ir_op(), "copy")
-        consumer = _make_snode(sched, _make_ir_op((0,), Integer(4)), "consumer")
-
-        for node, name in ((first, "first"), (copy, "copy"), (consumer, "consumer")):
-            node.get_buffer_names.return_value = {name}
-        consumer.unmet_dependencies = OrderedSet(
-            [inductor_deps.MemoryDep("copy", Integer(0), (), ())]
-        )
-
-        result, created = self._run([first, copy, consumer])
-
-        self.assertEqual(result, [copy, created[0]])
-        self.assertEqual(created[0].snodes, [first, consumer])
-
-    def test_two_separate_groups(self):
-        sched = _make_scheduler()
-        g0a = _make_snode(sched, _make_ir_op((0,), Integer(4)), "g0a")
-        g0b = _make_snode(sched, _make_ir_op((0,), Integer(4)), "g0b")
-        g1a = _make_snode(sched, _make_ir_op((1,), Integer(8)), "g1a")
-        g1b = _make_snode(sched, _make_ir_op((1,), Integer(8)), "g1b")
-        result, created = self._run([g0a, g0b, g1a, g1b])
-        self.assertEqual(len(result), 2)
-        self.assertEqual(len(created), 2)
-        self.assertEqual(created[0].loop_count, Integer(4))
-        self.assertEqual(created[1].loop_count, Integer(8))
-
-    def test_nested_group(self):
-        sched = _make_scheduler()
-        outer = _make_snode(sched, _make_ir_op((0,), Integer(4)), "outer")
-        inner1 = _make_snode(
-            sched, _make_ir_op((0, 0), [Integer(4), Integer(2)]), "inner1"
-        )
-        inner2 = _make_snode(
-            sched, _make_ir_op((0, 0), [Integer(4), Integer(2)]), "inner2"
-        )
-        result, created = self._run([outer, inner1, inner2])
-        self.assertEqual(len(result), 1)
-        outer_loop = result[0]
-        self.assertEqual(len(outer_loop.snodes), 2)
-        inner_loop = outer_loop.snodes[1]
-        self.assertEqual(inner_loop.loop_count, Integer(2))
-        self.assertIn(inner1, inner_loop.snodes)
-        self.assertIn(inner2, inner_loop.snodes)
-
-    def test_inconsistent_loop_count_raises(self):
-        sched = _make_scheduler()
-        n1 = _make_snode(sched, _make_ir_op((0,), Integer(4)), "a")
-        n2 = _make_snode(sched, _make_ir_op((0,), Integer(8)), "b")
-        with self.assertRaises(AssertionError):
-            self._run([n1, n2])
-
-    def test_empty_list(self):
-        result, created = self._run([])
-        self.assertEqual(result, [])
-        self.assertEqual(created, [])
-
-    def test_symbolic_loop_count(self):
-        sched = _make_scheduler()
-        s = Symbol("K")
-        n1 = _make_snode(sched, _make_ir_op((0,), s), "a")
-        n2 = _make_snode(sched, _make_ir_op((0,), s), "b")
-        result, created = self._run([n1, n2])
-        self.assertEqual(len(result), 1)
-        self.assertEqual(created[0].loop_count, s)
 
 
 # ===========================================================================
@@ -3657,208 +3491,6 @@ class TestCompileOpSpecSymbolMapping(unittest.TestCase):
             "Expected backGapCore_['out'] present in the emitted SDSC JSON "
             "-- its absence means sdsc_dim_advance was silently left empty "
             f"by a floor-wrapped coefficient extraction bug; got {sdsc_json}.",
-        )
-
-    def test_minted_symbol_tiled_on_symbolic_split_dim_raises_unsupported(self):
-        """A tensor tiled (via a minted symbol) on the same dim that's
-        symbolically split across cores must still raise Unsupported --
-        this combination was already rejected for real symbols; the
-        minted-symbol path must not silently bypass the same guard.
-
-        No existing test exercises this Unsupported raise for the
-        real-symbol path either (searched for tiled_on_split_dim /
-        _symbolic_split_info / "symbolic dim" + "tiled" across
-        test_coarse_tiling.py and test_codegen.py; only _symbolic_split_info
-        itself, not its caller's Unsupported branch, is covered) -- this
-        task's job is the minted-symbol path, not backfilling that gap.
-        """
-        mb = Symbol("mb")
-        minted = Symbol("_tile_adv_add_lvl0")
-        # mb is a symbolic dim, split across 8 cores, and this tensor uses it
-        # (scale > 0) -- this alone would make _symbolic_split_info fire.
-        tensor = SDSCArgs(
-            layout="A",
-            dim_order=[mb],
-            data_format=_FP16,
-            scales={mb: 1},
-            strides={mb: 256},
-            offsets={mb: 0},
-            max_dim_sizes={mb: -1},
-            allocation={"hbm": 0x1000},
-            start_address=0,
-            backGap={},
-            arg_index=0,
-            # The minted symbol contributes a nonzero term to this tensor's
-            # own device_tile_advance_expr -- Site 3's minted-symbol test
-            # must detect that this tensor is ALSO tiled on mb (the same dim
-            # that's symbolically split) purely from this coefficient, since
-            # str(minted) can never equal "mb".
-            device_tile_advance_expr=256 * minted,
-        )
-        sdsc_spec = SDSCSpec(
-            opfunc="add",
-            execution_unit="sfp",
-            data_format=_FP16,
-            num_inputs=1,
-            iteration_space={mb: 1024},
-            num_cores=8,
-            work_slices={mb: 8},
-            core_id_to_work_slice={mb: Integer(0)},
-            padding={},
-            layouts={
-                "A": {"dim_order": [mb], "stick_dim_order": [mb], "stick_size": [64]}
-            },
-            args=[tensor],
-            constants={},
-            coordinate_masking={},
-            symbolic_dims={"mb": ("s0", 64, 1024)},
-        )
-        symbols: list[int] = []
-        with self.assertRaises(Unsupported):
-            generate_sdsc(
-                0,
-                sdsc_spec,
-                symbols,
-                symbol_id_offset=0,
-                tiled_symbols=[[minted]],
-            )
-
-    def test_tiled_on_split_dim_detects_floor_wrapped_minted_symbol(self):
-        """tiled_on_split_dim's tensor_advances_at_some_level check must
-        detect a minted symbol's advance even when device_tile_advance_expr
-        wraps it in floor() -- plain .coeff() returns 0 for that shape,
-        which would let this Unsupported guard silently fail to fire.
-
-        Adapted from test_minted_symbol_tiled_on_symbolic_split_dim_raises_
-        Unsupported immediately above: same fixture shape (a tensor tiled
-        via a minted symbol on the same dim that's symbolically split
-        across cores), with the sole difference that
-        device_tile_advance_expr wraps the minted symbol's term in
-        floor(), exactly as views.tiling_expr_to_device_expr emits it for
-        a real stick-layout tensor. Goes through generate_sdsc directly
-        (not compile_op_spec/OpSpec) because tiled_on_split_dim's guard --
-        and the SDSCSpec.symbolic_dims/_symbolic_split_info machinery it
-        depends on -- lives in generate_sdsc; that is also the path the
-        sibling raises-Unsupported test above exercises.
-        """
-        mb = Symbol("mb")
-        minted = Symbol("_tile_adv_add_lvl0")
-        tensor = SDSCArgs(
-            layout="A",
-            dim_order=[mb],
-            data_format=_FP16,
-            scales={mb: 1},
-            strides={mb: 256},
-            offsets={mb: 0},
-            max_dim_sizes={mb: -1},
-            allocation={"hbm": 0x1000},
-            start_address=0,
-            backGap={},
-            arg_index=0,
-            # Same combined coefficient as the plain-Mul sibling fixture
-            # (256 on the minted symbol), but wrapped in floor() -- the
-            # shape views.tiling_expr_to_device_expr actually emits.
-            # Plain sympy .coeff() returns 0 for this shape, which would
-            # make tensor_advances_at_some_level (and therefore
-            # tiled_on_split_dim) silently False here.
-            device_tile_advance_expr=sympy.floor(256 * minted),
-        )
-        sdsc_spec = SDSCSpec(
-            opfunc="add",
-            execution_unit="sfp",
-            data_format=_FP16,
-            num_inputs=1,
-            iteration_space={mb: 1024},
-            num_cores=8,
-            work_slices={mb: 8},
-            core_id_to_work_slice={mb: Integer(0)},
-            padding={},
-            layouts={
-                "A": {"dim_order": [mb], "stick_dim_order": [mb], "stick_size": [64]}
-            },
-            args=[tensor],
-            constants={},
-            coordinate_masking={},
-            symbolic_dims={"mb": ("s0", 64, 1024)},
-        )
-        symbols: list[int] = []
-        with self.assertRaises(Unsupported):
-            generate_sdsc(
-                0,
-                sdsc_spec,
-                symbols,
-                symbol_id_offset=0,
-                tiled_symbols=[[minted]],
-            )
-
-    def test_minted_symbol_tiled_on_different_dim_does_not_raise_unsupported(self):
-        """A tensor tiled (via a minted symbol) on one dim, and merely also
-        *active* (but untiled) on a different dim that happens to be the
-        symbolically-split one, must NOT raise Unsupported.
-
-        Regression test for fix-loop round 1: the original minted-symbol
-        check flagged tiled_on_split_dim=True whenever sym_dim_name was
-        *any* active dim of a tensor that advanced at all, regardless of
-        which dim actually drove that advance -- because a minted symbol's
-        combined coefficient (spyre_kernel._tile_advance sums every
-        host dim tiled at a level into one coefficient before this tensor's
-        device_tile_advance_expr is built) carries no per-dimension
-        provenance to check against. Here the tensor is split on `mb` but
-        tiled only on `kj` (a different, unrelated dim that also happens to
-        be active) -- mb itself never advances, so this combination is
-        supported and must not raise.
-        """
-        mb = Symbol("mb")
-        kj = Symbol("kj")
-        minted = Symbol("_tile_adv_add_lvl0")
-        tensor = SDSCArgs(
-            layout="A",
-            dim_order=[mb, kj],
-            data_format=_FP16,
-            scales={mb: 1, kj: 1},
-            strides={mb: 256, kj: 999},
-            offsets={mb: 0, kj: 0},
-            max_dim_sizes={mb: -1, kj: -1},
-            allocation={"hbm": 0x1000},
-            start_address=0,
-            backGap={},
-            arg_index=0,
-            # Tiled only via kj: the combined coefficient on the minted
-            # symbol is nonzero (the tensor genuinely advances at this
-            # level), but mb contributes nothing to it.
-            device_tile_advance_expr=512 * minted,
-        )
-        sdsc_spec = SDSCSpec(
-            opfunc="add",
-            execution_unit="sfp",
-            data_format=_FP16,
-            num_inputs=1,
-            iteration_space={mb: 1024, kj: 128},
-            num_cores=8,
-            work_slices={mb: 8, kj: 1},
-            core_id_to_work_slice={mb: Integer(0), kj: Integer(0)},
-            padding={},
-            layouts={
-                "A": {
-                    "dim_order": [mb, kj],
-                    "stick_dim_order": [kj],
-                    "stick_size": [64],
-                }
-            },
-            args=[tensor],
-            constants={},
-            coordinate_masking={},
-            symbolic_dims={"mb": ("s0", 64, 1024)},
-        )
-        symbols: list[int] = []
-        # Must not raise: mb (the split dim) is active but not the dim this
-        # tensor is actually tiled on.
-        generate_sdsc(
-            0,
-            sdsc_spec,
-            symbols,
-            symbol_id_offset=0,
-            tiled_symbols=[[minted]],
         )
 
 
@@ -9594,6 +9226,9 @@ def _extern_op(name, path=None):
         def get_mutation_names(self):
             return []
 
+        def get_device(self):  # a Spyre extern: runs once, outside the loop
+            return torch.device("spyre")
+
     op = _Extern()
     object.__setattr__(op, "name", name)
     if path is not None:
@@ -9632,7 +9267,7 @@ class TestHoistedInputClone(unittest.TestCase):
         self.assertIsNone(counted_loop_entry(ops, pre))
 
     def test_extern_kernel_with_loop_info_is_not_a_member(self):
-        # Same rule as counted_loop_lifetime_overrides / scheduler._loop_group_id.
+        # Same rule as counted_loop_lifetime_overrides: an extern kernel runs once.
         from torch_spyre._inductor.scratchpad.utils import (
             counted_loop_entry,
             counted_loop_group_path,
@@ -9746,6 +9381,9 @@ class TestHoistedInputClone(unittest.TestCase):
 
             def get_mutation_names(self):
                 return []
+
+            def get_device(self):  # a Spyre extern: runs once, outside the loop
+                return torch.device("spyre")
 
         head = _LoopOp("head", (0,))
         reader = _LoopOp("reader", (0,))

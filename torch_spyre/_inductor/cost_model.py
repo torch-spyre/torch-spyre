@@ -184,12 +184,14 @@ Parameters live in :class:`CostParams`, calibrated from device measurements
 """
 
 import dataclasses
+import itertools
 import math
 from collections.abc import Mapping, Sequence
 
 import regex
 import sympy
 from sympy.utilities.lambdify import implemented_function
+from sympy.logic.boolalg import SOPform
 
 from .work_division import (
     _DECODE_MAX_ROWS,
@@ -201,6 +203,7 @@ from .work_division import (
     max,
     log2,
     isinf,
+    piecewise,
 )
 from . import config
 
@@ -1058,6 +1061,22 @@ def _is_sym(*vals) -> bool:
     return any(isinstance(v, sympy.Basic) and not v.is_number for v in vals)
 
 
+def _eq(a, b):
+    """``a == b``, as a sympy ``Eq`` only when either side is symbolic."""
+    return sympy.Eq(a, b) if _is_sym(a, b) else a == b
+
+
+def _ge(a, b):
+    """``a >= b``, as a sympy ``Ge`` only when either side is symbolic."""
+    return sympy.Ge(a, b) if _is_sym(a, b) else a >= b
+
+
+def _piecewise_fold(expr):
+    """``sympy.piecewise_fold(expr)`` when ``expr`` is symbolic; a number is
+    returned unchanged."""
+    return sympy.piecewise_fold(expr) if _is_sym(expr) else expr
+
+
 def _select(flag, if_true, if_false):
     """``if_true if flag else if_false`` for a flag that may be a condition over
     the solver's symbols -- ``OpFeatures.tiles_output_dim`` under a candidate
@@ -1100,7 +1119,8 @@ def coarse_underfill_eff(
     p = params or CostParams()
     if _is_sym(cols):
         return 1.0  # a dynamic-shape width, not a solver variable: no derate
-    if rpc == 0.0 or cols <= 0:
+    # rpc == 0 is the exact "untiled" sentinel, never a computed value.
+    if rpc == 0.0 or cols <= 0:  # NOSONAR
         return 1.0
     raw = (rpc / p.coarse_underfill_rfull) ** p.coarse_underfill_exp * (
         cols / p.coarse_underfill_col_ref
@@ -1146,7 +1166,8 @@ def coarse_underfill_eff_matmul(rpc: float, params: CostParams | None = None) ->
     one scores worse there. ``rpc<=0`` (untiled/unknown) -> 1.0.
     """
     p = params or CostParams()
-    if rpc == 0.0:
+    # rpc == 0 is the exact "untiled" sentinel, never a computed value.
+    if rpc == 0.0:  # NOSONAR
         return 1.0
     h0, ceil_ = p.coarse_underfill_h0_matmul, p.coarse_underfill_cap_matmul
     r_full, exp = p.coarse_underfill_rfull_matmul, p.coarse_underfill_exp_matmul
@@ -1368,6 +1389,33 @@ def _fused_hbm_bytes(ops: list) -> tuple:
                 w += b
     r += sum(ext_in.values())
     return r, w
+
+
+def _fused_hbm_bytes_per_op(ops: list) -> list[tuple]:
+    """``_fused_hbm_bytes`` decomposed per op: ``sum(per_op) == _fused_hbm_bytes(ops)``.
+
+    Same de-dup rule, not a second one: a distinct external input is still charged
+    once, placed on the op whose read the ``max`` there keeps (ties to the first).
+    Kept separate because the solver calls that one per candidate; edit both together
+    -- ``test_per_op_hbm_bytes_sum_to_the_fused_totals`` fails if they drift.
+    """
+    r = [0] * len(ops)
+    w = [0] * len(ops)
+    ext_in: dict = {}  # external input name -> (its one-load bytes, owning op index)
+    for i, o in enumerate(ops):
+        for a in o.args:
+            b = a.hbm_elems() * o.dtype_bytes
+            if a.role == "input" and a.is_graph_boundary:
+                prev = ext_in.get(a.name)
+                if prev is None or b > prev[0]:
+                    ext_in[a.name] = (b, i)
+            elif a.role == "input":
+                r[i] += b
+            else:
+                w[i] += b
+    for b, i in ext_in.values():
+        r[i] += b
+    return list(zip(r, w))
 
 
 def _clone_in_bytes(ops: list):
@@ -1938,8 +1986,8 @@ def transport_bw(o, p, kind):
 def _reduction_rows(o):
     """ROWS of a reduction's input (governs its read rate), from the largest HBM input."""
     # An UNDECIDED `is_lx` counts as HBM. `a.mem` would reject it, and this is reached
-    # unconditionally on the standalone-reduction branch -- exactly where the
-    # co-optimizing path lands, since `_eff_bw` returns None for symbolic args. Picking
+    # unconditionally on the standalone-reduction branch, which the co-optimizing path
+    # reaches with residency undecided (no effective-BW override applies). Picking
     # a row count cannot be scaled by `(1 - is_lx)` the way `_loop_reread_bytes`' bytes
     # can, and HBM is the baseline the rest of the model prices against, so this keeps
     # the governing rows non-zero rather than reporting no input at all.
@@ -2314,13 +2362,12 @@ def _dma_request_law_available(
         or p.transport_dma_max_burst_words <= 0
         or dtype_bytes != 2
         or run_bytes is None
+        or run_bytes == 0
         or tile_elems is None
         or tile_elems <= 0
-        or sympy.sympify(run_bytes).is_positive is False
     ):
         return False
-    cores = sympy.sympify(cores)
-    if not cores.free_symbols:
+    if not _is_sym(cores):
         key = _transport_rate_cores(rates, cores, compute_read)
         if key is None or rates[key] <= 0:
             return False
@@ -2379,13 +2426,15 @@ def _dma_request_excess_ns(
     # requests/byte intermediate would round sub-unit densities to zero in
     # CP-SAT, silently erasing the split preference. No decision-dependent
     # denominator remains: each run branch becomes payload*split/extent.
-    raw_requests = sympy.piecewise_fold(payload / sympy.sympify(run_bytes))
+    raw_requests = _piecewise_fold(payload / run_bytes)
     min_requests = math.ceil(
         payload / (p.transport_dma_word_bytes * p.transport_dma_max_burst_words)
     )
     max_requests = math.ceil(payload / p.transport_dma_word_bytes)
 
     def at_most(requests, limit):
+        if not _is_sym(requests):
+            return requests <= limit
         # Each affine run branch is a static coefficient times one split.
         # Tighten the comparison to an integer split bound before CP-SAT.
         coefficient, split = requests.as_coeff_Mul()
@@ -2412,16 +2461,14 @@ def _dma_request_excess_ns(
                 value = floor
             else:
                 threshold = math.floor((floor + byte_time) / ns)
-                value = sympy.Piecewise(
+                value = piecewise(
                     (floor, at_most(requests, threshold)),
                     (requests * ns - byte_time, at_most(requests, max_requests)),
                     (cap, True),
                 )
-            at_count = (
-                sympy.Ge(cores, count) if compute_read else sympy.Eq(cores, count)
-            )
+            at_count = _ge(cores, count) if compute_read else _eq(cores, count)
             branches.append((value, at_count))
-        return sympy.Piecewise(*branches, (0, True))
+        return piecewise(*branches, (0, True))
 
     # Price each physical run branch separately. This avoids a reciprocal
     # of a decision, conditional comparisons of conditional expressions, and
@@ -2618,7 +2665,7 @@ def _read_burst_excess_ns(ops: list, p: "CostParams"):
                 payload = sympy.sympify(payload).xreplace({arg.is_lx: 0})
             if payload <= 0:
                 continue
-            requests = sympy.piecewise_fold(payload / sympy.sympify(run))
+            requests = _piecewise_fold(payload / run)
             min_requests = math.ceil(
                 payload / (p.transport_dma_word_bytes * p.transport_dma_max_burst_words)
             )
@@ -2650,8 +2697,8 @@ def _read_burst_excess_ns(ops: list, p: "CostParams"):
                             (value * ns - byte_time, at_most(value, max_requests)),
                             (cap, True),
                         )
-                    branches.append((priced, sympy.Eq(op.cores, cores)))
-                return sympy.Piecewise(*branches, (0, True))
+                    branches.append((priced, _eq(op.cores, cores)))
+                return piecewise(*branches, (0, True))
 
             if isinstance(requests, sympy.Piecewise):
                 excess = sympy.Piecewise(
@@ -2663,11 +2710,100 @@ def _read_burst_excess_ns(ops: list, p: "CostParams"):
                 # The solver can choose an unreplicated read. Charge its bursts
                 # just as the concrete model does; only replicated per-core
                 # loads are already covered by _replicated_operand_reads.
-                excess = sympy.Piecewise((excess, sympy.Eq(replication, 1)), (0, True))
+                excess = piecewise((excess, _eq(replication, 1)), (0, True))
             is_lx = int(arg.is_lx) if isinstance(arg.is_lx, bool) else arg.is_lx
             lf = getattr(arg, "loop_factor", 1) or 1
             total += (1 - is_lx) * lf * excess
     return total
+
+
+def _eff_bw(o, p: CostParams):
+    """``o``'s per-op effective-BW override, or None for the default turnaround
+    model. Every arg's ``is_lx`` must be decided (see :func:`_eff_bw_cases`)."""
+    pat = getattr(o, "hbm_pattern", "")
+    if pat == "stick_scatter":  # cat0: strided stick-plane gather (tagged)
+        return transport_bw(o, p, "cat0")
+    if pat == "restickify":  # transpose
+        return p.bw_restickify_gbps
+    if pat == "reduce_outer":  # sumcol
+        return p.bw_reduce_outer_gbps
+    if _is_broadcast_op(o):
+        return broadcast_bw(o, p)
+    kind = _transport_kind(
+        o
+    )  # cat1 / transpose_outer -- untagged, detected structurally
+    if kind:
+        return transport_bw(o, p, kind)
+    return None
+
+
+# Past this many undecided residencies on one op, :func:`_eff_bw_cases` gives up on
+# enumerating them and leaves the op on the default model.
+_EFF_BW_MAX_UNDECIDED = 8
+
+
+def _eff_bw_cases(o, p: CostParams) -> list[tuple]:
+    """:func:`_eff_bw` as ``(bw or None, condition)`` cases over ``o``'s undecided
+    residencies, the conditions disjoint and covering every 0/1 assignment.
+
+    The override reads residency only to ask which args are in HBM (``a.mem``), so it
+    is evaluated at each assignment of the undecided ``is_lx`` values, and the
+    assignments that agree are merged into one minimized condition. A decided op, or
+    a tagged pattern whose rate ignores residency, is one case with condition True.
+    """
+    pat = getattr(o, "hbm_pattern", "")
+    if pat == "restickify" or pat == "reduce_outer":
+        return [(_eff_bw(o, p), sympy.true)]
+    undecided = list(dict.fromkeys(a.is_lx for a in o.args if _is_sym(a.is_lx)))
+    if not undecided:
+        decided = [
+            dataclasses.replace(a, is_lx=bool(a.is_lx))
+            if isinstance(a.is_lx, sympy.Basic)
+            else a
+            for a in o.args
+        ]
+        return [(_eff_bw(dataclasses.replace(o, args=decided), p), sympy.true)]
+    if len(undecided) > _EFF_BW_MAX_UNDECIDED:
+        return [(None, sympy.true)]
+    groups: dict = {}
+    for bits in itertools.product((0, 1), repeat=len(undecided)):
+        value = dict(zip(undecided, bits))
+        args = [
+            dataclasses.replace(
+                a,
+                is_lx=bool(value[a.is_lx]) if _is_sym(a.is_lx) else bool(a.is_lx),
+            )
+            for a in o.args
+        ]
+        groups.setdefault(_eff_bw(dataclasses.replace(o, args=args), p), []).append(
+            list(bits)
+        )
+    if len(groups) == 1:
+        return [(next(iter(groups)), sympy.true)]
+    # Minimize each group's assignments over sympy placeholders (SOPform is
+    # sympy's), then spell the result in the active algebra: a placeholder is
+    # its residency at 1, its negation the residency at 0.
+    flags = [sympy.Dummy(f"lx{i}") for i in range(len(undecided))]
+    residency = dict(zip(flags, undecided))
+
+    def spelled(cond):
+        if isinstance(cond, sympy.And):
+            return sympy.And(*(spelled(c) for c in cond.args))
+        if isinstance(cond, sympy.Or):
+            return sympy.Or(*(spelled(c) for c in cond.args))
+        if isinstance(cond, sympy.Not):
+            return sympy.Eq(residency[cond.args[0]], 0)
+        return sympy.Eq(residency[cond], 1)
+
+    return [(bw, spelled(SOPform(flags, minterms))) for bw, minterms in groups.items()]
+
+
+def _cases_piecewise(cases: list[tuple]):
+    """The value of disjoint, covering ``(value, condition)`` cases: the value itself
+    for one case, else a Piecewise whose last arm is the default."""
+    if len(cases) == 1:
+        return cases[0][0]
+    return sympy.Piecewise(*cases[:-1], (cases[-1][0], True))
 
 
 def predict_ops(ops: list, params: CostParams | None = None) -> float:
@@ -2697,48 +2833,35 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
     rep_bytes, rep_ns = _replicated_operand_reads(ops, p)
     r = r - rep_bytes
     # HBM. Pointwise/reduction/transport keep the single-BW turnaround model.
-    _pat_bw = {
-        "restickify": p.bw_restickify_gbps,
-        "reduce_outer": p.bw_reduce_outer_gbps,
-    }
-
-    def _eff_bw(o):  # per-op effective-BW override, or None -> default turnaround
-        if any(isinstance(a.is_lx, sympy.Basic) for a in o.args):
-            # TODO: make symbolic
-            return None
-        pat = getattr(o, "hbm_pattern", "")
-        if pat == "stick_scatter":  # cat0: strided stick-plane gather (tagged)
-            return transport_bw(o, p, "cat0")
-        if pat in _pat_bw:  # restickify (transpose), reduce_outer (sumcol)
-            return _pat_bw[pat]
-        if _is_broadcast_op(o):
-            return broadcast_bw(o, p)
-        kind = _transport_kind(
-            o
-        )  # cat1 / transpose_outer -- untagged, detected structurally
-        if kind:
-            return transport_bw(o, p, kind)
-        return None
-
-    # Only the fused-reduction branch below raises this; every other path leaves it at 0
-    # so the `max()` at `mem_t` is a no-op for them.
-    if any(_eff_bw(o) is not None for o in ops):
+    # Each op's effective-BW override as (bw or None, condition) cases; one case
+    # with condition True unless the override depends on an undecided residency.
+    bw_cases = [_eff_bw_cases(o, p) for o in ops]
+    override = [cond for cases in bw_cases for bw, cond in cases if bw]
+    per_op_mem = None
+    if override:
         # Per-op effective BW (access-pattern transports OR a broadcast operand); these
         # fold turnaround into the rate. Ops without an override keep the default
         # single-BW + turnaround.
-        mem = 0.0
-        for o in ops:
+        per_op_mem = 0.0
+        for o, cases in zip(ops, bw_cases):
             ro, wo = o.read_bytes(), o.write_bytes()
             ro = (
                 ro
                 - sum(a.replicated_hbm_elems() for a in o.args if a.role == "input")
                 * o.dtype_bytes
             )
-            bw = _eff_bw(o)
-            if bw:
-                mem += (ro + wo) / bw
-            else:
-                mem += _peak_mem_ns(ro, wo, p)
+            priced = [
+                ((ro + wo) / bw if bw else _peak_mem_ns(ro, wo, p), cond)
+                for bw, cond in cases
+            ]
+            per_op_mem += _cases_piecewise(priced)
+    # The override, when it applies, replaces the whole bundle-level model below,
+    # so a residency-dependent override selects between the two.
+    override_always = any(cond == sympy.true for cond in override)
+    # Only the fused-reduction branch below raises this; every other path leaves it at 0
+    # so the `max()` at `mem_t` is a no-op for them.
+    if override_always:
+        mem = per_op_mem
     elif (
         len(ops) == 1
         and ops[0].is_reduction
@@ -2789,6 +2912,8 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
         mem = _peak_mem_ns(r, w, p)
     else:
         mem = _peak_mem_ns(r, w, p)
+    if override and not override_always:
+        mem = sympy.Piecewise((per_op_mem, sympy.Or(*override)), (mem, True))
     # Replace the stores' peak-rate charge with the writing cores' limited rate.
     mem = mem + _store_core_excess_ns(ops, p)
     # Sharing slows delivery of these same reads; it does not add HBM bytes.

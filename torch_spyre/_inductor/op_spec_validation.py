@@ -106,7 +106,7 @@ REDUCTION_OPS = (
 
 DTYPE_OPS = DtypeOpTable.op_names()
 
-SPECIAL_OPS = frozenset({constants.RESTICKIFY_OP})
+SPECIAL_OPS = frozenset({constants.RESTICKIFY_OP, constants.SHUFFLE_OP})
 
 BINARY_OPS = frozenset(
     {
@@ -204,9 +204,9 @@ def validate_op_specs(
         elif isinstance(item, OpSpec):
             _validate_op_spec(item, stage, loop_depth)
         elif isinstance(item, UnimplementedOp):
-            pass
+            pass  # placeholder op: nothing to validate
         elif _is_unimplemented_op(item):
-            pass
+            pass  # placeholder op: nothing to validate
         else:
             raise OpSpecValidationError(
                 item,

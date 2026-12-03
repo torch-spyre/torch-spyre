@@ -52,6 +52,8 @@ from .constants import (
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
     SEGMENT_OFFSETS,
     TWO_INPUT_REDUCTION_OPS,
+    SHUFFLE_OP,
+    STAGGERED_EAS,
 )
 from . import config as _spyre_config
 from .core_mapping import (
@@ -75,18 +77,19 @@ from .scratchpad.lx_relayout import (
 from .pass_utils import (
     concretize_expr,
     declared_dims_in,
+    finite_upper_or_none,
     op_read_writes,
     max_trip_count,
     require_declared_count,
     symbolic_count_bounds,
     with_shape_env_replacements,
-    finite_upper_or_none,
     iteration_space,
     iteration_space_with_splits,
     indirect_access_subs_from_kernel,
     indirect_index_range,
     input_layout_for_operation,
     is_restickify_coords,
+    restickify_sweep_dim,
     alignment_coordinates,
     loop_var_ranges_from_dim_hints,
     per_trip_index,
@@ -117,6 +120,8 @@ from torch_spyre._inductor.provenance import build_debug_handle
 import logging
 
 logger = get_inductor_logger("spyre_kernel")
+
+_ALL_EAS = frozenset({ElementArrangement.STANDARD, *STAGGERED_EAS})
 
 
 class RValue(ABC):
@@ -168,10 +173,6 @@ def _serialize_value(v):
 
     This is needed because ``op_info`` dicts may contain symbolic scalars
     (e.g. ``1.0 / s97``) that came from Inductor's symbolic analysis.
-
-    TODO(issue#220): once SDSC generation produces symbolic JSON
-    (``symbolDefinitions_``), this function should emit symbolic references
-    rather than concretizing.
     """
     if isinstance(v, sympy.Integer):
         return repr(int(v))
@@ -281,6 +282,10 @@ class SpyreOpFuncs:
     @staticmethod
     def keep_by_index(x, indices):
         return ReductionOp("keepbyindex", [x, indices])
+
+    @staticmethod
+    def mask_by_index(x, indices):
+        return ReductionOp("maskbyindex", [x, indices])
 
     @staticmethod
     def layernormnorm(*args):
@@ -601,6 +606,47 @@ def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
     return placement.shard_device_bytes
 
 
+# TODO(#6175): share one symbol finder with sharded_hbm._shard_symbol
+# (and fold _reduced_input_dims in) when the matmul work shapes it.
+def _non_unified_shard_dim(
+    name: str,
+    layout: FixedTiledLayout,
+    it_space: dict[sympy.Symbol, sympy.Expr],
+    index: sympy.Expr,
+) -> sympy.Symbol | None:
+    """The shard-dim symbol of ``name``'s sharding in ``it_space``'s namespace.
+
+    The sharded planner pins the op's work split on the shard dim's iteration
+    symbol, but it traces read/writes before scheduling, and Inductor mints
+    fresh index symbols on every trace -- the planner's symbol and the
+    scheduler-node iteration space's symbol for the same dim can differ in
+    name (measured: planner ``d0`` vs iteration space ``c0``). So the symbol
+    is re-derived here, against the same iteration space the SDSC is emitted
+    from, by the shard dim's coefficient and extent in this tensor's access
+    index -- the same identification ``sharded_hbm._shard_symbol`` uses when
+    pinning the split. ``None`` when the tensor is not sharded storage.
+    """
+    placement = placement_of(name)
+    if placement is None:
+        return None
+    size = [int(s) for s in layout.size]
+    s = placement.shard_dim
+    if not 0 <= s < len(size):
+        raise Unsupported(f"{name}: shard dim {s} out of range for shape {size}")
+    stride = sympy.Integer(math.prod(size[s + 1 :]))
+    matches = [
+        sym
+        for sym, extent in it_space.items()
+        if index.coeff(sym) == stride and int(extent) == size[s]
+    ]
+    if len(matches) != 1:
+        raise Unsupported(
+            f"{name}: cannot identify the shard dim {s} in the iteration space "
+            f"by its stride {stride} and extent {size[s]} (candidates: {matches})"
+        )
+    return matches[0]
+
+
 def _matching_read_deps(
     read_deps: "list[MemoryDep]", name: str, mutation_real_name: "dict[str, str]"
 ) -> "list[tuple[int, MemoryDep]]":
@@ -623,6 +669,10 @@ def _matching_read_deps(
         for i, dep in enumerate(read_deps)
         if mutation_real_name.get(dep.name, dep.name) == name
     ]
+
+
+def _is_shuffle(in_ea, out_ea) -> bool:
+    return in_ea != out_ea and {in_ea, out_ea} <= _ALL_EAS
 
 
 class SpyreKernel(Kernel[CSEVariable]):
@@ -737,7 +787,7 @@ class SpyreKernel(Kernel[CSEVariable]):
         mapped: "int | None" = None
         if hasattr(ir_node, "data") and hasattr(ir_node.data, "ranges"):
             for host_idx, r in enumerate(ir_node.data.ranges):
-                if int(r) != 1:
+                if r != 1:
                     if host_idx == dim:
                         mapped = it_idx
                     it_idx += 1
@@ -755,7 +805,7 @@ class SpyreKernel(Kernel[CSEVariable]):
             if reduction_ranges is not None and reduction_pos >= 0:
                 red_it_idx = 0
                 for host_idx, r in enumerate(reduction_ranges):
-                    if int(r) != 1:
+                    if r != 1:
                         if host_idx == reduction_pos:
                             mapped = n_output_dims + red_it_idx
                             break
@@ -982,6 +1032,9 @@ class SpyreKernel(Kernel[CSEVariable]):
             kernel_local=kernel_local,
             replicated_scalar=replicated_scalar,
             non_unified_shard_bytes=_non_unified_shard_bytes(name, tensor.layout),
+            non_unified_shard_dim=_non_unified_shard_dim(
+                name, tensor.layout, it_space, tensor.index
+            ),
             stride_map=list(tensor.layout.device_layout.stride_map),
         )
         if (
@@ -1097,7 +1150,7 @@ class SpyreKernel(Kernel[CSEVariable]):
                 continue
             # Check if operation supports the argument's dtype
             if not (
-                op == IDENTITY_OP
+                op in (IDENTITY_OP, SHUFFLE_OP)
                 or (
                     op == RESTICKIFY_OP
                     and arg.device_dtype in RESTICKIFY_SUPPORTED_DEVICE_DTYPES
@@ -1207,8 +1260,7 @@ class SpyreKernel(Kernel[CSEVariable]):
                 continue
             # A size with a finite maximum (mark_dynamic(max=...) or torch._check)
             # but no declaration has no for_each_tile loop to carry it, and the
-            # SDSC can only be built at one concrete size. Refuse here rather
-            # than emit an SDSC dimension symbol that async_compile rejects.
+            # SDSC can only be built at one concrete size, so it is refused here.
             raise Unsupported(
                 f"{op} ({ir_node.get_operation_name()}): its iteration space "
                 f"has size {size_expr}, which has a finite maximum "
@@ -1476,8 +1528,12 @@ class SpyreKernel(Kernel[CSEVariable]):
 
             in_coords = args[-2].device_coordinates
             out_coords = args[-1].device_coordinates
+            in_ea = args[-2].element_arrangement
+            out_ea = args[-1].element_arrangement
             if is_restickify_coords(in_coords, out_coords):
                 op = RESTICKIFY_OP
+            elif _is_shuffle(in_ea, out_ea) and not indirect_syms_used:
+                op = SHUFFLE_OP
             else:
                 op = IDENTITY_OP
             op_spec = self.create_op_spec(
@@ -1571,12 +1627,16 @@ class SpyreKernel(Kernel[CSEVariable]):
             ]
             self.op_specs.append(self.create_op_spec(value.op, True, args, op_info))
 
-    def wrap_op_specs_in_loop(self, count: sympy.Expr) -> None:
+    def wrap_op_specs_in_loop(
+        self, count: sympy.Expr, source: Any = None, enclosing: tuple = ()
+    ) -> None:
         """Replace the current op_specs list with a single LoopSpec of the given count."""
-        self.op_specs = [self.counted_loop(count, self.op_specs)]
+        self.op_specs = [self.counted_loop(count, self.op_specs, source, enclosing)]
 
     @staticmethod
-    def counted_loop(count: sympy.Expr, body: list) -> LoopSpec:
+    def counted_loop(
+        count: sympy.Expr, body: list, source: Any = None, enclosing: tuple = ()
+    ) -> LoopSpec:
         """The one place a LoopSpec is built from a trip count.
 
         The outermost loop (wrap_op_specs_in_loop) and every nested level (the
@@ -1589,14 +1649,25 @@ class SpyreKernel(Kernel[CSEVariable]):
         bounds, its sources and the bundle as the one surviving symbol. A count
         over a dimension nobody declared is refused here, the one place every
         level passes (see ``require_declared_count``).
+
+        ``source`` is the ``LoopNode``'s ``count_source`` when the trip count is
+        read on the device, and ``enclosing`` the induction variables of the
+        loops around this one in the kernel, outermost first. The count buffer
+        has no pool offset yet (pooling runs after this), so the source is kept
+        on the LoopSpec and ``scheduler.resolve_count_sources`` turns it into the
+        ``CountSource`` once pooling has run.
         """
         count = with_shape_env_replacements(count)
         require_declared_count(count)
-        return LoopSpec(
+        loop = LoopSpec(
             count=count,
             body=body,
             count_symbol_bounds=symbolic_count_bounds(count),
+            pending_count_source=(
+                None if source is None else (source, tuple(enclosing))
+            ),
         )
+        return loop
 
     def check_op_specs(self) -> None:
         """Validate and log the finished operation sequence after loop wrapping."""
@@ -1938,6 +2009,13 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
         if isinstance(op_spec, LoopSpec):
             if logger.isEnabledFor(logging.DEBUG):
                 logger.debug(f"op_spec: LoopSpec(count={op_spec.count})")
+            if op_spec.pending_count_source is not None:
+                # Written out as is, the loop would run its maximum every time.
+                raise RuntimeError(
+                    f"LoopSpec(count={op_spec.count}) reached codegen with an "
+                    "unresolved device-read count; resolve_count_sources must "
+                    "run after pooling"
+                )
             buf.writeline("LoopSpec(")
             with buf.indent():
                 buf.writeline(f"count={sympy_str(op_spec.count)},")
@@ -1952,6 +2030,11 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                     buf.writeline(
                         "count_symbol_sources="
                         f"{_serialize_value(op_spec.count_symbol_sources)},"
+                    )
+                if op_spec.count_from_buffer is not None:
+                    buf.writeline(
+                        "count_from_buffer="
+                        f"{_serialize_value(op_spec.count_from_buffer)},"
                     )
                 buf.writeline("body=[")
                 with buf.indent():
@@ -2009,9 +2092,6 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                         for dim, slot in op_spec.core_id_to_work_slice.items()
                     )
                     buf.writeline(f"core_id_to_work_slice={{{core_map}}},")
-                buf.writeline(
-                    f"symbolic_dim_bounds={_serialize_value(op_spec.symbolic_dim_bounds)},"
-                )
                 if op_spec.node_output_ranges is not None:
                     # Must survive the OpSpec -> generated-source -> exec
                     # round-trip: pool/conv codegen reads it to align dim labels
@@ -2057,10 +2137,15 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                                 buf.writeline("kernel_local=True,")
                             if arg.replicated_scalar:
                                 buf.writeline("replicated_scalar=True,")
-                            if arg.non_unified:
+                            if arg.non_unified_shard_bytes:
                                 buf.writeline(
                                     "non_unified_shard_bytes="
                                     f"{arg.non_unified_shard_bytes},"
+                                )
+                            if arg.non_unified_shard_dim is not None:
+                                buf.writeline(
+                                    "non_unified_shard_dim="
+                                    f"{sympy_str(arg.non_unified_shard_dim)},"
                                 )
                             if arg.device_tile_advance_expr is not None:
                                 buf.writeline(
@@ -2116,11 +2201,12 @@ def _restickify_restore_elided_dim(op_spec) -> None:
 
     - ELIDED operand: its stick is rebuilt as
       ``[floor(new_sym/64)] + real_dims + [Mod(new_sym, 64)]``.
-    - INTACT operand: ``new_sym`` binds to the outermost size-64 gap dim the
-      padding pass (``_pad_elided_dim``) prepended to cover the 64-plane sweep
-      (see the reuse site below).  ``new_sym`` has iteration RANGE 1, so it only
-      ever takes the value 0: SDSC codegen's back-gap mechanism absorbs the
-      size-64-vs-range-1 gap and it contributes no real stride to either operand.
+    - INTACT operand: ``new_sym`` binds to the outermost size-64 gap dim that
+      covers the 64-plane sweep (``restickify_sweep_dim``), the one the padding
+      pass (``_pad_elided_dim``) prepends.  ``new_sym`` has iteration RANGE 1, so
+      it only ever takes the value 0: SDSC codegen's back-gap mechanism absorbs
+      the size-64-vs-range-1 gap and it contributes no real stride to either
+      operand.
     """
     assert len(op_spec.args) == 2, f"restickify op_spec has {len(op_spec.args)} args"
     in_arg, out_arg = op_spec.args[0], op_spec.args[1]
@@ -2157,18 +2243,21 @@ def _restickify_restore_elided_dim(op_spec) -> None:
         )
         new_elided_size = [1] + real_sizes + [stick_size]
 
-        # Bind new_sym to the size-64 dim _pad_elided_dim prepended, so the
-        # descriptor's total size matches the grown allocation. The grow always
-        # targets the intact operand, so that dim is present here: outermost
-        # size-64 with coordinate 0 (asserted before we overwrite it).
+        # Bind new_sym to the size-64 gap dim, so the descriptor's total size
+        # matches the grown allocation. The grow always targets the intact
+        # operand, so that dim is present here (asserted before we overwrite it).
+        # Work division found it by the same rule to count its sweep in the span.
         intact_coords = list(intact_arg.device_coordinates)
         intact_size = list(intact_arg.device_size)
-        assert intact_size[0] == stick_size and intact_coords[0] == 0, (
-            f"restickify restore: expected padding-prepended size-{stick_size} "
-            f"gap dim on the intact operand, got size={intact_size[0]} "
-            f"coord={intact_coords[0]}"
+        gap = restickify_sweep_dim(
+            intact_size, intact_arg.stride_map, intact_coords, stick_size
         )
-        intact_coords[0] = new_sym
+        assert gap is not None, (
+            f"restickify restore: expected padding-prepended size-{stick_size} "
+            f"gap dim on the intact operand, got size={intact_size} "
+            f"coords={intact_coords}"
+        )
+        intact_coords[gap] = new_sym
 
         # Range 1, not 64: new_sym only ever takes value 0, so it contributes
         # no real stride and the size-64 device slot is just back-gap padding.
