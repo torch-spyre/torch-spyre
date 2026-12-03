@@ -68,7 +68,7 @@ torch.fx.node.has_side_effect(torch.ops.spyre.active_count_marker.default)
 def softplus(
     input: torch.Tensor, beta: float = 1.0, threshold: float = 20.0
 ) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @softplus.register_fake
@@ -170,7 +170,7 @@ def _(
 
 @torch.library.custom_op("spyre::topkvalue", mutates_args=(), device_types="spyre")
 def topkvalue(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @topkvalue.register_fake
@@ -183,7 +183,7 @@ def _(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
 
 @torch.library.custom_op("spyre::topkindex", mutates_args=(), device_types="spyre")
 def topkindex(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @topkindex.register_fake
@@ -252,7 +252,7 @@ def keep_by_index(
     dim: int,
     fill_value: torch.types.Number,
 ) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @keep_by_index.register_fake
@@ -304,7 +304,7 @@ def mask_by_index(
     dim: int,
     fill_value: torch.types.Number,
 ) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @mask_by_index.register_fake
@@ -354,7 +354,7 @@ def gelu(
     input: torch.Tensor,
     approximate: str = "none",
 ) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @gelu.register_fake
@@ -380,7 +380,7 @@ def clamp(
     min: Optional[torch.types.Number] = None,
     max: Optional[torch.types.Number] = None,
 ) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @clamp.register_fake
@@ -416,7 +416,7 @@ def _(
 
 @torch.library.custom_op("spyre::logical_not", mutates_args=(), device_types="spyre")
 def logical_not(input: torch.Tensor) -> torch.Tensor:
-    pass
+    pass  # Unused: aten.logical_not is decomposed instead (decompositions.py).
 
 
 @logical_not.register_fake
@@ -474,7 +474,7 @@ def _(
     src_off: int,
     dst_off: int,
 ) -> None:
-    pass
+    pass  # dst is mutated in place; the op returns nothing.
 
 
 @torch.library.custom_op("spyre::to_dtype_d2d", mutates_args=(), device_types="spyre")
@@ -1304,7 +1304,7 @@ def _(
 
 @torch.library.custom_op("spyre::qfp8wt", mutates_args=(), device_types="spyre")
 def qfp8wt(input: torch.Tensor) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @qfp8wt.register_fake

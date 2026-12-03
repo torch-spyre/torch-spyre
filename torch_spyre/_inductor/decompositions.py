@@ -3828,7 +3828,8 @@ def conv2d_via_bmm_decomp(
                 f"dilation, got stride={stride}, padding={padding}, "
                 f"dilation={dilation}"
             )
-        input = input.unsqueeze(2)
+        # `input` is the aten.conv2d schema's parameter name, so it is kept.
+        input = input.unsqueeze(2)  # NOSONAR
         weight = weight.unsqueeze(2)
         stride = [1, stride[0]]
         padding = [0, padding[0]]
