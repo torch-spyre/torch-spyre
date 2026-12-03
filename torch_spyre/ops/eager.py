@@ -323,9 +323,9 @@ _VIEW_REBUILDER_CACHE_SIZE = 256
 _view_rebuilders: collections.OrderedDict = collections.OrderedDict()
 
 
-def _rebuild_view_on_device(x):
+def _rebuild_view_on_device(x, dtype=None):
     """Copy the Spyre view ``x`` into a fresh tensor with the canonical layout,
-    without leaving the device.
+    without leaving the device; with ``dtype``, the copy is converted to it.
 
     ``x.clone()``, ``copy_`` and ``contiguous()`` read the view through its base's
     layout, which is the read that fails, so they cannot be used.  Compiling
@@ -338,28 +338,41 @@ def _rebuild_view_on_device(x):
     integer view is multiplied by ``-1`` twice, which is exact in two's
     complement and, unlike ``* 1``, is not folded away.
 
+    With ``dtype`` the copy is one conversion, ``base.as_strided(...).to(dtype)``,
+    instead: a single read of the view, like ``neg``. A cast of a bool view uses
+    it (``_materialize_cast_input``), because ``logical_not`` decomposes to
+    ``eq(t, ne(t, t))``, which reads the view three times and combines it with an
+    intermediate, and that is wrong for some views whose reshape cuts the stick dim
+    (``(2, 320)`` viewed as ``(2, 8, 40)``).
+
     One compiled function per geometry, each with its own code object so dynamo
     gives it its own cache line (see ``_op_frame``).
     """
     base = x._base
     size, stride, offset = tuple(x.shape), tuple(x.stride()), x.storage_offset()
-    key = (tuple(base.shape), base.dtype, size, stride, offset)
+    key = (tuple(base.shape), base.dtype, size, stride, offset, dtype)
     rebuild = _view_rebuilders.get(key)
     if rebuild is not None:
         _view_rebuilders.move_to_end(key)
     else:
-        if x.dtype == torch.bool:
-            twice = torch.logical_not
-        elif not x.dtype.is_floating_point:
+        if dtype is not None:
 
-            def twice(t):
-                return t * -1
+            def view_copy(b):
+                return b.as_strided(size, stride, offset).to(dtype)
 
         else:
-            twice = torch.neg
+            if x.dtype == torch.bool:
+                twice = torch.logical_not
+            elif not x.dtype.is_floating_point:
 
-        def view_copy(b):
-            return twice(twice(b.as_strided(size, stride, offset)))
+                def twice(t):
+                    return t * -1
+
+            else:
+                twice = torch.neg
+
+            def view_copy(b):
+                return twice(twice(b.as_strided(size, stride, offset)))
 
         # Not a no-op: ``replace`` mints a distinct code object, so each geometry
         # gets its own dynamo cache line and recompile budget instead of sharing
@@ -476,6 +489,12 @@ def _materialize_cast_input(x, dtype):
     canonical layout, where the stick is the last dim; when that is no wider, it
     would not help, and the copy is left alone.
     TODO(#6685): drop the restickify when such a stick pair can be read back.
+
+    A bool view at offset 0 is rebuilt as float16 on the device, with one
+    conversion (``_rebuild_view_on_device(x, dtype=torch.float16)``): the device
+    holds a bool as float16 0 / 1, so the copy is exact, and the cast then takes
+    the float16 path. Its ``logical_not`` rebuild is wrong for some such views.
+    Inside a compiled graph's fallback the host copy is used instead, as before.
     """
     if not (
         isinstance(x, torch.Tensor)
@@ -485,7 +504,11 @@ def _materialize_cast_input(x, dtype):
         and not _layout_serves_own_view(x)
     ):
         return x
-    out = _materialize_unservable_view(_materialize_offset_view(x))
+    out = _materialize_offset_view(x)
+    if out is x and x.dtype == torch.bool and not _in_compiled_fallback():
+        out = _rebuild_view_on_device(x, dtype=torch.float16)
+    else:
+        out = _materialize_unservable_view(out)
     return _restickify_for_narrower_stick(out, dtype)
 
 

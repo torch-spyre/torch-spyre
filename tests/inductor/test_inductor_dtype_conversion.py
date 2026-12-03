@@ -206,6 +206,28 @@ class TestExplicitConversion(unittest.TestCase):
                 torch.rand(64) > 0.5,
                 lambda t: t.reshape(8, 8).float(),
             ),
+            # A bool view is rebuilt as float16 with one conversion; its
+            # logical_not rebuild reads these two views wrong.
+            "bool (2,320) to (2,8,40) .half()": (
+                torch.rand(2, 320) > 0.5,
+                lambda t: t.reshape(2, 8, 40).half(),
+            ),
+            "bool (2,320) to (2,8,40) .float()": (
+                torch.rand(2, 320) > 0.5,
+                lambda t: t.reshape(2, 8, 40).float(),
+            ),
+            "bool (2,3,4,50) to (2,3,200) .half()": (
+                torch.rand(2, 3, 4, 50) > 0.5,
+                lambda t: t.reshape(2, 3, 200).half(),
+            ),
+            "bool (2,3,4,50) to (2,3,200) .float()": (
+                torch.rand(2, 3, 4, 50) > 0.5,
+                lambda t: t.reshape(2, 3, 200).float(),
+            ),
+            "bool (1,64,25600) to (1,64,160,160) .float()": (
+                torch.rand(1, 64, 25600) > 0.5,
+                lambda t: t.reshape(1, 64, 160, 160).float(),
+            ),
             "bf16 (1,64,25600) to (1,64,160,160)": (
                 torch.randn(1, 64, 25600, dtype=bf16),
                 lambda t: t.reshape(1, 64, 160, 160).float(),
@@ -263,6 +285,11 @@ class TestExplicitConversion(unittest.TestCase):
                 lambda t: t[:, 64:].float(),
                 0,
             ),
+            "bool view, rebuilt as float16": (
+                torch.rand(2, 320) > 0.5,
+                lambda t: t.reshape(2, 8, 40).float(),
+                1,
+            ),
             "plain tensor": (torch.randn(2, 320, dtype=f16), lambda t: t.float(), 0),
         }
         rebuild = eager._rebuild_view_on_device
@@ -270,9 +297,9 @@ class TestExplicitConversion(unittest.TestCase):
             with self.subTest(name):
                 calls = []
 
-                def counting(view, calls=calls):
+                def counting(view, *args, calls=calls, **kwargs):
                     calls.append(view)
-                    return rebuild(view)
+                    return rebuild(view, *args, **kwargs)
 
                 with unittest.mock.patch.object(
                     eager, "_rebuild_view_on_device", counting
