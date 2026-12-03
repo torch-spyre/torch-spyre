@@ -299,6 +299,30 @@ PYBIND11_MODULE(_C, m) {
   m.def("free_runtime", &spyre::freeRuntime);
   m.def("device_count", &spyre::getVisibleDeviceCount);
   m.def("encode_constant", &spyre::encodeConstant);
+  m.def(
+      "_correction_upload_stats",
+      []() {
+        const spyre::CorrectionUploadStats stats =
+            spyre::correction_upload_stats();
+        py::dict result;
+        result["launches"] = stats.launches;
+        result["prefixed"] = stats.prefixed;
+        result["bytes_full"] = stats.bytes_full;
+        result["bytes_sent"] = stats.bytes_sent;
+        return result;
+      },
+      "Process-lifetime counters of program-correction uploads: host-compute "
+      "launches, uploads cut to the current trip count, bytes held by the "
+      "correction regions and bytes uploaded");
+  m.def(
+      "_correction_reads_inputs",
+      [](const std::string& hcm_json) {
+        return spyre::correctionReadsInputs(nlohmann::json::parse(hcm_json));
+      },
+      py::arg("hcm_json"),
+      "Per host-compute input slot of a ComputeOnHost command's Hcm (JSON "
+      "text), whether its symbol definitions read that slot; empty when the "
+      "metadata lacks the fields. The loop-prefix gate's input, for tests");
 
   // Initialize logging bindings
   torch_spyre::logging::init_logging_bindings(m);
@@ -990,18 +1014,21 @@ PYBIND11_MODULE(_C, m) {
   py::class_<spyre::SymbolicArg>(m, "SymbolicArg")
       .def(py::init([](spyre::SymbolicArgKind kind, int64_t tensor_id,
                        int64_t dim_index, int64_t value, int64_t num_shards,
-                       int64_t granularity, int64_t max_value) {
-             return spyre::SymbolicArg{kind,     tensor_id,  dim_index,
-                                       value,    num_shards, granularity,
-                                       max_value};
+                       int64_t granularity, int64_t max_value,
+                       bool outermost_loop) {
+             return spyre::SymbolicArg{kind,      tensor_id,     dim_index,
+                                       value,     num_shards,    granularity,
+                                       max_value, outermost_loop};
            }),
            py::arg("kind"), py::arg("tensor_id"),
            py::arg("dim_index") = int64_t{-1}, py::arg("value") = int64_t{-1},
            py::arg("num_shards") = int64_t{-1},
            py::arg("granularity") = int64_t{-1},
-           py::arg("max_value") = int64_t{-1})
+           py::arg("max_value") = int64_t{-1},
+           py::arg("outermost_loop") = false)
       .def_readwrite("granularity", &spyre::SymbolicArg::granularity)
       .def_readwrite("max_value", &spyre::SymbolicArg::max_value)
+      .def_readwrite("outermost_loop", &spyre::SymbolicArg::outermost_loop)
       .def_readwrite("num_shards", &spyre::SymbolicArg::num_shards)
       .def_readwrite("kind", &spyre::SymbolicArg::kind)
       .def_readwrite("value", &spyre::SymbolicArg::value)
