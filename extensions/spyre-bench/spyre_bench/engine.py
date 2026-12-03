@@ -33,7 +33,7 @@ from pathlib import Path
 import regex as re
 import yaml
 
-from spyre_bench import ingest_adapter, metric_context, pinning_plan, placement, quality
+from spyre_bench import ingest_adapter, metric_context, pinning_plan, placement, quality, throttling
 from spyre_bench.ingest_adapter import IngestUnavailable
 from spyre_bench.placement import parse_cpu_list
 
@@ -2425,7 +2425,7 @@ def validity_of(policy, purpose, facts, trust="internal"):
     """(state, reasons): the worst validity any failed gate caps the result at. External trust never earns more than external.
 
     facts: measured, gates_pass, qualified, clean (run.clean.* map), repeats, cv_pct, warmup_discarded, placement,
-    pinning_required, pinning_verified (see placement.validity_facts).
+    pinning_required, pinning_verified (see placement.validity_facts), throttled (see throttling.validity_facts).
     """
     row = policy["purposes"][purpose]
     req, caps = row["requires"], []
@@ -2448,6 +2448,8 @@ def validity_of(policy, purpose, facts, trust="internal"):
     if req.get("placement") == "required" and not facts.get("placement"):
         caps.append(("suspect", "placement_missing"))
     if cap := pinning_cap(facts):
+        caps.append(cap)
+    if cap := throttle_cap({**facts, "throttle_required": req.get("throttle", "any") == "none"}):
         caps.append(cap)
     if trust == "external":
         caps.append(("external", "trust_external"))
@@ -2473,8 +2475,8 @@ def baseline_eligible(policy, row, events=()):
 
 
 def select_baseline(policy, exp, rows, current, events=()):
-    """The prior runs a rolling Expectation compares against: same benchmark, environment and pinning policy, eligible,
-    purpose-filtered, newest first."""
+    """The prior runs a rolling Expectation compares against: same benchmark, environment, pinning policy and profile
+    level, eligible, purpose-filtered, newest first."""
     b = exp["baseline"]
     env = b.get("match", {}).get("environment", "id")
     out = []
@@ -2486,6 +2488,9 @@ def select_baseline(policy, exp, rows, current, events=()):
         ):
             continue
         if r.get("purpose") not in b.get("purposes", []) or not baseline_eligible(policy, r, events):
+            continue
+        # Anchoring an unprofiled run against a profiled one would read the profiler's cost as a regression.
+        if r.get("profile_level", "off") != current.get("profile_level", "off"):
             continue
         if env == "id":
             if not current.get("env_id") or r.get("env_id") != current["env_id"]:
@@ -2514,7 +2519,8 @@ def judge(
 
     Maps onto benchmark_metric_verdicts (baseline_kind, n_baseline, n_current, baseline_value, current_value, delta_pct, worse_pct,
     floor_pct, status, reason, policy_version); pass is the table's `unchanged`. A single run is capped at suspected.
-    reasons: the validity reasons; a placement reason (PINNING_REASONS) always gives suspected, whatever the floor.
+    reasons: the validity reasons; a placement or CPU-bandwidth reason (PINNING_REASONS, THROTTLE_REASONS) always
+    gives suspected, whatever the floor.
     """
     b, sev = exp["baseline"], exp.get("severity", "advisory")
     cur = statistics.median(current)
@@ -2534,9 +2540,9 @@ def judge(
     }
     if not validity_at_least(validity, floor):
         return {**rec, "status": "suspected", "reason": f"validity_{validity}_below_{floor}"}
-    placement_reason = next((r for r in reasons if r in PINNING_REASONS), None)
-    if placement_reason:
-        return {**rec, "status": "suspected", "reason": placement_reason}
+    observed_reason = next((r for r in reasons if r in PINNING_REASONS + THROTTLE_REASONS), None)
+    if observed_reason:
+        return {**rec, "status": "suspected", "reason": observed_reason}
     if b["kind"] == "fixed":
         base, n_base = b["value"], 1
     else:
@@ -2678,7 +2684,8 @@ def labels_match(have, want, patterns):
 def reuse_lookup(rows, events, want, now=None):
     """(row, why): the stored result that satisfies a request, or None and the reason it was rejected.
 
-    want: benchmark_id, subject_id, env_id, labels, repeats, floor, environment (id | {labels: [...]}), max_age, prefer.
+    want: benchmark_id, subject_id, env_id, labels, repeats, floor, environment (id | {labels: [...]}), max_age,
+    prefer, profile_level.
     """
     why = "no_result_for_case"
     for row in sorted(rows, key=lambda r: str(r.get("ts")), reverse=True):
@@ -2686,6 +2693,10 @@ def reuse_lookup(rows, events, want, now=None):
             continue
         why = "different_subject"
         if row["subject_id"] != want["subject_id"]:
+            continue
+        why = "different_profile_level"
+        # The profiler's own cost is in every number, so a profiled run never stands in for an unprofiled request.
+        if row.get("profile_level", "off") != want.get("profile_level", "off"):
             continue
         why = "different_environment"
         env = want["environment"]
@@ -2905,9 +2916,12 @@ def _plan_case(cat, c, env_name, env, request, ov, s, leg, existing, invalidatio
                 ),
                 "max_age": max_age_seconds(cfg["max_age"]) if cfg.get("max_age") is not None else None,
                 "prefer": cfg["mode"] == "prefer",
+                "profile_level": level,
             }
             row, why = reuse_lookup(existing, invalidations, want, now)
-            rec["reuse_key"] = {k: want[k] for k in ("benchmark_id", "subject_id", "env_id", "environment")}
+            rec["reuse_key"] = {
+                k: want[k] for k in ("benchmark_id", "subject_id", "env_id", "environment", "profile_level")
+            }
             if row:
                 rec.update(action="reuse", reason=why, reused_from=row["run_id"])
             elif cfg["mode"] == "only":
@@ -2981,6 +2995,14 @@ def aggregate(repeats, units, statistic="median", outliers="none"):
             "unit": units.get(m, "1"),
         }
     return {"statistic": statistic, "outliers": outliers, "n": len(ok), "metrics": out}
+
+
+def _observed_caps(cat, case, validity, pinning, reps):
+    """validity with every cap the repeats' own observations impose: placement, then CPU bandwidth."""
+    pol = cat.policy_of(case)
+    purpose = validity[2] if validity else None
+    requirement = throttle_requirement(pol.spec if pol else None, purpose)
+    return throttle_capped(pinning_capped(validity, pinning, reps), requirement, reps)
 
 
 def build_result(
@@ -3069,7 +3091,7 @@ def build_result(
             "reused_from": reused_from,
             **_validity_block(
                 cat,
-                validity if case["type"] == "quality" else pinning_capped(validity, pinning, reps),
+                validity if case["type"] == "quality" else _observed_caps(cat, case, validity, pinning, reps),
                 cat.policy_of(case),
             ),
         },
@@ -3077,6 +3099,7 @@ def build_result(
 
 
 PINNING_REASONS = ("pinning_violated", "pinning_unverified")
+THROTTLE_REASONS = ("cpu_throttled",)
 
 
 def pinning_cap(facts):
@@ -3089,9 +3112,19 @@ def pinning_cap(facts):
     return "suspect", "pinning_violated" if seen == "false" else "pinning_unverified"
 
 
-def pinning_capped(validity, pinning, repeats):
-    """validity with the placement cap applied from the repeats' run.exec.* props; unchanged without a request."""
-    cap = pinning_cap(placement.validity_facts(pinning, [r.get("props") for r in repeats]))
+def throttle_cap(facts):
+    """(state, reason) an observed CPU throttle caps the result at, or None.
+
+    Only `true` caps. `unknown` is neutral by design: a host whose cgroup cannot be read keeps the validity it had
+    before bandwidth was ever measured, so adding the observation reclassifies no stored history.
+    """
+    if not facts.get("throttle_required"):
+        return None
+    return ("suspect", "cpu_throttled") if facts.get("throttled") == "true" else None
+
+
+def _capped(validity, cap):
+    """validity with one cap applied; unchanged when there is no cap."""
     if not validity or not cap:
         return validity
     state, reasons, purpose, trust = validity
@@ -3101,6 +3134,25 @@ def pinning_capped(validity, pinning, repeats):
         purpose,
         trust,
     )
+
+
+def pinning_capped(validity, pinning, repeats):
+    """validity with the placement cap applied from the repeats' run.exec.* props; unchanged without a request."""
+    return _capped(validity, pinning_cap(placement.validity_facts(pinning, [r.get("props") for r in repeats])))
+
+
+def throttle_capped(validity, requirement, repeats):
+    """validity with the throttle cap applied from the repeats' run.clean.throttled props.
+
+    requirement is the purpose's `requires.throttle`; only `none` (must not be throttled) caps anything.
+    """
+    return _capped(validity, throttle_cap(throttling.validity_facts(requirement, [r.get("props") for r in repeats])))
+
+
+def throttle_requirement(policy, purpose):
+    """The purpose's `requires.throttle`, or `any` when no policy judges it."""
+    row = ((policy or {}).get("purposes") or {}).get(purpose) or {}
+    return (row.get("requires") or {}).get("throttle", "any")
 
 
 def _validity_block(cat, validity, policy=None):
