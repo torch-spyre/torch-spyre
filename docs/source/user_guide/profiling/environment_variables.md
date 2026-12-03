@@ -252,6 +252,50 @@ the other compile's work, and a negative delta means another compile reset the
 store mid-pass. Profile with a single compiling thread to get per-compile
 figures.
 
+### Timing the backend's passes
+
+`TORCH_SPYRE_TIMING` times `dbo-opt` as one region per kernel. To see what
+it spends that time on, set `SPYRE_BACKEND_PASS_TIMING=1` (`1`/`true`/`yes`
+or `0`/`false`/`no`; anything else is an error): each `dbo-opt` run is then
+recorded in
+
+```text
+<Inductor cache dir>/spyre-pass-timing/<kernel>/<bundle dir name>/
+    dbo-opt.span.rank<RANK>.json      when the dbo-opt process ran
+    dbo-opt.passes.rank<RANK>.json    when each of its passes ran
+```
+
+`dbo-opt.span.rank<RANK>.json` is written by torch-spyre for every run,
+whatever its outcome: `start_ns` and `end_ns` in nanoseconds since the epoch
+(wall clock), `duration_ns` (monotonic clock), `returncode` (`null` when
+`dbo-opt` did not finish), `timed_out`, the kernel name, and the pid of the
+process that ran `dbo-opt`. It covers what the pass trace cannot: the start-up
+before the first pass and the exit after the last.
+
+`dbo-opt.passes.rank<RANK>.json` is written by `dbo-opt` itself, through its
+`--dbo-pass-trace-to` option, when it exits. It is Chrome-trace JSON: one event
+per pass execution, with its start in microseconds since the epoch (wall
+clock), its duration in microseconds, and the thread it ran on, including the
+threads the programs of a bundle are compiled on.
+
+Both are on the wall clock a profiler trace is on (`baseTimeNanoseconds`, plus
+each event's `ts` in microseconds), so although `dbo-opt` runs in a
+compile-pool worker that the profiler cannot see, its runs and passes can be
+laid on the trace's timeline.
+
+The option is in newer deeptools only. Whether the `dbo-opt` on `PATH` has it
+is checked once per process, from its `--help`; when it does not, a warning is
+logged and only the spans are recorded.
+
+Each compile has its own bundle dir, so every run gets its own record, even
+when ranks race to compile the same kernel or a kernel is compiled again.
+`RANK` is the variable `torchrun` sets (`0` when unset). Records are kept
+outside the Spyre kernel cache, so cache entries are never changed. A
+kernel-cache hit runs no `dbo-opt` and records nothing; measure with a cold
+cache. Records accumulate across runs that share a cache dir: tell runs apart
+by their timestamps. The setting does not change the compiled code and is not
+part of the cache key.
+
 ## Kernel cost sidecar
 
 `TORCH_SPYRE_KERNEL_COST_DIR=dir` appends one JSON line per compiled kernel to
