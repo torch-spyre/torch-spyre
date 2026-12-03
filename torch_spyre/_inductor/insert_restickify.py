@@ -857,7 +857,7 @@ def finalize_layouts(graph: GraphLowering) -> None:
                         accum_buf = graph.get_buffer(accum_name)
                         accum_layout = accum_buf.layout
                         if isinstance(accum_layout, FixedTiledLayout):
-                            pass
+                            pass  # already tiled; nothing to set
                         else:
                             accum_buf.layout = _fixed_tiled(
                                 accum_layout, op.layout.device_layout
