@@ -769,8 +769,9 @@ constexpr const char* kCopyAdvice =
  * as 10240 / 8192 for base[:, 0:8192] of a [N, 10240] tensor (issue 6326).
  *
  * An expanded host dim (stride 0) converts to 0. Only an H2D source can be
- * expanded, since PyTorch refuses to write into an expanded view, and copies
- * of stride-0 sources are still wrong in some cases (issue 6543).
+ * expanded: a D2H destination cannot, since PyTorch refuses to write into an
+ * expanded view. Copies of stride-0 sources are still wrong in some cases
+ * (issue 6543).
  *
  * @param stl: SpyreTensorLayout of the dev tensor
  * @param dev_sizes: dimension sizes of the dev tensor
