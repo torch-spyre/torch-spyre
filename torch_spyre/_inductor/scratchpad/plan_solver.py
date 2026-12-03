@@ -472,7 +472,8 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
                 integer=True,
                 positive=True,
             )
-            for (dim, is_red) in keys
+            # keys is an ordered set of (dim, is_red) tuples (dict.fromkeys).
+            for (dim, is_red) in keys  # NOSONAR
         }
 
 

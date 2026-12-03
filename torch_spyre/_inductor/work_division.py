@@ -2857,7 +2857,7 @@ def _iter_computed_buffers(operations: list[Operation]):
     """Yield ComputedBuffer ops, handling FallbackKernel/ExternKernel dispatch."""
     for op in operations:
         if op.is_no_op():
-            pass
+            pass  # no-op: no work to divide
         elif isinstance(op, ComputedBuffer):
             layout = op.maybe_get_layout()
             if layout is None or layout.device.type != DEVICE_NAME:
@@ -2874,7 +2874,7 @@ def _iter_computed_buffers(operations: list[Operation]):
             # own branch below.
             pass
         elif isinstance(op, MultiOutput):
-            pass
+            pass  # skipped: see the FallbackKernel branch above
         elif isinstance(op, ExternKernel):
             if isinstance(
                 op,
