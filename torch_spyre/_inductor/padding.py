@@ -118,13 +118,20 @@ def round_up_to_stick(cur_size: int, dtype: torch.dtype) -> int:
 
 
 def _qfp8wt_input(
-    y_fx_node: torch.fx.Node | None, y_k_dim: int, y_rank: int
+    y_fx_node: torch.fx.Node | None,
+    y_k_dim: int,
+    y_rank: int,
+    matmul_fx_node: torch.fx.Node,
 ) -> torch.fx.Node | None:
-    """The fp16 input of y when y is a ``spyre.qfp8wt`` holding K at dim -2."""
+    """The fp16 input of y when y is the 2D ``spyre.qfp8wt`` weight of a
+    ``spyre.scaled_mm`` holding K at dim 0. scaled_bmm weights keep the
+    generic path."""
     if (
         y_fx_node is None
         or y_fx_node.target is not torch.ops.spyre.qfp8wt.default
-        or y_k_dim != y_rank - 2
+        or matmul_fx_node.target is not torch.ops.spyre.scaled_mm.default
+        or y_rank != 2
+        or y_k_dim != 0
     ):
         return None
     return y_fx_node.args[0]
@@ -614,7 +621,7 @@ def insert_bmm_padding(graph: GraphLowering) -> None:
         # pad the whole buffer.
         y_fx_node = None if y_read is not None else find_fx_node(y_name, V.graph)
 
-        qfp8wt_input = _qfp8wt_input(y_fx_node, y_k_dim, len(y_size))
+        qfp8wt_input = _qfp8wt_input(y_fx_node, y_k_dim, len(y_size), matmul_fx_node)
         if qfp8wt_input is not None:
             y_padded_buf, y_new_ops = _pad_qfp8wt_input(
                 qfp8wt_input, y_padded_size, device, y_k_dim, matmul_fx_node
