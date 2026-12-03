@@ -333,7 +333,12 @@ def test_relayout_solve_presolves_by_default(monkeypatch, priced):
 
     def solve(solver, model, *args, **kwargs):
         parameters.append(solver.parameters.cp_model_presolve)
-        assert solver.parameters.max_time_in_seconds == config.cpsat_time_limit_seconds
+        # The canonical stage that follows a proven optimum has a shorter
+        # budget of its own.
+        assert solver.parameters.max_time_in_seconds in (
+            config.cpsat_time_limit_seconds,
+            config.cpsat_canonical_time_limit_seconds,
+        )
         return original(solver, model, *args, **kwargs)
 
     monkeypatch.setattr(cp_model.CpSolver, "Solve", solve)
@@ -373,7 +378,8 @@ def test_relayout_solve_uses_available_parallel_search_workers(
 
         monkeypatch.setattr(cp_model.CpSolver, "Solve", solve)
         _solve("cpsat", buffers, expr=_objective(buffers))
-        assert workers == [expected_workers]
+        # The priced solve and the canonical stage after it.
+        assert workers and set(workers) == {expected_workers}
 
 
 @config.patch(num_cpus=3)

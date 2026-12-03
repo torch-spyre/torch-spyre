@@ -702,6 +702,24 @@ Those two modes minimize two different objectives:
   solvers consume the same expression, and
   [Analytical Cost Model](cost_model.md) for the pricing itself.
 
+Neither objective ranks every plan.
+Two divisions that use the same cores, an in-place merge that frees space nothing needs, and every LX address are all free choices, and a multi-worker solve returns whichever tied plan a worker reaches first.
+The same graph could therefore compile to different plans from one compile to the next.
+Two steps remove that freedom whenever the solve proves its optimum:
+
+- **Canonical stage** (`_canonicalize`): one more solve that holds the optimum and minimizes a fixed objective over the tied plans.
+  It prefers the most cores, then the most balanced division, then the plan with the lowest sum of fixed pseudo-random weights on the decision variables, which makes the minimum unique in practice.
+  The priced cost is a floating-point expression, so it is held through an integer copy scaled as finely as 64-bit arithmetic allows.
+  That copy admits plans within a small tolerance of the optimum, a thousandth of a nanosecond plus the copy's rounding, which the solve records as `tie_slack`.
+  Proving the minimum is quick for models that solve in under a second and takes several times the solve itself beyond that.
+  The stage therefore has a short budget of its own, `CPSAT_CANONICAL_TIME_LIMIT_SECONDS` (default 2); if it cannot prove its minimum in that time the plan is still optimal, only not canonical.
+  `SPYRE_CPSAT_CANONICAL_PLAN=0` skips it.
+- **Plan-ordered addresses** (`_justify`): resident buffers are packed first-fit in lifetime order, so the addresses follow from the plan and not from where the solver put each buffer.
+  When that order does not fit in LX, the solver's own stacking order is used instead, and the addresses can then differ between compiles.
+
+A solve that stops at its time limit without a proof skips the canonical stage and can still return a different plan each time.
+In practice the plan repeats for graphs of up to about a thousand solver variables, and large model graphs can still vary between compiles.
+
 ### SimulatedAnnealingLayoutSolver
 
 `config.layout_solver = "simulated_annealing"` selects
