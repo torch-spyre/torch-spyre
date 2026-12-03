@@ -1136,7 +1136,7 @@ def test_G4_GM_004_inverse_permute_fp32_combine(execution_mode, T):
 
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
-    _cases(eager=EAGER_TOPK_STAGGERED_STICK, compiled=FLOAT_IDS_AS_INDEX),
+    _cases(eager=FLOAT_IDS_AS_INDEX_EAGER, compiled=FLOAT_IDS_AS_INDEX),
 )
 def test_G4_GM_005_router_and_grouped_mm_moe(execution_mode, T):
     """Gemma4TextRouter followed by grouped_mm_experts_forward."""
@@ -1503,9 +1503,8 @@ def _decoder_case(kind, execution_mode, T):
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
     _cases(
-        eager=EAGER_TOPK_STAGGERED_STICK,
+        eager=FLOAT_IDS_AS_INDEX_EAGER,
         compiled=FLOAT_IDS_AS_INDEX,
-        decode_eager=FLOAT_IDS_AS_INDEX_EAGER,
         sentinel="eager-decode1",
     ),
 )
@@ -1517,9 +1516,8 @@ def test_G4_E2E_002_decoder_layer_sliding(execution_mode, T):
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
     _cases(
-        eager=EAGER_TOPK_STAGGERED_STICK,
+        eager=FLOAT_IDS_AS_INDEX_EAGER,
         compiled=FLOAT_IDS_AS_INDEX,
-        decode_eager=FLOAT_IDS_AS_INDEX_EAGER,
         sentinel="eager-decode1",
     ),
 )
