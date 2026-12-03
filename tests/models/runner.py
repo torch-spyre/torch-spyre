@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import ast
+import math
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import torch
@@ -88,6 +89,7 @@ def make_tensor_from_conf(
         assert (
             init == "rand"
             or init == "randint"
+            or init == "randperm"
             or init == "xavier"
             or init == "cumsum_offsets"
         ), f"Unknown init: {init}"
@@ -113,6 +115,62 @@ def make_tensor_from_conf(
             t = torch.testing.make_tensor(
                 tuple(shape), dtype=dtype, device="cpu", high=high, low=low
             )
+        elif init == "randperm":
+            # Distinct indices in [0, high) for ops where a repeated index makes
+            # the result nondeterministic (index_copy, index_put, put_, setitem,
+            # scatter). init_args:
+            #   high:  size of the indirectly accessed dim (exclusive bound)
+            #   numel: element count of this index tensor (optional; checked
+            #          against shape)
+            #   dim:   optional. Without it the whole tensor is one permutation,
+            #          randperm(high)[:numel] reshaped to shape. With it, each
+            #          slice along dim is an independent randperm(high) cut to
+            #          shape[dim] values (scatter's index has the input's rank
+            #          and only needs distinct values within each such slice).
+            high = int(init_args.get("high", -1))
+            if high < 0:
+                raise ValueError(
+                    "Invalid value (high for randperm): must be provided (via init_args) and must be positive"
+                )
+            numel = math.prod(shape)
+            if "numel" in init_args and int(init_args["numel"]) != numel:
+                raise ValueError(
+                    f"Invalid value (numel for randperm): {init_args['numel']} "
+                    f"does not match shape {shape} ({numel} elements)"
+                )
+            dim = init_args.get("dim")
+            if dim is None:
+                if numel > high:
+                    raise ValueError(
+                        f"Invalid shape for randperm: {shape} has {numel} elements, "
+                        f"more than the {high} distinct values in [0, {high})"
+                    )
+                t = torch.randperm(high, dtype=dtype, device="cpu")[:numel]
+                t = t.reshape(tuple(shape))
+            else:
+                dim = int(dim)
+                if not -len(shape) <= dim < len(shape):
+                    raise ValueError(
+                        f"Invalid value (dim for randperm): {dim} is out of range "
+                        f"for shape {shape}"
+                    )
+                dim %= len(shape)
+                if shape[dim] > high:
+                    raise ValueError(
+                        f"Invalid shape for randperm: shape[{dim}] = {shape[dim]} "
+                        f"exceeds the {high} distinct values in [0, {high})"
+                    )
+                # argsort of uniform noise gives one random permutation of
+                # [0, high) per slice along dim; keep its first shape[dim] values.
+                perm_shape = list(shape)
+                perm_shape[dim] = high
+                t = (
+                    torch.rand(tuple(perm_shape), device="cpu")
+                    .argsort(dim=dim)
+                    .narrow(dim, 0, shape[dim])
+                    .to(dtype)
+                    .contiguous()
+                )
         elif init == "xavier":
             t = torch.nn.init.xavier_uniform_(
                 torch.empty(tuple(shape), dtype=dtype, device="cpu")
