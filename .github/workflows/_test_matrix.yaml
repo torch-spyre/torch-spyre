@@ -907,6 +907,11 @@ jobs:
 
       - name: Run perf benchmark (make tests TEST_TYPE=perf)
         id: run-perf
+        env:
+          # What the cost model predicted for each kernel the suite compiles, beside the report it measures.
+          # BENCH_SUITE_FROM copies this directory into the bench suite dir (run_kernel_case.py), so the mirror
+          # path below can fold and ingest it. Costs one attribute read per compiled kernel.
+          TORCH_SPYRE_KERNEL_COST_DIR: ${{ env.RESULTS_DIR }}/kernel_cost
         run: |
           # Prebaked: run FROM the baked source dir + its SHARED venv at
           # $HOME/.venv; normal: the checkout ('torch-spyre') + local '.venv'.
@@ -1063,6 +1068,51 @@ jobs:
         with:
           # strict (the default) on purpose: in replace mode this is the only writer of the perf rows.
           xml-dir: ${{ github.workspace }}/bench-results/ingest-xml
+          workflow: ${{ github.workflow }}
+          branch: ${{ inputs.ref || github.event.pull_request.head.sha || github.ref_name }}
+          sha: ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
+          gha-run-id: ${{ github.run_id }}
+          component: ${{ inputs.component || 'torch-spyre' }}
+          run-id: ${{ inputs.run_id }}
+          triggered-at: ''
+          pr-number: ''
+          trigger-type: perf
+          platform: x86_64
+          artifact-id: ${{ needs.artifact_identity.outputs.record }}
+          torch-spyre-dir: ${{ github.workspace }}
+          clickhouse-v2-host: ${{ secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST }}
+          clickhouse-v2-port: ${{ (secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_PORT)
+            || '' }}
+          clickhouse-v2-user: ${{ secrets.CLICKHOUSE_V2_USER }}
+          clickhouse-v2-pass: ${{ secrets.CLICKHOUSE_V2_PASSWORD }}
+          clickhouse-db-v2: ${{ secrets.CLICKHOUSE_DB_V2 }}
+
+      # The cost model's predictions for the kernels the suite compiled, as a benchmarks-dir kind (record_type
+      # kernel_cost) rather than part of the perf report: a prediction is a model output, not a measurement.
+      # On the mirror path because that is where the venv holding spyre-clickhouse-ingest exists; a perf job with
+      # bench_mode off still writes the sidecars, it just does not record them.
+      - name: Fold the per-kernel cost sidecars
+        id: kernel-cost
+        if: ${{ !cancelled() && steps.bench-mirror.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          make bench-kernel-cost BENCH_INGEST=0 \
+            BENCH_KERNEL_COST_DIR="${RESULTS_DIR}/kernel_cost" \
+            BENCH_KERNEL_COST_OUT="${GITHUB_WORKSPACE}/bench-results/kernel-cost" \
+            BENCH_KERNEL_COST_PY="${GITHUB_WORKSPACE}/.bench-venv/bin/python"
+          if [ -f "${GITHUB_WORKSPACE}/bench-results/kernel-cost/kernel_cost.json" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::no per-kernel cost records (the suite compiled none, or BENCH_KERNEL_COST=0)"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ingest the per-kernel cost model into ClickHouse
+        if: ${{ !cancelled() && env.CLICKHOUSE_INGEST_HOST != '' && steps.kernel-cost.outputs.ready == 'true' }}
+        continue-on-error: true
+        uses: ./.github/actions/ingest-xml-to-clickhouse
+        with:
+          benchmarks-dir: ${{ github.workspace }}/bench-results/kernel-cost
           workflow: ${{ github.workflow }}
           branch: ${{ inputs.ref || github.event.pull_request.head.sha || github.ref_name }}
           sha: ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
