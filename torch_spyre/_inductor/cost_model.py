@@ -1838,6 +1838,26 @@ def _loop_reread_bytes(ops: list) -> float:
     return extra
 
 
+def _loop_reread_base_bytes(ops: list, p: "CostParams"):
+    """Repeat bytes to take out of the base read ``R`` before the bandwidth model.
+
+    ``OpFeatures.read_bytes`` / ``_fused_hbm_bytes`` already scale each arg by its
+    ``loop_factor``, so ``R`` holds every pass of a loop-invariant matmul operand.
+    When ``loop_reread_scale`` is set, ``predict_ops`` prices those repeats with its
+    own fitted term (``loop_reread_scale * _loop_reread_bytes / mm_bw_read_gbps``),
+    so they leave ``R`` here and are charged once. With the term disabled
+    (``loop_reread_scale == 0``, as the scratchpad allocator sets it), ``R`` keeps
+    them at the base rate and nothing changes.
+    """
+    if not p.loop_reread_scale:
+        return 0
+    extra = _loop_reread_bytes(ops)
+    # Whole bytes as an int, so the report prints ``R=75497472B``, not ``...0B``.
+    if isinstance(extra, float) and extra.is_integer():
+        return int(extra)
+    return extra
+
+
 def _loop_repeated_read_excess_ns(ops: list, p: "CostParams"):
     """Extra time for the repeated passes a loop makes over a fixed input.
 
@@ -2926,6 +2946,9 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
     # at the per-core ceiling (CostParams.mm_replicated_read_gbps_per_core).
     rep_bytes, rep_ns = _replicated_operand_reads(ops, p)
     r = r - rep_bytes
+    # The loop-invariant repeats are charged by the separate re-read term below;
+    # keep them out of R so they are not also charged at the base rate.
+    r = r - _loop_reread_base_bytes(ops, p)
     # HBM. Pointwise/reduction/transport keep the single-BW turnaround model.
     # Each op's effective-BW override as (bw or None, condition) cases; one case
     # with condition True unless the override depends on an undecided residency.
@@ -2943,6 +2966,7 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
                 ro
                 - sum(a.replicated_hbm_elems() for a in o.args if a.role == "input")
                 * o.dtype_bytes
+                - _loop_reread_base_bytes([o], p)
             )
             priced = [
                 ((ro + wo) / bw if bw else _peak_mem_ns(ro, wo, p), cond)
@@ -3153,7 +3177,8 @@ def _explain_matmul_bundled(lines: list, ops: list, p: CostParams) -> str:
     """
     R, W = _fused_hbm_bytes(ops)  # external input counted once (fused kernel)
     rep_bytes, rep_ns = _replicated_operand_reads(ops, p)
-    R = R - rep_bytes
+    loop_bytes = _loop_reread_base_bytes(ops, p)
+    R = R - rep_bytes - loop_bytes
     base = R / p.mm_bw_read_gbps + W / p.mm_bw_write_gbps
     turn = p.rw_turnaround_ns_per_byte * min(R, W)
     # Underfill derate (output-dim tiling): smallest per-core tile governs.
@@ -3247,6 +3272,13 @@ def _explain_matmul_bundled(lines: list, ops: list, p: CostParams) -> str:
             f"     split_reread = max(0,area-{p.mm_split_area0:.0f})*"
             f"[cL*log2(fan_long/{p.mm_split_long_knee:.0f}) + "
             f"cS*log2(fan_short/{p.mm_split_short_knee:.0f})] = {split_us:.2f} us"
+        )
+    if loop_bytes:
+        loop_ns = p.loop_reread_scale * loop_bytes / p.mm_bw_read_gbps
+        lines.append(
+            f"     loop_reread = {p.loop_reread_scale:g}*{loop_bytes:.0f}B/"
+            f"{p.mm_bw_read_gbps:.0f} = {loop_ns / 1000:.2f} us"
+            "  (loop-invariant repeats, not in R)"
         )
     lines.append(f"     => T_model = {t / 1000:.2f} us")
     return "\n".join(lines)
@@ -3497,9 +3529,18 @@ def explain(ops: list, params: CostParams | None = None) -> str:
             )
             compute_ns += us * passes * 1000.0
         R, W = _fused_hbm_bytes(ops)  # external input counted once (fused kernel)
+        loop_bytes = _loop_reread_base_bytes(ops, p)
+        R = R - loop_bytes
         lines.append(
             f"     compute = {compute_ns / 1000:.2f} us   R={R}B (read) W={W}B (write)"
         )
+        if loop_bytes:
+            loop_ns = p.loop_reread_scale * loop_bytes / p.mm_bw_read_gbps
+            lines.append(
+                f"     loop_reread = {p.loop_reread_scale:g}*{loop_bytes:.0f}B/"
+                f"{p.mm_bw_read_gbps:.0f} = {loop_ns / 1000:.2f} us"
+                "  (loop-invariant repeats, not in R)"
+            )
         lines.append(f"     => T_model = {predict_ops(ops, p) / 1000:.2f} us")
         return "\n".join(lines)
     # Prediction with the rough calculation spelled out, so SPYRE_DUMP_COST shows the

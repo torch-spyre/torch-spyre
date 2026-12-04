@@ -36,7 +36,10 @@ from torch_spyre._inductor.cost_model import (
     ArgTraffic,
     CostParams,
     OpFeatures,
+    _fused_hbm_bytes,
     _loop_repeated_read_excess_ns,
+    _loop_reread_base_bytes,
+    _loop_reread_bytes,
     _read_burst_excess_ns,
     explain,
     predict_ops,
@@ -489,3 +492,85 @@ def test_co_optimizer_prices_batch_splits_of_an_sdpa_scan(monkeypatch, tmp_path)
     records = [json.loads(line) for line in dump.read_text().splitlines()]
     assert records and all(r["solve"]["status"] == "OPTIMAL" for r in records)
     assert any("log" in b["expr"] for r in records for b in r["bundles"])
+
+
+# A coarse-tiled matmul whose M loop re-enters the same weight on every trip:
+# A advances with the loop (loop_factor 1), B is loop-invariant (loop_factor L).
+# Only B's loop_factor differs between the looped and single-pass variants, so any
+# difference in predicted time is the price of B's repeats.
+_MM_M, _MM_K, _MM_N, _MM_CORES = 8192, 4096, 1024, 32
+
+
+def _row_tiled_matmul(weight_loop_factor):
+    a = ArgTraffic(name="arg0_1", role="input", is_lx=False, elems=_MM_M * _MM_K)
+    b = ArgTraffic(
+        name="arg1_1",
+        role="input",
+        is_lx=False,
+        elems=_MM_K * _MM_N,
+        loop_factor=weight_loop_factor,
+    )
+    out = ArgTraffic(name="buf0", role="output", is_lx=False, elems=_MM_M * _MM_N)
+    return OpFeatures(
+        name="mm",
+        is_reduction=False,
+        out_elems=_MM_M * _MM_N,
+        cores=_MM_CORES,
+        dtype_bytes=2,
+        args=[out, a, b],
+        loop_trip=TRIPS,
+        tiles_output_dim=True,
+        tile_rows_per_core=_MM_M / TRIPS,
+        is_matmul=True,
+        matmul_macs=_MM_M * _MM_N * _MM_K,
+        matmul_rows_per_core=_MM_M / TRIPS,
+        matmul_cols_per_core=_MM_N / _MM_CORES,
+        matmul_a_bytes=_MM_M * _MM_K * 2 // TRIPS,
+        matmul_b_bytes=_MM_K * _MM_N * 2,
+        matmul_n_split=_MM_CORES,
+    )
+
+
+def _repeat_bytes():
+    return _MM_K * _MM_N * 2 * (TRIPS - 1)
+
+
+def test_report_charges_a_loop_invariant_matmul_operand_once():
+    """The repeats sit in R (loop_factor) and in the separate re-read term; the
+    report must charge them once, at the fitted ``loop_reread_scale`` rate."""
+    looped, single = _row_tiled_matmul(TRIPS), _row_tiled_matmul(1)
+    # R holds every pass; the separate term counts the same repeat bytes.
+    r_looped, _ = _fused_hbm_bytes([looped])
+    r_single, _ = _fused_hbm_bytes([single])
+    assert r_looped - r_single == _repeat_bytes()
+    assert _loop_reread_bytes([looped]) == _repeat_bytes()
+
+    # No compute overlap, so the difference is the memory charge for the repeats.
+    p = CostParams(overlap_gamma=0.0)
+    extra = predict_ops([looped], p) - predict_ops([single], p)
+    once = p.loop_reread_scale * _repeat_bytes() / p.mm_bw_read_gbps
+    assert extra == pytest.approx(once, rel=1e-6)
+
+
+def test_planner_params_keep_the_repeats_in_the_base_read():
+    """The allocator disables the separate term; its repeats stay in R at the
+    peak rate, exactly as before the report fix."""
+    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+
+    looped, single = _row_tiled_matmul(TRIPS), _row_tiled_matmul(1)
+    assert _COST_PARAMS.loop_reread_scale == 0.0
+    assert _loop_reread_base_bytes([looped], _COST_PARAMS) == 0
+
+    p = dataclasses.replace(_COST_PARAMS, overlap_gamma=0.0)
+    extra = predict_ops([looped], p) - predict_ops([single], p)
+    assert extra == pytest.approx(_repeat_bytes() / p.bw_peak_gbps, rel=1e-6)
+
+
+def test_explain_shows_the_loop_reread_outside_r():
+    p = CostParams()
+    looped = _row_tiled_matmul(TRIPS)
+    r_looped, _ = _fused_hbm_bytes([looped])
+    text = explain([looped], p)
+    assert f"R={r_looped - _repeat_bytes()}B (read)" in text
+    assert "loop_reread = " in text
+    assert "loop_reread = " not in explain([_row_tiled_matmul(1)], p)
