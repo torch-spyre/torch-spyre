@@ -2355,6 +2355,23 @@ class TestSpyre(TestCase):
             d.view(-1)[start:stop].copy_(torch.zeros(stop - start, dtype=torch.float16))
         self.assertTrue(torch.equal(d.cpu(), base))
 
+    @parametrize("shape", [(5, 5), (64, 64), (4, 128)])
+    def test_copy_of_diagonal_to_cpu_rejected(self, shape):
+        # A diagonal is one dim whose stride (a row plus one) crosses rows at
+        # an offset, so it cannot be split into rows. Its copy to the CPU used
+        # to return wrong values silently; now it raises.
+        x = (torch.randint(-8, 8, shape) / 4).to(torch.float16)
+        with self.assertRaisesRegex(RuntimeError, "spans several rows"):
+            x.to("spyre").diagonal().cpu()
+
+    @parametrize("shape,offset", [((128, 64), 0), ((64, 64), 1), ((5, 5), 1)])
+    def test_copy_of_diagonal_to_cpu(self, shape, offset):
+        # Other diagonals are still copied correctly, as they were before.
+        x = (torch.randint(-8, 8, shape) / 4).to(torch.float16)
+        self.assertTrue(
+            torch.equal(x.to("spyre").diagonal(offset).cpu(), x.diagonal(offset))
+        )
+
     @pytest.mark.xfail(
         strict=False,
         raises=AssertionError,
