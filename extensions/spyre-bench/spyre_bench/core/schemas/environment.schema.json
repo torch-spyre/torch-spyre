@@ -983,12 +983,15 @@
     },
     "profile": {
      "enum": [
+      "kernel",
+      "serve",
+      "serve-sweep",
+      "generic",
       "perf-kernel",
       "vllm",
-      "vllm-sweep",
-      "generic"
+      "vllm-sweep"
      ],
-     "description": "which ingest producer's key list is hashed; default perf-kernel"
+     "description": "which ingest producer's key list is hashed; default perf-kernel. Prefer the generic names (kernel, serve, serve-sweep); perf-kernel, vllm and vllm-sweep are their product-named equivalents, kept for existing catalogs and hashing identically"
     },
     "component": {
      "type": "string",
