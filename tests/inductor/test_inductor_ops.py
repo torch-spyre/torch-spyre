@@ -5125,6 +5125,32 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             },
         },
         (
+            "test_cat_dtype_cast_consumer",
+            "test_cat_dtype_cast_consumer_cpu",
+        ): {
+            "ops_dict": {
+                "int32": torch.int32,
+                "int64": torch.int64,
+            },
+            "param_sets": {
+                "192x32": (
+                    torch.randint(0, 100, (192, 32)).to(torch.float16),
+                    torch.randint(0, 100, (192, 32)).to(torch.float16),
+                ),
+            },
+        },
+        (
+            "test_cat_fp32_promotion_consumer",
+            "test_cat_fp32_promotion_consumer_cpu",
+        ): {
+            "param_sets": {
+                "1x16x64x128": (
+                    cached_randn((1, 16, 64, 128), dtype=torch.float16),
+                    cached_randn((1, 1, 64, 128), dtype=torch.float32),
+                ),
+            },
+        },
+        (
             "test_stack_after_unaligned_split",
             "test_stack_after_unaligned_split_cpu",
         ): {
@@ -13360,6 +13386,20 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             return op(torch.cat([a, b]))
 
         self.compare_with_cpu(fn, a, b)
+
+    @pytest.mark.filterwarnings("ignore:Backend Spyre does not support int64")
+    def test_cat_dtype_cast_consumer_cpu(self, op, a, b):
+        def fn(a, b):
+            return torch.cat([a, b], dim=0).to(op).to(torch.float16)
+
+        self.compare_with_cpu(fn, a, b, run_eager=False, atol=0, rtol=0)
+
+    def test_cat_fp32_promotion_consumer_cpu(self, x, scale):
+        def fn(x, scale):
+            rotated = torch.cat((-x[..., 64:], x[..., :64]), dim=-1)
+            return (rotated * scale).to(x.dtype)
+
+        self.compare_with_cpu(fn, x, scale, run_eager=False)
 
     def test_stack_after_unaligned_split_cpu(self, x):
         """``torch.stack`` of per-chunk sums after an unaligned split (#3916).
