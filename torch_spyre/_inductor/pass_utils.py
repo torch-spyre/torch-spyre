@@ -86,7 +86,7 @@ from .constants import (
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger, warn_once
-from .loop_facts import counted_loop_path, enclosing_loops, is_looped
+from .loop_facts import enclosing_loops, is_looped, shared_loop_depth
 from .loop_node import LoopNode, all_ops, record_member, replace_op
 from .pass_counters import (
     COUNTERS,
@@ -5614,22 +5614,6 @@ def moved_loop_term(
             "copy"
         )
     return term if term != 0 else None
-
-
-def shared_loop_depth(a: Operation, b: Operation) -> int:
-    """How many outermost counted loops ``a`` and ``b`` share.
-
-    The length of the common prefix of their counted-loop paths. An extern kernel
-    runs once, outside its loop, so its path is empty and it shares none.
-    """
-    depth = 0
-    for level_a, level_b in zip(
-        counted_loop_path(a), counted_loop_path(b), strict=False
-    ):
-        if level_a != level_b:
-            break
-        depth += 1
-    return depth
 
 
 def join_consumer_loops(
