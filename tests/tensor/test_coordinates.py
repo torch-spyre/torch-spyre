@@ -2063,9 +2063,9 @@ class TestFormerStickDimOutermost(TestCase):
 
 
 class TestSize1RestickifyForBroadcastStick(TestCase):
-    """compute_restickify_needed falls back to a size-1-stick (sparse) target when the
-    input is broadcast along the output's stick and no dense target exists.  The
-    target is used only if it is stick-compatible with the output."""
+    """compute_restickify_needed targets a size-1-stick (sparse) layout when the
+    input is broadcast along the output's stick.  The target is used only if it is
+    stick-compatible with the output."""
 
     def test_accepts_input_broadcast_along_output_stick(self):
         # out[d0, d1] = in[d1] with the output stick on d0: the input never varies
