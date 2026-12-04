@@ -58,7 +58,10 @@ def _child_s_prep_routing(tracker_on: bool) -> dict:
         os.makedirs(spyrecode_dir)
         spyrecode_json = {
             "JobPreparationPlan": [
-                {"command": "Allocate", "properties": {"size": "1024"}},
+                {
+                    "command": "Allocate",
+                    "properties": {"static_size": "1024", "dynamic_size": "0"},
+                },
                 {
                     "command": "InitTransfer",
                     "properties": {
