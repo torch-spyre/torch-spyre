@@ -405,9 +405,8 @@ def _maybe_coarse_tile_span_overflow(graph: GraphLowering) -> None:
     benefit.
 
     Under CP-SAT (``solve_decides_span_overflow_tiling``) the pass does nothing:
-    the LX planning allocator runs the planner instead, before the solve
-    (``CoOptimizingAllocator._plan_span_overflow``), so that the solve picks the
-    tilings.
+    ``scratchpad_planning`` runs the planner instead, before the solve, so that
+    the solve picks the tilings.
     """
     if config.ignore_span_overflow_hints or solve_decides_span_overflow_tiling(graph):
         return

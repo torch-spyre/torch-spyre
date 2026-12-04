@@ -3876,6 +3876,8 @@ class TestCarryWriterEdges(unittest.TestCase):
                 {},
                 self.residency,
                 carry_writers=carry_writers,
+                pair_costs={},
+                view_groups={},
             )
         self.assertEqual(relayouts, {})
         self.assertIsNone(self.residency["storage"])
