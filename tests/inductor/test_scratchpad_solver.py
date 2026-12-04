@@ -378,6 +378,7 @@ def _relayout_candidate_costs(place_parent_in_body):
     """
     from torch_spyre._inductor.loop_node import LoopNode
     from torch_spyre._inductor.scratchpad import allocator as allocator_module
+    from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutPrice
 
     def op(name):
         return types.SimpleNamespace(
@@ -423,7 +424,7 @@ def _relayout_candidate_costs(place_parent_in_body):
         "grouped_gather_rejection": lambda *a: None,
         "_unsupported_relayout_transition_reason": lambda *a: None,
         "partition_footprint": lambda *a: 64,
-        "solver_relayout_pair_cost": lambda *a, **k: 10.0,
+        "solver_relayout_pair_price": lambda *a, **k: RelayoutPrice(10.0, True),
     }
     views = iter([[(source, False, True)], [(destination, False, True)]])
     with (

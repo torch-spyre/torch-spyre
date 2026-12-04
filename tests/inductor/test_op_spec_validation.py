@@ -132,6 +132,7 @@ class TestValidateOpSpecsHappyPath(unittest.TestCase):
         op.args = [op.args[0], op.args[-1]]
         _mark_as_lx_relayout(op)
         op.completed_producer_cores = (1, 3)
+        op.completed_reduction_positions = (0, 1, 0, 1)
 
         validate_op_specs([op], stage="test")
 
@@ -257,11 +258,12 @@ class TestValidateOpSpecsErrors(unittest.TestCase):
         op.args = [op.args[0], op.args[-1]]
         _mark_as_lx_relayout(op)
         op.completed_producer_cores = (1,)
+        op.completed_reduction_positions = (0, 1, 0, 1)
 
         with self.assertRaises(OpSpecValidationError) as ctx:
             validate_op_specs([op], stage="test")
 
-        self.assertIn("cover every terminal owner", str(ctx.exception))
+        self.assertIn("the last core of each group", str(ctx.exception))
 
     def test_unexpected_type_in_list(self):
         with self.assertRaises(OpSpecValidationError) as ctx:

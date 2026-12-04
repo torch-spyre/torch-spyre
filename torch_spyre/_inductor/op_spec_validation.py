@@ -30,7 +30,6 @@ Invariants checked:
 from __future__ import annotations
 
 import ast
-from collections import Counter
 from collections.abc import Sequence
 import functools
 import inspect
@@ -309,11 +308,25 @@ def _check_completed_reduction_route(op_spec: OpSpec, stage: str) -> None:
     groups: dict[tuple, list[int]] = {}
     for core, row in enumerate(source_rows):
         groups.setdefault(tuple(row.items()), []).append(core)
-    # Planning proves contiguous K-fast groups: only their last core writes.
-    if len(groups) != math.prod(source_division.work_slices.values()) or sources != {
-        group[-1] for group in groups.values()
-    }:
-        reject("completed-reduction sources must cover every terminal owner")
+    # Each group of source cores shares one output slice and reduces it. The core
+    # at the last position of its group holds the finished value, and only that
+    # core is a producer.
+    positions = op_spec.completed_reduction_positions
+    if len(positions) != source_count:
+        reject(
+            "completed-reduction copies must carry one reduction position "
+            "per source core",
+            f"Got {len(positions)} positions for {source_count} source cores",
+        )
+    finishers = set()
+    for group in groups.values():
+        if sorted(positions[core] for core in group) != list(range(len(group))):
+            reject("completed-reduction groups must hold each reduction position once")
+        finishers.add(next(c for c in group if positions[c] == len(group) - 1))
+    if len(groups) != math.prod(source_division.work_slices.values()):
+        reject("completed-reduction sources must cover every output slice")
+    if sources != finishers:
+        reject("completed-reduction sources must be the last core of each group")
     edges = transfer_edges(
         source_division.work_slices,
         destination_division.work_slices,
@@ -324,10 +337,6 @@ def _check_completed_reduction_route(op_spec: OpSpec, stage: str) -> None:
         range(destination_count)
     ):
         reject("completed-reduction routes must cover every producer and consumer")
-    if len(set(Counter(s for s, _ in edges).values())) != 1:
-        reject("completed-reduction routes require uniform fanout")
-    if len(set(Counter(d for _, d in edges).values())) != 1:
-        reject("completed-reduction routes require uniform fanin")
 
 
 def _check_mandatory_fields(op_spec: OpSpec, stage: str) -> None:

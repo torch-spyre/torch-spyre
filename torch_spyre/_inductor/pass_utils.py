@@ -73,12 +73,15 @@ from torch_spyre._inductor.op_spec import IndirectAccess, TensorWorkDivision
 
 from . import config
 from .core_mapping import (
+    CompletedReduction,
     PerCoreView as PerCoreView,
     core_to_slice_mapping,
     decompose_fused_split_view,
+    owner_slots,
     split_reduction_dim,
 )
 from .constants import (
+    ABSMAX_OP,
     ELIDED_COPY_BACK_ATTR,
     INDEX_MASKING_OPS,
     INDIRECT_RELAYOUT_ATTR,
@@ -4885,6 +4888,30 @@ def _per_core_view_from_prep(
     return result
 
 
+def _default_core_to_slot(
+    prep: _ViewPrep, splits: Mapping[sympy.Symbol, int], num_cores: int
+) -> dict[sympy.Symbol, Expr]:
+    """The owner slot of every loop symbol on every core, for candidate splits.
+
+    A K-fast op puts the cores of one reduction group on adjacent core IDs (see
+    ``_k_fast_dim``). This is the mapping a committed division gets, so a
+    candidate and its commitment agree on which core owns what.
+    """
+    iter_symbols = tuple(prep.iter_space)
+    dim_splits = tuple(int(splits[sym]) for sym in iter_symbols)
+    reduced = (
+        split_reduction_dim(
+            dict(zip(iter_symbols, dim_splits)), prep.write_index.free_symbols
+        )
+        if prep.k_fast
+        else None
+    )
+    contiguous_dim = None if reduced is None else iter_symbols.index(reduced)
+    return core_to_slice_mapping(
+        iter_symbols, dim_splits, num_cores, contiguous_dim=contiguous_dim
+    )
+
+
 def _per_core_view_from_prep_uncached(
     prep: Optional[_ViewPrep],
     splits: dict[sympy.Symbol, int],
@@ -4952,16 +4979,6 @@ def _per_core_view_from_prep_uncached(
         if core_to_slot is not None:
             return core_to_slot
         iter_symbols = tuple(iter_space)
-        dim_splits = tuple(int(per_sym[sym]) for sym in iter_symbols)
-        # _k_fast_dim's rule, read off the prep.
-        reduced = (
-            split_reduction_dim(
-                dict(zip(iter_symbols, dim_splits)), prep.write_index.free_symbols
-            )
-            if prep.k_fast
-            else None
-        )
-        contiguous_dim = None if reduced is None else iter_symbols.index(reduced)
         if ownership is not None:
             if set(ownership.work_slices) != set(iter_symbols) or set(
                 ownership.core_id_to_work_slice
@@ -4969,12 +4986,7 @@ def _per_core_view_from_prep_uncached(
                 return None
             core_to_slot = dict(ownership.core_id_to_work_slice)
         else:
-            core_to_slot = core_to_slice_mapping(
-                iter_symbols,
-                dim_splits,
-                num_cores,
-                contiguous_dim=contiguous_dim,
-            )
+            core_to_slot = _default_core_to_slot(prep, per_sym, num_cores)
         return core_to_slot
 
     # Step 3: place each split on a device dim via stride lookup.
@@ -5576,32 +5588,20 @@ def _per_core_view_on_buf(
     return result
 
 
-def completed_reduction_split_on_buf(
-    op: Operation,
-    dep: MemoryDep,
-    buf_name: str,
-) -> int | None:
-    """Return the committed reduction split for a matmul result.
+def _completed_reduction_symbol(
+    prep: _ViewPrep, work_slices: Mapping[sympy.Symbol, int]
+) -> tuple[sympy.Symbol, int] | None:
+    """The one split reduction symbol of a matmul and its split, or ``None``.
 
-    The completed value is on the last reduction slice regardless of OUT.
     Retain the output-axis ambiguity check when certifying this geometry.
-    Other reductions need their own native-combine and finished-writer rules;
-    a partial output alone does not establish this matmul contract.
     """
-
-    if not _is_matmul_op(op):
-        return None
-    prep = _prepare_per_core_view(op, dep, buf_name)
-    ownership = getattr(op, "iteration_space_ownership", None)
-    if prep is None or ownership is None:
-        return None
     write_index_syms = prep.write_index.free_symbols
-    reduction_splits = [
-        int(ownership.work_slices.get(sym, 1))
+    reductions = [
+        (sym, int(work_slices.get(sym, 1)))
         for sym in prep.iter_space
-        if sym not in write_index_syms and int(ownership.work_slices.get(sym, 1)) > 1
+        if sym not in write_index_syms and int(work_slices.get(sym, 1)) > 1
     ]
-    if len(reduction_splits) != 1 or prep.stick_host_stride is None:
+    if len(reductions) != 1 or prep.stick_host_stride is None:
         return None
 
     # Matmul OUT is the output tensor's stick dimension; size-one OUT can
@@ -5613,7 +5613,86 @@ def completed_reduction_split_on_buf(
     ]
     if len(output_symbols) > 1:
         return None
-    return reduction_splits[0]
+    return reductions[0]
+
+
+def _reduction_positions(
+    symbol: sympy.Symbol, split: int, formula: Expr | None, num_cores: int
+) -> CompletedReduction | None:
+    """Each core's position in the reduction, from the symbol's owner formula."""
+    if formula is None:
+        return None
+    try:
+        rows = owner_slots({symbol: formula}, {symbol: split}, num_cores)
+    except ValueError:
+        return None
+    return CompletedReduction(split, tuple(row[symbol] for row in rows))
+
+
+# Reductions, besides a matmul, whose finished value is held by the core at the
+# last reduction position. Each was run on the device with the reduction split
+# across cores. A reduction not listed keeps its result in HBM.
+_COMPLETED_REDUCTION_TYPES = frozenset({"sum", "max", "min", "prod", "mean", ABSMAX_OP})
+
+
+def completed_reduction_op_supported(op: Operation) -> bool:
+    """Whether a split reduction of ``op`` leaves its finished value on one core."""
+    data = getattr(op, "data", None)
+    return _is_matmul_op(op) or (
+        isinstance(data, Reduction)
+        and data.reduction_type in _COMPLETED_REDUCTION_TYPES
+    )
+
+
+def completed_reduction_on_buf(
+    op: Operation,
+    dep: MemoryDep,
+    buf_name: str,
+) -> CompletedReduction | None:
+    """Return the committed split reduction of ``op``'s result, if certified.
+
+    The result carries each core's position in the reduction. The core at the
+    last position holds the finished value regardless of OUT. Only the
+    reductions of :func:`completed_reduction_op_supported` qualify; a partial
+    output alone does not establish this contract.
+    """
+
+    if not completed_reduction_op_supported(op):
+        return None
+    prep = _prepare_per_core_view(op, dep, buf_name)
+    ownership = getattr(op, "iteration_space_ownership", None)
+    if prep is None or ownership is None:
+        return None
+    found = _completed_reduction_symbol(prep, ownership.work_slices)
+    if found is None:
+        return None
+    symbol, split = found
+    return _reduction_positions(
+        symbol,
+        split,
+        ownership.core_id_to_work_slice.get(symbol),
+        ownership.physical_core_count,
+    )
+
+
+def completed_reduction_for_splits(
+    prep: _ViewPrep | None, splits: Mapping[sympy.Symbol, int], num_cores: int
+) -> CompletedReduction | None:
+    """The split reduction of a candidate division, or ``None``.
+
+    The caller has checked :func:`completed_reduction_op_supported`. Gives the
+    same answer as :func:`completed_reduction_on_buf` once the division is
+    committed: both read the reduction's owner formula from the same mapping.
+    """
+    if prep is None:
+        return None
+    found = _completed_reduction_symbol(prep, splits)
+    if found is None:
+        return None
+    symbol, split = found
+    per_sym = {sym: int(splits.get(sym, 1)) for sym in prep.iter_space}
+    slots = _default_core_to_slot(prep, per_sym, num_cores)
+    return _reduction_positions(symbol, split, slots.get(symbol), num_cores)
 
 
 # torch._inductor.ir.IRNode.common_repr() appends one "stack_traces = { ... }"

@@ -14,7 +14,7 @@
 
 """Per-division-pair relayout candidate pricing for the CP-SAT solver.
 
-Pins ``solver_relayout_pair_cost`` (the per-pair gate + price the CP-SAT
+Pins ``solver_relayout_pair_price`` (the per-pair gate + price the CP-SAT
 candidate tables are built from) and ``governing_run_split`` (the shared
 geometry rule) against the same known views and fitted-law rows the reporting
 path is pinned to, so the enumeration path and the reporting path cannot
@@ -36,14 +36,26 @@ from torch_spyre._inductor.pass_utils import PerCoreView
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad.allocator import _intern_view_group
 from torch_spyre._inductor import config
+from torch_spyre._inductor.core_mapping import CompletedReduction
 from torch_spyre._inductor.scratchpad.lx_relayout import (
+    completed_reduction_pair_price,
     core_domain_rejection,
     grouped_gather_rejection,
     RelayoutCandidate,
-    solver_relayout_pair_cost,
+    solver_relayout_pair_price,
 )
 
 _CORE_ID = Symbol("core_id")
+
+
+def solver_relayout_pair_cost(*args, **kwargs):
+    """The price the solver offers, or ``None``: what an ordinary pair is worth
+    to the enumeration. A pair that cannot be built, and a price outside the
+    fitted range, both give ``None``; ``solver_relayout_pair_price`` keeps them
+    apart."""
+    price = solver_relayout_pair_price(*args, **kwargs)
+    return price.ns if price is not None and price.fitted else None
+
 
 # Logical [8, 256, 512] fp16 commits device layout [256, 8, 8, 64]: an M hint
 # splits device dim 0, a B hint splits dim 2 (see lx_relayout_cost.md). These
@@ -282,6 +294,51 @@ def test_split_past_fitted_range_is_declined_not_clamped(groups):
     assert (
         solver_relayout_pair_cost(
             _ROWS32, destination, 32, _NORM_DIMS, _NORM_ELEMS, _DTYPE_BYTES
+        )
+        is None
+    )
+    # The pair is legal and priced; only the price is outside the fitted range.
+    price = solver_relayout_pair_price(
+        _ROWS32, destination, 32, _NORM_DIMS, _NORM_ELEMS, _DTYPE_BYTES
+    )
+    assert price is not None and not price.fitted
+    assert price.ns > 0
+
+
+def test_a_completed_reduction_copy_with_a_route_is_priced_as_unfitted():
+    """No route, no copy; a route always has a price, marked unfitted."""
+    source = PerCoreView(((0, 4),), ((0, floor(_CORE_ID / 2)),), num_cores=8)
+    reduction = CompletedReduction(2, tuple(core % 2 for core in range(8)))
+    dims = [4 * 64, 64]
+    elems = math.prod(dims)
+    for destination in (
+        PerCoreView(((0, 2),), ((0, _CORE_ID),), num_cores=2),
+        PerCoreView((), (), num_cores=8),
+        PerCoreView(((0, 4),), ((0, floor(_CORE_ID / 2)),), num_cores=8),
+    ):
+        price = completed_reduction_pair_price(
+            source,
+            destination,
+            reduction,
+            8,
+            dims,
+            elems,
+            _DTYPE_BYTES,
+            destination_num_cores=destination.num_cores,
+        )
+        assert price is not None and not price.fitted and price.ns > 0
+    # A core count that neither divides nor is divided by the producer's: no route.
+    unroutable = PerCoreView(((0, 3),), ((0, _CORE_ID),), num_cores=3)
+    assert (
+        completed_reduction_pair_price(
+            source,
+            unroutable,
+            reduction,
+            8,
+            dims,
+            elems,
+            _DTYPE_BYTES,
+            destination_num_cores=3,
         )
         is None
     )

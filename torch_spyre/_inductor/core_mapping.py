@@ -1147,6 +1147,27 @@ class PerCoreView:
         return key is not None and key == other.partition_key
 
 
+@dataclass(frozen=True)
+class CompletedReduction:
+    """A reduction split across cores whose finished value sits on one core.
+
+    ``split`` is how many cores reduce one output slice. ``core_slots[core]``
+    is that core's position in its reduction, from ``0`` to ``split - 1``. The
+    core at the last position holds the finished value. The other cores of the
+    group hold no value another operation may read.
+
+    The position decides, not the core id. The cores of one group need not be
+    adjacent or in ascending order.
+    """
+
+    split: int
+    core_slots: tuple[int, ...]
+
+    @property
+    def finisher_slot(self) -> int:
+        return self.split - 1
+
+
 def core_slices(view: PerCoreView, num_cores: int) -> dict[int, dict[int, int]]:
     if view.num_cores is not None and view.num_cores <= 0:
         raise ValueError(f"physical core count must be positive, got {view.num_cores}")
