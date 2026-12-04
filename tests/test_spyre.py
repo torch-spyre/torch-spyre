@@ -2171,10 +2171,37 @@ class TestSpyre(TestCase):
             d.view(-1)[32:160].copy_(torch.zeros(128, dtype=torch.float16))
         self.assertTrue(torch.equal(d.cpu(), base))
 
+    @parametrize(
+        "span",
+        [
+            subtest((0, 100), name="0_100"),
+            subtest((64, 164), name="64_164"),
+            subtest((0, 200), name="0_200"),
+        ],
+    )
+    def test_flattened_slice_not_whole_rows_rejected(self, span):
+        # A slice that starts at a row boundary but does not cover whole rows
+        # (100 elements over rows of 64) cannot be split into rows. It used to
+        # drop the partial row silently (36 of 100 wrong for [0:100]); now both
+        # directions raise and leave the tensor unchanged.
+        start, stop = span
+        base = self._flattened_source((64, 64), torch.float16)
+        d = base.to("spyre")
+        with self.assertRaisesRegex(RuntimeError, "spans several rows"):
+            d.view(-1)[start:stop].cpu()
+        with self.assertRaisesRegex(RuntimeError, "spans several rows"):
+            d.view(-1)[start:stop].copy_(torch.zeros(stop - start, dtype=torch.float16))
+        self.assertTrue(torch.equal(d.cpu(), base))
+
     @pytest.mark.xfail(
         strict=False,
         raises=AssertionError,
-        reason="H2D writes into part of a stick are not supported yet (#3976)",
+        reason=(
+            "H2D writes into part of a stick are not supported yet (#3976). "
+            "Non-strict: what such a write leaves in the rest of the stick "
+            "depends on how the DeepTools/flex build stages the DMA, as for "
+            "test_h2d_copy_to_substick_sliced_destination."
+        ),
     )
     def test_copy_into_flattened_slice_inside_a_stick(self):
         # [32:96] fits one row but starts mid-stick; the DMA writes whole
