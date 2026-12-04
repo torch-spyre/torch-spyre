@@ -362,8 +362,6 @@ def lower_scaled_mm(
     mat2,
     out_dtype=None,
 ):
-    mat1.realize()
-    mat2.realize()
     mat1_loader = mat1.make_loader()
     mat2_loader = mat2.make_loader()
 
@@ -427,8 +425,6 @@ def lower_bmm_fp8(
 ):
     # FP8 batched matmul: the FP8 dtype checks and BATCH_MATMUL_FP8_OP reduction
     # of lower_scaled_mm, with the per-batch-dim indexing of lower_bmm.
-    mat1.realize()
-    mat2.realize()
     mat1_loader = mat1.make_loader()
     mat2_loader = mat2.make_loader()
 
@@ -506,8 +502,6 @@ def lower_bmm_fp8(
 
 @register_spyre_lowering(torch.ops.aten.mm.default)
 def lower_mm(x, y):
-    x.realize()
-    y.realize()
     x_loader = x.make_loader()
     y_loader = y.make_loader()
 
@@ -560,7 +554,7 @@ def lower_mm(x, y):
         result_buf = V.graph.get_buffer(result.get_name())
         logger.debug(
             f"mm: x{list(x_size)} @ y{list(y_size)} -> {list(result_buf.get_size())}, "
-            f"x_layout={x.get_layout()}, y_layout={y.get_layout()}, out_layout={result_buf.get_layout()}"
+            f"out_layout={result_buf.get_layout()}"
         )
 
     return result
@@ -569,8 +563,6 @@ def lower_mm(x, y):
 @register_spyre_lowering(torch.ops.spyre.batched_matmul.default)
 @register_spyre_lowering(torch.ops.aten.bmm.default)
 def lower_bmm(x, y):
-    x.realize()
-    y.realize()
     x_loader = x.make_loader()
     y_loader = y.make_loader()
 
@@ -1086,6 +1078,49 @@ def _lower_pool2d(
     )
     result.realize()
     return result
+
+
+@register_spyre_lowering(torch.ops.spyre.histc_count)
+def lower_histc_count(idx, bin_ids, bins, out_dtype):
+    """Broadcast idx to (bins_pad, n), restickify so the bins are on the stick,
+    compare with 0..bins_pad-1 and sum down the rows in idx's dtype. Each
+    intermediate is its own realized op: split_multi_ops cannot split buffers
+    built here."""
+    aten = torch.ops.aten
+    sum_dtype = idx.get_dtype()
+    # bin_ids is the cached device ramp, shared between calls, and the count below
+    # has its shape and dtype. Inductor's buffer reuse is off on Spyre today
+    # (allow_buffer_reuse in patches.py); this keeps the ramp safe if that changes.
+    # TODO(#6700): drop this once the cached ramp is kept out of reuse.
+    V.graph.never_reuse_buffers.add(bin_ids.get_name())
+    n = int(idx.get_size()[0])
+    bins_pad = int(bin_ids.get_size()[0])
+
+    def realized(fn, *args):
+        out = fn(*args)
+        out.realize()
+        return out
+
+    def cast(t, dtype, skip_trunc=False):
+        # Synthetic origin, so the layout pass applies its dtype-conversion rule.
+        out = realized(lambda a, d: to_dtype(a, d, skip_trunc=skip_trunc), t, dtype)
+        args = (n_, dtype) if (n_ := t.get_origin_node()) is not None else ()
+        _ensure_synthetic_origin(
+            out, torch.ops.prims.convert_element_type.default, args
+        )
+        return out
+
+    rows = realized(
+        lowering.clone, lowering.expand(lowering.unsqueeze(idx, 0), [bins_pad, n])
+    )
+    xb = lowering.permute(lower_restickify(rows), [1, 0])  # (n, bins_pad)
+    eq = lowering.lowerings[aten.eq.Tensor]
+    match = realized(eq, xb, lowering.unsqueeze(bin_ids, 0))
+    counts = realized(lowering.sum_, cast(match, sum_dtype), [0])  # (bins_pad,)
+    if out_dtype != sum_dtype:
+        # Whole numbers: no trunc needed.
+        counts = cast(counts, out_dtype, skip_trunc=True)
+    return lowering.slice_(counts, 0, 0, bins)
 
 
 @register_spyre_lowering(torch.ops.aten.avg_pool2d.default)
@@ -1979,6 +2014,43 @@ def lower_tile_dim_marker(x, dim):
     # _consume_tile_dim_markers can read it back without reverse-engineering
     # it from constant_args/op_overload plumbing.
     pw.data.data.tile_marker_dim = dim
+    return pw
+
+
+@register_spyre_lowering(
+    torch.ops.spyre.active_count_marker,
+    type_promotion_kind=None,
+    # Registered globally for the same reason as tile_dim_marker above.
+    lowering_dict=lowering.lowerings,
+)
+def lower_active_count_marker(count, max_value):
+    # A one-element op that reads the count's first value, so the read (buffer
+    # and index over the enclosing loop variables) survives the splice like any
+    # other. splice_while_loops records it on the loop and removes the op.
+    if not isinstance(sympy.sympify(max_value), sympy.Integer):
+        # for_each_tile's own check sees a plain int under Dynamo; a loop over a
+        # declared dynamic dimension shows its symbolic trip count only here.
+        raise Unsupported(
+            "for_each_tile() active_count needs a static trip count, got "
+            f"{max_value} (the loop walks a declared dynamic dimension)"
+        )
+    count.realize()
+    loader = count.make_loader()
+    first = [sympy.Integer(0)] * len(count.get_size())
+
+    def inner_fn(index):
+        return loader(first)
+
+    pw = Pointwise.create(
+        device=count.get_device(),
+        dtype=count.get_dtype(),
+        inner_fn=inner_fn,
+        ranges=[1],
+        origin_node=V.get_current_node(),
+        traceback=count.get_traceback(),
+    )
+    pw.realize()
+    pw.data.data.active_count_max = int(max_value)
     return pw
 
 

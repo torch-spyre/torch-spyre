@@ -98,16 +98,20 @@ def _guard_reentry(op):
 # Attributes dynamo reads off a tensor to decide that a dim must be symbolic
 # (``mark_dynamic``, ``maybe_mark_dynamic``, ``mark_unbacked``, and
 # ``_dynamo_dynamic_range`` which carries the bounds for ``mark_dynamic``).
-# These are private torch names: ``test_mark_attributes_are_all_known`` fails
-# if a torch upgrade adds or renames one. ``detach()`` drops every Python
-# attribute of a tensor, not only these, so the twin is unmarked whatever the
-# list holds; the list only decides which tensors get a twin.
+# Dynamo itself sets ``_dynamo_propagated_dynamic_indices`` on the outputs of
+# a compiled graph with a dynamic dim, such as a for_each_tile output (#6729).
+# These are private torch names: ``test_mark_attributes_are_all_known`` and
+# ``test_compiled_output_marks_are_all_known`` fail if a torch upgrade adds or
+# renames one. ``detach()`` drops every Python attribute of a tensor, not only
+# these, so the twin is unmarked whatever the list holds; the list only decides
+# which tensors get a twin.
 _DYNAMO_DYNAMIC_MARKS = (
     "_dynamo_dynamic_indices",
     "_dynamo_dynamic_range",
     "_dynamo_weak_dynamic_indices",
     "_dynamo_unbacked_indices",
     "_dynamo_strict_unbacked_indices",
+    "_dynamo_propagated_dynamic_indices",
 )
 
 
@@ -1075,6 +1079,46 @@ def spyre__normal_(self, mean=0.0, std=1.0, *, generator=None):
     cpu_tmp.normal_(mean, std, generator=generator)
     self.copy_(cpu_tmp)
     return self
+
+
+# The generic clone, which every unsharded Spyre tensor still takes.
+_CLONE_GENERIC = torch._C.DispatchKeySet(torch._C.DispatchKey.CompositeExplicitAutograd)
+
+
+@compile_once(aten.clone.default, dynamic=False)
+def _clone_sharded(x, compiled):
+    return compiled(x)
+
+
+@torch.library.register_kernel("aten::clone", ["spyre"])  # type:ignore
+def spyre__clone(self: torch.Tensor, *, memory_format=None) -> torch.Tensor:
+    """Clone a Spyre tensor; a sharded tensor's clone stays sharded (#5823).
+
+    The generic clone (``empty_like`` + ``copy_``) gives an unsharded tensor,
+    and its ``copy_`` is an in-place write that ``plan_sharded_hbm`` rejects for
+    a sharded source. Compiled, the clone of a sharded input is an identity
+    pointwise op whose result is the graph output, so ``plan_sharded_hbm``
+    allocates it sharded with the input's placement. Box views and other
+    non-whole views of sharded tensors fail closed there, as for any compiled
+    op. Every other tensor takes the generic clone, unchanged.
+    """
+    from torch_spyre import _C
+
+    if _C._spyre_is_sharded(self):
+        if memory_format not in (
+            None,
+            torch.preserve_format,
+            torch.contiguous_format,
+        ):
+            raise RuntimeError(
+                "clone of a sharded Spyre tensor supports only "
+                "memory_format=torch.preserve_format or torch.contiguous_format, "
+                f"got {memory_format}"
+            )
+        return _clone_sharded(self)
+    return torch.ops.aten.clone.default.redispatch(
+        _CLONE_GENERIC, self, memory_format=memory_format
+    )
 
 
 @torch.library.register_kernel("aten::zero_", ["spyre"])  # type:ignore
