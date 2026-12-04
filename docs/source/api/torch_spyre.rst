@@ -731,6 +731,14 @@ Environment Variables
      - Wall-clock budget for one CP-SAT solve (default ``60``; ``0``
        disables the limit). Applies separately to each optimization phase.
        A timeout may return a feasible plan without proving optimality.
+   * - ``SPYRE_CPSAT_CANONICAL_PLAN``
+     - After a CP-SAT solve proves its optimum, pick one fixed plan among
+       the equally good ones, so the same graph compiles to the same
+       divisions and LX addresses every time (default ``1``). This is one
+       more solve; set ``0`` to skip it.
+   * - ``CPSAT_CANONICAL_TIME_LIMIT_SECONDS``
+     - Wall-clock budget for that solve in seconds (default ``2``). When it
+       runs out the plan is still optimal but may differ between compiles.
    * - ``HBM_POOL_PLANNING``
      - Enable HBM-pool planning for intermediates not in LX
        (default ``1``)

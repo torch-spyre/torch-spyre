@@ -62,7 +62,10 @@ try:
         _SympyExprToCpSat,
         _simplify_eq_conjunction,
     )
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+        CpSatLayoutSolver,
+        _PlacementUnit,
+    )
 
     _HAS_ORTOOLS = True
 except ImportError:
@@ -3114,6 +3117,391 @@ class UniquenessCheckTest(TestCase):
                 self._spill_cost(solver.buffers)
             )
         self.assertTrue(all(b.address is None for b in plan))
+
+
+@unittest.skipUnless(_HAS_ORTOOLS, "cpsat canonical plan tests need ortools")
+class CanonicalPlanTest(TestCase):
+    """The stage that follows a proven optimum and picks one plan among the
+    equally good ones, so that the same graph always compiles to the same plan
+    (#6724).
+
+    A multi-worker solve returns whichever tied plan a worker reaches first.
+    The tests stand in for that race by pinning the first solve to a chosen
+    tied plan.
+    """
+
+    _LOGGER = "torch_spyre._inductor.scratchpad.ilp_solver_ortools"
+
+    @staticmethod
+    def _tied_buffers():
+        """Two buffers, each free to split either of two dims in two: the same
+        core count and the same balance cost, so no stage but the last ranks
+        the four plans."""
+
+        def divisions():
+            return [CoreDivision(splits={"h": 2}), CoreDivision(splits={"w": 2})]
+
+        return [
+            CoreDivisionBuffer(
+                name,
+                400,
+                [0, 1],
+                core_divisions=divisions(),
+                residency_reason="no consumer reads it from LX",
+            )
+            for name in ("a", "b")
+        ]
+
+    @staticmethod
+    def _cost(buffers):
+        return sympy.Integer(1000) / buffers[0].sym_cores
+
+    def _plan(self, steer, priced):
+        """The divisions chosen when the first solve is steered to ``steer``
+        (division index per buffer name)."""
+        buffers = self._tied_buffers()
+        solver = CpSatLayoutSolver(buffers, size=1 << 20, alignment=1)
+        solve = cp_model.CpSolver.Solve
+        calls = []
+
+        def steered(cp_solver, model, *args, **kwargs):
+            calls.append(model)
+            if len(calls) > 1:
+                return solve(cp_solver, model, *args, **kwargs)
+            for index, var in enumerate(model.proto.variables):
+                name = var.name.removeprefix("div_")
+                if var.name.startswith("div_") and name in steer:
+                    model.add_hint(
+                        model.get_int_var_from_proto_index(index), steer[name]
+                    )
+            # Only for this solve: the stage copies the solver's parameters.
+            cp_solver.parameters.fix_variables_to_their_hinted_value = True
+            try:
+                return solve(cp_solver, model, *args, **kwargs)
+            finally:
+                cp_solver.parameters.fix_variables_to_their_hinted_value = False
+
+        with mock.patch.object(cp_model.CpSolver, "Solve", steered):
+            plan = solver.plan_layout_and_core_divisions(
+                self._cost(buffers) if priced else None
+            )
+        return {b.name: b.chosen_division for b in plan}, solver
+
+    def test_without_the_stage_the_plan_follows_the_first_solve(self):
+        """The control: the steering reaches the plan, so the tests below
+        would catch a stage that did nothing."""
+        with config.patch(cpsat_canonical_plan=False):
+            first, _ = self._plan({"a": 0, "b": 0}, priced=True)
+            second, _ = self._plan({"a": 1, "b": 1}, priced=True)
+        self.assertEqual(first, {"a": 0, "b": 0})
+        self.assertEqual(second, {"a": 1, "b": 1})
+
+    def test_tied_plans_resolve_to_one(self):
+        for priced in (True, False):
+            with self.subTest(priced=priced):
+                plans = [
+                    self._plan({"a": i, "b": j}, priced)[0]
+                    for i in (0, 1)
+                    for j in (0, 1)
+                ]
+                self.assertEqual(plans, [plans[0]] * 4)
+
+    def test_the_stage_is_recorded_beside_the_solve_it_follows(self):
+        _, solver = self._plan({"a": 0, "b": 0}, priced=True)
+        stats = solver.last_solve_stats
+        self.assertEqual(stats["status"], "OPTIMAL")
+        self.assertTrue(stats["objective_used"])
+        self.assertEqual(stats["canonical"]["status"], "OPTIMAL")
+        self.assertLess(stats["canonical"]["tie_slack"], 0.01)
+
+    def test_the_stage_never_gives_up_cost(self):
+        """The priced cost is held before anything the stage prefers: the
+        dearer division here is the more balanced one."""
+        fast = CoreDivision(splits={"h": 4})
+        slow = CoreDivision(splits={"h": 1})
+        buf = CoreDivisionBuffer(
+            "a",
+            400,
+            [0, 1],
+            core_divisions=[slow, fast],
+            residency_reason="no consumer reads it from LX",
+        )
+        (plan,) = CpSatLayoutSolver(
+            [buf], size=1 << 20, alignment=1
+        ).plan_layout_and_core_divisions(sympy.Integer(1000) / buf.sym_cores)
+        self.assertEqual(plan.chosen_division, 1)
+
+    def test_cores_then_balance_rank_before_the_fixed_weights(self):
+        """An unpriced choice goes to the most cores, then the most balanced
+        split, as in the fallback objective."""
+        narrow = CoreDivision(splits={"h": 2})
+        lopsided = CoreDivision(splits={"h": 4})
+        balanced = CoreDivision(splits={"h": 2, "w": 2})
+        buf = CoreDivisionBuffer(
+            "a",
+            400,
+            [0, 1],
+            core_divisions=[narrow, lopsided, balanced],
+            residency_reason="no consumer reads it from LX",
+        )
+        priced = CoreDivisionBuffer("b", 128, [0, 1], core_divisions=[CoreDivision()])
+        solver = CpSatLayoutSolver([buf, priced], size=1 << 20, alignment=1)
+        plan = solver.plan_layout_and_core_divisions(4000 * (1 - priced.sym_is_lx))
+        self.assertEqual({b.name: b.chosen_division for b in plan}["a"], 2)
+
+    def _plan_with_second_solve(self, second):
+        """Plan the tied buffers with the stage's solve replaced by ``second``
+        (given the real solve and its arguments)."""
+        buffers = self._tied_buffers()
+        solver = CpSatLayoutSolver(buffers, size=1 << 20, alignment=1)
+        solve = cp_model.CpSolver.Solve
+        calls = []
+
+        def patched(cp_solver, model, *args, **kwargs):
+            calls.append(model)
+            if len(calls) == 2:
+                return second(solve, cp_solver, model)
+            return solve(cp_solver, model, *args, **kwargs)
+
+        with mock.patch.object(cp_model.CpSolver, "Solve", patched):
+            plan = solver.plan_layout_and_core_divisions(self._cost(buffers))
+        self.assertEqual(len(calls), 2)
+        return plan, solver
+
+    def test_an_unproven_stage_keeps_an_optimal_plan(self):
+        """A stage that runs out of time returns a plan of the same cost and
+        says the plan may differ next time."""
+
+        def feasible(solve, cp_solver, model):
+            solve(cp_solver, model)
+            return cp_model.FEASIBLE
+
+        with self.assertLogs(self._LOGGER, level="INFO") as logs:
+            plan, solver = self._plan_with_second_solve(feasible)
+        self.assertTrue(any("canonical stage ended" in line for line in logs.output))
+        self.assertTrue(all(b.chosen_division in (0, 1) for b in plan))
+        self.assertEqual(solver.last_solve_stats["canonical"]["status"], "FEASIBLE")
+
+    def test_a_stage_with_no_plan_keeps_the_first(self):
+        def unknown(solve, cp_solver, model):
+            solve(cp_solver, model)
+            return cp_model.UNKNOWN
+
+        plan, _ = self._plan_with_second_solve(unknown)
+        self.assertTrue(all(b.chosen_division in (0, 1) for b in plan))
+
+    def test_the_stage_has_its_own_budget(self):
+        """Its budget is the canonical one, never above the solve's."""
+        for canonical, solve_limit, expected in ((2.0, 60.0, 2.0), (5.0, 3.0, 3.0)):
+            with self.subTest(canonical=canonical, solve_limit=solve_limit):
+                buffers = self._tied_buffers()
+                solve = cp_model.CpSolver.Solve
+                limits = []
+
+                def record(cp_solver, model, *args, **kwargs):
+                    limits.append(cp_solver.parameters.max_time_in_seconds)
+                    return solve(cp_solver, model, *args, **kwargs)
+
+                with (
+                    config.patch(
+                        cpsat_canonical_time_limit_seconds=canonical,
+                        cpsat_time_limit_seconds=solve_limit,
+                    ),
+                    mock.patch.object(cp_model.CpSolver, "Solve", record),
+                ):
+                    solver = CpSatLayoutSolver(buffers, size=1 << 20, alignment=1)
+                    solver.plan_layout_and_core_divisions(self._cost(buffers))
+                self.assertEqual(limits, [solve_limit, expected])
+
+    def test_a_time_limited_solve_skips_the_stage(self):
+        """Only a proven optimum has a set of ties to choose from."""
+        buffers = self._tied_buffers()
+        solver = CpSatLayoutSolver(buffers, size=1 << 20, alignment=1)
+        solve = cp_model.CpSolver.Solve
+        calls = []
+
+        def feasible(cp_solver, model, *args, **kwargs):
+            calls.append(model)
+            solve(cp_solver, model, *args, **kwargs)
+            return cp_model.FEASIBLE
+
+        with mock.patch.object(cp_model.CpSolver, "Solve", feasible):
+            solver.plan_layout_and_core_divisions(self._cost(buffers))
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("canonical", solver.last_solve_stats)
+
+
+@unittest.skipUnless(_HAS_ORTOOLS, "cpsat canonical plan tests need ortools")
+class ObjectiveLockTest(TestCase):
+    """``CpSatLayoutSolver._lock_objective``: the constraint that keeps a later
+    stage among the plans tied with the optimum it follows."""
+
+    @staticmethod
+    def _model():
+        model = cp_model.CpModel()
+        x = model.new_int_var(0, 5, "x")
+        y = model.new_int_var(0, 5, "y")
+        model.add(x + y >= 4)
+        return model, x, y
+
+    def _lock_then_minimize(self, model, objective):
+        solver = cp_model.CpSolver()
+        self.assertEqual(solver.Solve(model), cp_model.OPTIMAL)
+        slack = CpSatLayoutSolver._lock_objective(model, solver)
+        self.assertIsNotNone(slack)
+        model.minimize(objective)
+        after = cp_model.CpSolver()
+        self.assertEqual(after.Solve(model), cp_model.OPTIMAL)
+        return after
+
+    def test_an_integer_objective_is_held_exactly(self):
+        model, x, y = self._model()
+        model.minimize(x + y)
+        after = self._lock_then_minimize(model, -x)
+        self.assertEqual((after.Value(x), after.Value(y)), (4, 0))
+
+    def test_the_slack_reported_is_what_the_lock_admits(self):
+        model, x, y = self._model()
+        model.minimize(x + y)
+        solver = cp_model.CpSolver()
+        solver.Solve(model)
+        self.assertEqual(CpSatLayoutSolver._lock_objective(model, solver), 0.0)
+
+        model, x, y = self._model()
+        model.minimize(1.5 * x + 1.5 * y)
+        solver = cp_model.CpSolver()
+        solver.Solve(model)
+        slack = CpSatLayoutSolver._lock_objective(model, solver)
+        # Halves scale exactly, so only the tie slack is left.
+        self.assertAlmostEqual(slack, 1e-3, delta=1e-6)
+
+    def test_a_fixed_variable_costs_the_lock_no_precision(self):
+        """A constant term is the same in every plan, so its size must not
+        coarsen the copy the lock is written in."""
+        model, x, y = self._model()
+        fixed = model.new_int_var(10**9, 10**9, "fixed")
+        model.minimize(fixed * (1 / 3) + 1.5 * x + 1.5 * y)
+        solver = cp_model.CpSolver()
+        solver.Solve(model)
+        slack = CpSatLayoutSolver._lock_objective(model, solver)
+        self.assertAlmostEqual(slack, 1e-3, delta=1e-6)
+
+    def test_an_integer_maximum_is_held(self):
+        model, x, y = self._model()
+        model.maximize(x + y)
+        after = self._lock_then_minimize(model, x)
+        self.assertEqual((after.Value(x), after.Value(y)), (5, 5))
+
+    def test_a_float_objective_is_held(self):
+        model, x, y = self._model()
+        model.minimize(1.5 * x + 1.5 * y)
+        after = self._lock_then_minimize(model, -x)
+        self.assertEqual((after.Value(x), after.Value(y)), (4, 0))
+
+    def test_a_float_maximum_is_held(self):
+        model, x, y = self._model()
+        model.maximize(0.25 * x - 0.5 * y)
+        after = self._lock_then_minimize(model, -y)
+        self.assertEqual((after.Value(x), after.Value(y)), (5, 0))
+
+    def test_a_float_lock_separates_costs_a_nanosecond_apart(self):
+        """The slack that admits ties is far below a priced difference, even
+        beside a cost of a second."""
+        model = cp_model.CpModel()
+        pick = model.new_bool_var("pick")
+        big = model.new_int_var(1, 1, "big")
+        model.minimize(1e9 * big + 1.0 * pick)
+        after = self._lock_then_minimize(model, -pick)
+        self.assertEqual(after.Value(pick), 0)
+
+    def test_a_float_lock_admits_equal_costs_that_round_apart(self):
+        """Thirds do not scale to integers exactly; every plan of equal cost
+        must still pass the lock."""
+        model = cp_model.CpModel()
+        a = model.new_int_var(0, 3, "a")
+        b = model.new_int_var(0, 3, "b")
+        model.add(a + b == 3)
+        model.minimize(a * (1 / 3) + b * (1 / 3))
+        after = self._lock_then_minimize(model, -a)
+        self.assertEqual(after.Value(a), 3)
+        model.minimize(a)
+        again = cp_model.CpSolver()
+        self.assertEqual(again.Solve(model), cp_model.OPTIMAL)
+        self.assertEqual(again.Value(a), 0)
+
+    def test_a_model_with_no_objective_is_left_alone(self):
+        model, _, _ = self._model()
+        solver = cp_model.CpSolver()
+        solver.Solve(model)
+        before = len(model.proto.constraints)
+        self.assertEqual(CpSatLayoutSolver._lock_objective(model, solver), 0.0)
+        self.assertEqual(len(model.proto.constraints), before)
+
+    def test_an_objective_too_large_to_scale_is_refused(self):
+        model, x, y = self._model()
+        solver = cp_model.CpSolver()
+        solver.Solve(model)
+        model.minimize(1e308 * x + 1e308 * y)
+        before = len(model.proto.constraints)
+        self.assertIsNone(CpSatLayoutSolver._lock_objective(model, solver))
+        self.assertEqual(len(model.proto.constraints), before)
+
+
+@unittest.skipUnless(_HAS_ORTOOLS, "cpsat canonical plan tests need ortools")
+class CanonicalAddressTest(TestCase):
+    """LX addresses follow from the plan, not from where the solver happened
+    to put each buffer."""
+
+    @staticmethod
+    def _plan_order(unit):
+        return (unit.start_time, unit.end_time, min(unit.members))
+
+    @staticmethod
+    def _solver_order(unit):
+        return (unit.original_offset, unit.start_time)
+
+    @staticmethod
+    def _units(offsets):
+        spans = {"a": (1, 0, 2), "b": (1, 1, 5), "c": (2, 2, 6)}
+        return [
+            _PlacementUnit([name], size, start, end, offsets[name])
+            for name, (size, start, end) in spans.items()
+        ]
+
+    def test_plan_order_ignores_the_solver_offsets(self):
+        packings = [
+            CpSatLayoutSolver._justify(self._units(offsets), 8, self._plan_order)
+            for offsets in (
+                {"a": 0, "b": 2, "c": 0},
+                {"a": 7, "b": 0, "c": 3},
+                {"a": 3, "b": 6, "c": 1},
+            )
+        ]
+        self.assertEqual(packings, [{"a": 0, "b": 1, "c": 2}] * 3)
+
+    def test_plan_order_can_fail_where_the_solver_order_fits(self):
+        """First fit by start time strands ``c`` above ``b``; the solver's own
+        stacking is the fallback."""
+        offsets = {"a": 0, "b": 2, "c": 0}
+        self.assertIsNone(
+            CpSatLayoutSolver._justify(self._units(offsets), 3, self._plan_order)
+        )
+        self.assertEqual(
+            CpSatLayoutSolver._justify(self._units(offsets), 3, self._solver_order),
+            offsets,
+        )
+
+    def test_a_tight_scratchpad_still_gets_a_legal_layout(self):
+        """The same three buffers through the whole solver, in a scratchpad
+        only the solver's stacking fits."""
+        buffers = [
+            LifetimeBoundBuffer("a", 1, [0, 1]),
+            LifetimeBoundBuffer("b", 1, [1, 4]),
+            LifetimeBoundBuffer("c", 2, [2, 5]),
+        ]
+        plan = CpSatLayoutSolver(buffers, 3, alignment=1).plan_layout()
+        _assert_legal_layout(self, plan, 3, 1)
+        self.assertTrue(all(b.address is not None for b in plan))
 
 
 class TestCpSatUnallocatedReads(TestCase):

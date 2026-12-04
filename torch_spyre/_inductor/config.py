@@ -584,6 +584,22 @@ enable_uniqueness_check: bool = (
     os.environ.get("SPYRE_ENABLE_UNIQUENESS_CHECK", "0") == "1"
 )
 
+# After a CP-SAT solve proves its optimum, pick the canonical plan among the
+# equally good ones, so that compiling the same graph again gives the same
+# divisions, in-place merges and LX addresses (#6724). This is one more solve.
+# Set SPYRE_CPSAT_CANONICAL_PLAN=0 to skip it and take whichever optimal plan
+# the solver's workers reach first.
+cpsat_canonical_plan: bool = os.environ.get("SPYRE_CPSAT_CANONICAL_PLAN", "1") == "1"
+
+# Wall-clock budget for that solve, in seconds, never above
+# ``cpsat_time_limit_seconds``. Proving which tied plan is the canonical one
+# is quick for the models that solve in under a second and takes several times
+# the solve itself beyond that, so the budget is short: a large graph gives up
+# the canonical plan and not compile time.
+cpsat_canonical_time_limit_seconds: float = float(
+    os.environ.get("CPSAT_CANONICAL_TIME_LIMIT_SECONDS", "2")
+)
+
 # solver_relayout_edge_context's same-tile-group exception (#5057): without it,
 # a coarse-tiled producer or consumer can never host a relayout candidate at
 # all, even when the pair shares one loop_group_id (same iteration, same tile,
