@@ -25,7 +25,13 @@ import torch
 from torch.testing._internal.common_utils import run_tests, TestCase
 from torch._inductor.dependencies import MemoryDep, ReadWrites
 from torch._inductor.graph import GraphLowering
-from torch._inductor.ir import FixedLayout, InputBuffer, MutationLayoutSHOULDREMOVE
+from torch._inductor.ir import (
+    ComputedBuffer,
+    FixedLayout,
+    InputBuffer,
+    MutationLayoutSHOULDREMOVE,
+    Reduction,
+)
 from torch._inductor.virtualized import V
 from torch_spyre._C import (
     DataFormats,
@@ -1141,6 +1147,75 @@ class TestFactorizedMatmulCandidates(TestCase):
             arg, contraction, BATCH_MATMUL_FP8_OP, "x"
         )
         self.assertEqual(result, qfp8wt)
+
+
+class TestFactorizedRestickifyIgnoresValidElements(TestCase):
+    """``compute_restickify_needed`` compares a factorized matmul input to its
+    target by geometry alone (#6850).
+
+    The comparison only matters for a factorized input to a matmul, so the test
+    builds both.  A target with the input's geometry but other
+    ``valid_elements`` does not need a restickify; comparing with ``==`` would
+    ask for a copy to an identical geometry.
+    """
+
+    def setUp(self):
+        super().setUp()
+        lq, generated, contraction = sympy.symbols(
+            "lq generated contraction", integer=True, nonnegative=True
+        )
+        self.dep = MemoryDep(
+            "x",
+            4096 * lq + contraction,
+            (lq, generated, contraction),
+            (8, 4096, 4096),
+        )
+        self.host = FixedLayout(
+            torch.device("cpu"), torch.float16, [1, 8, 4096], [32768, 4096, 1]
+        )
+        # The factorized layout of TestFactorizedMatmulCandidates: the
+        # contraction variable lands on two outer axes as well as the stick.
+        self.geometry = (
+            [8, 2, 32, 64],
+            [4096, 64, 128, 1],
+            get_device_dtype(torch.float16),
+        )
+        self.in_stl = SpyreTensorLayout(
+            *self.geometry, {(0,): 8, (2,): 32, (1, 3): 128}
+        )
+        data = mock.MagicMock(spec=Reduction)
+        data.reduction_type = BATCH_MATMUL_OP
+        self.matmul = ComputedBuffer(name="mm", layout=self.host, data=data)
+        self.matmul.get_read_writes = mock.MagicMock(
+            return_value=ReadWrites({self.dep}, set(), set())
+        )
+
+    def _needed(self, out_stl, op):
+        with V.set_graph_handler(SimpleNamespace()):
+            return compute_restickify_needed(
+                self.in_stl, self.host, self.dep, out_stl, self.dep, op=op
+            )
+
+    def test_target_differing_only_in_valid_elements_needs_no_restickify(self):
+        padded = SpyreTensorLayout(*self.geometry, {(0,): 8, (2,): 32, (1, 3): 100})
+        # Without this the test would pass with an == comparison too.
+        self.assertNotEqual(self.in_stl, padded)
+        self.assertEqual(self._needed(padded, self.matmul), (False, None))
+
+    def test_factorized_mismatch_is_reached(self):
+        """Control: the setup above reaches the factorized-mismatch branch.
+
+        A target with other geometry asks for a restickify with the matmul op
+        and not without it, so the matmul op is what makes the comparison
+        count.
+        """
+        canonical = SpyreTensorLayout(
+            [1, 8, 4096], [32768, 4096, 1], torch.float16, [0, 1, 2]
+        )
+        needed, target = self._needed(canonical, self.matmul)
+        self.assertTrue(needed)
+        self.assertIsNotNone(target)
+        self.assertEqual(self._needed(canonical, None), (False, None))
 
 
 class TestTilingExprToDeviceExpr(TestCase):

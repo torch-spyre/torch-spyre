@@ -791,8 +791,6 @@ Environment Variables
    * - ``MAX_BUCKETS``
      - Maximum number of buckets, ``max / granularity``, a declared dimension
        may have (default ``256``)
-   * - ``MIN_DEFAULT_GRANULARITY``
-     - Minimum default granularity for work division (default ``4``)
    * - ``SPYRE_INDUCTOR_IGNORE_WORK_DIV_HINTS``
      - Ignore ``spyre_hint(work_div={...})`` work-division hints and use
        the automatic work-distribution planner (default ``0``)

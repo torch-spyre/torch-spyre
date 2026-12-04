@@ -877,6 +877,32 @@ def _reads_graph_inputs_only(op) -> bool:
     return all(dep.name in graph_inputs for dep in op.get_read_writes().reads)
 
 
+def _hold_division_along_tiled_dim(cores: int):
+    """Narrow each tiled op's division menu to ``cores`` along its one tiled dim.
+
+    The hold has to be in the menu, ahead of the solve. The solve places a
+    buffer in LX at the per-core footprint of the division it chooses for it,
+    so a division swapped in after the solve keeps addresses spaced for
+    another footprint: two buffers the solve stacked then overlap, and one it
+    merged in place do not, whichever of the two equal plans CP-SAT returned.
+    """
+    enumerate_divisions = CoOptimizingAllocator._enumerate_core_divisions
+
+    def held(alloc, op, max_cores, graph=None, tiling_menu=None):
+        divisions, whole_space = enumerate_divisions(
+            alloc, op, max_cores, graph, tiling_menu
+        )
+        kept = [
+            division
+            for division in divisions
+            if len(division.tile_splits) == 1
+            and division.splits == {division.tile_splits[0][0]: cores}
+        ]
+        return (kept, False) if kept else (divisions, whole_space)
+
+    return patch.object(CoOptimizingAllocator, "_enumerate_core_divisions", held)
+
+
 @unittest.skipUnless(_HAS_ORTOOLS, "the cpsat solver needs ortools")
 class TileOwnershipGroupingTests(unittest.TestCase):
     """A consumer shares its producer's loop nest only where it reads it tile by
@@ -1135,15 +1161,15 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         self.assertIsNone(_nest_mismatch(nests[0], (4,)), _describe(tiling))
 
     def test_a_tile_is_divided_across_cores_along_its_tiled_dim(self):
-        # Every op runs one d0:4 nest, 16 rows to a tile. The solve owns each
-        # op's division and ties the divisions of the nest together, so it may
-        # give each core a slice of the tiled dim itself. The balanced division
-        # it prefers does: 4 cores along those 16 rows.
+        # Every op runs one d0:4 nest, 16 rows to a tile, and is held to 4
+        # cores along those 16 rows, whatever division the objective prefers:
+        # each core gets a slice of the tiled dim itself.
         x = torch.randn(64, 64, 128, dtype=torch.float16)
         y = torch.randn(64, 64, 128, dtype=torch.float16)
-        cpu, device, tiling = self._compile(
-            lambda x, y: (x + y) * 2 + 1, (x, y), consumer_menu=[_D0_BY_4]
-        )
+        with _hold_division_along_tiled_dim(4):
+            cpu, device, tiling = self._compile(
+                lambda x, y: (x + y) * 2 + 1, (x, y), consumer_menu=[_D0_BY_4]
+            )
         self._assert_close(device, cpu)
         (nest,) = _nests(tiling).values()
         model_ops = self._model_ops(nest)
@@ -1151,7 +1177,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         dim_0_stride = 64 * 128
         for name in model_ops:
             splits = CollectTilingPasses.core_splits[name]
-            self.assertGreater(splits.get(dim_0_stride, 1), 1, f"{name}: {splits}")
+            self.assertEqual(splits, {dim_0_stride: 4}, name)
 
     def test_a_cut_tile_resides_on_the_tiled_graph(self):
         # The producer is tiled and its readers are not, so it is a cut: its
