@@ -29,7 +29,6 @@ from torch_spyre._inductor.loop_facts import (
     shared_loop_depth,
 )
 from torch_spyre._inductor.loop_node import LoopMember
-from torch_spyre._inductor.scratchpad.utils import counted_loop_group_path
 
 
 def _info(gid, counts, tiled=None, tiled_red=None):
@@ -136,8 +135,7 @@ def test_agrees_with_existing_readers():
         _op(LoopMember((0,), [32], [[]])),
     ]
     for op in ops:
-        path = counted_loop_group_path(op)
-        assert counted_loop_path(op) == path
+        path = counted_loop_path(op)
         levels = enclosing_loops(op)
         assert len(levels) == len(path)
         gid = cost_gid(op) or ()

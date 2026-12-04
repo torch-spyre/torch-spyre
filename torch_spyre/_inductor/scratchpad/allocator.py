@@ -122,7 +122,6 @@ from torch_spyre._inductor.scratchpad.utils import (
     _would_produce_lx_back_gap,
     OP_OUTPUT_NOT_GOOD_FOR_LX_REUSE,
     counted_loop_entry,
-    counted_loop_group_path,
     counted_loop_lifetime_overrides,
     is_loop_carry_storage as _is_loop_carry_storage,
 )
@@ -419,11 +418,12 @@ class DrainPlan:
     update_name:
         Its one tagged in-loop mutator (``_loop_carry_record.update_name``).
     loop_group:
-        The update's loop group path (``_access_group_path``) -- exactly one level.
+        The update's loop group path (``counted_loop_path``) -- exactly one level.
     anchor_op:
-        The last operation of the loop's group subtree, as an ``Operation``
-        object (identity survives other clones; a saved index would not).
-        The drain is inserted immediately after it.
+        The last operation of the update's loop span in the program, as an
+        ``Operation`` object (identity survives other clones; a saved index
+        would not). The drain is inserted after the top-level entry that holds
+        it.
     loop_origin:
         The exact FX ``while_loop`` HOP node retained by the splice; the drain
         clone's FX node is inserted after it.
@@ -443,15 +443,6 @@ class DrainPlan:
     loop_origin: Any
     collective: Optional[Operation] = None
     post_loop_accesses: tuple[Operation, ...] = ()
-
-
-def _access_group_path(op: Operation) -> tuple[int, ...]:
-    """The op's counted-loop group path; an extern kernel runs once, so ``()``.
-
-    The same answer as ``scratchpad.utils.counted_loop_group_path``; both are
-    kept as named entry points for their callers.
-    """
-    return counted_loop_path(op)
 
 
 def _is_reinterpret_output_entry(entry: Any) -> bool:
@@ -476,7 +467,7 @@ def _is_reinterpret_output_entry(entry: Any) -> bool:
 
 
 def validated_drain_plans(
-    graph: GraphLowering, *, division_is_fixed: bool
+    graph: GraphLowering, *, division_is_fixed: bool, program: LoopProgram
 ) -> dict[str, DrainPlan]:
     """The validated post-loop materialization plan for every eligible carry.
 
@@ -502,12 +493,12 @@ def validated_drain_plans(
     P4  that update is the only op mutating the storage, apart from P2b's
         post-loop accesses (an in-place collective and its waits mutate their
         operand through ``MutationOutput``s), which the push repoints;
-    P5  the update's group path is exactly one level, every in-loop access of
-        the storage is that update, and the storage itself (the initializer)
-        has no loop membership;
+    P5  the update runs in exactly one loop of ``program``, every in-loop
+        access of the storage is that update, and the storage itself (the
+        initializer) runs in no loop;
     P6  the retained FX ``while_loop`` origin lives in this graph;
-    P7  the loop's group subtree is non-empty, so its last member -- the
-        lowered insertion anchor -- exists;
+    P7  the anchor is the last op of the update's loop span in ``program``
+        (it exists: the update is in that span);
     P8  the storage has an FX origin in this graph: the drain's FX clone reads
         that node.  The pre-loop ownership copy of a caller's init is built
         without origins by design (``while_loop_bridge._make_copying_buffer``),
@@ -554,10 +545,10 @@ def validated_drain_plans(
         update_op = op_by_name.get(record.update_name)
         if update_op is None:
             continue
-        update_group = _access_group_path(update_op)
-        if len(update_group) != 1:
+        update_loops = program.loops_of(update_op)
+        if len(update_loops) != 1:
             continue
-        if _access_group_path(storage_op):
+        if program.loops_of(storage_op):
             continue
         storage_mutators = mutators.get(name, [])
         if [op for op in storage_mutators if op is update_op] != [update_op]:
@@ -574,15 +565,11 @@ def validated_drain_plans(
                 for dep in op_read_writes(op).reads | op_read_writes(op).writes
             )
         ]
-        if any(_access_group_path(op) for op in accessors):
+        if any(program.loops_of(op) for op in accessors):
             continue
-        anchor_op = None
-        for op in graph.operations:
-            op_group = _access_group_path(op)
-            if op_group and op_group[0] == update_group[0]:
-                anchor_op = op
-        if anchor_op is None:
-            continue
+        anchor_span = program.span(update_loops[0])
+        assert anchor_span is not None  # the update is in its own loop's span
+        anchor_op = program.ops()[anchor_span[1]]
         output_entries = [
             index
             for index, entry in enumerate(graph.graph_outputs)
@@ -613,7 +600,10 @@ def validated_drain_plans(
         plans[name] = DrainPlan(
             storage_name=name,
             update_name=record.update_name,
-            loop_group=update_group,
+            # A membership record, not a program answer. No pass reads it today
+            # (only a test does); the lifetime code near it (the drain's
+            # lifetime end overrides) is a lifetime question for A3.
+            loop_group=counted_loop_path(update_op),
             anchor_op=anchor_op,
             loop_origin=loop_origin,
             collective=collective,
@@ -773,17 +763,15 @@ def _hoisted_input_clone_entry(
     first_use = graph.operations.index(users[0])
     if _extern_kernel_in_live_range(graph, list(range(start, first_use + 1))):
         return None
-    outer = counted_loop_group_path(entry)[:1]
+    outer = counted_loop_path(entry)[:1]
     end = max(
-        i
-        for i, op in enumerate(graph.operations)
-        if counted_loop_group_path(op)[:1] == outer
+        i for i, op in enumerate(graph.operations) if counted_loop_path(op)[:1] == outer
     )
     if _multi_output_extern_kernel_in_live_range(graph, [start, end]):
         return None
-    last_outer = counted_loop_group_path(users[-1])[:1]
+    last_outer = counted_loop_path(users[-1])[:1]
     if last_outer and not any(
-        counted_loop_group_path(op)[:1] == last_outer
+        counted_loop_path(op)[:1] == last_outer
         for op in graph.operations[graph.operations.index(users[-1]) + 1 :]
     ):
         return None
@@ -3448,7 +3436,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # must all consume this same object.  Re-deriving it after the solve
         # could disagree with what residency actually admitted.
         self._validated_drain_plans = validated_drain_plans(
-            graph, division_is_fixed=False
+            graph, division_is_fixed=False, program=program
         )
         in_place = self._determine_in_place_division_invariant(graph)
         division_map = self._division_map(
@@ -3464,6 +3452,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             and is_restickify_op(op, graph)
             and divisions[op.name] != [_upstream_core_division(graph, op)]
         }
+        graph_op_by_name = {op.get_name(): op for op in graph.operations}
         while True:
             buffers = self._build_cd_bound_buffers(
                 graph, in_place, division_map, program=program
@@ -3476,15 +3465,16 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             rejected = [
                 name
                 for name, op in pending.items()
-                if pricing.get(name) is op
+                if pricing.get(name) is None
+                or pricing.get(name) is op
                 # The priced op is the projection's stand-in for ``op``, which is
                 # the one the program holds.
                 or not self._direct_read_candidates_priced(
-                    pricing.get(name),
+                    pricing[name],
                     divisions[name],
                     buffers,
                     program=program,
-                    stands_in_for=op,
+                    stands_in_for=_stood_in_for(pricing[name], graph_op_by_name),
                 )
             ]
             if not rejected:
@@ -3966,6 +3956,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # Chosen tilings can insert operations after the solve. Read current
         # graph positions without changing the solver's lifetime records.
         current_uses = calculate_liveness(graph)
+        # Not the solve's program: the graph has been edited since it was built.
+        program = LoopProgram(graph)
         by_name = {b.name: b for b in allocation}
         gaps = FirstFitLayoutSolver([], self.size)
         placed: list[LifetimeBoundBuffer] = []
@@ -4008,8 +4000,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 or op.get_name() != b.name
                 or not _is_matmul_op(op)
                 or not isinstance(op.layout, FixedTiledLayout)
-                or _access_group_path(op)
-                or _access_group_path(consumer)
+                or program.loops_of(op)
+                or program.loops_of(consumer)
                 or _is_tiled_advancing(op)
                 or GraphEditor.collective_operand_name(consumer) != b.name
                 or origin_in_graph(op.origins, graph.graph) is None

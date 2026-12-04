@@ -8901,7 +8901,6 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             patch.object(
                 allocator_module, "_is_matmul_op", side_effect=lambda op: op is producer
             ),
-            patch.object(allocator_module, "_access_group_path", return_value=()),
             patch.object(allocator_module, "_is_tiled_advancing", return_value=False),
             patch.object(
                 allocator_module.GraphEditor,
@@ -9253,10 +9252,8 @@ class TestHoistedInputClone(unittest.TestCase):
         return SimpleNamespace(operations=list(ops))
 
     def test_entry_is_the_outermost_loop_start(self):
-        from torch_spyre._inductor.scratchpad.utils import (
-            counted_loop_entry,
-            counted_loop_group_path,
-        )
+        from torch_spyre._inductor.loop_facts import counted_loop_path
+        from torch_spyre._inductor.scratchpad.utils import counted_loop_entry
 
         pre = _LoopOp("pre")
         first = _LoopOp("first", (0,))
@@ -9264,7 +9261,7 @@ class TestHoistedInputClone(unittest.TestCase):
         later = _LoopOp("later", (0,))
         other_loop = _LoopOp("other", (1,))
         ops = [pre, first, inner, later, other_loop]
-        self.assertEqual(counted_loop_group_path(inner), (0, 1))
+        self.assertEqual(counted_loop_path(inner), (0, 1))
         self.assertIs(counted_loop_entry(ops, inner), first)
         self.assertIs(counted_loop_entry(ops, later), first)
         self.assertIs(counted_loop_entry(ops, other_loop), other_loop)
@@ -9272,33 +9269,13 @@ class TestHoistedInputClone(unittest.TestCase):
 
     def test_extern_kernel_with_loop_info_is_not_a_member(self):
         # Same rule as counted_loop_lifetime_overrides: an extern kernel runs once.
-        from torch_spyre._inductor.scratchpad.utils import (
-            counted_loop_entry,
-            counted_loop_group_path,
-        )
+        from torch_spyre._inductor.loop_facts import counted_loop_path
+        from torch_spyre._inductor.scratchpad.utils import counted_loop_entry
 
         hoisted_const = _extern_op("const", (0,))
         member = _LoopOp("member", (0,))
-        self.assertEqual(counted_loop_group_path(hoisted_const), ())
+        self.assertEqual(counted_loop_path(hoisted_const), ())
         self.assertIs(counted_loop_entry([hoisted_const, member], member), member)
-
-    def test_the_allocator_path_matches_the_scratchpad_path(self):
-        # Both are now one call to loop_facts.counted_loop_path, so they cannot
-        # drift apart. What this pins is the DEFAULT they share: an extern kernel
-        # that keeps its loop_member (a hoisted constant) is not in the loop.
-        # Nothing else pins _access_group_path (the one other test patches it out).
-        from torch_spyre._inductor.scratchpad.allocator import _access_group_path
-        from torch_spyre._inductor.scratchpad.utils import counted_loop_group_path
-
-        for op, want in (
-            (_LoopOp("plain"), ()),
-            (_LoopOp("outer", (0,)), (0,)),
-            (_LoopOp("inner", (0, 1)), (0, 1)),
-            (_extern_op("hoisted_const", (0,)), ()),
-        ):
-            with self.subTest(op=op.get_name()):
-                self.assertEqual(_access_group_path(op), want)
-                self.assertEqual(counted_loop_group_path(op), want)
 
     def test_entry_is_the_loop_start_the_lifetime_overrides_reserve_from(self):
         """The hoist position and the reserved interval are the same index."""

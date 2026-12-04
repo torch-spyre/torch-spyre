@@ -3307,15 +3307,16 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 GraphEditor.is_repointable_access
             )
 
+            program = LoopProgram(graph.operations, input_names=())
             plans = allocator_module.validated_drain_plans(
-                graph, division_is_fixed=False
+                graph, division_is_fixed=False, program=program
             )
             allocator._validated_drain_plans = plans
             built = allocator._build_cd_bound_buffers(
                 graph,
                 {},
                 allocator_module._DivisionMap(divisions, set()),
-                program=LoopProgram(graph.operations, input_names=()),
+                program=program,
             )
             solver = allocator.layout_planning(built, allocator.size)
             solved = {b.name: b for b in solver.plan_layout()}
@@ -3567,7 +3568,9 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 ),
             ):
                 return allocator_module.validated_drain_plans(
-                    graph, division_is_fixed=False
+                    graph,
+                    division_is_fixed=False,
+                    program=LoopProgram(graph.operations, input_names=()),
                 )
 
         with self.subTest("the collective and its wait follow the drain"):

@@ -325,7 +325,6 @@ def test_coarse_tiled_endpoints_are_declined_at_the_edge_gate():
     from torch._inductor.ir import ComputedBuffer
 
     from torch_spyre._inductor.loop_node import LoopMember
-    from torch_spyre._inductor.loop_queries import LoopProgram
     from torch_spyre._inductor.scratchpad.lx_relayout import (
         solver_relayout_edge_context,
     )
