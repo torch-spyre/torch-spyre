@@ -121,17 +121,6 @@ def calculate_liveness(graph: GraphLowering) -> dict[str, list[int]]:
     return liveness
 
 
-def counted_loop_group_path(op: Operation) -> tuple[int, ...]:
-    """The counted-loop group path ``op`` runs in, outermost first; ``()`` if none.
-
-    Only SchedulerNodes join a counted loop.
-    An extern kernel keeps its loop membership (e.g. a loop-body constant that
-    dedup_and_promote_constants hoisted to the graph head) but runs once,
-    outside the loop.
-    """
-    return counted_loop_path(op)
-
-
 def counted_loop_entry(
     operations: list[Operation], op: Operation
 ) -> Optional[Operation]:
@@ -143,12 +132,10 @@ def counted_loop_entry(
     inside the interval those overrides already reserve for a value born
     outside the loop and read inside it.
     """
-    outer = counted_loop_group_path(op)[:1]
+    outer = counted_loop_path(op)[:1]
     if not outer:
         return None
-    return next(
-        (o for o in operations if counted_loop_group_path(o)[:1] == outer), None
-    )
+    return next((o for o in operations if counted_loop_path(o)[:1] == outer), None)
 
 
 def counted_loop_lifetime_overrides(
@@ -167,7 +154,7 @@ def counted_loop_lifetime_overrides(
     their ordinary per-iteration lifetimes.
     """
 
-    group_path = counted_loop_group_path
+    group_path = counted_loop_path
 
     loop_start: dict[tuple[int, ...], int] = {}
     loop_end: dict[tuple[int, ...], int] = {}

@@ -73,8 +73,13 @@ from for_each_tile_fixtures import (
     two_loops_shared_init_fn,
 )
 from torch_spyre._inductor.loop_carries import apply_loop_carries
-from torch_spyre._inductor.loop_facts import output_advance, read_advance
+from torch_spyre._inductor.loop_facts import (
+    counted_loop_path,
+    output_advance,
+    read_advance,
+)
 from torch_spyre._inductor.loop_node import all_ops, expand
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.wsr.for_each_tile_lowering import (
     try_prove_for_each_tile,
 )
@@ -2765,7 +2770,24 @@ class TestDrainMaterialization(unittest.TestCase):
     _run_graph = TestSpliceWhileLoops._run_graph
 
     @staticmethod
-    def _validate(graph):
+    def _program(graph):
+        """The program the allocator would build for the spliced graph.
+
+        The fixture expands its LoopNodes (``expand``) for the flat-list editors
+        these tests drive, but each member keeps the nodes it sits in
+        (``_loop_chain``). The allocator sees the nodes, so the program is built
+        from the top-level entries: each member's outermost node, once.
+        """
+        entries = []
+        for op in graph.operations:
+            chain = getattr(op, "_loop_chain", ())
+            entry = chain[0] if chain else op
+            if not any(e is entry for e in entries):
+                entries.append(entry)
+        return LoopProgram(entries, input_names=graph.graph_input_names)
+
+    @classmethod
+    def _validate(cls, graph, program=None):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
 
         # The validator reads op read/writes, which need an active graph
@@ -2773,7 +2795,9 @@ class TestDrainMaterialization(unittest.TestCase):
         # production call site inside _prepare_buffers.
         with V.set_graph_handler(graph):
             return allocator_module.validated_drain_plans(
-                graph, division_is_fixed=False
+                graph,
+                division_is_fixed=False,
+                program=cls._program(graph) if program is None else program,
             )
 
     @staticmethod
@@ -2919,9 +2943,8 @@ class TestDrainMaterialization(unittest.TestCase):
         plan = plans[storage.get_name()]
         self.assertIsInstance(plan, DrainPlan)
         self.assertEqual(plan.update_name, update.get_name())
-        self.assertEqual(plan.loop_group, (0,))
         self.assertIs(plan.loop_origin, record.loop_origin)
-        # The anchor is the last operation of the loop's group subtree.
+        # The anchor is the last operation of the update's loop span.
         expected_anchor = None
         for op in graph.operations:
             loop_member = loop_member_view(op)
@@ -2929,6 +2952,54 @@ class TestDrainMaterialization(unittest.TestCase):
                 expected_anchor = op
         self.assertIsNotNone(expected_anchor)
         self.assertIs(plan.anchor_op, expected_anchor)
+
+    def test_drain_plan_anchor_is_the_last_op_of_the_update_s_loop(self):
+        from types import SimpleNamespace
+
+        from torch._inductor.dependencies import ReadWrites
+        from torch.utils._ordered_set import OrderedSet
+
+        graph = self._spliced_graph()
+        storage, update, _record = self._carry_parts(graph)
+        # In the real graph the update is the loop's last op, so a plan that
+        # anchored on the update would pass. Put an op after it, in the update's
+        # loop body and in the flat list, so the two differ.
+        node = update._loop_chain[-1]
+        self.assertIs(node.body[-1], update, "fixture: the update closes the loop")
+        trailing = SimpleNamespace(
+            name="trailing_stub",
+            get_name=lambda: "trailing_stub",
+            get_read_writes=lambda: ReadWrites(
+                OrderedSet(), OrderedSet(), OrderedSet()
+            ),
+            get_origins=lambda: OrderedSet(),
+            origins=OrderedSet(),
+            _loop_chain=update._loop_chain,
+        )
+        node.body.append(trailing)
+        graph.operations.insert(graph.operations.index(update) + 1, trailing)
+        program = self._program(graph)
+        (loop,) = program.loops_of(update)
+        self.assertIs(program.ops()[program.span(loop)[1]], trailing)
+        plan = self._validate(graph, program)[storage.get_name()]
+        self.assertIs(plan.anchor_op, trailing)
+        self.assertIsNot(plan.anchor_op, update)
+
+    def test_no_drain_plan_for_an_update_two_levels_deep(self):
+        graph = self._spliced_graph()
+        storage, update, _record = self._carry_parts(graph)
+        program = self._program(graph)
+        self.assertIn(storage.get_name(), self._validate(graph, program))
+        real_loops_of = program.loops_of
+
+        # The update's loop nested in another. (The nodes own the loop facts, so
+        # the variant is made at the program the plan asks, not on the op.)
+        def nested(op):
+            loops = real_loops_of(op)
+            return loops + loops if op is update else loops
+
+        with mock.patch.object(program, "loops_of", nested):
+            self.assertEqual(self._validate(graph, program), {})
 
     def test_plan_declines_every_unproven_variant(self):
         import dataclasses
@@ -2968,16 +3039,7 @@ class TestDrainMaterialization(unittest.TestCase):
             broken = dataclasses.replace(record, storage_name="not_the_storage")
             with mock.patch.object(storage, "_loop_carry_record", broken):
                 self.assertEqual(self._validate(graph), {})
-        with self.subTest("nested loop level"):
-            from torch_spyre._inductor.loop_facts import counted_loop_path
-
-            # The update sits two loops deep. (The nodes own the loop facts, so the
-            # variant is made at the accessor the plan asks, not on the op.)
-            def nested_path(op):
-                return (0, 0) if op is update else counted_loop_path(op)
-
-            with mock.patch.object(allocator_module, "_access_group_path", nested_path):
-                self.assertEqual(self._validate(graph), {})
+        # An update two loops deep: test_no_drain_plan_for_an_update_two_levels_deep.
         with self.subTest("storage is itself a loop member"):
             from torch_spyre._inductor.loop_node import LoopMember
 
@@ -3018,7 +3080,9 @@ class TestDrainMaterialization(unittest.TestCase):
                 self.assertEqual(self._validate(graph), {})
         with self.subTest("fixed division"):
             self.assertEqual(
-                allocator_module.validated_drain_plans(graph, division_is_fixed=True),
+                allocator_module.validated_drain_plans(
+                    graph, division_is_fixed=True, program=self._program(graph)
+                ),
                 {},
             )
         with self.subTest("extra in-loop reader of the storage"):
@@ -6102,7 +6166,6 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
         from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
         from torch_spyre._inductor.scratchpad.utils import (
             counted_loop_entry,
-            counted_loop_group_path,
             get_buffer_users,
         )
 
@@ -6112,7 +6175,7 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
             in_loop_inputs = [
                 name
                 for name in graph.graph_input_names
-                if users.get(name) and counted_loop_group_path(users[name][0])
+                if users.get(name) and counted_loop_path(users[name][0])
             ]
             self.assertTrue(in_loop_inputs, "fixture must read an input in its loop")
             name = in_loop_inputs[0]
@@ -6122,9 +6185,9 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
             # slot in place); otherwise it returns the loop entry.  The
             # placement below is checked at the loop entry either way.
             last = users[name][-1]
-            last_outer = counted_loop_group_path(last)[:1]
+            last_outer = counted_loop_path(last)[:1]
             ends_loop = bool(last_outer) and not any(
-                counted_loop_group_path(op)[:1] == last_outer
+                counted_loop_path(op)[:1] == last_outer
                 for op in graph.operations[graph.operations.index(last) + 1 :]
             )
             self.assertIs(
@@ -6150,7 +6213,7 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
 
             # Lowered order: immediately before the loop entry, outside it.
             self.assertIs(graph.operations[graph.operations.index(entry) - 1], clone)
-            self.assertEqual(counted_loop_group_path(clone), ())
+            self.assertEqual(counted_loop_path(clone), ())
             # The clone reads only the input.
             self.assertEqual({d.name for d in op_read_writes(clone).reads}, {name})
             # Consumers read the clone with exactly the indices they used for
@@ -6187,8 +6250,8 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
                 snode.max_order = order
 
         clone_node = next(n for n in snodes if getattr(n, "node", None) is clone)
-        self.assertEqual(counted_loop_group_path(clone), ())
-        members = [n for n in snodes if counted_loop_group_path(n.node)]
+        self.assertEqual(counted_loop_path(clone), ())
+        members = [n for n in snodes if counted_loop_path(n.node)]
         self.assertTrue(members)
         # In lowered order the clone is before every loop member, so a node
         # wrapping the loop's members starts after it and leaves it outside.
@@ -6216,7 +6279,6 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
         )
         from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
         from torch_spyre._inductor.scratchpad.utils import (
-            counted_loop_group_path,
             get_buffer_users,
         )
 
@@ -6226,7 +6288,7 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
             name = next(
                 name
                 for name in graph.graph_input_names
-                if users.get(name) and counted_loop_group_path(users[name][0])
+                if users.get(name) and counted_loop_path(users[name][0])
             )
             box = self._tile_input(graph, name)
             core_id = sympy.Symbol("core_id")
