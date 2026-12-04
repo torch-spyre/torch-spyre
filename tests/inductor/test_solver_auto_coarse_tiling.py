@@ -1574,6 +1574,8 @@ class PaddedBufferTilingTests(unittest.TestCase):
 
     def test_tiles_the_padded_dim(self):
         # Device dims [sticks, rows, 64]: 60 rows padded to 64, tiled 4 x 15.
+        # #6673 tested this tiling as rejected; this is the positive form its
+        # TODO(#741) asked for.
         self._assert_tiled_keeping_padding((60, 64), {1: 64})
 
     def test_tiles_beside_a_padded_dim(self):

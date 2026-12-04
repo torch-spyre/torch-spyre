@@ -205,7 +205,10 @@ def _resize_device_layout(
     taken out of the other dims' candidates. The map is ignored as a whole
     when it is inconsistent with the layout: a device dim that is the inner
     stick or out of range, a host dim out of range, named twice, or equal to
-    ``stick_host_dim``, or a device extent smaller than its host extent.
+    ``stick_host_dim``, or a device extent smaller than its host extent. That
+    is the only extent check: a named dim whose device extent is larger than
+    its host extent is taken as padding, whether or not ``valid_elements``
+    records it, which holds for every layout ``SpyreTensorLayout`` builds.
 
     ``old_host_stride`` / ``new_host_stride`` (optional, given together): the
     buffer's own host strides before and after the resize.  The ``stride_map``

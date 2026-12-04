@@ -254,6 +254,14 @@ def _non_stick_host_dims(op: ComputedBuffer, device_layout) -> dict[int, int]:
         hcoords = host_coordinates(host_layout, out_dep, ind_sizes)
     except Exception:
         # Identity recovery is best-effort; any failure falls back to inference.
+        # The fallback is the size match that a padded dim fails, so log the
+        # failure: a regression here should show up as more than a refused tiling.
+        logger.debug(
+            "_non_stick_host_dims(%s): coordinate identity failed; falling back "
+            "to size inference",
+            op.get_name(),
+            exc_info=True,
+        )
         return {}
 
     result: dict[int, int] = {}
