@@ -592,18 +592,38 @@ PYBIND11_MODULE(_C, m) {
 
   // Empty struct
   py::class_<flex::PoolUnavailable>(m, "PoolUnavailable")
-      .def(py::init<>());  // default constructor binding for testing
+      // default constructor binding for testing
+      .def(py::init<>());
 
-  // Callers need to supply chunks, so we add the constructor binding
   py::class_<flex::ChunkEntry>(m, "ChunkEntry")
+      // Callers need to supply chunks, so we add the constructor binding
       .def(py::init<uint32_t, uint64_t>(), py::arg("domain_id"),
            py::arg("size"))
       .def_readonly("domain_id", &flex::ChunkEntry::domainId)
       .def_readonly("size", &flex::ChunkEntry::size);
 
-  // End of Shared Metadata bindings
+  py::classh<flex::SharedMetadata>(m, "SharedMetadata")
+      .def(
+          "claim",
+          [](flex::SharedMetadata& self, uint64_t hash,
+             uint32_t poolId) -> py::object {
+            flex::ClaimResponse response;
 
-  dci_cls.def_readonly("device_size", &spyre::SpyreTensorLayout::device_size)
+            {
+              // Release the GIL; the closing brace takes it back
+              // before it touches Python objects.
+              py::gil_scoped_release release;
+              response = self.claim(hash, poolId);
+            }
+
+            return py::cast(response);
+          },
+          py::arg("hash"), py::arg("pool_id"))
+
+      // End of Shared Metadata bindings
+
+      dci_cls
+      .def_readonly("device_size", &spyre::SpyreTensorLayout::device_size)
       .def_readonly("stride_map", &spyre::SpyreTensorLayout::stride_map)
       .def_readonly("device_dtype", &spyre::SpyreTensorLayout::device_dtype)
       .def_readonly("element_arrangement",
