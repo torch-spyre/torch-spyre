@@ -126,12 +126,15 @@ them with `PARAMS`, and `pr-review` checks them.
 | `LX_PLANNING=1` | Enable LX scratchpad memory planning |
 | `HBM_POOL_PLANNING=1` | Enable HBM-pool planning for intermediates not in LX |
 | `LAYOUT_SOLVER` | LX layout solver: `greedy`, `firstfit`, `bestfit`, `cpsat` (default), `simulated_annealing` |
+| `SPYRE_SA_COOPT_RESTARTS` | SA co-optimizer restarts per solve, run in sequence; the best wins (default 1) |
+| `SPYRE_SA_COOPT_STEPS_PER_BUFFER` | SA co-optimizer anneal steps per division decision, per restart, capped at 50000 in total (default 200) |
 | `TORCH_LOGS="+inductor"` | Verbose Inductor logging |
 | `TORCH_COMPILE_DEBUG=1` | Dump Inductor debug artifacts |
 | `TORCH_SPYRE_DOWNCAST_WARN=0` | Suppress int64→int32 downcast warnings |
 | `SPYRE_DUMP_COST=1` | Predicted-runtime report after pre-scheduling |
 | `TORCH_SPYRE_TIMING=1` | Structured per-compile frontend timing records |
 | `TORCH_SPYRE_TIMING_OUT` | Where to write them (pid inserted: `rec.json` -> `rec.<pid>.json`) |
+| `TORCH_SPYRE_KERNEL_COST_DIR` | Per-kernel cost sidecar: `kernel_cost.<pid>.jsonl`; also runs the cost model quietly |
 | `SPYRE_BACKEND_COMPILE_TIMEOUT_SECONDS` | Seconds allowed for each `dbo-opt` invocation (default 60; non-positive disables) |
 | `TORCH_SPYRE_FRONTEND_ONLY=1` | Stop each compile before the backend compiler; no runnable kernel, measurement only |
 | `TORCH_SPYRE_FFT_DIRECT_MAX` | Largest FFT length run as one direct `(2n, 2n)` matmul (`torch_spyre.ops.fft`); longer lengths use the four-step factorization (default 32768) |
@@ -167,6 +170,15 @@ expressions are symbolic and become stale as soon as the pass runs,
 causing silent wrong-code bugs (see issue #2797). Canonical examples of the
 correct pattern: `NameSwapHandler` in `insert_restickify.py`,
 `_SplitOpsHandler`/`_IntermediateOpHandler` in `split_multi_ops.py`.
+
+**Loop questions: ask the program model, not positions.**
+The flat order (`graph.operations` in a pass, `all_ops`) is program order, which is
+fine for "does A come before B". It is not execution count or time: do not derive
+how often an op runs, which loops two ops share, or when a buffer is live from
+positions in it. Ask `LoopProgram` in `torch_spyre/_inductor/loop_queries.py`
+(`executions`, `shared_loops`, `span`, `uses`, `live_interval`), built from the
+graph once per pass (and again after an edit), not once per query. Ask
+`loop_facts` for what a loop tiles and how an access advances.
 
 ## Skills
 

@@ -342,6 +342,10 @@ class Examples(unittest.TestCase):
         self.assertEqual(
             si.case_metrics(s), (["llm.ttft.p99", "llm.itl.median", "llm.output_throughput"], ["llm.itl.median"])
         )
+        # A serve case that declares nothing records peak host memory, so no catalog has to ask for it.
+        serve = si.reg.types[("Workload", "llm/serve")]
+        self.assertIn("core.host_mem.peak", serve["default_metrics"])
+        self.assertEqual(si.reg.metrics["core.host_mem.peak"]["noise"]["min_repeats"], 1)
 
     def test_load_scenario_preset(self):
         c = cat("llm-demo")

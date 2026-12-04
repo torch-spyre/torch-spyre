@@ -766,10 +766,9 @@ def lambdify_value(expr: sympy.Basic, values: Sequence[Any]) -> Any:
 
 def _power(base: Any, exp: sympy.Basic, value: Any) -> Any:
     """base raised to exp, a sympy exponent of value value, as lambdify prints it: a
-    power of one half is sqrt(base) and one of minus a half 1/sqrt(base), where
-    base**0.5 is not always the correctly rounded root."""
-    if exp == sympy.S.Half:
-        return np.sqrt(np.asarray(base, dtype=float))[()]
+    power of minus a half is 1/sqrt(base). numpy computes base**0.5 as sqrt(base)
+    itself, as value is broadcast (_on) or a Python float, but has no such path for
+    -0.5."""
     if exp == -sympy.S.Half:
         return 1 / np.sqrt(np.asarray(base, dtype=float))[()]
     return base**value
