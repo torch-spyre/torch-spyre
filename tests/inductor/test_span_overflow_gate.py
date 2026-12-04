@@ -637,7 +637,6 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
                 apply_planner_tilings=calls.tile,
                 divide_deferred_ops=calls.divide,
             ),
-            mock.patch.object(allocator_module.Builder, "build"),
             mock.patch.object(allocator, "plan_allocation", calls.solve),
             mock.patch.object(greedy, "plan_allocation", calls.greedy),
         ):
@@ -670,6 +669,7 @@ def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
     calls.solve.side_effect = StopIteration
     with (
         mock.patch.object(allocator_module, "validated_drain_plans"),
+        mock.patch.object(allocator_module.Builder, "build"),
         mock.patch.multiple(
             allocator,
             _determine_in_place_division_invariant=MagicMock(),

@@ -35,7 +35,10 @@ class Step(ABC):
 
     ``layout`` and ``view`` are what the step writes; ``None`` keeps the input's.
     ``position`` is the step's place on its edge, ``None`` for the solve to decide.
-    ``name`` is the op's buffer name when the step was already an op.
+    ``name`` is the op's buffer name when the step was already an op. ``footprint``
+    is the per-core bytes the solve placed, ``None`` while undecided. ``live_from``
+    and ``live_until`` are the steps its lifetime starts at and is held to when that
+    is not its first write and last read.
     """
 
     CHOSEN: ClassVar[bool]  # chosen by the solve, or forced
@@ -43,7 +46,9 @@ class Step(ABC):
     CHANGES: ClassVar[frozenset[str]]  # what it changes: "layout", "view", "memory"
     resident: bool | None = None
     offset: int | None = None
-    footprint: int
+    footprint: int | None = None
+    live_from: int | None = None
+    live_until: int | None = None
     pinned: bool = False
     position: int | None = None
     layout: FixedTiledLayout | None = None
@@ -86,9 +91,16 @@ class Restickify(Step):
     LOCATIONS = frozenset({Memory.LX, Memory.HBM})
     CHANGES = frozenset({"layout"})
     # The op's iteration axes and its committed division; ``work_split`` is None when
-    # the solve decides it.
+    # the solve decides it. ``split_domain`` is the factors each axis may take.
     axes: tuple["Axis", ...] = ()
     work_split: "WorkSplit | None" = None
+    split_domain: "dict[Axis, tuple[int, ...]] | None" = None
+    # How the op slices what it reads: a core-sliced resident source is safe to
+    # read when this is the source's own partition.
+    read_view: PerCoreView | None = None
+    # The axis that walks the stick dim of what the op reads and of what it writes.
+    read_stick_axis: "Axis | None" = None
+    write_stick_axis: "Axis | None" = None
 
     def accepts(
         self, layout: FixedTiledLayout, view: PerCoreView | None, memory: Memory

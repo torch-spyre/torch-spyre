@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from collections.abc import Iterable
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from torch._inductor.dependencies import MemoryDep
@@ -26,7 +27,7 @@ from torch._inductor.ir import (
 )
 from torch._inductor.virtualized import V
 
-from torch_spyre._C import ElementArrangement, get_device_size_in_bytes
+from torch_spyre._C import ElementArrangement
 from torch_spyre._inductor.constants import CONV_OPS, POOL_OPS, STAGGERED_EAS
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
@@ -35,7 +36,6 @@ from torch_spyre._inductor.loop_node import all_ops
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.padding import _restickify_input, is_restickify_op
 from torch_spyre._inductor.pass_utils import (
-    concretize_expr,
     op_read_writes,
     trip_count_estimate,
     try_device_coordinates,
@@ -56,10 +56,18 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
     ScatterNode,
     iteration_axes,
     is_loop_carry_update,
+    _write,
+    stick_axis,
+    stick_host_dim,
 )
-from torch_spyre._inductor.scratchpad.sog.steps import Restickify
+from torch_spyre._inductor.scratchpad.sog.steps import Restickify, Step
 from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
-from torch_spyre._inductor.work_division import deferred_work_division
+from torch_spyre._inductor.scratchpad.utils import counted_loop_lifetime_overrides
+from torch_spyre._inductor.work_division import (
+    _has_span_floors,
+    deferred_work_division,
+    work_division_context_for_op,
+)
 from torch_spyre._inductor.work_division_constraints import (
     _direct_read_source_dep,
     overlapping_coordinate_extents,
@@ -70,17 +78,6 @@ if TYPE_CHECKING:
 
 # Reads these ops make through dedicated window fields, not overlapping coordinates.
 _WINDOWED_OPS = frozenset({*CONV_OPS, *POOL_OPS})
-
-
-def stick_host_dim(layout: FixedTiledLayout) -> int | None:
-    """The host dim the layout's stick runs along, or ``None`` when the stick is
-    sparse (a reduction collapsed it)."""
-    stick_stride = layout.device_layout.stride_map[-1]
-    sizes = [concretize_expr(size) for size in layout.size]
-    strides = [concretize_expr(stride) for stride in layout.stride]
-    matching = [dim for dim, stride in enumerate(strides) if stride == stick_stride]
-    # A size-1 dim shares its stride with the dim that holds the stick.
-    return next((dim for dim in matching if sizes[dim] > 1), next(iter(matching), None))
 
 
 def layout_facts(layout: FixedTiledLayout | None) -> PortFact:
@@ -128,6 +125,32 @@ def committed_work_split(
             if int(slices.get(axis.symbol, 1)) > 1
         )
     )
+
+
+def split_domain(
+    op: Operation, axes: tuple[Axis, ...]
+) -> dict[Axis, tuple[int, ...]] | None:
+    """The factors each axis of ``op`` may be split by: whole sticks where the axis
+    is stuck, inside the op's allowed splits and its span floors, and only 1 where
+    the op blocks splitting. ``None`` for an op the work-division pass never
+    divides, or one whose span floors cannot be met."""
+    if not _has_span_floors(op):
+        return None
+    assert isinstance(op, ComputedBuffer)
+    try:
+        context = work_division_context_for_op(op)
+    except Unsupported:
+        return None
+    assert context is not None, "an untiled op always has a context"
+    domain: dict[Axis, tuple[int, ...]] = {}
+    for axis in axes:
+        if axis.symbol not in context.it_space_adjusted:
+            continue
+        factors = context.factor_domain(axis.symbol)
+        if axis.symbol in context.constraints.blocked:
+            factors = [factor for factor in factors if factor == 1]
+        domain[axis] = tuple(factors)
+    return domain
 
 
 def loop_tiling(op: Operation) -> TileSpec | None:
@@ -205,6 +228,7 @@ class _Build:
         self._connect_edges()
         self._set_port_facts()
         self._set_deferred_writes()
+        self._set_lifetimes()
         return self.graph
 
     def _read_names(self) -> Iterable[str]:
@@ -238,6 +262,7 @@ class _Build:
         node.stick = self._stick(node)
         if isinstance(node, ComputeNode):
             node.work_split = committed_work_split(op, node.axes, self.deferred)
+            node.split_domain = split_domain(op, node.axes)
             node.tiling = loop_tiling(op)
             if is_loop_carry_update(op):
                 node.writes_into = self.node_of[op._loop_carry_record.storage_name]
@@ -249,14 +274,20 @@ class _Build:
         source = _restickify_input(op, self.lowering)[0].name
         depth = self.depth_of[source] + 1 if source in self.depth_of else 0
         axes = iteration_axes(op)
+        by_symbol = {axis.symbol: axis for axis in axes}
+        (read,) = [
+            dep for dep in op_read_writes(op).reads if isinstance(dep, MemoryDep)
+        ]
         step = Restickify(
+            read_stick_axis=stick_axis(op, read, by_symbol),
+            write_stick_axis=stick_axis(op, _write(op), by_symbol),
             name=op.get_name(),
             axes=axes,
             work_split=committed_work_split(op, axes, self.deferred),
+            split_domain=split_domain(op, axes),
             pinned=True,
             position=depth,
             layout=op.layout,
-            footprint=get_device_size_in_bytes(op.layout.device_layout),
         )
         self.graph.add_pinned_step(step)
         self.step_of[op.get_name()] = step
@@ -353,3 +384,36 @@ class _Build:
             storage = self.node_of[storage_name]
             if isinstance(storage, ComputeNode):
                 storage.deferred_write = self.node_of[plan.anchor_op.get_name()]
+                if plan.collective is None:
+                    # The storage is held to the graph exit so nothing shares its
+                    # address before the drain reads it.
+                    storage.live_until = len(self.graph.order) - 1
+
+    def _set_lifetimes(self) -> None:
+        """Record where a lifetime is not first write to last read: a graph input
+        is live from its first read, and a counted loop holds a value that crosses
+        it for the loop's whole body."""
+        graph = self.graph
+        entry_of: dict[str, OpNode | Step] = {**self.node_of, **self.step_of}
+        flat = SimpleNamespace(
+            operations=self.leaf_ops, graph_input_names=self.lowering.graph_input_names
+        )
+        starts, ends = counted_loop_lifetime_overrides(flat)
+        position = [graph.step(entry_of[op.get_name()]) for op in self.leaf_ops]
+        for node in graph.nodes:
+            if isinstance(node, InputNode):
+                reads = [graph.step(r) for _, r in graph.readers(node)]
+                if reads:
+                    node.live_from = min(reads)
+        for name, start in starts.items():
+            entry = entry_of.get(name)
+            if entry is not None:
+                first = (
+                    graph.step(entry) if entry.live_from is None else entry.live_from
+                )
+                entry.live_from = min(first, position[start])
+        for name, end in ends.items():
+            entry = entry_of.get(name)
+            if entry is not None and end > 0:
+                last = position[min(end, len(position)) - 1]
+                entry.live_until = max(last, entry.live_until or 0)

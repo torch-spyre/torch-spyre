@@ -40,6 +40,7 @@ from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.loop_node import LoopCarryRecord
 from torch_spyre._inductor.pass_utils import (
     _is_matmul_op,
+    concretize_expr,
     find_matmul_generated_var,
     find_reduction_var,
     host_coordinates,
@@ -74,8 +75,11 @@ def _ports_of_type(node: "OpNode", port_type: type[_Port]) -> Iterator[_Port]:
 class OpNode(ABC):
     """What every node has. Never instantiated: every node is a concrete subclass.
 
-    ``view`` is the node's own per-core view. ``matches`` tests an IR op with the
-    predicates codegen uses; ``from_ir`` reads the node from it.
+    ``view`` is the node's own per-core view and ``footprint`` the per-core bytes
+    the solve placed. ``live_from`` and ``live_until`` are the program steps its
+    lifetime starts at and is held to when that is not its first write and last
+    read. ``matches`` tests an IR op with the predicates codegen uses; ``from_ir``
+    reads the node from it.
     """
 
     name: str  # the op's buffer name in the GraphLowering
@@ -84,7 +88,10 @@ class OpNode(ABC):
     stick: int | None = None  # None: the solve decides
     resident: bool | None = None
     offset: int | None = None
+    footprint: int | None = None
     view: PerCoreView | None = None
+    live_from: int | None = None
+    live_until: int | None = None
 
     def in_ports(self) -> tuple[InPort, ...]:
         """Every in port, in operand order."""
@@ -101,6 +108,17 @@ class OpNode(ABC):
     @classmethod
     @abstractmethod
     def from_ir(cls, op: "Operation | Buffer", factory: "OpFactory") -> "OpNode": ...
+
+
+def stick_host_dim(layout: FixedTiledLayout) -> int | None:
+    """The host dim the layout's stick runs along, or ``None`` when the stick is
+    sparse (a reduction collapsed it)."""
+    stick_stride = layout.device_layout.stride_map[-1]
+    sizes = [concretize_expr(size) for size in layout.size]
+    strides = [concretize_expr(stride) for stride in layout.stride]
+    matching = [dim for dim, stride in enumerate(strides) if stride == stick_stride]
+    # A size-1 dim shares its stride with the dim that holds the stick.
+    return next((dim for dim in matching if sizes[dim] > 1), next(iter(matching), None))
 
 
 def _tiled_layout_or_none(op: "Operation | Buffer") -> FixedTiledLayout | None:
@@ -217,6 +235,21 @@ def _axis_map(
     return result
 
 
+def stick_axis(
+    op: ComputedBuffer, dep: MemoryDep, axes: dict[sympy.Symbol, Axis]
+) -> Axis | None:
+    """The axis that walks the stick dim of the tensor ``dep`` addresses, ``None``
+    when that tensor's stick is sparse or no axis walks it."""
+    layout = _host_layout(V.graph.get_buffer(dep.name))
+    if not isinstance(layout, FixedTiledLayout):
+        return None
+    stick = stick_host_dim(layout)
+    return next(
+        (a for a, dim in _axis_map(layout, dep, op, axes).items() if dim == stick),
+        None,
+    )
+
+
 def _in_port(
     name: str,
     operand: int,
@@ -258,6 +291,8 @@ class ComputeNode(OpNode):
     out: OutPort
     writes_into: OpNode | None = None
     work_split: WorkSplit | None = None
+    # The factors each axis may take, ``None`` for an op with no work division.
+    split_domain: dict[Axis, tuple[int, ...]] | None = None
     tiling: TileSpec | None = None
     deferred_write: OpNode | None = None
 
@@ -275,6 +310,7 @@ class ComputeNode(OpNode):
         by_symbol = {axis.symbol: axis for axis in axes}
         out = OutPort(
             axis_map=_axis_map(_host_layout(op), _write(op), op, by_symbol),
+            index=_write(op).index,
         )
         return cls(
             name=op.get_name(),

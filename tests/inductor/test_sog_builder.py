@@ -27,8 +27,10 @@ import torch.nn.functional as F
 from torch._inductor import config as inductor_config
 
 from torch_spyre._inductor import config as ts_config
+from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad.sog.builder import Builder
 from torch_spyre._inductor.scratchpad.sog.nodes import (
+    ComputeNode,
     GatherNode,
     InputNode,
     MatmulNode,
@@ -108,6 +110,8 @@ def builds(monkeypatch):
         return graph
 
     monkeypatch.setattr(Builder, "build", recording_build)
+    # The plan is not read onto the graph, so each test sees what the builder made.
+    monkeypatch.setattr(allocator_module, "read_back_allocation", lambda *args: None)
     return recorded
 
 
@@ -147,9 +151,10 @@ def test_a_pointwise_chain_is_inputs_first_then_the_ops_in_program_order(builds)
     assert [n.stick for n in build.graph.nodes] == [1, 1, 1, 1]
     assert [n.loop_path for n in build.graph.nodes] == [()] * 4
     graph = build.graph
+    # An input is live from its first read, not from its place in the order.
     assert [graph.lifetime(entry) for entry in graph.order] == [
-        (0, 3),
-        (1, 2),
+        (2, 3),
+        (2, 2),
         (2, 3),
         (3, 3),
     ]
@@ -216,7 +221,7 @@ def test_a_transposed_read_gets_a_pinned_restickify_step_on_its_edge(builds):
     assert steps
     names = [node.name for node in graph.nodes]
     for step in steps:
-        assert step.pinned and step.position == 0 and step.footprint > 0
+        assert step.pinned and step.position == 0 and step.footprint is None
         assert step.name not in names
         carrying = [e for e in graph.data_edges if step in e.steps]
         assert carrying and all(e.steps == [step] for e in carrying)
@@ -280,6 +285,38 @@ def test_work_division_is_pinned_when_committed_and_open_when_deferred(builds):
     (node,) = [n for n in committed.graph.nodes if isinstance(n, PointwiseNode)]
     assert node.work_split is not None
     assert 1 <= node.work_split.cores_used <= 4
+
+
+def test_a_committed_work_split_is_one_of_the_factors_its_domain_allows(builds):
+    build = compile_and_build(
+        builds,
+        lambda a, b: (a + a, a @ b.t()),
+        rand(64, 128),
+        rand(128, 128),
+        co_optimizing_lx_planning=False,
+        sencores=4,
+    )
+    computed = [n for n in build.graph.nodes if isinstance(n, ComputeNode)]
+    assert computed
+    for node in computed:
+        assert node.work_split is not None and node.split_domain
+        for axis, factors in node.split_domain.items():
+            assert node.work_split.factor(axis) in factors
+
+
+def test_a_value_that_crosses_a_counted_loop_is_held_for_the_whole_loop(builds):
+    build = compile_and_build(builds, split_k_fn, rand(256, 256), rand(256, 64))
+    graph = build.graph
+    loop = [n for n in graph.nodes if n.loop_path]
+    loop_end = max(graph.step(n) for n in loop)
+    crossing = [
+        edge.src.node
+        for edge in graph.data_edges
+        if edge.dst.node.loop_path and not edge.src.node.loop_path
+    ]
+    assert crossing
+    for producer in crossing:
+        assert graph.lifetime(producer)[1] >= loop_end
 
 
 def test_a_build_leaves_the_lowering_as_it_found_it(builds):

@@ -17,7 +17,7 @@ import logging
 import math
 import time
 from abc import ABC, abstractmethod
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cached_property
@@ -90,7 +90,12 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     relayout_copy_name,
 )
 from torch_spyre._inductor.scratchpad.sog.builder import Builder
-from torch_spyre._inductor.scratchpad.sog.hardware import HARDWARE
+from torch_spyre._inductor.scratchpad.sog.check import check_decisions
+from torch_spyre._inductor.scratchpad.sog.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.scratchpad.sog.hardware import HARDWARE, Hardware
+from torch_spyre._inductor.scratchpad.sog.read_back_allocation import (
+    read_back_allocation,
+)
 from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
 from torch_spyre._inductor.scratchpad.residency_rules import buffer_residency_reason
@@ -1100,6 +1105,8 @@ class ScratchpadAllocator:
     """
 
     _decides_lx_relayouts: bool = False
+    # Whether every op's work division is committed before the solve.
+    _division_is_fixed: bool = True
 
     def __init__(
         self,
@@ -1142,6 +1149,9 @@ class ScratchpadAllocator:
         self._validated_drain_plans: dict[str, DrainPlan] = {}
         # Staged matmul result -> its collective (first) and every later access.
         self._collective_output_stages: dict[str, tuple[Operation, ...]] = {}
+        # The graph and card of the plan being made, set by plan_allocation.
+        self._optimization_graph: SpyreOptimizationGraph | None = None
+        self._hardware: Hardware | None = None
 
     @staticmethod
     def _planned_lx_buffer_names(
@@ -1193,6 +1203,13 @@ class ScratchpadAllocator:
                 logger.debug("Recollect LX relayout plans after allocator pre-passes")
             lx_relayout_plans = None
         self._run_passes(self.pre_optimization_passes, graph)
+        self._hardware = replace(
+            HARDWARE[config.hardware], cores=config.sencores, lx_bytes=self.size
+        )
+        with timing_recorder.stage("stage:Scratchpad:build_graph"):
+            self._optimization_graph = Builder(self._hardware).build(
+                graph, division_is_fixed=self._division_is_fixed
+            )
         # The state the solve prices: built once, after the pre-passes, and passed
         # down as an argument (never kept on ``self``). Nothing edits the graph
         # between here and the solve (measured over 419 plan_allocation runs for
@@ -2237,6 +2254,7 @@ class ScratchpadAllocator:
         - A buffer that is neither a graph input nor a graph output gets the LX allocation assigned
         to itself.  If it is a loop carry whose drain plan names a collective, a post-loop clone C
         is also inserted and the collective is made to read C."""
+        self._report_plan_violations(graph, buffers, accepted_lx_relayouts)
         outputs = set(graph.get_output_names())
         inputs = set(graph.graph_input_names)
 
@@ -2348,6 +2366,41 @@ class ScratchpadAllocator:
         # Keep graph mutation last and in pre-scheduling: solver retries require
         # the original graph, and post-grad no-op elimination has already run.
         materialize_lx_relayouts(graph, accepted_lx_relayouts)
+
+    def _report_plan_violations(
+        self,
+        graph: GraphLowering,
+        buffers: Sequence[LifetimeBoundBuffer],
+        accepted_lx_relayouts: Sequence[LXRelayoutPlan],
+    ) -> None:
+        """Read the plan onto the optimization graph and log what the check finds.
+        Nothing fails because of it."""
+        if self._optimization_graph is None or self._hardware is None:
+            return
+        with timing_recorder.stage("stage:Scratchpad:check_plan"):
+            read_back_allocation(
+                self._optimization_graph,
+                self._hardware,
+                graph,
+                buffers,
+                accepted_lx_relayouts,
+            )
+            violations = check_decisions(self._optimization_graph, self._hardware)
+        if not violations:
+            return
+        by_rule = Counter(violation.rule for violation in violations)
+        logger.warning(
+            "LX plan check found %d violations: %s",
+            len(violations),
+            ", ".join(f"{rule} x{count}" for rule, count in sorted(by_rule.items())),
+        )
+        for violation in violations:
+            logger.debug(
+                "LX plan check: %s on %s: %s",
+                violation.rule,
+                violation.subject,
+                violation.detail,
+            )
 
     def _set_one_allocation(
         self,
@@ -3366,6 +3419,8 @@ class _DivisionMap(NamedTuple):
 
 @_time_hooks
 class CoOptimizingAllocator(ScratchpadAllocator):
+    _division_is_fixed = False
+
     def __init__(
         self,
         layout_planning: type[CoreDivisionLayoutSolver],
@@ -6172,10 +6227,6 @@ def scratchpad_planning(
     if allocator is None:
         allocator = select_allocator()
     span_overflow = _plan_span_overflow(allocator, graph)
-    with timing_recorder.stage("stage:Scratchpad:build_graph"):
-        Builder(HARDWARE[config.hardware]).build(
-            graph, division_is_fixed=not isinstance(allocator, CoOptimizingAllocator)
-        )
     try:
         allocator.plan_allocation(
             graph,

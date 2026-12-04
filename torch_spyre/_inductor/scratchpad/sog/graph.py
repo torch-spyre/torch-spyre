@@ -64,16 +64,19 @@ class InPort:
     axis_map: dict[Axis, int] = field(default_factory=dict)
     facts: PortFact = PortFact.NONE
     source: str | None = None  # the buffer the operand reads, None if it reads none
+    view: PerCoreView | None = None  # how the consumer slices what it reads
     node: "OpNode | None" = None
     edge: "DataEdge | None" = None
 
 
 @dataclass(eq=False, kw_only=True)
 class OutPort:
-    """How an op writes its output: the tensor dim each axis walks."""
+    """How an op writes its output: its index expression and the tensor dim each
+    axis walks."""
 
     axis_map: dict[Axis, int] = field(default_factory=dict)
     facts: PortFact = PortFact.NONE
+    index: sympy.Expr | None = None  # None for a node that writes no index
     node: "OpNode | None" = None
     edges: list["DataEdge"] = field(default_factory=list)
 
@@ -91,6 +94,15 @@ class DataEdge:
     dst: InPort
     in_place: bool | None = None
     steps: list[Step] = field(default_factory=list)
+
+    def step_after(self, entry: "OpNode | Step") -> Step | None:
+        """The step that reads ``entry``'s value on this edge: the first one for the
+        producer, the next one by position for a step; ``None`` when the consumer
+        reads it."""
+        ordered = sorted(self.steps, key=_position)
+        if isinstance(entry, Step):
+            ordered = ordered[ordered.index(entry) + 1 :]
+        return ordered[0] if ordered else None
 
     def read_layout(self) -> FixedTiledLayout:
         """The layout the consumer reads: the last step's, else the producer's."""
@@ -157,13 +169,9 @@ class SpyreOptimizationGraph:
         """The entry's position in program order."""
         return self._steps[entry]
 
-    def lifetime(self, entry: "OpNode | Step") -> tuple[int, int]:
-        """The program steps the entry's output is live over, first write to last
-        read. A step is read by every edge that carries it."""
-        assert getattr(entry, "writes_into", None) is None, (
-            "a node that writes into another has no lifetime of its own"
-        )
-        first = self.step(entry)
+    def readers(self, entry: "OpNode | Step") -> list[tuple[DataEdge, "OpNode | Step"]]:
+        """Each edge that carries the entry's value, with what reads it there: the
+        next step when that step was an op, else the consumer."""
         if isinstance(entry, Step):
             edges: Iterable[DataEdge] = (
                 edge
@@ -173,8 +181,28 @@ class SpyreOptimizationGraph:
         else:
             out = entry.out_port()
             edges = () if out is None else out.edges
-        readers = (self.step(_consumer(edge)) for edge in edges)
-        return first, max(readers, default=first)
+        found: list[tuple[DataEdge, OpNode | Step]] = []
+        for edge in edges:
+            following = edge.step_after(entry)
+            reader: OpNode | Step = _consumer(edge)
+            if following is not None and following.pinned:
+                reader = following
+            found.append((edge, reader))
+        return found
+
+    def lifetime(self, entry: "OpNode | Step") -> tuple[int, int]:
+        """The program steps the entry's output is live over, first write to last
+        read, widened by its ``live_from`` and ``live_until``."""
+        assert getattr(entry, "writes_into", None) is None, (
+            "a node that writes into another has no lifetime of its own"
+        )
+        first = self.step(entry) if entry.live_from is None else entry.live_from
+        last = max(
+            (self.step(reader) for _, reader in self.readers(entry)), default=first
+        )
+        if entry.live_until is not None:
+            last = max(last, entry.live_until)
+        return first, last
 
     def _place(self, entry: "OpNode | Step") -> None:
         self._steps[entry] = len(self.order)

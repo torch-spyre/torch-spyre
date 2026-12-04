@@ -737,7 +737,7 @@ def test_a_node_with_no_output_has_no_out_port_and_no_lifetime_consumers():
     assert graph.lifetime(node) == (0, 0)
 
 
-def test_a_pinned_step_takes_its_place_in_order_and_lives_to_its_last_reader():
+def test_a_pinned_step_takes_its_place_in_order_and_ends_its_sources_lifetime():
     _, (a, b, c, d) = pointwise_chain(4)
     step = Restickify(name="r", pinned=True, footprint=0, position=0)
     graph = SpyreOptimizationGraph()
@@ -752,7 +752,34 @@ def test_a_pinned_step_takes_its_place_in_order_and_lives_to_its_last_reader():
     graph.connect(a.out, c.in_ports()[0]).steps.append(step)
     graph.connect(b.out, d.in_ports()[0]).steps.append(step)
     assert graph.lifetime(step) == (2, 4)
-    assert graph.lifetime(a) == (0, 3)
+    assert graph.lifetime(a) == (0, 2)
+
+
+def test_a_lifetime_starts_and_ends_where_the_node_says_it_does():
+    graph, (a, b, c, d) = pointwise_chain(4)
+    graph.connect(a.out, b.in_ports()[0])
+    b.live_from, b.live_until = 0, 3
+    assert graph.lifetime(b) == (0, 3)
+    c.live_until = 1
+    assert graph.lifetime(c) == (2, 2)
+
+
+def test_a_step_is_read_by_the_next_pinned_step_or_else_by_the_consumer():
+    graph, (a, b, c) = pointwise_chain(3)
+    first = Restickify(name="r1", pinned=True, footprint=0, position=0)
+    second = Restickify(name="r2", pinned=True, footprint=0, position=1)
+    relayout = Relayout(footprint=0, position=2)
+    graph.add_pinned_step(first)
+    graph.add_pinned_step(second)
+    edge = graph.connect(a.out, c.in_ports()[0])
+    edge.steps.extend([second, relayout, first])
+    assert edge.step_after(a) is first
+    assert edge.step_after(first) is second
+    assert edge.step_after(relayout) is None
+    assert graph.readers(a) == [(edge, first)]
+    assert graph.readers(first) == [(edge, second)]
+    assert graph.readers(second) == [(edge, c)]
+    assert graph.lifetime(a) == (0, graph.step(first))
 
 
 def test_only_a_pinned_step_can_be_placed_in_the_program():
