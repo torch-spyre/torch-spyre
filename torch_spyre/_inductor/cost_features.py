@@ -277,9 +277,8 @@ def _loop_features(
     ``stands_in_for`` is the op the graph holds when ``op`` is a projected stand-in
     for it, which runs where that op runs. Without a program, an op in a built loop
     node raises :class:`LoopProgramRequired`; any other op answers from a one-op
-    program, the
-    product over its pending levels, and 1 if it has none. The tiling flags always
-    come from ``op``'s membership (``loop_facts.enclosing_loops``):
+    program, the product over its pending levels, and 1 if it has none. The tiling
+    flags always come from ``op``'s membership (``loop_facts.enclosing_loops``):
     tiles_reduction_dim = some level's ``tiled_reduction_dims`` is non-empty
     (reduction-dim tiling); tiles_output_dim = some level's ``tiled_dims`` is
     non-empty (output / pointwise-dim tiling). NOTE the fill/combine ops are in the

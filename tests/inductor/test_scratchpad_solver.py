@@ -414,7 +414,7 @@ def _relayout_candidate_costs(place_parent_in_body):
     allocator = CoOptimizingAllocator(GreedyLayoutSolver, size=2**20)
     allocator._decides_lx_relayouts = True
     patches = {
-        "solver_relayout_edge_context": lambda *a: (None,) * 6,
+        "solver_relayout_edge_context": lambda *a, **kw: (None,) * 6,
         "prefix_lx_contraction_axis": lambda *a: None,
         "local_lx_subrange_geometry": lambda *a: None,
         "work_division_from_view": lambda *a: object(),
