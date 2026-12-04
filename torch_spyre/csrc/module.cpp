@@ -542,7 +542,7 @@ PYBIND11_MODULE(_C, m) {
           result =
               flex::attachPool(spyre::GlobalRuntime::get(), descriptor_copy);
         }
-        return py::make_tuple(result.status, std::move(result.pool));
+        return result;
       },
       py::arg("descriptor"));
   // Takes the pool's unique_ptr out of the Python object (see SharedPool
