@@ -1329,8 +1329,8 @@ def test_a_gated_or_tabled_quotient_is_divided_as_lambdify_prints_it(
 # Forms lambdify prints by their node: a Mul with a negative power as one division and
 # a rational coefficient as a factor, (1/49)*x; a power of a half as sqrt(x) and of
 # minus a half as 1/sqrt(x). A Float exponent is printed as written, x**0.5 and
-# x**(-0.5): numpy computes the first as sqrt(x) only for a broadcast exponent (_on),
-# and the second is pow, not 1/sqrt(x), at x = 7.
+# x**(-0.5): numpy computes the first as sqrt(x) only for a broadcast exponent
+# (_values_at), and the second is pow, not 1/sqrt(x), at x = 7.
 PRINTED_FORMS = [
     lambda x, y: 98 / x,
     lambda x, y: x / 49,
