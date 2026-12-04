@@ -895,18 +895,49 @@ def traced_module(case: Case):
             )
             return carry
         else:
+            if case.out_dim is not None and case.out_dim > 0:
 
-            def body(_carry, tiles):
-                return None, module_body(*tiles)
+                def body(_carry, tiles):
+                    res = module_body(*tiles)
+                    if isinstance(res, torch.Tensor):
+                        return None, res.movedim(case.out_dim, 0)
+                    elif isinstance(res, tuple):
+                        return None, tuple(
+                            t.movedim(case.out_dim, 0)
+                            if isinstance(t, torch.Tensor)
+                            else t
+                            for t in res
+                        )
+                    return None, res
 
-            _carry, out = for_each_tile(
-                body,
-                (*dyn, *invariants),
-                dims=dims,
-                tile_size=tile,
-                out_dim=case.out_dim,
-            )
-            return out
+                _carry, out = for_each_tile(
+                    body,
+                    (*dyn, *invariants),
+                    dims=dims,
+                    tile_size=tile,
+                    out_dim=0,
+                )
+                if isinstance(out, torch.Tensor):
+                    return out.movedim(0, case.out_dim)
+                elif isinstance(out, tuple):
+                    return tuple(
+                        t.movedim(0, case.out_dim) if isinstance(t, torch.Tensor) else t
+                        for t in out
+                    )
+                return out
+            else:
+
+                def body(_carry, tiles):
+                    return None, module_body(*tiles)
+
+                _carry, out = for_each_tile(
+                    body,
+                    (*dyn, *invariants),
+                    dims=dims,
+                    tile_size=tile,
+                    out_dim=case.out_dim,
+                )
+                return out
 
     return traced
 
