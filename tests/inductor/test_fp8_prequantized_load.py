@@ -766,3 +766,136 @@ class TestPrequantizedFp8ModelShapes:
         # FP8 rounding gives ~1-2% relative L2 error; a mis-laid-out weight ~140%.
         rel = ((out.float() - ref).norm() / ref.norm()).item()
         assert rel < 0.05, f"relative L2 error {rel:.3f} vs CPU reference"
+
+
+# ---------------------------------------------------------------------------
+# for_each_tile over a pre-quantized weight (#6741)
+# ---------------------------------------------------------------------------
+
+# fp16 accumulation bound of tests/inductor/fp8/scaled_bmm_common.py: every
+# product of FP8-exact inputs is exact, so |out - ref| stays within 16 unit
+# roundoffs of sum|ab| plus a floor for outputs near zero.
+_FET_ACC_ULPS = 16
+_FET_OUTPUT_FLOOR = 4 * 2.0**-24
+_FET_TILE = 128
+
+
+def _fet_weight(k, n):
+    """A [K, N] QFP8WT weight cut from one with 2K rows, and its CPU values.
+
+    The extra rows keep a too-long step (#6741 read block 2t) inside the
+    allocation, where it reads wrong values instead of past the end. A weight
+    loaded from a transposed host view (p.t(), as the model loader passes it)
+    is not covered: inside for_each_tile its matmul fails to compile today
+    (StopIteration in _cost_model_matmul_planner), with or without this fix.
+    """
+    from torch_spyre.model_utils import _dma_to_spyre_fp8_kernel
+
+    w = _fp8_weight_exact((2 * k, n), ("fet_w", n, k))
+    return _dma_to_spyre_fp8_kernel(w)[:k], w[:k].float()
+
+
+def _fet_step(x_t, w_t, scale):
+    q = torch.ops.spyre.quantize_fp8_with_scale(x_t, scale)
+    return torch.ops.spyre.scaled_mm(q, w_t, out_dtype=torch.float16)
+
+
+def _assert_fet_within_bound(out, a, b):
+    ref, absum = a @ b, a.abs() @ b.abs()
+    u = torch.finfo(torch.float16).eps / 2
+    err = (out.float() - ref).abs()
+    bad = ~(err <= _FET_ACC_ULPS * u * absum + _FET_OUTPUT_FLOOR)
+    assert not bad.any(), (
+        f"{int(bad.sum())} / {bad.numel()} elements outside {_FET_ACC_ULPS} x u x "
+        f"sum|ab|; worst err/sum|ab| = "
+        f"{(err / absum.clamp(min=1e-30)).max().item():.5f}"
+    )
+
+
+class TestForEachTilePrequantizedWeight:
+    """for_each_tile steps through a QFP8WT weight (#6741).
+
+    A QFP8WT stick holds 2 K rows, so 128 rows are 8192 bytes; each step read
+    16384 bytes further and so used weight block 2t. Inputs are FP8-exact and
+    quantized with scale 1, so the only error is fp16 accumulation.
+    """
+
+    @pytest.mark.parametrize("mode", ["map", "accumulate"])
+    @pytest.mark.parametrize("k", [256, 384, 512, 1024])
+    @pytest.mark.parametrize("n", [128, 512])
+    def test_k_loop(self, n, k, mode):
+        """Step t multiplies x[:, 128t:128t+128] by weight rows 128t:128t+128."""
+        from torch_spyre._inductor.wsr import for_each_tile
+
+        m = 32
+        x = _fp8_weight_exact((m, k), ("fet_x", k)).float()
+        q_weight, w = _fet_weight(k, n)
+        scale = torch.tensor(1.0, dtype=torch.float16).to(DEVICE)
+        operands = (x.to(torch.float16).to(DEVICE), q_weight, scale)
+
+        if mode == "map":
+
+            def fn(x, q_weight, scale):
+                def body(_, tiles):
+                    return None, _fet_step(*tiles)
+
+                return for_each_tile(
+                    body,
+                    (x, q_weight, scale),
+                    dims=(1, 0, None),
+                    tile_size=_FET_TILE,
+                    out_dim=0,
+                )[1]
+
+        else:
+
+            def fn(x, q_weight, scale):
+                def body(acc, tiles):
+                    return acc + _fet_step(*tiles), None
+
+                init = torch.zeros(m, n, dtype=torch.float16, device=x.device)
+                return for_each_tile(
+                    body,
+                    (x, q_weight, scale),
+                    dims=(1, 0, None),
+                    tile_size=_FET_TILE,
+                    init=init,
+                )[0]
+
+        torch._dynamo.reset()
+        out = torch.compile(fn, fullgraph=True, dynamic=False)(*operands).cpu()
+
+        if mode == "map":
+            for t in range(k // _FET_TILE):
+                rows = slice(t * _FET_TILE, (t + 1) * _FET_TILE)
+                _assert_fet_within_bound(out[t * m : (t + 1) * m], x[:, rows], w[rows])
+        else:
+            _assert_fet_within_bound(out, x, w)
+
+    @expects_raise
+    def test_step_inside_a_column_group_raises(self):
+        """A 64-column step starts inside a 128-column group: no address for it."""
+        from torch_spyre._inductor.wsr import for_each_tile
+
+        k, n, m = 256, 512, 32
+        x = _fp8_weight_exact((m, k), ("fet_x", k)).float()
+        q_weight, _ = _fet_weight(k, n)
+        scale = torch.tensor(1.0, dtype=torch.float16).to(DEVICE)
+
+        def fn(x, q_weight, scale):
+            def body(_, tiles):
+                return None, _fet_step(*tiles)
+
+            return for_each_tile(
+                body,
+                (x, q_weight, scale),
+                dims=(None, 1, None),
+                tile_size=64,
+                out_dim=1,
+            )[1]
+
+        torch._dynamo.reset()
+        with pytest.raises(InductorError, match="64 columns inside a 128-column"):
+            torch.compile(fn, fullgraph=True, dynamic=False)(
+                x.to(torch.float16).to(DEVICE), q_weight, scale
+            )
