@@ -1,0 +1,47 @@
+# yaml-language-server: $schema=../../core/schemas/resources.schema.json
+# vLLM-style serving benchmarks: offline latency, offline throughput, and requests against a server.
+#
+# Five Benchmarks cover every shape, because the ingest's `run_mode` discriminator is per shape and a
+# per-suite default cannot vary by Benchmark. Which models, cards and traces exist is not portable,
+# so each Benchmark leaves its cases as a slot the adopting Project fills:
+#
+#   spec:
+#     adopts:
+#       - bundle: llm-serving
+#         defaults:
+#           decoder:
+#             run: {command: [make, bench-case, "CASE={case}", "BENCH_TYPES=latency", ...]}
+#         slots:
+#           decoder_latency:
+#             - {name: latency_granite8b_tp1_in64_out64, system: micro-g3.3-8b-instruct-1b-tp1,
+#                input_len: 64, output_len: 64, tier: sanity, est_hours: 0.25}
+#
+# `tensor_parallel` is read from the System's `tp`, so a row names a System and the card count
+# follows it instead of being repeated. The engine under test is the System's `engine` field, so the
+# same Benchmarks measure vLLM, SGLang or anything else that serves the model.
+apiVersion: bench/v1alpha1
+kind: Suite
+metadata:
+  name: decoder
+  description: "decoder models: offline latency and throughput, and trace replay"
+spec:
+  type: perf
+  pr_selectable: true
+---
+apiVersion: bench/v1alpha1
+kind: Suite
+metadata:
+  name: pooling
+  description: embedding and reranker models over random prompts
+spec:
+  type: perf
+  pr_selectable: true
+---
+apiVersion: bench/v1alpha1
+kind: Suite
+metadata:
+  name: multimodal
+  description: image-and-text serving
+spec:
+  type: perf
+  pr_selectable: true
