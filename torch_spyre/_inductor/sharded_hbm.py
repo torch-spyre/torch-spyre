@@ -918,8 +918,9 @@ def _require_sharded_pointwise_read(
 
     What fails closed, each with its own message:
 
-    - a 1 on the shard dim: every core would need all of the operand, which
-      is the Replicate placement (#5820), not Shard;
+    - a 1 on the shard dim: every core would need all of the operand; that
+      operand belongs in ``to_sharded(x, Replicate())`` (#6658), which is
+      read as a replica, not in ``Shard``;
     - a read whose index is not the plain contiguous walk of the operand's
       own shape: a flipped, permuted or otherwise reindexed read can send a
       core outside its shard even though its symbols are the write's own;
@@ -951,8 +952,9 @@ def _require_sharded_pointwise_read(
         raise Unsupported(
             f"{name}: non-unified kernels do not broadcast a sharded operand "
             f"along the shard dim ({dep.name} has extent 1 on shard dim {s}; "
-            "every core would need all of it, which is the Replicate "
-            "placement (#5820), not Shard)"
+            "every core would need all of it; pass it as "
+            "to_sharded(x, Replicate()) instead, which every core reads as "
+            "a replica)"
         )
     dim_symbol = _plain_pointwise_index(
         name, dep.index, dep.ranges, in_size, f"read of sharded {dep.name}"

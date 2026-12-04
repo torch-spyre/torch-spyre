@@ -1005,6 +1005,39 @@ def test_pointwise_read_admits_a_column_broadcast():
 
 
 @pytest.mark.parametrize(
+    "write_index,match",
+    [
+        # A padded copy: the write lands at an offset into its buffer.
+        (sympy.Symbol("r") * 64 + sympy.Symbol("c") + 1, "relayout or reindexing"),
+        # A flipped write: no symbol walks dim 0 at its own stride.
+        (
+            (31 - sympy.Symbol("r")) * 64 + sympy.Symbol("c"),
+            "plain contiguous write",
+        ),
+    ],
+    ids=["offset", "flipped"],
+)
+def test_pointwise_write_must_be_a_plain_walk(write_index, match):
+    """The write-side half of the guard (`plan_sharded_hbm` applies
+    `_plain_pointwise_index` to the write before any read is checked): a
+    relayout target over sharded storage -- a padded or flipped copy -- is
+    rejected by name, not admitted because its reads look plain. The old
+    element-for-element check compared read and write indices, so a write
+    reindexed consistently with a read could slip through; this pins the
+    fix the read-side cases above do not cover."""
+    from torch._inductor.dependencies import MemoryDep
+    from torch_spyre._inductor.errors import Unsupported
+    from torch_spyre._inductor.sharded_hbm import _plain_pointwise_index
+
+    r, c = sympy.Symbol("r"), sympy.Symbol("c")
+    write = MemoryDep("out", write_index, (r, c), (32, 64))
+    with pytest.raises(Unsupported, match=match):
+        # The same call plan_sharded_hbm makes for the write of a [32, 64]
+        # pointwise op over sharded operands.
+        _plain_pointwise_index("buf0", write.index, write.ranges, [32, 64], "write")
+
+
+@pytest.mark.parametrize(
     "operand_shape,index,shard_sym,match",
     [
         # Broadcast along the shard dim: every core would need all of it.

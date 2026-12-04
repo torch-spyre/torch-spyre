@@ -50,7 +50,9 @@ everything outside it fails at compile time with a specific message:
   are allowed there but only for copies to the CPU; see
   [Runtime](#runtime-storage-and-addressing-c)). A broadcast along the
   shard dim itself (an operand of extent 1 there would have to sit on every
-  core) needs the `Replicate` placement, which does not exist yet; operands
+  core) is not a `Shard` operand: tag it `Replicate()` —
+  `to_sharded(x, Replicate())` gives every core one unified copy that is
+  read as a replica (see the placement table below). Operands
   sharded differently (`Shard(0)` with `Shard(1)`) are rejected with both
   placements named: combining them needs data movement between shards.
 * **Unsharded operands are read-only replicas.** A pointwise op on a sharded
