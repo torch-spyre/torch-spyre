@@ -41,7 +41,8 @@ host. `torch.fft.*` itself is not supported on the device (it is complex).
 | `torch.nn.functional.conv2d` | Y | Y | Spyre | Custom decomposition (`conv2d_via_bmm_decomp`) running entirely on device; a native conv2d SDSC path (`lower_convolution`) is also available |
 | `torch.nn.functional.avg_pool2d` | | Y | Spyre | Compiled only; custom lowering |
 | `torch.nn.functional.max_pool2d` | | Y | Spyre | Compiled only; native maxpool SDSC (`lower_max_pool2d_with_indices`) |
-| `torch.triu` | Y | Y | Spyre | Compiled via mask-multiply decomposition; integer dtypes and `out=` variant fall back to CPU |
+| `torch.tril` | Y | Y | Spyre | Custom decomposition for float16, bfloat16, float32, int32, int64 and bool |
+| `torch.triu` | Y | Y | Spyre | Custom decomposition for float16, bfloat16, float32, int32, int64 and bool |
 | **Activation Functions** | | | | |
 | `torch.nn.functional.softmax` | Y | Y | Spyre | |
 | `torch.nn.functional.layer_norm` | Y | Y | Spyre | Custom decomposition |
@@ -102,6 +103,7 @@ host. `torch.fft.*` itself is not supported on the device (it is complex).
 | `torch.max` | Y | Y | Spyre | `max.dim` via custom decomposition; int64 falls back to CPU |
 | `torch.min` | | Y | Spyre | `min.dim` via custom decomposition; eager `aten::min.dim_min` is not yet supported; int64 falls back to CPU |
 | `torch.topk` | | Y | Spyre | Custom decomposition + custom ops (`spyre::topkvalue`, `spyre::topkindex`) |
+| `torch.histc` | Y | Y | Spyre | Custom decomposition + `spyre::histc_count`. 1-D int32, int64, float32 or float16 input; counts have the input's dtype. float16: at most 1024 elements and 1024 bins. The device counts with a compare table of N x bins (bins rounded up to a full stick) x the element size (4 bytes; 2 for float16), and its time grows with that table. A table over 16 MB, or an input whose length is not known at compile time, is counted on the CPU instead (`spyre::histc_cpu`). On the device a value within a float step of a bin edge may fall in the neighbouring bin, while the CPU applies torch's rule exactly, so the bin of such a value can depend on the input's size; integers are exact below `2**24`. DL16 host input rounding applies to float16. N-D input raises `Unsupported` |
 | `torch.linalg.vector_norm` | | Y | Spyre | Compiled only; eager misroutes the `ord` argument |
 | `torch.linalg.matrix_norm` | | Y | Spyre | Compiled only; eager misroutes the `ord` argument |
 | `torch.linalg.norm` | | Y | Spyre | Compiled only; eager misroutes the `ord` argument |
@@ -136,6 +138,8 @@ host. `torch.fft.*` itself is not supported on the device (it is complex).
 | `torch.zeros` | Y | Y | Spyre | Eager via `aten::zero_` (`ops/eager.py`) |
 | `torch.empty_like` | Y | Y | Spyre | |
 | `torch.full` | Y | Y | Spyre | Custom decomposition |
+| `torch.arange` | Y | Y | Spyre | Custom decomposition for float16, bfloat16, float32, int32 and int64; integer values past 2**24 raise `Unsupported` |
+| `torch.eye` | Y | Y | Spyre | Custom decomposition for float16, bfloat16, float32, int32, int64 and bool |
 | `torch.nn.functional.pad` / `torch.constant_pad_nd` | Y | Y | Spyre | Custom lowering |
 | **In-place / Initialization** | | | | |
 | `torch.Tensor.fill_` | | Y | Spyre | Compiled only; eager kernel registered but not yet stable. Eager `fill_`/`zero_` raise on a partial, broadcast or overlapping view; sharded tensors are filled one shard at a time |
@@ -153,8 +157,6 @@ host. `torch.fft.*` itself is not supported on the device (it is complex).
 | `torch.item` | Y | Y | Spyre | Copies to CPU, returns Python scalar |
 | `torch.Tensor.to` (dtype cast) | | Y | Spyre | Compiled only; eager dtype casts not yet supported. Converts fp16, bf16, int32, int64, and bool on device; int32 and int64 share one storage layout, so a cast between them is an identity |
 | **CPU Fallback** | | | | |
-| `torch.arange` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
-| `torch.tril` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
 | `torch.isin` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
 | `torch.bitwise_xor` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
 | `torch.bitwise_or` | Y | Y | CPU fallback | Runs on CPU, result transferred back |

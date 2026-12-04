@@ -233,12 +233,12 @@ spec:
   type: perf
   level: service
   tier: core
-  system: {type: llm/vllm, backend: spyre}
+  system: {type: llm/engine, engine: vllm, backend: spyre}
   workload: {type: llm/serve}
   metrics: {required: [llm.tpot.median]}
   variants:
     - name: serving_bad
-      system: {type: llm/vllm, backend: spyre, model: qwen2.5-0.5b-instruct, precision: fp16, tp: 1}
+      system: {type: llm/engine, engine: vllm, backend: spyre, model: qwen2.5-0.5b-instruct, precision: fp16, tp: 1}
       workload: {type: llm/serve, endpoint: /v1/completions, load: {executor: closed, concurrency: 1, requests: 10}}
 ```
 
@@ -261,7 +261,7 @@ spec:
   level: model
   tier: sanity
   env: {DTLOG_LEVEL: error}
-  system: {type: llm/vllm, backend: spyre}
+  system: {type: llm/engine, engine: vllm, backend: spyre}
   workload: {type: llm/latency}
   run:
     cache: warm
@@ -281,7 +281,7 @@ spec:
   variants:
     - name: latency_qwen05b_tp1_in64_out64
       environment: spyre-1card
-      system: {type: llm/vllm, backend: spyre, token: qwen2.5-0.5b-instruct, model: qwen2.5-0.5b-instruct, precision: fp16, tp: 1, flags: {load-format: auto, max-model-len: 128}}
+      system: {type: llm/engine, engine: vllm, backend: spyre, token: qwen2.5-0.5b-instruct, model: qwen2.5-0.5b-instruct, precision: fp16, tp: 1, flags: {load-format: auto, max-model-len: 128}}
       workload: {type: llm/latency, shape: {batch_size: 1, input_len: 64, output_len: 64}, load: {executor: iterations, iterations: 2, warmup_iterations: 1}}
 ```
 

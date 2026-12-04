@@ -61,6 +61,7 @@ from torch_spyre._C import (
     SpyreTensorLayout,
     get_device_dtype,
 )
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import pass_utils as pass_utils_module
 from torch_spyre._inductor import passes, work_division_constraints
 from torch_spyre._inductor import work_division as work_division_module
@@ -1315,7 +1316,6 @@ class _CandidateCase:
         it_space_adjusted=None,
         stick_vars=None,
         constraints=None,
-        symbol_meta=None,
         span_floors=None,
     ):
         self.name = name
@@ -1332,7 +1332,6 @@ class _CandidateCase:
         )
         self.stick_vars = stick_vars or {}
         self.constraints = constraints or ConstraintResult()
-        self.symbol_meta = symbol_meta
         self.span_floors = span_floors or {}
 
     def patches(self):
@@ -1358,11 +1357,7 @@ class _CandidateCase:
                 {"return_value": self.constraints},
             ),
             ("must_split_vars", {"return_value": self.span_floors}),
-        ] + (
-            []
-            if self.symbol_meta is None
-            else [("_collect_symbol_metadata", {"return_value": self.symbol_meta})]
-        ):
+        ]:
             stack.enter_context(
                 patch(
                     f"torch_spyre._inductor.work_division.{target}",
@@ -1538,22 +1533,6 @@ def _candidate_cases():
                 _Probe({x: 8, y: 4}, committed=True, proposed=True),
             ],
         ),
-        _CandidateCase(
-            name="symbolic_granularity",
-            op=_computed_buffer((1024,), name="symbolic_out"),
-            it_space={x: 1024},
-            output_td=_tensor_dep("symbolic_out", (1024,), (x,)),
-            symbol_meta={x: (1024, 256)},
-            max_cores=32,
-            axes=(x,),
-            # Factors come off the granularity, capped by the core budget.
-            candidates=[{x: 1}, {x: 2}, {x: 4}, {x: 8}, {x: 16}, {x: 32}],
-            probes=[
-                _Probe({x: 1}, committed=True, proposed=True),
-                _Probe({x: 4}, committed=True, proposed=True),
-                _Probe({x: 8}, committed=True, proposed=True),
-            ],
-        ),
     ]
 
 
@@ -1649,7 +1628,6 @@ class TestWorkDivisionContextAnswers(unittest.TestCase):
             it_space={i0: 8, i1: 8},
             it_space_adjusted={i0: 8, i1: 1},  # i1 looks trivial only here
             stick_vars={i1: 64},
-            symbol_meta={},
             tensor_deps=[],
             reduction_vars=[],
             constraints=ConstraintResult(),
@@ -2274,7 +2252,6 @@ class TestConvSpatialBlockedVars(unittest.TestCase):
             output_td,
             {},
             32,
-            {},
             {i, j},
             {},
         )
@@ -3335,7 +3312,10 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             )
             allocator._validated_drain_plans = plans
             built = allocator._build_cd_bound_buffers(
-                graph, {}, allocator_module._DivisionMap(divisions, set())
+                graph,
+                {},
+                allocator_module._DivisionMap(divisions, set()),
+                program=LoopProgram(graph.operations, input_names=()),
             )
             solver = allocator.layout_planning(built, allocator.size)
             solved = {b.name: b for b in solver.plan_layout()}
@@ -3876,6 +3856,9 @@ class TestCarryWriterEdges(unittest.TestCase):
                 {},
                 self.residency,
                 carry_writers=carry_writers,
+                pair_costs={},
+                view_groups={},
+                program=LoopProgram(self.graph.operations, input_names=()),
             )
         self.assertEqual(relayouts, {})
         self.assertIsNone(self.residency["storage"])
@@ -4006,7 +3989,6 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             it_space={i0: 8, i1: 8},
             it_space_adjusted={i0: 8, i1: 8},
             stick_vars={},
-            symbol_meta={},
             tensor_deps=[],
             reduction_vars=[],
             constraints=ConstraintResult(),
@@ -6084,7 +6066,7 @@ class TestRestickifyWholeStickSpan(unittest.TestCase):
         padded_input = 64 * (self.C // 64) * self.A * 64 * 2
         for split in (1, 32):
             self.assertEqual(
-                work_division_module.get_per_core_span(src, {d1: split}, it_space, {}),
+                work_division_module.get_per_core_span(src, {d1: split}, it_space),
                 padded_input,
             )
 
@@ -6092,7 +6074,7 @@ class TestRestickifyWholeStickSpan(unittest.TestCase):
         src, dst, it_space, d1 = self._restickify_tds()
         with self.assertRaisesRegex(Unsupported, "per-core tensor span 320.000 MB"):
             work_division_module.raise_if_per_core_overflow(
-                [src, dst], it_space, {d1: 32}, "buf_y", {}
+                [src, dst], it_space, {d1: 32}, "buf_y"
             )
 
 
@@ -6130,9 +6112,7 @@ class TestRestickifySweepSpan(unittest.TestCase):
         sweep = 64 * (rows // 64) * 64 * 2
         for split in (1, 32):
             self.assertEqual(
-                work_division_module.get_per_core_span(
-                    intact, {d0: split}, it_space, {}
-                ),
+                work_division_module.get_per_core_span(intact, {d0: split}, it_space),
                 sweep,
             )
         self.assertGreater(sweep, work_division_module.MAX_SPAN_BYTES)
@@ -6142,13 +6122,13 @@ class TestRestickifySweepSpan(unittest.TestCase):
         intact, elided, it_space, d0 = self._restickify_tds(rows)
         with self.assertRaisesRegex(Unsupported, "sweep over gap dim 0"):
             work_division_module.raise_if_per_core_overflow(
-                [intact, elided], it_space, {d0: 32}, "buf_r", {}
+                [intact, elided], it_space, {d0: 32}, "buf_r"
             )
 
     def test_sweep_at_the_limit_passes(self):
         intact, elided, it_space, d0 = self._restickify_tds(2**21)
         work_division_module.raise_if_per_core_overflow(
-            [intact, elided], it_space, {d0: 32}, "buf_r", {}
+            [intact, elided], it_space, {d0: 32}, "buf_r"
         )
 
     def test_unfixable_sweep_commits_no_split(self):
@@ -6182,8 +6162,8 @@ class TestRestickifySweepSpan(unittest.TestCase):
         intact, _, it_space, d0 = self._restickify_tds(rows, intact_layout)
         self.assertIsNone(intact.sweep_dim)
         self.assertEqual(
-            work_division_module.get_per_core_span(intact, {d0: 32}, it_space, {}),
-            work_division_module._coordinate_span(intact, {d0: 32}, it_space, {}),
+            work_division_module.get_per_core_span(intact, {d0: 32}, it_space),
+            work_division_module._coordinate_span(intact, {d0: 32}, it_space),
         )
 
     def test_size64_dim_holding_data_is_not_a_sweep_dim(self):

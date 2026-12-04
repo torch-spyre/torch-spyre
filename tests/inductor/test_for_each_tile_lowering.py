@@ -56,6 +56,8 @@ from for_each_tile_fixtures import (
     PAGE_LQ,
     capture_post_grad_while_loop,
     matmul_inputs,
+    nested_forwarded_carry_fn,
+    nested_forwarded_carry_old_value_fn,
     nested_split_m_then_k_fn,
     nested_split_m_then_k_reference,
     nested_two_inner_loops_shared_init_fn,
@@ -280,6 +282,107 @@ class TestDelinearizeIndex(unittest.TestCase):
             512 * d2 + d1 + 192, size=[72, 64], stride=[64, 1], offset=0
         )
         self.assertEqual(coords, [8 * d2 + 3, d1])
+
+    def test_symbol_plus_constant_within_the_same_dim_recovers_both(self):
+        """Core #6329 repro: the upper half of a tile's own
+        ``t.chunk(2, dim=-1)`` reads column ``d1 + 12800`` from the full,
+        unsliced tile -- a loop symbol AND a same-dim compile-time offset
+        together. The symbol used to claim the whole dimension on its own,
+        leaving the chunk-boundary constant with no dim left to peel into
+        and raising instead of recovering ``d1 + 12800``.
+
+        ``fold_into_any_dim=True`` matches the real call site for this
+        case (``_InlineMarkerHandler.load`` with a marker that reads its
+        upstream at its own strides, confirmed for the Granite
+        silu(gate)*up fixture this issue was filed against) -- see
+        ``test_symbol_plus_constant_without_fold_into_any_dim_raises``
+        below for what happens without it."""
+        import sympy
+
+        d0, d1 = sympy.symbols("d0 d1")
+        coords = self._delinearize(
+            25600 * d0 + d1 + 12800,
+            size=[64, 25600],
+            stride=[25600, 1],
+            offset=0,
+            fold_into_any_dim=True,
+        )
+        self.assertEqual(coords, [d0, d1 + 12800])
+
+    def test_symbol_plus_constant_without_fold_into_any_dim_raises(self):
+        """The same index as above, but for a caller that does NOT compose
+        coordinates through the marker's own strides (``fold_into_any_dim``
+        defaults to False): combining the chunk-boundary digit with ``d1``'s
+        symbol is only in-bounds once recomposed through those strides, so
+        this must refuse rather than hand back a coordinate whose range
+        nothing here can vouch for."""
+        import sympy
+
+        d0, d1 = sympy.symbols("d0 d1")
+        with self.assertRaises(AssertionError):
+            self._delinearize(
+                25600 * d0 + d1 + 12800, size=[64, 25600], stride=[25600, 1], offset=0
+            )
+
+    def test_constant_carries_from_an_inner_dim_into_an_outer_symbol_dim(self):
+        """A constant big enough to spill past the inner dim's own stride
+        lands partly on the outer dim's symbol, the same carry a dense
+        mixed-radix index already relies on (digit 2 of 37 in base 10
+        carries into digit 1): 37450 over dim1's stride-1 width (size
+        25600) leaves 1 full unit of dim0's stride 25600 behind, so dim0's
+        symbol ``d0`` picks up that extra 1 on top of itself. Needs
+        ``fold_into_any_dim=True`` for the same reason as the test above --
+        both digits land on already-symbol-matched dims."""
+        import sympy
+
+        d0, d1 = sympy.symbols("d0 d1")
+        coords = self._delinearize(
+            25600 * d0 + d1 + 37450,
+            size=[64, 25600],
+            stride=[25600, 1],
+            offset=0,
+            fold_into_any_dim=True,
+        )
+        self.assertEqual(coords, [d0 + 1, d1 + 11850])
+
+    def test_constant_spans_a_symbol_free_dim_and_a_symbol_bearing_dim(self):
+        """A 3-dim constant that decomposes across a plain symbol-free
+        middle dim (a bare digit, as before #6329) AND a symbol-bearing
+        inner dim (a digit added onto its symbol, the new #6329 path) in
+        the same index -- pinning that the two kinds of dim can both
+        appear in one decomposition, not only in isolation. The inner dim's
+        nonzero digit landing on ``d2`` needs ``fold_into_any_dim=True``;
+        the symbol-free middle dim and dim0's own zero digit need no gate."""
+        import sympy
+
+        d0, d2 = sympy.symbols("d0 d2")
+        coords = self._delinearize(
+            800 * d0 + d2 + 250,
+            size=[4, 8, 100],
+            stride=[800, 100, 1],
+            offset=0,
+            fold_into_any_dim=True,
+        )
+        self.assertEqual(coords, [d0, sympy.Integer(2), d2 + 50])
+
+    def test_symbol_plus_out_of_range_digit_still_raises(self):
+        """A symbol on the dim does not relax the digit bound check: the
+        constant's own digit (30000, independent of ``d1``'s value) still
+        has to fit the dim's size (25600) on its own, same as a
+        symbol-free dim's out-of-range digit always has. Passes
+        ``fold_into_any_dim=True`` so the bound check -- not the
+        fold_into_any_dim gate -- is what's under test."""
+        import sympy
+
+        d1 = sympy.Symbol("d1")
+        with self.assertRaises(AssertionError):
+            self._delinearize(
+                d1 + 30000,
+                size=[25600],
+                stride=[1],
+                offset=0,
+                fold_into_any_dim=True,
+            )
 
     def test_layout_without_foldable_dim_recovers_zero(self):
         """A [1, 1] tile (tile_size=1 over an [N, 1] operand) or a broadcast
@@ -734,6 +837,7 @@ class TestSpliceWhileLoop(unittest.TestCase):
         before.inputs = []
 
         while_op = mock.Mock()
+        while_op.mutation_outputs = []
         while_op.carried_inputs = []
         while_op.inputs = []
         while_op.body_subgraph.graph.graph_outputs = []
@@ -755,6 +859,40 @@ class TestSpliceWhileLoop(unittest.TestCase):
         self.assertIn(body_op_a, graph.operations)
         self.assertIn(body_op_b, graph.operations)
 
+    def test_drops_the_while_ops_mutation_outputs(self):
+        """A MutationOutput naming the removed while_op as producer is unregistered.
+
+        It declares the body's write to an additional input, e.g.
+        for_each_tile(out=...)'s destination; after the splice the body's own write
+        declares it, and a buffer whose producer is gone must not stay behind.
+        """
+        import torch_spyre._inductor.wsr.while_loop_bridge as bridge
+
+        body_op = mock.Mock(name="body_op", spec=["get_operation_name"])
+        mutation = mock.Mock(name="mutation")
+        kept = mock.Mock(name="kept")
+
+        while_op = mock.Mock()
+        while_op.mutation_outputs = [mutation]
+        while_op.carried_inputs = []
+        while_op.inputs = []
+        while_op.body_subgraph.graph.graph_outputs = []
+        while_op.body_subgraph.graph.graph_inputs = {}
+        while_op.body_subgraph.graph.operations = [body_op]
+        while_op.body_subgraph.graph.name_to_op = {}
+        while_op.body_subgraph.graph.name_to_buffer = {}
+
+        graph = mock.Mock()
+        graph.operations = [while_op]
+        graph.name_to_op = {}
+        graph.name_to_buffer = {"buf9": mutation, "buf1": kept}
+        graph.buffers = [kept, mutation]
+
+        bridge.splice_while_loop(graph, while_op, carries=[])
+
+        self.assertEqual(graph.name_to_buffer, {"buf1": kept})
+        self.assertEqual(graph.buffers, [kept])
+
     def test_splices_at_while_op_position(self):
         import torch_spyre._inductor.wsr.while_loop_bridge as bridge
 
@@ -765,6 +903,7 @@ class TestSpliceWhileLoop(unittest.TestCase):
         after.inputs = []
 
         while_op = mock.Mock()
+        while_op.mutation_outputs = []
         while_op.carried_inputs = []
         while_op.inputs = []
         while_op.body_subgraph.graph.graph_outputs = []
@@ -835,6 +974,7 @@ class TestSpliceWhileLoop(unittest.TestCase):
         producer_op.inputs = []
 
         while_op = mock.Mock()
+        while_op.mutation_outputs = []
         while_op.carried_inputs = [real_carry_init]
         while_op.inputs = [real_carry_init, real_xs_input]
         while_op.body_subgraph.graph.graph_outputs = [carry_placeholder]
@@ -1515,6 +1655,50 @@ class TestCarryRealInputOwnership(unittest.TestCase):
 
 
 class TestSpliceWhileLoops(unittest.TestCase):
+    def test_nested_reduction_result_survives_splicing_and_deadcode(self):
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import splice_while_loops
+
+        values = torch.ones(3, 4, 32, 64)
+        counts = torch.ones(3, 1, 32)
+        init = torch.zeros(32, 64)
+        graph = self._run_graph(nested_forwarded_carry_fn, (values, counts, init))
+        with V.set_graph_handler(graph):
+            splice_while_loops(graph)
+            operations = list(all_ops(graph.operations))
+            names = {op.get_name() for op in operations} | set(graph.graph_inputs)
+            self.assertTrue(set(graph.get_output_names()) <= names)
+            self.assertFalse(
+                any(getattr(op, "_nested_carry_forward", False) for op in operations),
+                "a shared-storage carry needs no outer handoff copy",
+            )
+            self.assertTrue(
+                any(
+                    getattr(op, "_loop_carry_record", None) is not None
+                    and (member := loop_member_view(op)) is not None
+                    and member.loop_group_id == (0, 1)
+                    for op in operations
+                )
+            )
+
+    def test_nested_reduction_private_copy_handoff_stays_in_outer_loop(self):
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import splice_while_loops
+
+        graph = self._run_graph(
+            nested_forwarded_carry_old_value_fn,
+            (torch.ones(3, 4, 32, 64), torch.ones(3, 1, 32), torch.zeros(32, 64)),
+        )
+        with V.set_graph_handler(graph):
+            splice_while_loops(graph)
+            copies = [
+                op
+                for op in all_ops(graph.operations)
+                if getattr(op, "_nested_carry_forward", False)
+            ]
+            self.assertEqual(len(copies), 1)
+            self.assertEqual(loop_member_view(copies[0]).loop_group_id, (0,))
+            names = {op.get_name() for op in all_ops(graph.operations)}
+            self.assertTrue(set(graph.get_output_names()) <= names)
+
     @staticmethod
     def _advances(reader, record, source_name, copy_name):
         """Per-level advance (in elements) of the consumer's read of the staged copy,

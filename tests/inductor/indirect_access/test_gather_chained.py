@@ -62,25 +62,10 @@ _MATMUL_MISMATCH = (
     "compile gather followed by matmul / linear numerical mismatch.",
     r"spyre <-> cpu\S* mismatch\s+Tensor-likes are not (?:close|equal)!",
 )
-_LN_MIXED_EA = rejection(
-    4714,
-    "compile LayerNorm after gather: multi-arg pointwise with mixed EA.",
-    r"Multi-arg pointwise with mixed EA",
-)
-_LN_EAGER_MISMATCH = (
-    5856,
-    "Eager LayerNorm after gather (fp16 to fp32 cast) mismatches CPU.",
-    r"eager spyre <-> (precomputed )?cpu\S*( ref)? mismatch\s+Tensor-likes are not (?:close|equal)!",
-)
 _SCATTER_STICK = (
     4395,
     "compile gather followed by scatter_add produces numerical mismatch vs CPU.",
     r"compiled spyre <-> cpu\S* mismatch\s+Tensor-likes are not (?:close|equal)!",
-)
-_CHUNK_REDUCE_MUTATION = rejection(
-    4754,
-    "compile chunk reduce: no offset-free alternative stick dim for mutation target.",
-    r"no offset-free alternative stick dim for mutation target",
 )
 
 
@@ -149,9 +134,6 @@ class TestGatherComposedChainsAndEndToEndPipelines:
     @gap_one_core
     def test_gather_then_layer_norm(self, execution_mode):
         """Gather output into layer_norm; end-to-end embedding + norm."""
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/5856
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4714
-        _xfail_existing(execution_mode, eager=_LN_EAGER_MISMATCH, compiled=_LN_MIXED_EA)
         emb = cached_randn((256, 128), differentiation="ch04e", dtype=torch.float16)
         idx = torch.randint(0, 256, (32,), dtype=torch.int64)
         compare_mode(
@@ -304,12 +286,6 @@ class TestGatherComposedChainsAndEndToEndPipelines:
     @gap_one_core
     def test_chunk_then_reduce(self, execution_mode):
         """Gather + chunk + per-chunk sum reduction; each quarter summed independently."""
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4754
-        _xfail_existing(
-            execution_mode,
-            eager=_CHUNK_REDUCE_MUTATION,
-            compiled=_CHUNK_REDUCE_MUTATION,
-        )
         x = cached_randn((64, 256), differentiation="chnk06", dtype=torch.float16)
         idx = torch.randint(0, 64, (32,), dtype=torch.int64)
         compare_mode(

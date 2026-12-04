@@ -8,7 +8,7 @@ spec:
   requires: {core: "0.2"}
   types:
     - {name: collective-library, for: System, schema: schemas/system-collective-library.json}
-    - {name: collective, for: Workload, schema: schemas/workload-collective.json, levels: [collective], runner: comms-bench,
+    - {name: collective, for: Workload, schema: schemas/workload-collective.json, levels: [collective],
        load: [iterations], default_metrics: [comms.latency, comms.bus_bandwidth]}
   vocabularies:
     levels: [collective]

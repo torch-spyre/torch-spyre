@@ -98,16 +98,20 @@ def _guard_reentry(op):
 # Attributes dynamo reads off a tensor to decide that a dim must be symbolic
 # (``mark_dynamic``, ``maybe_mark_dynamic``, ``mark_unbacked``, and
 # ``_dynamo_dynamic_range`` which carries the bounds for ``mark_dynamic``).
-# These are private torch names: ``test_mark_attributes_are_all_known`` fails
-# if a torch upgrade adds or renames one. ``detach()`` drops every Python
-# attribute of a tensor, not only these, so the twin is unmarked whatever the
-# list holds; the list only decides which tensors get a twin.
+# Dynamo itself sets ``_dynamo_propagated_dynamic_indices`` on the outputs of
+# a compiled graph with a dynamic dim, such as a for_each_tile output (#6729).
+# These are private torch names: ``test_mark_attributes_are_all_known`` and
+# ``test_compiled_output_marks_are_all_known`` fail if a torch upgrade adds or
+# renames one. ``detach()`` drops every Python attribute of a tensor, not only
+# these, so the twin is unmarked whatever the list holds; the list only decides
+# which tensors get a twin.
 _DYNAMO_DYNAMIC_MARKS = (
     "_dynamo_dynamic_indices",
     "_dynamo_dynamic_range",
     "_dynamo_weak_dynamic_indices",
     "_dynamo_unbacked_indices",
     "_dynamo_strict_unbacked_indices",
+    "_dynamo_propagated_dynamic_indices",
 )
 
 
@@ -966,6 +970,59 @@ def spyre__cumsum_(
     return self
 
 
+def _triangular_out(op, self: torch.Tensor, diagonal: int, out: torch.Tensor):
+    """``op(self, diagonal, out=out)``; ``out`` may alias ``self``."""
+    _check_same_device([(out, True), (self, False)])
+    if out.dtype != self.dtype:
+        raise RuntimeError(
+            f"Expected out tensor to have dtype {self.dtype}, but got {out.dtype} "
+            "instead"
+        )
+    return _copy_into_out(op(self, diagonal), out)
+
+
+def _copy_into_out(result: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """Resize ``out`` to ``result``'s shape, as aten's out= does, and copy it in."""
+    if out.shape != result.shape:
+        out.resize_(result.shape)
+    out.copy_(result)
+    return out
+
+
+# The decompositions of arange, tril and triu cover the functional overloads;
+# out= runs the functional op on device and copies into ``out``, in its dtype.
+def _arange_out(start, end, step, out: torch.Tensor) -> torch.Tensor:
+    """``arange(start, end, step, out=out)`` in ``out``'s dtype."""
+    result = torch.arange(start, end, step, dtype=out.dtype, device=out.device)
+    return _copy_into_out(result, out)
+
+
+@torch.library.register_kernel("aten::arange.out", ["spyre"])  # type:ignore
+def spyre__arange_out(end, *, out: torch.Tensor) -> torch.Tensor:
+    return _arange_out(0, end, 1, out)
+
+
+@torch.library.register_kernel("aten::arange.start_out", ["spyre"])  # type:ignore
+def spyre__arange_start_out(start, end, step=1, *, out: torch.Tensor) -> torch.Tensor:
+    return _arange_out(start, end, step, out)
+
+
+@torch.library.register_kernel("aten::tril.out", ["spyre"])  # type:ignore
+def spyre__tril_out(
+    self: torch.Tensor, diagonal: int = 0, *, out: torch.Tensor
+) -> torch.Tensor:
+    """``tril(self, diagonal, out=out)``."""
+    return _triangular_out(torch.tril, self, diagonal, out)
+
+
+@torch.library.register_kernel("aten::triu.out", ["spyre"])  # type:ignore
+def spyre__triu_out(
+    self: torch.Tensor, diagonal: int = 0, *, out: torch.Tensor
+) -> torch.Tensor:
+    """``triu(self, diagonal, out=out)``."""
+    return _triangular_out(torch.triu, self, diagonal, out)
+
+
 @torch.library.register_kernel("aten::fill_.Scalar", ["spyre"])  # type:ignore
 def spyre__fill_scalar(
     self: torch.Tensor, other: int | float | bool | complex
@@ -1022,6 +1079,46 @@ def spyre__normal_(self, mean=0.0, std=1.0, *, generator=None):
     cpu_tmp.normal_(mean, std, generator=generator)
     self.copy_(cpu_tmp)
     return self
+
+
+# The generic clone, which every unsharded Spyre tensor still takes.
+_CLONE_GENERIC = torch._C.DispatchKeySet(torch._C.DispatchKey.CompositeExplicitAutograd)
+
+
+@compile_once(aten.clone.default, dynamic=False)
+def _clone_sharded(x, compiled):
+    return compiled(x)
+
+
+@torch.library.register_kernel("aten::clone", ["spyre"])  # type:ignore
+def spyre__clone(self: torch.Tensor, *, memory_format=None) -> torch.Tensor:
+    """Clone a Spyre tensor; a sharded tensor's clone stays sharded (#5823).
+
+    The generic clone (``empty_like`` + ``copy_``) gives an unsharded tensor,
+    and its ``copy_`` is an in-place write that ``plan_sharded_hbm`` rejects for
+    a sharded source. Compiled, the clone of a sharded input is an identity
+    pointwise op whose result is the graph output, so ``plan_sharded_hbm``
+    allocates it sharded with the input's placement. Box views and other
+    non-whole views of sharded tensors fail closed there, as for any compiled
+    op. Every other tensor takes the generic clone, unchanged.
+    """
+    from torch_spyre import _C
+
+    if _C._spyre_is_sharded(self):
+        if memory_format not in (
+            None,
+            torch.preserve_format,
+            torch.contiguous_format,
+        ):
+            raise RuntimeError(
+                "clone of a sharded Spyre tensor supports only "
+                "memory_format=torch.preserve_format or torch.contiguous_format, "
+                f"got {memory_format}"
+            )
+        return _clone_sharded(self)
+    return torch.ops.aten.clone.default.redispatch(
+        _CLONE_GENERIC, self, memory_format=memory_format
+    )
 
 
 @torch.library.register_kernel("aten::zero_", ["spyre"])  # type:ignore
@@ -1226,6 +1323,65 @@ def spyre__copy_from(self, dst, non_blocking=False):
 
         torch.ops.aten._copy_from.default(self, dst, non_blocking)
         return dst
+
+
+@torch.library.register_kernel("aten::_to_copy", ["spyre"])
+def spyre__to_copy(
+    self,
+    *,
+    dtype=None,
+    layout=None,
+    device=None,
+    pin_memory=None,
+    non_blocking=False,
+    memory_format=None,
+):
+    """``aten::_to_copy`` for Spyre, so ``.float()``/``.half()``/``.bfloat16()``
+    and ``.to(dtype)`` agree on the element arrangement.
+
+    ``Tensor.to`` is patched in Python (``spyre_to``) and sends a same-device
+    dtype change to the compiled ``spyre::to_dtype_d2d``, whose layout
+    propagation stamps the conversion's staggered element arrangement
+    (``DL16_TO_FP32`` / ``FP32_TO_DL16``) on the result. ``.float()`` and friends
+    are C++ methods that never reach ``spyre_to``; they land here. The stock
+    ``_to_copy`` allocates a fresh STANDARD buffer and ``copy_``s into it, which
+    drops the arrangement the compiled path produces, so every later eager op
+    sees STANDARD data where the compiled graph sees a staggered one (e.g. the
+    trailing ``(normed * (1 + w.float())).to(fp16)`` of GemmaRMSNorm).
+
+    Only a plain same-device dtype change is rerouted. Everything else keeps the
+    stock behaviour: allocate with ``empty_like`` and ``copy_``.
+    """
+    target_device = self.device if device is None else torch.device(device)
+    same_device_dtype_change = (
+        dtype is not None
+        and dtype != self.dtype
+        and target_device.type == "spyre"
+        and target_device.index in (None, self.device.index)
+        and layout in (None, torch.strided)
+        and not pin_memory
+        and memory_format in (None, torch.preserve_format)
+        and self.numel() != 0
+        # Same guard as ``spyre_to``: while tracing, the conversion must stay a
+        # graph op that Inductor lowers, not a nested compiled call.
+        and not torch.compiler.is_compiling()
+        and not isinstance(self, torch._subclasses.FakeTensor)
+        and not torch._is_functional_tensor(self)
+    )
+    if same_device_dtype_change:
+        return torch.ops.spyre.to_dtype_d2d(self, dtype, self.storage_offset())
+
+    result = torch.empty_like(
+        self,
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        pin_memory=pin_memory,
+        memory_format=(
+            torch.preserve_format if memory_format is None else memory_format
+        ),
+    )
+    return result.copy_(self, non_blocking)
 
 
 # INSERT_CODEGEN_HERE
