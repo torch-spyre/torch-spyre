@@ -118,6 +118,9 @@ _SPYRE_METADATA_ATTRS = (
     # One immutable record shared by a for_each_tile carry's persistent
     # storage and its in-loop update operation.
     "_loop_carry_record",
+    # A nested result handoff, eligible for elision after all splices resolve
+    # the output proxies. Must survive the splice's consumer rewrites.
+    "_nested_carry_forward",
     # Ground-truth tiled-dim tag stamped by lower_tile_dim_marker
     # (lowering.py) on a for_each_tile tile read; consumed and erased by
     # _consume_tile_dim_markers (for_each_tile_lowering.py). Must survive
