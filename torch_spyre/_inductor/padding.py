@@ -74,7 +74,7 @@ from .errors import Unsupported
 from .ir import FixedTiledLayout
 from .logging_utils import get_inductor_logger
 from .loop_facts import enclosing_loops, is_looped, read_advances_anywhere
-from .loop_node import move_before, record_member
+from .loop_node import all_ops, move_before, record_member, remove_op
 from .pass_utils import (
     concretize_expr,
     concretize_index,
@@ -115,6 +115,80 @@ def round_up_to_stick(cur_size: int, dtype: torch.dtype) -> int:
     """Round ``cur_size`` up to the next whole stick for ``dtype`` (no-op when
     already a stick multiple)."""
     return cur_size + compute_padding(cur_size, dtype)
+
+
+def _qfp8wt_input(
+    y_fx_node: torch.fx.Node | None,
+    y_k_dim: int,
+    y_rank: int,
+    matmul_fx_node: torch.fx.Node,
+) -> torch.fx.Node | None:
+    """The fp16 input of y when y is the 2D ``spyre.qfp8wt`` weight of a
+    ``spyre.scaled_mm`` holding K at dim 0. scaled_bmm weights keep the
+    generic path."""
+    if (
+        y_fx_node is None
+        or y_fx_node.target is not torch.ops.spyre.qfp8wt.default
+        or matmul_fx_node.target is not torch.ops.spyre.scaled_mm.default
+        or y_rank != 2
+        or y_k_dim != 0
+    ):
+        return None
+    return y_fx_node.args[0]
+
+
+def _pad_qfp8wt_input(
+    src: torch.fx.Node,
+    padded_size: list[int],
+    device: torch.device,
+    dim: int,
+    insert_before: torch.fx.Node,
+) -> tuple[Buffer, list[Operation]]:
+    """Pad a qfp8wt's fp16 input along K and quantize the padded copy (#2831).
+
+    The QFP8WT buffer itself cannot be padded (#4308), but zero fp16 rows convert
+    to zero fp8 rows.  The original qfp8wt is left as it is, so a weight that is
+    also returned or read elsewhere keeps its [K, N] shape; when nothing else
+    reads it, insert_bmm_padding removes it (_drop_if_unread).
+    """
+    n, stick = padded_size[-1], get_elem_in_stick(torch.float8_e4m3fn)
+    if n > stick and n % stick != 0:
+        # The FP8 matmul gives wrong values at this N, even with K aligned.
+        raise Unsupported(
+            f"FP8 weight with N={n}: N > {stick} must be a multiple of {stick} (#5924)"
+        )
+    src_dtype = V.graph.env[src].get_dtype()
+    padded, new_ops = lower_pad_sequence(
+        src, padded_size, device, src_dtype, dim, insert_before=insert_before
+    )
+    # Lower a qfp8wt FX node, as lower_pad_sequence does for the pad, so the new
+    # buffer has origins and layout propagation gives it the QFP8WT layout.
+    with V.graph.graph.inserting_before(insert_before):
+        q_fx = V.graph.graph.call_function(
+            torch.ops.spyre.qfp8wt.default, (find_fx_node(padded.get_name(), V.graph),)
+        )
+        q_fx.meta["val"] = torch.empty(
+            padded_size, dtype=torch.float8_e4m3fn, device=device
+        )
+    ops_before = len(V.graph.operations)
+    V.graph.env[q_fx] = q_tb = V.graph.run_node(q_fx)
+    new_ops += V.graph.operations[ops_before:]
+    return q_tb.data.data, new_ops
+
+
+def _drop_if_unread(graph: GraphLowering, buf: Buffer) -> None:
+    """Remove the unpadded qfp8wt once no op reads it and the graph does not
+    return it, so it is never generated; a returned or otherwise read weight is
+    kept at its own [K, N] shape."""
+    name = buf.get_name()
+    if name in graph.get_output_names() or any(
+        name in {dep.name for dep in op_read_writes(op).reads}
+        for op in all_ops(graph.operations)
+    ):
+        return
+    assert isinstance(buf, Operation)
+    remove_op(graph.operations, buf)
+    graph.removed_buffers.add(name)
 
 
 def _move_ops_before(
@@ -547,17 +621,24 @@ def insert_bmm_padding(graph: GraphLowering) -> None:
         # pad the whole buffer.
         y_fx_node = None if y_read is not None else find_fx_node(y_name, V.graph)
 
-        # No orig_stl: this pass runs before stickification, so the new ops keep
-        # host FixedLayouts and propagate_spyre_tensor_layouts lays them out.
-        y_padded_buf, y_new_ops = lower_pad_sequence(
-            y_fx_node,
-            padded_size=y_padded_size,
-            device=device,
-            dtype=dtype,
-            dim=y_k_dim,
-            insert_before=matmul_fx_node,
-            arg_buf=y_src if y_fx_node is None else None,
-        )
+        qfp8wt_input = _qfp8wt_input(y_fx_node, y_k_dim, len(y_size), matmul_fx_node)
+        if qfp8wt_input is not None:
+            y_padded_buf, y_new_ops = _pad_qfp8wt_input(
+                qfp8wt_input, y_padded_size, device, y_k_dim, matmul_fx_node
+            )
+        else:
+            # No orig_stl: this pass runs before stickification, so the new ops
+            # keep host FixedLayouts and propagate_spyre_tensor_layouts lays
+            # them out.
+            y_padded_buf, y_new_ops = lower_pad_sequence(
+                y_fx_node,
+                padded_size=y_padded_size,
+                device=device,
+                dtype=dtype,
+                dim=y_k_dim,
+                insert_before=matmul_fx_node,
+                arg_buf=y_src if y_fx_node is None else None,
+            )
 
         # --- Relocate new ops before the matmul ---
         # run_node appended them at the end of operations; move before op.
@@ -588,6 +669,8 @@ def insert_bmm_padding(graph: GraphLowering) -> None:
         # x is left entirely untouched: the original inner_fn's x loader is
         # preserved as-is.  Only y's loads are redirected to the padded buffer.
         _rebuild_matmul(op, y_src, y_padded_buf, operations)
+        if qfp8wt_input is not None:
+            _drop_if_unread(graph, y_buf)
 
 
 # --------------------------------------------------------------------------- #
