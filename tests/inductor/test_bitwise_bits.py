@@ -1,0 +1,142 @@
+# Copyright 2026 The Torch-Spyre Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Bitwise ops on the bits of float32 and float16 data, through dtype views.
+
+float32 is IEEE on the device too, so its results match the CPU bit for bit. float16
+is held as DLFloat16, whose bits differ from IEEE fp16: those results are checked
+against the device's own bits of the input, read through the same views.
+"""
+
+import pytest
+import torch
+
+from utils_inductor import expects_raise
+
+DEVICE = "spyre"
+I16, I32 = torch.int16, torch.int32
+SHAPE = (64, 256)
+
+
+def _compile(fn):
+    torch._dynamo.reset()
+    return torch.compile(fn, dynamic=False)
+
+
+def _run(fn, *args):
+    out = _compile(fn)(*[a.to(DEVICE) for a in args])
+    return tuple(o.cpu() for o in out) if isinstance(out, tuple) else out.cpu()
+
+
+def _fp32(seed):
+    return torch.randn(SHAPE, generator=torch.Generator().manual_seed(seed))
+
+
+def _fp16(seed):
+    # Halves of small integers: exact in DLFloat16, both signs.
+    g = torch.Generator().manual_seed(seed)
+    return (torch.randint(-1024, 1024, SHAPE, generator=g) / 2).to(torch.float16)
+
+
+def _int32(seed):
+    g = torch.Generator().manual_seed(seed)
+    bits = torch.randint(0, 2**32, SHAPE, generator=g)
+    return torch.where(bits >= 2**31, bits - 2**32, bits).to(I32)
+
+
+class TestBitwiseOnFloat32Bits:
+    """fp32 data seen as int32, against the CPU."""
+
+    @pytest.mark.parametrize(
+        "name, fn, nargs",
+        [
+            ("and", lambda a, b: a.view(I32) & b.view(I32), 2),
+            ("or", lambda a, b: a.view(I32) | b.view(I32), 2),
+            ("xor", lambda a, b: a.view(I32) ^ b.view(I32), 2),
+            ("not", lambda a: ~a.view(I32), 1),
+            ("abs_mask", lambda a: a.view(I32) & 0x7FFFFFFF, 1),
+            ("mask_then_add", lambda a: (a.view(I32) & 0x7FFFFFFF) + 1, 1),
+            ("two_views_masked", lambda a, b: (a.view(I32) ^ b.view(I32)) & 0xFFFF, 2),
+        ],
+    )
+    def test_matches_cpu(self, name, fn, nargs):
+        args = [_fp32(s) for s in range(nargs)]
+        assert torch.equal(_run(fn, *args), fn(*args))
+
+    def test_view_feeds_an_int32_add(self):
+        # A same-width view in a buffer split_multi_ops splits: the view and a constant.
+        x = _fp32(5)
+        assert torch.equal(_run(lambda a: a.view(I32) + 1, x), x.view(I32) + 1)
+
+
+class TestBitwiseOnFloat16Bits:
+    """fp16 data seen as int16, against the device's own (DLFloat16) bits."""
+
+    @staticmethod
+    def _lanes(t16):
+        return t16.view(I32)
+
+    def _device_bits(self, *xs):
+        z = torch.zeros(SHAPE[0], SHAPE[1] // 2, dtype=I32)
+        return _run(
+            lambda *a: tuple(self._lanes(t.view(I16)) + a[-1] for t in a[:-1]), *xs, z
+        )
+
+    @pytest.mark.parametrize(
+        "name, dev_op, host_op, nargs",
+        [
+            ("and", lambda a, b: a & b, lambda p, q: p & q, 2),
+            ("or", lambda a, b: a | b, lambda p, q: p | q, 2),
+            ("xor", lambda a, b: a ^ b, lambda p, q: p ^ q, 2),
+            ("not", lambda a: ~a, lambda p: ~p, 1),
+            ("mask", lambda a: a & 0x7FFF, lambda p: p & 0x7FFF7FFF, 1),
+        ],
+    )
+    def test_matches_device_bits(self, name, dev_op, host_op, nargs):
+        xs = [_fp16(s) for s in range(nargs)]
+        bits = self._device_bits(*xs)
+        z = torch.zeros(SHAPE[0], SHAPE[1] // 2, dtype=I32)
+        got = _run(
+            lambda *a: self._lanes(dev_op(*(t.view(I16) for t in a[:-1]))) + a[-1],
+            *xs,
+            z,
+        )
+        assert torch.equal(got, host_op(*bits))
+
+
+class TestBitwiseOnInt16Words:
+    def test_xor_of_int32_lanes_as_int16(self):
+        a, b = _int32(7), _int32(8)
+        z = torch.zeros_like(a)
+        fn = lambda x, y, zz: (x.view(I16) ^ y.view(I16)).view(I32) + zz  # noqa: E731
+        assert torch.equal(_run(fn, a, b, z), fn(a, b, z))
+
+
+class TestUnsoundViewsRaise:
+    """Views between dtypes the device does not store as PyTorch's bits."""
+
+    @expects_raise
+    @pytest.mark.parametrize(
+        "fn, x",
+        [
+            (lambda t: t.view(I32) + 1, torch.arange(1024, dtype=torch.int64)),
+            (lambda t: t.view(torch.int64) + 1, torch.arange(1024, dtype=I32)),
+            (lambda t: t.view(torch.int8), torch.ones(1024, dtype=torch.bool)),
+            (lambda t: t.view(I16) & 1, torch.ones(1024, dtype=torch.bfloat16)),
+        ],
+        ids=["int64_as_int32", "int32_as_int64", "bool_as_int8", "bfloat16_as_int16"],
+    )
+    def test_raises(self, fn, x):
+        with pytest.raises(Exception, match="does not store both as PyTorch's bits"):
+            _compile(fn)(x.to(DEVICE))

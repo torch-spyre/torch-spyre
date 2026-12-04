@@ -58,6 +58,7 @@ from .constants import (
     QUANTSCALEPERTOKENFP8_CLIP_MAX,
     QUANTSCALEPERTOKENFP8_CLIP_MIN,
     QUANTSCALEPERTOKENFP8_OP,
+    check_bit_view,
 )
 from .errors import Unsupported
 from .ir import (
@@ -1800,6 +1801,13 @@ def lower_i16_top3_to_fp32(a, b, c):
     return _spyre_pointwise(
         torch.ops.spyre.i16_top3_to_fp32, a, b, c, dtype=torch.float32
     )
+
+
+@register_spyre_lowering(torch.ops.aten.view.dtype, type_promotion_kind=None)
+def lower_view_dtype(x, dtype):
+    """``x.view(dtype)``, for dtypes the device stores as PyTorch's bits."""
+    check_bit_view(x.get_dtype(), dtype)
+    return lowering.to_dtype_bitcast(x, dtype)
 
 
 @register_spyre_lowering(torch.ops.spyre.clamp)
