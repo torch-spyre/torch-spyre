@@ -2945,7 +2945,7 @@ class TestDrainMaterialization(unittest.TestCase):
         self.assertEqual(plan.update_name, update.get_name())
         self.assertEqual(plan.loop_group, (0,))
         self.assertIs(plan.loop_origin, record.loop_origin)
-        # The anchor is the last operation of the loop's group subtree.
+        # The anchor is the last operation of the update's loop span.
         expected_anchor = None
         for op in graph.operations:
             loop_member = loop_member_view(op)
@@ -2955,17 +2955,36 @@ class TestDrainMaterialization(unittest.TestCase):
         self.assertIs(plan.anchor_op, expected_anchor)
 
     def test_drain_plan_anchor_is_the_last_op_of_the_update_s_loop(self):
+        from types import SimpleNamespace
+
+        from torch._inductor.dependencies import ReadWrites
+        from torch.utils._ordered_set import OrderedSet
+
         graph = self._spliced_graph()
         storage, update, _record = self._carry_parts(graph)
+        # In the real graph the update is the loop's last op, so a plan that
+        # anchored on the update would pass. Put an op after it, in the update's
+        # loop body and in the flat list, so the two differ.
+        node = update._loop_chain[-1]
+        self.assertIs(node.body[-1], update, "fixture: the update closes the loop")
+        trailing = SimpleNamespace(
+            name="trailing_stub",
+            get_name=lambda: "trailing_stub",
+            get_read_writes=lambda: ReadWrites(
+                OrderedSet(), OrderedSet(), OrderedSet()
+            ),
+            get_origins=lambda: OrderedSet(),
+            origins=OrderedSet(),
+            _loop_chain=update._loop_chain,
+        )
+        node.body.append(trailing)
+        graph.operations.insert(graph.operations.index(update) + 1, trailing)
         program = self._program(graph)
-        plan = self._validate(graph, program)[storage.get_name()]
         (loop,) = program.loops_of(update)
-        self.assertIs(plan.anchor_op, program.ops()[program.span(loop)[1]])
-        # The same op the membership scan picked: the last op of the update's
-        # outermost group.
-        outer = counted_loop_path(update)[:1]
-        scanned = [op for op in graph.operations if counted_loop_path(op)[:1] == outer]
-        self.assertIs(plan.anchor_op, scanned[-1])
+        self.assertIs(program.ops()[program.span(loop)[1]], trailing)
+        plan = self._validate(graph, program)[storage.get_name()]
+        self.assertIs(plan.anchor_op, trailing)
+        self.assertIsNot(plan.anchor_op, update)
 
     def test_no_drain_plan_for_an_update_two_levels_deep(self):
         graph = self._spliced_graph()

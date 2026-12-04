@@ -3957,7 +3957,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # graph positions without changing the solver's lifetime records.
         current_uses = calculate_liveness(graph)
         # Not the solve's program: the graph has been edited since it was built.
-        program = LoopProgram(graph)
+        # Built on the first candidate that reaches the loop check.
+        program: LoopProgram | None = None
         by_name = {b.name: b for b in allocation}
         gaps = FirstFitLayoutSolver([], self.size)
         placed: list[LifetimeBoundBuffer] = []
@@ -4000,7 +4001,12 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 or op.get_name() != b.name
                 or not _is_matmul_op(op)
                 or not isinstance(op.layout, FixedTiledLayout)
-                or program.loops_of(op)
+            ):
+                continue
+            if program is None:
+                program = LoopProgram(graph)
+            if (
+                program.loops_of(op)
                 or program.loops_of(consumer)
                 or _is_tiled_advancing(op)
                 or GraphEditor.collective_operand_name(consumer) != b.name

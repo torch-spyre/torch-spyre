@@ -824,7 +824,7 @@ def _reaches_the_consumer_rule(monkeypatch, ops, producer, consumer, place=None)
     gate, seen as a call of the next check, ``_relayout_consumer_kind_supported``
     (a stub that declines). ``ops`` are collapsed into built loop nodes first;
     ``place`` may then add an op to the built body."""
-    from torch_spyre._inductor.loop_node import collapse, LoopNode
+    from torch_spyre._inductor.loop_node import collapse
 
     graph = SimpleNamespace(operations=list(ops), graph_input_names=[])
     collapse(graph, inductions={})

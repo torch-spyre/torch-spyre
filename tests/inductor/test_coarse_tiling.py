@@ -8842,8 +8842,21 @@ class TestDrainedCollective(unittest.TestCase):
 class TestCollectiveStageCurrentUses(unittest.TestCase):
     """Post-solve staging uses current accesses, not saved operation positions."""
 
-    def _run_stage(self, extra_reader=False, *, placed=(), span=64, real_gaps=False):
+    def _run_stage(
+        self,
+        extra_reader=False,
+        *,
+        placed=(),
+        span=64,
+        real_gaps=False,
+        in_loop=None,
+    ):
+        """``in_loop`` is ``"producer"`` or ``"consumer"``: that op sits in a
+        LoopNode body in the program the staging builds after the solve."""
         from contextlib import nullcontext
+
+        from torch_spyre._inductor.loop_node import LoopNode
+        from torch_spyre._inductor.loop_queries import LoopProgram
 
         from torch._inductor.ir import ComputedBuffer
 
@@ -8887,6 +8900,15 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             get_buffer=lambda name: producer,
             graph=object(),
         )
+        # The flat list the liveness reads stays as it is; the program the staging
+        # builds from the graph sees the chosen op inside a loop body.
+        looped = {"producer": producer, "consumer": collective}.get(in_loop)
+        entries = [
+            LoopNode("loop0", [op], induction=None, trip_count=2)
+            if op is looped
+            else op
+            for op in operations
+        ]
         buffer = LifetimeBoundBuffer("result", 64, [0, 1])
         allocator = CoOptimizingAllocator.__new__(CoOptimizingAllocator)
         allocator.size = 1024
@@ -8902,6 +8924,11 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
                 allocator_module, "_is_matmul_op", side_effect=lambda op: op is producer
             ),
             patch.object(allocator_module, "_is_tiled_advancing", return_value=False),
+            patch.object(
+                allocator_module,
+                "LoopProgram",
+                side_effect=lambda g: LoopProgram(entries, input_names=()),
+            ),
             patch.object(
                 allocator_module.GraphEditor,
                 "collective_operand_name",
@@ -8986,6 +9013,22 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         external.assert_called_once_with(graph, [1, 2], excluded_op=collective)
         gap.assert_called_once_with(graph, "result", [1, 2])
         views.assert_called_once()
+
+    def test_an_op_inside_a_loop_body_is_not_staged(self):
+        # The loop-free twin is staged, so the declines below can fail.
+        allocator, buffer, _, collective, *_ = self._run_stage()
+        self.assertEqual(allocator._collective_output_stages, {"result": (collective,)})
+        self.assertEqual(buffer.address, 0)
+        for in_loop in ("producer", "consumer"):
+            with self.subTest(in_loop=in_loop):
+                allocator, buffer, _, _, external, gap, views = self._run_stage(
+                    in_loop=in_loop
+                )
+                self.assertEqual(allocator._collective_output_stages, {})
+                self.assertIsNone(buffer.address)
+                external.assert_not_called()
+                gap.assert_not_called()
+                views.assert_not_called()
 
     def test_new_current_reader_prevents_stage(self):
         allocator, buffer, _, _, external, gap, views = self._run_stage(

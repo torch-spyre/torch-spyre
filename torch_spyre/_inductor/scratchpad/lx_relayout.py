@@ -933,8 +933,9 @@ def solver_relayout_edge_context(
     # A coarse-tiled endpoint can usually never host a relayout: a tiled
     # consumer in general reads cross-group data through a per-iteration
     # staging op a relayout can't account for. That doesn't apply when
-    # producer and consumer share the exact same loop_group_id -- same
-    # iteration, same tile, direct read, no staging op between them -- so
+    # producer and consumer are both loop members and run in the same
+    # iteration of the same loops (``same_iteration``) -- same
+    # tile, direct read, no staging op between them -- so
     # that one case is let through, unless the consumer is already a
     # restickify under read-copy-elision's own deferred direct-read handling
     # (the same marker _distribute_work's division gate checks): that

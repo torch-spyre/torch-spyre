@@ -166,8 +166,9 @@ class GraphEditor:
         ``lower_anchor`` in the lowered operation order (and after ``after_fx``
         in the FX graph) instead of after the producer.  They exist for the
         post-loop drain of a resident loop carry, whose value only becomes
-        final after the whole counted loop: the drain must be inserted after the
-        loop's last member, not after the pre-loop initializer.  Both default
+        final after the whole counted loop: the anchor may be any op of the
+        loop, and the clone goes after the top-level entry that holds it (the
+        whole loop), not after the pre-loop initializer.  Both default
         to ``None``, which keeps every existing caller byte-identical.
 
         ``lower_before`` is the mirror image for an input clone: it places the
