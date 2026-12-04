@@ -39,8 +39,10 @@ import sympy
 
 from torch_spyre._inductor.cost_model import (
     ArgTraffic,
+    CostParams,
     OpFeatures,
     _loop_reread_bytes,
+    _op_cols,
     op_from_dict,
     predict_by_bundle,
     predict_ops,
@@ -216,6 +218,36 @@ class DiscriminationTest(TestCase):
                 )
 
 
+class OpColsTest(TestCase):
+    def test_plain_int_shapes(self):
+        """Features loaded from JSON carry plain ints. ``_op_cols`` used to return 0
+        for them (issue #6536), which disabled the coarse-underfill and LX-spill
+        derates in offline pricing."""
+
+        def arg(role, name, logical):
+            return ArgTraffic(
+                name=name,
+                role=role,
+                is_lx=False,
+                elems=math.prod(logical),
+                dims=list(logical),
+                logical=logical,
+            )
+
+        op = OpFeatures(
+            name="neg",
+            is_reduction=False,
+            out_elems=4096 * 2048,
+            cores=32,
+            dtype_bytes=2,
+            args=[
+                arg("output", "buf0", [4096, 2048]),
+                arg("input", "buf1", [4096, 1024]),
+            ],
+        )
+        self.assertEqual(_op_cols(op), 2048)
+
+
 class SymbolicTiledFeatureTest(TestCase):
     """Coarse-tiled features carrying the co-optimizer's UNDECIDED symbols.
 
@@ -231,7 +263,34 @@ class SymbolicTiledFeatureTest(TestCase):
     deterministic pre-scheduling extraction, never from
     ``CoOptimizingAllocator``'s symbolic path -- so it never sees a symbolic
     feature and there is no regression surface to test.
+
+    Tests that model the co-optimizer's objective take its derate settings from
+    ``allocator._COST_PARAMS``, which every symbolic call in the allocator
+    passes. Those zero the coarse-underfill and LX-spill exponents, so neither
+    derate keeps the split symbol. With the default params both derates are
+    fractional powers of a symbolic ``rpc``, which CP-SAT cannot linearize. The
+    rest of ``_COST_PARAMS`` (the upstream matmul model) needs matmul fields
+    this fixture predates, so it is left at the defaults.
     """
+
+    #: The ``CostParams`` fields with which ``allocator._COST_PARAMS`` neutralizes
+    #: the tiling derates.
+    _DERATE_FIELDS = (
+        "coarse_underfill_exp",
+        "coarse_underfill_col_exp",
+        "coarse_underfill_cap",
+        "lx_spill_exp",
+        "mm_spill_ws_exp",
+    )
+
+    @classmethod
+    def _params(cls) -> CostParams:
+        from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+
+        return dataclasses.replace(
+            CostParams(),
+            **{f: getattr(_COST_PARAMS, f) for f in cls._DERATE_FIELDS},
+        )
 
     #: One residency symbol PER BUFFER NAME, matching ``LifetimeBoundBuffer.sym_is_lx``
     #: (plan_solver.py) and how ``cost_features.extract_op_features`` looks each arg's
@@ -281,7 +340,7 @@ class SymbolicTiledFeatureTest(TestCase):
                     continue
                 op = self._symbolize(op_from_dict(raw))
                 # The bug: this raised TypeError rather than returning anything.
-                expr = sympy.sympify(predict_ops([op]))
+                expr = sympy.sympify(predict_ops([op], self._params()))
                 self.assertFalse(
                     self._leaked_symbols(expr),
                     f"{gname}/{bname}: a non-residency symbol leaked into the cost "
@@ -306,7 +365,9 @@ class SymbolicTiledFeatureTest(TestCase):
             raw = next((f for f in b["features"] if f is not None), None)
             if raw is None:
                 continue
-            expr = sympy.sympify(predict_ops([self._symbolize(op_from_dict(raw))]))
+            expr = sympy.sympify(
+                predict_ops([self._symbolize(op_from_dict(raw))], self._params())
+            )
             for piecewise in expr.atoms(sympy.Piecewise):
                 for _, cond in piecewise.args:
                     self.assertFalse(
@@ -315,6 +376,17 @@ class SymbolicTiledFeatureTest(TestCase):
                     )
             for pow_ in expr.atoms(sympy.Pow):
                 self.assertEqual(pow_.exp, -1, f"non-invertible power {pow_}")
+
+    def test_default_params_keep_the_tiled_derates(self):
+        """The default params DO apply the derates to a symbolic ``rpc``: only the
+        co-optimizer's params neutralize them. Offline pricing (``eval_model.py``)
+        and the in-compile report keep them."""
+        raw = next(
+            (f for _, _, b in _entries() for f in b["features"] if f is not None), None
+        )
+        self.assertIsNotNone(raw)
+        op = self._symbolize(op_from_dict(raw))
+        self.assertIn(self.SPLIT, sympy.sympify(predict_ops([op])).free_symbols)
 
     def test_a_loop_reread_arg_does_not_consult_symbolic_mem(self):
         """``ArgTraffic.mem`` REJECTS a symbolic ``is_lx``, and
@@ -472,7 +544,9 @@ class SymbolicTiledFeatureTest(TestCase):
         with patch(
             "torch_spyre._inductor.fusion.estimate_bundles", return_value=[fake_ops]
         ):
-            expr = sympy.sympify(predict_by_bundle(fake_ops, features_by_buffer))
+            expr = sympy.sympify(
+                predict_by_bundle(fake_ops, features_by_buffer, self._params())
+            )
         self.assertFalse(
             self._leaked_symbols(expr),
             "a non-residency symbol leaked into the bundle-level cost",

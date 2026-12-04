@@ -2319,9 +2319,14 @@ def _minmax(sympy_fn, builtin_fn, args, kwargs):
     Accepts both the variadic (``max(a, b)``) and single-iterable
     (``max([a, b])``) forms. Dispatches to ``sympy_fn`` when any value is a
     sympy expression and no ``key`` is given (``sympy.Max`` has no ``key``);
-    otherwise defers to ``builtin_fn``, which also handles ``default``."""
+    otherwise defers to ``builtin_fn``, which also handles ``default``.
+
+    A single iterable is materialized once and that list is what both branches
+    see: a generator yields its items only once, so passing the original
+    argument on after scanning it would hand the builtin an empty iterable."""
     if len(args) == 1:
         values = list(args[0])
+        args = (values,)
     else:
         values = args
     if "key" not in kwargs and any(isinstance(a, sympy.Basic) for a in values):
