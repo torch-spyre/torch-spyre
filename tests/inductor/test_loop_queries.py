@@ -770,3 +770,26 @@ def test_check_current_does_not_walk_when_checks_are_off(monkeypatch):
     monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "0")
     monkeypatch.setattr(loop_queries, "all_ops", boom)
     p.check_current(tree, where="site")
+
+
+def test_scratchpad_liveness_of_a_program_equals_calculate_liveness():
+    from torch_spyre._inductor.scratchpad.utils import (
+        calculate_liveness,
+        liveness,
+    )
+
+    x = _Op("x", writes=["x"], reads=["in0"])
+    alloc = _Alloc("t")
+    w = _Op("w", writes=["t"], reads=["x"])
+    r = _Op("r", reads=["t", "x", "x@512"], writes=["y"])
+    ops = [x, _node("n0", [alloc, w, r], trip=4), _Op("z", reads=["y"])]
+    # in1 is a graph input no op names.
+    graph = SimpleNamespace(operations=ops, graph_input_names=["in0", "in1"])
+    flat = SimpleNamespace(operations=OpsView(ops), graph_input_names=["in0", "in1"])
+    got = liveness(LoopProgram(graph))
+    want = calculate_liveness(flat)
+    assert got == want
+    assert got["in1"] == [] and got["t"] == [1, 2, 3]
+    assert list(got)[:2] == ["in0", "in1"]  # inputs first, as today
+    accessed = LoopProgram(graph).accessed_buffers()
+    assert "in1" not in accessed and set(accessed) == set(want) - {"in1"}

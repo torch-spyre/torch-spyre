@@ -392,8 +392,8 @@ one after an edit. Where a stale program would give a wrong answer silently,
 `program.check_current(graph, where="<site>")` raises a `RuntimeError` naming the
 site when the graph's leaf ops are no longer the ones the program was built from;
 it runs only while the loop checks are on (`TORCH_SPYRE_CHECK_LOOPS`, or under
-pytest) and costs nothing otherwise. Building one per query, inside a loop over candidates, turns a
-linear walk into a quadratic one.
+pytest) and costs nothing otherwise. Building one per query, inside a loop over
+candidates, turns a linear walk into a quadratic one.
 
 | Method | Answer |
 |---|---|
@@ -402,6 +402,7 @@ linear walk into a quadratic one.
 | `shared_loops(a, b)`, `same_iteration(a, b)` | the loops two ops both run in, and whether they run in the same iteration of all of them |
 | `span(loop)`, `loop_for(node)` | the slots a loop covers, and the loop of a `LoopNode` |
 | `slot(op)` | the op's position in program order |
+| `accessed_buffers()` | the buffers some op reads or writes, in order of first access (a graph input no op names is not listed) |
 | `uses(buffer)`, `runtime_reads(buffer)`, `live_interval(buffer)` | the slots of the ops that touch a buffer, how many times it is read when run, and the slots it is live over |
 
 `live_interval` starts from the range of the buffer's uses and widens it over a

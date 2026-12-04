@@ -3646,6 +3646,13 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 stack.enter_context(
                     patch(f"torch_spyre._inductor.scratchpad.{target}", **kwargs)
                 )
+            # The program reads each op's accesses through its own import.
+            stack.enter_context(
+                patch(
+                    "torch_spyre._inductor.loop_queries.op_read_writes",
+                    side_effect=lambda op: self.rw[op],
+                )
+            )
             stack.enter_context(
                 patch.object(
                     allocator,

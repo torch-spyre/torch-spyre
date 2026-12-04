@@ -45,6 +45,9 @@ graph changed: it compares the leaf ops the program was built from with the grap
 now. It runs only while the loop checks are on (``loop_checker.checking_enabled``)
 and is a no-op, with no walk, otherwise.
 
+Buffer queries: ``accessed_buffers()`` lists the buffers some op names, then
+``uses``, ``runtime_reads`` and ``live_interval`` answer per buffer.
+
 Built from the graph, a program knows the graph's inputs. Built from
 ``graph.operations`` or a list, it answers the loop queries, but a buffer query
 raises ``ValueError`` unless ``input_names`` was given: an input written inside a
@@ -149,16 +152,21 @@ class _Leaf:
 class _BufferIndex:
     """Per-buffer accesses, built once from the program on the first buffer query."""
 
-    __slots__ = ("uses", "readers", "intervals")
+    __slots__ = ("uses", "accessed", "readers", "intervals")
 
     def __init__(self) -> None:
         self.uses: dict[str, list[int]] = {}  # buffer -> sorted distinct slots
+        self.accessed: list[str] = []  # buffers some op names, first access first
         self.readers: dict[str, list[Operation]] = {}  # each reading op once
         self.intervals: dict[str, tuple[int, int] | None] = {}
 
 
 class LoopProgram:
-    """The loop structure of a graph's operations, answered per op."""
+    """The loop structure of a graph's operations, answered per op.
+
+    A program describes one state of the graph; ``check_current`` raises
+    ``RuntimeError`` when it is used after the graph's ops changed (only while the
+    loop checks are on)."""
 
     def __init__(self, source, *, input_names: Iterable[str] | None = None) -> None:
         """``source`` is a graph, ``graph.operations`` or a list of ops/nodes.
@@ -196,6 +204,8 @@ class LoopProgram:
         """Raise ``RuntimeError`` if ``source``'s leaf ops are no longer the ops (in
         order) this program was built from. ``source`` is what ``__init__`` takes.
         ``where`` names the caller. A no-op unless the loop checks are on."""
+        # Imported here, not at the top, so a patch of
+        # ``loop_checker.checking_enabled`` takes effect (no import cycle exists).
         from .loop_checker import checking_enabled
 
         if not checking_enabled():
@@ -398,6 +408,7 @@ class LoopProgram:
                         advancing.setdefault(name, []).append(leaf.loops[k])
             for name in read:
                 index.readers.setdefault(name, []).append(op)
+        index.accessed = list(slots)
         for name in inputs:
             slots.setdefault(name, set())
         index.uses = {name: sorted(ts) for name, ts in slots.items()}
@@ -452,6 +463,13 @@ class LoopProgram:
                 index.intervals[name] = (lo, max(s[1] for s in spans))
         self._index = index
         return index
+
+    def accessed_buffers(self) -> list[str]:
+        """Names of the buffers some op reads or writes, in order of first access.
+
+        A graph input no op names is not listed (``uses`` answers ``[]`` for it);
+        ``input_names`` lists the inputs."""
+        return list(self._buffers().accessed)
 
     def uses(self, buffer: str) -> list[int]:
         """Sorted distinct slots of the ops that read or write ``buffer``."""

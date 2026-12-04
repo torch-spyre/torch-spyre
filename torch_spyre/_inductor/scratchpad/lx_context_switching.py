@@ -46,13 +46,14 @@ from torch_spyre._inductor import config
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.logging_utils import get_inductor_logger, warn_once
 from torch_spyre._inductor.loop_node import move_after, move_before
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import (
     copy_op_metadata,
     register_operation_after_graph_edit,
 )
 from torch_spyre._inductor.scratchpad.allocator import ScratchpadOptimizationPass
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
-from torch_spyre._inductor.scratchpad.utils import calculate_liveness
+from torch_spyre._inductor.scratchpad.utils import liveness
 from torch_spyre.ops.fallbacks import fallback_ops
 
 logger = get_inductor_logger("lx_context_switching")
@@ -99,8 +100,9 @@ def _at_risk_buffers(
 ) -> list[Buffer]:
     """LX-resident buffers whose live range strictly straddles `fk_idx`.
 
-    `liveness` is `calculate_liveness(graph)`'s {buf_name: sorted use-indices}
-    (the same helper the allocator itself calls `lifetimes` for solver input).
+    `liveness` is `scratchpad.utils.liveness(program)`'s {buf_name: sorted
+    use-indices} (the same helper the allocator itself calls `lifetimes` for solver
+    input).
     A buffer's live range is (uses[0], uses[-1] + 1) -- the op that writes it
     through the last op that reads it -- straddling `fk_idx` means already
     produced, still needed after: `uses[0] < fk_idx < uses[-1] + 1`.
@@ -146,7 +148,8 @@ def _select_bracket_targets(
     a buffer unprotected -- it just falls back to the conservative
     PR3683-style guard for this one case, same as when the flag is off.
     """
-    liveness = calculate_liveness(graph)
+    program = LoopProgram(graph)
+    live = liveness(program)
     targets: list[tuple[FallbackKernel, list[Buffer]]] = []
 
     for fk_idx, op in enumerate(graph.operations):
@@ -185,7 +188,7 @@ def _select_bracket_targets(
             if getattr(op_overload, "_spyre_lx_safe", False):
                 continue
 
-        at_risk = _at_risk_buffers(graph, fk_idx, liveness)
+        at_risk = _at_risk_buffers(graph, fk_idx, live)
         if at_risk:
             targets.append((op, at_risk))
 

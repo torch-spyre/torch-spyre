@@ -37,6 +37,7 @@ from torch_spyre._inductor.loop_facts import (
     read_advances_anywhere,
 )
 from torch_spyre._inductor.loop_node import LoopCarryRecord
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import (
     PerCoreView,
     _per_core_view_on_buf,
@@ -119,6 +120,20 @@ def calculate_liveness(graph: GraphLowering) -> dict[str, list[int]]:
             if not uses or uses[-1] != i:
                 uses.append(i)
     return liveness
+
+
+def liveness(program: LoopProgram) -> dict[str, list[int]]:
+    """:func:`calculate_liveness` of the program's graph, from the program.
+
+    The same dict: every graph input first, seeded with ``[]``, then each buffer
+    some op accesses, in order of first access, mapped to its sorted distinct
+    slots.  ``program`` must be built from the graph (it needs the graph's input
+    names).  Call ``program.check_current(graph, where=...)`` first where the
+    graph may have been edited since the program was built."""
+    uses: dict[str, list[int]] = {name: [] for name in program.input_names()}
+    for name in program.accessed_buffers():
+        uses[name] = program.uses(name)
+    return uses
 
 
 def counted_loop_entry(
