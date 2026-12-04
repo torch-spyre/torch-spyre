@@ -140,6 +140,53 @@ def _merge_loop_symbol_maps(specs, attr: str) -> dict:
     return merged
 
 
+def _count_dims(count) -> set[str]:
+    """The names of the dimensions a loop's trip count varies with."""
+    return {str(sym) for sym in getattr(count, "free_symbols", ())}
+
+
+def _outermost_loop_dims(specs) -> set[str]:
+    """The loop dimensions, by name, whose loops have no other loop around them.
+
+    A symbolic loop's program correction holds one copy of its body's flits per
+    candidate trip, and the launch uploads only the copies the current trip
+    count reaches (``JobPlanStepHostCompute::loopCorrectionPrefix`` in
+    ``csrc/job_plan.cpp``). That is right when the dimension's trip is the
+    outermost index of the copies, so that n trips read the first n of them.
+
+    The backend lays a correction's copies out by every loop it keeps around
+    them, outermost loop first. A loop above the outermost loop over the
+    dimension, if the backend keeps it as a loop, therefore puts its own trips
+    outermost, and a prefix of the correction would send the wrong copies.
+    Whether the backend keeps such a loop is its own choice: it always keeps a
+    loop whose count is symbolic or read from device memory, and it unrolls a
+    constant-count loop or not by its unroll setting and cost model. So a
+    dimension is left out as soon as any loop at all sits above its outermost
+    loop, and nothing here depends on what the backend unrolls.
+
+    Loops below the outermost loop over the dimension, of any kind, only
+    multiply what each of its copies holds, so they do not matter.
+    """
+    dims: set[str] = set()
+    enclosed: set[str] = set()
+
+    def walk(entries, enclosing: list) -> None:
+        for entry in entries:
+            if not isinstance(entry, LoopSpec):
+                continue
+            for dim in _count_dims(entry.count):
+                dims.add(dim)
+                outermost = not any(
+                    dim in _count_dims(loop.count) for loop in enclosing
+                )
+                if outermost and enclosing:
+                    enclosed.add(dim)
+            walk(entry.body, [*enclosing, entry])
+
+    walk(specs, [])
+    return dims - enclosed
+
+
 def generate_bundle(
     kernel_name: str,
     output_dir: str,
@@ -350,6 +397,9 @@ def generate_bundle(
     loop_dim_ssa: dict[str, str] = {
         sym_name: f"%dim_{sym_name}" for sym_name in loop_dim_bounds
     }
+    # The dimensions whose correction upload the launch may cut to the trip
+    # count: the ones whose loops have no other loop around them.
+    cut_dims = _outermost_loop_dims(specs_list)
 
     with open(os.path.join(output_dir, "bundle.mlir"), "w") as f:
         logger.info(f"Generating {f.name}")
@@ -425,6 +475,7 @@ def generate_bundle(
                     pytorch_sym=sym_name,
                     arg_index=arg_index,
                     dim_index=dim_index,
+                    outermost_loop=sym_name in cut_dims,
                 )
                 params.append(
                     f"{loop_dim_ssa[sym_name]}_base: {_dim_input_arg_type(dim_kind)}"

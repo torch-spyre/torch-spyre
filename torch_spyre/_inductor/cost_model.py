@@ -366,7 +366,7 @@ class OpFeatures:
     dtype_bytes: int
     args: list  # list[ArgTraffic]
     reduction_cores: int = 1  # cores splitting the REDUCED axis (1 = none → no combine)
-    loop_trip: int = 1  # coarse-tiling loop trip count for this op (prod of loop_count)
+    loop_trip: int = 1  # times the op runs (LoopProgram.executions_estimate)
     # OUTPUT-dim (pointwise) coarse-tiling: True when this op tiles an output dim, so
     # each core's per-tile height shrinks and the underfill derate applies. False for
     # reduction-dim tiling and for untiled ops.

@@ -61,6 +61,7 @@ from torch_spyre._C import (
     SpyreTensorLayout,
     get_device_dtype,
 )
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import pass_utils as pass_utils_module
 from torch_spyre._inductor import passes, work_division_constraints
 from torch_spyre._inductor import work_division as work_division_module
@@ -3311,7 +3312,10 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             )
             allocator._validated_drain_plans = plans
             built = allocator._build_cd_bound_buffers(
-                graph, {}, allocator_module._DivisionMap(divisions, set())
+                graph,
+                {},
+                allocator_module._DivisionMap(divisions, set()),
+                program=LoopProgram(graph.operations, input_names=()),
             )
             solver = allocator.layout_planning(built, allocator.size)
             solved = {b.name: b for b in solver.plan_layout()}
@@ -3854,6 +3858,7 @@ class TestCarryWriterEdges(unittest.TestCase):
                 carry_writers=carry_writers,
                 pair_costs={},
                 view_groups={},
+                program=LoopProgram(self.graph.operations, input_names=()),
             )
         self.assertEqual(relayouts, {})
         self.assertIsNone(self.residency["storage"])
