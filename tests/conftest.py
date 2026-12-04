@@ -201,7 +201,11 @@ def pytest_runtest_makereport(item, call):
                     # Set as hard failure. wasxfail is intentionally NOT set here
                     # so pytest_report_teststatus falls through to FAILED.
                     rep.outcome = "failed"
-                    rep.longrepr = "XPASS strict: test passed but xfail strict=True"
+                    # The declared reason names the expectation to delete.
+                    declared = xfail_mark.kwargs.get("reason")
+                    rep.longrepr = "XPASS strict: test passed but xfail strict=True" + (
+                        f" — expected failure: {declared}" if declared else ""
+                    )
                 else:
                     # Non-strict XPASS: test passed but was expected to fail.
                     # wasxfail set so pytest_report_teststatus displays "XPASS".

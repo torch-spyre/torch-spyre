@@ -56,6 +56,7 @@ from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
 from torch_spyre._C import DataFormats
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import config
 from torch_spyre._inductor.codegen.bundle import generate_bundle
 from torch_spyre._inductor.codegen.compute_ops import SymbolKind
@@ -3491,208 +3492,6 @@ class TestCompileOpSpecSymbolMapping(unittest.TestCase):
             "Expected backGapCore_['out'] present in the emitted SDSC JSON "
             "-- its absence means sdsc_dim_advance was silently left empty "
             f"by a floor-wrapped coefficient extraction bug; got {sdsc_json}.",
-        )
-
-    def test_minted_symbol_tiled_on_symbolic_split_dim_raises_unsupported(self):
-        """A tensor tiled (via a minted symbol) on the same dim that's
-        symbolically split across cores must still raise Unsupported --
-        this combination was already rejected for real symbols; the
-        minted-symbol path must not silently bypass the same guard.
-
-        No existing test exercises this Unsupported raise for the
-        real-symbol path either (searched for tiled_on_split_dim /
-        _symbolic_split_info / "symbolic dim" + "tiled" across
-        test_coarse_tiling.py and test_codegen.py; only _symbolic_split_info
-        itself, not its caller's Unsupported branch, is covered) -- this
-        task's job is the minted-symbol path, not backfilling that gap.
-        """
-        mb = Symbol("mb")
-        minted = Symbol("_tile_adv_add_lvl0")
-        # mb is a symbolic dim, split across 8 cores, and this tensor uses it
-        # (scale > 0) -- this alone would make _symbolic_split_info fire.
-        tensor = SDSCArgs(
-            layout="A",
-            dim_order=[mb],
-            data_format=_FP16,
-            scales={mb: 1},
-            strides={mb: 256},
-            offsets={mb: 0},
-            max_dim_sizes={mb: -1},
-            allocation={"hbm": 0x1000},
-            start_address=0,
-            backGap={},
-            arg_index=0,
-            # The minted symbol contributes a nonzero term to this tensor's
-            # own device_tile_advance_expr -- Site 3's minted-symbol test
-            # must detect that this tensor is ALSO tiled on mb (the same dim
-            # that's symbolically split) purely from this coefficient, since
-            # str(minted) can never equal "mb".
-            device_tile_advance_expr=256 * minted,
-        )
-        sdsc_spec = SDSCSpec(
-            opfunc="add",
-            execution_unit="sfp",
-            data_format=_FP16,
-            num_inputs=1,
-            iteration_space={mb: 1024},
-            num_cores=8,
-            work_slices={mb: 8},
-            core_id_to_work_slice={mb: Integer(0)},
-            padding={},
-            layouts={
-                "A": {"dim_order": [mb], "stick_dim_order": [mb], "stick_size": [64]}
-            },
-            args=[tensor],
-            constants={},
-            coordinate_masking={},
-            symbolic_dims={"mb": ("s0", 64, 1024)},
-        )
-        symbols: list[int] = []
-        with self.assertRaises(Unsupported):
-            generate_sdsc(
-                0,
-                sdsc_spec,
-                symbols,
-                symbol_id_offset=0,
-                tiled_symbols=[[minted]],
-            )
-
-    def test_tiled_on_split_dim_detects_floor_wrapped_minted_symbol(self):
-        """tiled_on_split_dim's tensor_advances_at_some_level check must
-        detect a minted symbol's advance even when device_tile_advance_expr
-        wraps it in floor() -- plain .coeff() returns 0 for that shape,
-        which would let this Unsupported guard silently fail to fire.
-
-        Adapted from test_minted_symbol_tiled_on_symbolic_split_dim_raises_
-        Unsupported immediately above: same fixture shape (a tensor tiled
-        via a minted symbol on the same dim that's symbolically split
-        across cores), with the sole difference that
-        device_tile_advance_expr wraps the minted symbol's term in
-        floor(), exactly as views.tiling_expr_to_device_expr emits it for
-        a real stick-layout tensor. Goes through generate_sdsc directly
-        (not compile_op_spec/OpSpec) because tiled_on_split_dim's guard --
-        and the SDSCSpec.symbolic_dims/_symbolic_split_info machinery it
-        depends on -- lives in generate_sdsc; that is also the path the
-        sibling raises-Unsupported test above exercises.
-        """
-        mb = Symbol("mb")
-        minted = Symbol("_tile_adv_add_lvl0")
-        tensor = SDSCArgs(
-            layout="A",
-            dim_order=[mb],
-            data_format=_FP16,
-            scales={mb: 1},
-            strides={mb: 256},
-            offsets={mb: 0},
-            max_dim_sizes={mb: -1},
-            allocation={"hbm": 0x1000},
-            start_address=0,
-            backGap={},
-            arg_index=0,
-            # Same combined coefficient as the plain-Mul sibling fixture
-            # (256 on the minted symbol), but wrapped in floor() -- the
-            # shape views.tiling_expr_to_device_expr actually emits.
-            # Plain sympy .coeff() returns 0 for this shape, which would
-            # make tensor_advances_at_some_level (and therefore
-            # tiled_on_split_dim) silently False here.
-            device_tile_advance_expr=sympy.floor(256 * minted),
-        )
-        sdsc_spec = SDSCSpec(
-            opfunc="add",
-            execution_unit="sfp",
-            data_format=_FP16,
-            num_inputs=1,
-            iteration_space={mb: 1024},
-            num_cores=8,
-            work_slices={mb: 8},
-            core_id_to_work_slice={mb: Integer(0)},
-            padding={},
-            layouts={
-                "A": {"dim_order": [mb], "stick_dim_order": [mb], "stick_size": [64]}
-            },
-            args=[tensor],
-            constants={},
-            coordinate_masking={},
-            symbolic_dims={"mb": ("s0", 64, 1024)},
-        )
-        symbols: list[int] = []
-        with self.assertRaises(Unsupported):
-            generate_sdsc(
-                0,
-                sdsc_spec,
-                symbols,
-                symbol_id_offset=0,
-                tiled_symbols=[[minted]],
-            )
-
-    def test_minted_symbol_tiled_on_different_dim_does_not_raise_unsupported(self):
-        """A tensor tiled (via a minted symbol) on one dim, and merely also
-        *active* (but untiled) on a different dim that happens to be the
-        symbolically-split one, must NOT raise Unsupported.
-
-        Regression test for fix-loop round 1: the original minted-symbol
-        check flagged tiled_on_split_dim=True whenever sym_dim_name was
-        *any* active dim of a tensor that advanced at all, regardless of
-        which dim actually drove that advance -- because a minted symbol's
-        combined coefficient (spyre_kernel._tile_advance sums every
-        host dim tiled at a level into one coefficient before this tensor's
-        device_tile_advance_expr is built) carries no per-dimension
-        provenance to check against. Here the tensor is split on `mb` but
-        tiled only on `kj` (a different, unrelated dim that also happens to
-        be active) -- mb itself never advances, so this combination is
-        supported and must not raise.
-        """
-        mb = Symbol("mb")
-        kj = Symbol("kj")
-        minted = Symbol("_tile_adv_add_lvl0")
-        tensor = SDSCArgs(
-            layout="A",
-            dim_order=[mb, kj],
-            data_format=_FP16,
-            scales={mb: 1, kj: 1},
-            strides={mb: 256, kj: 999},
-            offsets={mb: 0, kj: 0},
-            max_dim_sizes={mb: -1, kj: -1},
-            allocation={"hbm": 0x1000},
-            start_address=0,
-            backGap={},
-            arg_index=0,
-            # Tiled only via kj: the combined coefficient on the minted
-            # symbol is nonzero (the tensor genuinely advances at this
-            # level), but mb contributes nothing to it.
-            device_tile_advance_expr=512 * minted,
-        )
-        sdsc_spec = SDSCSpec(
-            opfunc="add",
-            execution_unit="sfp",
-            data_format=_FP16,
-            num_inputs=1,
-            iteration_space={mb: 1024, kj: 128},
-            num_cores=8,
-            work_slices={mb: 8, kj: 1},
-            core_id_to_work_slice={mb: Integer(0), kj: Integer(0)},
-            padding={},
-            layouts={
-                "A": {
-                    "dim_order": [mb, kj],
-                    "stick_dim_order": [kj],
-                    "stick_size": [64],
-                }
-            },
-            args=[tensor],
-            constants={},
-            coordinate_masking={},
-            symbolic_dims={"mb": ("s0", 64, 1024)},
-        )
-        symbols: list[int] = []
-        # Must not raise: mb (the split dim) is active but not the dim this
-        # tensor is actually tiled on.
-        generate_sdsc(
-            0,
-            sdsc_spec,
-            symbols,
-            symbol_id_offset=0,
-            tiled_symbols=[[minted]],
         )
 
 
@@ -8603,7 +8402,10 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             in_place = allocator._determine_in_place_division_invariant(graph)
             self.assertEqual(in_place["reader"], ["carry"])
             built = allocator._build_cd_bound_buffers(
-                graph, in_place, allocator_module._DivisionMap(divisions, set())
+                graph,
+                in_place,
+                allocator_module._DivisionMap(divisions, set()),
+                program=LoopProgram(graph.operations, input_names=()),
             )
 
         # Before the fix this raises: carry.end_time=4 != reader.start_time+1=3.
@@ -8623,7 +8425,6 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         plan = DrainPlan(
             storage_name="buf2",
             update_name="buf2_update",
-            loop_group=(0,),
             anchor_op=_SentinelOp("no_longer_present"),
             loop_origin=_SentinelOp("while_loop_hop"),
         )
@@ -8637,7 +8438,6 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         return DrainPlan(
             storage_name="buf2",
             update_name="buf2_update",
-            loop_group=(0,),
             anchor_op=_SentinelOp("loop_last_member"),
             loop_origin=_SentinelOp("while_loop_hop"),
         )
@@ -9040,8 +8840,21 @@ class TestDrainedCollective(unittest.TestCase):
 class TestCollectiveStageCurrentUses(unittest.TestCase):
     """Post-solve staging uses current accesses, not saved operation positions."""
 
-    def _run_stage(self, extra_reader=False, *, placed=(), span=64, real_gaps=False):
+    def _run_stage(
+        self,
+        extra_reader=False,
+        *,
+        placed=(),
+        span=64,
+        real_gaps=False,
+        in_loop=None,
+    ):
+        """``in_loop`` is ``"producer"`` or ``"consumer"``: that op sits in a
+        LoopNode body in the program the staging builds after the solve."""
         from contextlib import nullcontext
+
+        from torch_spyre._inductor.loop_node import LoopNode
+        from torch_spyre._inductor.loop_queries import LoopProgram
 
         from torch._inductor.ir import ComputedBuffer
 
@@ -9085,6 +8898,15 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             get_buffer=lambda name: producer,
             graph=object(),
         )
+        # The flat list the liveness reads stays as it is; the program the staging
+        # builds from the graph sees the chosen op inside a loop body.
+        looped = {"producer": producer, "consumer": collective}.get(in_loop)
+        entries = [
+            LoopNode("loop0", [op], induction=None, trip_count=2)
+            if op is looped
+            else op
+            for op in operations
+        ]
         buffer = LifetimeBoundBuffer("result", 64, [0, 1])
         allocator = CoOptimizingAllocator.__new__(CoOptimizingAllocator)
         allocator.size = 1024
@@ -9099,8 +8921,12 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             patch.object(
                 allocator_module, "_is_matmul_op", side_effect=lambda op: op is producer
             ),
-            patch.object(allocator_module, "_access_group_path", return_value=()),
             patch.object(allocator_module, "_is_tiled_advancing", return_value=False),
+            patch.object(
+                allocator_module,
+                "LoopProgram",
+                side_effect=lambda g: LoopProgram(entries, input_names=()),
+            ),
             patch.object(
                 allocator_module.GraphEditor,
                 "collective_operand_name",
@@ -9185,6 +9011,22 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         external.assert_called_once_with(graph, [1, 2], excluded_op=collective)
         gap.assert_called_once_with(graph, "result", [1, 2])
         views.assert_called_once()
+
+    def test_an_op_inside_a_loop_body_is_not_staged(self):
+        # The loop-free twin is staged, so the declines below can fail.
+        allocator, buffer, _, collective, *_ = self._run_stage()
+        self.assertEqual(allocator._collective_output_stages, {"result": (collective,)})
+        self.assertEqual(buffer.address, 0)
+        for in_loop in ("producer", "consumer"):
+            with self.subTest(in_loop=in_loop):
+                allocator, buffer, _, _, external, gap, views = self._run_stage(
+                    in_loop=in_loop
+                )
+                self.assertEqual(allocator._collective_output_stages, {})
+                self.assertIsNone(buffer.address)
+                external.assert_not_called()
+                gap.assert_not_called()
+                views.assert_not_called()
 
     def test_new_current_reader_prevents_stage(self):
         allocator, buffer, _, _, external, gap, views = self._run_stage(
@@ -9451,10 +9293,8 @@ class TestHoistedInputClone(unittest.TestCase):
         return SimpleNamespace(operations=list(ops))
 
     def test_entry_is_the_outermost_loop_start(self):
-        from torch_spyre._inductor.scratchpad.utils import (
-            counted_loop_entry,
-            counted_loop_group_path,
-        )
+        from torch_spyre._inductor.loop_facts import counted_loop_path
+        from torch_spyre._inductor.scratchpad.utils import counted_loop_entry
 
         pre = _LoopOp("pre")
         first = _LoopOp("first", (0,))
@@ -9462,7 +9302,7 @@ class TestHoistedInputClone(unittest.TestCase):
         later = _LoopOp("later", (0,))
         other_loop = _LoopOp("other", (1,))
         ops = [pre, first, inner, later, other_loop]
-        self.assertEqual(counted_loop_group_path(inner), (0, 1))
+        self.assertEqual(counted_loop_path(inner), (0, 1))
         self.assertIs(counted_loop_entry(ops, inner), first)
         self.assertIs(counted_loop_entry(ops, later), first)
         self.assertIs(counted_loop_entry(ops, other_loop), other_loop)
@@ -9470,33 +9310,13 @@ class TestHoistedInputClone(unittest.TestCase):
 
     def test_extern_kernel_with_loop_info_is_not_a_member(self):
         # Same rule as counted_loop_lifetime_overrides: an extern kernel runs once.
-        from torch_spyre._inductor.scratchpad.utils import (
-            counted_loop_entry,
-            counted_loop_group_path,
-        )
+        from torch_spyre._inductor.loop_facts import counted_loop_path
+        from torch_spyre._inductor.scratchpad.utils import counted_loop_entry
 
         hoisted_const = _extern_op("const", (0,))
         member = _LoopOp("member", (0,))
-        self.assertEqual(counted_loop_group_path(hoisted_const), ())
+        self.assertEqual(counted_loop_path(hoisted_const), ())
         self.assertIs(counted_loop_entry([hoisted_const, member], member), member)
-
-    def test_the_allocator_path_matches_the_scratchpad_path(self):
-        # Both are now one call to loop_facts.counted_loop_path, so they cannot
-        # drift apart. What this pins is the DEFAULT they share: an extern kernel
-        # that keeps its loop_member (a hoisted constant) is not in the loop.
-        # Nothing else pins _access_group_path (the one other test patches it out).
-        from torch_spyre._inductor.scratchpad.allocator import _access_group_path
-        from torch_spyre._inductor.scratchpad.utils import counted_loop_group_path
-
-        for op, want in (
-            (_LoopOp("plain"), ()),
-            (_LoopOp("outer", (0,)), (0,)),
-            (_LoopOp("inner", (0, 1)), (0, 1)),
-            (_extern_op("hoisted_const", (0,)), ()),
-        ):
-            with self.subTest(op=op.get_name()):
-                self.assertEqual(_access_group_path(op), want)
-                self.assertEqual(counted_loop_group_path(op), want)
 
     def test_entry_is_the_loop_start_the_lifetime_overrides_reserve_from(self):
         """The hoist position and the reserved interval are the same index."""

@@ -1232,8 +1232,10 @@ def _inline_marker_into_consumer(
     # classify, then close it by rebinding the closed-over `capture` to None:
     # later re-evaluations of this long-lived inner_fn pass None to the handler.
     result.get_read_writes()
+    # The guard is for the type checker: capture is typed `dict | None` because it is
+    # rebound to None below, so it is always the {} bound above at this point.
     consumed = _marker_axis_is_consumed(
-        list(capture.values()) if capture is not None else []
+        list(capture.values()) if capture is not None else []  # NOSONAR
     )
     capture = None
     return result, consumed
@@ -3384,6 +3386,7 @@ def splice_while_loops(graph) -> None:
     from torch_spyre._inductor.errors import Unsupported
     from torch_spyre._inductor.wsr.while_loop_bridge import (
         carry_bindings_for,
+        elide_forwarded_carry_copies,
         splice_while_loop,
     )
 
@@ -3504,6 +3507,7 @@ def splice_while_loops(graph) -> None:
     # loop before splicing but is now an ordinary member of every counted
     # iteration.  Stream one tile through that temporary instead of copying
     # the complete K/V cache on each trip.
+    elide_forwarded_carry_copies(graph)
     _contract_exact_stride_input_materializations(graph, pending_levels)
 
     # A point read keeps its loop term in the index (not rebased to iteration 0).
