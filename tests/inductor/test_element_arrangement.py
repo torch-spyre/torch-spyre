@@ -24,13 +24,13 @@ Tests all 4 conversion cases:
 4. FP32→FP16 with DL16_TO_FP32 → STANDARD
 """
 
+import json
 import math
 from unittest import mock
 
 import pytest
 import sympy
 import torch
-from torch._dynamo.exc import BackendCompilerFailed
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.exc import InductorError
 from torch._inductor.ir import ComputedBuffer, Pointwise
@@ -48,6 +48,7 @@ from torch_spyre._inductor.propagate_hints import spyre_hint
 from torch_spyre._inductor.wsr import propagate_named_dims as pnd
 from utils_inductor import (
     cached_randn,
+    capture_backend_output_dirs,
     expects_raise,
     shapes2key,
 )
@@ -896,17 +897,43 @@ def test_cat_of_staggered_along_stick_dim_with_tail(conversion):
     assert torch.equal(restored.cpu(), round_trip(a, b))
 
 
+def _shuffle_stick_extents(directories) -> list[int]:
+    """The stick dim extent each ``shuffle`` SDSC in ``directories`` iterates."""
+    extents = []
+    for directory in directories:
+        for path in directory.glob("sdsc_*.json"):
+            for name, root in json.loads(path.read_text()).items():
+                if not name.endswith("shuffle"):
+                    continue
+                for dsc in root["dscs_"]:
+                    spec = dsc["shuffle"]
+                    (stick,) = spec["primaryDsInfo_"]["OUTPUT"]["stickDimOrder_"]
+                    extents.append(spec["N_"][f"{stick}_"])
+    return extents
+
+
 @pytest.mark.parametrize("conversion", list(_STAGGERING_CONVERSIONS))
 def test_staggered_pad_fills_partial_last_unit(conversion):
-    """A non-zero pad fill ending in a partial stagger unit lands on its elements."""
+    """A non-zero pad fill ending in a partial stagger unit lands on its elements.
+
+    The fill is a shuffle into the last FP16 stick's worth of the output, and it
+    iterates that window only: iterating the output's whole stick dim from the
+    window's start would write past the end of the output.
+    """
     dtype, convert, expected_ea, restore = _STAGGERING_CONVERSIONS[conversion]
     a = _small_int_fp16((4, 64), 7).to(dtype)
 
     def fn(a):
         return torch.nn.functional.pad(convert(a), (0, 36), value=5.0)
 
-    out = torch.compile(fn)(a.to(DEVICE_NAME))
+    torch._dynamo.reset()
+    with (
+        torch._inductor.config.patch(force_disable_caches=True),
+        capture_backend_output_dirs() as directories,
+    ):
+        out = torch.compile(fn)(a.to(DEVICE_NAME))
     assert_ea(out, expected_ea)
+    assert _shuffle_stick_extents(directories) == [64]
 
     def round_trip(a):
         return restore(fn(a))
@@ -1153,16 +1180,6 @@ def _build_ea_dci_tests():
 EA_D2H_TEST_PARAMS = _build_ea_dci_tests()
 
 
-def _whole_stick_pairs_rejected(expected_ea, shape):
-    # fp16 -> fp32 restores whole fp32 stick pairs. A stick dim of at most one fp32
-    # stick (32 elements) only gets a single fp32 stick, so half of each pair has
-    # nowhere to go. Wider dims are padded to a whole pair by #5048.
-    # Note: shape[-1] is safe for 0-dim shapes () because expected_ea is forced
-    # to STANDARD in those cases, so the expected_ea == DL16_TO_FP32 check
-    # short-circuits and will not reach shape[-1].
-    return expected_ea == ElementArrangement.DL16_TO_FP32 and shape[-1] <= 32
-
-
 def _convert_one_row_per_core(x, dst_dtype):
     """Convert on device with one M row per core.
 
@@ -1200,15 +1217,88 @@ def test_ea_restore_d2h(src_dtype, dst_dtype, expected_ea, shape):
     y = _convert_one_row_per_core(x, dst_dtype)
     assert_ea(y, expected_ea)
 
-    if _whole_stick_pairs_rejected(expected_ea, shape):
-        with pytest.raises(RuntimeError, match="requires whole stick pairs"):
-            y.cpu()
-        return
-
     got = y.cpu()
     assert got.dtype == ref.dtype
     assert got.shape == ref.shape
     assert torch.equal(got, ref)
+
+
+@pytest.mark.parametrize("rows", [8, 64])
+def test_int_conversion_with_one_element_per_stick_is_standard(rows):
+    """An int result whose sticks hold one element each is STANDARD.
+
+    The first column of a float16 tensor, converted to int32 through float32,
+    has one element per stick, which every arrangement leaves in place, so the
+    conversion tags it STANDARD rather than staggered, and it reads back.
+    """
+    x = _small_int_fp16((rows, 256), 7, base=1)
+
+    def fn(a):
+        return a[:, :1].to(torch.int32)
+
+    torch._dynamo.reset()
+    y = torch.compile(fn, dynamic=False)(x.to(DEVICE_NAME))
+    assert_ea(y, ElementArrangement.STANDARD)
+    assert torch.equal(y.cpu(), fn(x))
+
+
+# Slices of a float32 result whose stick dim fits one fp32 stick, so its pair is
+# completed by padding: (base shape, slice).
+_PADDED_PAIR_SLICES = {
+    "leading_rows": ((4, 16), lambda y: y[:2]),
+    "trailing_rows": ((4, 32), lambda y: y[1:]),
+    "middle_dim": ((2, 3, 16), lambda y: y[:, :2]),
+    "select": ((4, 16), lambda y: y[0]),
+}
+_VIEW_OF_PADDED_PAIR = "view of a DL16_TO_FP32 tensor"
+
+
+def _padded_pair_float32(x):
+    torch._dynamo.reset()
+    y = torch.compile(lambda a: a.float(), dynamic=False)(x.to(DEVICE_NAME))
+    assert_ea(y, ElementArrangement.DL16_TO_FP32)
+    return y
+
+
+def _padded_pair_source(shape, src_dtype):
+    return _small_int_fp16(shape, 7, base=1).to(src_dtype)
+
+
+# TODO(#6705): read these slices back once the EA shuffle is described for a view.
+@expects_raise
+@pytest.mark.parametrize("src_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_SLICES))
+def test_d2h_view_of_padded_pair_raises(view, src_dtype):
+    """A D2H copy of a slice of a padded-pair tensor is refused."""
+    shape, take_view = _PADDED_PAIR_SLICES[view]
+    y = _padded_pair_float32(_padded_pair_source(shape, src_dtype))
+    with pytest.raises(RuntimeError, match=_VIEW_OF_PADDED_PAIR):
+        take_view(y).cpu()
+
+
+@pytest.mark.parametrize("src_dtype", [torch.float16, torch.bfloat16])
+def test_d2h_expanded_view_of_padded_pair(src_dtype):
+    """A D2H copy of an expanded padded-pair tensor reads back.
+
+    The copy of a view with a stride-0 dim moves the whole allocation and
+    expands it on the host, so the pair is read from a whole tensor.
+    """
+    x = _padded_pair_source((4, 16), src_dtype)
+    y = _padded_pair_float32(x)
+    got = y.unsqueeze(0).expand(2, 4, 16).cpu()
+    assert torch.equal(got, x.float().unsqueeze(0).expand(2, 4, 16))
+
+
+# TODO(#6705): write into these views once the EA shuffle is described for a view.
+@expects_raise
+@pytest.mark.parametrize("src_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_SLICES))
+def test_h2d_into_view_of_padded_pair_raises(view, src_dtype):
+    """A H2D copy into a slice of a padded-pair tensor is refused."""
+    shape, take_view = _PADDED_PAIR_SLICES[view]
+    dst = take_view(_padded_pair_float32(_padded_pair_source(shape, src_dtype)))
+    with pytest.raises(RuntimeError, match=_VIEW_OF_PADDED_PAIR):
+        dst.copy_(torch.ones(dst.shape, dtype=torch.float32))
 
 
 EA_H2D_TEST_PARAMS = EA_D2H_TEST_PARAMS
@@ -1249,13 +1339,6 @@ def test_ea_restore_h2d(src_dtype, dst_dtype, expected_ea, shape):
     # Create staggered tensor on device
     y = _convert_one_row_per_core(x, dst_dtype)
     assert_ea(y, expected_ea)
-
-    if _whole_stick_pairs_rejected(expected_ea, shape):
-        # ea_restore now runs for H2D too and applies the same whole-stick-pair
-        # check as D2H, so the copy_ itself is rejected.
-        with pytest.raises(RuntimeError, match="requires whole stick pairs"):
-            y.copy_(new)
-        return
 
     # H2D `copy_` of new (STANDARD host data) into the staggered y.
     # The EA tag is unchanged, copy_ writes only the data.
@@ -1423,7 +1506,6 @@ def test_ea_staggered_device_storage_offset():
 # ---------------------------------------------------------------------------
 # Shuffle op correctness verification to apply or restore element arrangement
 # ---------------------------------------------------------------------------
-_WHOLE_STICK_PAIRS = "requires whole stick pairs"
 _RESCALE_REJECTION = "cannot rescale device layout"
 _NOT_DIVISIBLE = "cannot be divided safely"
 
@@ -1432,6 +1514,11 @@ def _rms_norm_fp32(h):
     """Gemma 4 RMSNorm: normalize in fp32 and cast back to the input dtype."""
     x = h.to(torch.float32)
     return (x * torch.rsqrt((x * x).mean(-1, keepdim=True) + 1e-6)).to(h.dtype)
+
+
+# Reductions over the stick dim of a staggered operand. With a (2, 32) operand the
+# stick dim covers half of a stick pair.
+_STICK_DIM_REDUCTIONS = ("sum_dim1", "mean_dim1")
 
 
 class TestEAShuffle:
@@ -1478,28 +1565,14 @@ class TestEAShuffle:
     ]
     _FP32_TO_DL16_SHAPES = _STICK_ALIGNED_SHAPES
 
-    # Shapes the compiler rejects today, with a fragment of the error. They are
-    # left out of the shuffle cases on the device and checked by
-    # test_ea_shuffle_rejected.
-    _DL16_TO_FP32_REJECTED = {
-        # fewer than a whole pair of 32-element fp32 sticks
-        **dict.fromkeys([(2,), (32,), (4, 16), (4, 32)], _WHOLE_STICK_PAIRS),
-    }
-    _FP32_TO_DL16_REJECTED: dict[tuple[int, ...], str] = {}
     _DIRECTIONS = [
-        (EA.DL16_TO_FP32, "dl16_to_fp32", _DL16_TO_FP32_SHAPES, _DL16_TO_FP32_REJECTED),
-        (EA.FP32_TO_DL16, "fp32_to_dl16", _FP32_TO_DL16_SHAPES, _FP32_TO_DL16_REJECTED),
+        (EA.DL16_TO_FP32, "dl16_to_fp32", _DL16_TO_FP32_SHAPES),
+        (EA.FP32_TO_DL16, "fp32_to_dl16", _FP32_TO_DL16_SHAPES),
     ]
     _RUN_CASES = [
         pytest.param(ea, s, id=f"{name}-{shapes2key((s,))}")
-        for ea, name, shapes, rejected in _DIRECTIONS
+        for ea, name, shapes in _DIRECTIONS
         for s in shapes
-        if s not in rejected
-    ]
-    _REJECTED_CASES = [
-        pytest.param(ea, s, m, id=f"{name}-{shapes2key((s,))}")
-        for ea, name, _, rejected in _DIRECTIONS
-        for s, m in rejected.items()
     ]
 
     # Pointwise ops and chains of them; ``s`` is the staggered operand and ``std``
@@ -1543,6 +1616,7 @@ class TestEAShuffle:
     # number of pairs with enough rows, and (64, 151936) is wide with both sides of
     # the shuffle in HBM.
     _MIXED_EA_SHAPES = [
+        (2, 32),
         (2, 64),
         (4, 128),
         (64, 256),
@@ -1561,7 +1635,6 @@ class TestEAShuffle:
         (1, 1, 2816),
         (1, 2816),
     ]
-    _MIXED_EA_REJECTED = {(2, 32): _WHOLE_STICK_PAIRS}
 
     # Gemma 4 patterns that mix a staggered operand with a STANDARD one, with the
     # arrangement of the result.
@@ -1632,14 +1705,6 @@ class TestEAShuffle:
         """A staggered operand added to a STANDARD one is shuffled, on every shape."""
         self._check(self._cast_then(torch.add), shape, fp16, ea)
 
-    @expects_raise
-    @_FP16
-    @pytest.mark.parametrize("ea, shape, match", _REJECTED_CASES)
-    def test_ea_shuffle_rejected(self, ea, shape, match, fp16):
-        """Shapes the compiler cannot shuffle yet fail with a stable error."""
-        with pytest.raises((InductorError, BackendCompilerFailed), match=match):
-            self._check(self._cast_then(torch.add), shape, fp16, ea)
-
     @_FP16
     @pytest.mark.parametrize(
         "ea", [EA.DL16_TO_FP32, EA.FP32_TO_DL16], ids=["dl16_to_fp32", "fp32_to_dl16"]
@@ -1668,50 +1733,33 @@ class TestEAShuffle:
         fn, result_ea = self.GEMMA4_MIXED_EA_PROGRAMS[program]
         self._check(fn, shape, fp16, reset_dynamo=True, result_ea=result_ea)
 
-    @expects_raise
     @_FP16
     @pytest.mark.parametrize(
-        "shape, match",
+        "program, shape",
         [
-            pytest.param(s, m, id=shapes2key((s,)))
-            for s, m in _MIXED_EA_REJECTED.items()
+            pytest.param(program, shape, id=f"{program}-{shapes2key((shape,))}")
+            for program in MIXED_EA_REDUCTIONS
+            for shape in [(2, 32), (2, 64), (4, 128), (64, 256)]
+            if not (shape == (2, 32) and program in _STICK_DIM_REDUCTIONS)
         ],
     )
-    def test_mixed_ea_pointwise_rejected(self, shape, match, fp16):
-        """A staggered fp32 operand the compiler cannot shuffle fails cleanly."""
-        with pytest.raises((InductorError, BackendCompilerFailed), match=match):
-            self._check(
-                self.MIXED_EA_PROGRAMS["upcast_plus_std32"],
-                shape,
-                fp16,
-                reset_dynamo=True,
-            )
-
-    @_FP16
-    @pytest.mark.parametrize(
-        "shape", [(2, 64), (4, 128), (64, 256)], ids=lambda s: shapes2key((s,))
-    )
-    @pytest.mark.parametrize("program", list(MIXED_EA_REDUCTIONS))
     def test_mixed_ea_reduction(self, program, shape, fp16):
         """A reduction op on a staggered and a STANDARD operand matches the CPU."""
         self._check(self.MIXED_EA_REDUCTIONS[program], shape, fp16, reset_dynamo=True)
 
     @expects_raise
     @_FP16
-    @pytest.mark.parametrize(
-        "shape, match",
-        [
-            pytest.param(s, m, id=shapes2key((s,)))
-            for s, m in _MIXED_EA_REJECTED.items()
-        ],
-    )
-    def test_mixed_ea_reduction_rejected(self, shape, match, fp16):
-        """Staggered fp32 reduction operands rejected by compiler fail cleanly."""
-        with pytest.raises((InductorError, BackendCompilerFailed), match=match):
-            self._check(
-                self.MIXED_EA_REDUCTIONS["sum_mixed_add_dim0"],
-                shape,
-                fp16,
+    @pytest.mark.parametrize("program", _STICK_DIM_REDUCTIONS)
+    def test_mixed_ea_reduction_within_stick_pair_rejected(self, program, fp16):
+        """A reduction over a staggered stick dim ending inside its stick pair."""
+        # TODO(#4014): positive once a reduction reads only the live lanes of a
+        # staggered stick.
+        x, y = self._operands(EA.DL16_TO_FP32, (2, 32), fp16)
+        with pytest.raises(InductorError, match="which holds them in groups of 64"):
+            _run(
+                self.MIXED_EA_REDUCTIONS[program],
+                x.to(DEVICE_NAME),
+                y.to(DEVICE_NAME),
                 reset_dynamo=True,
             )
 

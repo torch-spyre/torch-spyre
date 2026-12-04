@@ -393,6 +393,9 @@ auto identity_dim_ea(const std::vector<int>& tiles,
  * @param device_offset: storage offset of the dev tensor
  * @param stl: SpyreTensorLayout of dev tensor
  * @param host2device: direction of data conversion
+ * @param whole_dev_tensor: the dev tensor covers its whole allocation, densely
+ *                          and from storage offset 0 (not a slice or an
+ *                          expanded view)
  * @param dimwise_ea: EA shuffle: receives, one entry per host dim (outermost
  *                    first), the permutation between STANDARD and the
  *                    staggered element arrangement of stl. The caller puts it
@@ -409,9 +412,9 @@ auto identity_dim_ea(const std::vector<int>& tiles,
 auto get_device_stride_infos(
     c10::IntArrayRef sizes, c10::IntArrayRef strides, int64_t cpu_offset,
     int64_t device_offset, SpyreTensorLayout stl, bool host2device,
-    std::vector<perdim_element_arrangement>& dimwise_ea,
+    bool whole_dev_tensor, std::vector<perdim_element_arrangement>& dimwise_ea,
     EaPairBoundary& ea_boundary) -> std::vector<DataConversionStrideInfo> {
-  const std::vector<std::vector<int>> tile_map =
+  std::vector<std::vector<int>> tile_map =
       get_tile_map(sizes, strides, stl.device_size, stl.stride_map);
 
   const int host_rank = strides.size();
@@ -425,7 +428,7 @@ auto get_device_stride_infos(
   // Slices of a staggered tensor: host storage offset must be aligned to whole
   // stick pairs (or sticks for FP32_TO_DL16); mid-pair offsets misalign the
   // sticks and are rejected. See issue #5556.
-  const bool shuffle_ea = is_ea_staggered(stl.element_arrangement);
+  bool shuffle_ea = is_ea_staggered(stl.element_arrangement);
 
   // EA shuffle: stick tiling facts. The innermost device dim holds the elements
   // of a stick, the host dim tiled into it is the stick dim, and the other
@@ -444,6 +447,56 @@ auto get_device_stride_infos(
       if (tile == stick_elem_dim) continue;
       stick_ambiguous |= stick_count_dev_dim >= 0;
       stick_count_dev_dim = tile;
+    }
+  }
+  // No host dim tiled into the stick: each stick holds only its element 0,
+  // which the staggered arrangements leave in place, so no shuffle is needed.
+  // The compiler tags such a layout STANDARD, so this only guards a copy of
+  // one tagged otherwise, whose values are right either way.
+  if (shuffle_ea && stick_host_dim < 0) {
+    shuffle_ea = false;
+  }
+  // A DL16_TO_FP32 stick dim whose live elements fit one stick has its pair
+  // completed by insert_staggered_ea_padding (_pad_num_sticks), which prepends
+  // an outermost device dim of size 2 with stride_map 0, tiled from no host
+  // dim: the second stick of the pair, which counts the sticks of the stick
+  // dim. Only that exact dim is taken; any other layout is still refused.
+  // EXPERIMENT (#6685): the host stride of the stick dim is not restricted to
+  // 1, so a stick on an outer host dim (a topk result) is taken too. The #6848
+  // restriction `strides[stick_host_dim] == 1` is removed; whether such a
+  // layout reads back in the right order is what the test of this change shows.
+  int pair_dev_dim = -1;
+  if (shuffle_ea && stick_host_dim >= 0 && stick_count_dev_dim < 0 &&
+      !stick_ambiguous &&
+      stl.element_arrangement == ElementArrangement::DL16_TO_FP32 &&
+      device_rank > 1 && stl.device_size[0] == 2 && stl.stride_map[0] == 0) {
+    bool tiled = false;
+    for (const auto& tiles : tile_map) {
+      tiled |= std::find(tiles.begin(), tiles.end(), 0) != tiles.end();
+    }
+    if (!tiled) {
+      // TODO(#6705): a slice of such a tensor needs the EA shuffle described
+      // for the slice, not the whole tensor; until then its copy is refused
+      // rather than read back wrong. (A D2H copy of an expanded view moves
+      // the whole allocation and expands it on the host, so it is whole.)
+      TORCH_CHECK(whole_dev_tensor,
+                  "Copies of a view of a DL16_TO_FP32 tensor whose stick dim "
+                  "fits one float32 stick are not supported yet (#6705): the "
+                  "EA shuffle describes the whole tensor. Copy the whole "
+                  "tensor and take the view on the host instead.");
+      // Reading that dim as the second stick is right only for the padding,
+      // which records one valid entry in it; the geometry alone could also
+      // be a dim of real data.
+      const auto pair_valid = stl.valid_elements.find({0});
+      TORCH_CHECK(
+          pair_valid != stl.valid_elements.end() && pair_valid->second == 1,
+          "DL16_TO_FP32 layout whose outermost device dim (size 2, stride_map "
+          "0) reads as a stick pair completed by padding must record "
+          "valid_elements[{0}] == 1: ",
+          stl.toString());
+      pair_dev_dim = 0;
+      tile_map[stick_host_dim].push_back(pair_dev_dim);  // the outermost tile
+      stick_count_dev_dim = pair_dev_dim;
     }
   }
 
@@ -474,6 +527,11 @@ auto get_device_stride_infos(
       continue;
     }
     host_strides[i] = stl.stride_map[i];
+  }
+  if (stick_count_dev_dim >= 0 && stick_count_dev_dim == pair_dev_dim) {
+    // The second stick of the pair continues the stick dim one stick on.
+    host_strides[pair_dev_dim] =
+        stl.elems_per_stick() * strides[stick_host_dim];
   }
 
   // EA shuffle: describe the permutation between STANDARD and the staggered
@@ -557,6 +615,25 @@ auto get_device_stride_infos(
       }
       for (int k = 0; k < device_rank; k++) {
         if (stl.stride_map[k] > 0) host_strides[k] = rescale(host_strides[k]);
+      }
+
+      // Rebuild the boundary slice/expand over the whole host shape. The one
+      // ea_shuffle built treats the stick host dim as the innermost, contiguous
+      // one (strides {1, padded}); with the stick dim on a row, as for a topk
+      // result, that reads the wrong elements. Between the padded staging
+      // buffer, which the main dcsi_ walks with walk_strides, and the real host
+      // buffer, every host dim keeps its own size and stride. Dims of size 1 or
+      // stride 0 are left out. Innermost first, like the other DCSIs.
+      DataConversionStrideInfo& b = ea_boundary.boundary_dcsi;
+      b.size_.clear();
+      b.stride_src_.clear();
+      b.stride_dst_.clear();
+      const bool padded_is_src = !host2device;
+      for (int i = host_rank - 1; i > -1; i--) {
+        if (sizes[i] == 1 || strides[i] == 0) continue;
+        b.size_.push_back(sizes[i]);
+        b.stride_src_.push_back(padded_is_src ? walk_strides[i] : strides[i]);
+        b.stride_dst_.push_back(padded_is_src ? strides[i] : walk_strides[i]);
       }
     }
   }
@@ -1270,9 +1347,13 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
     // EA shuffle: dimwise_ea is filled only for copies of staggered layouts.
     std::vector<perdim_element_arrangement> dimwise_ea;
     EaPairBoundary ea_boundary;
-    dci.dcsi_ = get_device_stride_infos(cpu_sizes, cpu_strides, cpu_offset,
-                                        device_offset, stl, host2device,
-                                        dimwise_ea, ea_boundary);
+    const bool whole_dev_tensor =
+        dev_tensor->storage_offset() == 0 &&
+        dev_tensor->is_non_overlapping_and_dense() &&
+        dev_tensor->numel() == c10::multiply_integers(dma_sizes);
+    dci.dcsi_ = get_device_stride_infos(
+        cpu_sizes, cpu_strides, cpu_offset, device_offset, stl, host2device,
+        whole_dev_tensor, dimwise_ea, ea_boundary);
     if (!dimwise_ea.empty()) {
       // The shapes of the DCI are innermost first, so the per-dim EA is too.
       std::reverse(dimwise_ea.begin(), dimwise_ea.end());

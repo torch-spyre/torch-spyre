@@ -908,13 +908,25 @@ def lower_topkvalue(x, k, dim):
     return result
 
 
+@register_spyre_lowering(torch.ops.spyre.to_int_floored)
+def lower_to_int_floored(x, dtype):
+    if dtype not in (torch.int32, torch.int64):
+        raise Unsupported(f"to_int_floored to {dtype}: expected int32 or int64")
+    # The device conversion floors, so skipping the trunc gives floor.
+    return to_dtype(x, dtype, skip_trunc=True)
+
+
 @register_spyre_lowering(torch.ops.spyre.topkindex)
 def lower_topkindex(x, k, dim):
-    result = Reduction.create(
-        reduction_type="topkindex",
-        input_node=x,
-        **_topk_reduction_kwargs(x, k, dim),
-    )
+    kwargs = _topk_reduction_kwargs(x, k, dim)
+    if V.graph.sizevars.statically_known_equals(kwargs["reduction_ranges"][0], 1):
+        # Inductor turns a reduction over one element into a pointwise op that
+        # returns the element, which for an index reduction is the value, not 0.
+        result = lower_full(
+            kwargs["ranges"], 0, dtype=kwargs["dst_dtype"], device=kwargs["device"]
+        )
+    else:
+        result = Reduction.create(reduction_type="topkindex", input_node=x, **kwargs)
     result.realize()
     return result
 
@@ -1928,6 +1940,21 @@ def lower_slice_scatter(self, src, dim=0, start=None, end=None, step=1):
     return output
 
 
+@register_spyre_lowering(torch.ops.spyre.copy)
+def lower_copy(x):
+    loader = x.make_loader()
+    pw = Pointwise.create(
+        device=x.get_device(),
+        dtype=x.get_dtype(),
+        inner_fn=loader,
+        ranges=x.get_size(),
+        origin_node=V.get_current_node(),
+        traceback=x.get_traceback(),
+    )
+    pw.realize()
+    return pw
+
+
 @register_spyre_lowering(torch.ops.spyre.restickify)
 def lower_restickify(x):
     # Restickify must operate on base tensors, so we need
@@ -2222,6 +2249,18 @@ def lower_cat(inputs, dim=0):
         )
         lowering.mutate_to(sliced_output, input_tensor)
         offset += input_tensor.get_size()[dim]
+
+    # Workaround pending #6263: patch_env cannot recover the env entry for this
+    # buffer (it is not in name_to_users), so the lookup in split_multi_ops fails
+    # with "No FX node for bufN" when a fused body loads the cat result directly.
+    # Register a dummy node here instead. Remove when #6263 is resolved.
+    fx_graph = V.graph.graph
+    first_compute_node = next(n for n in fx_graph.nodes if n.op != "placeholder")
+    with fx_graph.inserting_before(first_compute_node):
+        fx_node = fx_graph.create_node("call_function", torch.ops.aten.cat.default, ())
+    with V.fake_mode:
+        fx_node.meta["val"] = ir.ir_node_to_tensor(output)
+    V.graph.env[fx_node] = output
 
     return output
 

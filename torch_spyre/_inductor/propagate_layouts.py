@@ -801,9 +801,19 @@ def _typecast_layouts(
     # before the conversion instead. Not for a relocated input: the input edge is
     # restickified to the relocation (compute_restickify_needed), so an output
     # derived from any other stick dim could not be fed.
+    # An fp32 input is restickified only for a conversion down to a 16-bit type,
+    # whose staggered output a following op (topk) must shuffle (#5856). A bool
+    # stored in the fp32 format is not such an input.
     if (
         relocated is None
-        and stl.device_dtype == DataFormats.SEN169_FP16
+        and (
+            stl.device_dtype == DataFormats.SEN169_FP16
+            or (
+                stl.device_dtype == DataFormats.IEEE_FP32
+                and in_layout.dtype == torch.float32
+                and output.dtype in DtypeOpTable.fp16_types()
+            )
+        )
         and input_ea == ElementArrangement.STANDARD
     ):
         in_coords = host_coordinates(in_layout, dep, None)
@@ -1136,7 +1146,17 @@ def _default_pointwise_layout(
             f"layout propagation for a single-arg op with no origins and a "
             f"non-identity access (in_layout={in_layout}, output={output})"
         )
-    if is_identity_access:
+    # TODO(#6880, #6738): drop with the copies that work around them. spyre.copy
+    # gives its output a buffer of its own: a STANDARD input is laid out from its
+    # stick expression, as a read through a view is, so the stick stays on its
+    # dim but a device layout that splits a host dim (an input that is a view
+    # merging dims) is not carried over. A staggered input keeps its layout, as
+    # the stick-expression layout is tagged STANDARD (#6686).
+    retiles = (
+        aten_op == spyreop.copy.default
+        and stl.element_arrangement == ElementArrangement.STANDARD
+    )
+    if is_identity_access and not retiles:
         return [
             SpyreTensorLayout(
                 stl.device_size,
@@ -1193,16 +1213,27 @@ def _default_pointwise_layout(
         ]
         if out_stl is not None
     ]
-    if output_stls:
-        return output_stls
-    return _candidate_output_stls(
-        out_coords,
-        output_dep,
-        c_size,
-        c_stride,
-        stick_expr,
-        out_dtype_for_layout,
-    )
+    if not output_stls:
+        output_stls = _candidate_output_stls(
+            out_coords,
+            output_dep,
+            c_size,
+            c_stride,
+            stick_expr,
+            out_dtype_for_layout,
+        )
+    # A pointwise op keeps each element where it was, so its output holds the
+    # input's staggered arrangement even when the access is not an identity (e.g.
+    # a narrow). Left STANDARD, insert_ea_shuffle sees nothing to reorder and a
+    # consumer mixes this staggered data with operands it has restored.
+    if stl.element_arrangement in STAGGERED_EAS and same_device_size(
+        in_dtype_for_layout, out_dtype_for_layout
+    ):
+        output_stls = [
+            _with_input_ea(out_stl, output_dep, stl.element_arrangement)
+            for out_stl in output_stls
+        ]
+    return output_stls
 
 
 def _origin_target(data: Pointwise | Reduction):
