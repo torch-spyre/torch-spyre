@@ -26,6 +26,7 @@ from torch_spyre._inductor.loop_facts import (
     counted_loop_path,
     enclosing_loops,
     loop_depth,
+    shared_loop_depth,
 )
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.scratchpad.utils import counted_loop_group_path
@@ -105,6 +106,12 @@ def test_a_spyre_extern_no_op_sits_in_its_loop():
     op = _extern(_info((0,), [4]))
     op.is_no_op.return_value = True
     assert counted_loop_path(op) == (0,)
+
+
+def test_shared_loop_depth_of_a_graph_input_is_zero():
+    """A source with no ``loop_member`` (a graph input) shares no loop."""
+    assert shared_loop_depth(_op(), _op(_info((0,), [4]))) == 0
+    assert shared_loop_depth(_op(_info((0,), [4])), _op()) == 0
 
 
 def test_default_tiled_reduction_dims_is_still_a_loop():
