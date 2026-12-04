@@ -220,6 +220,24 @@ def counted_loop_path(
     return _group_path(getattr(op, "loop_member", None))
 
 
+def shared_loop_depth(a: Operation, b: Operation) -> int:
+    """How many outermost counted loops ``a`` and ``b`` share.
+
+    The length of the common prefix of their membership paths
+    (:func:`counted_loop_path`). It is a membership question: the caller pairs it
+    with the consumer's loop variables. An extern kernel runs once, outside its
+    loop, so its path is empty and it shares none.
+    """
+    depth = 0
+    for level_a, level_b in zip(
+        counted_loop_path(a), counted_loop_path(b), strict=False
+    ):
+        if level_a != level_b:
+            break
+        depth += 1
+    return depth
+
+
 # ---------------------------------------------------------------------------
 # Per-read and output advance (read from the index)
 # ---------------------------------------------------------------------------
