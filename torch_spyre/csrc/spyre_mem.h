@@ -153,6 +153,16 @@ std::optional<ShardedBox> sharded_box(const at::Tensor& sharded,
                                       c10::IntArrayRef strides,
                                       int64_t storage_offset);
 
+// Replicate() placement. A replicated tensor is ordinary unified storage with
+// a placement tag: one copy that every core reads. The tag marks the storage,
+// not the tensor, so tagging fails closed unless `tensor` is a contiguous
+// whole base (zero storage offset) of plain unified storage (not sharded, not
+// a shard view).
+void spyre_mark_replicated(const at::Tensor& tensor);
+
+// Whether `tensor`'s storage carries the Replicate() tag.
+bool spyre_is_replicated(const at::Tensor& tensor);
+
 // Device address of shard `shard_index` of a sharded tensor: the start of
 // that shard's own allocation. Resolved per launch for
 // non-unified kernels; never baked into compiled artifacts. Fails unless the
