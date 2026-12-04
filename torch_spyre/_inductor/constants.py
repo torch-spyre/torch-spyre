@@ -207,21 +207,11 @@ SPYRE_FP32_OPS = [
 ]
 
 # Native integer op names.  SpyreOpFuncs.add/mul emit these names directly when
-# their operands are IEEE_INT32 tensors; the bitwise ops are here for their int32
-# binding.  Every check that needs to recognise a native int32 op uses this set
-# as its single source of truth.
+# their operands are IEEE_INT32 tensors.  Every check that needs to recognise a
+# native int32 op uses this set as its single source of truth.
 ADDI32TOI32_OP = "addi32toi32"
 MULI32TOI32_OP = "muli32toi32"
-SPYRE_INT32_OPS: frozenset[str] = frozenset(
-    {
-        ADDI32TOI32_OP,
-        MULI32TOI32_OP,
-        "bitwiseand",
-        "bitwiseor",
-        "bitwisexor",
-        "bitwisenot",
-    }
-)
+SPYRE_INT32_OPS: frozenset[str] = frozenset({ADDI32TOI32_OP, MULI32TOI32_OP})
 # The device RNG's ops (torch_spyre/ops/_stateless_rng.py). Its 16-bit add is the back
 # end's "add" on int16 data; only an op carrying INT16_WORDS_KEY in its op_info may
 # use it, so aten ops on int16 tensors stay unsupported.
@@ -234,9 +224,9 @@ SPYRE_INT16_OPS: frozenset[str] = frozenset({ROTLXORI16_OP})
 SPYRE_I16_TO_FP32_OPS: frozenset[str] = frozenset(
     {I16_LOW24_TO_FP32_OP, I16_TOP3_TO_FP32_OP}
 )
-# The bitwise ops, constant shifts included, work on the bits of each lane: int32
-# tensors take the int32 binding, and 32-bit fp32 or 16-bit fp16/int16 sticks the
-# binding on raw bits.
+# The bitwise ops, constant shifts included, work on the bits of each lane: every
+# 32-bit operand (int32 or fp32) is described as fp32 and every 16-bit one (int16
+# or fp16) as fp16, whatever the data.
 SPYRE_BITWISE_OPS: frozenset[str] = frozenset(
     {
         "bitwiseand",
