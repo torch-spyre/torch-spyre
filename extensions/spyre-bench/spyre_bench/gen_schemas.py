@@ -251,8 +251,20 @@ DEFS = {
         {
             "mode": {"enum": ["engine", "ingest"]},
             "profile": {
-                "enum": ["perf-kernel", "vllm", "vllm-sweep", "generic"],
-                "description": "which ingest producer's key list is hashed; default perf-kernel",
+                "enum": [
+                    "kernel",
+                    "serve",
+                    "serve-sweep",
+                    "generic",
+                    "perf-kernel",
+                    "vllm",
+                    "vllm-sweep",
+                ],
+                "description": (
+                    "which ingest producer's key list is hashed; default perf-kernel. Prefer the generic names "
+                    "(kernel, serve, serve-sweep); perf-kernel, vllm and vllm-sweep are their product-named "
+                    "equivalents, kept for existing catalogs and hashing identically"
+                ),
             },
             "component": s(description="the ingest's component; lower-case, validated by the engine"),
             "name": s(description="the ingest's benchmark name; lower-case, underscores allowed"),
@@ -791,6 +803,11 @@ SPECS = {
                                 "clean": {
                                     "enum": ["enforced", "clean", "any"],
                                     "description": "enforced = run.clean.exclusive enforced; clean = enforced, or observed + load_clean + devices_exclusive enforced",
+                                },
+                                "throttle": {
+                                    "enum": ["none", "any"],
+                                    "description": "none = an observed CPU-bandwidth throttle caps the result at suspect; "
+                                    "any (default) ignores it. An unobservable cgroup never caps either way",
                                 },
                                 "min_repeats": integer(minimum=1),
                                 "max_cv_pct": num(minimum=0),

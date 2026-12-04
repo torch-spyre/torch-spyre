@@ -354,10 +354,6 @@ class TensorArg:
     non_unified_shard_dim: Symbol | None = None
     stride_map: list[int] | None = None
 
-    @property
-    def non_unified(self) -> bool:
-        return self.non_unified_shard_bytes > 0
-
 
 def is_lx_relayout_identity(
     op: str,
@@ -428,12 +424,6 @@ class OpSpec:
     tiled_symbols: list[list[Symbol]] = dataclasses.field(default_factory=list)
     core_id_to_work_slice: dict[Symbol, Expr] | None = None
     tiled_symbol_trip_counts: dict[Symbol, int] = dataclasses.field(
-        default_factory=dict
-    )
-    # Maps PyTorch symbol name (e.g. 's97') -> (max, granularity) bounds.
-    # create_op_spec no longer populates it (it refuses mark_dynamic(max=...)
-    # sizes outside for_each_tile), so it is empty in every compile.
-    symbolic_dim_bounds: dict[str, tuple[int, int]] = dataclasses.field(
         default_factory=dict
     )
     # Full logical output ranges of the write/reduction node (NCHW for pools),
@@ -535,6 +525,12 @@ class LoopSpec:
             read from device memory right before the loop starts. ``count``
             then stays the static maximum, so every pass that reads it is
             unchanged. None for every other loop.
+        pending_count_source: Compile time only. The ``(LoopCountSource,
+            enclosing induction variables)`` pair ``SpyreKernel.counted_loop``
+            records before pooling has placed the count buffer;
+            ``scheduler.resolve_count_sources`` turns it into
+            ``count_from_buffer`` and clears it. Always None in a finished
+            kernel: codegen refuses a loop that still has one.
 
     Each OpSpec in the body carries its own ``tiled_symbols`` list identifying
     which of its iteration-space symbols are tiled by the loop that directly
@@ -554,6 +550,9 @@ class LoopSpec:
         default_factory=dict
     )
     count_from_buffer: CountSource | None = None
+    pending_count_source: tuple | None = dataclasses.field(
+        default=None, repr=False, compare=False
+    )
 
 
 def walk_loop_specs(specs):
@@ -806,10 +805,6 @@ def format_op_spec_list(specs: list, indent: int = 0) -> str:
                 )
             if item.tiled_symbols:
                 lines.append(f"{prefix}  tiled_symbols={item.tiled_symbols}")
-            if item.symbolic_dim_bounds:
-                lines.append(
-                    f"{prefix}  symbolic_dim_bounds={item.symbolic_dim_bounds}"
-                )
         elif isinstance(item, UnimplementedOp):
             lines.append(f"{prefix}UnimplementedOp(op={item.op!r})")
         elif isinstance(item, _LoopClose):
