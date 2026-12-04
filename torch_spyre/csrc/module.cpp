@@ -460,6 +460,36 @@ PYBIND11_MODULE(_C, m) {
     return py::make_tuple(result.status, result.descriptor);
   };
 
+  // AttachResult pybind
+  py::class_<flex::AttachResult>(m, "AttachResult", py::dynamic_attr())
+      .def_readonly("status", &flex::AttachResult::status)
+      // a unique_ptr cannot be copied, and can only ever have one single
+      // wrapper object holding it
+      .def_property_readonly("pool",
+                             [](py::object& self) -> py::object {
+                               // Check if the pointer wrapper object already
+                               // exists
+                               if (py::hasattr(self, "stored_pool")) {
+                                 return self.attr("stored_pool");
+                               }
+
+                               // Extract the object's C++ AttachResult
+                               // reference
+                               auto& result = self.cast<flex::AttachResult&>();
+
+                               // Check for nullptr
+                               if (!result.pool) {
+                                 return py::none();
+                               }
+
+                               // Move unique_ptr into Python and store it
+                               py::object stored_pool =
+                                   py::cast(std::move(result.pool));
+                               self.attr("stored_pool") = stored_pool;
+                               return stored_pool;
+                             })
+      .def_readonly("metadata", &flex::AttachResult::metadata);
+
   // Delegator side: no device needed. createPool() and destroyPool() wait on
   // a per-name lock another process may hold, so release the GIL.
   m.def(
