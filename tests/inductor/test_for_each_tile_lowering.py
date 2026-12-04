@@ -56,6 +56,8 @@ from for_each_tile_fixtures import (
     PAGE_LQ,
     capture_post_grad_while_loop,
     matmul_inputs,
+    nested_forwarded_carry_fn,
+    nested_forwarded_carry_old_value_fn,
     nested_split_m_then_k_fn,
     nested_split_m_then_k_reference,
     nested_two_inner_loops_shared_init_fn,
@@ -1653,6 +1655,50 @@ class TestCarryRealInputOwnership(unittest.TestCase):
 
 
 class TestSpliceWhileLoops(unittest.TestCase):
+    def test_nested_reduction_result_survives_splicing_and_deadcode(self):
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import splice_while_loops
+
+        values = torch.ones(3, 4, 32, 64)
+        counts = torch.ones(3, 1, 32)
+        init = torch.zeros(32, 64)
+        graph = self._run_graph(nested_forwarded_carry_fn, (values, counts, init))
+        with V.set_graph_handler(graph):
+            splice_while_loops(graph)
+            operations = list(all_ops(graph.operations))
+            names = {op.get_name() for op in operations} | set(graph.graph_inputs)
+            self.assertTrue(set(graph.get_output_names()) <= names)
+            self.assertFalse(
+                any(getattr(op, "_nested_carry_forward", False) for op in operations),
+                "a shared-storage carry needs no outer handoff copy",
+            )
+            self.assertTrue(
+                any(
+                    getattr(op, "_loop_carry_record", None) is not None
+                    and (member := loop_member_view(op)) is not None
+                    and member.loop_group_id == (0, 1)
+                    for op in operations
+                )
+            )
+
+    def test_nested_reduction_private_copy_handoff_stays_in_outer_loop(self):
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import splice_while_loops
+
+        graph = self._run_graph(
+            nested_forwarded_carry_old_value_fn,
+            (torch.ones(3, 4, 32, 64), torch.ones(3, 1, 32), torch.zeros(32, 64)),
+        )
+        with V.set_graph_handler(graph):
+            splice_while_loops(graph)
+            copies = [
+                op
+                for op in all_ops(graph.operations)
+                if getattr(op, "_nested_carry_forward", False)
+            ]
+            self.assertEqual(len(copies), 1)
+            self.assertEqual(loop_member_view(copies[0]).loop_group_id, (0,))
+            names = {op.get_name() for op in all_ops(graph.operations)}
+            self.assertTrue(set(graph.get_output_names()) <= names)
+
     @staticmethod
     def _advances(reader, record, source_name, copy_name):
         """Per-level advance (in elements) of the consumer's read of the staged copy,

@@ -162,10 +162,6 @@ class SDSCSpec:
     constants: dict[str, Any]
     coordinate_masking: dict[Symbol, Any]
     conv_params: dict[str, Any] = dataclasses.field(default_factory=dict)
-    # maps SDSC dim name -> (pytorch_sym_name, granularity, max_val)
-    symbolic_dims: dict[str, tuple[str, int, int]] = dataclasses.field(
-        default_factory=dict
-    )
     indirect_access_indices: list[int] = dataclasses.field(default_factory=list)
     debug_handle: DebugHandle | None = None
     # Index of "samv-maskvalue" in constants_. Constant ids are assigned by
@@ -352,7 +348,6 @@ def _get_matmul_coordinate_mask(
     arg: SDSCArgs,
     dim_padding: dict,
     inputs: list[SDSCArgs],
-    symbolic_dim_names: Iterable[str],
 ) -> dict:
     """Mask the pure-padding lanes of a matmul's padded dim with 0.
 
@@ -370,14 +365,12 @@ def _get_matmul_coordinate_mask(
       which reports the padding it added.
 
     The backend masks one dim at a time, so when both qualify only N is
-    masked and K's activation padding is left as it is. A symbolic dim is never masked (the iteration space
-    holds its maximum, so a mask computed from it would not match the runtime
-    extent).
+    masked and K's activation padding is left as it is. No symbolic dim reaches
+    here: a declared size runs as an explicit loop over concrete tiles.
     """
     if len(inputs) < 2:
         return {}
     activation, kernel = inputs[0], inputs[1]
-    symbolic = set(symbolic_dim_names)
     mask = {
         dim: [[iteration_space[dim] - padding, padding]]
         for dim, padding in dim_padding.items()
@@ -389,7 +382,6 @@ def _get_matmul_coordinate_mask(
             # K: reduction dim, iterated by both inputs but not the output.
             or (activation.scales.get(dim) == 1 and dim not in arg.scales)
         )
-        and str(dim) not in symbolic
     }
     if len(mask) > 1:
         # The backend masks one dim at a time: keep N, whose padding lanes
@@ -404,13 +396,12 @@ def _get_coordinate_mask(
     dim_padding: dict,
     op: str = "",
     inputs: list[SDSCArgs] | None = None,
-    symbolic_dim_names: Iterable[str] = (),
 ) -> dict:
     # Matmul path: mask the kernel's pure-padding columns (N) with 0, see
     # _get_matmul_coordinate_mask.
     if op == BATCH_MATMUL_OP:
         return _get_matmul_coordinate_mask(
-            iteration_space, arg, dim_padding, inputs or [], symbolic_dim_names
+            iteration_space, arg, dim_padding, inputs or []
         )
     # Reduction path: mask the stick dim being reduced (scale == -2), so the
     # padding lanes take the reduction identity.
@@ -2112,15 +2103,11 @@ def _get_op_func(
 def _concretize_for_sdsc(expr: Expr) -> int:
     """Concretize a symbolic expression at the SDSC generation boundary.
 
-    SDSC generation (and the downstream DeepTools backend compiler) currently
-    requires all iteration-space sizes to be concrete integers.  This is the
-    final concretization point in the pipeline: everything upstream may be
-    symbolic, but the SDSC JSON emitted here is fully concrete.
-
-    TODO(issue#220): once SDSC generation emits ``symbolDefinitions_`` and
-    ``symbolicDimInfo_`` for the DeepTools VariableDefinition DAG, this
-    function can be replaced with symbolic expression serialisation and
-    iteration-space sizes can remain symbolic all the way through.
+    Every SDSC is fully concrete, so this is the final concretization point in
+    the pipeline. A declared dimension never reaches it: outside a
+    ``for_each_tile`` loop it is refused in ``create_op_spec``, and inside one
+    the body is a static tile. Any other size symbol is resolved to this
+    compile's size by ``guarding_hint_or_throw``, which raises when it cannot.
     """
     if isinstance(expr, int):
         return expr
@@ -2133,32 +2120,6 @@ def _concretize_for_sdsc(expr: Expr) -> int:
         # ones, rather than silently emitting a fallback (e.g. sys.maxsize) size.
         return V.graph.sizevars.guarding_hint_or_throw(expr)
     return int(expr)
-
-
-def _resolve_sdsc_size(expr: Expr, symbolic_dim_bounds: dict) -> int:
-    """Resolve an iteration-space size for SDSC generation.
-
-    For symbolic dims, reads the max from symbolic_dim_bounds (computed at
-    codegen time from ShapeEnv, serialized as plain ints into the generated
-    file) so this works during the reload phase when ShapeEnv is gone.
-    Falls back to _concretize_for_sdsc for concrete expressions.
-
-    The symbolic branch is deprecated: only the symbolic-SDSC route reaches it.
-    The explicit-loop route that supersedes that one puts no dimension symbol in
-    an SDSC, so every size here is already concrete and takes the fallback.
-    TODO(issue#5890): drop the symbolic branch with the symbolic-SDSC route.
-    """
-    # ``symbolic_dim_bounds`` is keyed by a single symbol name, so it can only
-    # answer for a single-symbol expression; a multi-symbol one falls through to
-    # ``_concretize_for_sdsc``, which resolves the whole expression. Reading one
-    # arbitrary symbol's bound out of the ``free_symbols`` set both answered the
-    # wrong question and made the answer depend on PYTHONHASHSEED.
-    syms = getattr(expr, "free_symbols", None)
-    if syms and len(syms) == 1:
-        sym_name = str(next(iter(syms)))
-        if sym_name in symbolic_dim_bounds:
-            return symbolic_dim_bounds[sym_name][0]  # max
-    return _concretize_for_sdsc(expr)
 
 
 def _merged_reduction_dim_order(op_spec, symbol_mapping):
@@ -2536,12 +2497,7 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
         # Depthwise conv2d (#3510): size-based label matching. Forward conv2d is
         # handled by the CONV2D_FWD_OP branch above; matmul/elementwise stay
         # positional (falls through to the None-guard below).
-        if (
-            symbol_mapping is None
-            and is_conv2d
-            and op_spec.op_info
-            and "conv_params" in op_spec.op_info
-        ):
+        if is_conv2d and op_spec.op_info and "conv_params" in op_spec.op_info:
             symbol_mapping = _build_conv2d_symbol_mapping(op_spec, dim_labels)
     # Forward conv (structural recovery) and depthwise (above) may already have
     # set symbol_mapping; everything else gets a positional mapping.
@@ -2571,23 +2527,10 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
         ", ".join(f"{k} -> {v}" for k, v in symbol_mapping.items()),
     )
 
-    # For symbolic dims, use the max from symbolic_dim_bounds as the iteration-space size
-    # so the emitted SDSC JSON is generated max sizes baked in, not symbols.
     sdsc_iteration_space = {
-        symbol_mapping[sym]: _resolve_sdsc_size(size, op_spec.symbolic_dim_bounds)
+        symbol_mapping[sym]: _concretize_for_sdsc(size)
         for sym, (size, _) in op_spec.iteration_space.items()
     }
-
-    # Build the SDSC dim name -> (pytorch_sym_name, granularity, max_val) map
-    # for any iteration-space dims.
-    # This drives symbolicDimInfo_ and dimToSymbolMapping_ in the generated JSON.
-    symbolic_dims: dict[str, tuple[str, int, int]] = {}
-    for sym, (size_expr, _) in op_spec.iteration_space.items():
-        sdsc_dim_name = str(symbol_mapping[sym])
-        sym_str = str(size_expr)
-        if sym_str in op_spec.symbolic_dim_bounds:
-            max_val, granularity = op_spec.symbolic_dim_bounds[sym_str]
-            symbolic_dims[sdsc_dim_name] = (sym_str, granularity, max_val)
 
     dim_splits = {
         symbol_mapping[dim]: value[-1] for dim, value in op_spec.iteration_space.items()
@@ -3009,7 +2952,6 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
         padding,
         op_spec.op,
         args[:-1],
-        symbolic_dim_names=symbolic_dims,
     )
     masking_const_id = -1
     if coordinate_masking:
@@ -3197,7 +3139,6 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
             masking_const_id=masking_const_id,
             conv_params=conv_params,
             coordinate_masking=coordinate_masking,
-            symbolic_dims=symbolic_dims,
             indirect_access_indices=indirect_access_indices,
             completed_producer_cores=op_spec.completed_producer_cores,
             debug_handle=op_spec.debug_handle,

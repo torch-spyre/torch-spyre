@@ -59,6 +59,7 @@ KERNEL_PROVENANCE_KEY_VERSION = 1
 KERNEL_PROVENANCE_KEY_BASE32_WIDTH = 16
 _KERNEL_PROVENANCE_KEY_ALPHABET = frozenset("abcdefghijklmnopqrstuvwxyz234567")
 
+_SYMBOL_BOUNDS_TYPE = "dict[str, tuple[int, int]]"
 _EXPECTED_OP_SPEC_SCHEMA = {
     "op": "str",
     "is_reduction": "bool",
@@ -68,7 +69,6 @@ _EXPECTED_OP_SPEC_SCHEMA = {
     "tiled_symbols": "list[list[Symbol]]",
     "core_id_to_work_slice": "dict[Symbol, Expr] | None",
     "tiled_symbol_trip_counts": "dict[Symbol, int]",
-    "symbolic_dim_bounds": "dict[str, tuple[int, int]]",
     "node_output_ranges": "tuple[Expr, ...] | None",
     "completed_producer_cores": "tuple[int, ...]",
     "debug_handle": "DebugHandle | None",
@@ -98,8 +98,8 @@ _EXPECTED_TENSOR_WORK_DIVISION_SCHEMA = {
 _EXPECTED_LOOP_SPEC_SCHEMA = {
     "count": "Expr",
     "body": "list[Any]",
-    "count_symbol_bounds": "dict[str, tuple[int, int]]",
-    "count_symbol_sources": "dict[str, tuple[int, int]]",
+    "count_symbol_bounds": _SYMBOL_BOUNDS_TYPE,
+    "count_symbol_sources": _SYMBOL_BOUNDS_TYPE,
     "count_from_buffer": "CountSource | None",
     # Compile time only: always None in a finished kernel (codegen refuses
     # one that is not), so it never enters the bundle key.
@@ -272,7 +272,6 @@ def _canonical_spec(spec: object) -> object:
                 for level in spec.tiled_symbols
             ],
             "tiled_symbol_trip_counts": _canonical_value(spec.tiled_symbol_trip_counts),
-            "symbolic_dim_bounds": _canonical_value(spec.symbolic_dim_bounds),
             "node_output_ranges": _canonical_value(spec.node_output_ranges),
             # Preserve position and multiplicity in the bundle fingerprint.
             # The descriptor separately deduplicates its consumer-facing list.

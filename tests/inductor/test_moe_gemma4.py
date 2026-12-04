@@ -214,11 +214,6 @@ STABLE_SORT = _xfail(
     "#4500: aten::sort.values_stable has no Spyre kernel",
     r"aten::sort\.values_stable",
 )
-TILE_OFFSET_CUMSUM = _xfail(
-    InductorError,
-    "#4754: no offset-free alternative stick dim for mutation target",
-    "no offset-free alternative stick dim for mutation target",
-)
 TOPK_FLOAT_IDS = _xfail(
     AssertionError,
     "#5847: topk returns float32 indices",
@@ -268,8 +263,9 @@ INDIRECT_RESTICKIFY_ARGS = _xfail(
 )
 SCATTER_IA_RETILE = _xfail(
     InductorError,
-    "scatter-IA index buffer has no size-1 stick target for re-tiling",
-    "cannot re-tile .* no size-1 stick target",
+    "insert_restickify_padding cannot pad a restickify written into a slice of "
+    "another buffer (scatter-IA index buffer re-tiling)",
+    "insert_restickify_padding: restickify written into a slice of another buffer",
 )
 FLOAT_IDS_AS_INDEX = _xfail(
     RuntimeError,
@@ -303,9 +299,6 @@ TIED_TOPK_EAGER = _xfail(
     AssertionError,
     "#4639: eager tied topk selects experts outside the tied pool",
     r"eager spyre <-> cpu\[1\] mismatch",
-)
-HISTC = _xfail(
-    NotImplementedError, "#4071: aten::histc has no Spyre kernel", "aten::histc"
 )
 REPEAT_INTERLEAVE = _xfail(
     NotImplementedError,
@@ -1051,7 +1044,7 @@ def test_G4_GM_001_sort_dispatch(execution_mode, T):
 
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
-    _cases(eager=HISTC, compiled=HISTC),
+    _cases(),
 )
 def test_G4_GM_002_histc_cumsum_offsets(execution_mode, T):
     """Per-expert row counts with histc, then int32 cumulative offsets."""
@@ -1543,7 +1536,7 @@ def test_G4_E2E_003_decoder_layer_full(execution_mode, T):
 
 
 @pytest.mark.parametrize(
-    "execution_mode", _modes(eager=TILE_OFFSET_CUMSUM, compiled=TILE_OFFSET_CUMSUM)
+    "execution_mode", _modes(eager=REPEAT_INTERLEAVE, compiled=REPEAT_INTERLEAVE)
 )
 def test_G4_AB_003_pad_expert_segments_to_tile32(execution_mode):
     counts = torch.tensor([0, 1, 31, 32, 33, 63, 64] + [0] * 121)
