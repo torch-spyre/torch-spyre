@@ -264,7 +264,9 @@ def _torch_ge(a, b):
 
 
 def _torch_histc(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
-    histc_input = x.float() if x.device == torch.device("cpu") else x.int()
+    if x.device == torch.device("cpu"):
+        return torch.histc(x.float(), *args, **kwargs).to(x.dtype)
+    histc_input = x.int()
     return torch.histc(histc_input, *args, **kwargs)
 
 
