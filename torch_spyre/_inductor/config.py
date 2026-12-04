@@ -236,11 +236,6 @@ sencores: int = int(os.getenv("SENCORES", "32"))
 # on the device: see spyre_kernel._check_sen1p5_matmul_inputs.
 sen1p5: bool = os.environ.get("SENARCH", "").lower() == "sen1p5"
 
-# Symbolic-dim knobs consumed by compute_granularity in pass_utils.py.
-# The pointwise work-division PR (#2499) wires that helper into the
-# compilation pipeline; until then these knobs are read only by the
-# helper and its unit tests. See #2284, #2287 for the design.
-
 # Cap on bucket count (= max_size / granularity): the number of candidate
 # iterations of a loop over a declared dimension, one correction slot each.
 # 256 covers a 32K context at 128 tokens per page with granularity 1. Nothing
@@ -256,11 +251,6 @@ max_buckets: int = int(os.getenv("MAX_BUCKETS", "256"))
 # enforcing it at the reservation means a future caller can't quietly drop
 # below it.
 min_reserved_dim_size: int = int(os.getenv("MIN_RESERVED_DIM_SIZE", "8"))
-
-# Soft floor on the auto-derived granularity when mark_dynamic(min=...)
-# is not provided. Keeps the picked granularity from collapsing to a
-# very small divisor when max_size has many of them.
-min_default_granularity: int = int(os.getenv("MIN_DEFAULT_GRANULARITY", "4"))
 
 
 def reservation_violations(

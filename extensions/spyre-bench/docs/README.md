@@ -58,10 +58,10 @@ states how, with an `identity` block:
 ```yaml
 identity:
   mode: ingest              # engine (the default when the block is absent) | ingest
-  profile: perf-kernel      # which ingest producer's keys: perf-kernel (default) | vllm | vllm-sweep | generic
+  profile: kernel           # which ingest producer's keys: kernel | serve | serve-sweep | generic
   component: demo-ops       # optional; default the Project's component
   name: softmax             # optional; default the Benchmark name
-  tags: []                  # identity tags only; the perf-kernel and vllm producers write none
+  tags: []                  # identity tags only; the kernel and serve producers write none
   discriminators:           # the profile's keys, in its order
     - {key: record_type, value: model}
     - {key: config_name, from: case.dtype}
@@ -79,9 +79,12 @@ identity:
 - **Profiles.** Each ingest producer hashes its own key list, and the ingest hashes every listed key (an absent one as
   empty), so the block must list exactly the profile's keys in order (`value: ""` for an absent one: the perf-kernel
   op-level record leaves `kernel_name` and `is_total` absent, a kernel record always has a kernel name); any other list
-  derives an id that producer never writes. `perf-kernel` is the six keys of the kernel report producer
-  (`engine.INGEST_DISC_KEYS`), `vllm` the five of the serving-benchmark producer, `vllm-sweep` those five plus four
-  sweep keys. These lists live in `engine.ID_PROFILES`; `ingest_adapter.profile_keys` reads the ingest's own constants
+  derives an id that producer never writes. `kernel` is the six keys of the kernel report producer
+  (`engine.INGEST_DISC_KEYS`), `serve` the five of the serving-benchmark producer, `serve-sweep` those five plus four
+  sweep keys. A profile names a key list, never a product: any component measuring operators uses `kernel`, and any
+  serving engine — vLLM, SGLang — uses `serve`, so one definition serves both. `perf-kernel`, `vllm` and `vllm-sweep`
+  are the older product-named spellings of those same three lists, still accepted and hashing identically, so a
+  catalog can be renamed in its own time. These lists live in `engine.ID_PROFILES`; `ingest_adapter.profile_keys` reads the ingest's own constants
   and `ids` refuses to derive when they differ (see "drift guard" below for the three non-matching outcomes). `generic` has no fixed list: the keys are the prop names the block gives,
   listed sorted and unique (this covers bundle uploads and manual rows, where the producer hashes `sorted(props)`; an
   empty list keys the benchmark by name alone).
@@ -312,7 +315,7 @@ A Benchmark states how to run its cases with `run.command`, an argv array (never
 | `plan` (case values) | `{case}`, `{benchmark}`, `{component}`, `{environment}`, and every identity value by dotted name (`{case.op}`, `{case.shape}`, `{case.load.iterations}`, `{system.precision}`); a list joins with `,`. An unknown token is a plan error |
 | `run` | `{run_id}`, `{subject_id}`, `{arch}`, `{repeat}` (from 1), `{repeats}` (the case's total repeats, cold plus warm for `cache: both`), `{cache}`, `{profile_level}`, `{raw_dir}`, `{repeat_dir}`, `{out_dir}`, `{python}`, `{pin_wrapper}` (the generated rank-pinning script; see [pinning.md](pinning.md)) |
 
-A command's environment is an allowlist, matched case-insensitively: `PATH HOME USER LOGNAME SHELL TMPDIR TMP TEMP TERM TZ VIRTUAL_ENV CI LD_LIBRARY_PATH LANG LANGUAGE PWD HOSTNAME NODE_NAME`; proxies (`HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY`, either case); certificates (`SSL_CERT_FILE SSL_CERT_DIR REQUESTS_CA_BUNDLE CURL_CA_BUNDLE`); build (`MAKEFLAGS MAKELEVEL MFLAGS CC CXX CFLAGS CXXFLAGS CPPFLAGS LDFLAGS LIBRARY_PATH CPATH`); caches (`HF_HOME HF_HUB_CACHE HF_HUB_OFFLINE TRANSFORMERS_OFFLINE TRANSFORMERS_CACHE`); and the prefixes `LC_ PYTHON SPYRE_ OMP_ MKL_ OPENBLAS_ NUMEXPR_ XDG_ CUDA_ TORCH_ VLLM_ KMP_ GOMP_ HF_DATASETS_ CMAKE_ CCACHE_`, plus any `--pass-env-prefix PREFIX` (repeatable; `BENCH_PASS_ENV_PREFIXES`, comma list; matched case-insensitively on both sides). Two filters apply to every name inherited this way, prefixes included. (1) A name with a WHOLE segment (split on `_ - .`) in `TOKEN PASS PASSWD PW SECRET KEY CRED CREDENTIAL AUTH COOKIE BEARER DSN PAT SESSION PRIVATE CERTKEY APIKEY SECRETKEY PRIVKEY PRIVATEKEY ACCESSKEY AUTHKEY PASSPHRASE` is withheld (`SPYRE_BYPASS`, `SPYRE_KEYBOARD`, `PWD` pass; `SPYRE_KEY` does not). (2) A value that embeds URL credentials (`scheme://user:pw@host`, empty user included) or is token-shaped is withheld: a JWT, a `Bearer`/`Basic` credential, a vendor prefix (`sk-`, `ghp_`, `gho_`, `ghs_`, `ghu_`, `github_pat_`, `hf_`, `xox?-`, `AKIA`, `glpat-`, `npm_`, `AIza`, `ya29.`, `pypi-`), base64 with `=` padding, or a 32+ character alphanumeric run (no `_`, `-`, `.` or `/`) that mixes letters and digits. UUIDs, dashed host names, paths and pure hex runs (a commit sha, a digest) are not token-shaped. Every withheld name is listed in `status.json` notes with its reason (`secret-looking name` or `credential-looking value`), never the value. The engine's own `BENCH_RUN_ID`, `BENCH_CASE`, `BENCH_REPEAT`, `BENCH_REPEATS`, `BENCH_CACHE`, `BENCH_PROFILE_LEVEL`, `BENCH_RAW_DIR`, `BENCH_REPEAT_DIR`, `BENCH_SUBJECT_ID` and `BENCH_QUIET` are added. Nothing else (inherited `BENCH_*`, `CLICKHOUSE_*`, tokens, ...) reaches a command unless named with `--pass-env NAME` (repeatable; `BENCH_PASS_ENV`, comma list), which passes the variable as it is, secret-looking name or value included (a name matching a passed prefix but secret-looking still needs `--pass-env`). `run.allow_empty: true` declares that a command that exits 0 with no raw output
+A command's environment is an allowlist, matched case-insensitively: `PATH HOME USER LOGNAME SHELL TMPDIR TMP TEMP TERM TZ VIRTUAL_ENV CI LD_LIBRARY_PATH LANG LANGUAGE PWD HOSTNAME NODE_NAME`; proxies (`HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY`, either case); certificates (`SSL_CERT_FILE SSL_CERT_DIR REQUESTS_CA_BUNDLE CURL_CA_BUNDLE`); build (`MAKEFLAGS MAKELEVEL MFLAGS CC CXX CFLAGS CXXFLAGS CPPFLAGS LDFLAGS LIBRARY_PATH CPATH`); caches (`HF_HOME HF_HUB_CACHE HF_HUB_OFFLINE TRANSFORMERS_OFFLINE TRANSFORMERS_CACHE`); and the prefixes `LC_ PYTHON SPYRE_ OMP_ MKL_ OPENBLAS_ NUMEXPR_ XDG_ CUDA_ TORCH_ VLLM_ KMP_ GOMP_ HF_DATASETS_ CMAKE_ CCACHE_`, plus any `--pass-env-prefix PREFIX` (repeatable; `BENCH_PASS_ENV_PREFIXES`, comma list; matched case-insensitively on both sides). Two filters apply to every name inherited this way, prefixes included. (1) A name with a WHOLE segment (split on `_ - .`) in `TOKEN PASS PASSWD PW SECRET KEY CRED CREDENTIAL AUTH COOKIE BEARER DSN PAT SESSION PRIVATE CERTKEY APIKEY SECRETKEY PRIVKEY PRIVATEKEY ACCESSKEY AUTHKEY PASSPHRASE` is withheld (`SPYRE_BYPASS`, `SPYRE_KEYBOARD`, `PWD` pass; `SPYRE_KEY` does not). (2) A value that embeds URL credentials (`scheme://user:pw@host`, empty user included) or is token-shaped is withheld: a JWT, a `Bearer`/`Basic` credential, a vendor prefix (`sk-`, `ghp_`, `gho_`, `ghs_`, `ghu_`, `github_pat_`, `hf_`, `xox?-`, `AKIA`, `glpat-`, `npm_`, `AIza`, `ya29.`, `pypi-`), base64 with `=` padding, or a 32+ character alphanumeric run (no `_`, `-`, `.` or `/`) that mixes letters and digits. UUIDs, dashed host names, paths and pure hex runs (a commit sha, a digest) are not token-shaped. Every withheld name is listed in `status.json` notes with its reason (`secret-looking name` or `credential-looking value`), never the value. The engine's own `BENCH_RUN_ID`, `BENCH_CASE`, `BENCH_REPEAT`, `BENCH_REPEATS`, `BENCH_CACHE`, `BENCH_PROFILE_LEVEL`, `BENCH_GC_FREEZE`, `BENCH_RAW_DIR`, `BENCH_REPEAT_DIR`, `BENCH_SUBJECT_ID` and `BENCH_QUIET` are added. Nothing else (inherited `BENCH_*`, `CLICKHOUSE_*`, tokens, ...) reaches a command unless named with `--pass-env NAME` (repeatable; `BENCH_PASS_ENV`, comma list), which passes the variable as it is, secret-looking name or value included (a name matching a passed prefix but secret-looking still needs `--pass-env`). `run.allow_empty: true` declares that a command that exits 0 with no raw output
 and no `metrics.json` is fine. `examples/run-demo` is a runnable catalog with a stub command.
 
 ## Running a plan
@@ -365,6 +368,24 @@ results/bench/
   well-typed JSON object, is exit 2.
 - **Pinning.** When the Environment requests `host.cpu_pinning`, the process tree is sampled while it runs and the worst
   sample is recorded as `run.exec.*` on the repeat.
+- **CPU bandwidth.** The engine reads the command's cgroup either side of every case, whether or not pinning was
+  requested, and records the delta as `run.clean.throttled`, `run.clean.throttled_pct`, `run.clean.throttle_periods`,
+  `run.exec.cpu_quota_cores` and `run.exec.cpu_oversubscribed` on the repeat (also under `bandwidth` in
+  `status.json`). The effective quota is the minimum over the cgroup chain, since a parent slice may hold a limit its
+  leaf does not. `run.exec.cpu_oversubscribed` is the mismatch that skews wall-clock numbers most: a mask wider than
+  the quota lets a stack size its thread pools from CPUs it may touch but cannot be paid for, and the kernel then
+  freezes it periodically. A quota below the Environment's `host.resources.cpu`, an oversubscribed mask, or an
+  observed throttle each print a warning and add a `result_notes` entry; none of them stops the run, so the number
+  still lands, flagged. A host with no readable cgroup records `unknown`, never `false`. A purpose whose
+  ValidityPolicy sets `requires.throttle: none` caps a throttled result at `suspect` with reason `cpu_throttled`;
+  `unknown` never caps, so adding the observation reclassifies no stored history.
+- **Profiling.** `BENCH_GC_FREEZE` is `1` whenever the profile level is not `off`, asking the runner to freeze and
+  disable GC for the measured window and collect immediately after it: profiler bookkeeping makes GC pauses dominate
+  a profiled run, which the unprofiled one never sees. A cooperating runner reports what remains as
+  `core.profile_overhead` and `core.gc.pause_total` through the sidecar. The level itself is recorded as
+  `run.profile_level` on every repeat, and although it is a run property and not identity, two different levels are
+  never reused for one another, never anchored against one another, and never combined by an Analysis unless it
+  relaxes `run.profile_level`.
 - **Secrets.** Every `argv` the engine writes or prints (results directory, `plan --json`, `--dry-run`) is redacted by
   whole name segment and value shape: values of `--token`, `--password`, `--pw`, `--auth`, `--bearer`, `--cookie`,
   `--dsn`, `--key`/`--access-key`/`--api-key`, `-p x`/`-p=x`/`-px`, `--user a:b`/`-u a:b`; bare `NAME value` pairs and
@@ -906,8 +927,9 @@ user guide (policies, per-device lists, `{pin_wrapper}`, reading the effect tabl
 matrix script `scripts/bench-pinning-matrix` and the developer notes.
 
 `relax:` on an Analysis lets `compare` combine cells that differ in the attributes it names (`subject.id`, `env.id`,
-`env.node`, `env.label.<k>`, a trailing `*` allowed, a bare `*` relaxes nothing), for a comparison whose point is that
-difference, such as card count. Everything not named stays strict, but relaxing `env.id` also stops comparing the rest of
+`env.node`, `env.label.<k>`, `run.profile_level`, a trailing `*` allowed, a bare `*` relaxes nothing), for a comparison
+whose point is that difference, such as card count or the profiler's own cost. Repeats of one Result that disagree on
+the profile level are a broken measurement, not a dimension, and stay incomparable however they are relaxed. Everything not named stays strict, but relaxing `env.id` also stops comparing the rest of
 the environment fingerprint (kernel, driver). `derive` pairs stay strict. `examples/trace-demo` scales a decode Benchmark
 over 1, 2 and 4 cards (`decode-scaling`) and keeps a per-card controlled-set query (`rank-spread`, evaluated on stored rows
 where `run.rank` is a property of each per-rank row; validate with `--pack examples/packs/trace-example`).

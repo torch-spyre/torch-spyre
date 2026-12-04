@@ -269,6 +269,73 @@ class TestSpyre(TestCase):
         self.assertTrue(torch.equal(d.cpu(), expected))
 
     @parametrize(
+        "view",
+        [
+            subtest(lambda v: v[2:10], name="slice"),
+            subtest(lambda v: v[::2], name="strided_slice"),
+            subtest(lambda v: v[3], name="select"),
+            subtest(lambda v: v.t(), name="t"),
+            subtest(lambda v: v.transpose(0, 1), name="transpose"),
+            subtest(lambda v: v.view(-1), name="view"),
+            subtest(lambda v: v.unsqueeze(0), name="unsqueeze"),
+            subtest(lambda v: v.expand(2, 64, 128), name="expand"),
+            subtest(lambda v: v.as_strided((8, 8), (128, 1)), name="as_strided"),
+        ],
+    )
+    def test_view_of_dtype_view_rejected(self, view):
+        # A view of a dtype view has no layout to start from (#6751). It used
+        # to segfault (slices, expand) or raise std::bad_array_new_length.
+        expected = (torch.arange(64 * 64) % 1024).reshape(64, 64).to(torch.float16)
+        d = expected.to("spyre")
+        with self.assertRaisesRegex(
+            RuntimeError, "a view of a Spyre tensor without a device layout"
+        ):
+            view(d.view(torch.uint8))
+        self.assertTrue(torch.equal(d.cpu(), expected))
+
+    @parametrize(
+        "size", [subtest((32, 128), name="shrink"), subtest((128, 128), name="grow")]
+    )
+    def test_resize_of_dtype_view_rejected(self, size):
+        expected = (torch.arange(64 * 64) % 1024).reshape(64, 64).to(torch.float16)
+        d = expected.to("spyre")
+        with self.assertRaisesRegex(
+            RuntimeError, "resize_ of a Spyre tensor without a device layout"
+        ):
+            d.view(torch.uint8).resize_(*size)
+        self.assertTrue(torch.equal(d.cpu(), expected))
+
+    @parametrize(
+        "target",
+        [subtest("tensor", name="tensor"), subtest("parameter", name="parameter")],
+    )
+    def test_data_assignment_of_dtype_view_rejected(self, target):
+        # t.data = v copies v's layout in SpyreTensorImpl::shallow_copy_from;
+        # a dtype view has none (a Parameter target segfaulted).
+        expected = (torch.arange(64 * 64) % 1024).reshape(64, 64).to(torch.float16)
+        d = expected.to("spyre")
+        t = torch.zeros(64, 128, dtype=torch.uint8).to("spyre")
+        if target == "parameter":
+            t = torch.nn.Parameter(t, requires_grad=False)
+        with self.assertRaisesRegex(
+            RuntimeError, "a .data assignment of a Spyre tensor without a device layout"
+        ):
+            t.data = d.view(torch.uint8)
+        self.assertTrue(torch.equal(d.cpu(), expected))
+        self.assertTrue((t.cpu() == 0).all())
+
+    def test_layout_query_of_dtype_view_rejected(self):
+        from torch_spyre._C import get_spyre_tensor_layout
+
+        d = torch.zeros(64, 64, dtype=torch.float16).to("spyre")
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "get_spyre_tensor_layout of a Spyre tensor without a device layout",
+        ):
+            get_spyre_tensor_layout(d.view(torch.uint8))
+        get_spyre_tensor_layout(d)  # the original tensor still has one
+
+    @parametrize(
         "dtype",
         [
             subtest(torch.float16, name="fp16"),
@@ -1619,6 +1686,101 @@ class TestSpyre(TestCase):
                 dtype=torch.float16,
             ),
         )
+
+    @parametrize(
+        "dev_rows, host_rows",
+        [
+            # A whole device tensor: the !dev_sliced branch of generate_dci.
+            subtest((slice(None), slice(None)), name="whole_device"),
+            # A sliced device source: the dev_sliced branch of the same path.
+            subtest((slice(1, 3), slice(1, 3)), name="sliced_device"),
+        ],
+    )
+    def test_d2h_copy_into_gapped_host_view(self, dev_rows, host_rows):
+        """D2H into a host view whose row stride is not a multiple of the
+        view's width must write each row at its own host offset: the D2H
+        mirror of the H2D gapped-view tests. A DMA that describes the
+        destination with the device allocation's packed strides writes rows
+        back-to-back and spills device data into the gap columns."""
+        # Row stride 192 is not a multiple of width 128; both are
+        # stick-aligned. Integers below 251 differ between rows and are
+        # exact in fp16.
+        ref = (torch.arange(4 * 128) % 251).to(torch.float16).reshape(4, 128)
+        dev = ref.to("spyre")[dev_rows]
+
+        host_base = torch.zeros(4, 192, dtype=torch.float16)
+        host_base[host_rows, :128].copy_(dev)
+
+        expected = torch.zeros(4, 192, dtype=torch.float16)
+        expected[host_rows, :128] = ref[dev_rows]
+        torch.testing.assert_close(host_base, expected, rtol=0, atol=0)
+        # Gap invariant, checked separately so a failure names the packed-
+        # stride spill: the gap columns must stay zero.
+        gap_nonzero = int(host_base[:, 128:].ne(0).sum())
+        self.assertEqual(gap_nonzero, 0, "device data spilled into the gap columns")
+
+    @parametrize(
+        "alloc_shape, host_kind",
+        [
+            # A whole-allocation transposed device source (dev = alloc.t()
+            # covers its whole allocation, so dev_sliced is false) copied
+            # into a host view whose strides differ from the device view's.
+            #
+            # alloc [128, 4]: the allocation's width (4) is below one stick
+            # (64 fp16 elements), so the device layout pads the stick
+            # dimension; dev = alloc.t() is [4, 128] with strides [1, 4].
+            subtest(((128, 4), "contiguous"), name="padded_stick_contiguous_host"),
+            # A transposed device source copied into a gapped host
+            # destination, host_base[:, :128] of a [4, 192] base.
+            subtest(((128, 4), "gapped"), name="padded_stick_gapped_host"),
+            # A column-major host destination: host_base[:, :4].t() of a
+            # [128, 128] base, strides [1, 128].
+            subtest(((128, 4), "transposed"), name="padded_stick_transposed_host"),
+            # alloc [4, 128]: stick-multiple width; dev = alloc.t() is
+            # [128, 4] with strides [1, 128].
+            subtest(((4, 128), "contiguous"), name="stick_multiple_contiguous_host"),
+        ],
+    )
+    def test_d2h_copy_of_transposed_source_into_host_view(self, alloc_shape, host_kind):
+        """D2H of a whole-allocation transposed device view into a host view
+        whose strides differ from the device view's. The DMA must address
+        the host view with its own strides: describing the destination as
+        the dense device allocation writes the allocation's order into the
+        host view's geometry. Integers
+        below 251 differ between rows and are exact in fp16."""
+        alloc_rows, alloc_cols = alloc_shape
+        ref = (torch.arange(alloc_rows * alloc_cols) % 251).to(torch.float16)
+        ref = ref.reshape(alloc_rows, alloc_cols)
+        dev = ref.to("spyre").t()
+        dev_rows, dev_cols = dev.shape
+
+        if host_kind == "gapped":
+            # Row stride dev_cols + 64 is not a multiple of the width.
+            host_base = torch.zeros(dev_rows, dev_cols + 64, dtype=torch.float16)
+            host_view = host_base[:, :dev_cols]
+            gap = host_base[:, dev_cols:]
+        elif host_kind == "transposed":
+            # Column-major destination: host_base[:, :dev_rows].t().
+            host_base = torch.zeros(dev_cols, dev_cols, dtype=torch.float16)
+            host_view = host_base[:, :dev_rows].t()
+            gap = host_base[:, dev_rows:]
+        else:  # contiguous: the whole base is the destination.
+            host_base = torch.zeros(dev_rows, dev_cols, dtype=torch.float16)
+            host_view = host_base
+            gap = None
+        host_view.copy_(dev)
+
+        expected = torch.zeros_like(host_base)
+        if host_kind == "transposed":
+            expected[:, :dev_rows].t().copy_(ref.t())
+        else:
+            expected[:, :dev_cols].copy_(ref.t())
+        torch.testing.assert_close(host_base, expected, rtol=0, atol=0)
+        if gap is not None:
+            # Gap invariant, checked separately so a failure names the
+            # packed-stride spill: the gap columns must stay zero.
+            gap_nonzero = int(gap.ne(0).sum())
+            self.assertEqual(gap_nonzero, 0, "device data spilled into the gap columns")
 
     def test_scalar_tensor(self):
         """Test to ensure we have scalar tensor on Spyre"""
