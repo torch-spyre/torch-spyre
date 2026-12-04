@@ -1501,27 +1501,64 @@ def test_resize_of_sharded_tensor_reallocates_sharded():
 @expects_raise
 @pytest.mark.parametrize(
     "mode",
-    ["non_dividing_shard_dim", "shard_dim_out_of_range"],
+    [
+        "non_dividing_shard_dim",
+        "shard_dim_out_of_range",
+        "box_view",
+    ],
 )
 def test_resize_of_sharded_tensor_fails_closed(mode):
     """A new shape that does not divide into non-empty shards along the
     shard dim, or that drops the rank below the shard dim, keeps failing
-    closed; the tensor is left unchanged."""
+    closed; the tensor is left unchanged. So does resize_ of a VIEW of
+    sharded storage: a box view (x[8:16]) carries a storage offset, and
+    the reallocation addresses fresh storage as the base (offset 0) --
+    the view would read and write at its old offset into storage that no
+    longer contains it. The whole-base gate also covers empty views
+    (x[5:5]) once #6706 lands; they are not constructible on this
+    branch."""
     n = num_shards()
     if mode == "non_dividing_shard_dim":
         a = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
-        shape = (4 * n + 3, 64)
-        match = "shards along dim"
-    else:
+        shape, match = (4 * n + 3, 64), "shards along dim"
+    elif mode == "shard_dim_out_of_range":
         a = _sharded(torch.randn(4, 8 * n, 64, dtype=torch.float16), 1, n)
-        shape = (64,)
-        match = "out of range"
+        shape, match = (64,), "out of range"
+    else:
+        base = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
+        a = base[8:16]
+        shape, match = (16, 64), "whole base"
     before = a.cpu()
 
     with pytest.raises(RuntimeError, match=match):
         a.resize_(*shape)
     assert torch.spyre.is_sharded(a)
     assert torch.equal(a.cpu(), before)
+
+
+@requires_emulation
+def test_set_of_plain_spyre_tensor_takes_the_source_layout():
+    """set_(source) of a plain (unified) Spyre tensor takes the source's
+    device layout and DMA metadata, not the result's old ones: the
+    storage rebinding moves bytes, and a stale layout would read them
+    through the wrong shape's layout (PR #6866 review). Two plain tensors
+    whose layouts differ: a max-reserved tensor (layout sized for the
+    reservation's max) and a concrete-shape tensor."""
+    cpu = (torch.arange(8 * 64) % 97).reshape(8, 64).to(torch.float16)
+    reserved = torch.zeros(8, 64, dtype=torch.float16).to(
+        "spyre", dynamic={0: {"min": 8, "max": 64}}
+    )
+    plain = cpu.to("spyre")
+
+    reserved.set_(plain)
+    assert not torch.spyre.is_sharded(reserved)
+    assert torch.equal(reserved.cpu(), plain.cpu())
+
+    # And the reverse direction: the concrete tensor takes the reserved
+    # layout (and the reservation contract) from the source.
+    plain2 = torch.zeros(8, 64, dtype=torch.float16).to("spyre")
+    plain2.set_(reserved)
+    assert torch.equal(plain2.cpu(), plain.cpu())
 
 
 @requires_emulation
