@@ -43,6 +43,7 @@ from torch._inductor.ir import NoneLayout
 from torch._inductor.utils import run_and_get_code, InputType
 
 from torch_spyre._inductor import config, spyre_hint
+from torch_spyre._inductor.loop_queries import LoopProgram
 import torch_spyre._inductor.core_mapping as core_mapping_module
 import torch_spyre._inductor.scratchpad.lx_relayout as lx_relayout_module
 import torch_spyre._inductor.scheduler as scheduler_module
@@ -888,7 +889,11 @@ def test_plan_reuse_keeps_materialization_guard_and_retry_recollects():
         ),
         pytest.raises(RuntimeError, match="unmaterialized graph"),
     ):
-        allocator._prepare_buffers(graph, lx_relayout_plans=[])
+        allocator._prepare_buffers(
+            graph,
+            program=LoopProgram(graph.operations, input_names=()),
+            lx_relayout_plans=[],
+        )
     with (
         mock_patch.object(
             allocator, "plan_allocation", side_effect=allocator_module.SolveError
@@ -930,6 +935,7 @@ def test_fixed_plan_handoff_keeps_feature_gates(mode):
     )
     allocator = ScratchpadAllocator(solver, 256)
     graph = _allocation_graph()
+    program = LoopProgram(graph.operations, input_names=())
     with (
         config.patch(
             {"lx_planner_relayout": mode != "off", "ktir_emitter": mode == "ktir"}
@@ -938,7 +944,9 @@ def test_fixed_plan_handoff_keeps_feature_gates(mode):
         mock_patch.object(allocator, "_generate_buffers", return_value=[]) as generate,
         mock_patch.object(allocator, "_append_lx_relayout_destinations"),
     ):
-        allocator._prepare_buffers(graph, lx_relayout_plans=[_relayout_plan()])
+        allocator._prepare_buffers(
+            graph, program=program, lx_relayout_plans=[_relayout_plan()]
+        )
     collect.assert_not_called()
     assert generate.call_args.kwargs == (
         {} if mode == "unsupported_solver" else {"lx_relayout_plans": []}
@@ -948,6 +956,7 @@ def test_fixed_plan_handoff_keeps_feature_gates(mode):
 def test_joint_allocation_does_not_consume_fixed_plan_handoff():
     allocator = allocator_module.CoOptimizingAllocator(GreedyLayoutSolver, 256)
     graph = _allocation_graph()
+    program = LoopProgram(graph.operations, input_names=())
     division_map = allocator_module._DivisionMap({}, set())
     with (
         mock_patch.object(
@@ -959,9 +968,11 @@ def test_joint_allocation_does_not_consume_fixed_plan_handoff():
         ) as build,
         mock_patch.object(allocator_module, "collect_lx_relayout_plans") as collect,
     ):
-        allocator._prepare_buffers(graph, lx_relayout_plans=[_relayout_plan()])
+        allocator._prepare_buffers(
+            graph, program=program, lx_relayout_plans=[_relayout_plan()]
+        )
     collect.assert_not_called()
-    build.assert_called_once_with(graph, {}, division_map)
+    build.assert_called_once_with(graph, {}, division_map, program=program)
 
 
 @pytest.mark.parametrize(
@@ -2592,7 +2603,9 @@ def test_lx_relayout_allocation_is_atomic_in_one_greedy_solve(caplog):
 
     solver = allocator._build_solver(buffers)
     with caplog.at_level(logging.DEBUG, logger="spyre.inductor.scratchpad.allocator"):
-        allocation = allocator._solve(solver, graph)
+        allocation = allocator._solve(
+            solver, graph, program=LoopProgram(graph.operations, input_names=())
+        )
         allocator._finalize_lx_relayout_allocation(allocation, graph)
 
     by_name = {buffer.name: buffer for buffer in allocation}
@@ -2641,7 +2654,11 @@ def test_relayout_footprint_uses_device_storage_not_host_strides(host_strides):
 
 def _assert_live_buffers_do_not_share_addresses(graph, buffers, limit):
     allocator = ScratchpadAllocator(GreedyLayoutSolver, limit)
-    allocation = allocator._solve(allocator._build_solver(buffers), graph)
+    allocation = allocator._solve(
+        allocator._build_solver(buffers),
+        graph,
+        program=LoopProgram(graph.operations, input_names=()),
+    )
     assert all(buffer.address is not None for buffer in allocation)
     for index, left in enumerate(allocation):
         for right in allocation[index + 1 :]:
