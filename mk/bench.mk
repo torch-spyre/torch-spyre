@@ -68,8 +68,9 @@ _bench_plan_cmd = $(BENCH) plan --catalog '$(BENCH_DIR)' $(_bench_central) --out
 bench-validate: ## Validate benchmarks/ (BENCH_BASE=<ref> or BENCH_BASE_DIR=<dir holding benchmarks/ at the merge base> adds the identity diff); skipped with a notice when the engine lacks it unless BENCH_REQUIRED is set.
 	@$(call _bench_if,validate,$(BENCH) validate '$(BENCH_DIR)' $(_bench_central)$(if $(BENCH_BASE), --base-ref '$(BENCH_BASE)')$(if $(BENCH_BASE_DIR), --base-dir '$(BENCH_BASE_DIR)'))
 
-bench-list: ## List cases and Selections of benchmarks/. Hardware-free.
-	@$(call _bench_if,list,$(BENCH) list --catalog '$(BENCH_DIR)' $(_bench_central))
+# `ids` is the verb that lists the cases with their stored ids; the engine has no `list`.
+bench-list: ## List the cases of benchmarks/ with their stored ids. Hardware-free.
+	@$(call _bench_if,ids,$(BENCH) ids --catalog '$(BENCH_DIR)' $(_bench_central))
 
 bench-explain: ## Show one case with its ids and resolved request: make bench-explain CASE=<name>.
 	@test -n "$(CASE)" || { echo "usage: make bench-explain CASE=<case name>" >&2; exit 2; }
