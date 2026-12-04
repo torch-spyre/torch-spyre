@@ -753,6 +753,8 @@ auto get_device_stride_infos(
 namespace {
 constexpr const char* kCopyAdvice =
     "Copy the original tensor, and take the dtype view on the CPU instead.";
+constexpr const char* kSetAdvice =
+    "set_ a Spyre tensor of the geometry you need instead.";
 }  // namespace
 
 /*
@@ -2153,7 +2155,7 @@ at::Tensor& spyre_set_storage(at::Tensor& result, at::Storage storage,
       auto& out = at::cpu::set_(result, storage, storage_offset, size, stride);
       // The tensor's device layout describes one shard; a plain (unified)
       // tensor set onto sharded storage takes it over now.
-      auto* impl = static_cast<SpyreTensorImpl*>(out.unsafeGetTensorImpl());
+      auto* impl = spyre_impl_or_reject(out, "set_", kSetAdvice);
       std::vector<int64_t> shard_size = info.global_shape;
       shard_size[info.shard_dim] /= info.num_shards;
       impl->spyre_layout = SpyreTensorLayout(shard_size, info.dtype);
@@ -2672,17 +2674,36 @@ const at::Tensor& spyre_resize_(
   // bytes, global shape) would keep describing the old shape. Instead
   // reallocate as sharded storage with the same placement (shard dim and
   // count) and a recomputed shard-local layout, when the new shape still
-  // divides into non-empty shards (#5825). Contents are undefined, as
-  // resize_ allows; the tensor never silently becomes unified storage.
+  // divides into non-empty shards (#5825). Two deliberate deviations from
+  // PyTorch's resize_ contract: contents are UNDEFINED (PyTorch preserves
+  // existing elements in flat order and keeps the storage when shrinking;
+  // per-shard allocations cannot honor either), and only THIS tensor moves
+  // to the new storage (PyTorch grows the shared StorageImpl in place, so
+  // aliases see the change; here, aliases keep the old storage and stay
+  // valid on it). The tensor never silently becomes unified storage.
   // Shape admissibility beyond divisibility (whole sticks, one device dim
   // divided) is the compiler's check and fails closed at compile, before
   // any launch.
   if (spyre_is_sharded(self)) {
-    auto* self_impl = static_cast<SpyreTensorImpl*>(self.unsafeGetTensorImpl());
+    auto* self_impl = spyre_impl_or_reject(self, "resize_", kSetAdvice);
     TORCH_CHECK(self_impl->reserved_dims.empty(),
                 "resize_ on a sharded Spyre tensor with a max reservation is "
                 "not supported");
     const ShardedStorageInfo& info = *sharding_of(self)->sharding;
+    // Only the whole base may be resized: a view of sharded storage (a box
+    // view x[8:16], or an empty view x[5:5]) carries a storage offset, and
+    // the reallocation below swaps in fresh storage whose addressing
+    // assumes base offset 0 -- the view would read and write at the old
+    // offset into storage that no longer contains it (PR #6866 review).
+    // The base is exactly offset 0 with the recorded global shape; an
+    // identity view (detach) shares both and stays admissible.
+    TORCH_CHECK(
+        self.storage_offset() == 0 &&
+            self.sizes().equals(c10::IntArrayRef(info.global_shape)),
+        "resize_ of a sharded Spyre tensor is supported on the whole base "
+        "tensor only; this is a view at storage offset ",
+        self.storage_offset(), " of ", info.global_shape,
+        " (resize the base tensor instead)");
     const int64_t rank = static_cast<int64_t>(size_int.size());
     TORCH_CHECK(rank > 0 && info.shard_dim < rank,
                 "resize_ of a sharded Spyre tensor to shape ", size_int,
@@ -2999,8 +3020,28 @@ at::Tensor& spyre_set_source_tensor(at::Tensor& result,
                                     const at::Tensor& source) {
   // set_(source_tensor) is set_ of the source's storage with its metadata;
   // the geometry rules in spyre_set_storage apply unchanged.
-  return spyre_set_storage(result, source.storage(), source.storage_offset(),
-                           source.sizes(), source.strides());
+  auto& out =
+      spyre_set_storage(result, source.storage(), source.storage_offset(),
+                        source.sizes(), source.strides());
+  // The storage rebinding above moves bytes, not device layout: a plain
+  // (unified) Spyre source leaves the result's spyre_layout and DMA
+  // metadata describing the RESULT's old shape, so the source's bytes
+  // would be read through the wrong layout whenever the two differ
+  // (PR #6866 review). A sharded source already rebuilt them in
+  // spyre_set_storage's sharded branch; take them from the source here.
+  // (A non-Spyre source never reaches this point: core PyTorch rejects
+  // set_ across devices -- "the devices must match" -- before the
+  // PrivateUse1 kernel runs.)
+  auto* src_impl = spyre_impl_or_reject(source, "set_", kSetAdvice);
+  auto* out_impl = spyre_impl_or_reject(out, "set_", kSetAdvice);
+  out_impl->spyre_layout = src_impl->spyre_layout;
+  out_impl->dma_sizes = src_impl->dma_sizes;
+  out_impl->dma_strides = src_impl->dma_strides;
+  // The reservation contract travels with the storage it sized: without
+  // it, a later resize_ of the result would rebuild the layout from the
+  // concrete shape and diverge from the layout the buffer was written in.
+  out_impl->reserved_dims = src_impl->reserved_dims;
+  return out;
 }
 
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {

@@ -43,11 +43,17 @@ struct ShardViewCtx;
 // - resize_ to the same shape is a no-op. Any other shape reallocates as
 //   sharded storage with the same shard_dim and num_shards and a
 //   recomputed shard-local layout, provided the new shape still divides
-//   into non-empty shards along shard_dim; contents are undefined, as
-//   resize_ allows. A sharded tensor never silently becomes unified
-//   storage. Shape admissibility beyond divisibility (whole sticks, one
-//   divided device dim) is the compiler's check, which fails closed at
-//   compile time.
+//   into non-empty shards along shard_dim and the tensor is the whole
+//   base (offset 0, the recorded global shape -- not a view). Two
+//   deliberate deviations from PyTorch's resize_ contract: contents are
+//   UNDEFINED (PyTorch preserves existing elements in flat order and
+//   keeps the storage when shrinking; per-shard allocations cannot honor
+//   either), and only the resized tensor moves to the new storage
+//   (aliases of it keep the old storage and stay valid on it, where
+//   PyTorch's in-place storage growth would carry them along). A sharded
+//   tensor never silently becomes unified storage. Shape admissibility
+//   beyond divisibility (whole sticks, one divided device dim) is the
+//   compiler's check, which fails closed at compile time.
 // - set_ of sharded storage is allowed only onto the storage's exact
 //   recorded geometry: offset 0, sizes == global_shape, contiguous
 //   strides, and the recorded dtype. Anything else fails closed, as does
