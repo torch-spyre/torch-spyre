@@ -1631,14 +1631,7 @@ def collect_lx_relayout_plans(
             source_view is None
             or not representable
             or source_view.num_cores != source_num_cores
-            or (
-                partial
-                and (
-                    reduction is None
-                    or source_num_cores != config.sencores
-                    or not config.core_id_k_fast_emission
-                )
-            )
+            or (partial and (reduction is None or source_num_cores != config.sencores))
         ):
             continue
 
@@ -2020,9 +2013,9 @@ def anchor_lx_relayout_ownership(graph: GraphLowering) -> list[LXRelayoutPlan] |
         )
         if len(split_dims) <= 1:
             continue
-        if _is_matmul_op(producer) and config.core_id_k_fast_emission:
+        if _is_matmul_op(producer):
             logger.debug(
-                "keep %s owner order: matmul K-fast emission is active",
+                "keep %s owner order: matmuls use the K-fast order",
                 source_name,
             )
             continue
