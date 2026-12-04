@@ -71,6 +71,7 @@ _EXPECTED_OP_SPEC_SCHEMA = {
     "tiled_symbol_trip_counts": "dict[Symbol, int]",
     "node_output_ranges": "tuple[Expr, ...] | None",
     "completed_producer_cores": "tuple[int, ...]",
+    "completed_reduction_positions": "tuple[int, ...]",
     "debug_handle": "DebugHandle | None",
 }
 _EXPECTED_TENSOR_ARG_SCHEMA = {
@@ -291,6 +292,10 @@ def _canonical_spec(spec: object) -> object:
         if spec.completed_producer_cores:
             result["completed_producer_cores"] = _canonical_value(
                 spec.completed_producer_cores
+            )
+        if spec.completed_reduction_positions:
+            result["completed_reduction_positions"] = _canonical_value(
+                spec.completed_reduction_positions
             )
         return result
     if isinstance(spec, LoopSpec):

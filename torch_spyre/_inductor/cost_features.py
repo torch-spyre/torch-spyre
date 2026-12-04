@@ -1105,7 +1105,7 @@ def governing_run_split(source_view, destination_view, device_dims) -> tuple:
     equal run the higher split measured ~3.6x slower). Direction-symmetric, as
     the fitted law requires (8.721 vs 8.701 us with the pair reversed). Shared
     by the extractor here and the solver's candidate enumeration
-    (``lx_relayout.solver_relayout_pair_cost``) so the two paths cannot drift.
+    (``lx_relayout.solver_relayout_pair_price``) so the two paths cannot drift.
     """
     src = _per_core_run(source_view, device_dims)
     dst = _per_core_run(destination_view, device_dims)
