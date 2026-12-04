@@ -350,14 +350,16 @@ implements:
 * `copy_sharded` — host↔device copy, one shard at a time through
   `spyre_shard_view`, a single-chunk view of one shard's allocation that
   keeps the parent storage alive. Copies are blocking by contract. A
-  whole-tensor copy enqueues every shard's DMA before one synchronize:
-  host-to-device, the strided gather of each shard runs on the calling
-  thread into a flex-owned buffer, so shard *i+1*'s repack overlaps shard
-  *i*'s in-flight DMA; device-to-host, the shards land in one staging
-  allocation and are written into the host tensor in one pass after the
-  synchronize (a strided host slice cannot be a DMA destination, and a
-  contiguous one at a storage offset would be clobbered by the
-  conversion's zero-fill of the bytes before its offset). A box
+  whole-tensor copy avoids the per-shard round trip:
+  host-to-device, every shard's DMA is enqueued before one synchronize,
+  and the strided gather of each shard runs on the calling thread into a
+  flex-owned buffer, so shard *i+1*'s repack overlaps shard *i*'s
+  in-flight DMA; device-to-host, the shards land in two shard-sized
+  staging tensors and each is written into the host tensor while the next
+  shard's DMA is in flight (a strided host slice cannot be a DMA
+  destination, and a contiguous one at a storage offset would be
+  clobbered by the conversion's zero-fill of the bytes before its
+  offset). A box
   view (below) is copied to the CPU from only the shards it overlaps: each
   is copied whole into a CPU buffer and the part inside the box is taken
   from there (copying only the box's part of each shard is a planned
