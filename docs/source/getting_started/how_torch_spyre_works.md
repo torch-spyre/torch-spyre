@@ -616,8 +616,9 @@ single SuperDSC that references an existing Deeptools OpFunc.
 
 **Custom ops** are Spyre-specific ops that we register through `torch.library.custom_op`. The
 user-facing ops are `spyre::rms_norm`, `spyre::layer_norm`, `spyre::gelu`, `spyre::silu`,
-`spyre::softplus`, `spyre::clamp`, `spyre::topkvalue`, `spyre::topkindex`, `spyre::logical_not`,
-and `spyre::constant`. FP8 quantization adds `spyre::qfp8ch` and `spyre::qfp8wt`, which convert a
+`spyre::softplus`, `spyre::clamp`, `spyre::topkvalue`, `spyre::topkindex`,
+`spyre::count_non_zero_round_up`, `spyre::count_non_zero_div_ceil`, `spyre::logical_not`, and
+`spyre::constant`. FP8 quantization adds `spyre::qfp8ch` and `spyre::qfp8wt`, which convert a
 tensor to the FP8 E4M3 format for a scaled matmul. There are also a few infrastructure ops
 (`restickify`, `overwrite`, and `copy_from_d2d`). Each custom op has a `@register_fake` for
 shape and dtype inference during tracing, along with a lowering rule that emits SuperDSCs. We
