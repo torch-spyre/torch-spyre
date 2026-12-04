@@ -727,3 +727,46 @@ def test_a_member_whose_loop_depth_is_not_its_placement_raises():
     p = LoopProgram([_Op("pre"), _node("n0", [_Op("k"), w], trip=2)], input_names=())
     with pytest.raises(RuntimeError, match=r"w: 2 loop level\(s\).* 1 loop"):
         p.live_interval("OUT")
+
+
+def test_check_current_passes_on_an_unchanged_graph():
+    tree = [_Op("a"), _node("n0", [_Op("b")]), _Op("c")]
+    graph = SimpleNamespace(operations=tree)
+    p = LoopProgram(graph)
+    p.check_current(graph, where="site")
+    p.check_current(tree, where="site")
+    p.check_current(OpsView(tree), where="site")
+
+
+@pytest.mark.parametrize("edit", ["insert", "swap", "body_insert", "remove"])
+def test_check_current_raises_after_the_graph_changed(edit):
+    a, b, c = _Op("a"), _Op("b"), _Op("c")
+    node = _node("n0", [b])
+    tree = [a, node, c]
+    graph = SimpleNamespace(operations=tree)
+    p = LoopProgram(graph)
+    if edit == "insert":
+        tree.insert(1, _Op("x"))
+    elif edit == "swap":
+        tree[0], tree[2] = tree[2], tree[0]
+    elif edit == "body_insert":
+        node.body.append(_Op("y"))
+    else:
+        tree.remove(c)
+    with pytest.raises(RuntimeError, match=r"my_site.*stale"):
+        p.check_current(graph, where="my_site")
+
+
+def test_check_current_does_not_walk_when_checks_are_off(monkeypatch):
+    from torch_spyre._inductor import loop_queries
+
+    tree = [_Op("a")]
+    p = LoopProgram(tree)
+    tree.append(_Op("b"))
+
+    def boom(_):
+        raise AssertionError("walked")
+
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "0")
+    monkeypatch.setattr(loop_queries, "all_ops", boom)
+    p.check_current(tree, where="site")

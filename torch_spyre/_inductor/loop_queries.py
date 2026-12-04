@@ -40,6 +40,11 @@ pass, and ask it everything; after any edit (a list edit or an ``inner_fn``
 rewrite) build a new one. Building one per query inside a loop over candidates
 turns a linear walk into a quadratic one.
 
+``check_current(graph, where=...)`` fails loudly when a program is used after its
+graph changed: it compares the leaf ops the program was built from with the graph's
+now. It runs only while the loop checks are on (``loop_checker.checking_enabled``)
+and is a no-op, with no walk, otherwise.
+
 Built from the graph, a program knows the graph's inputs. Built from
 ``graph.operations`` or a list, it answers the loop queries, but a buffer query
 raises ``ValueError`` unless ``input_names`` was given: an input written inside a
@@ -64,7 +69,7 @@ from .loop_facts import (
     runs_once_outside_loops,
     strict_loop_vars,
 )
-from .loop_node import LoopNode, OpsView
+from .loop_node import LoopNode, OpsView, all_ops
 from .pass_utils import op_read_writes, trip_count_estimate
 
 
@@ -185,6 +190,26 @@ class LoopProgram:
         self._pending: dict[tuple[int, ...], Loop] = {}
         self._span: dict[int, list[int]] = {}  # id(loop) -> [first, last]
         self._walk(list(source), ())
+        self._built_from: tuple[int, ...] = tuple(id(leaf.op) for leaf in self._leaves)
+
+    def check_current(self, source, *, where: str) -> None:
+        """Raise ``RuntimeError`` if ``source``'s leaf ops are no longer the ops (in
+        order) this program was built from. ``source`` is what ``__init__`` takes.
+        ``where`` names the caller. A no-op unless the loop checks are on."""
+        from .loop_checker import checking_enabled
+
+        if not checking_enabled():
+            return
+        if hasattr(source, "operations"):
+            source = source.operations
+        if isinstance(source, OpsView):
+            source = source.real
+        if tuple(id(op) for op in all_ops(source)) != self._built_from:
+            raise RuntimeError(
+                f"{where}: this LoopProgram is stale: the graph was edited after "
+                "the program was built (ops inserted, removed or reordered); "
+                "build a new LoopProgram after an edit"
+            )
 
     def _record(self, loop: Loop, slot: int) -> None:
         s = self._span.get(id(loop))
