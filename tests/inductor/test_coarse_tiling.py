@@ -8425,7 +8425,6 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         plan = DrainPlan(
             storage_name="buf2",
             update_name="buf2_update",
-            loop_group=(0,),
             anchor_op=_SentinelOp("no_longer_present"),
             loop_origin=_SentinelOp("while_loop_hop"),
         )
@@ -8439,7 +8438,6 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         return DrainPlan(
             storage_name="buf2",
             update_name="buf2_update",
-            loop_group=(0,),
             anchor_op=_SentinelOp("loop_last_member"),
             loop_origin=_SentinelOp("while_loop_hop"),
         )
