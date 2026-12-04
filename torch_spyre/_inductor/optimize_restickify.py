@@ -42,12 +42,20 @@ from .pass_utils import (
     compute_size1_restickify_target,
     device_coordinates,
     host_coordinates,
-    is_sparse_stl,
 )
 
 INF = math.inf
 
 logger = get_inductor_logger("optimize_restickify")
+
+
+def _weighted_device_bytes(stl: "SpyreTensorLayout") -> float:
+    """Device size of ``stl`` in bytes, weighted by its device dtype
+    (RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT)."""
+    return float(
+        get_device_size_in_bytes(stl)
+        * RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT[stl.device_dtype]
+    )
 
 
 class EdgeCostMap:
@@ -92,8 +100,8 @@ class EdgeCostMap:
     ) -> None:
         """Populate _cost and _layout for (in_stl, target_stl).
 
-        Cost is 0 if stick-compatible, the input device size in bytes (the target's
-        for a sparse target) weighted by the device dtype
+        Cost is 0 if stick-compatible, the larger of the input and restickify-target
+        device sizes in bytes, each weighted by its device dtype
         (RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT; 32-bit formats cost 2x fp16 per byte)
         if restickifiable, or INF if infeasible.
         _layout stores:
@@ -132,13 +140,9 @@ class EdgeCostMap:
             cost = INF  # infeasible restickify
             self._layout[in_stl][target_stl] = EdgeCostMap.INFEASIBLE
         else:
-            # A sparse target (one element per stick) is far larger than the
-            # input, so price it by its own size. Dense targets keep the
-            # input-size price.
-            cost = float(
-                get_device_size_in_bytes(tgt if is_sparse_stl(tgt) else in_stl)
-                * RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT[in_stl.device_dtype]
-            )
+            # A restickify reads the input and writes the target, so the larger of
+            # the two bounds its cost: a padded target costs more than its input.
+            cost = max(_weighted_device_bytes(in_stl), _weighted_device_bytes(tgt))
             self._layout[in_stl][target_stl] = tgt
         self._cost[in_stl][target_stl] = cost
 

@@ -25,18 +25,16 @@ import torch
 from .constants import ELIDED_COPY_BACK_ATTR
 from .errors import Unsupported
 from .ir import FixedTiledLayout, SpyreEmptyFallback
-from .loop_facts import counted_loop_path, enclosing_loops, is_looped
+from .loop_facts import enclosing_loops, is_looped
 from .read_copy_elision import ReadCopyElisionRecord
-from .loop_node import move_after, move_before, record_member
+from .loop_node import move_after, move_before
 from .optimize_restickify import AnyInNode, EdgeCostMap
 from .logging_utils import get_inductor_logger
 from .pass_utils import (
-    declared_max_or_none,
+    drop_moved_term,
     invalidate_op_read_writes,
-    loop_induction_symbols,
-    loop_var_ranges_from_dim_hints,
     patch_env,
-    undeclared_maximum_message,
+    place_copy_in_consumer_loops,
 )
 from torch._inductor.dependencies import MemoryDep, index_vars_squeeze
 from torch._inductor.ops_handler import WrapperHandler
@@ -70,7 +68,7 @@ logger = get_inductor_logger("insert_restickify")
 #   op.layouts                set by propagate_layouts / stickify; consumed+deleted by finalize_layouts
 #   op.restick_cost_fn        set by propagate_layouts; consumed+deleted by finalize_layouts
 #   (loop facts)              owned by the LoopNodes once built; insert_restickify_on_node_inputs
-#                             records the copy's tiling with loop_node.record_member
+#                             places the copy in the consumer's loops (pass_utils)
 #   op._restickify_plan       set by propagate_layouts; consumed+deleted by insert_post_mutation_restickify
 #   op._tiled_reduction_accum_name  set by coarse_tile; read by finalize_layouts
 #   op._input_layout_overrides      set by insert_post_mutation_restickify; read by codegen
@@ -195,133 +193,8 @@ class InputEdgeSwapHandler(WrapperHandler):
                 f"multiple targets {unique_targets}"
             )
             target = next(iter(unique_targets))
-        moved = self._moved_terms.get(name)
-        if moved is not None:
-            index = sympy.sympify(index) - moved
+        index = drop_moved_term(self._moved_terms, name, index)
         return super().load(target, index)
-
-
-class _AddLoopTermHandler(WrapperHandler):
-    """Add a loop term to every load of ``name`` (the restickify copy's source)."""
-
-    def __init__(self, inner, name: str, term: sympy.Expr):
-        super().__init__(inner)
-        self._name = name
-        self._term = term
-
-    def load(self, name, index):
-        if name == self._name:
-            index = sympy.sympify(index) + self._term
-        return super().load(name, index)
-
-
-def _give_copy_the_loop_term(
-    restick_buff: ComputedBuffer,
-    consumer: ComputedBuffer,
-    source_name: str,
-    term: sympy.Expr,
-) -> None:
-    """Make the restickify copy read ``source_name`` at ``term`` more per trip.
-
-    A loop variable in an index is only understood by ``per_trip_index`` and
-    ``op_out_coords`` when the op declares it in ``dim_hints`` (a ``DimHint`` with
-    ``loop_var_range``); otherwise the kernel's coordinate computation raises
-    "indirect symbol not found". The copy gets the consumer's loop-variable hints.
-    """
-    loop_hints = [
-        hint
-        for hint in getattr(consumer, "dim_hints", None) or []
-        if getattr(hint, "loop_var_range", None) is not None
-    ]
-    if loop_hints:
-        # One hint per loop variable: cost_features pairs a loop variable to each
-        # level by position and pairs nothing when the counts differ.
-        existing = getattr(restick_buff, "dim_hints", None) or []
-        have = {hint.loop_var for hint in existing}
-        restick_buff.dim_hints = [  # type: ignore[attr-defined]
-            *existing,
-            *(hint for hint in loop_hints if hint.loop_var not in have),
-        ]
-    original = restick_buff.data.inner_fn
-
-    def inner(*args, _original=original):
-        with V.set_ops_handler(_AddLoopTermHandler(V.ops, source_name, term)):
-            return _original(*args)
-
-    object.__setattr__(restick_buff.data, "inner_fn", inner)
-    invalidate_op_read_writes(restick_buff)
-
-
-def _shared_loop_depth(source: Operation, consumer: Operation) -> int:
-    """How many outermost counted loops ``source`` and ``consumer`` share.
-
-    The length of the common prefix of their counted-loop paths. An extern kernel
-    runs once, outside its loop, so its path is empty and it shares none.
-    """
-    depth = 0
-    for source_level, consumer_level in zip(
-        counted_loop_path(source), counted_loop_path(consumer), strict=False
-    ):
-        if source_level != consumer_level:
-            break
-        depth += 1
-    return depth
-
-
-def _moved_loop_term(
-    op: ComputedBuffer,
-    restick_arg_info: RestickifyArgInfo,
-    restick_buff: ComputedBuffer,
-    n_levels: int,
-    shared_loop_depth: int,
-) -> sympy.Expr | None:
-    """The loop term the restickify copy takes over from ``op``'s read, or None.
-
-    When the swapped read advances with a loop the copy shares with the consumer,
-    the copy's read gains the term and the consumer's read of the new buffer, which
-    sits at a fixed address, loses it.
-
-    Only when every level of the consumer's loop is shared (``shared_loop_depth ==
-    n_levels``) is every loop term in the read the copy's, so no level-to-variable
-    mapping is needed. When only some levels are shared the term of a shared level
-    cannot be moved without that mapping, which raises ``Unsupported`` rather than
-    leave a fixed-address read advancing. With no shared level the consumer keeps
-    its term.
-    """
-    if not is_looped(op) or not is_looped(restick_buff):
-        return None
-    if not n_levels or shared_loop_depth == 0:
-        return None
-    deps = [d for d in op.get_read_writes().reads if isinstance(d, MemoryDep)]
-    dep_idx = _restickify_dep_index(deps, restick_arg_info)
-    if dep_idx is None:
-        return None
-    index = sympy.sympify(deps[dep_idx].index)
-    symbols = loop_induction_symbols(index, set())
-    if shared_loop_depth != n_levels:
-        hinted = list(loop_var_ranges_from_dim_hints(op))
-        shared = (
-            set(hinted[:shared_loop_depth]) if len(hinted) == n_levels else set(symbols)
-        )
-        if shared & set(symbols):
-            raise Unsupported(
-                f"insert_restickify: the read of {restick_arg_info.arg_name} advances "
-                f"with a loop the restickify copy shares with {op.get_name()} but "
-                "the consumer's loop is deeper, so its loop term cannot be moved"
-            )
-        return None
-    term = sympy.S.Zero
-    for symbol in symbols:
-        term += index.coeff(symbol) * symbol
-    if any(symbol in (index - term).free_symbols for symbol in symbols):
-        # ``coeff`` reads only the linear part: floor(u / 2) or Mod(u, 2) would
-        # leave the variable in the consumer's index while the copy took nothing.
-        raise Unsupported(
-            f"insert_restickify: the loop variable of {restick_arg_info.arg_name} "
-            f"is used non-linearly in {index}, so its advance cannot move to the "
-            "restickify copy"
-        )
-    return term if term != 0 else None
 
 
 def _fixed_tiled(layout: FixedLayout, stl: SpyreTensorLayout) -> FixedTiledLayout:
@@ -504,157 +377,6 @@ def make_per_edge_inner_fn(orig_fn, swaps, name_map, canonical_args, moved_terms
     return inner
 
 
-def _transfer_loop_info(
-    restick_buff: ComputedBuffer,
-    old_name_buf,
-    op: ComputedBuffer,
-    restick_arg_info: RestickifyArgInfo,
-    shared_loop_depth: int,
-) -> None:
-    """Make a newly placed restickify buffer a member of its consumer's loops.
-
-    When the consumer is in a loop, the copy was just placed beside it (so it is in
-    the same nodes) and must be told what it tiles: it tiles what the consumer
-    tiles. That is how it stays contiguous in the loop's node. Which accesses
-    advance is the index's business (``_moved_loop_term`` moves the loop term to the
-    copy when the copy takes over the swapped read's advance).
-
-    No shared loop scope (``old_name_buf`` is not itself a tiled stage): the copy
-    reads a fixed full copy of ``old_name_buf``, made once, and its output is
-    consumed at a fixed address by every trip, so its extent is pinned, and it tiles
-    nothing: the consumer's tiled dims (e.g. a per-tile token dim) would be misread
-    against this copy's own unrelated dim at the same index.
-    work_division_constraints.py reads them to pin a dim's split to 1, so a stale
-    entry would block the split this full, untiled copy needs to fit the per-core
-    span limit (issue #6277).
-
-    TODO(#5863 8.3): that fixed full copy sits inside the loop body and runs on
-    every trip. Placing it before the node (insert_before) would run it once;
-    test_embedding_restickify_table_no_span_overflow is the acceptance case.
-    """
-    consumer_levels = enclosing_loops(op)
-    if not consumer_levels:
-        return
-    has_shared_loop_scope = is_looped(old_name_buf) and shared_loop_depth > 0
-    if has_shared_loop_scope:
-        tiling = [
-            (level.tiled_dims, level.tiled_reduction_dims) for level in consumer_levels
-        ]
-    else:
-        tiling = [((), ()) for _ in consumer_levels]
-    record_member(restick_buff, tiling)
-    if not has_shared_loop_scope:
-        # Only this case needs the pin: a tiled-stage copy advances per trip and
-        # takes its extent from the tile, while this fixed copy takes the whole
-        # operand's, which may be symbolic (a reserved pool).
-        _pin_fixed_copy_extent_to_declared_max(restick_buff)
-
-
-def _pin_fixed_copy_extent_to_declared_max(restick_buff: ComputedBuffer) -> None:
-    """Size a loop-invariant whole-operand restickify at the declared maximum.
-
-    A restickify that makes a FIXED full copy inside a loop (its source is not a
-    tiled stage, so neither its read nor its write advances per trip) copies the
-    whole operand on every trip. When that operand has a symbolic extent, e.g. a
-    gathered page pool reserved with ``.to("spyre", dynamic=...)``, the copy
-    would carry the symbol into the loop body, where every extent must be
-    static: the body is one compiled tile, and the symbol may live only in a
-    loop trip count.
-
-    So the symbolic extent is replaced by its declared maximum. That is valid at
-    every runtime size because the source buffer is reserved at that maximum:
-    the copy reads rows past the logical extent, which exist in the reservation,
-    and its consumer (a gather) only ever indexes rows below the real size. So
-    only a declared dimension is pinned: a ``mark_dynamic(max=...)`` or
-    ``torch._check`` bound reserves nothing, and the copy would read past it.
-
-    Mutated in place because ``restick_buff`` was created by this pass a moment
-    ago and nothing else holds a reference to it yet. Changing ``ranges``
-    changes the iteration space itself, so every cache derived from it is
-    dropped, and the list below is complete, not just sufficient. The derived
-    state lives in three places:
-
-    - the ``@cache_on_self`` methods of the two mutated objects. On the
-      ``Pointwise`` data those are ``get_free_symbol_uses``, ``inner_fn_str``
-      and ``inner_fn_opcount`` (all from ``Loops``); on the ``ComputedBuffer``
-      they are ``get_free_symbol_uses`` and ``get_default_sizes_body``. That is
-      every cached method either class has, all five are cleared, and
-      ``TestPinFixedCopyExtent.test_clears_every_cached_method`` in
-      ``tests/inductor/test_symbolic_gather.py`` derives the set from the IR
-      classes, so a cached method added upstream fails it instead of going
-      stale here;
-    - the memoized read/writes (``invalidate_op_read_writes``);
-    - the layout, which is rebuilt rather than mutated and so carries no cache.
-
-    This is the same list the loop tiling clears after its own ``ranges``
-    rewrite (``loop_tiling_common._divide_ranges``), the other place that
-    rewrites a ``Loops``' ranges in place. A stale entry would surface as a wrong extent in the
-    emitted copy rather than as an error.
-
-    Raises:
-        Unsupported: an extent is symbolic and not a declared dimension.
-    """
-    # Deferred import: coarse_tile and this module avoid importing each other
-    # at load time (see coarse_tile._NameSwapHandler).
-    from .wsr.coarse_tile import (
-        _COMPUTED_BUF_FREE_SYMS_KEY,
-        _COMPUTED_BUF_SIZES_KEY,
-        _LOOPS_FREE_SYMS_KEY,
-        _LOOPS_INNER_FN_OPCOUNT_KEY,
-        _LOOPS_INNER_FN_STR_KEY,
-        _clear_cache,
-    )
-
-    ranges = list(restick_buff.data.ranges)
-    syms = set()
-    for r in ranges:
-        syms |= set(getattr(r, "free_symbols", ()) or ())
-    if not syms:
-        return
-    subs: dict = {}
-    for sym in syms:
-        upper = declared_max_or_none(sym)
-        if upper is None:
-            raise Unsupported(
-                undeclared_maximum_message(
-                    f"restickify {restick_buff.get_name()}, a fixed copy inside a "
-                    f"loop with extent {ranges},",
-                    sym,
-                )
-            )
-        subs[sym] = sympy.Integer(upper)
-
-    def pinned(exprs):
-        return [sympy.sympify(e).xreplace(subs) for e in exprs]
-
-    object.__setattr__(restick_buff.data, "ranges", pinned(ranges))
-    _clear_cache(restick_buff.data, _LOOPS_FREE_SYMS_KEY)
-    _clear_cache(restick_buff.data, _LOOPS_INNER_FN_STR_KEY)
-    _clear_cache(restick_buff.data, _LOOPS_INNER_FN_OPCOUNT_KEY)
-    _clear_cache(restick_buff, _COMPUTED_BUF_SIZES_KEY)
-    _clear_cache(restick_buff, _COMPUTED_BUF_FREE_SYMS_KEY)
-    invalidate_op_read_writes(restick_buff)
-    layout = restick_buff.layout
-    if isinstance(layout, FixedTiledLayout):
-        pinned_layout = FixedTiledLayout(
-            layout.device,
-            layout.dtype,
-            pinned(layout.size),
-            pinned(layout.stride),
-            layout.device_layout,
-            offset=layout.offset,
-        )
-        pinned_layout.allocation = layout.allocation
-        restick_buff.layout = pinned_layout
-    logger.info(
-        "[symbolic-gather] fixed in-loop copy %s sized at the declared maximum: "
-        "%s -> %s",
-        restick_buff.get_name(),
-        ranges,
-        list(restick_buff.data.ranges),
-    )
-
-
 def insert_restickify_on_node_inputs(
     op: ComputedBuffer,
     resticks_needed: list[RestickifyArgInfo],
@@ -691,17 +413,12 @@ def insert_restickify_on_node_inputs(
         # the consumer is a node.
         move_before(operations, op, restick_buff)
 
-        shared_loop_depth = _shared_loop_depth(old_name_buf, op)
-        _transfer_loop_info(
-            restick_buff, old_name_buf, op, restick_arg_info, shared_loop_depth
-        )
-        moved = _moved_loop_term(
-            op,
-            restick_arg_info,
-            restick_buff,
-            len(enclosing_loops(op)),
-            shared_loop_depth,
-        )
+        read = None
+        if enclosing_loops(op):
+            deps = [d for d in op.get_read_writes().reads if isinstance(d, MemoryDep)]
+            dep_idx = _restickify_dep_index(deps, restick_arg_info)
+            read = deps[dep_idx] if dep_idx is not None else None
+        moved = place_copy_in_consumer_loops(restick_buff, old_name, op, read)
         if moved is not None:
             if old_name in moved_terms:
                 # The handler drops a moved term from every load that resolves to
@@ -713,7 +430,6 @@ def insert_restickify_on_node_inputs(
                     "the loop term cannot be assigned to one read"
                 )
             moved_terms[old_name] = moved
-            _give_copy_the_loop_term(restick_buff, op, old_name, moved)
 
         # A saved direct-read form can sit on an identity whose committed
         # layout is incompatible with its consumer.  The deferred restickify

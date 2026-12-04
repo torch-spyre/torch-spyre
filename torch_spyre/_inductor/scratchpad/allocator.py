@@ -51,7 +51,6 @@ from torch_spyre._inductor.pass_utils import (
     _per_core_view_on_buf,
     _is_matmul_op,
     op_short_name,
-    trip_count_estimate,
 )
 from torch_spyre._C import get_device_size_in_bytes
 from torch_spyre._inductor.work_division import (
@@ -156,6 +155,7 @@ from torch_spyre._inductor.loop_facts import (
     is_looped,
 )
 from torch_spyre._inductor.loop_node import LoopCarryRecord
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.read_copy_elision import ReadCopyElisionRecord
 from torch_spyre._inductor.padding import is_restickify_op
 from torch_spyre._inductor.scratchpad.lx_relayout import (
@@ -382,25 +382,13 @@ def _sibling_pinned_divisions(
     )
 
 
-def _coarse_tile_loop_trip_count(op: Any) -> int:
-    """Total trip count of ``op``'s coarse-tiling loop, or 1 when untiled.
-
-    ``LoopMember.loop_count`` is one entry per nesting level, outermost
-    first; the real total is their product. An entry can be a symbolic
-    ``sympy.Expr`` under dynamic shapes
-    (``for_each_tile_lowering.py``'s ``_extract_trip_count``) rather than a
-    concrete ``int``; :func:`trip_count_estimate` resolves it, the same way
-    ``cost_features._loop_features`` does for this field.
-    """
-    if not _is_coarse_tiled(op):
-        return 1
-
-    return max(
-        1,
-        math.prod(
-            trip_count_estimate(level.trip_count) for level in enclosing_loops(op)
-        ),
-    )
+def _stood_in_for(op: Any, graph_op_by_name: Mapping[str, Any]) -> Any:
+    """The graph's op that pricing-view op ``op`` stands in for (a projected direct
+    read from ``project_transport_read_copies`` keeps its consumer's name), or
+    ``None`` when ``op`` is the graph's own. A stand-in runs where that op runs;
+    the program holds only the graph's op."""
+    original = graph_op_by_name.get(op.get_name())
+    return None if original is None or original is op else original
 
 
 @dataclass(frozen=True)
@@ -1221,13 +1209,22 @@ class ScratchpadAllocator:
                 logger.debug("Recollect LX relayout plans after allocator pre-passes")
             lx_relayout_plans = None
         self._run_passes(self.pre_optimization_passes, graph)
+        # The state the solve prices: built once, after the pre-passes, and passed
+        # down as an argument (never kept on ``self``). Nothing edits the graph
+        # between here and the solve (measured over 419 plan_allocation runs for
+        # loop queries A1); a stale program is not detected (an open question
+        # for #6675 A2/A3), though an op it does not hold raises ``KeyError``.
+        program = LoopProgram(graph)
         buffers = self._prepare_buffers(
             graph,
+            program=program,
             lx_relayout_plans=lx_relayout_plans,
             span_overflow_menus=span_overflow_menus,
         )
         solver = self._build_solver(buffers)
-        allocation = self._solve(solver, graph, span_overflow_menus=span_overflow_menus)
+        allocation = self._solve(
+            solver, graph, program=program, span_overflow_menus=span_overflow_menus
+        )
         accepted_lx_relayouts = self._finalize_lx_relayout_allocation(allocation, graph)
         self._post_solve(graph, allocation, accepted_lx_relayouts)
         reasons = self._get_spill_reasons(graph, allocation)
@@ -1246,10 +1243,14 @@ class ScratchpadAllocator:
         self,
         graph: GraphLowering,
         *,
+        program: LoopProgram,
         lx_relayout_plans: list[LXRelayoutPlan] | None = None,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
-        """Buffers to hand the solver. Base: fixed-division LifetimeBoundBuffers."""
+        """Buffers to hand the solver. Base: fixed-division LifetimeBoundBuffers.
+
+        ``program`` is ``graph``'s, built by ``plan_allocation``; the base prices
+        nothing and ignores it."""
         assert self.layout_planning is not None
         if not self.layout_planning.supports_paired_buffers():
             if config.lx_planner_relayout:
@@ -1277,9 +1278,11 @@ class ScratchpadAllocator:
         solver: MemoryPlanSolver,
         graph: GraphLowering,
         *,
+        program: LoopProgram,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
-        """Assign LX addresses. Base: placement-only ``plan_layout``."""
+        """Assign LX addresses. Base: placement-only ``plan_layout``; ``program``
+        (``graph``'s) is unused."""
         return solver.plan_layout(log_lx_usage=True)
 
     def _finalize_lx_relayout_allocation(
@@ -3435,6 +3438,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         self,
         graph: GraphLowering,
         *,
+        program: LoopProgram,
         lx_relayout_plans: list[LXRelayoutPlan] | None = None,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
@@ -3461,7 +3465,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             and divisions[op.name] != [_upstream_core_division(graph, op)]
         }
         while True:
-            buffers = self._build_cd_bound_buffers(graph, in_place, division_map)
+            buffers = self._build_cd_bound_buffers(
+                graph, in_place, division_map, program=program
+            )
             if not pending:
                 return buffers
             pricing = {
@@ -3471,8 +3477,14 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 name
                 for name, op in pending.items()
                 if pricing.get(name) is op
+                # The priced op is the projection's stand-in for ``op``, which is
+                # the one the program holds.
                 or not self._direct_read_candidates_priced(
-                    pricing.get(name), divisions[name], buffers
+                    pricing.get(name),
+                    divisions[name],
+                    buffers,
+                    program=program,
+                    stands_in_for=op,
                 )
             ]
             if not rejected:
@@ -3501,7 +3513,18 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         return self._tilings_from_menu and not self.prune
 
     @staticmethod
-    def _direct_read_candidates_priced(op, divisions, buffers) -> bool:
+    def _direct_read_candidates_priced(
+        op,
+        divisions,
+        buffers,
+        *,
+        program: LoopProgram,
+        stands_in_for: Operation | None,
+    ) -> bool:
+        """Whether every candidate division of ``op``, the projected direct read
+        standing in for ``stands_in_for`` (the graph's op), has a transport
+        price. The trip is asked of ``stands_in_for``: ``program`` does not hold
+        ``op``."""
         from torch_spyre._inductor.cost_model import transport_dma_cost_available
         from torch_spyre._inductor.cost_features import extract_op_features
         from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
@@ -3511,7 +3534,13 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         is_lx = {buf.name: buf.sym_is_lx for buf in buffers}
         return all(
             transport_dma_cost_available(
-                extract_op_features(op, _work_slices(op, division), is_lx=is_lx),
+                extract_op_features(
+                    op,
+                    _work_slices(op, division),
+                    program=program,
+                    stands_in_for=stands_in_for,
+                    is_lx=is_lx,
+                ),
                 _COST_PARAMS,
             )
             for division in divisions
@@ -3538,6 +3567,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         solver: MemoryPlanSolver,
         graph: GraphLowering,
         *,
+        program: LoopProgram,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
         assert isinstance(solver, CoreDivisionLayoutSolver)
@@ -3549,6 +3579,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         default_is_lx = {name: buf.sym_is_lx for name, buf in bufmap.items()}
         pricing_ops = self._pricing_operations(graph, solver.buffers)
         pricing_by_name = {op.get_name(): op for op in pricing_ops}
+        # The pricing view swaps a projected direct read in for its consumer
+        # (``project_transport_read_copies``). The program holds the graph's op,
+        # so a stand-in's trip is asked of the op of the same name here.
+        graph_op_by_name = {op.get_name(): op for op in graph.operations}
 
         # Keyed by buffer name, which is what ``predict_by_bundle`` needs to match
         # features to the ops in each estimated bundle. ``mem_usage_by_buf`` keys
@@ -3635,7 +3669,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     output_name,
                     bufmap,
                     default_is_lx,
+                    program=program,
                     op=pricing_by_name[output_name],
+                    stands_in_for=_stood_in_for(
+                        pricing_by_name[output_name], graph_op_by_name
+                    ),
                     menu=menus.get(output_name),
                 )
                 for output_name in feature_names
@@ -3732,7 +3770,16 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         return result
 
     def _extract_op_features(
-        self, graph, output_name, buffers, is_lx, *, op=None, menu=None
+        self,
+        graph,
+        output_name,
+        buffers,
+        is_lx,
+        *,
+        program: LoopProgram,
+        op=None,
+        stands_in_for=None,
+        menu=None,
     ):
         """Build symbolic OpFeatures for one ComputedBuffer op (best-effort).
 
@@ -3752,6 +3799,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         ``auto_coarse_tiling`` says: with its concrete tile counts when the menu
         holds one tiling, so the expression keeps no tile-count symbol, and by
         the same symbolic counts when it holds several.
+
+        ``program`` is the graph's; ``stands_in_for`` is the graph's op when
+        ``op`` is a pricing view's stand-in for it (see ``extract_op_features``).
         """
         from torch_spyre._inductor.cost_features import extract_op_features
         from torch_spyre._inductor.scratchpad.coarse_tiling import (
@@ -3785,6 +3835,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         return extract_op_features(
             op,
             ws,
+            program=program,
+            stands_in_for=stands_in_for,
             is_lx=is_lx,
             sym_tiling=sym_tiling or None,
             candidate_work_slices=[
@@ -4525,6 +4577,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         graph: GraphLowering,
         in_place: Optional[dict[str, list[str]]],
         division_map: "_DivisionMap",
+        *,
+        program: LoopProgram,
     ) -> list[CoreDivisionBuffer]:
         """Build the ``CoreDivisionBuffer``s handed to the solver.
 
@@ -4807,6 +4861,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 carry_writers=carry_writers,
                 pair_costs=relayout_pair_costs,
                 view_groups=relayout_view_groups,
+                program=program,
             )
             for storage_name in carry_storage_names:
                 if storage_name not in parent_proj:
@@ -5460,7 +5515,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         return [c for c in candidates if c.group in kept]
 
     @staticmethod
-    def _relayout_consumer_costs(consumer_op, consumer_divs, parent, candidates):
+    def _relayout_consumer_costs(
+        consumer_op, consumer_divs, parent, candidates, *, program: LoopProgram
+    ):
         """Reuse the execution model to shortlist copies feeding this consumer.
 
         Price this input in LX and the remaining arguments in HBM. The solver
@@ -5490,6 +5547,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                             extract_op_features(
                                 consumer_op,
                                 _work_slices(consumer_op, consumer_divs[j]),
+                                program=program,
                                 is_lx=is_lx,
                                 candidate_work_slices=candidate_work_slices,
                             )
@@ -5515,6 +5573,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         carry_writers: Mapping[str, Sequence[str]],
         pair_costs: dict[tuple, Optional[float]],
         view_groups: dict[str, dict[object, int]],
+        program: LoopProgram,
     ) -> dict[str, list[RelayoutCandidate]]:
         """Priced relayout candidates for each divided producer this op reads.
 
@@ -5548,6 +5607,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         consumers reading the same view of a parent share one group. The caller
         owns it; it is a required argument so a call cannot silently start a
         fresh table and split a group.
+
+        ``program`` is the graph's; it scales a candidate's copy cost by how
+        often the parent runs.
         """
         if (
             not self._decides_lx_relayouts
@@ -5643,10 +5705,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             # solver_relayout_edge_context's same-tile-group exception admits a
             # coarse-tiled parent/consumer pair: that candidate's copy runs
             # once per loop trip, not once total, so its price must scale by
-            # the loop's own trip count or the solver sees an under-priced
+            # how often the parent runs or the solver sees an under-priced
             # option that could out-rank a correctly-priced alternative whose
             # real total cost is actually lower (cyang49's PR #5057 review).
-            loop_trip_count = _coarse_tile_loop_trip_count(parent_op)
+            # The program answers for a parent placed in a body, member or not.
+            loop_trip_count = program.executions_estimate(parent_op)
 
             # The per-core LX span of a view (#3440's reservation for a relayout
             # member). Unavailable (non-standard arrangement, an unsplittable
@@ -5796,7 +5859,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             if cap > 0 and len({c.group for c in candidates}) > cap:
                 try:
                     consumer_costs = self._relayout_consumer_costs(
-                        consumer_op, consumer_divs, parent, candidates
+                        consumer_op,
+                        consumer_divs,
+                        parent,
+                        candidates,
+                        program=program,
                     )
                 except (ValueError, RuntimeError, TypeError) as exc:
                     logger.warning(
