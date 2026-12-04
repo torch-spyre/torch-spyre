@@ -1810,27 +1810,96 @@ def test_ea_h2d_gapped_host_rows():
 def test_ea_d2h_gapped_host_rows(base_width):
     """D2H of a staggered tensor into a host view with gaps between rows."""
     # Width 128 is whole stick pairs; 192 is not a multiple of it, 256 is.
+    # The gap columns hold a sentinel, not zeros: the staging padding is
+    # zero too, so a copy that widens a row to the padded stick width must
+    # fail here instead of writing zeros over zeros.
     x = (torch.arange(4 * 128) % 251).to(torch.float16).reshape(4, 128)
     y = _convert_one_row_per_core(x, torch.float32)
     assert_ea(y, ElementArrangement.DL16_TO_FP32)
-    base = torch.zeros(4, base_width, dtype=torch.float32)
+    base = torch.full((4, base_width), -1.0, dtype=torch.float32)
     base[:, :128].copy_(y)
-    expected = torch.zeros_like(base)
+    expected = base.clone()
     expected[:, :128] = x.to(torch.float32)
     assert torch.equal(base, expected)
 
 
-@expects_raise
-def test_ea_d2h_gapped_host_rows_unrescalable_stride_raises():
-    """A pair-boundary width into a row stride the padded rescale cannot map."""
-    # Width 96 (3 fp32 sticks) pads to 128; row stride 160 is not a multiple of 96.
-    # TODO(#6932): positive once the staging rescale stops using the host stride.
+# An odd stick count makes the copy run the pair-boundary staging path.
+# Row strides 192 and 136 are whole multiples of the width, 160 and 200 are
+# not, and none of that matters to the copy: the boundary dcsi walks the
+# host view with its own strides and the staging buffer densely.
+_ODD_STICK_GAPPED_ROWS = [(96, 192), (96, 160), (68, 136), (68, 200)]
+
+
+@pytest.mark.parametrize(
+    "width, stride",
+    _ODD_STICK_GAPPED_ROWS,
+    ids=[f"w{w}s{s}" for w, s in _ODD_STICK_GAPPED_ROWS],
+)
+def test_ea_h2d_gapped_host_rows_odd_stick_count(width, stride):
+    """H2D of a gapped host view into an odd-stick-count staggered tensor.
+
+    Widths 96 and 68 need 3 fp32 sticks, so the last stick pair straddles
+    real data and padding and the pair-boundary staging path runs. Issue
+    #6648 filed the stride-136 case as wrong values and the stride-200 case
+    as a rejection.
+    """
+    base = (torch.arange(4 * stride) % 251).to(torch.float32).reshape(4, stride)
+    src = base[:, :width]
+    y = _convert_one_row_per_core(
+        torch.zeros(4, width, dtype=torch.float16), torch.float32
+    )
+    assert_ea(y, ElementArrangement.DL16_TO_FP32)
+    y.copy_(src)
+    assert torch.equal(y.cpu(), src)
+
+
+@pytest.mark.parametrize(
+    "width, stride",
+    _ODD_STICK_GAPPED_ROWS,
+    ids=[f"w{w}s{s}" for w, s in _ODD_STICK_GAPPED_ROWS],
+)
+def test_ea_d2h_gapped_host_rows_odd_stick_count(width, stride):
+    """D2H of an odd-stick-count staggered tensor into a gapped host view.
+
+    The mirror of the H2D case: issue #6932 filed the stride-192 case as a
+    staging-buffer overrun and the stride-160 case as a rejection. The gap
+    columns keep their sentinel: only the valid columns are written, so a
+    copy that widens a row to the padded stick width fails here.
+    """
+    x = (torch.arange(4 * width) % 251).to(torch.float16).reshape(4, width)
+    y = _convert_one_row_per_core(x, torch.float32)
+    assert_ea(y, ElementArrangement.DL16_TO_FP32)
+    base = torch.full((4, stride), -1.0, dtype=torch.float32)
+    base[:, :width].copy_(y)
+    expected = base.clone()
+    expected[:, :width] = x.to(torch.float32)
+    assert torch.equal(base, expected)
+
+
+def test_ea_h2d_transposed_host_view_odd_stick_count():
+    """H2D of a transposed host view: the stick dim is strided, not gapped.
+
+    The boundary dcsi covers every host dim with the view's own strides,
+    so a view whose gaps are not between rows copies exactly too.
+    """
+    storage = (torch.arange(96 * 4) % 251).to(torch.float32).reshape(96, 4)
+    src = storage.t()  # [4, 96] with strides [1, 4]
+    y = _convert_one_row_per_core(
+        torch.zeros(4, 96, dtype=torch.float16), torch.float32
+    )
+    assert_ea(y, ElementArrangement.DL16_TO_FP32)
+    y.copy_(src)
+    assert torch.equal(y.cpu(), src)
+
+
+def test_ea_d2h_transposed_host_view_odd_stick_count():
+    """D2H into a transposed host view: the stick dim is strided, not gapped."""
     x = (torch.arange(4 * 96) % 251).to(torch.float16).reshape(4, 96)
     y = _convert_one_row_per_core(x, torch.float32)
     assert_ea(y, ElementArrangement.DL16_TO_FP32)
-    base = torch.zeros(4, 160, dtype=torch.float32)
-    with pytest.raises(RuntimeError, match="Cannot rescale host stride 160"):
-        base[:, :96].copy_(y)
+    storage = torch.zeros(96, 4, dtype=torch.float32)
+    storage.t().copy_(y)  # [4, 96] with strides [1, 4]
+    assert torch.equal(storage.t(), x.to(torch.float32))
 
 
 def test_qfp8ch_d2h_gapped_host_rows_matches_contiguous():
