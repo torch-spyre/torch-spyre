@@ -779,17 +779,19 @@ def test_scratchpad_liveness_of_a_program_equals_calculate_liveness():
     )
 
     x = _Op("x", writes=["x"], reads=["in0"])
+    many = _Op("many", writes=["m"], reads=["c0", "c1", "c2", "c3", "c4"])
     alloc = _Alloc("t")
     w = _Op("w", writes=["t"], reads=["x"])
     r = _Op("r", reads=["t", "x", "x@512"], writes=["y"])
-    ops = [x, _node("n0", [alloc, w, r], trip=4), _Op("z", reads=["y"])]
+    ops = [x, many, _node("n0", [alloc, w, r], trip=4), _Op("z", reads=["y"])]
     # in1 is a graph input no op names.
     graph = SimpleNamespace(operations=ops, graph_input_names=["in0", "in1"])
     flat = SimpleNamespace(operations=OpsView(ops), graph_input_names=["in0", "in1"])
     got = liveness(LoopProgram(graph))
     want = calculate_liveness(flat)
     assert got == want
-    assert got["in1"] == [] and got["t"] == [1, 2, 3]
+    assert list(got) == list(want)  # the key order, whatever PYTHONHASHSEED is
+    assert got["in1"] == [] and got["t"] == [2, 3, 4]
     assert list(got)[:2] == ["in0", "in1"]  # inputs first, as today
     accessed = LoopProgram(graph).accessed_buffers()
     assert "in1" not in accessed and set(accessed) == set(want) - {"in1"}

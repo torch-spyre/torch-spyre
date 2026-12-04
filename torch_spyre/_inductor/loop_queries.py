@@ -370,7 +370,9 @@ class LoopProgram:
             rw = op_read_writes(op)
             written = {d.name for d in rw.writes}
             read = {d.name for d in rw.reads}
-            for name in written | read:
+            # Reads then writes, in the op's own order (an OrderedSet), so the
+            # buffers' first-access order does not depend on PYTHONHASHSEED.
+            for name in dict.fromkeys(d.name for d in (*rw.reads, *rw.writes)):
                 slots.setdefault(name, set()).add(slot)
                 # The earliest leaf makes the buffer (the first one on a tie); one
                 # op that reads and writes it counts as a write.
