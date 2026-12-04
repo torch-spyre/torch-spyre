@@ -731,6 +731,10 @@ Environment Variables
      - Wall-clock budget for one CP-SAT solve (default ``60``; ``0``
        disables the limit). Applies separately to each optimization phase.
        A timeout may return a feasible plan without proving optimality.
+   * - ``CPSAT_TABLE_CAP``
+     - The largest table, in entries, that the table lowering of the CP-SAT
+       cost objective (``scratchpad/cpsat_table_lowering.py``) makes
+       (``config.cpsat_table_cap``)
    * - ``HBM_POOL_PLANNING``
      - Enable HBM-pool planning for intermediates not in LX
        (default ``1``)

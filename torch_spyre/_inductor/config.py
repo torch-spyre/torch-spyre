@@ -479,6 +479,10 @@ cpsat_time_limit_seconds: float = float(
     os.environ.get("CPSAT_TIME_LIMIT_SECONDS", "60")
 )
 
+# The largest table, in entries, the CP-SAT cost objective's table lowering
+# (``scratchpad/cpsat_table_lowering.py``) makes.
+cpsat_table_cap: int = int(os.environ.get("CPSAT_TABLE_CAP", "8192"))
+
 # Independent SA co-optimizer anneals per solve (layout_solver
 # "simulated_annealing" with co_optimizing_lx_planning). Each starts from the
 # same seed state with seed sa_cooptimizer._SEED + k; the lowest-energy plan
