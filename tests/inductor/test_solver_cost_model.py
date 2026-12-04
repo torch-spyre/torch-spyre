@@ -778,6 +778,41 @@ def test_extractor_reads_residency_from_is_lx(monkeypatch):
     assert feature.cores == cores
 
 
+@pytest.mark.parametrize("is_graph_output", [True, False])
+def test_a_tiled_graph_outputs_write_is_priced_in_full(monkeypatch, is_graph_output):
+    """A graph output is written to HBM in full, one tile per trip, even when its
+    tile is in LX. Its write once counted one tile only there, so more tiles always
+    looked cheaper and the solve picked the most it could. An LX tile that does not
+    leave the graph has no HBM write, and its ``elems`` is one tile."""
+    from torch._inductor.virtualized import V
+
+    row, tiles = sympy.symbols("row tiles", integer=True, positive=True)
+    is_lx = sympy.Symbol("is_lx_buf1", integer=True, nonnegative=True)
+    op = _extractable_op("buf1", ["arg0_1"])
+    rw = op.get_read_writes()
+    rw.writes.append(SimpleNamespace(index=row))
+    op.get_read_writes = lambda: rw
+    monkeypatch.setattr(dcm, "iteration_space_from_op", lambda _: {row: 64})
+    monkeypatch.setattr(dcm, "_indirect_write_elems", lambda *_: None)
+    graph = _StubGraph(
+        inputs=["arg0_1"], outputs=["buf1"] if is_graph_output else ["buf9"]
+    )
+    with V.set_graph_handler(graph):
+        feature = dcm.extract_op_features(
+            op, {row: 1}, is_lx={"buf1": is_lx}, sym_tiling={row: tiles}
+        )
+    (output,) = [arg for arg in feature.args if arg.role == "output"]
+    assert output.is_boundary is is_graph_output
+
+    def at(expr, lx, count):
+        return sympy.sympify(expr).subs({is_lx: lx, tiles: count})
+
+    for count in (1, 2, 64):
+        assert at(output.hbm_elems(), 0, count) == 64
+        assert at(output.hbm_elems(), 1, count) == (64 if is_graph_output else 0)
+        assert at(output.elems, 1, count) == (64 if is_graph_output else 64 // count)
+
+
 @pytest.mark.parametrize("placement", [None, {"buf0": True, "buf1": False}])
 def test_extractor_without_buffers_keeps_committed_or_explicit_placement(placement):
     from torch._inductor.virtualized import V

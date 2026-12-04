@@ -61,6 +61,13 @@ constraint model over :class:`CoreDivisionBuffer`s:
   refines the division the allocator commits -- it can never spill a buffer or
   reduce its core count. Op shape is not yet visible to the solver, so this is a
   proxy for balance rather than a full cost model.
+* **Cost objective.** Given a ``cost_expr`` (the co-optimizing default), the
+  solve minimizes it instead (``_minimize_cost_expr``), and the ladder above
+  runs only when the expression cannot be lowered. Where a menu holds tilings
+  (the span-overflow menus), the cuts' copy traffic is added to it in ns, since
+  the expression is built from the untiled graph and cannot see those copies.
+  When some menu offers a choice of tiling, the ties the cost leaves go to the
+  fewest cuts, then the fewest tiles (``_break_tiling_ties``).
 
 After the solve, ``_justify`` slides each in-place-merged placement unit down to
 the lowest free address, squeezing out float gaps the search leaves. It coarsens
@@ -101,7 +108,7 @@ below are written once against whichever wrapper ``_wrap`` chose.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import cache
 from typing import (
@@ -206,6 +213,75 @@ def _chose_a_tiling(buffer: LifetimeBoundBuffer) -> bool:
         and buffer.chosen_division is not None
         and not buffer.core_divisions[buffer.chosen_division].tiling.is_untiled
     )
+
+
+def _menus_choose_a_tiling(tensors: dict[str, "_LifetimeBufferWithCpVars"]) -> bool:
+    """Whether some buffer's candidate divisions carry more than one tiling, so
+    the solve chooses one."""
+    return any(
+        len({cd.tiling for cd in getattr(sb.buffer, "core_divisions", None) or ()}) > 1
+        for sb in tensors.values()
+    )
+
+
+# How finely _hold_objective states a float objective in integers: the scale
+# keeps the scaled objective, with every variable at its largest value, under
+# this.
+_HOLD_MAGNITUDE = 1 << 50
+
+
+def _hold_objective(
+    model: "cp_model.CpModel",
+    solver: "cp_model.CpSolver",
+    objective: "cp_model.LinearExprT",
+) -> None:
+    """Constrain ``objective`` to at most its value in the plan ``solver``
+    holds, so a later stage only ranks plans that cost no more.
+
+    An integer objective is held exactly. CP-SAT takes no float coefficient in
+    a constraint, so a float objective is held in integers: each coefficient is
+    scaled and rounded, and the bound is that rounded sum evaluated on the plan,
+    so the plan always meets it. The bound is not ``ObjectiveValue()``: CP-SAT
+    rounds a float objective its own way, and the plan's exact cost can be
+    above the value it reports. The rounding lets in a plan that costs more by
+    at most the summed rounding error over the scale, which the scale keeps far
+    below anything the cost model resolves."""
+    try:
+        cp_model.FlatIntExpr(objective)
+    except TypeError:
+        pass
+    else:
+        model.add(objective <= solver.Value(objective))
+        return
+    flat = cp_model.FlatFloatExpr(objective)
+    variables = model.proto.variables
+    # Iterate over the domain; never index it from the end. OR-Tools' repeated
+    # field does not support a negative index: domain[-1] does not return the
+    # last bound but an unrelated value (0 in ortools 9.15), so the scale would
+    # be wrong.
+    largest = [
+        max(abs(bound) for bound in variables[var.index].domain) for var in flat.vars
+    ]
+    magnitude = sum(abs(c) * m for c, m in zip(flat.coeffs, largest))
+    scale = _HOLD_MAGNITUDE / max(1.0, magnitude)
+    scaled = [round(c * scale) for c in flat.coeffs]
+    model.add(
+        sum(k * var for k, var in zip(scaled, flat.vars))
+        <= sum(k * solver.Value(var) for k, var in zip(scaled, flat.vars))
+    )
+
+
+def _hint_current_plan(model: "cp_model.CpModel", solver: "cp_model.CpSolver") -> None:
+    """Give the next solve the plan ``solver`` holds as a complete hint.
+
+    A stage that holds an earlier optimum (:func:`_hold_objective`) only ranks
+    plans that meet the hold, and the held plan is one of them. With the hint,
+    the next solve starts from that plan, so a time limit cannot end the stage
+    without one."""
+    model.clear_hints()
+    for index in range(len(model.proto.variables)):
+        var = model.get_int_var_from_proto_index(index)
+        model.add_hint(var, solver.Value(var))
 
 
 def _op_readers(
@@ -674,6 +750,12 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         # contract does not change. Empty until a solve, so a reader can tell
         # "not recorded" from "no solve".
         self.last_solve_stats: dict = {}
+        # What the last solve's objective added to ``cost_expr``, in ns, for the
+        # plan it chose (``off_expression_ns``). Empty when it added nothing.
+        self._off_expression: dict[str, float] = {}
+        # The lowered cost objective of the last cost solve, for a later stage
+        # to hold (``_break_tiling_ties``); None when nothing was minimized.
+        self._cost_objective: Optional["cp_model.LinearExprT"] = None
         # The solver works in alignment-sized units so every offset it picks is
         # automatically aligned; plan_layout scales sizes/offsets in and out.
         self._capacity_units = self.limit // self.alignment
@@ -683,6 +765,12 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             else time_limit_seconds
         )
         self._bottom_justify = bottom_justify
+
+    def off_expression_ns(self) -> dict[str, float]:
+        """The cut copies' HBM traffic the last cost solve added to
+        ``cost_expr``, in ns, for the plan it chose (see ``_run``). Empty when
+        the plan could not cut, or the ladder ranked it instead."""
+        return dict(self._off_expression)
 
     def plan_layout(self, log_lx_usage: bool = False) -> list[LifetimeBoundBuffer]:
         """Place buffers on their already-fixed core divisions (placement-only).
@@ -836,7 +924,13 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         solver: "cp_model.CpSolver",
         tensors: dict[str, _LifetimeBufferWithCpVars],
         cost_expr: sympy.Expr,
+        extra_ns: Optional["cp_model.LinearExprT"] = None,
     ) -> Optional["cp_model.CpSolverStatus"]:
+        """Minimize ``cost_expr``, lowered onto the model, plus ``extra_ns``: a
+        term in the same ns, already built on the model. Keep the objective as
+        ``self._cost_objective``, for a later stage to hold. ``None`` when the
+        expression cannot be lowered."""
+        self._cost_objective = None
         sym_map = {}
         buffer_map = {}
         for t in tensors.values():
@@ -866,10 +960,13 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
         try:
             cp_cost = cost_expr_to_cpsat(model, sym_map, buffer_map, cost_expr)
+            if extra_ns is not None:
+                cp_cost = cp_cost + extra_ns
             if not isinstance(cp_cost, (int, float)):
                 # if the cost is non-constant, we minimize it
                 # if the cost is constant, we use any solution
                 model.minimize(cp_cost)
+                self._cost_objective = cp_cost
             status = self._solve_and_record(solver, model, objective=True)
             if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
                 raise SolveError(
@@ -1290,6 +1387,13 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         whether or not the tile resides; and a spilled tile is also written to
         HBM and read back by the copy. Without these terms a resident cut tile
         would look free and the residency stage would cut everywhere.
+
+        The cost objective adds the same terms, as ns (``_run``). The
+        expression is built from the untiled graph, so it prices the tile's own
+        write and its readers' reads. These terms are what it misses: the
+        copy's read and write, and the outside readers' reads of the full
+        buffer. They match the annealer's companion term
+        (``SaCoOptimizingSolver._companion_charges``).
         """
         terms: list[cp_model.LinearExprT] = []
         for name, sb in tensors.items():
@@ -1326,6 +1430,59 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 ).only_enforce_if(outside.negated())
                 terms.append(b.size * outside)
         return terms
+
+    def _ns_per_unit(self) -> float:
+        """HBM time, in ns, of moving one alignment unit (the unit buffer sizes
+        are in here), at the cost model's own bandwidth
+        (``utils.hbm_bytes_per_us``)."""
+        from torch_spyre._inductor.scratchpad import utils
+
+        return self.alignment * 1000.0 / utils.hbm_bytes_per_us()
+
+    def _break_tiling_ties(
+        self,
+        model: "cp_model.CpModel",
+        solver: "cp_model.CpSolver",
+        status: int,
+        cut_terms: list,
+        tile_terms: list,
+        solve_stage: Callable[[str], int],
+    ) -> tuple[int, str]:
+        """Holding the cost optimum the solver has, take the fewest cuts, then
+        the fewest tiles. Returns the last stage's status and name, or
+        ``status`` and ``"cost"`` when no stage runs.
+
+        Only for a menu that offers a choice of tiling, under the cost
+        objective. The objective prices a cut's copy, but two tilings can still
+        cost the same. The multi-worker search would then pick one at random.
+        These are the cut and tile-count stages of the ladder, run after the
+        cost instead of after residency. Each starts from the plan the stage
+        before it found (:func:`_hint_current_plan`).
+
+        The cost stage's record stays the solve's record, with the stages'
+        outcome added under ``tiebreaks``. So the dump still names the
+        objective the plan was chosen by."""
+        if not (cut_terms or tile_terms):
+            return status, "cost"
+        cost_stats = dict(getattr(self, "last_solve_stats", {}) or {})
+        if self._cost_objective is not None:
+            _hold_objective(model, solver, self._cost_objective)
+        stages: dict[str, str] = {}
+        last = "cost"
+        if cut_terms:
+            _hint_current_plan(model, solver)
+            model.minimize(sum(cut_terms))
+            status, last = solve_stage("cut tiebreak"), "cut tiebreak"
+            stages[last] = solver.StatusName(status)
+            model.add(sum(cut_terms) <= round(solver.ObjectiveValue()))
+        if tile_terms:
+            _hint_current_plan(model, solver)
+            model.minimize(sum(tile_terms))
+            status, last = solve_stage("tile count"), "tile count"
+            stages[last] = solver.StatusName(status)
+        cost_stats["tiebreaks"] = stages
+        self.last_solve_stats = cost_stats
+        return status, last
 
     def _solve_and_record(
         self,
@@ -1451,6 +1608,12 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         status = None
         core_terms = None
         occupancy: Optional[int] = None
+        # The cuts' copy traffic (``_cut_traffic_terms``), built once for
+        # whichever objective runs. None until one builds it.
+        cut_traffic: Optional[list] = None
+        # The cost path's last stage, for the debug line below.
+        cost_stage: Optional[str] = None
+        self._off_expression = {}
 
         def _solve_stage(stage: str) -> int:
             result = self._solve_and_record(solver, model)
@@ -1464,9 +1627,34 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         if cost_expr is not None:
             # Only reached with auto_coarse_tiling off: the allocator withholds the
             # expression when tiling is a solver axis, because the cost model is
-            # flat in tile size and cut count. Unchanged behaviour otherwise --
-            # a successful cost solve returns here and the ladder is skipped.
-            status = self._minimize_cost_expr(model, solver, tensors, cost_expr)
+            # flat in tile size and cut count. Otherwise a successful cost solve
+            # returns here and the ladder is skipped.
+            #
+            # Tilings reach this objective only on the span-overflow menus
+            # (``allocator._plan_span_overflow``). The expression
+            # prices each op's own reads and writes on the untiled graph. It
+            # does not see the copy a cut adds, nor the full buffer that
+            # consumers outside the nest then read from HBM. So the cuts'
+            # traffic is added to it, as ns. When some menu offers a choice of
+            # tiling, the ties left go to the fewest cuts, then the fewest
+            # tiles. With no tiling on any menu, there is no cut, the term is
+            # empty, and nothing changes.
+            cut_traffic = self._cut_traffic_terms(model, tensors, children_of)
+            cut_ns = self._ns_per_unit() * sum(cut_traffic) if cut_traffic else None
+            status = self._minimize_cost_expr(
+                model, solver, tensors, cost_expr, extra_ns=cut_ns
+            )
+            if status is not None:
+                cost_stage = "cost"
+                if _menus_choose_a_tiling(tensors):
+                    status, cost_stage = self._break_tiling_ties(
+                        model, solver, status, cut_terms, tile_terms, _solve_stage
+                    )
+                if cut_traffic:
+                    self._off_expression = {
+                        "cut copies": self._ns_per_unit()
+                        * solver.Value(sum(cut_traffic))
+                    }
 
         if status is None:
             # Fallback discipline: the traffic objective below knows no relayout
@@ -1480,7 +1668,9 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             hbm_terms = [
                 sb.spill_cost() * (1 - sb.in_buffer) for sb in tensors.values()
             ]
-            hbm_terms += self._cut_traffic_terms(model, tensors, children_of)
+            if cut_traffic is None:
+                cut_traffic = self._cut_traffic_terms(model, tensors, children_of)
+            hbm_terms += cut_traffic
             status = cp_model.INFEASIBLE
             if hbm_terms:
                 model.minimize(sum(hbm_terms))
@@ -1550,11 +1740,14 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             if status is None:
                 status = cp_model.INFEASIBLE
             spilled = [n for n, t in final_tensors.items() if t.address is None]
-            # The final solve minimized the tile count when there were tilings
-            # to choose, else the balance cost when there were divisions to
-            # choose (with occupancy held at ``occupancy``); otherwise only the
-            # residency solve ran and the objective is HBM traffic.
-            if core_terms and tile_terms:
+            # On the cost path, the final solve is the cost or a tie-break after
+            # it. On the ladder, it minimized the tile count when there were
+            # tilings to choose, else the balance cost when there were divisions
+            # to choose (with occupancy held at ``occupancy``); otherwise only
+            # the residency solve ran and the objective is HBM traffic.
+            if cost_stage is not None:
+                final_objective = cost_stage.replace(" ", "_")
+            elif core_terms and tile_terms:
                 final_objective = "tile_count"
             elif core_terms:
                 final_objective = "balance"

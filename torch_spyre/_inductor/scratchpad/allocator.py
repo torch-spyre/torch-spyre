@@ -3091,16 +3091,28 @@ def _spec_within_read_distance(
     """True when tiling ``op`` by ``spec`` keeps every per-core read span within
     ``MAX_SPAN_BYTES`` (the MVLOC read-distance limit).
 
-    Reuses ``_remaining_span_candidates_after_tile`` -- the post-tile span
-    validator the span-overflow planner uses -- so a candidate is admitted only
-    when it leaves no overflowing span, exactly as ``_search_min_cost_tile_plan``
-    requires. The untiled ``spec`` (no axes) validates the op's own full-size
-    read, so an op whose untiled read already overflows fails here.
+    Fails open: when the check cannot be evaluated (e.g. a post-tile layout
+    that cannot be rebuilt for this candidate), the spec is kept rather than a
+    possibly valid tiling dropped. See :func:`_read_distance_verdict`.
+    """
+    return _read_distance_verdict(op, spec, max_cores) is not False
 
-    ``max_cores`` matches the planner's ``config.sencores`` gate, so the two
-    agree on what "fits". Fails open: any evaluation error (e.g. a post-tile
-    layout that cannot be reconstructed for this candidate) keeps the spec
-    rather than dropping a possibly-valid tiling.
+
+def _read_distance_verdict(
+    op: ComputedBuffer, spec: TileSpec, max_cores: int
+) -> Optional[bool]:
+    """Whether tiling ``op`` by ``spec`` keeps every per-core read span within
+    ``MAX_SPAN_BYTES``, or ``None`` when that cannot be evaluated.
+
+    Reuses ``_remaining_span_candidates_after_tile``, the post-tile span
+    validator the span-overflow planner uses. So a candidate fits only when it
+    leaves no overflowing span, exactly as ``_search_min_cost_tile_plan``
+    requires. The untiled ``spec`` (no axes) checks the op's own full-size
+    read, so an op whose untiled read already overflows does not fit.
+
+    Like the planner, the validator assumes work division gives no help: it
+    checks each span as if one core did the whole tile. ``max_cores`` is the
+    planner's ``config.sencores``, so the two agree on what "fits".
     """
     from torch_spyre._inductor.wsr.span_overflow_hint_analysis import (
         _remaining_span_candidates_after_tile,
@@ -3123,7 +3135,7 @@ def _spec_within_read_distance(
         KeyError,
         IndexError,
     ):
-        return True
+        return None
     return not remaining
 
 
@@ -3646,7 +3658,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             # Hand the solver no cost expression at all and let its
             # lexicographic ladder rank residency, cuts, parallelism and
             # division shape instead. Off this path the expression is unchanged
-            # and still the objective.
+            # and still the objective. That includes span-overflow menus of
+            # several tilings: there the solver adds the cut copies' traffic to
+            # the expression and breaks the ties it leaves
+            # (``CpSatLayoutSolver._break_tiling_ties``).
             logger.debug(
                 "cost objective skipped: auto_coarse_tiling makes tile size and "
                 "cut count decision axes the cost model cannot score"

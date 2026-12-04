@@ -206,29 +206,53 @@ ask one switch, `allocator_plans_span_overflow`, so they agree on who runs it.
 One function in `coarse_tiling.py`, `span_overflow_tilings(graph)`, does the
 work. It runs the planner, which decides which ops tile and groups them into
 loop nests. Each op of a group then gets a menu of the tilings the solve can
-take (`_span_overflow_menu`), in two steps:
+take (`_span_overflow_menu`), in three steps:
 
-1. Generate the candidates (`_span_overflow_candidates`). For now that is the
-   planner's tiling alone; generating every tiling that fits is the next step.
-2. Drop each candidate the solve cannot take. On the op: a restickify, an op
-   the solve pins, an op in a `for_each_tile` region. On the tiling: a
-   reduction-range (K) axis, an axis that lowers to no loop, a tiling the
-   solver's tiling space does not admit (the stick dim), and one that leaves no
-   legal core split per tile.
+1. Check the op. The solve takes no tiling of a restickify, of an op it pins
+   to a fixed core split, or of an op in a `for_each_tile` region.
+2. Generate the candidates (`_span_overflow_candidates`): the planner's tiling
+   first, then the tilings auto tiling offers the op (`enumerate_tile_options`,
+   output axes only, as `_tiling_candidates` takes them). Each of those is kept
+   only where auto tiling's span check proves that it fits
+   (`_read_distance_verdict`). "Fit" is the planner's own test
+   (`_remaining_span_candidates_after_tile`): no span overflows, with the tile
+   on one core. A tiling the check cannot evaluate is left out. Untiled is never
+   a candidate, since the planner found that it overflows.
+3. Drop each candidate the solve cannot take: a reduction-range (K) axis, an
+   axis that lowers to no loop, a tiling the solver's tiling space does not
+   admit (the stick dim), and one that leaves no legal core split per tile.
+
+The per-tile split check is what keeps every choice legal. Work division
+checks each split in the tile's frame, and against the full buffers: the
+inputs and the output the copy op writes back. So it accepts a tiling of an
+inner dim only with a split that keeps those regions within the span limit.
+
+Where the planner's test cannot tell a tiling that fits from one that does not,
+the planner's tiling is the only candidate. That is the case for an op whose
+spans cannot be evaluated, and for an op that already fits untiled. On a real
+graph the second does not happen for an op that overflows, because the planner
+uses the same test. A test that forces a plan on a small graph is that case.
 
 A group whose every op has a non-empty menu is left to the solve. The menus, a
 dict from op name to tilings, are passed to the allocator
 (`plan_allocation(span_overflow_menus=...)`), which does not store them.
 `_enumerate_core_divisions` offers an op its menu in place of auto tiling's
-options. Each op's candidates are the divisions of each menu tiling's per-tile frame, so
-the solve picks a tiling with the split, and `apply_chosen_tilings` applies it
-after the solve. The cost objective prices a one-tiling menu with its concrete
-tile counts, and a menu of several with the symbolic counts
-`auto_coarse_tiling` uses. Every other group is tiled with the planner's
-tilings right away (`apply_planner_tilings`), so the solve plans the graph the
-pass would have built for those groups. If the solve fails,
-`scratchpad_planning` tiles the groups left to it with the planner's tilings
-before greedy placement.
+options. Each op's candidates are the divisions of each menu tiling's per-tile
+frame, so the solve picks a tiling with the split, and `apply_chosen_tilings`
+applies it after the solve.
+
+The cost objective prices a one-tiling menu with its concrete tile counts, and
+a menu of several with the symbolic counts `auto_coarse_tiling` uses. It is
+built from the untiled graph, so it does not see the copy a cut adds, nor the
+full buffer that consumers outside the nest then read. The solver adds that
+traffic to it, in ns. When some menu offers a choice of tiling, the ties the
+cost leaves go to the fewest cuts, then the fewest tiles
+(`CpSatLayoutSolver._break_tiling_ties`).
+
+Every other group is tiled with the planner's tilings right away
+(`apply_planner_tilings`), so the solve plans the graph the pass would have
+built for those groups. If the solve fails, `scratchpad_planning` tiles the
+groups left to it with the planner's tilings before greedy placement.
 
 The tiling of a group the solve cannot take now runs after `plan_sharded_hbm`,
 work division and `report_output_layouts`, not before them. Under CP-SAT work
@@ -236,13 +260,16 @@ division only records the ops to divide later, and the ops tiling adds join
 that record. A graph with sharded placements keeps the pass, because the shard
 plan must see every op that reads a sharded buffer, and tiling adds such ops.
 
-Until the generator offers more than the planner's tiling, the solve applies
-the same tiling the pass would have. What changes is when it is applied: the
-solve plans the untiled op with that tiling, where before it planned the
-already-tiled op, so two adjacent groups with equal trip counts can share one
-nest. The planner tiles a 2-D op on its
-stick dim, which the solver's tiling space does not admit, so a 2-D op stays
-with the pass until the candidates include other tilings.
+The planner decides which ops tile; the solve decides how. The solve plans the
+untiled op with its candidate tilings, where the pass hands it the tiled op.
+Consecutive ops that run the same loop nest share it (`derive_tiling_groups`),
+so the solve's nests need not be the planner's groups. The planner tiles a 2-D
+op on its stick dim, which the solver's tiling space does not admit. A 2-D op
+therefore goes to the solve only when a tiling of its other dim (M) fits. The
+solve then tiles M, without comparing it with the planner's stick-dim tiling,
+which is not on the menu. The same holds for an op the planner tiles on K: it
+goes to the solve when an output tiling fits, and the solve tiles it with a
+copy-out and no accumulator.
 
 ## Optimizations on softmax
 
@@ -693,7 +720,12 @@ Those two modes minimize two different objectives:
   whole expression into the constraint model via `cost_expr_to_cpsat`
   (`_SympyExprToCpSat` in
   `scratchpad/cpsat_expr_printer.py`), so CP-SAT searches it symbolically
-  rather than evaluating it per candidate. When there is no usable
+  rather than evaluating it per candidate. Where the menus hold tilings (the
+  span-overflow menus; see
+  [Span-overflow tiling in the solve](#span-overflow-tiling-in-the-solve)),
+  the cuts' copy traffic is added to the expression, and a choice of tiling
+  ends with the cut and tile-count stages of the ladder, holding the cost
+  optimum. When there is no usable
   expression -- symbolic shapes, a serialized capture, `auto_coarse_tiling`
   on (the allocator withholds it, the model being flat in tile size), or
   the lowering raising -- the solve falls back to the ladder above, which
