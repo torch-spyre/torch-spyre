@@ -49,6 +49,7 @@ from torch_spyre._inductor.constants import (
     QUANTSCALEPERTOKENFP8_OP,
     RESTICKIFY_OP,
     SHUFFLE_OP,
+    SPYRE_BITWISE_OPS,
     SPYRE_INT32_OPS,
     TOPK_OPS,
     INDEX_MASKING_OPS,
@@ -1337,6 +1338,14 @@ def _get_data_format(op, device_dtype):
     Native integer add/mul (``addi32toi32`` / ``muli32toi32``) use SENUINT32
     tensor descriptors in the SDSC DDL.
     """
+    # A bitwise op reads raw bits: every 32-bit operand is described as fp32 and
+    # every 16-bit one as fp16, so inputs and outputs of any dtype share a binding.
+    if op in SPYRE_BITWISE_OPS:
+        if device_dtype == DataFormats.IEEE_INT32:
+            return DataFormats.IEEE_FP32
+        if device_dtype == DataFormats.SENINT16:
+            return DataFormats.SEN169_FP16
+        return device_dtype
     if device_dtype == DataFormats.IEEE_INT32 and op in SPYRE_INT32_OPS:
         return DataFormats.SENUINT32
     return device_dtype
@@ -1349,6 +1358,11 @@ def _get_sdsc_spec_data_format(op, arg_data_format):
     muli32toi32) are bound to IEEE_FP32.  All other ops pass the tensor
     format through unchanged.
     """
+    if op in SPYRE_BITWISE_OPS and arg_data_format in (
+        DataFormats.SEN169_FP16,
+        DataFormats.SENINT16,
+    ):
+        return DataFormats.SEN169_FP16
     if op in (FP32TOINT32_OP, INT32TOFP32_OP, *SPYRE_INT32_OPS):
         return DataFormats.IEEE_FP32
     return arg_data_format
