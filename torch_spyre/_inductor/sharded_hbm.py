@@ -657,7 +657,16 @@ def _plan_shard_local_reduction(
     # dtype differ first, but a cast folded into a loader would not).
     for dep in unsharded_reads:
         buf = graph.get_buffer(dep.name)
-        if buf is not None and buf.get_dtype() != op.get_dtype():
+        if buf is None:
+            # Fail closed like the rest of the planner: a read without a
+            # buffer has no dtype to compare (#6855; the replica-source
+            # check should have rejected it already, so this is defense
+            # in depth).
+            raise Unsupported(
+                f"{name}: non-unified reduction reads {dep.name}, which has "
+                "no buffer to check the dtype of"
+            )
+        if buf.get_dtype() != op.get_dtype():
             raise Unsupported(
                 f"{name}: non-unified kernels need operands and result of one "
                 f"dtype; got {buf.get_dtype()} -> {op.get_dtype()}"
