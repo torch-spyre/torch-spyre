@@ -15,7 +15,6 @@
 import io
 import itertools
 import math
-import warnings
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -119,6 +118,9 @@ _SPYRE_METADATA_ATTRS = (
     # One immutable record shared by a for_each_tile carry's persistent
     # storage and its in-loop update operation.
     "_loop_carry_record",
+    # A nested result handoff, eligible for elision after all splices resolve
+    # the output proxies. Must survive the splice's consumer rewrites.
+    "_nested_carry_forward",
     # Ground-truth tiled-dim tag stamped by lower_tile_dim_marker
     # (lowering.py) on a for_each_tile tile read; consumed and erased by
     # _consume_tile_dim_markers (for_each_tile_lowering.py). Must survive
@@ -186,8 +188,6 @@ def copy_op_metadata(
         dst._member_like = src  # type: ignore[attr-defined]
 
 
-# PyTorch's default lower bound for size symbols (sizes 0/1 are specialised).
-_SHAPE_ENV_DEFAULT_LOWER = 2
 logger = get_inductor_logger("pass_utils")
 
 
@@ -484,8 +484,7 @@ def concretize_expr(expr: Union[Expr, int]) -> int:
     Key invariant: only structural parameters (sizes, strides, split
     counts) are concretized.  Symbolic loop variables inside coordinate
     output expressions are never touched, so the generated coordinate
-    expressions remain symbolic and will carry through to the SDSC when
-    symbolic SDSC generation is implemented.
+    expressions remain symbolic.
 
     A structural parameter that depends on a DECLARED dimension, one the caller
     moved with ``tensor.to("spyre", dynamic={d: {min, max, granularity}})``,
@@ -680,33 +679,6 @@ def declared_max_or_none(expr) -> Optional[int]:
     return None
 
 
-def _user_min_or_none(expr: Expr) -> Optional[int]:
-    """Return the user-supplied ``mark_dynamic(min=...)``, or ``None``.
-
-    PyTorch initialises the lower bound for size symbols to 2 (sizes 0
-    and 1 are specialised), so a recorded lower bound of 2 is
-    indistinguishable from "user did not pass min". We treat
-    ``lower == 2`` as "no min provided".
-
-    Known limitation: a user who legitimately passes
-    ``mark_dynamic(min=2, max=...)`` will be silently treated as if
-    they had not passed min at all. The call site in
-    ``compute_granularity`` will then take the default-divisor branch
-    (and emit the "defaulting granularity to ..." warning) instead of
-    honouring the user value. There is no way to disambiguate the two
-    cases from the ShapeEnv alone -- resolving this needs PyTorch to
-    expose the user-provided min separately from the bound. See #2284
-    for the design discussion.
-    """
-    vr = V.graph.sizevars.shape_env.bound_sympy(expr)
-    if not isinstance(vr.lower, sympy.Integer):
-        return None
-    lower = int(vr.lower)
-    # min=2 collides with PyTorch's default lower bound and is treated
-    # as "unset" here
-    return None if lower == _SHAPE_ENV_DEFAULT_LOWER else lower
-
-
 def finite_upper_or_none(expr: Expr) -> Optional[int]:
     """Return the finite upper bound for ``expr``, or ``None``.
 
@@ -738,8 +710,7 @@ def decompose_tiled_count(count) -> "tuple[sympy.Symbol, int] | None":
     This is how the granularity is RECOVERED rather than inferred.
     ``for_each_tile(tile_size=G)`` puts G into the count itself, so reading it
     back here means the granularity a bundle declares and the step its loop
-    takes come from one expression and cannot disagree. Not to be confused with
-    ``compute_granularity``, which picks a divisor for the SDSC route.
+    takes come from one expression and cannot disagree.
 
     Both spellings of the division are accepted, at this one point. A trip count
     reaches codegen as ``FloorDiv(s, G)``, but the kernel serializer writes
@@ -975,99 +946,6 @@ def undeclared_maximum_message(subject: str, expr) -> str:
     )
 
 
-def compute_granularity(expr: Expr, max_size: int) -> int:
-    """Return the granularity for a symbolic dimension. SDSC route only.
-
-    Deprecated. The explicit-loop route supersedes this one and never calls it:
-    there G comes from ``for_each_tile(tile_size=G)`` through the trip count, so
-    the bundle's declared granularity and the loop's own step cannot disagree.
-    TODO(issue#5890): remove with the rest of the symbolic-SDSC route.
-
-    Admissible runtime values are ``{G, 2G, ..., max_size}``. If the
-    user passed ``mark_dynamic(min=...)`` we honour it after validation;
-    otherwise we pick the smallest divisor of ``max_size`` that
-    satisfies ``config.max_buckets`` and ``config.min_default_granularity``.
-
-    Callers must only invoke this for symbolic ``expr``. See #2284,
-    #2287, #2288, #2289 for the full design.
-
-    Deferred: when the symbolic dim is the stick dim of its tensor the
-    granularity also needs to be a multiple of ``elems_per_stick(dtype)``.
-    Handled in a follow-up once the stick-dim symbolic path is enabled.
-    """
-    assert hasattr(expr, "free_symbols") and expr.free_symbols, (
-        f"compute_granularity called on non-symbolic expr={expr!r}"
-    )
-
-    max_buckets = config.max_buckets
-    min_default_g = config.min_default_granularity
-
-    # When ShapeEnv has no finite upper bound, max_size came from
-    # optimization_hint (via compute_max_size below, merged in #2003), not from
-    # mark_dynamic(max=...). The granularity is then only as trustworthy
-    # as that hint -- warn the user so they can pin it explicitly with
-    # mark_dynamic(max=...).
-    if finite_upper_or_none(expr) is None:
-        warnings.warn(
-            f"max for symbolic dim {expr} came from optimization_hint, not from "
-            f"mark_dynamic(max=...). Proceeding with max={max_size} as a "
-            f"best-effort estimate. Set max explicitly via mark_dynamic to "
-            f"lock the bucket structure.",
-            stacklevel=2,
-        )
-
-    user_min = _user_min_or_none(expr)
-    if user_min is not None and max_size % user_min != 0:
-        # "min divides max" only holds for a literal mark_dynamic(min=G),
-        # where min IS the granularity. A reserved_dims contract writes its
-        # own, independent min into the same ShapeEnv slot with no such
-        # requirement. Recognize that case via graph._spyre_dim_contracts
-        # (only that pass populates it) and fall back to auto-picking
-        # instead of raising. This whole disambiguation goes away once the
-        # symbolic-SDSC route it's guarding against is removed (TODO(issue#5890),
-        # tracked for a follow-up cleanup PR).
-        from .reserved_dims_contract import get_dim_contracts
-
-        if expr.free_symbols & get_dim_contracts(V.graph).keys():
-            user_min = None
-        else:
-            raise Unsupported(
-                f"mark_dynamic(min={user_min}) must divide max={max_size}; "
-                f"got {max_size} % {user_min} = {max_size % user_min}"
-            )
-    if user_min is not None:
-        if max_size // user_min > max_buckets:
-            raise Unsupported(
-                f"mark_dynamic(min={user_min}) produces {max_size // user_min} "
-                f"buckets, exceeds max_buckets={max_buckets}. Increase min "
-                f"to reduce the bucket count, or raise config.max_buckets."
-            )
-        return user_min
-
-    # No user min: pick the smallest divisor d of max_size where
-    # d >= min_default_g and max_size / d <= max_buckets.
-    for divisor in sorted(sympy.divisors(max_size)):
-        if divisor < min_default_g:
-            continue
-        if max_size // divisor <= max_buckets:
-            warnings.warn(
-                f"mark_dynamic(min=...) not provided for symbolic dim "
-                f"{expr}; defaulting granularity to {divisor} "
-                f"(max={max_size}, {max_size // divisor} buckets). "
-                f"Set min explicitly to override.",
-                stacklevel=2,
-            )
-            return divisor
-
-    # Unreachable for sane inputs: max_size is always a divisor of
-    # itself and gives 1 bucket, so the loop above always finds a hit.
-    # Kept as a defensive raise.
-    raise Unsupported(
-        f"No valid granularity for max={max_size} under "
-        f"max_buckets={max_buckets}, min_default_granularity={min_default_g}"
-    )
-
-
 def loop_induction_symbols(
     index: sympy.Expr, iteration_vars: "set | dict"
 ) -> list[sympy.Symbol]:
@@ -1189,31 +1067,6 @@ def concretize_index(index: sympy.Expr, loop_vars: set) -> sympy.Expr:
         return index  # No symbols concretized, return original
     result = index.xreplace(subs)
     return result
-
-
-def compute_max_size(expr: Union[Expr, int]) -> int:
-    """Return the maximum value a symbolic size expression can take.
-
-    Uses the ShapeEnv upper bound when one is recorded (i.e. the symbol was
-    created with an explicit ``max=`` constraint using mark_dynamic API). Falls
-    back to ``optimization_hint`` when no finite upper bound exists.
-
-    Needed for dynamic shape support.
-    """
-    if isinstance(expr, int):
-        return expr
-    if isinstance(expr, sympy.Integer):
-        return int(expr)
-    if not (hasattr(expr, "free_symbols") and expr.free_symbols):
-        return int(expr)
-    bound = finite_upper_or_none(expr)
-    if bound is not None:
-        return bound
-    # No finite ShapeEnv bound: fall back to the permissive hint. size_hint was
-    # removed in PT 2.12; optimization_hint is its replacement and keeps the
-    # intended "best-effort max estimate" semantics (a heuristic/fallback for
-    # unbacked symbols) rather than raising.
-    return V.graph.sizevars.optimization_hint(expr)
 
 
 def get_mem_deps_from_rw(read_writes: ReadWrites) -> list[SchedNodeArg]:
@@ -3091,7 +2944,17 @@ def compute_restickify_target_layout(
     arg: "PropArg",
     label: str = "",
 ) -> "SpyreTensorLayout | None":
-    """Compute the target STL that results from moving stl's stick to target_stick_expr.
+    """Compute the target STL that results from moving stl's stick to the loop
+    variable of target_stick_expr.
+
+    Only the target's variable is used, not which part of it the target names:
+    the new stick holds that variable's innermost values.  When the variable is
+    held by one device dim, that dim moves to the stick.  When it is spread over
+    several, only its innermost dim (smallest host stride) moves, sized by that
+    dim alone, and the others keep their part; if that dim is not a whole number
+    of sticks, the result is None.  So for ``k = 128*h + d`` held as
+    ``floor(k/128)`` and ``Mod(k, 128)``, a target of ``floor(k/128)`` still puts
+    ``Mod(k, 64)`` (from ``d``) on the stick.
 
     A target_stick_expr of 0 is the stick of a size-1 dim, which has no host dim
     to match; it is handled by compute_size1_restickify_layout.  Any other
@@ -3155,7 +3018,21 @@ def compute_restickify_target_layout(
     candidates = [j for j in range(len(idc) - 1) if new_var in idc[j].free_symbols]
     if not candidates:
         return None
-    new_sd_outer_dim = candidates[0]
+    if len(candidates) > 1:
+        # The new stick variable spans several outer dims.  Move only the dim
+        # with the smallest host stride (its lowest digits) to the stick, sized
+        # by that dim alone; its other dims keep their part of the variable.
+        new_sd_outer_dim = min(candidates, key=lambda j: stl.stride_map[j])
+        new_sd_host_size = stl.device_size[new_sd_outer_dim]
+        new_sd_host_stride = stl.stride_map[new_sd_outer_dim]
+        # The stick holds only that dim's part of the variable, so its coordinate
+        # is Mod(var, size).  Only a size that is a multiple of stick_size gives
+        # Mod(var, stick_size); any other size (for example 16) gives a stick
+        # coordinate that is not Mod(var, stick_size), even padded.
+        if new_sd_host_size % stick_size != 0:
+            return None
+    else:
+        new_sd_outer_dim = candidates[0]
     # Swapping one device axis cannot preserve another host dimension folded
     # into it (for example page * block_size + token in a paged cache).
     old_sd_free = idc[old_sd_outer_dim].free_symbols - ({old_var} if old_var else set())

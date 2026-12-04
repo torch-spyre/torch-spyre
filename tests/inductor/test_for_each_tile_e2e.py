@@ -2511,6 +2511,46 @@ class TestASymbolicTripCountRunsAtEverySize(_DynamoResetTestCase):
         self.assertEqual(counters["stats"]["unique_graphs"], 1)
 
 
+def _length_tiled_sum_and_mean_fn(x: torch.Tensor):
+    """Sum over a varying length, then divide by the length after the loop."""
+    from torch_spyre._inductor.wsr import for_each_tile
+
+    rows = x.shape[0]
+    torch._check(rows >= 128)
+    torch._check(rows <= 512)
+    torch._check(rows % 64 == 0)
+
+    def body(acc, tiles):
+        (tile,) = tiles
+        return acc + tile.sum(dim=0, keepdim=True), None
+
+    acc, _ = for_each_tile(
+        body, (x,), dims=(0,), tile_size=64, init=x.new_zeros((1, x.shape[1]))
+    )
+    return acc, acc / rows
+
+
+class TestDivideByADeclaredLength(_DynamoResetTestCase):
+    """A declared size read as a value (``acc / rows``) is refused at compile."""
+
+    SPEC = {"min": 128, "max": 512, "granularity": 64}
+
+    @expects_raise
+    def test_size_used_as_a_value_is_refused(self):
+        # TODO: when a declared size can be read as a value, this becomes a
+        # positive test: one graph, and ``mean == acc / rows`` at every size.
+        from torch._inductor.exc import InductorError
+
+        x = torch.randn(512, 64, dtype=torch.float16)
+        y = x.to(DEVICE_NAME, dynamic={0: self.SPEC})
+        y.resize_((256, 64))
+        compiled = torch.compile(_length_tiled_sum_and_mean_fn, fullgraph=True)
+        with self.assertRaisesRegex(
+            InductorError, "declared dynamic size used as a value"
+        ):
+            compiled(y)
+
+
 # #6496: shapes for a loop whose first reduction is over rows of Q and whose
 # body also has ops of other sizes (the K page), with Q built before the loop.
 FS_E, FS_KV, FS_QG, FS_D, FS_N, FS_PAGES = 4, 2, 4, 128, 128, 2
