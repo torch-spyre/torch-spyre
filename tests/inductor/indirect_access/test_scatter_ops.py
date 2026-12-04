@@ -1081,3 +1081,93 @@ class TestScatterReduceCompileDynamic:
             dynamic=True,
         )(dst.to(DEVICE), idx.to(DEVICE), src.to(DEVICE)).cpu()
         torch.testing.assert_close(got, ref, atol=_TOL_F16, rtol=_TOL_F16)
+
+
+_STICK = 32  # int32 elements per stick
+
+
+def _token_ids(Tq):
+    """[Tq, 1, 32] int32 value: row t holds t, broadcast over the index's K dim."""
+    return (
+        torch.arange(Tq, dtype=torch.int32)
+        .view(Tq, 1, 1)
+        .expand(Tq, 1, _STICK)
+        .contiguous()
+    )
+
+
+def _router_dest_rows(Tq, E, K, seed=0):
+    """[Tq, K] int32 destination rows, unique: expert e's j-th token is row e*Tq + j.
+
+    The rows must be unique: index_put with repeated indices has no defined
+    winner, and the scatter's entry dims are split across cores on that basis.
+    """
+    g = torch.Generator().manual_seed(seed)
+    sel = torch.rand(Tq, E, generator=g).topk(K, dim=1).indices
+    picked = torch.zeros(Tq, E, dtype=torch.bool)
+    picked.scatter_(1, sel, True)
+    slot = (picked.cumsum(0) - 1).gather(1, sel)
+    return (sel * Tq + slot).to(torch.int32)
+
+
+class TestIndexPut2DIndexBroadcastValue:
+    """index_put with a 2-D index and a value broadcast over the index's last dim.
+
+    The sparse MoE router's per-expert token lists (RFC #5979, step A17b): one
+    scatter writes token t's id to each of its K expert rows, reading a single
+    [Tq, 1, 32] value with scale -1 instead of a materialized [Tq*K, 32] source.
+    Covers the four failures of issue #6719: the scatter's layout taking the
+    rank of its iteration space, the source dropping the broadcast dim in the
+    SDSC, only the first stick of an index row wider than one stick being
+    converted to addresses, and a work division that splits two index-entry
+    dims being rejected as two reduction splits.
+    """
+
+    @pytest.mark.parametrize("stick_on_tq", [True, False], ids=["stick_tq", "stick_k"])
+    @pytest.mark.parametrize(
+        "Tq,E,K", [(64, 4, 2), (512, 16, 8), (1024, 32, 8), (2048, 64, 8)]
+    )
+    def test_router_token_lists(self, Tq, E, K, stick_on_tq, patch_sencores):
+        """[Tq, K] index, stick on Tq (as topk emits it) or on K.
+
+        At the small shapes Tq has fewer index sticks than there are cores, so
+        at chip-max work division splits both entry dims, Tq and K; at 1 core
+        nothing is split.
+        """
+        from torch_spyre._C import SpyreTensorLayout
+
+        addr = _router_dest_rows(Tq, E, K)
+        src = _token_ids(Tq)
+
+        def fn(src, addr):
+            dest = torch.full(
+                (E * Tq, _STICK), Tq, dtype=torch.int32, device=src.device
+            )
+            return dest.index_put((addr,), src)
+
+        ref = fn(src, addr)
+        layout = (
+            SpyreTensorLayout([Tq, K], [K, 1], torch.int32, [1, 0])
+            if stick_on_tq
+            else None
+        )
+        addr_dev = addr.to(DEVICE, device_layout=layout) if layout else addr.to(DEVICE)
+        got = torch.compile(fn, dynamic=False)(src.to(DEVICE), addr_dev).cpu()
+        torch.testing.assert_close(got, ref, atol=0, rtol=0)
+
+    @pytest.mark.parametrize("Tq,E", [(512, 16), (256, 64), (512, 64)])
+    def test_index_row_spans_sticks(self, Tq, E, patch_sencores):
+        """[Tq, E] index, stick on E: E=64 rows span two index sticks."""
+        g = torch.Generator().manual_seed(0)
+        addr = torch.randperm(Tq * E, generator=g).to(torch.int32).view(Tq, E)
+        src = _token_ids(Tq)
+
+        def fn(src, addr):
+            dest = torch.full(
+                (Tq * E, _STICK), -1, dtype=torch.int32, device=src.device
+            )
+            return dest.index_put((addr,), src)
+
+        ref = fn(src, addr)
+        got = torch.compile(fn, dynamic=False)(src.to(DEVICE), addr.to(DEVICE)).cpu()
+        torch.testing.assert_close(got, ref, atol=0, rtol=0)

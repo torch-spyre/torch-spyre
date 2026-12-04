@@ -14,6 +14,7 @@
 
 from typing import Callable
 
+import sympy
 from sympy import Symbol
 
 from .op_spec import IndirectAccess, OpSpec, TensorArg
@@ -167,6 +168,8 @@ def compute_indirect_max_dim_sizes(
     Value tensor:
       - stick dim → -1 (always dynamic)
       - dimension not in index tensor → -1 (data dimension, full range)
+      - dimension on the index tensor's stick dim → 1 (one row per index,
+        however many index sticks a row spans)
       - dimension in index tensor, multi-dim index, not the last active dim →
         idx_size (bounded by the index tensor's size along that axis)
       - dimension in index tensor, last (or only) active dim → 1 (indirect)
@@ -191,6 +194,11 @@ def compute_indirect_max_dim_sizes(
         idx_size = _get_index_tensor_device_size_at(index_arg, stride_idx)
         if idx_size is None:
             return -1
+        # One row per index along the index's own stick dim, however many
+        # index sticks a row spans (#6719).
+        stick_syms = sympy.sympify(index_arg.device_coordinates[-1]).free_symbols
+        if dim in {symbol_mapping.get(s, s) for s in stick_syms}:
+            return 1
         active_dims = _get_index_active_dims_for_value(index_arg, symbol_mapping)
         if len(active_dims) > 1 and dim != active_dims[-1]:
             # A tiled index-table row can retain the full table's physical
