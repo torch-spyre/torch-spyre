@@ -4268,10 +4268,15 @@ def _real_layout_matches_op_size(
     strides, even when the offset is static, so it must use the clean logical
     layout built below.
     """
-    logical_size = list(node.data.get_size())
-    # A Scatter's size is its iteration space, but it stores into the target
-    # buffer, so the target's layout applies whatever its rank (#6719).
-    if len(logical_size) != len(real.size) and not isinstance(node.data, Scatter):
+    # A Scatter's size is its iteration space, not the region it writes: it
+    # stores into its target, so compare the target's rank instead. A scatter
+    # into a rank-changing view is still rejected (#6719).
+    logical_size = list(
+        node.get_layout().size
+        if isinstance(node.data, Scatter)
+        else node.data.get_size()
+    )
+    if len(logical_size) != len(real.size):
         return False
     if list(node.get_layout().size) == list(real.size):
         return True

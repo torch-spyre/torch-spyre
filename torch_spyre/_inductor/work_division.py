@@ -1045,6 +1045,9 @@ def work_division_context_for_op(
         if isinstance(v, Symbol)
     }
     # A scatter's entry dims each write their own row: not reductions (#6719).
+    # This assumes an overwrite scatter's indices are unique, as PyTorch does
+    # (duplicates with accumulate=False are undefined); with duplicates, cores
+    # splitting an entry dim would race on the same row.
     coord_vars |= indirect_store_entry_syms(op)
     reduction_vars = [v for v in it_space_adjusted if v not in coord_vars]
     constraint_ctx = WorkDivConstraintContext(

@@ -1506,6 +1506,17 @@ def _create_sdsc_tensors(
     sdsc_args: list[SDSCArgs] = []
     matmul_n_dim = injected_dims.get("matmul_n_dim")
 
+    # An indirect store's destination dim order, for broadcasting its data
+    # inputs in Step 2b below; the same for every input, so computed once.
+    scatter_dest_order: list[Symbol] | None = None
+    if has_indirect_access and is_indirect_value_tensor(op_spec.args[-1]):
+        scatter_dest_order, _ = _get_device_dim_order(
+            op_spec.args[-1],
+            symbol_mapping,
+            op_spec,
+            tensor_position=len(op_spec.args) - 1,
+        )
+
     for i, arg in enumerate(op_spec.args):
         is_qfp8wt_2d_stick = _is_qfp8wt_2d_stick(arg, op_spec)
         if is_qfp8wt_2d_stick:
@@ -1617,20 +1628,20 @@ def _create_sdsc_tensors(
 
         # Step 2b: an indirect store's data input is broadcast over the
         # destination dims it lacks: take the destination's dim order and
-        # read those dims with scale -1 (#6719).
-        dest = op_spec.args[-1]
+        # read those dims with scale -1 (#6719). When Step 2 ran, it already
+        # appended every missing op dim, so this only acts when it did not.
+        # Inputs that carry all the destination's dims (the usual scatter
+        # source) are left as they are.
         if (
-            has_indirect_access
-            and is_indirect_value_tensor(dest)
+            scatter_dest_order is not None
             and i not in index_tensor_indices
             and not is_indirect_value_tensor(arg)
         ):
-            dest_order, _ = _get_device_dim_order(
-                dest, symbol_mapping, op_spec, tensor_position=len(op_spec.args) - 1
-            )
-            broadcast_dims = [d for d in dest_order if d not in dim_order]
+            broadcast_dims = [d for d in scatter_dest_order if d not in dim_order]
             if broadcast_dims:
-                dim_order = dest_order + [d for d in dim_order if d not in dest_order]
+                dim_order = scatter_dest_order + [
+                    d for d in dim_order if d not in scatter_dest_order
+                ]
                 reduced_dims = reduced_dims + broadcast_dims
 
         if is_matmul and i == 0 and matmul_x_reuse_dims:

@@ -1096,8 +1096,12 @@ def _token_ids(Tq):
     )
 
 
-def _a17b_addresses(Tq, E, K, seed=0):
-    """[Tq, K] int32 destination rows, unique: expert e's j-th token is row e*Tq + j."""
+def _router_dest_rows(Tq, E, K, seed=0):
+    """[Tq, K] int32 destination rows, unique: expert e's j-th token is row e*Tq + j.
+
+    The rows must be unique: index_put with repeated indices has no defined
+    winner, and the scatter's entry dims are split across cores on that basis.
+    """
     g = torch.Generator().manual_seed(seed)
     sel = torch.rand(Tq, E, generator=g).topk(K, dim=1).indices
     picked = torch.zeros(Tq, E, dtype=torch.bool)
@@ -1123,15 +1127,16 @@ class TestIndexPut2DIndexBroadcastValue:
     @pytest.mark.parametrize(
         "Tq,E,K", [(64, 4, 2), (512, 16, 8), (1024, 32, 8), (2048, 64, 8)]
     )
-    def test_router_token_lists(self, Tq, E, K, stick_on_tq):
+    def test_router_token_lists(self, Tq, E, K, stick_on_tq, patch_sencores):
         """[Tq, K] index, stick on Tq (as topk emits it) or on K.
 
         At the small shapes Tq has fewer index sticks than there are cores, so
-        work division splits both entry dims, Tq and K.
+        at chip-max work division splits both entry dims, Tq and K; at 1 core
+        nothing is split.
         """
         from torch_spyre._C import SpyreTensorLayout
 
-        addr = _a17b_addresses(Tq, E, K)
+        addr = _router_dest_rows(Tq, E, K)
         src = _token_ids(Tq)
 
         def fn(src, addr):
@@ -1151,7 +1156,7 @@ class TestIndexPut2DIndexBroadcastValue:
         torch.testing.assert_close(got, ref, atol=0, rtol=0)
 
     @pytest.mark.parametrize("Tq,E", [(512, 16), (256, 64), (512, 64)])
-    def test_index_row_spans_sticks(self, Tq, E):
+    def test_index_row_spans_sticks(self, Tq, E, patch_sencores):
         """[Tq, E] index, stick on E: E=64 rows span two index sticks."""
         g = torch.Generator().manual_seed(0)
         addr = torch.randperm(Tq * E, generator=g).to(torch.int32).view(Tq, E)
