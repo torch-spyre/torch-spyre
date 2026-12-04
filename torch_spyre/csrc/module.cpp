@@ -568,6 +568,7 @@ PYBIND11_MODULE(_C, m) {
       py::arg("pool"));
 
   // Start of Shared Metadata bindings
+
   py::enum_<flex::SlotStatus>(m, "SlotStatus")
       .value("EMPTY", flex::SlotStatus::EMPTY)
       .value("RESERVED", flex::SlotStatus::RESERVED)
@@ -581,10 +582,10 @@ PYBIND11_MODULE(_C, m) {
       .def_readonly("slot", &flex::SlotUtilized::slot)
       .def_readonly("status", &flex::SlotUtilized::status);
 
-  py::class_<flex::SlotReserved>(m, "SlotReserved")
-      .def_readonly("slot", &flex::SlotReserved::slot)
-      .def_readonly("status", &flex::SlotReserved::status)
-      .def_readonly("generation", &flex::SlotReserved::generation);
+  py::class_<flex::SlotReservation>(m, "SlotReservation")
+      .def_readonly("slot", &flex::SlotReservation::slot)
+      .def_readonly("status", &flex::SlotReservation::status)
+      .def_readonly("generation", &flex::SlotReservation::generation);
 
   py::class_<flex::PoolFull>(m, "PoolFull")
       .def_readonly("pool_id", &flex::PoolFull::poolId);
