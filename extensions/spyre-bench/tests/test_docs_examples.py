@@ -232,7 +232,7 @@ class RealCatalogs(unittest.TestCase):
         self.assertEqual(cat.errors, [])
         for c in cat.cases:
             ing = cat.ingest_inputs(c)
-            self.assertEqual((ing["profile"], tuple(ing["disc_keys"])), ("perf-kernel", engine.INGEST_DISC_KEYS))
+            self.assertEqual((ing["profile"], tuple(ing["disc_keys"])), ("kernel", engine.INGEST_DISC_KEYS))
             self.assertEqual(ing["disc"]["input_shapes"], c["workload"]["flags"].get("input_shapes", ""))
 
     def test_shared_definitions_match_their_producers(self):

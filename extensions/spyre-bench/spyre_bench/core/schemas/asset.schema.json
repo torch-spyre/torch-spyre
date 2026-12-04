@@ -1255,6 +1255,43 @@
     "path"
    ]
   },
+  "axis_slot": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "slot": {
+     "type": "string",
+     "pattern": "^[a-z0-9]([a-z0-9._@-]{0,126}[a-z0-9])?$",
+     "description": "a slot the adopting Project fills in spec.adopts[].slots; each row is one axis value"
+    },
+    "set": {
+     "type": "object",
+     "additionalProperties": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "number"
+       },
+       {
+        "type": "boolean"
+       }
+      ]
+     },
+     "description": "dotted patch path -> template over the row's keys; a lone {key} keeps the row's type"
+    },
+    "token": {
+     "type": "string",
+     "description": "template over the row's keys; default {name}"
+    }
+   },
+   "required": [
+    "slot",
+    "set"
+   ],
+   "description": "an axis a bundle leaves open: the bundle owns the field paths, the Project supplies the rows"
+  },
   "matrix": {
    "type": "object",
    "additionalProperties": false,
@@ -1277,6 +1314,9 @@
        },
        {
         "$ref": "#/$defs/axis_sweep"
+       },
+       {
+        "$ref": "#/$defs/axis_slot"
        }
       ]
      }
