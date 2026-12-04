@@ -12,14 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
+import json
 import os
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 from collections.abc import Sequence
 from concurrent.futures import Future, TimeoutError as FuturesTimeoutError
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import torch
 from torch._inductor.async_compile import AsyncCompile, get_compile_threads
@@ -40,6 +43,7 @@ from torch_spyre._inductor.kernel_provenance import (
     build_kernel_provenance_descriptor,
 )
 from torch_spyre._inductor.codegen.bundle import generate_bundle
+from torch_spyre.profiler import _dbo_opt_trace
 from torch_spyre.profiler._ffdc import CATEGORY_COMPILE_BACKEND, try_collect
 from .kernel_runner import (
     SpyreFrontendOnlyRunner,
@@ -236,6 +240,163 @@ def _compile_to_dir(
     return symbol_kinds
 
 
+# dbo-opt's own pass trace (newer deeptools only): when each pass ran, on which
+# thread, as Chrome-trace JSON written by dbo-opt when it exits. See
+# ``backend_pass_timing`` in _inductor/config.
+_PASS_TRACE_FLAG = "--dbo-pass-trace-to"
+# Under the Inductor cache dir, beside (not inside) the Spyre kernel cache: a
+# measurement belongs to the run that made it, not to the reusable kernel.
+_PASS_TIMING_DIRNAME = "spyre-pass-timing"
+
+
+class _PassTiming(NamedTuple):
+    """What ``SPYRE_BACKEND_PASS_TIMING`` asks of one backend compile."""
+
+    root: str  # <Inductor cache dir>/spyre-pass-timing
+    trace: bool  # whether the dbo-opt on PATH can write its pass trace
+
+
+@functools.lru_cache(maxsize=None)
+def _dbo_opt_supports_pass_trace(dbo_opt: str | None) -> bool:
+    """Whether this dbo-opt binary has ``--dbo-pass-trace-to``, from its ``--help``.
+
+    An older deeptools rejects the option as unknown, which would fail every
+    compile. Probed once per binary, in the parent (see ``_backend_pass_timing``).
+    Any failure to probe counts as no, and is warned about once, since only the
+    runs' spans are then recorded.
+    """
+    supported = False
+    if dbo_opt:
+        try:
+            proc = subprocess.run(
+                [dbo_opt, "--help"], capture_output=True, text=True, timeout=10
+            )
+            supported = f"{_PASS_TRACE_FLAG}=" in proc.stdout
+        except Exception:  # noqa: BLE001 - a probe must not fail the compile
+            pass
+    if not supported:
+        logger.warning(
+            "SPYRE_BACKEND_PASS_TIMING: dbo-opt (%s) has no %s; only each "
+            "run's span is recorded, no pass trace",
+            dbo_opt,
+            _PASS_TRACE_FLAG,
+        )
+    return supported
+
+
+def _backend_pass_timing() -> _PassTiming | None:
+    """What to record for each backend compile, or None when the setting is off.
+
+    Resolved in the parent and handed to the backend compile, like the other
+    settings, so a pool worker neither reads config nor probes dbo-opt. The
+    worker runs dbo-opt with the parent's PATH, so it is the binary probed here.
+    Also makes the profiler traces this process exports carry the runs (see
+    ``_dbo_opt_trace``).
+    """
+    if not _spyre_config.backend_pass_timing:
+        return None
+    _dbo_opt_trace.install(_trace_records)
+    return _PassTiming(
+        root=os.path.join(cache_dir(), _PASS_TIMING_DIRNAME),
+        trace=_dbo_opt_supports_pass_trace(shutil.which("dbo-opt")),
+    )
+
+
+def _trace_records() -> tuple[str, str] | None:
+    """Where this process's dbo-opt runs are recorded, and under which rank: what
+    an exported profiler trace is given. None when the setting is off."""
+    if not _spyre_config.backend_pass_timing:
+        return None
+    return os.path.join(cache_dir(), _PASS_TIMING_DIRNAME), os.environ.get("RANK", "0")
+
+
+def _pass_timing_record_dir(
+    pass_timing: _PassTiming, kernel_name: str, bundle_dir: str
+) -> str | None:
+    """Make ``<root>/<kernel name>/<bundle dir name>``, one dbo-opt run's record.
+
+    The kernel name, since the pass trace does not carry it and a kernel-cache
+    bundle dir is named after its cache key; the bundle dir's name, since it is
+    unique per compile (a fresh mkdtemp, or the cache key plus a uuid), so two
+    ranks racing for one key, or a recompile, never overwrite each other's
+    record. Made before dbo-opt runs, since dbo-opt writes its trace there
+    itself. None, with a warning, when it cannot be made: nothing is recorded.
+    """
+    out_dir = os.path.join(
+        pass_timing.root,
+        _safe_kernel_name(kernel_name),
+        os.path.basename(os.path.normpath(bundle_dir)),
+    )
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError as exc:
+        logger.warning("dbo-opt run not recorded in %s: %s", out_dir, exc)
+        return None
+    return out_dir
+
+
+def _pass_trace_flags(
+    record_dir: str | None, rank: str, pass_timing: _PassTiming | None
+) -> list[str]:
+    """``[--dbo-pass-trace-to=<record dir>/dbo-opt.passes.rank<rank>.json]``, or
+    nothing when there is no record dir or this dbo-opt has no such option."""
+    if record_dir is None or pass_timing is None or not pass_timing.trace:
+        return []
+    trace = os.path.join(record_dir, f"dbo-opt.passes.rank{rank}.json")
+    return [f"{_PASS_TRACE_FLAG}={trace}"]
+
+
+def _run_recorded(
+    cmd: list[str],
+    record_dir: str | None,
+    rank: str,
+    kernel_name: str,
+    **run_kwargs: Any,
+) -> subprocess.CompletedProcess:
+    """``subprocess.run(cmd, **run_kwargs)``, recording the run's span when
+    ``record_dir`` is given.
+
+    The span, ``<record_dir>/dbo-opt.span.rank<rank>.json``, is written whatever
+    the outcome: ``start_ns``/``end_ns`` on the wall clock (epoch nanoseconds,
+    the clock a profiler trace and dbo-opt's pass trace are on), ``duration_ns``
+    on the monotonic clock, dbo-opt's ``returncode`` (null when it did not
+    finish), ``timed_out``, the kernel, and the pid of the process that ran it
+    (a compile-pool worker, or this process). It covers what the pass trace
+    cannot: dbo-opt's start-up before the first pass and its exit after the
+    last. A failure to write it is logged and otherwise ignored.
+    """
+    start_ns, t0 = time.time_ns(), time.monotonic_ns()
+    returncode: int | None = None
+    timed_out = False
+    try:
+        proc = subprocess.run(cmd, **run_kwargs)
+        returncode = proc.returncode
+        return proc
+    except subprocess.CalledProcessError as exc:
+        returncode = exc.returncode
+        raise
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        raise
+    finally:
+        if record_dir is not None:
+            span = {
+                "start_ns": start_ns,
+                "end_ns": time.time_ns(),
+                "duration_ns": time.monotonic_ns() - t0,
+                "returncode": returncode,
+                "timed_out": timed_out,
+                "kernel": kernel_name,
+                "pid": os.getpid(),
+            }
+            path = os.path.join(record_dir, f"dbo-opt.span.rank{rank}.json")
+            try:
+                with open(path, "w") as fh:
+                    json.dump(span, fh)
+            except Exception as exc:  # a measurement must never fail a compile
+                logger.warning("dbo-opt run span not saved in %s: %s", path, exc)
+
+
 def _run_backend_compiler(
     kernel_name: str,
     compile_dir: str,
@@ -243,6 +404,7 @@ def _run_backend_compiler(
     backend_loop_unroll: bool,
     ktir_device_mlir: str,
     timeout: float | None,
+    pass_timing: _PassTiming | None = None,
 ) -> str:
     """Compile one materialized bundle with dbo-opt and return its directory.
 
@@ -258,6 +420,9 @@ def _run_backend_compiler(
     ``ktir_device_mlir`` is the same parent-side device override used for the key.
     ``timeout`` is likewise resolved in the parent (``_backend_compile_timeout``)
     so a runtime config change reaches pool workers too.
+    ``pass_timing`` is the parent's ``_backend_pass_timing()``: when not None,
+    the run is recorded (see ``_run_recorded`` and ``_pass_trace_flags``) under
+    the ``RANK`` in ``env`` (default 0).
     """
     _check_backend_compiler_on_path()
 
@@ -271,6 +436,13 @@ def _run_backend_compiler(
     # Always pass the resolved value, including the default, so compilation
     # matches the cache key instead of depending on dbo-opt's own default.
     cmd.append(f"--enable-loop-unroll={int(backend_loop_unroll)}")
+    rank = env.get("RANK", "0")
+    record_dir = (
+        _pass_timing_record_dir(pass_timing, kernel_name, compile_dir)
+        if pass_timing is not None
+        else None
+    )
+    cmd += _pass_trace_flags(record_dir, rank, pass_timing)
     cmd += [
         f"--export-dir={compile_dir}",
         "-kEmitSpyreCode",
@@ -285,8 +457,11 @@ def _run_backend_compiler(
             # before -- left uncaptured, every kernel dumps its whole bundle
             # module into the user's terminal.  Capturing also makes the
             # compiler's own diagnostics available to the error paths below.
-            proc = subprocess.run(
+            proc = _run_recorded(
                 cmd,
+                record_dir,
+                rank,
+                kernel_name,
                 capture_output=True,
                 text=True,
                 check=True,
@@ -473,6 +648,9 @@ class SpyreAsyncCompile(AsyncCompile):
         assert not _spyre_config.frontend_only, (
             "frontend-only must stop before the backend is submitted"
         )
+        # Resolved here, in the parent, like the other settings: workers do not
+        # re-read config.
+        pass_timing = _backend_pass_timing()
         if get_compile_threads() > 1:
             # The first use creates the pool and submits its readiness probe.
             # Waiting for that short probe guarantees the first Spyre kernel is
@@ -487,6 +665,7 @@ class SpyreAsyncCompile(AsyncCompile):
                     backend_loop_unroll,
                     ktir_device_mlir,
                     timeout,
+                    pass_timing,
                 )
 
         with timing_recorder.stage(_BACKEND_STAGE, kernel=kernel_name, tool="dbo-opt"):
@@ -497,6 +676,7 @@ class SpyreAsyncCompile(AsyncCompile):
                 backend_loop_unroll,
                 ktir_device_mlir,
                 timeout,
+                pass_timing,
             )
         return None
 
@@ -850,6 +1030,15 @@ class SpyreAsyncCompile(AsyncCompile):
         cmd = ["dbo-opt", "--from-ktir"]
         if _spyre_config.ktir_device_mlir:
             cmd.append(f"--device={_spyre_config.ktir_device_mlir}")
+        # This path runs in the parent, so the setting is resolved directly.
+        pass_timing = _backend_pass_timing()
+        rank = os.environ.get("RANK", "0")
+        record_dir = (
+            _pass_timing_record_dir(pass_timing, kernel_name, output_dir)
+            if pass_timing is not None
+            else None
+        )
+        cmd += _pass_trace_flags(record_dir, rank, pass_timing)
         cmd += [
             f"--export-dir={output_dir}",
             "--kEmitSpyreCode",
@@ -868,8 +1057,11 @@ class SpyreAsyncCompile(AsyncCompile):
                 with timing_recorder.stage(
                     _BACKEND_STAGE, kernel=kernel_name, tool="dbo-opt"
                 ):
-                    proc = subprocess.run(
+                    proc = _run_recorded(
                         cmd,
+                        record_dir,
+                        rank,
+                        kernel_name,
                         capture_output=True,
                         text=True,
                         check=True,
