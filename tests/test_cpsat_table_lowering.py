@@ -1087,6 +1087,26 @@ def test_a_factor_over_two_buffers_is_ranked_on_their_combined_position():
     assert isinstance(plan.index, CompactIndex) and plan.index.parent.size == 12
 
 
+def test_a_switch_whose_factor_and_rest_share_an_input_is_exact():
+    """log(x) and x + y both read x: each case's x is the rest's x. Under a log the
+    switch is read as its table, on one grid over x and y."""
+
+    def shared() -> tuple[Case, Index, sympy.Basic]:
+        case = Case()
+        position = case.add_input("x", x=[1.0, 2.0, 4.0])
+        case.add_input("y", y=[0.5, 3.0, 5.0, 9.0])
+        x, y = case.symbol("x"), case.symbol("y")
+        return case, position, (x + y) * sympy.log(x)
+
+    case, position, product = shared()
+    plan = case.assert_exact(product)
+    assert type(plan) is SwitchRealization and plan.index == position
+    assert type(plan.rest) is SumRealization
+    assert plan.entries() == 10  # one table over x and y holds 12
+    case, _, product = shared()
+    assert type(case.assert_exact(sympy.log(1 + product))) is TableRealization
+
+
 def test_a_literal_times_a_sum_is_a_gate():
     """The rest's entries count once, where Stage 5's one table held them twice, and
     the literal adds no case; its values 0 and 1 scale nothing, so the rest needs no
@@ -1275,7 +1295,9 @@ def test_a_gated_or_tabled_quotient_is_divided_as_lambdify_prints_it(
 
 # Forms lambdify prints by their node: a Mul with a negative power as one division and
 # a rational coefficient as a factor, (1/49)*x; a power of a half as sqrt(x) and of
-# minus a half as 1/sqrt(x).
+# minus a half as 1/sqrt(x). A Float exponent is printed as written, x**0.5 and
+# x**(-0.5): numpy computes the first as sqrt(x) only for a broadcast exponent (_on),
+# and the second is pow, not 1/sqrt(x), at x = 7.
 PRINTED_FORMS = [
     lambda x, y: 98 / x,
     lambda x, y: x / 49,
@@ -1288,6 +1310,8 @@ PRINTED_FORMS = [
     lambda x, y: x ** sympy.Rational(-1, 2),
     lambda x, y: x ** sympy.Rational(3, 2),
     lambda x, y: x**-2,
+    lambda x, y: x ** sympy.Float(0.5),
+    lambda x, y: x ** sympy.Float(-0.5),
 ]
 
 
@@ -1295,9 +1319,10 @@ def test_a_mul_or_a_pow_is_computed_as_lambdify_prints_it():
     """98/x is Mul(98, Pow(x, -1)): from the list of 1/x it would be 98 * (1/x), one
     ulp under 2 at x = 49. A Mul reads a power with a negative exponent as its base
     (operands) and divides once by it, and multiplies by a rational, as lambdify
-    prints x/49; a power of a half is sqrt(x), which x**0.5 is not at x = 2921, and a
-    lone x**(-1/2) is 1/sqrt(x). Each list is lambdify's to the bit."""
-    assert math.floor(98 * (1 / 49)) == 1 and 2921**0.5 != math.sqrt(2921)
+    prints x/49; a power of a half is sqrt(x), which numpy's pow is not at x = 2921
+    unless the exponent is broadcast, and a lone x**(-1/2) is 1/sqrt(x). Each list is
+    lambdify's to the bit."""
+    assert math.floor(98 * (1 / 49)) == 1
     x, y = sympy.symbols("x y", positive=True)
     assert lowering.operands(98 / x) == [98, x]
     assert lowering.operands(x / 49) == [sympy.Rational(1, 49), x]
