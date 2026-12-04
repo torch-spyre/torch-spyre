@@ -35,7 +35,10 @@ import torch
 import torch._prims_common as utils
 from torch._higher_order_ops.scan import scan, scan_op
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
-from torch.fx.experimental.symbolic_shapes import statically_known_true
+from torch.fx.experimental.symbolic_shapes import (
+    has_static_value,
+    statically_known_true,
+)
 from torch._subclasses.fake_tensor import is_fake
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils._pytree import (
@@ -1018,6 +1021,12 @@ def for_each_tile(
                 f"for_each_tile() out_dim={out_dim} is invalid for output"
                 f"{keystr(path)} with tile rank {rank}: {exc}"
             ) from exc
+        if dim != 0 and not has_static_value(y.shape[0]):
+            raise NotImplementedError(
+                f"for_each_tile() out_dim={out_dim} is not supported with a symbolic "
+                "trip count; return the tile with that axis first, use out_dim=0, "
+                "and movedim the result after the loop"
+            )
         return _stacked_to_full(y, dim)
 
     out = tree_map_with_path(stack_output, ys)

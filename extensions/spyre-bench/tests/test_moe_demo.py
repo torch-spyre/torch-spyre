@@ -30,17 +30,17 @@ def test_moe_demo_expands_and_validates_without_errors():
 
 
 PINNED_IDS = {
-    "moe_loop_c1_g256": "ec1cbeb4-0281-5d0d-8e9f-e116a12c4a70",
-    "moe_loop_c1_g512": "055d4835-daf8-5c94-a175-2d7c7d2a2c04",
-    "moe_loop_c2_g256": "87bd0adb-f8fb-5214-838d-28c13ad95aaf",
-    "moe_loop_c2_g512": "dfacf45e-8778-53b6-8c5d-ec8bc741bfd9",
-    "moe_loop_c4_g256": "5de2ce61-cf71-53f8-9206-5099c28c31b1",
-    "moe_loop_c4_g512": "b6cd31ac-8b6d-5749-b307-64098d675c63",
-    "moe_loop_int32_index": "dbaae63e-d034-5c34-8c4a-ce4d195b2f3c",
-    "moe_loop_int8": "cc977a46-4115-558d-827b-07fc8f10ebe2",
-    "moe_serve_c1": "73673257-3a50-5411-b798-baf796384c25",
-    "moe_serve_c32": "7e68c66a-a504-5d6c-a387-bf1ae79df184",
-    "moe_serve_c8": "f37caa5e-3b88-54cb-a25a-5fe783097420",
+    "moe_loop_c1_g256": "4611126e-d7fa-5c97-8bd1-845b88a38dfd",
+    "moe_loop_c1_g512": "eb4c014f-7d1f-5b1e-9a26-82e69822339b",
+    "moe_loop_c2_g256": "224ed25c-cc32-588e-9443-54de7f0244c0",
+    "moe_loop_c2_g512": "377f0619-5196-5bff-a696-0fc9791d9c61",
+    "moe_loop_c4_g256": "53a5a3fb-c206-5a8f-ae0b-089c08fe639f",
+    "moe_loop_c4_g512": "30a77700-3ce3-58dd-be1b-997bb76b9e69",
+    "moe_loop_int32_index": "06620cb2-7de6-52c6-b319-001916dab875",
+    "moe_loop_int8": "e8929ba2-527f-56f5-bdaa-fba886bfe24f",
+    "moe_serve_c1": "47ea914e-6145-5d57-8a43-5850c7f2c836",
+    "moe_serve_c32": "e69967fc-14d2-56a5-8830-3ca070828c0b",
+    "moe_serve_c8": "b869e1ce-a6cf-5ec7-bbce-aec376eb2c5d",
 }
 
 

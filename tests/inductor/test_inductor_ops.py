@@ -11427,30 +11427,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
 
         _compare_op_with_cpu(fn, None, x, y, scalar)
 
-    def test_scalar_comparison(self):
-        self.test_eq_scalar_int_42()
-
-    def test_eq_scalar_constant_int(self):
-        self.test_eq_scalar_int_10()
-
-    def test_eq_scalar_constant_float(self):
-        self.test_eq_scalar_float_3_5()
-
-    def test_eq_scalar_constant_negative(self):
-        self.test_eq_scalar_negative_5()
-
-    def test_eq_scalar_constant_zero(self):
-        self.test_eq_scalar_zero()
-
-    def test_eq_scalar_constant_multidim(self):
-        self.test_eq_scalar_multidim_2d()
-
-    def test_eq_scalar_constant_large_tensor(self):
-        self.test_eq_scalar_multidim_large()
-
-    def test_eq_scalar_vs_tensor_comparison(self):
-        self.test_eq_scalar_vs_tensor_mixed()
-
     @pytest.mark.filterwarnings("ignore::torch_spyre.ops.fallbacks.FallbackWarning")
     def test_unary_op(self, op, x):
         if op == torch.reciprocal:
