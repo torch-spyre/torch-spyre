@@ -351,10 +351,17 @@ LEGACY_TAG_ALIASES = {
 # ingest_adapter.profile_keys). `generic` has no fixed list: the keys are the sorted prop names the block gives.
 INGEST_DISC_KEYS = ("record_type", "config_name", "input_shapes", "run_mode", "kernel_name", "is_total")
 _VLLM_KEYS = ("record_type", "run_mode", "tensor_parallel", "input_len", "output_len")
+_SWEEP_KEYS = _VLLM_KEYS + ("concurrency", "num_prompts", "max_model_len", "max_num_seqs")
+# A profile names a key list, never a product: `kernel` is any op or layer component's list and `serve`
+# any serving engine's, so a second engine reuses one definition. The product spellings stay valid for
+# the catalogs that already carry them. The name itself is not hashed, so an alias moves no id.
 ID_PROFILES = {
+    "kernel": INGEST_DISC_KEYS,
+    "serve": _VLLM_KEYS,
+    "serve-sweep": _SWEEP_KEYS,
     "perf-kernel": INGEST_DISC_KEYS,
     "vllm": _VLLM_KEYS,
-    "vllm-sweep": _VLLM_KEYS + ("concurrency", "num_prompts", "max_model_len", "max_num_seqs"),
+    "vllm-sweep": _SWEEP_KEYS,
 }
 GENERIC_PROFILE = "generic"
 DEFAULT_PROFILE = "perf-kernel"
