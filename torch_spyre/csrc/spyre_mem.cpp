@@ -758,6 +758,53 @@ constexpr const char* kCopyAdvice =
 }  // namespace
 
 /*
+ * Converts a stride map from device-view units to host units.
+ *
+ * A device dim j tiled from host dim i has
+ *   stride_map[j] = step * dev_strides[i],
+ * where step is how many elements of dim i one index of j covers. The same
+ * step on the host is step * cpu_strides[i]. Converting each entry this way
+ * handles a sliced host dim of any width and a dense one alike. Scaling by the
+ * ratio of whole host and device rows instead truncated a non-whole ratio, such
+ * as 10240 / 8192 for base[:, 0:8192] of a [N, 10240] tensor (issue 6326).
+ *
+ * An expanded host dim (stride 0) converts to 0. Only an H2D source can be
+ * expanded: a D2H destination cannot, since PyTorch refuses to write into an
+ * expanded view. Copies of stride-0 sources are still wrong in some cases
+ * (issue 6543).
+ *
+ * @param stl: SpyreTensorLayout of the dev tensor
+ * @param dev_sizes: dimension sizes of the dev tensor
+ * @param dev_strides: dimension strides of the dev tensor
+ * @param cpu_strides: dimension strides of the CPU tensor
+ * @return the stride map with every entry in host units
+ */
+auto to_host_stride_map(const SpyreTensorLayout& stl,
+                        const std::vector<int64_t>& dev_sizes,
+                        const std::vector<int64_t>& dev_strides,
+                        const std::vector<int64_t>& cpu_strides)
+    -> std::vector<int64_t> {
+  const int host_rank = dev_strides.size();
+  const std::vector<std::vector<int>> tile_map =
+      get_tile_map(dev_sizes, dev_strides, stl.device_size, stl.stride_map);
+
+  std::vector<int64_t> host_stride_map = stl.stride_map;
+  for (int i = 0; i < host_rank; i++) {
+    const int64_t dev_stride = dev_strides[i];
+    for (const int& j : tile_map[i]) {
+      const int64_t device_stride = stl.stride_map[j];
+      if (device_stride <= 0) continue;
+      TORCH_CHECK(dev_stride > 0 && device_stride % dev_stride == 0,
+                  "Invalid stride map entry ", device_stride,
+                  " for device dimension ", j, ": not a multiple of host ",
+                  "dimension ", i, "'s device stride ", dev_stride);
+      host_stride_map[j] = device_stride / dev_stride * cpu_strides[i];
+    }
+  }
+  return host_stride_map;
+}
+
+/*
  * Generate description of data conversion for a tensor.
  *
  * @param cpu_tensor: CPU-side tensor (source for H2D, destination for D2H)
@@ -1066,51 +1113,25 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
     stl.stride_map = dst_stride_map;
   }
 
-  if (host2device) {
-    // If the dev_strides do not match the cpu_strides then the cpu_tensor is
-    // sliced and/or expanded. A sliced device tensor already has host strides
-    // in its stride_map (see pass 1 above), so it is not converted again.
-    if (!dev_sliced && cpu_strides != dev_strides) {
-      // In these cases we update the stride_map of the SpyreTensorLayout to
-      // reflect the cpu_strides instead of the dev_strides.
+  // A sliced device tensor already has host strides in its stride_map (see
+  // pass 1 above), so only a whole device tensor is handled here.
+  if (!dev_sliced) {
+    if (cpu_strides != dev_strides) {
+      // The host tensor is a view with strides of its own: sliced, gapped,
+      // transposed or (H2D only) expanded. Convert the stride_map to host
+      // units and keep the host tensor's own sizes and strides, so the DMA
+      // addresses each host element at its own offset.
       //
-      // A device dim j tiled from host dim i has
-      //   stride_map[j] = step * dev_strides[i],
-      // where step is how many elements of dim i one index of j covers. The
-      // same step on the host is step * cpu_strides[i]. Converting each entry
-      // this way handles a sliced host dim of any width and a dense one alike.
-      // Scaling by the ratio of whole host and device rows instead truncated a
-      // non-whole ratio, such as 10240 / 8192 for base[:, 0:8192] of a
-      // [N, 10240] tensor (issue 6326). An expanded host dim converts to 0, but
-      // copies of stride-0 sources are still wrong in some cases (issue 6543).
-      //
-      // Note that these updates are only applied to the local copy of the
+      // Note that this update is only applied to the local copy of the
       // SpyreTensorLayout. The SpyreTensorImpl for the dev_tensor is not
       // modified.
-      const int host_rank = cpu_sizes.size();
-      const std::vector<std::vector<int>> tile_map =
-          get_tile_map(dev_sizes, dev_strides, stl.device_size, stl.stride_map);
-
-      std::vector<int64_t> dst_stride_map = stl.stride_map;
-      for (int i = 0; i < host_rank; i++) {
-        const int64_t dev_stride = dev_strides[i];
-        for (const int& j : tile_map[i]) {
-          const int64_t device_stride = stl.stride_map[j];
-          if (device_stride <= 0) continue;
-          TORCH_CHECK(dev_stride > 0 && device_stride % dev_stride == 0,
-                      "Invalid stride map entry ", device_stride,
-                      " for device dimension ", j, ": not a multiple of host ",
-                      "dimension ", i, "'s device stride ", dev_stride);
-          dst_stride_map[j] = device_stride / dev_stride * cpu_strides[i];
-        }
-      }
-
-      stl.stride_map = dst_stride_map;
-    }
-  } else {
-    // If the device tensors is not sliced we use the original dma_sizes and
-    // dma_strides.
-    if (!dev_sliced) {
+      stl.stride_map =
+          to_host_stride_map(stl, dev_sizes, dev_strides, cpu_strides);
+    } else if (!host2device) {
+      // The host tensor has the same strides as the device view (a fresh
+      // .cpu() buffer, or .cpu() of a view whose strides PyTorch preserves),
+      // so the DMA moves the whole allocation in dense order using the
+      // original dma_sizes and dma_strides.
       cpu_sizes = dma_sizes;
       cpu_strides = dma_strides;
     }
@@ -1875,6 +1896,41 @@ std::optional<ShardedBox> sharded_box(const at::Tensor& sharded,
     if (box.start[i] + box.sizes[i] > global[i]) return std::nullopt;
   }
   return box;
+}
+
+void spyre_mark_replicated(const at::Tensor& tensor) {
+  TORCH_CHECK(tensor.is_privateuseone() && tensor.has_storage(),
+              "expected a Spyre tensor with storage");
+  // The tag lives on the storage, so it would silently cover every other
+  // tensor sharing it. Only a whole, contiguous base may be marked.
+  TORCH_CHECK(tensor.storage_offset() == 0 && tensor.is_contiguous(),
+              "only a contiguous Spyre tensor with zero storage offset can be "
+              "marked as replicated (the mark applies to the whole storage)");
+  // A leading slice such as base[:4] has offset 0 and is contiguous too, so
+  // also require the tensor to span its whole storage. The storage holds the
+  // device bytes of the default layout of the tensor's own shape (or the host
+  // bytes, if larger), as allocated by spyre_empty_strided.
+  const size_t whole_bytes =
+      std::max<size_t>(get_device_size_in_bytes(SpyreTensorLayout(
+                           tensor.sizes().vec(), tensor.scalar_type())),
+                       tensor.nbytes());
+  TORCH_CHECK(tensor.storage().nbytes() == whole_bytes,
+              "only a whole Spyre tensor can be marked as replicated, not a "
+              "view of a larger storage (the mark applies to the whole "
+              "storage)");
+  auto* ctx =
+      static_cast<SharedOwnerCtx*>(tensor.storage().data_ptr().get_context());
+  TORCH_CHECK(ctx != nullptr, "cannot mark empty Spyre storage as replicated");
+  TORCH_CHECK(!ctx->sharding.has_value() && ctx->shard_view == nullptr,
+              "only unified Spyre storage can be marked as replicated");
+  ctx->replicated = true;
+}
+
+bool spyre_is_replicated(const at::Tensor& tensor) {
+  if (!tensor.is_privateuseone() || !tensor.has_storage()) return false;
+  auto* ctx =
+      static_cast<SharedOwnerCtx*>(tensor.storage().data_ptr().get_context());
+  return ctx != nullptr && ctx->replicated;
 }
 
 uint64_t shard_device_address(const at::Tensor& sharded, int64_t shard_index,
