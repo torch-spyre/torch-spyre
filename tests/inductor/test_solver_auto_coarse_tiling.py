@@ -67,10 +67,9 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivision,
     CoreDivisionBuffer,
     RelayoutCopyBuffer,
-    TileAxis,
-    TileSpec,
     relayout_copy_name,
 )
+from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.utils import get_ncores_for_buffers
 from torch_spyre._inductor.wsr import for_each_tile
 

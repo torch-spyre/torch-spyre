@@ -99,9 +99,8 @@ from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolve
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     LifetimeBoundBuffer,
-    TileAxis,
-    TileSpec,
 )
+from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.utils import (
     is_empty_tiled_layout,
 )

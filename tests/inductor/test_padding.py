@@ -66,7 +66,7 @@ from torch_spyre._inductor.padding import (
 from torch_spyre._inductor.scratchpad import allocator
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad import utils as scratchpad_utils
-from torch_spyre._inductor.scratchpad.plan_solver import TileAxis, TileSpec
+from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from utils_inductor import (
     try_reinterpret_host_shape,
     total_core_split,

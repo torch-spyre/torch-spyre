@@ -64,12 +64,8 @@ from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import coarse_tiling, ilp_solver_ortools
 from torch_spyre._inductor.scratchpad.coarse_tiling import MAX_SEARCH_TILE_DEPTH
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivision,
-    SolveError,
-    TileAxis,
-    TileSpec,
-)
+from torch_spyre._inductor.scratchpad.plan_solver import CoreDivision, SolveError
+from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.wsr import span_overflow_hint_analysis
 from torch_spyre._inductor.wsr.coarse_tile import reject_nested_loops
 from torch_spyre.constants import DEVICE_NAME

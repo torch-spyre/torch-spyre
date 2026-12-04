@@ -70,7 +70,8 @@ from ..wsr.coarse_tile import (
 from ..wsr.coarse_tile_span_overflow import span_overflow_groups
 from ..wsr.loop_tiling_lowering import tile_groups
 from ..wsr.span_overflow_hint_analysis import _layout_has_static_span_metadata
-from .plan_solver import CoreDivisionBuffer, TileAxis, TileSpec
+from .plan_solver import CoreDivisionBuffer
+from .sog.tiling import TileAxis, TileSpec
 from .utils import buffer_not_read_in_full
 
 # The deepest nest the allocator's search may propose. The lowering builds one

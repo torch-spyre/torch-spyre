@@ -1,0 +1,363 @@
+# Copyright 2026 The Torch-Spyre Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from dataclasses import dataclass, fields
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
+
+import sympy
+from torch._inductor.dependencies import MemoryDep
+from torch._inductor.ir import (
+    ComputedBuffer,
+    InputBuffer,
+    Layout,
+    MutationLayoutSHOULDREMOVE,
+    Operation,
+    Pointwise,
+    Reduction,
+    Scatter,
+)
+from torch._inductor.virtualized import V
+
+from torch_spyre._inductor.core_mapping import PerCoreView
+from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.ir import FixedTiledLayout
+from torch_spyre._inductor.pass_utils import (
+    _is_matmul_op,
+    find_matmul_generated_var,
+    find_reduction_var,
+    host_coordinates,
+    identify_matmul_inputs,
+    indirect_info_from_op,
+    iteration_space_from_op,
+    op_read_writes,
+)
+from torch_spyre._inductor.scratchpad.sog.flags import Restriction
+from torch_spyre._inductor.scratchpad.sog.graph import Axis, InPort, OutPort, WorkSplit
+from torch_spyre._inductor.scratchpad.sog.tiling import TileSpec
+
+if TYPE_CHECKING:
+    from torch._inductor.ir import Buffer
+
+    from torch_spyre._inductor.scratchpad.sog.hardware import OpFactory
+
+
+_Port = TypeVar("_Port", InPort, OutPort)
+
+
+def _ports_of_type(node: "OpNode", port_type: type[_Port]) -> Iterator[_Port]:
+    for field in fields(node):
+        value = getattr(node, field.name)
+        for item in value if isinstance(value, tuple) else (value,):
+            if isinstance(item, port_type):
+                yield item
+
+
+@dataclass(eq=False, kw_only=True)
+class OpNode(ABC):
+    """What every node has. Never instantiated: every node is a concrete subclass.
+
+    ``view`` is the node's own per-core view. ``matches`` tests an IR op with the
+    predicates codegen uses; ``from_ir`` reads the node from it.
+    """
+
+    name: str  # the op's buffer name in the GraphLowering
+    layout: FixedTiledLayout | None
+    loop_path: tuple[int, ...] = ()
+    stick: int | None = None  # None: the solve decides
+    resident: bool | None = None
+    offset: int | None = None
+    view: PerCoreView | None = None
+
+    def in_ports(self) -> tuple[InPort, ...]:
+        """Every in port, in operand order."""
+        return tuple(sorted(_ports_of_type(self, InPort), key=lambda p: p.operand))
+
+    def out_port(self) -> OutPort:
+        (port,) = _ports_of_type(self, OutPort)
+        return port
+
+    @classmethod
+    @abstractmethod
+    def matches(cls, op: "Operation | Buffer") -> bool: ...
+
+    @classmethod
+    @abstractmethod
+    def from_ir(cls, op: "Operation | Buffer", factory: "OpFactory") -> "OpNode": ...
+
+
+def _tiled_layout_or_none(op: "Operation | Buffer") -> FixedTiledLayout | None:
+    layout = op.get_layout()
+    return layout if isinstance(layout, FixedTiledLayout) else None
+
+
+@dataclass(eq=False, kw_only=True)
+class InputNode(OpNode):
+    out: OutPort
+
+    @classmethod
+    def matches(cls, op: "Operation | Buffer") -> bool:
+        return isinstance(op, InputBuffer)
+
+    @classmethod
+    def from_ir(cls, op: "Operation | Buffer", factory: "OpFactory") -> "InputNode":
+        return cls(name=op.get_name(), layout=_tiled_layout_or_none(op), out=OutPort())
+
+
+def _memory_reads(op: ComputedBuffer) -> list[MemoryDep]:
+    return [dep for dep in op_read_writes(op).reads if isinstance(dep, MemoryDep)]
+
+
+def _write(op: ComputedBuffer) -> MemoryDep:
+    (write,) = op_read_writes(op).writes
+    assert isinstance(write, MemoryDep)
+    return write
+
+
+def _host_layout(buffer: "Operation | Buffer") -> Layout:
+    layout = buffer.get_layout()
+    if isinstance(layout, MutationLayoutSHOULDREMOVE):
+        return layout.real_layout()
+    return layout
+
+
+def _iteration_axes(op: ComputedBuffer) -> tuple[Axis, ...]:
+    """One axis per iteration variable: the output's, then the reduction's."""
+    written = _write(op).ranges
+    reducing = isinstance(op.data, Reduction)
+    return tuple(
+        Axis(symbol, extent, reduction=reducing and symbol not in written)
+        for symbol, extent in iteration_space_from_op(op).items()
+    )
+
+
+def _axis_map(
+    layout: Layout,
+    dep: MemoryDep,
+    op: ComputedBuffer,
+    axes: dict[sympy.Symbol, Axis],
+) -> dict[Axis, int]:
+    """The host dim of the tensor each axis walks; the first dim, if it walks two."""
+    result: dict[Axis, int] = {}
+    for dim, coordinate in enumerate(host_coordinates(layout, dep, None, op=op)):
+        for symbol in coordinate.free_symbols:
+            if symbol in axes:
+                result.setdefault(axes[symbol], dim)
+    return result
+
+
+def _in_port(
+    name: str,
+    operand: int,
+    dep: MemoryDep,
+    op: ComputedBuffer,
+    axes: dict[sympy.Symbol, Axis],
+) -> InPort:
+    return InPort(
+        name=name,
+        operand=operand,
+        index=dep.index,
+        axis_map=_axis_map(_host_layout(V.graph.get_buffer(dep.name)), dep, op, axes),
+    )
+
+
+def _destination_port(
+    name: str, operand: int, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
+) -> InPort:
+    write = _write(op)
+    return InPort(
+        name=name,
+        operand=operand,
+        index=write.index,
+        axis_map=_axis_map(_host_layout(op), write, op, axes),
+    )
+
+
+@dataclass(eq=False, kw_only=True)
+class ComputeNode(OpNode):
+    """An op that runs. Never instantiated.
+
+    Each subclass says which IR ops it represents (``matches``) and how its ports
+    read them (``operands_from_ir``).
+    """
+
+    RESTRICTIONS: ClassVar[Restriction]
+    axes: tuple[Axis, ...]
+    out: OutPort
+    writes_into: OpNode | None = None
+    work_split: WorkSplit | None = None
+    tiling: TileSpec | None = None
+    deferred_write: OpNode | None = None
+
+    @classmethod
+    @abstractmethod
+    def operands_from_ir(
+        cls, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
+    ) -> dict[str, Any]:
+        """The node's ports, and any field only this type has, by field name."""
+
+    @classmethod
+    def from_ir(cls, op: "Operation | Buffer", factory: "OpFactory") -> "ComputeNode":
+        assert isinstance(op, ComputedBuffer)
+        axes = _iteration_axes(op)
+        by_symbol = {axis.symbol: axis for axis in axes}
+        out = OutPort(
+            axis_map=_axis_map(_host_layout(op), _write(op), op, by_symbol),
+        )
+        return cls(
+            name=op.get_name(),
+            layout=_tiled_layout_or_none(op),
+            axes=axes,
+            out=out,
+            **cls.operands_from_ir(op, by_symbol),
+        )
+
+
+def _single(deps: list[MemoryDep], what: str, op: ComputedBuffer) -> MemoryDep:
+    if len(deps) != 1:
+        raise Unsupported(f"{op.get_name()}: expected one {what}, got {len(deps)}")
+    return deps[0]
+
+
+@dataclass(eq=False, kw_only=True)
+class PointwiseNode(ComputeNode):
+    RESTRICTIONS = Restriction.WHOLE_STICKS | Restriction.POINTWISE_STICKS
+    inputs: tuple[InPort, ...]
+
+    @classmethod
+    def matches(cls, op: "Operation | Buffer") -> bool:
+        return isinstance(op, ComputedBuffer) and isinstance(op.data, Pointwise)
+
+    @classmethod
+    def operands_from_ir(
+        cls, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
+    ) -> dict[str, Any]:
+        reads = _memory_reads(op)
+        return {
+            "inputs": tuple(
+                _in_port(f"in{i}", i, dep, op, axes) for i, dep in enumerate(reads)
+            )
+        }
+
+
+@dataclass(eq=False, kw_only=True)
+class MatmulNode(ComputeNode):
+    RESTRICTIONS = (
+        Restriction.WHOLE_STICKS
+        | Restriction.MATMUL_STICKS
+        | Restriction.PADDED_REDUCTION_UNSPLIT
+        | Restriction.ENCODED_K_UNSPLIT
+    )
+    x: InPort
+    y: InPort
+    k: Axis
+    n: Axis
+
+    @classmethod
+    def matches(cls, op: "Operation | Buffer") -> bool:
+        return isinstance(op, ComputedBuffer) and _is_matmul_op(op)
+
+    @classmethod
+    def operands_from_ir(
+        cls, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
+    ) -> dict[str, Any]:
+        reads = _memory_reads(op)
+        write = _write(op)
+        x, y = identify_matmul_inputs(reads, write)
+        return {
+            "x": _in_port("x", 0, x, op, axes),
+            "y": _in_port("y", 1, y, op, axes),
+            "k": axes[find_reduction_var([x, y], write)],
+            "n": axes[find_matmul_generated_var(y, x, write, op)],
+        }
+
+
+@dataclass(eq=False, kw_only=True)
+class ReductionNode(ComputeNode):
+    RESTRICTIONS = Restriction.WHOLE_STICKS | Restriction.PADDED_REDUCTION_UNSPLIT
+    src: InPort
+
+    @classmethod
+    def matches(cls, op: "Operation | Buffer") -> bool:
+        return isinstance(op, ComputedBuffer) and isinstance(op.data, Reduction)
+
+    @classmethod
+    def operands_from_ir(
+        cls, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
+    ) -> dict[str, Any]:
+        src = _single(_memory_reads(op), "read", op)
+        return {"src": _in_port("src", 0, src, op, axes)}
+
+
+@dataclass(eq=False, kw_only=True)
+class GatherNode(ComputeNode):
+    RESTRICTIONS = Restriction.WHOLE_STICKS | Restriction.INDIRECT_ACCESS
+    table: InPort
+    index: InPort
+
+    @classmethod
+    def matches(cls, op: "Operation | Buffer") -> bool:
+        return (
+            isinstance(op, ComputedBuffer)
+            and isinstance(op.data, Pointwise)
+            and any(dep.is_indirect() for dep in _memory_reads(op))
+        )
+
+    @classmethod
+    def operands_from_ir(
+        cls, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
+    ) -> dict[str, Any]:
+        index_names, _, _ = indirect_info_from_op(op)
+        reads = _memory_reads(op)
+        table = _single([d for d in reads if d.is_indirect()], "gather table", op)
+        index = _single([d for d in reads if d.name in index_names], "index", op)
+        return {
+            "table": _in_port("table", 0, table, op, axes),
+            "index": _in_port("index", 1, index, op, axes),
+        }
+
+
+@dataclass(eq=False, kw_only=True)
+class ScatterNode(ComputeNode):
+    RESTRICTIONS = Restriction.WHOLE_STICKS | Restriction.INDIRECT_ACCESS
+    dest: InPort
+    index: InPort
+    values: InPort
+
+    @classmethod
+    def matches(cls, op: "Operation | Buffer") -> bool:
+        return isinstance(op, ComputedBuffer) and isinstance(op.data, Scatter)
+
+    @classmethod
+    def operands_from_ir(
+        cls, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
+    ) -> dict[str, Any]:
+        index_names, _, _ = indirect_info_from_op(op)
+        reads = _memory_reads(op)
+        index = _single([d for d in reads if d.name in index_names], "index", op)
+        values = _single([d for d in reads if d.name not in index_names], "values", op)
+        return {
+            "dest": _destination_port("dest", 0, op, axes),
+            "index": _in_port("index", 1, index, op, axes),
+            "values": _in_port("values", 2, values, op, axes),
+        }
+
+
+# The card's op classes decide the restrictions here. For more than one card each
+# node should instead hold a card-side OpCard, chosen by the op factory, carrying
+# the restrictions and the behaviour that varies by card. See "Subclass per card, or
+# a bridge" in the spyre-roadmap plan plans/lx-allocator.md.
+def restrictions(node: ComputeNode) -> Restriction:
+    return type(node).RESTRICTIONS

@@ -459,6 +459,10 @@ layout_solver: Literal[
     "greedy", "bestfit", "firstfit", "cpsat", "simulated_annealing"
 ] = os.environ.get("LAYOUT_SOLVER", "cpsat")  # type: ignore[assignment]
 
+# The accelerator card the scratchpad optimizer plans for: a key of
+# ``scratchpad.sog.hardware.HARDWARE``.
+hardware: Literal["spyre_v1"] = "spyre_v1"
+
 # co_optimizing_lx_planning requires a layout_solver whose solver is natively
 # core-division-capable ("cpsat" with ortools installed, or
 # "simulated_annealing"). Every other combination -- "greedy"/"bestfit"/

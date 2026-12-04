@@ -83,13 +83,12 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     LifetimeBoundBuffer,
     MemoryPlanSolver,
     SolveError,
-    TileSpec,
     BufferType,
     RelayoutCopyBuffer,
-    TileAxis,
     build_relayout_copy,
     relayout_copy_name,
 )
+from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
 from torch_spyre._inductor.scratchpad.residency_rules import buffer_residency_reason
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
@@ -144,6 +143,8 @@ from torch_spyre._inductor.constants import (
     KEEP_BY_INDEX_OP,
     MASK_BY_INDEX_OP,
     POOL_OPS,
+    SPYRE_LX_ALLOCATION_GRANULARITY_BYTES,
+    SPYRE_LX_BYTES,
 )
 
 from torch_spyre._inductor import config, timing_recorder
@@ -225,12 +226,12 @@ logger = get_inductor_logger("scratchpad.allocator")
 # reintroducing the ownership mismatch of issue #3222 (Torch would read the new
 # name while the backend kept defaulting the old one).  These constants define
 # the fixed part of that contract.
-_LX_PHYSICAL_CAPACITY_BYTES = 2 << 20
+_LX_PHYSICAL_CAPACITY_BYTES = SPYRE_LX_BYTES
 _LX_PROGRAM_DEBUG_RESERVATION_BYTES = 64 << 10
 _LX_TRACKER_CAPACITY_BYTES = (
     _LX_PHYSICAL_CAPACITY_BYTES - _LX_PROGRAM_DEBUG_RESERVATION_BYTES
 )
-_LX_ALLOCATION_GRANULARITY_BYTES = 128
+_LX_ALLOCATION_GRANULARITY_BYTES = SPYRE_LX_ALLOCATION_GRANULARITY_BYTES
 
 
 def _handoff_child_start(

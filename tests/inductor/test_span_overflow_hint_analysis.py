@@ -90,7 +90,7 @@ from torch_spyre._inductor.scratchpad.allocator import (
     _spec_within_read_distance,
 )
 from torch_spyre._inductor.loop_facts import enclosing_loops
-from torch_spyre._inductor.scratchpad.plan_solver import TileAxis, TileSpec
+from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.wsr.span_overflow_hint_analysis import (
     ChunkingInfo,
     SpanOverflowTileLevel,

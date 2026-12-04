@@ -95,7 +95,7 @@ from ..scratchpad.coarse_tiling import (
     _symbolic_extent_reason,
     try_resolve_tile_axis_loop_vars,
 )
-from ..scratchpad.plan_solver import TileAxis, TileSpec
+from ..scratchpad.sog.tiling import TileAxis, TileSpec
 from .coarse_tile import _stick_host_dim, reduction_loop_vars
 from .span_overflow_hint_analysis import (
     _MAX_AUTO_TILE_SPLIT_COUNT,

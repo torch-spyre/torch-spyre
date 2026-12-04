@@ -1,0 +1,115 @@
+# Copyright 2026 The Torch-Spyre Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from enum import Enum
+from typing import ClassVar
+
+from torch_spyre._inductor.core_mapping import PerCoreView
+from torch_spyre._inductor.ir import FixedTiledLayout
+
+
+class Memory(Enum):
+    LX = "lx"
+    HBM = "hbm"
+
+
+@dataclass(eq=False, kw_only=True)
+class Step(ABC):
+    """One transform on a data edge. Never instantiated; each kind subclasses it.
+
+    ``layout`` and ``view`` are what the step writes; ``None`` keeps the input's.
+    ``position`` is the step's place on its edge, ``None`` for the solve to decide.
+    """
+
+    CHOSEN: ClassVar[bool]  # chosen by the solve, or forced
+    LOCATIONS: ClassVar[frozenset[Memory]]  # where it may live
+    CHANGES: ClassVar[frozenset[str]]  # what it changes: "layout", "view", "memory"
+    resident: bool | None = None
+    offset: int | None = None
+    footprint: int
+    pinned: bool = False
+    position: int | None = None
+    layout: FixedTiledLayout | None = None
+    view: PerCoreView | None = None
+
+    @abstractmethod
+    def accepts(
+        self, layout: FixedTiledLayout, view: PerCoreView | None, memory: Memory
+    ) -> bool:
+        """Whether the step may read an input with this layout and view from memory."""
+
+    @abstractmethod
+    def output(
+        self, layout: FixedTiledLayout, view: PerCoreView | None
+    ) -> tuple[FixedTiledLayout, PerCoreView | None]:
+        """The layout and view the step writes from the ones it reads."""
+
+
+@dataclass(eq=False, kw_only=True)
+class CopyOut(Step):
+    CHOSEN = False
+    LOCATIONS = frozenset({Memory.HBM})
+    CHANGES = frozenset({"memory"})
+
+    def accepts(
+        self, layout: FixedTiledLayout, view: PerCoreView | None, memory: Memory
+    ) -> bool:
+        return True
+
+    def output(
+        self, layout: FixedTiledLayout, view: PerCoreView | None
+    ) -> tuple[FixedTiledLayout, PerCoreView | None]:
+        return layout, view
+
+
+@dataclass(eq=False, kw_only=True)
+class Restickify(Step):
+    CHOSEN = False
+    LOCATIONS = frozenset({Memory.LX, Memory.HBM})
+    CHANGES = frozenset({"layout"})
+
+    def accepts(
+        self, layout: FixedTiledLayout, view: PerCoreView | None, memory: Memory
+    ) -> bool:
+        # A resident source sliced across cores is the cross-frame hazard.
+        return not (memory is Memory.LX and view is not None and view.split_product > 1)
+
+    def output(
+        self, layout: FixedTiledLayout, view: PerCoreView | None
+    ) -> tuple[FixedTiledLayout, PerCoreView | None]:
+        return (
+            layout if self.layout is None else self.layout,
+            view if self.view is None else self.view,
+        )
+
+
+@dataclass(eq=False, kw_only=True)
+class Relayout(Step):
+    CHOSEN = True
+    LOCATIONS = frozenset({Memory.LX, Memory.HBM})
+    CHANGES = frozenset({"view"})
+    # Lets a completed-reduction route read only the last core of each K group.
+    reduction_split: int | None = None
+
+    def accepts(
+        self, layout: FixedTiledLayout, view: PerCoreView | None, memory: Memory
+    ) -> bool:
+        return memory is Memory.LX
+
+    def output(
+        self, layout: FixedTiledLayout, view: PerCoreView | None
+    ) -> tuple[FixedTiledLayout, PerCoreView | None]:
+        return layout, view if self.view is None else self.view
