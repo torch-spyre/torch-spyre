@@ -135,7 +135,8 @@ class Schemas(unittest.TestCase):
         reg.finish()
         self.assertEqual(reg.errors, [])
         self.assertEqual(sorted(reg.packs), ["comms", "core", "kernel", "llm", "pg", "spyre"])
-        self.assertGreaterEqual(len(reg.types), 20)
+        # 19 since llm/vllm, llm/hf-transformers and llm/lm-eval-model became the one llm/engine type.
+        self.assertGreaterEqual(len(reg.types), 19)
         self.assertGreaterEqual(len(reg.metrics), 20)
         self.assertGreaterEqual(len(reg.attrs), 50)
         self.assertIn("spyre/pf", reg.device_classes)
@@ -1478,8 +1479,8 @@ NEG = [  # (case, catalog, file, old, new, expected message fragment)
         "base cycle",
         "llm-demo",
         "encoder/serve-demo-embed-a.yaml",
-        "metadata: {name: demo-embed-a-tp1-fp16}\nspec:\n  type: llm/vllm",
-        "metadata: {name: demo-embed-a-tp1-fp16}\nspec:\n  base: demo-embed-a-tp1-fp16-pc\n  type: llm/vllm",
+        "metadata: {name: demo-embed-a-tp1-fp16}\nspec:\n  type: llm/engine",
+        "metadata: {name: demo-embed-a-tp1-fp16}\nspec:\n  base: demo-embed-a-tp1-fp16-pc\n  type: llm/engine",
         "cyclic",
     ),
     (
@@ -2165,11 +2166,11 @@ class PinningRequest(unittest.TestCase):
         c = cat("llm-demo")
         case = next(x for x in c.cases if x["name"] == "latency_pinned_demo-llm-c_tp1_in64_out64")
         ids = c.ids(case)
-        self.assertEqual(ids["benchmark_id"], "57055cb0-da70-500e-963e-fe15615233f9")
+        self.assertEqual(ids["benchmark_id"], "4676df4f-99c0-5500-b7b0-2ab9c291088c")
         env = c.effective("Environment", case["environment"])
         self.assertNotIn("env.label.cpu_pinning", c.env_labels(env))
         series = {k: c.env_labels(env)[k] for k in c.project.spec["series_labels"]}
-        self.assertEqual(engine.series_key(ids["benchmark_id"], series), "85eb2a6f-9f13-58a0-af9d-5af87ebbe25b")
+        self.assertEqual(engine.series_key(ids["benchmark_id"], series), "7d100b59-a410-599d-93db-45ce42db8991")
         self.assertEqual(
             engine.env_id_of({"env.fp.kernel": "6.8", "env.fp.cpu.base_ghz": 2.4}),
             "c01117b6-9647-50f1-9012-21b539e2ba65",
