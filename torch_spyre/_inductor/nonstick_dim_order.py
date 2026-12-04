@@ -88,8 +88,7 @@ from torch_spyre._C import (
 
 from .constants import BATCH_MATMUL_FP8_OP, MATMUL_REDUCTION_OPS
 from .errors import Unsupported
-from .loop_facts import enclosing_loops
-from .loop_node import move_after, move_before, record_member
+from .loop_node import move_after, move_before
 from .insert_restickify import (
     _create_restickify_node,
     _fixed_tiled,
@@ -107,6 +106,7 @@ from .pass_utils import (
     get_matmul_m_size,
     get_matmul_n_size,
     indirect_info_from_op,
+    join_consumer_loops,
     reorder_valid_elements,
     try_device_coordinates,
 )
@@ -1239,10 +1239,8 @@ def _insert_mutation_relayout_copy(
     # A loop-carried destination changes on every trip, even though its base
     # address is fixed. Both full-buffer copies must stay inside the scatter's
     # loop so other carry readers observe the preceding iteration's updates.
-    levels = enclosing_loops(mutation_op)
-    if levels:
-        for copy_op in (buf_tmp, buf_copyback):
-            record_member(copy_op, [((), ()) for _ in levels])
+    for copy_op in (buf_tmp, buf_copyback):
+        join_consumer_loops(copy_op, mutation_op, tiled=False)
 
     logger.info(
         "nonstick_dim_order: inserted mutation relayout copy for %s "

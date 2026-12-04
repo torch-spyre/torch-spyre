@@ -2605,19 +2605,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     1,
                 ),
             },
-            # The cast's fp32 value lacks the second stick of a stick pair, so it
-            # reads memory that was never written: the result is wrong on most runs
-            # and right on some, and a pass is reported, not an error.
-            "expect_fail_unstable": {
-                "2d_batch1_k4_dim1_lt64": (
-                    "the cast's fp32 value lacks the second stick of a stick pair "
-                    "(#3999), so the indices come back wrong on most runs"
-                ),
-                "2d_batch1_k4_dim1_gt64": (
-                    "the cast's fp32 value lacks the second stick of a stick pair "
-                    "(#3999), so the indices come back wrong on some runs"
-                ),
-            },
         },
         # (x, bins, min, max). The MoE router case is int32 expert ids with min=0,
         # max=bins-1 (gemma-4-26B-A4B: 24 tokens x top-8 = 192 ids, 128 experts).
@@ -11225,30 +11212,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             return scalar_result, tensor_result
 
         _compare_op_with_cpu(fn, None, x, y, scalar)
-
-    def test_scalar_comparison(self):
-        self.test_eq_scalar_int_42()
-
-    def test_eq_scalar_constant_int(self):
-        self.test_eq_scalar_int_10()
-
-    def test_eq_scalar_constant_float(self):
-        self.test_eq_scalar_float_3_5()
-
-    def test_eq_scalar_constant_negative(self):
-        self.test_eq_scalar_negative_5()
-
-    def test_eq_scalar_constant_zero(self):
-        self.test_eq_scalar_zero()
-
-    def test_eq_scalar_constant_multidim(self):
-        self.test_eq_scalar_multidim_2d()
-
-    def test_eq_scalar_constant_large_tensor(self):
-        self.test_eq_scalar_multidim_large()
-
-    def test_eq_scalar_vs_tensor_comparison(self):
-        self.test_eq_scalar_vs_tensor_mixed()
 
     @pytest.mark.filterwarnings("ignore::torch_spyre.ops.fallbacks.FallbackWarning")
     def test_unary_op(self, op, x):
