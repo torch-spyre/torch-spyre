@@ -5653,7 +5653,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             },
             # TODO: int8 has no device bitwise op; when one exists this must pass.
             "expect_raise": {
-                "int8_2d": "bitwise_not on operands other than IEEE_INT32 tensors",
+                "int8_2d": "bitwise_not on operands of formats",
             },
         },
         (
@@ -5687,7 +5687,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             },
             # TODO: int8 has no device bitwise op; when one exists this must pass.
             "expect_raise": {
-                "int8_2d": "bitwise_and on operands other than IEEE_INT32 tensors",
+                "int8_2d": "bitwise_and on operands of formats",
             },
         },
         (
