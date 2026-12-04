@@ -2710,7 +2710,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     0,
                 ),
             },
-            "expect_fail": {"3d_k8_dim2_fp16": _TOPK_INDEX_D2H_REASON},
         },
         ("test_sort", "test_sort_cpu"): {
             "param_sets": {
