@@ -655,37 +655,71 @@ spec:
 
 ### The models (hf-adapters)
 
-hf-adapters keeps the model list in one file and generates a Benchmark per model. Each model expands to six cases, two
-`config` values (`full-model`, `one-block`) by three `mode` values (`prefill-only`, `decode-only`, `generate`):
+There is no Benchmark file here either. The `config` x `mode` grid is the same measurement for every
+adopter, so it ships with the engine in the `model-layer` bundle, with the model left open as a
+**slot**. Each row of that slot expands to six cases, two `config` values (`full-model`, `one-block`)
+by three `mode` values (`prefill-only`, `decode-only`, `generate`):
 
-```yaml validated in=real-perf-suite-models/hf-models/gpt2.yaml
+```yaml validated bundle=model-layer/models/model-layer.yaml
+# yaml-language-server: $schema=../../../core/schemas/resources.schema.json
+apiVersion: bench/v1alpha1
+kind: Benchmark
+metadata:
+  name: model-layer
+  description: A model or one of its blocks, timed in prefill, decode and generate.
 spec:
   type: perf
   level: layer
-  tier: sanity
-  system: hf-models-spyre-fp16
+  system: op-library
   workload:
     type: kernel/layer
-    model: "gpt2"
+    model: from-slot
     layer: full_model
-    flags: {run_mode: prefill_only}
-    load: {executor: iterations, iterations: 5}
   matrix:
+    name_template: '{model}/config={config}/mode={mode}'
     axes:
+      model:
+        slot: models
+        token: '{name}'
+        set:
+          tier: '{tier}'
+          est_hours: '{est_hours}'
+          workload.model: '{model}'
+          # The short name the row is recorded under: the stored series, and a {case.flags.bench_name}
+          # token for runners whose report names a model by that name rather than by its full path.
+          workload.flags.bench_name: '{name}'
+          identity.name: '{name}'
       config:
-        - {token: full-model, patch: {workload: {layer: full_model}}}
-        - {token: one-block, patch: {workload: {layer: one_block}}}
+        - token: full-model
+          patch: {workload: {layer: full_model}}
+        - token: one-block
+          patch: {workload: {layer: one_block}}
       mode:
-        - {token: prefill-only, patch: {workload: {flags: {run_mode: prefill_only}}}}
-        - {token: decode-only, patch: {workload: {flags: {run_mode: decode_only}}}}
-        - {token: generate, patch: {workload: {flags: {run_mode: generate}}}}
+        - token: prefill-only
+          patch: {workload: {bucket: [1, 512], flags: {run_mode: prefill_only}}}
+        - token: decode-only
+          patch: {workload: {bucket: [4, 128], flags: {run_mode: decode_only}}}
+        - token: generate
+          patch: {workload: {bucket: [4, 128], flags: {run_mode: generate}}}
 ```
 
-The tier follows the producer's model list: `core` for the two larger models, `extended` for the rest, `sanity` for the
-one model the `smoke` Selection uses. The default metric of `kernel/layer` is `kernel.total_duration`. These Benchmarks
-have no `identity` block and no `run.command`: the hf-adapters definitions' own README says nothing there runs in CI
-yet and that the engine's ids differ from the existing model rows' until it can pin a legacy discriminator set. They
-validate, explain and plan; the engine does not run them. Do not read their ids as the stored ones.
+The bundle owns where a row's values land, because that is portable; the adopting Project owns which
+rows exist, because that is not. `identity.name` comes from the row, so thirty models keep thirty
+stored series instead of collapsing into one. `load` is deliberately absent: torch-spyre measures 20
+iterations and hf-adapters 5, so how hard to push is the adopter's call while what to measure is not.
+
+The rows themselves, and the tier each carries, come from the producer's own model list:
+
+```yaml validated in=real-perf-suite-models/project.yaml
+      slots:
+        models:
+          - {name: gemma-4-26b-a4b-it, model: "google/gemma-4-26B-A4B-it", tier: core, est_hours: 1.0}
+          - {name: ministral-3-14b-instruct-2512, model: "mistralai/Ministral-3-14B-Instruct-2512", tier: core, est_hours: 1.0}
+          - {name: gpt2, model: "gpt2", tier: sanity, est_hours: 1.0}
+```
+
+`core` for the two larger models, `extended` for the rest, `sanity` for the one the `smoke` Selection
+uses. The default metric of `kernel/layer` is `kernel.total_duration`.
 
 ```yaml validated in=real-perf-suite-models/project.yaml
 apiVersion: bench/v1alpha1
