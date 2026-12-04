@@ -181,6 +181,24 @@ class TestStickRelocation(unittest.TestCase):
             {name: ([s], _silu_reshape(out)) for name, (s, out) in cases.items()}
         )
 
+    def test_clone_of_a_split_read_of_the_stick_dim(self):
+        # The copy a reshape of a permuted view makes is a clone. A clone that
+        # walks its input's stick dim in steps used to be rejected ("Unexpected
+        # stick expression 2*d1 + d3") where every other single-arg op relocates
+        # the stick. A 2x2 window gather of an NCHW tensor is such a read: W
+        # carries the stick and is read as 2*wo + kw.
+        def windows(x):  # (N, C, H, W) -> (N, H/2 * W/2, 4, C)
+            n, c, h, w = x.shape
+            v = x.permute(0, 2, 3, 1).reshape(n, h // 2, 2, w // 2, 2, c)
+            return v.permute(0, 1, 3, 2, 4, 5).reshape(n, (h // 2) * (w // 2), 4, c)
+
+        self._check_dense(
+            {
+                "C=64 8x8": ([(1, 64, 8, 8)], windows),
+                "C=128 8x16, batch 2": ([(2, 128, 8, 16)], windows),
+            }
+        )
+
     def test_aligned_reshape(self):
         self._check_dense(
             {"aligned": ([(1, 32, 128 * 128)], _silu_reshape((1, 32, 128, 128)))}
