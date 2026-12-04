@@ -82,7 +82,7 @@ test_suite_config:
       tests:
         - names:
             - TestSpyreModelOps::test_model_ops_db
-          mode: xfail
+          mode: mandatory_success
           tags:
             - model__gemma-4-12B-it
           edits:
@@ -142,6 +142,9 @@ test_suite_config:
                   tags:
                     - torch.clone.1
                 - name: torch.where
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: an fp16-to-fp32 EA shuffle of a 32-element stick dim refuses the padded stick pair (#6685)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -166,6 +169,10 @@ test_suite_config:
                     - constant
                     - torch.where.1
                 - name: torch.nn.functional.embedding
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: 'a restickify of the whole [262144, 3840] vocab table needs a per-core span of 960 MB, over the 256 MB limit (#6882, device side
+                    #4218)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -2762,6 +2769,9 @@ test_suite_config:
                     - constant
                     - torch.getitem.11
                 - name: torch.nn.functional.linear
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: a restickify of the whole [262144, 3840] weight needs a per-core span of 960 MB, over the 256 MB limit (#6882)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -2912,6 +2922,10 @@ test_suite_config:
                     - constant
                     - torch.where.2
                 - name: torch.nn.functional.embedding
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: 'a restickify of the whole [262144, 3840] vocab table needs a per-core span of 960 MB, over the 256 MB limit (#6882, device side
+                    #4218)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -5132,6 +5146,9 @@ test_suite_config:
                     - constant
                     - torch.getitem.17
                 - name: torch.nn.functional.linear
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: a restickify of the whole [262144, 3840] weight needs a per-core span of 960 MB, over the 256 MB limit (#6882)
                   sample_inputs_func:
                     args:
                       - tensor:

@@ -87,7 +87,7 @@ from .constants import (
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger, warn_once
-from .loop_facts import counted_loop_path, enclosing_loops, is_looped
+from .loop_facts import enclosing_loops, is_looped, shared_loop_depth
 from .loop_node import LoopNode, all_ops, record_member, replace_op
 from .pass_counters import (
     COUNTERS,
@@ -119,6 +119,9 @@ _SPYRE_METADATA_ATTRS = (
     # One immutable record shared by a for_each_tile carry's persistent
     # storage and its in-loop update operation.
     "_loop_carry_record",
+    # A nested result handoff, eligible for elision after all splices resolve
+    # the output proxies. Must survive the splice's consumer rewrites.
+    "_nested_carry_forward",
     # Ground-truth tiled-dim tag stamped by lower_tile_dim_marker
     # (lowering.py) on a for_each_tile tile read; consumed and erased by
     # _consume_tile_dim_markers (for_each_tile_lowering.py). Must survive
@@ -2954,7 +2957,17 @@ def compute_restickify_target_layout(
     arg: "PropArg",
     label: str = "",
 ) -> "SpyreTensorLayout | None":
-    """Compute the target STL that results from moving stl's stick to target_stick_expr.
+    """Compute the target STL that results from moving stl's stick to the loop
+    variable of target_stick_expr.
+
+    Only the target's variable is used, not which part of it the target names:
+    the new stick holds that variable's innermost values.  When the variable is
+    held by one device dim, that dim moves to the stick.  When it is spread over
+    several, only its innermost dim (smallest host stride) moves, sized by that
+    dim alone, and the others keep their part; if that dim is not a whole number
+    of sticks, the result is None.  So for ``k = 128*h + d`` held as
+    ``floor(k/128)`` and ``Mod(k, 128)``, a target of ``floor(k/128)`` still puts
+    ``Mod(k, 64)`` (from ``d``) on the stick.
 
     A target_stick_expr of 0 is the stick of a size-1 dim, which has no host dim
     to match; it is handled by compute_size1_restickify_layout.  Any other
@@ -3018,7 +3031,21 @@ def compute_restickify_target_layout(
     candidates = [j for j in range(len(idc) - 1) if new_var in idc[j].free_symbols]
     if not candidates:
         return None
-    new_sd_outer_dim = candidates[0]
+    if len(candidates) > 1:
+        # The new stick variable spans several outer dims.  Move only the dim
+        # with the smallest host stride (its lowest digits) to the stick, sized
+        # by that dim alone; its other dims keep their part of the variable.
+        new_sd_outer_dim = min(candidates, key=lambda j: stl.stride_map[j])
+        new_sd_host_size = stl.device_size[new_sd_outer_dim]
+        new_sd_host_stride = stl.stride_map[new_sd_outer_dim]
+        # The stick holds only that dim's part of the variable, so its coordinate
+        # is Mod(var, size).  Only a size that is a multiple of stick_size gives
+        # Mod(var, stick_size); any other size (for example 16) gives a stick
+        # coordinate that is not Mod(var, stick_size), even padded.
+        if new_sd_host_size % stick_size != 0:
+            return None
+    else:
+        new_sd_outer_dim = candidates[0]
     # Swapping one device axis cannot preserve another host dimension folded
     # into it (for example page * block_size + token in a paged cache).
     old_sd_free = idc[old_sd_outer_dim].free_symbols - ({old_var} if old_var else set())
@@ -5600,22 +5627,6 @@ def moved_loop_term(
             "copy"
         )
     return term if term != 0 else None
-
-
-def shared_loop_depth(a: Operation, b: Operation) -> int:
-    """How many outermost counted loops ``a`` and ``b`` share.
-
-    The length of the common prefix of their counted-loop paths. An extern kernel
-    runs once, outside its loop, so its path is empty and it shares none.
-    """
-    depth = 0
-    for level_a, level_b in zip(
-        counted_loop_path(a), counted_loop_path(b), strict=False
-    ):
-        if level_a != level_b:
-            break
-        depth += 1
-    return depth
 
 
 def join_consumer_loops(
