@@ -77,12 +77,12 @@ from .scratchpad.lx_relayout import (
 from .pass_utils import (
     concretize_expr,
     declared_dims_in,
+    finite_upper_or_none,
     op_read_writes,
     max_trip_count,
     require_declared_count,
     symbolic_count_bounds,
     with_shape_env_replacements,
-    finite_upper_or_none,
     iteration_space,
     iteration_space_with_splits,
     indirect_access_subs_from_kernel,
@@ -173,10 +173,6 @@ def _serialize_value(v):
 
     This is needed because ``op_info`` dicts may contain symbolic scalars
     (e.g. ``1.0 / s97``) that came from Inductor's symbolic analysis.
-
-    TODO(issue#220): once SDSC generation produces symbolic JSON
-    (``symbolDefinitions_``), this function should emit symbolic references
-    rather than concretizing.
     """
     if isinstance(v, sympy.Integer):
         return repr(int(v))
@@ -1264,8 +1260,7 @@ class SpyreKernel(Kernel[CSEVariable]):
                 continue
             # A size with a finite maximum (mark_dynamic(max=...) or torch._check)
             # but no declaration has no for_each_tile loop to carry it, and the
-            # SDSC can only be built at one concrete size. Refuse here rather
-            # than emit an SDSC dimension symbol that async_compile rejects.
+            # SDSC can only be built at one concrete size, so it is refused here.
             raise Unsupported(
                 f"{op} ({ir_node.get_operation_name()}): its iteration space "
                 f"has size {size_expr}, which has a finite maximum "
@@ -2097,9 +2092,6 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                         for dim, slot in op_spec.core_id_to_work_slice.items()
                     )
                     buf.writeline(f"core_id_to_work_slice={{{core_map}}},")
-                buf.writeline(
-                    f"symbolic_dim_bounds={_serialize_value(op_spec.symbolic_dim_bounds)},"
-                )
                 if op_spec.node_output_ranges is not None:
                     # Must survive the OpSpec -> generated-source -> exec
                     # round-trip: pool/conv codegen reads it to align dim labels
