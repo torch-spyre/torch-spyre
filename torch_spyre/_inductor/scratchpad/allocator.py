@@ -417,8 +417,6 @@ class DrainPlan:
         graph-output entry.
     update_name:
         Its one tagged in-loop mutator (``_loop_carry_record.update_name``).
-    loop_group:
-        The update's loop group path (``counted_loop_path``) -- exactly one level.
     anchor_op:
         The last operation of the update's loop span in the program, as an
         ``Operation`` object (identity survives other clones; a saved index
@@ -438,7 +436,6 @@ class DrainPlan:
 
     storage_name: str
     update_name: str
-    loop_group: tuple[int, ...]
     anchor_op: Operation
     loop_origin: Any
     collective: Optional[Operation] = None
@@ -600,10 +597,6 @@ def validated_drain_plans(
         plans[name] = DrainPlan(
             storage_name=name,
             update_name=record.update_name,
-            # A membership record, not a program answer. No pass reads it today
-            # (only a test does); the lifetime code near it (the drain's
-            # lifetime end overrides) is a lifetime question for A3.
-            loop_group=counted_loop_path(update_op),
             anchor_op=anchor_op,
             loop_origin=loop_origin,
             collective=collective,

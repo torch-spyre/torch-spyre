@@ -2943,7 +2943,6 @@ class TestDrainMaterialization(unittest.TestCase):
         plan = plans[storage.get_name()]
         self.assertIsInstance(plan, DrainPlan)
         self.assertEqual(plan.update_name, update.get_name())
-        self.assertEqual(plan.loop_group, (0,))
         self.assertIs(plan.loop_origin, record.loop_origin)
         # The anchor is the last operation of the update's loop span.
         expected_anchor = None

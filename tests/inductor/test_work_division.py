@@ -3307,7 +3307,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 GraphEditor.is_repointable_access
             )
 
-            program = LoopProgram(graph.operations, input_names=())
+            program = LoopProgram(graph)
             plans = allocator_module.validated_drain_plans(
                 graph, division_is_fixed=False, program=program
             )
@@ -3570,7 +3570,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 return allocator_module.validated_drain_plans(
                     graph,
                     division_is_fixed=False,
-                    program=LoopProgram(graph.operations, input_names=()),
+                    program=LoopProgram(graph),
                 )
 
         with self.subTest("the collective and its wait follow the drain"):
@@ -3863,7 +3863,7 @@ class TestCarryWriterEdges(unittest.TestCase):
                 carry_writers=carry_writers,
                 pair_costs={},
                 view_groups={},
-                program=LoopProgram(self.graph.operations, input_names=()),
+                program=LoopProgram(self.graph),
             )
         self.assertEqual(relayouts, {})
         self.assertIsNone(self.residency["storage"])
