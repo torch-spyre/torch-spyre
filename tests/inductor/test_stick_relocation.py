@@ -24,6 +24,7 @@ call relative to its input: a dense relocation pads one dim to whole sticks
 (1-2x here), the sparse layout stores one element per stick (64x).
 """
 
+import gc
 import unittest
 
 import pytest
@@ -66,10 +67,14 @@ def _compile_and_measure(fn, *shapes, dtype=torch.float16):
     ref = fn(*[x.float() for x in xs])
     dev = [x.to("spyre") for x in xs]
     mem = torch.accelerator.memory
+    # Free what an earlier compile still holds before taking the baseline: freed
+    # during the call, it would pull the current allocation below the baseline,
+    # hide this call's own allocations and give a ratio of 0.
+    torch.compiler.reset()
+    gc.collect()
     torch.spyre.synchronize()
     mem.reset_peak_memory_stats()
     before = mem.memory_allocated()
-    torch.compiler.reset()
     with inductor_config.patch(force_disable_caches=True):
         out = torch.compile(fn, dynamic=False)(*dev)
     torch.spyre.synchronize()
