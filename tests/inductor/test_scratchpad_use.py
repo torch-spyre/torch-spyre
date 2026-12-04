@@ -38,6 +38,7 @@ from torch._inductor.ir import (
 )
 
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import passes
 from torch_spyre._inductor import config as ts_inductor_config
 from torch_spyre._inductor.pass_utils import op_read_writes
@@ -215,7 +216,7 @@ def test_cooptimizing_allocator_rejects_relayout_results_without_asserts():
             AssertionError, "CoOptimizingAllocator does not support LX relayout"
         ),
     ):
-        allocator._solve(solver, graph)
+        allocator._solve(solver, graph, program=LoopProgram([], input_names=()))
     solver.plan_layout_and_core_divisions.assert_called_once()
 
 
@@ -1773,7 +1774,9 @@ class TestSolveErrorFallback(unittest.TestCase):
                     graph, failing, lx_relayout_plans=[]
                 )
 
-        failed.assert_called_once_with(graph, lx_relayout_plans=[])
+        failed.assert_called_once_with(
+            graph, lx_relayout_plans=[], span_overflow_menus={}
+        )
         fallback.assert_called_once()
         greedy, replanned = fallback.call_args.args
         self.assertIs(type(greedy), allocator_module.ScratchpadAllocator)

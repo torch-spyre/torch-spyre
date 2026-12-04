@@ -77,12 +77,12 @@ from .scratchpad.lx_relayout import (
 from .pass_utils import (
     concretize_expr,
     declared_dims_in,
+    finite_upper_or_none,
     op_read_writes,
     max_trip_count,
     require_declared_count,
     symbolic_count_bounds,
     with_shape_env_replacements,
-    finite_upper_or_none,
     iteration_space,
     iteration_space_with_splits,
     indirect_access_subs_from_kernel,
@@ -173,10 +173,6 @@ def _serialize_value(v):
 
     This is needed because ``op_info`` dicts may contain symbolic scalars
     (e.g. ``1.0 / s97``) that came from Inductor's symbolic analysis.
-
-    TODO(issue#220): once SDSC generation produces symbolic JSON
-    (``symbolDefinitions_``), this function should emit symbolic references
-    rather than concretizing.
     """
     if isinstance(v, sympy.Integer):
         return repr(int(v))
@@ -791,7 +787,7 @@ class SpyreKernel(Kernel[CSEVariable]):
         mapped: "int | None" = None
         if hasattr(ir_node, "data") and hasattr(ir_node.data, "ranges"):
             for host_idx, r in enumerate(ir_node.data.ranges):
-                if int(r) != 1:
+                if r != 1:
                     if host_idx == dim:
                         mapped = it_idx
                     it_idx += 1
@@ -809,7 +805,7 @@ class SpyreKernel(Kernel[CSEVariable]):
             if reduction_ranges is not None and reduction_pos >= 0:
                 red_it_idx = 0
                 for host_idx, r in enumerate(reduction_ranges):
-                    if int(r) != 1:
+                    if r != 1:
                         if host_idx == reduction_pos:
                             mapped = n_output_dims + red_it_idx
                             break
@@ -1264,8 +1260,7 @@ class SpyreKernel(Kernel[CSEVariable]):
                 continue
             # A size with a finite maximum (mark_dynamic(max=...) or torch._check)
             # but no declaration has no for_each_tile loop to carry it, and the
-            # SDSC can only be built at one concrete size. Refuse here rather
-            # than emit an SDSC dimension symbol that async_compile rejects.
+            # SDSC can only be built at one concrete size, so it is refused here.
             raise Unsupported(
                 f"{op} ({ir_node.get_operation_name()}): its iteration space "
                 f"has size {size_expr}, which has a finite maximum "
@@ -1632,12 +1627,16 @@ class SpyreKernel(Kernel[CSEVariable]):
             ]
             self.op_specs.append(self.create_op_spec(value.op, True, args, op_info))
 
-    def wrap_op_specs_in_loop(self, count: sympy.Expr) -> None:
+    def wrap_op_specs_in_loop(
+        self, count: sympy.Expr, source: Any = None, enclosing: tuple = ()
+    ) -> None:
         """Replace the current op_specs list with a single LoopSpec of the given count."""
-        self.op_specs = [self.counted_loop(count, self.op_specs)]
+        self.op_specs = [self.counted_loop(count, self.op_specs, source, enclosing)]
 
     @staticmethod
-    def counted_loop(count: sympy.Expr, body: list) -> LoopSpec:
+    def counted_loop(
+        count: sympy.Expr, body: list, source: Any = None, enclosing: tuple = ()
+    ) -> LoopSpec:
         """The one place a LoopSpec is built from a trip count.
 
         The outermost loop (wrap_op_specs_in_loop) and every nested level (the
@@ -1650,14 +1649,25 @@ class SpyreKernel(Kernel[CSEVariable]):
         bounds, its sources and the bundle as the one surviving symbol. A count
         over a dimension nobody declared is refused here, the one place every
         level passes (see ``require_declared_count``).
+
+        ``source`` is the ``LoopNode``'s ``count_source`` when the trip count is
+        read on the device, and ``enclosing`` the induction variables of the
+        loops around this one in the kernel, outermost first. The count buffer
+        has no pool offset yet (pooling runs after this), so the source is kept
+        on the LoopSpec and ``scheduler.resolve_count_sources`` turns it into the
+        ``CountSource`` once pooling has run.
         """
         count = with_shape_env_replacements(count)
         require_declared_count(count)
-        return LoopSpec(
+        loop = LoopSpec(
             count=count,
             body=body,
             count_symbol_bounds=symbolic_count_bounds(count),
+            pending_count_source=(
+                None if source is None else (source, tuple(enclosing))
+            ),
         )
+        return loop
 
     def check_op_specs(self) -> None:
         """Validate and log the finished operation sequence after loop wrapping."""
@@ -1999,6 +2009,13 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
         if isinstance(op_spec, LoopSpec):
             if logger.isEnabledFor(logging.DEBUG):
                 logger.debug(f"op_spec: LoopSpec(count={op_spec.count})")
+            if op_spec.pending_count_source is not None:
+                # Written out as is, the loop would run its maximum every time.
+                raise RuntimeError(
+                    f"LoopSpec(count={op_spec.count}) reached codegen with an "
+                    "unresolved device-read count; resolve_count_sources must "
+                    "run after pooling"
+                )
             buf.writeline("LoopSpec(")
             with buf.indent():
                 buf.writeline(f"count={sympy_str(op_spec.count)},")
@@ -2075,9 +2092,6 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                         for dim, slot in op_spec.core_id_to_work_slice.items()
                     )
                     buf.writeline(f"core_id_to_work_slice={{{core_map}}},")
-                buf.writeline(
-                    f"symbolic_dim_bounds={_serialize_value(op_spec.symbolic_dim_bounds)},"
-                )
                 if op_spec.node_output_ranges is not None:
                     # Must survive the OpSpec -> generated-source -> exec
                     # round-trip: pool/conv codegen reads it to align dim labels
@@ -2123,7 +2137,7 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                                 buf.writeline("kernel_local=True,")
                             if arg.replicated_scalar:
                                 buf.writeline("replicated_scalar=True,")
-                            if arg.non_unified:
+                            if arg.non_unified_shard_bytes:
                                 buf.writeline(
                                     "non_unified_shard_bytes="
                                     f"{arg.non_unified_shard_bytes},"

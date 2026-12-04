@@ -29,6 +29,7 @@ from torch.fx.traceback import NodeSource, NodeSourceAction
 from torch._inductor.ops_handler import WrapperHandler
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.symbol import SymT, symbol_is_type
 from .logging_utils import get_inductor_logger
 from .read_copy_elision import ReadCopyElisionRecord
 from .loop_node import move_before
@@ -291,6 +292,12 @@ def _infer_output_dtype(input_dtypes, kwargs, fallback):
     return result
 
 
+def _reads_a_size_symbol(expr) -> bool:
+    """True if ``expr`` reads a size symbol (``s33``), a size given at each call."""
+    free = getattr(sympy.sympify(expr), "free_symbols", ())
+    return any(symbol_is_type(s, SymT.SIZE) for s in free)
+
+
 def _resolve_fx_target(op_name):
     if op_name in _OP_TARGET_TABLE:
         return _OP_TARGET_TABLE[op_name]
@@ -429,7 +436,7 @@ def _propagate_dtypes(trace, fallback):
             buf_name = kwargs["_name"]
             dtype_map[vid] = V.graph.get_buffer(buf_name).get_layout().dtype
         elif op == "store":
-            pass
+            pass  # a store yields no value to type
         else:
             in_dtypes = [dtype_map[v] for v in inputs if v in dtype_map]
             dtype_map[vid] = _infer_output_dtype(in_dtypes, kwargs, fallback)
@@ -578,6 +585,14 @@ def _make_intermediate_bufs(
             # Track this materialized constant for the handler's constant_map.
             constant_map[(fill_value, out_dtype)] = buf_name
             continue
+
+        if op_name == "index_expr" and _reads_a_size_symbol(kwargs["_p0"]):
+            # TODO: a size read as a value could be passed as a one-element
+            # tensor that the host fills at each call; for now it is refused.
+            raise Unsupported(
+                f"split_multi_ops: {orig_buffer.get_name()}: a declared dynamic "
+                "size used as a value (e.g. x / x.shape[0]) is not supported"
+            )
 
         def assert_fx_node(v):
             if (_node := find_fx_node(vid_to_bufname[v], gl)) is not None:

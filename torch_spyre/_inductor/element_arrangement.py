@@ -26,6 +26,8 @@ so layouts are not re-propagated. It first marks all such ops, then inserts the
 shuffles.
 """
 
+import sympy
+
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
@@ -38,17 +40,20 @@ from torch._inductor.ir import (
     TensorBox,
 )
 from torch._inductor.virtualized import V
-from torch_spyre._C import ElementArrangement, SpyreTensorLayout
+from torch_spyre._C import DataFormats, ElementArrangement, SpyreTensorLayout
 
 from .constants import STAGGERED_EAS, is_ea_compatible
 from .errors import Unsupported
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger
+from .loop_facts import enclosing_loops, is_looped
 from .loop_node import move_before
 from .pass_utils import (
+    drop_loop_terms,
     indirect_info_from_op,
     is_topk,
     origin_in_graph,
+    place_copy_in_consumer_loops,
     redirect_computed_buffer_reads,
 )
 from .provenance import decompose_provenance
@@ -200,7 +205,8 @@ def _insert_shuffle_op(
     The copy is an ``aten.clone`` lowered from the buffer itself (one FX node
     can lower to several buffers, so the FX node is not a reliable source). Its
     layout is the committed input layout with the EA changed, because a shuffle
-    only reorders elements within sticks. Codegen emits a ``shuffle`` because
+    only reorders elements within sticks, padded to whole stick pairs when either
+    side is ``DL16_TO_FP32`` so both sides have the same device size. Codegen emits a ``shuffle`` because
     input and output arrangements differ. The copy is tagged ``ea_shuffle``.
     """
     from .lowering import clone as lower_clone
@@ -228,6 +234,16 @@ def _insert_shuffle_op(
     if src_name not in shuffle_buf.get_read_names():
         raise _fail("the copy does not read it")
     shuffle_buf.layout = _with_ea(src_layout, target_ea)
+    if EA.DL16_TO_FP32 in (src_layout.device_layout.element_arrangement, target_ea):
+        # insert_staggered_ea_padding pads the DL16_TO_FP32 side to whole stick
+        # pairs; the shuffle only reorders within sticks, so both sides must match.
+        from .padding import _pad_upcast_output
+
+        _pad_upcast_output(
+            shuffle_buf,
+            shuffle_buf.layout,
+            DataFormats.SEN169_FP16.elems_per_stick(),
+        )
     shuffle_buf.ea_shuffle = True  # type: ignore[attr-defined]
     if isinstance(src, ComputedBuffer):
         decompose_provenance(
@@ -454,21 +470,54 @@ def _mark_mismatched_ea(
 # ---------------------------------------------------------------------------
 # insert the shuffles at the marked locations
 # ---------------------------------------------------------------------------
+def _loop_info_for_shuffle(op, src: str, shuffle_buf: ComputedBuffer):
+    """Make ``shuffle_buf`` a member of ``op``'s loops; return the term it takes.
+
+    The same placement as a restickify (``pass_utils.place_copy_in_consumer_loops``):
+    the copy tiles what the consumer tiles when its source is a tiled stage of a
+    shared loop, and otherwise is a fixed whole-operand copy. When the consumer's
+    read of ``src`` advances with a shared loop, that term moves to the copy. Returns None when no term moves.
+    """
+    if not enclosing_loops(op):
+        return None
+    reads = [d for d in _memory_reads(op) if d.name == src]
+    if len(reads) > 1 and len({sympy.sympify(d.index) for d in reads}) > 1:
+        raise Unsupported(
+            f"Cannot shuffle {src} for {op.get_name()} inside a loop: it is read "
+            "at several indices, so its per-trip advance cannot be assigned to "
+            "one read"
+        )
+    return place_copy_in_consumer_loops(
+        shuffle_buf, src, op, reads[0] if reads else None
+    )
+
+
 def insert_ea_shuffle(graph: GraphLowering) -> None:
     """Insert a shuffle before every op marked by ``_mark_mismatched_ea``.
 
     A (buffer, EA) pair is shuffled once and the shuffle is shared by all the
-    ops that read it.
+    ops that read it. A consumer inside a loop gets its own shuffle, which joins
+    the consumer's loops (see ``_loop_info_for_shuffle``).
     """
     marked = _mark_mismatched_ea(graph)
-    shuffles: dict[tuple[str, ElementArrangement], str] = {}
+    shuffles: dict[tuple, str] = {}
     for op, targets in marked:
+        looped = is_looped(op)
+        name_map: dict[str, str] = {}
+        moved_terms: dict = {}
         for src, ea in targets.items():
-            if (src, ea) not in shuffles:
-                shuffles[(src, ea)] = _insert_shuffle_op(graph, src, ea, op).get_name()
+            key = (src, ea, op.get_name() if looped else None)
+            if key not in shuffles:
+                shuffle_buf = _insert_shuffle_op(graph, src, ea, op)
+                shuffles[key] = shuffle_buf.get_name()
+                term = _loop_info_for_shuffle(op, src, shuffle_buf)
+                if term is not None:
+                    moved_terms[src] = term
+            name_map[src] = shuffles[key]
+        drop_loop_terms(op, moved_terms)
         redirect_computed_buffer_reads(
             op,
-            {src: shuffles[(src, ea)] for src, ea in targets.items()},
+            name_map,
             graph.operations,
             pass_name=_PASS_NAME,
             reason="read EA-shuffled operands",
