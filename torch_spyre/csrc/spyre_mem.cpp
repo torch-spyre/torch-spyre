@@ -758,6 +758,53 @@ constexpr const char* kCopyAdvice =
 }  // namespace
 
 /*
+ * Converts a stride map from device-view units to host units.
+ *
+ * A device dim j tiled from host dim i has
+ *   stride_map[j] = step * dev_strides[i],
+ * where step is how many elements of dim i one index of j covers. The same
+ * step on the host is step * cpu_strides[i]. Converting each entry this way
+ * handles a sliced host dim of any width and a dense one alike. Scaling by the
+ * ratio of whole host and device rows instead truncated a non-whole ratio, such
+ * as 10240 / 8192 for base[:, 0:8192] of a [N, 10240] tensor (issue 6326).
+ *
+ * An expanded host dim (stride 0) converts to 0. Only an H2D source can be
+ * expanded: a D2H destination cannot, since PyTorch refuses to write into an
+ * expanded view. Copies of stride-0 sources are still wrong in some cases
+ * (issue 6543).
+ *
+ * @param stl: SpyreTensorLayout of the dev tensor
+ * @param dev_sizes: dimension sizes of the dev tensor
+ * @param dev_strides: dimension strides of the dev tensor
+ * @param cpu_strides: dimension strides of the CPU tensor
+ * @return the stride map with every entry in host units
+ */
+auto to_host_stride_map(const SpyreTensorLayout& stl,
+                        const std::vector<int64_t>& dev_sizes,
+                        const std::vector<int64_t>& dev_strides,
+                        const std::vector<int64_t>& cpu_strides)
+    -> std::vector<int64_t> {
+  const int host_rank = dev_strides.size();
+  const std::vector<std::vector<int>> tile_map =
+      get_tile_map(dev_sizes, dev_strides, stl.device_size, stl.stride_map);
+
+  std::vector<int64_t> host_stride_map = stl.stride_map;
+  for (int i = 0; i < host_rank; i++) {
+    const int64_t dev_stride = dev_strides[i];
+    for (const int& j : tile_map[i]) {
+      const int64_t device_stride = stl.stride_map[j];
+      if (device_stride <= 0) continue;
+      TORCH_CHECK(dev_stride > 0 && device_stride % dev_stride == 0,
+                  "Invalid stride map entry ", device_stride,
+                  " for device dimension ", j, ": not a multiple of host ",
+                  "dimension ", i, "'s device stride ", dev_stride);
+      host_stride_map[j] = device_stride / dev_stride * cpu_strides[i];
+    }
+  }
+  return host_stride_map;
+}
+
+/*
  * Generate description of data conversion for a tensor.
  *
  * @param cpu_tensor: CPU-side tensor (source for H2D, destination for D2H)
@@ -1066,51 +1113,25 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
     stl.stride_map = dst_stride_map;
   }
 
-  if (host2device) {
-    // If the dev_strides do not match the cpu_strides then the cpu_tensor is
-    // sliced and/or expanded. A sliced device tensor already has host strides
-    // in its stride_map (see pass 1 above), so it is not converted again.
-    if (!dev_sliced && cpu_strides != dev_strides) {
-      // In these cases we update the stride_map of the SpyreTensorLayout to
-      // reflect the cpu_strides instead of the dev_strides.
+  // A sliced device tensor already has host strides in its stride_map (see
+  // pass 1 above), so only a whole device tensor is handled here.
+  if (!dev_sliced) {
+    if (cpu_strides != dev_strides) {
+      // The host tensor is a view with strides of its own: sliced, gapped,
+      // transposed or (H2D only) expanded. Convert the stride_map to host
+      // units and keep the host tensor's own sizes and strides, so the DMA
+      // addresses each host element at its own offset.
       //
-      // A device dim j tiled from host dim i has
-      //   stride_map[j] = step * dev_strides[i],
-      // where step is how many elements of dim i one index of j covers. The
-      // same step on the host is step * cpu_strides[i]. Converting each entry
-      // this way handles a sliced host dim of any width and a dense one alike.
-      // Scaling by the ratio of whole host and device rows instead truncated a
-      // non-whole ratio, such as 10240 / 8192 for base[:, 0:8192] of a
-      // [N, 10240] tensor (issue 6326). An expanded host dim converts to 0, but
-      // copies of stride-0 sources are still wrong in some cases (issue 6543).
-      //
-      // Note that these updates are only applied to the local copy of the
+      // Note that this update is only applied to the local copy of the
       // SpyreTensorLayout. The SpyreTensorImpl for the dev_tensor is not
       // modified.
-      const int host_rank = cpu_sizes.size();
-      const std::vector<std::vector<int>> tile_map =
-          get_tile_map(dev_sizes, dev_strides, stl.device_size, stl.stride_map);
-
-      std::vector<int64_t> dst_stride_map = stl.stride_map;
-      for (int i = 0; i < host_rank; i++) {
-        const int64_t dev_stride = dev_strides[i];
-        for (const int& j : tile_map[i]) {
-          const int64_t device_stride = stl.stride_map[j];
-          if (device_stride <= 0) continue;
-          TORCH_CHECK(dev_stride > 0 && device_stride % dev_stride == 0,
-                      "Invalid stride map entry ", device_stride,
-                      " for device dimension ", j, ": not a multiple of host ",
-                      "dimension ", i, "'s device stride ", dev_stride);
-          dst_stride_map[j] = device_stride / dev_stride * cpu_strides[i];
-        }
-      }
-
-      stl.stride_map = dst_stride_map;
-    }
-  } else {
-    // If the device tensors is not sliced we use the original dma_sizes and
-    // dma_strides.
-    if (!dev_sliced) {
+      stl.stride_map =
+          to_host_stride_map(stl, dev_sizes, dev_strides, cpu_strides);
+    } else if (!host2device) {
+      // The host tensor has the same strides as the device view (a fresh
+      // .cpu() buffer, or .cpu() of a view whose strides PyTorch preserves),
+      // so the DMA moves the whole allocation in dense order using the
+      // original dma_sizes and dma_strides.
       cpu_sizes = dma_sizes;
       cpu_strides = dma_strides;
     }
