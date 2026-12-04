@@ -1615,6 +1615,43 @@ def test_restickify_edge_cost_is_the_larger_side(graph, grows, sparse_ratio):
             assert big == sparse_ratio * small, (in_bytes, tgt_bytes)
 
 
+def test_size1_restickify_target_is_only_paired_with_a_synthetic_output():
+    """A size-1 restickify target is feasible only for a synthetic-stick output.
+
+    ``view(8, 768).topk`` can only reach the size-1 target, via the synthetic
+    output candidate (#5850). The guard is consulted for it and accepts the
+    pairing; were it to reject, the edge would be infeasible and the compile
+    would fail, rather than run a size-1 input into a real-stick output, which
+    returns wrong data.
+    """
+    from torch_spyre._inductor import optimize_restickify as opt
+
+    def fn(x):
+        return x.view(8, 768).topk(8, dim=-1)
+
+    x = torch.randn(2, 3072, dtype=torch.float16)
+    guard = opt.EdgeCostMap._size1_target_pairs_with_synthetic_output
+    verdicts = []
+
+    def recording(self, tgt, target_stl):
+        verdicts.append(guard(self, tgt, target_stl))
+        return verdicts[-1]
+
+    with patch.object(
+        opt.EdgeCostMap, "_size1_target_pairs_with_synthetic_output", recording
+    ):
+        _compile_and_run(fn, [x], DEVICE)
+    assert verdicts and all(verdicts), verdicts
+
+    with patch.object(
+        opt.EdgeCostMap,
+        "_size1_target_pairs_with_synthetic_output",
+        lambda self, tgt, target_stl: False,
+    ):
+        with pytest.raises(Exception, match="no mechanism to resolve stick"):
+            _compile_and_run(fn, [x], DEVICE)
+
+
 def _stale_read_writes_memos(run, prefill_before=()):
     """Run ``run()`` and, after every pre-scheduling pass, compare each memoized
     op_read_writes entry with a fresh extraction. Returns ``(checked, stale)``:

@@ -2742,10 +2742,13 @@ def _topk_layouts(
         if reduction_var in x_stick_expr.free_symbols:
             for c in surviving_coords:
                 out_stick_dims.add(matching_dim(out_coords, c))
-            if not surviving_coords:
-                # Every other dim has host size 1 (e.g. (1, N) with dim=1),
-                # so the output falls back to a synthetic stick.
-                out_stick_dims.add(None)
+            # Always offer the synthetic stick (one element per stick) too. It
+            # is the only output a size-1 input restickify is valid for, and the
+            # only one reachable when the surviving dim is split across host
+            # dims, as for a view [2, 3072] -> (8, 768), where moving the stick
+            # onto it is infeasible (#5850). Where a dense restickify exists it
+            # is cheaper and the beam search keeps choosing it.
+            out_stick_dims.add(None)
         else:
             out_stick_dims.add(matching_dim(out_coords, x_stick_expr))
 
@@ -2755,7 +2758,9 @@ def _topk_layouts(
     c_size = [concretize_expr(s) for s in output.size]
     c_stride = [concretize_expr(s) for s in output.stride]
     results: list[SpyreTensorLayout] = []
-    for out_stick_dim in out_stick_dims:
+    # Deterministic order (the synthetic stick last) so beam-search ties do not
+    # depend on the set's iteration order.
+    for out_stick_dim in sorted(out_stick_dims, key=lambda d: (d is None, d or 0)):
         if out_stick_dim is None:
             out_dim_order = list(range(len(output.size))) + [-1]
         else:
