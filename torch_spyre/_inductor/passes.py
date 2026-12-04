@@ -405,11 +405,16 @@ def _maybe_coarse_tile_span_overflow(graph: GraphLowering) -> None:
     would only produce an HBM-to-HBM copy with no layout-reconciliation
     benefit.
 
+    With span-overflow hints off (the default) only ops taking part in an
+    indirect access are planned; see ``span_overflow_groups``.  That is why the
+    hints flag is not checked here: ``solve_decides_span_overflow_tiling``
+    already returns False while it is set, so this pass keeps those ops.
+
     Under CP-SAT (``solve_decides_span_overflow_tiling``) the pass does nothing:
     ``scratchpad_planning`` runs the planner instead, before the solve, so that
     the solve picks the tilings.
     """
-    if config.ignore_span_overflow_hints or solve_decides_span_overflow_tiling(graph):
+    if solve_decides_span_overflow_tiling(graph):
         return
     groups, dim_hint_assignments = span_overflow_groups(graph)
     apply_planner_tilings(graph, groups, dim_hint_assignments)
