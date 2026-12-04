@@ -385,6 +385,15 @@ def _tensor_index_copy_(
     return x.index_copy_(dim, index, source)
 
 
+def _tensor_index_copy_reference(
+    x: torch.Tensor, dim: int, index: torch.Tensor, source: torch.Tensor
+):
+    # Traced Spyre graphs and kernels may intentionally use an int32 index on device,
+    # but PyTorch ATen's CPU reference implementation for index_copy_ strictly requires
+    # an int64 (long) index. Cast the index to long for the CPU reference.
+    return x.index_copy_(dim, index.long(), source)
+
+
 # -----------------------------
 # OP_REGISTRY: unique ops only
 # -----------------------------
@@ -478,7 +487,10 @@ OP_REGISTRY: Dict[str, OpAdapter] = {
     # "torch.scatter_": OpAdapter("torch.scatter_", torch.Tensor.scatter_, is_inplace=True),
     "torch.index_add": OpAdapter("torch.index_add", torch.index_add),
     "torch.index_copy_": OpAdapter(
-        "torch.index_copy_", _tensor_index_copy_, is_inplace=True
+        "torch.index_copy_",
+        _tensor_index_copy_,
+        is_inplace=True,
+        reference=_tensor_index_copy_reference,
     ),
     "torch.masked_fill": OpAdapter("torch.masked_fill", torch.masked_fill),
     "torch.masked_fill_": OpAdapter(
