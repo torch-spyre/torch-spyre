@@ -991,6 +991,10 @@ def _matmul_features(
                     cols_per_core = n_size / n_split
                 a_bytes = m_size * k_size * dtype_bytes
                 b_bytes = k_size * n_size * dtype_bytes
+            elif write_index.is_number:
+                # Constant write index: every output dim is size 1 ([1, K] @ [K, 1]).
+                rows_per_core = cols_per_core = 1.0
+                a_bytes = b_bytes = k_size * dtype_bytes
     except Exception:  # noqa: BLE001 - best-effort feature extraction
         rows_per_core = cols_per_core = 0.0
         a_bytes = b_bytes = 0
