@@ -2717,16 +2717,28 @@ def _read_burst_excess_ns(ops: list, p: "CostParams"):
     return total
 
 
+def _has_symbolic_shape(o) -> bool:
+    """True if any arg's logical shape holds a dynamic-shape size (a free symbol)."""
+    return any(_is_sym(*a.logical) for a in o.args if a.logical)
+
+
 def _eff_bw(o, p: CostParams):
     """``o``'s per-op effective-BW override, or None for the default turnaround
     model. Every arg's ``is_lx`` must be decided (see :func:`_eff_bw_cases`)."""
     pat = getattr(o, "hbm_pattern", "")
-    if pat == "stick_scatter":  # cat0: strided stick-plane gather (tagged)
-        return transport_bw(o, p, "cat0")
     if pat == "restickify":  # transpose
         return p.bw_restickify_gbps
     if pat == "reduce_outer":  # sumcol
         return p.bw_reduce_outer_gbps
+    # The broadcast and stick-plane-transport surfaces are fitted over concrete
+    # logical shapes and compare them (``rows >= ...``, ``ol[0] > 1``). A dynamic
+    # shape's size is not a solver variable, so, as ``coarse_underfill_eff`` does for
+    # a symbolic width, such an op stays on the default model instead of raising --
+    # which would drop the cost objective for the whole graph.
+    if _has_symbolic_shape(o):
+        return None
+    if pat == "stick_scatter":  # cat0: strided stick-plane gather (tagged)
+        return transport_bw(o, p, "cat0")
     if _is_broadcast_op(o):
         return broadcast_bw(o, p)
     kind = _transport_kind(

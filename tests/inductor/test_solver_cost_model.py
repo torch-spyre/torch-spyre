@@ -29,6 +29,7 @@ No Spyre device or backend compiler is required; features are built directly.
 import dataclasses
 import itertools
 import logging
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -1158,3 +1159,84 @@ def _check_every_placement(ops):
         concrete = cost_model.predict_ops(placed(residency), params=params)
         value = float(symbolic.subs({symbols[n]: int(v) for n, v in residency.items()}))
         assert value == pytest.approx(concrete, rel=1e-12), residency
+
+
+_S0 = sympy.Symbol("s0", integer=True, positive=True)
+_S1 = sympy.Symbol("s1", integer=True, positive=True)
+
+
+def _dyn_arg(name, role, logical, dims, *, broadcast=False):
+    """An arg of a dynamic-shape graph: ``logical`` carries the graph's size symbols,
+    while ``dims``/``elems`` come from the device layout, which is built at the
+    concretized size and so is concrete."""
+    return ArgTraffic(
+        name=name,
+        role=role,
+        is_lx=False,
+        elems=math.prod(dims),
+        broadcast=broadcast,
+        dims=list(dims),
+        logical=list(logical),
+        is_boundary=False,
+    )
+
+
+def _dyn_row_broadcast():
+    # The shape behind the original failure: a weight multiplied by a broadcast
+    # per-column scale, in an eager fp8 weight quantization compiled with dynamic K, N.
+    return [
+        _bw_op(
+            "mul",
+            [
+                _dyn_arg("w", "input", [_S0, _S1], [256, 512]),
+                _dyn_arg("b", "input", [1, _S1], [1, 512], broadcast=True),
+                _dyn_arg("y", "output", [_S0, _S1], [256, 512]),
+            ],
+        )
+    ]
+
+
+def _dyn_cat1():
+    return [
+        _bw_op(
+            "cat",
+            [
+                _dyn_arg("x", "input", [_S0, _S1], [256, 512]),
+                _dyn_arg("y", "output", [_S0, 4, _S1], [256, 4, 512]),
+            ],
+        )
+    ]
+
+
+def _dyn_stick_scatter():
+    return [
+        _bw_op(
+            "cat",
+            [
+                _dyn_arg("x", "input", [_S0, _S1], [256, 512]),
+                _dyn_arg("y", "output", [_S0, _S1], [256, 512]),
+            ],
+            hbm_pattern="stick_scatter",
+        )
+    ]
+
+
+@pytest.mark.parametrize("bundle", [_dyn_row_broadcast, _dyn_cat1, _dyn_stick_scatter])
+def test_effective_bandwidth_with_dynamic_shapes_keeps_the_default_model(bundle):
+    """A dynamic-shape op's per-op bandwidth override falls back to the default model.
+
+    The broadcast and stick-plane-transport surfaces compare concrete logical sizes; a
+    symbolic one made ``bool(rows >= ...)`` raise TypeError inside ``predict_ops``, and
+    the allocator then dropped the cost objective for the whole graph ("cost objective
+    unavailable ... the solver falls back to its own objective"). The size is not a
+    solver variable, so the op is priced by the default model, at every placement, and
+    no shape symbol may reach the price."""
+    ops = bundle()
+    params = CostParams()
+    for op in ops:
+        assert cost_model._eff_bw(op, params) is None
+        lx = dataclasses.replace(
+            op, args=[dataclasses.replace(a, is_lx=True) for a in op.args]
+        )
+        assert cost_model._eff_bw(lx, params) is None
+    _check_every_placement(ops)
