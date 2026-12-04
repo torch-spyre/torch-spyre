@@ -41,6 +41,7 @@ from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
 import torch_spyre._inductor.cost_features as dcm
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._C import DataFormats, SpyreTensorLayout
 from torch_spyre._inductor import work_division as wd
 from torch_spyre._inductor.cost_model import ArgTraffic
@@ -1280,7 +1281,13 @@ def _allocator_features(
     }
     with V.set_graph_handler(graph or _StubGraph()):
         return CoOptimizingAllocator._extract_op_features(
-            None, None, "buf1", buffers, is_lx or {}, op=op
+            None,
+            None,
+            "buf1",
+            buffers,
+            is_lx or {},
+            program=LoopProgram([op], input_names=()),
+            op=op,
         )
 
 

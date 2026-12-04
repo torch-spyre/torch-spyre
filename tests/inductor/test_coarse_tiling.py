@@ -56,6 +56,7 @@ from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
 from torch_spyre._C import DataFormats
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import config
 from torch_spyre._inductor.codegen.bundle import generate_bundle
 from torch_spyre._inductor.codegen.compute_ops import SymbolKind
@@ -8401,7 +8402,10 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             in_place = allocator._determine_in_place_division_invariant(graph)
             self.assertEqual(in_place["reader"], ["carry"])
             built = allocator._build_cd_bound_buffers(
-                graph, in_place, allocator_module._DivisionMap(divisions, set())
+                graph,
+                in_place,
+                allocator_module._DivisionMap(divisions, set()),
+                program=LoopProgram(graph.operations, input_names=()),
             )
 
         # Before the fix this raises: carry.end_time=4 != reader.start_time+1=3.
