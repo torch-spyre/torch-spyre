@@ -77,6 +77,7 @@ from .core_mapping import (
     decompose_fused_split_view,
 )
 from .constants import (
+    DEVICE_NAME,
     ELIDED_COPY_BACK_ATTR,
     INDEX_MASKING_OPS,
     INDIRECT_RELAYOUT_ATTR,
@@ -452,6 +453,19 @@ def op_read_writes(op: Operation) -> ReadWrites:
         rw = op.get_read_writes()
         op.__dict__["_ts_cached_read_writes"] = rw
     return rw
+
+
+def is_cpu_host_buffer(op: Operation) -> bool:
+    """True for a ComputedBuffer that is not on the Spyre device.
+
+    CPU/host buffers participate in the joint division map (as producers or
+    consumers in the slicing-match) but never reside in LX and are never
+    re-sliced, so they keep their committed division.
+    """
+    if not isinstance(op, ComputedBuffer):
+        return False
+    layout = op.maybe_get_layout()
+    return layout is None or layout.device.type != DEVICE_NAME
 
 
 def op_short_name(op: Operation) -> str:

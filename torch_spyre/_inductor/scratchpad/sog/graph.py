@@ -14,6 +14,7 @@
 
 import bisect
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -62,6 +63,7 @@ class InPort:
     index: sympy.Expr
     axis_map: dict[Axis, int] = field(default_factory=dict)
     facts: PortFact = PortFact.NONE
+    source: str | None = None  # the buffer the operand reads, None if it reads none
     node: "OpNode | None" = None
     edge: "DataEdge | None" = None
 
@@ -117,20 +119,29 @@ class SpyreOptimizationGraph:
     """The program the allocator plans over: op nodes in program order, joined by
     data edges.
 
-    ``cuts`` holds the positions in ``nodes`` where the solve cut a loop nest.
+    ``order`` holds the nodes and the pinned steps that were already ops, in program
+    order. ``cuts`` holds the positions in ``order`` where the solve cut a loop nest.
     """
 
     nodes: list["OpNode"] = field(default_factory=list)
+    order: list["OpNode | Step"] = field(default_factory=list)
     data_edges: list[DataEdge] = field(default_factory=list)
     cuts: set[int] = field(default_factory=set)
-    _steps: dict["OpNode", int] = field(default_factory=dict, repr=False)
+    _steps: dict["OpNode | Step", int] = field(default_factory=dict, repr=False)
 
     def add(self, node: "OpNode") -> "OpNode":
-        self._steps[node] = len(self.nodes)
+        self._place(node)
         self.nodes.append(node)
-        for port in (*node.in_ports(), node.out_port()):
+        out = node.out_port()
+        for port in (*node.in_ports(), *(() if out is None else (out,))):
             port.node = node
         return node
+
+    def add_pinned_step(self, step: Step) -> Step:
+        """Place a step that was already an op in the program."""
+        assert step.pinned, "only a pinned step was an op"
+        self._place(step)
+        return step
 
     def connect(self, out: OutPort, in_port: InPort) -> DataEdge:
         """Join an out port to the in port it feeds, keeping ``data_edges`` in
@@ -142,19 +153,32 @@ class SpyreOptimizationGraph:
         bisect.insort(self.data_edges, edge, key=self._consumer_order)
         return edge
 
-    def step(self, node: "OpNode") -> int:
-        """The node's position in program order."""
-        return self._steps[node]
+    def step(self, entry: "OpNode | Step") -> int:
+        """The entry's position in program order."""
+        return self._steps[entry]
 
-    def lifetime(self, node: "OpNode") -> tuple[int, int]:
-        """The program steps the node's output is live over, first write to last
-        read."""
-        assert getattr(node, "writes_into", None) is None, (
+    def lifetime(self, entry: "OpNode | Step") -> tuple[int, int]:
+        """The program steps the entry's output is live over, first write to last
+        read. A step is read by every edge that carries it."""
+        assert getattr(entry, "writes_into", None) is None, (
             "a node that writes into another has no lifetime of its own"
         )
-        first = self.step(node)
-        readers = (self.step(_consumer(edge)) for edge in node.out_port().edges)
+        first = self.step(entry)
+        if isinstance(entry, Step):
+            edges: Iterable[DataEdge] = (
+                edge
+                for edge in self.data_edges
+                if any(step is entry for step in edge.steps)
+            )
+        else:
+            out = entry.out_port()
+            edges = () if out is None else out.edges
+        readers = (self.step(_consumer(edge)) for edge in edges)
         return first, max(readers, default=first)
+
+    def _place(self, entry: "OpNode | Step") -> None:
+        self._steps[entry] = len(self.order)
+        self.order.append(entry)
 
     def _consumer_order(self, edge: DataEdge) -> tuple[int, int]:
         return self.step(_consumer(edge)), _consumer(edge).in_ports().index(edge.dst)

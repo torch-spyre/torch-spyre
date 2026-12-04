@@ -29,6 +29,7 @@ from torch import fx
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
     ComputedBuffer,
+    FixedLayout,
     FlexibleLayout,
     InputBuffer,
     MutationLayoutSHOULDREMOVE,
@@ -40,12 +41,20 @@ from torch._inductor.ir import (
 )
 from torch._inductor.virtualized import V, ops
 
-from torch_spyre._C import SpyreTensorLayout
+from torch_spyre._C import ElementArrangement, SpyreTensorLayout
 from torch_spyre._inductor import config
 from torch_spyre._inductor.core_mapping import PerCoreView
-from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
-from torch_spyre._inductor.scratchpad.sog.flags import Restriction
+from torch_spyre._inductor.pass_utils import (
+    iteration_space_from_op,
+    make_iteration_space_ownership,
+)
+from torch_spyre._inductor.scratchpad.sog.builder import (
+    committed_work_split,
+    layout_facts,
+    stick_host_dim,
+)
+from torch_spyre._inductor.scratchpad.sog.flags import PortFact, Restriction
 from torch_spyre._inductor.scratchpad.sog.graph import (
     Axis,
     InPort,
@@ -67,6 +76,7 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
     GatherNode,
     InputNode,
     MatmulNode,
+    OpaqueNode,
     PointwiseNode,
     ReductionNode,
     ScatterNode,
@@ -80,6 +90,7 @@ from torch_spyre._inductor.scratchpad.sog.steps import (
 )
 
 CPU = torch.device("cpu")
+SPYRE = torch.device("spyre", 0)
 
 
 def tiled_layout(shape, dtype=torch.float16):
@@ -87,7 +98,7 @@ def tiled_layout(shape, dtype=torch.float16):
     device_layout = SpyreTensorLayout(
         list(shape), stride, dtype, list(range(len(shape)))
     )
-    return FixedTiledLayout("spyre:0", dtype, list(shape), stride, device_layout)
+    return FixedTiledLayout(SPYRE, dtype, list(shape), stride, device_layout)
 
 
 def per_core_view(split):
@@ -197,8 +208,18 @@ def make_input_op(ir):
     return ir.input_buffer("a", [4, 128])[0]
 
 
+def make_host_op(ir):
+    _, load = ir.input_buffer("a", [4, 128])
+    data = Pointwise.create(
+        device=CPU, dtype=torch.float16, inner_fn=load, ranges=[4, 128]
+    )
+    layout = FixedLayout(CPU, torch.float16, [4, 128])
+    return ir.computed("host", layout, data.data.data)
+
+
 OPS = {
     InputNode: make_input_op,
+    OpaqueNode: make_host_op,
     PointwiseNode: make_pointwise_op,
     ReductionNode: make_reduction_op,
     MatmulNode: make_matmul_op,
@@ -254,15 +275,19 @@ def test_reduction_node_flags_its_reduction_axis(ir, factory):
     assert axis_dims(node.out) == {"d0": 0}
 
 
-def test_reduction_over_two_reads_is_refused(ir, factory):
+def test_reduction_over_two_reads_keeps_the_first_as_src_and_the_rest_as_others(
+    ir, factory
+):
     _, load_a = ir.input_buffer("a", [4, 128])
     _, load_b = ir.input_buffer("b", [4, 128])
     op = ir.reduction(
         "dot", [4], [128], lambda i, r: load_a([i[0], r[0]]) * load_b([i[0], r[0]])
     )
-    assert ReductionNode.matches(op)
-    with pytest.raises(Unsupported, match="expected one read, got 2"):
-        factory.make(op)
+    node = factory.make(op)
+    assert isinstance(node, ReductionNode)
+    assert [port.name for port in node.in_ports()] == ["src", "other1"]
+    assert [port.operand for port in node.in_ports()] == [0, 1]
+    assert [node.src, *node.others] == list(node.in_ports())
 
 
 def test_matmul_node_binds_x_y_k_and_n(ir, factory):
@@ -336,6 +361,7 @@ def test_shared_classes_are_ordered_specific_before_broad():
     names = [cls.__name__ for cls in SHARED_NODE_CLASSES]
     assert names == [
         "InputNode",
+        "OpaqueNode",
         "GatherNode",
         "ScatterNode",
         "MatmulNode",
@@ -672,3 +698,124 @@ def test_the_graph_layer_imports_no_solver():
         [sys.executable, "-c", script], env=env, capture_output=True, text=True
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_an_opaque_node_reads_through_empty_axis_maps_and_is_pinned_out_of_lx(
+    ir, factory
+):
+    node = factory.make(make_host_op(ir))
+    assert isinstance(node, OpaqueNode)
+    assert node.resident is False
+    assert node.layout is None
+    assert [(port.name, port.source) for port in node.in_ports()] == [("in0", "a")]
+    assert all(port.axis_map == {} for port in node.in_ports())
+    assert node.out_port() is node.out
+
+
+def test_opaque_matching_names_its_kinds_and_leaves_a_scatter_to_its_class(ir):
+    assert OpaqueNode.matches(make_host_op(ir))
+    assert not OpaqueNode.matches(make_scatter_op(ir))
+    assert not OpaqueNode.matches(make_pointwise_op(ir))
+    assert not OpaqueNode.matches(make_input_op(ir))
+
+
+def test_an_in_place_write_that_no_loop_carry_declares_is_opaque(ir):
+    _, load = ir.input_buffer("a", [4, 128])
+    target = ir.pointwise("target", [4, 128], load)
+    data = Pointwise.create(
+        device=CPU, dtype=torch.float16, inner_fn=load, ranges=[4, 128]
+    )
+    update = ir.computed("update", MutationLayoutSHOULDREMOVE(target), data.data.data)
+    assert OpaqueNode.matches(update)
+
+
+def test_a_node_with_no_output_has_no_out_port_and_no_lifetime_consumers():
+    node = OpaqueNode(name="extern", layout=None, inputs=(), out=None)
+    graph = SpyreOptimizationGraph()
+    graph.add(node)
+    assert node.out_port() is None
+    assert graph.lifetime(node) == (0, 0)
+
+
+def test_a_pinned_step_takes_its_place_in_order_and_lives_to_its_last_reader():
+    _, (a, b, c, d) = pointwise_chain(4)
+    step = Restickify(name="r", pinned=True, footprint=0, position=0)
+    graph = SpyreOptimizationGraph()
+    graph.add(a)
+    graph.add(b)
+    graph.add_pinned_step(step)
+    graph.add(c)
+    graph.add(d)
+    assert graph.order == [a, b, step, c, d]
+    assert graph.nodes == [a, b, c, d]
+    assert graph.step(step) == 2 and graph.step(d) == 4
+    graph.connect(a.out, c.in_ports()[0]).steps.append(step)
+    graph.connect(b.out, d.in_ports()[0]).steps.append(step)
+    assert graph.lifetime(step) == (2, 4)
+    assert graph.lifetime(a) == (0, 3)
+
+
+def test_only_a_pinned_step_can_be_placed_in_the_program():
+    with pytest.raises(AssertionError, match="was an op"):
+        SpyreOptimizationGraph().add_pinned_step(Restickify(footprint=0))
+
+
+def test_a_restickify_step_carries_the_axes_and_division_of_its_op():
+    split = WorkSplit()
+    step = Restickify(footprint=0, name="r", work_split=split)
+    assert step.axes == () and step.work_split is split and step.name == "r"
+    assert Relayout(footprint=0).name is None
+
+
+def padded_layout(shape, stick_dim_order):
+    stride = [int(s) for s in FlexibleLayout.contiguous_strides(shape)]
+    device_layout = SpyreTensorLayout(
+        list(shape), stride, torch.float16, stick_dim_order
+    )
+    return FixedTiledLayout(SPYRE, torch.float16, list(shape), stride, device_layout)
+
+
+def test_the_stick_host_dim_follows_the_layout_not_the_last_dim():
+    assert stick_host_dim(padded_layout([4, 128], [0, 1])) == 1
+    assert stick_host_dim(padded_layout([4, 128], [1, 0])) == 0
+    assert stick_host_dim(padded_layout([1, 128], [0, 1])) == 1
+
+
+def test_a_size_one_dim_sharing_the_stick_stride_does_not_take_the_stick():
+    layout = padded_layout([128, 1], [1, 0])
+    assert stick_host_dim(layout) == 0
+
+
+def with_arrangement(layout, arrangement):
+    return FixedTiledLayout(
+        "spyre:0",
+        torch.float16,
+        list(layout.size),
+        list(layout.stride),
+        layout.device_layout.with_element_arrangement(arrangement),
+    )
+
+
+def test_layout_facts_name_the_element_arrangement():
+    plain = tiled_layout([4, 128])
+    assert layout_facts(None) == PortFact.NONE
+    assert layout_facts(plain) == PortFact.NONE
+    for arrangement, fact in (
+        (ElementArrangement.QFP8WT, PortFact.QFP8WT),
+        (ElementArrangement.FP32_TO_DL16, PortFact.STAGGERED_EA),
+        (ElementArrangement.DL16_TO_FP32, PortFact.STAGGERED_EA),
+    ):
+        assert layout_facts(with_arrangement(plain, arrangement)) == fact
+
+
+def test_committed_work_split_reads_the_ownership_and_leaves_a_deferred_op_open(ir):
+    op = make_pointwise_op(ir)
+    axes = tuple(
+        Axis(symbol, extent) for symbol, extent in iteration_space_from_op(op).items()
+    )
+    assert committed_work_split(op, axes, set()) == WorkSplit()
+    op.iteration_space_ownership = make_iteration_space_ownership(
+        op, {axes[0].symbol: 2}
+    )
+    assert committed_work_split(op, axes, set()) == WorkSplit(((axes[0], 2),))
+    assert committed_work_split(op, axes, {"add"}) is None

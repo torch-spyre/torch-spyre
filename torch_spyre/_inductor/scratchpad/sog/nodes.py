@@ -21,9 +21,12 @@ import sympy
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.ir import (
     ComputedBuffer,
+    ExternKernel,
     InputBuffer,
     Layout,
     MutationLayoutSHOULDREMOVE,
+    NopKernel,
+    NoneLayout,
     Operation,
     Pointwise,
     Reduction,
@@ -34,6 +37,7 @@ from torch._inductor.virtualized import V
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
+from torch_spyre._inductor.loop_node import LoopCarryRecord
 from torch_spyre._inductor.pass_utils import (
     _is_matmul_op,
     find_matmul_generated_var,
@@ -41,6 +45,7 @@ from torch_spyre._inductor.pass_utils import (
     host_coordinates,
     identify_matmul_inputs,
     indirect_info_from_op,
+    is_cpu_host_buffer,
     iteration_space_from_op,
     op_read_writes,
 )
@@ -85,9 +90,9 @@ class OpNode(ABC):
         """Every in port, in operand order."""
         return tuple(sorted(_ports_of_type(self, InPort), key=lambda p: p.operand))
 
-    def out_port(self) -> OutPort:
-        (port,) = _ports_of_type(self, OutPort)
-        return port
+    def out_port(self) -> OutPort | None:
+        """The output port, ``None`` for a node that writes no buffer."""
+        return next(_ports_of_type(self, OutPort), None)
 
     @classmethod
     @abstractmethod
@@ -99,7 +104,7 @@ class OpNode(ABC):
 
 
 def _tiled_layout_or_none(op: "Operation | Buffer") -> FixedTiledLayout | None:
-    layout = op.get_layout()
+    layout = op.maybe_get_layout()
     return layout if isinstance(layout, FixedTiledLayout) else None
 
 
@@ -114,6 +119,60 @@ class InputNode(OpNode):
     @classmethod
     def from_ir(cls, op: "Operation | Buffer", factory: "OpFactory") -> "InputNode":
         return cls(name=op.get_name(), layout=_tiled_layout_or_none(op), out=OutPort())
+
+
+def is_loop_carry_update(op: "Operation | Buffer") -> bool:
+    """Whether a loop carry names ``op`` as the update that writes its storage."""
+    record = getattr(op, "_loop_carry_record", None)
+    return isinstance(record, LoopCarryRecord) and record.update_name == op.get_name()
+
+
+def _is_unmodelled_mutation(op: "Operation | Buffer") -> bool:
+    """An in-place write that is neither a loop-carry update nor a scatter."""
+    return (
+        isinstance(op, ComputedBuffer)
+        and isinstance(op.layout, MutationLayoutSHOULDREMOVE)
+        and not isinstance(op.data, Scatter)
+        and not is_loop_carry_update(op)
+    )
+
+
+@dataclass(eq=False, kw_only=True)
+class OpaqueNode(OpNode):
+    """An op the solve does not plan: its output stays in HBM. ``out`` is ``None``
+    when it writes no buffer."""
+
+    inputs: tuple[InPort, ...]
+    out: OutPort | None
+
+    @classmethod
+    def matches(cls, op: "Operation | Buffer") -> bool:
+        return (
+            isinstance(op, (ExternKernel, NopKernel))
+            or (isinstance(op, ComputedBuffer) and op.is_no_op())
+            or is_cpu_host_buffer(op)
+            or _is_unmodelled_mutation(op)
+        )
+
+    @classmethod
+    def from_ir(cls, op: "Operation | Buffer", factory: "OpFactory") -> "OpaqueNode":
+        reads = [dep for dep in op_read_writes(op).reads if hasattr(dep, "name")]
+        layout = op.maybe_get_layout()
+        return cls(
+            name=op.get_name(),
+            layout=_tiled_layout_or_none(op),
+            resident=False,
+            inputs=tuple(
+                InPort(
+                    name=f"in{i}",
+                    operand=i,
+                    index=dep.index if isinstance(dep, MemoryDep) else sympy.S.Zero,
+                    source=dep.name,
+                )
+                for i, dep in enumerate(reads)
+            ),
+            out=None if layout is None or isinstance(layout, NoneLayout) else OutPort(),
+        )
 
 
 def _memory_reads(op: ComputedBuffer) -> list[MemoryDep]:
@@ -133,7 +192,7 @@ def _host_layout(buffer: "Operation | Buffer") -> Layout:
     return layout
 
 
-def _iteration_axes(op: ComputedBuffer) -> tuple[Axis, ...]:
+def iteration_axes(op: ComputedBuffer) -> tuple[Axis, ...]:
     """One axis per iteration variable: the output's, then the reduction's."""
     written = _write(op).ranges
     reducing = isinstance(op.data, Reduction)
@@ -170,6 +229,7 @@ def _in_port(
         operand=operand,
         index=dep.index,
         axis_map=_axis_map(_host_layout(V.graph.get_buffer(dep.name)), dep, op, axes),
+        source=dep.name,
     )
 
 
@@ -211,7 +271,7 @@ class ComputeNode(OpNode):
     @classmethod
     def from_ir(cls, op: "Operation | Buffer", factory: "OpFactory") -> "ComputeNode":
         assert isinstance(op, ComputedBuffer)
-        axes = _iteration_axes(op)
+        axes = iteration_axes(op)
         by_symbol = {axis.symbol: axis for axis in axes}
         out = OutPort(
             axis_map=_axis_map(_host_layout(op), _write(op), op, by_symbol),
@@ -288,6 +348,7 @@ class MatmulNode(ComputeNode):
 class ReductionNode(ComputeNode):
     RESTRICTIONS = Restriction.WHOLE_STICKS | Restriction.PADDED_REDUCTION_UNSPLIT
     src: InPort
+    others: tuple[InPort, ...] = ()  # the reads after the first: a conv's weights
 
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:
@@ -297,8 +358,17 @@ class ReductionNode(ComputeNode):
     def operands_from_ir(
         cls, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
     ) -> dict[str, Any]:
-        src = _single(_memory_reads(op), "read", op)
-        return {"src": _in_port("src", 0, src, op, axes)}
+        reads = _memory_reads(op)
+        if not reads:
+            raise Unsupported(f"{op.get_name()}: a reduction that reads nothing")
+        src, *others = reads
+        return {
+            "src": _in_port("src", 0, src, op, axes),
+            "others": tuple(
+                _in_port(f"other{i}", i, dep, op, axes)
+                for i, dep in enumerate(others, start=1)
+            ),
+        }
 
 
 @dataclass(eq=False, kw_only=True)

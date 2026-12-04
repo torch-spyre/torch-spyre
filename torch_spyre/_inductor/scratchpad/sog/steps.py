@@ -15,10 +15,13 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.ir import FixedTiledLayout
+
+if TYPE_CHECKING:
+    from torch_spyre._inductor.scratchpad.sog.graph import Axis, WorkSplit
 
 
 class Memory(Enum):
@@ -32,6 +35,7 @@ class Step(ABC):
 
     ``layout`` and ``view`` are what the step writes; ``None`` keeps the input's.
     ``position`` is the step's place on its edge, ``None`` for the solve to decide.
+    ``name`` is the op's buffer name when the step was already an op.
     """
 
     CHOSEN: ClassVar[bool]  # chosen by the solve, or forced
@@ -44,6 +48,7 @@ class Step(ABC):
     position: int | None = None
     layout: FixedTiledLayout | None = None
     view: PerCoreView | None = None
+    name: str | None = None
 
     @abstractmethod
     def accepts(
@@ -80,6 +85,10 @@ class Restickify(Step):
     CHOSEN = False
     LOCATIONS = frozenset({Memory.LX, Memory.HBM})
     CHANGES = frozenset({"layout"})
+    # The op's iteration axes and its committed division; ``work_split`` is None when
+    # the solve decides it.
+    axes: tuple["Axis", ...] = ()
+    work_split: "WorkSplit | None" = None
 
     def accepts(
         self, layout: FixedTiledLayout, view: PerCoreView | None, memory: Memory

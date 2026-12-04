@@ -637,6 +637,7 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
                 apply_planner_tilings=calls.tile,
                 divide_deferred_ops=calls.divide,
             ),
+            mock.patch.object(allocator_module.Builder, "build"),
             mock.patch.object(allocator, "plan_allocation", calls.solve),
             mock.patch.object(greedy, "plan_allocation", calls.greedy),
         ):

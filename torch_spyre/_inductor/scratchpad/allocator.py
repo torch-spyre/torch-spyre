@@ -45,6 +45,7 @@ from torch_spyre._inductor.pass_utils import (
     concretize_expr,
     indirect_access_subs_from_op,
     indirect_info_from_op,
+    is_cpu_host_buffer,
     iteration_space_from_op,
     op_read_writes,
     origin_in_graph,
@@ -88,6 +89,8 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     build_relayout_copy,
     relayout_copy_name,
 )
+from torch_spyre._inductor.scratchpad.sog.builder import Builder
+from torch_spyre._inductor.scratchpad.sog.hardware import HARDWARE
 from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
 from torch_spyre._inductor.scratchpad.residency_rules import buffer_residency_reason
@@ -139,7 +142,6 @@ from torch_spyre._inductor.scratchpad.coarse_tiling import (
 from torch_spyre._inductor.ir import FixedTiledLayout, SpyreEmptyFallback
 from torch_spyre._inductor.constants import (
     BATCH_MATMUL_FP8_OP,
-    DEVICE_NAME,
     KEEP_BY_INDEX_OP,
     MASK_BY_INDEX_OP,
     POOL_OPS,
@@ -2382,19 +2384,6 @@ def _lx_planning_size() -> int:
     return round_up_to_alignment(frontend_reservation, _LX_ALLOCATION_GRANULARITY_BYTES)
 
 
-def _is_cpu_host_buffer(op: Operation) -> bool:
-    """True for a ComputedBuffer that is not on the Spyre device.
-
-    CPU/host buffers participate in the joint division map (as producers or
-    consumers in the slicing-match) but never reside in LX and are never
-    re-sliced, so they keep their committed division.
-    """
-    if not isinstance(op, ComputedBuffer):
-        return False
-    layout = op.maybe_get_layout()
-    return layout is None or layout.device.type != DEVICE_NAME
-
-
 def _is_windowed_pool(op: Operation) -> bool:
     """True for a windowed pool (avgpoolfwd) reduction op.
 
@@ -2597,7 +2586,7 @@ class _DivisionPins:
         )
 
     def reason(self, op: Operation) -> Optional[str]:
-        if _is_cpu_host_buffer(op):
+        if is_cpu_host_buffer(op):
             return "cpu/host buffer"
         if op.name in self._offset_mutation_ops:
             return "offset mutation forward closure"
@@ -6183,6 +6172,10 @@ def scratchpad_planning(
     if allocator is None:
         allocator = select_allocator()
     span_overflow = _plan_span_overflow(allocator, graph)
+    with timing_recorder.stage("stage:Scratchpad:build_graph"):
+        Builder(HARDWARE[config.hardware]).build(
+            graph, division_is_fixed=not isinstance(allocator, CoOptimizingAllocator)
+        )
     try:
         allocator.plan_allocation(
             graph,

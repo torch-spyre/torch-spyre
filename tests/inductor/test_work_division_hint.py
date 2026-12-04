@@ -895,6 +895,7 @@ def test_plan_reuse_keeps_materialization_guard_and_retry_recollects():
             lx_relayout_plans=[],
         )
     with (
+        mock_patch.object(allocator_module.Builder, "build"),
         mock_patch.object(
             allocator, "plan_allocation", side_effect=allocator_module.SolveError
         ),
