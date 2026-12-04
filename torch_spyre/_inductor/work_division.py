@@ -3096,6 +3096,14 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
     if not config.ignore_work_division_hints and has_work_div_hint(op):
         # User hints take ownership of the split decision; do not override them.
         return False
+    if getattr(op, "shard_pinned_splits", None):
+        # A shard plan (sharded_hbm.plan_sharded_hbm) is a correctness
+        # constraint, not a preference: the split must follow the shards, or
+        # cores read the wrong slices. work_distribution_pass applies it;
+        # re-pricing it here would commit a different division (measured: a
+        # row-parallel mm with a two-stick output re-divided to
+        # {mb: 4, in: 2} and the codegen guard rejected the kernel).
+        return False
 
     rw = op_read_writes(op)
     args = get_mem_deps_from_rw(rw)

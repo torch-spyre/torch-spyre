@@ -55,6 +55,14 @@ everything outside it fails at compile time with a specific message:
   read as a replica (see the placement table below). Operands
   sharded differently (`Shard(0)` with `Shard(1)`) are rejected with both
   placements named: combining them needs data movement between shards.
+  The one exception is the row-parallel matmul (#6175): both operands sharded on
+  the contraction dim — `x [M, K]` `Shard(1)` with `w [K, N]` `Shard(0)`,
+  same shard count, equal shard extents. The two shard dims are the two
+  sides of one contraction split the same way, so the contraction symbol is
+  pinned to `num_shards`; each core multiplies its own slices into a
+  partial result, the backend combines the partials across cores (as for
+  split-K of an ordinary matmul), and the result is an ordinary unsharded
+  tensor. The same-dim rules above still govern every other op family.
 * **Unsharded operands are read-only replicas.** A pointwise op on a sharded
   tensor may also read a scalar (a replicated constant) or a plain unified
   graph input of the op's shape or broadcast to it, such as a bias along the
