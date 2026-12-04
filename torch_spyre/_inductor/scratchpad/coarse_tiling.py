@@ -932,9 +932,9 @@ def planned_splits(
 # --------------------------------------------------------------------------
 # Span-overflow tilings the joint solve picks (#5682)
 #
-# Under CP-SAT the span-overflow pass does nothing. The allocator runs the
-# planner instead, before it reads the graph (span_overflow_tilings, called by
-# CoOptimizingAllocator._plan_span_overflow). Each op of a planner group gets a
+# Under CP-SAT the span-overflow pass does nothing. scratchpad_planning runs the
+# planner instead, before the allocator reads the graph (span_overflow_tilings,
+# called by allocator._plan_span_overflow). Each op of a planner group gets a
 # menu: the tilings of it the solve can take. The solve picks one tiling from
 # each menu, and apply_chosen_tilings applies it after the solve. A group the
 # solve cannot take is tiled before the solve with the planner's tilings
@@ -1047,7 +1047,7 @@ def _span_overflow_candidates(
 
     A menu of several already has a path through the solve, but no test runs a
     span-overflow menu of several through it: add one with the generator.
-    ``_tiling_candidates`` offers such a menu
+    ``_enumerate_core_divisions`` offers such a menu
     (``test_an_op_with_a_menu_is_offered_its_menu``). ``_extract_op_features``
     prices it with the symbolic tile counts ``auto_coarse_tiling`` uses, which
     ``test_solver_auto_coarse_tiling.py`` and ``test_cost_expr_dump.py`` cover.
@@ -1127,7 +1127,7 @@ def span_overflow_tilings(graph: GraphLowering) -> SpanOverflowTilings:
     """Run the span-overflow planner, give each op its menu, and split the
     planner's groups by who tiles them.
 
-    The allocator calls this before the joint solve, in place of the
+    ``scratchpad_planning`` calls this before the joint solve, in place of the
     span-overflow pass (``solve_decides_span_overflow_tiling``). A group whose
     every op has a menu (:func:`_span_overflow_menu`) is left to the solve. A
     group is left only whole, because it is one loop nest. The other groups are
@@ -1208,10 +1208,10 @@ def apply_planner_tilings(
 ) -> None:
     """Tile ``groups`` with the planner's tilings.
 
-    The span-overflow pass calls this before work division. Under CP-SAT the
-    allocator calls it instead: for the groups the solve cannot take, before the
-    solve, and for the others if the solve fails. Work division has been
-    deferred by then (``defer_work_division``), so the ops the tiling adds join
+    The span-overflow pass calls this before work division. Under CP-SAT
+    ``scratchpad_planning`` calls it instead: for the groups the solve cannot
+    take, before the solve, and for the others if the solve fails. Work division
+    has been deferred by then (``defer_work_division``), so the ops the tiling adds join
     the deferred set, as they would have if the pass had added them. Before
     work division nothing is deferred, and nothing joins.
     """
