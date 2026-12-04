@@ -737,21 +737,6 @@ auto get_device_stride_infos(
   return stride_infos;
 }
 
-// See spyre_mem.h. A static_cast here segfaulted on
-// p.view(torch.uint8).cpu() and .zero_() (spyre-inference#1684).
-SpyreTensorImpl* spyre_impl_or_reject(const at::TensorBase& tensor,
-                                      const char* op, const char* advice) {
-  TORCH_CHECK(tensor.is_privateuseone(), op,
-              " expects a Spyre tensor, got one on ", tensor.device());
-  auto* impl = dynamic_cast<SpyreTensorImpl*>(tensor.unsafeGetTensorImpl());
-  TORCH_CHECK(impl != nullptr, op,
-              " of a Spyre tensor without a device layout is not supported: "
-              "this is usually a dtype view such as t.view(torch.uint8), "
-              "which shares the storage but not the layout. ",
-              advice);
-  return impl;
-}
-
 namespace {
 constexpr const char* kCopyAdvice =
     "Copy the original tensor, and take the dtype view on the CPU instead.";
@@ -865,7 +850,7 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
       " (cpu_type=", cpu_str_type, ", dev_type=", dev_str_type, ")");
 
   auto spyre_tensor_impl =
-      spyre_impl_or_reject(*dev_tensor, "copies", kCopyAdvice);
+      spyre_impl_or_reject(*dev_tensor, "a copy", kCopyAdvice);
 
   std::vector<int64_t> cpu_sizes = cpu_tensor->sizes().vec();
   std::vector<int64_t> cpu_strides = cpu_tensor->strides().vec();
@@ -2172,6 +2157,15 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
   const at::Tensor& host = host2device ? self : dst;
   TORCH_CHECK(host.is_cpu(),
               "sharded Spyre tensors can only be copied to or from the CPU");
+  const auto& info = *sharding_of(sharded)->sharding;
+  // A view(dtype) keeps the sharded storage but not its dtype: name it before
+  // the box check below rejects it with a box-view message (a byte view has
+  // other sizes), and before the copy misinterprets the bytes (a same-size
+  // view passes the box check).
+  TORCH_CHECK(sharded.scalar_type() == info.dtype,
+              "copies of a dtype view of a sharded Spyre tensor are not "
+              "supported: its dtype no longer matches the sharded allocation (",
+              sharded.scalar_type(), " vs ", info.dtype, "). ", kCopyAdvice);
   const auto box = sharded_box(sharded, sharded.sizes(), sharded.strides(),
                                sharded.storage_offset());
   TORCH_CHECK(box.has_value(),
@@ -2189,14 +2183,6 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
               "sharded Spyre tensors can only be copied to the device "
               "without a dtype change (got ",
               host.dtype(), " -> ", sharded.dtype(), ")");
-  const auto& info = *sharding_of(sharded)->sharding;
-  // A same-size view(dtype) passes the view checks but leaves a tensor whose
-  // dtype disagrees with the recorded shard layout; reject it before the copy
-  // misinterprets the bytes.
-  TORCH_CHECK(sharded.scalar_type() == info.dtype,
-              "sharded Spyre tensors only support whole-tensor copies: tensor "
-              "dtype no longer matches the sharded allocation (",
-              sharded.scalar_type(), " vs ", info.dtype, ")");
   const bool whole =
       sharded.sizes().equals(c10::IntArrayRef(info.global_shape));
   TORCH_CHECK(whole || !host2device,
@@ -2266,18 +2252,6 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
     return dst;
   }
   if (spyre_is_sharded(self) || spyre_is_sharded(dst)) {
-    // A view(dtype) of a sharded tensor keeps the sharded storage but not
-    // its dtype; name it here, before copy_sharded's view checks reject it
-    // with a box-view message.
-    for (const at::Tensor* t : {&self, &dst}) {
-      if (!spyre_is_sharded(*t)) continue;
-      const auto dtype = sharding_of(*t)->sharding->dtype;
-      TORCH_CHECK(t->scalar_type() == dtype,
-                  "copies of a dtype view of a sharded Spyre tensor are not "
-                  "supported: its dtype no longer matches the sharded "
-                  "allocation (",
-                  t->scalar_type(), " vs ", dtype, "). ", kCopyAdvice);
-    }
     // Sharded copies are blocking by contract; non_blocking is honored by
     // completing before return.
     copy_sharded(self, dst);
@@ -2287,9 +2261,9 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
   // of the paths below reads its layout.
   SpyreTensorImpl* self_impl =
       self.is_privateuseone()
-          ? spyre_impl_or_reject(self, "copies", kCopyAdvice)
+          ? spyre_impl_or_reject(self, "a copy", kCopyAdvice)
           : nullptr;
-  if (dst.is_privateuseone()) spyre_impl_or_reject(dst, "copies", kCopyAdvice);
+  if (dst.is_privateuseone()) spyre_impl_or_reject(dst, "a copy", kCopyAdvice);
   SpyreStream stream;
   at::Tensor alloc_view;
   at::Tensor cpu_alloc;
@@ -2504,7 +2478,8 @@ const at::Tensor& spyre_resize_(
   TORCH_CHECK(spyre::is_supported_dtype(dtype),
               "Spyre backend does not support dtype ", dtype);
 
-  auto* self_impl = static_cast<SpyreTensorImpl*>(self.unsafeGetTensorImpl());
+  auto* self_impl = spyre_impl_or_reject(self, "resize_",
+                                         "Resize the original tensor instead.");
 
   // If this tensor was allocated via tensor.to("spyre", dynamic=...), its
   // storage/layout are already sized for each reserved dim's max.

@@ -269,6 +269,73 @@ class TestSpyre(TestCase):
         self.assertTrue(torch.equal(d.cpu(), expected))
 
     @parametrize(
+        "view",
+        [
+            subtest(lambda v: v[2:10], name="slice"),
+            subtest(lambda v: v[::2], name="strided_slice"),
+            subtest(lambda v: v[3], name="select"),
+            subtest(lambda v: v.t(), name="t"),
+            subtest(lambda v: v.transpose(0, 1), name="transpose"),
+            subtest(lambda v: v.view(-1), name="view"),
+            subtest(lambda v: v.unsqueeze(0), name="unsqueeze"),
+            subtest(lambda v: v.expand(2, 64, 128), name="expand"),
+            subtest(lambda v: v.as_strided((8, 8), (128, 1)), name="as_strided"),
+        ],
+    )
+    def test_view_of_dtype_view_rejected(self, view):
+        # A view of a dtype view has no layout to start from (#6751). It used
+        # to segfault (slices, expand) or raise std::bad_array_new_length.
+        expected = (torch.arange(64 * 64) % 1024).reshape(64, 64).to(torch.float16)
+        d = expected.to("spyre")
+        with self.assertRaisesRegex(
+            RuntimeError, "a view of a Spyre tensor without a device layout"
+        ):
+            view(d.view(torch.uint8))
+        self.assertTrue(torch.equal(d.cpu(), expected))
+
+    @parametrize(
+        "size", [subtest((32, 128), name="shrink"), subtest((128, 128), name="grow")]
+    )
+    def test_resize_of_dtype_view_rejected(self, size):
+        expected = (torch.arange(64 * 64) % 1024).reshape(64, 64).to(torch.float16)
+        d = expected.to("spyre")
+        with self.assertRaisesRegex(
+            RuntimeError, "resize_ of a Spyre tensor without a device layout"
+        ):
+            d.view(torch.uint8).resize_(*size)
+        self.assertTrue(torch.equal(d.cpu(), expected))
+
+    @parametrize(
+        "target",
+        [subtest("tensor", name="tensor"), subtest("parameter", name="parameter")],
+    )
+    def test_data_assignment_of_dtype_view_rejected(self, target):
+        # t.data = v copies v's layout in SpyreTensorImpl::shallow_copy_from;
+        # a dtype view has none (a Parameter target segfaulted).
+        expected = (torch.arange(64 * 64) % 1024).reshape(64, 64).to(torch.float16)
+        d = expected.to("spyre")
+        t = torch.zeros(64, 128, dtype=torch.uint8).to("spyre")
+        if target == "parameter":
+            t = torch.nn.Parameter(t, requires_grad=False)
+        with self.assertRaisesRegex(
+            RuntimeError, "a .data assignment of a Spyre tensor without a device layout"
+        ):
+            t.data = d.view(torch.uint8)
+        self.assertTrue(torch.equal(d.cpu(), expected))
+        self.assertTrue((t.cpu() == 0).all())
+
+    def test_layout_query_of_dtype_view_rejected(self):
+        from torch_spyre._C import get_spyre_tensor_layout
+
+        d = torch.zeros(64, 64, dtype=torch.float16).to("spyre")
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "get_spyre_tensor_layout of a Spyre tensor without a device layout",
+        ):
+            get_spyre_tensor_layout(d.view(torch.uint8))
+        get_spyre_tensor_layout(d)  # the original tensor still has one
+
+    @parametrize(
         "dtype",
         [
             subtest(torch.float16, name="fp16"),
