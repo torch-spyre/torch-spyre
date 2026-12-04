@@ -2279,9 +2279,10 @@ class TestSpyre(TestCase):
         ],
     )
     @pytest.mark.xfail(
-        strict=False,  # Allows XPASS for now, will be changed to True to enforce later
+        strict=True,
         raises=AssertionError,
-        reason="Sub-stick slices are not yet supported for DMA",
+        reason="#6943: an H2D write into a sub-stick slice lands at the start of the "
+        "stick and zeroes the rest of it",
     )
     def test_h2d_copy_to_substick_sliced_destination(self, sizes):
         """H2D sub-stick tensor slice"""
