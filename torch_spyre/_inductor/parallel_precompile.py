@@ -465,7 +465,8 @@ def _hook_time_limited_solves(cls: type) -> None:
     def solve_and_record(self: Any, solver: Any, model: Any, **kwargs: Any) -> int:
         status = solve(self, solver, model, **kwargs)
         limit = solver.parameters.max_time_in_seconds
-        if status == cp_model.FEASIBLE and limit:
+        stalled = getattr(self, "last_solve_stats", {}).get("stopped_on_stall")
+        if status == cp_model.FEASIBLE and limit and not stalled:
             global _time_limited
             _time_limited += 1
             logger.warning(

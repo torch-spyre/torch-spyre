@@ -446,6 +446,9 @@ def test_the_solver_hook_counts_feasible_plans_under_a_time_limit(monkeypatch):
     assert solve(None, solver, None) == cp_model.OPTIMAL
     solver.status, parameters.max_time_in_seconds = cp_model.FEASIBLE, 0  # no limit set
     assert solve(None, solver, None) == cp_model.FEASIBLE
+    parameters.max_time_in_seconds = 60.0  # stopped by cpsat_stall_limit_seconds
+    stalled = types.SimpleNamespace(last_solve_stats={"stopped_on_stall": True})
+    assert solve(stalled, solver, None) == cp_model.FEASIBLE
     assert pp._time_limited == 1
     assert len(warnings) == 1 and warnings[0][1] == "graph 7 (9 nodes)"
 

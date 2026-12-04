@@ -479,6 +479,16 @@ cpsat_time_limit_seconds: float = float(
     os.environ.get("CPSAT_TIME_LIMIT_SECONDS", "60")
 )
 
+# Stop a CP-SAT solve once this many seconds pass without a better plan, ahead of
+# the time limit; 0 (the default) disables it. A solve often finds its plan early
+# and spends the rest of its budget proving it optimal, which this skips. The
+# clock starts at the first plan, so a solve still without one runs on to the
+# time limit. Applies to each solve, as the time limit does, and likewise makes
+# the plan depend on how fast the host is.
+cpsat_stall_limit_seconds: float = float(
+    os.environ.get("CPSAT_STALL_LIMIT_SECONDS", "0")
+)
+
 # Independent SA co-optimizer anneals per solve (layout_solver
 # "simulated_annealing" with co_optimizing_lx_planning). Each starts from the
 # same seed state with seed sa_cooptimizer._SEED + k; the lowest-energy plan
