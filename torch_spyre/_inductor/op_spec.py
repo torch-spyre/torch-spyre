@@ -436,6 +436,10 @@ class OpSpec:
     # Producer cores holding finished reduction values. Other producer cores
     # must not be exposed as holders to the ordinary LX copy machinery.
     completed_producer_cores: tuple[int, ...] = ()
+    # Each source core's position in its reduction, from 0, one entry per source
+    # core. The core at the last position of its group is the one finishing core
+    # of the group, so validation can prove ``completed_producer_cores``.
+    completed_reduction_positions: tuple[int, ...] = ()
 
 
 # --- Module-level constant tensor cache --------------------------------------

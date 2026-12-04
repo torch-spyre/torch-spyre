@@ -87,6 +87,7 @@ def _op(
     tiled_symbol_trip_counts=None,
     node_output_ranges=None,
     completed_producer_cores=(),
+    completed_reduction_positions=(),
 ) -> OpSpec:
     return OpSpec(
         op=op,
@@ -100,6 +101,7 @@ def _op(
         ),
         node_output_ranges=node_output_ranges,
         completed_producer_cores=completed_producer_cores,
+        completed_reduction_positions=completed_reduction_positions,
         debug_handle=handle,
     )
 
@@ -147,14 +149,36 @@ class TestKernelProvenanceDescriptor:
 
         assert ordinary.key != routed.key
 
+    def test_reduction_positions_change_bundle_identity(self):
+        def key(positions):
+            return build_kernel_provenance_descriptor(
+                [
+                    _op(
+                        None,
+                        completed_producer_cores=(1, 3),
+                        completed_reduction_positions=positions,
+                    )
+                ]
+            ).key
+
+        assert key((0, 1, 0, 1)) != key((1, 0, 1, 0))
+
     def test_completed_reduction_route_survives_generated_wrapper(self):
         producers = (3, 7)
+        positions = (0, 0, 0, 1, 0, 0, 0, 1)
 
         (result,) = _generated_wrapper_roundtrip(
-            [_op(None, completed_producer_cores=producers)]
+            [
+                _op(
+                    None,
+                    completed_producer_cores=producers,
+                    completed_reduction_positions=positions,
+                )
+            ]
         )
 
         assert result.completed_producer_cores == producers
+        assert result.completed_reduction_positions == positions
 
     def test_device_read_count_changes_bundle_identity(self):
         def key(source):
