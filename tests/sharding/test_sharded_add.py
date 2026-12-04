@@ -1727,3 +1727,76 @@ def test_box_views_of_sharded_fail_in_other_consumers():
 
     assert torch.equal(x.cpu(), cpu)
     assert torch.spyre.sharding_info(x).num_shards == n
+
+
+@requires_emulation
+@pytest.mark.parametrize("dim", [0, 1])
+@pytest.mark.parametrize(
+    "view",
+    [
+        lambda t: t[t.shape[0] :],  # past the end
+        lambda t: t[:0],
+        lambda t: t[5:5],
+        lambda t: t[:, t.shape[1] :],
+        lambda t: t[2:2, 1:9],
+        lambda t: t[3, 0:0],  # an empty slice of a select
+    ],
+)
+def test_empty_views_of_sharded_copy_to_cpu(dim, view):
+    """An empty slice addresses no element, so it keeps the shard mapping:
+    it is built, copied to the CPU and printed, and copying into it does
+    nothing."""
+    n = num_shards()
+    shape = (4 * n, 64) if dim == 0 else (16, 64 * n)
+    cpu = _box_source(shape, torch.float16)
+    x = _sharded(cpu, dim, n)
+
+    v = view(x)
+
+    assert torch.spyre.is_sharded(v)
+    assert v.numel() == 0
+    assert v.shape == view(cpu).shape
+    assert torch.equal(v.cpu(), view(cpu))
+    assert str(v).replace(", device='spyre:0'", "") == str(view(cpu))
+    v.copy_(torch.empty(v.shape, dtype=v.dtype))
+    assert torch.equal(x.cpu(), cpu)
+
+
+@requires_emulation
+@pytest.mark.xfail(
+    raises=RuntimeError,
+    strict=True,
+    reason="spyre_fill_tensor rejects empty tensors, #6268",
+)
+@pytest.mark.parametrize("op", ["fill", "zero"])
+def test_empty_views_of_sharded_fill(op):
+    """Filling an empty view is a no-op in PyTorch. Spyre rejects fills of
+    empty tensors, sharded or not (#6268); this XPASSes once that is fixed."""
+    n = num_shards()
+    cpu = _box_source((4 * n, 64), torch.float16)
+    x = _sharded(cpu, 0, n)
+    v = x[5:5]
+
+    if op == "fill":
+        v.fill_(0)
+    else:
+        v.zero_()
+    assert torch.equal(x.cpu(), cpu)
+
+
+@requires_emulation
+@expects_raise
+def test_empty_views_of_sharded_reject_in_place_as_strided():
+    n = num_shards()
+    cpu = _box_source((4 * n, 64), torch.float16)
+    x = _sharded(cpu, 0, n)
+    v = x[5:5]
+
+    # In-place as_strided_ must keep the whole shape, even an empty one.
+    with pytest.raises(
+        RuntimeError, match="views of sharded Spyre tensors are not supported"
+    ):
+        x.as_strided_(v.shape, v.stride(), v.storage_offset())
+
+    assert torch.equal(x.cpu(), cpu)
+    assert x.shape == cpu.shape

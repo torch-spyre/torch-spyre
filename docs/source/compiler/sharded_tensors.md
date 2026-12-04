@@ -323,12 +323,17 @@ implements:
   in-place `as_strided_` reject any view of sharded storage that keeps no
   mapping from its elements onto the shards (`check_sharded_view` in
   [spyre_views.cpp](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/csrc/spyre_views.cpp)).
-  Two kinds of view are allowed: identity views such as `detach`, and
-  *box views*: any view, with no more dimensions than the base, whose
-  elements map onto a block of the base in the base's order (`sharded_box`
-  in spyre_mem.cpp works this out from the recorded `global_shape`). Each
-  view dimension of extent greater than 1 is a base dimension with unit
-  step, in the base's order; dimensions of extent 1 may be dropped or added. So `x[8:16]`,
+  Three kinds of view are allowed: identity views such as `detach`, empty
+  views, and box views. *Empty views*, such as `x[64:]`, `x[:, 5:5]` or
+  `x[3, 0:0]`, address no element, so the mapping holds trivially; their
+  consumers see `numel() == 0` (copies return at once; fills raise "cannot
+  fill empty tensor", a current limitation for every Spyre tensor, #6268).
+  *Box views* are any view,
+  with no more dimensions than the base, whose elements map onto a block of
+  the base in the base's order (`sharded_box` in spyre_mem.cpp works this
+  out from the recorded `global_shape`). Each view dimension of extent
+  greater than 1 is a base dimension with unit step, in the base's order;
+  dimensions of extent 1 may be dropped or added. So `x[8:16]`,
   `x[:, 64:128]`, selects such as `x[3]`, `logits[:, -1]` and the scalar
   `x[3, 5]` are box views, and so are other ways to write the row `x[3]`:
   `x[3:4].squeeze(0)`, `x[3:4].t()`, `x[3].unsqueeze(0)` and
