@@ -3843,7 +3843,9 @@ class TestCarryWriterEdges(unittest.TestCase):
             patch.object(
                 allocator_module,
                 "solver_relayout_edge_context",
-                lambda graph, producer, *args: asked.append(producer.get_name()),
+                lambda graph, producer, *args, **kwargs: asked.append(
+                    producer.get_name()
+                ),
             ),
         ):
             relayouts = self.allocator._cd_parent_relayouts(

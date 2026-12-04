@@ -5642,7 +5642,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             parent_op = op_by_name[parent]
             padded_axis = prefix_lx_contraction_axis(parent_op, consumer_op)
             context = solver_relayout_edge_context(
-                graph, parent_op, consumer_op, parent, op_by_name
+                graph, parent_op, consumer_op, parent, op_by_name, program=program
             )
             if context is None:
                 continue
