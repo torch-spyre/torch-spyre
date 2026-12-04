@@ -1804,3 +1804,48 @@ def test_ea_h2d_gapped_host_rows():
     assert_ea(y, ElementArrangement.DL16_TO_FP32)
     y.copy_(src)
     assert torch.equal(y.cpu(), src)
+
+
+@pytest.mark.parametrize("base_width", [192, 256], ids=lambda n: f"stride{n}")
+def test_ea_d2h_gapped_host_rows(base_width):
+    """D2H of a staggered tensor into a host view with gaps between rows."""
+    # Width 128 is whole stick pairs; 192 is not a multiple of it, 256 is.
+    x = (torch.arange(4 * 128) % 251).to(torch.float16).reshape(4, 128)
+    y = _convert_one_row_per_core(x, torch.float32)
+    assert_ea(y, ElementArrangement.DL16_TO_FP32)
+    base = torch.zeros(4, base_width, dtype=torch.float32)
+    base[:, :128].copy_(y)
+    expected = torch.zeros_like(base)
+    expected[:, :128] = x.to(torch.float32)
+    assert torch.equal(base, expected)
+
+
+@expects_raise
+def test_ea_d2h_gapped_host_rows_unrescalable_stride_raises():
+    """A pair-boundary width into a row stride the padded rescale cannot map."""
+    # Width 96 (3 fp32 sticks) pads to 128; row stride 160 is not a multiple of 96.
+    # TODO(#6932): positive once the staging rescale stops using the host stride.
+    x = (torch.arange(4 * 96) % 251).to(torch.float16).reshape(4, 96)
+    y = _convert_one_row_per_core(x, torch.float32)
+    assert_ea(y, ElementArrangement.DL16_TO_FP32)
+    base = torch.zeros(4, 160, dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="Cannot rescale host stride 160"):
+        base[:, :96].copy_(y)
+
+
+def test_qfp8ch_d2h_gapped_host_rows_matches_contiguous():
+    """D2H of a QFP8CH tensor into a gapped host view matches the dense copy."""
+    # Compared with the dense D2H, not the values: QFP8CH D2H order is #6699.
+    torch._dynamo.reset()
+    x = (torch.arange(4 * 128) % 251).to(torch.float16).reshape(4, 128)
+    scale = torch.ones(1, dtype=torch.float16)
+    dev = torch.ops.spyre.quantize_fp8_with_scale(
+        x.to(DEVICE_NAME), scale.to(DEVICE_NAME)
+    )
+    assert_ea(dev, ElementArrangement.QFP8CH)
+    dense = dev.cpu()
+    base = torch.zeros(4, 192, dtype=torch.float8_e4m3fn)
+    base[:, :128].copy_(dev)
+    # Raw bytes: CPU has no float8 comparison kernels.
+    assert torch.equal(base[:, :128].view(torch.uint8), dense.view(torch.uint8))
+    assert not base[:, 128:].view(torch.uint8).any()

@@ -128,8 +128,8 @@ def test_extractor_shares_a_loop_repeated_replicated_matmul_operand(monkeypatch)
     captured: dict = {}
     real = cmp.extract_op_features
 
-    def spy(op):
-        feats = real(op)
+    def spy(op, program=None):
+        feats = real(op, program=program)
         captured[op.get_name()] = feats
         return feats
 
