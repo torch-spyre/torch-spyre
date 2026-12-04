@@ -1810,12 +1810,15 @@ def test_ea_h2d_gapped_host_rows():
 def test_ea_d2h_gapped_host_rows(base_width):
     """D2H of a staggered tensor into a host view with gaps between rows."""
     # Width 128 is whole stick pairs; 192 is not a multiple of it, 256 is.
+    # The gap columns hold a sentinel, not zeros: the staging padding is
+    # zero too, so a copy that widens a row to the padded stick width must
+    # fail here instead of writing zeros over zeros.
     x = (torch.arange(4 * 128) % 251).to(torch.float16).reshape(4, 128)
     y = _convert_one_row_per_core(x, torch.float32)
     assert_ea(y, ElementArrangement.DL16_TO_FP32)
-    base = torch.zeros(4, base_width, dtype=torch.float32)
+    base = torch.full((4, base_width), -1.0, dtype=torch.float32)
     base[:, :128].copy_(y)
-    expected = torch.zeros_like(base)
+    expected = base.clone()
     expected[:, :128] = x.to(torch.float32)
     assert torch.equal(base, expected)
 
@@ -1859,15 +1862,16 @@ def test_ea_d2h_gapped_host_rows_odd_stick_count(width, stride):
     """D2H of an odd-stick-count staggered tensor into a gapped host view.
 
     The mirror of the H2D case: issue #6932 filed the stride-192 case as a
-    staging-buffer overrun and the stride-160 case as a rejection. The gaps
-    must stay zero: only the valid columns are written.
+    staging-buffer overrun and the stride-160 case as a rejection. The gap
+    columns keep their sentinel: only the valid columns are written, so a
+    copy that widens a row to the padded stick width fails here.
     """
     x = (torch.arange(4 * width) % 251).to(torch.float16).reshape(4, width)
     y = _convert_one_row_per_core(x, torch.float32)
     assert_ea(y, ElementArrangement.DL16_TO_FP32)
-    base = torch.zeros(4, stride, dtype=torch.float32)
+    base = torch.full((4, stride), -1.0, dtype=torch.float32)
     base[:, :width].copy_(y)
-    expected = torch.zeros_like(base)
+    expected = base.clone()
     expected[:, :width] = x.to(torch.float32)
     assert torch.equal(base, expected)
 
