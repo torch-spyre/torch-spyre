@@ -1232,8 +1232,10 @@ def _inline_marker_into_consumer(
     # classify, then close it by rebinding the closed-over `capture` to None:
     # later re-evaluations of this long-lived inner_fn pass None to the handler.
     result.get_read_writes()
+    # The guard is for the type checker: capture is typed `dict | None` because it is
+    # rebound to None below, so it is always the {} bound above at this point.
     consumed = _marker_axis_is_consumed(
-        list(capture.values()) if capture is not None else []
+        list(capture.values()) if capture is not None else []  # NOSONAR
     )
     capture = None
     return result, consumed
@@ -3384,6 +3386,7 @@ def splice_while_loops(graph) -> None:
     from torch_spyre._inductor.errors import Unsupported
     from torch_spyre._inductor.wsr.while_loop_bridge import (
         carry_bindings_for,
+        elide_forwarded_carry_copies,
         splice_while_loop,
     )
 
@@ -3504,6 +3507,7 @@ def splice_while_loops(graph) -> None:
     # loop before splicing but is now an ordinary member of every counted
     # iteration.  Stream one tile through that temporary instead of copying
     # the complete K/V cache on each trip.
+    elide_forwarded_carry_copies(graph)
     _contract_exact_stride_input_materializations(graph, pending_levels)
 
     # A point read keeps its loop term in the index (not rebased to iteration 0).
@@ -3543,3 +3547,73 @@ def splice_while_loops(graph) -> None:
                 for loop_var, _trip, level_group_idx, _names in pending_levels
             },
         )
+        _take_active_counts(graph)
+
+
+def _take_active_counts(graph) -> None:
+    """Record each ``for_each_tile(active_count=...)`` count on its loop.
+
+    The marker (``spyre::active_count_marker``) is a one-element read of the
+    count in the body of the loop it counts. Its read, the count buffer and the
+    index over the enclosing loop variables, becomes the ``LoopNode``'s
+    ``count_source``, and the marker is removed: it is compile-time only.
+
+    #6506: a loop whose count is read on the device holds no collective. Under
+    tensor parallelism each rank reads its own count, so a collective in the
+    body could hang or combine tiles of different trips.
+    """
+    from torch._inductor.dependencies import MemoryDep
+
+    from torch_spyre._inductor.errors import Unsupported
+    from torch_spyre._inductor.ir import SpyreCollectiveKernel
+    from torch_spyre._inductor.loop_node import (
+        LoopCountSource,
+        LoopNode,
+        all_ops,
+        remove_op,
+    )
+
+    def is_marker(op) -> bool:
+        return getattr(op, "active_count_max", None) is not None
+
+    def visit(entries) -> None:
+        for node in [e for e in entries if isinstance(e, LoopNode)]:
+            visit(node.body)
+            markers = [op for op in node.body if is_marker(op)]
+            if not markers:
+                continue
+            if len(markers) > 1:
+                raise Unsupported(
+                    f"loop {node.get_name()} has {len(markers)} active_count "
+                    "markers; a loop has one trip count"
+                )
+            (marker,) = markers
+            reads = [
+                d for d in marker.get_read_writes().reads if isinstance(d, MemoryDep)
+            ]
+            if len(reads) != 1:
+                raise Unsupported(
+                    f"active_count marker {marker.get_name()} should read exactly "
+                    f"one buffer, reads {[d.name for d in reads]}"
+                )
+            (read,) = reads
+            node.count_source = LoopCountSource(
+                buffer=read.name,
+                index=read.index,
+                max_value=int(marker.active_count_max),
+            )
+            remove_op(graph.operations, marker)
+            graph.removed_buffers.add(marker.get_name())
+            for op in all_ops(node.body):
+                if isinstance(op, SpyreCollectiveKernel):
+                    raise Unsupported(
+                        f"collective {op.get_name()} inside loop {node.get_name()}, "
+                        "whose trip count is read from device memory: every rank "
+                        "would run its own count; move the collective before or "
+                        "after the loop"
+                    )
+
+    visit(graph.operations)
+    stray = [op.get_name() for op in all_ops(graph.operations) if is_marker(op)]
+    if stray:
+        raise Unsupported(f"active_count marker(s) {stray} outside any loop")
