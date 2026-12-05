@@ -1648,7 +1648,7 @@ def test_size1_restickify_target_is_only_paired_with_a_synthetic_output():
         "_size1_target_pairs_with_synthetic_output",
         lambda self, tgt, target_stl: False,
     ):
-        with pytest.raises(Exception, match="no mechanism to resolve stick"):
+        with pytest.raises(InductorError, match="no mechanism to resolve stick"):
             _compile_and_run(fn, [x], DEVICE)
 
 

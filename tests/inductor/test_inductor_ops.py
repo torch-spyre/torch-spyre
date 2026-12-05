@@ -613,6 +613,14 @@ def _cached_randint(shape, dtype):
     return torch.randint(0, 512, shape, dtype=dtype, generator=gen)
 
 
+def _distinct_rows(rows, n, dtype):
+    # Every row holds 0..n-1 in its own random order: no ties, and exact in
+    # DL16 (which holds integers exactly up to 1024), so values and indices
+    # must both match the CPU.
+    g = torch.Generator().manual_seed(0)
+    return torch.stack([torch.randperm(n, generator=g) for _ in range(rows)]).to(dtype)
+
+
 @functools.lru_cache(maxsize=None)
 def _counts_4754():
     """The #4754 repro's counts input, verbatim: 128 experts, the first 8
@@ -12495,22 +12503,13 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             run_eager=False,
         )
 
-    @staticmethod
-    def _distinct_rows(rows, n, dtype):
-        # Every row holds 0..n-1 in its own random order: no ties, and exact in
-        # float16 for n <= 2048, so values and indices must both match the CPU.
-        g = torch.Generator().manual_seed(0)
-        return torch.stack([torch.randperm(n, generator=g) for _ in range(rows)]).to(
-            dtype
-        )
-
     def test_topk_view_exact_values_and_indices(self):
         # #5850: topk over a view whose non-reduction dim is split across two host
         # dims. Distinct rows, so a row that reads another row's data, or a wrong
         # index, cannot pass. The synthetic-stick output makes the size-1 input
         # restickify valid; a real-stick output with that input gives wrong rows.
         for dtype in (torch.float16, torch.float32):
-            x = self._distinct_rows(8, 768, dtype).reshape(2, 3072)
+            x = _distinct_rows(8, 768, dtype).reshape(2, 3072)
             self.compare_with_cpu(
                 lambda t: t.view(8, 768).topk(8, dim=-1)[0], x, run_eager=False
             )
@@ -12542,10 +12541,10 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 )
 
             with mock.patch.object(_passes, "insert_restickify", capturing):
-                torch.compile(fn, dynamic=False, fullgraph=True)(x.to("spyre"))
+                torch.compile(fn, dynamic=False, fullgraph=True)(x.to(utils_inductor.DEVICE))
             return counts[-1]
 
-        plain = self._distinct_rows(8, 768, torch.float16)
+        plain = _distinct_rows(8, 768, torch.float16)
         plain_count = pointwise_count(lambda t: t.topk(8, dim=-1)[0], plain)
         for src_shape, view_fn in (
             ((2, 3072), lambda t: t.view(8, 768).topk(8, dim=-1)[0]),
