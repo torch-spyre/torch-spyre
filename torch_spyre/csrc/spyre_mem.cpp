@@ -2495,8 +2495,11 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
         }
         if (i >= 1) {
           // Shard i-1 has landed in staging[(i-1) % 2]; its write-back
-          // below overlaps shard i's DMA. The synchronize also retires
-          // shard i-2, freeing staging[i % 2] for reuse.
+          // below overlaps shard i's DMA. The synchronize is stream-wide,
+          // so it retires everything enqueued so far — including shard
+          // i-1, which the write-back below reads — and in particular
+          // shard i-2, whose write-back already ran in iteration i-1,
+          // freeing staging[i % 2] for reuse.
           stream.synchronize();
         }
         stream.copyAsync(shard, buf);

@@ -350,7 +350,7 @@ implements:
 * `copy_sharded` — host↔device copy, one shard at a time through
   `spyre_shard_view`, a single-chunk view of one shard's allocation that
   keeps the parent storage alive. Copies are blocking by contract. A
-  whole-tensor copy avoids the per-shard round trip:
+  whole-tensor copy avoids waiting on each shard in turn:
   host-to-device, every shard's DMA is enqueued before one synchronize,
   and the strided gather of each shard runs on the calling thread into a
   flex-owned buffer, so shard *i+1*'s repack overlaps shard *i*'s
