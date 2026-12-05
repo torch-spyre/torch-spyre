@@ -122,7 +122,7 @@ from torch_spyre._inductor.scratchpad.utils import (
     _would_produce_lx_back_gap,
     OP_OUTPUT_NOT_GOOD_FOR_LX_REUSE,
     counted_loop_entry,
-    counted_loop_lifetime_overrides,
+    loop_lifetime_overrides,
     is_loop_carry_storage as _is_loop_carry_storage,
 )
 from torch_spyre._inductor.scratchpad.graph_editor import (
@@ -722,7 +722,7 @@ def _hoisted_input_clone_entry(
     tile advance included, and only the buffer it names changes.  So when the
     first consumer runs inside a counted loop, re-running the clone on every
     trip rewrites the same LX bytes with the same values; it can run once
-    before the loop.  ``counted_loop_lifetime_overrides`` already reserves the
+    before the loop.  ``loop_lifetime_overrides`` already reserves the
     input's LX address from that loop's entry to its end, so the move changes
     no address, no lifetime and no capacity -- only how often the HBM read
     happens.
@@ -1234,7 +1234,8 @@ class ScratchpadAllocator:
         """Buffers to hand the solver. Base: fixed-division LifetimeBoundBuffers.
 
         ``program`` is ``graph``'s, built by ``plan_allocation``; the base prices
-        nothing and ignores it."""
+        nothing and passes it to :meth:`_generate_buffers` for the buffers'
+        liveness and loop lifetime overrides."""
         assert self.layout_planning is not None
         if not self.layout_planning.supports_paired_buffers():
             if config.lx_planner_relayout:
@@ -1994,8 +1995,8 @@ class ScratchpadAllocator:
         t0 = time.perf_counter()
         program.check_current(graph, where="_generate_buffers")
         lifetimes = liveness(program)
-        lifetime_start_overrides, lifetime_end_overrides = (
-            counted_loop_lifetime_overrides(graph)
+        lifetime_start_overrides, lifetime_end_overrides = loop_lifetime_overrides(
+            program
         )
         ncores, ncores_reasons, lx_views = get_ncores_for_buffers(graph)
         t1 = time.perf_counter()
@@ -4487,8 +4488,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         }
         program.check_current(graph, where="_determine_in_place_division_invariant")
         lifetimes = liveness(program)
-        lifetime_start_overrides, lifetime_end_overrides = (
-            counted_loop_lifetime_overrides(graph)
+        lifetime_start_overrides, lifetime_end_overrides = loop_lifetime_overrides(
+            program
         )
         for buf_name, info in mem_usage.items():
             allow_inplace[buf_name] = []
@@ -4596,8 +4597,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         relayout_pair_costs: dict[tuple, Optional[float]] = {}
         program.check_current(graph, where="_build_cd_bound_buffers")
         lifetimes = liveness(program)
-        lifetime_start_overrides, lifetime_end_overrides = (
-            counted_loop_lifetime_overrides(graph)
+        lifetime_start_overrides, lifetime_end_overrides = loop_lifetime_overrides(
+            program
         )
         # A planned drain is a new post-solve op that reads the carry storage
         # after the loop, so a graph-output storage must stay live to the graph
