@@ -741,15 +741,31 @@ def test_cross_shard_reduction_with_unequal_local_strides(launched):
 
 
 def test_layout_addresses_same_bytes():
-    """Unit test of the keepdim layout predicate (review: it needs no device,
-    so CI runs it -- every positive keepdim test is @requires_emulation).
+    """Unit test of the chunk-addressing layout predicate (review: it needs
+    no device, so CI runs it -- every positive keepdim test is
+    @requires_emulation).
 
     The predicate decides whether a tensor's committed layout may use chunk
-    addressing: only the position (and stride) of size-1 device dims may
-    differ from the default layout of the same shape.
+    addressing: its device layout must address the same bytes as the default
+    layout of the same shape. Byte equivalence, not layout equality -- a
+    size-1 device dim may move (#6170), and so may any device dim: a
+    permutation preserves every element's offset, which is what
+    nonstick_dim_order's matmul perf reorder produces.
     """
+    import sympy
+
     from torch_spyre._C import SpyreTensorLayout
+    from torch_spyre._inductor.ir import FixedTiledLayout
     from torch_spyre._inductor.spyre_kernel import _layout_addresses_same_bytes
+
+    def tiled(size, stride, stl):
+        return FixedTiledLayout(
+            torch.device("spyre"),
+            torch.float16,
+            [sympy.Integer(s) for s in size],
+            [sympy.Integer(s) for s in stride],
+            stl,
+        )
 
     default = SpyreTensorLayout([1, 32, 64], torch.float16)
     dtype = default.device_dtype
@@ -764,40 +780,82 @@ def test_layout_addresses_same_bytes():
         dtype,
         {(0,): 1, (2,): 32, (1, 3): 64},
     )
-    assert _layout_addresses_same_bytes(default, moved)
+    assert _layout_addresses_same_bytes(
+        tiled([1, 32, 64], [2048, 64, 1], moved), default
+    )
+
+    # A device-dim permutation of [16, 64, 256] (the matmul perf reorder's
+    # swap of the T dim into the stick slot of the F dim): every dim keeps
+    # its size, stride and group, so every offset is unchanged. Two host
+    # dims share the size 64 here (T and d of the expert shape) -- the
+    # predicate must not need extents to tell the groups apart.
+    permuted = SpyreTensorLayout(
+        [16, 4, 64, 64],
+        [16384, 64, 256, 1],
+        dtype,
+        {(0,): 16, (1, 3): 256, (2,): 64},
+    )
+    assert _layout_addresses_same_bytes(
+        tiled([16, 64, 256], [16384, 256, 1], permuted),
+        SpyreTensorLayout([16, 64, 256], torch.float16),
+    )
 
     # Different non-size-1 strides (sizes drop to the same (32, 64)):
     # not the same bytes.
     assert not _layout_addresses_same_bytes(
-        default,
-        SpyreTensorLayout(
-            [32, 1, 1, 64],
-            [128, 128, 0, 1],
-            dtype,
-            {(0,): 32, (1, 3): 64, (2,): 1},
+        tiled(
+            [1, 32, 64],
+            [4096, 128, 1],
+            SpyreTensorLayout(
+                [32, 1, 1, 64],
+                [128, 128, 0, 1],
+                dtype,
+                {(0,): 32, (1, 3): 64, (2,): 1},
+            ),
         ),
+        default,
     )
-    # Different non-size-1 sizes (a 64-row dim where the default has 32):
-    # not the same bytes.
+    # A transposed host layout: same dims and groups, different bytes per
+    # element.
     assert not _layout_addresses_same_bytes(
-        default,
-        SpyreTensorLayout(
-            [64, 1, 1, 64],
-            [64, 64, 0, 1],
-            dtype,
-            {(0,): 64, (1, 3): 64, (2,): 1},
+        tiled(
+            [64, 64],
+            [1, 64],
+            SpyreTensorLayout([64, 64], [1, 64], dtype, {(0,): 64, (1,): 64}),
         ),
+        SpyreTensorLayout([64, 64], torch.float16),
+    )
+    # A device dim no group covers: not the same bytes.
+    assert not _layout_addresses_same_bytes(
+        tiled(
+            [1, 32, 64],
+            [2048, 64, 1],
+            SpyreTensorLayout(
+                [1, 32, 1, 64],
+                [0, 64, 64, 1],
+                dtype,
+                {(0,): 1, (1,): 32},
+            ),
+        ),
+        default,
     )
     # Different dtype: not the same bytes.
     assert not _layout_addresses_same_bytes(
-        default, SpyreTensorLayout([1, 32, 64], torch.float32)
+        tiled(
+            [1, 32, 64], [2048, 64, 1], SpyreTensorLayout([1, 32, 64], torch.float16)
+        ),
+        SpyreTensorLayout([1, 32, 64], torch.float32),
     )
     # Different element arrangement: not the same bytes.
     from torch_spyre._C import ElementArrangement
 
     assert not _layout_addresses_same_bytes(
+        tiled(
+            [1, 32, 64],
+            [2048, 64, 1],
+            default.with_element_arrangement(ElementArrangement.FP32_TO_DL16),
+        ),
         default,
-        default.with_element_arrangement(ElementArrangement.FP32_TO_DL16),
     )
 
     # The stick-dim valid extent must still be compared (review finding): a
@@ -807,13 +865,48 @@ def test_layout_addresses_same_bytes():
     # the pre-fix canonicalization both groups were dropped and these
     # compared equal.)
     assert not _layout_addresses_same_bytes(
-        default,
-        SpyreTensorLayout(
-            [32, 1, 1, 64],
-            [64, 64, 0, 1],
-            dtype,
-            {(0,): 32, (1, 3): 48, (2,): 1},
+        tiled(
+            [1, 32, 64],
+            [2048, 64, 1],
+            SpyreTensorLayout(
+                [32, 1, 1, 64],
+                [64, 64, 0, 1],
+                dtype,
+                {(0,): 32, (1, 3): 48, (2,): 1},
+            ),
         ),
+        default,
+    )
+    # A padded layout whose row stride carries the padding (each 32-row
+    # step advances 80 slots, not 64): not the same bytes.
+    assert not _layout_addresses_same_bytes(
+        tiled(
+            [1, 32, 64],
+            [2048, 64, 1],
+            SpyreTensorLayout(
+                [32, 1, 80],
+                [80, 80, 1],
+                dtype,
+                {(0,): 32, (1, 2): 64},
+            ),
+        ),
+        default,
+    )
+    # A sub-stick group (32 valid elements in a 64-wide stick, the
+    # narrow-output shape) addresses the same bytes: only the low slots
+    # are used, at the same offsets the default layout gives them.
+    assert _layout_addresses_same_bytes(
+        tiled(
+            [512, 32],
+            [32, 1],
+            SpyreTensorLayout(
+                [1, 512, 64],
+                [32, 32, 1],
+                dtype,
+                {(0, 2): 32, (1,): 512},
+            ),
+        ),
+        SpyreTensorLayout([512, 32], torch.float16),
     )
 
 

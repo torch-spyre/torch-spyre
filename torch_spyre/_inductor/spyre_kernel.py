@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections import Counter
 from dataclasses import dataclass, field
 import itertools
 import math
@@ -590,52 +591,116 @@ def _tile_advance_expr_from_dep(
     return dep.index.xreplace(subs)
 
 
-def _layout_addresses_same_bytes(stl, other) -> bool:
-    """Whether the two layouts place every element at the same device byte
-    offset.
+def _layout_addresses_same_bytes(layout: FixedTiledLayout, default) -> bool:
+    """Whether ``layout`` places every element at the same device byte offset
+    as ``default``, the default layout of the same shape.
 
-    A device dim of size 1 is never advanced (its index is always 0),
-    so it contributes nothing to any element's offset whatever its stride, and
-    two layouts that differ only in where their size-1 device dims sit (or
-    what stride they carry) address the same bytes. Every other part -- the
-    sizes, strides, valid-element groups, dtype and element arrangement of the
-    remaining dims -- must match exactly.
+    The device layout's address function is the host layout's: a host index
+    maps to a device offset affine in the host indices, with the host strides
+    as coefficients. So the two layouts address the same bytes exactly when
+
+    - the dtype and element arrangement match, and
+    - the host strides are the default contiguous ones (a transpose or an
+      expand is not), and
+    - every valid-element group is a *natural* factorization of its host
+      dim: its member dims sorted by stride have each stride equal to the
+      group's coefficient times the product of the inner members' sizes, so
+      the group contributes ``host_index * coefficient`` with the
+      coefficient the host stride of that host dim, and the members' sizes
+      multiply out to at least the group's extent (a sub-stick dim uses only
+      the low slots of its stick).
+
+    Permuting the device dims -- keeping every dim's size, stride and group
+    -- preserves all of that (an offset is a sum of one term per dim and
+    does not depend on the dims' positions), so it is admitted; the
+    ``nonstick_dim_order`` pass produces exactly such permutations (the
+    matmul perf reorder swaps a non-stick dim into the stick slot). A
+    relayout that moves elements (a restickify, a transpose, padding)
+    changes the host strides or breaks a group's naturalness, and is
+    rejected.
+
+    Comparing through the host strides rather than the device dims' order
+    is what makes two host dims of the same size harmless: which group
+    belongs to which host dim is pinned by the group's coefficient, not by
+    an extent match that a transpose could satisfy too.
     """
+    stl = layout.device_layout
+    if (
+        stl.device_dtype != default.device_dtype
+        or stl.element_arrangement != default.element_arrangement
+    ):
+        return False
+    try:
+        size = [int(s) for s in layout.size]
+        stride = [int(s) for s in layout.stride]
+    except (TypeError, ValueError):
+        # A symbolic size or stride cannot be proven byte-equivalent.
+        return False
 
-    def canonical(layout):
-        sizes, strides = [], []
-        remap = {}
-        for dim, (size, stride) in enumerate(
-            zip(layout.device_size, layout.stride_map)
-        ):
-            if size == 1:
-                continue
-            remap[dim] = len(sizes)
-            sizes.append(size)
-            strides.append(stride)
+    # The host dims the device layout must reproduce: (extent, host stride)
+    # of every non-size-1 dim, from the default contiguous strides. A size-1
+    # host dim's index is always 0, so its stride is irrelevant.
+    inner = 1
+    expected: Counter[tuple[int, int]] = Counter()
+    for dim in reversed(range(len(size))):
+        if size[dim] == 1:
+            continue
+        if stride[dim] != inner:
+            return False
+        expected[(size[dim], inner)] += 1
+        inner *= size[dim]
+
+    # Every non-size-1 device dim must be covered by exactly one group.
+    grouped = {
+        dim
+        for group in stl.valid_elements
+        for dim in group
+        if stl.device_size[dim] != 1
+    }
+    if grouped != {
+        dim for dim in range(len(stl.device_size)) if stl.device_size[dim] != 1
+    }:
+        return False
+
+    seen: Counter[tuple[int, int]] = Counter()
+    for group, extent in stl.valid_elements.items():
         # Keep the group's non-size-1 members, not drop the whole group when
         # one member is size 1: a stick host dim maps to two device dims (the
         # stick count and the 64-wide inner dim), and for a stick dim of <= 64
-        # elements the stick count is size 1 -- dropping the whole group would
-        # skip comparing that stick dim's extent, which is exactly the shape
-        # class this predicate guards. Keys cannot collide after this: each
-        # device dim belongs to exactly one host dim, so two groups cannot
-        # produce the same key. A group made only of size-1 dims is a host dim
-        # of size 1 (extent 1); dropping it is safe.
-        valid = {
-            key: extent
-            for group, extent in layout.valid_elements.items()
-            if (key := tuple(remap[dim] for dim in group if dim in remap))
-        }
-        return (
-            tuple(sizes),
-            tuple(strides),
-            valid,
-            layout.device_dtype,
-            layout.element_arrangement,
+        # elements the stick count is size 1 -- dropping the whole group
+        # would skip comparing that stick dim's extent, which is exactly the
+        # shape class this predicate guards. A group made only of size-1
+        # dims is a host dim of size 1 (extent 1); skipping it is safe.
+        members = sorted(
+            (stl.stride_map[dim], stl.device_size[dim])
+            for dim in group
+            if stl.device_size[dim] != 1
         )
-
-    return canonical(stl) == canonical(other)
+        if not members:
+            if int(extent) != 1:
+                return False
+            continue
+        if int(extent) == 1:
+            # A host dim of size 1: its index is always 0, so the group
+            # contributes nothing whatever strides its members carry (a
+            # broadcast operand's 64-wide stick dim has stride 0).
+            continue
+        # Natural factorization, innermost (smallest stride) first: stride j
+        # is the coefficient times the product of the sizes inner to it. The
+        # sizes may multiply past the extent -- a sub-stick host dim (32
+        # valid elements in a 64-wide stick, the narrow-output shape) uses
+        # only the low slots, and every valid index still contributes
+        # host_index * coefficient -- but never short of it.
+        coefficient = members[0][0]
+        product = 1
+        for stride_j, size_j in members:
+            if stride_j != coefficient * product:
+                return False
+            product *= size_j
+        if int(extent) > product:
+            return False
+        seen[(int(extent), coefficient)] += 1
+    return seen == expected
 
 
 def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
@@ -647,7 +712,9 @@ def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
     cannot use chunk addressing. Byte equivalence, not layout equality: a
     shard-local reduction with ``keepdim=True`` leaves a size-1 reduced dim in
     the output, and the layout chosen for that output places the size-1 device
-    dim elsewhere than the default layout does (#6170) -- same bytes.
+    dim elsewhere than the default layout does (#6170) -- same bytes; and a
+    device-dim permutation from nonstick_dim_order's matmul perf reorder is
+    byte-preserving too.
     """
     placement = placement_of(name)
     if placement is None:
@@ -655,9 +722,7 @@ def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
     from torch_spyre._C import SpyreTensorLayout
 
     size = [int(s) for s in layout.size]
-    if not _layout_addresses_same_bytes(
-        layout.device_layout, SpyreTensorLayout(size, layout.dtype)
-    ):
+    if not _layout_addresses_same_bytes(layout, SpyreTensorLayout(size, layout.dtype)):
         raise Unsupported(
             f"{name}: non-unified kernels need sharded tensors whose device "
             f"layout addresses the same bytes as the default layout of their "
