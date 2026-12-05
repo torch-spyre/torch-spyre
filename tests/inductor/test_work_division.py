@@ -182,7 +182,6 @@ from torch_spyre._inductor.work_division_constraints import (
     WorkDivConstraintContext,
     coarse_tile_local_dim_split_domains,
     collect_work_division_constraints,
-    direct_read_source_stick_split_domains,
 )
 from torch_spyre._inductor.wsr.enumerate_tilings import (
     TilingSpace,
@@ -1239,12 +1238,15 @@ class TestDirectReadSourceStickSplitDomains(unittest.TestCase):
                     output_td,
                     it_space={head: 2, feature: feature_extent, key: 64},
                 )
-                with patch(
-                    "torch_spyre._inductor.work_division_constraints."
-                    "_direct_read_source_dep",
-                    return_value=(source_dep, source_layout),
-                ):
-                    result = direct_read_source_stick_split_domains(ctx)
+                node = _rule_node(
+                    PointwiseNode,
+                    inputs=(),
+                    direct_read=(source_dep, source_layout),
+                    loop_trips=sog_nodes._loop_trips(op),
+                )
+                result = splits_while_stuck(
+                    node, Restriction.DIRECT_READ_SOURCE_UNSPLIT, ctx
+                )
 
                 self.assertEqual(result.allowed_splits, {feature: expected})
 
@@ -1269,11 +1271,13 @@ class TestDirectReadSourceStickSplitDomains(unittest.TestCase):
             output_td,
             it_space={head: 2, feature: 128, key: 64},
         )
-        with patch(
-            "torch_spyre._inductor.work_division_constraints._direct_read_source_dep",
-            return_value=(source_dep, source_layout),
-        ):
-            result = direct_read_source_stick_split_domains(ctx)
+        node = _rule_node(
+            PointwiseNode,
+            inputs=(),
+            direct_read=(source_dep, source_layout),
+            loop_trips=sog_nodes._loop_trips(op),
+        )
+        result = splits_while_stuck(node, Restriction.DIRECT_READ_SOURCE_UNSPLIT, ctx)
 
         self.assertEqual(result, ConstraintResult())
 

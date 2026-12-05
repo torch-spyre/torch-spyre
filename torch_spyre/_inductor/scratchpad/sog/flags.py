@@ -43,6 +43,8 @@ class Restriction(Flag):
     # block after tensor alignment
     OVERLAPPING_WINDOW_UNSPLIT = auto()  # no core sweeps the overlap of an unfold-style
     # read
+    DIRECT_READ_SOURCE_UNSPLIT = auto()  # a prospective direct read keeps whole
+    # sticks on every core
     TOPK_SPLITS = auto()  # the reduction axes stay unsplit; the K axis splits only
     # in the factors that leave a core few enough results
 

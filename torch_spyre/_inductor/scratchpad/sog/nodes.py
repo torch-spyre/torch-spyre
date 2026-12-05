@@ -44,10 +44,12 @@ from torch_spyre._inductor.constants import (
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
+from torch_spyre._inductor.loop_facts import enclosing_loops
 from torch_spyre._inductor.loop_node import LoopCarryRecord
 from torch_spyre._inductor.pass_utils import (
     _is_matmul_op,
     concretize_expr,
+    direct_read_source_dep,
     find_matmul_generated_var,
     find_reduction_var,
     host_coordinates,
@@ -399,14 +401,31 @@ def _single(deps: list[MemoryDep], what: str, op: ComputedBuffer) -> MemoryDep:
     return deps[0]
 
 
+def _loop_trips(op: ComputedBuffer) -> int:
+    """How many times the op's enclosing loops run it; 1 when a trip count is not a
+    number."""
+    try:
+        trips = 1
+        for level in enclosing_loops(op):
+            trips *= concretize_expr(level.trip_count)
+        return int(trips)
+    except Exception:
+        return 1
+
+
 @dataclass(eq=False, kw_only=True)
 class PointwiseNode(ComputeNode):
     RESTRICTIONS = (
         Restriction.WHOLE_STICKS
         | Restriction.POINTWISE_STICKS
         | Restriction.RESTICKIFY_PADDING_UNSPLIT
+        | Restriction.DIRECT_READ_SOURCE_UNSPLIT
     )
     inputs: tuple[InPort, ...]
+    # The graph input a staged copy was elided from, with its dep and layout, and how
+    # many times the op runs; ``None`` and ``1`` when there is no such copy.
+    direct_read: tuple[MemoryDep, FixedTiledLayout] | None = None
+    loop_trips: int = 1
 
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:
@@ -420,7 +439,9 @@ class PointwiseNode(ComputeNode):
         return {
             "inputs": tuple(
                 _in_port(f"in{i}", i, dep, op, axes) for i, dep in enumerate(reads)
-            )
+            ),
+            "direct_read": direct_read_source_dep(op),
+            "loop_trips": _loop_trips(op),
         }
 
 

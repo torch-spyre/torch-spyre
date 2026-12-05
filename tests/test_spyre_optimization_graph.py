@@ -506,7 +506,8 @@ def test_a_card_that_swaps_the_matmul_class_changes_only_matmul_nodes(ir, monkey
             PointwiseNode,
             Restriction.WHOLE_STICKS
             | Restriction.POINTWISE_STICKS
-            | Restriction.RESTICKIFY_PADDING_UNSPLIT,
+            | Restriction.RESTICKIFY_PADDING_UNSPLIT
+            | Restriction.DIRECT_READ_SOURCE_UNSPLIT,
         ),
         (
             MatmulNode,
