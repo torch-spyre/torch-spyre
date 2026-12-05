@@ -9317,7 +9317,10 @@ class _LoopOp:
         self.name = name
         self.operation_name = name
         if path is not None:
-            self.loop_member = SimpleNamespace(loop_group_id=path)
+            # loop_count lets LoopProgram read each level's trip count.
+            self.loop_member = SimpleNamespace(
+                loop_group_id=path, loop_count=[2] * len(path)
+            )
         self._mutates = list(mutates)
 
     def get_name(self):
@@ -9355,7 +9358,7 @@ class TestHoistedInputClone(unittest.TestCase):
     """An LX clone of a graph input read inside a counted loop runs once, before it.
 
     The clone copies the whole input, so re-running it every trip rewrites the
-    same LX bytes; ``counted_loop_lifetime_overrides`` already reserves the
+    same LX bytes; ``loop_lifetime_overrides`` already reserves the
     input's address from the loop's entry.  These tests pin the entry choice,
     the decline cases and the push call shape.
     """
@@ -9380,7 +9383,7 @@ class TestHoistedInputClone(unittest.TestCase):
         self.assertIsNone(counted_loop_entry(ops, pre))
 
     def test_extern_kernel_with_loop_info_is_not_a_member(self):
-        # Same rule as counted_loop_lifetime_overrides: an extern kernel runs once.
+        # Same rule as loop_lifetime_overrides: an extern kernel runs once.
         from torch_spyre._inductor.loop_facts import counted_loop_path
         from torch_spyre._inductor.scratchpad.utils import counted_loop_entry
 
@@ -9391,6 +9394,8 @@ class TestHoistedInputClone(unittest.TestCase):
 
     def test_entry_is_the_loop_start_the_lifetime_overrides_reserve_from(self):
         """The hoist position and the reserved interval are the same index."""
+        from torch_spyre._inductor import loop_queries as loop_queries_module
+        from torch_spyre._inductor.loop_queries import LoopProgram
         from torch_spyre._inductor.scratchpad import utils as utils_module
         from torch_spyre._inductor.scratchpad.utils import counted_loop_entry
 
@@ -9409,10 +9414,17 @@ class TestHoistedInputClone(unittest.TestCase):
             "tail": SimpleNamespace(reads=[], writes=[SimpleNamespace(name="tail")]),
         }
         graph = SimpleNamespace(operations=ops, graph_input_names=["x"])
-        with patch.object(
-            utils_module, "op_read_writes", side_effect=lambda op: rw[op.name]
+        with (
+            patch.object(
+                utils_module, "op_read_writes", side_effect=lambda op: rw[op.name]
+            ),
+            patch.object(
+                loop_queries_module,
+                "op_read_writes",
+                side_effect=lambda op: rw[op.name],
+            ),
         ):
-            starts, ends = utils_module.counted_loop_lifetime_overrides(graph)
+            starts, ends = utils_module.loop_lifetime_overrides(LoopProgram(graph))
         entry = counted_loop_entry(ops, reader)
         self.assertEqual(starts["x"], ops.index(entry))
         self.assertEqual(ends["x"], len(ops))
@@ -9584,6 +9596,8 @@ class TestHoistedInputClone(unittest.TestCase):
         """
         from collections import namedtuple
 
+        from torch_spyre._inductor import loop_queries as loop_queries_module
+        from torch_spyre._inductor.loop_queries import LoopProgram
         from torch_spyre._inductor.scratchpad import utils as utils_module
         from torch_spyre._inductor.scratchpad.allocator import (
             ScratchpadAllocator,
@@ -9618,11 +9632,22 @@ class TestHoistedInputClone(unittest.TestCase):
                     ),
                 }
                 graph = SimpleNamespace(operations=ops, graph_input_names=["x"])
-                with patch.object(
-                    utils_module, "op_read_writes", side_effect=lambda op: rw[op.name]
+                with (
+                    patch.object(
+                        utils_module,
+                        "op_read_writes",
+                        side_effect=lambda op: rw[op.name],
+                    ),
+                    patch.object(
+                        loop_queries_module,
+                        "op_read_writes",
+                        side_effect=lambda op: rw[op.name],
+                    ),
                 ):
                     lifetimes = utils_module.calculate_liveness(graph)
-                    starts, ends = utils_module.counted_loop_lifetime_overrides(graph)
+                    starts, ends = utils_module.loop_lifetime_overrides(
+                        LoopProgram(graph)
+                    )
                 last_reader = ops[lifetimes["x"][-1]]
                 edge = ScratchpadAllocator._inplace_edge_ok(
                     child_pointwise_inputs=["x"],

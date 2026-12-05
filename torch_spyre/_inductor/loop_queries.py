@@ -166,8 +166,8 @@ class LoopProgram:
     """The loop structure of a graph's operations, answered per op.
 
     A program describes one state of the graph; ``check_current`` raises
-    ``RuntimeError`` when it is used after the graph's ops changed (only while the
-    loop checks are on)."""
+    ``RuntimeError`` when it is used after the graph's ops or the loops they run in
+    changed (only while the loop checks are on)."""
 
     def __init__(self, source, *, input_names: Iterable[str] | None = None) -> None:
         """``source`` is a graph, ``graph.operations`` or a list of ops/nodes.
@@ -223,7 +223,9 @@ class LoopProgram:
         A fresh ``LoopProgram`` walks the source, so both sides come from the same
         walk. An op inserted, removed, reordered or reconstructed is caught, and so
         is a change of loop structure (an op wrapped in a new node, or moved into or
-        out of a body); a change made in place to the same op object is not."""
+        out of a body); a change made in place to the same op object is not. Adding
+        or removing an empty ``LoopNode`` is not caught either; that is harmless,
+        since an empty node has no ops and no span."""
         # Imported here, not at the top, so a patch of
         # ``loop_checker.checking_enabled`` takes effect (no import cycle exists).
         from .loop_checker import checking_enabled

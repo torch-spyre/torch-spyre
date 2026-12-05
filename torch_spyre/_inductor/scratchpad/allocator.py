@@ -1194,9 +1194,11 @@ class ScratchpadAllocator:
         # down as an argument (never kept on ``self``). Nothing edits the graph
         # between here and the solve (measured over 419 plan_allocation runs for
         # loop queries A1). While the loop checks are on, ``check_current``
-        # detects a change to the op list (an op's identity or order). A rewrite
-        # that reconstructs an op (``redirect_computed_buffer_reads``) is a new op
-        # and is caught; a change made in place to the same op object is not.
+        # detects a change to the op list (an op's identity or order) or to the
+        # loops each op runs in (an op re-wrapped in a new node, or moved into or
+        # out of a body). A rewrite that reconstructs an op
+        # (``redirect_computed_buffer_reads``) is a new op and is caught; a change
+        # made in place to the same op object is not.
         # An op the program does not hold raises ``KeyError``.
         program = LoopProgram(graph)
         buffers = self._prepare_buffers(
