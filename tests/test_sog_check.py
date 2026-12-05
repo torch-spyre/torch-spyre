@@ -666,6 +666,19 @@ def test_read_back_gives_a_node_the_chosen_division_and_its_per_core_footprint()
     assert a.tiling is not None and a.tiling.is_untiled
 
 
+def test_read_back_refuses_a_tiling_the_solve_chose_for_a_step():
+    graph, _, _, _ = restickified()
+    buffer = CoreDivisionBuffer(
+        "r",
+        512,
+        [0, 1],
+        core_divisions=[CoreDivision(tiling=TileSpec((TileAxis(0, 2),)))],
+        chosen_division=0,
+    )
+    with pytest.raises(AssertionError, match="a step, which holds no tiling"):
+        read_back_allocation(graph, HARDWARE, LOWERING, [buffer], [])
+
+
 def test_read_back_marks_a_shared_address_at_a_one_tick_handover_as_in_place():
     graph, (a, b, c) = chain()
     parent = solved("n0", 0, size=128)
@@ -717,8 +730,21 @@ def test_only_a_tile_not_along_a_reduction_axis_copies_out_across_a_cut(
 ):
     graph, (a, b, _) = chain()
     a.tiling = TileSpec((TileAxis(0, 2, is_reduction=reduction),))
-    _read_cuts(graph, {"n0"}, set())
+    _read_cuts(graph, {"n0"}, set(), {})
     steps = [s for e in graph.data_edges for s in e.steps if isinstance(s, CopyOut)]
     assert len(steps) == copies
     # The cut itself stands either way.
     assert graph.step(a) in graph.cuts
+
+
+@pytest.mark.parametrize(
+    "groups, copies", [({"n0": 0, "n1": 0}, 0), ({"n0": 0, "n1": 1}, 1)]
+)
+def test_a_consumer_in_another_loop_group_is_across_the_cut_though_its_nest_is_equal(
+    groups, copies
+):
+    graph, (a, b, _) = chain()
+    a.tiling = b.tiling = TileSpec((TileAxis(0, 2),))
+    _read_cuts(graph, {"n0"}, set(), groups)
+    steps = [s for e in graph.data_edges for s in e.steps if isinstance(s, CopyOut)]
+    assert len(steps) == copies

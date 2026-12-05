@@ -192,6 +192,8 @@ def _apply_tilings(
         return {}
     for name, spec in choices.items():
         logger.debug("chosen_tiling: %s -> %s", name, spec.label)
+    # The copy of a tiled graph output becomes the output, so read the names first.
+    outputs = set(lowering.get_output_names())
     try:
         editor.apply_tilings(choices)
     except Unsupported as exc:
@@ -203,9 +205,7 @@ def _apply_tilings(
     after = _ops_by_name(lowering)
     assert len(after) >= len(ops), "coarse tiling apply must not drop operations"
     copy_sources = _name_copy_outs(
-        graph,
-        [after[n] for n in after if n not in ops],
-        lowering.get_output_names(),
+        graph, [after[n] for n in after if n not in ops], outputs
     )
     _check_tiled_footprints(graph, lowering)
     return copy_sources

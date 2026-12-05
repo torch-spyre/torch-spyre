@@ -17,11 +17,12 @@ check can judge it. It goes when the last solver becomes a family; it writes onl
 the fields the builder left undecided."""
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from torch._inductor.graph import GraphLowering
 
+from torch_spyre._inductor.scratchpad.coarse_tiling import derive_tiling_groups
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 from torch_spyre._inductor.scratchpad.plan_solver import (
     RELAYOUT_COPY_PREFIX,
@@ -109,6 +110,9 @@ def _read_buffer(
         and isinstance(entry, (ComputeNode, Restickify))
     ):
         split, tiling = _work_split(entry, buffer)
+        assert isinstance(entry, ComputeNode) or tiling.is_untiled, (
+            f"the solve tiled {entry.name}, a step, which holds no tiling"
+        )
         _fill(entry, work_split=split)
         if isinstance(entry, ComputeNode) and entry.tiling is None:
             entry.tiling = tiling
@@ -215,26 +219,57 @@ def _read_relayouts(
                         port.edge.steps.append(step)
 
 
+def _loop_groups(
+    graph: SpyreOptimizationGraph, lowering: GraphLowering, tiled: set[str]
+) -> dict[str, int]:
+    """The loop group the apply will put each tiled op in, by op name: the groups
+    ``derive_tiling_groups`` forms from the chosen tilings, which split a nest where
+    a consumer does not read its producer tile by tile."""
+    ops = {op.get_name(): op for op in lowering.operations}
+    choices = {
+        ops[node.name].get_operation_name(): node.tiling
+        for node in graph.nodes
+        if node.name in tiled
+        and isinstance(node, ComputeNode)
+        and node.tiling is not None
+        and not node.loop_path
+    }
+    if not choices:
+        return {}
+    return {
+        op.get_name(): index
+        for index, (group_ops, _) in enumerate(derive_tiling_groups(lowering, choices))
+        for op in group_ops
+    }
+
+
 def _read_cuts(
-    graph: SpyreOptimizationGraph, tiled: set[str], outputs: set[str]
+    graph: SpyreOptimizationGraph,
+    tiled: set[str],
+    outputs: set[str],
+    group_of: Mapping[str, int],
 ) -> None:
     """A cut is where a chosen tiling ends: a tiled node read by a node of another
-    nest, or written out as a graph output. Each edge across one copies out, unless
-    the tiling is along a reduction axis."""
+    loop group, or written out as a graph output. Each edge across one copies out,
+    unless the tiling is along a reduction axis."""
     for node in graph.nodes:
         if node.name not in tiled or not isinstance(node, ComputeNode):
             continue
         assert node.tiling is not None
         nest = node.tiling.level_counts
         out = node.out_port()
+
+        def in_same_loop(dst: OpNode | None, node: ComputeNode = node) -> bool:
+            if not isinstance(dst, ComputeNode) or dst.tiling is None:
+                return False
+            if node.name in group_of and dst.name in group_of:
+                return group_of[node.name] == group_of[dst.name]
+            return dst.tiling.level_counts == nest
+
         crossing = [
             edge
             for edge in (out.edges if out is not None else ())
-            if not (
-                isinstance(edge.dst.node, ComputeNode)
-                and edge.dst.node.tiling is not None
-                and edge.dst.node.tiling.level_counts == nest
-            )
+            if not in_same_loop(edge.dst.node)
         ]
         # The lowering copies a tile out only when it is not along a reduction axis
         # (``TileAxis.is_reduction``, the ``TiledDim.in_reduction`` of the lowering):
@@ -267,5 +302,10 @@ def read_back_allocation(
         if entry is not None and _read_buffer(entry, buffer, hardware.alignment):
             tiled.add(buffer.name)
     _read_relayouts(graph, accepted_relayouts, hardware.alignment)
-    _read_cuts(graph, tiled, set(lowering.get_output_names()))
+    _read_cuts(
+        graph,
+        tiled,
+        set(lowering.get_output_names()),
+        _loop_groups(graph, lowering, tiled),
+    )
     _read_in_place(graph, allocation)

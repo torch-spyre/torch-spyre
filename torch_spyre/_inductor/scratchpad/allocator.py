@@ -4354,7 +4354,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         The tiling half is attached only for the solver that can use it (see
         :attr:`_solver_chooses_tilings`): deriving it costs a stick-alignment
         analysis per output dim, so an engine that would ignore the answer does
-        not pay for it.
+        not pay for it. A restickify gets none, as on the menu
+        (:meth:`_tiling_candidates`): the graph holds it as a step, which has no
+        tiling.
         """
         # Local: enumerate_tilings imports scratchpad.coarse_tiling, which
         # imports this module.
@@ -4362,7 +4364,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 
         tiling = (
             build_tiling_space(op, max_dims=MAX_SEARCH_TILE_DEPTH, readers=readers)
-            if self._solver_chooses_tilings
+            if self._solver_chooses_tilings and self._get_op_name(op) != "restickify"
             else None
         )
         return build_op_split_space(op, config.sencores, tiling=tiling)
