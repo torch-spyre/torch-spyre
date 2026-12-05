@@ -2602,6 +2602,89 @@ def test_repeat_interleave_1d(dtype):
     _strict(lambda x: x.repeat_interleave(8), x)
 
 
+# Eager goes through spyre::copy_from_d2d instead of a clone.
+@pytest.mark.parametrize(
+    "dtype", [torch.int32, torch.float16], ids=lambda d: str(d).split(".")[-1]
+)
+@pytest.mark.parametrize(
+    "fn",
+    [
+        lambda x: x.repeat_interleave(8),
+        lambda x: x.unsqueeze(1).expand(64, 8).contiguous(),
+    ],
+    ids=["repeat_interleave", "expand_contiguous"],
+)
+def test_broadcast_new_stick_copy_eager(dtype, fn):
+    x = _arange(64, dtype=dtype)
+    compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=True, run_compile=False)
+
+
+def _copy_into(src, *shape):
+    dst = torch.empty(shape, dtype=src.dtype, device=src.device)
+    return dst.copy_(src)
+
+
+def _stick_slice(x):
+    s = 64 if x.dtype in (torch.float16, torch.bfloat16) else 32  # one stick in
+    return x[s : s + 64]
+
+
+def _copy_into_slice(src):
+    dst = torch.empty(128, 8, dtype=src.dtype, device=src.device)
+    return dst[64:].copy_(src)
+
+
+# Broadcast copies: unexpanded copy_ sources and expanded views.
+BROADCAST_COPY = {
+    "copy_new_stick": lambda x: _copy_into(x[:64].unsqueeze(1), 64, 8),
+    "copy_fewer_dims": lambda x: _copy_into(x[:8], 64, 8),
+    "expand_dim0": lambda x: x[:8].expand(64, 8).contiguous(),
+    "copy_multi_dim": lambda x: _copy_into(x[:64].view(64, 1, 1), 64, 4, 8),
+    "expand_multi_dim": lambda x: x[:64].view(64, 1, 1).expand(64, 4, 8).contiguous(),
+    "copy_stick_slice": lambda x: _copy_into(_stick_slice(x).unsqueeze(1), 64, 8),
+    "expand_stick_slice": lambda x: (
+        _stick_slice(x).unsqueeze(1).expand(64, 8).contiguous()
+    ),
+    "copy_into_slice": lambda x: _copy_into_slice(x[:64].unsqueeze(1)),
+    "copy_scalar": lambda x: _copy_into(x[0], 64, 8),
+    "expand_scalar": lambda x: x[0].expand(64, 8).contiguous(),
+}
+
+BROADCAST_COPY_DTYPES = [torch.int32, torch.int64, torch.float16, torch.bfloat16]
+
+
+@pytest.mark.parametrize(
+    "dtype", BROADCAST_COPY_DTYPES, ids=lambda d: str(d).split(".")[-1]
+)
+@pytest.mark.parametrize("fn", BROADCAST_COPY.values(), ids=BROADCAST_COPY.keys())
+def test_broadcast_copy_eager(dtype, fn):
+    x = _arange(128, dtype=dtype)
+    compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=True, run_compile=False)
+
+
+# An offset that's not a whole stick is rejected before the broadcast.
+@expects_raise
+@pytest.mark.parametrize(
+    "dtype", [torch.int32, torch.float16], ids=lambda d: str(d).split(".")[-1]
+)
+def test_broadcast_copy_unaligned_slice_rejected(dtype):
+    x = _arange(128, dtype=dtype).to(DEVICE)
+    with pytest.raises(InductorError, match="stick-aligned storage_offset"):
+        _copy_into(x[1:65].unsqueeze(1), 64, 8)
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.int32, torch.float16], ids=lambda d: str(d).split(".")[-1]
+)
+def test_broadcast_copy_device_layout(dtype):
+    x = _arange(64, dtype=dtype)
+    layout = SpyreTensorLayout([64, 8], dtype)
+    expanded = x.to(DEVICE).unsqueeze(1).expand(64, 8)
+    out = expanded.to(DEVICE, device_layout=layout, copy=True)
+    assert out.is_contiguous()
+    assert torch.equal(out.cpu(), x.unsqueeze(1).expand(64, 8))
+
+
 def test_broadcast_new_stick_plan():
     """The broadcast clone takes the size-1 split, not a zero-cost restickify.
 
@@ -2660,6 +2743,28 @@ def test_broadcast_new_stick_clone_bool():
     T, K = 64, 8
     x = _arange(T, dtype=torch.int32) % 3 == 0
     _strict(lambda x: x.unsqueeze(1).expand(T, K).clone(), x)
+
+
+def test_broadcast_new_stick_clone_sliced_input():
+    """Compiled, sliced graph input: the padding clone starts at 0, so the
+    consumer's reads shift back by the slice offset (one int32 stick)."""
+    import torch_spyre._inductor.padding as _padding
+
+    x = _arange(128, dtype=torch.int32)
+    shifts = []
+    orig = _padding.redirect_computed_buffer_reads
+
+    def capturing(*args, index_shift=None, **kwargs):
+        shifts.append(index_shift)
+        return orig(*args, index_shift=index_shift, **kwargs)
+
+    def fn(v):
+        return v.unsqueeze(1).expand(64, 8).clone()
+
+    with patch.object(_padding, "redirect_computed_buffer_reads", capturing):
+        spyre = _compile_and_run(fn, (x.to(DEVICE)[32:96],), DEVICE)
+    assert torch.equal(spyre.cpu(), fn(x[32:96]))
+    assert any(s and list(s.values()) == [32] for s in shifts), shifts
 
 
 @expects_raise

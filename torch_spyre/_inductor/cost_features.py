@@ -138,6 +138,19 @@ def _op_name(op) -> str:
     return origin_op_name(op)
 
 
+def _compute_op(op, not_pointwise: bool) -> str:
+    """``OpFeatures.compute_op`` of ``op``: "<inductor op>:<dtype>" for a pointwise
+    body with exactly one op besides its loads, else ""."""
+    if not_pointwise:
+        return ""
+    try:
+        used = set(op.data.inner_fn_opcount().used_ops) - {"load"}
+        dtype = str(op.get_dtype()).removeprefix("torch.")
+    except (AttributeError, TypeError):
+        return ""
+    return f"{used.pop()}:{dtype}" if len(used) == 1 else ""
+
+
 def _work_slices(op, write_index, read_index, iteration_space, work_slices=None):
     """Resolve explicit or committed pre-Scheduler ownership, then transport."""
     if work_slices is not None:
@@ -1764,6 +1777,7 @@ def extract_op_features(
 
     features = OpFeatures(
         name=_op_name(op),
+        compute_op=_compute_op(op, is_reduction or is_matmul),
         is_reduction=is_reduction,
         out_elems=out_elems,
         cores=cores,

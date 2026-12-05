@@ -39,6 +39,7 @@ import math
 import os
 
 import pytest
+import sympy
 import torch
 from device_env import num_shards
 from device_suite import (
@@ -519,6 +520,116 @@ def test_sharded_plus_full_size_unified_tensor_matches_unsharded(launched):
     assert torch.equal(c.cpu(), add(a_cpu.to("spyre"), b).cpu())
 
 
+# ---------------------------------------------------------------------------
+# Sharded broadcast operands (issue #5821): both operands sharded on the same
+# dim, the smaller one broadcasting to the op's shape along a non-shard dim.
+# Each core's shard broadcasts locally, so no data crosses chunks and the
+# result keeps the placement.
+# ---------------------------------------------------------------------------
+
+# name -> (shard dim, op shape, broadcast operand shape), as functions of the
+# shard count. The operand's shard dim extent equals the op's; its 1-dim is a
+# non-shard dim (a [T, 1] column operand's rows are padded to whole sticks by
+# the device layout, so its shards stay chunk-addressable).
+_BROADCAST_CASES = {
+    "col_shard0": (0, lambda n: (4 * n, 64), lambda n: (4 * n, 1)),
+    "row_shard1": (1, lambda n: (2, 64 * n), lambda n: (1, 64 * n)),
+    "rank3_mid_shard1": (1, lambda n: (3, 4 * n, 64), lambda n: (3, 4 * n, 1)),
+}
+
+
+@requires_emulation
+@pytest.mark.parametrize("case", list(_BROADCAST_CASES))
+def test_compiled_add_with_sharded_broadcast_operand(launched, case):
+    """x + y with both operands sharded on the same dim and y broadcasting
+    along a non-shard dim compiles to one non-unified kernel, bit-exact."""
+    dim, shape_of, operand_shape_of = _BROADCAST_CASES[case]
+    n = num_shards()
+    torch.manual_seed(11)
+    a_cpu = torch.randn(*shape_of(n), dtype=torch.float16)
+    b_cpu = torch.randn(*operand_shape_of(n), dtype=torch.float16)
+    a, b = _sharded(a_cpu, dim, n), _sharded(b_cpu, dim, n)
+    add = torch.compile(lambda x, y: x + y, dynamic=False)
+
+    c = add(a, b)
+
+    # Both operands and the result are chunk-addressed: one shard address
+    # per core for each of the three tensors.
+    _assert_one_non_unified_kernel(launched, n)
+    assert torch.spyre.is_sharded(c)
+    info = torch.spyre.sharding_info(c)
+    assert info.placement == Shard(dim) and info.num_shards == n
+    expected = (a_cpu.to("spyre") + b_cpu.to("spyre")).cpu()
+    assert torch.equal(c.cpu(), expected)
+    # The operands are only read.
+    assert torch.equal(a.cpu(), a_cpu.to("spyre").cpu())
+    assert torch.equal(b.cpu(), b_cpu.to("spyre").cpu())
+
+
+@requires_emulation
+def test_eager_add_with_sharded_broadcast_operand():
+    """The eager path also broadcasts a same-placement sharded operand
+    locally (no torch.compile)."""
+    n = num_shards()
+    torch.manual_seed(12)
+    a_cpu = torch.randn(4 * n, 64, dtype=torch.float16)
+    b_cpu = torch.randn(4 * n, 1, dtype=torch.float16)
+    a, b = _sharded(a_cpu, 0, n), _sharded(b_cpu, 0, n)
+
+    c = a + b
+
+    assert torch.spyre.is_sharded(c)
+    assert torch.spyre.sharding_info(c).placement == Shard(0)
+    expected = (a_cpu.to("spyre") + b_cpu.to("spyre")).cpu()
+    assert torch.equal(c.cpu(), expected)
+
+
+@requires_emulation
+def test_chained_compiled_adds_with_broadcast_operand(launched):
+    """A broadcast sharded operand feeds two ops in one graph: the
+    intermediate keeps the placement, so both ops are pinned to the shard
+    split and the whole chain is one kernel."""
+    n = num_shards()
+    torch.manual_seed(13)
+    a_cpu = torch.randn(4 * n, 64, dtype=torch.float16)
+    b_cpu = torch.randn(4 * n, 1, dtype=torch.float16)
+    a, b = _sharded(a_cpu, 0, n), _sharded(b_cpu, 0, n)
+
+    def fn(x, y):
+        return (x + y) * y
+
+    c = torch.compile(fn, dynamic=False)(a, b)
+
+    assert len(launched) == 1, [d for d, _ in launched]
+    assert torch.spyre.is_sharded(c)
+    expected = fn(a_cpu.to("spyre"), b_cpu.to("spyre")).cpu()
+    assert torch.equal(c.cpu(), expected)
+
+
+@requires_emulation
+@expects_raise
+def test_sharded_broadcast_across_two_placements_fails_at_compile():
+    """A broadcast whose operands are sharded on two different dims needs
+    data movement between placements (the probe case from issue #5821's
+    scope split): it fails closed at compile.
+
+    The other broadcast rejections are not reachable end-to-end from real
+    tensors: to_sharded refuses to shard a dim of extent 1 (a [1, 64]
+    Shard(0) operand, the broadcast-along-the-shard-dim shape, cannot be
+    created), and an operand whose shard dim extent merely differs from the
+    op's is not broadcastable, so Dynamo rejects it first. Their guards are
+    unit-tested below on the planner helper directly.
+    """
+    n = num_shards()
+    torch.manual_seed(14)
+    a_cpu = torch.randn(4 * n, 1, dtype=torch.float16)
+    b_cpu = torch.randn(1, 64, dtype=torch.float16)
+    a, b = _sharded(a_cpu, 0, n), _sharded(b_cpu, 1, n)
+
+    with pytest.raises(RuntimeError, match="cannot combine operands sharded"):
+        torch.compile(lambda x, y: x + y, dynamic=False)(a, b)
+
+
 @requires_emulation
 def test_chained_compiled_adds(launched):
     """A compiled sharded output feeds a second compiled call.
@@ -772,7 +883,6 @@ def test_unsupported_shardings_fail_at_compile(shape_per_shard, dim):
 
 def _split_spec(num_cores=8):
     """An SDSCSpec whose work division splits ``mb`` 8 ways, core c -> c."""
-    import sympy
 
     from torch_spyre._inductor.codegen.superdsc import SDSCSpec
     from torch_spyre._C import DataFormats
@@ -799,8 +909,6 @@ def _split_spec(num_cores=8):
 
 
 def _shard_arg(shard_dim, arg_index=0, indexed=("mb",)):
-    import sympy
-
     from torch_spyre._inductor.codegen.superdsc import SDSCArgs
 
     # ``scales`` says which dims the arg indexes in the emitted SDSC; a
@@ -824,16 +932,12 @@ def _shard_arg(shard_dim, arg_index=0, indexed=("mb",)):
 
 
 def test_verify_non_unified_split_passes_on_the_shard_dim():
-    import sympy
-
     from torch_spyre._inductor.sharded_hbm import verify_non_unified_split
 
     verify_non_unified_split(_split_spec(), [_shard_arg(sympy.Symbol("mb"))])
 
 
 def test_verify_non_unified_split_rejects_a_split_on_another_dim():
-    import sympy
-
     from torch_spyre._inductor.sharded_hbm import verify_non_unified_split
     from torch_spyre._inductor.errors import Unsupported
 
@@ -848,6 +952,162 @@ def test_verify_non_unified_split_rejects_a_split_on_another_dim():
     with pytest.raises(Unsupported, match="sharded on"):
         verify_non_unified_split(
             spec, [_shard_arg(sympy.Symbol("mb"), indexed=("mb", "out"))]
+        )
+
+
+# ---------------------------------------------------------------------------
+# _require_sharded_pointwise_read: the sharded-broadcast admission check
+# (issue #5821). Pure-python unit tests (no device): the shapes the guards
+# reject cannot be built end-to-end -- to_sharded refuses to shard a dim of
+# extent 1 (so a broadcast along the shard dim cannot be created), and an
+# operand whose shard-dim extent merely differs from the op's is not
+# broadcastable, so Dynamo rejects it before the planner runs.
+# ---------------------------------------------------------------------------
+
+
+def _fake_graph(sizes: dict, dtype=torch.float16):
+    """A GraphLowering stand-in whose buffers report fixed shapes."""
+    from types import SimpleNamespace
+
+    def get_buffer(name):
+        if name not in sizes:
+            return None
+        return SimpleNamespace(
+            get_size=lambda s=tuple(sizes[name]): list(s),
+            get_dtype=lambda d=dtype: d,
+        )
+
+    return SimpleNamespace(get_buffer=get_buffer)
+
+
+def test_pointwise_read_admits_a_column_broadcast():
+    """A [T, 1] Shard(0) operand of a [T, 64] op is admitted: its index
+    walks the write's shard symbol and its shard layout is whole sticks."""
+    from torch._inductor.dependencies import MemoryDep
+    from torch_spyre._inductor.sharded_hbm import (
+        ShardedPlacement,
+        _require_sharded_pointwise_read,
+    )
+
+    r, c = sympy.Symbol("r"), sympy.Symbol("c")
+    dep = MemoryDep("y", r, (r, c), (32, 64))
+    write = MemoryDep("out", 64 * r + c, (r, c), (32, 64))
+    # Does not raise.
+    _require_sharded_pointwise_read(
+        _fake_graph({"y": (32, 1)}),
+        "buf0",
+        dep,
+        write,
+        [32, 64],
+        ShardedPlacement(0, 8, 0),
+        r,
+    )
+
+
+@pytest.mark.parametrize(
+    "write_index,match",
+    [
+        # A padded copy: the write lands at an offset into its buffer.
+        (sympy.Symbol("r") * 64 + sympy.Symbol("c") + 1, "relayout or reindexing"),
+        # A flipped write: no symbol walks dim 0 at its own stride.
+        (
+            (31 - sympy.Symbol("r")) * 64 + sympy.Symbol("c"),
+            "plain contiguous write",
+        ),
+    ],
+    ids=["offset", "flipped"],
+)
+def test_pointwise_write_must_be_a_plain_walk(write_index, match):
+    """The write-side half of the guard (`plan_sharded_hbm` applies
+    `_plain_pointwise_index` to the write before any read is checked): a
+    relayout target over sharded storage -- a padded or flipped copy -- is
+    rejected by name, not admitted because its reads look plain. The old
+    element-for-element check compared read and write indices, so a write
+    reindexed consistently with a read could slip through; this pins the
+    fix the read-side cases above do not cover."""
+    from torch._inductor.dependencies import MemoryDep
+    from torch_spyre._inductor.errors import Unsupported
+    from torch_spyre._inductor.sharded_hbm import _plain_pointwise_index
+
+    r, c = sympy.Symbol("r"), sympy.Symbol("c")
+    write = MemoryDep("out", write_index, (r, c), (32, 64))
+    with pytest.raises(Unsupported, match=match):
+        # The same call plan_sharded_hbm makes for the write of a [32, 64]
+        # pointwise op over sharded operands.
+        _plain_pointwise_index("buf0", write.index, write.ranges, [32, 64], "write")
+
+
+@pytest.mark.parametrize(
+    "operand_shape,index,shard_sym,match",
+    [
+        # Broadcast along the shard dim: every core would need all of it.
+        ((1, 64), sympy.Symbol("c"), sympy.Symbol("r"), "along the shard dim"),
+        # Neither the op's shape nor a broadcast (a fake placement receipt:
+        # not constructible via to_sharded, which requires equal shards).
+        ((16, 64), None, sympy.Symbol("r"), "op's shape or broadcast to it"),
+        # A lower-rank sharded operand: the missing dim would broadcast
+        # along the op's dim 0, moving the shard dim relative to the op's.
+        ((64,), sympy.Symbol("c"), sympy.Symbol("r"), "op's shape or broadcast to it"),
+        # A flipped read: no symbol has dim 0's stride in it.
+        (
+            (32, 64),
+            sympy.Symbol("c") - 64 * sympy.Symbol("r"),
+            sympy.Symbol("r"),
+            "plain contiguous read",
+        ),
+        # An offset read: right symbols and coefficients, wrong index.
+        (
+            (32, 1),
+            sympy.Symbol("r") + 1,
+            sympy.Symbol("r"),
+            "relayout or reindexing",
+        ),
+        # An extra symbol no dim of the operand claims: the index is not
+        # the plain walk the identified dims reconstruct.
+        (
+            (32, 1),
+            sympy.Symbol("r") + 2 * sympy.Symbol("c"),
+            sympy.Symbol("r"),
+            "relayout or reindexing",
+        ),
+        # The shard dim identified on a symbol the split does not walk.
+        ((32, 1), sympy.Symbol("r"), sympy.Symbol("c"), "walked by the pinned split"),
+    ],
+    ids=[
+        "shard_dim_broadcast",
+        "shard_dim_extent",
+        "lower_rank",
+        "flipped",
+        "offset",
+        "extra_symbol",
+        "wrong_split_symbol",
+    ],
+)
+def test_pointwise_read_rejects_unadmittable_reads(
+    operand_shape, index, shard_sym, match
+):
+    from torch._inductor.dependencies import MemoryDep
+    from torch_spyre._inductor.errors import Unsupported
+    from torch_spyre._inductor.sharded_hbm import (
+        ShardedPlacement,
+        _require_sharded_pointwise_read,
+    )
+
+    r, c = sympy.Symbol("r"), sympy.Symbol("c")
+    if index is None:
+        # The shard-dim-extent case: the operand's own plain walk.
+        index = 64 * r + c
+    dep = MemoryDep("y", index, (r, c), (32, 64))
+    write = MemoryDep("out", 64 * r + c, (r, c), (32, 64))
+    with pytest.raises(Unsupported, match=match):
+        _require_sharded_pointwise_read(
+            _fake_graph({"y": operand_shape}),
+            "buf0",
+            dep,
+            write,
+            [32, 64],
+            ShardedPlacement(0, 8, 0),
+            shard_sym,
         )
 
 
@@ -869,7 +1129,6 @@ def test_verify_non_unified_split_rejects_an_arg_that_does_not_index_the_split()
     # records the shard dim), but the arg does not index the split dim in
     # the emitted SDSC -- e.g. a later tiling pass split the shard dim
     # into sub-dims. The guard must fail closed.
-    import sympy
 
     with pytest.raises(Unsupported, match="does not index"):
         verify_non_unified_split(
@@ -880,7 +1139,6 @@ def test_verify_non_unified_split_rejects_an_arg_that_does_not_index_the_split()
 def test_non_unified_shard_dim_rejects_an_unmatched_shard_dim(monkeypatch):
     """The derivation fails closed when no iteration symbol matches the
     shard dim's stride and extent in the iteration space."""
-    import sympy
     from types import SimpleNamespace
 
     from torch_spyre._inductor import spyre_kernel
@@ -909,7 +1167,6 @@ def test_non_unified_shard_dim_rejects_an_unmatched_shard_dim(monkeypatch):
 def test_non_unified_shard_dim_rejects_an_ambiguous_shard_dim(monkeypatch):
     """Two symbols matching the shard dim's stride and extent means the
     identification is not unique; the derivation must fail closed."""
-    import sympy
     from types import SimpleNamespace
 
     from torch_spyre._inductor import spyre_kernel
