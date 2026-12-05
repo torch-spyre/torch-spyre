@@ -17,7 +17,7 @@
 A relayout group's destination is a ``RelayoutCopyBuffer``: an ordinary buffer
 whose residency IS the decision to shuffle, placed by the same no-overlap as
 everything else and priced by a plain term of the shared sympy objective
-(``cost_term``, one ``RelayoutCharge`` node per copy). Handcrafted buffers
+(``sog.cost.relayout_charge``, one ``RelayoutCharge`` node per copy). Handcrafted buffers
 drive the pieces directly - no graph, no compile:
 
 - the price term is solver-agnostic: evaluated by ``lambdify`` it charges the
@@ -61,6 +61,7 @@ from torch_spyre._inductor.scratchpad.allocator import (
 from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import logger as sa_logger
+from torch_spyre._inductor.scratchpad.sog.cost import relayout_charge
 from torch_spyre._inductor.scratchpad.lx_relayout import (
     ChosenRelayout,
     FiredRelayoutGroup,
@@ -298,7 +299,7 @@ def _objective(buffers, spill_ns=None) -> sympy.Expr:
     expr = sympy.Integer(0)
     for b in buffers:
         if isinstance(b, RelayoutCopyBuffer):
-            expr = expr + b.cost_term()
+            expr = expr + relayout_charge(b)
         elif b.name in spill_ns:
             expr = expr + (1 - b.sym_is_lx) * spill_ns[b.name]
     return expr
@@ -657,7 +658,7 @@ def test_price_term_charges_the_chosen_source_division_while_resident():
     p = _producer([0, 2], divisions=2)
     c = _consumer("C", 1, 2, [_candidate("C", 0, 5000.0), _candidate("C", 1, 3000.0)])
     (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
-    term = copy.cost_term()
+    term = relayout_charge(copy)
     assert term.free_symbols == {copy.sym_is_lx, p.sym_division}
     f = sympy.lambdify([copy.sym_is_lx, p.sym_division], term, modules="math")
     assert (f(1, 0), f(1, 1)) == (5000.0, 3000.0)

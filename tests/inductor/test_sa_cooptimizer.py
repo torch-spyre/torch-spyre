@@ -71,6 +71,8 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     RelayoutCharge,
     cost_expr_record,
 )
+from torch_spyre._inductor.cost_model import CostParams
+from torch_spyre._inductor.scratchpad.sog.cost import idle_core_tiebreak
 from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from synthetic_cooptimization_graphs import synthetic_graphs
 from utils_inductor import (
@@ -2679,8 +2681,7 @@ class TestQuench(TestCase):
             )
             for i in range(5)
         ]
-        tiebreak = allocator_module.CoOptimizingAllocator._idle_core_tiebreak
-        return buffers, tiebreak(buffers)
+        return buffers, idle_core_tiebreak(buffers, CostParams())
 
     def _plan_without_the_cool(self, *, quench):
         """The plan with every cooling step refused, so the search state is

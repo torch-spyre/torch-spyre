@@ -47,6 +47,8 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     LifetimeBoundBuffer,
     solved_bindings,
 )
+from torch_spyre._inductor.cost_model import CostParams
+from torch_spyre._inductor.scratchpad.sog.cost import idle_core_tiebreak
 from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
 from torch_spyre._inductor.scratchpad.exhaustive_search import ExhaustiveSearchSolver
@@ -3573,7 +3575,7 @@ class TestIdleCoreTiebreak(TestCase):
 
     @staticmethod
     def _plan(solver_class, buffers, priced):
-        cost_expr = priced + CoOptimizingAllocator._idle_core_tiebreak(buffers)
+        cost_expr = priced + idle_core_tiebreak(buffers, CostParams())
         return solver_class(
             buffers, size=LARGE_SIZE, alignment=1
         ).plan_layout_and_core_divisions(cost_expr)

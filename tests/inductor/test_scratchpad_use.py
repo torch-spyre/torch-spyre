@@ -44,6 +44,8 @@ from torch_spyre._inductor import passes
 from torch_spyre._inductor import config as ts_inductor_config
 from torch_spyre._inductor.pass_utils import op_read_writes
 from torch_spyre._inductor.patches import enable_spyre_context
+from torch_spyre._inductor.scratchpad.sog.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.scratchpad.sog.hardware import SPYRE_V1
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
 from torch_spyre._inductor.scratchpad.sog.buffer_reader import (
     handoff_child_start,
@@ -51,7 +53,6 @@ from torch_spyre._inductor.scratchpad.sog.buffer_reader import (
     inplace_edge_ok,
     op_inputs_good_for_lx_inplace,
 )
-from torch_spyre._inductor.scratchpad.sog.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.scratchpad.sog.solve_facts import SolveFacts
 from torch_spyre._inductor.scratchpad.utils import calculate_liveness
 
@@ -218,9 +219,13 @@ def test_cooptimizing_allocator_rejects_relayout_results_without_asserts():
         ),
         size=0,
     )
+    allocator._hardware = SPYRE_V1
     graph = SimpleNamespace(operations=[], get_output_names=lambda: [])
     allocator._optimization_graph = SpyreOptimizationGraph(solve=SolveFacts())
     with (
+        patch(
+            "torch_spyre._inductor.scratchpad.utils.mem_usage_by_buf", return_value={}
+        ),
         unittest.TestCase().assertRaisesRegex(
             AssertionError, "CoOptimizingAllocator does not support LX relayout"
         ),

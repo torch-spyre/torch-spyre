@@ -162,7 +162,7 @@ two revisions only once each.
 `CoreDivisionBuffer.sym_tile_counts` declares one symbol per tileable axis, keyed
 `(host_dim, is_reduction)`. This engine's menu lists no tiling, so its keys are every output dim the
 buffer's division space may tile, and the annealer binds each through the chosen config's
-`TileSpec.count_for`, 1 for an axis it leaves untiled. `CoOptimizingAllocator._extract_op_features`
+`TileSpec.count_for`, 1 for an axis it leaves untiled. `sog.cost_inputs.extract_menu_op_features`
 resolves each axis to the op's loop variable and hands the symbols to the extractor as a candidate
 tiling (`dump_cost_model._candidate_tiling`). `tiles_output_dim` is then a condition over them, and
 every branch on it a `Piecewise` (`cost_model._select`). With the derates pinned and the loop

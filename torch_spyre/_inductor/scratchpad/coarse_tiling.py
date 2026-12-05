@@ -961,7 +961,7 @@ def _span_overflow_candidates(
     A menu of several already has a path through the solve, but no test runs a
     span-overflow menu of several through it: add one with the generator.
     ``_enumerate_core_divisions`` offers such a menu
-    (``test_an_op_with_a_menu_is_offered_its_menu``). ``_extract_op_features``
+    (``test_an_op_with_a_menu_is_offered_its_menu``). ``extract_menu_op_features``
     prices it with the symbolic tile counts ``auto_coarse_tiling`` uses, which
     ``test_solver_auto_coarse_tiling.py`` and ``test_cost_expr_dump.py`` cover.
     """

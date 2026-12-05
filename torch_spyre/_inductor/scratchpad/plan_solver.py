@@ -21,6 +21,7 @@ import itertools
 import math
 import sympy
 from torch_spyre._inductor.logging_utils import get_inductor_logger
+from torch_spyre._inductor.scratchpad.sog.symbols import Sym
 from torch_spyre._inductor.scratchpad.sog.tiling import TileSpec
 
 from enum import Enum
@@ -181,7 +182,7 @@ class LifetimeBoundBuffer:
 
     @property
     def sym_is_lx(self) -> sympy.Symbol:
-        return sympy.Symbol(f"is_lx_{self.name}", integer=True, nonnegative=True)
+        return Sym.is_lx(self.name)
 
 
 @dataclass
@@ -328,10 +329,10 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
         The per-axis split symbols (:attr:`sym_core_divs`) carry the division's
         *shape* into the cost model; this carries its *identity*, for terms that
         are tables over candidates rather than functions of the splits - the
-        relayout price (:meth:`RelayoutCopyBuffer.cost_term`) is one. Engines
+        relayout price (:func:`sog.cost.relayout_charge`) is one. Engines
         bind it to their division variable (CP-SAT) or to the chosen index (the
         annealer's ``chosen``)."""
-        return division_symbol(self.name)
+        return Sym.division(self.name)
 
     @property
     def sym_core_divs(self) -> dict[sympy.Symbol, sympy.Symbol]:
@@ -347,10 +348,7 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
 
         keys = unique(itertools.chain.from_iterable(cd.splits for cd in core_divs))
 
-        return {
-            key: sympy.Symbol(f"split_{self.name}_{key}", integer=True, positive=True)
-            for key in keys
-        }
+        return {key: Sym.split(self.name, key) for key in keys}
 
     @property
     def sym_tile_counts(self) -> dict[tuple[int, bool], sympy.Symbol]:
@@ -375,22 +373,9 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
         if space is not None and space.tiling is not None:
             keys.update(dict.fromkeys((dim, False) for dim in space.tiling.output_dims))
         return {
-            (dim, is_red): sympy.Symbol(
-                f"tile_{self.name}_{'r' if is_red else 'o'}{dim}",
-                integer=True,
-                positive=True,
-            )
-            # keys is an ordered set of (dim, is_red) tuples (dict.fromkeys).
-            for (dim, is_red) in keys  # NOSONAR
+            (dim, is_red): Sym.tile_count(self.name, dim, is_red)
+            for (dim, is_red) in keys
         }
-
-
-def division_symbol(buffer_name: str) -> sympy.Symbol:
-    """The objective symbol for ``buffer_name``'s chosen division index (see
-    :attr:`CoreDivisionBuffer.sym_division`). One constructor so a term built
-    from a buffer's *name* (a relayout copy pricing its source) and the
-    engine's binding built from the buffer agree on name and assumptions."""
-    return sympy.Symbol(f"division_{buffer_name}", integer=True, nonnegative=True)
 
 
 class RelayoutCharge(sympy.Function):
@@ -522,6 +507,8 @@ def cost_expr_record(
     the record's own."""
     import dataclasses
 
+    from torch_spyre._inductor.scratchpad.sog.cost import relayout_charge
+
     bindings = solved_bindings(buffers)
     copies = [b for b in buffers if isinstance(b, RelayoutCopyBuffer)]
     bundles = [
@@ -536,8 +523,8 @@ def cost_expr_record(
         {
             "copy": copy.name,
             "source": copy.relayout_parent,
-            "expr": sympy.srepr(copy.cost_term()),
-            "value_ns": _evaluate(copy.cost_term(), bindings),
+            "expr": sympy.srepr(relayout_charge(copy)),
+            "value_ns": _evaluate(relayout_charge(copy), bindings),
             "resident": copy.address is not None,
         }
         for copy in copies
@@ -682,8 +669,8 @@ class RelayoutCopyBuffer(CoreDivisionBuffer):
       already runs, so capacity vetoes it like any other buffer. One copy serves
       every consumer of the group: the model never re-shuffles a view it
       released, it spills the source instead.
-    * **The price is a plain objective term.** :meth:`cost_term` charges the
-      shuffle, priced by the SOURCE's chosen division, through the shared sympy
+    * **The price is a plain objective term.** :func:`sog.cost.relayout_charge`
+      charges the shuffle, priced by the SOURCE's chosen division, through the shared sympy
       objective, so every engine charges it the same way and none needs a
       private cost binding.
 
@@ -750,27 +737,6 @@ class RelayoutCopyBuffer(CoreDivisionBuffer):
                 f"{known} vs {c.cost_ns}"
             )
         return prices
-
-    def cost_term(self) -> sympy.Expr:
-        """The group's objective contribution: the fitted shuffle price of the
-        source's chosen division, charged once, only while the copy is resident.
-
-        ``RelayoutCharge(is_lx_copy, division_source, price_0, ..., price_n)``,
-        the table of prices in nanoseconds (rounded to the objective's integer
-        unit) indexed by the source's division, 0 where a division is unpriced.
-        Every argument is a symbol an engine already binds (:attr:`sym_is_lx`,
-        :attr:`sym_division`) or a constant, so it lowers wherever the rest of
-        the objective does; see :class:`RelayoutCharge` for why it is one node
-        rather than a sum of deltas.
-        """
-        prices = self.cost_by_source_division
-        table = [
-            sympy.Integer(round(prices.get(i, 0.0)))
-            for i in range(max(prices, default=-1) + 1)
-        ]
-        return RelayoutCharge(
-            self.sym_is_lx, division_symbol(self.relayout_parent), *table
-        )
 
 
 def build_relayout_copy(
@@ -1117,7 +1083,7 @@ class CoreDivisionLayoutSolver(MemoryPlanSolver):
         carry its enumerated candidate core divisions.
 
         ``cost_expr`` carries every :class:`RelayoutCopyBuffer`'s price as one
-        :class:`RelayoutCharge` node (:meth:`RelayoutCopyBuffer.cost_term`),
+        :class:`RelayoutCharge` node (:func:`sog.cost.relayout_charge`),
         which each engine lowers in its own vocabulary.
 
         Returns:

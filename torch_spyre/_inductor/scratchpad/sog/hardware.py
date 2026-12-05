@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import sympy
 
 from torch._inductor.ir import Buffer, Operation
 
@@ -24,7 +27,9 @@ from torch_spyre._inductor.constants import (
     SPYRE_STICK_BYTES,
 )
 from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.scratchpad.sog.cost import spyre_v1_cost
 from torch_spyre._inductor.scratchpad.sog.flags import Optimization, PortFact, Rule
+from torch_spyre._inductor.scratchpad.sog.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.scratchpad.sog.nodes import (
     ComputeNode,
     GatherNode,
@@ -46,6 +51,9 @@ from torch_spyre._inductor.scratchpad.sog.steps import (
     Step,
 )
 
+if TYPE_CHECKING:
+    from torch_spyre._inductor.scratchpad.sog.cost_inputs import CostInputs
+
 
 @dataclass(frozen=True)
 class Hardware:
@@ -60,6 +68,7 @@ class Hardware:
     rules: Rule
     steps: frozenset[type[Step]]
     optimizations: Optimization
+    cost_model: Callable[[SpyreOptimizationGraph, "CostInputs"], sympy.Expr]
 
 
 SPYRE_V1 = Hardware(
@@ -72,6 +81,7 @@ SPYRE_V1 = Hardware(
     rules=~Rule.NONE,
     steps=frozenset({CopyOut, Restickify, Relayout}),
     optimizations=~Optimization.NONE,
+    cost_model=spyre_v1_cost,
 )
 
 HARDWARE = {hardware.name: hardware for hardware in (SPYRE_V1,)}
