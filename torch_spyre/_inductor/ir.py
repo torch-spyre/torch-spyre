@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import abc
-from typing import Any, Callable, Optional, Sequence, TYPE_CHECKING
+from typing import Any, Callable, Mapping, Optional, Sequence, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .pass_utils import PerCoreView
@@ -136,6 +136,7 @@ def _resize_device_layout(
     stick_host_dim: int | None = None,
     old_host_stride: list[int] | None = None,
     new_host_stride: list[int] | None = None,
+    non_stick_host_dims: Mapping[int, int] | None = None,
 ):
     """Derive a new SpyreTensorLayout for a host buffer shrunk by tiling.
 
@@ -144,6 +145,12 @@ def _resize_device_layout(
     shrink to the smaller per-tile extents.  Raises ``ValueError`` if any host
     dim grows: growing back is ambiguous where the tile has two host dims of
     extent 1.
+
+    Padding (#6824): a device dim may be longer than its host dim, with
+    ``valid_elements`` recording the real count. A shrunk dim gets the new host
+    extent as both its device extent and its valid count, so its padding goes
+    (the tile covers host elements only). A dim whose host extent does not
+    change keeps its device extent, padding included.
 
     ``stride_map`` semantics: a value of ``0`` means "every access lands at
     host coordinate zero along this dimension; its stride is undefined."  This
@@ -158,16 +165,20 @@ def _resize_device_layout(
     * **inner stick** (always ``j == ndev-1``) — ``device_size`` is always
       ``elems_per_stick``; left unchanged.  ``stride_map`` updated only if the
       stick host dim is contiguous.
-    * **non-stick dim** — one device dim per non-stick host dim.  Matched to
-      host dim ``p`` by size (``device_size[j] == old_host_size[p]``), with
-      ``stride_map[j]`` used as a tiebreaker when two host dims share the same
-      size.  ``device_size`` updated to ``new_host_size[p]``.  ``stride_map``
-      updated iff ``orig_sm[j] == old_hs[p]`` (contiguous).
+    * **non-stick dim** — one device dim per non-stick host dim.  Taken from
+      ``non_stick_host_dims`` when the caller knows it; otherwise matched to
+      host dim ``p`` by size (the dim's valid count when ``valid_elements``
+      records it on its own, else ``device_size[j]``, equal to
+      ``old_host_size[p]``), with ``stride_map[j]`` used as a tiebreaker when
+      two host dims share the same size.  ``device_size`` updated to
+      ``new_host_size[p]`` if that differs from ``old_host_size[p]``.
+      ``stride_map`` updated iff ``orig_sm[j] == old_hs[p]`` (contiguous).
     * **stick tile-count** — ``ceil(old_host_size[p*] / eps)`` device elements
-      spanning the stick host dim ``p*``.  Updated to
-      ``ceil(new_host_size[p*] / eps)``.  Same stride-update rule as non-stick.
-      Of size 1 when ``p*`` is at most one stick long, told from a singleton
-      by its ``stride_map`` (never ``0``).
+      spanning the stick host dim ``p*``, or more when the stick dim is padded
+      (the stick group's valid count then still equals ``old_host_size[p*]``).
+      Updated to ``ceil(new_host_size[p*] / eps)`` if ``p*`` shrinks.  Same
+      stride-update rule as non-stick.  Of size 1 when ``p*`` is at most one
+      stick long, told from a singleton by its ``stride_map`` (never ``0``).
     * **singleton** (``device_size == 1, stride_map == 0``) — either a sparse
       placeholder (no corresponding host dim) or a non-stick dim tiled to
       extent 1.  Left as-is when there is no host dim to match; matched by
@@ -185,7 +196,19 @@ def _resize_device_layout(
     which resolves same-size-dim collisions (transposed layouts where two host
     dims share a size, e.g. flash-attention QK^T with ``Sq == Skv`` — issue
     #3116) without relying on the ambiguous size-elimination + contiguous-stride
-    tiebreak.  When ``None`` (all current callers), behaviour is unchanged.
+    tiebreak.  When ``None``, the stick host dim is found by elimination.
+
+    ``non_stick_host_dims`` (optional): ``{device dim: host dim}`` for non-stick
+    device dims whose host dim the caller knows from coordinate identity
+    (``_non_stick_host_dims``). Those dims skip the size match, which a padded
+    dim fails and two dims of equal size make ambiguous; their host dims are
+    taken out of the other dims' candidates. The map is ignored as a whole
+    when it is inconsistent with the layout: a device dim that is the inner
+    stick or out of range, a host dim out of range, named twice, or equal to
+    ``stick_host_dim``, or a device extent smaller than its host extent. That
+    is the only extent check: a named dim whose device extent is larger than
+    its host extent is taken as padding, whether or not ``valid_elements``
+    records it, which holds for every layout ``SpyreTensorLayout`` builds.
 
     ``old_host_stride`` / ``new_host_stride`` (optional, given together): the
     buffer's own host strides before and after the resize.  The ``stride_map``
@@ -198,18 +221,20 @@ def _resize_device_layout(
 
     Multi-pass algorithm:
 
-    * **Pass 1**: match non-inner-stick device dims to host dims by size.
+    * **Pass 1**: take the dims ``non_stick_host_dims`` names, then match the
+      other non-inner-stick device dims to host dims by size.
       Size-1 dims with ``stride_map == 0`` match only to host dims of size 1;
-      other size-1 dims are tile-count.  Size > 1 dims match by
-      ``device_size == old_host_size[p]``, with stride as tiebreaker when sizes
-      collide.  Unmatched dims are candidates for tile-count.
+      other size-1 dims are tile-count.  Size > 1 dims match by valid count
+      (or ``device_size``) ``== old_host_size[p]``, with stride as tiebreaker
+      when sizes collide.  Unmatched dims are candidates for tile-count.
     * **Pass 1b**: fix tile-count / size collisions.  When
       ``ceil(old_host_size[p*] / eps) == old_host_size[q]`` for some non-stick
       dim ``q``, the tile-count dim and dim ``q`` have the same size and Pass 1
       may have provisionally claimed the tile-count dim as a non-stick dim.
       Pass 1b corrects this after ``p*`` is provisionally known: a provisional
       match is reclassified as tile-count when its stride also mismatches the
-      expected contiguous non-stick stride.
+      expected contiguous non-stick stride.  Dims from ``non_stick_host_dims``
+      are never reclassified.
     * **Pass 2**: update non-stick dims (``matched_host``).
     * **Pass 3**: validate and update tile-count dims (``unmatched_j``).
     * **Pass 4**: update inner stick (``j == ndev-1``).
@@ -248,6 +273,24 @@ def _resize_device_layout(
             if expected_tc not in orig_ds[:-1]:
                 stick_host_dim = None
 
+    # Validate the caller's coordinate identity the same way: a map that does
+    # not fit the layout is dropped as a whole, falling back to inference.
+    known: dict[int, int] = dict(non_stick_host_dims or {})
+    if known and not (
+        all(0 <= j < ndev - 1 for j in known)
+        and all(0 <= p < ndim for p in known.values())
+        and len(set(known.values())) == len(known)
+        and stick_host_dim not in known.values()
+        and all(orig_ds[j] >= old_host_size[p] for j, p in known.items())
+    ):
+        known = {}
+
+    def _single_dim_count(j: int) -> int:
+        """Dim ``j``'s valid count where it is recorded for ``j`` alone, else
+        its device extent. Differs from the device extent only for a padded
+        dim, whose count is its host extent."""
+        return orig_stl.valid_elements.get((j,), orig_ds[j])
+
     assert (old_host_stride is None) == (new_host_stride is None)
     if old_host_stride is None or new_host_stride is None:
         old_host_stride = FlexibleLayout.contiguous_strides(old_host_size)
@@ -262,28 +305,39 @@ def _resize_device_layout(
     matched_host = {}  # j → p (non-stick matches, provisional for size>1)
     unmatched_j = []  # device dims not matched → tile-count / placeholder
 
+    # Host dims named by coordinate identity are never another dim's match.
+    excluded = set(known.values())
+    if stick_host_dim is not None:
+        # The authoritative stick host dim is never a non-stick match.
+        excluded.add(stick_host_dim)
     for j in range(ndev - 1):  # j == ndev-1 is always inner stick
+        if j in known:
+            matched_host[j] = known[j]
+            continue
         dsz = orig_ds[j]
         if dsz == 1 and orig_sm[j] != 0:
             # A host dim of extent 1 always has stride_map 0: this is the
             # tile count of a stick host dim at most one stick long.
             unmatched_j.append(j)
         elif dsz == 1:
-            size1_cands = [p for p in range(ndim) if old_host_size[p] == 1]
-            # The authoritative stick host dim is never a non-stick match.
-            if stick_host_dim is not None:
-                size1_cands = [p for p in size1_cands if p != stick_host_dim]
+            size1_cands = [
+                p for p in range(ndim) if old_host_size[p] == 1 and p not in excluded
+            ]
             if len(size1_cands) == 1:
                 matched_host[j] = size1_cands[0]
             # else: sparse placeholder with no host counterpart — skip silently.
         else:
-            size_cands = [p for p in range(ndim) if old_host_size[p] == dsz]
-            # When the stick host dim is known (named-dim identity), remove it
-            # from the non-stick candidate pool. This resolves same-size
-            # collisions (e.g. flash-attn QK^T with Sq == Skv, issue #3116)
-            # without falling back to the contiguous-stride tiebreak.
-            if stick_host_dim is not None:
-                size_cands = [p for p in size_cands if p != stick_host_dim]
+            # A padded dim's device extent exceeds its host extent; its valid
+            # count does not.
+            count = _single_dim_count(j)
+            # Removing the known stick host dim resolves same-size collisions
+            # (e.g. flash-attn QK^T with Sq == Skv, issue #3116) without falling
+            # back to the contiguous-stride tiebreak.
+            size_cands = [
+                p
+                for p in range(ndim)
+                if old_host_size[p] == count and p not in excluded
+            ]
             if len(size_cands) == 1:
                 # provisional; may be reclassified as tile-count in Pass 1b
                 matched_host[j] = size_cands[0]
@@ -316,7 +370,12 @@ def _resize_device_layout(
         expected_tc = -(-old_host_size[pstar_provisional] // eps)
         for j in list(matched_host):
             p = matched_host[j]
-            if orig_ds[j] > 1 and orig_sm[j] != old_hs[p] and orig_ds[j] == expected_tc:
+            if (
+                j not in known
+                and orig_ds[j] > 1
+                and orig_sm[j] != old_hs[p]
+                and orig_ds[j] == expected_tc
+            ):
                 del matched_host[j]
                 unmatched_j.append(j)
 
@@ -363,7 +422,10 @@ def _resize_device_layout(
 
     # Pass 2: update non-stick dims.
     for j, p in matched_host.items():
-        new_ds[j] = new_host_size[p]
+        # A dim that keeps its host extent keeps its device extent, padding
+        # included; a shrunk one is exactly as long as the tile.
+        if new_host_size[p] != old_host_size[p]:
+            new_ds[j] = new_host_size[p]
         if new_host_size[p] == 1:
             new_sm[j] = 0
         elif orig_sm[j] == old_hs[p]:
@@ -387,11 +449,26 @@ def _resize_device_layout(
         )
 
     # Pass 3: update tile-count dims (unmatched_j — all must equal expected
-    # tile-count). Where a non-stick host dim Pass 1 left unmatched has that
-    # size too, the dim may be that host dim's instead, which resizing it as
-    # the tile count would leave at full size: only the stride tells them
-    # apart.
+    # tile-count, or be padded past it). Where a non-stick host dim Pass 1 left
+    # unmatched has that size too, the dim may be that host dim's instead,
+    # which resizing it as the tile count would leave at full size: only the
+    # stride tells them apart.
     expected_tc = -(-old_host_size[pstar] // eps)  # ceil division
+    inner = ndev - 1
+
+    def _is_padded_tile_count(j: int) -> bool:
+        """Whether dim ``j`` holds more sticks than the stick host dim needs,
+        with the stick group's valid count saying the extra sticks are
+        padding."""
+        if orig_ds[j] <= expected_tc:
+            return False
+        stick_counts = [
+            count
+            for group, count in orig_stl.valid_elements.items()
+            if j in group and inner in group
+        ]
+        return stick_counts == [old_host_size[pstar]]
+
     # A tile-count dim steps its host dim a stick at a time, or the whole dim
     # when that is shorter (as SpyreTensorLayout builds it).
     old_tc_scale = min(eps, old_host_size[pstar])
@@ -402,7 +479,8 @@ def _resize_device_layout(
             p != pstar and p not in matched_p and old_host_size[p] == orig_ds[j]
             for p in range(ndim)
         )
-        if orig_ds[j] != expected_tc or (ambiguous and orig_sm[j] != tc_stride):
+        is_tile_count = orig_ds[j] == expected_tc or _is_padded_tile_count(j)
+        if not is_tile_count or (ambiguous and orig_sm[j] != tc_stride):
             raise RuntimeError(
                 f"_resize_device_layout: device dim {j} "
                 f"(stride_map={orig_sm[j]}, device_size={orig_ds[j]}) was not "
@@ -412,7 +490,9 @@ def _resize_device_layout(
                 f"(old_host_size={old_host_size}) in {orig_stl!r}. "
                 f"This layout is not supported by the device-native reconstruction."
             )
-        new_ds[j] = -(-new_host_size[pstar] // eps)  # ceil division
+        # As for a non-stick dim: padding stays unless the stick dim shrinks.
+        if new_host_size[pstar] != old_host_size[pstar]:
+            new_ds[j] = -(-new_host_size[pstar] // eps)  # ceil division
         if new_host_size[pstar] == 1:
             new_sm[j] = 0
         elif orig_sm[j] == tc_stride:

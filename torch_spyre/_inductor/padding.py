@@ -268,9 +268,12 @@ def pad_iteration_space(
     Returns:
         A new dict with the same keys, in the same order.
     """
-    # The enclosing_loops guard is unreachable today: _resize_device_layout
-    # refuses to tile a padded buffer, and it shrinks device_size to the
-    # per-tile extent, so a tiled op never sees device_size > extent.
+    # Inside a tile loop, _resize_device_layout has shrunk each tiled dim to the
+    # tile, which drops its padding, but an untiled padded dim keeps its padded
+    # device extent (#6824). This guard keeps that dim at its valid extent
+    # instead of growing it, so a padded dim is not split across cores inside a
+    # tile loop. Growing it would stay inside the device extent; lifting the
+    # guard is #741 work and needs a test where the split matters.
     if enclosing_loops(op):
         return dict(it_space)
 
