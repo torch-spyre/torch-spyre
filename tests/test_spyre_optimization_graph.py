@@ -536,7 +536,9 @@ def test_each_compute_class_carries_the_planned_restrictions(
 ):
     assert (
         restrictions(factory.make(OPS[node_class](ir)))
-        == expected | Restriction.ALIGNED_OWNERSHIP
+        == expected
+        | Restriction.ALIGNED_OWNERSHIP
+        | Restriction.OVERLAPPING_WINDOW_UNSPLIT
     )
 
 

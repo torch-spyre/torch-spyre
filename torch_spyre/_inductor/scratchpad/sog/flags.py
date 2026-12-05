@@ -41,6 +41,8 @@ class Restriction(Flag):
     # stays on one core
     ALIGNED_OWNERSHIP = auto()  # a split keeps every core's share one contiguous
     # block after tensor alignment
+    OVERLAPPING_WINDOW_UNSPLIT = auto()  # no core sweeps the overlap of an unfold-style
+    # read
     TOPK_SPLITS = auto()  # the reduction axes stay unsplit; the K axis splits only
     # in the factors that leave a core few enough results
 

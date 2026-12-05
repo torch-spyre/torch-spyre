@@ -819,7 +819,7 @@ def _would_produce_lx_back_gap(
                 # into nested axes. The original axis can be fully covered
                 # while its inner k axis needs a negative backGap. Check that
                 # overlap before allowing this buffer to reside in LX.
-                from torch_spyre._inductor.work_division_constraints import (
+                from torch_spyre._inductor.pass_utils import (
                     overlapping_coordinate_extents,
                 )
 

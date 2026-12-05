@@ -94,6 +94,7 @@ class Restickify(Step):
     LOCATIONS = frozenset({Memory.LX, Memory.HBM})
     CHANGES = frozenset({"layout"})
     RESTRICTIONS = Restriction.RESTICKIFY_PADDING_UNSPLIT
+    EXEMPT_RESTRICTIONS = Restriction(0)
     # The op's iteration axes and its committed division; ``work_split`` is None when
     # the solve decides it. ``split_domain`` is the factors each axis may take.
     axes: tuple["Axis", ...] = ()

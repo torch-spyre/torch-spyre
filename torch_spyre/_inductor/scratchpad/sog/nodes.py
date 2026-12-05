@@ -332,7 +332,11 @@ class ComputeNode(OpNode):
 
     RESTRICTIONS: ClassVar[Restriction]
     # What holds for every op kind, so no subclass lists it.
-    COMMON_RESTRICTIONS: ClassVar[Restriction] = Restriction.ALIGNED_OWNERSHIP
+    COMMON_RESTRICTIONS: ClassVar[Restriction] = (
+        Restriction.ALIGNED_OWNERSHIP | Restriction.OVERLAPPING_WINDOW_UNSPLIT
+    )
+    # The common ones a class does not take.
+    EXEMPT_RESTRICTIONS: ClassVar[Restriction] = Restriction(0)
     axes: tuple[Axis, ...]
     out: OutPort
     writes_into: OpNode | None = None
@@ -567,6 +571,8 @@ class WindowedReductionNode(ReductionNode):
     ``strided_spatial_syms`` are the output spatial vars of a strided window: the
     last two of a convolution, the last one of a pool, none when unstrided."""
 
+    # Their windows are realized through dedicated SDSC fields, not coordinates.
+    EXEMPT_RESTRICTIONS = Restriction.OVERLAPPING_WINDOW_UNSPLIT
     RESTRICTIONS = (
         STRUCTURED_REDUCTION_RESTRICTIONS
         | Restriction.WINDOW_UNSPLIT
@@ -696,4 +702,6 @@ class ScatterNode(ComputeNode):
 # the restrictions and the behaviour that varies by card. See "Subclass per card, or
 # a bridge" in the spyre-roadmap plan plans/lx-allocator.md.
 def restrictions(node: ComputeNode | Restickify) -> Restriction:
-    return type(node).RESTRICTIONS | ComputeNode.COMMON_RESTRICTIONS
+    return (type(node).RESTRICTIONS | ComputeNode.COMMON_RESTRICTIONS) & ~(
+        type(node).EXEMPT_RESTRICTIONS
+    )
