@@ -534,15 +534,6 @@ def test_integral_promotes_on_device(op_name, dtype, cast_offloads):
         dtype
     )
     x = x.reshape(4, 17)
-    if dtype is torch.bool:
-        # bool -> fp32 on device (dl16tofp32) produces a staggered tensor with a
-        # single partial stick (17 elems < 32 elems_per_stick = 1 stick), which
-        # is rejected at D2H because DL16_TO_FP32 requires whole stick pairs.
-        with pytest.raises(RuntimeError, match="requires whole stick pairs"):
-            _compile_on_spyre(
-                op, x, allow_fallback="conversion from" if cast_offloads else None
-            )
-        return
     out = _compile_on_spyre(
         op, x, allow_fallback="conversion from" if cast_offloads else None
     )

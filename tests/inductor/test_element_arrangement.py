@@ -1153,16 +1153,6 @@ def _build_ea_dci_tests():
 EA_D2H_TEST_PARAMS = _build_ea_dci_tests()
 
 
-def _whole_stick_pairs_rejected(expected_ea, shape):
-    # fp16 -> fp32 restores whole fp32 stick pairs. A stick dim of at most one fp32
-    # stick (32 elements) only gets a single fp32 stick, so half of each pair has
-    # nowhere to go. Wider dims are padded to a whole pair by #5048.
-    # Note: shape[-1] is safe for 0-dim shapes () because expected_ea is forced
-    # to STANDARD in those cases, so the expected_ea == DL16_TO_FP32 check
-    # short-circuits and will not reach shape[-1].
-    return expected_ea == ElementArrangement.DL16_TO_FP32 and shape[-1] <= 32
-
-
 def _convert_one_row_per_core(x, dst_dtype):
     """Convert on device with one M row per core.
 
@@ -1200,15 +1190,88 @@ def test_ea_restore_d2h(src_dtype, dst_dtype, expected_ea, shape):
     y = _convert_one_row_per_core(x, dst_dtype)
     assert_ea(y, expected_ea)
 
-    if _whole_stick_pairs_rejected(expected_ea, shape):
-        with pytest.raises(RuntimeError, match="requires whole stick pairs"):
-            y.cpu()
-        return
-
     got = y.cpu()
     assert got.dtype == ref.dtype
     assert got.shape == ref.shape
     assert torch.equal(got, ref)
+
+
+@pytest.mark.parametrize("rows", [8, 64])
+def test_int_conversion_with_one_element_per_stick_is_standard(rows):
+    """An int result whose sticks hold one element each is STANDARD.
+
+    The first column of a float16 tensor, converted to int32 through float32,
+    has one element per stick, which every arrangement leaves in place, so the
+    conversion tags it STANDARD rather than staggered, and it reads back.
+    """
+    x = _small_int_fp16((rows, 256), 7, base=1)
+
+    def fn(a):
+        return a[:, :1].to(torch.int32)
+
+    torch._dynamo.reset()
+    y = torch.compile(fn, dynamic=False)(x.to(DEVICE_NAME))
+    assert_ea(y, ElementArrangement.STANDARD)
+    assert torch.equal(y.cpu(), fn(x))
+
+
+# Slices of a float32 result whose stick dim fits one fp32 stick, so its pair is
+# completed by padding: (base shape, slice).
+_PADDED_PAIR_SLICES = {
+    "leading_rows": ((4, 16), lambda y: y[:2]),
+    "trailing_rows": ((4, 32), lambda y: y[1:]),
+    "middle_dim": ((2, 3, 16), lambda y: y[:, :2]),
+    "select": ((4, 16), lambda y: y[0]),
+}
+_VIEW_OF_PADDED_PAIR = "view of a DL16_TO_FP32 tensor"
+
+
+def _padded_pair_float32(x):
+    torch._dynamo.reset()
+    y = torch.compile(lambda a: a.float(), dynamic=False)(x.to(DEVICE_NAME))
+    assert_ea(y, ElementArrangement.DL16_TO_FP32)
+    return y
+
+
+def _padded_pair_source(shape, src_dtype):
+    return _small_int_fp16(shape, 7, base=1).to(src_dtype)
+
+
+# TODO(#6705): read these slices back once the EA shuffle is described for a view.
+@expects_raise
+@pytest.mark.parametrize("src_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_SLICES))
+def test_d2h_view_of_padded_pair_raises(view, src_dtype):
+    """A D2H copy of a slice of a padded-pair tensor is refused."""
+    shape, take_view = _PADDED_PAIR_SLICES[view]
+    y = _padded_pair_float32(_padded_pair_source(shape, src_dtype))
+    with pytest.raises(RuntimeError, match=_VIEW_OF_PADDED_PAIR):
+        take_view(y).cpu()
+
+
+@pytest.mark.parametrize("src_dtype", [torch.float16, torch.bfloat16])
+def test_d2h_expanded_view_of_padded_pair(src_dtype):
+    """A D2H copy of an expanded padded-pair tensor reads back.
+
+    The copy of a view with a stride-0 dim moves the whole allocation and
+    expands it on the host, so the pair is read from a whole tensor.
+    """
+    x = _padded_pair_source((4, 16), src_dtype)
+    y = _padded_pair_float32(x)
+    got = y.unsqueeze(0).expand(2, 4, 16).cpu()
+    assert torch.equal(got, x.float().unsqueeze(0).expand(2, 4, 16))
+
+
+# TODO(#6705): write into these views once the EA shuffle is described for a view.
+@expects_raise
+@pytest.mark.parametrize("src_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_SLICES))
+def test_h2d_into_view_of_padded_pair_raises(view, src_dtype):
+    """A H2D copy into a slice of a padded-pair tensor is refused."""
+    shape, take_view = _PADDED_PAIR_SLICES[view]
+    dst = take_view(_padded_pair_float32(_padded_pair_source(shape, src_dtype)))
+    with pytest.raises(RuntimeError, match=_VIEW_OF_PADDED_PAIR):
+        dst.copy_(torch.ones(dst.shape, dtype=torch.float32))
 
 
 EA_H2D_TEST_PARAMS = EA_D2H_TEST_PARAMS
@@ -1249,13 +1312,6 @@ def test_ea_restore_h2d(src_dtype, dst_dtype, expected_ea, shape):
     # Create staggered tensor on device
     y = _convert_one_row_per_core(x, dst_dtype)
     assert_ea(y, expected_ea)
-
-    if _whole_stick_pairs_rejected(expected_ea, shape):
-        # ea_restore now runs for H2D too and applies the same whole-stick-pair
-        # check as D2H, so the copy_ itself is rejected.
-        with pytest.raises(RuntimeError, match="requires whole stick pairs"):
-            y.copy_(new)
-        return
 
     # H2D `copy_` of new (STANDARD host data) into the staggered y.
     # The EA tag is unchanged, copy_ writes only the data.
