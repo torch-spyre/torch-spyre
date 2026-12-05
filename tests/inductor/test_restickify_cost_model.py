@@ -704,7 +704,9 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
     original_body = consumer.data
     original_ownership = consumer.iteration_space_ownership
     allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=2**20)
-    ordinary, _ = allocator._enumerate_core_divisions(consumer, config.sencores)
+    ordinary, _ = allocator._division_menus()._enumerate_core_divisions(
+        consumer, config.sencores
+    )
     assert len(ordinary) > 1
     # No hand-built menu: go through the same candidate, clone and relayout
     # construction as the real joint solve.
@@ -801,6 +803,7 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
     )
     from torch_spyre._inductor.scratchpad import allocator as am
     from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from torch_spyre._inductor.scratchpad.sog import division_menus
 
     graph, stage, consumer = staged_transport_graph
     b, x, n = iteration_space_from_op(consumer)
@@ -853,7 +856,7 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
             pass  # read_copy_elision=False, patched above
         elif failure == "hint":
             monkeypatch.setattr(
-                am, "has_resolved_work_div_hint", lambda op: op is consumer
+                division_menus, "has_resolved_work_div_hint", lambda op: op is consumer
             )
         allocator = am.CoOptimizingAllocator(CpSatLayoutSolver, size=2**20)
         if failure in ("source_clone", "relayout"):
@@ -897,4 +900,4 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
             graph, program=LoopProgram(graph.operations, input_names=())
         )
         actual = next(buf for buf in buffers if buf.name == consumer.name)
-        assert actual.core_divisions == [am._fixed_core_division(consumer)]
+        assert actual.core_divisions == [division_menus._fixed_core_division(consumer)]

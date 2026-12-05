@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from types import SimpleNamespace
 
 from torch._inductor.dependencies import MemoryDep
@@ -44,6 +44,7 @@ from torch_spyre._inductor.scratchpad.boundary_clones import (
     validated_drain_plans,
 )
 from torch_spyre._inductor.scratchpad.sog.buffer_reader import read_solve_facts
+from torch_spyre._inductor.scratchpad.sog.division_menus import DivisionMenus
 from torch_spyre._inductor.scratchpad.sog.flags import PortFact
 from torch_spyre._inductor.scratchpad.sog.graph import (
     Axis,
@@ -196,12 +197,18 @@ class Builder:
         *,
         division_is_fixed: bool = False,
         solve: SolveReadOptions | None = None,
+        menus: DivisionMenus | None = None,
+        span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> SpyreOptimizationGraph:
         """``division_is_fixed`` is the allocator's: a drain is planned only when the
         solve chooses the division. ``solve`` asks for what the solve reads of each
-        buffer, which depends on what the allocator collected before the build."""
+        buffer, which depends on what the allocator collected before the build. With
+        ``menus``, every op also carries the divisions the solve chooses from; an op
+        in ``span_overflow_menus`` chooses among its menu's tilings only."""
         with V.set_graph_handler(lowering):
-            return _Build(self, lowering, division_is_fixed, solve).run()
+            return _Build(
+                self, lowering, division_is_fixed, solve, menus, span_overflow_menus
+            ).run()
 
 
 class _Build:
@@ -211,12 +218,16 @@ class _Build:
         lowering: GraphLowering,
         division_is_fixed: bool,
         solve: SolveReadOptions | None,
+        menus: DivisionMenus | None,
+        span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None,
     ) -> None:
         self.hardware = builder.hardware
         self.factory = builder.ops
         self.lowering = lowering
         self.division_is_fixed = division_is_fixed
         self.solve = solve
+        self.menus = menus
+        self.span_overflow_menus = span_overflow_menus
         self.graph = SpyreOptimizationGraph(division_is_fixed=division_is_fixed)
         self.leaf_ops = list(all_ops(lowering.operations))
         self.op_of = {op.get_name(): op for op in self.leaf_ops}
@@ -255,6 +266,7 @@ class _Build:
                 options=self.solve,
                 drain_plans=drain_plans,
             )
+        self._set_division_menus()
         return self.graph
 
     def _read_names(self) -> Iterable[str]:
@@ -411,6 +423,17 @@ class _Build:
                     # The storage is held to the graph exit so nothing shares its
                     # address before the drain reads it.
                     storage.live_until = len(self.graph.order) - 1
+
+    def _set_division_menus(self) -> None:
+        if self.menus is None:
+            return
+        entry_of: dict[str, OpNode | Restickify] = {**self.node_of, **self.step_of}
+        for name, menu in self.menus.build(
+            self.lowering,
+            allow_deferred_read_candidates=True,
+            span_overflow_menus=self.span_overflow_menus,
+        ).items():
+            entry_of[name].division_menu = menu
 
     def _set_lifetimes(self) -> None:
         """Record where a lifetime is not first write to last read: a graph input

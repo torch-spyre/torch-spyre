@@ -14,6 +14,7 @@
 
 
 import builtins
+import copy
 import dataclasses
 import functools
 import itertools
@@ -3259,10 +3260,22 @@ def divide_deferred_op(graph: GraphLowering, op: Operation) -> None:
     if op.get_name() not in deferred:
         return
     deferred.discard(op.get_name())
+    _commit_default_division(op)
+
+
+def _commit_default_division(op: Operation) -> None:
     assert isinstance(op, ComputedBuffer)
     max_cores = _validate_max_cores()
     if not _cost_model_divide_op(op, max_cores):
         _work_distribution_op(op, max_cores)
+
+
+def divided_copy_of_deferred_op(op: Operation) -> Operation:
+    """A copy of ``op`` carrying the split :func:`divide_deferred_op` would commit,
+    so that the split can be read while ``op`` itself stays undivided."""
+    divided = copy.copy(op)
+    _commit_default_division(divided)
+    return divided
 
 
 def divide_deferred_ops(graph: GraphLowering) -> None:

@@ -14,7 +14,7 @@
 
 """Plain data the builder reads from the lowering for the solve, held on the graph.
 
-Nothing here holds an IR object: names, integers and views only.
+Nothing here holds an IR object: names, integers, symbols, views and tilings only.
 """
 
 from __future__ import annotations
@@ -23,7 +23,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+import sympy
+
 from torch_spyre._inductor.core_mapping import PerCoreView
+from torch_spyre._inductor.scratchpad.sog.tiling import TileSpec
 
 if TYPE_CHECKING:
     from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
@@ -77,3 +80,41 @@ class SolveFacts:
     buffers: dict[str, BufferFacts] = field(default_factory=dict)
     output_names: frozenset[str] = frozenset()
     operation_count: int = 0
+
+
+@dataclass(frozen=True)
+class DivisionOption:
+    """One entry of an op's division menu: its split factors above 1 in the order
+    the menu lists them, which of them split a reduction, and the coarse tiling it
+    is offered under with that tiling in the op's loop symbols."""
+
+    splits: tuple[tuple[sympy.Symbol, int], ...] = ()
+    reduction_symbols: frozenset[sympy.Symbol] = frozenset()
+    tiling: TileSpec = TileSpec()
+    tile_splits: tuple[tuple[sympy.Symbol, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class DivisionMenu:
+    """The divisions the solve may give one op, in the order it indexes them.
+
+    ``pin_reason`` is why the menu is the op's committed division alone, ``None``
+    for an enumerated menu. ``is_complete`` says the menu is the whole legal space.
+    A restickify that reads a graph input directly may be pinned later, once the
+    solve has priced its candidates: its ``options`` then end with the division it
+    would be pinned to, at ``pin_index``, and ``pin_violation`` is the message of
+    the ``Unsupported`` that pin raises when the division breaks a hard domain.
+    """
+
+    options: tuple[DivisionOption, ...]
+    pin_reason: str | None = None
+    is_complete: bool = False
+    pin_index: int | None = None
+    pin_violation: str | None = None
+
+    @property
+    def candidates(self) -> tuple[DivisionOption, ...]:
+        """The options the solve chooses from while the pin is not taken."""
+        return (
+            self.options if self.pin_index is None else self.options[: self.pin_index]
+        )

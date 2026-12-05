@@ -22,6 +22,7 @@ from torch_spyre._inductor.ir import FixedTiledLayout
 
 if TYPE_CHECKING:
     from torch_spyre._inductor.scratchpad.sog.graph import Axis, WorkSplit
+    from torch_spyre._inductor.scratchpad.sog.solve_facts import DivisionMenu
 
 
 class Memory(Enum):
@@ -101,6 +102,8 @@ class Restickify(Step):
     # The axis that walks the stick dim of what the op reads and of what it writes.
     read_stick_axis: "Axis | None" = None
     write_stick_axis: "Axis | None" = None
+    # The divisions the solve chooses from, when the builder was asked for them.
+    division_menu: "DivisionMenu | None" = None
 
     def accepts(
         self, layout: FixedTiledLayout, view: PerCoreView | None, memory: Memory

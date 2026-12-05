@@ -52,6 +52,7 @@ from torch_spyre._inductor.pass_utils import (
 )
 from torch_spyre._inductor.scratchpad.sog.flags import Restriction
 from torch_spyre._inductor.scratchpad.sog.graph import Axis, InPort, OutPort, WorkSplit
+from torch_spyre._inductor.scratchpad.sog.solve_facts import DivisionMenu
 from torch_spyre._inductor.scratchpad.sog.tiling import TileSpec
 
 if TYPE_CHECKING:
@@ -95,6 +96,8 @@ class OpNode(ABC):
     # The ops that read this value's HBM drain, the collective first, when the
     # value is staged in LX and drained once before them.
     drain_readers: tuple[str, ...] = ()
+    # The divisions the solve chooses from, when the builder was asked for them.
+    division_menu: DivisionMenu | None = None
 
     def in_ports(self) -> tuple[InPort, ...]:
         """Every in port, in operand order."""
