@@ -2270,6 +2270,129 @@ class TestSpyre(TestCase):
         expected[dst_index] = src
         torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
 
+    @staticmethod
+    def _flattened_source(shape, dtype):
+        # Whole numbers below 1024 are exact in fp16 and on the device, so a
+        # wrong value shows where it came from.
+        return (torch.arange(math.prod(shape)) % 1024).reshape(shape).to(dtype)
+
+    _FLATTENED_SLICES = [
+        subtest(((64, 64), torch.float16, 0, 128), name="64x64_fp16_0_128"),
+        subtest(((64, 64), torch.float16, 64, 192), name="64x64_fp16_64_192"),
+        subtest(((64, 64), torch.float16, 0, 256), name="64x64_fp16_0_256"),
+        subtest(((32, 128), torch.float16, 0, 256), name="32x128_fp16_0_256"),
+        subtest(((32, 128), torch.float16, 128, 512), name="32x128_fp16_128_512"),
+        subtest(((32, 64), torch.float32, 0, 128), name="32x64_fp32_0_128"),
+        subtest(((32, 64), torch.float32, 64, 320), name="32x64_fp32_64_320"),
+        subtest(((8, 192), torch.float16, 0, 384), name="8x192_fp16_0_384"),
+        subtest(((8, 192), torch.float16, 192, 768), name="8x192_fp16_192_768"),
+        subtest(((48, 64), torch.float16, 64, 320), name="48x64_fp16_64_320"),
+        subtest(((4, 8, 64), torch.float16, 64, 448), name="4x8x64_fp16_64_448"),
+    ]
+
+    @parametrize("case", _FLATTENED_SLICES)
+    def test_copy_of_flattened_slice_to_cpu(self, case):
+        # A slice of a flattened tensor longer than one row spans several rows
+        # of the allocation. The copy used to keep only one row's worth and
+        # leave the rest of the host buffer unwritten (#6900).
+        shape, dtype, start, stop = case
+        expected = self._flattened_source(shape, dtype)
+        d = expected.to("spyre")
+        self.assertTrue(
+            torch.equal(d.view(-1)[start:stop].cpu(), expected.view(-1)[start:stop])
+        )
+
+    @parametrize("case", _FLATTENED_SLICES)
+    def test_copy_into_flattened_slice(self, case):
+        shape, dtype, start, stop = case
+        base = self._flattened_source(shape, dtype)
+        d = base.to("spyre")
+        new = (base.view(-1)[start:stop] + 1).to(dtype)
+        d.view(-1)[start:stop].copy_(new)
+        expected = base.clone()
+        expected.view(-1)[start:stop] = new
+        self.assertTrue(torch.equal(d.cpu(), expected))  # the rest is unchanged
+
+    def test_copy_of_flattened_rows_to_cpu(self):
+        expected = self._flattened_source((64, 64), torch.float16)
+        d = expected.to("spyre")
+        self.assertTrue(
+            torch.equal(d[0:2].reshape(-1).cpu(), expected[0:2].reshape(-1))
+        )
+        self.assertTrue(torch.equal(d.view(-1).cpu(), expected.view(-1)))
+
+    def test_flattened_slice_not_at_a_row_boundary(self):
+        # [32:160] spans three rows of a [64, 64] tensor but starts mid-row:
+        # the copy to the CPU stages the allocation and is right; a copy into
+        # it cannot be written row by row, so it raises instead of writing
+        # wrong values.
+        base = self._flattened_source((64, 64), torch.float16)
+        d = base.to("spyre")
+        self.assertTrue(torch.equal(d.view(-1)[32:160].cpu(), base.view(-1)[32:160]))
+        with self.assertRaisesRegex(RuntimeError, "does not start at a row boundary"):
+            d.view(-1)[32:160].copy_(torch.zeros(128, dtype=torch.float16))
+        self.assertTrue(torch.equal(d.cpu(), base))
+
+    @parametrize(
+        "span",
+        [
+            subtest((0, 100), name="0_100"),
+            subtest((64, 164), name="64_164"),
+            subtest((0, 200), name="0_200"),
+        ],
+    )
+    def test_flattened_slice_not_whole_rows_rejected(self, span):
+        # A slice that starts at a row boundary but does not cover whole rows
+        # (100 elements over rows of 64) cannot be split into rows. It used to
+        # drop the partial row silently (36 of 100 wrong for [0:100]); now both
+        # directions raise and leave the tensor unchanged.
+        start, stop = span
+        base = self._flattened_source((64, 64), torch.float16)
+        d = base.to("spyre")
+        with self.assertRaisesRegex(RuntimeError, "spans several rows"):
+            d.view(-1)[start:stop].cpu()
+        with self.assertRaisesRegex(RuntimeError, "spans several rows"):
+            d.view(-1)[start:stop].copy_(torch.zeros(stop - start, dtype=torch.float16))
+        self.assertTrue(torch.equal(d.cpu(), base))
+
+    @parametrize("shape", [(5, 5), (64, 64), (4, 128)])
+    def test_copy_of_diagonal_to_cpu_rejected(self, shape):
+        # A diagonal is one dim whose stride (a row plus one) crosses rows at
+        # an offset, so it cannot be split into rows. Its copy to the CPU used
+        # to return wrong values silently; now it raises.
+        x = (torch.randint(-8, 8, shape) / 4).to(torch.float16)
+        with self.assertRaisesRegex(RuntimeError, "spans several rows"):
+            x.to("spyre").diagonal().cpu()
+
+    @parametrize("shape,offset", [((128, 64), 0), ((64, 64), 1), ((5, 5), 1)])
+    def test_copy_of_diagonal_to_cpu(self, shape, offset):
+        # Other diagonals are still copied correctly, as they were before.
+        x = (torch.randint(-8, 8, shape) / 4).to(torch.float16)
+        self.assertTrue(
+            torch.equal(x.to("spyre").diagonal(offset).cpu(), x.diagonal(offset))
+        )
+
+    @pytest.mark.xfail(
+        strict=False,
+        raises=AssertionError,
+        reason=(
+            "H2D writes into part of a stick are not supported yet (#3976). "
+            "Non-strict: what such a write leaves in the rest of the stick "
+            "depends on how the DeepTools/flex build stages the DMA, as for "
+            "test_h2d_copy_to_substick_sliced_destination."
+        ),
+    )
+    def test_copy_into_flattened_slice_inside_a_stick(self):
+        # [32:96] fits one row but starts mid-stick; the DMA writes whole
+        # sticks. The same limitation as test_h2d_copy_to_substick_sliced_destination.
+        base = self._flattened_source((64, 64), torch.float16)
+        d = base.to("spyre")
+        new = (base.view(-1)[32:96] + 1).to(torch.float16)
+        d.view(-1)[32:96].copy_(new)
+        expected = base.clone()
+        expected.view(-1)[32:96] = new
+        self.assertTrue(torch.equal(d.cpu(), expected))
+
     @parametrize(
         "sizes",
         [

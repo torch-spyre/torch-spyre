@@ -27,6 +27,7 @@
 #include <torch/library.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -925,8 +926,71 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
     // Note that these updates are only applied to the local copy of the
     // dma_sizes, dma_strides, and SpyreTensorLayout. The SpyreTensorImpl for
     // the dev_tensor is not modified.
-    const int host_rank = dev_tensor->dim();
     const int dma_rank = dma_strides.size();
+
+    // One host dim can cover several rows of the allocation. A slice of a
+    // flattened tensor, such as p.view(-1)[:128] of a [64, 64] tensor, is a
+    // single host dim of 128 elements over the allocation's [64, 64]: two
+    // rows. The fit below matches each host dim to one dim of the allocation,
+    // so first split such a dim into pieces that line up with them (128 ->
+    // 2 x 64). Without the split, the fit cut it to one row and the rest of
+    // the copy was silently dropped (#6900).
+    {
+      const int64_t view_offset = dev_tensor->storage_offset();
+      std::vector<int64_t> split_cpu_sizes, split_cpu_strides;
+      std::vector<int64_t> split_dev_sizes, split_dev_strides;
+      for (size_t j = 0; j < dev_sizes.size(); j++) {
+        int64_t size = dev_sizes[j];
+        int64_t dev_stride = dev_strides[j];
+        int64_t cpu_stride = cpu_strides[j];
+        // Inner pieces, innermost last.
+        std::vector<std::array<int64_t, 3>> inner;
+        while (size > 1 && dev_stride > 0) {
+          int i = -1;
+          for (int k = 0; k < dma_rank; k++) {
+            if (dma_strides[k] <= dev_stride &&
+                dev_stride < dma_sizes[k] * dma_strides[k]) {
+              i = k;
+              break;
+            }
+          }
+          if (i < 0) break;
+          const int64_t boundary = dma_sizes[i] * dma_strides[i];
+          const int64_t fit = boundary / dev_stride;
+          if (fit < 1 || size <= fit) break;
+          TORCH_CHECK(size % fit == 0 && view_offset % boundary < dev_stride,
+                      "copies of this view of a Spyre tensor are not supported "
+                      "yet: a dimension of ",
+                      dev_sizes[j],
+                      " elements spans several rows of the allocation (",
+                      dma_sizes,
+                      ") but does not start at a row boundary or "
+                      "cover whole rows (view offset ",
+                      view_offset,
+                      "). Copy the whole tensor, and take the view on the CPU "
+                      "instead.");
+          inner.push_back({fit, dev_stride, cpu_stride});
+          size /= fit;
+          dev_stride *= fit;
+          cpu_stride *= fit;
+        }
+        split_cpu_sizes.push_back(size);
+        split_cpu_strides.push_back(cpu_stride);
+        split_dev_sizes.push_back(size);
+        split_dev_strides.push_back(dev_stride);
+        for (auto it = inner.rbegin(); it != inner.rend(); ++it) {
+          split_cpu_sizes.push_back((*it)[0]);
+          split_cpu_strides.push_back((*it)[2]);
+          split_dev_sizes.push_back((*it)[0]);
+          split_dev_strides.push_back((*it)[1]);
+        }
+      }
+      cpu_sizes = std::move(split_cpu_sizes);
+      cpu_strides = std::move(split_cpu_strides);
+      dev_sizes = std::move(split_dev_sizes);
+      dev_strides = std::move(split_dev_strides);
+    }
+    const int host_rank = dev_sizes.size();
 
     // Inflate or deflate cpu_sizes, cpu_strides, dev_sizes, and dev_strides
     // to the same rank as dma_sizes and dma_strides.
