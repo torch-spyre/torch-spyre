@@ -90,6 +90,7 @@ class TestSpyre(TestCase):
         env = os.environ.copy()
         env["DT_DEEPRT_VERBOSE"] = "-1"
         env["DTLOG_LEVEL"] = "error"
+        env.pop("IS_INDUCTOR_SPAWNED_SUBPROCESS", None)  # the child must own the card
 
         proc = subprocess.run(
             [sys.executable, "-c", script],
@@ -153,6 +154,7 @@ class TestSpyre(TestCase):
         env = os.environ.copy()
         env["DT_DEEPRT_VERBOSE"] = "-1"
         env["DTLOG_LEVEL"] = "error"
+        env.pop("IS_INDUCTOR_SPAWNED_SUBPROCESS", None)  # the child must own the card
 
         proc = subprocess.run(
             [sys.executable, "-c", script],
@@ -214,6 +216,7 @@ class TestSpyre(TestCase):
         env = os.environ.copy()
         env["DT_DEEPRT_VERBOSE"] = "-1"
         env["DTLOG_LEVEL"] = "error"
+        env.pop("IS_INDUCTOR_SPAWNED_SUBPROCESS", None)  # the child must own the card
 
         proc = subprocess.run(
             [sys.executable, "-c", script],
@@ -279,6 +282,7 @@ class TestSpyre(TestCase):
         env = os.environ.copy()
         env["DT_DEEPRT_VERBOSE"] = "-1"
         env["DTLOG_LEVEL"] = "error"
+        env.pop("IS_INDUCTOR_SPAWNED_SUBPROCESS", None)  # the child must own the card
 
         proc = subprocess.run(
             [sys.executable, "-c", script],
@@ -297,4 +301,9 @@ class TestSpyre(TestCase):
 
 
 if __name__ == "__main__":
-    run_tests()
+    # run_tests() seeds every device before collecting (common_utils.
+    # parse_cmd_line_args -> set_rng_seed), which starts Spyre in this
+    # process and takes the card from the subprocess tests. setUp covers
+    # pytest; this covers direct execution.
+    with mock.patch.object(common_utils, "set_rng_seed"):
+        run_tests()
