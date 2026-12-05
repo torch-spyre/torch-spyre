@@ -47,7 +47,8 @@ from torch_spyre._inductor.scratchpad.sog.graph import (
 )
 from torch_spyre._inductor.scratchpad.sog.hardware import SPYRE_V1
 from torch_spyre._inductor.scratchpad.sog.nodes import OpaqueNode, PointwiseNode
-from torch_spyre._inductor.scratchpad.sog.steps import CopyOut, Relayout
+from torch_spyre._inductor.scratchpad.sog.read_back_allocation import _read_relayouts
+from torch_spyre._inductor.scratchpad.sog.steps import CopyOut, Relayout, Restickify
 from torch_spyre._inductor.work_division import _DEFERRED_WORK_DIVISION
 from torch_spyre._inductor.wsr.loop_tiling_lowering import CUT_COPY_OF_ATTR
 
@@ -239,6 +240,7 @@ def test_a_relayout_step_shared_by_two_edges_makes_one_plan():
         source_footprint_bytes=64,
         destination_footprint_bytes=96,
     )
+    graph.relayouts.append(step)
     first.inputs[0].edge.steps.append(step)
     other.steps.append(step)
     (plan,) = _relayout_plans(graph)
@@ -253,6 +255,27 @@ def test_a_relayout_step_shared_by_two_edges_makes_one_plan():
         source_address=0,
         destination_address=512,
     )
+
+
+def test_a_relayout_into_a_restickify_no_node_reads_still_makes_its_plan():
+    # The restickify writes a graph output, so no node reads it and no edge carries
+    # it, nor the copy that comes before it.
+    graph, _ = chain(1)
+    graph.add_pinned_step(Restickify(name="r", pinned=True, footprint=0, position=1))
+    plan = LXRelayoutPlan(
+        "n0",
+        ("r",),
+        PerCoreView(((0, 4),), ((0, sympy.Symbol("core_id")),), 4),
+        PerCoreView(((0, 2),), ((0, sympy.Symbol("core_id")),), 4),
+        4,
+        source_footprint_bytes=64,
+        destination_footprint_bytes=96,
+        source_address=0,
+        destination_address=512,
+    )
+    _read_relayouts(graph, [plan], HARDWARE.alignment)
+    assert not graph.data_edges
+    assert _relayout_plans(graph) == [plan]
 
 
 def test_each_copy_out_must_match_one_inserted_copy():

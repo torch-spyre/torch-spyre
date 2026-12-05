@@ -1584,6 +1584,7 @@ class WriteViewsTests(unittest.TestCase):
         sog = SpyreOptimizationGraph()
         sog.add(source)
         sog.add(consumer)
+        sog.relayouts.append(step)
         sog.connect(source.out_port(), consumer.in_ports()[0]).steps.append(step)
         _write_views(sog, self.graph, {})
         self.assertIs(source.view, source_view)

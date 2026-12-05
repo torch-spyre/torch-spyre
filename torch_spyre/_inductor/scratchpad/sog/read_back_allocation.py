@@ -180,7 +180,8 @@ def _read_relayouts(
     accepted_relayouts: Sequence[LXRelayoutPlan],
     alignment: int,
 ) -> None:
-    """One relayout step per accepted plan, shared by every consumer edge it serves."""
+    """One relayout step per accepted plan, on the graph and on every consumer edge it
+    serves."""
     entries: dict[str, OpNode | Step] = {n.name: n for n in graph.nodes}
     entries.update(
         {s.name: s for s in graph.order if isinstance(s, Step) and s.name is not None}
@@ -203,6 +204,7 @@ def _read_relayouts(
             destination_footprint_bytes=plan.destination_footprint_bytes,
             completed_producer_cores=plan.completed_producer_cores,
         )
+        graph.relayouts.append(step)
         for consumer_name in plan.consumer_names:
             consumer = entries.get(consumer_name)
             if isinstance(consumer, Restickify):

@@ -23,7 +23,7 @@ import sympy
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.scratchpad.sog.flags import PortFact
-from torch_spyre._inductor.scratchpad.sog.steps import Step
+from torch_spyre._inductor.scratchpad.sog.steps import Relayout, Step
 
 if TYPE_CHECKING:
     from torch_spyre._inductor.scratchpad.sog.nodes import OpNode
@@ -134,7 +134,10 @@ class SpyreOptimizationGraph:
     ``order`` holds the nodes and the pinned steps that were already ops, in program
     order. ``cuts`` holds the positions in ``order`` where the solve cut a loop nest.
     ``division_is_fixed`` says the planner kept every work division as committed, so
-    it plans no drain and stages no collective output.
+    it plans no drain and stages no collective output. ``relayouts`` holds each
+    relayout copy the solve chose, once. The edges it serves carry it too, but a copy
+    into a restickify whose output no node reads is on no edge, because that
+    restickify is on none.
     """
 
     nodes: list["OpNode"] = field(default_factory=list)
@@ -142,6 +145,7 @@ class SpyreOptimizationGraph:
     data_edges: list[DataEdge] = field(default_factory=list)
     cuts: set[int] = field(default_factory=set)
     division_is_fixed: bool = False
+    relayouts: list[Relayout] = field(default_factory=list)
     _steps: dict["OpNode | Step", int] = field(default_factory=dict, repr=False)
 
     def add(self, node: "OpNode") -> "OpNode":
