@@ -867,18 +867,19 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
     The candidate unit test also probes real sibling and nested group IDs
     to prove that the scope gate rejects them before layout inspection.
     """
-    from torch_spyre._inductor.loop_info import CoarseTileInfo
+    from torch_spyre._inductor.loop_node import LoopMember
     from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
+    from utils_inductor import loop_member_view
 
     groups_seen = set()
 
     def assert_same_scope(producer, consumer):
-        prod_info = getattr(producer, "loop_info", None)
-        cons_info = getattr(consumer, "loop_info", None)
+        prod_info = loop_member_view(producer)
+        cons_info = loop_member_view(consumer)
         if prod_info is None and cons_info is None:
             return
-        assert isinstance(prod_info, CoarseTileInfo)
-        assert isinstance(cons_info, CoarseTileInfo)
+        assert isinstance(prod_info, LoopMember)
+        assert isinstance(cons_info, LoopMember)
         assert prod_info.loop_group_id == cons_info.loop_group_id, (
             f"cross-group relayout: {producer.get_name()} "
             f"{prod_info.loop_group_id} -> {consumer.get_name()} "
@@ -910,8 +911,8 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
             **kwargs,
         )
         for op in [consumer_op, *(op_by_name.get(name) for name in parent_names)]:
-            info = getattr(op, "loop_info", None)
-            if isinstance(info, CoarseTileInfo):
+            info = loop_member_view(op)
+            if isinstance(info, LoopMember):
                 groups_seen.add(info.loop_group_id)
         for parent, candidates in out.items():
             if candidates:
@@ -967,8 +968,8 @@ def test_same_group_coarse_tiled_edge_is_offered_and_priced_per_trip(monkeypatch
     relayout candidate (the same-group exception in
     ``solver_relayout_edge_context``, torch-spyre#5057), when
     ``lx_same_tile_group_relayout`` is enabled, and that candidate's
-    cost must carry the loop's own trip-count multiplier
-    (``_coarse_tile_loop_trip_count``, see TestCoarseTileLoopTripCount in
+    cost must carry the parent's execution count as its multiplier
+    (``LoopProgram.executions_estimate``, see TestRelayoutTripMultiplier in
     test_scratchpad_solver.py) -- a relayout taken once but paid on every
     tile iteration is not priced the same as one taken once, and the fitted
     law has no loop_trip factor of its own to account for that.
@@ -997,11 +998,31 @@ def test_same_group_coarse_tiled_edge_is_offered_and_priced_per_trip(monkeypatch
     hb = torch.randn(512, 256, dtype=torch.float16)
     loop_trip_count = ha.shape[0] // tile_size
 
-    def run_and_collect_candidates():
+    class _ParentsRunOnce:
+        """The plan's program, except that a relayout parent runs once: the
+        multiplier forced to 1 while every other question (the consumer's
+        features) is answered as before."""
+
+        def __init__(self, program, parents):
+            self._program = program
+            self._parents = frozenset(parents)
+
+        def executions_estimate(self, op):
+            if op.get_name() in self._parents:
+                return 1
+            return self._program.executions_estimate(op)
+
+        def __getattr__(self, name):
+            return getattr(self._program, name)
+
+    def run_and_collect_candidates(parents_run_once=False):
         tables = []
         orig_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
 
         def spy_tables(self, *args, **kwargs):
+            if parents_run_once:
+                # args: graph, consumer_op, consumer_divs, parent_names, ...
+                kwargs["program"] = _ParentsRunOnce(kwargs["program"], args[3])
             out = orig_tables(self, *args, **kwargs)
             if out:
                 tables.append(out)
@@ -1036,9 +1057,7 @@ def test_same_group_coarse_tiled_edge_is_offered_and_priced_per_trip(monkeypatch
         "candidate key collided -- some candidates were dropped from the comparison"
     )
 
-    with monkeypatch.context() as m:
-        m.setattr(alloc_mod, "_coarse_tile_loop_trip_count", lambda op: 1)
-        _, unscaled_candidates = run_and_collect_candidates()
+    _, unscaled_candidates = run_and_collect_candidates(parents_run_once=True)
     assert unscaled_candidates, "forcing trip count to 1 should not remove candidates"
     unscaled_by_key = {_key(c): c.cost_ns for c in unscaled_candidates}
     assert len(unscaled_by_key) == len(unscaled_candidates), (

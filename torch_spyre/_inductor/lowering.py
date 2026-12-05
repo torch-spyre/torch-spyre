@@ -60,6 +60,7 @@ from .ir import (
     SpyreConstantFallback,
     SpyreEmptyFallback,
     ReduceScatterKernel,
+    SpyreArangeFallback,
     SpyreReduction,
     WaitKernel,
     copy_back_view,
@@ -351,14 +352,16 @@ def _ensure_synthetic_origin(result, target, args: tuple) -> None:
     V.graph.env[fx_node] = result
 
 
-@register_spyre_lowering(torch.ops.spyre.scaled_mm.default)
+# type_promotion_kind=None: the default promotion casts both operands to their
+# common dtype before the lowering runs, and promote(float16, float8_e4m3fn) is
+# float8_e4m3fn, so an fp16 operand would be silently cast to FP8 and the FP8
+# operand check below would never see it (#6203).
+@register_spyre_lowering(torch.ops.spyre.scaled_mm.default, type_promotion_kind=None)
 def lower_scaled_mm(
     mat1,
     mat2,
     out_dtype=None,
 ):
-    mat1.realize()
-    mat2.realize()
     mat1_loader = mat1.make_loader()
     mat2_loader = mat2.make_loader()
 
@@ -413,7 +416,8 @@ def lower_scaled_mm(
     return result
 
 
-@register_spyre_lowering(torch.ops.spyre.bmm_fp8.default)
+# type_promotion_kind=None: see lower_scaled_mm (#6203).
+@register_spyre_lowering(torch.ops.spyre.bmm_fp8.default, type_promotion_kind=None)
 def lower_bmm_fp8(
     mat1,
     mat2,
@@ -421,8 +425,6 @@ def lower_bmm_fp8(
 ):
     # FP8 batched matmul: the FP8 dtype checks and BATCH_MATMUL_FP8_OP reduction
     # of lower_scaled_mm, with the per-batch-dim indexing of lower_bmm.
-    mat1.realize()
-    mat2.realize()
     mat1_loader = mat1.make_loader()
     mat2_loader = mat2.make_loader()
 
@@ -500,8 +502,6 @@ def lower_bmm_fp8(
 
 @register_spyre_lowering(torch.ops.aten.mm.default)
 def lower_mm(x, y):
-    x.realize()
-    y.realize()
     x_loader = x.make_loader()
     y_loader = y.make_loader()
 
@@ -554,7 +554,7 @@ def lower_mm(x, y):
         result_buf = V.graph.get_buffer(result.get_name())
         logger.debug(
             f"mm: x{list(x_size)} @ y{list(y_size)} -> {list(result_buf.get_size())}, "
-            f"x_layout={x.get_layout()}, y_layout={y.get_layout()}, out_layout={result_buf.get_layout()}"
+            f"out_layout={result_buf.get_layout()}"
         )
 
     return result
@@ -563,8 +563,6 @@ def lower_mm(x, y):
 @register_spyre_lowering(torch.ops.spyre.batched_matmul.default)
 @register_spyre_lowering(torch.ops.aten.bmm.default)
 def lower_bmm(x, y):
-    x.realize()
-    y.realize()
     x_loader = x.make_loader()
     y_loader = y.make_loader()
 
@@ -1080,6 +1078,49 @@ def _lower_pool2d(
     )
     result.realize()
     return result
+
+
+@register_spyre_lowering(torch.ops.spyre.histc_count)
+def lower_histc_count(idx, bin_ids, bins, out_dtype):
+    """Broadcast idx to (bins_pad, n), restickify so the bins are on the stick,
+    compare with 0..bins_pad-1 and sum down the rows in idx's dtype. Each
+    intermediate is its own realized op: split_multi_ops cannot split buffers
+    built here."""
+    aten = torch.ops.aten
+    sum_dtype = idx.get_dtype()
+    # bin_ids is the cached device ramp, shared between calls, and the count below
+    # has its shape and dtype. Inductor's buffer reuse is off on Spyre today
+    # (allow_buffer_reuse in patches.py); this keeps the ramp safe if that changes.
+    # TODO(#6700): drop this once the cached ramp is kept out of reuse.
+    V.graph.never_reuse_buffers.add(bin_ids.get_name())
+    n = int(idx.get_size()[0])
+    bins_pad = int(bin_ids.get_size()[0])
+
+    def realized(fn, *args):
+        out = fn(*args)
+        out.realize()
+        return out
+
+    def cast(t, dtype, skip_trunc=False):
+        # Synthetic origin, so the layout pass applies its dtype-conversion rule.
+        out = realized(lambda a, d: to_dtype(a, d, skip_trunc=skip_trunc), t, dtype)
+        args = (n_, dtype) if (n_ := t.get_origin_node()) is not None else ()
+        _ensure_synthetic_origin(
+            out, torch.ops.prims.convert_element_type.default, args
+        )
+        return out
+
+    rows = realized(
+        lowering.clone, lowering.expand(lowering.unsqueeze(idx, 0), [bins_pad, n])
+    )
+    xb = lowering.permute(lower_restickify(rows), [1, 0])  # (n, bins_pad)
+    eq = lowering.lowerings[aten.eq.Tensor]
+    match = realized(eq, xb, lowering.unsqueeze(bin_ids, 0))
+    counts = realized(lowering.sum_, cast(match, sum_dtype), [0])  # (bins_pad,)
+    if out_dtype != sum_dtype:
+        # Whole numbers: no trunc needed.
+        counts = cast(counts, out_dtype, skip_trunc=True)
+    return lowering.slice_(counts, 0, 0, bins)
 
 
 @register_spyre_lowering(torch.ops.aten.avg_pool2d.default)
@@ -1623,6 +1664,49 @@ def lower_keep_by_index(values, indices, dim, fill_value):
     return result
 
 
+@register_spyre_lowering(torch.ops.spyre.mask_by_index)
+def lower_mask_by_index(values, indices, dim, fill_value):
+    from .pass_utils import concretize_expr
+
+    x_size = values.get_size()
+    ndim = len(x_size)
+
+    # Concretize dim if symbolic
+    if isinstance(dim, sympy.Basic):
+        norm_dim = int(concretize_expr(dim)) % ndim
+    else:
+        norm_dim = dim % ndim
+
+    indices_size = indices.get_size()
+    values_loader = values.make_loader()
+    indices_loader = indices.make_loader()
+
+    ranges = list(x_size)
+    reduction_ranges = [indices_size[norm_dim]]
+
+    def inner_fn(index, rindex):
+        values_index = list(index)
+        # indices has K at norm_dim position
+        indices_index = list(index)
+        indices_index[norm_dim] = rindex[0]
+        return (values_loader(values_index), indices_loader(indices_index))
+
+    op_info = {"constants": {"maskval": fill_value}}
+    result = SpyreReduction.create(
+        reduction_type="maskbyindex",
+        input_node=[values, indices],
+        device=values.get_device(),
+        dst_dtype=values.get_dtype(),
+        src_dtype=values.get_dtype(),
+        inner_fn=inner_fn,
+        ranges=ranges,
+        reduction_ranges=reduction_ranges,
+        op_info=op_info,
+    )
+    result.realize()
+    return result
+
+
 @register_spyre_lowering(torch.ops.aten.clone.default, type_promotion_kind=None)
 def clone(x, *, memory_format=None):
     result = lowering.clone(x, memory_format=memory_format)
@@ -1762,6 +1846,13 @@ def lower_spyre_from_d2d(src, dst, src_off, dst_off):
     # silently returns the first call's data. See _reoffset above.
     src = _reoffset(src, src_off)
     dst = _reoffset(dst, dst_off)
+    if list(src.get_size()) != list(dst.get_size()):
+        # Broadcast src (narrowed in copy_from_d2d, or an unexpanded copy_ source).
+        if src_off != 0:
+            # Copy a slice out first.
+            # The broadcast split can't start mid stick group.
+            src = clone(src)
+        src = lowering.expand(src, dst.get_size())
     lowering.mutate_to(dst, src)
 
 
@@ -1933,6 +2024,43 @@ def lower_tile_dim_marker(x, dim):
     return pw
 
 
+@register_spyre_lowering(
+    torch.ops.spyre.active_count_marker,
+    type_promotion_kind=None,
+    # Registered globally for the same reason as tile_dim_marker above.
+    lowering_dict=lowering.lowerings,
+)
+def lower_active_count_marker(count, max_value):
+    # A one-element op that reads the count's first value, so the read (buffer
+    # and index over the enclosing loop variables) survives the splice like any
+    # other. splice_while_loops records it on the loop and removes the op.
+    if not isinstance(sympy.sympify(max_value), sympy.Integer):
+        # for_each_tile's own check sees a plain int under Dynamo; a loop over a
+        # declared dynamic dimension shows its symbolic trip count only here.
+        raise Unsupported(
+            "for_each_tile() active_count needs a static trip count, got "
+            f"{max_value} (the loop walks a declared dynamic dimension)"
+        )
+    count.realize()
+    loader = count.make_loader()
+    first = [sympy.Integer(0)] * len(count.get_size())
+
+    def inner_fn(index):
+        return loader(first)
+
+    pw = Pointwise.create(
+        device=count.get_device(),
+        dtype=count.get_dtype(),
+        inner_fn=inner_fn,
+        ranges=[1],
+        origin_node=V.get_current_node(),
+        traceback=count.get_traceback(),
+    )
+    pw.realize()
+    pw.data.data.active_count_max = int(max_value)
+    return pw
+
+
 @register_spyre_lowering(torch.ops.aten.full.default, type_promotion_kind=None)
 def lower_full(size, fill_value, dtype=None, layout=None, device=None, pin_memory=None):
     assert layout in (torch.strided, None), f"doesn't support layout={layout}"
@@ -1967,6 +2095,20 @@ def lower_full(size, fill_value, dtype=None, layout=None, device=None, pin_memor
         inner_fn=inner_fn,
         ranges=list(size),
     )
+
+
+@register_spyre_lowering(torch.ops.spyre.arange.default, type_promotion_kind=None)
+def lower_arange(length, dtype, device, column=False, owned=False):
+    op_overload = getattr(
+        torch.ops.spyre.arange, V.graph.current_node.target._overloadname
+    )
+    coord = ir.TensorBox.create(
+        SpyreArangeFallback(op_overload, length, dtype, device, column)
+    )
+    # The copy is made here rather than in the decomposition because an FX-level
+    # copy (``clone``, ``+ 0``) is removed by Inductor's no-op passes, which
+    # would hand the caller the shared cached buffer.
+    return clone(coord) if owned else coord
 
 
 @register_spyre_lowering(torch.ops.spyre.constant.default, type_promotion_kind=None)
@@ -2434,11 +2576,7 @@ def lower_where(condition, self, other):
     )
 
     converted_condition = condition if skip_cast else to_dtype(condition, val_dtype)
-    if (
-        not skip_cast
-        and condition.get_dtype() != val_dtype
-        and result_dtype != torch.bool
-    ):
+    if not skip_cast and condition.get_dtype() != val_dtype:
         # The cast is realized under this where, so its only origin is
         # aten.where.self. Layout propagation finds a dtype conversion, and the
         # element arrangement it creates (e.g. dl16tofp32 -> DL16_TO_FP32), by the

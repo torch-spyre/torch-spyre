@@ -197,6 +197,53 @@ Two ordering constraints fix this slot:
 - **Stickification must run first.** All buffers need `FixedTiledLayout`
   for device-memory size computation.
 
+### Span-overflow tiling in the solve
+
+Under CP-SAT with ortools, the span-overflow pass does nothing.
+`scratchpad_planning` runs the planner instead (`_plan_span_overflow`), before
+the co-optimizing allocator reads the graph. The pass and `scratchpad_planning`
+ask one switch, `allocator_plans_span_overflow`, so they agree on who runs it.
+One function in `coarse_tiling.py`, `span_overflow_tilings(graph)`, does the
+work. It runs the planner, which decides which ops tile and groups them into
+loop nests. Each op of a group then gets a menu of the tilings the solve can
+take (`_span_overflow_menu`), in two steps:
+
+1. Generate the candidates (`_span_overflow_candidates`). For now that is the
+   planner's tiling alone; generating every tiling that fits is the next step.
+2. Drop each candidate the solve cannot take. On the op: a restickify, an op
+   the solve pins, an op in a `for_each_tile` region. On the tiling: a
+   reduction-range (K) axis, an axis that lowers to no loop, a tiling the
+   solver's tiling space does not admit (the stick dim), and one that leaves no
+   legal core split per tile.
+
+A group whose every op has a non-empty menu is left to the solve. The menus, a
+dict from op name to tilings, are passed to the allocator
+(`plan_allocation(span_overflow_menus=...)`), which does not store them.
+`_enumerate_core_divisions` offers an op its menu in place of auto tiling's
+options. Each op's candidates are the divisions of each menu tiling's per-tile frame, so
+the solve picks a tiling with the split, and `apply_chosen_tilings` applies it
+after the solve. The cost objective prices a one-tiling menu with its concrete
+tile counts, and a menu of several with the symbolic counts
+`auto_coarse_tiling` uses. Every other group is tiled with the planner's
+tilings right away (`apply_planner_tilings`), so the solve plans the graph the
+pass would have built for those groups. If the solve fails,
+`scratchpad_planning` tiles the groups left to it with the planner's tilings
+before greedy placement.
+
+The tiling of a group the solve cannot take now runs after `plan_sharded_hbm`,
+work division and `report_output_layouts`, not before them. Under CP-SAT work
+division only records the ops to divide later, and the ops tiling adds join
+that record. A graph with sharded placements keeps the pass, because the shard
+plan must see every op that reads a sharded buffer, and tiling adds such ops.
+
+Until the generator offers more than the planner's tiling, the solve applies
+the same tiling the pass would have. What changes is when it is applied: the
+solve plans the untiled op with that tiling, where before it planned the
+already-tiled op, so two adjacent groups with equal trip counts can share one
+nest. The planner tiles a 2-D op on its
+stick dim, which the solver's tiling space does not admit, so a 2-D op stays
+with the pass until the candidates include other tilings.
+
 ## Optimizations on softmax
 
 The softmax example (`max → sub → exp → sum → div` over a `(512, 1024)`
@@ -318,7 +365,9 @@ scratchpad_planning(graph, allocator=ScratchpadAllocator())
 1. **Input-boundary cloning.** When `clone_at_graph_boundaries()` is set,
    `_eligible_clone_inputs` walks graph inputs and inserts a `clone` for any
    HBM input that is read more than once *and* fits on LX. The clone output
-   becomes a fresh LX-eligible buffer.
+   becomes a fresh LX-eligible buffer. An input the graph writes in place is
+   never cloned: the write lands in HBM, so the clone would go stale for every
+   later read.
 2. **Buffer analysis.** `_generate_buffers` produces one
    `LifetimeBoundBuffer` per buffer, *including* the ones that may not
    reside. Nothing is filtered out; `ScratchpadAllocator._residency_reasons`
@@ -398,7 +447,7 @@ The checks, in evaluation order (the first failure is the reason reported):
 | `unsized (no device layout)` | Without a device layout, the allocator cannot measure the LX footprint. | computable footprint | None | `TestEmptyLxEligibility`; `test_buffer_residency_adapter_rejection_strings` |
 | `empty tensor` | A zero-sized tensor needs no LX reservation. | nonempty output | None | `TestEmptyLxEligibility` |
 | `mutation target` | Offset writes cannot use one fixed LX base. A counted-loop carry is accepted only when the solver also chooses its update division. | no mutation target | Counted-loop carry: `_is_loop_carry_storage` (joint division choice) | `TestLoopCarryLxEligibility` |
-| `tiled (advancing)` | LX addresses cannot use affine.apply symbols. The write or read advances per tile; loop_info supplies the tile geometry. | fixed LX address | None | `TestLoopCarryLxEligibility`; `test_buffer_residency_adapter_rejection_strings` |
+| `tiled (advancing)` | LX addresses cannot use affine.apply symbols. The write or read advances per tile; the loop node supplies the tile geometry. | fixed LX address | None | `TestLoopCarryLxEligibility`; `test_buffer_residency_adapter_rejection_strings` |
 | `read by restickify` | A transposed or uncertified local read may cross cores. The joint solver checks each candidate division, so the committed-division barrier can reject a valid candidate (#4655). | fixed divisions agree or exact local-read proof | None | `test_buffer_residency_adapter_rejection_strings` |
 | `extern kernel user or live across extern kernel` | Extern kernels read HBM. PR #3683 added this guard; enable_lx_context_switching uses LxContextSwitchingPass to dump and restore LX around the call. | extern boundary protected | None | `test_buffer_residency_adapter_rejection_strings` |
 | `live across multi-output extern kernel` | Multi-output extern calls need HBM under either flag setting. LxContextSwitchingPass does not bracket them; the earlier extern guard handles the disabled case. | multi-output boundary protected | None | `test_buffer_residency_adapter_rejection_strings` |
@@ -420,7 +469,8 @@ detail, such as the restickify proof failure or the mismatched core division.
 The adapter tests check the returned strings; the table does not replace them.
 
 Graph inputs use `_input_residency_reason`. They also require boundary cloning,
-rewritable uses, complete reads and useful LX reuse.
+rewritable uses, complete reads and useful LX reuse, and must not be written in
+place.
 
 A narrow exception permits an untiled matmul to read a zero-offset prefix made
 of complete storage sticks. It requires one private, full-width producer and a
@@ -909,8 +959,8 @@ bugs that the hand-written cases miss.
 - [`work_division_planning.md`](work_division_planning.md) describes how
   work distribution decides per-op core splits that scratchpad planning
   then consumes.
-- [`coarse_tiling_loops.md`](coarse_tiling_loops.md) describes coarse
-  tiling, which reduces working sets so adjacent ops can fit on LX in
+- [`loop_nodes.md`](loop_nodes.md) describes the counted loops by which coarse
+  tiling reduces working sets so adjacent ops can fit on LX in
   the first place.
 - [`hbm_pool_planning.md`](hbm_pool_planning.md) describes the
   complementary device-memory pass, which packs every intermediate that

@@ -41,7 +41,11 @@ from torch._inductor.ir import (
 )
 from torch_spyre._C import SpyreTensorLayout
 
-from .constants import ELIDED_COPY_BACK_ATTR, RESTICKIFY_SUPPORTED_DEVICE_DTYPES
+from .constants import (
+    ELIDED_COPY_BACK_ATTR,
+    INDIRECT_RELAYOUT_ATTR,
+    RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
+)
 from .errors import Unsupported
 from .insert_restickify import (
     _fixed_tiled,
@@ -60,40 +64,11 @@ from .pass_utils import (
     indirect_info_from_op,
     iteration_space_from_op,
     iteration_space_with_splits,
-    padded_entry_output_stl,
     per_trip_index,
 )
 from .views import AlignmentInputs, UnalignedStickSplit, align_tensors_pure
-from . import config
 
 logger = get_inductor_logger("enforce_indirect_access_layout")
-
-
-def _pad_output_for_stick_aligned_split(op: ComputedBuffer) -> bool:
-    """Grow a gather output's index-entry dim to the index stick multiple.
-
-    Multi-core work division splits the index-entry dim in whole index sticks.
-    When the entry count is a partial last stick (e.g. 40 over a 32-int32 index
-    stick), the per-core base is stick-aligned for the index tensor but
-    element-aligned for the shorter output, so the two disagree and the split
-    miscompiles. ``padded_entry_output_stl`` returns the output layout grown so
-    that dim spans whole sticks (or None when there is nothing to pad); applying
-    it aligns the output base and gives the later cores an in-bounds place to
-    write. The logical size is unchanged: the D2H copy extracts the logical view
-    from the (larger) physical allocation.
-
-    No-op on a single core, on an already stick-aligned count, or on an in-place
-    (mutation) destination this pass cannot safely resize.
-    """
-    if config.sencores <= 1:
-        return False
-    if isinstance(op.get_layout(), MutationLayoutSHOULDREMOVE):
-        return False
-    padded_stl = padded_entry_output_stl(op)
-    if padded_stl is None:
-        return False
-    op.layout = _fixed_tiled(_real_layout(op), padded_stl)
-    return True
 
 
 def _scatter_access_subs_and_sizes(
@@ -186,6 +161,7 @@ def _insert_relayout_copy(
     operations = graph.operations
     arg_name = value_buf.get_name()
     consumer_name = consumer_op.get_name()
+    before = {o.get_name() for o in operations}
     insert_restickify_on_node_inputs(
         consumer_op,
         [
@@ -198,6 +174,12 @@ def _insert_relayout_copy(
         ],
         operations,
     )
+    # Nothing about a restickify copy says it feeds an indirect access, so mark
+    # what this call inserted. The consumer keeps its name, so only the copy is
+    # new here.
+    for o in operations:
+        if isinstance(o, ComputedBuffer) and o.get_name() not in before:
+            setattr(o, INDIRECT_RELAYOUT_ATTR, True)
     logger.info(
         "enforce_indirect_access_layout: inserted relayout copy of %s before %s",
         arg_name,
@@ -358,7 +340,9 @@ def _materialize_unaligned_scatter_source(
             )
             continue
         dense_stl = _dense_scatter_source_stl(source_layout)
-        if dense_stl == source_layout.device_layout:
+        # Density is a question of geometry. dense_stl is rebuilt from host
+        # sizes, so its valid_elements need not match the source's.
+        if dense_stl.equals_ignoring_valid_elements(source_layout.device_layout):
             logger.debug(
                 "enforce_indirect_access_layout: scatter source candidate %s "
                 "is already dense",
@@ -462,7 +446,6 @@ def enforce_indirect_access_layout(graph: GraphLowering) -> None:
     """Post-insert_restickify fixups for indirect-access ops.
 
     Handles IA-specific fixups that require committed FixedTiledLayout:
-      - pad gather output's index-entry dim for stick-aligned multi-core split
       - materialize unaligned scatter source when it cuts through an index stick
 
     Gather value tensor dim reordering is handled by reorder_nonstick_dims
@@ -480,12 +463,11 @@ def enforce_indirect_access_layout(graph: GraphLowering) -> None:
             continue
         dep_names = requirement[0]
 
-        _pad_output_for_stick_aligned_split(original_op)
-
         op = original_op
         if is_scatter:
             op = _materialize_unaligned_scatter_source(graph, op, dep_names)
             if op is not original_op:
+                # Check only: the materialized source must still carry the
+                # indirect-access requirement.
                 requirement = _get_indirect_access_dim_order_requirements(op)
                 assert requirement is not None
-                dep_names = requirement[0]

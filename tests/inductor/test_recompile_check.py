@@ -23,6 +23,7 @@ need a Spyre device and the ``dynamic=`` reservation of #5179.
 
 import inspect
 import os
+import types
 import unittest
 import warnings
 from unittest import mock
@@ -103,6 +104,58 @@ class TestRecompileCheckCPU(_Base):
         self.assertIn("Declared range broken: input 'x' dim 0 is 192", reports[0])
         self.assertIn("expected 128, actual 192", reports[0])
 
+    def test_recompile_from_another_dimension_is_silent(self):
+        # Only dim 0 is declared. Dim 1 changes while dim 0 stays at a promised
+        # size, so the declared dimension did not cause the recompile.
+        with _declared_on_cpu(), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            block = self._block()
+            block(torch.randn(128, COLS))
+            block(torch.randn(128, 2 * COLS))
+        (row,) = [r for n, r in compile_ledger().items() if "block" in n]
+        self.assertEqual(row["compiles"], 2)
+        self.assertEqual(_reports(caught), [])
+
+    def test_declared_dimension_change_is_reported_with_another_input_present(self):
+        # The opposite case: x's declared dim moves and y is unchanged.
+        @torch.compile(backend="eager")
+        def block(x, y):
+            return x.relu() + y.sum()
+
+        with _declared_on_cpu(), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            block(torch.randn(128, COLS), torch.randn(4))
+            block(torch.randn(192, COLS), torch.randn(4))
+        reports = _reports(caught)
+        self.assertEqual(len(reports), 1)
+        self.assertIn("Declared range broken: input 'x' dim 0 is 192", reports[0])
+
+    def test_recompile_from_another_input_is_silent(self):
+        # x is declared and at a promised size, but only y's size changed: the
+        # failed guard is on y, so the declared range is not what broke.
+        @torch.compile(backend="eager")
+        def block(x, y):
+            return x.relu() + y.sum()
+
+        with _declared_on_cpu(), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            block(torch.randn(128, COLS), torch.randn(4))
+            block(torch.randn(128, COLS), torch.randn(8))
+        self.assertEqual(_reports(caught), [])
+
+    def test_recompile_from_another_input_still_warns_in_all_mode(self):
+        @torch.compile(backend="eager")
+        def block(x, y):
+            return x.relu() + y.sum()
+
+        with _mode("all"), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            block(torch.randn(128, COLS), torch.randn(4))
+            block(torch.randn(128, COLS), torch.randn(8))
+        reports = _reports(caught)
+        self.assertEqual(len(reports), 1)
+        self.assertNotIn("Declared range broken", reports[0])
+
     def test_declared_recompile_outside_promised_sizes_is_silent(self):
         # 100 is not one of the declared sizes; the declaration refuses it
         # elsewhere, and it is not a broken promise.
@@ -173,6 +226,44 @@ class TestRecompileCheckCPU(_Base):
         ):
             self.assertEqual(recompile_check._mode(), "warn")
         self.assertIn("not-a-mode", log.output[0])
+
+    def test_failed_on_reads_the_guard_wording(self):
+        failed_on = recompile_check._failed_on
+        size = "tensor '{}' size mismatch at index {}. expected 512, actual 1"
+        # The name and dimension must both match.
+        self.assertTrue(failed_on("x", 0, ["3/0: " + size.format("x", 0)]))
+        self.assertFalse(failed_on("x", 0, ["3/0: " + size.format("x", 1)]))
+        self.assertFalse(failed_on("x", 0, ["3/0: " + size.format("xs", 0)]))
+        self.assertFalse(failed_on("x", 0, ["3/0: " + size.format("y", 0)]))
+        # Dynamo's spellings of an argument, a keyword argument, a list element.
+        for name in ("kwargs['x']", "L['x']", "x[1]"):
+            self.assertTrue(failed_on("x", 0, [size.format(name, 0)]), name)
+        # An expression guard counts only if it names the argument; the source
+        # line Dynamo appends is ignored.
+        guard = "8/0: kwargs['num_seqs'] == 32          # q = x.index_select(0, r)"
+        self.assertFalse(failed_on("x", 0, [guard]))
+        self.assertTrue(failed_on("num_seqs", 0, [guard]))
+        # A string literal is not a reference to the argument.
+        self.assertFalse(failed_on("x", 0, ["kwargs['mode'] == 'x'"]))
+        self.assertFalse(failed_on("x", 0, ['mode == "x"']))
+        self.assertTrue(failed_on("mode", 0, ["kwargs['mode'] == 'x'"]))
+
+    def test_broken_promise_ignores_a_guard_on_another_input(self):
+        # The guard text from the vLLM start-up warning: the declared
+        # chunk_page_ids is at a promised size, but num_seqs is what changed.
+        frame = types.SimpleNamespace(
+            f_locals={"chunk_page_ids": torch.zeros(128, COLS), "num_seqs": 32}
+        )
+        guard = (
+            "8/0: kwargs['num_seqs'] == 32          "
+            "# q = query.index_select(0, rep_row_ids)  # batched_decode.py:137"
+        )
+        with _declared_on_cpu():
+            self.assertIsNone(recompile_check._broken_promise(frame, [guard]))
+            self.assertIn(
+                "chunk_page_ids",
+                recompile_check._broken_promise(frame, []),
+            )
 
     def test_cpu_tensor_never_reaches_the_runtime(self):
         # Only a Spyre tensor can be declared, so a CPU tensor is answered
@@ -374,17 +465,19 @@ class TestRecompileCheckOnDevice(_Base):
         self.assertEqual(_reports(caught), [])
 
     def test_lost_declaration_recompile_is_reported_in_all_mode(self):
-        # A view drops the declaration, so the next block sees an ordinary
-        # tensor. Under dynamic=None, the supported setting, its second size
-        # is an automatic-dynamic recompile. Only all mode reports it, since
-        # the input no longer carries a declaration. Spyre may then refuse
-        # that compile (an unbounded size outside a loop); the report is made
-        # before the compile either way.
+        # A view that changes the geometry drops the declaration (one with the
+        # same geometry keeps it), so the next block sees an ordinary tensor.
+        # view(1, -1, 64) does that and keeps each row one stick wide. Under
+        # dynamic=None, the supported setting, its second size is an
+        # automatic-dynamic recompile. Only all mode reports it, since the input
+        # no longer carries a declaration. Spyre may then refuse that compile
+        # (an unbounded size outside a loop); the report is made before the
+        # compile either way.
         @torch.compile(dynamic=None)
         def block(h):
             return h * 2.0
 
-        first, second = (x.view(-1, 64) for x in _declared(128, 192))
+        first, second = (x.view(1, -1, 64) for x in _declared(128, 192))
         with _mode("all"), warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             block(first)

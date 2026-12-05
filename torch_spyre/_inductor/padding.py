@@ -12,8 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""IR-level pass to pad y's K (row) dimension to a stick boundary for
-BATCH_MATMUL_OP operations.  Runs in CustomPreSchedulingPasses before
+"""Buffer padding: the passes that pad buffers, and the rule for iterating
+into padding.
+
+The module holds three things:
+
+- ``insert_bmm_padding`` pads a matmul's y on K at the host level, before
+  stickification. Described below.
+- ``insert_restickify_padding`` pads a restickify's buffers on the device only,
+  so codegen's widened read and write stay within them.
+- ``pad_iteration_space`` decides how far an op iterates on a dim whose device
+  extent exceeds its host extent (#741). It is a query, not a pass, and changes
+  no IR. Work division (through ``work_division.adjust_it_space_for_padding``)
+  and codegen (``SpyreKernel.create_op_spec``) both call it, so the split work
+  division commits and the iteration codegen emits cover the same extent.
+
+Matmul K padding
+----------------
+
+``insert_bmm_padding`` pads y's K (row) dimension to a stick boundary for
+BATCH_MATMUL_OP operations.  It runs in CustomPreSchedulingPasses before
 stickification, while every buffer still carries a plain host FixedLayout.
 
 Padding before stickification means the padded buffer is laid out and, if
@@ -50,11 +68,11 @@ present in the output but absent from x (N).  This handles M==K==N and
 M=1 (decode phase) correctly.
 """
 
-import dataclasses
+from collections.abc import Iterable, Mapping, Sequence
 
 import sympy
 import torch
-from sympy import Expr
+from sympy import Expr, Symbol
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
 from torch._inductor.utils import ceildiv
@@ -75,7 +93,9 @@ from .constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP
 from .errors import Unsupported
 from .ir import FixedTiledLayout
 from .logging_utils import get_inductor_logger
-from .loop_facts import read_advances_anywhere
+from .loop_facts import enclosing_loops, is_looped, read_advances_anywhere
+from .loop_node import move_before, record_member
+from .op_spec import IndirectAccess
 from .pass_utils import (
     concretize_expr,
     concretize_index,
@@ -93,6 +113,7 @@ from .pass_utils import (
     prepend_dim_valid_elements,
     redirect_computed_buffer_reads,
     replace_computed_buffer_body,
+    try_device_coordinates,
 )
 from .views import compute_coordinates, matching_dim
 from torch_spyre._C import (
@@ -117,6 +138,147 @@ def round_up_to_stick(cur_size: int, dtype: torch.dtype) -> int:
     return cur_size + compute_padding(cur_size, dtype)
 
 
+def _padded_extent(
+    sym: Symbol,
+    extent_expr: Expr | int,
+    accesses: Iterable[tuple[Sequence[Expr], Sequence[int]]],
+) -> Expr:
+    """Return the padded extent ``sym`` can iterate to, or ``extent_expr`` to keep
+    the current one.
+
+    ``sym`` grows to ``p`` only if ``extent_expr`` is concrete, ``sym`` is not in
+    any dep's in-stick coordinate, and every occurrence of ``sym`` in every dep's
+    device coordinates is a whole coordinate (an identity access) whose
+    ``device_size`` is the same ``p`` greater than ``extent_expr``. Iterations
+    past ``extent_expr`` then land in each tensor's own padding. A dep that does
+    not read ``sym`` at all (a broadcast) does not constrain it.
+    """
+    if isinstance(extent_expr, int):
+        extent = extent_expr
+        extent_expr = sympy.Integer(extent_expr)
+    else:
+        if not extent_expr.is_Integer:
+            # Not a concrete dim
+            return extent_expr
+        extent = int(extent_expr)
+
+    grown_extent = None
+    for device_coords, device_sizes in accesses:
+        if device_coords[-1].has(sym):
+            return extent_expr
+
+        for coord, new_extent in zip(
+            device_coords[:-1],
+            device_sizes[:-1],
+            strict=True,
+        ):
+            if coord == sym:
+                if grown_extent is None:
+                    if new_extent <= extent:
+                        # This is not growing the iteration space.
+                        return extent_expr
+
+                    grown_extent = new_extent
+                elif grown_extent != new_extent:
+                    # The symbol occurs with different device sizes in
+                    # different deps (or, unlikely, with different device sizes
+                    # in different dimensions of the same dep).
+                    return extent_expr
+
+            elif coord.has(sym):
+                return extent_expr
+
+    return extent_expr if grown_extent is None else sympy.Integer(grown_extent)
+
+
+def _pad_iteration_space(
+    it_space: dict[Symbol, Expr],
+    output_coords: Sequence[Expr],
+    output_valid_elements: Mapping[tuple[int, ...], int],
+    accesses: Sequence[tuple[Sequence[Expr], Sequence[int]]],
+) -> dict[Symbol, Expr]:
+    # Indirect access: the index tensor's padding holds garbage indices, so
+    # iterating into it would read or write outside the indexed tensor.
+    if any(
+        coord.has(IndirectAccess) or not coord.free_symbols <= it_space.keys()
+        for coords, _ in accesses
+        for coord in coords
+    ):
+        return dict(it_space)
+    # If valid_elements is an empty mapping, we can't tell padding from live
+    # data, so we don't grow. (This would happen, anyway, because of the per-dim
+    # check, but this states the rule outright.)
+    if not output_valid_elements:
+        return dict(it_space)
+
+    candidates = {
+        sym
+        for coord in output_coords[:-1]
+        for sym in coord.free_symbols
+        if sym in it_space
+    }
+
+    adjusted_it_space = dict(it_space)
+    for sym in candidates:
+        grown = _padded_extent(sym, it_space[sym], accesses)
+        # Grow only if the output is valid exactly up to the op's extent:
+        # anything valid beyond it is live data, not padding.
+        if grown != it_space[sym] and all(
+            output_valid_elements.get((d,)) == it_space[sym]
+            for d, coord in enumerate(output_coords[:-1])
+            if coord == sym
+        ):
+            adjusted_it_space[sym] = grown
+
+    return adjusted_it_space
+
+
+def pad_iteration_space(
+    op: Operation,
+    it_space: dict[Symbol, Expr],
+    output_coords: Sequence[Expr],
+    output_valid_elements: Mapping[tuple[int, ...], int],
+    accesses: Sequence[tuple[Sequence[Expr], Sequence[int]]],
+) -> dict[Symbol, Expr]:
+    """Return a copy of ``it_space`` with each padded output dim grown to its
+    padded device extent.
+
+    Only vars in the output's non-stick coordinates are candidates; every
+    other var, including reduction vars, keeps its extent. See
+    :func:`_padded_extent` for when a candidate grows. A candidate also needs
+    the output to be valid up to exactly the op's extent on that dim. Rows valid
+    beyond it are live data, not padding. Unknown (`{}`) ``valid_elements`` pads
+    nothing.
+
+    Work division calls this through
+    :func:`~torch_spyre._inductor.work_division.adjust_it_space_for_padding`;
+    codegen calls it directly with its kernel args, so both see the same
+    extents.
+
+    Args:
+        op: The operation whose iteration space we're padding.
+        it_space: Extent of each iteration var, in elements.
+        output_coords: The output's device coordinates, one per device dim; the
+            last is the in-stick coordinate.
+        output_valid_elements: The output's valid elements: each group of device
+            dims mapped to its real element count.
+        accesses: ``(device_coords, device_size)`` for every tensor the op
+            reads or writes, the output included. The two line up dim for dim.
+
+    Returns:
+        A new dict with the same keys, in the same order.
+    """
+    # The enclosing_loops guard is unreachable today: _resize_device_layout
+    # refuses to tile a padded buffer, and it shrinks device_size to the
+    # per-tile extent, so a tiled op never sees device_size > extent.
+    if enclosing_loops(op):
+        return dict(it_space)
+
+    return _pad_iteration_space(
+        it_space, output_coords, output_valid_elements, accesses
+    )
+
+
 def _move_ops_before(
     operations: list[Operation], new_ops: list[Operation], anchor: Operation
 ) -> None:
@@ -127,10 +289,7 @@ def _move_ops_before(
     topological order is preserved.
     """
     for o in new_ops:
-        operations.remove(o)
-    idx = operations.index(anchor)
-    for i, o in enumerate(new_ops):
-        operations.insert(idx + i, o)
+        move_before(operations, anchor, o)
 
 
 def restride_loop_step(
@@ -567,9 +726,10 @@ def insert_bmm_padding(graph: GraphLowering) -> None:
         _move_ops_before(operations, y_new_ops, op)
 
         # When coarse-tiling runs pre-stickification, the consuming matmul
-        # already carries loop_info.  The padding ops must inherit it so they
-        # remain contiguous in the loop group for build_loop_scheduler_nodes.
-        if hasattr(op, "loop_info"):
+        # already sits in a loop.  The padding ops must join it so they remain
+        # contiguous in the loop group.
+        if is_looped(op):
+            levels = enclosing_loops(op)
             for new_op in y_new_ops:
                 if isinstance(new_op, ComputedBuffer):
                     # The padding op re-runs identical work every trip and reads y
@@ -578,7 +738,13 @@ def insert_bmm_padding(graph: GraphLowering) -> None:
                     # loop-invariant copy inherits the matmul's loop_tiled_dims, which
                     # are indexed against the matmul's dims, not the copy's; clear them
                     # (or place the copy before the node) when padding is node-aware.
-                    new_op.loop_info = dataclasses.replace(op.loop_info)  # type: ignore[attr-defined]
+                    record_member(
+                        new_op,
+                        [
+                            (level.tiled_dims, level.tiled_reduction_dims)
+                            for level in levels
+                        ],
+                    )
 
         # --- Rebuild matmul inner_fn to load y from the padded buffer ---
         # x is left entirely untouched: the original inner_fn's x loader is
@@ -695,11 +861,21 @@ def _raise_if_sliced_restickify(op: Operation, graph: GraphLowering) -> None:
     ``_restickify_restore_elided_dim`` that the padding pass added the gap dim,
     which it never did.
 
-    Only a restickify with exactly one elided operand counts: that is the case the
-    codegen assert covers (one operand's within-stick coordinate has no loop
-    symbol).  When both operands carry one, the restore is a no-op and the slice
-    write compiles correctly (``torch.cat([a, b], -1).sum(-1)`` on
-    ``(32, 8, 16, 1)``, or the copy-back into a mutated graph input).
+    Two shapes of restickify reach the raise.  One operand elided (exactly one
+    within-stick coordinate is symbol-free) is the case the codegen assert covers,
+    and it raises wherever it appears, as on main.  The two coordinates on
+    different dims is what a dense stick relocation produces, and it raises only
+    when the write really is into a sub-range of the target: a cat operand covers
+    ``[1, 80, 6400]`` of a ``[1, 80, 8400]`` buffer, where the old-stick dim
+    cannot be padded in place.
+
+    A write that covers the whole target is not a slice and compiles, even with
+    the two coordinates on different dims -- a copy-back into a mutated graph
+    input whose target layout is transposed covers ``[64, 64]`` of ``[64, 64]``.
+    Raising unconditionally instead broke exactly that
+    (``test_infeasible_target_layout_preserves_copy_back``), while narrowing it to
+    the elided case let a relocated write into a cat slice through, where codegen
+    emitted wrong addresses rather than raising.
 
     TODO(#6163): restickify into a fresh buffer sized to a stick multiple, then
     copy it into the slice (see the TODO in ``_pad_restickify_output``); then
@@ -715,16 +891,80 @@ def _raise_if_sliced_restickify(op: Operation, graph: GraphLowering) -> None:
     if in_dep is None or not isinstance(real, FixedTiledLayout):
         return
     write_dep = _write_dep(op)
-    in_coords = device_coordinates(in_layout.device_layout, in_dep)
-    out_coords = device_coordinates(real.device_layout, write_dep)
+    # This runs on every pointwise op with a mutation-layout output, which the
+    # padding pass never computed coordinates for before.  Probe rather than
+    # compute, so an unrepresentable coordinate leaves the op to fail with its
+    # own error instead of the generic one from here.  The trade-off: a sliced
+    # restickify whose coordinates cannot be represented on either side now
+    # skips this guard, and codegen reports it instead.  Layout selection
+    # rejects such a read before codegen, so nothing reaches here that way
+    # today; if that changes, the error moves rather than the behaviour.
+    in_coords = try_device_coordinates(in_layout.device_layout, in_dep, None)
+    out_coords = try_device_coordinates(real.device_layout, write_dep, None)
     if not (in_coords and out_coords and is_restickify_coords(in_coords, out_coords)):
         return
-    if bool(in_coords[-1].free_symbols) != bool(out_coords[-1].free_symbols):
-        raise Unsupported(
-            f"insert_restickify_padding: restickify written into a slice of "
-            f"another buffer on {op.get_name()} (for example torch.cat of "
-            f"tensors that need a restickify) cannot be padded in place"
+    elided = bool(in_coords[-1].free_symbols) != bool(out_coords[-1].free_symbols)
+    if not elided and _covers_whole_target(layout, real):
+        return
+    raise Unsupported(
+        f"insert_restickify_padding: restickify written into a slice of "
+        f"another buffer on {op.get_name()} (for example torch.cat of "
+        f"tensors that need a restickify) cannot be padded in place"
+    )
+
+
+def _covers_whole_target(
+    layout: MutationLayoutSHOULDREMOVE, real: FixedTiledLayout
+) -> bool:
+    """Whether the mutating write spans all of the buffer it writes into.
+
+    A cat operand writes a sub-range of the cat buffer and is a slice; a
+    copy-back into a mutated graph input writes the whole target and is not.
+
+    Element count, not the size list: a copy-back through a reshaped view of the
+    same storage (a ``(4096,)`` input mutated as ``x.view(64, 64)``) covers the
+    whole buffer with a different shape, and comparing size lists would call it a
+    slice and raise where main does not.
+
+    The offset comes from the view being mutated, not from ``layout``, whose own
+    offset ``MutationLayoutSHOULDREMOVE`` never sets: a same-sized write partway
+    into the target is still a slice. Anything that does not concretize is treated
+    as a slice, which keeps the raise rather than letting an unpadded write
+    through.
+    """
+
+    def numel(sizes) -> int:
+        n = 1
+        for s in sizes:
+            n *= int(concretize_expr(s))
+        return n
+
+    try:
+        if numel(layout.size) != numel(real.size):
+            return False
+        return int(concretize_expr(_mutated_view_offset(layout))) == int(
+            concretize_expr(real.offset)
         )
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def _mutated_view_offset(layout: MutationLayoutSHOULDREMOVE) -> Expr:
+    """The storage offset of the view ``layout`` mutates.
+
+    ``layout.target`` is the mutated node: a ``StorageBox`` for a whole buffer, a
+    ``ReinterpretView`` for a slice of one, and the view's own layout carries the
+    offset that tells them apart.
+    """
+    target = getattr(layout, "target", None)
+    target_layout = (
+        target.get_layout()
+        if target is not None and hasattr(target, "get_layout")
+        else None
+    )
+    if target_layout is not None and hasattr(target_layout, "offset"):
+        return target_layout.offset
+    return getattr(layout, "offset", sympy.Integer(0))
 
 
 def is_restickify_op(op: Operation, graph: GraphLowering) -> bool:
@@ -1161,12 +1401,25 @@ def _clone_input_for_padding(
         insert_before=next(iter(op.origins)),
     )
     _move_ops_before(graph.operations, new_ops, op)
+    # The clone of a sliced input starts at 0, not at the offset: shift op's reads.
+    clone_read = next(
+        r for r in op_read_writes(clone_buf).reads if getattr(r, "name", None)
+    )
+    # The clone keeps the input's strides, so only the offset differs. Its
+    # strides are concrete, so concretize the input's size symbols too.
+    shift = concretize_index(
+        sympy.expand(clone_read.index - _write_dep(clone_buf).index),
+        set(clone_read.ranges),
+    )
+    assert shift.is_number, f"{pass_name}: non-constant clone read shift {shift}"
+    index_shift = {in_dep.name: shift} if shift != 0 else None
     redirect_computed_buffer_reads(
         op,
         {in_dep.name: clone_buf.get_name()},
         graph.operations,
         pass_name=pass_name,
         reason="redirect consumer to padded input",
+        index_shift=index_shift,
     )
     logger.debug(
         "%s: inserted clone %s for input of %s",
