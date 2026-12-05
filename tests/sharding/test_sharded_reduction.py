@@ -792,3 +792,20 @@ def test_layout_addresses_same_bytes():
             {(0,): 32, (1, 3): 48, (2,): 1},
         ),
     )
+
+
+@requires_emulation
+@expects_raise
+def test_fused_flatten_sum_on_sharded_fails_closed():
+    """A reshape fused into a cross-shard reduction fails closed — the
+    #6938-class hazard, pinned on the sharded path. On the unified path a
+    fused flatten+sum can split more than one reduced dim across cores
+    (#6938); here _reduced_input_dims rejects the non-plain read before any
+    split is chosen, and verify_non_unified_split backstops the committed
+    division even if one were (adversarial-review gap on #6984)."""
+    n = num_shards()
+    src = _small_ints((3, 4 * n, 64))
+    x = _sharded(src, 1, n)
+
+    with pytest.raises(RuntimeError, match="plain read of a contiguous"):
+        torch.compile(lambda t: t.reshape(-1).sum(0), dynamic=False)(x)
