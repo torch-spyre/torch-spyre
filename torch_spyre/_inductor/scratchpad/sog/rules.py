@@ -259,7 +259,7 @@ def _keep_by_index_k_split(node: ComputeNode, frame: DivisionFrame) -> Constrain
     return ConstraintResult(allowed_splits=allowed_splits)
 
 
-def keep_by_index_search_axis(frame: DivisionFrame) -> sympy.Symbol | None:
+def _keep_by_index_search_axis(frame: DivisionFrame) -> sympy.Symbol | None:
     """The iteration symbol of the keep/mask_by_index full-search output axis.
 
     The search axis is the simplest output device coordinate absent from the
@@ -289,12 +289,69 @@ def _keep_by_index_search_unsplit(
     node: ComputeNode, frame: DivisionFrame
 ) -> ConstraintResult:
     """The keep_by_index full-search output axis stays whole on each core."""
-    search_axis = keep_by_index_search_axis(frame)
+    search_axis = _keep_by_index_search_axis(frame)
     return (
         ConstraintResult(allowed_splits={search_axis: frozenset({1})})
         if search_axis is not None
         else ConstraintResult()
     )
+
+
+def _keep_by_index_adjacent_unsplit(
+    node: ComputeNode, frame: DivisionFrame
+) -> ConstraintResult:
+    """Block the output dim that encloses a multi-stick keep_by_index search axis.
+
+    keep_by_index masks each output search position by comparing its search
+    coordinate against the K selected indices, and the datapath sweeps the whole
+    search axis on each core as one unit. When the search axis is wider than one
+    stick, splitting the output dim laid out immediately outside it -- the dim
+    whose sweep the search axis is nested inside -- across cores corrupts that
+    sweep: each core then compares only the first stick's worth of search
+    positions, so kept values beyond the first stick come back as the fill value
+    -- silently wrong (~1.5-2.4% of a 6x17x4x128 dim-3 keep_by_index) and a
+    backend-compiler abort at some core counts. This is independent of
+    co-optimization: the plain work-division pass hits it too whenever it happens
+    to split that dim. The leading and other batch dims split correctly, so only
+    the enclosing dim is blocked, and only when the search axis spans more than
+    one stick (a single-stick search has no second stick to drop). Both split
+    enumerators consume this.
+
+    The enclosing dim is identified by stride rather than device-coordinate
+    adjacency: it is the output-index symbol whose coefficient equals the search
+    axis's coefficient times its extent (the dim one memory level out from
+    search). This is stable across the stickified layout, where a multi-stick
+    search axis itself decomposes into two device coordinates.
+    """
+    search_axis = _keep_by_index_search_axis(frame)
+    if search_axis is None:
+        return ConstraintResult()
+
+    # A search axis no wider than one stick has no second stick to drop, so the
+    # datapath sweep is split-safe -- leave those parallel. stick_vars maps each
+    # stick dim to its elements-per-stick, so the entry must be looked up by the
+    # search axis: an op can have several stick vars (one per operand stick dim,
+    # two for a QFP8WT 2D stick) inserted in tensor-dep order, and reading an
+    # arbitrary one compares this axis's extent against an unrelated operand's
+    # stick width -- which fails *open* into the wrong-code path above whenever
+    # that operand's stick is wider. When the search axis is not a stick dim at
+    # all, "spans more than one stick" does not apply and we block conservatively.
+    search_extent = concretize_expr(frame.it_space[search_axis])
+    elems_per_stick = frame.stick_vars.get(search_axis)
+    if elems_per_stick is not None and search_extent <= elems_per_stick:
+        return ConstraintResult()
+
+    write_index = frame.output_td.dep.index
+    search_coeff = write_index.coeff(search_axis)
+    if search_coeff == 0:
+        return ConstraintResult()
+    enclosing_coeff = search_coeff * search_extent
+    blocked = {
+        v
+        for v in frame.it_space
+        if v != search_axis and write_index.coeff(v) == enclosing_coeff
+    }
+    return ConstraintResult(blocked=blocked)
 
 
 # In evaluation order; an error names the first rule that finds a conflict.
@@ -305,6 +362,7 @@ SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.TOPK_SPLITS: _topk_splits,
     Restriction.KEEP_BY_INDEX_K_SPLIT: _keep_by_index_k_split,
     Restriction.KEEP_BY_INDEX_SEARCH_UNSPLIT: _keep_by_index_search_unsplit,
+    Restriction.KEEP_BY_INDEX_ADJACENT_UNSPLIT: _keep_by_index_adjacent_unsplit,
 }
 
 

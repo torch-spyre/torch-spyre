@@ -30,6 +30,8 @@ class Restriction(Flag):
     KEEP_BY_INDEX_K_SPLIT = auto()  # an index-only K axis takes the smallest split that
     # leaves a core few enough results
     KEEP_BY_INDEX_SEARCH_UNSPLIT = auto()  # the full-search output axis stays whole
+    KEEP_BY_INDEX_ADJACENT_UNSPLIT = auto()  # the output dim enclosing a multi-stick
+    # search axis stays whole
     TOPK_SPLITS = auto()  # the reduction axes stay unsplit; the K axis splits only
     # in the factors that leave a core few enough results
 
