@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from torch._inductor.ir import Buffer
 
     from torch_spyre._inductor.scratchpad.sog.hardware import OpFactory
+    from torch_spyre._inductor.work_division import TensorDep
 
 
 _Port = TypeVar("_Port", InPort, OutPort)
@@ -302,6 +303,10 @@ class ComputeNode(OpNode):
     work_split: WorkSplit | None = None
     # The factors each axis may take, ``None`` for an op with no work division.
     split_domain: dict[Axis, tuple[int, ...]] | None = None
+    # The tensor deps the work-division rules judge the node by, ``None`` for an op
+    # the work-division pass never divides.
+    input_deps: "tuple[TensorDep, ...] | None" = None
+    output_dep: "TensorDep | None" = None
     tiling: TileSpec | None = None
     deferred_write: OpNode | None = None
 

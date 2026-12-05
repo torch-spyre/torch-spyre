@@ -26,6 +26,7 @@ from torch_spyre._inductor.constants import (
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.scratchpad.sog.flags import Optimization, PortFact, Rule
 from torch_spyre._inductor.scratchpad.sog.nodes import (
+    ComputeNode,
     GatherNode,
     InputNode,
     MatmulNode,
@@ -128,4 +129,14 @@ class OpFactory:
         for cls in self.classes:
             if cls.matches(op):
                 return cls.from_ir(op, self)
+        raise UnsupportedOp(op)
+
+    def make_compute(self, op: Operation | Buffer) -> ComputeNode:
+        """The card's compute node for an IR op that has axes, even one the graph
+        keeps out of the solve (an in-place update). For callers with no graph."""
+        for cls in self.classes:
+            if issubclass(cls, ComputeNode) and cls.matches(op):
+                node = cls.from_ir(op, self)
+                assert isinstance(node, ComputeNode)
+                return node
         raise UnsupportedOp(op)

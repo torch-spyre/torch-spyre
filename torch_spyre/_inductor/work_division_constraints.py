@@ -27,6 +27,7 @@ every rule.
 """
 
 import dataclasses
+import itertools
 import math
 import typing
 
@@ -73,6 +74,14 @@ from .pass_utils import (
 )
 from .logging_utils import get_inductor_logger
 from .propagate_hints import get_op_hints
+from .scratchpad.sog.nodes import ComputeNode
+from .scratchpad.sog.rules import (
+    ConstraintResult,
+    DivisionFrame,
+    merge_constraint_results,
+    node_constraint_results,
+    node_for_op,
+)
 from .views import align_tensors_pure
 from .wsr.coarse_tile import _raw_to_squeezed_pos
 from . import config
@@ -94,18 +103,14 @@ logger = get_inductor_logger("work_division_constraints")
 _MIN_SOURCE_AWARE_DIRECT_READ_TRIPS = 3
 
 
-@dataclasses.dataclass
-class WorkDivConstraintContext:
-    """Everything a constraint needs to decide which dims it restricts."""
+@dataclasses.dataclass(kw_only=True)
+class WorkDivConstraintContext(DivisionFrame):
+    """Everything a rule that has not moved to a node class needs to decide which
+    dims it restricts."""
 
     op: ComputedBuffer
-    it_space: dict[Symbol, Expr]
-    it_space_adjusted: dict[Symbol, Expr]
-    output_td: "TensorDep"
-    input_tds: "list[TensorDep]"
-    stick_vars: dict[Symbol, int]
-    reduction_vars: list[Symbol]
-    committed_splits: dict[Symbol, int]
+    # The node that carries the op's rules; made from ``op`` when ``None``.
+    node: ComputeNode | None = None
 
     @classmethod
     def from_op_iteration_space(
@@ -113,11 +118,13 @@ class WorkDivConstraintContext:
         op: ComputedBuffer,
         oi_space: "OpIterationSpace",
         committed_splits: dict[Symbol, int],
+        node: ComputeNode | None = None,
     ) -> "WorkDivConstraintContext":
         """The context for ``op`` over ``oi_space``, whose extents (padded,
         or a tiled frame's) the constraints then judge."""
         return cls(
             op=op,
+            node=node,
             it_space=oi_space.it_space,
             it_space_adjusted=oi_space.it_space_adjusted,
             output_td=oi_space.output_td,
@@ -128,33 +135,16 @@ class WorkDivConstraintContext:
         )
 
 
-@dataclasses.dataclass
-class ConstraintResult:
-    """A constraint's verdict on the iteration space in a WorkDivConstraintContext.
-
-    ``blocked`` dims must remain unsplit (composes by union across
-    constraints). ``allowed_splits`` maps each dim to its hard legal factors
-    (composes by intersection).
-    """
-
-    blocked: set[Symbol] = dataclasses.field(default_factory=set)
-    allowed_splits: dict[Symbol, frozenset[int]] = dataclasses.field(
-        default_factory=dict
-    )
-
-
 def collect_work_division_constraints(
     ctx: WorkDivConstraintContext,
 ) -> ConstraintResult:
-    """Run every constraint below against ``ctx`` and merge the results.
+    """Run the node's rules and every constraint below against ``ctx`` and merge
+    the results.
 
     Raises Unsupported if a blocked dimension or hard domain conflicts with a
     prior span-limit commitment, or intersections between domains are empty.
     """
-    blocked: set[Symbol] = set()
-    allowed_splits: dict[Symbol, frozenset[int]] = {}
-    for constraint in (
-        coordinate_mask_blocked_vars,
+    legacy = (
         conv_spatial_blocked_vars,
         reduction_window_blocked_vars,
         coarse_tile_local_dim_split_domains,
@@ -170,44 +160,16 @@ def collect_work_division_constraints(
         indirect_access_split_domains,
         plain_reduction_k_split_domains,
         overlapping_window_split_domains,
-    ):
-        result = constraint(ctx)
-
-        forced = {s for s in result.blocked if ctx.committed_splits.get(s, 1) > 1}
-        if forced:
-            raise Unsupported(
-                f"{ctx.op.get_name()}: blocked dim(s) "
-                f"{sorted(str(s) for s in forced)} conflict with hardware "
-                f"memory-span split(s) "
-                f"{[(str(s), ctx.committed_splits[s]) for s in forced]} "
-                f"({constraint.__name__})."
-            )
-        blocked |= result.blocked
-
-        for sym, allowed in result.allowed_splits.items():
-            allowed = frozenset(allowed)
-            if not allowed:
-                raise Unsupported(
-                    f"{ctx.op.get_name()}: empty legal split domain for {sym} "
-                    f"({constraint.__name__})."
-                )
-            if sym in allowed_splits:
-                allowed &= allowed_splits[sym]
-                if not allowed:
-                    raise Unsupported(
-                        f"{ctx.op.get_name()}: conflicting legal split domains "
-                        f"for {sym} ({constraint.__name__})."
-                    )
-            committed_split = ctx.committed_splits.get(sym)
-            if committed_split is not None and committed_split not in allowed:
-                raise Unsupported(
-                    f"{ctx.op.get_name()}: legal split domain for {sym} is "
-                    f"{sorted(allowed)} ({constraint.__name__}), but hardware "
-                    f"memory-span limit committed {committed_split}."
-                )
-            allowed_splits[sym] = allowed
-
-    return ConstraintResult(blocked=blocked, allowed_splits=allowed_splits)
+    )
+    node = ctx.node if ctx.node is not None else node_for_op(ctx.op)
+    return merge_constraint_results(
+        ctx.op.get_name(),
+        itertools.chain(
+            node_constraint_results(node, ctx),
+            ((constraint.__name__, constraint(ctx)) for constraint in legacy),
+        ),
+        ctx.committed_splits,
+    )
 
 
 def _direct_read_source_dep(
@@ -365,23 +327,6 @@ def aligned_ownership_split_domains(
         )
 
     return ConstraintResult(allowed_splits=allowed_splits)
-
-
-def coordinate_mask_blocked_vars(ctx: WorkDivConstraintContext) -> ConstraintResult:
-    """Block reduction stick vars that cannot be split across cores.
-
-    The backend cannot coordinate-mask a dim spread over cores (mirrors
-    ``_get_coordinate_mask`` in codegen/superdsc.py). ``ctx.it_space`` must be
-    the element-valued iteration space, since padding is defined on element
-    counts.
-    """
-    blocked = {
-        v
-        for v in ctx.reduction_vars
-        if v in ctx.stick_vars
-        and concretize_expr(ctx.it_space[v]) % ctx.stick_vars[v] != 0
-    }
-    return ConstraintResult(blocked=blocked)
 
 
 def conv_spatial_blocked_vars(ctx: WorkDivConstraintContext) -> ConstraintResult:

@@ -70,8 +70,10 @@ from torch_spyre._inductor.scratchpad.sog.steps import Restickify, Step
 from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.utils import counted_loop_lifetime_overrides
 from torch_spyre._inductor.work_division import (
+    TensorDep,
     _has_span_floors,
     deferred_work_division,
+    division_tensor_deps,
     work_division_context_for_op,
 )
 from torch_spyre._inductor.work_division_constraints import (
@@ -133,7 +135,7 @@ def committed_work_split(
 
 
 def split_domain(
-    op: Operation, axes: tuple[Axis, ...]
+    op: Operation, axes: tuple[Axis, ...], node: ComputeNode | None = None
 ) -> dict[Axis, tuple[int, ...]] | None:
     """The factors each axis of ``op`` may be split by: whole sticks where the axis
     is stuck, inside the op's allowed splits and its span floors, and only 1 where
@@ -143,7 +145,7 @@ def split_domain(
         return None
     assert isinstance(op, ComputedBuffer)
     try:
-        context = work_division_context_for_op(op)
+        context = work_division_context_for_op(op, node=node)
     except Unsupported:
         return None
     assert context is not None, "an untiled op always has a context"
@@ -156,6 +158,21 @@ def split_domain(
             factors = [factor for factor in factors if factor == 1]
         domain[axis] = tuple(factors)
     return domain
+
+
+def division_deps(
+    op: Operation,
+) -> tuple[tuple[TensorDep, ...] | None, TensorDep | None]:
+    """The tensor deps the work-division rules judge ``op`` by, ``(None, None)`` for
+    an op the work-division pass never divides or one it cannot divide."""
+    if not _has_span_floors(op):
+        return None, None
+    assert isinstance(op, ComputedBuffer)
+    try:
+        input_tds, output_td = division_tensor_deps(op)
+    except Unsupported:
+        return None, None
+    return tuple(input_tds), output_td
 
 
 def loop_tiling(op: Operation) -> TileSpec | None:
@@ -302,7 +319,8 @@ class _Build:
             node.work_split = committed_work_split(
                 op, node.axes, self.deferred, self.division_is_fixed
             )
-            node.split_domain = split_domain(op, node.axes)
+            node.split_domain = split_domain(op, node.axes, node)
+            node.input_deps, node.output_dep = division_deps(op)
             node.tiling = loop_tiling(op)
             if is_loop_carry_update(op):
                 node.writes_into = self.node_of[op._loop_carry_record.storage_name]

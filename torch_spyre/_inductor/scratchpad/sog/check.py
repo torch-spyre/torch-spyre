@@ -19,6 +19,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from torch_spyre._inductor.core_mapping import PerCoreView
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.scratchpad.sog.flags import Optimization, Rule
 from torch_spyre._inductor.scratchpad.sog.graph import (
     DataEdge,
@@ -30,6 +31,12 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
     ComputeNode,
     InputNode,
     OpNode,
+)
+from torch_spyre._inductor.scratchpad.sog.rules import (
+    ConstraintResult,
+    frame_from_node,
+    splits_while_stuck,
+    stuck_flags,
 )
 from torch_spyre._inductor.scratchpad.sog.steps import (
     CopyOut,
@@ -455,8 +462,56 @@ def _consumer_reads_the_edge_view(
     return found
 
 
+def _breaches(node: ComputeNode, result: ConstraintResult) -> list[str]:
+    """How the node's work split goes against one rule's split domains."""
+    assert node.work_split is not None
+    by_symbol = {axis.symbol: axis for axis in node.axes}
+    found = [
+        f"{symbol} is split {node.work_split.factor(by_symbol[symbol])} ways but "
+        "must stay unsplit"
+        for symbol in sorted(result.blocked, key=str)
+        if symbol in by_symbol and node.work_split.factor(by_symbol[symbol]) > 1
+    ]
+    for symbol, allowed in result.allowed_splits.items():
+        factor = node.work_split.factor(by_symbol[symbol]) if symbol in by_symbol else 1
+        if symbol in by_symbol and factor not in allowed:
+            found.append(
+                f"{symbol} is split {factor} ways; the legal factors are "
+                f"{sorted(allowed)}"
+            )
+    return found
+
+
+def _restrictions_hold(
+    graph: SpyreOptimizationGraph, hardware: Hardware
+) -> list[Violation]:
+    """Each split rule the node's class names holds for its decided work split. A
+    rule that cannot divide the op is reported, not skipped."""
+    found = []
+    for holder, subject in _split_holders(graph):
+        if not isinstance(holder, ComputeNode) or holder.work_split is None:
+            continue
+        frame = frame_from_node(holder)
+        if frame is None:
+            continue
+        for flag in stuck_flags(holder):
+            try:
+                result = splits_while_stuck(holder, flag, frame)
+            except Unsupported as error:
+                found.append(
+                    Violation(str(flag.name), subject, f"unsupported: {error}")
+                )
+                continue
+            found.extend(
+                Violation(str(flag.name), subject, detail)
+                for detail in _breaches(holder, result)
+            )
+    return found
+
+
 ALWAYS: tuple[Check, ...] = (
     _split_in_domain,
+    _restrictions_hold,
     _core_budget,
     _residency,
     _lx_fit,

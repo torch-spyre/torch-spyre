@@ -125,6 +125,7 @@ def test_a_plan_that_keeps_every_rule_reports_nothing():
 def test_always_names_one_function_per_always_on_rule():
     assert [f.__name__.lstrip("_") for f in ALWAYS] == [
         "split_in_domain",
+        "restrictions_hold",
         "core_budget",
         "residency",
         "lx_fit",

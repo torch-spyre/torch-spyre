@@ -58,7 +58,7 @@ from .ir import (
 )
 from .logging_utils import get_inductor_logger
 from .op_spec import IndirectAccess
-from .padding import pad_iteration_space
+from .padding import _pad_iteration_space, pad_iteration_space
 from .lx_read_contracts import (
     LocalReadGeometry,
     has_partial_read,
@@ -86,6 +86,8 @@ from .pass_utils import (
 )
 from .propagate_hints import get_op_hints
 from .scratchpad.plan_solver import CoreDivision
+from .scratchpad.sog.nodes import ComputeNode
+from .scratchpad.sog.rules import DivisionFrame
 from .scratchpad.sog.tiling import TileAxis, TileSpec
 from .work_division_constraints import (
     ConstraintResult,
@@ -452,13 +454,19 @@ def adjust_it_space_for_padding(
     output_td: TensorDep,
 ) -> dict[Symbol, Expr]:
     """:func:`pad_iteration_space` for an op's tensor deps."""
+    return pad_iteration_space(op, it_space, *_padding_args(input_tds, output_td))
+
+
+def _padding_args(
+    input_tds: list[TensorDep], output_td: TensorDep
+) -> tuple[list[Expr], dict[tuple[int, ...], int], list[tuple[list[Expr], list[int]]]]:
+    """The output coordinates, output valid elements and accesses that
+    :func:`pad_iteration_space` takes, for an op's tensor deps."""
     accesses = [
         (td.device_coords, td.layout.device_layout.device_size)
         for td in input_tds + [output_td]
     ]
-    return pad_iteration_space(
-        op,
-        it_space,
+    return (
         output_td.device_coords,
         dict(output_td.layout.device_layout.valid_elements),
         accesses,
@@ -908,6 +916,42 @@ def _resolve_layout(op: ComputedBuffer) -> "FixedTiledLayout":
     return layout
 
 
+def division_tensor_deps(op: ComputedBuffer) -> tuple[list[TensorDep], TensorDep]:
+    """The tensor deps ``op`` is divided by: its inputs as it reads them after the
+    input layout overrides, and its output."""
+    return collect_tensor_deps(
+        op, _apply_input_layout_overrides(op, get_mem_deps_from_rw(op_read_writes(op)))
+    )
+
+
+def division_frame(
+    it_space: dict[Symbol, Expr], input_tds: list[TensorDep], output_td: TensorDep
+) -> DivisionFrame:
+    """The frame the rules judge an op in, for its element-valued ``it_space``:
+    padded and counted in sticks from the tensor deps, as
+    :func:`make_op_iteration_space` does. (Inside a counted loop the padding grows
+    nothing; see :func:`pad_iteration_space`.)"""
+    padded = _pad_iteration_space(it_space, *_padding_args(input_tds, output_td))
+    it_space_adjusted, stick_vars = adjust_it_space_for_sticks(
+        padded, input_tds + [output_td]
+    )
+    oi_space = OpIterationSpace(
+        input_tds=input_tds,
+        output_td=output_td,
+        it_space=padded,
+        it_space_adjusted=it_space_adjusted,
+        stick_vars=stick_vars,
+    )
+    return DivisionFrame(
+        it_space=oi_space.it_space,
+        it_space_adjusted=oi_space.it_space_adjusted,
+        output_td=output_td,
+        input_tds=input_tds,
+        stick_vars=oi_space.stick_vars,
+        reduction_vars=oi_space.reduction_vars,
+    )
+
+
 def collect_tensor_deps(
     op: ComputedBuffer, args: list[SchedNodeArg]
 ) -> tuple[list[TensorDep], TensorDep]:
@@ -1021,6 +1065,7 @@ class WorkDivisionContext:
         op: ComputedBuffer,
         oi_space: OpIterationSpace,
         max_cores: int | None = None,
+        node: ComputeNode | None = None,
     ) -> "WorkDivisionContext":
         """The context for dividing ``op`` over ``oi_space``.
 
@@ -1035,10 +1080,12 @@ class WorkDivisionContext:
         transport indexes are still chosen from ``oi_space``; the choice depends
         only on the iteration symbols, not their extents.
 
+        ``node`` carries the op's rules; it is made from ``op`` when ``None``.
+
         Raises ``Unsupported`` where :func:`_compute_span_floors` does.
         """
         constraint_ctx = WorkDivConstraintContext.from_op_iteration_space(
-            op, oi_space, committed_splits={}
+            op, oi_space, committed_splits={}, node=node
         )
         constraints = collect_work_division_constraints(constraint_ctx)
         span_min_splits = (
@@ -1182,6 +1229,7 @@ def work_division_context_for_op(
     op: ComputedBuffer,
     max_cores: int | None = None,
     tiling: "TileSpec | None" = None,
+    node: ComputeNode | None = None,
 ) -> "WorkDivisionContext | None":
     """Build the context for ``op``, doing the candidate-invariant work once.
 
@@ -1219,7 +1267,9 @@ def work_division_context_for_op(
         frame_it_space = frame.iter_space
     args = _apply_input_layout_overrides(op, get_mem_deps_from_rw(op_read_writes(op)))
     oi_space = make_op_iteration_space(op, args, frame_it_space)
-    return WorkDivisionContext.from_op_iteration_space(op, oi_space, max_cores)
+    return WorkDivisionContext.from_op_iteration_space(
+        op, oi_space, max_cores, node=node
+    )
 
 
 def enumerate_work_division_candidates(
