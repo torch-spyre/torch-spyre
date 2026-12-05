@@ -259,6 +259,44 @@ def _keep_by_index_k_split(node: ComputeNode, frame: DivisionFrame) -> Constrain
     return ConstraintResult(allowed_splits=allowed_splits)
 
 
+def keep_by_index_search_axis(frame: DivisionFrame) -> sympy.Symbol | None:
+    """The iteration symbol of the keep/mask_by_index full-search output axis.
+
+    The search axis is the simplest output device coordinate absent from the
+    semantic indices operand. A broadcast indices input can omit unrelated
+    output/batch axes, so select one simplest such coordinate rather than every
+    absent symbol. Returns ``None`` when no such axis exists.
+    """
+    if len(frame.input_tds) < 2:
+        return None
+    index_coords = frame.input_tds[1].device_coords
+    candidates = [
+        coord
+        for coord in frame.output_td.device_coords
+        if coord.free_symbols and not any(coord.equals(index) for index in index_coords)
+    ]
+    if not candidates:
+        return None
+    search_coord = min(
+        candidates, key=lambda coord: (len(coord.free_symbols), str(coord))
+    )
+    return next(
+        (axis for axis in frame.it_space if axis in search_coord.free_symbols), None
+    )
+
+
+def _keep_by_index_search_unsplit(
+    node: ComputeNode, frame: DivisionFrame
+) -> ConstraintResult:
+    """The keep_by_index full-search output axis stays whole on each core."""
+    search_axis = keep_by_index_search_axis(frame)
+    return (
+        ConstraintResult(allowed_splits={search_axis: frozenset({1})})
+        if search_axis is not None
+        else ConstraintResult()
+    )
+
+
 # In evaluation order; an error names the first rule that finds a conflict.
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: _padded_reduction_unsplit,
@@ -266,6 +304,7 @@ SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.INDIRECT_ACCESS: _indirect_access_unsplit,
     Restriction.TOPK_SPLITS: _topk_splits,
     Restriction.KEEP_BY_INDEX_K_SPLIT: _keep_by_index_k_split,
+    Restriction.KEEP_BY_INDEX_SEARCH_UNSPLIT: _keep_by_index_search_unsplit,
 }
 
 

@@ -74,6 +74,7 @@ from .scratchpad.sog.nodes import ComputeNode
 from .scratchpad.sog.rules import (
     ConstraintResult,
     DivisionFrame,
+    keep_by_index_search_axis,
     merge_constraint_results,
     node_constraint_results,
     node_for_op,
@@ -147,7 +148,6 @@ def collect_work_division_constraints(
         direct_read_source_stick_split_domains,
         aligned_ownership_split_domains,
         restickify_padding_blocked_vars,
-        keep_by_index_pinned_search_space_vars,
         keep_by_index_search_adjacent_blocked_vars,
         plain_reduction_k_split_domains,
         overlapping_window_split_domains,
@@ -633,51 +633,6 @@ def has_qfp8wt_tensor(tds: "list[TensorDep]") -> bool:
     return _has_ea_tensor(tds, frozenset({ElementArrangement.QFP8WT}))
 
 
-def _keep_by_index_search_axis(ctx: WorkDivConstraintContext) -> Symbol | None:
-    """The iteration symbol of the keep/mask_by_index full-search output axis.
-
-    The search axis is the simplest output device coordinate absent from the
-    semantic indices operand. A broadcast indices input can omit unrelated
-    output/batch axes, so select one simplest such coordinate rather than every
-    absent symbol. Returns ``None`` for a non-index-masking op or when no such
-    axis exists.
-    """
-    if (
-        not (
-            isinstance(ctx.op.data, Reduction)
-            and ctx.op.data.reduction_type in INDEX_MASKING_OPS
-        )
-        or len(ctx.input_tds) < 2
-    ):
-        return None
-    index_coords = ctx.input_tds[1].device_coords
-    candidates = [
-        coord
-        for coord in ctx.output_td.device_coords
-        if coord.free_symbols and not any(coord.equals(index) for index in index_coords)
-    ]
-    if not candidates:
-        return None
-    search_coord = min(
-        candidates, key=lambda coord: (len(coord.free_symbols), str(coord))
-    )
-    return next(
-        (axis for axis in ctx.it_space if axis in search_coord.free_symbols), None
-    )
-
-
-def keep_by_index_pinned_search_space_vars(
-    ctx: WorkDivConstraintContext,
-) -> ConstraintResult:
-    """Keep the keep_by_index full-search output axis whole on each core."""
-    search_axis = _keep_by_index_search_axis(ctx)
-    return (
-        ConstraintResult(allowed_splits={search_axis: frozenset({1})})
-        if search_axis is not None
-        else ConstraintResult()
-    )
-
-
 def keep_by_index_search_adjacent_blocked_vars(
     ctx: WorkDivConstraintContext,
 ) -> ConstraintResult:
@@ -704,7 +659,7 @@ def keep_by_index_search_adjacent_blocked_vars(
     search). This is stable across the stickified layout, where a multi-stick
     search axis itself decomposes into two device coordinates.
     """
-    search_axis = _keep_by_index_search_axis(ctx)
+    search_axis = keep_by_index_search_axis(ctx)
     if search_axis is None:
         return ConstraintResult()
 

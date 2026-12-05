@@ -503,7 +503,11 @@ class TopKNode(ReductionNode):
 class KeepByIndexNode(ReductionNode):
     """A keep_by_index or mask_by_index: ``others`` holds the indices operand."""
 
-    RESTRICTIONS = ReductionNode.RESTRICTIONS | Restriction.KEEP_BY_INDEX_K_SPLIT
+    RESTRICTIONS = (
+        ReductionNode.RESTRICTIONS
+        | Restriction.KEEP_BY_INDEX_K_SPLIT
+        | Restriction.KEEP_BY_INDEX_SEARCH_UNSPLIT
+    )
 
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:

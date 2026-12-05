@@ -181,7 +181,6 @@ from torch_spyre._inductor.work_division_constraints import (
     collect_work_division_constraints,
     conv_spatial_blocked_vars,
     direct_read_source_stick_split_domains,
-    keep_by_index_pinned_search_space_vars,
     overlapping_coordinate_extents,
     overlapping_window_split_domains,
     reduction_window_blocked_vars,
@@ -2354,7 +2353,9 @@ class TestKeepByIndexConstraints(unittest.TestCase):
         )
 
         k_result = splits_while_stuck(node, Restriction.KEEP_BY_INDEX_K_SPLIT, ctx)
-        search_result = keep_by_index_pinned_search_space_vars(ctx)
+        search_result = splits_while_stuck(
+            node, Restriction.KEEP_BY_INDEX_SEARCH_UNSPLIT, ctx
+        )
 
         self.assertEqual(k_result.allowed_splits, {k: frozenset({2})})
         self.assertEqual(search_result.allowed_splits, {search: frozenset({1})})
@@ -2372,18 +2373,21 @@ class TestKeepByIndexConstraints(unittest.TestCase):
             (8, 64), name="keep_by_index", reduction_type="keepbyindex"
         )
         output_td = _tensor_dep("keep_by_index", (8, 64), (batch, search))
+        input_tds = [
+            _tensor_dep("values", (8, 64), (batch, search)),
+            _tensor_dep("indices", (8,), (k,)),
+        ]
+        node = _node_over(input_tds, output_td, KeepByIndexNode)
         ctx = _make_context(
             op,
             output_td,
-            input_tds=[
-                _tensor_dep("values", (8, 64), (batch, search)),
-                _tensor_dep("indices", (8,), (k,)),
-            ],
+            input_tds=input_tds,
             it_space={batch: 8, search: 64, k: 8},
             reduction_vars=(k,),
+            node=node,
         )
 
-        result = keep_by_index_pinned_search_space_vars(ctx)
+        result = splits_while_stuck(node, Restriction.KEEP_BY_INDEX_SEARCH_UNSPLIT, ctx)
 
         self.assertEqual(result.allowed_splits, {batch: frozenset({1})})
 
