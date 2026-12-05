@@ -78,26 +78,11 @@ _BOOL_OPERANDS = rejection(
     "torch.bool result from operands with device format(s) {SEN169_FP16, IEEE_INT32}.",
     r"torch\.bool result from operands with device format",
 )
-_RESTICKIFY_3ARGS = rejection(
-    4327,
-    "compile gather / index_select / take_along_dim at dim>=1: cannot re-tile the source, no size-1 stick target (the issue reported an 'op_spec has 3 args' abort).",
-    r"cannot re-tile \S+: no size-1 stick target",
-)
 _GATHER_STICK_MISMATCH = (
     4327,
     "compile gather at dim>=1 compiles and returns values that differ from CPU "
     "(the issue reported an 'op_spec has 3 args' abort, then a 'cannot re-tile' error).",
     r"compiled spyre <-> cpu\S* mismatch\s+Tensor-likes are not (?:close|equal)!",
-)
-_TAKE_EAGER = rejection(
-    4307,
-    "aten::take is not registered on Spyre.",
-    r"Could not run 'aten::take'",
-)
-_TAKE_FLAT_RESTICKIFY = rejection(
-    4327,
-    "compile take on a flattened 2-D source: AssertionError restickify op_spec has 3 args.",
-    r"restickify op_spec has 3 args",
 )
 _REMAINDER = rejection(
     4416,
@@ -444,9 +429,6 @@ class TestGatherBoundaryNumericsAndAPIForms:
 
     def test_api_torch_take(self, execution_mode):
         """torch.take(x, flat_idx); flat index into flattened tensor."""
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4307
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4327
-        _xfail_existing(execution_mode, eager=_TAKE_EAGER, compiled=_RESTICKIFY_3ARGS)
         x = cached_randn((64, 128), differentiation="api05", dtype=torch.float16)
         flat_idx = torch.randint(0, 64 * 128, (32,), dtype=torch.int64)
         compare_mode(
@@ -861,11 +843,6 @@ class TestGatherBoundaryNumericsAndAPIForms:
 
     def test_take_float32(self, execution_mode):
         """torch.take flat-index on float32 source; selects 3 elements from 12-element flat view."""
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4307
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4327
-        _xfail_existing(
-            execution_mode, eager=_TAKE_EAGER, compiled=_TAKE_FLAT_RESTICKIFY
-        )
         x = cached_randn((3, 4), differentiation="take_f32_01", dtype=torch.float32)
         idx = torch.tensor([0, 5, 11], dtype=torch.int64)
         compare_mode(
@@ -879,11 +856,6 @@ class TestGatherBoundaryNumericsAndAPIForms:
 
     def test_take_bfloat16(self, execution_mode):
         """torch.take flat-index on bfloat16 source; validates 2-byte word flat indexing."""
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4307
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4327
-        _xfail_existing(
-            execution_mode, eager=_TAKE_EAGER, compiled=_TAKE_FLAT_RESTICKIFY
-        )
         x = cached_randn((3, 4), differentiation="take_bf16_01", dtype=torch.bfloat16)
         idx = torch.tensor([0, 5, 11], dtype=torch.int64)
         compare_mode(
@@ -897,11 +869,6 @@ class TestGatherBoundaryNumericsAndAPIForms:
 
     def test_take_duplicate_flat_index(self, execution_mode):
         """torch.take with duplicate flat indices; same flat position selected multiple times."""
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4307
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4327
-        _xfail_existing(
-            execution_mode, eager=_TAKE_EAGER, compiled=_TAKE_FLAT_RESTICKIFY
-        )
         x = cached_randn((3, 4), differentiation="take_dup_01", dtype=torch.float16)
         idx = torch.tensor([0, 0, 5], dtype=torch.int64)
         compare_mode(
@@ -915,8 +882,6 @@ class TestGatherBoundaryNumericsAndAPIForms:
 
     def test_take_empty_flat_index(self, execution_mode):
         """torch.take with empty index tensor; output is a zero-element 1-D tensor."""
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4307
-        _xfail_existing(execution_mode, eager=_TAKE_EAGER)
         x = cached_randn((3, 4), differentiation="take_emp_01", dtype=torch.float16)
         idx = torch.tensor([], dtype=torch.int64)
         compare_mode(
@@ -933,8 +898,6 @@ class TestGatherBoundaryNumericsAndAPIForms:
 
         Existing take tests use 2-D source + 1-D index (input.rank > index.rank).
         """
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4307
-        _xfail_existing(execution_mode, eager=_TAKE_EAGER)
         inp = torch.arange(64, dtype=torch.float16) / 7.0 - 1.5
         idx = torch.tensor([0, 16, 32, 63], dtype=torch.int64)
         compare_mode(
@@ -948,9 +911,46 @@ class TestGatherBoundaryNumericsAndAPIForms:
 
     def test_take_rank_lesser_2d_index(self, execution_mode):
         """take 1-D input × 2-D index; output is 2-D (#4306 Case B)."""
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4307
-        _xfail_existing(execution_mode, eager=_TAKE_EAGER)
         inp = torch.arange(256, dtype=torch.float16) / 7.0 - 1.5
+        idx = torch.tensor([[0, 64], [128, 255]], dtype=torch.int64)
+        compare_mode(
+            execution_mode,
+            lambda x, i: torch.take(x, i),
+            inp,
+            idx,
+            atol=0,
+            rtol=0,
+        )
+
+    def test_take_2d_source_1d_index(self, execution_mode):
+        """torch.take on 2-D source with 1-D index (#3732)."""
+        inp = (torch.arange(256, dtype=torch.float16) / 7.0 - 1.5).reshape(4, 64)
+        idx = torch.tensor([0, 64, 128, 255], dtype=torch.int64)
+        compare_mode(
+            execution_mode,
+            lambda x, i: torch.take(x, i),
+            inp,
+            idx,
+            atol=0,
+            rtol=0,
+        )
+
+    def test_take_3d_source_flat_index(self, execution_mode):
+        """torch.take on 3-D source with flat 1-D index (#3732)."""
+        x = cached_randn((2, 4, 32), differentiation="take_3d_01", dtype=torch.float16)
+        idx = torch.tensor([0, 31, 32, 64, 128, 255], dtype=torch.int64)
+        compare_mode(
+            execution_mode,
+            lambda x, i: torch.take(x, i),
+            x,
+            idx,
+            atol=0,
+            rtol=0,
+        )
+
+    def test_take_2d_source_2d_index(self, execution_mode):
+        """torch.take on 2-D source with 2-D index (#3732)."""
+        inp = (torch.arange(256, dtype=torch.float16) / 7.0 - 1.5).reshape(4, 64)
         idx = torch.tensor([[0, 64], [128, 255]], dtype=torch.int64)
         compare_mode(
             execution_mode,

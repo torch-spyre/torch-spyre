@@ -1935,6 +1935,22 @@ def lower_slice_scatter(self, src, dim=0, start=None, end=None, step=1):
     return output
 
 
+@register_spyre_lowering(torch.ops.aten.take.default, type_promotion_kind=None)
+def lower_take(x, index):
+    """Lower ``aten.take`` to 1D gather, materializing 1D storage for ND inputs."""
+    if len(x.get_size()) > 1:
+        x_flat = lowering.clone(lowering.view(x, [-1]))
+        x_flat.realize()
+        return lowering.index(x_flat, [index])
+    return lowering.index(x, [index])
+
+
+@register_spyre_lowering(torch.ops.aten.take.out, type_promotion_kind=None)
+def lower_take_out(x, index, out):
+    res = lower_take(x, index)
+    return lowering.copy_(out, res)
+
+
 @register_spyre_lowering(torch.ops.spyre.restickify)
 def lower_restickify(x):
     # Restickify must operate on base tensors, so we need
