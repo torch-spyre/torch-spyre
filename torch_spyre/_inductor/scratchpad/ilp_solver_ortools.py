@@ -166,6 +166,11 @@ _CRASHING_SUBSOLVERS = (
     "variables_shaving_max_lp",
 )
 
+# CP-SAT subsolvers left out of a layer-tied solve when
+# config.cpsat_skip_local_search_workers is set: they stop only between long
+# batches, so the solve outlives its proof.
+_LOCAL_SEARCH_SUBSOLVERS = ("fj", "fj_lin", "ls", "ls_lin")
+
 # Buffer type the wrapper carries: the base placement wrapper holds any
 # LifetimeBoundBuffer; the joint subclass binds this to CoreDivisionBuffer.
 _BufT = TypeVar("_BufT", bound=LifetimeBoundBuffer)
@@ -1752,6 +1757,12 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         # TODO: drop this workaround once the pinned OR-tools has the fix for
         # google/or-tools#5532 (tracked in torch-spyre#5727).
         solver.parameters.ignore_subsolvers.extend(_CRASHING_SUBSOLVERS)
+        # With repeated layers tied the other workers prove the optimum fast,
+        # and the local-search workers only delay the return (see
+        # config.cpsat_skip_local_search_workers). Untied, a time-limited solve
+        # still leans on them for its plan, so they stay.
+        if config.cpsat_skip_local_search_workers and self._tie_pin is not None:
+            solver.parameters.ignore_subsolvers.extend(_LOCAL_SEARCH_SUBSOLVERS)
 
         # Loop-group boundaries the tiling implies. Empty unless the joint
         # solve is actually choosing tilings, which makes the cut stage inert.

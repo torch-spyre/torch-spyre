@@ -381,5 +381,47 @@ class TestRepeatedLayerTies(unittest.TestCase):
         self.assertIsNone(added[1])
 
 
+@unittest.skipUnless(_HAS_ORTOOLS, "needs ortools")
+@mock.patch.object(config, "sencores", 32)
+class TestLocalSearchWorkers(unittest.TestCase):
+    def _ignored(self, skip, tie):
+        from torch_spyre._inductor.scratchpad import ilp_solver_ortools as m
+
+        seen = []
+        original = m.CpSatLayoutSolver._solve_and_record
+
+        def spy(self, solver, *args, **kwargs):
+            seen.append(list(solver.parameters.ignore_subsolvers))
+            return original(self, solver, *args, **kwargs)
+
+        with (
+            config.patch(
+                {
+                    "cpsat_skip_local_search_workers": skip,
+                    "cpsat_tie_repeated_layers": tie,
+                }
+            ),
+            mock.patch.object(m.CpSatLayoutSolver, "_solve_and_record", spy),
+        ):
+            plan = _plan(_layered_buffers(4))
+        return seen, plan
+
+    def test_skipped_only_on_a_tied_solve_and_same_plan(self):
+        """The local-search workers are left out of a layer-tied solve when the
+        knob is on (the default), kept when it is off or nothing is tied; the
+        plan is the same in every case."""
+        self.assertTrue(config.cpsat_skip_local_search_workers)
+        names = ("fj", "fj_lin", "ls", "ls_lin")
+        tied_on, plan_a = self._ignored(skip=True, tie=True)
+        tied_off, plan_b = self._ignored(skip=False, tie=True)
+        untied_on, plan_c = self._ignored(skip=True, tie=False)
+        for name in names:
+            self.assertTrue(all(name in ignored for ignored in tied_on))
+            self.assertTrue(all(name not in ignored for ignored in tied_off))
+            self.assertTrue(all(name not in ignored for ignored in untied_on))
+        self.assertEqual(plan_a, plan_b)
+        self.assertEqual(plan_a, plan_c)
+
+
 if __name__ == "__main__":
     unittest.main()
