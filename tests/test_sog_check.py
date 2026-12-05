@@ -429,6 +429,44 @@ def test_lx_no_overlap_times_a_relayout_by_the_restickify_that_reads_it():
     ] == [("r", True)]
 
 
+def test_lx_no_overlap_reads_a_shared_relayouts_source_once():
+    # One copy serves both consumers, filled before the first, so the first may
+    # write over the source; it may not write over the copy the second still reads.
+    graph = SpyreOptimizationGraph()
+    source = graph.add(
+        InputNode(name="src", layout=tiled_layout([4, 128]), out=OutPort())
+    )
+    consumers = []
+    for name in ("first", "second"):
+        port = InPort(name="in0", operand=0, index=sympy.Symbol("i"), source="src")
+        consumers.append(
+            graph.add(
+                PointwiseNode(
+                    name=name,
+                    layout=tiled_layout([4, 128]),
+                    axes=(),
+                    out=OutPort(),
+                    inputs=(port,),
+                )
+            )
+        )
+        graph.connect(source.out, port)
+    relayout = Relayout(position=0, resident=True, offset=512, footprint=128)
+    for consumer in consumers:
+        consumer.in_ports()[0].edge.steps.append(relayout)
+    first, second = consumers
+    placed(source, 0)
+    placed(first, 0)
+    placed(second, 256)
+    assert "lx_no_overlap" not in rules(check_decisions(graph, HARDWARE))
+    first.offset = 512
+    assert [
+        (v.subject, "overlaps Relayout" in v.detail)
+        for v in check_decisions(graph, HARDWARE)
+        if v.rule == "lx_no_overlap"
+    ] == [("first", True)]
+
+
 def test_a_step_may_change_only_what_its_kind_names():
     graph, (a, b, _) = chain()
     placed(a, 0, view=per_core_view(2))
