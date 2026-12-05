@@ -584,34 +584,27 @@ def _patch_tensor_for_spyre():
         if value.device.type != DEVICE_NAME:
             return
 
-        # get layout safely
-        expected_layout = value.device_tensor_layout()
-        if expected_layout is None:
+        # A fake tensor has no layout to guard: device_tensor_layout() returns None.
+        if isinstance(value, torch._subclasses.FakeTensor):
             return
 
-        # Guard on storage_offset to prevent graph reuse across different offsets (#3770)
-        expected_offset = value.storage_offset()
-        # Sharded storage compiles to a different (non-unified) kernel.
-        expected_sharding = _sharding_key(value)
-        # The declared (min, max, granularity): the layout only reflects max.
-        expected_reserved = _reserved_dims_key(value)
+        # The layout, storage offset (#3770), sharding (a sharded input compiles to
+        # a non-unified kernel) and dynamic= reservation (the layout only reflects
+        # max). Raises, as device_tensor_layout() does, for a Spyre tensor without a
+        # SpyreTensorLayout.
+        from torch_spyre._C import _spyre_layout_guard
 
-        # add lambda guard on tensor's child manager
-        # same node as TENSOR_MATCH!
+        layout_guard = _spyre_layout_guard(value)
+        if layout_guard is None:
+            return
+
+        # On the same node as TENSOR_MATCH. A C++ callable rather than a lambda:
+        # Dynamo checks it for every guarded Spyre tensor, weights included, on
+        # every call of a compiled function.
         tensor_guard_manager = self.get_guard_manager(guard)
         tensor_guard_manager.add_lambda_guard(
-            lambda x: (
-                x.device.type != DEVICE_NAME
-                or (
-                    x.device_tensor_layout() == expected_layout
-                    and x.storage_offset() == expected_offset
-                    and _sharding_key(x) == expected_sharding
-                    and _reserved_dims_key(x) == expected_reserved
-                )
-            ),
-            [
-                f"SpyreTensorLayout({guard.name}) == {expected_layout} and storage_offset == {expected_offset} and sharding == {expected_sharding} and reserved_dims == {expected_reserved}"
-            ],
+            layout_guard,
+            [f"SpyreTensorLayout({guard.name}) == {layout_guard!r}"],
             guard.user_stack,
         )
 
