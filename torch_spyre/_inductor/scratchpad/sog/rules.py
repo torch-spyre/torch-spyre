@@ -28,6 +28,7 @@ import sympy
 from torch._inductor.ir import ComputedBuffer
 
 from torch_spyre._inductor import config
+from torch_spyre._inductor.constants import TOPK_MAX_K_PER_CORE
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.pass_utils import concretize_expr
 from torch_spyre._inductor.scratchpad.sog.flags import PortFact, Restriction
@@ -37,6 +38,7 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
     ComputeNode,
     GatherNode,
     ScatterNode,
+    TopKNode,
     restrictions,
 )
 
@@ -184,11 +186,35 @@ def _indirect_access_unsplit(
     return ConstraintResult(allowed_splits={s: frozenset({1}) for s in unsplit})
 
 
+def _topk_splits(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult:
+    """The search axes stay unsplit. The output K axis splits in every divisor that
+    fits within ``SENCORES`` and leaves at most ``TOPK_MAX_K_PER_CORE`` results per
+    core. Raises ``Unsupported`` when there is none."""
+    assert isinstance(node, TopKNode)
+    allowed_splits = {var: frozenset({1}) for var in frame.reduction_vars}
+    if node.k is None:
+        return ConstraintResult(allowed_splits=allowed_splits)
+    k_size = concretize_expr(frame.it_space[node.k.symbol])
+    legal_k_splits = frozenset(
+        split
+        for split in sympy.divisors(k_size)
+        if split <= config.sencores and k_size // split <= TOPK_MAX_K_PER_CORE
+    )
+    if not legal_k_splits:
+        raise Unsupported(
+            f"topk(k={k_size}): no divisor within {config.sencores} cores gives "
+            f"k_per_core <= {TOPK_MAX_K_PER_CORE}."
+        )
+    allowed_splits[node.k.symbol] = legal_k_splits
+    return ConstraintResult(allowed_splits=allowed_splits)
+
+
 # In evaluation order; an error names the first rule that finds a conflict.
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: _padded_reduction_unsplit,
     Restriction.ENCODED_K_UNSPLIT: _encoded_k_unsplit,
     Restriction.INDIRECT_ACCESS: _indirect_access_unsplit,
+    Restriction.TOPK_SPLITS: _topk_splits,
 }
 
 

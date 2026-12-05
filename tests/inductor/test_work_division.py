@@ -129,6 +129,7 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
     OpaqueNode,
     PointwiseNode,
     ReductionNode,
+    TopKNode,
     layout_facts,
 )
 from torch_spyre._inductor.scratchpad.sog.rules import (
@@ -184,7 +185,6 @@ from torch_spyre._inductor.work_division_constraints import (
     overlapping_window_split_domains,
     reduction_window_blocked_vars,
     restickify_padding_blocked_vars,
-    topk_split_domains,
 )
 from torch_spyre._inductor.wsr.enumerate_tilings import (
     TilingSpace,
@@ -808,7 +808,7 @@ def _rule_node(node_class=ReductionNode, **fields):
     """A node of ``node_class`` with only what a rule under test reads."""
     ports = (
         {"src": InPort(name="src", operand=0, index=sympy.S.Zero)}
-        if node_class is ReductionNode
+        if issubclass(node_class, ReductionNode)
         else {}
     )
     return node_class(
@@ -5588,17 +5588,54 @@ class TestTopKConstraints(unittest.TestCase):
         )
         input_td = _tensor_dep("input", (16,), (search,))
         output_td = _tensor_dep("output", (8,), (k,))
-        result = topk_split_domains(
+        node = _rule_node(TopKNode, k=Axis(k, sympy.Integer(8)))
+        result = splits_while_stuck(
+            node,
+            Restriction.TOPK_SPLITS,
             _make_context(
                 op,
                 output_td,
                 input_tds=[input_td],
                 it_space={k: 8, search: 16},
                 reduction_vars=[search],
-            )
+                node=node,
+            ),
         )
         self.assertEqual(result.allowed_splits[search], frozenset({1}))
         self.assertEqual(result.allowed_splits[k], frozenset({2, 4, 8}))
+
+    def test_topk_with_no_k_axis_only_pins_the_search_axes(self):
+        search = _isym("search")
+        output_td = _tensor_dep("output", (8,), (_isym("k"),))
+        node = _rule_node(TopKNode)
+        result = splits_while_stuck(
+            node,
+            Restriction.TOPK_SPLITS,
+            _make_context(
+                _computed_buffer((8, 16), name="topk_no_k"),
+                output_td,
+                it_space={search: 16},
+                reduction_vars=[search],
+                node=node,
+            ),
+        )
+        self.assertEqual(result.allowed_splits, {search: frozenset({1})})
+
+    def test_topk_with_no_k_split_that_fits_raises_unsupported(self):
+        k = _isym("k")
+        output_td = _tensor_dep("output", (8,), (k,))
+        node = _rule_node(TopKNode, k=Axis(k, sympy.Integer(1 << 20)))
+        with self.assertRaisesRegex(Unsupported, "no divisor"):
+            splits_while_stuck(
+                node,
+                Restriction.TOPK_SPLITS,
+                _make_context(
+                    _computed_buffer((8, 16), name="topk_big"),
+                    output_td,
+                    it_space={k: 1 << 20},
+                    node=node,
+                ),
+            )
 
     def test_default_planner_uses_largest_allowed_k_split(self):
         k, search = _isym("k"), _isym("search")

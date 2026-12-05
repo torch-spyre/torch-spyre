@@ -27,6 +27,8 @@ class Restriction(Flag):
     INDIRECT_ACCESS = auto()  # a gather table's or scatter destination's data dims
     # stay unsplit; so does an entry dim whose last index stick is partial
     ENCODED_K_UNSPLIT = auto()  # K stays unsplit when a port is QFP8WT or STAGGERED_EA
+    TOPK_SPLITS = auto()  # the reduction axes stay unsplit; the K axis splits only
+    # in the factors that leave a core few enough results
 
 
 class PortFact(Flag):

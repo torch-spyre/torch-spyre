@@ -54,9 +54,8 @@ from .constants import (
     DEPTHWISE_CONV2D_OP,
     INDEX_MASKING_OPS,
     POOL_OPS,
-    _MAX_K_PER_CORE,
-    TOPK_MAX_K_PER_CORE,
     TOPK_OPS,
+    _MAX_K_PER_CORE,
 )
 from .core_mapping import aligned_split_keeps_blocks
 from .errors import Unsupported
@@ -149,7 +148,6 @@ def collect_work_division_constraints(
         direct_read_source_stick_split_domains,
         aligned_ownership_split_domains,
         restickify_padding_blocked_vars,
-        topk_split_domains,
         keep_by_index_k_split_constraint,
         keep_by_index_pinned_search_space_vars,
         keep_by_index_search_adjacent_blocked_vars,
@@ -635,54 +633,6 @@ def _has_ea_tensor(
 def has_qfp8wt_tensor(tds: "list[TensorDep]") -> bool:
     """True if any tensor carries the QFP8WT (2D stick) element arrangement."""
     return _has_ea_tensor(tds, frozenset({ElementArrangement.QFP8WT}))
-
-
-def _topk_output_k_var(ctx: WorkDivConstraintContext) -> Symbol | None:
-    """Return TopK k var, absent from every input index expression."""
-    input_vars = {
-        var
-        for td in ctx.input_tds
-        for var in td.dep.index.free_symbols
-        if isinstance(var, Symbol)
-    }
-    output_vars = {
-        var for var in ctx.output_td.dep.index.free_symbols if isinstance(var, Symbol)
-    }
-    candidates = output_vars - input_vars
-    return next(iter(candidates)) if len(candidates) == 1 else None
-
-
-def topk_split_domains(ctx: WorkDivConstraintContext) -> ConstraintResult:
-    """Restrict TopK K-splits to factors within the per-core result limit.
-
-    The reduction/search axes stay unsplit. Expose every divisor of the output
-    K axis that fits within ``SENCORES`` and leaves at most
-    ``TOPK_MAX_K_PER_CORE`` results per core.
-    """
-    if (
-        not isinstance(ctx.op.data, Reduction)
-        or ctx.op.data.reduction_type not in TOPK_OPS
-    ):
-        return ConstraintResult()
-
-    allowed_splits = {var: frozenset({1}) for var in ctx.reduction_vars}
-    k_var = _topk_output_k_var(ctx)
-    if k_var is None:
-        return ConstraintResult(allowed_splits=allowed_splits)
-
-    k_size = concretize_expr(ctx.it_space[k_var])
-    legal_k_splits = frozenset(
-        split
-        for split in divisors(k_size)
-        if split <= config.sencores and k_size // split <= TOPK_MAX_K_PER_CORE
-    )
-    if not legal_k_splits:
-        raise Unsupported(
-            f"topk(k={k_size}): no divisor within {config.sencores} cores gives "
-            f"k_per_core <= {TOPK_MAX_K_PER_CORE}."
-        )
-    allowed_splits[k_var] = legal_k_splits
-    return ConstraintResult(allowed_splits=allowed_splits)
 
 
 def _keep_by_index_axes(ctx: WorkDivConstraintContext) -> set[Symbol] | None:

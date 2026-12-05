@@ -48,6 +48,7 @@ from torch_spyre._inductor.pass_utils import (
     host_coordinates,
     identify_matmul_inputs,
     indirect_info_from_op,
+    is_topk,
     partial_index_entry_syms,
     shared_indirect_data_syms,
     input_layout_for_operation,
@@ -463,6 +464,38 @@ class ReductionNode(ComputeNode):
                 for i, dep in enumerate(others, start=1)
             ),
         }
+
+
+@dataclass(eq=False, kw_only=True)
+class TopKNode(ReductionNode):
+    """A top-k: the search axes stay whole and the K axis splits in few enough
+    results per core. ``k`` is the output axis absent from every read, ``None``
+    when there is not exactly one."""
+
+    RESTRICTIONS = ReductionNode.RESTRICTIONS | Restriction.TOPK_SPLITS
+    k: Axis | None = None
+
+    @classmethod
+    def matches(cls, op: "Operation | Buffer") -> bool:
+        return is_topk(op)
+
+    @classmethod
+    def operands_from_ir(
+        cls, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
+    ) -> dict[str, Any]:
+        read_symbols = {
+            symbol
+            for dep in _memory_reads(op)
+            for symbol in dep.index.free_symbols
+            if isinstance(symbol, sympy.Symbol)
+        }
+        candidates = [
+            symbol
+            for symbol in _write(op).index.free_symbols
+            if isinstance(symbol, sympy.Symbol) and symbol not in read_symbols
+        ]
+        k = axes.get(candidates[0]) if len(candidates) == 1 else None
+        return {**super().operands_from_ir(op, axes), "k": k}
 
 
 @dataclass(eq=False, kw_only=True)
