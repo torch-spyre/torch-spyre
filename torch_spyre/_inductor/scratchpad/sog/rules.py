@@ -385,11 +385,29 @@ def _window_unsplit(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult
     return ConstraintResult(blocked=set(window_dims))
 
 
+def _strided_spatial_unsplit(
+    node: ComputeNode, frame: DivisionFrame
+) -> ConstraintResult:
+    """Block output image dims for strided windows while the config forbids splitting
+    them. Span-limit commitments win, handled by ``merge_constraint_results``."""
+    assert isinstance(node, WindowedReductionNode)
+    if not config.disable_conv2d_spatial_split:
+        return ConstraintResult()
+    return ConstraintResult(
+        blocked={
+            sym
+            for sym in node.strided_spatial_syms
+            if sym in frame.it_space and concretize_expr(frame.it_space[sym]) > 1
+        }
+    )
+
+
 # In evaluation order; an error names the first rule that finds a conflict.
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: _padded_reduction_unsplit,
     Restriction.ENCODED_K_UNSPLIT: _encoded_k_unsplit,
     Restriction.INDIRECT_ACCESS: _indirect_access_unsplit,
+    Restriction.STRIDED_SPATIAL_UNSPLIT: _strided_spatial_unsplit,
     Restriction.WINDOW_UNSPLIT: _window_unsplit,
     Restriction.TOPK_SPLITS: _topk_splits,
     Restriction.KEEP_BY_INDEX_K_SPLIT: _keep_by_index_k_split,

@@ -320,6 +320,34 @@ def test_a_topk_names_its_k_axis_and_keeps_the_search_axis_whole(ir, factory):
     )
 
 
+@pytest.mark.parametrize(
+    "params_key, strides, expected",
+    [
+        ("conv_params", {"stride_h": 2, "stride_w": 1}, ["d2", "d3"]),
+        ("conv_params", {"stride_i": 1, "stride_j": 2}, ["d2", "d3"]),
+        ("conv_params", {"stride_h": 1, "stride_w": 1}, []),
+        ("pool_params", {"stride_h": 2, "stride_w": 2}, ["d3"]),
+    ],
+)
+def test_a_strided_window_names_the_output_spatial_vars_it_forbids_splitting(
+    ir, factory, params_key, strides, expected
+):
+    _, load = ir.input_buffer("a", [2, 3, 8, 16])
+    op = ir.reduction(
+        "windowed",
+        [2, 3, 8, 16],
+        [3, 3],
+        lambda i, r: load([i[0], i[1], i[2], i[3]]),
+    )
+    # Reduction is frozen, and its constructor does not know the window ops.
+    reduction_type = "conv2d" if params_key == "conv_params" else AVGPOOL2D_OP
+    object.__setattr__(op.data, "reduction_type", reduction_type)
+    object.__setattr__(op.data, "op_info", {params_key: strides})
+    node = factory.make(op)
+    assert isinstance(node, WindowedReductionNode)
+    assert [symbol.name for symbol in node.strided_spatial_syms] == expected
+
+
 def test_reduction_node_flags_its_reduction_axis(ir, factory):
     node = factory.make(make_reduction_op(ir))
     assert [(a.symbol.name, a.reduction) for a in node.axes] == [

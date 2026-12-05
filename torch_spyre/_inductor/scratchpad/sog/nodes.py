@@ -504,14 +504,51 @@ class TopKNode(ReductionNode):
         return {**super().operands_from_ir(op, axes), "k": k}
 
 
+def _strided_spatial_syms(op: ComputedBuffer) -> tuple[sympy.Symbol, ...]:
+    """The output spatial vars a strided pool or convolution writes: the last two of
+    a convolution, the last one of a pool. Splitting them produces incorrect
+    per-core DSM addressing."""
+    op_info = getattr(op.data, "op_info", None)
+    if not isinstance(op_info, dict):
+        return ()
+    # Convs record their geometry under conv_params, pools under pool_params; the
+    # same reasoning applies to both.
+    conv_params = op_info.get("conv_params")
+    is_conv_op = isinstance(conv_params, dict)
+    window_params = conv_params if is_conv_op else op_info.get("pool_params")
+    if not isinstance(window_params, dict):
+        return ()
+    # Depthwise conv2d (#3510) records stride as stride_i/stride_j; forward
+    # conv2d (#3284) and the pools record it as stride_h/stride_w. Accept either
+    # spelling so the strided-spatial-split block covers every windowed path.
+    stride_i = window_params.get("stride_i", window_params.get("stride_h", 1))
+    stride_j = window_params.get("stride_j", window_params.get("stride_w", 1))
+    if (stride_i or 1) <= 1 and (stride_j or 1) <= 1:
+        return ()
+    ranges = list(_write(op).ranges)
+    # A strided pool only needs the INNERMOST spatial dim blocked.
+    return tuple(
+        sym
+        for sym in (ranges[-2:] if is_conv_op else ranges[-1:])
+        if isinstance(sym, sympy.Symbol)
+    )
+
+
 @dataclass(eq=False, kw_only=True)
 class WindowedReductionNode(ReductionNode):
     """A pool or a convolution: its kernel window stays on one core. ``kernel_dims``
-    counts the kernel dims wider than 1 of a forward convolution."""
+    counts the kernel dims wider than 1 of a forward convolution, and
+    ``strided_spatial_syms`` are the output spatial vars of a strided window: the
+    last two of a convolution, the last one of a pool, none when unstrided."""
 
-    RESTRICTIONS = ReductionNode.RESTRICTIONS | Restriction.WINDOW_UNSPLIT
+    RESTRICTIONS = (
+        ReductionNode.RESTRICTIONS
+        | Restriction.WINDOW_UNSPLIT
+        | Restriction.STRIDED_SPATIAL_UNSPLIT
+    )
     reduction_type: str
     kernel_dims: int = 0
+    strided_spatial_syms: tuple[sympy.Symbol, ...] = ()
 
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:
@@ -539,6 +576,7 @@ class WindowedReductionNode(ReductionNode):
             **super().operands_from_ir(op, axes),
             "reduction_type": op.data.reduction_type,
             "kernel_dims": kernel_dims,
+            "strided_spatial_syms": _strided_spatial_syms(op),
         }
 
 

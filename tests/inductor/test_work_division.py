@@ -66,6 +66,7 @@ from torch_spyre._C import (
     get_device_dtype,
 )
 from torch_spyre._inductor.loop_queries import LoopProgram
+from torch_spyre._inductor import config as ts_config
 from torch_spyre._inductor import pass_utils as pass_utils_module
 from torch_spyre._inductor import passes, work_division_constraints
 from torch_spyre._inductor import work_division as work_division_module
@@ -180,7 +181,6 @@ from torch_spyre._inductor.work_division_constraints import (
     aligned_ownership_split_domains,
     coarse_tile_local_dim_split_domains,
     collect_work_division_constraints,
-    conv_spatial_blocked_vars,
     direct_read_source_stick_split_domains,
     overlapping_coordinate_extents,
     overlapping_window_split_domains,
@@ -827,7 +827,11 @@ class _EveryRuleMatmulNode(MatmulNode):
     """A matmul class that also names the indirect-access flag, as a test defines a
     class to change the flags."""
 
-    RESTRICTIONS = MatmulNode.RESTRICTIONS | Restriction.INDIRECT_ACCESS
+    RESTRICTIONS = (
+        MatmulNode.RESTRICTIONS
+        | Restriction.INDIRECT_ACCESS
+        | Restriction.STRIDED_SPATIAL_UNSPLIT
+    )
 
 
 def _matmul_node(input_tds, output_td, node_class=MatmulNode):
@@ -2786,53 +2790,56 @@ class TestRestrictionsHold(unittest.TestCase):
 
 
 class TestConvSpatialBlockedVars(unittest.TestCase):
-    _PATCH_TARGET = "torch_spyre._inductor.work_division_constraints.op_read_writes"
     _PLACEHOLDER_TD = _tensor_dep("conv_placeholder", (128,), (_isym("_conv"),))
 
-    def _context(self, stride):
+    def _context(self, strided):
         mb, out, i, j = (_isym(name) for name in ("mb", "out", "i", "j"))
         op = _computed_buffer((2, 3, 8, 16), name="strided_conv")
-        op.data.op_info = {
-            "conv_params": {"stride_i": stride[0], "stride_j": stride[1]}
-        }
+        node = _rule_node(
+            WindowedReductionNode,
+            reduction_type=CONV2D_FWD_OP,
+            strided_spatial_syms=(i, j) if strided else (),
+        )
         return (
             _make_context(
                 op,
                 self._PLACEHOLDER_TD,
                 it_space={mb: 2, out: 3, i: 8, j: 16},
+                node=node,
             ),
             i,
             j,
         )
 
-    def _blocked(self, ctx, i, j):
-        """Run the constraint against the (mb, out, i, j) output write ranges."""
-        rw = MagicMock()
-        # Inductor stores ranges in OrderedSet, which does not support slices.
-        rw.writes = [MagicMock(ranges=(_isym("mb"), _isym("out"), i, j))]
-        with patch(self._PATCH_TARGET, return_value=rw):
-            return conv_spatial_blocked_vars(ctx).blocked
+    def _blocked(self, ctx):
+        return splits_while_stuck(
+            ctx.node, Restriction.STRIDED_SPATIAL_UNSPLIT, ctx
+        ).blocked
 
     def test_blocks_spatial_dims_for_strided_conv(self):
-        ctx, i, j = self._context((2, 1))
-        self.assertEqual(self._blocked(ctx, i, j), {i, j})
+        ctx, i, j = self._context(strided=True)
+        self.assertEqual(self._blocked(ctx), {i, j})
 
     def test_allows_spatial_dims_for_unstrided_conv(self):
         # An unstrided conv splits spatially per-core, so nothing is blocked --
-        # including a collapsed (kernel-extent-1) axis, whose split is correct
-        # (see conv_spatial_blocked_vars).
-        ctx, i, j = self._context((1, 1))
-        self.assertEqual(self._blocked(ctx, i, j), set())
+        # including a collapsed (kernel-extent-1) axis, whose split is correct.
+        ctx, _, _ = self._context(strided=False)
+        self.assertEqual(self._blocked(ctx), set())
+
+    def test_a_collapsed_spatial_axis_is_not_blocked(self):
+        ctx, i, j = self._context(strided=True)
+        ctx.it_space[i] = 1
+        self.assertEqual(self._blocked(ctx), {j})
+
+    def test_nothing_is_blocked_while_the_config_allows_the_split(self):
+        ctx, _, _ = self._context(strided=True)
+        with ts_config.patch(disable_conv2d_spatial_split=False):
+            self.assertEqual(self._blocked(ctx), set())
 
     def test_span_commit_conflicting_with_spatial_block_raises_unsupported(self):
-        ctx, i, j = self._context((2, 1))
+        ctx, i, _ = self._context(strided=True)
         ctx.committed_splits = {i: 2}
-        rw = MagicMock()
-        rw.writes = [MagicMock(ranges=(_isym("mb"), _isym("out"), i, j))]
-        with (
-            patch(self._PATCH_TARGET, return_value=rw),
-            self.assertRaisesRegex(Unsupported, "blocked dim"),
-        ):
+        with self.assertRaisesRegex(Unsupported, "blocked dim"):
             collect_work_division_constraints(ctx)
 
     def test_blocked_spatial_dims_are_not_distributed(self):
@@ -2927,14 +2934,14 @@ class TestFinalMappingConstraints(unittest.TestCase):
             it_space={mb: 2, out: 3, i: 8, j: 16, channel: 64, ki: 3},
             reduction_vars=[channel, ki],
             node=_rule_node(
-                WindowedReductionNode, reduction_type=CONV2D_FWD_OP, kernel_dims=1
+                WindowedReductionNode,
+                reduction_type=CONV2D_FWD_OP,
+                kernel_dims=1,
+                strided_spatial_syms=(i, j),
             ),
         )
-        rw = MagicMock()
-        rw.writes = [MagicMock(ranges=(mb, out, i, j))]
 
-        with patch(TestConvSpatialBlockedVars._PATCH_TARGET, return_value=rw):
-            result = collect_work_division_constraints(ctx)
+        result = collect_work_division_constraints(ctx)
 
         self.assertEqual(result.blocked, {i, j, ki})
 
@@ -3337,7 +3344,7 @@ class TestCollectWorkDivisionConstraints(unittest.TestCase):
     def _collect(self, results, **context_kwargs):
         rules = (
             Restriction.PADDED_REDUCTION_UNSPLIT,
-            "conv_spatial_blocked_vars",
+            Restriction.STRIDED_SPATIAL_UNSPLIT,
             PortFact.QFP8WT,
             Restriction.ENCODED_K_UNSPLIT,
             Restriction.INDIRECT_ACCESS,
