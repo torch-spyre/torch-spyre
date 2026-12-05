@@ -124,6 +124,7 @@ from torch_spyre._inductor.scratchpad.sog import rules as sog_rules
 from torch_spyre._inductor.scratchpad.sog.flags import PortFact, Restriction
 from torch_spyre._inductor.scratchpad.sog.hardware import SPYRE_V1
 from torch_spyre._inductor.scratchpad.sog.nodes import (
+    GatherNode,
     MatmulNode,
     OpaqueNode,
     PointwiseNode,
@@ -177,7 +178,6 @@ from torch_spyre._inductor.work_division_constraints import (
     collect_work_division_constraints,
     conv_spatial_blocked_vars,
     direct_read_source_stick_split_domains,
-    indirect_access_split_domains,
     keep_by_index_k_split_constraint,
     keep_by_index_pinned_search_space_vars,
     overlapping_coordinate_extents,
@@ -823,11 +823,18 @@ def _rule_node(node_class=ReductionNode, **fields):
     )
 
 
-def _matmul_node(input_tds, output_td):
+class _EveryRuleMatmulNode(MatmulNode):
+    """A matmul class that also names the indirect-access flag, as a test defines a
+    class to change the flags."""
+
+    RESTRICTIONS = MatmulNode.RESTRICTIONS | Restriction.INDIRECT_ACCESS
+
+
+def _matmul_node(input_tds, output_td, node_class=MatmulNode):
     """A matmul node whose ports carry the facts the tensor deps' layouts give."""
     x_td, y_td = input_tds
     k, n = Axis(_isym("k"), sympy.Integer(1)), Axis(_isym("n"), sympy.Integer(1))
-    node = MatmulNode(
+    node = node_class(
         name="matmul_node",
         layout=output_td.layout,
         axes=(),
@@ -3281,7 +3288,7 @@ class TestCollectWorkDivisionConstraints(unittest.TestCase):
             "conv_spatial_blocked_vars",
             PortFact.QFP8WT,
             Restriction.ENCODED_K_UNSPLIT,
-            "indirect_access_split_domains",
+            Restriction.INDIRECT_ACCESS,
         )
         with ExitStack() as stack:
             for rule, result in zip(rules, results):
@@ -3303,11 +3310,17 @@ class TestCollectWorkDivisionConstraints(unittest.TestCase):
                         lambda _ctx, result=result: result,
                     )
                 )
+            node = _matmul_node(
+                [self._PLACEHOLDER_TD] * 2,
+                self._PLACEHOLDER_TD,
+                node_class=_EveryRuleMatmulNode,
+            )
+            node.out.facts |= PortFact.QFP8WT
             return collect_work_division_constraints(
                 _make_context(
                     self._PLACEHOLDER_OP,
                     self._PLACEHOLDER_TD,
-                    node=_matmul_node([self._PLACEHOLDER_TD] * 2, self._PLACEHOLDER_TD),
+                    node=node,
                     **context_kwargs,
                 )
             )
@@ -5601,34 +5614,45 @@ class TestTopKConstraints(unittest.TestCase):
 
 
 class TestIndirectAccessSplitDomains(unittest.TestCase):
-    _PATCH_TARGET = (
-        "torch_spyre._inductor.work_division_constraints.indirect_forbidden_split_syms"
-    )
+    def _gather(self, shared_data_syms, partial_entry_syms):
+        index = sympy.S.Zero
+        return GatherNode(
+            name="indirect_gather",
+            layout=None,
+            axes=(),
+            out=OutPort(),
+            table=InPort(name="table", operand=0, index=index),
+            index=InPort(name="index", operand=1, index=index),
+            shared_data_syms=shared_data_syms,
+            partial_entry_syms=partial_entry_syms,
+        )
 
-    _PLACEHOLDER_OP = _computed_buffer((128,), name="indirect_placeholder_buf")
-    _PLACEHOLDER_TD = _tensor_dep(
-        "indirect_placeholder_buf", (128,), (_isym("_placeholder"),)
-    )
+    def _frame(self):
+        placeholder = _tensor_dep(
+            "indirect_placeholder_buf", (128,), (_isym("_placeholder"),)
+        )
+        return _make_context(
+            _computed_buffer((128,), name="indirect_placeholder_buf"), placeholder
+        )
 
     def test_restricts_only_indirect_forbidden_dims(self):
         data_dim, partial_entry = _isym("data_dim"), _isym("partial_entry")
-        ctx = _make_context(
-            self._PLACEHOLDER_OP,
-            self._PLACEHOLDER_TD,
-            it_space_adjusted={data_dim: 4, partial_entry: 8, _isym("entry"): 16},
-        )
-        with patch(self._PATCH_TARGET, return_value={data_dim, partial_entry}):
-            result = indirect_access_split_domains(ctx)
+        node = self._gather(frozenset({data_dim}), frozenset({partial_entry}))
+        result = splits_while_stuck(node, Restriction.INDIRECT_ACCESS, self._frame())
         self.assertEqual(
             result.allowed_splits,
             {data_dim: frozenset({1}), partial_entry: frozenset({1})},
         )
 
     def test_non_indirect_op_yields_no_domains(self):
-        ctx = _make_context(self._PLACEHOLDER_OP, self._PLACEHOLDER_TD)
-        with patch(self._PATCH_TARGET, return_value=set()):
-            result = indirect_access_split_domains(ctx)
+        node = self._gather(frozenset(), frozenset())
+        result = splits_while_stuck(node, Restriction.INDIRECT_ACCESS, self._frame())
         self.assertEqual(result.allowed_splits, {})
+
+    def test_a_derivation_that_was_unsupported_raises_when_the_rule_runs(self):
+        node = self._gather(Unsupported("no layout for the table"), frozenset())
+        with self.assertRaisesRegex(Unsupported, "no layout for the table"):
+            splits_while_stuck(node, Restriction.INDIRECT_ACCESS, self._frame())
 
 
 class TestDecodeWeightDelivery(unittest.TestCase):

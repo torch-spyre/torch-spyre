@@ -33,7 +33,12 @@ from torch_spyre._inductor.pass_utils import concretize_expr
 from torch_spyre._inductor.scratchpad.sog.flags import PortFact, Restriction
 from torch_spyre._inductor.scratchpad.sog.graph import InPort, OutPort
 from torch_spyre._inductor.scratchpad.sog.hardware import HARDWARE, OpFactory
-from torch_spyre._inductor.scratchpad.sog.nodes import ComputeNode, restrictions
+from torch_spyre._inductor.scratchpad.sog.nodes import (
+    ComputeNode,
+    GatherNode,
+    ScatterNode,
+    restrictions,
+)
 
 if TYPE_CHECKING:
     from torch_spyre._inductor.work_division import TensorDep
@@ -164,10 +169,26 @@ def _qfp8wt_unsplit(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult
     )
 
 
+def _indirect_access_unsplit(
+    node: ComputeNode, frame: DivisionFrame
+) -> ConstraintResult:
+    """A gather value table and a scatter destination have one shared base on every
+    core, so their data dims stay at split 1. So does the entry dim of a partial
+    index stick. Other index-entry dims stay available for multicore work."""
+    assert isinstance(node, (GatherNode, ScatterNode))
+    unsplit: set[sympy.Symbol] = set()
+    for syms in (node.shared_data_syms, node.partial_entry_syms):
+        if isinstance(syms, Unsupported):
+            raise syms
+        unsplit |= syms
+    return ConstraintResult(allowed_splits={s: frozenset({1}) for s in unsplit})
+
+
 # In evaluation order; an error names the first rule that finds a conflict.
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: _padded_reduction_unsplit,
     Restriction.ENCODED_K_UNSPLIT: _encoded_k_unsplit,
+    Restriction.INDIRECT_ACCESS: _indirect_access_unsplit,
 }
 
 
