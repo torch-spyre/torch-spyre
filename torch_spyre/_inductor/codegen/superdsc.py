@@ -50,6 +50,7 @@ from torch_spyre._inductor.constants import (
     RESTICKIFY_OP,
     SHUFFLE_OP,
     SPYRE_INT32_OPS,
+    SPYRE_LANE_TO_FP32_OPS,
     TOPK_OPS,
     INDEX_MASKING_OPS,
 )
@@ -1347,7 +1348,12 @@ def _get_sdsc_spec_data_format(op, arg_data_format):
     muli32toi32) are bound to IEEE_FP32.  All other ops pass the tensor
     format through unchanged.
     """
-    if op in (FP32TOINT32_OP, INT32TOFP32_OP, *SPYRE_INT32_OPS):
+    if op in (
+        FP32TOINT32_OP,
+        INT32TOFP32_OP,
+        *SPYRE_INT32_OPS,
+        *SPYRE_LANE_TO_FP32_OPS,
+    ):
         return DataFormats.IEEE_FP32
     return arg_data_format
 

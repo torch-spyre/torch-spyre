@@ -1543,6 +1543,54 @@ def lower_softplus(x, beta=1.0, threshold=20.0):
     return pw
 
 
+def _lower_spyre_pointwise(op, *inputs, consts=(), dtype=None):
+    """A pointwise ``spyre::`` op over ``inputs`` broadcast together, with constant args.
+
+    The result has ``dtype``, or the first input's dtype when it is None.
+    """
+    fn = lowering.ops_wrapper(op.__name__)
+    inputs = lowering.broadcast_tensors(*inputs)
+    loaders = [x.make_loader() for x in inputs]
+
+    def inner_fn(index):
+        return fn(*(load(index) for load in loaders), *consts)
+
+    pw = Pointwise.create(
+        device=inputs[0].get_device(),
+        dtype=dtype or inputs[0].get_dtype(),
+        inner_fn=inner_fn,
+        ranges=inputs[0].get_size(),
+        origin_node=inputs[0].get_origin_node(),
+        traceback=inputs[0].get_traceback(),
+    )
+    pw.realize()
+    return pw
+
+
+@register_spyre_lowering(torch.ops.spyre.addi16)
+def lower_addi16(x, y):
+    return _lower_spyre_pointwise(torch.ops.spyre.addi16, x, y)
+
+
+@register_spyre_lowering(torch.ops.spyre.rotlxori16)
+def lower_rotlxori16(x, y, n):
+    return _lower_spyre_pointwise(torch.ops.spyre.rotlxori16, x, y, consts=(n,))
+
+
+@register_spyre_lowering(torch.ops.spyre.i16_low24_to_fp32)
+def lower_i16_low24_to_fp32(x):
+    return _lower_spyre_pointwise(
+        torch.ops.spyre.i16_low24_to_fp32, x, dtype=torch.float32
+    )
+
+
+@register_spyre_lowering(torch.ops.spyre.i16_top3_to_fp32)
+def lower_i16_top3_to_fp32(a, b, c):
+    return _lower_spyre_pointwise(
+        torch.ops.spyre.i16_top3_to_fp32, a, b, c, dtype=torch.float32
+    )
+
+
 @register_spyre_lowering(torch.ops.spyre.clamp)
 def lower_clamp(x, min=None, max=None):
     if min is None and max is None:

@@ -64,6 +64,54 @@ def _(count: torch.Tensor, max_value: int) -> torch.Tensor:
 torch.fx.node.has_side_effect(torch.ops.spyre.active_count_marker.default)
 
 
+@torch.library.custom_op("spyre::addi16", mutates_args=(), device_types="spyre")
+def addi16(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """x + y on int16 words, wrapping mod 2**16; a building block of the device RNG."""
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
+
+
+@addi16.register_fake
+def _(x: torch.Tensor, y: torch.Tensor):
+    return x.new_empty(torch.broadcast_shapes(x.shape, y.shape))
+
+
+@torch.library.custom_op("spyre::rotlxori16", mutates_args=(), device_types="spyre")
+def rotlxori16(x: torch.Tensor, y: torch.Tensor, n: int) -> torch.Tensor:
+    """rotl(x, n) ^ y on int16 words, n in 1..15: one Threefry MIX step in one kernel."""
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
+
+
+@rotlxori16.register_fake
+def _(x: torch.Tensor, y: torch.Tensor, n: int):
+    return x.new_empty(torch.broadcast_shapes(x.shape, y.shape))
+
+
+@torch.library.custom_op(
+    "spyre::i16_low24_to_fp32", mutates_args=(), device_types="spyre"
+)
+def i16_low24_to_fp32(x: torch.Tensor) -> torch.Tensor:
+    """(s + 1) * 2**-24 for s = the low 24 bits of each int32 lane, in (0, 1]; exact."""
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
+
+
+@i16_low24_to_fp32.register_fake
+def _(x: torch.Tensor):
+    return torch.empty(x.shape, dtype=torch.float32, device=x.device)
+
+
+@torch.library.custom_op(
+    "spyre::i16_top3_to_fp32", mutates_args=(), device_types="spyre"
+)
+def i16_top3_to_fp32(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    """(s + 1) * 2**-24 for s = the top bytes of three int32 lanes (a high), in (0, 1]."""
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
+
+
+@i16_top3_to_fp32.register_fake
+def _(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor):
+    return torch.empty(a.shape, dtype=torch.float32, device=a.device)
+
+
 @torch.library.custom_op("spyre::softplus", mutates_args=(), device_types="spyre")
 def softplus(
     input: torch.Tensor, beta: float = 1.0, threshold: float = 20.0
