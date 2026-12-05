@@ -4089,11 +4089,20 @@ class NameSwapHandler(WrapperHandler):
     AGENTS.md "Compiler Pass Conventions" and issue #2797).
     """
 
-    def __init__(self, inner, name_map: dict[str, str]):
+    def __init__(
+        self,
+        inner,
+        name_map: dict[str, str],
+        index_shift: dict[str, sympy.Expr] | None = None,
+    ):
         super().__init__(inner)
         self._name_map = name_map
+        self._index_shift = index_shift or {}
 
     def load(self, name, index):
+        shift = self._index_shift.get(name)
+        if shift is not None:
+            index = index - shift
         return super().load(self._name_map.get(name, name), index)
 
 
@@ -4104,8 +4113,11 @@ def redirect_computed_buffer_reads(
     *,
     pass_name: str,
     reason: str | None = None,
+    index_shift: dict[str, sympy.Expr] | None = None,
 ) -> ComputedBuffer:
     """Redirect ``op``'s reads through ``name_map`` and reconstruct the buffer.
+
+    ``index_shift`` subtracts a constant from the loads of a renamed buffer.
 
     Wraps ``op.data.inner_fn`` with ``NameSwapHandler`` so every ``load`` of a
     remapped buffer resolves to its replacement, then reconstructs the frozen
@@ -4123,7 +4135,7 @@ def redirect_computed_buffer_reads(
     orig_inner = op.data.inner_fn
 
     def new_inner_fn(*args, _map=name_map, _orig_inner=orig_inner):
-        with V.set_ops_handler(NameSwapHandler(V.ops, _map)):
+        with V.set_ops_handler(NameSwapHandler(V.ops, _map, index_shift)):
             return _orig_inner(*args)
 
     object.__setattr__(op.data, "inner_fn", new_inner_fn)
