@@ -24,6 +24,14 @@ with zeros_qfp8wt, filled by index_copy_ / index_put_, read by index_select thro
 a block table, and scored in FP8 x FP8 by spyre.scaled_bmm. V is stored as QFP8CH
 and dequantized for P @ V.
 
+tests/inductor/test_fp8_paged_attention.py (#5178) tests the same primitives at
+one synthetic geometry (KV = 2, D = 128, a 4-page cache): its QFP8WT direct-matmul
+tests gather one page with a one-entry index, and its multi-page gathers read a
+QFP8CH cache that is dequantized to fp16. These suites run the QFP8WT path at
+model geometries and several core counts, with multi-entry gathers, long block
+tables, batches and whole modules, which is where the KNOWN_FAILURES entries show
+up.
+
 Geometries come from Granite-3.3/4.1-8B-FP8 (identical attention dims) and the two
 Gemma-4-26B-A4B attention layer types. A K page is [KV, D, BS]: the QFP8WT [K, N]
 matrix has K = head_dim and N = block size, so the token axis is N.
@@ -39,26 +47,23 @@ Cases that fail today are listed in KNOWN_FAILURES and run as strict xfails that
 also check a fragment of the error message (expect_known_failure).
 """
 
-import contextlib
 import math
 import os
 import sys
 import zlib
 from typing import NamedTuple
 
-import regex as re
-
 import pytest
 import torch
 from torch._inductor.exc import InductorError
-from utils_inductor import DEVICE, strict_xfail
+from utils_inductor import DEVICE
 
 sys.path.insert(0, os.path.dirname(__file__))
 from scaled_bmm_common import (  # noqa: E402
     ACC_ULPS,
     FP8,
     FP16_OUTPUT_FLOOR,
-    StaleKnownFailure,
+    _expect_known_failure,
     _assert_within_bound,
     _cores,
     _fp8_exact,
@@ -85,6 +90,10 @@ _NO_DIM_MAPPING = "Could not find any suitable dimension mapping"
 _STICK_MULTIPLE = "Expect parameter value is multiple of stick size"
 _NO_CANDIDATE = "There must be at least one valid candidate"
 _SPLATTING = "No system in place for splatting of data formats with <16b"
+# Both errors below have an empty message, so the fragment comes from the
+# traceback: the function that raises StopIteration, and the failing assert.
+_PLANNER = "_cost_model_matmul_planner"
+_C_IN_SIZE_ASSERT = "len(c_in_size) == len(projected_dim_order)"
 
 _ISSUE_6914 = (
     "#6914: [fp8] paged attention: scaled_bmm on a QFP8WT page gathered with "
@@ -100,7 +109,7 @@ _ISSUE_6918 = (
 )
 _ISSUE_6437 = (
     "#6437: [fp8] scaled_bmm: StopIteration in _cost_model_matmul_planner "
-    "(no QFP8WT input), here for M > 1 against a gathered page"
+    "(no QFP8WT input)"
 )
 _ISSUE_2831 = (
     "#2831: FP8 _scaled_mm fails for K not a multiple of 128 "
@@ -223,22 +232,22 @@ KNOWN_FAILURES = [
         "test_prefill_attention",
         r".*",
         InductorError,
-        "StopIteration",
-        _ISSUE_6437,
+        _PLANNER,
+        _ISSUE_6437 + ", here for M > 1 against a gathered page",
     ),
     _KnownFailure(
         "test_gqa_decode",
         r".*",
         InductorError,
-        "StopIteration",
-        _ISSUE_6437,
+        _PLANNER,
+        _ISSUE_6437 + ", here for M > 1 against a gathered page",
     ),
     _KnownFailure(
         "test_fp8_linear_module",
         r"down_proj-prefill-cores\d+",
         InductorError,
-        "StopIteration",
-        _ISSUE_2831,
+        _PLANNER,
+        _ISSUE_6437 + ", here for _scaled_mm with an unaligned K; " + _ISSUE_2831,
     ),
     _KnownFailure(
         "test_fp8_linear_module",
@@ -251,8 +260,11 @@ KNOWN_FAILURES = [
         "test_fp8_gemma4_module",
         r"(mlp|experts)_l0-prefill-cores\d+",
         InductorError,
-        "StopIteration",
-        _ISSUE_2831 + " (fails on down_proj)",
+        _PLANNER,
+        _ISSUE_6437
+        + ", here for _scaled_mm with an unaligned K; "
+        + _ISSUE_2831
+        + " (fails on down_proj)",
     ),
     _KnownFailure(
         "test_fp8_gemma4_module",
@@ -265,7 +277,7 @@ KNOWN_FAILURES = [
         "test_fp8_gemma4_module",
         r"(attn|decoder)_l(0|5)-(prefill|decode)-cores\d+",
         InductorError,
-        "AssertionError",
+        _C_IN_SIZE_ASSERT,
         "#3732: propagate_layouts asserts len(c_in_size) == len(projected_dim_order) "
         "for quantize_fp8_with_scale after the [1, 16, T, 256] -> [1, T, 4096] "
         "reshape before o_proj",
@@ -289,42 +301,12 @@ KNOWN_FAILURES = [
 ]
 
 
-def known_failure(test, case):
-    """The first KNOWN_FAILURES entry for ``test`` whose pattern matches ``case``."""
-    return next(
-        (k for k in KNOWN_FAILURES if k.test == test and re.fullmatch(k.pattern, case)),
-        None,
-    )
-
-
-@contextlib.contextmanager
 def expect_known_failure(request):
     """Run the body as an xfail if a KNOWN_FAILURES entry matches this case.
 
-    The xfail is strict with ``raises=entry.raises`` (non-strict only for an entry
-    marked unstable). An error of that type whose message lacks ``entry.match`` is
-    re-raised as StaleKnownFailure, which the xfail does not accept.
+    The shared scaled_bmm_common helper, reading this suite's table.
     """
-    callspec = getattr(request.node, "callspec", None)
-    entry = known_failure(request.node.originalname, callspec.id if callspec else "")
-    if entry is None:
-        yield
-        return
-    if entry.strict:
-        strict_xfail(request, raises=entry.raises, reason=entry.reason)
-    else:
-        request.applymarker(
-            pytest.mark.xfail(raises=entry.raises, strict=False, reason=entry.reason)
-        )
-    try:
-        yield
-    except entry.raises as e:
-        if entry.match not in str(e):
-            raise StaleKnownFailure(
-                f"{entry.reason}: expected {entry.match!r} in the error, got "
-                f"{type(e).__name__}: {str(e)[:500]}"
-            ) from e
-        raise
+    return _expect_known_failure(request, KNOWN_FAILURES)
 
 
 CORES_BASE = (1, 32)
@@ -381,7 +363,7 @@ class DecodeCase(NamedTuple):
         return self.batch * self.pages + 2
 
 
-# Section 2 of the plan: decode QK^T through the paged cache.
+# Decode QK^T through the paged cache.
 DECODE_CASES = [
     DecodeCase(
         "PADQ-01",
@@ -477,9 +459,9 @@ DECODE_CASES = [
 
 DECODE = {c.fvt_id: c for c in DECODE_CASES}
 
-# Section 3: full decode attention. The online softmax is unrolled per page and
+# Full decode attention. The online softmax is unrolled per page and
 # compile time grows with the page count (about 110 s for 16 pages), so these run
-# 4 pages per sequence; Section 2 covers the full contexts.
+# 4 pages per sequence; test_decode_scores covers the full contexts.
 ATTENTION_CASES = [
     DecodeCase(
         "PADA-01",
@@ -546,7 +528,7 @@ class PrefillCase(NamedTuple):
         return math.ceil(self.tokens / 128)
 
 
-# Section 4: prefill on the direct FP8 path. M = tokens * gqa (row m = t*gqa + g).
+# Prefill on the direct FP8 path. M = tokens * gqa (row m = t*gqa + g).
 PREFILL_CASES = [
     PrefillCase(
         "PAPF-01", "granite-3.3_t41", "granite-8b", 1, 41, CORES_BASE, "SBMDL-01"
@@ -697,7 +679,7 @@ def fill_k_cache(cache, k_pages, page_ids):
 
 
 def assert_cache_holds(cache, expected):
-    """C-CACHE: the device cache reads back byte-equal to ``expected`` (fp32).
+    """The device cache reads back byte-equal to ``expected`` (fp32).
 
     ``expected`` holds FP8-exact values, so the CPU FP8 cast is the exact
     quantization the device must have produced.
@@ -787,7 +769,8 @@ def attention_fn(pages, v_scale_cache=False, masked=False):
     """Decode or prefill attention over the pages, with online softmax.
 
     Returns (output [B, KV, M, D], raw scores [B, KV, M, P * BS]). The raw scores
-    are returned so C-SCORE judges them and C-ATTN can start from them.
+    are returned so assert_bound judges them and assert_attention can start
+    from them.
     """
 
     def fn(q, sq, kc, vc, vs, *rest):
@@ -827,7 +810,7 @@ def attention_fn(pages, v_scale_cache=False, masked=False):
 
 
 def assert_bound(out, ref, absum, dtype=torch.float16):
-    """The FVT matmul rule: shape and dtype, then every element within the bound.
+    """The matmul check: shape and dtype, then every element within the bound.
 
     ``_assert_within_bound`` (the scaled_bmm FVT's check) asserts the shape and the
     element-wise bound ``ACC_ULPS * u * sum|ab| + floor``; a NaN or Inf fails it.
@@ -837,10 +820,10 @@ def assert_bound(out, ref, absum, dtype=torch.float16):
 
 
 def assert_attention(out, raw_scores, v_values, block_table, mask=None):
-    """C-ATTN: ``out`` against softmax of the device's own scores times V.
+    """Check ``out`` against softmax of the device's own scores times V.
 
     Starting from the device scores keeps a score error from being judged twice
-    (C-SCORE already bounds it). Bound: ACC_ULPS * u * sum_j p_j |v_j| + floor.
+    (assert_bound already bounds it). Bound: ACC_ULPS * u * sum_j p_j |v_j| + floor.
     A masked key that leaks into the output fails it, since v carries values up
     to 448 there.
     """

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""FP8 paged-attention FVT at model-derived shapes and core counts (Sections 2-4).
+"""FP8 paged-attention FVT at model-derived shapes and core counts.
 
 Decode Q·Kᵀ, full decode attention and prefill attention through a QFP8WT K cache
 at Granite-3.3/4.1-8B-FP8 and Gemma-4-26B-A4B geometries. Work division depends
@@ -53,17 +53,17 @@ from paged_attention_common import (  # noqa: E402
 
 
 class TestPagedAttentionShapes:
-    """Sections 2-4: the paged FP8 path at model shapes and core counts."""
+    """The paged FP8 path at model shapes and core counts."""
 
     @pytest.mark.parametrize("fvt_id,sencores", DECODE_PARAMS)
     def test_decode_scores(self, fvt_id, sencores, request):
-        """Section 2: decode Q·Kᵀ over every page of a block table.
+        """Decode Q·Kᵀ over every page of a block table.
 
         The cache is filled on the device by one multi-page index_copy_ in block
-        table order, read back byte-exact (C-CACHE, spare pages included), then
-        each page is gathered with index_select and scored with scaled_bmm
-        (C-SCORE). One query head per KV head (M = 1); see test_gqa_decode for M
-        > 1.
+        table order and read back byte-exact (assert_cache_holds, spare pages
+        included). Then each page is gathered with index_select and scored with
+        scaled_bmm (assert_bound). One query head per KV head (M = 1); see
+        test_gqa_decode for M > 1.
         """
         with expect_known_failure(request):
             case = DECODE[fvt_id]
@@ -82,10 +82,11 @@ class TestPagedAttentionShapes:
 
     @pytest.mark.parametrize("fvt_id,sencores", ATTENTION_PARAMS)
     def test_decode_attention(self, fvt_id, sencores, request):
-        """Section 3: decode attention, online softmax across pages, then P @ V.
+        """Decode attention, online softmax across pages, then P @ V.
 
         V is a QFP8CH cache [NB, BS, KV, D] filled by index_copy_ and dequantized
-        per page. The raw scores must pass C-SCORE and the output C-ATTN.
+        per page. The raw scores must pass assert_bound and the output
+        assert_attention.
         """
         with expect_known_failure(request):
             case = ATTENTION[fvt_id]
@@ -107,7 +108,7 @@ class TestPagedAttentionShapes:
 
     @pytest.mark.parametrize("fvt_id,sencores", PREFILL_PARAMS)
     def test_prefill_attention(self, fvt_id, sencores, request):
-        """Section 4: prefill attention on the direct FP8 path, causal.
+        """Prefill attention on the direct FP8 path, causal.
 
         The prompt's K is written into 128-token pages (the last one padded with
         zeros) and scored with the GQA group folded into M: Q is [B, KV, T * gqa,

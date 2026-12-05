@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Gemma-4-26B-A4B-it modules with FP8 linears (FP8 paged-attention FVT, Section 13).
+"""Gemma-4-26B-A4B-it modules with FP8 linears (part of the FP8 paged-attention FVT).
 
 The modules are the ones hf-adapters module-tests in bf16
 (``tests/configs/module_tests/gemma-4-26B-A4B-it.yaml``), run as the FP8 checkpoint
@@ -27,19 +27,19 @@ An FP8 Linear is the checkpoint's path: the weight goes to the device through
 ``_dma_to_spyre_fp8_kernel`` (QFP8WT KERNEL layout), the activation through
 ``quantscalepertokenfp8`` -> ``quantize_fp8_with_scale``, the matmul is
 ``_scaled_mm`` with the per-token scale, and the per-channel weight scale is
-applied after it (``scaled_bmm`` takes per-tensor scales only, FRS 5.1).
+applied after it (``scaled_bmm`` takes per-tensor scales only).
 
-Checks (FVT Section 13 pass criteria):
+Checks:
 
-* 13a, a single FP8 Linear: shape, bf16, and every element within the scaled_bmm
+* A single FP8 Linear: shape, bf16, and every element within the scaled_bmm
   FVT fp16 bound of ``(q_x @ q_w) * s_x * s_w[n]`` plus one bf16 rounding. The
   device's per-token scale must be within 2 ulps of ``amax / 448`` (the op encodes
   1/448 in 16 bits), and the reference quantizes the input with that scale.
-* 13b, a module: as hf-adapters' ``test_with_cpu``, against the same module run on
+* A module: as hf-adapters' ``test_with_cpu``, against the same module run on
   the CPU in fp32 with the same FP8 weights: the same output tensors, each bf16,
   finite and within relative L2 error 0.05 (the metric of the scaled_bmm FVT's
-  SBDMA-08). Every FP8 Linear inside is also held to the 13a bound against its
-  own device inputs, which the graph returns.
+  SBDMA-08). Every FP8 Linear inside is also held to the single-Linear bound
+  against its own device inputs, which the graph returns.
 """
 
 import functools
@@ -165,7 +165,7 @@ def _device_linear(weights, records):
 
 
 def _cpu_linear(weights, names):
-    """FP8 Linear on the CPU in fp32 (FRS 6.1 quantization); records call order."""
+    """FP8 Linear on the CPU in fp32, per-token quantized; records call order."""
 
     def linear(name, x):
         q_w, s_w = weights[name]
@@ -180,7 +180,7 @@ def _cpu_linear(weights, names):
 
 
 def _check_linear(name, x2, s_x, y, q_w, s_w):
-    """13a: the per-token scale, then every element of y within the matmul bound."""
+    """The per-token scale, then every element of y within the matmul bound."""
     xf, sx = x2.float(), s_x.float()
     eps = torch.finfo(s_x.dtype).eps
     expected_scale = xf.abs().amax(dim=-1, keepdim=True) / FP8_MAX
@@ -219,7 +219,7 @@ def _assert_linear_bound(name, y, ref, absum):
 
 
 def _check_linears(names, records, weights):
-    """Every FP8 Linear the module ran on the device meets the 13a bound."""
+    """Every FP8 Linear the module ran on the device meets the single-Linear bound."""
     assert len(records) == 3 * len(names), (
         f"device ran {len(records) // 3} FP8 Linears, the CPU module {len(names)}"
     )
@@ -230,7 +230,7 @@ def _check_linears(names, records, weights):
 
 
 def _assert_module_output(out, ref, what):
-    """13b: shape, bf16, finite, relative L2 error < 0.05."""
+    """Shape, bf16, finite, relative L2 error < 0.05."""
     assert out.shape == ref.shape, f"{what}: shape {tuple(out.shape)} != {ref.shape}"
     assert out.dtype == BF16, f"{what}: dtype {out.dtype}, expected bfloat16"
     o = out.float()
@@ -492,7 +492,7 @@ def _decoder_hidden(shape, tag):
 
 
 # --------------------------------------------------------------------------
-# Section 13a: FP8 Linear projections
+# FP8 Linear projections
 # --------------------------------------------------------------------------
 
 
@@ -583,11 +583,11 @@ LINEAR_PARAMS = [
 
 
 class TestFp8Gemma4Linears:
-    """Section 13a: each FP8 Linear shape of Gemma-4-26B-A4B-it."""
+    """Each FP8 Linear shape of Gemma-4-26B-A4B-it."""
 
     @pytest.mark.parametrize("key,phase,sencores", LINEAR_PARAMS)
     def test_fp8_linear_module(self, key, phase, sencores, request):
-        """PAMD-01..16: one FP8 Linear at an hf-adapters Linear entry's shape.
+        """One FP8 Linear at an hf-adapters Linear entry's shape.
 
         x is the entry's bf16 input ([1, 128, K] prefill, [1, 1, K] decode); the
         output must be bf16 and within the matmul bound of (q_x @ q_w) s_x s_w.
@@ -612,7 +612,7 @@ class TestFp8Gemma4Linears:
 
 
 # --------------------------------------------------------------------------
-# Section 13b: FP8 Gemma-4 modules
+# FP8 Gemma-4 modules
 # --------------------------------------------------------------------------
 
 
@@ -831,7 +831,7 @@ def _assert_fp8_neighbour(got, exact):
 
 
 def _run_attention_fp8_cache(case):
-    """PAMD-23/24: decode attention whose K lives in a QFP8WT page cache.
+    """Decode attention whose K lives in a QFP8WT page cache.
 
     The cache holds ``pages`` full pages of past keys (positions 0 .. pages*128-1,
     FP8 with the static K scale). The step writes its own key as a new page
@@ -953,14 +953,15 @@ _RUNNERS = {
 
 
 class TestFp8Gemma4Modules:
-    """Section 13b: Gemma-4-26B-A4B-it modules with FP8 linears."""
+    """Gemma-4-26B-A4B-it modules with FP8 linears."""
 
     @pytest.mark.parametrize("key,sencores", MODULE_PARAMS)
     def test_fp8_gemma4_module(self, key, sencores, request):
-        """PAMD-17..30: a module vs the same module on the CPU, as test_with_cpu.
+        """A module vs the same module on the CPU, as test_with_cpu.
 
         Every output tensor is compared (rel-L2 < 0.05, bf16, finite) and every
-        FP8 Linear inside the module meets the 13a bound against its own inputs.
+        FP8 Linear inside the module meets the single-Linear bound against its
+        own inputs.
         """
         with expect_known_failure(request):
             case = _MODULES[key]

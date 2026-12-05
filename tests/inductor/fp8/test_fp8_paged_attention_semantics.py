@@ -13,8 +13,7 @@
 # limitations under the License.
 
 """FP8 paged-attention FVT for the cache contract, writes, block tables, scales,
-masking, multi-layer caches, host transfer, input dtype and for_each_tile
-(Sections 1 and 5-12).
+masking, multi-layer caches, host transfer, input dtype and for_each_tile.
 
 These properties do not depend on the core count, so they run at CORES_SEMANTIC
 only. Shared cases and helpers are in paged_attention_common.py;
@@ -84,7 +83,7 @@ def _p(fvt_id, key, *values):
 
 
 # --------------------------------------------------------------------------
-# Section 1: cache allocation and layout contract
+# Cache allocation and layout contract
 # --------------------------------------------------------------------------
 
 _LAYOUT_CASES = [
@@ -96,11 +95,11 @@ _LAYOUT_CASES = [
 
 
 class TestPagedCacheLayout:
-    """Section 1: zeros_qfp8wt at the model caches, and the block sizes it refuses."""
+    """zeros_qfp8wt at the model caches, and the block sizes it refuses."""
 
     @pytest.mark.parametrize("shape", _LAYOUT_CASES)
     def test_cache_layout(self, shape):
-        """PAAL-01..04: the cache is QFP8WT, [NB, KV, D, 1, BS] on device, zero."""
+        """The cache is QFP8WT, [NB, KV, D, 1, BS] on device, zero."""
         cache = zeros_qfp8wt(shape)
         assert cache.dtype == FP8
         assert cache.device.type == DEVICE
@@ -113,7 +112,7 @@ class TestPagedCacheLayout:
     @expects_raise
     @pytest.mark.parametrize("block_size", [16, 32], ids=["bs16", "bs32"])
     def test_cache_rejects_block_size(self, block_size):
-        """PAAL-05/06: block sizes vLLM uses (16 is its GPU default) violate N % 64.
+        """Block sizes vLLM uses (16 is its GPU default) violate N % 64.
 
         A design limit of the QFP8WT [2, 64] stick, not a missing feature.
         """
@@ -124,15 +123,15 @@ class TestPagedCacheLayout:
 
 
 # --------------------------------------------------------------------------
-# Section 5: cache write path
+# Cache write path
 # --------------------------------------------------------------------------
 
 
 class TestPagedCacheWrite:
-    """Section 5: the writes a serving loop makes, other than one whole-page copy."""
+    """The writes a serving loop makes, other than one whole-page copy."""
 
     def test_index_put(self):
-        """PAWR-02: index_put_ of two QFP8WT pages into a graph input (C-CACHE)."""
+        """index_put_ of two QFP8WT pages into a graph input (assert_cache_holds)."""
         ids = [6, 1]
         k = _k_pages(2, GRANITE, BS, "PAWR-02")
         cache = zeros_qfp8wt((8, GRANITE.kv, GRANITE.d, BS))
@@ -150,7 +149,7 @@ class TestPagedCacheWrite:
         assert_cache_holds(cache, expected)
 
     def test_two_scatters_one_graph(self):
-        """PAWR-03: two index_copy_ into one cache, then both pages read back.
+        """Two index_copy_ into one cache, then both pages read back.
 
         The second scatter and the reads must see the first write (#5178's
         read-after-mutation fix in the scratchpad allocator), on a QFP8WT cache.
@@ -177,7 +176,7 @@ class TestPagedCacheWrite:
         assert_bound(out, *ref_scores(q, expected, torch.tensor([[1, 3]])))
 
     def test_fill_and_decode_one_graph(self):
-        """PAWR-04: fill the last page and decode it in the same graph.
+        """Fill the last page and decode it in the same graph.
 
         #5178's end-to-end test uses page 0 only; a non-zero page index in one
         fill-and-decode graph is not covered elsewhere.
@@ -199,11 +198,12 @@ class TestPagedCacheWrite:
         assert_bound(out, *ref_scores(q, expected, torch.tensor([[5]])))
 
     def test_v_scale_unpadded(self):
-        """PAWR-05: per-token V scales in an unpadded [NB, BS, KV, 1] scale cache.
+        """Per-token V scales in an unpadded [NB, BS, KV, 1] scale cache.
 
         #5178's end-to-end test pads this cache to 64 to keep the scatter
         stick-aligned; here it uses the sub-stick scatter #5178 added, inside a
-        real decode (C-SCORE, C-ATTN, and the scales read back as written).
+        real decode (assert_bound, assert_attention, and the scales read back as
+        written).
         """
         tag, pages = "PAWR-05", 2
         kc, bt, k_values = build_k_cache(tag, GRANITE, BS, 1, pages)
@@ -235,11 +235,12 @@ class TestPagedCacheWrite:
         assert_attention(out, raw, v_values, bt)
 
     def test_append_token_column(self, request):
-        """PAWR-06: one decode token written into its column of a QFP8WT page.
+        """One decode token written into its column of a QFP8WT page.
 
         A token is one N column of the page, inside a [2, 64] stick. The column
-        must hold the token and nothing else may change (C-CACHE). A serving loop
-        that cannot append rewrites the whole page (test_page_rewrite_steps).
+        must hold the token and nothing else may change (assert_cache_holds). A
+        serving loop that cannot append rewrites the whole page
+        (test_page_rewrite_steps).
         """
         with expect_known_failure(request):
             token = _fp8_exact((1, GRANITE.kv, GRANITE.d, 1), ("tok", "PAWR-06"))
@@ -257,12 +258,12 @@ class TestPagedCacheWrite:
             assert_cache_holds(cache, expected)
 
     def test_page_rewrite_steps(self):
-        """PAWR-07: five decode steps, each rewriting the current page whole.
+        """Five decode steps, each rewriting the current page whole.
 
         The context grows from 126 to 130 tokens, so step 3 starts a second page.
         Each step re-quantizes the page from an fp16 staging buffer, writes it with
         index_copy_ and scores the pages so far, in separately compiled graphs
-        that reuse one cache (C-CACHE and C-SCORE after every step).
+        that reuse one cache (assert_cache_holds and assert_bound after every step).
         """
         page_ids = [2, 0]
         cache = zeros_qfp8wt((4, GRANITE.kv, GRANITE.d, BS))
@@ -301,10 +302,10 @@ class TestPagedCacheWrite:
         [_p("PAWR-08", "granite-8b")],
     )
     def test_non_contiguous_fill(self, fvt_id):
-        """PAWR-08: fill from the permuted K view without .contiguous().
+        """Fill from the permuted K view without .contiguous().
 
         #5178's tests add .contiguous() before quantizing, to avoid a K-inner
-        layout heuristic; this checks a fill without it (C-CACHE).
+        layout heuristic; this checks a fill without it (assert_cache_holds).
         """
         k = _k_pages(1, GRANITE, BS, fvt_id)
         cache = zeros_qfp8wt((3, GRANITE.kv, GRANITE.d, BS))
@@ -323,15 +324,15 @@ class TestPagedCacheWrite:
 
 
 # --------------------------------------------------------------------------
-# Section 6: block table and page reuse (+ GQA forms)
+# Block table and page reuse (+ GQA forms)
 # --------------------------------------------------------------------------
 
 
 class TestPagedBlockTable:
-    """Section 6: gather patterns that serving produces, on the QFP8WT path."""
+    """Gather patterns that serving produces, on the QFP8WT path."""
 
     def test_shared_prefix(self):
-        """PABT-01: two sequences whose block tables both start with page 3."""
+        """Two sequences whose block tables both start with page 3."""
         cache, expected = _filled([3, 0, 4], 5, "PABT-01")
         qa, qb = _granite_q("PABT-01a"), _granite_q("PABT-01b")
         bta, btb = torch.tensor([[3, 0]]).int(), torch.tensor([[3, 4]]).int()
@@ -356,7 +357,7 @@ class TestPagedBlockTable:
         assert_bound(out_b, *ref_scores(qb, expected, btb))
 
     def test_boundary_pages(self):
-        """PABT-02: block table [0, NB-1], the first and last page addresses."""
+        """Block table [0, NB-1], the first and last page addresses."""
         cache, expected = _filled([0, 5], 6, "PABT-02")
         q = _granite_q("PABT-02")
         bt = torch.tensor([[0, 5]]).int()
@@ -369,7 +370,7 @@ class TestPagedBlockTable:
         [_p("PABT-03", "granite-8b_4_pages")],
     )
     def test_concat_pages_one_bmm(self, fvt_id, request):
-        """PABT-03: gather 4 pages at once, lay them side by side, one scaled_bmm.
+        """Gather 4 pages at once, lay them side by side, one scaled_bmm.
 
         The reshape crosses the QFP8WT N-strip interleave of the gathered pages.
         """
@@ -399,7 +400,7 @@ class TestPagedBlockTable:
         ],
     )
     def test_gqa_decode(self, fvt_id, geometry, form, request):
-        """PABT-04..07: all gqa query heads of a KV head against one gathered page.
+        """All gqa query heads of a KV head against one gathered page.
 
         ``fold`` puts the group in M (Q [1, KV, gqa, D]); ``expand`` expands the
         page to every query head (the repeat_kv form, M = 1). Both are how a GQA
@@ -431,7 +432,7 @@ class TestPagedBlockTable:
 
 
 # --------------------------------------------------------------------------
-# Section 7: scales through the cache
+# Scales through the cache
 # --------------------------------------------------------------------------
 
 # Per-page magnitudes 2**6 apart: a page scored with another page's scale is
@@ -440,7 +441,7 @@ _PAGE_MAGNITUDES = (1.0, 2.0**6, 2.0**-6, 1.0)
 
 
 class TestPagedScales:
-    """Section 7: scale handling that only exists in a cache."""
+    """Scale handling that only exists in a cache."""
 
     @pytest.mark.parametrize(
         "fvt_id,geometry",
@@ -450,10 +451,10 @@ class TestPagedScales:
         ],
     )
     def test_per_page_scales(self, fvt_id, geometry, request):
-        """PASC-01/02: each page's sk is read from a [NB, 1, 1, 1] scale cache.
+        """Each page's sk is read from a [NB, 1, 1, 1] scale cache.
 
         Each page is quantized with its own scale and scored with the scale the
-        same block table gathers (C-SCORE, with the scale in the bound).
+        same block table gathers (assert_bound, with the scale in the bound).
         """
         with expect_known_failure(request):
             geo = GEOMETRIES[geometry]
@@ -497,7 +498,7 @@ class TestPagedScales:
                 assert_bound(out, ref * scale, absum * scale)
 
     def test_per_head_q_scale(self):
-        """PASC-03: a different per-token Q scale for each KV head's query."""
+        """A different per-token Q scale for each KV head's query."""
         cache, expected = _filled([1, 0], 3, "PASC-03")
         q = _granite_q("PASC-03")
         g = torch.Generator().manual_seed(3)
@@ -517,7 +518,7 @@ class TestPagedScales:
         [_p("PASC-04", "granite-8b")],
     )
     def test_per_token_k_scale(self, fvt_id):
-        """PASC-04: a K scale per token (per N column of the page).
+        """A K scale per token (per N column of the page).
 
         #5178 quantizes K with one scale per page; this checks a per-column scale
         [1, 1, 1, BS] for the page, applied to the scores after the matmul.
@@ -547,14 +548,14 @@ class TestPagedScales:
 
 
 # --------------------------------------------------------------------------
-# Section 8: masking and sliding window
+# Masking and sliding window
 # --------------------------------------------------------------------------
 
 _STALE_V = 448.0
 
 
 class TestPagedMasking:
-    """Section 8: decode where the valid keys do not fill whole pages."""
+    """Decode where the valid keys do not fill whole pages."""
 
     @pytest.mark.parametrize(
         "fvt_id,geometry,context,window",
@@ -570,11 +571,11 @@ class TestPagedMasking:
         ],
     )
     def test_decode_masking(self, fvt_id, geometry, context, window, request):
-        """PAMK-01/02: keys outside the context or the window get probability 0.
+        """Keys outside the context or the window get probability 0.
 
         Invalid slots hold stale nonzero K and V = 448, so masking alone hides
-        them (C-ATTN). With a window the pages before it are not gathered, and
-        the first gathered page is masked up to the window start.
+        them (assert_attention). With a window the pages before it are not
+        gathered, and the first gathered page is masked up to the window start.
         """
         with expect_known_failure(request):
             geo = GEOMETRIES[geometry]
@@ -599,12 +600,12 @@ class TestPagedMasking:
 
 
 # --------------------------------------------------------------------------
-# Section 9: multi-layer caches and persistence
+# Multi-layer caches and persistence
 # --------------------------------------------------------------------------
 
 
 class TestPagedMultiLayer:
-    """Section 9: more than one QFP8WT cache per graph, and reuse across calls."""
+    """More than one QFP8WT cache per graph, and reuse across calls."""
 
     @pytest.mark.parametrize(
         "fvt_id,geometries",
@@ -618,7 +619,7 @@ class TestPagedMultiLayer:
         ],
     )
     def test_multi_layer(self, fvt_id, geometries, request):
-        """PAML-01/02: two caches filled and scored in one graph (C-CACHE, C-SCORE).
+        """Two caches filled and scored in one graph (assert_cache_holds, assert_bound).
 
         Each layer gets its block table as one index tensor per page, as every
         graph here does.
@@ -669,7 +670,7 @@ class TestPagedMultiLayer:
                     assert_bound(out, *ref_scores(q, expected, torch.tensor([i])))
 
     def test_cache_persists(self):
-        """PAML-03: one fill, then four calls of one compiled decode graph.
+        """One fill, then four calls of one compiled decode graph.
 
         Each call uses a different block table; the cache keeps its layout and
         contents across calls.
@@ -694,7 +695,7 @@ class TestPagedMultiLayer:
 
 
 # --------------------------------------------------------------------------
-# Section 10: host transfer of model caches
+# Host transfer of model caches
 # --------------------------------------------------------------------------
 
 
@@ -707,14 +708,14 @@ def _host_cache(shape, tag):
 
 
 class TestPagedTransfer:
-    """Section 10: host <-> device transfers of zeros_qfp8wt caches."""
+    """Host <-> device transfers of zeros_qfp8wt caches."""
 
     @pytest.mark.parametrize(
         "fvt_id",
         [_p("PATR-01", "granite-8b_one_page")],
     )
     def test_single_page(self, fvt_id, request):
-        """PATR-01: a [1, KV, D, BS] cache, a page dim of extent 1.
+        """A [1, KV, D, BS] cache, a page dim of extent 1.
 
         The transfer skips batch dims of extent 1 when it lays out the N-strip
         interleave; the host read back and a device decode must both see the
@@ -730,7 +731,7 @@ class TestPagedTransfer:
                 assert_bound(out, *ref_scores(q, host.float(), bt))
 
     def test_page_range_view(self):
-        """PATR-02: dev[1:3] reads pages 1-2, and a write to it changes only them."""
+        """dev[1:3] reads pages 1-2, and a write to it changes only them."""
         shape = (6, GRANITE.kv, GRANITE.d, BS)
         host, dev = _host_cache(shape, "PATR-02")
         assert torch.equal(
@@ -743,7 +744,7 @@ class TestPagedTransfer:
         assert torch.equal(dev.cpu().view(torch.uint8), want.view(torch.uint8))
 
     def test_head_view(self):
-        """PATR-03: dev[:, 7], a view strided over a non-leading batch dim."""
+        """dev[:, 7], a view strided over a non-leading batch dim."""
         host, dev = _host_cache((6, GRANITE.kv, GRANITE.d, BS), "PATR-03")
         assert torch.equal(
             dev[:, 7].cpu().view(torch.uint8), host[:, 7].view(torch.uint8)
@@ -751,7 +752,7 @@ class TestPagedTransfer:
 
     @expects_raise
     def test_rank5_rejected(self):
-        """PATR-04: a cache with stacked layers is rank 5; transfers take 2-4.
+        """A cache with stacked layers is rank 5; transfers take 2-4.
 
         TODO: a missing feature. zeros_qfp8wt allocates it, and its zero fill
         is the transfer that refuses it.
@@ -761,7 +762,7 @@ class TestPagedTransfer:
 
     @expects_raise
     def test_partial_matrix_view_rejected(self):
-        """PATR-05: a view that does not cover whole [K, N] matrices."""
+        """A view that does not cover whole [K, N] matrices."""
         _, dev = _host_cache((2, GRANITE.kv, GRANITE.d, BS), "PATR-05")
         with pytest.raises(
             RuntimeError,
@@ -772,7 +773,7 @@ class TestPagedTransfer:
 
     @expects_raise
     def test_unaligned_offset_rejected(self):
-        """PATR-06: a view starting half-way through a [K, N] matrix."""
+        """A view starting half-way through a [K, N] matrix."""
         _, dev = _host_cache((2, GRANITE.kv, GRANITE.d, BS), "PATR-06")
         half = GRANITE.d * BS // 2
         view = dev.as_strided(
@@ -786,19 +787,19 @@ class TestPagedTransfer:
 
 
 # --------------------------------------------------------------------------
-# Section 11: input dtype
+# Input dtype
 # --------------------------------------------------------------------------
 
 
 class TestPagedInputs:
-    """Section 11: K and Q that arrive in bf16, as both models run."""
+    """K and Q that arrive in bf16, as both models run."""
 
     @pytest.mark.parametrize(
         "fvt_id",
         [_p("PAIN-01", "granite-8b_ctx512")],
     )
     def test_bf16_inputs(self, fvt_id):
-        """PAIN-01: bf16 K quantized to QFP8WT and bf16 Q quantized to QFP8CH."""
+        """bf16 K quantized to QFP8WT and bf16 Q quantized to QFP8CH."""
         pages = 4
         bt = torch.tensor([[3, 0, 5, 1]]).int()
         k = _k_pages(pages, GRANITE, BS, fvt_id)
@@ -817,7 +818,7 @@ class TestPagedInputs:
 
 
 # --------------------------------------------------------------------------
-# Section 12: paged attention inside for_each_tile
+# Paged attention inside for_each_tile
 # --------------------------------------------------------------------------
 
 
@@ -833,7 +834,7 @@ def _page_table(block_table_row):
 
 
 class TestPagedForEachTile:
-    """Section 12: a for_each_tile loop that gathers its pages from the cache."""
+    """A for_each_tile loop that gathers its pages from the cache."""
 
     @pytest.mark.parametrize(
         "fvt_id,geometry,pages",
@@ -843,12 +844,12 @@ class TestPagedForEachTile:
         ],
     )
     def test_for_each_tile_cache(self, fvt_id, geometry, pages, request):
-        """PAFT-01/02: one page per trip, picked from the cache in the body.
+        """One page per trip, picked from the cache in the body.
 
         The loop tiles a [P, 32] page table; each trip reads its page id and
         index_selects the page, as the real decode kernel's page loop does. The
         scaled_bmm FVT's SBFT cases quantize a fresh weight per trip instead
-        (C-SCORE over the concatenated per-trip scores).
+        (assert_bound over the concatenated per-trip scores).
         """
         with expect_known_failure(request):
             geo = GEOMETRIES[geometry]
