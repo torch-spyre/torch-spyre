@@ -480,19 +480,179 @@ def test_cross_shard_result_is_one_ordinary_chunk():
 
 
 @requires_emulation
+@pytest.mark.parametrize(
+    "fn",
+    [
+        lambda x: x.sum((0, 1)),
+        lambda x: x.amax((0, 1)),
+        lambda x: x.amin((0, 1)),
+    ],
+    ids=["sum", "amax", "amin"],
+)
+def test_cross_shard_reduction_of_multiple_dims_matches_cpu(launched, fn):
+    """Reducing the shard dim and other dims: the others reduce locally.
+
+    Input [3, 4n, 64] is Shard(1); reducing dims 0 and 1 needs every shard
+    for dim 1, while each core reduces its own rows of dim 0 before the ring
+    combine (only the shard dim is split across cores -- the work division
+    pins every other reduction var to split 1). The result is an ordinary
+    [64] tensor.
+    """
+    n = num_shards()
+    src = _small_ints((3, 4 * n, 64), seed=13)
+    x = _sharded(src, 1, n)
+
+    y = torch.compile(fn, dynamic=False)(x)
+
+    assert len(launched) == 1, launched
+    assert not torch.spyre.is_sharded(y)
+    assert tuple(y.shape) == (64,)
+    assert torch.equal(y.cpu(), fn(src))
+
+
+@requires_emulation
+@pytest.mark.parametrize(
+    "fn, exact",
+    [
+        (lambda x: x.sum(), False),
+        (lambda x: x.amax(), True),
+        (lambda x: x.amin(), True),
+    ],
+    ids=["sum", "amax", "amin"],
+)
+def test_full_cross_shard_reduction_matches_cpu(launched, fn, exact):
+    """A full reduction reduces every dim, the stick dim included.
+
+    The output is unsharded, so no shard's device layout changes (unlike a
+    shard-local reduction over the stick dim, which stays rejected below).
+    amax/amin are exact on small ints; sum is compared within fp16
+    accumulation order (measured: the ring sums per-core partials, CPU sums
+    in its own order, just under 0.1% on these inputs) and pinned exactly by
+    test_full_cross_shard_sum_combines_every_shard_exactly below.
+    """
+    n = num_shards()
+    src = _small_ints((3, 4 * n, 64), seed=14)
+    x = _sharded(src, 1, n)
+
+    y = torch.compile(fn, dynamic=False)(x)
+
+    assert len(launched) == 1, launched
+    assert not torch.spyre.is_sharded(y)
+    assert y.dim() == 0
+    if exact:
+        assert torch.equal(y.cpu(), fn(src))
+    else:
+        # fp16 accumulation order: the ring sums per-core partials, CPU sums
+        # in its own order (measured: 0.06% at 8 shards, 0.24% at 16, where
+        # the sum is a few thousand and one fp16 ulp is 4).
+        assert torch.allclose(y.cpu().float(), fn(src).float(), rtol=5e-3, atol=0)
+
+
+@requires_emulation
+def test_full_cross_shard_sum_combines_every_shard_exactly():
+    """Each column block of 4 holds one shard's index, so the full sum is
+    exactly 256 * (0 + 1 + ... + n-1) -- any missing, doubled or foreign
+    shard partial, or a wrongly-reduced non-shard dim, breaks the equality.
+    256 * 120 = 30720 at 16 shards is fp16-exact (a multiple of 2048 below
+    the fp16 limit)."""
+    n = num_shards()
+    cols = 4 * n
+    shard_of_col = (torch.arange(cols) // 4).view(1, cols, 1)
+    src = shard_of_col.expand(1, cols, 64).to(torch.float16).contiguous()
+    x = _sharded(src, 1, n)
+
+    y = torch.compile(lambda t: t.sum(), dynamic=False)(x)
+
+    assert y.cpu().item() == 64 * 4 * (n * (n - 1) // 2)
+
+
+@requires_emulation
+def test_cross_shard_mean_of_multiple_dims_divides_by_the_global_extent():
+    """mean over the shard dim and other dims divides once, by the global
+    element count. Every element is the same constant c, so the true mean is
+    c exactly; a backend that divided by a core's local extent (3 * 4) would
+    return c * n, one that divided by the shard extent only would return
+    c * (3 * 4 * 64 / (4 * n))."""
+    n = num_shards()
+    c = 5
+    src = torch.full((3, 4 * n, 64), float(c), dtype=torch.float16)
+    x = _sharded(src, 1, n)
+
+    y = torch.compile(lambda t: t.mean((0, 1)), dynamic=False)(x)
+
+    assert torch.equal(y.cpu(), torch.full((64,), float(c), dtype=torch.float16))
+
+
+@requires_emulation
+def test_cross_shard_mean_of_multiple_dims_close_to_cpu():
+    """mean over the shard dim and another dim, on random inputs.
+
+    Same shape of check as test_cross_shard_mean_close_to_cpu: within fp16
+    rounding of the fp32 CPU reference (the ring sums larger partials than
+    the single-dim case, so the tolerance is 1%), and within rounding order
+    of the same reduction compiled on the unsharded device tensor. The
+    divisor itself is pinned exactly by the two constant-input tests.
+    """
+    n = num_shards()
+    generator = torch.Generator().manual_seed(11)
+    src = (torch.rand((3, 4 * n, 64), generator=generator) * 4 + 1).to(torch.float16)
+    x = _sharded(src, 1, n)
+
+    y = torch.compile(lambda t: t.mean((0, 1)), dynamic=False)(x)
+
+    expected = src.float().mean((0, 1))
+    assert torch.allclose(y.cpu().float(), expected, rtol=1e-2, atol=0)
+    device_ref = torch.compile(lambda t: t.mean((0, 1)), dynamic=False)(src.to("spyre"))
+    assert torch.allclose(y.cpu().float(), device_ref.cpu().float(), rtol=1e-2, atol=0)
+
+
+@requires_emulation
+def test_two_full_cross_shard_reductions_in_one_graph(launched):
+    """Two sharded inputs, each fully reduced, in one compiled graph.
+
+    Both reductions are planned for the ring in the same graph; their
+    scalar results meet in an ordinary pointwise add.
+    """
+    n = num_shards()
+    a_src = _small_ints((8 * n, 64), seed=15)
+    b_src = _small_ints((8 * n, 64), seed=16)
+    a = _sharded(a_src, 0, n)
+    b = _sharded(b_src, 0, n)
+
+    y = torch.compile(lambda x, y: x.sum() + y.sum(), dynamic=False)(a, b)
+
+    assert len(launched) == 1, launched
+    assert y.dim() == 0
+    want = (a_src.sum() + b_src.sum()).item()
+    # fp16 accumulation order (the ring sums per-core partials, CPU sums in
+    # its own order); measured at 0.4% at 8 shards, allowed 1%.
+    assert abs(y.cpu().item() - want) <= 0.01 * abs(want)
+
+
+@requires_emulation
+def test_full_cross_shard_mean_divides_by_the_global_extent():
+    """The same pin for a full mean: the divisor is the whole tensor's
+    element count (3 * 4n * 64), not any per-core or per-dim extent."""
+    n = num_shards()
+    c = 5
+    src = torch.full((3, 4 * n, 64), float(c), dtype=torch.float16)
+    x = _sharded(src, 1, n)
+
+    y = torch.compile(lambda t: t.mean(), dynamic=False)(x)
+
+    assert y.cpu().item() == float(c)
+
+
+@requires_emulation
 @expects_raise
 @pytest.mark.parametrize(
     "fn, match",
     [
-        # TODO: positive once a reduction can split more than one reduced dim
-        # across cores (DeepTools limit) or combine in two steps.
-        (lambda x: x.sum(), "must reduce the shard dim only"),
-        (lambda x: x.sum((0, 1)), "must reduce the shard dim only"),
         # A real limit for now: reducing the stick dim changes each shard's
-        # device layout.
+        # device layout (the shard dim is kept, so the result stays sharded).
         (lambda x: x.sum(-1), "reductions over the stick dim"),
     ],
-    ids=["full", "includes_shard_dim", "stick_dim"],
+    ids=["stick_dim"],
 )
 def test_unsupported_reductions_fail_at_compile(fn, match):
     n = num_shards()
