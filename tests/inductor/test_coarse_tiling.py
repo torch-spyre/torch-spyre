@@ -8422,6 +8422,30 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         self.assertEqual(buffers["reader"].in_place_parents, [])
         self.assertEqual(buffers["tail"].in_place_parents, ["reader"])
 
+    def test_in_place_division_invariant_rejects_a_stale_program(self):
+        """The site checks its program: an op inserted after the program was
+        built raises, naming the site, instead of pricing the old graph."""
+        from torch_spyre._inductor.scratchpad import allocator as allocator_module
+        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+            CpSatLayoutSolver,
+        )
+
+        ops = [_LoopOp("a"), _LoopOp("b")]
+        graph = SimpleNamespace(operations=ops, graph_input_names=[])
+        program = LoopProgram(graph.operations, input_names=())
+        ops.insert(1, _LoopOp("x"))
+        allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=4096)
+        with (
+            patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
+            patch.object(allocator_module, "mem_usage_by_buf", return_value={}),
+            patch.object(allocator, "_op_inputs_good_for_lx_inplace", return_value=[]),
+            self.assertRaisesRegex(
+                RuntimeError, "_determine_in_place_division_invariant.*stale"
+            ),
+        ):
+            allocator._determine_in_place_division_invariant(graph, program=program)
+
     def test_missing_drain_anchor_raises_instead_of_falling_back(self):
         """After LX is committed there is no late decline."""
         from torch_spyre._inductor.scratchpad.allocator import (

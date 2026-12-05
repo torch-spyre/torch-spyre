@@ -41,9 +41,9 @@ rewrite) build a new one. Building one per query inside a loop over candidates
 turns a linear walk into a quadratic one.
 
 ``check_current(graph, where=...)`` fails loudly when a program is used after its
-graph changed: it compares the leaf ops the program was built from with the graph's
-now. It runs only while the loop checks are on (``loop_checker.checking_enabled``)
-and is a no-op, with no walk, otherwise.
+graph's op list changed: it compares the leaf ops the program was built from with
+the graph's now. It runs only while the loop checks are on
+(``loop_checker.checking_enabled``) and is a no-op, with no walk, otherwise.
 
 Buffer queries: ``accessed_buffers()`` lists the buffers some op names, then
 ``uses``, ``runtime_reads`` and ``live_interval`` answer per buffer.
@@ -342,8 +342,10 @@ class LoopProgram:
         return loop
 
     # Buffer queries. The index is built lazily on the first one. The index
-    # belongs to this program; after an edit, build a new program (a stale one is not
-    # detected).
+    # belongs to this program; after an edit, build a new program. While the loop
+    # checks are on, ``check_current`` detects a change to the op list (an op's
+    # identity or order); it does not detect an ``inner_fn`` rewrite or an access
+    # change on the same op.
 
     def input_names(self) -> tuple[str, ...]:
         return self._known_inputs()

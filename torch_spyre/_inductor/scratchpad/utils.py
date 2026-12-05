@@ -127,9 +127,10 @@ def liveness(program: LoopProgram) -> dict[str, list[int]]:
 
     The same dict: every graph input first, seeded with ``[]``, then each buffer
     some op accesses, in order of first access, mapped to its sorted distinct
-    slots.  ``program`` must be built from the graph (it needs the graph's input
-    names).  Call ``program.check_current(graph, where=...)`` first where the
-    graph may have been edited since the program was built."""
+    slots.  ``program`` must be built from the graph, or with ``input_names=``
+    (it needs the graph's input names).  Call
+    ``program.check_current(graph, where=...)`` first where the graph may have
+    been edited since the program was built."""
     uses: dict[str, list[int]] = {name: [] for name in program.input_names()}
     for name in program.accessed_buffers():
         uses[name] = program.uses(name)

@@ -729,7 +729,8 @@ def test_a_member_whose_loop_depth_is_not_its_placement_raises():
         p.live_interval("OUT")
 
 
-def test_check_current_passes_on_an_unchanged_graph():
+def test_check_current_passes_on_an_unchanged_graph(monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
     tree = [_Op("a"), _node("n0", [_Op("b")]), _Op("c")]
     graph = SimpleNamespace(operations=tree)
     p = LoopProgram(graph)
@@ -739,7 +740,8 @@ def test_check_current_passes_on_an_unchanged_graph():
 
 
 @pytest.mark.parametrize("edit", ["insert", "swap", "body_insert", "remove"])
-def test_check_current_raises_after_the_graph_changed(edit):
+def test_check_current_raises_after_the_graph_changed(edit, monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
     a, b, c = _Op("a"), _Op("b"), _Op("c")
     node = _node("n0", [b])
     tree = [a, node, c]

@@ -1193,8 +1193,10 @@ class ScratchpadAllocator:
         # The state the solve prices: built once, after the pre-passes, and passed
         # down as an argument (never kept on ``self``). Nothing edits the graph
         # between here and the solve (measured over 419 plan_allocation runs for
-        # loop queries A1); a stale program is not detected (an open question
-        # for #6675 A2/A3), though an op it does not hold raises ``KeyError``.
+        # loop queries A1). While the loop checks are on, ``check_current``
+        # detects a change to the op list (an op's identity or order); it does
+        # not detect an ``inner_fn`` rewrite or an access change on the same op.
+        # An op the program does not hold raises ``KeyError``.
         program = LoopProgram(graph)
         buffers = self._prepare_buffers(
             graph,
@@ -1980,21 +1982,17 @@ class ScratchpadAllocator:
         graph: GraphLowering,
         cache: Optional[dict] = None,
         timings: Optional[dict[str, float]] = None,
-        lifetimes: Optional[dict[str, list[int]]] = None,
         lx_relayout_plans: Sequence[LXRelayoutPlan] = (),
         *,
         program: LoopProgram,
     ) -> list[LifetimeBoundBuffer]:
         # Compute the graph-wide residency facts + mem_usage once and share; the
-        # helpers below treat them read-only. `lifetimes` is split-invariant, so
-        # the co-opt search passes it in (computed here only for the single-shot
-        # path). `ncores` is the placement path's split-dependent core-div check;
-        # get_read_writes() is memoized per op by `op_read_writes`, so it doesn't
-        # re-trace across leaves.
+        # helpers below treat them read-only. `ncores` is the placement path's
+        # split-dependent core-div check; get_read_writes() is memoized per op
+        # by `op_read_writes`, so it doesn't re-trace across leaves.
         t0 = time.perf_counter()
-        if lifetimes is None:
-            program.check_current(graph, where="_generate_buffers")
-            lifetimes = liveness(program)
+        program.check_current(graph, where="_generate_buffers")
+        lifetimes = liveness(program)
         lifetime_start_overrides, lifetime_end_overrides = (
             counted_loop_lifetime_overrides(graph)
         )

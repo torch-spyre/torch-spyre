@@ -388,12 +388,12 @@ as `LoopProgram(graph)`, or as
 list without input names it answers the loop queries but refuses buffer queries,
 since it cannot tell a graph input from a buffer born in a loop. A program describes
 one state of the graph: build it once per pass and ask it everything, and build a new
-one after an edit. Where a stale program would give a wrong answer silently,
-`program.check_current(graph, where="<site>")` raises a `RuntimeError` naming the
-site when the graph's leaf ops are no longer the ones the program was built from;
-it runs only while the loop checks are on (`TORCH_SPYRE_CHECK_LOOPS`, or under
-pytest) and costs nothing otherwise. Building one per query, inside a loop over
-candidates, turns a linear walk into a quadratic one.
+one after an edit. Building one per query, inside a loop over candidates, turns a
+linear walk into a quadratic one. Where a stale program would give a wrong answer
+silently, `program.check_current(graph, where="<site>")` raises a `RuntimeError`
+naming the site when the graph's leaf ops are no longer the ones the program was
+built from; it runs only while the loop checks are on (`TORCH_SPYRE_CHECK_LOOPS`,
+or under pytest) and costs nothing otherwise.
 
 | Method | Answer |
 |---|---|
