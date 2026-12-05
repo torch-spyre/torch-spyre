@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from types import SimpleNamespace
+from typing import Any
 
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
@@ -28,11 +29,13 @@ from torch._inductor.virtualized import V
 
 from torch_spyre._inductor.constants import CONV_OPS, POOL_OPS
 from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.insert_restickify import _fixed_tiled
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.loop_facts import counted_loop_path, enclosing_loops
 from torch_spyre._inductor.loop_node import all_ops
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.padding import _restickify_input, is_restickify_op
+from torch_spyre._inductor.propagate_layouts import LayoutCandidate
 from torch_spyre._inductor.pass_utils import (
     direct_read_source_dep,
     overlapping_coordinate_extents,
@@ -69,9 +72,11 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
     stick_axis,
     stick_host_dim,
 )
+from torch_spyre._inductor.scratchpad.sog.pinned_sticks import pinned_stick_ops
 from torch_spyre._inductor.scratchpad.sog.relayout_edges import read_relayout_edges
 from torch_spyre._inductor.scratchpad.sog.solve_facts import SolveReadOptions
 from torch_spyre._inductor.scratchpad.sog.steps import Restickify, Step
+from torch_spyre._inductor.scratchpad.sog.sticks import candidates_by_stick
 from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.utils import counted_loop_lifetime_overrides
 from torch_spyre._inductor.work_division import (
@@ -163,6 +168,24 @@ def division_deps(
     return tuple(input_tds), output_td
 
 
+def restickify_fields(op: ComputedBuffer) -> dict[str, Any]:
+    """The fields of a ``Restickify`` step that the op performing it decides: all
+    but its name, its division and its place in the program."""
+    axes = iteration_axes(op)
+    by_symbol = {axis.symbol: axis for axis in axes}
+    (read,) = [dep for dep in op_read_writes(op).reads if isinstance(dep, MemoryDep)]
+    input_deps, output_dep = division_deps(op)
+    return {
+        "axes": axes,
+        "read_stick_axis": stick_axis(op, read, by_symbol),
+        "write_stick_axis": stick_axis(op, _write(op), by_symbol),
+        "split_domain": split_domain(op, axes),
+        "input_deps": input_deps,
+        "output_dep": output_dep,
+        "coarse_tile_local": coarse_tile_local(op),
+    }
+
+
 def loop_tiling(op: Operation) -> TileSpec | None:
     """The tiling of the counted loops around ``op``; ``None`` outside a loop."""
     levels = enclosing_loops(op)
@@ -204,15 +227,24 @@ class Builder:
         solve: SolveReadOptions | None = None,
         menus: DivisionMenus | None = None,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
+        solve_sticks: bool = False,
     ) -> SpyreOptimizationGraph:
         """``division_is_fixed`` is the allocator's: a drain is planned only when the
         solve chooses the division. ``solve`` asks for what the solve reads of each
         buffer, which depends on what the allocator collected before the build. With
         ``menus``, every op also carries the divisions the solve chooses from; an op
-        in ``span_overflow_menus`` chooses among its menu's tilings only."""
+        in ``span_overflow_menus`` chooses among its menu's tilings only. With
+        ``solve_sticks`` the stick of every op the layout passes did not pin, and the
+        position of every step, is left to the solve."""
         with V.set_graph_handler(lowering):
             return _Build(
-                self, lowering, division_is_fixed, solve, menus, span_overflow_menus
+                self,
+                lowering,
+                division_is_fixed,
+                solve,
+                menus,
+                span_overflow_menus,
+                solve_sticks,
             ).run()
 
 
@@ -225,8 +257,13 @@ class _Build:
         solve: SolveReadOptions | None,
         menus: DivisionMenus | None,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None,
+        solve_sticks: bool,
     ) -> None:
         self.hardware = builder.hardware
+        self.solve_sticks = solve_sticks
+        self.pinned_sticks = pinned_stick_ops(lowering) if solve_sticks else set()
+        # The layouts the stick rules offer each op whose stick is left open.
+        self.open_candidates: dict[str, dict[int | None, list[LayoutCandidate]]] = {}
         self.factory = builder.ops
         self.lowering = lowering
         self.division_is_fixed = division_is_fixed
@@ -301,13 +338,38 @@ class _Build:
             self.graph.add(node)
             self.node_of[name] = node
 
-    def _stick(self, node: OpNode) -> int | None:
-        return None if node.layout is None else stick_host_dim(node.layout)
+    def _stick(self, node: OpNode, op: Operation | None = None) -> int | None:
+        if node.layout is None:
+            return None
+        if op is not None and self._leaves_stick_open(node, op):
+            return None
+        return stick_host_dim(node.layout)
+
+    def _leaves_stick_open(self, node: OpNode, op: Operation) -> bool:
+        """Whether the solve chooses ``node``'s stick: it is a compute op no layout
+        pass pinned, and the stick rules still offer the layout the passes gave it."""
+        if (
+            not self.solve_sticks
+            or not isinstance(node, ComputeNode)
+            or not isinstance(op, ComputedBuffer)
+            or node.layout is None
+            or node.name in self.pinned_sticks
+        ):
+            return False
+        offered = candidates_by_stick(op)
+        if not any(
+            candidate.layout == node.layout.device_layout
+            for candidates in offered.values()
+            for candidate in candidates
+        ):
+            return False
+        self.open_candidates[node.name] = offered
+        return True
 
     def _add_node(self, op: Operation) -> None:
         node = self.factory.make(op)
         node.loop_path = counted_loop_path(op)
-        node.stick = self._stick(node)
+        node.stick = self._stick(node, op)
         if isinstance(node, ComputeNode):
             node.work_split = committed_work_split(
                 op, node.axes, self.deferred, self.divisions_pinned
@@ -324,26 +386,15 @@ class _Build:
         assert isinstance(op.layout, FixedTiledLayout)
         source = _restickify_input(op, self.lowering)[0].name
         depth = self.depth_of[source] + 1 if source in self.depth_of else 0
-        axes = iteration_axes(op)
-        by_symbol = {axis.symbol: axis for axis in axes}
-        (read,) = [
-            dep for dep in op_read_writes(op).reads if isinstance(dep, MemoryDep)
-        ]
-        deps = division_deps(op)
+        fields = restickify_fields(op)
         step = Restickify(
-            read_stick_axis=stick_axis(op, read, by_symbol),
-            write_stick_axis=stick_axis(op, _write(op), by_symbol),
+            **fields,
             name=op.get_name(),
-            axes=axes,
             work_split=committed_work_split(
-                op, axes, self.deferred, self.divisions_pinned
+                op, fields["axes"], self.deferred, self.divisions_pinned
             ),
-            split_domain=split_domain(op, axes),
-            input_deps=deps[0],
-            output_dep=deps[1],
-            coarse_tile_local=coarse_tile_local(op),
             pinned=True,
-            position=depth,
+            position=None if self.solve_sticks else depth,
             layout=op.layout,
         )
         self.graph.add_pinned_step(step)
@@ -380,6 +431,8 @@ class _Build:
                 if layout is None and isinstance(node, ComputeNode):
                     layout = node.writes_into.layout if node.writes_into else None
                 out.facts = layout_facts(layout) & self.hardware.facts
+                if node.name in self.open_candidates:
+                    out.facts_by_stick = self._facts_by_stick(node)
             for port in node.in_ports():
                 if port.edge is None:
                     layout = node.layout if isinstance(node, ScatterNode) else None
@@ -403,6 +456,49 @@ class _Build:
                     ):
                         facts |= PortFact.DIRECT_READ_SOURCE
                 port.facts = facts & self.hardware.facts
+                producer = port.edge.src.node
+                if (
+                    producer is not None
+                    and producer.name in self.open_candidates
+                    and not port.edge.steps
+                ):
+                    port.facts_by_stick = self._facts_by_stick(
+                        producer,
+                        self._overlap_fact(op, port)
+                        if isinstance(node, ComputeNode)
+                        else None,
+                    )
+
+    def _facts_by_stick(
+        self,
+        node: OpNode,
+        extra: Callable[[FixedTiledLayout], PortFact] | None = None,
+    ) -> dict[int | None, PortFact]:
+        """The facts of ``node``'s layout under each stick it may take: those of any
+        candidate with that stick, plus what ``extra`` finds in the layout."""
+        assert node.layout is not None
+        table: dict[int | None, PortFact] = {}
+        for stick, candidates in self.open_candidates[node.name].items():
+            facts = PortFact.NONE
+            for candidate in candidates:
+                layout = _fixed_tiled(node.layout, candidate.layout)
+                facts |= layout_facts(layout)
+                if extra is not None:
+                    facts |= extra(layout)
+            table[stick] = facts & self.hardware.facts
+        return table
+
+    def _overlap_fact(
+        self, op: ComputedBuffer, port: InPort
+    ) -> Callable[[FixedTiledLayout], PortFact]:
+        dep = self._read_dep(op, port) if self._overlaps(op) else None
+
+        def overlap(layout: FixedTiledLayout) -> PortFact:
+            if dep is not None and reads_overlapping_window(layout, dep):
+                return PortFact.OVERLAPPING_READ
+            return PortFact.NONE
+
+        return overlap
 
     @staticmethod
     def _read_layout(edge: DataEdge) -> FixedTiledLayout | None:

@@ -78,6 +78,9 @@ class InPort:
     # The axes that walk each tensor dim; an axis that walks two dims is in both.
     axes_by_dim: dict[int, frozenset[Axis]] = field(default_factory=dict)
     facts: PortFact = PortFact.NONE
+    # The facts the read has under each stick its producer may take, when the stick
+    # is open; ``None`` when they hold whatever the stick.
+    facts_by_stick: dict[int | None, PortFact] | None = None
     source: str | None = None  # the buffer the operand reads, None if it reads none
     view: PerCoreView | None = None  # how the consumer slices what it reads
     node: "OpNode | None" = None
@@ -93,14 +96,11 @@ class OutPort:
     # The axes that walk each tensor dim; an axis that walks two dims is in both.
     axes_by_dim: dict[int, frozenset[Axis]] = field(default_factory=dict)
     facts: PortFact = PortFact.NONE
+    # The facts under each stick the node may take, when its stick is open.
+    facts_by_stick: dict[int | None, PortFact] | None = None
     index: sympy.Expr | None = None  # None for a node that writes no index
     node: "OpNode | None" = None
     edges: list["DataEdge"] = field(default_factory=list)
-
-
-def _position(step: Step) -> int:
-    assert step.position is not None, "a step on an edge needs its position"
-    return step.position
 
 
 @dataclass(eq=False, kw_only=True)
@@ -112,18 +112,27 @@ class DataEdge:
     in_place: bool | None = None
     steps: list[Step] = field(default_factory=list)
 
+    def ordered_steps(self) -> list[Step]:
+        """The steps in the order the data passes through them: by position, or as
+        listed while the solve has not placed them."""
+        placed = [step.position is not None for step in self.steps]
+        if not any(placed):
+            return list(self.steps)
+        assert all(placed), "an edge's steps are all placed or none is"
+        return sorted(self.steps, key=lambda step: step.position or 0)
+
     def step_after(self, entry: "OpNode | Step") -> Step | None:
         """The step that reads ``entry``'s value on this edge: the first one for the
         producer, the next one by position for a step; ``None`` when the consumer
         reads it."""
-        ordered = sorted(self.steps, key=_position)
+        ordered = self.ordered_steps()
         if isinstance(entry, Step):
             ordered = ordered[ordered.index(entry) + 1 :]
         return ordered[0] if ordered else None
 
     def read_layout(self) -> FixedTiledLayout:
         """The layout the consumer reads: the last step's, else the producer's."""
-        for step in reversed(sorted(self.steps, key=_position)):
+        for step in reversed(self.ordered_steps()):
             if step.layout is not None:
                 return step.layout
         assert self.src.node is not None and self.src.node.layout is not None
@@ -131,7 +140,7 @@ class DataEdge:
 
     def read_view(self) -> PerCoreView | None:
         """The view the consumer reads: the last step's, else the producer's."""
-        for step in reversed(sorted(self.steps, key=_position)):
+        for step in reversed(self.ordered_steps()):
             if step.view is not None:
                 return step.view
         assert self.src.node is not None
@@ -180,6 +189,20 @@ class SpyreOptimizationGraph:
         assert step.pinned, "only a pinned step was an op"
         self._place(step)
         return step
+
+    def place_step_before(self, step: Step, entry: "OpNode | Step") -> None:
+        """Place a step that has become an op just before ``entry`` in program
+        order, moving the cuts and positions of everything after it."""
+        assert step not in self._steps, "the step is already placed"
+        index = self.step(entry)
+        self.order.insert(index, step)
+        self._steps = {item: i for i, item in enumerate(self.order)}
+        self.cuts = {cut + (cut >= index) for cut in self.cuts}
+        for item in self.order:
+            if item.live_from is not None and item.live_from >= index:
+                item.live_from += 1
+            if item.live_until is not None and item.live_until >= index:
+                item.live_until += 1
 
     def connect(self, out: OutPort, in_port: InPort) -> DataEdge:
         """Join an out port to the in port it feeds, keeping ``data_edges`` in

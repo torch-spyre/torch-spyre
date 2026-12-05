@@ -27,7 +27,10 @@ from torch._inductor.ir import ComputedBuffer, Operation
 from torch_spyre._C import get_device_size_in_bytes
 from torch_spyre._inductor import config, timing_recorder
 from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.insert_restickify import _fixed_tiled
 from torch_spyre._inductor.ir import FixedTiledLayout
+from torch_spyre._inductor.optimize_restickify import EdgeCostMap
+from torch_spyre._inductor.propagate_layouts import LayoutCandidate
 from torch_spyre._inductor.logging_utils import get_inductor_logger
 from torch_spyre._inductor.loop_node import all_ops
 from torch_spyre._inductor.loop_queries import LoopProgram
@@ -56,8 +59,10 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     materialize_lx_relayouts,
     partition_footprint,
 )
+from torch_spyre._inductor.scratchpad.sog.builder import restickify_fields
 from torch_spyre._inductor.scratchpad.sog.check import RuleViolation, check_decisions
 from torch_spyre._inductor.scratchpad.sog.graph import (
+    DataEdge,
     InPort,
     SpyreOptimizationGraph,
     WorkSplit,
@@ -68,7 +73,9 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
     ComputeNode,
     InputNode,
     OpNode,
+    stick_host_dim,
 )
+from torch_spyre._inductor.scratchpad.sog.sticks import candidate_for_stick
 from torch_spyre._inductor.scratchpad.sog.steps import (
     CopyOut,
     Restickify,
@@ -86,6 +93,7 @@ from torch_spyre._inductor.scratchpad.utils import (
     round_up_to_alignment,
 )
 from torch_spyre._inductor.work_division import (
+    _DEFERRED_WORK_DIVISION,
     deferred_work_division,
     hard_domain_violation,
     work_division_splits_are_legal,
@@ -98,9 +106,10 @@ logger = get_inductor_logger("scratchpad.apply_plan")
 def apply_plan(
     graph: SpyreOptimizationGraph, lowering: GraphLowering, hardware: Hardware
 ) -> None:
-    """Write the plan ``graph`` holds into ``lowering``, in phases: coarse tilings,
-    work divisions, LX views, then the check, the collective staging, the clones
-    that carry the offsets, and the relayout copies. A plan the check rejects raises
+    """Write the plan ``graph`` holds into ``lowering``, in phases: the sticks the
+    solve chose, the restickifies it placed, coarse tilings, work divisions, LX
+    views, then the check, the collective staging, the clones that carry the
+    offsets, and the relayout copies. A plan the check rejects raises
     ``RuleViolation``."""
     with timing_recorder.stage("stage:Scratchpad:apply_plan"):
         _assert_same_ops(graph, lowering)
@@ -110,6 +119,8 @@ def apply_plan(
             program=LoopProgram(lowering),
         )
         editor = GraphEditor(lowering)
+        _write_sticks(graph, lowering)
+        _insert_restickify_steps(graph, lowering, editor)
         copy_sources = _apply_tilings(graph, lowering, editor)
         _commit_divisions(graph, lowering, editor, copy_sources)
         _write_views(graph, lowering, drain_plans)
@@ -122,6 +133,173 @@ def apply_plan(
             stage_collective_outputs(graph, lowering, hardware)
         write_offsets_and_clones(graph, lowering, editor, drain_plans)
         materialize_lx_relayouts(lowering, _relayout_plans(graph))
+
+
+def _unplaced_restickifies(edge: DataEdge) -> list[Restickify]:
+    """The edge's restickify steps that are not yet ops, in the order the data passes
+    through them."""
+    return [
+        step
+        for step in edge.ordered_steps()
+        if isinstance(step, Restickify) and step.name is None
+    ]
+
+
+def _write_sticks(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> None:
+    """Give each op the layout of the stick the solve chose for it, and each
+    restickify the solve placed the layout its consumer reads.
+
+    The layouts are the stick rules' own candidates for the layouts the op's inputs
+    have by now (``candidate_for_stick``), so an op the solve leaves on its stick keeps
+    its layout. A consumer of an op whose layout changed is checked in turn: it needs
+    a restickify exactly where its rules require one."""
+    ops = _ops_by_name(lowering)
+    changed: set[str] = set()
+    for node in graph.nodes:
+        op = ops.get(node.name)
+        if (
+            not isinstance(node, ComputeNode)
+            or not isinstance(op, ComputedBuffer)
+            or not isinstance(op.layout, FixedTiledLayout)
+            or node.stick is None
+        ):
+            continue
+        in_edges = [
+            port.edge
+            for port in node.in_ports()
+            if port.edge is not None and port.edge.src.node is not None
+        ]
+        moved = node.stick != stick_host_dim(op.layout)
+        placed = [edge for edge in in_edges if _unplaced_restickifies(edge)]
+        if not (
+            moved or placed or any(edge.src.node.name in changed for edge in in_edges)  # type: ignore[union-attr]
+        ):
+            continue
+        read_as = {
+            edge.dst.source: layout.device_layout
+            for edge in placed
+            if edge.dst.source is not None
+            and (layout := _unplaced_restickifies(edge)[-1].layout) is not None
+        }
+        candidate = candidate_for_stick(op, node.stick, read_as)
+        if candidate is None:
+            raise Unsupported(
+                f"{node.name}: the stick rules offer no layout with the stick on "
+                f"host dim {node.stick}"
+            )
+        if moved:
+            op.layout = _fixed_tiled(op.layout, candidate.layout)
+            node.layout = op.layout
+            changed.add(node.name)
+        _write_restickify_layouts(node, op, candidate, in_edges)
+
+
+def _write_restickify_layouts(
+    node: ComputeNode,
+    op: ComputedBuffer,
+    candidate: LayoutCandidate,
+    in_edges: Sequence[DataEdge],
+) -> None:
+    """Set the layout of each restickify the solve placed on an edge into ``node``,
+    from what ``candidate`` requires of the input; refuse a placement that disagrees
+    with the rules."""
+    for cost_map, required in candidate.required_inputs:
+        edge = next(
+            (
+                e
+                for e in in_edges
+                if e.dst.source == cost_map.dep.name
+                and e.dst.index == cost_map.dep.index
+            ),
+            None,
+        )
+        if edge is None or (edge.steps and not _unplaced_restickifies(edge)):
+            continue
+        source = edge.src.node
+        assert source is not None and source.layout is not None
+        needed = cost_map.layout(source.layout.device_layout, required)
+        placed = _unplaced_restickifies(edge)
+        if needed is EdgeCostMap.INFEASIBLE:
+            raise Unsupported(
+                f"{node.name}: its input {edge.dst.source} cannot be restickified "
+                "to what the chosen stick requires"
+            )
+        if needed is None and placed:
+            raise Unsupported(
+                f"{node.name}: the solve placed a restickify on {edge.dst.source}, "
+                "whose stick the chosen stick accepts"
+            )
+        if needed is not None and not placed:
+            raise Unsupported(
+                f"{node.name}: the chosen stick needs {edge.dst.source} "
+                "restickified and the solve placed no restickify"
+            )
+        if needed is not None:
+            last = placed[-1]
+            required_layout = _fixed_tiled(source.layout, needed)
+            if last.layout is None:
+                last.layout = required_layout
+            elif last.layout.device_layout != needed:
+                raise Unsupported(
+                    f"{node.name}: the restickify the solve placed on "
+                    f"{edge.dst.source} writes a layout other than the one the "
+                    "chosen stick reads"
+                )
+
+
+def _insert_restickify_steps(
+    graph: SpyreOptimizationGraph, lowering: GraphLowering, editor: GraphEditor
+) -> None:
+    """Insert each restickify step the solve placed as an op before the op that reads
+    it, in the order of its positions, and make it a pinned step of the graph."""
+    ops = _ops_by_name(lowering)
+    for node in list(graph.nodes):
+        for port in node.in_ports():
+            edge = port.edge
+            placed = _unplaced_restickifies(edge) if edge is not None else []
+            if not placed:
+                continue
+            assert edge is not None and edge.src.node is not None
+            consumer = ops[node.name]
+            if graph.division_is_fixed or not isinstance(consumer, ComputedBuffer):
+                raise Unsupported(
+                    f"{node.name}: a restickify the solve placed needs a work "
+                    "division the solve chooses, on a compute op"
+                )
+            if any(step.pinned for step in edge.steps):
+                raise Unsupported(
+                    f"{node.name}: a restickify the solve placed beside one already "
+                    f"on {edge.dst.source} is not supported"
+                )
+            source_name = edge.src.node.name
+            earlier = sum(
+                1
+                for other in node.in_ports()
+                if other.operand < port.operand
+                and other.source == port.source
+                and other.index == port.index
+            )
+            for step in placed:
+                assert step.layout is not None, (
+                    f"{node.name}: a placed step has no layout"
+                )
+                inserted = editor.insert_restickify(
+                    consumer,
+                    source_name,
+                    port.index if source_name == port.source else None,
+                    earlier if source_name == port.source else 0,
+                    step.layout,
+                )
+                step.name = inserted.get_name()
+                step.pinned = True
+                for field, value in restickify_fields(inserted).items():
+                    setattr(step, field, value)
+                graph.place_step_before(step, node)
+                deferred = deferred_work_division(lowering)
+                if hasattr(lowering, _DEFERRED_WORK_DIVISION):
+                    deferred.add(step.name)
+                ops[step.name] = inserted
+                source_name = step.name
 
 
 def _assert_same_ops(graph: SpyreOptimizationGraph, lowering: GraphLowering) -> None:

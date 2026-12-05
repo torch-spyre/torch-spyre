@@ -700,13 +700,37 @@ def test_the_last_step_by_position_wins_whatever_the_list_order():
     assert edge.read_view() is last_view
 
 
-def test_a_step_without_a_position_cannot_be_read_through():
+def test_steps_without_positions_are_read_in_the_order_they_are_listed():
+    edge, producer = edge_between_nodes_with_layouts()
+    first_layout = producer.layout.unallocated_copy()
+    last_layout = producer.layout.unallocated_copy()
+    first, last = Restickify(footprint=0, layout=first_layout), CopyOut(footprint=0)
+    last_restickify = Restickify(footprint=0, layout=last_layout)
+    edge.steps.extend([first, last, last_restickify])
+    assert edge.ordered_steps() == [first, last, last_restickify]
+    assert edge.read_layout() is last_layout
+    assert edge.step_after(first) is last
+
+
+def test_an_edge_with_some_steps_placed_and_some_not_cannot_be_read_through():
     edge, _ = edge_between_nodes_with_layouts()
-    edge.steps.append(CopyOut(footprint=0))
-    with pytest.raises(AssertionError, match="position"):
+    edge.steps.extend([CopyOut(footprint=0), CopyOut(footprint=0, position=1)])
+    with pytest.raises(AssertionError, match="placed or none"):
         edge.read_layout()
-    with pytest.raises(AssertionError, match="position"):
+    with pytest.raises(AssertionError, match="placed or none"):
         edge.read_view()
+
+
+def test_a_step_that_became_an_op_is_placed_before_its_consumer():
+    graph, (a, b, c) = pointwise_chain(3)
+    graph.cuts.add(2)
+    c.live_from = 2
+    step = Restickify(footprint=0, name="restickify0")
+    graph.place_step_before(step, c)
+    assert graph.order == [a, b, step, c]
+    assert [graph.step(entry) for entry in graph.order] == [0, 1, 2, 3]
+    assert graph.cuts == {3}
+    assert c.live_from == 3
 
 
 def test_work_split_reports_the_factor_per_axis_and_the_cores_it_uses():

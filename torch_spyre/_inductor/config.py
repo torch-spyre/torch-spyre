@@ -598,6 +598,10 @@ lx_collective_output_staging: bool = (
     os.environ.get("SPYRE_LX_COLLECTIVE_OUTPUT_STAGING", "1") == "1"
 )
 
+# Let the LX solve choose each unpinned op's stick and order each edge's steps,
+# instead of taking the stick the layout passes fixed. Set LX_SOLVE_STICKS=1.
+lx_solve_sticks: bool = os.environ.get("LX_SOLVE_STICKS", "0") == "1"
+
 # Settings left out of the Inductor FX graph cache key. This module is the Spyre
 # backend's ``device_custom_config``, so ``save_config_portable`` puts every
 # other setting's value in the key. A setting belongs here when it describes the

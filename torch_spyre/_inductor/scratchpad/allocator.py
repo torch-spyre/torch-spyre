@@ -52,6 +52,9 @@ from torch_spyre._inductor.scratchpad.sog.buffer_reader import (
     handoff_child_start,
     handoff_parent_end,
 )
+from torch_spyre._inductor.scratchpad.sog.keep_pre_solve import (
+    keep_pre_solve_decisions,
+)
 from torch_spyre._inductor.scratchpad.sog.builder import Builder
 from torch_spyre._inductor.scratchpad.sog.division_inputs import (
     core_division,
@@ -411,6 +414,7 @@ def _build_optimization_graph(
             ),
             menus=_division_menus(family),
             span_overflow_menus=span_overflow_menus,
+            solve_sticks=config.lx_solve_sticks,
         )
 
 
@@ -447,6 +451,8 @@ def _push_allocation(
     assert solver.solution is not None
     buffers_by_name = {buffer.name: buffer for buffer in solver.buffers}
     _assert_drain_division_pairs(solver.graph, carry, buffers_by_name)
+    if config.lx_solve_sticks:
+        keep_pre_solve_decisions(solver.graph)
     solver.family.read_back(solver.solution, solver.graph, lowering)
     apply_plan(solver.graph, lowering, hardware)
 
