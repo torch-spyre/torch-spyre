@@ -24,8 +24,10 @@ works out which entry of a table applies: ``value == values[index]``. Three laye
   computes the node's list on a position it builds from the node's inputs;
 - the build: a realization's ``cp_expr`` rounds it onto ``COST_SCALE`` and adds it to
   the model. Each ``cp_expr`` but a leaf position's is a ``memoize_method``, so a
-  position or realization held by several readers is built once per model. Only
-  ``cp_expr`` methods touch the model.
+  position or realization held by several readers is built once per model. The memo
+  holds every model a realization is built in for as long as the realization lives,
+  and a printer and its realizations live for one objective. Only ``cp_expr``
+  methods touch the model.
 
 A sum stays linear, so no table crosses two of its terms. A product of several
 operands is gated by one that reads a boolean literal only and is 0 at one of its
@@ -267,6 +269,12 @@ def _read_only(values: Any, index: Index) -> np.ndarray:
     return array
 
 
+def _steps_evenly(entries: Sequence[float] | np.ndarray) -> bool:
+    """Whether entries are affine in their position, each the one before it plus one
+    step, as one entry and any two are."""
+    return len(np.unique(np.diff(np.asarray(entries)))) <= 1
+
+
 def _rounded(values: Any) -> list[int]:
     """values rounded onto COST_SCALE."""
     scaled = np.rint(COST_SCALE * np.asarray(values, dtype=float))
@@ -329,8 +337,8 @@ class TableRealization(AbstractRealization):
     def cp_expr(self, model: cp_model.CpModel) -> CpExpr:
         """A constant or affine list adds no table; any other is one add_element."""
         entries = _rounded(self.values)
-        step = entries[1] - entries[0] if len(entries) > 1 else 0
-        if all(entry == entries[0] + i * step for i, entry in enumerate(entries)):
+        if _steps_evenly(entries):
+            step = entries[1] - entries[0] if len(entries) > 1 else 0
             if step == 0:
                 return entries[0]
             return entries[0] + step * self.index.cp_expr(model)
@@ -349,11 +357,13 @@ class TableRealization(AbstractRealization):
         return min(entries), max(entries)
 
     def entries(self) -> int:
-        """Its list, counted before the rounding, and its position's lookups: none
-        when it is one value."""
-        if np.all(self.values == self.values[0]):
-            return 0
-        return len(self.values) + self.index.entries()
+        """What cp_expr builds, read from its list rounded onto COST_SCALE: its list
+        and its position's lookups, only the lookups where the list is affine, and
+        nothing where it is one value."""
+        rounded = np.rint(COST_SCALE * np.asarray(self.values, dtype=float))
+        if not _steps_evenly(rounded):
+            return len(self.values) + self.index.entries()
+        return 0 if np.all(rounded == rounded[0]) else self.index.entries()
 
     def sum_key(self) -> Index:
         """Its position: lists on one position are added in float, one lookup and one
@@ -432,7 +442,9 @@ class SwitchRealization(AbstractRealization):
 
     def _cases(self, model: cp_model.CpModel) -> list[cp_model.IntVar]:
         """One true/false per value, true where index takes it: a 0/1 literal's own
-        variable and its negation, or new ones mapped onto index."""
+        variable and its negation, or new ones mapped onto index. A 0/1 variable is
+        its own two cases on every switch on it, a gate (rule 5) or a product's
+        switch on a factor that reads it (rule 4), so neither adds a case."""
         if _is_literal(self.index):
             return [self.index.var.negated(), self.index.var]
         cases = [model.new_bool_var("case") for _ in self.values]
@@ -1144,7 +1156,9 @@ def _gate(
 ) -> AbstractRealization:
     """rest where literal is at kept and 0 at its other value (rule 5): a switch on
     literal whose values are 0 and 1. A rest of one value makes it one list on the
-    literal, affine: no switch and no table."""
+    literal, affine: no switch and no table. The product is printed at kept only, as
+    its rest, so the term is 0 at the other value even where the product is not
+    finite there: ``x * (a + 1/x)`` is 0 at x = 0, where sympy's value is NaN."""
     if isinstance(rest, TableRealization) and len(np.unique(rest.values)) == 1:
         values = np.where(np.arange(2) == kept, float(rest.values[0]), 0.0)
         return TableRealization(values=values, index=literal)

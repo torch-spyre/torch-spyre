@@ -967,6 +967,25 @@ def test_an_affine_list_adds_no_table():
     assert _tables(case.model) == [6]
 
 
+def test_an_affine_lists_entries_are_its_positions_lookups():
+    """entries() counts what cp_expr builds: a list and its lookups, only the lookups
+    where the list is affine, as it adds no table, and nothing for one value."""
+
+    def built(values: list[float], ranked: bool) -> tuple[int, list[int]]:
+        model = cp_model.CpModel()
+        index: Index = InputIndex(model.new_int_var(0, 3, "division"), size=4)
+        if ranked:
+            index = CompactIndex(index, (0, 1, 1, 2))
+        table = TableRealization(values=values, index=index)
+        table.cp_expr(model)
+        return table.entries(), _tables(model)
+
+    assert built([1.0, 2.5, 4.0, 5.5], ranked=False) == (0, [])
+    assert built([1.0, 2.5, 4.0], ranked=True) == (4, [4])
+    assert built([1.0, 2.0, 4.0], ranked=True) == (3 + 4, [4, 3])
+    assert built([2.0, 2.0, 2.0], ranked=True) == (0, [])
+
+
 def test_a_sum_under_a_power_is_read_as_its_table_and_refused_past_the_cap():
     """Past the cap the parent is refused at the sum's table, over its inputs or its
     terms' positions."""
@@ -1152,8 +1171,11 @@ def test_a_literal_times_a_sum_is_a_gate():
 
 
 def test_a_product_takes_its_switch_or_its_table_by_entries():
-    """A factor with a repeated value times a short list keeps its table, 6 entries
-    against 7; the step-by-step graph's product is a switch on split_b's two rows,
+    """A factor with a repeated value times a list of two is a switch: the list is
+    affine and adds no table, so the switch holds the factor's lookup and two cases,
+    5 entries against one table's 6. Times a rest that reads the factor's input too,
+    a * (a + b), the switch holds that rest's list as well, 8 entries, and the product
+    keeps its table of 6. The step-by-step graph's product is a switch on split_b's two rows,
     its 0/1 variable its own cases, 3 against 6, with split_a**0.5 for its
     split_a**-2, which divides and makes it one table. A factor of one value scales
     the rest, with no lookup. Under a log or a power a product is read as its table,
@@ -1162,7 +1184,10 @@ def test_a_product_takes_its_switch_or_its_table_by_entries():
     case.add_input("a", a=[1.0, 1.0, 2.0])
     case.add_input("b", b=[3.0, 5.0])
     a, b = case.symbol("a"), case.symbol("b")
-    assert type(TableLowering(case.inputs, cap=CAP).print(a * b)) is TableRealization
+    switch = TableLowering(case.inputs, cap=CAP).print(a * b)
+    assert type(switch) is SwitchRealization and switch.entries() == 3 + 2
+    shared = TableLowering(case.inputs, cap=CAP).print(a * (a + b))
+    assert type(shared) is TableRealization and shared.entries() == 6
     case = Case()
     case.add_input("k", k=[0.5, 0.5, 0.5])
     k, (a, b, _) = case.symbol("k"), _abc(case)
@@ -1690,7 +1715,7 @@ def test_a_gate_over_a_constant_is_a_list_on_its_literal_with_no_table():
     "factor",
     [
         lambda s: sympy.Piecewise((s["a"] ** 0.5, s["x"] > 0), (0, True)),
-        lambda s: sympy.Max(s["x"] * s["a"], 0),
+        lambda s: sympy.Max(s["x"] * s["a"] ** 2, 0),
         lambda s: sympy.Piecewise((0, (s["x"] < 1) & (s["a"] < 2)), (1, True)),
     ],
     ids=["piecewise", "max", "one_zero"],
@@ -1771,6 +1796,28 @@ def test_a_relayout_charge_is_a_gate_of_its_prices_on_its_division(
     )
     assert type(case.assert_exact(expr)) is realization
     assert _tables(case.model) == tables
+
+
+def test_a_gated_term_is_0_where_its_literal_is_off_even_where_it_is_not_finite(
+    monkeypatch,
+):
+    """x * (a + 1/x) on a 0/1 variable x is a gate kept at 1, its rest a + 1. The rest
+    is never printed at x = 0, so the term is 0 there, where sympy's value is NaN.
+    Without the gate, 1/x is printed at x = 0, and the product is refused."""
+    case, expr = _with(lambda s: s["x"] * (s["a"] + 1 / s["x"]), x=(0, 2), a=3)
+    plan, objective = case.lower(expr)
+    assert _kept(plan) == 1
+    cost = case.model.new_int_var(-(2**60), 2**60, "cost")
+    case.model.add(cost == objective)
+    rows = sorted(case.solutions(case.variables + [cost]))
+    assert rows == [(0, i, 0) for i in range(3)] + [
+        (1, i, COST_SCALE * (i + 2)) for i in range(3)
+    ]
+    assert math.isnan(case.sympy_value(expr, (0, 0)))
+    _ungated(monkeypatch)
+    ungated, expr = _with(lambda s: s["x"] * (s["a"] + 1 / s["x"]), x=(0, 2), a=3)
+    with pytest.raises(TableLoweringError, match="not finite"):
+        ungated.lower(expr)
 
 
 def test_a_gated_product_with_no_value_at_the_kept_value_is_refused():
@@ -1916,10 +1963,10 @@ def test_a_node_takes_its_way_with_the_fewest_entries():
     With a's menu [1, 1, 2] and b's [3, 5], one table of 6 wins over the pair's
     4 + 3, and with b's [3, 5, 7] one table of 9 wins the tie with 6 + 3: it reads no
     lookup."""
-    case, _, _, a, b = _ab(A_REPEATS, [1.0, 3.0, 5.0, 7.0])
+    case, _, _, a, b = _ab(A_REPEATS, [1.0, 3.0, 5.0, 8.0])
     switch = case.assert_exact(a * b)
     assert type(switch) is SwitchRealization and switch.entries() == 4 + 3 + 6
-    case, _, _, a, b = _ab(A_REPEATS, [1.0, 3.0, 5.0, 7.0])
+    case, _, _, a, b = _ab(A_REPEATS, [1.0, 3.0, 5.0, 8.0])
     pair = case.assert_exact(sympy.log(a * b))
     assert type(pair) is TableRealization and pair.entries() == 12 + 6
     for b_menu in ([3.0, 5.0], [3.0, 5.0, 7.0]):
@@ -2143,13 +2190,17 @@ def test_a_factor_of_any_sign_times_a_linear_min_is_a_switch_over_it():
 
 
 def test_a_max_keeps_its_table_unless_the_linear_one_needs_under_half_its_entries():
-    """Max(a, b**2) of two lists, 4 + 4 entries kept linear, keeps its table by rung
-    of 10; Max(a + b**2, c**3 + d) of two sums, 16 entries linear, would be a table by
-    rung of 56, and stays linear (LINEAR_MARGIN). Under a log it is read as that
+    """Max(a**0.5, b**2) of two lists, 4 + 4 entries kept linear, keeps its table by
+    rung of 11; Max(a, b**2) stays linear, 4 entries, as a's list is affine and adds
+    no table; Max(a + b**2, c**3 + d) of two sums, 16 entries linear, would be a table
+    by rung of 56, and stays linear (LINEAR_MARGIN). Under a log it is read as that
     table by rung."""
     case, s = _with(lambda s: s, a=4, b=4, c=4, d=4)
-    lists = case.assert_exact(sympy.Max(s["a"], s["b"] ** 2))
-    assert type(lists) is TableRealization
+    lists = case.assert_exact(sympy.Max(s["a"] ** 0.5, s["b"] ** 2))
+    assert type(lists) is TableRealization and lists.entries() == 11
+    case, s = _with(lambda s: s, a=4, b=4, c=4, d=4)
+    affine = case.assert_exact(sympy.Max(s["a"], s["b"] ** 2))
+    assert type(affine) is ExtremeRealization and affine.entries() == 4
     case, s = _with(lambda s: s, a=4, b=4, c=4, d=4)
     sums = case.assert_exact(sympy.Max(s["a"] + s["b"] ** 2, s["c"] ** 3 + s["d"]))
     assert type(sums) is ExtremeRealization and not sums.is_min
