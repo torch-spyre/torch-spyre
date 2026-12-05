@@ -581,6 +581,7 @@ def cost_expr_record(
     score_ns: float | None = None,
     *,
     context: dict | None = None,
+    core_tiebreak: sympy.Expr | None = None,
 ) -> dict:
     """One dump record for a solved co-optimized graph: the objective's
     per-bundle terms and relayout charges as ``sympy.srepr`` strings (lossless,
@@ -601,6 +602,10 @@ def cost_expr_record(
     show. ``priced_relayouts`` adds the alternatives per edge, the copies that
     were available and not taken, which ``relayout_terms`` (the ones that fired)
     cannot show.
+
+    ``core_tiebreak`` is the allocator's idle-core term, already part of
+    ``cost_expr``: not a latency, so it is recorded apart from the bundles, and
+    ``objective_ns`` exceeds the bundle and relayout terms by its value.
 
     ``context`` is whatever the caller knows and this function cannot see -- the
     environment the plan was made in, and how the solve went -- so a reader gets
@@ -670,6 +675,12 @@ def cost_expr_record(
         else {},
         "bundles": bundles,
         "relayout_terms": relayout_terms,
+        "core_tiebreak": None
+        if core_tiebreak is None
+        else {
+            "expr": sympy.srepr(sympy.sympify(core_tiebreak)),
+            "value_ns": _evaluate(core_tiebreak, bindings),
+        },
         "priced_relayouts": priced_relayouts,
         # Reading why a division was chosen needs the alternatives it was
         # chosen over: per buffer the core count and split shape of every
