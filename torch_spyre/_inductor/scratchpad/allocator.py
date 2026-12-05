@@ -3698,6 +3698,12 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 key=lambda b: b.name,
             ):
                 cost_expr = cost_expr + copy.cost_term()
+            # Last, the tie-break: plans the terms above price equally are
+            # ranked by how many cores their ops use.
+            core_tiebreak = self._idle_core_tiebreak(
+                [bufmap[name] for name in feature_names]
+            )
+            cost_expr = cost_expr + core_tiebreak
         result = solver.plan_layout_and_core_divisions(cost_expr)
         if any(buffer.lx_relayout_plans for buffer in result):
             raise AssertionError("CoOptimizingAllocator does not support LX relayout")
@@ -3750,9 +3756,32 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     solver.off_expression_ns(),
                     solver.score_ns(),
                     context=context,
+                    core_tiebreak=core_tiebreak,
                 ),
             )
         return result
+
+    @staticmethod
+    def _idle_core_tiebreak(buffers: Sequence[LifetimeBoundBuffer]):
+        """``CostParams.idle_core_tiebreak_ns`` for every core each of ``buffers``'
+        ops leaves idle, over the same split symbols the cost model prices.
+
+        The cost model has no core-count term for most ops, so plans that differ
+        only in an op's cores tie and the solver could return any of them. This
+        term is too small to outweigh a difference the model does price, so it
+        only orders those ties, toward more cores. An op whose division is
+        already decided contributes a constant, and a buffer with no division
+        to choose contributes nothing."""
+        per_core = _COST_PARAMS.idle_core_tiebreak_ns
+        if per_core <= 0:
+            return sympy.Integer(0)
+        return sympy.sympify(
+            sum(
+                per_core * (config.sencores - buf.sym_cores)
+                for buf in buffers
+                if isinstance(buf, CoreDivisionBuffer)
+            )
+        )
 
     def _extract_op_features(
         self,
