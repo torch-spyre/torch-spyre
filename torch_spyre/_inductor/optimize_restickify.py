@@ -95,6 +95,28 @@ class EdgeCostMap:
     # can raise instead of silently skipping.
     INFEASIBLE: "SpyreTensorLayout" = object()  # type: ignore[assignment]
 
+    def _size1_target_pairs_with_synthetic_output(
+        self, tgt: "SpyreTensorLayout", target_stl: "SpyreTensorLayout"
+    ) -> bool:
+        """Whether restickify target ``tgt`` may feed an output laid out as ``target_stl``.
+
+        A restickify target whose stick has no variable (a size-1 stick, one
+        element per stick) is only valid for an op whose output stick is
+        synthetic too, as topk's and prod's are when the stick var is reduced.
+        Paired with an output whose stick is a real dim it compiles but reads the
+        padded buffer in the wrong order: rows after the first (and, for a view,
+        the first as well) return wrong data (#5850). ``_topk_layouts`` and
+        ``_reduction_layouts`` never offer that pairing as a candidate, and this
+        check keeps a later change to a candidate set or to the target
+        construction from introducing it: such an edge is infeasible, not
+        trusted.
+        """
+        tgt_stick = device_coordinates(tgt, self.dep, None)[-1]
+        if tgt_stick.free_symbols:
+            return True
+        out_stick = device_coordinates(target_stl, self._target_dep, None)[-1]
+        return not out_stick.free_symbols
+
     def _compute_and_cache_cost(
         self, in_stl: "SpyreTensorLayout", target_stl: "SpyreTensorLayout"
     ) -> None:
@@ -133,6 +155,13 @@ class EdgeCostMap:
                         in device_coordinates(tgt, self.dep, None)[-1].free_symbols
                     ):
                         tgt = None
+        if (
+            needed
+            and tgt is not None
+            and self._forbidden_stick_sym is not None
+            and not self._size1_target_pairs_with_synthetic_output(tgt, target_stl)
+        ):
+            tgt = None
         if not needed:
             cost = 0.0
             self._layout[in_stl][target_stl] = None

@@ -38,6 +38,7 @@ import inductor.test_inductor_ops  # noqa: E402
 from inductor.test_inductor_ops import (  # noqa: E402
     _arch_needs_fp32_proxy_cpu_ref,
     _build_fp32_proxy_cpu_refs,
+    _distinct_rows,
     _dlfloat16_saturating_ref,
     _is_test_large_matmul_fp32_proxy_shape,
 )
@@ -283,6 +284,7 @@ INHERITED_TEST_ATTRIBUTES = [
     # tests are self-contained, but test_conv3d_via_conv2d_base delegates here.
     "_run_conv3d_via_conv2d",
     "_assert_conversion_on_device",
+    "_distinct_rows",
 ]
 
 POINTWISE_TEST_FAILURES = []
