@@ -8383,6 +8383,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         from torch_spyre._inductor.scratchpad.sog.graph import SpyreOptimizationGraph
         from torch_spyre._inductor.scratchpad.sog.solve_facts import (
             BufferFacts,
+            DrainFacts,
             SolveFacts,
         )
         from torch_spyre._inductor.scratchpad.sog.solver_inputs import (
@@ -8424,9 +8425,6 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         )
 
         allocator = CoOptimizingAllocator(OrToolsFamily, size=4096)
-        allocator._validated_drain_plans = {
-            "carry": SimpleNamespace(storage_name="carry", collective=None)
-        }
         divisions = {op.name: [CoreDivision(splits={})] for op in ops}
         with (
             patch.object(utils_module, "op_read_writes", side_effect=read_writes),
@@ -8434,13 +8432,6 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             patch.object(
                 allocator_module, "clone_at_graph_boundaries", return_value=False
             ),
-            patch.object(
-                allocator_module,
-                "op_inputs_good_for_lx_inplace",
-                side_effect=lambda op: inputs[op.name],
-            ),
-            patch.object(allocator, "_parent_residency_edges", return_value={}),
-            patch.object(allocator, "_cd_parent_matches", return_value={}),
             patch.object(allocator, "_cd_parent_relayouts", return_value={}),
         ):
             uses = utils_module.calculate_liveness(graph)
@@ -8461,6 +8452,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                     },
                     output_names=frozenset(["carry", "tail"]),
                     operation_count=len(ops),
+                    drains={"carry": DrainFacts("update")},
                 )
             )
             in_place = in_place_candidates(allocator._optimization_graph)

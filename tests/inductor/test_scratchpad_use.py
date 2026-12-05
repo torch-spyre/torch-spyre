@@ -2636,6 +2636,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         solver's eventual choice."""
         import inspect
 
+        import torch_spyre._inductor.scratchpad.allocator as allocator_module
         from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 
         x = self.rand_device((64, 1024))
@@ -2659,19 +2660,17 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         # parent and satisfy the ordering assertion without any clone being
         # visible.
         clone_names: set[str] = set()
-        orig_cdm = CoOptimizingAllocator._clone_divisions_and_matches
+        orig_cdm = allocator_module.input_clone_divisions
 
-        def spy_cdm(self, input_name, *a, **k):
-            divs, matches = orig_cdm(self, input_name, *a, **k)
+        def spy_cdm(graph, input_name, *a, **k):
+            divs, matches = orig_cdm(graph, input_name, *a, **k)
             if divs:
                 clone_names.add(input_name)
             return divs, matches
 
         with (
             patch.object(CoOptimizingAllocator, "_cd_parent_relayouts", spy),
-            patch.object(
-                CoOptimizingAllocator, "_clone_divisions_and_matches", spy_cdm
-            ),
+            patch.object(allocator_module, "input_clone_divisions", spy_cdm),
         ):
             with ts_inductor_config.patch(
                 lx_planning=True,

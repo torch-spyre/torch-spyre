@@ -61,6 +61,15 @@ def division_lists(
     return divisions, {name for name, menu in menus.items() if menu.is_complete}
 
 
+def menu_indices(graph: SpyreOptimizationGraph) -> dict[str, list[int]]:
+    """For each op, the entry of its full menu that each division the solve chooses
+    from came from, in the order the solve is handed them."""
+    return {
+        name: list(range(len(menu.candidates)))
+        for name, menu in menus_by_name(graph).items()
+    }
+
+
 def pending_pin_menus(graph: SpyreOptimizationGraph) -> dict[str, DivisionMenu]:
     """The menus of the ops the solve may still pin, in program order."""
     return {

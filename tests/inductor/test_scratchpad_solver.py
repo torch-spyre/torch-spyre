@@ -437,7 +437,9 @@ def _relayout_candidate_costs(place_parent_in_body):
         ),
         mock.patch.multiple(allocator_module, **patches),
         mock.patch.object(
-            allocator, "_views_for_divs", side_effect=lambda *a: next(views)
+            allocator_module,
+            "views_for_divisions",
+            side_effect=lambda *a, **k: next(views),
         ),
     ):
         relayouts = allocator._cd_parent_relayouts(

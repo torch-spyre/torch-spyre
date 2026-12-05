@@ -52,6 +52,7 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
 from torch_spyre._inductor.scratchpad.residency_rules import buffer_residency_reason
 from torch_spyre._inductor.scratchpad.sog.solve_facts import (
     BufferFacts,
+    DrainFacts,
     SolveFacts,
     SolveReadOptions,
 )
@@ -240,7 +241,7 @@ def restickify_barrier(
     Only the placement path (``division_is_fixed=True``) calls this: it
     has one committed division per op and no other mechanism to catch a
     cross-core restickify read. The joint path skips it -- the solver's
-    own per-candidate residency gate (``_cd_parent_matches`` /
+    own per-candidate residency gate (``read_division_pairs`` /
     ``constrain_residency``) subsumes it there, correctly, over every
     division the solver could actually choose (see the call sites for
     why testing it here, against whatever division the op happens to
@@ -798,6 +799,26 @@ def _division_invariant_in_place_candidates(
     return allow_inplace
 
 
+def input_clone_in_place_inputs(graph: GraphLowering) -> dict[str, tuple[str, ...]]:
+    """Each op's graph inputs it reads pointwise, in the device layout it writes: the
+    division-invariant part of taking the slot of an input's clone in place. Multi-
+    output ops carry no single device layout and take no slot."""
+    graph_inputs = set(graph.graph_input_names)
+    inputs: dict[str, tuple[str, ...]] = {}
+    for op in graph.operations:
+        out_layout = graph.get_buffer(op.name).layout
+        if not hasattr(out_layout, "device_layout"):
+            continue
+        inputs[op.name] = tuple(
+            name
+            for name in op_inputs_good_for_lx_inplace(op)
+            if name in graph_inputs
+            and hasattr(graph.get_buffer(name).layout, "device_layout")
+            and graph.get_buffer(name).layout.device_layout == out_layout.device_layout
+        )
+    return inputs
+
+
 class _Reader:
     """One read of the lowering's buffers for a solve."""
 
@@ -957,6 +978,18 @@ class _Reader:
         facts = SolveFacts(
             output_names=frozenset(self.output_names),
             operation_count=len(operations),
+            drains={
+                name: DrainFacts(
+                    plan.update_name,
+                    frozenset(op.get_name() for op in plan.post_loop_accesses)
+                    if plan.collective is not None
+                    else frozenset(),
+                )
+                for name, plan in self.drain_plans.items()
+            },
+        )
+        clone_inputs = (
+            {} if self.division_is_fixed else input_clone_in_place_inputs(graph)
         )
         for name, info in self.mem_usage.items():
             uses = self.lifetimes.get(name, [])
@@ -979,6 +1012,7 @@ class _Reader:
                 ),
                 untiled_bar=bar,
                 in_place_parents=tuple(in_place.get(name, ())),
+                in_place_input_clones=clone_inputs.get(name, ()),
             )
         for name in graph.graph_input_names:
             uses = self.lifetimes.get(name, [])

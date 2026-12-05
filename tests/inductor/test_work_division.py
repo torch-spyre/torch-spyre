@@ -112,7 +112,20 @@ from torch_spyre._inductor.scratchpad.sog.buffer_reader import (
     residency_reason,
 )
 from torch_spyre._inductor.scratchpad.sog import division_menus as division_menus_module
+from torch_spyre._inductor.scratchpad.sog import division_pairs as division_pairs_module
+from torch_spyre._inductor.scratchpad.sog import solver_inputs as solver_inputs_module
+from torch_spyre._inductor.scratchpad.sog.solver_inputs import (
+    carry_ownership,
+    input_clone_divisions,
+)
 from torch_spyre._inductor.scratchpad.sog.division_inputs import core_division
+from torch_spyre._inductor.scratchpad.sog.division_menus import division_option
+from torch_spyre._inductor.scratchpad.sog.division_pairs import (
+    loop_carry_read_edges,
+    loop_carry_update_edge,
+    parent_residency_edges,
+    read_division_pairs,
+)
 from torch_spyre._inductor.scratchpad.sog.division_menus import DivisionMenus
 from torch_spyre._inductor.scratchpad.sog.apply_plan import write_offsets_and_clones
 from torch_spyre._inductor.scratchpad.sog.check import _restrictions_hold
@@ -147,7 +160,12 @@ from torch_spyre._inductor.scratchpad.sog.rules import (
     splits_while_stuck,
 )
 from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
-from torch_spyre._inductor.scratchpad.sog.solve_facts import BufferFacts, SolveFacts
+from torch_spyre._inductor.scratchpad.sog.solve_facts import (
+    BufferFacts,
+    DivisionMenu,
+    DrainFacts,
+    SolveFacts,
+)
 from torch_spyre._inductor.scratchpad.utils import (
     calculate_liveness,
     counted_loop_lifetime_overrides,
@@ -3837,22 +3855,25 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             for module in (
                 allocator_module,
                 boundary_clones_module,
+                division_pairs_module,
                 work_division_module,
             ):
                 if hasattr(module, target):
                     stack.enter_context(patch.object(module, target, **kwargs))
         return stack
 
-    def _table(self, allocator):
-        edges = allocator._parent_residency_edges(
+    def _table(self):
+        edges = parent_residency_edges(
             self.consumer_op, self.parent_names, self.op_by_name, {}, self.residency
         )
-        return allocator._cd_parent_matches(edges, self.consumer_divs, self.divisions)
+        return {
+            parent: edge.match_pairs(self.divisions[parent], self.consumer_divs)
+            for parent, edge in edges.items()
+        }
 
     def test_match_table_is_the_expected_pairs(self):
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
         with self._patches():
-            actual = self._table(allocator)
+            actual = self._table()
         # A rejected producer ("spilled") gets no entry. The wide matmul
         # matches only the same two-axis consumer. Consumer
         # index 2 slices the buffer like index 0 but on 8 cores, so the
@@ -3869,7 +3890,6 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         )
 
     def test_multi_axis_matmul_requires_a_representable_finished_write(self):
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
         for partial, representable in ((True, True), (False, False)):
             with self.subTest(partial=partial, representable=representable):
                 self.parents["matmul"] = (
@@ -3879,7 +3899,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                     True,
                 )
                 with self._patches():
-                    self.assertEqual(self._table(allocator)["matmul"], [(1, 1)])
+                    self.assertEqual(self._table()["matmul"], [(1, 1)])
 
     def test_a_producer_read_twice_pairs_only_where_both_reads_match(self):
         # The consumer reads "plain" a second time through another index, and
@@ -3899,20 +3919,18 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 return (second_views[index], False, True)
             return self._view_for_div(op, dep, buf_name, division, prep_cache)
 
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
         with (
             self._patches(),
             patch.object(
                 work_division_module, "_view_for_div", side_effect=view_for_div
             ),
         ):
-            pairs = self._table(allocator).get("plain", [])
+            pairs = self._table().get("plain", [])
         self.assertLessEqual(
             set(pairs), {(1, 1)}, "a pair must hold for every read of the producer"
         )
 
     def test_loop_carry_update_is_a_storage_ownership_edge(self):
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
         storage_op = self.op_by_name["plain"]
         record = LoopCarryRecord(
             storage_name=storage_op.get_name(),
@@ -3922,7 +3940,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         self.consumer_op._loop_carry_record = record
 
         with self._patches():
-            edge = allocator._loop_carry_update_edge(
+            edge = loop_carry_update_edge(
                 self.consumer_op,
                 self.op_by_name,
                 {},
@@ -3957,18 +3975,15 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         # The update writes through the carry's storage, so a later read of the
         # update's name reads the storage's LX bytes: it needs the storage's
         # ownership, although the update itself is never an LX buffer.
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
         update_op = self._carry_update()
         x = _isym("x")
         self.rw[self.consumer_op].reads.append(MemoryDep("update", x, (x,), (8,)))
 
         with self._patches():
             carry_edges = {
-                "update": allocator._loop_carry_update_edge(
-                    update_op, self.op_by_name, {}
-                )
+                "update": loop_carry_update_edge(update_op, self.op_by_name, {})
             }
-            edges = allocator._loop_carry_read_edges(self.consumer_op, carry_edges, {})
+            edges = loop_carry_read_edges(self.consumer_op, carry_edges, {})
             self.assertEqual(set(edges), {"plain"})
             edge = edges["plain"]
             self.assertIs(edge.consumer_op, self.consumer_op)
@@ -3978,9 +3993,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 [(0, 0), (1, 1)],
             )
             # The update's own write is the carry edge, not a read edge.
-            self.assertEqual(
-                allocator._loop_carry_read_edges(update_op, carry_edges, {}), {}
-            )
+            self.assertEqual(loop_carry_read_edges(update_op, carry_edges, {}), {})
 
     @staticmethod
     def _rw(reads, writes):
@@ -4046,7 +4059,8 @@ class TestResidencyEdgeMatching(unittest.TestCase):
     @staticmethod
     def _optimization_graph(graph, mem_usage, residency, plans):
         """The facts the allocator reads of ``graph``: sizes and reads from
-        ``mem_usage``, the verdicts in ``residency``, and each plan's hold."""
+        ``mem_usage``, the verdicts in ``residency``, and each plan's hold and
+        drain."""
         uses = calculate_liveness(graph)
         starts, ends = counted_loop_lifetime_overrides(graph)
         buffers = {
@@ -4068,6 +4082,15 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 buffers=buffers,
                 output_names=frozenset(graph.get_output_names()),
                 operation_count=len(graph.operations),
+                drains={
+                    name: DrainFacts(
+                        plan.update_name,
+                        frozenset(op.get_name() for op in plan.post_loop_accesses)
+                        if plan.collective is not None
+                        else frozenset(),
+                    )
+                    for name, plan in plans.items()
+                },
             )
         )
 
@@ -4082,6 +4105,10 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             for target, kwargs in (
                 ("utils.op_read_writes", {"side_effect": lambda op: self.rw[op]}),
                 ("allocator.clone_at_graph_boundaries", {"return_value": True}),
+                (
+                    "sog.division_pairs.clone_at_graph_boundaries",
+                    {"return_value": True},
+                ),
                 ("boundary_clones.clone_at_graph_boundaries", {"return_value": True}),
             ):
                 stack.enter_context(
@@ -4102,12 +4129,20 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             )
 
             program = LoopProgram(graph)
-            plans = allocator_module.validated_drain_plans(
+            plans = boundary_clones_module.validated_drain_plans(
                 graph, division_is_fixed=False, program=program
             )
-            allocator._validated_drain_plans = plans
             allocator._optimization_graph = self._optimization_graph(
                 graph, mem_usage, residency, plans
+            )
+            facts = allocator._optimization_graph.solve
+            facts.pairs = read_division_pairs(
+                graph,
+                {
+                    name: DivisionMenu(tuple(division_option(cd) for cd in divs))
+                    for name, divs in divisions.items()
+                },
+                facts,
             )
             built = allocator._build_cd_bound_buffers(
                 graph,
@@ -4123,11 +4158,9 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             # The division phase of apply_plan would record the ownership here.
             for op in graph.operations:
                 op.iteration_space_ownership = object()
-            for name, plan in plans.items():
-                if solved[name].address is not None:
-                    allocator_module._assert_drain_division_pairs(
-                        graph, solved[name], solved, plan
-                    )
+            allocator_module._assert_drain_division_pairs(
+                allocator._optimization_graph, allocator._carry_ownership, solved
+            )
             sog = SpyreOptimizationGraph()
             for buffer in solved.values():
                 sog.add(
@@ -4312,9 +4345,11 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         self.divisions.update(tail=divisions["tail"], out=divisions["out"])
 
         def run(with_plan):
-            real_plans = allocator_module.validated_drain_plans
+            real_plans = boundary_clones_module.validated_drain_plans
             plans_fn = real_plans if with_plan else (lambda *a, **k: {})
-            with patch.object(allocator_module, "validated_drain_plans", plans_fn):
+            with patch.object(
+                boundary_clones_module, "validated_drain_plans", plans_fn
+            ):
                 return self._plan_solve_push(graph, divisions, mem_usage, residency)
 
         with self.subTest("the collective and its followers are drained"):
@@ -4388,7 +4423,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                     return_value=True,
                 ),
             ):
-                return allocator_module.validated_drain_plans(
+                return boundary_clones_module.validated_drain_plans(
                     graph,
                     division_is_fixed=False,
                     program=LoopProgram(graph),
@@ -4420,9 +4455,8 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         return consumer_view is not None and parent_view.same_partition(consumer_view)
 
     def test_compatible_agrees_with_the_table(self):
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
         with self._patches():
-            table = self._table(allocator)
+            table = self._table()
             for parent, pairs in table.items():
                 edge = work_division_module.build_residency_edge(
                     parent,
@@ -4446,7 +4480,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
         self.divisions["clone"] = [self.consumer_divs[2]]
         read = self.rw[clone].reads[0].rename({"src": "plain"})
         with self._patches():
-            edge = allocator_module.build_residency_edge(
+            edge = work_division_module.build_residency_edge(
                 "plain", producer, clone, [read], None, {}
             )
             self.assertIsNotNone(edge)
@@ -4484,7 +4518,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                             self._patches(),
                             patch.object(self.rw[producer], "writes", writes),
                         ):
-                            edge = allocator_module.build_residency_edge(
+                            edge = work_division_module.build_residency_edge(
                                 "plain", producer, self.consumer_op, reads, None, {}
                             )
                         if memory in reads and memory in writes:
@@ -4494,10 +4528,10 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                             self.assertIsNone(edge)
 
     def test_no_consumer_op_matches_nothing(self):
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
         with self._patches():
-            edges = allocator._parent_residency_edges(None, [], {}, {}, self.residency)
-            self.assertEqual(allocator._cd_parent_matches(edges, [], {}), {})
+            self.assertEqual(
+                parent_residency_edges(None, [], {}, {}, self.residency), {}
+            )
 
 
 class TestCarryWriterEdges(unittest.TestCase):
@@ -4571,19 +4605,34 @@ class TestCarryWriterEdges(unittest.TestCase):
         op.layout = MutationLayoutSHOULDREMOVE(target)
         return op
 
-    def _carry_edges(self):
-        """The carry edges ``_build_cd_bound_buffers`` would build."""
+    def _carry(self):
+        """The carry ownership ``_build_cd_bound_buffers`` would tie: each writer
+        mapped to its storage and the pairs of their divisions. The storage offers
+        its first three divisions, every other op all four."""
         apply_loop_carries(self.graph)
-        op_by_name = {op.get_name(): op for op in self.graph.operations}
-        update_edge = self.allocator._loop_carry_update_edge(
-            op_by_name["upd"], op_by_name, {}, graph=self.graph
+        divisions = self._divisions()
+        menus = {
+            op.get_name(): DivisionMenu(
+                tuple(
+                    division_option(cd)
+                    for cd in divisions[: 3 if op.get_name() == "storage" else 4]
+                )
+            )
+            for op in self.graph.operations
+        }
+        facts = SolveFacts(
+            buffers={
+                op.get_name(): BufferFacts(tick=tick)
+                for tick, op in enumerate(self.graph.operations)
+            }
         )
-        edges = {"upd": update_edge}
-        writers = self.allocator._add_carry_writer_edges(
-            self.graph, op_by_name, {}, self.residency, edges
+        facts.pairs = read_division_pairs(self.graph, menus, facts)
+        indices = {name: list(range(len(menu.options))) for name, menu in menus.items()}
+        carry = carry_ownership(
+            SpyreOptimizationGraph(solve=facts), indices, self.residency
         )
-        self.assertIs(writers, self.allocator._carry_writers)
-        return edges
+        self.allocator._carry_ownership = carry
+        return carry
 
     def _divisions(self):
         rows, sticks = sorted(
@@ -4598,14 +4647,10 @@ class TestCarryWriterEdges(unittest.TestCase):
         ]
 
     def test_copy_back_owns_the_storage_like_its_producer(self):
-        copy_back = self._copy_back("copy_back")
-        edge = self._carry_edges()["copy_back"]
-        self.assertEqual(edge.buf_name, "storage")
-        self.assertIs(edge.consumer_op, copy_back)
-        divisions = self._divisions()
+        self._copy_back("copy_back")
         self.assertEqual(
-            edge.match_pairs(divisions[:3], divisions),
-            [(0, 0), (1, 1), (2, 2)],
+            self._carry().writer_pairs["copy_back"],
+            ("storage", [(0, 0), (1, 1), (2, 2)]),
         )
         self.assertIsNone(self.residency["storage"])
 
@@ -4614,17 +4659,13 @@ class TestCarryWriterEdges(unittest.TestCase):
         partial write lands on the cores owning those rows, so the storage
         cannot be resident."""
         self._copy_back("copy_back", size=(4, 128), offset=512)
-        edge = self._carry_edges()["copy_back"]
-        self.assertEqual(edge.buf_name, "storage")
-        divisions = self._divisions()
-        self.assertEqual(edge.match_pairs(divisions, divisions), [])
+        self.assertEqual(self._carry().writer_pairs["copy_back"], ("storage", []))
 
     def test_spill_warning_names_every_writer_once(self):
         self._copy_back("copy_back")
         self._copy_back("copy_back_2")
-        self._carry_edges()
         self.assertEqual(
-            self.allocator._carry_writers, {"storage": ["copy_back", "copy_back_2"]}
+            self._carry().writers, {"storage": ["copy_back", "copy_back_2"]}
         )
         storage = LifetimeBoundBuffer("storage", 2048, [0, 1])
         with self.assertLogs(allocator_module.logger, "WARNING") as logs:
@@ -4641,11 +4682,11 @@ class TestCarryWriterEdges(unittest.TestCase):
         the first copy-back's."""
         self._copy_back("copy_back")
         self._copy_back("no_write", body=Loops)
-        with self.assertLogs(allocator_module.logger, "WARNING") as logs:
-            edges = self._carry_edges()
+        with self.assertLogs(solver_inputs_module.logger, "WARNING") as logs:
+            carry = self._carry()
         self.assertEqual(len(logs.output), 1)
         self.assertIn("no_write has no ownership edge", logs.output[0])
-        self.assertEqual(edges, {})
+        self.assertEqual(carry.writer_pairs, {})
         self.assertEqual(
             self.residency["storage"], "loop carry writer ownership unavailable"
         )
@@ -4658,8 +4699,7 @@ class TestCarryWriterEdges(unittest.TestCase):
         """The parents that the relayout enumeration hands to the edge gate
         for a reader of the carry after the loop."""
         reader = self._op("reader", ["storage"])
-        self._carry_edges()
-        carry_writers = self.allocator._carry_writers
+        carry_writers = self._carry().writers
         asked = []
         with (
             patch.object(self.allocator, "_decides_lx_relayouts", True),
@@ -4698,7 +4738,9 @@ class TestCarryWriterEdges(unittest.TestCase):
         copy-back could get the values from before it."""
         self._copy_back("copy_back")
         self.assertEqual(self._relayout_sources_asked(), [])
-        self.assertEqual(self.allocator._carry_writers, {"storage": ["copy_back"]})
+        self.assertEqual(
+            self.allocator._carry_ownership.writers, {"storage": ["copy_back"]}
+        )
 
 
 class TestCloneDivisionMatching(unittest.TestCase):
@@ -4706,7 +4748,7 @@ class TestCloneDivisionMatching(unittest.TestCase):
 
     The sibling of :class:`TestResidencyEdgeMatching` for the one edge with no
     producer: a clone's view *is* its consumer's, so nothing compares two views
-    here and the broadcast check in ``_clone_divisions_and_matches`` is the
+    here and the broadcast check in ``read_division_pairs`` is the
     only thing standing between a broadcast read and a plan ``_post_solve`` can
     only reject.
     """
@@ -4738,21 +4780,27 @@ class TestCloneDivisionMatching(unittest.TestCase):
         return (self.views[index], False, True)
 
     def _menu(self):
-        allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
+        lowering = MagicMock(operations=[self.consumer], graph_input_names=["inp"])
+        menus = {
+            "consumer": DivisionMenu(
+                tuple(division_option(cd) for cd in self.consumer_divs)
+            )
+        }
+        facts = SolveFacts(buffers={"inp": BufferFacts()})
         with ExitStack() as stack:
             for target, kwargs in [
                 ("_view_for_div", {"side_effect": self._view_for_div}),
                 ("op_read_writes", {"return_value": self.rw}),
+                ("clone_at_graph_boundaries", {"return_value": True}),
+                ("get_buffer_users", {"return_value": {"inp": [self.consumer]}}),
             ]:
                 stack.enter_context(
-                    patch(
-                        f"torch_spyre._inductor.scratchpad.allocator.{target}",
-                        **kwargs,
-                    )
+                    patch.object(division_pairs_module, target, **kwargs)
                 )
-            return allocator._clone_divisions_and_matches(
-                "inp", [self.consumer], {"consumer": self.consumer_divs}, {}
-            )
+            facts.pairs = read_division_pairs(lowering, menus, facts)
+        return input_clone_divisions(
+            SpyreOptimizationGraph(solve=facts), "inp", {"consumer": [0, 1, 2]}
+        )
 
     def test_broadcast_read_reaches_neither_the_menu_nor_the_table(self):
         divs, matches = self._menu()

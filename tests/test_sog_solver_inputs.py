@@ -18,14 +18,32 @@ import subprocess
 import sys
 
 import pytest
+import sympy
 
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 from torch_spyre._inductor.scratchpad.sog.graph import SpyreOptimizationGraph
-from torch_spyre._inductor.scratchpad.sog.solve_facts import BufferFacts, SolveFacts
+from torch_spyre._inductor.scratchpad.sog.division_inputs import menu_indices
+from torch_spyre._inductor.scratchpad.sog.solve_facts import (
+    BufferFacts,
+    CarryWrite,
+    CloneConsumerRead,
+    CloneReadEntry,
+    DivisionMenu,
+    DivisionOption,
+    DivisionPairs,
+    DrainFacts,
+    SolveFacts,
+)
+from torch_spyre._inductor.scratchpad.sog.nodes import OpaqueNode
 from torch_spyre._inductor.scratchpad.sog.solver_inputs import (
     append_lx_relayout_destinations,
+    carry_ownership,
+    carry_read_pairs,
+    drained_accesses,
     in_place_candidates,
+    input_clone_divisions,
+    producer_division_pairs,
     op_buffer_names,
     placement_buffers,
     residency_by_buffer,
@@ -240,3 +258,191 @@ def test_the_builder_reads_the_lowering_without_the_allocator_or_a_solver():
         [sys.executable, "-c", script], env=env, capture_output=True, text=True
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def graph_with_pairs(pairs: DivisionPairs, **menus: int) -> SpyreOptimizationGraph:
+    """A graph whose ops offer ``menus`` entries each, holding ``pairs``."""
+    graph = graph_of()
+    assert graph.solve is not None
+    graph.solve.pairs = pairs
+    for name, size in menus.items():
+        node = OpaqueNode(name=name, layout=None, inputs=(), out=None)
+        node.division_menu = DivisionMenu(tuple(DivisionOption() for _ in range(size)))
+        graph.add(node)
+    return graph
+
+
+def test_the_producer_pairs_keep_the_order_of_the_reads_and_drop_a_barred_parent():
+    graph = graph_with_pairs(
+        DivisionPairs(
+            producers={"c": {"a": ((0, 0), (1, 1)), "b": ((0, 1),), "x": ((0, 0),)}}
+        ),
+        a=2,
+        b=1,
+        c=2,
+        x=1,
+    )
+    indices = menu_indices(graph)
+    residency = {"a": None, "b": None, "c": None, "x": "no room"}
+    # A read twice names its parent twice; the table has one row for it.
+    reads = ["b", "a", "b", "x", "not_an_op"]
+    pairs = producer_division_pairs(graph, "c", reads, indices, residency)
+    assert list(pairs) == ["b", "a"]
+    assert pairs == {"b": [(0, 1)], "a": [(0, 0), (1, 1)]}
+
+
+def test_a_pinned_menu_entry_is_renumbered_among_the_entries_the_solve_keeps():
+    # ``p``'s menu lists its pin last: the solve first chooses among the first two
+    # entries, then, once the pin is taken, among the last alone.
+    graph = graph_with_pairs(
+        DivisionPairs(producers={"c": {"p": ((0, 0), (1, 1), (2, 0), (2, 1))}}),
+        p=3,
+        c=2,
+    )
+    residency = {"p": None}
+    indices = menu_indices(graph)
+    indices["p"] = [0, 1]
+    assert producer_division_pairs(graph, "c", ["p"], indices, residency) == {
+        "p": [(0, 0), (1, 1)]
+    }
+    indices["p"] = [2]
+    assert producer_division_pairs(graph, "c", ["p"], indices, residency) == {
+        "p": [(0, 0), (0, 1)]
+    }
+    # The consumer's own pin is renumbered the same way.
+    indices["p"], indices["c"] = [0, 1, 2], [1]
+    assert producer_division_pairs(graph, "c", ["p"], indices, residency) == {
+        "p": [(1, 0), (2, 0)]
+    }
+
+
+def carry_graph(**writes: CarryWrite) -> SpyreOptimizationGraph:
+    graph = graph_with_pairs(
+        DivisionPairs(
+            carry_writes=dict(writes),
+            carry_reads={"reader": {"storage": ((0, 0),)}},
+        ),
+        storage=1,
+        update=1,
+        reader=1,
+        copy_back=1,
+    )
+    return graph
+
+
+def test_a_carry_storage_is_tied_to_its_update_and_its_other_writers():
+    graph = carry_graph(
+        update=CarryWrite("storage", True, True, ((0, 0),)),
+        copy_back=CarryWrite("storage", False, True, ((0, 0),)),
+    )
+    residency: dict[str, str | None] = {"storage": None}
+    carry = carry_ownership(graph, menu_indices(graph), residency)
+    assert carry.writer_pairs == {
+        "update": ("storage", [(0, 0)]),
+        "copy_back": ("storage", [(0, 0)]),
+    }
+    assert carry.writers == {"storage": ["copy_back"]}
+    assert residency == {"storage": None}
+    assert carry_read_pairs(graph, carry, "reader", menu_indices(graph)) == {
+        "storage": [(0, 0)]
+    }
+
+
+def test_an_update_without_an_ownership_edge_keeps_its_storage_in_hbm():
+    graph = carry_graph(update=CarryWrite("storage", True, True, None))
+    residency: dict[str, str | None] = {"storage": None}
+    carry = carry_ownership(graph, menu_indices(graph), residency)
+    assert carry.writer_pairs == {}
+    assert residency == {"storage": "loop carry update ownership unavailable"}
+    assert carry_read_pairs(graph, carry, "reader", menu_indices(graph)) == {}
+
+
+def test_a_writer_without_an_edge_takes_every_edge_off_its_storage():
+    graph = carry_graph(
+        update=CarryWrite("storage", True, True, ((0, 0),)),
+        copy_back=CarryWrite("storage", False, True, None),
+    )
+    residency: dict[str, str | None] = {"storage": None}
+    carry = carry_ownership(graph, menu_indices(graph), residency)
+    assert carry.writer_pairs == {} and carry.writers == {}
+    assert residency == {"storage": "loop carry writer ownership unavailable"}
+
+
+def test_a_carry_storage_is_appended_to_the_parents_after_the_producers():
+    # The allocator folds the carry's pairs in after the producers' own: the keys
+    # of the pair table keep that order.
+    graph = graph_with_pairs(
+        DivisionPairs(
+            producers={"update": {"x": ((0, 0),)}},
+            carry_writes={"update": CarryWrite("storage", True, True, ((0, 0),))},
+        ),
+        x=1,
+        storage=1,
+        update=1,
+    )
+    indices = menu_indices(graph)
+    residency: dict[str, str | None] = {"x": None, "storage": None}
+    carry = carry_ownership(graph, indices, residency)
+    matches = producer_division_pairs(graph, "update", ["x"], indices, residency)
+    storage, pairs = carry.writer_pairs["update"]
+    matches[storage] = pairs
+    assert list(matches) == ["x", "storage"]
+
+
+def test_a_collective_drain_names_the_accesses_it_takes_over():
+    graph = graph_of()
+    assert graph.solve is not None
+    graph.solve.drains = {
+        "plain": DrainFacts("update", frozenset({"all_reduce", "wait"})),
+        "output_only": DrainFacts("update_2"),
+    }
+    assert drained_accesses(graph) == {"plain": frozenset({"all_reduce", "wait"})}
+
+
+def test_an_input_clone_has_one_division_per_slicing_its_consumers_read_it_by():
+    x, y = sympy.Symbol("x"), sympy.Symbol("y")
+    graph = graph_with_pairs(
+        DivisionPairs(
+            clone_reads={
+                "inp": (
+                    CloneConsumerRead(
+                        "first",
+                        (
+                            CloneReadEntry(0, ((x, 4),)),
+                            None,
+                            CloneReadEntry(1, ((x, 2),)),
+                        ),
+                    ),
+                    CloneConsumerRead("unread", ()),
+                    CloneConsumerRead(
+                        "second",
+                        (CloneReadEntry(1, ((y, 2),)), CloneReadEntry(2, ((y, 8),))),
+                    ),
+                )
+            }
+        ),
+        first=3,
+        unread=1,
+        second=2,
+    )
+    divisions, matches = input_clone_divisions(graph, "inp", menu_indices(graph))
+    # The second consumer reads partition 1 as the first does: it opens no division.
+    assert [cd.splits for cd in divisions] == [{x: 4}, {x: 2}, {y: 8}]
+    assert all(cd.reduction_syms == frozenset() for cd in divisions)
+    assert matches == {
+        "first": [(0, 0), (1, 2)],
+        "unread": [],
+        "second": [(1, 0), (2, 1)],
+    }
+    # With the first consumer's second entry dropped from its menu, the rest is
+    # renumbered and the partitions are found again.
+    indices = menu_indices(graph)
+    indices["first"] = [2]
+    divisions, matches = input_clone_divisions(graph, "inp", indices)
+    assert [cd.splits for cd in divisions] == [{x: 2}, {y: 8}]
+    assert matches["first"] == [(0, 0)] and matches["second"] == [(0, 0), (1, 1)]
+
+
+def test_an_input_nothing_can_clone_has_no_divisions():
+    graph = graph_with_pairs(DivisionPairs(), first=1)
+    assert input_clone_divisions(graph, "inp", menu_indices(graph)) == ([], {})

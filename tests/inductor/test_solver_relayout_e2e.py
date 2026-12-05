@@ -64,16 +64,22 @@ def coopt(request):
     return {"co_optimizing_lx_planning": True, "layout_solver": request.param}
 
 
-def _no_matches(self, edges, *args, **kwargs):
-    """No division pair matches on any edge, for every engine: an empty pair
-    table, which is what CP-SAT reads, and no per-candidate residency edges,
-    which is what the annealer reads instead where both ends generate their
-    divisions (``SAFamily._edge_relation``) -- without them it
-    falls back to the empty table. ``edges`` is the very dict the allocator
-    then hands the buffer as ``residency_edges``."""
-    matches = {parent: [] for parent in edges}
-    edges.clear()
-    return matches
+def _no_matches(producer_division_pairs):
+    """``producer_division_pairs`` with no division pair matching on any edge, for
+    every engine: an empty pair table, which is what CP-SAT reads. Paired with
+    :func:`_no_edges`, which is what the annealer reads instead where both ends
+    generate their divisions (``SAFamily._edge_relation``): without edges it falls
+    back to the empty table."""
+
+    def no_matches(*args, **kwargs):
+        return {parent: [] for parent in producer_division_pairs(*args, **kwargs)}
+
+    return no_matches
+
+
+def _no_edges(*args, **kwargs):
+    """No per-candidate residency edge on any buffer."""
+    return {}
 
 
 class _Observed:
@@ -195,8 +201,11 @@ class _Observed:
         monkeypatch.setattr(sk_mod, "is_lx_relayout_identity", spy_identity_kernel)
         if force:
             monkeypatch.setattr(
-                alloc_mod.CoOptimizingAllocator, "_cd_parent_matches", _no_matches
+                alloc_mod,
+                "producer_division_pairs",
+                _no_matches(alloc_mod.producer_division_pairs),
             )
+            monkeypatch.setattr(alloc_mod, "parent_residency_edges", _no_edges)
         torch._inductor.codecache.FxGraphCache.clear()
         torch._dynamo.reset()
 

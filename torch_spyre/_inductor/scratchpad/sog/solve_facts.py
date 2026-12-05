@@ -55,6 +55,8 @@ class BufferFacts:
     exit. ``residency_reason`` is why the buffer may not reside in LX, and
     ``tiled_residency_reason`` the same when the solve may tile its op, which lifts
     ``untiled_bar``. ``in_place_parents`` are the reads whose slot it may take.
+    ``in_place_input_clones`` are the graph inputs it reads pointwise, in the layout
+    it writes, so it may take the slot of an input's clone.
     """
 
     tick: int | None = None
@@ -70,16 +72,85 @@ class BufferFacts:
     tiled_residency_reason: str | None = None
     untiled_bar: str | None = None
     in_place_parents: tuple[str, ...] = ()
+    in_place_input_clones: tuple[str, ...] = ()
+
+
+PairTable = tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True)
+class CarryWrite:
+    """One op's write into the storage of a loop carry.
+
+    ``tagged_update`` is the carry's recorded update, ``mutates_storage`` an op that
+    writes it in place. ``pairs`` are the (storage, writer) divisions that own the
+    storage alike, over the ops' full menus; ``None`` where no ownership edge exists.
+    """
+
+    storage_name: str
+    tagged_update: bool
+    mutates_storage: bool
+    pairs: PairTable | None
+
+
+@dataclass(frozen=True)
+class CloneReadEntry:
+    """One consumer division read through an input's clone: ``partition`` names the
+    per-core slicing it reads the input by, ``splits`` is the clone division it opens."""
+
+    partition: int
+    splits: tuple[tuple[sympy.Symbol, int], ...]
+
+
+@dataclass(frozen=True)
+class CloneConsumerRead:
+    """What one consumer's menu reads of a graph input: an entry per menu option,
+    ``None`` for an option no clone serves; no entries where the consumer has no
+    plain read of the input and write of its own."""
+
+    consumer: str
+    entries: tuple[CloneReadEntry | None, ...]
+
+
+@dataclass(frozen=True)
+class DrainFacts:
+    """A carry's validated post-loop drain: its tagged update, and the post-loop
+    accesses the drain takes over where a collective reads the carry."""
+
+    update_name: str
+    drained_accesses: frozenset[str] = frozenset()
+
+
+@dataclass(eq=False)
+class DivisionPairs:
+    """The division pairs the solve may use, indexed over every op's full menu (a
+    menu that may be pinned lists the pin last).
+
+    ``producers`` is keyed by consumer, then by the producer it reads. ``carry_writes``
+    is keyed by writer, in program order. ``carry_reads`` is keyed by consumer, then
+    by the carry storage it reads through the writers. ``clone_reads`` is keyed by
+    graph input, one entry per consumer in program order.
+    """
+
+    producers: dict[str, dict[str, PairTable]] = field(default_factory=dict)
+    carry_writes: dict[str, CarryWrite] = field(default_factory=dict)
+    carry_reads: dict[str, dict[str, PairTable]] = field(default_factory=dict)
+    clone_reads: dict[str, tuple[CloneConsumerRead, ...]] = field(default_factory=dict)
 
 
 @dataclass(eq=False)
 class SolveFacts:
     """Every buffer's facts, the ops in program order and then the graph inputs,
-    with the graph's output names and its operation count."""
+    with the graph's output names and its operation count.
+
+    ``drains`` is keyed by carry storage; ``pairs`` is filled once the graph holds the
+    division menus."""
 
     buffers: dict[str, BufferFacts] = field(default_factory=dict)
     output_names: frozenset[str] = frozenset()
     operation_count: int = 0
+    drains: dict[str, DrainFacts] = field(default_factory=dict)
+    pairs: DivisionPairs = field(default_factory=DivisionPairs)
 
 
 @dataclass(frozen=True)
