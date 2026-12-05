@@ -2393,6 +2393,27 @@ class TestSpyre(TestCase):
             torch.equal(x.to("spyre").diagonal(offset).cpu(), x.diagonal(offset))
         )
 
+    @parametrize(
+        "view",
+        [
+            subtest(lambda t: t[::40], name="rows_step_40"),
+            subtest(lambda t: t[:, ::40], name="cols_step_40"),
+            subtest(lambda t: t.view(-1)[::3][:42], name="flat_step_3"),
+        ],
+    )
+    def test_copy_into_view_stepping_across_rows_rejected(self, view):
+        # A dim whose stride is more than half a row fits once per row, so it
+        # cannot be split into rows. A copy into it used to spin in the split
+        # loop until std::bad_alloc (#6981); now it raises and leaves the
+        # tensor unchanged. The copy to the CPU stays correct (staging path).
+        base = self._flattened_source((64, 64), torch.float16)
+        d = base.to("spyre")
+        self.assertTrue(torch.equal(view(d).cpu(), view(base)))
+        new = (view(base) + 1).to(torch.float16)
+        with self.assertRaisesRegex(RuntimeError, "steps across rows"):
+            view(d).copy_(new)
+        self.assertTrue(torch.equal(d.cpu(), base))
+
     @pytest.mark.xfail(
         strict=False,
         raises=AssertionError,

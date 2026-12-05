@@ -951,6 +951,10 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
     // the copy was silently dropped (#6900).
     {
       const int64_t view_offset = dev_tensor->storage_offset();
+      const char* advice =
+          host2device
+              ? "Update the whole tensor on the CPU and copy it back instead."
+              : "Copy the whole tensor, and take the view on the CPU instead.";
       std::vector<int64_t> split_cpu_sizes, split_cpu_strides;
       std::vector<int64_t> split_dev_sizes, split_dev_strides;
       for (size_t j = 0; j < dev_sizes.size(); j++) {
@@ -971,7 +975,16 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
           if (i < 0) break;
           const int64_t boundary = dma_sizes[i] * dma_strides[i];
           const int64_t fit = boundary / dev_stride;
-          if (fit < 1 || size <= fit) break;
+          if (size <= fit) break;
+          // A stride of more than half the row fits once (fit == 1): a split
+          // would leave the dim as it is, and the loop would never end
+          // (#6981). Such a view steps across rows; it cannot be split.
+          TORCH_CHECK(fit >= 2,
+                      "copies of this view of a Spyre tensor are not supported "
+                      "yet: a dimension of ",
+                      dev_sizes[j], " elements with stride ", dev_strides[j],
+                      " steps across rows of the allocation (", dma_sizes,
+                      "). ", advice);
           TORCH_CHECK(size % fit == 0 && view_offset % boundary < dev_stride,
                       "copies of this view of a Spyre tensor are not supported "
                       "yet: a dimension of ",
@@ -980,9 +993,7 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
                       dma_sizes,
                       ") but does not start at a row boundary or "
                       "cover whole rows (view offset ",
-                      view_offset,
-                      "). Copy the whole tensor, and take the view on the CPU "
-                      "instead.");
+                      view_offset, "). ", advice);
           inner.push_back({fit, dev_stride, cpu_stride});
           size /= fit;
           dev_stride *= fit;
