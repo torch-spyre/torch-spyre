@@ -343,6 +343,24 @@ class TestRepeatedLayerTies(unittest.TestCase):
             )
         self.assertEqual(added, [None])
 
+    def test_term_keys_match_renamed_terms_in_any_argument_order(self):
+        """Renaming can reorder an Add/Min's arguments (sympy sorts them by
+        name); the key still matches. Different terms never do."""
+        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import _TermKeys
+
+        a, b, x, y = sympy.symbols("a b x y", positive=True)
+        keys = _TermKeys()
+        # a -> y, b -> x: "2*a + 3*b" becomes "3*x + 2*y", listed in the
+        # other order.
+        rename = {a: y, b: x}
+        for term, other in (
+            (2 * a + 3 * b, 3 * x + 2 * y),
+            (sympy.Min(a, 4 * b), sympy.Min(4 * x, y)),
+        ):
+            self.assertEqual(keys.of(term, rename), keys.of(other, {}))
+        self.assertNotEqual(keys.of(2 * a + 3 * b, rename), keys.of(2 * x + 3 * y, {}))
+        self.assertNotEqual(keys.of(a - b, rename), keys.of(x - y, {}))
+
     def test_ties_are_added_for_repeated_blocks_only(self):
         from torch_spyre._inductor.scratchpad import ilp_solver_ortools as m
 
