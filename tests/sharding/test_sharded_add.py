@@ -1202,13 +1202,13 @@ def test_non_unified_shard_dim_rejects_an_ambiguous_shard_dim(monkeypatch):
             "shard1",
             r"sharded differently \(Shard\(0\).*and Shard\(1\)",
         ),
-        # TODO: a full reduction reduces more than the shard dim, which needs
-        # more than one split reduced dim. Reductions that are supported are
-        # covered in test_sharded_reduction.py.
+        # A shard-local reduction over the stick dim changes each shard's
+        # device layout; cross-shard ones (including full reductions) are
+        # covered positively in test_sharded_reduction.py.
         (
-            lambda x, y: x.sum() + y.sum(),
+            lambda x, y: x.sum(-1) + y.sum(-1),
             "shard0",
-            "must reduce the shard dim only",
+            "reductions over the stick dim",
         ),
         # TODO: in-place writes into sharded storage.
         (lambda x, y: x.add_(y), "shard0", "in-place writes into sharded"),
@@ -1744,8 +1744,8 @@ def test_inputs_usable_after_compile_rejection():
     a = _sharded(src, 0, n)
     b = _sharded(src.clone(), 0, n)
 
-    with pytest.raises(RuntimeError, match="must reduce the shard dim only"):
-        torch.compile(lambda x, y: x.sum() + y.sum(), dynamic=False)(a, b)
+    with pytest.raises(RuntimeError, match="reductions over the stick dim"):
+        torch.compile(lambda x, y: x.sum(-1) + y.sum(-1), dynamic=False)(a, b)
 
     # Same tensors still work in a supported compile afterwards.
     c = torch.compile(lambda x, y: x + y, dynamic=False)(a, b)
