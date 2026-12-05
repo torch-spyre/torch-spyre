@@ -208,23 +208,19 @@ def _in_place_edges(graph: SpyreOptimizationGraph) -> list[DataEdge]:
 
 def _interval(graph: SpyreOptimizationGraph, entry: OpNode | Step) -> tuple[int, int]:
     """The half steps ``entry`` occupies, ``(start, end)`` with ``end`` exclusive. A
-    step that was not an op reads its source half a step before the consumer, and
-    lives from that transfer to the consumer's last read."""
+    step that was not an op reads its source half a step before the op that reads
+    the step (a pinned step after it, else the consumer), and lives from that
+    transfer to that op's last read."""
     if isinstance(entry, Step) and not entry.pinned:
-        readers = [
-            graph.step(edge.dst.node)
-            for edge in graph.data_edges
-            if any(step is entry for step in edge.steps) and edge.dst.node is not None
-        ]
+        readers = [graph.step(reader) for _, reader in graph.readers(entry)]
         return 2 * min(readers), 2 * (max(readers) + 1)
     first, _ = graph.lifetime(entry)
     start = 2 * first + 1
     ends = [2 * graph.step(entry) + 2]
     for edge, reader in graph.readers(entry):
         tick = graph.step(reader)
-        transfers = (
-            isinstance(edge.step_after(entry), Relayout) and reader is edge.dst.node
-        )
+        following = edge.step_after(entry)
+        transfers = isinstance(following, Relayout) and not following.pinned
         ends.append(2 * tick + 1 if transfers else 2 * (tick + 1))
     if entry.live_until is not None:
         ends.append(2 * (entry.live_until + 1))

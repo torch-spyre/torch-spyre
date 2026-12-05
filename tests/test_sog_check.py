@@ -395,6 +395,40 @@ def test_a_relayout_reads_only_a_resident_source():
     assert check_decisions(graph, HARDWARE) == []
 
 
+def test_lx_no_overlap_times_a_relayout_by_the_restickify_that_reads_it():
+    # The copy is read when the restickify runs, before the consumer writes, so the
+    # consumer may take the copy's bytes; the restickify's own output may not.
+    graph = SpyreOptimizationGraph()
+    source = graph.add(
+        InputNode(name="src", layout=tiled_layout([4, 128]), out=OutPort())
+    )
+    step = graph.add_pinned_step(
+        Restickify(name="r", pinned=True, position=1, resident=True, offset=512)
+    )
+    port = InPort(name="in0", operand=0, index=sympy.Symbol("i"), source="src")
+    consumer = graph.add(
+        PointwiseNode(
+            name="use",
+            layout=tiled_layout([4, 128]),
+            axes=(),
+            out=OutPort(),
+            inputs=(port,),
+        )
+    )
+    relayout = Relayout(position=0, resident=True, offset=256, footprint=128)
+    graph.connect(source.out, port).steps.extend([relayout, step])
+    step.footprint = 128
+    placed(source, 0)
+    placed(consumer, 256)
+    assert "lx_no_overlap" not in rules(check_decisions(graph, HARDWARE))
+    step.offset, consumer.offset = 256, 768
+    assert [
+        (v.subject, "overlaps Relayout" in v.detail)
+        for v in check_decisions(graph, HARDWARE)
+        if v.rule == "lx_no_overlap"
+    ] == [("r", True)]
+
+
 def test_a_step_may_change_only_what_its_kind_names():
     graph, (a, b, _) = chain()
     placed(a, 0, view=per_core_view(2))

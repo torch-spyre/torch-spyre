@@ -171,7 +171,7 @@ class SpyreOptimizationGraph:
 
     def readers(self, entry: "OpNode | Step") -> list[tuple[DataEdge, "OpNode | Step"]]:
         """Each edge that carries the entry's value, with what reads it there: the
-        next step when that step was an op, else the consumer."""
+        first step after it that was an op, else the consumer."""
         if isinstance(entry, Step):
             edges: Iterable[DataEdge] = (
                 edge
@@ -184,10 +184,9 @@ class SpyreOptimizationGraph:
         found: list[tuple[DataEdge, OpNode | Step]] = []
         for edge in edges:
             following = edge.step_after(entry)
-            reader: OpNode | Step = _consumer(edge)
-            if following is not None and following.pinned:
-                reader = following
-            found.append((edge, reader))
+            while following is not None and not following.pinned:
+                following = edge.step_after(following)
+            found.append((edge, _consumer(edge) if following is None else following))
         return found
 
     def lifetime(self, entry: "OpNode | Step") -> tuple[int, int]:

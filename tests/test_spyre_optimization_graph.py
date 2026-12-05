@@ -782,6 +782,18 @@ def test_a_step_is_read_by_the_next_pinned_step_or_else_by_the_consumer():
     assert graph.lifetime(a) == (0, graph.step(first))
 
 
+def test_a_relayout_into_a_pinned_step_is_read_by_that_step():
+    graph, (a, _, c) = pointwise_chain(3)
+    restickify = Restickify(name="r", pinned=True, footprint=0, position=1)
+    relayout = Relayout(footprint=0, position=0)
+    graph.add_pinned_step(restickify)
+    edge = graph.connect(a.out, c.in_ports()[0])
+    edge.steps.extend([restickify, relayout])
+    assert graph.readers(a) == [(edge, restickify)]
+    assert graph.readers(relayout) == [(edge, restickify)]
+    assert graph.readers(restickify) == [(edge, c)]
+
+
 def test_only_a_pinned_step_can_be_placed_in_the_program():
     with pytest.raises(AssertionError, match="was an op"):
         SpyreOptimizationGraph().add_pinned_step(Restickify(footprint=0))
