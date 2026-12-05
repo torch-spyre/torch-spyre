@@ -52,6 +52,7 @@ from torch_spyre._inductor.scratchpad.utils import (
     calculate_liveness,
     counted_loop_lifetime_overrides,
 )
+from torch_spyre._inductor.scratchpad.lx_context_switching import _is_lx_resident
 
 from for_each_tile_fixtures import (
     paged_gather_kv_inputs,
@@ -233,6 +234,7 @@ def _answers(graph) -> dict:
             "legacy_uses": legacy_uses,
             "classification": classified(program, name),
             "spans": advancing_spans(program, name),
+            "resident": _is_lx_resident(graph, name),
         }
     return out
 
@@ -301,6 +303,29 @@ def test_uses_match_calculate_liveness(case):
         if a["model_uses"] != a["legacy_uses"]
     }
     assert not mismatched, mismatched
+
+
+@pytest.mark.parametrize("case", sorted(_CASES))
+def test_advancing_write_differences_stay_out_of_lx(case):
+    """``live_interval`` is what the allocator uses for loop lifetimes, and for a
+    buffer written tile by tile it is wider than the legacy interval. Every such
+    buffer is a mutation target or alias, which the allocator refuses for LX, so it
+    stays in HBM. Correctness of mutation aliases rests on that refusal: the HBM
+    pool merges aliases, and LX does not. If one of these buffers became
+    LX-resident, the widened interval would no longer be the whole story."""
+    resident = {
+        f"{i}:{name}": {
+            "model": a["model"],
+            "legacy": a["legacy"],
+            "classification": a["classification"],
+        }
+        for i, graph in enumerate(_at_hand_off(case))
+        for name, a in graph.items()
+        if a["model"] != a["legacy"]
+        and a["classification"] == "advancing-write"
+        and a["resident"]
+    }
+    assert not resident, f"advancing-write buffers placed in LX: {resident}"
 
 
 # The helpers on hand-built trees (CPU, stub ops). None of the compiled cases above
