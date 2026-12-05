@@ -26,8 +26,7 @@ from torch._inductor.ir import (
 )
 from torch._inductor.virtualized import V
 
-from torch_spyre._C import ElementArrangement
-from torch_spyre._inductor.constants import CONV_OPS, POOL_OPS, STAGGERED_EAS
+from torch_spyre._inductor.constants import CONV_OPS, POOL_OPS
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.loop_facts import counted_loop_path, enclosing_loops
@@ -61,6 +60,7 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
     ScatterNode,
     iteration_axes,
     is_loop_carry_update,
+    layout_facts,
     _write,
     stick_axis,
     stick_host_dim,
@@ -84,19 +84,6 @@ from torch_spyre._inductor.work_division_constraints import (
 
 # Reads these ops make through dedicated window fields, not overlapping coordinates.
 _WINDOWED_OPS = frozenset({*CONV_OPS, *POOL_OPS})
-
-
-def layout_facts(layout: FixedTiledLayout | None) -> PortFact:
-    """The port facts a tensor's element arrangement gives."""
-    if layout is None:
-        return PortFact.NONE
-    arrangement = layout.device_layout.element_arrangement
-    facts = PortFact.NONE
-    if arrangement == ElementArrangement.QFP8WT:
-        facts |= PortFact.QFP8WT
-    if arrangement in STAGGERED_EAS:
-        facts |= PortFact.STAGGERED_EA
-    return facts
 
 
 def reads_overlapping_window(layout: FixedTiledLayout, dep: MemoryDep) -> bool:

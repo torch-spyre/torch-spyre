@@ -30,7 +30,7 @@ from torch._inductor.ir import ComputedBuffer
 from torch_spyre._inductor import config
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.pass_utils import concretize_expr
-from torch_spyre._inductor.scratchpad.sog.flags import Restriction
+from torch_spyre._inductor.scratchpad.sog.flags import PortFact, Restriction
 from torch_spyre._inductor.scratchpad.sog.hardware import HARDWARE, OpFactory
 from torch_spyre._inductor.scratchpad.sog.nodes import ComputeNode, restrictions
 
@@ -73,6 +73,8 @@ class DivisionFrame:
     committed_splits: dict[sympy.Symbol, int] = dataclasses.field(default_factory=dict)
 
 
+ENCODED_FACTS = PortFact.QFP8WT | PortFact.STAGGERED_EA
+
 SplitRule = Callable[[ComputeNode, DivisionFrame], ConstraintResult]
 
 
@@ -93,9 +95,24 @@ def _padded_reduction_unsplit(
     )
 
 
+def _encoded_k_unsplit(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult:
+    """K stays unsplit when a port is QFP8WT or STAGGERED_EA. Splitting K would need
+    partial-sum accumulation across cores, which the QFP8WT matmul kernel does not
+    support; a staggered EA reorders elements within a stick along K, so a K-split
+    hands each core a strided slice that the matmul's K-fast cohort accumulation
+    mis-addresses."""
+    ports = (*node.in_ports(), node.out)
+    if not any(port.facts & ENCODED_FACTS for port in ports):
+        return ConstraintResult()
+    return ConstraintResult(
+        allowed_splits={v: frozenset({1}) for v in frame.reduction_vars}
+    )
+
+
 # In evaluation order; an error names the first rule that finds a conflict.
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: _padded_reduction_unsplit,
+    Restriction.ENCODED_K_UNSPLIT: _encoded_k_unsplit,
 }
 
 

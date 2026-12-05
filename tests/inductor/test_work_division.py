@@ -124,9 +124,11 @@ from torch_spyre._inductor.scratchpad.sog import rules as sog_rules
 from torch_spyre._inductor.scratchpad.sog.flags import Restriction
 from torch_spyre._inductor.scratchpad.sog.hardware import SPYRE_V1
 from torch_spyre._inductor.scratchpad.sog.nodes import (
+    MatmulNode,
     OpaqueNode,
     PointwiseNode,
     ReductionNode,
+    layout_facts,
 )
 from torch_spyre._inductor.scratchpad.sog.rules import splits_while_stuck
 from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
@@ -176,7 +178,6 @@ from torch_spyre._inductor.work_division_constraints import (
     keep_by_index_pinned_search_space_vars,
     overlapping_coordinate_extents,
     overlapping_window_split_domains,
-    qfp8wt_matmul_k_split_domains,
     qfp8wt_split_domains,
     reduction_window_blocked_vars,
     restickify_padding_blocked_vars,
@@ -817,6 +818,25 @@ def _rule_node(node_class=ReductionNode, **fields):
             **fields,
         }
     )
+
+
+def _matmul_node(input_tds, output_td):
+    """A matmul node whose ports carry the facts the tensor deps' layouts give."""
+    x_td, y_td = input_tds
+    k, n = Axis(_isym("k"), sympy.Integer(1)), Axis(_isym("n"), sympy.Integer(1))
+    node = MatmulNode(
+        name="matmul_node",
+        layout=output_td.layout,
+        axes=(),
+        out=OutPort(facts=layout_facts(output_td.layout)),
+        x=InPort(name="x", operand=0, index=x_td.dep.index, source=x_td.dep.name),
+        y=InPort(name="y", operand=1, index=y_td.dep.index, source=y_td.dep.name),
+        k=k,
+        n=n,
+    )
+    node.x.facts = layout_facts(x_td.layout)
+    node.y.facts = layout_facts(y_td.layout)
+    return node
 
 
 def _make_context(
@@ -3111,17 +3131,17 @@ class TestQfp8wtConstraints(unittest.TestCase):
             (b, n, k),
             element_arrangement=ElementArrangement.QFP8WT,
         )
+        input_tds = [_tensor_dep("act", (4, 8, 64), (b, m, k)), kernel_td]
+        node = _matmul_node(input_tds, output_td)
         ctx = _make_context(
             op,
             output_td,
-            input_tds=[
-                _tensor_dep("act", (4, 8, 64), (b, m, k)),
-                kernel_td,
-            ],
+            input_tds=input_tds,
             it_space={b: 4, m: 8, n: 128, k: 64},
             reduction_vars=[k],
+            node=node,
         )
-        result = qfp8wt_matmul_k_split_domains(ctx)
+        result = splits_while_stuck(node, Restriction.ENCODED_K_UNSPLIT, ctx)
         self.assertEqual(result.allowed_splits, {k: frozenset({1})})
 
     def test_matmul_k_unrestricted_for_plain_batchmatmul(self):
@@ -3135,18 +3155,46 @@ class TestQfp8wtConstraints(unittest.TestCase):
             reduction_ranges=(64,),
         )
         output_td = _tensor_dep("mm_out2", (4, 8, 128), (b, m, n))
+        input_tds = [
+            _tensor_dep("act2", (4, 8, 64), (b, m, k)),
+            _tensor_dep("kernel2", (4, 128, 64), (b, n, k)),
+        ]
+        node = _matmul_node(input_tds, output_td)
         ctx = _make_context(
             op,
             output_td,
-            input_tds=[
-                _tensor_dep("act2", (4, 8, 64), (b, m, k)),
-                _tensor_dep("kernel2", (4, 128, 64), (b, n, k)),
-            ],
+            input_tds=input_tds,
             it_space={b: 4, m: 8, n: 128, k: 64},
             reduction_vars=[k],
+            node=node,
         )
-        result = qfp8wt_matmul_k_split_domains(ctx)
+        result = splits_while_stuck(node, Restriction.ENCODED_K_UNSPLIT, ctx)
         self.assertEqual(result.allowed_splits, {})
+
+    def test_matmul_k_restricted_for_a_staggered_ea_operand(self):
+        b, m, n, k = _isym("b"), _isym("m"), _isym("n"), _isym("k")
+        op = _computed_buffer((4, 8, 128), name="mm_out3")
+        output_td = _tensor_dep("mm_out3", (4, 8, 128), (b, m, n))
+        input_tds = [
+            _tensor_dep(
+                "act3",
+                (4, 8, 64),
+                (b, m, k),
+                element_arrangement=ElementArrangement.FP32_TO_DL16,
+            ),
+            _tensor_dep("kernel3", (4, 128, 64), (b, n, k)),
+        ]
+        node = _matmul_node(input_tds, output_td)
+        ctx = _make_context(
+            op,
+            output_td,
+            input_tds=input_tds,
+            it_space={b: 4, m: 8, n: 128, k: 64},
+            reduction_vars=[k],
+            node=node,
+        )
+        result = splits_while_stuck(node, Restriction.ENCODED_K_UNSPLIT, ctx)
+        self.assertEqual(result.allowed_splits, {k: frozenset({1})})
 
 
 class TestCollectWorkDivisionConstraints(unittest.TestCase):
@@ -3158,23 +3206,19 @@ class TestCollectWorkDivisionConstraints(unittest.TestCase):
 
     def _collect(self, results, **context_kwargs):
         rules = (
-            None,
+            Restriction.PADDED_REDUCTION_UNSPLIT,
             "conv_spatial_blocked_vars",
             "qfp8wt_split_domains",
-            "qfp8wt_matmul_k_split_domains",
+            Restriction.ENCODED_K_UNSPLIT,
             "indirect_access_split_domains",
         )
         with ExitStack() as stack:
             for rule, result in zip(rules, results):
-                if rule is None:
+                if isinstance(rule, Restriction):
                     stack.enter_context(
                         patch.dict(
                             sog_rules.SPLIT_RULES,
-                            {
-                                Restriction.PADDED_REDUCTION_UNSPLIT: (
-                                    lambda _node, _frame, result=result: result
-                                )
-                            },
+                            {rule: lambda _node, _frame, result=result: result},
                         )
                     )
                     continue
@@ -3186,7 +3230,10 @@ class TestCollectWorkDivisionConstraints(unittest.TestCase):
                 )
             return collect_work_division_constraints(
                 _make_context(
-                    self._PLACEHOLDER_OP, self._PLACEHOLDER_TD, **context_kwargs
+                    self._PLACEHOLDER_OP,
+                    self._PLACEHOLDER_TD,
+                    node=_matmul_node([self._PLACEHOLDER_TD] * 2, self._PLACEHOLDER_TD),
+                    **context_kwargs,
                 )
             )
 
