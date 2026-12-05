@@ -647,9 +647,13 @@ def test_row_parallel_mm_matches_cpu(launched, m, k_per_shard, out):
 def test_row_parallel_mm_reads_only_its_own_shards(launched):
     """Shard-read locality, one side at a time: shard c of the operand under
     test holds the distinct constant c+1 and the other operand is all ones,
-    so every output is k_per_shard * sum(c+1) -- a core reading any other
-    shard's slice changes the sum (the constants are distinct, so no swap
-    can cancel). All values are small integers, exact in fp16, per the
+    so every output is k_per_shard * sum(c+1). This detects the realistic
+    wrong-addressing failure modes -- a slice read twice or not at all
+    (overlap or gap), which changes the multiset of constants and hence
+    the sum. A pure swap of whole slices between cores would leave the sum
+    unchanged and is NOT detected by this test; detecting it would need
+    per-core output attribution. All values are small integers, exact in
+    fp16, per the
     convention of this file; the max is 64 * 136 = 8704 at 16 shards, an
     exact fp16 integer. Running the pattern once per side covers both
     operands."""
@@ -932,3 +936,38 @@ def test_mixed_bmm_middle_output_dim_fails():
 
     with pytest.raises(RuntimeError, match="shards output dim 1"):
         torch.compile(lambda a, b: torch.bmm(a, b), dynamic=False)(x, w)
+
+
+@requires_emulation
+def test_row_parallel_result_consumed_in_the_same_graph(launched):
+    """The row-parallel result (ordinary, unsharded) feeds a consumer in the
+    SAME compiled graph, not across two compiled calls: the planner admits
+    the chain because the output is ordinary, so the consumer-check passes
+    it and one kernel follows the combine (adversarial-review gap on
+    #6979)."""
+    n = num_shards()
+    m = k = out = 64
+    x_vals = (
+        torch.stack([torch.full((m, k), c + 1) for c in range(n)], dim=1)
+        .reshape(m, k * n)
+        .to(torch.float16)
+    )
+    w_vals = (
+        torch.stack([torch.full((k, out), 1) for _ in range(n)], dim=0)
+        .reshape(k * n, out)
+        .to(torch.float16)
+    )
+    x = _sharded(x_vals, 1, n)
+    w = _sharded(w_vals, 0, n)
+    # The matmul total is 64 * sum(1..8) = 2304, and the device's DL16
+    # format keeps only multiples of 4 there (one fraction bit fewer than
+    # IEEE fp16), so the bias is a multiple of 4 to keep every sum exact.
+    bias = (torch.arange(out, dtype=torch.float16) * 4).unsqueeze(0).to("spyre")
+
+    y = torch.compile(lambda a, b, c: (a @ b) + c, dynamic=False)(x, w, bias)
+
+    ref = x_vals @ torch.ones(k * n, out, dtype=torch.float16) + (
+        torch.arange(out, dtype=torch.float16) * 4
+    ).unsqueeze(0)
+    assert torch.equal(y.cpu(), ref)
+    assert not torch.spyre.is_sharded(y)
