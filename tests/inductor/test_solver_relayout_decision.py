@@ -60,7 +60,8 @@ from torch_spyre._inductor.scratchpad.allocator import (
     _sibling_pinned_divisions,
 )
 from ortools_family_solver import OrToolsFamilySolver
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
+from sa_family_solver import SAFamilySolver
+from torch_spyre._inductor.scratchpad.sog.ortools_inputs import write_decisions
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import logger as sa_logger
 from torch_spyre._inductor.scratchpad.sog.cost import relayout_charge
 from torch_spyre._inductor.scratchpad.lx_relayout import (
@@ -306,7 +307,7 @@ def _objective(buffers, spill_ns=None) -> sympy.Expr:
     return expr
 
 
-_ENGINES = {"cpsat": OrToolsFamilySolver, "annealer": SaCoOptimizingSolver}
+_ENGINES = {"cpsat": OrToolsFamilySolver, "annealer": SAFamilySolver}
 
 
 @pytest.fixture(params=sorted(_ENGINES))
@@ -959,9 +960,9 @@ def _primed_annealer(buffers, size=64, expr="default"):
     test can drive the relayout machinery directly."""
     if expr == "default":
         expr = _objective(buffers)
-    solver = SaCoOptimizingSolver(buffers, size, alignment=1)
-    solver._score_fn = solver._build_score_fn(expr)
+    solver = SAFamilySolver(buffers, size, alignment=1)
     solver._rng = random.Random(0)
+    solver._load(solver.encode_buffers(expr))
     solver._precompute_topology()
     solver.chosen = solver._seed_configs()
     solver.packer = solver._build_seed_packer()
@@ -1011,7 +1012,7 @@ def test_annealer_drops_a_placed_source_whose_copy_did_not_fit():
     assert placed[p] is not None and placed[copy] is None
     resident = solver._resident_addresses()
     assert resident[p] is None and resident[copy] is None
-    solver._write_back()
+    _write_back(solver)
     assert solver._bufs[p].address is None
     assert solver._bufs[_index(solver, "C")].chosen_relayouts == {}
 
@@ -1025,7 +1026,7 @@ def test_annealer_logs_what_the_coupling_dropped(caplog):
     solver._toggle_relayout(copy)
     solver.packer.rotate(list(solver.packer.permutation).index(p), 0)
     with caplog.at_level(logging.DEBUG, logger=sa_logger.name):
-        solver._write_back()
+        _write_back(solver)
     assert "relayout coupling dropped 1 placed buffer(s), 16 B of LX: P" in caplog.text
 
 
@@ -1424,7 +1425,7 @@ def test_annealer_state_stays_consistent_through_a_full_anneal(bufs, spill):
     state adopted), the incremental eligible count and the tracked eligible
     copies must still equal a recount."""
     buffers = bufs()
-    solver = SaCoOptimizingSolver(buffers, 64, alignment=1)
+    solver = SAFamilySolver(buffers, 64, alignment=1)
     solver.plan_layout_and_core_divisions(_objective(buffers, spill))
     _assert_eligible_count(solver)
 
@@ -1584,6 +1585,13 @@ def test_annealer_tracking_survives_random_moves_and_restores(seed, size):
     s._check_tracked_eligibility()
 
 
+def _write_back(solver):
+    """Commit the state a primed annealer holds to its buffers, as the allocator
+    does after a solve."""
+    solver.best_score = solver._score()
+    write_decisions(solver._solution(), solver._bufs)
+
+
 def test_annealer_write_back_raises_on_drifted_eligibility():
     """A drift the moves left behind fails the solve loudly, naming the
     buffer, before anything is committed; ``python -O`` must not strip it."""
@@ -1592,7 +1600,7 @@ def test_annealer_write_back_raises_on_drifted_eligibility():
     s._eligible_mask[p] = not s._eligible_mask[p]
     before = [(b.chosen_division, b.address) for b in s._bufs]
     with pytest.raises(RuntimeError, match="drifted from a recount: \\['P'\\]"):
-        s._write_back()
+        _write_back(s)
     assert [(b.chosen_division, b.address) for b in s._bufs] == before
 
 

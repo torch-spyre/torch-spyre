@@ -26,6 +26,7 @@ from torch._inductor.graph import GraphLowering
 from torch_spyre._inductor import config
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
+from torch_spyre._inductor.scratchpad.plan_solver import CoreDivision
 from torch_spyre._inductor.scratchpad.sog.flags import Optimization, Restriction, Rule
 from torch_spyre._inductor.scratchpad.sog.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.scratchpad.sog.hardware import Hardware
@@ -112,6 +113,7 @@ class NodeDecision:
     address: int | None = None  # None: not resident
     footprint: int | None = None  # per-core bytes placed
     division: int | None = None  # index into the node's menu
+    appended_division: "CoreDivision | None" = None  # a division the menu lacks
     splits: dict[sympy.Symbol, int] | None = None
     tiling: TileSpec | None = None
     view: PerCoreView | None = None
@@ -179,6 +181,7 @@ def register_family(solver: str, family: Callable[[Hardware], Family]) -> None:
 def family_for(solver: str, hardware: Hardware) -> Family:
     """The family for a ``config.layout_solver`` value, made for ``hardware``."""
     importlib.import_module("torch_spyre._inductor.scratchpad.sog.ortools_family")
+    importlib.import_module("torch_spyre._inductor.scratchpad.sa_cooptimizer")
     if solver not in FAMILIES:
         raise ValueError(f"layout_solver '{solver}' has no solver family")
     return FAMILIES[solver](hardware)

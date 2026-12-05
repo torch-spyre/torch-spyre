@@ -29,6 +29,7 @@ from torch._inductor import config as inductor_config
 from torch_spyre._inductor import config as ts_config
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad.sog.builder import Builder
+from torch_spyre._inductor.scratchpad.sa_cooptimizer import SAFamily
 from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
 from torch_spyre._inductor.scratchpad.sog.nodes import (
     ComputeNode,
@@ -114,6 +115,7 @@ def builds(monkeypatch):
     # The plan is not read onto the graph, so each test sees what the builder made.
     monkeypatch.setattr(allocator_module, "read_back_allocation", lambda *args: None)
     monkeypatch.setattr(OrToolsFamily, "read_back", lambda *args: None)
+    monkeypatch.setattr(SAFamily, "read_back", lambda *args: None)
     return recorded
 
 

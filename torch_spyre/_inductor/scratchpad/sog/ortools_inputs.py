@@ -162,6 +162,9 @@ def write_decisions(solution: Solution, buffers: Sequence[LifetimeBoundBuffer]) 
         buffer.address = decision.address
         buffer.spill_reason = decision.spill_reason
         if isinstance(buffer, CoreDivisionBuffer):
+            if decision.appended_division is not None:
+                buffer.core_divisions.append(decision.appended_division)
+                assert decision.division == len(buffer.core_divisions) - 1
             buffer.chosen_division = decision.division
             buffer.chosen_relayouts = dict(decision.relayouts)
 

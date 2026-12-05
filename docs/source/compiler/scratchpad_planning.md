@@ -717,7 +717,7 @@ single-pass solvers. See
 algorithm and the tunable schedule parameters.
 
 Note this is placement-only. With `co_optimizing_lx_planning` the same config
-value instead selects `SaCoOptimizingSolver`, a *different* class that anneals
+value instead selects `SAFamily`, a *different* class that anneals
 the core divisions and the placement jointly. See
 [Joint core-division + LX placement](sa_co_optimization.md).
 

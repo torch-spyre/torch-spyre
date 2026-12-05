@@ -524,7 +524,7 @@ def derive_tiling_groups(
     not only the current group: that over-splits only where the producer is
     already in an earlier group, and it keeps where a group starts a function of
     the ops between a consumer and what it reads, which the SA co-optimizer
-    re-derives per move (``SaCoOptimizingSolver._run_bounds``). Returns
+    re-derives per move (``SAFamily._run_bounds``). Returns
     ``(ops, level counts)`` per group.
 
     ``choices`` is keyed by operation name (``op.get_operation_name()``).

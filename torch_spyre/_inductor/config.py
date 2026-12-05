@@ -442,7 +442,7 @@ sdsc_cache: bool = os.environ.get("SPYRE_INDUCTOR_SDSC_CACHE", "1") == "1"
 #  "bestfit":      BestFitLayoutSolver,
 #  "firstfit":     FirstFitLayoutSolver,
 #  "simulated_annealing":  SimulatedAnnealingLayoutSolver, or -- when
-#              ``co_optimizing_lx_planning`` is set -- SaCoOptimizingSolver, the
+#              ``co_optimizing_lx_planning`` is set -- SAFamily, the
 #              joint work-division + LX-placement annealer. Two different
 #              solvers sharing one config value, not one solver in two modes.
 #  "cpsat":    OrToolsFamily (OR-Tools CP-SAT joint core-division +

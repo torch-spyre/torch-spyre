@@ -1633,12 +1633,13 @@ def _hold_tilings(
     Every other buffer still anneals. The recolor flood assigns configs without
     asking a source, so it is filtered too. ``held`` collects the buffers held.
     """
-    build = sa.SaCoOptimizingSolver._build_sources
-    flood = sa.SaCoOptimizingSolver._flood_region
+    encode = sa.SAFamily.encode
+    flood = sa.SAFamily._flood_region
 
-    def build_sources(solver: sa.SaCoOptimizingSolver) -> None:
-        build(solver)
-        for i, (buf, src) in enumerate(zip(solver._bufs, solver._sources)):
+    def hold_sources(solver: sa.SAFamily, graph, inputs, cost_expr):
+        model = encode(solver, graph, inputs, cost_expr)
+        for buf in model.nodes:
+            src = model.domains[buf.name]
             if not isinstance(src, sa._GeneratedDivisions):
                 continue
             source = _HeldDivisions(src.space, src.seed_config)
@@ -1651,10 +1652,11 @@ def _hold_tilings(
                 source.seed_config = src.config_for(division)
                 source.pinned = pin is not None
                 held.add(buf.name)
-            solver._sources[i] = source
+            model.domains[buf.name] = source
+        return model
 
     def flood_region(
-        solver: sa.SaCoOptimizingSolver, anchor: int, config: sa.DivisionConfig
+        solver: sa.SAFamily, anchor: int, config: sa.DivisionConfig
     ) -> dict[int, sa.DivisionConfig]:
         return {
             k: v
@@ -1663,12 +1665,8 @@ def _hold_tilings(
         }
 
     stack = contextlib.ExitStack()
-    stack.enter_context(
-        patch.object(sa.SaCoOptimizingSolver, "_build_sources", build_sources)
-    )
-    stack.enter_context(
-        patch.object(sa.SaCoOptimizingSolver, "_flood_region", flood_region)
-    )
+    stack.enter_context(patch.object(sa.SAFamily, "encode", hold_sources))
+    stack.enter_context(patch.object(sa.SAFamily, "_flood_region", flood_region))
     return stack
 
 

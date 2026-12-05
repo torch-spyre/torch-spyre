@@ -678,7 +678,7 @@ class RelayoutCopyBuffer(CoreDivisionBuffer):
     data: a resident copy needs its source resident under a priced division, a
     consumer reads the copy only under a division pair its candidates list, and
     a resident copy must serve at least one consumer (``OrToolsFamily``
-    carries the CP-SAT encoding; ``SaCoOptimizingSolver`` keeps the division
+    carries the CP-SAT encoding; ``SAFamily`` keeps the division
     half as eligibility and the placement half after packing).
 
     ``size`` is the destination's per-core span (the candidates'

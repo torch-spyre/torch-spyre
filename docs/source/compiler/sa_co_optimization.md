@@ -1,6 +1,6 @@
 # Joint core-division + LX placement (the SA co-optimizer)
 
-`SaCoOptimizingSolver` decides two things at once: how each buffer's work is divided across
+`SAFamily` decides two things at once: how each buffer's work is divided across
 cores, and where the resulting per-core buffers live in the LX scratchpad. The two are coupled —
 a finer division shrinks a buffer's per-core footprint, which changes what fits in LX, which
 changes whether the division was worth taking — so solving them separately leaves the
@@ -13,20 +13,25 @@ allocator and the other solvers, see [Scratchpad Planning](scratchpad_planning.m
 ## Where it sits
 
 `config.layout_solver = "simulated_annealing"` with `co_optimizing_lx_planning` routes to
-`CoOptimizingAllocator(layout_planning=SaCoOptimizingSolver)`. The allocator builds one
-`CoreDivisionBuffer` per graph buffer — carrying the candidate division menu, the
-`cd_parent_matches` compatibility relation, and, where it could derive them, the per-candidate
-machinery that stands in for both (`division_space` and `residency_edges`) — and hands the list to
-the solver, which mutates it in place with a `chosen_division` and an `address`.
+`CoOptimizingAllocator(layout_planning=SAFamily)`. `SAFamily` is a solver family over the
+optimization graph, as the CP-SAT family is. The allocator builds one `CoreDivisionBuffer` per
+graph buffer — carrying the candidate division menu, the `cd_parent_matches` compatibility
+relation, and, where it could derive them, the per-candidate machinery that stands in for both
+(`division_space` and `residency_edges`). `SAFamily.encode` turns the list into an `AnnealModel`
+over the graph, one `AnnealNode` per buffer, and `solve` anneals it and returns a `Solution` with
+one `NodeDecision` per buffer. `write_decisions` writes each decision's `chosen_division` and
+`address` onto its buffer, and `read_back` writes the plan onto the graph through
+`decode_solution`, the decoder the CP-SAT family uses.
 
 It runs as a **pre-scheduling pass**: `V.graph` is live but
 `V.graph.scheduler` is still `None`, so fusion has not happened yet. Anything the engine wants to
 know about the kernels its decisions will land in has to be *estimated* from the ordered
 operation list (see [Bundles](#bundles-are-estimates)).
 
-The buffers, the capacity and the alignment are the engine's whole interface. Two search
-parameters are config knobs, `sa_coopt_restarts` and `sa_coopt_steps_per_buffer` (see
-[The search](#the-search)); the rest are module constants in `sa_cooptimizer.py`.
+`solve` ignores its `SolveSettings`. The buffers, the hardware's LX capacity and alignment,
+and the seed are its whole interface. Two search parameters are config knobs,
+`sa_coopt_restarts` and `sa_coopt_steps_per_buffer` (see [The search](#the-search)); the
+rest are module constants in `sa_cooptimizer.py`.
 
 ## The search
 
@@ -40,16 +45,17 @@ decision and `s` is `config.sa_coopt_steps_per_buffer` (default 200, env
 `SPYRE_SA_COOPT_STEPS_PER_BUFFER`).
 
 A solve runs `config.sa_coopt_restarts` such cools (default 1, env `SPYRE_SA_COOPT_RESTARTS`), in
-sequence. Restart `k` draws from seed `_SEED + k` and starts from its own copy of the same seed
-state, which is built once. Each restart ends with a greedy descent from the best state it saw, and
-the solve writes back the restart with the lowest `(score, seed)`, so a tie goes to the lowest seed.
+sequence. Restart `k` draws from the family's seed plus `k` (the seed is `_SEED` unless the family
+is made with another) and starts from its own copy of the same seed state, which is built once. Each
+restart ends with a greedy descent from the best state it saw, and the solve returns the restart
+with the lowest `(score, seed)`, so a tie goes to the lowest seed.
 The result is never worse than the seed state.
 
 The restarts share only the per-buffer memo caches, and those return the same value whichever
 restart fills them. So restart `k` is exactly the one-restart solve with `_SEED` set to `_SEED + k`,
 and adding restarts never makes the result worse. Each restart costs the whole step budget, so the
-solve takes about `sa_coopt_restarts` times as long. The solver records every restart's seed, score
-and step count, and the winner, in `last_solve_stats`, and logs the best score and its spread over
+solve takes about `sa_coopt_restarts` times as long. The solution's stats record every restart's
+seed, score and step count, and the winner, and the solve logs the best score and its spread over
 the restarts at info level.
 
 The descent (`_quench`) exists because the cool cannot resolve small differences.

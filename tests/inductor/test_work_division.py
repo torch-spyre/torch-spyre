@@ -6417,6 +6417,28 @@ class TestResidencyEdgeInversion(unittest.TestCase):
                     _division_key(parent_division),
                 )
 
+    def test_the_compatible_pairs_are_the_pairwise_verdicts(self):
+        splits = [
+            {},
+            {self.x: 2},
+            {self.x: 4},
+            {self.y: 2},
+            {self.x: 2, self.y: 2},
+            {self.x: 4, self.y: 2},
+        ]
+        with self._geometry():
+            edge = self._edge()
+            pairs = edge.compatible_split_pairs(splits, splits)
+            pairwise = [
+                (i, j)
+                for i, parent in enumerate(splits)
+                for j, consumer in enumerate(splits)
+                if edge.compatible(parent, consumer)
+            ]
+        self.assertEqual(pairs, pairwise)
+        self.assertTrue(pairs)
+        self.assertLess(len(pairs), len(splits) ** 2)
+
     def test_a_partial_reduction_producer_hosts_nothing(self):
         """The write side's policy filters, which the geometry is blind to: a
         reduction-split producer leaves partial sums, so there is no division
@@ -6512,9 +6534,7 @@ class TestResidencyEdgeInversion(unittest.TestCase):
         the SA co-optimizer's residency gate prices a disagreement as a buffer
         kept out of LX, and is the only thing that does. Both ends carry the
         same tiling, so only the splits tell the pairs apart."""
-        from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
-            SaCoOptimizingSolver,
-        )
+        from sa_family_solver import SAFamilySolver
 
         tiled = TileSpec((TileAxis(host_dim=0, count=2),))
         parent_space = mock_op_split_space(
@@ -6543,7 +6563,8 @@ class TestResidencyEdgeInversion(unittest.TestCase):
             )
             consumer.division_space = self._tiled_consumer_space({0: [2]})
             consumer.residency_edges = {"p": self._edge()}
-            solver = SaCoOptimizingSolver([parent, consumer], 1 << 30, 128)
+            solver = SAFamilySolver([parent, consumer], 1 << 30, 128)
+            solver._load(solver.encode_buffers(None))
             solver._precompute_topology()
             parent_source, consumer_source = solver._sources
             for parent_splits, consumer_splits, resident in cases:

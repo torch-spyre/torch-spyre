@@ -68,7 +68,7 @@ def _no_matches(self, edges, *args, **kwargs):
     """No division pair matches on any edge, for every engine: an empty pair
     table, which is what CP-SAT reads, and no per-candidate residency edges,
     which is what the annealer reads instead where both ends generate their
-    divisions (``SaCoOptimizingSolver._edge_relation``) -- without them it
+    divisions (``SAFamily._edge_relation``) -- without them it
     falls back to the empty table. ``edges`` is the very dict the allocator
     then hands the buffer as ``residency_edges``."""
     matches = {parent: [] for parent in edges}
@@ -1134,14 +1134,14 @@ def test_sa_cooptimizer_binds_the_relayout_terms_it_is_handed(monkeypatch):
 
     observed = _Observed(monkeypatch, force=False)
     score_fns: list = []
-    real_build = sa_mod.SaCoOptimizingSolver._build_score_fn
+    real_compile = sa_mod._compile_score
 
-    def spy_build(self, cost_expr):
-        fn = real_build(self, cost_expr)
+    def spy_compile(nodes, menus, symbols, cost_expr):
+        fn = real_compile(nodes, menus, symbols, cost_expr)
         score_fns.append((cost_expr, fn))
         return fn
 
-    monkeypatch.setattr(sa_mod.SaCoOptimizingSolver, "_build_score_fn", spy_build)
+    monkeypatch.setattr(sa_mod, "_compile_score", spy_compile)
 
     def fn(t):
         with spyre_hint(work_div={"B": 4, "M": 2}):

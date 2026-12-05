@@ -1805,6 +1805,35 @@ class ResidencyEdge:
             and self._local_reads_compatible(parent_view, consumer_view)
         )
 
+    def compatible_split_pairs(
+        self,
+        parent_splits: Sequence[dict[sympy.Symbol, int]],
+        consumer_splits: Sequence[dict[sympy.Symbol, int]],
+    ) -> list[tuple[int, int]]:
+        """The ``(parent index, consumer index)`` pairs :meth:`compatible`
+        accepts, found by grouping the divisions on their core count and
+        partition rather than by comparing every pair."""
+        consumers_by_slicing: dict[tuple, list[tuple[int, PerCoreView]]] = {}
+        for j, splits in enumerate(consumer_splits):
+            division = _core_division(self.consumer_op, splits)
+            view = self.consumer_view(division)
+            if view is not None and view.partition_key is not None:
+                slicing = (self._cores_used(division), view.partition_key)
+                consumers_by_slicing.setdefault(slicing, []).append((j, view))
+        pairs: list[tuple[int, int]] = []
+        for i, splits in enumerate(parent_splits):
+            division = _core_division(self.parent_op, splits)
+            view = self.parent_view(division)
+            if view is None or view.partition_key is None:
+                continue
+            slicing = (self._cores_used(division), view.partition_key)
+            pairs.extend(
+                (i, j)
+                for j, consumer_view in consumers_by_slicing.get(slicing, ())
+                if self._local_reads_compatible(view, consumer_view)
+            )
+        return sorted(pairs)
+
     def _local_reads_compatible(self, parent_view, consumer_view) -> bool:
         """Interpret the planner's read facts without querying its graph state."""
         if not self._has_partial_read():

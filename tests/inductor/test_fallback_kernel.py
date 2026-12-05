@@ -452,7 +452,7 @@ class TestInGraphCpuComputedBuffers(unittest.TestCase):
         {"co_optimizing_lx_planning": True, "layout_solver": "simulated_annealing"}
     )
     def test_cpu_pointwise_chain_compiles_co_optimizing_sa(self):
-        """Co-optimizing allocator over `SaCoOptimizingSolver`, which reaches
+        """Co-optimizing allocator over `SAFamily`, which reaches
         the footprint accounting by a different route than the greedy case."""
         self._run_and_check(self)
 
