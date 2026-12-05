@@ -21,7 +21,11 @@ Two shapes, one kernel class:
   operands and writes output shard c;
 - row-sharded mm with a plain weight (#6177): x [T, d] Shard(0), the
   weight an unsharded graph input read whole by every core through
-  ordinary unified addressing, output [T, out] sharded on the row dim.
+  ordinary unified addressing, output [T, out] sharded on the row dim;
+- column-parallel mm with a plain input (#6176): x [T, d] unsharded or
+  Replicate()d, w [d, out] Shard(1); every core reads all of x, multiplies
+  it by its own columns of w, and writes its own columns of the output
+  (the first-MLP-layer / QKV-projection pattern).
 
 torch-spyre lowers bmm and mm to one Reduction node with two loaders (a
 fused multiply-accumulate over the contraction dim), so both are two-read
@@ -45,7 +49,7 @@ import pytest
 import torch
 from device_env import num_shards
 from device_suite import make_device_suite_test, requires_emulation
-from torch.distributed.tensor import Shard
+from torch.distributed.tensor import Replicate, Shard
 
 from torch_spyre.execution import kernel_runner
 
@@ -110,8 +114,12 @@ def _bmm_shapes(expert_per_shard, t, d, out):
         (2, 64, 64, 64),  # the #6174 smoke shape
         (2, 32, 128, 64),  # T != d != out, K spans two sticks
         (1, 64, 64, 32),  # one expert per shard, narrow output
+        # Rows shorter than a stick (16 rows per core): positive since the
+        # matmul cost model learned to keep a shard pin (it used to
+        # re-divide the op and the codegen guard rejected the result).
+        (4, 16, 64, 128),
     ],
-    ids=["smoke_shape", "asymmetric", "one_expert"],
+    ids=["smoke_shape", "asymmetric", "one_expert", "sub_stick_rows"],
 )
 def test_batch_sharded_bmm_matches_cpu(launched, expert_per_shard, t, d, out):
     """Both operands Shard(0): core c multiplies shard c of each."""
@@ -228,16 +236,15 @@ def test_mm_with_computed_weight_fails_at_compile():
             "k_sharded",
             "cross-shard reductions over several operands",
         ),
-        # TODO(#6176): positive once the work division honors a column pin
-        # for matmuls (it re-divides today, and the codegen guard catches
-        # the result), so column-parallel mm can run.
+        # The weight sharded on its contraction dim K is the same
+        # cross-shard shape from the other side (#6175's concern).
         (
             lambda a, b: torch.mm(a, b),
-            "w_col_sharded",
-            "input sharded on its leading dim",
+            "w_k_sharded",
+            "cross-shard reductions over several operands",
         ),
     ],
-    ids=["contraction_dim", "column_sharded_weight"],
+    ids=["contraction_dim", "contraction_dim_weight"],
 )
 @expects_raise
 def test_mm_rejects_other_shardings(fn, setup, match):
@@ -246,11 +253,128 @@ def test_mm_rejects_other_shardings(fn, setup, match):
         x = _sharded(_small_ints((64, 64 * n)), 1, n)
         w = _small_ints((64 * n, 64), seed=3).to("spyre")
     else:
-        x = _small_ints((64, 64)).to("spyre")
-        w = _sharded(_small_ints((64, 64 * n), seed=3), 1, n)
+        x = _small_ints((64, 64 * n)).to("spyre")
+        w = _sharded(_small_ints((64 * n, 64), seed=3), 0, n)
 
     with pytest.raises(RuntimeError, match=match):
         torch.compile(fn, dynamic=False)(x, w)
+
+
+@requires_emulation
+@pytest.mark.parametrize(
+    "t, d, out_per_shard",
+    [
+        (64, 64, 64),  # the #6176 smoke shape
+        (128, 128, 64),  # M and K differ, K spans two sticks
+        (32, 64, 128),  # few rows, a wide shard
+    ],
+    ids=["smoke_shape", "asymmetric", "few_rows"],
+)
+def test_column_sharded_mm_with_plain_input_matches_cpu(launched, t, d, out_per_shard):
+    """The #6176 shape: x [t, d] an unsharded graph input, w [d, out] Shard(1).
+
+    Core c reads all of x through ordinary unified addressing, multiplies
+    it by its own columns of w, and writes its own columns of the result;
+    the result stays sharded on the output-features dim. This is the
+    first-MLP-layer / QKV-projection pattern.
+    """
+    n = num_shards()
+    out = out_per_shard * n
+    x_cpu = _small_ints((t, d))
+    w_cpu = _small_ints((d, out), seed=3)
+    x = x_cpu.to("spyre")
+    w = _sharded(w_cpu, 1, n)
+
+    y = torch.compile(lambda a, b: torch.mm(a, b), dynamic=False)(x, w)
+
+    assert len(launched) == 1, launched
+    assert torch.spyre.is_sharded(y)
+    info = torch.spyre.sharding_info(y)
+    assert info.placement == Shard(1) and info.num_shards == n
+    assert tuple(y.shape) == (t, out)
+    assert torch.equal(y.cpu(), torch.mm(x_cpu, w_cpu))
+
+
+@requires_emulation
+def test_column_sharded_mm_with_replicated_input_matches_cpu(launched):
+    """A Replicate() input is the same unified copy a plain one is (#6658):
+    column-parallel mm works unchanged with either, keeping every core's
+    read of x local on native 1p5 (one copy per memory group)."""
+    n = num_shards()
+    x_cpu = _small_ints((64, 64))
+    w_cpu = _small_ints((64, 64 * n), seed=3)
+    x = torch.spyre.to_sharded(x_cpu, Replicate())
+    w = _sharded(w_cpu, 1, n)
+
+    y = torch.compile(lambda a, b: torch.mm(a, b), dynamic=False)(x, w)
+
+    assert len(launched) == 1, launched
+    assert torch.spyre.is_sharded(y)
+    info = torch.spyre.sharding_info(y)
+    assert info.placement == Shard(1) and info.num_shards == n
+    assert torch.equal(y.cpu(), torch.mm(x_cpu, w_cpu))
+
+
+@requires_emulation
+def test_column_sharded_mm_reads_only_its_own_weight_shard(launched):
+    """Each shard of w is read only by its own core: fill shard c's columns
+    with one distinct value, so any core reading another core's columns
+    (or the whole weight as one slice) changes the result."""
+    n = num_shards()
+    t, d, out_per_shard = 64, 64, 64
+    x_cpu = _small_ints((t, d))
+    x_cpu = ((x_cpu > 0).to(torch.float16) - (x_cpu < 0).to(torch.float16)) * 0.5
+    w_cpu = torch.empty(d, out_per_shard * n, dtype=torch.float16)
+    for c in range(n):
+        # One distinct value per shard, centered on zero so sums over d
+        # stay small and exact in fp16 (c - n/2 in [-8, 8) at 16 shards,
+        # unlike the earlier (c % 5) - 2 which repeats every 5 shards).
+        w_cpu[:, c * out_per_shard : (c + 1) * out_per_shard] = c - n // 2
+    x, w = x_cpu.to("spyre"), _sharded(w_cpu, 1, n)
+
+    y = torch.compile(lambda a, b: torch.mm(a, b), dynamic=False)(x, w)
+
+    assert len(launched) == 1, launched
+    assert torch.equal(y.cpu(), torch.mm(x_cpu, w_cpu))
+
+
+@requires_emulation
+@pytest.mark.parametrize(
+    "t, d, out_per_shard, match",
+    [
+        # A real limit (same as the batch-sharded suite's sub_stick_k): a
+        # contraction dim below a stick forces a relayout of the plain
+        # input, and the graph is rejected by the in-place-writes check.
+        (64, 32, 64, "in-place writes of sharded data into an unsharded"),
+    ],
+    ids=["sub_stick_k"],
+)
+@expects_raise
+def test_column_sharded_mm_rejects_sub_stick_k(t, d, out_per_shard, match):
+    n = num_shards()
+    x = _small_ints((t, d)).to("spyre")
+    w = _sharded(_small_ints((d, out_per_shard * n), seed=3), 1, n)
+
+    with pytest.raises(RuntimeError, match=match):
+        torch.compile(lambda a, b: torch.mm(a, b), dynamic=False)(x, w)
+
+
+@requires_emulation
+def test_column_sharded_mm_feeds_a_sharded_pointwise_op(launched):
+    """The column-sharded result is a valid input to a later compiled call."""
+    n = num_shards()
+    x_cpu = _small_ints((64, 64))
+    w_cpu = _small_ints((64, 64 * n), seed=3)
+    b_cpu = _small_ints((64, 64 * n), seed=4)
+    x = x_cpu.to("spyre")
+    w, b = _sharded(w_cpu, 1, n), _sharded(b_cpu, 1, n)
+
+    y = torch.compile(lambda a, c: torch.mm(a, c), dynamic=False)(x, w)
+    z = torch.compile(lambda u, v: u + v, dynamic=False)(y, b)
+
+    assert len(launched) == 2, launched
+    assert torch.spyre.is_sharded(z)
+    assert torch.equal(z.cpu(), torch.mm(x_cpu, w_cpu) + b_cpu)
 
 
 @requires_emulation
@@ -336,10 +460,6 @@ def test_row_sharded_mm_with_sub_stick_rows_matches_cpu(launched):
 @pytest.mark.parametrize(
     "expert_per_shard, t, d, out, match",
     [
-        # A real limit, not a tracked feature: with the row count per core
-        # below a stick, the work division does not honor the shard pin
-        # for bmm and re-divides; the codegen guard catches the result.
-        (4, 16, 64, 128, "work split must be exactly num_shards"),
         # A real limit: a contraction dim below a stick forces a relayout
         # of the operand, which is not chunk-addressable. Since sharded
         # intermediates landed (#6631), this graph keeps its relayout
@@ -348,7 +468,7 @@ def test_row_sharded_mm_with_sub_stick_rows_matches_cpu(launched):
         # fail-closed, at a different gate.
         (4, 64, 32, 128, "in-place writes of sharded data into an unsharded"),
     ],
-    ids=["sub_stick_rows", "sub_stick_k"],
+    ids=["sub_stick_k"],
 )
 @expects_raise
 def test_batch_sharded_bmm_rejects_sub_stick_dims(expert_per_shard, t, d, out, match):
@@ -475,3 +595,43 @@ def test_reduction_family_gate_messages():
     # Two sharded reads of a non-matmul reduction.
     with pytest.raises(Unsupported, match="over 2 sharded operand"):
         _check_reduction_family("buf0", sum_op, 2, [])
+
+
+@requires_emulation
+@expects_raise
+def test_column_sharded_bmm_with_3d_input_fails_at_the_shard_dim_remap():
+    """The 3-D-input x 2-D column-sharded weight matmul is rejected by the
+    shard-dim remap check: the output's shard dim lands at a different
+    position than the input's (adversarial review on #6980: the PR claimed
+    this message was tested; it was not, and the bmm variant of the shape
+    hits the cross-shard message instead — this test pins the matmul
+    variant that actually reaches the remap check)."""
+    n = num_shards()
+    x_cpu = _small_ints((3, 4 * n, 64))
+    w_cpu = _small_ints((64, 8 * n), seed=9)
+    x = x_cpu.to("spyre")
+    w = _sharded(w_cpu, 1, n)
+
+    with pytest.raises(RuntimeError, match="expected 0"):
+        torch.compile(lambda a, b: torch.matmul(a, b), dynamic=False)(x, w)
+
+
+@requires_emulation
+@expects_raise
+def test_column_sharded_bmm_middle_output_dim_fails():
+    """A 3-D output whose MIDDLE dim is the shard dim is rejected by the
+    mixed-matmul gate itself (the gate admits output dims 0 and last only);
+    pinned per the adversarial review on #6980."""
+    n = num_shards()
+    # A 3-D bmm whose output shard dim is the MIDDLE dim: x sharded on its
+    # M dim (dim 1) with a plain w, so the output [B, M, N] would be
+    # sharded on dim 1 — neither first nor last. The plain-w mixed
+    # admission passes (w's index never walks the M symbol); the gate
+    # itself is what rejects.
+    x_cpu = _small_ints((2, 8 * n, 64))
+    w_cpu = _small_ints((2, 64, 32), seed=10)
+    x = _sharded(x_cpu, 1, n)
+    w = w_cpu.to("spyre")
+
+    with pytest.raises(RuntimeError, match="shards output dim 1"):
+        torch.compile(lambda a, b: torch.bmm(a, b), dynamic=False)(x, w)
