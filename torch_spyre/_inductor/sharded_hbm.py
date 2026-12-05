@@ -660,6 +660,10 @@ def _plan_row_parallel_matmul(
             f"be the same contraction dim; got symbols "
             f"{sorted(map(str, contraction_syms))}"
         )
+    # Defense in depth, currently unreachable: the symbol match above
+    # requires each contraction symbol's RANGE to equal its dim's extent,
+    # so one shared symbol already implies equal extents; unequal extents
+    # produce two symbols and trip the symbols check first.
     if len(contraction_extents) != 1:
         raise Unsupported(
             f"{name}: row-parallel matmuls need both operands' contraction "
