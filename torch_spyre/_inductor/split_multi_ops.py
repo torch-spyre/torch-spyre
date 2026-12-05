@@ -66,9 +66,9 @@ _OP_TARGET_TABLE = {
 
 
 class _SplitOpsHandler(WrapperHandler):
-    """Redirect loads and materialized constants to intermediate buffers.
+    """Redirect materialized constants to their buffers.
 
-    After split_multi_ops materializes intermediates, this handler intercepts load() and
+    After split_multi_ops materializes intermediates, this handler intercepts
     constant() calls to reroute them. Index expressions are never touched — the original
     inner_fn's index computations are preserved exactly, avoiding stale-index bugs.
     """
@@ -76,15 +76,10 @@ class _SplitOpsHandler(WrapperHandler):
     def __init__(
         self,
         inner,
-        name_map: dict[str, str],
         constant_map: dict[tuple, str] | None = None,
     ):
         super().__init__(inner)
-        self._name_map = name_map
         self._constant_map = constant_map or {}
-
-    def load(self, name, index):
-        return super().load(self._name_map.get(name, name), index)
 
     def constant(self, fill_value, dtype):
         key = (fill_value, dtype)
@@ -103,15 +98,33 @@ class _IntermediateOpHandler(WrapperHandler):
 
     For multiple ops of the same name, op_queues uses deques to consume materialized
     buffers in trace order (deterministic replay of original inner_fn).
+
+    It also redirects the body's loads that nothing uses after the split. A
+    load is redirected by its position among the body's loads, not by its
+    buffer name: a body can load one buffer more than once, and only some of
+    those loads may be redirected. A replay makes the body's loads in the order
+    the trace recorded them. The expected name is checked, so a body that makes
+    other loads (a saved direct-read form) is left as it is.
     """
 
-    def __init__(self, inner, op_queues: dict[str, collections.deque]):
+    def __init__(
+        self,
+        inner,
+        op_queues: dict[str, collections.deque],
+        load_redirects: dict[int, tuple[str, str]] | None = None,
+    ):
         super().__init__(inner)
         self._op_queues = op_queues
+        self._load_redirects = load_redirects or {}
+        self._loads_seen = 0
         self._last_index = sympy.Integer(0)
 
     def load(self, name, index):
         self._last_index = index
+        redirect = self._load_redirects.get(self._loads_seen)
+        self._loads_seen += 1
+        if redirect is not None and redirect[0] == name:
+            name = redirect[1]
         return super().load(name, index)
 
     def _default(self, name, args, kwargs):
@@ -647,7 +660,6 @@ def _make_intermediate_bufs(
 def _patch_original_buf(
     op: ComputedBuffer,
     orig_load_names: dict[int, str],
-    vid_to_bufname: dict[int, str],
     operations: list,
     constant_map: dict[tuple, str] | None = None,
     op_queues: dict[str, collections.deque] | None = None,
@@ -657,42 +669,41 @@ def _patch_original_buf(
 
     Builds a handler stack that preserves all original index logic while redirecting
     buffer loads and ops to materialized intermediates:
-    - _SplitOpsHandler: redirects load names and materialized constants to buffers
-    - _IntermediateOpHandler: intercepts materialized ops and returns buffer loads
+    - _SplitOpsHandler: redirects materialized constants to buffers
+    - _IntermediateOpHandler: intercepts materialized ops and returns buffer
+      loads, and redirects the loads those ops used
 
     Args:
         op: ComputedBuffer to patch
-        orig_load_names: vid → buffer name (from original trace loads)
-        vid_to_bufname: vid → current buffer name (updated by _make_intermediate_bufs)
+        orig_load_names: vid → buffer name (from original trace loads), in
+            trace order
         operations: list of buffers in graph
         constant_map: (fill_value, dtype) → buf_name for materialized constants
         op_queues: op_name → deque[buf_name] to intercept materialized ops
-        load_redirects: input_vid → output_buf_name for compute intermediates.
-            Redirects original input buffers to intermediate output buffers so
-            validate_ops sees uniform ElementArrangement across inputs.
+        load_redirects: load_vid → output_buf_name, for the loads that only
+            materialized intermediates use (see _unused_load_redirects).
+            Redirecting them removes the original input buffers from the final
+            op's read dependencies, so validate_ops sees uniform
+            ElementArrangement across inputs.
     """
-    # Build name_map from updated buffer names. Load redirects for compute intermediates
-    # ensure the original input buffers are no longer read dependencies of the final op,
-    # which fixes validate_ops ElementArrangement checks.
-    name_map = {
-        orig_load_names[v]: vid_to_bufname[v]
-        for v in orig_load_names
-        if vid_to_bufname.get(v) != orig_load_names[v]
+    # Key the redirects by each load's position among the body's loads.
+    redirects = {
+        position: (name, load_redirects[v])
+        for position, (v, name) in enumerate(orig_load_names.items())
+        if load_redirects and v in load_redirects
     }
-    for v_in, new_buf in (load_redirects or {}).items():
-        name_map[orig_load_names[v_in]] = new_buf
 
     orig_inner = op.data.inner_fn
     read_copy_record = getattr(op, "_read_copy_elision_record", None)
     _cm = constant_map or {}
     _oq_snapshot = {k: collections.deque(v) for k, v in (op_queues or {}).items()}
 
-    def new_inner_fn(*args, _nm=name_map, _orig=orig_inner):
+    def new_inner_fn(*args, _lr=redirects, _orig=orig_inner):
         # inner_fn is called multiple times (e.g., get_default_sizes_body). Each call
         # needs a fresh copy of the deques so popleft() resets for each replay of the trace.
         fresh_queues = {k: collections.deque(v) for k, v in _oq_snapshot.items()}
-        inner = _SplitOpsHandler(V.ops, _nm, _cm)
-        with V.set_ops_handler(_IntermediateOpHandler(inner, fresh_queues)):
+        inner = _SplitOpsHandler(V.ops, _cm)
+        with V.set_ops_handler(_IntermediateOpHandler(inner, fresh_queues, _lr)):
             return _orig(*args)
 
     direct_inner_fn = None
@@ -700,12 +711,12 @@ def _patch_original_buf(
 
         def direct_inner_fn(
             *args,
-            _nm=name_map,
+            _lr=redirects,
             _orig=read_copy_record.direct_inner_fn,
         ):
             fresh_queues = {k: collections.deque(v) for k, v in _oq_snapshot.items()}
-            inner = _SplitOpsHandler(V.ops, _nm, _cm)
-            with V.set_ops_handler(_IntermediateOpHandler(inner, fresh_queues)):
+            inner = _SplitOpsHandler(V.ops, _cm)
+            with V.set_ops_handler(_IntermediateOpHandler(inner, fresh_queues, _lr)):
                 return _orig(*args)
 
     new_data = dataclasses.replace(op.data, inner_fn=new_inner_fn)
@@ -725,6 +736,44 @@ def _patch_original_buf(
             direct_inner_fn=direct_inner_fn,
         )
     V.graph.name_to_buffer[new_op.get_name()] = new_op
+
+
+def _unused_load_redirects(
+    trace, intermediate_ops, vid_to_bufname: dict[int, str]
+) -> dict[int, str]:
+    """Loads that only materialized intermediates use, and where to send them.
+
+    Once an intermediate is a buffer of its own, the replayed body still makes
+    the loads that fed it, though nothing uses their values. Each such load is
+    sent to the intermediate's buffer so the final op no longer depends on the
+    original input.
+
+    A load that any other op uses must keep reading its own buffer. In
+    ``glu``, ``x[..., :C] * sigmoid(x[..., C:])``, both loads read ``x``: the
+    one under the sigmoid is unused after the split, the other is the first
+    operand of the multiply (#6921).
+
+    Args:
+        trace: List of traced operations
+        intermediate_ops: The compute ops that became buffers
+        vid_to_bufname: vid → buffer name, with the intermediates' buffers
+
+    Returns:
+        load_vid → name of the buffer of an intermediate that used the load
+    """
+    materialized = {vid for name, vid, _, _ in intermediate_ops if name != "constant"}
+    load_vids = {vid for name, vid, _, _ in trace if name == "load"}
+    used_elsewhere: set[int] = set()
+    redirects: dict[int, str] = {}
+    for _, vid, inputs, _ in trace:
+        for v_in in inputs:
+            if v_in not in load_vids:
+                continue
+            if vid in materialized:
+                redirects[v_in] = vid_to_bufname[vid]
+            else:
+                used_elsewhere.add(v_in)
+    return {v: buf for v, buf in redirects.items() if v not in used_elsewhere}
 
 
 def _validate_split_supported(op, trace, intermediate_ops) -> None:
@@ -888,21 +937,14 @@ def split_multi_ops(graph: GraphLowering):
             final_op_name=final_op_name,
         )
 
-        # For compute intermediates, build redirects mapping input load vids to output
-        # buffers. This removes original inputs from read dependencies, fixing
-        # validate_ops when ops change dtype (e.g. add(x_fp32, to_dtype(y_fp16→fp32))).
-        load_redirects: dict[int, str] = {}
-        for op_name, op_vid, op_inputs, _ in intermediate_ops:
-            if op_name == "constant":
-                continue
-            for v_in in op_inputs:
-                if v_in in orig_load_names:
-                    load_redirects[v_in] = bufname_map[op_vid]
+        # Redirect the loads that only the new intermediates used. This removes
+        # original inputs from read dependencies, fixing validate_ops when ops
+        # change dtype (e.g. add(x_fp32, to_dtype(y_fp16→fp32))).
+        load_redirects = _unused_load_redirects(trace, intermediate_ops, bufname_map)
 
         _patch_original_buf(
             op,
             orig_load_names,
-            bufname_map,
             operations,
             constant_map=constant_map,
             op_queues=op_queues,
