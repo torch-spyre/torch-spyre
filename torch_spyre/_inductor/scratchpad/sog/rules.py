@@ -43,6 +43,7 @@ from torch_spyre._inductor.scratchpad.sog.hardware import HARDWARE, OpFactory
 from torch_spyre._inductor.scratchpad.sog.nodes import (
     ComputeNode,
     GatherNode,
+    ReductionNode,
     ScatterNode,
     TopKNode,
     WindowedReductionNode,
@@ -402,6 +403,30 @@ def _strided_spatial_unsplit(
     )
 
 
+def _multi_axis_reduction_unsplit(
+    node: ComputeNode, frame: DivisionFrame
+) -> ConstraintResult:
+    """A plain reduction over several axes splits none of them: the backend supports
+    one split reduction dim, and combining partial results across cores for
+    arbitrary plain reduction types is not validated. A single axis may split. A
+    cross-shard reduction over the ring (sharded_hbm) splits exactly its pinned
+    shard dim, which is a reduction var, and nothing else."""
+    assert isinstance(node, ReductionNode)
+    if node.ring_pinned_syms is not None:
+        return ConstraintResult(
+            allowed_splits={
+                v: frozenset({1})
+                for v in frame.reduction_vars
+                if v not in node.ring_pinned_syms
+            }
+        )
+    if len(frame.reduction_vars) > 1:
+        return ConstraintResult(
+            allowed_splits={v: frozenset({1}) for v in frame.reduction_vars}
+        )
+    return ConstraintResult()
+
+
 # In evaluation order; an error names the first rule that finds a conflict.
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: _padded_reduction_unsplit,
@@ -409,6 +434,7 @@ SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.INDIRECT_ACCESS: _indirect_access_unsplit,
     Restriction.STRIDED_SPATIAL_UNSPLIT: _strided_spatial_unsplit,
     Restriction.WINDOW_UNSPLIT: _window_unsplit,
+    Restriction.MULTI_AXIS_REDUCTION_UNSPLIT: _multi_axis_reduction_unsplit,
     Restriction.TOPK_SPLITS: _topk_splits,
     Restriction.KEEP_BY_INDEX_K_SPLIT: _keep_by_index_k_split,
     Restriction.KEEP_BY_INDEX_SEARCH_UNSPLIT: _keep_by_index_search_unsplit,

@@ -35,6 +35,8 @@ class Restriction(Flag):
     WINDOW_UNSPLIT = auto()  # a pool's or convolution's kernel window stays on one core
     STRIDED_SPATIAL_UNSPLIT = auto()  # a strided window's output spatial dims stay
     # whole while config.disable_conv2d_spatial_split is set
+    MULTI_AXIS_REDUCTION_UNSPLIT = auto()  # a plain reduction over several axes splits
+    # none of them
     TOPK_SPLITS = auto()  # the reduction axes stay unsplit; the K axis splits only
     # in the factors that leave a core few enough results
 

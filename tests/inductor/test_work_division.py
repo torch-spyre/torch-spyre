@@ -68,7 +68,7 @@ from torch_spyre._C import (
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import config as ts_config
 from torch_spyre._inductor import pass_utils as pass_utils_module
-from torch_spyre._inductor import passes, work_division_constraints
+from torch_spyre._inductor import passes
 from torch_spyre._inductor import work_division as work_division_module
 from torch_spyre._inductor.loop_carries import apply_loop_carries
 from torch_spyre._inductor.constants import (
@@ -918,17 +918,42 @@ class TestPlainReductionKSplitDomains(unittest.TestCase):
                 self.assertNotIn(k, result.allowed_splits)
 
     def test_structured_reductions_keep_their_own_combine_rules(self):
-        m, k = _isym("m"), _isym("k")
+        m, k, r = (_isym(name) for name in ("m", "k", "r"))
         output = _tensor_dep("structured_reduce", (128,), (m,))
-        for kind in (BATCH_MATMUL_OP, "topkvalue", "topkindex", CONV2D_FWD_OP):
-            with self.subTest(kind=kind):
-                op = _computed_buffer(
-                    (128,), name="structured_reduce", reduction_type=kind
+        op = _computed_buffer((128,), name="structured_reduce")
+        for node_class, fields in (
+            (TopKNode, {}),
+            (KeepByIndexNode, {}),
+            (WindowedReductionNode, {"reduction_type": CONV2D_FWD_OP}),
+        ):
+            with self.subTest(node_class=node_class.__name__):
+                node = _rule_node(node_class, **fields)
+                self.assertNotIn(
+                    Restriction.MULTI_AXIS_REDUCTION_UNSPLIT,
+                    sog_nodes.restrictions(node),
                 )
-                result = work_division_constraints.plain_reduction_k_split_domains(
-                    _make_context(op, output, reduction_vars=(k,))
+                result = splits_while_stuck(
+                    node,
+                    Restriction.MULTI_AXIS_REDUCTION_UNSPLIT,
+                    _make_context(op, output, reduction_vars=(k, r), node=node),
                 )
                 self.assertEqual(result.allowed_splits, {})
+
+    def test_a_ring_reduction_pins_every_reduction_var_but_its_shard_dim(self):
+        m, k, r = (_isym(name) for name in ("m", "k", "r"))
+        output = _tensor_dep("ring_reduce", (128,), (m,))
+        node = _rule_node(ring_pinned_syms=frozenset({k}))
+        result = splits_while_stuck(
+            node,
+            Restriction.MULTI_AXIS_REDUCTION_UNSPLIT,
+            _make_context(
+                _computed_buffer((128,), name="ring_reduce"),
+                output,
+                reduction_vars=(k, r),
+                node=node,
+            ),
+        )
+        self.assertEqual(result.allowed_splits, {r: frozenset({1})})
 
     def test_multi_axis_plain_reductions_always_pinned(self):
         """With 2+ reduction vars, all plain reductions are pinned regardless of type."""
@@ -2758,7 +2783,13 @@ class TestPaddedReductionUnsplit(unittest.TestCase):
         )
         self.assertEqual(
             sog_rules.node_rules(_rule_node()),
-            [("PADDED_REDUCTION_UNSPLIT", Restriction.PADDED_REDUCTION_UNSPLIT)],
+            [
+                ("PADDED_REDUCTION_UNSPLIT", Restriction.PADDED_REDUCTION_UNSPLIT),
+                (
+                    "MULTI_AXIS_REDUCTION_UNSPLIT",
+                    Restriction.MULTI_AXIS_REDUCTION_UNSPLIT,
+                ),
+            ],
         )
 
 
@@ -2781,7 +2812,12 @@ class TestRestrictionsHold(unittest.TestCase):
 
     def test_a_split_of_a_padded_stuck_reduction_is_reported(self):
         found = _restrictions_hold(self._graph_with(2), SPYRE_V1)
-        self.assertEqual([v.rule for v in found], ["PADDED_REDUCTION_UNSPLIT"])
+        # The output's stick var counts among the reduction vars, so the plain
+        # reduction rule pins both vars as well.
+        self.assertEqual(
+            [v.rule for v in found],
+            ["PADDED_REDUCTION_UNSPLIT", "MULTI_AXIS_REDUCTION_UNSPLIT"],
+        )
 
     def test_an_unsplit_padded_reduction_is_not(self):
         graph = self._graph_with(2)
