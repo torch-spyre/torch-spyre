@@ -68,7 +68,7 @@ torch.fx.node.has_side_effect(torch.ops.spyre.active_count_marker.default)
 def softplus(
     input: torch.Tensor, beta: float = 1.0, threshold: float = 20.0
 ) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @softplus.register_fake
@@ -170,7 +170,7 @@ def _(
 
 @torch.library.custom_op("spyre::topkvalue", mutates_args=(), device_types="spyre")
 def topkvalue(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @topkvalue.register_fake
@@ -183,7 +183,7 @@ def _(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
 
 @torch.library.custom_op("spyre::topkindex", mutates_args=(), device_types="spyre")
 def topkindex(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @topkindex.register_fake
@@ -196,6 +196,55 @@ def _(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
     return x.new_empty(out_size, dtype=x.dtype)
 
 
+@torch.library.custom_op("spyre::histc_count", mutates_args=(), device_types="spyre")
+@compile_once("spyre.histc_count", dynamic=False)
+def histc_count(
+    idx: torch.Tensor,
+    bin_ids: torch.Tensor,
+    bins: int,
+    out_dtype: torch.dtype,
+    compiled,
+) -> torch.Tensor:
+    """Counts of each value 0..bins-1 in the 1-D fp32 or fp16 ``idx``, as a
+    (bins,) tensor of ``out_dtype``. Other values are ignored. The count is
+    summed in ``idx``'s dtype. ``bin_ids`` is the cached device ramp
+    0..bins_pad-1 in ``idx``'s dtype (``_arange_ramp``).
+
+    Normally lowered inside the compiled decomposition. This eager body is for
+    the calls where Dynamo runs ``spyre_histc`` as plain Python: once an eager
+    call has raised an argument error, it skips that function from then on.
+    """
+    # One trace per bins value: it sets the output's length.
+    with torch._dynamo.config.patch(specialize_int=True):
+        return compiled(idx, bin_ids, bins, out_dtype)
+
+
+@histc_count.register_fake
+def _(
+    idx: torch.Tensor, bin_ids: torch.Tensor, bins: int, out_dtype: torch.dtype
+) -> torch.Tensor:
+    return idx.new_empty((bins,), dtype=out_dtype)
+
+
+@torch.library.custom_op("spyre::histc_cpu", mutates_args=())
+def histc_cpu(input: torch.Tensor, bins: int, min: float, max: float) -> torch.Tensor:
+    """CPU fallback for torch.histc when ``spyre_histc`` keeps the input off the
+    device: a compare table over its size limit, or a symbolic length. Counts
+    have the input's dtype. Integer and fp16 input is binned in fp32, as on the
+    device; CPU histc has no integer kernel.
+
+    Mirrors max_dim_int64_fallback: the Spyre kernel is registered in
+    fallbacks.py, and this body computes the real result for non-Spyre inputs.
+    """
+    x = input if input.dtype == torch.float32 else input.to(torch.float32)
+    return torch.histc(x, bins=bins, min=min, max=max).to(input.dtype)
+
+
+@histc_cpu.register_fake
+def _(input: torch.Tensor, bins: int, min: float, max: float) -> torch.Tensor:
+    return input.new_empty((bins,))
+
+
 @torch.library.custom_op("spyre::keep_by_index", mutates_args=(), device_types="spyre")
 def keep_by_index(
     values: torch.Tensor,
@@ -203,7 +252,7 @@ def keep_by_index(
     dim: int,
     fill_value: torch.types.Number,
 ) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @keep_by_index.register_fake
@@ -255,7 +304,7 @@ def mask_by_index(
     dim: int,
     fill_value: torch.types.Number,
 ) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @mask_by_index.register_fake
@@ -305,7 +354,7 @@ def gelu(
     input: torch.Tensor,
     approximate: str = "none",
 ) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @gelu.register_fake
@@ -331,7 +380,7 @@ def clamp(
     min: Optional[torch.types.Number] = None,
     max: Optional[torch.types.Number] = None,
 ) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @clamp.register_fake
@@ -367,7 +416,7 @@ def _(
 
 @torch.library.custom_op("spyre::logical_not", mutates_args=(), device_types="spyre")
 def logical_not(input: torch.Tensor) -> torch.Tensor:
-    pass
+    pass  # Unused: aten.logical_not is decomposed instead (decompositions.py).
 
 
 @logical_not.register_fake
@@ -425,7 +474,7 @@ def _(
     src_off: int,
     dst_off: int,
 ) -> None:
-    pass
+    pass  # dst is mutated in place; the op returns nothing.
 
 
 @torch.library.custom_op("spyre::to_dtype_d2d", mutates_args=(), device_types="spyre")
@@ -1255,7 +1304,7 @@ def _(
 
 @torch.library.custom_op("spyre::qfp8wt", mutates_args=(), device_types="spyre")
 def qfp8wt(input: torch.Tensor) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @qfp8wt.register_fake
