@@ -35,8 +35,8 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
 from torch_spyre._inductor.scratchpad.sog.rules import (
     ConstraintResult,
     frame_from_node,
-    splits_while_stuck,
-    stuck_flags,
+    node_rules,
+    splits_by_rule,
 )
 from torch_spyre._inductor.scratchpad.sog.steps import (
     CopyOut,
@@ -485,8 +485,8 @@ def _breaches(node: ComputeNode, result: ConstraintResult) -> list[str]:
 def _restrictions_hold(
     graph: SpyreOptimizationGraph, hardware: Hardware
 ) -> list[Violation]:
-    """Each split rule the node's class names holds for its decided work split. A
-    rule that cannot divide the op is reported, not skipped."""
+    """Each split rule the node's class and ports name holds for its decided work
+    split. A rule that cannot divide the op is reported, not skipped."""
     found = []
     for holder, subject in _split_holders(graph):
         if not isinstance(holder, ComputeNode) or holder.work_split is None:
@@ -494,17 +494,14 @@ def _restrictions_hold(
         frame = frame_from_node(holder)
         if frame is None:
             continue
-        for flag in stuck_flags(holder):
+        for name, rule in node_rules(holder):
             try:
-                result = splits_while_stuck(holder, flag, frame)
+                result = splits_by_rule(holder, rule, frame)
             except Unsupported as error:
-                found.append(
-                    Violation(str(flag.name), subject, f"unsupported: {error}")
-                )
+                found.append(Violation(name, subject, f"unsupported: {error}"))
                 continue
             found.extend(
-                Violation(str(flag.name), subject, detail)
-                for detail in _breaches(holder, result)
+                Violation(name, subject, detail) for detail in _breaches(holder, result)
             )
     return found
 

@@ -121,7 +121,7 @@ from torch_spyre._inductor.scratchpad.sog.graph import (
     WorkSplit,
 )
 from torch_spyre._inductor.scratchpad.sog import rules as sog_rules
-from torch_spyre._inductor.scratchpad.sog.flags import Restriction
+from torch_spyre._inductor.scratchpad.sog.flags import PortFact, Restriction
 from torch_spyre._inductor.scratchpad.sog.hardware import SPYRE_V1
 from torch_spyre._inductor.scratchpad.sog.nodes import (
     MatmulNode,
@@ -130,7 +130,10 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
     ReductionNode,
     layout_facts,
 )
-from torch_spyre._inductor.scratchpad.sog.rules import splits_while_stuck
+from torch_spyre._inductor.scratchpad.sog.rules import (
+    splits_for_port_fact,
+    splits_while_stuck,
+)
 from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.sog.solve_facts import BufferFacts, SolveFacts
 from torch_spyre._inductor.scratchpad.utils import (
@@ -138,6 +141,7 @@ from torch_spyre._inductor.scratchpad.utils import (
     counted_loop_lifetime_overrides,
     is_empty_tiled_layout,
 )
+from torch_spyre._inductor.pass_utils import input_layout_for_operation
 from torch_spyre._inductor.work_division import (
     _HBM_BW_GBS,
     TensorDep,
@@ -178,7 +182,6 @@ from torch_spyre._inductor.work_division_constraints import (
     keep_by_index_pinned_search_space_vars,
     overlapping_coordinate_extents,
     overlapping_window_split_domains,
-    qfp8wt_split_domains,
     reduction_window_blocked_vars,
     restickify_padding_blocked_vars,
     topk_split_domains,
@@ -839,6 +842,30 @@ def _matmul_node(input_tds, output_td):
     return node
 
 
+def _node_over(input_tds, output_td):
+    """A reduction node whose ports read ``input_tds`` and carry the facts their
+    layouts give."""
+
+    def port(name, operand, td):
+        return InPort(
+            name=name,
+            operand=operand,
+            index=td.dep.index,
+            source=td.dep.name,
+            facts=layout_facts(td.layout),
+        )
+
+    src, *others = input_tds or [output_td]
+    return ReductionNode(
+        name="rule_node",
+        layout=output_td.layout,
+        axes=(),
+        out=OutPort(facts=layout_facts(output_td.layout)),
+        src=port("src", 0, src),
+        others=tuple(port(f"other{i}", i, td) for i, td in enumerate(others, 1)),
+    )
+
+
 def _make_context(
     op,
     output_td,
@@ -853,7 +880,7 @@ def _make_context(
     it_space = it_space or {}
     return WorkDivConstraintContext(
         op=op,
-        node=node if node is not None else _rule_node(),
+        node=node if node is not None else _node_over(input_tds, output_td),
         it_space=it_space,
         it_space_adjusted=it_space_adjusted
         if it_space_adjusted is not None
@@ -2273,7 +2300,23 @@ class TestWorkDivisionSplitLegality(unittest.TestCase):
             ),
             patch(
                 "torch_spyre._inductor.work_division_constraints.node_for_op",
-                return_value=_rule_node(),
+                side_effect=lambda op: _node_over(
+                    [
+                        TensorDep(
+                            raw_args[0].dep,
+                            input_layout_for_operation(
+                                op, "override_input", raw_args[0].layout
+                            ),
+                        ),
+                        TensorDep(
+                            kernel_dep,
+                            input_layout_for_operation(
+                                op, "override_kernel", raw_args[1].layout
+                            ),
+                        ),
+                    ],
+                    TensorDep(output_dep, op.layout),
+                ),
             ),
         ):
             self.assertFalse(work_division_splits_are_legal(op, {constrained_var: 2}))
@@ -2658,8 +2701,8 @@ class TestPaddedReductionUnsplit(unittest.TestCase):
             and Restriction.PADDED_REDUCTION_UNSPLIT in ReductionNode.RESTRICTIONS
         )
         self.assertEqual(
-            sog_rules.stuck_flags(_rule_node()),
-            [Restriction.PADDED_REDUCTION_UNSPLIT],
+            sog_rules.node_rules(_rule_node()),
+            [("PADDED_REDUCTION_UNSPLIT", Restriction.PADDED_REDUCTION_UNSPLIT)],
         )
 
 
@@ -3083,7 +3126,7 @@ class TestQfp8wtConstraints(unittest.TestCase):
             element_arrangement=ElementArrangement.QFP8WT,
         )
         ctx = _make_context(op, output_td, it_space={b: 4, m: 8, n: 128})
-        result = qfp8wt_split_domains(ctx)
+        result = splits_for_port_fact(ctx.node, PortFact.QFP8WT, ctx)
         restricted_vars = set(output_td.device_coords[-2].free_symbols)
         self.assertTrue(restricted_vars)
         for v in restricted_vars:
@@ -3099,7 +3142,7 @@ class TestQfp8wtConstraints(unittest.TestCase):
             element_arrangement=ElementArrangement.QFP8WT,
         )
         ctx = _make_context(op, output_td, it_space={b: 2, h: 12, k: 128, n: 128})
-        result = qfp8wt_split_domains(ctx)
+        result = splits_for_port_fact(ctx.node, PortFact.QFP8WT, ctx)
         # A QFP8WT tensor with batch dims is not split along any dim.
         self.assertEqual(
             result.allowed_splits,
@@ -3111,8 +3154,36 @@ class TestQfp8wtConstraints(unittest.TestCase):
         op = _computed_buffer((4, 8, 128), name="std_out")
         output_td = _tensor_dep("std_out", (4, 8, 128), (b, m, n))
         ctx = _make_context(op, output_td, it_space={b: 4, m: 8, n: 128})
-        result = qfp8wt_split_domains(ctx)
+        result = splits_for_port_fact(ctx.node, PortFact.QFP8WT, ctx)
         self.assertEqual(result.allowed_splits, {})
+
+    def test_kernel_operand_second_stick_coord_restricted_for_qfp8wt_kernel(self):
+        b, m, n, k = _isym("b"), _isym("m"), _isym("n"), _isym("k")
+        op = _computed_buffer((4, 8, 128), name="qfp8_mm")
+        output_td = _tensor_dep("qfp8_mm", (4, 8, 128), (b, m, n))
+        kernel_td = _tensor_dep(
+            "qfp8_kernel",
+            (4, 128, 64),
+            (b, n, k),
+            element_arrangement=ElementArrangement.QFP8WT,
+        )
+        input_tds = [_tensor_dep("qfp8_act", (4, 8, 64), (b, m, k)), kernel_td]
+        ctx = _make_context(
+            op, output_td, input_tds=input_tds, it_space={b: 4, m: 8, n: 128, k: 64}
+        )
+        result = splits_for_port_fact(ctx.node, PortFact.QFP8WT, ctx)
+        self.assertEqual(
+            set(result.allowed_splits),
+            {v for coord in kernel_td.device_coords for v in coord.free_symbols},
+        )
+
+    def test_a_node_with_no_qfp8wt_port_gets_no_rule(self):
+        b, m, n = _isym("b"), _isym("m"), _isym("n")
+        output_td = _tensor_dep("plain_out", (4, 8, 128), (b, m, n))
+        node = _node_over([], output_td)
+        self.assertNotIn(
+            PortFact.QFP8WT, [rule for _, rule in sog_rules.node_rules(node)]
+        )
 
     def test_matmul_k_restricted_for_batchmatmulfp8_with_qfp8wt_kernel(self):
         from torch_spyre._inductor.constants import BATCH_MATMUL_FP8_OP
@@ -3208,17 +3279,21 @@ class TestCollectWorkDivisionConstraints(unittest.TestCase):
         rules = (
             Restriction.PADDED_REDUCTION_UNSPLIT,
             "conv_spatial_blocked_vars",
-            "qfp8wt_split_domains",
+            PortFact.QFP8WT,
             Restriction.ENCODED_K_UNSPLIT,
             "indirect_access_split_domains",
         )
         with ExitStack() as stack:
             for rule, result in zip(rules, results):
-                if isinstance(rule, Restriction):
+                if isinstance(rule, (Restriction, PortFact)):
+                    table = (
+                        sog_rules.SPLIT_RULES
+                        if isinstance(rule, Restriction)
+                        else sog_rules.FACT_RULES
+                    )
                     stack.enter_context(
                         patch.dict(
-                            sog_rules.SPLIT_RULES,
-                            {rule: lambda _node, _frame, result=result: result},
+                            table, {rule: lambda _node, _frame, result=result: result}
                         )
                     )
                     continue
