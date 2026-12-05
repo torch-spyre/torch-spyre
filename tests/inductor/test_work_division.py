@@ -132,6 +132,7 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
     PointwiseNode,
     ReductionNode,
     TopKNode,
+    WindowedReductionNode,
     layout_facts,
 )
 from torch_spyre._inductor.scratchpad.sog.rules import (
@@ -183,7 +184,6 @@ from torch_spyre._inductor.work_division_constraints import (
     direct_read_source_stick_split_domains,
     overlapping_coordinate_extents,
     overlapping_window_split_domains,
-    reduction_window_blocked_vars,
     restickify_padding_blocked_vars,
 )
 from torch_spyre._inductor.wsr.enumerate_tilings import (
@@ -2864,12 +2864,16 @@ class TestFinalMappingConstraints(unittest.TestCase):
             reduction_type=AVGPOOL2D_OP,
             reduction_ranges=(3, 3),
         )
-        result = reduction_window_blocked_vars(
+        node = _rule_node(WindowedReductionNode, reduction_type=AVGPOOL2D_OP)
+        result = splits_while_stuck(
+            node,
+            Restriction.WINDOW_UNSPLIT,
             _make_context(
                 op,
                 self._PLACEHOLDER_TD,
                 reduction_vars=[ki, kj],
-            )
+                node=node,
+            ),
         )
 
         self.assertEqual(result.blocked, {ki, kj})
@@ -2883,12 +2887,18 @@ class TestFinalMappingConstraints(unittest.TestCase):
             reduction_ranges=(64, 3, 1),
         )
         op.data.op_info = {"conv_params": {"kernel_h": 3, "kernel_w": 1}}
-        result = reduction_window_blocked_vars(
+        node = _rule_node(
+            WindowedReductionNode, reduction_type=CONV2D_FWD_OP, kernel_dims=1
+        )
+        result = splits_while_stuck(
+            node,
+            Restriction.WINDOW_UNSPLIT,
             _make_context(
                 op,
                 self._PLACEHOLDER_TD,
                 reduction_vars=[channel, ki],
-            )
+                node=node,
+            ),
         )
 
         self.assertEqual(result.blocked, {ki})
@@ -2916,6 +2926,9 @@ class TestFinalMappingConstraints(unittest.TestCase):
             self._PLACEHOLDER_TD,
             it_space={mb: 2, out: 3, i: 8, j: 16, channel: 64, ki: 3},
             reduction_vars=[channel, ki],
+            node=_rule_node(
+                WindowedReductionNode, reduction_type=CONV2D_FWD_OP, kernel_dims=1
+            ),
         )
         rw = MagicMock()
         rw.writes = [MagicMock(ranges=(mb, out, i, j))]
@@ -2938,9 +2951,10 @@ class TestFinalMappingConstraints(unittest.TestCase):
             self._PLACEHOLDER_TD,
             reduction_vars=[ki, kj],
             committed_splits={ki: 2},
+            node=_rule_node(WindowedReductionNode, reduction_type=AVGPOOL2D_OP),
         )
 
-        with self.assertRaisesRegex(Unsupported, "reduction_window_blocked_vars"):
+        with self.assertRaisesRegex(Unsupported, "WINDOW_UNSPLIT"):
             collect_work_division_constraints(ctx)
 
     def test_unaligned_restickify_stick_dim_is_unsplit(self):
@@ -3010,51 +3024,46 @@ class TestDepthwiseConvWindowBlocked(unittest.TestCase):
         return x, w, x_dev, w_dev
 
     def _compile_depthwise(self):
-        """Compile and run the depthwise conv, recording each (ctx, result) of
-        reduction_window_blocked_vars on it. Returns the device output, the
-        CPU reference, and the recorded pairs."""
+        """Compile and run the depthwise conv, recording each (node, frame, result)
+        of the window rule on it. Returns the device output, the CPU reference,
+        and the recorded triples."""
         captured = []
-        real_window = work_division_constraints.reduction_window_blocked_vars
+        real_window = sog_rules.SPLIT_RULES[Restriction.WINDOW_UNSPLIT]
 
-        def window(ctx):
-            result = real_window(ctx)
-            if getattr(ctx.op.data, "reduction_type", None) == DEPTHWISE_CONV2D_OP:
-                captured.append((ctx, result))
+        def window(node, frame):
+            result = real_window(node, frame)
+            if node.reduction_type == DEPTHWISE_CONV2D_OP:
+                captured.append((node, frame, result))
             return result
 
         x, w, x_dev, w_dev = self._inputs()
         torch._dynamo.reset()
         with (
             fresh_cache(),
-            patch.object(
-                work_division_constraints, "reduction_window_blocked_vars", window
-            ),
+            patch.dict(sog_rules.SPLIT_RULES, {Restriction.WINDOW_UNSPLIT: window}),
         ):
             out = torch.compile(self._conv)(x_dev, w_dev).cpu()
         self.assertTrue(captured, "depthwise conv never reached work division")
         return out, self._conv(x, w), captured
 
     @staticmethod
-    def _kernel_window(ctx):
+    def _kernel_window(node, frame):
         """The vars only the weight read indexes: the kernel window."""
-        write_vars = op_read_writes(ctx.op).writes
-        write_syms = set().union(*(d.index.free_symbols for d in write_vars))
-        read_syms = set().union(
-            *(d.index.free_symbols for d in op_read_writes(ctx.op).reads)
-        )
-        return {v for v in read_syms - write_syms if v in ctx.it_space}
+        write_syms = set(node.out.index.free_symbols)
+        read_syms = set().union(*(p.index.free_symbols for p in node.in_ports()))
+        return {v for v in read_syms - write_syms if v in frame.it_space}
 
     def test_blocks_exactly_the_kernel_window(self):
         out, ref, captured = self._compile_depthwise()
-        for ctx, result in captured:
-            window = self._kernel_window(ctx)
-            self.assertEqual(sorted(int(ctx.it_space[v]) for v in window), [3, 3])
+        for node, frame, result in captured:
+            window = self._kernel_window(node, frame)
+            self.assertEqual(sorted(int(frame.it_space[v]) for v in window), [3, 3])
             self.assertEqual(result.blocked, window)
             # The channel stick dim sits first in reduction_vars (the output
             # stick is excluded from its coordinate vars) but is not reduced
             # over; a positional reduction_vars[:2] would block it and kh,
             # leaving kw free.
-            channel = ctx.reduction_vars[0]
+            channel = frame.reduction_vars[0]
             self.assertNotIn(channel, window)
             self.assertNotIn(channel, result.blocked)
         torch.testing.assert_close(out, ref, atol=0.1, rtol=0.1)
@@ -3066,12 +3075,12 @@ class TestDepthwiseConvWindowBlocked(unittest.TestCase):
         from torch._inductor.exc import InductorError
 
         forced = {}
-        real_window = work_division_constraints.reduction_window_blocked_vars
+        real_window = sog_rules.SPLIT_RULES[Restriction.WINDOW_UNSPLIT]
 
-        def force_kh_split(ctx):
-            if getattr(ctx.op.data, "reduction_type", None) != DEPTHWISE_CONV2D_OP:
-                return real_window(ctx)
-            kh = min(self._kernel_window(ctx), key=str)
+        def force_kh_split(node, frame):
+            if node.reduction_type != DEPTHWISE_CONV2D_OP:
+                return real_window(node, frame)
+            kh = min(self._kernel_window(node, frame), key=str)
             forced["kh"] = kh
             return ConstraintResult(allowed_splits={kh: frozenset({3})})
 
@@ -3079,10 +3088,8 @@ class TestDepthwiseConvWindowBlocked(unittest.TestCase):
         torch._dynamo.reset()
         with (
             fresh_cache(),
-            patch.object(
-                work_division_constraints,
-                "reduction_window_blocked_vars",
-                force_kh_split,
+            patch.dict(
+                sog_rules.SPLIT_RULES, {Restriction.WINDOW_UNSPLIT: force_kh_split}
             ),
             pytest.raises(
                 InductorError,

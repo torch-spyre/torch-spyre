@@ -142,7 +142,6 @@ def collect_work_division_constraints(
     """
     legacy = (
         conv_spatial_blocked_vars,
-        reduction_window_blocked_vars,
         coarse_tile_local_dim_split_domains,
         direct_read_source_stick_split_domains,
         aligned_ownership_split_domains,
@@ -359,39 +358,6 @@ def conv_spatial_blocked_vars(ctx: WorkDivConstraintContext) -> ConstraintResult
         and concretize_expr(ctx.it_space[sym]) > 1
     }
     return ConstraintResult(blocked=blocked)
-
-
-def reduction_window_blocked_vars(ctx: WorkDivConstraintContext) -> ConstraintResult:
-    """Keep pooling and convolution kernel windows local to each core."""
-
-    if not isinstance(ctx.op.data, Reduction):
-        return ConstraintResult()
-    op = ctx.op.data.reduction_type
-    if op in POOL_OPS:
-        window_dims = ctx.reduction_vars
-    elif op == CONV2D_FWD_OP:
-        op_info = getattr(ctx.op.data, "op_info", None)
-        conv_params = (
-            op_info.get("conv_params", {}) if isinstance(op_info, dict) else {}
-        )
-        kernel_dims = sum(
-            int(conv_params.get(name, 1)) > 1 for name in ("kernel_h", "kernel_w")
-        )
-        window_dims = ctx.reduction_vars[-kernel_dims:] if kernel_dims else []
-    elif op == DEPTHWISE_CONV2D_OP:
-        # The kernel window is what depthwise reduces over: the reduction vars
-        # absent from the output index. Position in ``reduction_vars`` cannot
-        # select it -- the output's stick dim (channel) is listed there too,
-        # ahead of kh/kw. SuperDSC rejects a ki/kj split for every conv, and
-        # the scheduler transport cannot carry one (the input read indexes the
-        # output position; window offsets live in conv_params), so an unblocked
-        # window split would be scored here and silently dropped before codegen.
-        write_vars = ctx.output_td.dep.index.free_symbols
-        window_dims = [v for v in ctx.reduction_vars if v not in write_vars]
-    else:
-        return ConstraintResult()
-
-    return ConstraintResult(blocked=set(window_dims))
 
 
 # Set on an operation whose coarse tiling and core division were chosen by one

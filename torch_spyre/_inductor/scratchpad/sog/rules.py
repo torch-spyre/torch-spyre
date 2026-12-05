@@ -28,7 +28,13 @@ import sympy
 from torch._inductor.ir import ComputedBuffer
 
 from torch_spyre._inductor import config
-from torch_spyre._inductor.constants import _MAX_K_PER_CORE, TOPK_MAX_K_PER_CORE
+from torch_spyre._inductor.constants import (
+    _MAX_K_PER_CORE,
+    CONV2D_FWD_OP,
+    DEPTHWISE_CONV2D_OP,
+    POOL_OPS,
+    TOPK_MAX_K_PER_CORE,
+)
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.pass_utils import concretize_expr
 from torch_spyre._inductor.scratchpad.sog.flags import PortFact, Restriction
@@ -39,6 +45,7 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
     GatherNode,
     ScatterNode,
     TopKNode,
+    WindowedReductionNode,
     restrictions,
 )
 
@@ -354,11 +361,36 @@ def _keep_by_index_adjacent_unsplit(
     return ConstraintResult(blocked=blocked)
 
 
+def _window_unsplit(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult:
+    """Pooling and convolution kernel windows stay local to each core."""
+    assert isinstance(node, WindowedReductionNode)
+    if node.reduction_type in POOL_OPS:
+        window_dims = frame.reduction_vars
+    elif node.reduction_type == CONV2D_FWD_OP:
+        window_dims = (
+            frame.reduction_vars[-node.kernel_dims :] if node.kernel_dims else []
+        )
+    elif node.reduction_type == DEPTHWISE_CONV2D_OP:
+        # The kernel window is what depthwise reduces over: the reduction vars
+        # absent from the output index. Position in ``reduction_vars`` cannot
+        # select it -- the output's stick dim (channel) is listed there too,
+        # ahead of kh/kw. SuperDSC rejects a ki/kj split for every conv, and
+        # the scheduler transport cannot carry one (the input read indexes the
+        # output position; window offsets live in conv_params), so an unblocked
+        # window split would be scored here and silently dropped before codegen.
+        write_vars = frame.output_td.dep.index.free_symbols
+        window_dims = [v for v in frame.reduction_vars if v not in write_vars]
+    else:
+        return ConstraintResult()
+    return ConstraintResult(blocked=set(window_dims))
+
+
 # In evaluation order; an error names the first rule that finds a conflict.
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: _padded_reduction_unsplit,
     Restriction.ENCODED_K_UNSPLIT: _encoded_k_unsplit,
     Restriction.INDIRECT_ACCESS: _indirect_access_unsplit,
+    Restriction.WINDOW_UNSPLIT: _window_unsplit,
     Restriction.TOPK_SPLITS: _topk_splits,
     Restriction.KEEP_BY_INDEX_K_SPLIT: _keep_by_index_k_split,
     Restriction.KEEP_BY_INDEX_SEARCH_UNSPLIT: _keep_by_index_search_unsplit,

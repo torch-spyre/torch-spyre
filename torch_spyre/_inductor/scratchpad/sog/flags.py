@@ -32,6 +32,7 @@ class Restriction(Flag):
     KEEP_BY_INDEX_SEARCH_UNSPLIT = auto()  # the full-search output axis stays whole
     KEEP_BY_INDEX_ADJACENT_UNSPLIT = auto()  # the output dim enclosing a multi-stick
     # search axis stays whole
+    WINDOW_UNSPLIT = auto()  # a pool's or convolution's kernel window stays on one core
     TOPK_SPLITS = auto()  # the reduction axes stay unsplit; the K axis splits only
     # in the factors that leave a core few enough results
 

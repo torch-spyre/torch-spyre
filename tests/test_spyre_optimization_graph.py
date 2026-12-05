@@ -42,6 +42,7 @@ from torch._inductor.ir import (
 from torch._inductor.virtualized import V, ops
 
 from torch_spyre._C import ElementArrangement, SpyreTensorLayout
+from torch_spyre._inductor.constants import AVGPOOL2D_OP
 from torch_spyre._inductor import config
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.ir import FixedTiledLayout
@@ -82,6 +83,7 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
     ReductionNode,
     ScatterNode,
     TopKNode,
+    WindowedReductionNode,
     restrictions,
 )
 from torch_spyre._inductor.scratchpad.sog.steps import (
@@ -175,6 +177,17 @@ def make_topk_op(ir):
     )
 
 
+def make_pool_op(ir):
+    _, load = ir.input_buffer("a", [4, 128])
+    return ir.reduction(
+        "pool",
+        [4],
+        [3, 3],
+        lambda i, r: load([i[0], r[0] * 3 + r[1]]),
+        reduction_type=AVGPOOL2D_OP,
+    )
+
+
 def make_keep_by_index_op(ir):
     _, load_values = ir.input_buffer("values", [4, 128])
     _, load_indices = ir.input_buffer("indices", [4, 8], torch.int32)
@@ -249,6 +262,7 @@ OPS = {
     ReductionNode: make_reduction_op,
     TopKNode: make_topk_op,
     KeepByIndexNode: make_keep_by_index_op,
+    WindowedReductionNode: make_pool_op,
     MatmulNode: make_matmul_op,
     GatherNode: make_gather_op,
     ScatterNode: make_scatter_op,
@@ -408,6 +422,7 @@ def test_shared_classes_are_ordered_specific_before_broad():
         "MatmulNode",
         "TopKNode",
         "KeepByIndexNode",
+        "WindowedReductionNode",
         "ReductionNode",
         "PointwiseNode",
     ]

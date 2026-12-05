@@ -35,7 +35,12 @@ from torch._inductor.ir import (
 from torch._inductor.virtualized import V
 
 from torch_spyre._C import ElementArrangement
-from torch_spyre._inductor.constants import STAGGERED_EAS
+from torch_spyre._inductor.constants import (
+    CONV2D_FWD_OP,
+    CONV_OPS,
+    POOL_OPS,
+    STAGGERED_EAS,
+)
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
@@ -497,6 +502,44 @@ class TopKNode(ReductionNode):
         ]
         k = axes.get(candidates[0]) if len(candidates) == 1 else None
         return {**super().operands_from_ir(op, axes), "k": k}
+
+
+@dataclass(eq=False, kw_only=True)
+class WindowedReductionNode(ReductionNode):
+    """A pool or a convolution: its kernel window stays on one core. ``kernel_dims``
+    counts the kernel dims wider than 1 of a forward convolution."""
+
+    RESTRICTIONS = ReductionNode.RESTRICTIONS | Restriction.WINDOW_UNSPLIT
+    reduction_type: str
+    kernel_dims: int = 0
+
+    @classmethod
+    def matches(cls, op: "Operation | Buffer") -> bool:
+        return (
+            isinstance(op, ComputedBuffer)
+            and isinstance(op.data, Reduction)
+            and op.data.reduction_type in {*POOL_OPS, *CONV_OPS}
+        )
+
+    @classmethod
+    def operands_from_ir(
+        cls, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
+    ) -> dict[str, Any]:
+        assert isinstance(op.data, Reduction)
+        op_info = getattr(op.data, "op_info", None)
+        conv_params = (
+            op_info.get("conv_params", {}) if isinstance(op_info, dict) else {}
+        )
+        kernel_dims = (
+            sum(int(conv_params.get(name, 1)) > 1 for name in ("kernel_h", "kernel_w"))
+            if op.data.reduction_type == CONV2D_FWD_OP
+            else 0
+        )
+        return {
+            **super().operands_from_ir(op, axes),
+            "reduction_type": op.data.reduction_type,
+            "kernel_dims": kernel_dims,
+        }
 
 
 @dataclass(eq=False, kw_only=True)
