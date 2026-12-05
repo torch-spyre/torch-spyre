@@ -108,7 +108,7 @@ from torch_spyre._inductor.scratchpad.utils import (
     round_up_to_alignment,
     clone_at_graph_boundaries,
     mem_usage_by_buf,
-    calculate_liveness,
+    liveness,
     get_buffer_users,
     ops_in_offset_mutation_component,
     dep_has_constant_offset,
@@ -122,7 +122,7 @@ from torch_spyre._inductor.scratchpad.utils import (
     _would_produce_lx_back_gap,
     OP_OUTPUT_NOT_GOOD_FOR_LX_REUSE,
     counted_loop_entry,
-    counted_loop_lifetime_overrides,
+    loop_lifetime_overrides,
     is_loop_carry_storage as _is_loop_carry_storage,
 )
 from torch_spyre._inductor.scratchpad.graph_editor import (
@@ -722,7 +722,7 @@ def _hoisted_input_clone_entry(
     tile advance included, and only the buffer it names changes.  So when the
     first consumer runs inside a counted loop, re-running the clone on every
     trip rewrites the same LX bytes with the same values; it can run once
-    before the loop.  ``counted_loop_lifetime_overrides`` already reserves the
+    before the loop.  ``loop_lifetime_overrides`` already reserves the
     input's LX address from that loop's entry to its end, so the move changes
     no address, no lifetime and no capacity -- only how often the HBM read
     happens.
@@ -1193,8 +1193,13 @@ class ScratchpadAllocator:
         # The state the solve prices: built once, after the pre-passes, and passed
         # down as an argument (never kept on ``self``). Nothing edits the graph
         # between here and the solve (measured over 419 plan_allocation runs for
-        # loop queries A1); a stale program is not detected (an open question
-        # for #6675 A2/A3), though an op it does not hold raises ``KeyError``.
+        # loop queries A1). While the loop checks are on, ``check_current``
+        # detects a change to the op list (an op's identity or order) or to the
+        # loops each op runs in (an op re-wrapped in a new node, or moved into or
+        # out of a body). A rewrite that reconstructs an op
+        # (``redirect_computed_buffer_reads``) is a new op and is caught; a change
+        # made in place to the same op object is not.
+        # An op the program does not hold raises ``KeyError``.
         program = LoopProgram(graph)
         buffers = self._prepare_buffers(
             graph,
@@ -1231,7 +1236,8 @@ class ScratchpadAllocator:
         """Buffers to hand the solver. Base: fixed-division LifetimeBoundBuffers.
 
         ``program`` is ``graph``'s, built by ``plan_allocation``; the base prices
-        nothing and ignores it."""
+        nothing and passes it to :meth:`_generate_buffers` for the buffers'
+        liveness and loop lifetime overrides."""
         assert self.layout_planning is not None
         if not self.layout_planning.supports_paired_buffers():
             if config.lx_planner_relayout:
@@ -1239,7 +1245,7 @@ class ScratchpadAllocator:
                     "LX relayout is not supported by %s; continuing without relayout",
                     self.layout_planning.__name__,
                 )
-            return self._generate_buffers(graph)
+            return self._generate_buffers(graph, program=program)
         if lx_relayout_plans is None:
             plans = collect_lx_relayout_plans(graph)
         elif not config.lx_planner_relayout or config.ktir_emitter:
@@ -1250,7 +1256,9 @@ class ScratchpadAllocator:
                     "LX relayout planning requires an unmaterialized graph"
                 )
             plans = lx_relayout_plans
-        buffers = self._generate_buffers(graph, lx_relayout_plans=plans)
+        buffers = self._generate_buffers(
+            graph, lx_relayout_plans=plans, program=program
+        )
         self._append_lx_relayout_destinations(graph, buffers)
         return buffers
 
@@ -1547,7 +1555,7 @@ class ScratchpadAllocator:
         names: "list[str] | set[str]",
         *,
         division_is_fixed: bool,
-        lifetimes: Optional[dict[str, list[int]]] = None,
+        lifetimes: dict[str, list[int]],
         ncores: Optional[dict[str, int]] = None,
         ncores_reasons: Optional[dict[str, str]] = None,
         planned_lx_buffers: frozenset[str] = frozenset(),
@@ -1558,15 +1566,13 @@ class ScratchpadAllocator:
         """:meth:`_buffer_residency_reason` over ``names``, as ``name -> reason``.
 
         Computes the graph-wide facts the per-buffer check needs once, here, and
-        passes them down -- there is no shared context object. ``lifetimes`` and
-        ``ncores`` are accepted so a caller that already has them (the placement
-        path, the co-opt search) skips recomputing; ``ncores`` is built only on
+        passes them down -- there is no shared context object. ``lifetimes`` is the
+        caller's (both callers have it) and ``ncores`` is accepted so a caller that
+        already has it skips recomputing; ``ncores`` is built only on
         the placement path, since the joint path's slicing gate decides core
         division and ``_buffer_residency_reason`` skips that check when
         ``division_is_fixed`` is False.
         """
-        if lifetimes is None:
-            lifetimes = calculate_liveness(graph)
         op_by_name = {op.name: op for op in graph.operations}
         mutated_buffers = _mutation_target_names(graph)
         graph_output_names = set(graph.get_output_names())
@@ -1980,20 +1986,19 @@ class ScratchpadAllocator:
         graph: GraphLowering,
         cache: Optional[dict] = None,
         timings: Optional[dict[str, float]] = None,
-        lifetimes: Optional[dict[str, list[int]]] = None,
         lx_relayout_plans: Sequence[LXRelayoutPlan] = (),
+        *,
+        program: LoopProgram,
     ) -> list[LifetimeBoundBuffer]:
         # Compute the graph-wide residency facts + mem_usage once and share; the
-        # helpers below treat them read-only. `lifetimes` is split-invariant, so
-        # the co-opt search passes it in (computed here only for the single-shot
-        # path). `ncores` is the placement path's split-dependent core-div check;
-        # get_read_writes() is memoized per op by `op_read_writes`, so it doesn't
-        # re-trace across leaves.
+        # helpers below treat them read-only. `ncores` is the placement path's
+        # split-dependent core-div check; get_read_writes() is memoized per op
+        # by `op_read_writes`, so it doesn't re-trace across leaves.
         t0 = time.perf_counter()
-        if lifetimes is None:
-            lifetimes = calculate_liveness(graph)
-        lifetime_start_overrides, lifetime_end_overrides = (
-            counted_loop_lifetime_overrides(graph)
+        program.check_current(graph, where="_generate_buffers")
+        lifetimes = liveness(program)
+        lifetime_start_overrides, lifetime_end_overrides = loop_lifetime_overrides(
+            program
         )
         ncores, ncores_reasons, lx_views = get_ncores_for_buffers(graph)
         t1 = time.perf_counter()
@@ -3433,7 +3438,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         self._validated_drain_plans = validated_drain_plans(
             graph, division_is_fixed=False, program=program
         )
-        in_place = self._determine_in_place_division_invariant(graph)
+        in_place = self._determine_in_place_division_invariant(graph, program=program)
         division_map = self._division_map(
             graph,
             allow_deferred_read_candidates=True,
@@ -3979,10 +3984,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             return
         # Chosen tilings can insert operations after the solve. Read current
         # graph positions without changing the solver's lifetime records.
-        current_uses = calculate_liveness(graph)
         # Not the solve's program: the graph has been edited since it was built.
-        # Built on the first candidate that reaches the loop check.
-        program: LoopProgram | None = None
+        program = LoopProgram(graph)
+        current_uses = liveness(program)
         by_name = {b.name: b for b in allocation}
         gaps = FirstFitLayoutSolver([], self.size)
         placed: list[LifetimeBoundBuffer] = []
@@ -4027,8 +4031,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 or not isinstance(op.layout, FixedTiledLayout)
             ):
                 continue
-            if program is None:
-                program = LoopProgram(graph)
             if (
                 program.loops_of(op)
                 or program.loops_of(consumer)
@@ -4497,7 +4499,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         return _drop_read_distance_violations(op, options, max_cores)
 
     def _determine_in_place_division_invariant(
-        self, graph: GraphLowering
+        self, graph: GraphLowering, *, program: LoopProgram
     ) -> dict[str, list[str]]:
         """Co-opt in-place candidates: keep only the *division-invariant*
         preconditions here and defer the division-dependent ones to the solver.
@@ -4515,9 +4517,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         in_place_allowed = {
             op.name: self._op_inputs_good_for_lx_inplace(op) for op in graph.operations
         }
-        lifetimes = calculate_liveness(graph)
-        lifetime_start_overrides, lifetime_end_overrides = (
-            counted_loop_lifetime_overrides(graph)
+        program.check_current(graph, where="_determine_in_place_division_invariant")
+        lifetimes = liveness(program)
+        lifetime_start_overrides, lifetime_end_overrides = loop_lifetime_overrides(
+            program
         )
         for buf_name, info in mem_usage.items():
             allow_inplace[buf_name] = []
@@ -4623,9 +4626,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # Relayout prices by geometry, shared by every consumer of this plan
         # (see _cd_parent_relayouts).
         relayout_pair_costs: dict[tuple, Optional[float]] = {}
-        lifetimes = calculate_liveness(graph)
-        lifetime_start_overrides, lifetime_end_overrides = (
-            counted_loop_lifetime_overrides(graph)
+        program.check_current(graph, where="_build_cd_bound_buffers")
+        lifetimes = liveness(program)
+        lifetime_start_overrides, lifetime_end_overrides = loop_lifetime_overrides(
+            program
         )
         # A planned drain is a new post-solve op that reads the carry storage
         # after the loop, so a graph-output storage must stay live to the graph
