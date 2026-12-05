@@ -52,6 +52,7 @@ from .reserved_dims_contract import apply_reserved_dims_contract
 from .temp_passes import (
     bmm_unflatten_pass,
     decompose_addmm,
+    materialize_expanded_reduction_inputs,
     mm_to_bmm_pass,
     strided_stick_slice_to_index_select,
 )
@@ -325,6 +326,11 @@ class CustomPostPasses(_SpyreGraphPassPipeline):
                 strided_stick_slice_to_index_select,
                 mm_to_bmm_pass.apply,
                 bmm_unflatten_pass.apply,
+                # Materialize aten.expand → reduction inputs whose *reduced* axis
+                # is a zero-stride broadcast into a contiguous clone, so DDC
+                # hardware kernels see a physical HBM buffer (zero-stride
+                # virtual views fail in dbo-opt).
+                materialize_expanded_reduction_inputs,
             ]
         )
 

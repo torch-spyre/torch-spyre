@@ -17,7 +17,10 @@ from types import SimpleNamespace
 
 import torch
 
-from torch_spyre._inductor.temp_passes import _unflatten_bmm_batch_dims
+from torch_spyre._inductor.temp_passes import (
+    _unflatten_bmm_batch_dims,
+    materialize_expanded_reduction_inputs,
+)
 
 
 class TestUnflattenBmmBatchDims(unittest.TestCase):
@@ -172,6 +175,253 @@ class TestUnflattenBmmBatchDims(unittest.TestCase):
         self._run_rewrite(graph, lhs, rhs, bmm)
 
         self.assertIn(torch.ops.aten.bmm.default, self._targets(graph))
+
+
+class TestMaterializeExpandedReductionInputs(unittest.TestCase):
+    """Unit tests for materialize_expanded_reduction_inputs.
+
+    Uses lightweight torch.fx.Graph construction (no device required) so the
+    tests run in the standard CPU-only CI environment.  The pass must:
+      - insert aten.clone before a reduction whose input has any zero stride,
+      - leave a reduction whose input is fully contiguous unchanged, and
+      - call graph.lint() so any graph corruption is caught immediately.
+    """
+
+    aten = torch.ops.aten
+
+    @staticmethod
+    def _make_node(graph, target, args, strides):
+        """Add a call_function node and populate meta["val"] with the given strides."""
+        node = graph.call_function(target, args=args)
+        shape = tuple(max(1, s) for s in strides)  # shape ≥ 1 on every dim
+        node.meta["val"] = torch.empty_strided(shape, strides, device="meta")
+        return node
+
+    def _graph_with_sum_on(self, strides):
+        """Return (graph, placeholder, sum_node) for aten.sum.dim_IntList.
+
+        Uses shape (4, 32) regardless of strides so that a zero-stride dimension
+        (broadcast) is not trivially contiguous.  For example, strides=(1, 0)
+        with shape (4, 32) models a [4, 32] expand of a [4, 1] tensor — PyTorch
+        correctly reports this as non-contiguous and .contiguous() returns a
+        freshly-strided (32, 1) tensor.  By contrast, shape (1, 1) with the same
+        strides is considered contiguous (size-1 dims are always contiguous),
+        which would make the meta["val"] check trivially pass with the wrong
+        strides.
+        """
+        shape = (4, 32)
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        x.meta["val"] = torch.empty_strided(shape, strides, device="meta")
+        s = self._make_node(graph, self.aten.sum.dim_IntList, (x, [-1]), (1,))
+        graph.output(s)
+        return graph, x, s
+
+    def _targets(self, graph):
+        return [n.target for n in graph.nodes if n.op == "call_function"]
+
+    # ── broadcast (zero-stride) input ────────────────────────────────────────
+
+    def test_inserts_clone_before_sum_on_zero_stride_input(self):
+        """A reduction whose input has stride 0 on any axis must get a clone."""
+        graph, x, s = self._graph_with_sum_on(strides=(1, 0))  # [16, 32] broadcast
+
+        materialize_expanded_reduction_inputs(graph)
+
+        targets = self._targets(graph)
+        self.assertIn(self.aten.clone.default, targets)
+        # The clone must appear immediately before the sum.
+        clone_idx = targets.index(self.aten.clone.default)
+        sum_idx = targets.index(self.aten.sum.dim_IntList)
+        self.assertLess(clone_idx, sum_idx)
+
+    def test_clone_input_is_redirected_to_reduction(self):
+        """After the pass, the reduction's first arg must be the clone node."""
+        graph, x, s = self._graph_with_sum_on(strides=(1, 0))
+
+        materialize_expanded_reduction_inputs(graph)
+
+        clone_node = next(
+            n
+            for n in graph.nodes
+            if n.op == "call_function" and n.target == self.aten.clone.default
+        )
+        sum_node = next(
+            n
+            for n in graph.nodes
+            if n.op == "call_function" and n.target == self.aten.sum.dim_IntList
+        )
+        self.assertIs(sum_node.args[0], clone_node)
+
+    def test_clone_has_contiguous_meta_val(self):
+        """The clone node's meta['val'] must have contiguous (non-zero) strides."""
+        graph, x, s = self._graph_with_sum_on(strides=(1, 0))
+
+        materialize_expanded_reduction_inputs(graph)
+
+        clone_node = next(
+            n
+            for n in graph.nodes
+            if n.op == "call_function" and n.target == self.aten.clone.default
+        )
+        cloned_val = clone_node.meta["val"]
+        self.assertTrue(
+            all(st > 0 for st in cloned_val.stride()),
+            f"expected all strides > 0, got {cloned_val.stride()}",
+        )
+
+    # ── contiguous (non-broadcast) input — pass must be a no-op ─────────────
+
+    def test_no_clone_inserted_for_contiguous_input(self):
+        """A reduction on a fully contiguous tensor must not be modified."""
+        graph, x, s = self._graph_with_sum_on(strides=(32, 1))  # contiguous [4, 32]
+
+        materialize_expanded_reduction_inputs(graph)
+
+        self.assertNotIn(self.aten.clone.default, self._targets(graph))
+        # The reduction's first arg must still be the original placeholder.
+        sum_node = next(
+            n
+            for n in graph.nodes
+            if n.op == "call_function" and n.target == self.aten.sum.dim_IntList
+        )
+        self.assertIs(sum_node.args[0], x)
+
+    # ── graph.lint() is called — well-formedness is enforced ─────────────────
+
+    def test_graph_is_well_formed_after_pass(self):
+        """graph.lint() must not raise for either the broadcast or contiguous case."""
+        for strides, label in [((1, 0), "broadcast"), ((32, 1), "contiguous")]:
+            with self.subTest(strides=strides, label=label):
+                graph, _, _ = self._graph_with_sum_on(strides=strides)
+                # Raises if graph is malformed — the pass calls graph.lint() itself,
+                # but we call it again here to confirm the final state is valid.
+                try:
+                    materialize_expanded_reduction_inputs(graph)
+                    graph.lint()
+                except Exception as exc:
+                    self.fail(f"graph.lint() raised for {label} input: {exc}")
+
+    # ── mean.default (no-dim overload) ───────────────────────────────────────
+
+    def test_inserts_clone_before_mean_default_on_zero_stride_input(self):
+        """aten.mean.default (no-dim) is in _REDUCTION_OPS and must be handled."""
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        x.meta["val"] = torch.empty_strided((16, 32), (1, 0), device="meta")
+        m = graph.call_function(self.aten.mean.default, args=(x,))
+        m.meta["val"] = torch.empty((), device="meta")
+        graph.output(m)
+
+        materialize_expanded_reduction_inputs(graph)
+
+        targets = self._targets(graph)
+        self.assertIn(self.aten.clone.default, targets)
+        clone_idx = targets.index(self.aten.clone.default)
+        mean_idx = targets.index(self.aten.mean.default)
+        self.assertLess(clone_idx, mean_idx)
+
+    # ── only a *reduced* zero-stride axis needs a physical buffer ────────────
+
+    def _clones_for(self, target, shape, strides, *extra_args, kwargs=None):
+        """Run the pass on ``target(x, *extra_args)``; return True if it cloned."""
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        x.meta["val"] = torch.empty_strided(shape, strides, device="meta")
+        r = graph.call_function(target, args=(x, *extra_args), kwargs=kwargs or {})
+        graph.output(r)
+
+        materialize_expanded_reduction_inputs(graph)
+
+        return self.aten.clone.default in self._targets(graph)
+
+    def test_no_clone_when_only_a_non_reduced_axis_is_stretched(self):
+        """[16, 1, 32] -> (16, 8, 32): axis 1 is stretched, but sum(-1) skips it."""
+        for dim in ([-1], [2], [0]):
+            with self.subTest(dim=dim):
+                self.assertFalse(
+                    self._clones_for(
+                        self.aten.sum.dim_IntList, (16, 8, 32), (32, 0, 1), dim
+                    )
+                )
+
+    def test_clone_when_a_reduced_axis_is_stretched(self):
+        """Same input, but the stretched axis 1 is among the reduced ones."""
+        for dim in ([1], [-2], [1, 2], [0, 1], [0, 1, 2]):
+            with self.subTest(dim=dim):
+                self.assertTrue(
+                    self._clones_for(
+                        self.aten.sum.dim_IntList, (16, 8, 32), (32, 0, 1), dim
+                    )
+                )
+
+    def test_negative_dims_are_wrapped(self):
+        """dim=-2 on a 3-D input is axis 1."""
+        self.assertTrue(
+            self._clones_for(self.aten.sum.dim_IntList, (16, 8, 32), (32, 0, 1), [-2])
+        )
+        self.assertFalse(
+            self._clones_for(self.aten.sum.dim_IntList, (16, 8, 32), (32, 0, 1), [-3])
+        )
+
+    def test_no_dim_reductions_reduce_every_axis(self):
+        """sum/mean/amax/amin with no dim reduce all axes, so any stride 0 counts."""
+        for target in (
+            self.aten.sum.default,
+            self.aten.mean.default,
+            self.aten.amax.default,
+            self.aten.amin.default,
+        ):
+            with self.subTest(target=target):
+                self.assertTrue(self._clones_for(target, (16, 8, 32), (32, 0, 1)))
+                self.assertFalse(self._clones_for(target, (16, 8, 32), (256, 32, 1)))
+
+    def test_amax_with_empty_dim_list_reduces_every_axis(self):
+        """An empty dim list means 'reduce everything' for amax/amin."""
+        self.assertTrue(
+            self._clones_for(self.aten.amax.default, (16, 8, 32), (32, 0, 1), [])
+        )
+
+    def test_amax_with_explicit_dim(self):
+        self.assertFalse(
+            self._clones_for(self.aten.amax.default, (16, 8, 32), (32, 0, 1), [-1])
+        )
+        self.assertTrue(
+            self._clones_for(self.aten.amax.default, (16, 8, 32), (32, 0, 1), [1])
+        )
+
+    def test_mean_dim_and_prod_dim_int(self):
+        """mean.dim takes a list, prod.dim_int takes a single int."""
+        self.assertFalse(
+            self._clones_for(self.aten.mean.dim, (16, 8, 32), (32, 0, 1), [-1])
+        )
+        self.assertTrue(
+            self._clones_for(self.aten.mean.dim, (16, 8, 32), (32, 0, 1), [1])
+        )
+        self.assertFalse(
+            self._clones_for(self.aten.prod.dim_int, (16, 8, 32), (32, 0, 1), -1)
+        )
+        self.assertTrue(
+            self._clones_for(self.aten.prod.dim_int, (16, 8, 32), (32, 0, 1), 1)
+        )
+
+    def test_dim_passed_as_keyword(self):
+        self.assertFalse(
+            self._clones_for(
+                self.aten.sum.dim_IntList,
+                (16, 8, 32),
+                (32, 0, 1),
+                kwargs={"dim": [-1]},
+            )
+        )
+        self.assertTrue(
+            self._clones_for(
+                self.aten.sum.dim_IntList,
+                (16, 8, 32),
+                (32, 0, 1),
+                kwargs={"dim": [1]},
+            )
+        )
 
 
 if __name__ == "__main__":
