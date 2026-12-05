@@ -323,9 +323,9 @@ _VIEW_REBUILDER_CACHE_SIZE = 256
 _view_rebuilders: collections.OrderedDict = collections.OrderedDict()
 
 
-def _rebuild_view_on_device(x):
+def _rebuild_view_on_device(x, dtype=None):
     """Copy the Spyre view ``x`` into a fresh tensor with the canonical layout,
-    without leaving the device.
+    without leaving the device; with ``dtype``, the copy is converted to it.
 
     ``x.clone()``, ``copy_`` and ``contiguous()`` read the view through its base's
     layout, which is the read that fails, so they cannot be used.  Compiling
@@ -333,22 +333,46 @@ def _rebuild_view_on_device(x):
     as the compiled path does.  ``-(-t)`` flips the sign twice: it is exact in any
     float format (``t * 2 * 0.5`` turns ``inf`` into ``nan`` on the device), and a
     plain copy such as ``+ 0`` or ``* 1.0`` is folded away and fails like
-    ``clone()``.  ``bool`` has no ``neg``, so it uses ``logical_not`` twice.
+    ``clone()``.  ``bool`` has no ``neg``, so it uses ``logical_not`` twice.  The
+    device has only ``add`` and ``mul`` on integers (``SPYRE_INT32_OPS``), so an
+    integer view is multiplied by ``-1`` twice, which is exact in two's
+    complement and, unlike ``* 1``, is not folded away.
+
+    With ``dtype`` the copy is one conversion, ``base.as_strided(...).to(dtype)``,
+    instead: a single read of the view, like ``neg``. A cast of a bool view uses
+    it (``_materialize_cast_input``), because ``logical_not`` decomposes to
+    ``eq(t, ne(t, t))``, which reads the view three times and combines it with an
+    intermediate, and that is wrong for some views whose reshape cuts the stick dim
+    (``(2, 320)`` viewed as ``(2, 8, 40)``).
 
     One compiled function per geometry, each with its own code object so dynamo
     gives it its own cache line (see ``_op_frame``).
     """
     base = x._base
     size, stride, offset = tuple(x.shape), tuple(x.stride()), x.storage_offset()
-    key = (tuple(base.shape), base.dtype, size, stride, offset)
+    key = (tuple(base.shape), base.dtype, size, stride, offset, dtype)
     rebuild = _view_rebuilders.get(key)
     if rebuild is not None:
         _view_rebuilders.move_to_end(key)
     else:
-        twice = torch.logical_not if x.dtype == torch.bool else torch.neg
+        if dtype is not None:
 
-        def view_copy(b):
-            return twice(twice(b.as_strided(size, stride, offset)))
+            def view_copy(b):
+                return b.as_strided(size, stride, offset).to(dtype)
+
+        else:
+            if x.dtype == torch.bool:
+                twice = torch.logical_not
+            elif not x.dtype.is_floating_point:
+
+                def twice(t):
+                    return t * -1
+
+            else:
+                twice = torch.neg
+
+            def view_copy(b):
+                return twice(twice(b.as_strided(size, stride, offset)))
 
         # Not a no-op: ``replace`` mints a distinct code object, so each geometry
         # gets its own dynamo cache line and recompile budget instead of sharing
@@ -443,6 +467,72 @@ def _materialize_unservable_view(x):
     if isinstance(x, (list, tuple)):
         return type(x)(_materialize_unservable_view(e) for e in x)
     return x
+
+
+def _materialize_cast_input(x, dtype):
+    """Prepare the input of an eager dtype conversion (``spyre::to_dtype_d2d``).
+
+    The conversion bypasses ``_make_offset_safe_dispatch`` (its standalone kernel
+    takes the view's storage offset explicitly), so a view whose layout cannot
+    serve its own shape (a reshape that cuts the stick dim) reached the compiled
+    conversion unprepared and was rejected (#6659). Such a view is now prepared as
+    for every other eager op, in the same order (``prep_read``): one at a storage
+    offset is cloned, and one at offset 0 is rebuilt on the device. Every other
+    input, a servable view at an offset included, is passed through, as before.
+
+    The rebuilt copy's layout is the one its compiled copy chose, which can put the
+    stick on another dim: ``(2, 8, 40).reshape(2, 320)`` keeps it on the 2 rows. A
+    conversion to a narrower stick (fp16 to fp32: 64 to 32 elements per stick)
+    then gives a stick dim of at most one fp32 stick, which the read-back of the
+    staggered DL16_TO_FP32 result rejects ("requires whole stick pairs"), as for a
+    plain ``(4, 32).float()`` (#6685). Only then is the copy restickified to the
+    canonical layout, where the stick is the last dim; when that is no wider, it
+    would not help, and the copy is left alone.
+    TODO(#6685): drop the restickify when such a stick pair can be read back.
+
+    A bool view at offset 0 is rebuilt as float16 on the device, with one
+    conversion (``_rebuild_view_on_device(x, dtype=torch.float16)``): the device
+    holds a bool as float16 0 / 1, so the copy is exact, and the cast then takes
+    the float16 path. Its ``logical_not`` rebuild is wrong for some such views.
+    Inside a compiled graph's fallback the host copy is used instead, as before.
+    """
+    if not (
+        isinstance(x, torch.Tensor)
+        and x.device.type == "spyre"
+        and x._base is not None
+        and x.dim() > 0
+        and not _layout_serves_own_view(x)
+    ):
+        return x
+    out = _materialize_offset_view(x)
+    if out is x and x.dtype == torch.bool and not _in_compiled_fallback():
+        out = _rebuild_view_on_device(x, dtype=torch.float16)
+    else:
+        out = _materialize_unservable_view(out)
+    return _restickify_for_narrower_stick(out, dtype)
+
+
+def _restickify_for_narrower_stick(x, dtype):
+    """``x`` in its canonical layout when converting it to ``dtype`` would leave
+    its stick dim within a single stick of ``dtype``; otherwise ``x``."""
+    from torch_spyre._C import get_elem_in_stick
+
+    stl = x.device_tensor_layout()
+    if stl is None or x._base is not None:
+        return x
+    out_elems = get_elem_in_stick(dtype)
+    if out_elems >= stl.elems_per_stick() or x.shape[-1] <= out_elems:
+        return x  # the stick does not narrow, or the canonical one is no wider
+    canonical = SpyreTensorLayout([int(s) for s in x.shape], x.dtype)
+    if stl == canonical:
+        return x
+    stick_extent = next(
+        (n for n, st in zip(x.shape, x.stride()) if n > 1 and st == stl.stride_map[-1]),
+        None,
+    )
+    if stick_extent is None or stick_extent > out_elems:
+        return x
+    return x.to(x.device, device_layout=canonical)
 
 
 warnings.simplefilter("once", RetileWarning)
