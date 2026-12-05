@@ -348,7 +348,8 @@ class ComputeNode(OpNode):
     RESTRICTIONS: ClassVar[Restriction]
     # What holds for every op kind, so no subclass lists it.
     COMMON_RESTRICTIONS: ClassVar[Restriction] = (
-        Restriction.ALIGNED_OWNERSHIP
+        Restriction.PADDED_REDUCTION_UNSPLIT
+        | Restriction.ALIGNED_OWNERSHIP
         | Restriction.OVERLAPPING_WINDOW_UNSPLIT
         | Restriction.COARSE_TILE_LOCAL_UNSPLIT
     )
@@ -514,7 +515,6 @@ class MatmulNode(ComputeNode):
     RESTRICTIONS = (
         Restriction.WHOLE_STICKS
         | Restriction.MATMUL_STICKS
-        | Restriction.PADDED_REDUCTION_UNSPLIT
         | Restriction.ENCODED_K_UNSPLIT
     )
     x: InPort
@@ -543,11 +543,7 @@ class MatmulNode(ComputeNode):
 
 @dataclass(eq=False, kw_only=True)
 class ReductionNode(ComputeNode):
-    RESTRICTIONS = (
-        Restriction.WHOLE_STICKS
-        | Restriction.PADDED_REDUCTION_UNSPLIT
-        | Restriction.MULTI_AXIS_REDUCTION_UNSPLIT
-    )
+    RESTRICTIONS = Restriction.WHOLE_STICKS | Restriction.MULTI_AXIS_REDUCTION_UNSPLIT
     src: InPort
     others: tuple[InPort, ...] = ()  # the reads after the first: a conv's weights
     # The dims a cross-shard ring reduction splits (sharded_hbm), ``None`` when the

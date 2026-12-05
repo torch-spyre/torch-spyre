@@ -513,14 +513,11 @@ def test_a_card_that_swaps_the_matmul_class_changes_only_matmul_nodes(ir, monkey
             MatmulNode,
             Restriction.WHOLE_STICKS
             | Restriction.MATMUL_STICKS
-            | Restriction.PADDED_REDUCTION_UNSPLIT
             | Restriction.ENCODED_K_UNSPLIT,
         ),
         (
             ReductionNode,
-            Restriction.WHOLE_STICKS
-            | Restriction.PADDED_REDUCTION_UNSPLIT
-            | Restriction.MULTI_AXIS_REDUCTION_UNSPLIT,
+            Restriction.WHOLE_STICKS | Restriction.MULTI_AXIS_REDUCTION_UNSPLIT,
         ),
         (
             GatherNode,
@@ -538,6 +535,7 @@ def test_each_compute_class_carries_the_planned_restrictions(
     assert (
         restrictions(factory.make(OPS[node_class](ir)))
         == expected
+        | Restriction.PADDED_REDUCTION_UNSPLIT
         | Restriction.ALIGNED_OWNERSHIP
         | Restriction.OVERLAPPING_WINDOW_UNSPLIT
         | Restriction.COARSE_TILE_LOCAL_UNSPLIT

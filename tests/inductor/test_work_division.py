@@ -128,6 +128,7 @@ from torch_spyre._inductor.scratchpad.sog import rules as sog_rules
 from torch_spyre._inductor.scratchpad.sog.flags import PortFact, Restriction
 from torch_spyre._inductor.scratchpad.sog.hardware import SPYRE_V1
 from torch_spyre._inductor.scratchpad.sog.nodes import (
+    ComputeNode,
     GatherNode,
     KeepByIndexNode,
     MatmulNode,
@@ -2793,7 +2794,7 @@ class TestPaddedReductionUnsplit(unittest.TestCase):
         result = splits_while_stuck(ctx.node, Restriction.PADDED_REDUCTION_UNSPLIT, ctx)
         self.assertEqual(result.blocked, set())
 
-    def test_a_node_class_without_the_flag_blocks_nothing(self):
+    def test_a_pointwise_node_blocks_a_padded_reduction_var(self):
         r0 = _isym("r0")
         node = _rule_node(PointwiseNode, inputs=())
         ctx = _make_context(
@@ -2805,14 +2806,13 @@ class TestPaddedReductionUnsplit(unittest.TestCase):
             node=node,
         )
         result = splits_while_stuck(node, Restriction.PADDED_REDUCTION_UNSPLIT, ctx)
-        self.assertEqual(result.blocked, set())
+        self.assertEqual(result.blocked, {r0})
 
     def test_the_card_classes_that_carry_the_flag_evaluate_it(self):
-        from torch_spyre._inductor.scratchpad.sog.nodes import MatmulNode
-
-        self.assertTrue(
-            Restriction.PADDED_REDUCTION_UNSPLIT in MatmulNode.RESTRICTIONS
-            and Restriction.PADDED_REDUCTION_UNSPLIT in ReductionNode.RESTRICTIONS
+        # Every op kind carries it: a gather's or scatter's iteration var absent from
+        # the output counts as a reduction var.
+        self.assertIn(
+            Restriction.PADDED_REDUCTION_UNSPLIT, ComputeNode.COMMON_RESTRICTIONS
         )
         self.assertEqual(
             sog_rules.node_rules(_rule_node()),
