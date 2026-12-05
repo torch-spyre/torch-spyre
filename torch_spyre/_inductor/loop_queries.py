@@ -40,6 +40,14 @@ pass, and ask it everything; after any edit (a list edit or an ``inner_fn``
 rewrite) build a new one. Building one per query inside a loop over candidates
 turns a linear walk into a quadratic one.
 
+``check_current(graph, where=...)`` fails loudly when a program is used after its
+graph's op list changed: it compares the leaf ops the program was built from with
+the graph's now. It runs only while the loop checks are on
+(``loop_checker.checking_enabled``) and is a no-op, with no walk, otherwise.
+
+Buffer queries: ``accessed_buffers()`` lists the buffers some op names, then
+``uses``, ``runtime_reads`` and ``live_interval`` answer per buffer.
+
 Built from the graph, a program knows the graph's inputs. Built from
 ``graph.operations`` or a list, it answers the loop queries, but a buffer query
 raises ``ValueError`` unless ``input_names`` was given: an input written inside a
@@ -64,7 +72,7 @@ from .loop_facts import (
     runs_once_outside_loops,
     strict_loop_vars,
 )
-from .loop_node import LoopNode, OpsView
+from .loop_node import LoopNode, OpsView, all_ops
 from .pass_utils import op_read_writes, trip_count_estimate
 
 
@@ -144,16 +152,21 @@ class _Leaf:
 class _BufferIndex:
     """Per-buffer accesses, built once from the program on the first buffer query."""
 
-    __slots__ = ("uses", "readers", "intervals")
+    __slots__ = ("uses", "accessed", "readers", "intervals")
 
     def __init__(self) -> None:
         self.uses: dict[str, list[int]] = {}  # buffer -> sorted distinct slots
+        self.accessed: list[str] = []  # buffers some op names, first access first
         self.readers: dict[str, list[Operation]] = {}  # each reading op once
         self.intervals: dict[str, tuple[int, int] | None] = {}
 
 
 class LoopProgram:
-    """The loop structure of a graph's operations, answered per op."""
+    """The loop structure of a graph's operations, answered per op.
+
+    A program describes one state of the graph; ``check_current`` raises
+    ``RuntimeError`` when it is used after the graph's ops changed (only while the
+    loop checks are on)."""
 
     def __init__(self, source, *, input_names: Iterable[str] | None = None) -> None:
         """``source`` is a graph, ``graph.operations`` or a list of ops/nodes.
@@ -185,6 +198,31 @@ class LoopProgram:
         self._pending: dict[tuple[int, ...], Loop] = {}
         self._span: dict[int, list[int]] = {}  # id(loop) -> [first, last]
         self._walk(list(source), ())
+        self._built_from: tuple[int, ...] = tuple(id(leaf.op) for leaf in self._leaves)
+
+    def check_current(self, source, *, where: str) -> None:
+        """Raise ``RuntimeError`` if ``source``'s leaf ops are no longer the ops (in
+        order) this program was built from. ``source`` is what ``__init__`` takes.
+        ``where`` names the caller. A no-op unless the loop checks are on.
+
+        An op that a rewrite reconstructs is a new op, so it is caught; a change
+        made in place to the same op object is not."""
+        # Imported here, not at the top, so a patch of
+        # ``loop_checker.checking_enabled`` takes effect (no import cycle exists).
+        from .loop_checker import checking_enabled
+
+        if not checking_enabled():
+            return
+        if hasattr(source, "operations"):
+            source = source.operations
+        if isinstance(source, OpsView):
+            source = source.real
+        if tuple(id(op) for op in all_ops(source)) != self._built_from:
+            raise RuntimeError(
+                f"{where}: this LoopProgram is stale: the graph was edited after "
+                "the program was built (ops inserted, removed or reordered); "
+                "build a new LoopProgram after an edit"
+            )
 
     def _record(self, loop: Loop, slot: int) -> None:
         s = self._span.get(id(loop))
@@ -307,8 +345,12 @@ class LoopProgram:
         return loop
 
     # Buffer queries. The index is built lazily on the first one. The index
-    # belongs to this program; after an edit, build a new program (a stale one is not
-    # detected).
+    # belongs to this program; after an edit, build a new program. While the loop
+    # checks are on, ``check_current`` detects a change to the op list (an op's
+    # identity or order). A rewrite that reconstructs an op (as
+    # ``redirect_computed_buffer_reads`` does) gives a new op and is caught; a
+    # change made in place to the same op object (its ``inner_fn`` or accesses)
+    # is not.
 
     def input_names(self) -> tuple[str, ...]:
         return self._known_inputs()
@@ -335,7 +377,9 @@ class LoopProgram:
             rw = op_read_writes(op)
             written = {d.name for d in rw.writes}
             read = {d.name for d in rw.reads}
-            for name in written | read:
+            # Reads then writes, in the op's own order (an OrderedSet), so the
+            # buffers' first-access order does not depend on PYTHONHASHSEED.
+            for name in dict.fromkeys(d.name for d in (*rw.reads, *rw.writes)):
                 slots.setdefault(name, set()).add(slot)
                 # The earliest leaf makes the buffer (the first one on a tie); one
                 # op that reads and writes it counts as a write.
@@ -373,6 +417,7 @@ class LoopProgram:
                         advancing.setdefault(name, []).append(leaf.loops[k])
             for name in read:
                 index.readers.setdefault(name, []).append(op)
+        index.accessed = list(slots)
         for name in inputs:
             slots.setdefault(name, set())
         index.uses = {name: sorted(ts) for name, ts in slots.items()}
@@ -427,6 +472,13 @@ class LoopProgram:
                 index.intervals[name] = (lo, max(s[1] for s in spans))
         self._index = index
         return index
+
+    def accessed_buffers(self) -> list[str]:
+        """Names of the buffers some op reads or writes, in order of first access.
+
+        A graph input no op names is not listed (``uses`` answers ``[]`` for it);
+        ``input_names`` lists the inputs."""
+        return list(self._buffers().accessed)
 
     def uses(self, buffer: str) -> list[int]:
         """Sorted distinct slots of the ops that read or write ``buffer``."""
