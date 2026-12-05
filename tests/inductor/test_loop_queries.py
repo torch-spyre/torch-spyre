@@ -759,18 +759,61 @@ def test_check_current_raises_after_the_graph_changed(edit, monkeypatch):
         p.check_current(graph, where="my_site")
 
 
-def test_check_current_does_not_walk_when_checks_are_off(monkeypatch):
-    from torch_spyre._inductor import loop_queries
+def test_check_current_raises_after_ops_are_rewrapped(monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    a, b, c = _Op("a"), _Op("b"), _Op("c")
+    tree = [a, b, c]
+    graph = SimpleNamespace(operations=tree)
+    p = LoopProgram(graph)
+    tree[1] = _node("n0", [b])  # the same leaf order, a new loop around b
+    with pytest.raises(RuntimeError, match=r"my_site.*stale"):
+        p.check_current(graph, where="my_site")
 
+
+def test_check_current_raises_after_an_op_moves_out_of_a_body(monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    a, b, c = _Op("a"), _Op("b"), _Op("c")
+    node = _node("n0", [a, b])
+    tree = [node, c]
+    p = LoopProgram(tree)
+    node.body.remove(b)
+    tree.insert(1, b)  # [n0[a], b, c]: the same leaf order
+    with pytest.raises(RuntimeError, match=r"my_site.*stale"):
+        p.check_current(tree, where="my_site")
+
+
+def test_check_current_raises_stale_when_the_walk_itself_fails(monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    node = _node("n0", [_Op("a")])
+    tree = [node]
+    p = LoopProgram(tree)
+    node.body.append(_Extern("ext"))  # a Spyre extern in a body: the walk raises
+    with pytest.raises(RuntimeError, match=r"my_site.*stale") as info:
+        p.check_current(tree, where="my_site")
+    assert "extern kernel ext" in str(info.value.__cause__)
+
+
+def test_check_current_passes_for_pending_loops(monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    a = _Op("a", gid=(0, 1), counts=[2, 3])
+    b = _Op("b", gid=(0,), counts=[2])
+    tree = [a, b, _Op("c")]
+    p = LoopProgram(tree)
+    assert p.loops_of(a)[0].node is None  # pending, identified by path
+    p.check_current(tree, where="site")
+
+
+def test_check_current_does_not_walk_when_checks_are_off(monkeypatch):
     tree = [_Op("a")]
     p = LoopProgram(tree)
     tree.append(_Op("b"))
 
-    def boom(_):
+    def boom(*_):
         raise AssertionError("walked")
 
     monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "0")
-    monkeypatch.setattr(loop_queries, "all_ops", boom)
+    # The on path walks a fresh program; patch that walk so a walk here fails.
+    monkeypatch.setattr(LoopProgram, "_walk", boom)
     p.check_current(tree, where="site")
 
 

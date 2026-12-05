@@ -41,9 +41,10 @@ rewrite) build a new one. Building one per query inside a loop over candidates
 turns a linear walk into a quadratic one.
 
 ``check_current(graph, where=...)`` fails loudly when a program is used after its
-graph's op list changed: it compares the leaf ops the program was built from with
-the graph's now. It runs only while the loop checks are on
-(``loop_checker.checking_enabled``) and is a no-op, with no walk, otherwise.
+graph's op list or loop structure changed: it compares the leaf ops and their loops
+the program was built from with a fresh program's walk of the graph now. It runs
+only while the loop checks are on (``loop_checker.checking_enabled``) and is a
+no-op, with no walk, otherwise.
 
 Buffer queries: ``accessed_buffers()`` lists the buffers some op names, then
 ``uses``, ``runtime_reads`` and ``live_interval`` answer per buffer.
@@ -72,7 +73,7 @@ from .loop_facts import (
     runs_once_outside_loops,
     strict_loop_vars,
 )
-from .loop_node import LoopNode, OpsView, all_ops
+from .loop_node import LoopNode, OpsView
 from .pass_utils import op_read_writes, trip_count_estimate
 
 
@@ -198,31 +199,48 @@ class LoopProgram:
         self._pending: dict[tuple[int, ...], Loop] = {}
         self._span: dict[int, list[int]] = {}  # id(loop) -> [first, last]
         self._walk(list(source), ())
-        self._built_from: tuple[int, ...] = tuple(id(leaf.op) for leaf in self._leaves)
+        self._built_from = self._fingerprint()
+
+    def _fingerprint(self) -> tuple:
+        """Per leaf, the op's identity and its loops' (a node's identity, or a
+        pending loop's group path)."""
+        return tuple(
+            (
+                id(leaf.op),
+                tuple(
+                    id(lp.node) if lp.node is not None else lp.path for lp in leaf.loops
+                ),
+            )
+            for leaf in self._leaves
+        )
 
     def check_current(self, source, *, where: str) -> None:
-        """Raise ``RuntimeError`` if ``source``'s leaf ops are no longer the ops (in
-        order) this program was built from. ``source`` is what ``__init__`` takes.
-        ``where`` names the caller. A no-op unless the loop checks are on.
+        """Raise ``RuntimeError`` if ``source`` no longer has the leaf ops (in order)
+        and loop structure this program was built from. ``source`` is what
+        ``__init__`` takes. ``where`` names the caller. A no-op, with no walk,
+        unless the loop checks are on.
 
-        An op that a rewrite reconstructs is a new op, so it is caught; a change
-        made in place to the same op object is not."""
+        A fresh ``LoopProgram`` walks the source, so both sides come from the same
+        walk. An op inserted, removed, reordered or reconstructed is caught, and so
+        is a change of loop structure (an op wrapped in a new node, or moved into or
+        out of a body); a change made in place to the same op object is not."""
         # Imported here, not at the top, so a patch of
         # ``loop_checker.checking_enabled`` takes effect (no import cycle exists).
         from .loop_checker import checking_enabled
 
         if not checking_enabled():
             return
-        if hasattr(source, "operations"):
-            source = source.operations
-        if isinstance(source, OpsView):
-            source = source.real
-        if tuple(id(op) for op in all_ops(source)) != self._built_from:
-            raise RuntimeError(
-                f"{where}: this LoopProgram is stale: the graph was edited after "
-                "the program was built (ops inserted, removed or reordered); "
-                "build a new LoopProgram after an edit"
-            )
+        stale = (
+            f"{where}: this LoopProgram is stale: the graph was edited after the "
+            "program was built (ops inserted, removed, reordered or re-nested); "
+            "build a new LoopProgram after an edit"
+        )
+        try:
+            now = LoopProgram(source)._built_from
+        except Exception as e:
+            raise RuntimeError(stale) from e
+        if now != self._built_from:
+            raise RuntimeError(stale)
 
     def _record(self, loop: Loop, slot: int) -> None:
         s = self._span.get(id(loop))
@@ -347,10 +365,10 @@ class LoopProgram:
     # Buffer queries. The index is built lazily on the first one. The index
     # belongs to this program; after an edit, build a new program. While the loop
     # checks are on, ``check_current`` detects a change to the op list (an op's
-    # identity or order). A rewrite that reconstructs an op (as
-    # ``redirect_computed_buffer_reads`` does) gives a new op and is caught; a
-    # change made in place to the same op object (its ``inner_fn`` or accesses)
-    # is not.
+    # identity or order) or to the loop structure (the loops each op runs in). A
+    # rewrite that reconstructs an op (as ``redirect_computed_buffer_reads`` does)
+    # gives a new op and is caught; a change made in place to the same op object
+    # (its ``inner_fn`` or accesses) is not.
 
     def input_names(self) -> tuple[str, ...]:
         return self._known_inputs()
