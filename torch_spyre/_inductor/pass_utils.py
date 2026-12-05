@@ -3865,6 +3865,23 @@ def compute_restickify_needed(
                 return True, expanded_stl
             sparse_target = expanded_stl
 
+    if (
+        bool(target_stick.free_symbols)
+        and target_stick.free_symbols.isdisjoint(in_dep.index.free_symbols)
+        and sparse_target is None
+        and in_stick_offset_free
+        and not is_sparse_stl(in_stl)
+        # Matmul edges target the input's own dep, so they are excluded.
+        and not _is_matmul_op(op)
+    ):
+        # Size-1 stick: the output stick is a variable that no device dim of the input
+        # carries (the input is broadcast along it). Target a size-1 stick instead
+        # (target_stick = 0), which compute_restickify_target_layout delegates to
+        # compute_size1_restickify_layout. Because target_stick's variable does not
+        # appear in in_dep.index, the resulting size-1 layout is guaranteed to be
+        # stick-compatible with the output.
+        target_stick = sympy.S.Zero
+
     # Local import avoids circular dependency (propagate_layouts imports pass_utils).
     from .propagate_layouts import PropArg  # noqa: PLC0415
 

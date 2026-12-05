@@ -204,10 +204,13 @@ def _cases(
 
 
 # Failures shared by every scenario that runs the full grouped MoE path.
+# The routing flatten (repeat_interleave of an expanded [T, 1] tensor) stops at the
+# scheduler rank mismatch of the expanded clone (stride 0).
 GROUPED_MOE_EAGER = _xfail(
     InductorError,
-    "#3193: routing flatten raises no mechanism to resolve stick incompatibility",
-    "no mechanism to resolve stick incompatibility",
+    "#5219: routing flatten of an expanded tensor raises expected sum of sizes "
+    "to equal sum of index_vars",
+    "expected sum of sizes to equal sum of index_vars",
 )
 GROUPED_MOE_COMPILED = _xfail(
     InductorError,
@@ -282,17 +285,12 @@ FLOAT_IDS_AS_INDEX_EAGER = _xfail(
     "#5847: float32 topk ids cannot index per_expert_scale",
     "tensors used as indices must be long, int, byte or bool",
 )
-# With #5831 fixed, the compiled grouped_mm sort gets past split_multi_ops and
-# stops at the restickify of its gather (T=12) or at the routing flatten (T=1).
+# The compiled grouped_mm sort stops at the restickify of its gather (T=12) or, at
+# T=1, at the stable sort, as it does eager.
 SORT_RESTICKIFY = _xfail(
     InductorError,
     "#4327: restickify op_spec has 3 args",
     "restickify op_spec has 3 args",
-)
-SORT_STICK_INCOMPATIBILITY = _xfail(
-    InductorError,
-    "#3193: compiled grouped_mm sort raises no mechanism to resolve stick incompatibility",
-    "no mechanism to resolve stick incompatibility",
 )
 # At T=1 the tied topk runs, but selects experts outside the tied pool.
 TIED_TOPK_COMPILED = _xfail(
@@ -311,12 +309,10 @@ REPEAT_INTERLEAVE = _xfail(
     r"aten::repeat_interleave\.Tensor",
 )
 # The grouped_mm MoE stops at its sort eager (no stable-sort kernel); compiled it
-# stops at a restickify (T=12) or at the routing flatten (T=1). _modes takes no
+# stops at a restickify (T=12) or, at T=1, at the stable sort. _modes takes no
 # decode marks, so the _cases scenarios use GROUPED_MM_SORT_CASES.
 GROUPED_MM_SORT = dict(eager=STABLE_SORT, compiled=SORT_RESTICKIFY)
-GROUPED_MM_SORT_CASES = dict(
-    GROUPED_MM_SORT, decode_compiled=SORT_STICK_INCOMPATIBILITY
-)
+GROUPED_MM_SORT_CASES = dict(GROUPED_MM_SORT, decode_compiled=STABLE_SORT)
 
 
 def _seed() -> None:
@@ -1109,7 +1105,6 @@ def test_G4_GM_003_grouped_mm_expert_ffn(execution_mode, T):
             "#692: aten::_index_put_impl_ has no Spyre kernel",
             "aten::_index_put_impl_",
         ),
-        decode_eager=TOPK_STAGGERED_INPUT,
         compiled=INDIRECT_RESTICKIFY_ARGS,
         decode_compiled=SCATTER_IA_RETILE,
     ),
