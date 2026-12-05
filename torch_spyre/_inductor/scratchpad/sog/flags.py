@@ -37,6 +37,8 @@ class Restriction(Flag):
     # whole while config.disable_conv2d_spatial_split is set
     MULTI_AXIS_REDUCTION_UNSPLIT = auto()  # a plain reduction over several axes splits
     # none of them
+    RESTICKIFY_PADDING_UNSPLIT = auto()  # the stick dim of an unaligned restickify
+    # stays on one core
     TOPK_SPLITS = auto()  # the reduction axes stay unsplit; the K axis splits only
     # in the factors that leave a core few enough results
 

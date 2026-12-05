@@ -502,7 +502,12 @@ def test_a_card_that_swaps_the_matmul_class_changes_only_matmul_nodes(ir, monkey
 @pytest.mark.parametrize(
     "node_class, expected",
     [
-        (PointwiseNode, Restriction.WHOLE_STICKS | Restriction.POINTWISE_STICKS),
+        (
+            PointwiseNode,
+            Restriction.WHOLE_STICKS
+            | Restriction.POINTWISE_STICKS
+            | Restriction.RESTICKIFY_PADDING_UNSPLIT,
+        ),
         (
             MatmulNode,
             Restriction.WHOLE_STICKS
@@ -516,7 +521,12 @@ def test_a_card_that_swaps_the_matmul_class_changes_only_matmul_nodes(ir, monkey
             | Restriction.PADDED_REDUCTION_UNSPLIT
             | Restriction.MULTI_AXIS_REDUCTION_UNSPLIT,
         ),
-        (GatherNode, Restriction.WHOLE_STICKS | Restriction.INDIRECT_ACCESS),
+        (
+            GatherNode,
+            Restriction.WHOLE_STICKS
+            | Restriction.INDIRECT_ACCESS
+            | Restriction.RESTICKIFY_PADDING_UNSPLIT,
+        ),
         (ScatterNode, Restriction.WHOLE_STICKS | Restriction.INDIRECT_ACCESS),
     ],
     ids=lambda value: getattr(value, "__name__", None),

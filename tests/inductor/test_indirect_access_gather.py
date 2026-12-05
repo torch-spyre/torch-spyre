@@ -79,7 +79,11 @@ from torch_spyre._C import (  # noqa: E402
 )
 from torch_spyre._inductor.constants import IDENTITY_OP, RESTICKIFY_OP  # noqa: E402
 from torch_spyre._inductor.op_spec import find_unimplemented  # noqa: E402
-from torch_spyre._inductor.work_division_constraints import ConstraintResult  # noqa: E402
+from torch_spyre._inductor.scratchpad.sog.flags import Restriction  # noqa: E402
+from torch_spyre._inductor.scratchpad.sog.rules import (  # noqa: E402
+    SPLIT_RULES,
+    ConstraintResult,
+)
 from utils_inductor import expects_raise, mock_backend_compiler
 
 
@@ -1269,10 +1273,12 @@ class _GatherMulticoreScenarios:
             i = (torch.arange(40) % 128).int().to("spyre")
             return x, i
 
-        no_restickify_rule = patch(
-            "torch_spyre._inductor.work_division_constraints."
-            "restickify_padding_blocked_vars",
-            return_value=ConstraintResult(),
+        no_restickify_rule = patch.dict(
+            SPLIT_RULES,
+            {
+                Restriction.RESTICKIFY_PADDING_UNSPLIT: lambda node,
+                frame: ConstraintResult()
+            },
         )
         with no_restickify_rule:
             _, source_codes = run_and_get_code(

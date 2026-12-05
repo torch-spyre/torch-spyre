@@ -462,8 +462,8 @@ def _consumer_reads_the_edge_view(
     return found
 
 
-def _breaches(node: ComputeNode, result: ConstraintResult) -> list[str]:
-    """How the node's work split goes against one rule's split domains."""
+def _breaches(node: ComputeNode | Restickify, result: ConstraintResult) -> list[str]:
+    """How the holder's work split goes against one rule's split domains."""
     assert node.work_split is not None
     by_symbol = {axis.symbol: axis for axis in node.axes}
     found = [
@@ -489,7 +489,7 @@ def _restrictions_hold(
     split. A rule that cannot divide the op is reported, not skipped."""
     found = []
     for holder, subject in _split_holders(graph):
-        if not isinstance(holder, ComputeNode) or holder.work_split is None:
+        if holder.work_split is None:
             continue
         frame = frame_from_node(holder)
         if frame is None:

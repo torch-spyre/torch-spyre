@@ -184,7 +184,6 @@ from torch_spyre._inductor.work_division_constraints import (
     direct_read_source_stick_split_domains,
     overlapping_coordinate_extents,
     overlapping_window_split_domains,
-    restickify_padding_blocked_vars,
 )
 from torch_spyre._inductor.wsr.enumerate_tilings import (
     TilingSpace,
@@ -3013,17 +3012,32 @@ class TestFinalMappingConstraints(unittest.TestCase):
             sympy.floor(new_stick / 64),
             sympy.Mod(new_stick, 64),
         ]
-        result = restickify_padding_blocked_vars(
+        node = _rule_node(PointwiseNode, inputs=())
+        result = splits_while_stuck(
+            node,
+            Restriction.RESTICKIFY_PADDING_UNSPLIT,
             _make_context(
                 op,
                 output_td,
                 input_tds=[input_td],
                 it_space={old_stick: 96, new_stick: 128},
                 stick_vars={old_stick: 64, new_stick: 64},
-            )
+                node=node,
+            ),
         )
 
         self.assertEqual(result.blocked, {old_stick})
+
+    def test_a_pinned_restickify_step_carries_the_same_rule(self):
+        from torch_spyre._inductor.scratchpad.sog.steps import Restickify
+
+        self.assertIn(
+            Restriction.RESTICKIFY_PADDING_UNSPLIT, sog_nodes.restrictions(Restickify())
+        )
+        for node_class in (PointwiseNode, GatherNode):
+            self.assertIn(
+                Restriction.RESTICKIFY_PADDING_UNSPLIT, node_class.RESTRICTIONS
+            )
 
 
 class TestDepthwiseConvWindowBlocked(unittest.TestCase):

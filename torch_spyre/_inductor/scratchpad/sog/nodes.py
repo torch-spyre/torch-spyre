@@ -65,6 +65,7 @@ from torch_spyre._inductor.pass_utils import (
 from torch_spyre._inductor.scratchpad.sog.flags import PortFact, Restriction
 from torch_spyre._inductor.scratchpad.sog.graph import Axis, InPort, OutPort, WorkSplit
 from torch_spyre._inductor.scratchpad.sog.solve_facts import DivisionMenu
+from torch_spyre._inductor.scratchpad.sog.steps import Restickify
 from torch_spyre._inductor.scratchpad.sog.tiling import TileSpec
 
 if TYPE_CHECKING:
@@ -394,7 +395,11 @@ def _single(deps: list[MemoryDep], what: str, op: ComputedBuffer) -> MemoryDep:
 
 @dataclass(eq=False, kw_only=True)
 class PointwiseNode(ComputeNode):
-    RESTRICTIONS = Restriction.WHOLE_STICKS | Restriction.POINTWISE_STICKS
+    RESTRICTIONS = (
+        Restriction.WHOLE_STICKS
+        | Restriction.POINTWISE_STICKS
+        | Restriction.RESTICKIFY_PADDING_UNSPLIT
+    )
     inputs: tuple[InPort, ...]
 
     @classmethod
@@ -617,7 +622,11 @@ class KeepByIndexNode(ReductionNode):
 
 @dataclass(eq=False, kw_only=True)
 class GatherNode(ComputeNode):
-    RESTRICTIONS = Restriction.WHOLE_STICKS | Restriction.INDIRECT_ACCESS
+    RESTRICTIONS = (
+        Restriction.WHOLE_STICKS
+        | Restriction.INDIRECT_ACCESS
+        | Restriction.RESTICKIFY_PADDING_UNSPLIT
+    )
     table: InPort
     index: InPort
     # The iteration vars the table's data dims and a partial index stick's entry dim
@@ -684,5 +693,5 @@ class ScatterNode(ComputeNode):
 # node should instead hold a card-side OpCard, chosen by the op factory, carrying
 # the restrictions and the behaviour that varies by card. See "Subclass per card, or
 # a bridge" in the spyre-roadmap plan plans/lx-allocator.md.
-def restrictions(node: ComputeNode) -> Restriction:
+def restrictions(node: ComputeNode | Restickify) -> Restriction:
     return type(node).RESTRICTIONS

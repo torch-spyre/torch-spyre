@@ -19,10 +19,12 @@ from typing import TYPE_CHECKING, ClassVar
 
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.ir import FixedTiledLayout
+from torch_spyre._inductor.scratchpad.sog.flags import Restriction
 
 if TYPE_CHECKING:
     from torch_spyre._inductor.scratchpad.sog.graph import Axis, WorkSplit
     from torch_spyre._inductor.scratchpad.sog.solve_facts import DivisionMenu
+    from torch_spyre._inductor.work_division import TensorDep
 
 
 class Memory(Enum):
@@ -91,11 +93,15 @@ class Restickify(Step):
     CHOSEN = False
     LOCATIONS = frozenset({Memory.LX, Memory.HBM})
     CHANGES = frozenset({"layout"})
+    RESTRICTIONS = Restriction.RESTICKIFY_PADDING_UNSPLIT
     # The op's iteration axes and its committed division; ``work_split`` is None when
     # the solve decides it. ``split_domain`` is the factors each axis may take.
     axes: tuple["Axis", ...] = ()
     work_split: "WorkSplit | None" = None
     split_domain: "dict[Axis, tuple[int, ...]] | None" = None
+    # The tensor deps the work-division rules judge the op by, as on a node.
+    input_deps: "tuple[TensorDep, ...] | None" = None
+    output_dep: "TensorDep | None" = None
     # How the op slices what it reads: a core-sliced resident source is safe to
     # read when this is the source's own partition.
     read_view: PerCoreView | None = None
