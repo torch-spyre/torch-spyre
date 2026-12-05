@@ -165,8 +165,8 @@ def counted_loop_lifetime_overrides(
     A value born outside a loop and read inside it must stay alive through that
     loop, including the backedge from its last textual read to its first read in
     the next iteration. Model it as live for the loop's full textual interval.
-    This records that storage fact without adding fake reads to
-    :func:`calculate_liveness`, while unrelated loop-local temporaries retain
+    This records that storage fact without adding fake reads to the flat uses
+    (:func:`liveness`), while unrelated loop-local temporaries retain
     their ordinary per-iteration lifetimes.
     """
 

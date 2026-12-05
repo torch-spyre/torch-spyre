@@ -8446,6 +8446,48 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         ):
             allocator._determine_in_place_division_invariant(graph, program=program)
 
+    def test_generate_buffers_rejects_a_stale_program(self):
+        """The placement path's site checks its program before reading uses."""
+        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+            FirstFitLayoutSolver,
+        )
+
+        ops = [_LoopOp("a"), _LoopOp("b")]
+        graph = SimpleNamespace(operations=ops, graph_input_names=[])
+        program = LoopProgram(graph.operations, input_names=())
+        ops.insert(1, _LoopOp("x"))
+        allocator = ScratchpadAllocator(FirstFitLayoutSolver, size=4096)
+        with (
+            patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
+            self.assertRaisesRegex(RuntimeError, "_generate_buffers.*stale"),
+        ):
+            allocator._generate_buffers(graph, program=program)
+
+    def test_build_cd_bound_buffers_rejects_a_stale_program(self):
+        """The co-opt path's per-plan site checks its program before reading
+        uses."""
+        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+            CpSatLayoutSolver,
+        )
+
+        ops = [_LoopOp("a"), _LoopOp("b")]
+        graph = SimpleNamespace(operations=ops, graph_input_names=[])
+        program = LoopProgram(graph.operations, input_names=())
+        ops[0], ops[1] = ops[1], ops[0]
+        allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=4096)
+        with (
+            patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
+            self.assertRaisesRegex(RuntimeError, "_build_cd_bound_buffers.*stale"),
+        ):
+            allocator._build_cd_bound_buffers(
+                graph,
+                None,
+                SimpleNamespace(divisions={}),
+                program=program,
+            )
+
     def test_missing_drain_anchor_raises_instead_of_falling_back(self):
         """After LX is committed there is no late decline."""
         from torch_spyre._inductor.scratchpad.allocator import (

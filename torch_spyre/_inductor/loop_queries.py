@@ -203,7 +203,10 @@ class LoopProgram:
     def check_current(self, source, *, where: str) -> None:
         """Raise ``RuntimeError`` if ``source``'s leaf ops are no longer the ops (in
         order) this program was built from. ``source`` is what ``__init__`` takes.
-        ``where`` names the caller. A no-op unless the loop checks are on."""
+        ``where`` names the caller. A no-op unless the loop checks are on.
+
+        An op that a rewrite reconstructs is a new op, so it is caught; a change
+        made in place to the same op object is not."""
         # Imported here, not at the top, so a patch of
         # ``loop_checker.checking_enabled`` takes effect (no import cycle exists).
         from .loop_checker import checking_enabled
@@ -344,8 +347,10 @@ class LoopProgram:
     # Buffer queries. The index is built lazily on the first one. The index
     # belongs to this program; after an edit, build a new program. While the loop
     # checks are on, ``check_current`` detects a change to the op list (an op's
-    # identity or order); it does not detect an ``inner_fn`` rewrite or an access
-    # change on the same op.
+    # identity or order). A rewrite that reconstructs an op (as
+    # ``redirect_computed_buffer_reads`` does) gives a new op and is caught; a
+    # change made in place to the same op object (its ``inner_fn`` or accesses)
+    # is not.
 
     def input_names(self) -> tuple[str, ...]:
         return self._known_inputs()
