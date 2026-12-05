@@ -120,11 +120,13 @@ from torch_spyre._inductor.scratchpad.sog.graph import (
     SpyreOptimizationGraph,
     WorkSplit,
 )
+from torch_spyre._inductor.scratchpad.sog import nodes as sog_nodes
 from torch_spyre._inductor.scratchpad.sog import rules as sog_rules
 from torch_spyre._inductor.scratchpad.sog.flags import PortFact, Restriction
 from torch_spyre._inductor.scratchpad.sog.hardware import SPYRE_V1
 from torch_spyre._inductor.scratchpad.sog.nodes import (
     GatherNode,
+    KeepByIndexNode,
     MatmulNode,
     OpaqueNode,
     PointwiseNode,
@@ -179,7 +181,6 @@ from torch_spyre._inductor.work_division_constraints import (
     collect_work_division_constraints,
     conv_spatial_blocked_vars,
     direct_read_source_stick_split_domains,
-    keep_by_index_k_split_constraint,
     keep_by_index_pinned_search_space_vars,
     overlapping_coordinate_extents,
     overlapping_window_split_domains,
@@ -849,7 +850,7 @@ def _matmul_node(input_tds, output_td, node_class=MatmulNode):
     return node
 
 
-def _node_over(input_tds, output_td):
+def _node_over(input_tds, output_td, node_class=ReductionNode):
     """A reduction node whose ports read ``input_tds`` and carry the facts their
     layouts give."""
 
@@ -863,11 +864,11 @@ def _node_over(input_tds, output_td):
         )
 
     src, *others = input_tds or [output_td]
-    return ReductionNode(
+    return node_class(
         name="rule_node",
         layout=output_td.layout,
         axes=(),
-        out=OutPort(facts=layout_facts(output_td.layout)),
+        out=OutPort(facts=layout_facts(output_td.layout), index=output_td.dep.index),
         src=port("src", 0, src),
         others=tuple(port(f"other{i}", i, td) for i, td in enumerate(others, 1)),
     )
@@ -2338,27 +2339,32 @@ class TestKeepByIndexConstraints(unittest.TestCase):
             (8, 64), name="keep_by_index", reduction_type="keepbyindex"
         )
         output_td = _tensor_dep("keep_by_index", (8, 64), (batch, search))
+        input_tds = [
+            _tensor_dep("values", (8, 64), (batch, search)),
+            _tensor_dep("indices", (8, 8), (batch, k)),
+        ]
+        node = _node_over(input_tds, output_td, KeepByIndexNode)
         ctx = _make_context(
             op,
             output_td,
-            input_tds=[
-                _tensor_dep("values", (8, 64), (batch, search)),
-                _tensor_dep("indices", (8, 8), (batch, k)),
-            ],
+            input_tds=input_tds,
             it_space={batch: 8, search: 64, k: 8},
             reduction_vars=(k,),
+            node=node,
         )
-        rw = MagicMock(writes=[output_td.dep])
 
-        with patch(
-            "torch_spyre._inductor.work_division_constraints.op_read_writes",
-            return_value=rw,
-        ):
-            k_result = keep_by_index_k_split_constraint(ctx)
-            search_result = keep_by_index_pinned_search_space_vars(ctx)
+        k_result = splits_while_stuck(node, Restriction.KEEP_BY_INDEX_K_SPLIT, ctx)
+        search_result = keep_by_index_pinned_search_space_vars(ctx)
 
         self.assertEqual(k_result.allowed_splits, {k: frozenset({2})})
         self.assertEqual(search_result.allowed_splits, {search: frozenset({1})})
+
+    def test_a_reduction_that_is_not_a_keep_by_index_has_no_k_rule(self):
+        output_td = _tensor_dep("plain", (8,), (_isym("batch"),))
+        node = _node_over([], output_td)
+        self.assertNotIn(
+            Restriction.KEEP_BY_INDEX_K_SPLIT, sog_nodes.restrictions(node)
+        )
 
     def test_only_one_search_axis_is_pinned_when_indices_broadcast_batch(self):
         batch, search, k = (_isym(name) for name in ("batch", "search", "k"))
@@ -2376,13 +2382,8 @@ class TestKeepByIndexConstraints(unittest.TestCase):
             it_space={batch: 8, search: 64, k: 8},
             reduction_vars=(k,),
         )
-        rw = MagicMock(writes=[output_td.dep])
 
-        with patch(
-            "torch_spyre._inductor.work_division_constraints.op_read_writes",
-            return_value=rw,
-        ):
-            result = keep_by_index_pinned_search_space_vars(ctx)
+        result = keep_by_index_pinned_search_space_vars(ctx)
 
         self.assertEqual(result.allowed_splits, {batch: frozenset({1})})
 

@@ -28,7 +28,7 @@ import sympy
 from torch._inductor.ir import ComputedBuffer
 
 from torch_spyre._inductor import config
-from torch_spyre._inductor.constants import TOPK_MAX_K_PER_CORE
+from torch_spyre._inductor.constants import _MAX_K_PER_CORE, TOPK_MAX_K_PER_CORE
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.pass_utils import concretize_expr
 from torch_spyre._inductor.scratchpad.sog.flags import PortFact, Restriction
@@ -209,12 +209,63 @@ def _topk_splits(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult:
     return ConstraintResult(allowed_splits=allowed_splits)
 
 
+def _keep_by_index_axes(node: ComputeNode, frame: DivisionFrame) -> set[sympy.Symbol]:
+    """The index-only K axes of a keep_by_index / mask_by_index op.
+
+    The indices input is the one that introduces K, a symbol absent from the
+    values/output index. This is structural rather than name-based: argument names
+    are scheduler-generated and therefore not a stable identifier.
+    """
+    assert node.out.index is not None
+    iteration_vars = set(frame.it_space)
+    output_vars = {
+        sym
+        for sym in node.out.index.free_symbols
+        if isinstance(sym, sympy.Symbol) and sym in iteration_vars
+    }
+    index_vars = set().union(
+        *(
+            {
+                sym
+                for sym in port.index.free_symbols
+                if isinstance(sym, sympy.Symbol) and sym in iteration_vars
+            }
+            for port in node.in_ports()
+            if port.index.free_symbols & (iteration_vars - output_vars)
+        )
+    )
+    if not index_vars:
+        index_vars = set(frame.reduction_vars)
+    return index_vars - output_vars
+
+
+def _keep_by_index_k_split(node: ComputeNode, frame: DivisionFrame) -> ConstraintResult:
+    """Each index-only K axis takes the smallest split that leaves at most
+    ``_MAX_K_PER_CORE`` results per core. Raises ``Unsupported`` when none fits."""
+    allowed_splits = {}
+    for axis in _keep_by_index_axes(node, frame):
+        size = concretize_expr(frame.it_space[axis])
+        legal = [
+            split
+            for split in sympy.divisors(size)
+            if split <= config.sencores and size // split <= _MAX_K_PER_CORE
+        ]
+        if not legal:
+            raise Unsupported(
+                f"keep_by_index(k={size}): no divisor within {config.sencores} "
+                f"cores gives k_per_core <= {_MAX_K_PER_CORE}."
+            )
+        allowed_splits[axis] = frozenset({min(legal)})
+    return ConstraintResult(allowed_splits=allowed_splits)
+
+
 # In evaluation order; an error names the first rule that finds a conflict.
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: _padded_reduction_unsplit,
     Restriction.ENCODED_K_UNSPLIT: _encoded_k_unsplit,
     Restriction.INDIRECT_ACCESS: _indirect_access_unsplit,
     Restriction.TOPK_SPLITS: _topk_splits,
+    Restriction.KEEP_BY_INDEX_K_SPLIT: _keep_by_index_k_split,
 }
 
 
