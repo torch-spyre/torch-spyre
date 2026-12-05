@@ -1,6 +1,7 @@
 # yaml-language-server: $schema=../../../core/schemas/resources.schema.json
-# Image-and-text serving. The ingest records input_len and output_len empty here, as it does for a
-# trace replay, because a multimodal request's length is not the text length the definition states.
+# Image-and-text serving. The ingest records input_len and output_len empty
+# here, as for a trace replay: a multimodal request's length is not the text
+# length the definition states.
 apiVersion: bench/v1alpha1
 kind: Benchmark
 metadata:
@@ -46,6 +47,8 @@ spec:
           est_hours: '{est_hours}'
           system: '{system}'
           environment: '{environment}'
+          workload.load.concurrency: '{concurrency}'
+          workload.load.requests: '{requests}'
           workload.input_len: '{input_len}'
           workload.output_len: '{output_len}'
           identity.name: '{name}'

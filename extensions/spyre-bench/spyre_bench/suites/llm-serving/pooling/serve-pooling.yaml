@@ -1,7 +1,8 @@
 # yaml-language-server: $schema=../../../core/schemas/resources.schema.json
-# Embedding and reranker models over random prompts. `id_input_len` is a slot value rather than the
-# workload's `input_len`: the two genuinely differ for these cases (the workload states the model's
-# window, the ingest records the request length), so the row says both and neither is guessed.
+# Embedding and reranker models over random prompts. `id_input_len` is a slot
+# value, not the workload's `input_len`: the two genuinely differ here (the
+# workload states the model's window, the ingest records the request length),
+# so the row says both and neither is guessed.
 apiVersion: bench/v1alpha1
 kind: Benchmark
 metadata:

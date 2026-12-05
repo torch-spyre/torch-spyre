@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=../../../core/schemas/resources.schema.json
-# One batch end to end. `tensor_parallel` is read from the System the row names, so the card count
-# is written once; input_len and output_len are the workload's own, so the id and the definition
-# cannot disagree.
+# One batch end to end. `tensor_parallel` is read from the System the row names,
+# so the card count is written once; input_len and output_len are the workload's
+# own, so the stored id and the definition cannot disagree.
 apiVersion: bench/v1alpha1
 kind: Benchmark
 metadata:
