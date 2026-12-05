@@ -672,7 +672,6 @@ def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
         mock.patch.object(allocator_module.Builder, "build"),
         mock.patch.multiple(
             allocator,
-            _determine_in_place_division_invariant=MagicMock(),
             _division_map=calls.divide,
             _build_cd_bound_buffers=MagicMock(),
             _build_solver=MagicMock(),

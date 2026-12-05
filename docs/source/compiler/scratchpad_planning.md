@@ -351,7 +351,9 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 | `cooling_schedules.py` | cooling schedules for the annealing search |
 | `torch_spyre/csrc/perm_layout_native.cpp` | `NativePermutationLayoutSolver`, the C++ permutation packer |
 | `graph_editor.py` | `GraphEditor`, the clone/rewrite helper used by input- and output-boundary cloning |
-| `allocator.py` | `ScratchpadAllocator`, `CoOptimizingAllocator`, and the single LX-eligibility predicate (`_residency_reasons`, one reason per buffer) |
+| `allocator.py` | `ScratchpadAllocator` and `CoOptimizingAllocator` |
+| `sog/buffer_reader.py` | the single LX-eligibility predicate (`residency_reason`, one reason per buffer), read once by the optimization graph's builder |
+| `sog/solver_inputs.py` | the solver's buffers, built from the facts the optimization graph holds |
 | `utils.py` | liveness, mem usage, op-name/eligibility helpers |
 
 ### Entry point
@@ -368,10 +370,10 @@ scratchpad_planning(graph, allocator=ScratchpadAllocator())
    becomes a fresh LX-eligible buffer. An input the graph writes in place is
    never cloned: the write lands in HBM, so the clone would go stale for every
    later read.
-2. **Buffer analysis.** `_generate_buffers` produces one
+2. **Buffer analysis.** `placement_buffers` produces one
    `LifetimeBoundBuffer` per buffer, *including* the ones that may not
-   reside. Nothing is filtered out; `ScratchpadAllocator._residency_reasons`
-   (in `allocator.py`) decides eligibility and the verdict rides along as
+   reside. Nothing is filtered out; `residency_reason`
+   (in `sog/buffer_reader.py`) decides eligibility and the verdict rides along as
    `residency_reason` (see
    [Declarative exclusion](#declarative-exclusion) below).
 3. **Layout planning.** The solver partitions off every barred buffer
@@ -418,8 +420,8 @@ checks this boundary.
 
 ### Declarative exclusion
 
-The ordinary pre-solve verdict is computed in `ScratchpadAllocator._residency_reasons`
-in `allocator.py`, and carried
+The ordinary pre-solve verdict is computed in `residency_reason`
+in `sog/buffer_reader.py`, and carried
 to the solver as a single field, `LifetimeBoundBuffer.residency_reason`:
 `None` means the buffer may be pinned, any string is the reason it may not.
 
@@ -432,7 +434,7 @@ the verdict is therefore each solver's responsibility, via
 simulated annealing, CP-SAT) routes its exclusions through it.
 
 **Where a check belongs.** Precomputable from the graph ⇒ it lives in
-`_residency_reasons` as a reason string. Depends on the solver's free variables ⇒
+`residency_reason` as a reason string. Depends on the solver's free variables ⇒
 it stays a constraint in the solver: today that is only CP-SAT's per-edge
 slicing match over the division variables and its in-place merge gate.
 Capacity is the exception that belongs to neither allocator: it is solver
@@ -468,7 +470,7 @@ Reason labels group related diagnostics. A returned reason can include more
 detail, such as the restickify proof failure or the mismatched core division.
 The adapter tests check the returned strings; the table does not replace them.
 
-Graph inputs use `_input_residency_reason`. They also require boundary cloning,
+Graph inputs use `input_residency_reason`. They also require boundary cloning,
 rewritable uses, complete reads and useful LX reuse, and must not be written in
 place.
 

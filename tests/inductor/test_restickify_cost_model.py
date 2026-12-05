@@ -708,6 +708,7 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
     assert len(ordinary) > 1
     # No hand-built menu: go through the same candidate, clone and relayout
     # construction as the real joint solve.
+    allocator._build_optimization_graph(graph, [])
     program = LoopProgram(graph.operations, input_names=())
     buffers = allocator._prepare_buffers(graph, program=program)
     actual = next(buf for buf in buffers if buf.name == consumer.name)
@@ -761,6 +762,7 @@ def test_a_projected_direct_read_is_priced_with_its_consumer_s_executions(
     monkeypatch.setattr(cost_features, "extract_op_features", spy)
     allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=2**20)
     with config.patch({"_cpsat_warn_on_cost_expr": False}):
+        allocator._build_optimization_graph(graph, [])
         buffers = allocator._prepare_buffers(graph, program=program)
         allocator._solve(
             CpSatLayoutSolver(buffers, allocator.size), graph, program=program
@@ -884,6 +886,7 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
             monkeypatch.setattr(
                 allocator, "_build_cd_bound_buffers", with_allocation_choice
             )
+        allocator._build_optimization_graph(graph, [])
         if failure == "core_budget":
             with pytest.raises(AssertionError, match="fixed direct-read division over"):
                 allocator._prepare_buffers(

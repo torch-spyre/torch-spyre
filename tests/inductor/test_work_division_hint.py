@@ -80,6 +80,12 @@ from torch_spyre._inductor.op_spec import (
 from torch_spyre._inductor.pass_utils import PerCoreView
 import torch_spyre._inductor.scratchpad.allocator as allocator_module
 from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+import torch_spyre._inductor.scratchpad.sog.buffer_reader as reader_module
+from torch_spyre._inductor.scratchpad.sog.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.scratchpad.sog.solve_facts import BufferFacts, SolveFacts
+from torch_spyre._inductor.scratchpad.sog.solver_inputs import (
+    append_lx_relayout_destinations,
+)
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     FirstFitLayoutSolver,
 )
@@ -830,6 +836,18 @@ def _allocation_graph(*operation_names):
     )
 
 
+def _solve_graph(lowering):
+    """The optimization graph holding each operation's tick, as the builder reads it."""
+    return SpyreOptimizationGraph(
+        solve=SolveFacts(
+            buffers={
+                op.get_name(): BufferFacts(tick=tick)
+                for tick, op in enumerate(lowering.operations)
+            }
+        )
+    )
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_lx_anchor_pass_respects_planning_switch(enabled):
     from torch_spyre._inductor import passes
@@ -865,15 +883,18 @@ def test_allocator_reuses_only_unmodified_plans(plans, prepass):
         mock_patch.object(
             allocator_module, "collect_lx_relayout_plans", return_value=[]
         ) as collect,
-        mock_patch.object(allocator_module.Builder, "build"),
-        mock_patch.object(allocator, "_generate_buffers", return_value=[]) as generate,
-        mock_patch.object(allocator, "_append_lx_relayout_destinations"),
+        mock_patch.object(
+            allocator_module.Builder,
+            "build",
+            return_value=SpyreOptimizationGraph(solve=SolveFacts()),
+        ) as build,
+        mock_patch.object(allocator_module, "placement_buffers", return_value=[]),
         mock_patch.object(allocator, "_build_solver", side_effect=StopIteration),
         pytest.raises(StopIteration),
     ):
         allocator.plan_allocation(graph, lx_relayout_plans=plans)
     assert collect.call_count == int(prepass)
-    assert generate.call_args.kwargs["lx_relayout_plans"] is (
+    assert build.call_args.kwargs["solve"].lx_relayout_plans is (
         collect.return_value if prepass else plans
     )
 
@@ -890,11 +911,7 @@ def test_plan_reuse_keeps_materialization_guard_and_retry_recollects():
         ),
         pytest.raises(RuntimeError, match="unmaterialized graph"),
     ):
-        allocator._prepare_buffers(
-            graph,
-            program=LoopProgram(graph.operations, input_names=()),
-            lx_relayout_plans=[],
-        )
+        allocator._relayout_plans_for_solve(graph, [])
     with (
         mock_patch.object(
             allocator, "plan_allocation", side_effect=allocator_module.SolveError
@@ -936,22 +953,15 @@ def test_fixed_plan_handoff_keeps_feature_gates(mode):
     )
     allocator = ScratchpadAllocator(solver, 256)
     graph = _allocation_graph()
-    program = LoopProgram(graph.operations, input_names=())
     with (
         config.patch(
             {"lx_planner_relayout": mode != "off", "ktir_emitter": mode == "ktir"}
         ),
         mock_patch.object(allocator_module, "collect_lx_relayout_plans") as collect,
-        mock_patch.object(allocator, "_generate_buffers", return_value=[]) as generate,
-        mock_patch.object(allocator, "_append_lx_relayout_destinations"),
     ):
-        allocator._prepare_buffers(
-            graph, program=program, lx_relayout_plans=[_relayout_plan()]
-        )
+        plans = allocator._relayout_plans_for_solve(graph, [_relayout_plan()])
     collect.assert_not_called()
-    assert generate.call_args.kwargs == (
-        {} if mode == "unsupported_solver" else {"lx_relayout_plans": []}
-    )
+    assert plans == []
 
 
 def test_joint_allocation_does_not_consume_fixed_plan_handoff():
@@ -959,16 +969,15 @@ def test_joint_allocation_does_not_consume_fixed_plan_handoff():
     graph = _allocation_graph()
     program = LoopProgram(graph.operations, input_names=())
     division_map = allocator_module._DivisionMap({}, set())
+    allocator._optimization_graph = SpyreOptimizationGraph(solve=SolveFacts())
     with (
-        mock_patch.object(
-            allocator, "_determine_in_place_division_invariant", return_value={}
-        ),
         mock_patch.object(allocator, "_division_map", return_value=division_map),
         mock_patch.object(
             allocator, "_build_cd_bound_buffers", return_value=[]
         ) as build,
         mock_patch.object(allocator_module, "collect_lx_relayout_plans") as collect,
     ):
+        assert allocator._relayout_plans_for_solve(graph, [_relayout_plan()]) == []
         allocator._prepare_buffers(
             graph, program=program, lx_relayout_plans=[_relayout_plan()]
         )
@@ -1079,7 +1088,6 @@ def test_consumer_anchoring_commits_the_unique_accepted_owner_order(mode):
 
 
 def test_restickify_lx_read_requires_the_same_physical_owners():
-    allocator = ScratchpadAllocator(GreedyLayoutSolver, 256)
     expected = PerCoreView(((0, 8),), ((0, Mod(_CORE_ID, 8)),), num_cores=8)
     wrong = PerCoreView(((0, 8),), ((0, Mod(_CORE_ID + 1, 8)),), num_cores=8)
     producer = SimpleNamespace(name="source", get_name=lambda: "source")
@@ -1097,17 +1105,15 @@ def test_restickify_lx_read_requires_the_same_physical_owners():
         with (
             config.patch({"lx_planner_relayout": enabled}),
             mock_patch.object(
-                allocator_module,
+                reader_module,
                 "is_restickify_op",
                 return_value=structural_restickify,
             ),
-            mock_patch.object(allocator_module, "ComputedBuffer", SimpleNamespace),
-            mock_patch.object(allocator_module, "MemoryDep", SimpleNamespace),
+            mock_patch.object(reader_module, "ComputedBuffer", SimpleNamespace),
+            mock_patch.object(reader_module, "MemoryDep", SimpleNamespace),
+            mock_patch.object(reader_module, "op_read_writes", side_effect=read_writes),
             mock_patch.object(
-                allocator_module, "op_read_writes", side_effect=read_writes
-            ),
-            mock_patch.object(
-                allocator_module,
+                reader_module,
                 "_per_core_view_on_buf",
                 side_effect=lambda op, *_args: (
                     write_view if op is producer else expected,
@@ -1116,7 +1122,7 @@ def test_restickify_lx_read_requires_the_same_physical_owners():
                 ),
             ),
         ):
-            return allocator._restickify_barrier(
+            return reader_module.restickify_barrier(
                 graph, "source", [1], lx_relayout_plans=plans
             )
 
@@ -2597,7 +2603,7 @@ def test_lx_relayout_allocation_is_atomic_in_one_greedy_solve(caplog):
     source.lx_relayout_plans = list(plans)
     ordinary = LifetimeBoundBuffer("ordinary", 128, [0, 4])
     buffers = [source, ordinary]
-    allocator._append_lx_relayout_destinations(graph, buffers)
+    append_lx_relayout_destinations(_solve_graph(graph), buffers)
 
     assert source.uses == [1, 2, 6]
     assert [buffer.uses for buffer in source.paired_with] == [[2, 3, 5], [6, 7]]
@@ -2683,9 +2689,7 @@ def test_lx_relayout_copies_loop_lifetime_to_every_destination():
     source = LifetimeBoundBuffer("source", 64, [0, 1, 2, 3], lifetime_end_override=6)
     source.lx_relayout_plans = list(plans)
     buffers = [source]
-    ScratchpadAllocator(GreedyLayoutSolver, 256)._append_lx_relayout_destinations(
-        graph, buffers
-    )
+    append_lx_relayout_destinations(_solve_graph(graph), buffers)
 
     assert source.lifetime_end_override is None
     assert [buffer.lifetime_end_override for buffer in source.paired_with] == [12, 12]
@@ -2699,9 +2703,7 @@ def test_lx_relayout_keeps_source_lifetime_for_later_original_reader():
     source = LifetimeBoundBuffer("source", 64, [0, 1, 2], lifetime_end_override=4)
     source.lx_relayout_plans = [_relayout_plan("source", "relayout_consumer")]
     buffers = [source]
-    ScratchpadAllocator(GreedyLayoutSolver, 192)._append_lx_relayout_destinations(
-        graph, buffers
-    )
+    append_lx_relayout_destinations(_solve_graph(graph), buffers)
 
     assert source.lifetime_end_override == 8
     assert source.paired_with[0].lifetime_end_override == 8

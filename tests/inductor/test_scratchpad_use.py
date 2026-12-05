@@ -26,6 +26,7 @@ import torch
 
 from torch._inductor import config as t_inductor_config
 from torch._inductor.graph import GraphLowering
+from torch._inductor.virtualized import V
 from torch._inductor.ir import (
     ComputedBuffer,
     FixedLayout,
@@ -44,6 +45,14 @@ from torch_spyre._inductor import config as ts_inductor_config
 from torch_spyre._inductor.pass_utils import op_read_writes
 from torch_spyre._inductor.patches import enable_spyre_context
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
+from torch_spyre._inductor.scratchpad.sog.buffer_reader import (
+    handoff_child_start,
+    handoff_parent_end,
+    inplace_edge_ok,
+    op_inputs_good_for_lx_inplace,
+)
+from torch_spyre._inductor.scratchpad.sog.graph import SpyreOptimizationGraph
+from torch_spyre._inductor.scratchpad.sog.solve_facts import SolveFacts
 from torch_spyre._inductor.scratchpad.utils import calculate_liveness
 
 try:
@@ -210,8 +219,8 @@ def test_cooptimizing_allocator_rejects_relayout_results_without_asserts():
         size=0,
     )
     graph = SimpleNamespace(operations=[], get_output_names=lambda: [])
+    allocator._optimization_graph = SpyreOptimizationGraph(solve=SolveFacts())
     with (
-        patch.object(allocator_module, "mem_usage_by_buf", return_value={}),
         unittest.TestCase().assertRaisesRegex(
             AssertionError, "CoOptimizingAllocator does not support LX relayout"
         ),
@@ -1050,22 +1059,23 @@ class TestCloneAtGraphBoundaries(
 class TestClonedOutputReinterpretViewExclusion(BaseTestScratchpadUsage):
     """Coverage for #3154: a graph output that is a ReinterpretView (e.g. a
     transpose of a computed intermediate) must be excluded from LX via
-    ScratchpadAllocator._buffer_residency_reason's "graph output is a
+    the residency reasons the builder reads, "graph output is a
     ReinterpretView" reason.
     """
 
     def _compile_and_capture_reasons(self, fn, args):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        import torch_spyre._inductor.scratchpad.sog.builder as builder_module
 
         captured: dict[str, "str | None"] = {}
-        orig = ScratchpadAllocator._buffer_residency_reason
+        orig = builder_module.read_solve_facts
 
-        def wrapper(self, graph, name, uses, op, **kwargs):
-            reason = orig(self, graph, name, uses, op, **kwargs)
-            captured[name] = reason
-            return reason
+        def wrapper(*a, **k):
+            facts = orig(*a, **k)
+            for name, buffer in facts.buffers.items():
+                captured[name] = buffer.residency_reason
+            return facts
 
-        with patch.object(ScratchpadAllocator, "_buffer_residency_reason", wrapper):
+        with patch.object(builder_module, "read_solve_facts", wrapper):
             compiled = torch.compile(fn, fullgraph=True)
             raw = compiled(*args)
         result = (
@@ -1409,7 +1419,7 @@ class TestIntermediatePartialReadNotPinned(BaseTestScratchpadUsage):
     """An *intermediate* buffer read partially (sliced) must not be LX-pinned.
 
     Companion to ``TestCloneAtGraphBoundaries``, which guards graph
-    input/output clones. ``ScratchpadAllocator._residency_reasons`` applies the
+    input/output clones. the residency reasons the builder reads apply the
     same ``buffer_not_read_in_full`` guard to intermediate buffers: a buffer that is
     produced in full and then read over a sub-extent (an inner-dim slice that
     feeds a chained op) would be LX-pinned and mis-addressed by the single-base
@@ -2184,7 +2194,7 @@ class TestCpsatFallbackWarning(unittest.TestCase):
 
 
 class TestInplaceEdgeGate(unittest.TestCase):
-    """Unit tests for ``ScratchpadAllocator._inplace_edge_ok``, the sole predicate
+    """Unit tests for ``inplace_edge_ok``, the sole predicate
     defining a legal in-place edge (shared by the normal producer path and the
     graph-input clone reverse-parent path, issue #3212)."""
 
@@ -2203,13 +2213,9 @@ class TestInplaceEdgeGate(unittest.TestCase):
         )
 
     def test_all_conditions_met(self):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-
-        self.assertTrue(ScratchpadAllocator._inplace_edge_ok(**self._base_kwargs()))
+        self.assertTrue(inplace_edge_ok(**self._base_kwargs()))
 
     def test_each_condition_blocks_edge(self):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-
         # Each entry flips exactly one of the five conditions to failing.
         for label, overrides in {
             "parent not a pointwise input": {"child_pointwise_inputs": []},
@@ -2222,18 +2228,16 @@ class TestInplaceEdgeGate(unittest.TestCase):
                 kwargs = self._base_kwargs()
                 kwargs.update(overrides)
                 self.assertFalse(
-                    ScratchpadAllocator._inplace_edge_ok(**kwargs),
+                    inplace_edge_ok(**kwargs),
                     f"edge should be forbidden when: {label}",
                 )
 
     def test_division_invariant_defers_size_and_core_div(self):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
-
         # Under division_invariant (the co-optimizing path), the per-core size match
         # and core-division check are deferred to the solver, so a mismatch there is
         # ignored -- but the division-invariant preconditions still gate.
         self.assertTrue(
-            ScratchpadAllocator._inplace_edge_ok(
+            inplace_edge_ok(
                 **{
                     **self._base_kwargs(),
                     "parent_size_per_core": 999,
@@ -2249,7 +2253,7 @@ class TestInplaceEdgeGate(unittest.TestCase):
         ):
             with self.subTest(str(overrides)):
                 self.assertFalse(
-                    ScratchpadAllocator._inplace_edge_ok(
+                    inplace_edge_ok(
                         **{
                             **self._base_kwargs(),
                             **overrides,
@@ -2264,12 +2268,6 @@ class TestInplaceEdgeGate(unittest.TestCase):
         The parent's last use and the child's first use abut at tick 5, but a
         loop-widened parent end or child start moves one of them off that tick.
         """
-        from torch_spyre._inductor.scratchpad.allocator import (
-            ScratchpadAllocator,
-            _handoff_child_start,
-            _handoff_parent_end,
-        )
-
         lifetimes = {"p": [2, 5], "c": [5, 7]}
         for label, starts, ends, expected in (
             ("no overrides", {}, {}, True),
@@ -2279,10 +2277,10 @@ class TestInplaceEdgeGate(unittest.TestCase):
             with self.subTest(label):
                 kwargs = {
                     **self._base_kwargs(),
-                    "child_start": _handoff_child_start("c", lifetimes, starts),
-                    "parent_end": _handoff_parent_end("p", lifetimes, ends),
+                    "child_start": handoff_child_start("c", lifetimes, starts),
+                    "parent_end": handoff_parent_end("p", lifetimes, ends),
                 }
-                self.assertIs(ScratchpadAllocator._inplace_edge_ok(**kwargs), expected)
+                self.assertIs(inplace_edge_ok(**kwargs), expected)
 
 
 class TestInPlaceMutationCoOptimizing(BaseTestScratchpadUsage):
@@ -2457,8 +2455,8 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
     @unittest.skipUnless(_HAS_ORTOOLS, "co-optimizing path needs ortools")
     def test_division_invariant_edges_respect_per_input_pointwise(self):
-        """``_determine_in_place_division_invariant`` routes through
-        ``_inplace_edge_ok(division_invariant=True)``, so every in-place parent it
+        """The division-invariant in-place candidates route through
+        ``inplace_edge_ok(division_invariant=True)``, so every in-place parent they
         returns is a pointwise-eligible read of the child's op -- the per-input
         check the loop previously omitted (#3212 follow-up).
 
@@ -2466,7 +2464,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         must never be offered as an in-place parent pre-solver. The assertion locks
         the shared gate into this path; index-specific eligibility is covered by
         PointwiseInPlaceInputsTest."""
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        import torch_spyre._inductor.scratchpad.allocator as allocator_module
 
         x = self.rand_device((64, 1024))
 
@@ -2475,34 +2473,30 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             b = a * 2.0
             return b + 3.0
 
-        # The check must run inside the spy: _op_inputs_good_for_lx_inplace needs
+        # The check must run inside the spy: op_inputs_good_for_lx_inplace needs
         # the virtualized (V) compile context, which is torn down once the
         # torch.compile block exits.
         violations: list[str] = []
         edge_count = [0]
         called = [False]
-        orig = CoOptimizingAllocator._determine_in_place_division_invariant
+        orig = allocator_module.in_place_candidates
 
-        def spy(self, graph):
-            result = orig(self, graph)
+        def spy(graph):
+            result = orig(graph)
             called[0] = True
-            op_by_name = {op.name: op for op in graph.operations}
+            op_by_name = {op.name: op for op in V.graph.operations}
             for buf_name, parents in result.items():
                 op = op_by_name.get(buf_name)
                 if op is None:
                     continue
-                eligible = self._op_inputs_good_for_lx_inplace(op)
+                eligible = op_inputs_good_for_lx_inplace(op)
                 for parent in parents:
                     edge_count[0] += 1
                     if parent not in eligible:
                         violations.append(f"{buf_name} -> {parent}")
             return result
 
-        with patch.object(
-            CoOptimizingAllocator,
-            "_determine_in_place_division_invariant",
-            spy,
-        ):
+        with patch.object(allocator_module, "in_place_candidates", spy):
             with ts_inductor_config.patch(
                 lx_planning=True,
                 layout_solver="cpsat",
@@ -2511,9 +2505,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             ):
                 torch.compile(fn, fullgraph=True)(x)
 
-        self.assertTrue(
-            called[0], "_determine_in_place_division_invariant was not called"
-        )
+        self.assertTrue(called[0], "in_place_candidates was not called")
         self.assertFalse(
             violations,
             f"in-place parents that are not pointwise-eligible reads: {violations}",
@@ -2527,7 +2519,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         The clone (buffer named after the graph input) is pinned to LX and dies at
         its last read; when that last reader is pointwise and writes a same-shape
         buffer that is itself read again (a realized candidate),
-        ``_build_bound_buffers`` marks the clone as that consumer's in-place parent.
+        the placement buffers mark the clone as that consumer's in-place parent.
         We capture the buffers the allocator builds and assert the reverse-parent
         edge is present. Values must be unchanged.
 
@@ -2544,16 +2536,16 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             return x * 2.0 + x * 3.0
 
         captured: list[list] = []
-        orig = ScratchpadAllocator._build_bound_buffers
+        orig = ScratchpadAllocator._prepare_buffers
 
         def spy(self, *a, **k):
             bufs = orig(self, *a, **k)
             captured.append(list(bufs))
             return bufs
 
-        with patch.object(ScratchpadAllocator, "_build_bound_buffers", spy):
+        with patch.object(ScratchpadAllocator, "_prepare_buffers", spy):
             # This test targets the base placement allocator's
-            # ``_build_bound_buffers``; with co-optimization now the default,
+            # ``_prepare_buffers``; with co-optimization now the default,
             # pin the joint path off so ``select_allocator`` does not route to
             # ``CoOptimizingAllocator`` (whose builder is ``_build_cd_bound_buffers``).
             with ts_inductor_config.patch(
@@ -2562,7 +2554,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                 compiled = torch.compile(fn, fullgraph=True)
                 result = compiled(x).to("cpu")
 
-        self.assertTrue(captured, "allocator._build_bound_buffers was not called")
+        self.assertTrue(captured, "allocator._prepare_buffers was not called")
         edge_found = False
         for bufs in captured:
             # Input clones are exactly the buffers whose first access is a read.
@@ -2712,7 +2704,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         metadata (unlike the input side).
 
         An LX-pinned buffer that is (or is cloned into) a graph output is a normal
-        op-backed ComputedBuffer, so ``_determine_in_place`` already gives it in-place
+        op-backed ComputedBuffer, so the placement read already gives it in-place
         parents (as a child of its producer's input) and lets consumers name it as a
         parent. Here ``y`` is a graph output also read internally; its pointwise
         consumer ``p`` (whose result is itself read, so it is a realized candidate)
@@ -2731,7 +2723,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
         output_feeders: set[str] = set()
         captured: list[list] = []
-        orig = ScratchpadAllocator._build_bound_buffers
+        orig = ScratchpadAllocator._prepare_buffers
 
         def spy(self, *a, **k):
             bufs = orig(self, *a, **k)
@@ -2748,7 +2740,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     output_feeders.update(d.name for d in op.get_read_writes().reads)
 
         with self.pre_scheduling_iterating_pass(collect_feeders):
-            with patch.object(ScratchpadAllocator, "_build_bound_buffers", spy):
+            with patch.object(ScratchpadAllocator, "_prepare_buffers", spy):
                 # Base placement path targeted (see the input-clone test above);
                 # pin the joint path off so the default co-optimization flip does
                 # not route to ``CoOptimizingAllocator``.
@@ -2759,7 +2751,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     ry, rq = compiled(x)
                     ry, rq = ry.to("cpu"), rq.to("cpu")
 
-        self.assertTrue(captured, "allocator._build_bound_buffers was not called")
+        self.assertTrue(captured, "allocator._prepare_buffers was not called")
         merged = False
         for bufs in captured:
             for b in bufs:
@@ -2810,7 +2802,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
 
         output_feeders: set[str] = set()
         captured: list[list] = []
-        orig = ScratchpadAllocator._build_bound_buffers
+        orig = ScratchpadAllocator._prepare_buffers
 
         def spy(self, *a, **k):
             bufs = orig(self, *a, **k)
@@ -2826,7 +2818,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     output_feeders.update(d.name for d in op.get_read_writes().reads)
 
         with self.pre_scheduling_iterating_pass(collect_feeders):
-            with patch.object(ScratchpadAllocator, "_build_bound_buffers", spy):
+            with patch.object(ScratchpadAllocator, "_prepare_buffers", spy):
                 # Base placement path targeted (see the input-clone test above);
                 # pin the joint path off so the default co-optimization flip does
                 # not route to ``CoOptimizingAllocator``.
@@ -2998,7 +2990,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         unchanged.
 
         The barred output can still list the clone in ``in_place_parents``:
-        the input-clone edge in ``_build_bound_buffers`` checks that the clone
+        the input-clone edge in the placement buffers checks that the clone
         may reside, not the consumer. That entry is inert, since a barred buffer
         is never placed and so never takes the clone's slot, hence the check on
         buffers whose ``residency_reason`` is None."""
@@ -3010,16 +3002,16 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
             return torch.abs(x) + x
 
         captured: list[list] = []
-        orig = ScratchpadAllocator._build_bound_buffers
+        orig = ScratchpadAllocator._prepare_buffers
 
         def spy(self, *a, **k):
             bufs = orig(self, *a, **k)
             captured.append(list(bufs))
             return bufs
 
-        with patch.object(ScratchpadAllocator, "_build_bound_buffers", spy):
+        with patch.object(ScratchpadAllocator, "_prepare_buffers", spy):
             # As in the positive sibling: this targets the base placement
-            # allocator's ``_build_bound_buffers``, so pin the co-optimizing
+            # allocator's ``_prepare_buffers``, so pin the co-optimizing
             # path off; otherwise ``select_allocator`` routes to
             # ``CoOptimizingAllocator`` (builder ``_build_cd_bound_buffers``)
             # and nothing is captured.
@@ -3029,7 +3021,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                 compiled = torch.compile(fn, fullgraph=True)
                 result = compiled(x).to("cpu")
 
-        self.assertTrue(captured, "allocator._build_bound_buffers was not called")
+        self.assertTrue(captured, "allocator._prepare_buffers was not called")
         bound = [b for bufs in captured for b in bufs]
         # Input clones are exactly the buffers whose first access is a read.
         input_clones = [b for b in bound if b.first_use_is_read]

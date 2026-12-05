@@ -14,7 +14,6 @@
 
 from collections.abc import Iterable
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
 
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
@@ -40,6 +39,11 @@ from torch_spyre._inductor.pass_utils import (
     trip_count_estimate,
     try_device_coordinates,
 )
+from torch_spyre._inductor.scratchpad.boundary_clones import (
+    DrainPlan,
+    validated_drain_plans,
+)
+from torch_spyre._inductor.scratchpad.sog.buffer_reader import read_solve_facts
 from torch_spyre._inductor.scratchpad.sog.flags import PortFact
 from torch_spyre._inductor.scratchpad.sog.graph import (
     Axis,
@@ -60,6 +64,7 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
     stick_axis,
     stick_host_dim,
 )
+from torch_spyre._inductor.scratchpad.sog.solve_facts import SolveReadOptions
 from torch_spyre._inductor.scratchpad.sog.steps import Restickify, Step
 from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.utils import counted_loop_lifetime_overrides
@@ -73,8 +78,6 @@ from torch_spyre._inductor.work_division_constraints import (
     overlapping_coordinate_extents,
 )
 
-if TYPE_CHECKING:
-    from torch_spyre._inductor.scratchpad.allocator import DrainPlan
 
 # Reads these ops make through dedicated window fields, not overlapping coordinates.
 _WINDOWED_OPS = frozenset({*CONV_OPS, *POOL_OPS})
@@ -188,22 +191,32 @@ class Builder:
         self.ops = OpFactory(hardware)
 
     def build(
-        self, lowering: GraphLowering, *, division_is_fixed: bool = False
+        self,
+        lowering: GraphLowering,
+        *,
+        division_is_fixed: bool = False,
+        solve: SolveReadOptions | None = None,
     ) -> SpyreOptimizationGraph:
         """``division_is_fixed`` is the allocator's: a drain is planned only when the
-        solve chooses the division."""
+        solve chooses the division. ``solve`` asks for what the solve reads of each
+        buffer, which depends on what the allocator collected before the build."""
         with V.set_graph_handler(lowering):
-            return _Build(self, lowering, division_is_fixed).run()
+            return _Build(self, lowering, division_is_fixed, solve).run()
 
 
 class _Build:
     def __init__(
-        self, builder: Builder, lowering: GraphLowering, division_is_fixed: bool
+        self,
+        builder: Builder,
+        lowering: GraphLowering,
+        division_is_fixed: bool,
+        solve: SolveReadOptions | None,
     ) -> None:
         self.hardware = builder.hardware
         self.factory = builder.ops
         self.lowering = lowering
         self.division_is_fixed = division_is_fixed
+        self.solve = solve
         self.graph = SpyreOptimizationGraph(division_is_fixed=division_is_fixed)
         self.leaf_ops = list(all_ops(lowering.operations))
         self.op_of = {op.get_name(): op for op in self.leaf_ops}
@@ -228,8 +241,20 @@ class _Build:
                 self._add_node(op)
         self._connect_edges()
         self._set_port_facts()
-        self._set_deferred_writes()
+        drain_plans = validated_drain_plans(
+            self.lowering,
+            division_is_fixed=self.division_is_fixed,
+            program=LoopProgram(self.lowering),
+        )
+        self._set_deferred_writes(drain_plans)
         self._set_lifetimes()
+        if self.solve is not None:
+            self.graph.solve = read_solve_facts(
+                self.lowering,
+                division_is_fixed=self.division_is_fixed,
+                options=self.solve,
+                drain_plans=drain_plans,
+            )
         return self.graph
 
     def _read_names(self) -> Iterable[str]:
@@ -377,14 +402,7 @@ class _Build:
             and dep.index == port.index
         )
 
-    def _set_deferred_writes(self) -> None:
-        from torch_spyre._inductor.scratchpad.allocator import validated_drain_plans
-
-        plans: dict[str, DrainPlan] = validated_drain_plans(
-            self.lowering,
-            division_is_fixed=self.division_is_fixed,
-            program=LoopProgram(self.lowering),
-        )
+    def _set_deferred_writes(self, plans: dict[str, DrainPlan]) -> None:
         for storage_name, plan in plans.items():
             storage = self.node_of[storage_name]
             if isinstance(storage, ComputeNode):

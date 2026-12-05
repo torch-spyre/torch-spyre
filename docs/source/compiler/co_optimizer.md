@@ -189,7 +189,7 @@ splits and a shared batch-major option, so that reconciling buffers across ops s
 without blowing up the per-op menu size — the specific heuristics mirror the kind of
 compute-vs-locality trade-off [Why a co-optimizer](#why-a-co-optimizer) motivates, just applied
 per op type here instead of jointly. The leaf-scoring function is the same one described above
-(`_generate_buffers + plan_layout`, scored by unpinned HBM bytes), with some of its repeated
+(`placement_buffers + plan_layout`, scored by unpinned HBM bytes), with some of its repeated
 work memoized across leaves.
 
 These heuristics are marked TEMP/TODO: the intent is for work division to assign consistent

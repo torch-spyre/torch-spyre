@@ -155,7 +155,9 @@ class SingleWriterTest(TestCase):
 
 class PointwiseInPlaceInputsTest(TestCase):
     def test_lowered_indices_determine_reuse(self):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.scratchpad.sog.buffer_reader import (
+            op_inputs_good_for_lx_inplace,
+        )
 
         def same(i, j):
             return 64 * i + j
@@ -172,7 +174,6 @@ class PointwiseInPlaceInputsTest(TestCase):
             ("mixed reads", [("a", same), ("a", transpose)], []),
             ("mixed reads reversed", [("a", transpose), ("a", same)], []),
         ]
-        allocator = object.__new__(ScratchpadAllocator)
         for label, reads, expected in cases:
             with self.subTest(label=label):
 
@@ -205,7 +206,7 @@ class PointwiseInPlaceInputsTest(TestCase):
                             SimpleNamespace(sizevars=SizeVarAllocator())
                         ):
                             self.assertEqual(
-                                allocator._op_inputs_good_for_lx_inplace(op), expected
+                                op_inputs_good_for_lx_inplace(op), expected
                             )
 
 
@@ -523,7 +524,7 @@ class TestBackGapProducingBufferExclusion(TestCase):
     """
 
     def _residency_reasons(self, c1, c2):
-        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        import torch_spyre._inductor.scratchpad.sog.builder as builder_module
 
         def cat_then_use_twice(a, b):
             cat = torch.cat([a, b], dim=-1)
@@ -533,20 +534,21 @@ class TestBackGapProducingBufferExclusion(TestCase):
         b = cached_randn((32, c2), differentiation=1)
 
         captured: dict[str, "str | None"] = {}
-        orig = ScratchpadAllocator._buffer_residency_reason
+        orig = builder_module.read_solve_facts
 
-        def wrapper(self, graph, name, uses, op, **kwargs):
-            reason = orig(self, graph, name, uses, op, **kwargs)
-            captured[name] = reason
-            return reason
+        def wrapper(*a, **k):
+            facts = orig(*a, **k)
+            for name, buffer in facts.buffers.items():
+                captured[name] = buffer.residency_reason
+            return facts
 
         with (
             config.patch({"lx_planning": True, "allow_all_ops_in_lx_planning": True}),
-            mock.patch.object(ScratchpadAllocator, "_buffer_residency_reason", wrapper),
+            mock.patch.object(builder_module, "read_solve_facts", wrapper),
         ):
             torch._dynamo.reset()
             compare_with_cpu(cat_then_use_twice, a, b)
-        self.assertTrue(captured, "the allocator never evaluated a buffer")
+        self.assertTrue(captured, "the builder never read a buffer")
         return captured
 
     def test_gap_producing_buffer_is_excluded_from_lx(self):
