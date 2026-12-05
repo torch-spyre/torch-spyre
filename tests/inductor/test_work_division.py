@@ -99,7 +99,7 @@ from torch_spyre._inductor.scratchpad.allocator import (
 from torch_spyre._inductor.scratchpad.exhaustive_search import ExhaustiveSearchSolver
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
 from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     LifetimeBoundBuffer,
@@ -4076,7 +4076,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
 
         Returns ``(plans, built, solved, editor_cls)``, with buffers by name.
         """
-        allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=4096)
+        allocator = CoOptimizingAllocator(OrToolsFamily, size=4096)
         with ExitStack() as stack:
             stack.enter_context(self._patches())
             for target, kwargs in (
@@ -4115,8 +4115,11 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 allocator_module._DivisionMap(divisions, set()),
                 program=program,
             )
-            solver = allocator.layout_planning(built, allocator.size)
-            solved = {b.name: b for b in solver.plan_layout()}
+            solver = allocator._build_solver(built)
+            solved = {
+                b.name: b
+                for b in allocator._plan_with_family(solver, None, joint=False)
+            }
             # The division phase of apply_plan would record the ownership here.
             for op in graph.operations:
                 op.iteration_space_ownership = object()
@@ -5154,12 +5157,12 @@ class TestDeferredWorkDivision(unittest.TestCase):
         ``CoOptimizingAllocator`` that chooses every split itself: not the
         pruned exhaustive search, which seeds its menus from the committed
         split, and never when LX planning is off or the config is refused."""
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.scratchpad.sog import ortools_family
 
         # Forcing ortools absent covers the cpsat fallback on every host; the
         # present case runs only where ortools is installed.
         ortools_states = (
-            (False, True) if ilp_solver_ortools.cp_model is not None else (False,)
+            (False, True) if ortools_family.cp_model is not None else (False,)
         )
         solvers = ("greedy", "bestfit", "firstfit", "simulated_annealing", "cpsat")
         cases = itertools.product(
@@ -5189,9 +5192,7 @@ class TestDeferredWorkDivision(unittest.TestCase):
                 ExitStack() as stack,
             ):
                 if not ortools:
-                    stack.enter_context(
-                        patch.object(ilp_solver_ortools, "cp_model", None)
-                    )
+                    stack.enter_context(patch.object(ortools_family, "cp_model", None))
                 try:
                     allocator = allocator_module.select_allocator()
                 except ValueError:

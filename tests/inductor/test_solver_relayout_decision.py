@@ -22,7 +22,7 @@ drive the pieces directly - no graph, no compile:
 
 - the price term is solver-agnostic: evaluated by ``lambdify`` it charges the
   source's chosen division exactly when the copy is resident;
-- under ``CpSatLayoutSolver`` a relayout fires when its fitted cost beats the
+- under ``OrToolsFamily`` a relayout fires when its fitted cost beats the
   spill it avoids, and only then; the copy occupies real LX (capacity can
   veto); no relayout is decided under the fallback objective; the gate's old
   behavior (no match, no table -> spilled) survives;
@@ -45,6 +45,7 @@ from unittest.mock import Mock
 
 import pytest
 import sympy
+import torch
 
 pytest.importorskip("ortools")
 
@@ -53,12 +54,12 @@ from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import config
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.pass_utils import PerCoreView
-from torch_spyre._inductor.scratchpad import ilp_solver_ortools, sa_cooptimizer, utils
+from torch_spyre._inductor.scratchpad import sa_cooptimizer, utils
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
     _sibling_pinned_divisions,
 )
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+from ortools_family_solver import OrToolsFamilySolver
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
 from torch_spyre._inductor.scratchpad.sa_cooptimizer import logger as sa_logger
 from torch_spyre._inductor.scratchpad.sog.cost import relayout_charge
@@ -305,7 +306,7 @@ def _objective(buffers, spill_ns=None) -> sympy.Expr:
     return expr
 
 
-_ENGINES = {"cpsat": CpSatLayoutSolver, "annealer": SaCoOptimizingSolver}
+_ENGINES = {"cpsat": OrToolsFamilySolver, "annealer": SaCoOptimizingSolver}
 
 
 @pytest.fixture(params=sorted(_ENGINES))
@@ -369,7 +370,7 @@ def test_relayout_solve_uses_available_parallel_search_workers(
 
     with config.patch(num_cpus=num_cpus):
         monkeypatch.setattr(
-            ilp_solver_ortools.torch,
+            torch,
             "are_deterministic_algorithms_enabled",
             lambda: deterministic,
         )

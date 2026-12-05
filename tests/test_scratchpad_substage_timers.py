@@ -204,19 +204,17 @@ class TestCpSatSolveStage(TestCase):
         self.addCleanup(RECORDER._reset)
 
     def test_the_solve_region_carries_the_model_size_and_the_status(self):
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools as ilp
+        from torch_spyre._inductor.scratchpad.sog import ortools_family as ilp
 
-        solver_cls = ilp.CpSatLayoutSolver
+        solver_cls = ilp.OrToolsFamily
         proto = mock.Mock(variables=[0] * 1200, constraints=[0] * 900)
-        model = mock.Mock(proto=proto)
+        # `facts` has to be a real sequence: a bare Mock attribute has no len().
+        model = mock.Mock(model=mock.Mock(proto=proto), facts=[object()] * 48)
         solver = mock.Mock()
         solver.Solve.return_value = "OPTIMAL_SENTINEL"
         solver.StatusName.return_value = "OPTIMAL"
         solver.WallTime.return_value = 1.2345
-        # `buffers` has to be a real sequence: MemoryPlanSolver.__init__ sets it
-        # to list(buffers), and a bare Mock attribute has no len().
         this = mock.Mock(spec=solver_cls)
-        this.buffers = [object()] * 48
 
         with config.patch({"timing": True}):
             solver_cls._solve_and_record(this, solver, model, objective=True)
@@ -237,15 +235,17 @@ class TestCpSatSolveStage(TestCase):
         self.assertIs(meta["objective"], True)
 
     def test_the_solve_region_defaults_the_objective_flag_to_false(self):
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools as ilp
+        from torch_spyre._inductor.scratchpad.sog import ortools_family as ilp
 
-        solver_cls = ilp.CpSatLayoutSolver
-        model = mock.Mock(proto=mock.Mock(variables=[0] * 3, constraints=[0] * 4))
+        solver_cls = ilp.OrToolsFamily
+        model = mock.Mock(
+            model=mock.Mock(proto=mock.Mock(variables=[0] * 3, constraints=[0] * 4)),
+            facts=[],
+        )
         solver = mock.Mock()
         solver.StatusName.return_value = "FEASIBLE"
         solver.WallTime.return_value = 0.5
         this = mock.Mock(spec=solver_cls)
-        this.buffers = []
 
         with config.patch({"timing": True}):
             solver_cls._solve_and_record(this, solver, model)

@@ -202,7 +202,7 @@ for the remaining gaps in this path.
 Two solver backends implement the joint search at scale, differing in paradigm but sharing
 the same inputs and the same cost model:
 
-- **`CpSatLayoutSolver`** (`config.layout_solver = "cpsat"`, the default) models the problem as
+- **`OrToolsFamily`** (`config.layout_solver = "cpsat"`, the default) models the problem as
   one global constraint-satisfaction model via Google OR-Tools CP-SAT. Core-division candidates
   (and, where landed, tiling candidates) are decision variables, placement is a 2D no-overlap
   packing — each resident buffer an optional `[lifetime] × [address, address+size)` rectangle —
@@ -210,7 +210,7 @@ the same inputs and the same cost model:
   searches exactly, minimizing the symbolic `cost_expr` below — predicted runtime, not HBM
   traffic alone — and falls back to a lexicographic traffic-first ladder when no usable
   expression reaches it (see
-  [CpSatLayoutSolver](scratchpad_planning.md#cpsatlayoutsolver) for both objectives).
+  [OrToolsFamily](scratchpad_planning.md#ortoolsfamily) for both objectives).
 - **`SaCoOptimizingSolver`** (`config.layout_solver = "simulated_annealing"` with
   `co_optimizing_lx_planning`) anneals a single joint state heuristically. The state is the pair
   `(pi, W)`: the LX layout permutation `pi` (held in a composed `PermutationBasedLayoutSolver`)
@@ -291,7 +291,7 @@ traffic, where a resident buffer costs zero and only spills are summed — the c
 term drops out entirely. This fallback is weaker — on a graph where everything already fits,
 every division scores identically and the search has nothing left to optimize on. On the CP-SAT
 side that traffic term is the first level of the lexicographic ladder in
-[CpSatLayoutSolver](scratchpad_planning.md#cpsatlayoutsolver), whose later levels break the
+[OrToolsFamily](scratchpad_planning.md#ortoolsfamily), whose later levels break the
 remaining ties by cut count, parallelism, division balance and tile count; CP-SAT also takes
 that ladder when `cost_expr_to_cpsat` cannot lower the expression, and whenever
 `auto_coarse_tiling` is on, since the allocator then withholds the expression (the model is flat
@@ -435,10 +435,10 @@ hardware.
 `cost_expr` once, then score each candidate by substituting its guess and evaluating. The two
 solvers differ in what "substitute and evaluate" compiles down to:
 
-- **CP-SAT (symbolic all the way through)**: `_minimize_cost_expr`
-  (`scratchpad/ilp_solver_ortools.py`) maps each sympy symbol straight onto a native OR-Tools
-  decision variable (`sym_map[t.buffer.sym_is_lx.name] = t.in_buffer`, and similarly for
-  `sym_core_divs`), then hands the whole expression, still unevaluated, to the constraint model
+- **CP-SAT (symbolic all the way through)**: `_register_symbols`
+  (`scratchpad/sog/ortools_family.py`) maps each sympy symbol straight onto a native OR-Tools
+  decision variable (`self.symbol(f.sym_is_lx.name, t.in_buffer)`, and similarly for
+  `sym_core_divs`), then `_lower_cost_expr` hands the whole expression, still unevaluated, to the constraint model
   as the objective to minimize via `cost_expr_to_cpsat(...)`
   (`scratchpad/cpsat_expr_printer.py`). CP-SAT never evaluates `cost_expr` in Python; it
   searches the symbolic constraint space directly.
@@ -666,7 +666,7 @@ Open items from drafting this page that are worth resolving before calling it do
   iteration-space shape and candidate menus, not the committed division), checked against a
   cache before `plan_layout_and_core_divisions` runs, with a defined policy for a
   near-but-not-exact shape match (reuse as a warm start vs. require an exact key). No such
-  layer, warm-start or otherwise, exists today in `allocator.py`, `ilp_solver_ortools.py`, or
+  layer, warm-start or otherwise, exists today in `allocator.py`, `sog/ortools_family.py`, or
   `sa_cooptimizer.py`.
 
 ## Related documents

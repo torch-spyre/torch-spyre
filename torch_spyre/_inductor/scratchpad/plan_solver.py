@@ -677,7 +677,7 @@ class RelayoutCopyBuffer(CoreDivisionBuffer):
     What an engine must add itself is the coupling this buffer cannot express as
     data: a resident copy needs its source resident under a priced division, a
     consumer reads the copy only under a division pair its candidates list, and
-    a resident copy must serve at least one consumer (``CpSatLayoutSolver``
+    a resident copy must serve at least one consumer (``OrToolsFamily``
     carries the CP-SAT encoding; ``SaCoOptimizingSolver`` keeps the division
     half as eligibility and the placement half after packing).
 
@@ -844,7 +844,7 @@ def _check_in_place_relationships(
                 check_in_place_parent_is_read(parent, child.name)
                 # With core_divisions ``size`` is the *total* footprint, so a static
                 # size check doesn't apply; the per-core match is enforced against the
-                # chosen division in ``CpSatLayoutSolver._add_inplace_relaxation``. Only
+                # chosen division in ``OrToolsFamily._add_inplace_relaxation``. Only
                 # the division-fixed case (plain ``LifetimeBoundBuffer``, no
                 # ``core_divisions``) keeps the static check.
                 if not (

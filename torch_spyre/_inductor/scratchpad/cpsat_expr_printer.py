@@ -13,7 +13,7 @@
 # limitations under the License.
 
 """Lowering of a sympy cost expression (``cost_model``) into an OR-Tools CP-SAT
-objective, kept apart from the layout model in ``ilp_solver_ortools`` that
+objective, kept apart from the layout model in ``sog/ortools_family.py`` that
 calls it.
 
 :func:`cost_expr_to_cpsat` reads the solver only through the two maps it is
@@ -249,7 +249,7 @@ class _SympyExprToCpSat(Printer):
                 wrapper = self._sym_map.get(f"_division_of_{name}")
                 if wrapper is None:
                     return None
-                entry = wrapper, range(len(wrapper.buffer.core_divisions))
+                entry = wrapper, range(len(wrapper.facts.core_divisions))
             wrapper, raw = entry
             if wrapper is None:
                 # Domain-only entries can set reciprocal scales without a
@@ -724,7 +724,7 @@ class _SympyExprToCpSat(Printer):
         # A product past _MAX_PRODUCT_BOUND needs more dynamic range than the
         # model can carry. Rescaling its factors would trade the overflow for
         # rounding that can zero a small factor such as a split count, so
-        # refuse it and let _minimize_cost_expr apply its fallback policy.
+        # refuse it and let _lower_cost_expr apply its fallback policy.
         if max(abs(lb), abs(ub)) > _MAX_PRODUCT_BOUND:
             raise ValueError(
                 f"product {' * '.join(arg.name for arg in ints)} spans "
@@ -818,8 +818,8 @@ class _SympyExprToCpSat(Printer):
         wrapper = self._sym_map.get(f"_division_of_{division.name}")
         if wrapper is None:
             return 0
-        table += [0] * (len(wrapper.buffer.core_divisions) - len(table))
-        table = table[: len(wrapper.buffer.core_divisions)]
+        table += [0] * (len(wrapper.facts.core_divisions) - len(table))
+        table = table[: len(wrapper.facts.core_divisions)]
         top = max(table, default=0)
         if top <= 0:
             return 0
@@ -859,7 +859,7 @@ class _SympyExprToCpSat(Printer):
         if len(owners) != 1:
             return 0
         (wrapper,) = owners.values()
-        buffer = wrapper.buffer
+        buffer = wrapper.facts
         if not expr.free_symbols <= set(buffer.sym_core_divs.values()):
             return 0
         table = []
@@ -1009,7 +1009,7 @@ class _SympyExprToCpSat(Printer):
         workers, whose neighbourhood solves presolve, run out of memory. Behind
         an IntVar with interval bounds the same operand costs nothing and the
         optimum is unchanged. Float-coefficient operands pass through as
-        before (``AddMaxEquality`` rejects them and ``_minimize_cost_expr``
+        before (``AddMaxEquality`` rejects them and ``_lower_cost_expr``
         falls back)."""
         if isinstance(arg, (int, float)):
             return arg

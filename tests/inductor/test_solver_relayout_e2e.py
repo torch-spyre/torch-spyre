@@ -40,7 +40,7 @@ import torch_spyre  # noqa: F401
 from torch_spyre._inductor import config
 from torch_spyre._inductor.scratchpad import allocator as alloc_mod
 from torch_spyre._inductor.scratchpad.sog import apply_plan as apply_plan_mod
-from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
 
 
 _COOPT = {"co_optimizing_lx_planning": True, "layout_solver": "cpsat"}
@@ -336,7 +336,7 @@ def test_an_unsupporting_solver_materializes_nothing(monkeypatch):
     co-optimizing solve is exactly what it was before this feature."""
     observed = _arm_forced(monkeypatch)
     monkeypatch.setattr(
-        CpSatLayoutSolver, "decides_lx_relayouts", classmethod(lambda cls: False)
+        OrToolsFamily, "decides_lx_relayouts", classmethod(lambda cls: False)
     )
 
     def fn(t):

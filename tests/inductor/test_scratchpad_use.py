@@ -62,7 +62,6 @@ try:
     _HAS_ORTOOLS = True
 except ImportError:
     _HAS_ORTOOLS = False
-    CpSatLayoutSolver = None  # type: ignore[assignment,misc]
 
 
 Ts = TypeVarTuple("Ts")
@@ -1595,17 +1594,17 @@ class TestCpSatAllocatorFallback(
 
     @contextmanager
     def _ortools_absent(self):
-        """Force the missing-ortools condition: CpSatLayoutSolver.__init__ raises
+        """Force the missing-ortools condition: OrToolsFamily.__init__ raises
         ImportError (so the allocator falls back) exactly when cp_model is None,
         which is how a real missing install presents."""
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.scratchpad.sog import ortools_family
 
-        saved = ilp_solver_ortools.cp_model
-        ilp_solver_ortools.cp_model = None
+        saved = ortools_family.cp_model
+        ortools_family.cp_model = None
         try:
             yield
         finally:
-            ilp_solver_ortools.cp_model = saved
+            ortools_family.cp_model = saved
 
     def run_case(self, params: dict, factory: Callable) -> None:
         """Run ``factory``'s model for correctness under this combo, applying
@@ -1662,12 +1661,12 @@ class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
     @contextmanager
     def _zero_solver_timeout(self):
         """Force every CP-SAT solve to run with a 0-second budget so it returns
-        ``UNKNOWN`` and ``CpSatLayoutSolver`` raises ``SolveError`` -- the timeout
+        ``UNKNOWN`` and the allocator raises ``SolveError`` -- the timeout
         condition that must drive ``scratchpad_planning``'s greedy fallback.
         """
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.scratchpad.sog import ortools_family
 
-        cp_model = ilp_solver_ortools.cp_model
+        cp_model = ortools_family.cp_model
         original_solve = cp_model.CpSolver.Solve
 
         def zero_timeout_solve(solver_self, *args, **kwargs):
@@ -1819,9 +1818,7 @@ class TestSelectAllocator(unittest.TestCase):
             BestFitLayoutSolver,
             FirstFitLayoutSolver,
         )
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
-            CpSatLayoutSolver,
-        )
+        from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
 
         with ts_inductor_config.patch(
             layout_solver="greedy", co_optimizing_lx_planning=False
@@ -1875,7 +1872,7 @@ class TestSelectAllocator(unittest.TestCase):
                     self.assertIs(solver._inner_factory, solver_cls)
 
         # cpsat + co-optimization routes to the joint allocator when ortools
-        # is present (CpSatLayoutSolver is core-division-capable and is used
+        # is present (OrToolsFamily is core-division-capable and is used
         # directly); without ortools cpsat resolves to its greedy fallback,
         # which would need an ExhaustiveSearchSolver wrapper -- likewise
         # disallowed unless allow_exhaustive_search is set.
@@ -1888,7 +1885,7 @@ class TestSelectAllocator(unittest.TestCase):
             if _HAS_ORTOOLS:
                 a = select_allocator()
                 self.assertIsInstance(a, CoOptimizingAllocator)
-                self.assertIs(a.layout_planning, CpSatLayoutSolver)
+                self.assertIs(a.layout_planning, OrToolsFamily)
             else:
                 with self.assertRaises(ValueError):
                     select_allocator()
@@ -1901,16 +1898,16 @@ class TestSelectAllocator(unittest.TestCase):
         ):
             a = select_allocator()
             self.assertIsInstance(a, CoOptimizingAllocator)
-            solver = a.layout_planning([], a.size)
             if _HAS_ORTOOLS:
-                self.assertIs(a.layout_planning, CpSatLayoutSolver)
-                self.assertIsInstance(solver, CpSatLayoutSolver)
+                self.assertIs(a.layout_planning, OrToolsFamily)
+                self.assertIsInstance(a._build_solver([]).family, OrToolsFamily)
             else:
+                solver = a.layout_planning([], a.size)
                 self.assertIsInstance(solver, ExhaustiveSearchSolver)
                 self.assertIs(solver._inner_factory, GreedyLayoutSolver)
 
         # cpsat without co-optimization is placement-only: a ScratchpadAllocator
-        # driven by CpSatLayoutSolver (GreedyLayoutSolver when ortools is
+        # driven by OrToolsFamily (GreedyLayoutSolver when ortools is
         # absent) on the pre-determined core divisions.
         with ts_inductor_config.patch(
             layout_solver="cpsat", co_optimizing_lx_planning=False
@@ -1919,7 +1916,7 @@ class TestSelectAllocator(unittest.TestCase):
             self.assertIs(type(a), ScratchpadAllocator)
             self.assertIs(
                 a.layout_planning,
-                CpSatLayoutSolver if _HAS_ORTOOLS else GreedyLayoutSolver,
+                OrToolsFamily if _HAS_ORTOOLS else GreedyLayoutSolver,
             )
 
         # simulated_annealing + co-optimization routes to the joint allocator
@@ -1983,11 +1980,11 @@ class TestSelectAllocator(unittest.TestCase):
         on every machine: ``cpsat`` degrades to a greedy factory, which is not
         core-division-capable, so co-optimization must raise unless
         ``allow_exhaustive_search`` is set."""
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.scratchpad.sog import ortools_family
         from torch_spyre._inductor.scratchpad.allocator import select_allocator
 
-        saved = ilp_solver_ortools.cp_model
-        ilp_solver_ortools.cp_model = None
+        saved = ortools_family.cp_model
+        ortools_family.cp_model = None
         try:
             with ts_inductor_config.patch(
                 layout_solver="cpsat",
@@ -2000,7 +1997,7 @@ class TestSelectAllocator(unittest.TestCase):
             self.assertIn("cpsat", str(ctx.exception))
             self.assertIn("allow_exhaustive_search", str(ctx.exception))
         finally:
-            ilp_solver_ortools.cp_model = saved
+            ortools_family.cp_model = saved
 
     def test_cpsat_without_ortools_is_greedy_with_its_capabilities(self):
         """Without ortools, placement-only ``cpsat`` is resolved to the greedy
@@ -2009,14 +2006,14 @@ class TestSelectAllocator(unittest.TestCase):
         ``layout_solver="greedy"`` does."""
         from torch_spyre._inductor import logging_utils
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.scratchpad.sog import ortools_family
         from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
 
         logging_utils._warned_once.discard(
             (allocator_module.logger.name, "cpsat_unavailable")
         )
-        saved = ilp_solver_ortools.cp_model
-        ilp_solver_ortools.cp_model = None
+        saved = ortools_family.cp_model
+        ortools_family.cp_model = None
         try:
             with (
                 ts_inductor_config.patch(
@@ -2026,7 +2023,7 @@ class TestSelectAllocator(unittest.TestCase):
             ):
                 a = allocator_module.select_allocator()
         finally:
-            ilp_solver_ortools.cp_model = saved
+            ortools_family.cp_model = saved
         self.assertIs(a.layout_planning, GreedyLayoutSolver)
         self.assertTrue(a.layout_planning.supports_paired_buffers())
         self.assertIn("falling back to the default greedy", "\n".join(logs.output))
@@ -2058,9 +2055,7 @@ class TestSolverCapabilities(unittest.TestCase):
             FirstFitLayoutSolver,
         )
         from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
-            CpSatLayoutSolver,
-        )
+        from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
         from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
             SaCoOptimizingSolver,
         )
@@ -2081,7 +2076,7 @@ class TestSolverCapabilities(unittest.TestCase):
                 "generates_divisions": True,
                 "chooses_tilings": True,
             },
-            CpSatLayoutSolver: {
+            OrToolsFamily: {
                 **joint,
                 "decides_lx_relayouts": True,
                 "chooses_tilings": True,
@@ -2176,16 +2171,16 @@ class TestCpsatFallbackWarning(unittest.TestCase):
     def test_two_resolutions_without_ortools_warn_once(self):
         from torch_spyre._inductor import logging_utils
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.scratchpad.sog import ortools_family
         from torch_spyre._inductor.scratchpad.allocator import GreedyLayoutSolver
 
         logging_utils._warned_once.discard(
             (allocator_module.logger.name, "cpsat_unavailable")
         )
         with (
-            patch.object(ilp_solver_ortools, "cp_model", None),
+            patch.object(ortools_family, "cp_model", None),
             patch.object(
-                ilp_solver_ortools,
+                ortools_family,
                 "_CP_MODEL_IMPORT_ERROR",
                 "No module named 'pandas'",
             ),

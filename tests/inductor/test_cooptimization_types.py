@@ -354,16 +354,17 @@ class SpillCostTest(TestCase):
 
     def test_matches_the_cpsat_engine_formula(self):
         """Duplicated formula, so pin it against the original it copies."""
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+        from torch_spyre._inductor.scratchpad.sog.ortools_family import (
             _LifetimeBufferWithCpVars,
         )
+        from torch_spyre._inductor.scratchpad.sog.ortools_inputs import buffer_facts
 
         for boundary in BufferType:
             for uses in ([0, 1], [0, 1, 2, 3], [5]):
                 b = self._buf(2048, uses, boundary)
                 mine = SaCoOptimizingSolver._spill_cost(b)
                 theirs = _LifetimeBufferWithCpVars.spill_cost(
-                    type("_S", (), {"buffer": b})()
+                    type("_S", (), {"facts": buffer_facts(b, 1)})()
                 )
                 self.assertEqual(mine, theirs, f"{boundary} uses={uses}")
 

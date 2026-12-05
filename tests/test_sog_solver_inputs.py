@@ -229,7 +229,7 @@ def test_the_builder_reads_the_lowering_without_the_allocator_or_a_solver():
         "banned = ('ortools', 'torch_spyre._inductor.scratchpad.allocator',\n"
         "          'torch_spyre._inductor.scratchpad.sa_cooptimizer',\n"
         "          'torch_spyre._inductor.scratchpad.greedy_solver',\n"
-        "          'torch_spyre._inductor.scratchpad.ilp_solver_ortools')\n"
+        "          'torch_spyre._inductor.scratchpad.sog.ortools_family')\n"
         "loaded = [m for m in sys.modules\n"
         "          if any(m == b or m.startswith(b + '.') for b in banned)]\n"
         "print(loaded)\n"

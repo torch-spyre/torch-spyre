@@ -445,7 +445,7 @@ sdsc_cache: bool = os.environ.get("SPYRE_INDUCTOR_SDSC_CACHE", "1") == "1"
 #              ``co_optimizing_lx_planning`` is set -- SaCoOptimizingSolver, the
 #              joint work-division + LX-placement annealer. Two different
 #              solvers sharing one config value, not one solver in two modes.
-#  "cpsat":    CpSatLayoutSolver (OR-Tools CP-SAT joint core-division +
+#  "cpsat":    OrToolsFamily (OR-Tools CP-SAT joint core-division +
 #              LX placement, minimizing HBM transfer traffic) (default).
 #
 # For "cpsat" and "simulated_annealing" the value names a solver *family* whose

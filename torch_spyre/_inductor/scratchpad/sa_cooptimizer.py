@@ -1873,7 +1873,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         """Differential HBM traffic a spill adds over residency, in bytes.
 
         Duplicates :meth:`_LifetimeBufferWithCpVars.spill_cost` in
-        ``ilp_solver_ortools.py`` so the two engines score the same quantity;
+        ``sog/ortools_family.py`` so the two engines score the same quantity;
         lifting the formula into ``plan_solver.py`` is a follow-up.
 
         The reads residency would have served from LX, plus the producer's write,
@@ -2919,7 +2919,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         A consumer reading a resident parent it does not match reads it through
         the relayout copy its division pair names, which is resident too
         (:meth:`_resident_addresses`); that read is recorded on the consumer
-        with the copy's address, as ``CpSatLayoutSolver`` records it, for the
+        with the copy's address, as ``OrToolsFamily`` records it, for the
         commit path to materialize.
 
         Both checks run before any buffer is touched, and raise rather than
@@ -2948,7 +2948,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         for i, b in enumerate(self._bufs):
             addr = addresses[i]
             b.chosen_division = self._menu_position(i, self.chosen[i])
-            # Replaced, not merged, as ``CpSatLayoutSolver`` does: only this
+            # Replaced, not merged, as ``OrToolsFamily`` does: only this
             # solve's reads are recorded below.
             b.chosen_relayouts = {}
             b.address = addr

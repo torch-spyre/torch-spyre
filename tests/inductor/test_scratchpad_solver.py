@@ -63,16 +63,16 @@ try:
         _SympyExprToCpSat,
         _simplify_eq_conjunction,
     )
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from ortools_family_solver import OrToolsFamilySolver
 
     _HAS_ORTOOLS = True
 except ImportError:
     # Bound so class bodies below can reference it; Python evaluates a class body
     # before skipUnless can suppress the class.
-    CpSatLayoutSolver = None  # type: ignore[assignment,misc]
+    OrToolsFamilySolver = None  # type: ignore[assignment,misc]
     _SympyExprToCpSat = None  # type: ignore[assignment,misc]
     _HAS_ORTOOLS = False
-    CpSatLayoutSolver = None  # type: ignore[assignment,misc]
+    OrToolsFamilySolver = None  # type: ignore[assignment,misc]
 
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     BestFitLayoutSolver,
@@ -1553,7 +1553,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
     global ``AddNoOverlap2D``, so they pin down chain-sharing and the degenerate
     single-use (zero-width) parent."""
 
-    solver_class = CpSatLayoutSolver
+    solver_class = OrToolsFamilySolver
 
     def test_symbolic_reciprocal_core_count_selects_the_faster_candidate(self):
         buf = CoreDivisionBuffer(
@@ -2206,7 +2206,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
 @unittest.skipUnless(_HAS_ORTOOLS, "division gate tests need ortools")
 class TestCpSatDivisionGate(TestCase):
     def test_gate_preserves_exact_allowed_assignments(self):
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import _gate_divisions
+        from torch_spyre._inductor.scratchpad.sog.ortools_family import _gate_divisions
 
         class Solutions(cp_model.CpSolverSolutionCallback):
             def __init__(self, variables):
@@ -2747,7 +2747,7 @@ class TestSympyExprToCpSatPrinter(TestCase):
         # A product whose interval bound passes _MAX_PRODUCT_BOUND needs more
         # dynamic range than the model carries. Lowering raises instead of
         # rescaling factors, which could round a small one such as d to 0.
-        # _minimize_cost_expr turns the ValueError into its fallback policy.
+        # _lower_cost_expr turns the ValueError into its fallback policy.
         for domains in (
             {"a": (1, 2**20), "b": (1, 2**20), "d": (1, 32)},
             {"a": (1, 2**30), "d": (1, 32)},
@@ -2768,7 +2768,7 @@ class TestSympyExprToCpSatPrinter(TestCase):
 
     def _pinned_split_cost(self, expr, menus, candidate, full_product=False):
         # One buffer whose split symbols take ``menus[name][i]`` under candidate
-        # division i, wired the way ``_minimize_cost_expr`` wires a real buffer,
+        # division i, wired the way ``_register_symbols`` wires a real buffer,
         # with the division pinned. Returns the objective and the model.
         model = cp_model.CpModel()
         n = len(next(iter(menus.values())))
@@ -2931,7 +2931,7 @@ class TestCpSatPlacementOnly(BaseLayoutSolverTests, TestCase):
     valid packing rather than the gap heuristics' exact addresses.
     """
 
-    solver_class = CpSatLayoutSolver
+    solver_class = OrToolsFamilySolver
 
     def solve(self, buffers, size=LARGE_SIZE, alignment=1):
         if not buffers:
@@ -3011,7 +3011,7 @@ class TestCpSatPlacementOnly(BaseLayoutSolverTests, TestCase):
 
 @unittest.skipUnless(_HAS_ORTOOLS, "cpsat placement unit tests need ortools")
 class SolveStatsTest(TestCase):
-    """``CpSatLayoutSolver.last_solve_stats``: what the solve cost and returned.
+    """``OrToolsFamilySolver.last_solve_stats``: what the solve cost and returned.
 
     Nothing else in the pipeline records this, and the cost-expression dump
     reports it as the provenance of the plan it describes -- so a reader can
@@ -3028,10 +3028,12 @@ class SolveStatsTest(TestCase):
 
     def test_nothing_is_recorded_before_a_solve(self):
         """Empty, so a reader distinguishes "not recorded" from "no solve"."""
-        self.assertEqual(CpSatLayoutSolver(self._bufs(), 1 << 20).last_solve_stats, {})
+        self.assertEqual(
+            OrToolsFamilySolver(self._bufs(), 1 << 20).last_solve_stats, {}
+        )
 
     def test_an_objective_solve_is_recorded_as_one(self):
-        solver = CpSatLayoutSolver(self._bufs(), 1 << 20)
+        solver = OrToolsFamilySolver(self._bufs(), 1 << 20)
         solver.plan_layout_and_core_divisions(4000 * (1 - solver.buffers[0].sym_is_lx))
         stats = solver.last_solve_stats
         self.assertEqual(stats["status"], "OPTIMAL")
@@ -3040,10 +3042,10 @@ class SolveStatsTest(TestCase):
         self.assertGreater(stats["constraints"], 0)
 
     def test_the_fallback_passes_record_too(self):
-        """``_run`` solves in its own occupancy passes when no objective status
+        """the family solves in its own occupancy passes when no objective status
         comes back. Recording only the objective solve would leave those plans
         described by an earlier call's numbers."""
-        solver = CpSatLayoutSolver(self._bufs(), 1 << 20)
+        solver = OrToolsFamilySolver(self._bufs(), 1 << 20)
         solver.plan_layout_and_core_divisions()
         stats = solver.last_solve_stats
         self.assertEqual(stats["status"], "OPTIMAL")
@@ -3053,7 +3055,7 @@ class SolveStatsTest(TestCase):
         """The fallback records over the NOT_LINEARIZABLE entry, because it is
         the solve that produced the plan -- but the flag must not claim the
         objective chose it."""
-        solver = CpSatLayoutSolver(self._bufs(), 1 << 20)
+        solver = OrToolsFamilySolver(self._bufs(), 1 << 20)
         unlowerable = sympy.Function("NoSuchNode")(solver.buffers[0].sym_is_lx)
         with config.patch({"_cpsat_warn_on_cost_expr": True}):
             solver.plan_layout_and_core_divisions(unlowerable)
@@ -3066,7 +3068,7 @@ class UniquenessCheckTest(TestCase):
     cost is reported with a warning, and the probe never replaces the plan.
     """
 
-    _LOGGER = "torch_spyre._inductor.scratchpad.ilp_solver_ortools"
+    _LOGGER = "torch_spyre._inductor.scratchpad.sog.ortools_family"
 
     def setUp(self):
         # The probe is off by default (SPYRE_ENABLE_UNIQUENESS_CHECK).
@@ -3074,7 +3076,7 @@ class UniquenessCheckTest(TestCase):
 
     @staticmethod
     def _solver(size=1 << 20):
-        return CpSatLayoutSolver(
+        return OrToolsFamilySolver(
             [
                 CoreDivisionBuffer("b0", 128, [0, 2], core_divisions=[CoreDivision()]),
                 CoreDivisionBuffer("b1", 128, [1, 3], core_divisions=[CoreDivision()]),
@@ -3154,7 +3156,7 @@ class TestCpSatUnallocatedReads(TestCase):
         )
 
     def _pinned(self, bufs):
-        out = CpSatLayoutSolver(bufs, 1 << 20).plan_layout_and_core_divisions()
+        out = OrToolsFamilySolver(bufs, 1 << 20).plan_layout_and_core_divisions()
         return {b.name for b in out if b.address is not None}
 
     def test_only_non_candidate_reads_is_pinned(self):
@@ -3571,7 +3573,7 @@ class TestIdleCoreTiebreak(TestCase):
     """Plans the cost model prices equally go to the one with more cores, in
     both co-optimizing engines (issues #6330 and #6753)."""
 
-    SOLVERS = (CpSatLayoutSolver, SaCoOptimizingSolver)
+    SOLVERS = (OrToolsFamilySolver, SaCoOptimizingSolver)
 
     @staticmethod
     def _plan(solver_class, buffers, priced):

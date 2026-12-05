@@ -695,7 +695,7 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
         iteration_space_from_op,
     )
     from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
 
     graph, stage, consumer = staged_transport_graph
     b, x, n = iteration_space_from_op(consumer)
@@ -703,7 +703,7 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
     commit_iteration_space_ownership(consumer, committed)
     original_body = consumer.data
     original_ownership = consumer.iteration_space_ownership
-    allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=2**20)
+    allocator = CoOptimizingAllocator(OrToolsFamily, size=2**20)
     ordinary, _ = allocator._division_menus()._enumerate_core_divisions(
         consumer, config.sencores
     )
@@ -715,7 +715,7 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
     buffers = allocator._prepare_buffers(graph, program=program)
     actual = next(buf for buf in buffers if buf.name == consumer.name)
     assert actual.core_divisions == ordinary
-    solver = CpSatLayoutSolver(buffers, allocator.size)
+    solver = allocator._build_solver(buffers)
     result = allocator._solve(solver, graph, program=program)
     selected = next(buf for buf in result if buf.name == consumer.name)
     chosen = selected.core_divisions[selected.chosen_division]
@@ -745,7 +745,7 @@ def test_a_projected_direct_read_is_priced_with_its_consumer_s_executions(
         iteration_space_from_op,
     )
     from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
 
     graph, stage, consumer = staged_transport_graph
     b, x, n = iteration_space_from_op(consumer)
@@ -762,13 +762,11 @@ def test_a_projected_direct_read_is_priced_with_its_consumer_s_executions(
         return features
 
     monkeypatch.setattr(cost_features, "extract_op_features", spy)
-    allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=2**20)
+    allocator = CoOptimizingAllocator(OrToolsFamily, size=2**20)
     with config.patch({"_cpsat_warn_on_cost_expr": False}):
         allocator._build_optimization_graph(graph, [])
         buffers = allocator._prepare_buffers(graph, program=program)
-        allocator._solve(
-            CpSatLayoutSolver(buffers, allocator.size), graph, program=program
-        )
+        allocator._solve(allocator._build_solver(buffers), graph, program=program)
     stand_ins = [entry for entry in priced if not entry[0]]
     assert stand_ins, "no projected direct read was priced"
     for _is_consumer, stands_in_for, features in stand_ins:
@@ -802,8 +800,8 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
         iteration_space_from_op,
     )
     from torch_spyre._inductor.scratchpad import allocator as am
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
     from torch_spyre._inductor.scratchpad.sog import division_menus
+    from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
 
     graph, stage, consumer = staged_transport_graph
     b, x, n = iteration_space_from_op(consumer)
@@ -858,7 +856,7 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
             monkeypatch.setattr(
                 division_menus, "has_resolved_work_div_hint", lambda op: op is consumer
             )
-        allocator = am.CoOptimizingAllocator(CpSatLayoutSolver, size=2**20)
+        allocator = am.CoOptimizingAllocator(OrToolsFamily, size=2**20)
         if failure in ("source_clone", "relayout"):
             from torch_spyre._inductor.scratchpad.plan_solver import (
                 CoreDivision,

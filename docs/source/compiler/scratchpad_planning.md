@@ -345,7 +345,7 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 | `plan_solver.py` | `MemoryPlanSolver` ABC (declarative exclusion via `partition`/`excluded`), `LifetimeBoundBuffer` |
 | `greedy_solver.py` | `GreedyLayoutSolver` |
 | `firstfit_bestfit_solver.py` | `FirstFitLayoutSolver`, `BestFitLayoutSolver` |
-| `ilp_solver_ortools.py` | `CpSatLayoutSolver` (OR-Tools CP-SAT) |
+| `sog/ortools_family.py` | `OrToolsFamily` (OR-Tools CP-SAT) |
 | `cpsat_expr_printer.py` | `cost_expr_to_cpsat`, lowering the sympy cost expression into the CP-SAT objective |
 | `simulated_annealing.py` | `SimulatedAnnealingLayoutSolver` |
 | `cooling_schedules.py` | cooling schedules for the annealing search |
@@ -651,7 +651,7 @@ Both naturally avoid the "buffer at address 0 blocks everything else"
 failure mode of the greedy solver. They are not yet selected by default.
 Once a deeptools dependency clears, first-fit is the expected default.
 
-### CpSatLayoutSolver
+### OrToolsFamily
 
 `config.layout_solver = "cpsat"` selects an OR-Tools CP-SAT solver that
 models placement as a global 2D no-overlap (each resident buffer is an
@@ -673,7 +673,7 @@ requested.
 Those two modes minimize two different objectives:
 
 - **Placement-only** (no `co_optimizing_lx_planning`): a lexicographic
-  ladder in `_run`, each level pinning the previous level's optimum as a
+  ladder in `_solve_once`, each level pinning the previous level's optimum as a
   constraint before optimizing the next -- (1) minimize total HBM transfer
   traffic, (2) fewest coarse-tiling loop-group cuts, (3) maximize total
   core usage, (4) prefer a balanced division (minimize the summed squared
@@ -690,7 +690,7 @@ Those two modes minimize two different objectives:
   objective is instead the symbolic `cost_expr` the allocator builds from
   the analytical cost model -- predicted runtime, not traffic alone, so
   the matmul roofline term can pay for a spill.
-  `_minimize_cost_expr` (`scratchpad/ilp_solver_ortools.py`) maps each
+  `_register_symbols` (`scratchpad/sog/ortools_family.py`) maps each
   sympy symbol onto the matching CP-SAT decision variable and lowers the
   whole expression into the constraint model via `cost_expr_to_cpsat`
   (`_SympyExprToCpSat` in

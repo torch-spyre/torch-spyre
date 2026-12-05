@@ -222,7 +222,7 @@ def test_the_record_carries_the_context_the_buffers_cannot_show():
     context = {
         "op_names": {"C": "amax_1"},
         "op_ids": {"C": "op1"},
-        "env": {"sencores": 8, "lx_capacity": 1234, "solver": "CpSatLayoutSolver"},
+        "env": {"sencores": 8, "lx_capacity": 1234, "solver": "OrToolsFamily"},
         "solve": {"status": "OPTIMAL", "solve_s": 0.4},
     }
     rec = cost_expr_record(sympy.Integer(0), [], [p, c], CostParams(), context=context)

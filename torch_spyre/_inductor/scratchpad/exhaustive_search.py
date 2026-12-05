@@ -111,7 +111,7 @@ class ExhaustiveSearchSolver(CoreDivisionLayoutSolver):
     # ------------------------------------------------------------------
 
     def plan_layout(self, log_lx_usage: bool = False) -> list[LifetimeBoundBuffer]:
-        # Dispatch is per buffer, not per class (mirrors CpSatLayoutSolver): a
+        # Dispatch is per buffer, not per class (mirrors OrToolsFamily): a
         # buffer with no candidate divisions to choose among places here just
         # as well as through the joint entry point.
         return cast(
