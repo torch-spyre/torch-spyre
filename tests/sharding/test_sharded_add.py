@@ -1762,18 +1762,17 @@ def test_resize_of_sharded_tensor_reallocates_sharded():
         "non_dividing_shard_dim",
         "shard_dim_out_of_range",
         "box_view",
+        "empty_view",
     ],
 )
 def test_resize_of_sharded_tensor_fails_closed(mode):
     """A new shape that does not divide into non-empty shards along the
     shard dim, or that drops the rank below the shard dim, keeps failing
     closed; the tensor is left unchanged. So does resize_ of a VIEW of
-    sharded storage: a box view (x[8:16]) carries a storage offset, and
-    the reallocation addresses fresh storage as the base (offset 0) --
-    the view would read and write at its old offset into storage that no
-    longer contains it. The whole-base gate also covers empty views
-    (x[5:5]) once #6706 lands; they are not constructible on this
-    branch."""
+    sharded storage: a box view (x[8:16]) and an empty view (x[5:5])
+    fail the whole-base gate -- the reallocation addresses fresh storage
+    as the base (offset 0), so a view carrying an offset would read and
+    write at its old offset into storage that no longer contains it."""
     n = num_shards()
     if mode == "non_dividing_shard_dim":
         a = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
@@ -1781,6 +1780,10 @@ def test_resize_of_sharded_tensor_fails_closed(mode):
     elif mode == "shard_dim_out_of_range":
         a = _sharded(torch.randn(4, 8 * n, 64, dtype=torch.float16), 1, n)
         shape, match = (64,), "out of range"
+    elif mode == "empty_view":
+        base = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
+        a = base[5:5]
+        shape, match = (16, 64), "whole base"
     else:
         base = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
         a = base[8:16]
@@ -1796,26 +1799,35 @@ def test_resize_of_sharded_tensor_fails_closed(mode):
 @requires_emulation
 def test_set_of_plain_spyre_tensor_takes_the_source_layout():
     """set_(source) of a plain (unified) Spyre tensor takes the source's
-    device layout and DMA metadata, not the result's old ones: the
-    storage rebinding moves bytes, and a stale layout would read them
-    through the wrong shape's layout (PR #6866 review). Two plain tensors
-    whose layouts differ: a max-reserved tensor (layout sized for the
-    reservation's max) and a concrete-shape tensor."""
-    cpu = (torch.arange(8 * 64) % 97).reshape(8, 64).to(torch.float16)
-    reserved = torch.zeros(8, 64, dtype=torch.float16).to(
+    device layout, DMA metadata and reservation contract, not the result's
+    old ones: the storage rebinding moves bytes, and a stale layout would
+    read them through the wrong shape's layout (PR #6866 review).
+
+    The shapes are chosen so a stale layout MISREADS: [8, 64] rows are one
+    stick, but [16, 128] rows are two sticks, so row r sits at a different
+    device offset per layout — torch.equal cannot pass if the layout is
+    stale (rereview: the earlier [8,64]-vs-reserved-[8,64] pair addressed
+    the same bytes either way and did not discriminate).
+    """
+    b_cpu = (torch.arange(16 * 128) % 97).reshape(16, 128).to(torch.float16)
+    a = torch.zeros(8, 64, dtype=torch.float16).to("spyre")
+    b = b_cpu.to("spyre")
+
+    a.set_(b)
+    assert tuple(a.shape) == (16, 128)
+    assert torch.equal(a.cpu(), b_cpu)
+
+    # The reservation contract travels with the layout: a still-reserved
+    # source hands its reservation to the result, so a later resize_
+    # within the reserved range reuses the storage instead of rejecting.
+    reserved_src = torch.zeros(8, 64, dtype=torch.float16).to(
         "spyre", dynamic={0: {"min": 8, "max": 64}}
     )
-    plain = cpu.to("spyre")
-
-    reserved.set_(plain)
-    assert not torch.spyre.is_sharded(reserved)
-    assert torch.equal(reserved.cpu(), plain.cpu())
-
-    # And the reverse direction: the concrete tensor takes the reserved
-    # layout (and the reservation contract) from the source.
-    plain2 = torch.zeros(8, 64, dtype=torch.float16).to("spyre")
-    plain2.set_(reserved)
-    assert torch.equal(plain2.cpu(), plain.cpu())
+    dst = torch.zeros(8, 64, dtype=torch.float16).to("spyre")
+    dst.set_(reserved_src)
+    dst.resize_(32, 64)
+    dst.copy_(torch.zeros(32, 64, dtype=torch.float16).to("spyre"))
+    assert tuple(dst.shape) == (32, 64)
 
 
 @requires_emulation
