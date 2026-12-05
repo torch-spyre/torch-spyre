@@ -27,7 +27,9 @@ from __future__ import annotations
 
 from collections import Counter
 import logging
+import functools
 import math
+import re
 import operator
 from fractions import Fraction
 from functools import cache
@@ -38,6 +40,7 @@ import sympy
 from sympy.core.function import AppliedUndef
 from sympy.printing.printer import Printer
 
+from torch_spyre._inductor import config
 from torch_spyre._inductor.scratchpad.cost_expr_numpy import numpy_eval
 
 if TYPE_CHECKING:
@@ -186,6 +189,187 @@ class memoize_method:
         return bound_cache
 
 
+@functools.lru_cache(maxsize=1 << 16)
+def _scaled_round(number: sympy.Number, m: int) -> sympy.Expr:
+    """``(number * m).round()``, memoized.
+
+    ``Expr.round`` goes through ``evalf`` and was about half of
+    ``_integerize_minmax``. The cost objective repeats the same coefficients
+    for every repeated block (each transformer layer), and the result is a
+    pure function of the number, so a cache returns the same object the call
+    would build.
+    """
+    return (number * m).round()
+
+
+_MISSING = object()
+_TOKEN_RE = re.compile(r"(?<![A-Za-z])(buf\d+|arg\d+_\d+)")
+_CANON_RE = re.compile(r"(cbuf\d+|argc\d+)")
+
+
+class _NotCanonicalizable(Exception):
+    """A rewrite step depends on symbol-name order; rewrite the real term."""
+
+
+def _natural_key(name: str):
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", name)]
+
+
+def _canonical_names(term: sympy.Expr, buffer_map: dict):
+    """(cache key, real->canonical, canonical->real symbol maps) for ``term``,
+    or None. Buffer tokens are numbered in natural order of the real symbol
+    names, so blocks numbered in the same topological order map alike. The
+    key carries, per split/tile symbol, the candidate values ``_inv_scale``
+    reads, so two terms share a rewrite only if every lookup agrees."""
+    syms = sorted(term.free_symbols, key=lambda x: _natural_key(x.name))
+    if not syms:
+        return None
+    tokens: dict[str, str] = {}
+    for sym in syms:
+        for tok in _TOKEN_RE.findall(sym.name):
+            if tok not in tokens:
+                tokens[tok] = (
+                    f"argc{len(tokens)}"
+                    if tok.startswith("arg")
+                    else f"cbuf{len(tokens)}"
+                )
+    back = {c: r for r, c in tokens.items()}
+    to_canon, to_real, lookups = {}, {}, []
+    for sym in syms:
+        cname = _TOKEN_RE.sub(lambda m: tokens[m.group(0)], sym.name)
+        c = sympy.Symbol(cname, **sym.assumptions0)
+        if c in to_real and to_real[c] != sym:
+            return None
+        to_canon[sym] = c
+        to_real[c] = sym
+        entry = buffer_map.get(sym.name)
+        lookups.append((cname, None if entry is None else tuple(entry[1])))
+    try:
+        key = (_shape_key(term, to_canon), tuple(lookups))
+        hash(key)
+    except TypeError:
+        return None
+    # Maps whole canonical names (including symbols the rewrite creates,
+    # e.g. inv_split_cbuf0_d0) back by token.
+    to_real_name = lambda n: _CANON_RE.sub(lambda m: back[m.group(0)], n)  # noqa: E731
+    return key, to_canon, _RealNames(to_real, to_real_name)
+
+
+class _RealNames(dict):
+    """canonical symbol -> real symbol, extended on demand to symbols the
+    rewrite created (``inv_*``, ``log2_*``) by renaming their tokens."""
+
+    def __init__(self, base: dict, to_real_name):
+        super().__init__(base)
+        self.to_real_name = to_real_name
+
+    def __missing__(self, sym):
+        real = sympy.Symbol(self.to_real_name(sym.name), **sym.assumptions0)
+        self[sym] = real
+        return real
+
+
+def _shape_key(expr, to_canon: dict):
+    """A hashable tuple that equals for two terms exactly when renaming one's
+    symbols per ``to_canon`` yields the other: (class, args) all the way down,
+    symbols as their canonical name and assumptions. Unlike renaming, it builds
+    no sympy objects, which made the key the costliest part of a cache hit."""
+    memo: dict = {}
+
+    def go(e):
+        if isinstance(e, sympy.Symbol):
+            c = to_canon.get(e, e)
+            return ("S", c.name, tuple(sorted(c.assumptions0.items())))
+        if not e.args:
+            # Typed: Float(1.0) and Integer(1) can compare equal but are not
+            # interchangeable inside a rewrite.
+            return (type(e), e)
+        got = memo.get(id(e))
+        if got is None:
+            got = (e.func, tuple(go(a) for a in e.args))
+            memo[id(e)] = got
+        return got
+
+    return go(expr)
+
+
+def _rename_symbols(expr, mapping) -> sympy.Expr:
+    """``expr`` with its symbols renamed per ``mapping``, rebuilt WITHOUT
+    evaluation: renaming symbols that share assumptions changes no eval
+    decision, and re-evaluating is what the rewrite cache exists to avoid."""
+    if not isinstance(expr, sympy.Basic):
+        return expr
+    memo: dict = {}
+
+    def go(e):
+        if isinstance(e, sympy.Symbol):
+            if isinstance(mapping, _RealNames) or e in mapping:
+                return mapping[e]
+            return e
+        if not e.args:
+            return e
+        got = memo.get(id(e))
+        if got is not None:
+            return got
+        args = tuple(go(a) for a in e.args)
+        if all(a is b for a, b in zip(args, e.args)):
+            memo[id(e)] = e
+            return e
+        try:
+            out = e.func(*args, evaluate=False)
+        except TypeError:
+            out = e.func(*args)
+        memo[id(e)] = out
+        return out
+
+    return go(expr)
+
+
+class _CanonicalRewriteView:
+    """Runs ``_SympyExprToCpSat._rewrite`` in canonical names: the name
+    lookups the rewrite makes go to the real buffer/symbol maps."""
+
+    def __init__(self, real, to_real: "_RealNames"):
+        self._real = real
+        self._to_real_name = to_real.to_real_name
+        self._buffer_map = _TranslatingMap(real._buffer_map, self._to_real_name)
+        self._sym_map = _RefuseProductLookups()
+
+    def __getattr__(self, name):
+        import inspect
+
+        raw = inspect.getattr_static(type(self._real), name, _MISSING)
+        if inspect.isfunction(raw):
+            # A plain method: bind it to this view so its self._buffer_map /
+            # self._sym_map lookups see the translated maps.
+            return raw.__get__(self, type(self))
+        # Static/class methods, properties, instance attributes: as on the real
+        # printer.
+        return getattr(self._real, name)
+
+
+class _TranslatingMap:
+    def __init__(self, real: dict, to_real_name):
+        self._real, self._to_real_name = real, to_real_name
+
+    def get(self, name, default=None):
+        return self._real.get(self._to_real_name(name), default)
+
+    def __getitem__(self, name):
+        return self._real[self._to_real_name(name)]
+
+    def __contains__(self, name):
+        return self._to_real_name(name) in self._real
+
+
+class _RefuseProductLookups:
+    def __contains__(self, name):
+        raise _NotCanonicalizable(name)
+
+    def get(self, name, default=None):
+        raise _NotCanonicalizable(name)
+
+
 class _SympyExprToCpSat(Printer):
     """Translates a sympy cost expression into an OR-Tools CP-SAT expression
     over an existing ``sympy symbol -> CP-SAT var`` mapping.
@@ -329,9 +513,42 @@ class _SympyExprToCpSat(Printer):
         """Return the CP-SAT expression equivalent to ``cost_expr`` under
         ``sym_map`` (``sympy symbol -> CP-SAT var``)."""
         logger.debug("[CP-SAT layout solver] cost expr (raw): %s", cost_expr)
-        cost_expr = self._rewrite(cost_expr)
+        if config.cpsat_shared_term_rewrite and isinstance(cost_expr, sympy.Add):
+            cost_expr = sympy.Add(
+                *(self._rewrite_shared(t) for t in sympy.Add.make_args(cost_expr))
+            )
+        else:
+            cost_expr = self._rewrite(cost_expr)
         logger.debug("[CP-SAT layout solver] cost expr (linearized): %s", cost_expr)
         return self._print(cost_expr)
+
+    def _rewrite_shared(self, term: sympy.Expr) -> sympy.Expr:
+        """``self._rewrite(term)``, computed once per term *shape*.
+
+        A repeated block (each transformer layer) contributes the same terms
+        over its own buffers. The term is renamed to canonical buffer tokens
+        (``_canonical_names``), rewritten there with the two name lookups the
+        rewrite makes (``_inv_scale``'s candidate values, the product-symbol
+        check) translated back to real names, and the result renamed back
+        without re-evaluation. A term whose rewrite needs a product symbol is
+        refused (``_NotCanonicalizable``) and rewritten directly: product
+        names are built by sorting symbol names, which renaming can reorder."""
+        canon = _canonical_names(term, self._buffer_map)
+        if canon is None:
+            return self._rewrite(term)
+        key, to_canon, to_real = canon
+        cache = self.__dict__.setdefault("_shared_rewrites", {})
+        hit = cache.get(key, _MISSING)
+        if hit is _MISSING:
+            proxy = _CanonicalRewriteView(self, to_real)
+            try:
+                hit = proxy._rewrite(_rename_symbols(term, to_canon))
+            except _NotCanonicalizable:
+                hit = None
+            cache[key] = hit
+        if hit is None:
+            return self._rewrite(term)
+        return _rename_symbols(hit, to_real)
 
     def _rewrite(self, cost_expr: sympy.Expr) -> sympy.Expr:
         """The symbolic rewrites that bring ``cost_expr`` into the form the
@@ -509,6 +726,19 @@ class _SympyExprToCpSat(Printer):
         # bound is numeric.
         if not expr.is_Piecewise:
             return expr
+        # Rebuilding a Piecewise re-runs its eval (condition simplification
+        # through the assumptions system); that was most of this rewrite pass.
+        # When no condition is an inverse comparison nothing changes, so keep
+        # the node as is.
+        if not any(
+            cond.is_Relational
+            and cond.lhs.is_Pow
+            and cond.lhs.exp == -1
+            and cond.lhs.base.is_Symbol
+            and cond.lhs.base.is_nonnegative
+            for _, cond in expr.args
+        ):
+            return expr
         args = []
         for value, cond in expr.args:
             if (
@@ -577,8 +807,17 @@ class _SympyExprToCpSat(Printer):
                     )
 
             new_args = [apply(a) for a in arg.args]
+            # Scaling every value of a Piecewise by |m| > 0 leaves its
+            # conditions, and which values are equal, unchanged, so the
+            # rebuilt node needs no re-evaluation (Piecewise.eval simplifies
+            # the conditions through the assumptions system: most of this pass).
+            rebuilt = (
+                arg.func(*new_args, evaluate=False)
+                if isinstance(arg, sympy.Piecewise)
+                else arg.func(*new_args)
+            )
             return (
-                arg.func(*new_args)
+                rebuilt
                 * sympy.sign(m)
                 * sympy.Mul(*(expr.args[1:idx] + expr.args[idx + 1 :]))
             )
@@ -607,10 +846,10 @@ class _SympyExprToCpSat(Printer):
 
         def _process_inner(expr):
             if isinstance(expr, sympy.Mul) and isinstance(expr.args[0], sympy.Number):
-                a = (expr.args[0] * m).round()
+                a = _scaled_round(expr.args[0], m)
                 r = sympy.Mul(a, *expr.args[1:])
             elif isinstance(expr, sympy.Number):
-                r = (expr * m).round()
+                r = _scaled_round(expr, m)
             else:
                 r = expr * m
             return r

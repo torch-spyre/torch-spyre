@@ -100,7 +100,10 @@ below are written once against whichever wrapper ``_wrap`` chose.
 
 from __future__ import annotations
 
+import collections
+import functools
 import logging
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import cache
@@ -162,6 +165,11 @@ _CRASHING_SUBSOLVERS = (
     "variables_shaving_no_lp",
     "variables_shaving_max_lp",
 )
+
+# CP-SAT subsolvers left out of a layer-tied solve when
+# config.cpsat_skip_local_search_workers is set: they stop only between long
+# batches, so the solve outlives its proof.
+_LOCAL_SEARCH_SUBSOLVERS = ("fj", "fj_lin", "ls", "ls_lin")
 
 # Buffer type the wrapper carries: the base placement wrapper holds any
 # LifetimeBoundBuffer; the joint subclass binds this to CoreDivisionBuffer.
@@ -618,6 +626,299 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
 
     def decision_variables(self) -> list:
         return [*super().decision_variables(), self.division]
+
+
+def _natural_key(name: str) -> list:
+    return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", name)]
+
+
+def _tie_signature(t: "_LifetimeBufferWithCpVars"):
+    """What must agree for two buffers to be able to share a plan: the
+    candidate menu (per-core sizes, core counts, split shapes), the footprint,
+    the lifetime length and the shape of the decision-variable list."""
+    b = t.buffer
+    divs = getattr(b, "core_divisions", None) or []
+    return (
+        type(t).__name__,
+        b.size,
+        b.end_time - b.start_time,
+        tuple(
+            (b.per_core_size(i), cd.cores_used, tuple(sorted(cd.splits.values())))
+            for i, cd in enumerate(divs)
+        ),
+        tuple(len(x) for x in (t.merge_vars, t.relayout_reads)),
+        len(t.decision_variables()),
+    )
+
+
+def _owned_symbols(t: "_LifetimeBufferWithCpVars") -> dict:
+    """The objective symbols a buffer owns, keyed by role (residency, division
+    index, split per axis, tile count per axis)."""
+    b = t.buffer
+    owned = {("is_lx",): b.sym_is_lx}
+    if isinstance(t, _CoreDivisionBufferWithCpVars):
+        owned[("division",)] = b.sym_division
+        for key, sym in b.sym_core_divs.items():
+            owned[("split", key)] = sym
+        for key, sym in b.sym_tile_counts.items():
+            owned[("tiles", key)] = sym
+    return owned
+
+
+def _structural_labels(order, tensors, rounds: int = 3) -> list[dict[str, int]]:
+    """Labels per buffer that are equal for buffers in the same place of
+    identical blocks: its own signature, refined ``rounds`` times by the
+    labels of its producers and consumers (Weisfeiler-Lehman style). Returns
+    every round, finest last. Labels are interned in a fixed order, so they
+    do not depend on hash seeds."""
+    names = [t.name for t in order]
+    parents = {n: [p for p in tensors[n].parents if p in tensors] for n in names}
+    children: dict[str, list] = {n: [] for n in names}
+    for n in names:
+        for p in parents[n]:
+            children[p].append(n)
+    ids: dict = {}
+
+    def intern(key) -> int:
+        return ids.setdefault(key, len(ids))
+
+    label = {n: intern(_tie_signature(tensors[n])) for n in names}
+    levels = [label]
+    for _ in range(rounds):
+        label = {
+            n: intern(
+                (
+                    label[n],
+                    tuple(sorted(label[p] for p in parents[n])),
+                    tuple(sorted(label[c] for c in children[n])),
+                )
+            )
+            for n in names
+        }
+        levels.append(label)
+    return levels
+
+
+class _TermKeys:
+    """Integer keys for sympy terms that are equal exactly when the terms are
+    equal after renaming symbols, built without constructing sympy objects
+    (``xreplace`` re-evaluates every ``Min``/``Max``/``Piecewise`` it
+    rebuilds, which is slow on large cost terms). Arguments of ``Add``,
+    ``Mul``, ``Min`` and ``Max`` are compared as a multiset, since sympy
+    orders them by symbol name and renaming can reorder them."""
+
+    _UNORDERED = (sympy.Add, sympy.Mul, sympy.Min, sympy.Max)
+
+    def __init__(self):
+        self._ids: dict = {}
+
+    def _intern(self, key) -> int:
+        return self._ids.setdefault(key, len(self._ids))
+
+    def of(self, expr: sympy.Expr, rename: dict) -> int:
+        memo: dict = {}
+
+        def go(e) -> int:
+            got = memo.get(id(e))
+            if got is not None:
+                return got
+            if isinstance(e, sympy.Symbol):
+                got = self._intern(("S", rename.get(e, e)))
+            elif not e.args:
+                # Typed: Float(1.0) and Integer(1) compare equal but differ.
+                got = self._intern((type(e), e))
+            else:
+                args = [go(a) for a in e.args]
+                if e.func in self._UNORDERED:
+                    args.sort()
+                got = self._intern((e.func, tuple(args)))
+            memo[id(e)] = got
+            return got
+
+        return go(expr)
+
+
+# How many of the commonest label gaps _tie_repeated_segments scores as the
+# block length.
+_STRIDE_CANDIDATES = 16
+# How many later occurrences of a label each gap count looks ahead.
+_STRIDE_SPAN = 4
+
+
+def _tie_repeated_segments(model, tensors, cost_expr=None) -> Optional[int]:
+    """Tie the plan of each repeated block (transformer layer) to the block
+    before it: matched buffers get equal decision variables (division,
+    residency, merge and served literals).
+
+    Partners. Each buffer gets structural labels (``_structural_labels``):
+    its own signature refined by its producers' and consumers' labels, so two
+    look-alike buffers in different roles (a query and a key projection) get
+    different labels. ``stride`` is the time shift that pairs the most equal
+    labels; the k-th buffer of a label created at step ``t`` is the partner
+    candidate of the k-th of that label created at ``t + stride``, on the
+    finest label that pairs it.
+
+    A candidate pair is tied only if both checks hold against the candidate
+    pairs (the correspondence between blocks):
+
+    * dataflow: each producer of ``a`` has the producer of ``b`` as partner
+      (or is the very same buffer, e.g. one both read); a buffer with no
+      producer needs a paired consumer;
+    * objective: the cost terms mentioning ``a``, with every paired buffer's
+      symbols renamed to its partner's, are exactly the terms mentioning
+      ``b``. So a tied pair is priced identically, and a term that also
+      mentions an unpaired buffer matches only if ``b``'s term mentions that
+      same buffer.
+
+    The ties are gated on one literal, pinned true by the returned constraint
+    (index); clearing that pin restores the untied model. Offsets are never
+    tied, and every capacity / no-overlap / in-place constraint stays on the
+    full model, so any plan the tied model admits is a plan of the untied
+    model: the ties can only cost optimality, never correctness."""
+    order = sorted(
+        tensors.values(),
+        key=lambda t: (t.start_time, _natural_key(t.name)),
+    )
+    n = len(order)
+    if n < 8:
+        return None
+    # Without an objective there is nothing to tell an identical block from
+    # buffers that only look alike: tie nothing.
+    if cost_expr is None:
+        return None
+    levels = _structural_labels(order, tensors)
+    by_step: dict[int, list] = collections.defaultdict(list)
+    for t in order:
+        by_step[t.start_time].append(t)
+    last = max(by_step)
+
+    def match(group, later) -> list:
+        """Pairs of equal label, each buffer used once, in name order: on
+        the finest label first, then the buffers still unpaired on coarser
+        ones. Near the ends of the graph the refined labels differ (the first
+        block has no block before it), and the coarser rounds still pair
+        those buffers for the checks below to judge."""
+        pairs: list = []
+        for label in reversed(levels):
+            waiting: dict = collections.defaultdict(collections.deque)
+            for b in later:
+                waiting[label[b.name]].append(b)
+            left = []
+            for a in group:
+                if waiting.get(label[a.name]):
+                    pairs.append((a, waiting[label[a.name]].popleft()))
+                else:
+                    left.append(a)
+            taken = {id(b) for _, b in pairs}
+            group, later = left, [b for b in later if id(b) not in taken]
+        return pairs
+
+    # Candidate strides: a block's length is the gap between a buffer and
+    # the same buffer of a later block, which share a fine label. A label
+    # can recur inside a block too (two norms per layer), so the block
+    # length may span several occurrences: count the gaps to the next
+    # _STRIDE_SPAN occurrences of each label, and score only the commonest.
+    # Scoring every shift instead costs a full match per shift, quadratic
+    # in the depth.
+    steps_of: dict[int, list] = collections.defaultdict(list)
+    for t in order:
+        steps_of[levels[-1][t.name]].append(t.start_time)
+    gaps: collections.Counter = collections.Counter()
+    for steps in steps_of.values():
+        steps = sorted(set(steps))
+        for i, here in enumerate(steps):
+            for there in steps[i + 1 : i + 1 + _STRIDE_SPAN]:
+                if 4 <= there - here <= last // 2:
+                    gaps[there - here] += 1
+    candidates = sorted(g for g, _ in gaps.most_common(_STRIDE_CANDIDATES))
+    best_pairs, stride = 0, None
+    for s in candidates:
+        pairs = sum(
+            len(match(group, by_step.get(step + s, ())))
+            for step, group in by_step.items()
+        )
+        if pairs > best_pairs:
+            best_pairs, stride = pairs, s
+    # At least two full blocks' worth of matches, else there is no repeat.
+    if stride is None or best_pairs < 0.4 * n:
+        return None
+
+    partner: dict[str, str] = {}
+    for step, group in by_step.items():
+        for a, b in match(group, by_step.get(step + stride, ())):
+            partner[a.name] = b.name
+
+    owned = {name: _owned_symbols(t) for name, t in tensors.items()}
+    owner = {sym: name for name, syms in owned.items() for sym in syms.values()}
+    terms_of: dict[str, list[int]] = collections.defaultdict(list)
+    terms = list(sympy.Add.make_args(cost_expr))
+    for i, term in enumerate(terms):
+        for name in {owner[s] for s in term.free_symbols if s in owner}:
+            terms_of[name].append(i)
+    children: dict[str, set] = collections.defaultdict(set)
+    for t in tensors.values():
+        for p in t.parents:
+            children[p].add(t.name)
+
+    def rename_map(a: str) -> Optional[dict]:
+        b = partner[a]
+        if owned[a].keys() != owned[b].keys():
+            return None
+        return {owned[a][role]: owned[b][role] for role in owned[a]}
+
+    renames = {a: rename_map(a) for a in partner}
+    for a in [a for a, m in renames.items() if m is None]:
+        del partner[a], renames[a]
+
+    # Every candidate pair's symbols renamed to its partner's. One map for
+    # all pairs: the cost check asks whether ``a``'s terms, read through the
+    # correspondence, are ``b``'s terms.
+    to_partner = {sym: renames[a][sym] for a in partner for sym in owned[a].values()}
+    keys = _TermKeys()
+    renamed_key = functools.cache(lambda i: keys.of(terms[i], to_partner))
+    own_key = functools.cache(lambda i: keys.of(terms[i], {}))
+
+    def dataflow_repeats(a, b) -> bool:
+        # Producers outside this solve have no decision to tie; they only
+        # have to be equally many (the objective check covers their terms).
+        a_in = [p for p in a.parents if p in tensors]
+        b_in = [p for p in b.parents if p in tensors]
+        if len(a.parents) != len(b.parents) or len(a_in) != len(b_in):
+            return False
+        if a_in:
+            return sorted(partner.get(p, p) for p in a_in) == sorted(b_in)
+        return any(partner.get(c) in children[b.name] for c in children[a.name])
+
+    def priced_alike(a: str, b: str) -> bool:
+        mine = collections.Counter(renamed_key(i) for i in terms_of.get(a, ()))
+        return mine == collections.Counter(own_key(i) for i in terms_of.get(b, ()))
+
+    # Both checks read the correspondence (every candidate pair), not the
+    # ties: a pair at the graph's edge that is not tied still says which
+    # buffer of the next block stands where, so its neighbours can be judged.
+    tied = [
+        (a, b)
+        for a, b in partner.items()
+        if dataflow_repeats(tensors[a], tensors[b]) and priced_alike(a, b)
+    ]
+    if not tied:
+        return None
+    gate = model.new_bool_var("tie_repeated_layers")
+    for a_name, b_name in tied:
+        a, b = tensors[a_name], tensors[b_name]
+        for va, vb in zip(a.decision_variables(), b.decision_variables()):
+            if isinstance(va, int) or isinstance(vb, int):
+                continue
+            model.add(va == vb).only_enforce_if(gate)
+    pin = model.add(gate == 1)
+    logger.info(
+        "[CP-SAT layout solver] tied %d/%d buffers across repeated blocks "
+        "(stride %d steps)",
+        len(tied),
+        n,
+        stride,
+    )
+    return pin.index
 
 
 class CpSatLayoutSolver(CoreDivisionLayoutSolver):
@@ -1364,6 +1665,20 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             objective=objective,
         ) as event:
             status = solver.Solve(model)
+            pin = getattr(self, "_tie_pin", None)
+            if pin is not None and status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                # The layer ties are a search restriction, never a correctness
+                # requirement: drop them (pin the gate literal free) and solve
+                # the model as it was.
+                logger.warning(
+                    "[CP-SAT layout solver] tied-layer solve returned %s; "
+                    "re-solving without the ties",
+                    solver.StatusName(status),
+                )
+                event.meta["ties_dropped"] = True
+                model.proto.constraints[pin].linear.domain[:] = [0, 1]
+                self._tie_pin = None
+                status = solver.Solve(model)
         event.meta["status"] = solver.StatusName(status)
         event.meta["solver_wall_s"] = round(solver.WallTime(), 3)
         self.last_solve_stats = {
@@ -1393,6 +1708,13 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         self._add_inplace_relaxation(model, tensors)
         self._add_core_division(model, tensors, children_of, forced_reasons, copies)
         self._constrain_relayout_copies(model, tensors, copies)
+
+        # Repeated blocks share one plan (see _tie_repeated_segments); the
+        # ties are dropped again in _solve_and_record if they make the model
+        # unsolvable.
+        self._tie_pin = None
+        if config.cpsat_tie_repeated_layers:
+            self._tie_pin = _tie_repeated_segments(model, tensors, cost_expr)
 
         solver = cp_model.CpSolver()
         if self._time_limit_seconds:
@@ -1435,6 +1757,12 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         # TODO: drop this workaround once the pinned OR-tools has the fix for
         # google/or-tools#5532 (tracked in torch-spyre#5727).
         solver.parameters.ignore_subsolvers.extend(_CRASHING_SUBSOLVERS)
+        # With repeated layers tied the other workers prove the optimum fast,
+        # and the local-search workers only delay the return (see
+        # config.cpsat_skip_local_search_workers). Untied, a time-limited solve
+        # still leans on them for its plan, so they stay.
+        if config.cpsat_skip_local_search_workers and self._tie_pin is not None:
+            solver.parameters.ignore_subsolvers.extend(_LOCAL_SEARCH_SUBSOLVERS)
 
         # Loop-group boundaries the tiling implies. Empty unless the joint
         # solve is actually choosing tilings, which makes the cut stage inert.
