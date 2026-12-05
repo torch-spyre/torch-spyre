@@ -11,13 +11,55 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Minimal allreduce example: a range input, a bit-exact / tolerance check, and a
+# pass/fail exchange so no rank hangs after a failure. It is not a test suite.
+# For full coverage (exact patterns, integer and chunking cases, 1D-4D shapes,
+# large tensors, async, non-zero root, forced algorithms) run
+# tests/distributed/test_allreduce.py.
 import argparse
+from datetime import timedelta
+import math
 import torch
 import torch.distributed as dist
 import os
 
 DEVICE = torch.device(f"spyre:{os.getenv('RANK', '0')}")
 C10D_BACKEND = "spyreccl"
+
+# DLFloat16 (1-6-9 format: 9 mantissa bits) holds every integer up to 2**10
+# exactly. The same constants and checks live in tests/distributed/utils.py.
+EXACT_LIMIT = 1024.0
+# Algorithms that accumulate rank by rank, a chain N - 1 deep instead of a tree
+# of depth ceil(log2 N). spyre-comms upper-cases env values before matching.
+SEQUENTIAL_ALGOS = frozenset({"LINEARBCAST", "PIPELINELINEAR"})
+
+
+def accumulation_depth(comm_size):
+    """Longest chain of DLFloat16 additions for the selected algorithm."""
+    if comm_size <= 1:
+        return 1
+    if os.environ.get("COLL_ALLREDUCE_ALGO", "").upper() in SEQUENTIAL_ALGOS:
+        return comm_size - 1
+    return math.ceil(math.log2(comm_size))
+
+
+def check_close(result, expected, comm_size):
+    """Check a SUM of non-negative, DLFloat16-exact integers against the exact sum.
+
+    Sums up to 1024 are exactly representable in any reduction order, so they
+    must match bit for bit. Larger sums may round: the error is bounded by the
+    accumulation depth times the DLFloat16 ULP at the largest sum.
+    """
+    result = result.float()
+    expected = expected.float()
+    exact = expected <= EXACT_LIMIT
+    if not torch.equal(result[exact], expected[exact]):
+        raise RuntimeError("sums <= 1024 must be exact, but the result differs")
+    if (~exact).any():
+        ulp = 2.0 ** (math.floor(math.log2(float(expected.max()))) - 9)
+        atol = accumulation_depth(comm_size) * ulp
+        if not torch.allclose(result[~exact], expected[~exact], atol=atol, rtol=0.0):
+            raise RuntimeError(f"sums > 1024 differ by more than atol={atol}")
 
 
 def run_test(comm_rank, comm_size, async_op=False):
@@ -34,7 +76,9 @@ def run_test(comm_rank, comm_size, async_op=False):
     num_elements = 128
 
     # Create contiguous range for this rank: rank 0 gets [0..num_elements-1],
-    # rank 1 gets [num_elements..2*num_elements-1], etc.
+    # rank 1 gets [num_elements..2*num_elements-1], etc. The inputs are exact in
+    # DLFloat16 only up to 1024, so this example needs
+    # comm_size * num_elements <= 1025.
     start_value = comm_rank * num_elements
     end_value = start_value + num_elements
     input_tensor = torch.arange(start_value, end_value, dtype=torch.float16)
@@ -52,11 +96,10 @@ def run_test(comm_rank, comm_size, async_op=False):
     # Position i gets: (0*num_elements + i) + (1*num_elements + i) + ... + ((comm_size-1)*num_elements + i)
     # = i*comm_size + num_elements*(0 + 1 + ... + (comm_size-1))
     # = i*comm_size + num_elements*comm_size*(comm_size-1)/2
-    expected_tensor = torch.zeros(num_elements, dtype=torch.float16)
-    for i in range(num_elements):
-        expected_tensor[i] = (
-            i * comm_size + num_elements * comm_size * (comm_size - 1) / 2
-        )
+    expected_tensor = (
+        torch.arange(num_elements, dtype=torch.float32) * comm_size
+        + num_elements * comm_size * (comm_size - 1) / 2
+    )
 
     if async_op:
         # Launch allreduce asynchronously — returns a Work handle immediately
@@ -68,7 +111,6 @@ def run_test(comm_rank, comm_size, async_op=False):
         # Block until the async collective has completed
         work.wait()
     else:
-        # Allreduce with the collective library (SUM operation)
         print(f"[{comm_rank} of {comm_size}] Allreduce Tensor (SUM): Spyre")
         dist.all_reduce(input_device, op=dist.ReduceOp.SUM)
 
@@ -78,13 +120,25 @@ def run_test(comm_rank, comm_size, async_op=False):
     print(f"[{comm_rank} of {comm_size}] {result[:10]} .. {result[-10:]}")
     print(f"  Expected values: {expected_tensor[:10]} .. {expected_tensor[-10:]}")
 
-    if torch.allclose(result, expected_tensor):
-        print(f"[{comm_rank} of {comm_size}] Reduced tensor is correct")
-    else:
+    # A failure on one rank must stop all of them: otherwise the passing ranks
+    # wait on the failed one until the launcher timeout.
+    failure = None
+    try:
+        check_close(result, expected_tensor, comm_size)
+    except RuntimeError as exc:
+        failure = exc
+
+    verdict = torch.tensor([0 if failure is None else 1], dtype=torch.int32)
+    dist.all_reduce(verdict, op=dist.ReduceOp.MAX)
+    if failure is not None:
         raise RuntimeError(
-            f"[{comm_rank} of {comm_size}] Reduced tensor is incorrect: "
-            f"expected {expected_tensor[:10]} but got {result[:10]}"
+            f"[{comm_rank} of {comm_size}] Allreduce result is incorrect: {failure}"
         )
+    if verdict.item():
+        raise RuntimeError(
+            f"[{comm_rank} of {comm_size}] Allreduce failed: another rank reported a mismatch"
+        )
+    print(f"[{comm_rank} of {comm_size}] Reduced tensor is correct")
 
 
 if __name__ == "__main__":
@@ -109,7 +163,9 @@ if __name__ == "__main__":
     # Initialize the distributed environment
     # Add 'cpu:gloo' since we want to use the backend as well
     print("# Initialize Distributed Group ")
-    dist.init_process_group(f"cpu:gloo,spyre:{C10D_BACKEND}")
+    dist.init_process_group(
+        f"cpu:gloo,spyre:{C10D_BACKEND}", timeout=timedelta(seconds=120)
+    )
 
     comm_size = dist.get_world_size()
     comm_rank = dist.get_rank()
