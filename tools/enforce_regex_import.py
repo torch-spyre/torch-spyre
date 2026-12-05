@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 import regex as re
@@ -11,6 +12,31 @@ ALLOWED_PATTERNS = [
     re.compile(r"^\s*import\s+regex\s+as\s+re\s*$"),
     re.compile(r"^\s*import\s+regex\s*$"),
 ]
+
+# Files that legitimately use stdlib `re`. Keep this list short; only add a
+# path here when the file must be portable to environments where the
+# third-party `regex` module isn't available.
+SKIP_FILES = {
+    "setup.py",
+    # Vendored verbatim from spyre-runtimes/scripts/get_torch_minor.py; used by
+    # the runner-image build pipeline AND by torch-spyre CI to derive the
+    # pytorch release branch from pyproject.toml. Must run without third-party
+    # deps to stay portable across both call sites.
+    "tools/get_torch_minor.py",
+}
+
+# Directories whose files all may use stdlib `re`.
+SKIP_DIRS = (
+    # A separate package that writes offline results bundles on air-gapped test
+    # hosts, installed there from a --no-deps wheel (no `regex`), so it and its
+    # tests run on the standard library alone.
+    "extensions/clickhouse-ingest/",
+)
+
+
+def is_skipped(filepath: str) -> bool:
+    path = Path(filepath).as_posix()
+    return path in SKIP_FILES or path.startswith(SKIP_DIRS)
 
 
 def get_staged_python_files() -> list[str]:
@@ -47,35 +73,23 @@ def check_file(filepath: str) -> list[tuple[int, str]]:
     return violations
 
 
-def main() -> int:
-    files = get_staged_python_files()
+def main(argv: list[str]) -> int:
+    # pre-commit passes the files to check: the staged ones on a commit, every
+    # tracked one under --all-files (as in CI). Run directly with no arguments,
+    # check the staged files.
+    files = (
+        [f for f in argv if f.endswith(".py")] if argv else get_staged_python_files()
+    )
     if not files:
         return 0
 
     total_violations = 0
 
-    # Files that legitimately use stdlib `re`. Keep this list short; only
-    # add a path here when the file must be portable to environments where
-    # the third-party `regex` module isn't available.
-    skip_files = {
-        "setup.py",
-        # Vendored verbatim from spyre-runtimes/scripts/get_torch_minor.py;
-        # used by the runner-image build pipeline AND by torch-spyre CI to
-        # derive the pytorch release branch from pyproject.toml. Must run
-        # without third-party deps to stay portable across both call sites.
-        "tools/get_torch_minor.py",
-        # Writes offline results bundles on air-gapped test hosts, from a --no-deps wheel or
-        # as a single copied file, so it runs on the standard library alone.
-        "extensions/clickhouse-ingest/spyre_clickhouse_ingest/offline.py",
-        # offline.py imports it in the wheel, which air-gapped hosts install with --no-deps (no `regex`).
-        "extensions/clickhouse-ingest/spyre_clickhouse_ingest/reference.py",
-    }
-
     for filepath in files:
         if not Path(filepath).exists():
             continue
 
-        if filepath in skip_files:
+        if is_skipped(filepath):
             continue
 
         violations = check_file(filepath)
@@ -98,4 +112,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))
