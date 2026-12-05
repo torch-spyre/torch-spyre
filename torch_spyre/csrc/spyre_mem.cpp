@@ -742,6 +742,8 @@ constexpr const char* kCopyAdvice =
     "Copy the original tensor, and take the dtype view on the CPU instead.";
 constexpr const char* kSetAdvice =
     "set_ a Spyre tensor of the geometry you need instead.";
+
+constexpr const char* kResizeAdvice = "Resize the original tensor instead.";
 }  // namespace
 
 /*
@@ -2528,7 +2530,7 @@ const at::Tensor& spyre_resize_(
   // divided) is the compiler's check and fails closed at compile, before
   // any launch.
   if (spyre_is_sharded(self)) {
-    auto* self_impl = spyre_impl_or_reject(self, "resize_", kSetAdvice);
+    auto* self_impl = spyre_impl_or_reject(self, "resize_", kResizeAdvice);
     TORCH_CHECK(self_impl->reserved_dims.empty(),
                 "resize_ on a sharded Spyre tensor with a max reservation is "
                 "not supported");
@@ -2544,8 +2546,9 @@ const at::Tensor& spyre_resize_(
         self.storage_offset() == 0 &&
             self.sizes().equals(c10::IntArrayRef(info.global_shape)),
         "resize_ of a sharded Spyre tensor is supported on the whole base "
-        "tensor only; this is a view at storage offset ",
-        self.storage_offset(), " of ", info.global_shape,
+        "tensor only; this is a view of shape ",
+        self.sizes(), " at storage offset ", self.storage_offset(),
+        " of a base with shape ", info.global_shape,
         " (resize the base tensor instead)");
     const int64_t rank = static_cast<int64_t>(size_int.size());
     TORCH_CHECK(rank > 0 && info.shard_dim < rank,
