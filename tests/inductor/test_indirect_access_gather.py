@@ -346,6 +346,17 @@ class _GatherScenarios:
             lambda x, i: torch.index_select(x, 0, i), x, i, expect=GATHER_OP_SPEC
         )
 
+    def test_index_select_by_row_of_2d_index(self):
+        """index_select by one row of a [P, Q] index (M-RoPE's T/H/W positions).
+
+        Q=64 fills two int64 index sticks, and the default layout puts the row
+        dim between them, so the index is relaid out with its rows outermost.
+        """
+        x, i = self._xi(P=3, two_d=True, dtype=torch.int64, M=4096, N=64, Q=64)
+        self._stage_and_e2e(
+            lambda x, i: torch.index_select(x, 0, i[1]), x, i, expect=GATHER_OP_SPEC
+        )
+
     @pytest.mark.skip(
         reason=(
             "backend compiler SIGABRT: std::fmod(dsDim, size) == 0 in "
