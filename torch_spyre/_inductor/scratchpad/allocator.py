@@ -44,9 +44,7 @@ from torch_spyre._inductor.work_division import (
     _view_for_div,
 )
 from torch_spyre._inductor.errors import Unsupported
-from torch_spyre._inductor.work_division_constraints import (
-    JOINT_TILING_AND_DIVISION_ATTR,
-)
+from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
 from torch_spyre._inductor.scratchpad.plan_solver import (
     cost_expr_record,
     CoreDivision,

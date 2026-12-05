@@ -66,7 +66,7 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
 )
 
 if TYPE_CHECKING:
-    from torch_spyre._inductor.work_division import TensorDep
+    from torch_spyre._inductor.work_division import OpIterationSpace, TensorDep
 
 
 @dataclasses.dataclass
@@ -102,6 +102,24 @@ class DivisionFrame:
     stick_vars: dict[sympy.Symbol, int]
     reduction_vars: list[sympy.Symbol]
     committed_splits: dict[sympy.Symbol, int] = dataclasses.field(default_factory=dict)
+
+    @classmethod
+    def from_op_iteration_space(
+        cls,
+        oi_space: "OpIterationSpace",
+        committed_splits: dict[sympy.Symbol, int] | None = None,
+    ) -> "DivisionFrame":
+        """The frame of ``oi_space``, whose extents (padded, or a tiled frame's)
+        the rules then judge."""
+        return cls(
+            it_space=oi_space.it_space,
+            it_space_adjusted=oi_space.it_space_adjusted,
+            output_td=oi_space.output_td,
+            input_tds=oi_space.input_tds,
+            stick_vars=oi_space.stick_vars,
+            reduction_vars=oi_space.reduction_vars,
+            committed_splits=committed_splits or {},
+        )
 
 
 ENCODED_FACTS = PortFact.QFP8WT | PortFact.STAGGERED_EA
@@ -694,6 +712,39 @@ def _direct_read_source_unsplit(
     return ConstraintResult(allowed_splits=allowed_splits)
 
 
+def _coarse_tile_local_unsplit(
+    node: SplitHolder, frame: DivisionFrame
+) -> ConstraintResult:
+    """Pin every coarse-tile-local dim's split to 1, on every op.
+
+    A tiled dim's extent is already the per-tile size the loop nest chose, and
+    ``allowed_splits`` values are core-partition counts. Splitting such a dim across
+    cores lets two ops in one loop body disagree about which core owns which slice.
+    Each op is divided independently, so without this pin an op's own search could
+    split it. A dim carrying a user ``work_div`` hint stays unpinned: the hint's own
+    validation applies it.
+    """
+    local = node.coarse_tile_local
+    if local is None:
+        return ConstraintResult()
+    hinted: set[sympy.Symbol] = set()
+    for name in local.hinted_dims:
+        for sym in frame.it_space:
+            if any(name in names for s, names in local.loop_var_dims if s == sym):
+                hinted.add(sym)
+                break
+    allowed_splits: dict[sympy.Symbol, frozenset[int]] = {}
+    for sym, extent in local.tiled:
+        if sym not in frame.it_space or sym in hinted:
+            continue
+        assert concretize_expr(extent) == concretize_expr(frame.it_space[sym]), (
+            f"{node.name}: tiled-dim extent {extent} for {sym} "
+            f"disagrees with its iteration-space extent {frame.it_space[sym]}."
+        )
+        allowed_splits[sym] = frozenset({1})
+    return ConstraintResult(allowed_splits=allowed_splits)
+
+
 # In evaluation order; an error names the first rule that finds a conflict.
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: _padded_reduction_unsplit,
@@ -701,6 +752,7 @@ SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.INDIRECT_ACCESS: _indirect_access_unsplit,
     Restriction.STRIDED_SPATIAL_UNSPLIT: _strided_spatial_unsplit,
     Restriction.WINDOW_UNSPLIT: _window_unsplit,
+    Restriction.COARSE_TILE_LOCAL_UNSPLIT: _coarse_tile_local_unsplit,
     Restriction.ALIGNED_OWNERSHIP: _aligned_ownership,
     Restriction.DIRECT_READ_SOURCE_UNSPLIT: _direct_read_source_unsplit,
     Restriction.OVERLAPPING_WINDOW_UNSPLIT: _overlapping_window_unsplit,
@@ -797,6 +849,22 @@ def splits_by_rule(
     if isinstance(rule, Restriction):
         return splits_while_stuck(node, rule, frame)
     return splits_for_port_fact(node, rule, frame)
+
+
+def constraints_for_op(
+    op: ComputedBuffer, frame: DivisionFrame, node: ComputeNode | None = None
+) -> ConstraintResult:
+    """The merge of every rule that applies to ``op``'s node against ``frame``,
+    checked against the splits ``frame`` already commits. The node is made from
+    ``op`` when the caller has none.
+
+    Raises ``Unsupported`` if a blocked dimension or hard domain conflicts with a
+    prior span-limit commitment, or intersections between domains are empty.
+    """
+    node = node if node is not None else node_for_op(op)
+    return merge_constraint_results(
+        op.get_name(), node_constraint_results(node, frame), frame.committed_splits
+    )
 
 
 def node_constraint_results(

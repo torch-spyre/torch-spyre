@@ -22,7 +22,11 @@ from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.scratchpad.sog.flags import Restriction
 
 if TYPE_CHECKING:
-    from torch_spyre._inductor.scratchpad.sog.graph import Axis, WorkSplit
+    from torch_spyre._inductor.scratchpad.sog.graph import (
+        Axis,
+        CoarseTileLocal,
+        WorkSplit,
+    )
     from torch_spyre._inductor.scratchpad.sog.solve_facts import DivisionMenu
     from torch_spyre._inductor.work_division import TensorDep
 
@@ -103,6 +107,7 @@ class Restickify(Step):
     # The tensor deps the work-division rules judge the op by, as on a node.
     input_deps: "tuple[TensorDep, ...] | None" = None
     output_dep: "TensorDep | None" = None
+    coarse_tile_local: "CoarseTileLocal | None" = None
     # How the op slices what it reads: a core-sliced resident source is safe to
     # read when this is the source's own partition.
     read_view: PerCoreView | None = None

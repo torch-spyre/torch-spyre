@@ -407,3 +407,17 @@ def advancing_levels(op: Operation) -> frozenset[int]:
     if write is not None:
         levels.update(i for i, a in enumerate(_index_advance(op, write)) if a != 0)
     return frozenset(levels)
+
+
+# Set on an operation whose coarse tiling and core division were chosen by one
+# solver, together. It exempts the op from
+# COARSE_TILE_LOCAL_UNSPLIT, whose pin guards against
+# *independent* per-op choosers -- see that function -- on the same ground as
+# the user ``work_div`` hint exemption there. Keyed on the op rather than a
+# config flag: the greedy passes run on the same graph and stay pinned, and an
+# op the hint pass tiled is in its loop before the menu is enumerated, so
+# its candidates respect the pin. Written by ``coarse_tiling.apply_tilings`` on
+# each op it tiles or adds to a nest, and never cleared: nothing
+# after scratchpad planning re-derives a work division, so its lifetime is the
+# rest of the compile.
+JOINT_TILING_AND_DIVISION_ATTR = "_work_division_chosen_with_tiling"

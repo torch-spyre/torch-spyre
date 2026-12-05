@@ -90,9 +90,7 @@ from torch_spyre._inductor.work_division import (
     hard_domain_violation,
     work_division_splits_are_legal,
 )
-from torch_spyre._inductor.work_division_constraints import (
-    JOINT_TILING_AND_DIVISION_ATTR,
-)
+from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
 
 logger = get_inductor_logger("scratchpad.apply_plan")
 

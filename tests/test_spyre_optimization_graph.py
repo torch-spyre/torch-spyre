@@ -540,6 +540,7 @@ def test_each_compute_class_carries_the_planned_restrictions(
         == expected
         | Restriction.ALIGNED_OWNERSHIP
         | Restriction.OVERLAPPING_WINDOW_UNSPLIT
+        | Restriction.COARSE_TILE_LOCAL_UNSPLIT
     )
 
 

@@ -40,6 +40,18 @@ class Axis:
 
 
 @dataclass(frozen=True)
+class CoarseTileLocal:
+    """What the coarse-tile loops an op sits in tile, for the rule that keeps those
+    dims whole: each tiled dim's iteration symbol with its extent in the op's own
+    ranges, and the user ``work_div`` hints (dim names, and the dim names each
+    iteration symbol walks) that let a dim split anyway."""
+
+    tiled: tuple[tuple[sympy.Symbol, sympy.Expr], ...] = ()
+    hinted_dims: frozenset[str] = frozenset()
+    loop_var_dims: tuple[tuple[sympy.Symbol, tuple[str, ...]], ...] = ()
+
+
+@dataclass(frozen=True)
 class WorkSplit:
     """How an op's work divides across cores: a factor above 1 per split axis, in
     the node's axis order."""
