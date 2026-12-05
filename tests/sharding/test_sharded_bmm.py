@@ -326,8 +326,10 @@ def test_column_sharded_mm_reads_only_its_own_weight_shard(launched):
     x_cpu = ((x_cpu > 0).to(torch.float16) - (x_cpu < 0).to(torch.float16)) * 0.5
     w_cpu = torch.empty(d, out_per_shard * n, dtype=torch.float16)
     for c in range(n):
-        # Distinct per-shard values in [-2, 2): sums over d stay exact.
-        w_cpu[:, c * out_per_shard : (c + 1) * out_per_shard] = (c % 5) - 2
+        # One distinct value per shard, centered on zero so sums over d
+        # stay small and exact in fp16 (c - n/2 in [-8, 8) at 16 shards,
+        # unlike the earlier (c % 5) - 2 which repeats every 5 shards).
+        w_cpu[:, c * out_per_shard : (c + 1) * out_per_shard] = c - n // 2
     x, w = x_cpu.to("spyre"), _sharded(w_cpu, 1, n)
 
     y = torch.compile(lambda a, b: torch.mm(a, b), dynamic=False)(x, w)
@@ -593,3 +595,43 @@ def test_reduction_family_gate_messages():
     # Two sharded reads of a non-matmul reduction.
     with pytest.raises(Unsupported, match="over 2 sharded operand"):
         _check_reduction_family("buf0", sum_op, 2, [])
+
+
+@requires_emulation
+@expects_raise
+def test_column_sharded_bmm_with_3d_input_fails_at_the_shard_dim_remap():
+    """The 3-D-input x 2-D column-sharded weight matmul is rejected by the
+    shard-dim remap check: the output's shard dim lands at a different
+    position than the input's (adversarial review on #6980: the PR claimed
+    this message was tested; it was not, and the bmm variant of the shape
+    hits the cross-shard message instead — this test pins the matmul
+    variant that actually reaches the remap check)."""
+    n = num_shards()
+    x_cpu = _small_ints((3, 4 * n, 64))
+    w_cpu = _small_ints((64, 8 * n), seed=9)
+    x = x_cpu.to("spyre")
+    w = _sharded(w_cpu, 1, n)
+
+    with pytest.raises(RuntimeError, match="expected 0"):
+        torch.compile(lambda a, b: torch.matmul(a, b), dynamic=False)(x, w)
+
+
+@requires_emulation
+@expects_raise
+def test_column_sharded_bmm_middle_output_dim_fails():
+    """A 3-D output whose MIDDLE dim is the shard dim is rejected by the
+    mixed-matmul gate itself (the gate admits output dims 0 and last only);
+    pinned per the adversarial review on #6980."""
+    n = num_shards()
+    # A 3-D bmm whose output shard dim is the MIDDLE dim: x sharded on its
+    # M dim (dim 1) with a plain w, so the output [B, M, N] would be
+    # sharded on dim 1 — neither first nor last. The plain-w mixed
+    # admission passes (w's index never walks the M symbol); the gate
+    # itself is what rejects.
+    x_cpu = _small_ints((2, 8 * n, 64))
+    w_cpu = _small_ints((2, 64, 32), seed=10)
+    x = _sharded(x_cpu, 1, n)
+    w = w_cpu.to("spyre")
+
+    with pytest.raises(RuntimeError, match="shards output dim 1"):
+        torch.compile(lambda a, b: torch.bmm(a, b), dynamic=False)(x, w)
