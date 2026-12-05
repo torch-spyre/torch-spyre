@@ -1689,7 +1689,7 @@ def test_a_gate_over_a_constant_is_a_list_on_its_literal_with_no_table():
     "factor",
     [
         lambda s: sympy.Piecewise((s["a"] ** 0.5, s["x"] > 0), (0, True)),
-        lambda s: sympy.Max(s["x"] * s["a"], 0),
+        lambda s: sympy.Max(s["x"] * s["a"] ** 2, 0),
         lambda s: sympy.Piecewise((0, (s["x"] < 1) & (s["a"] < 2)), (1, True)),
     ],
     ids=["piecewise", "max", "one_zero"],
@@ -2164,13 +2164,17 @@ def test_a_factor_of_any_sign_times_a_linear_min_is_a_switch_over_it():
 
 
 def test_a_max_keeps_its_table_unless_the_linear_one_needs_under_half_its_entries():
-    """Max(a, b**2) of two lists, 4 + 4 entries kept linear, keeps its table by rung
-    of 10; Max(a + b**2, c**3 + d) of two sums, 16 entries linear, would be a table by
-    rung of 56, and stays linear (LINEAR_MARGIN). Under a log it is read as that
+    """Max(a**0.5, b**2) of two lists, 4 + 4 entries kept linear, keeps its table by
+    rung of 11; Max(a, b**2) stays linear, 4 entries, as a's list is affine and adds
+    no table; Max(a + b**2, c**3 + d) of two sums, 16 entries linear, would be a table
+    by rung of 56, and stays linear (LINEAR_MARGIN). Under a log it is read as that
     table by rung."""
     case, s = _with(lambda s: s, a=4, b=4, c=4, d=4)
-    lists = case.assert_exact(sympy.Max(s["a"], s["b"] ** 2))
-    assert type(lists) is TableRealization
+    lists = case.assert_exact(sympy.Max(s["a"] ** 0.5, s["b"] ** 2))
+    assert type(lists) is TableRealization and lists.entries() == 11
+    case, s = _with(lambda s: s, a=4, b=4, c=4, d=4)
+    affine = case.assert_exact(sympy.Max(s["a"], s["b"] ** 2))
+    assert type(affine) is ExtremeRealization and affine.entries() == 4
     case, s = _with(lambda s: s, a=4, b=4, c=4, d=4)
     sums = case.assert_exact(sympy.Max(s["a"] + s["b"] ** 2, s["c"] ** 3 + s["d"]))
     assert type(sums) is ExtremeRealization and not sums.is_min
