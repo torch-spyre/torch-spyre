@@ -50,6 +50,21 @@ class Violation:
     detail: str
 
 
+class RuleViolation(Exception):
+    """A plan the check rejected. It means a bug in the planner, so nothing catches
+    it."""
+
+    def __init__(self, violations: list[Violation]) -> None:
+        self.violations = violations
+        super().__init__(
+            f"the LX plan breaks {len(violations)} rule(s):\n"
+            + "\n".join(
+                f"  {violation.rule} on {violation.subject}: {violation.detail}"
+                for violation in violations
+            )
+        )
+
+
 Check = Callable[[SpyreOptimizationGraph, Hardware], list[Violation]]
 
 

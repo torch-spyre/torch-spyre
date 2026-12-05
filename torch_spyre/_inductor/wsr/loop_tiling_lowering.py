@@ -96,6 +96,10 @@ logger = logging.getLogger(__name__)
 # those prefixes (comments mention them); 19 test files match them, so the names stay
 # until those tests are rewritten together (stage 9).
 
+# Set on the op that drains a tile into its full buffer: the name of the tiled op it
+# drains. It is how the allocator finds a cut's copy among the ops a tiling adds.
+CUT_COPY_OF_ATTR = "_coarse_tile_copy_of"
+
 
 @dataclass(frozen=True)
 class TiledDim:
@@ -673,6 +677,7 @@ def _insert_copy_out(
     copy_buf.origins = tiled_op.origins
     copy_buf.operation_name = copy_name
     copy_buf.loop_member = _loop_info(group, tiled)  # type: ignore[attr-defined]
+    setattr(copy_buf, CUT_COPY_OF_ATTR, tiled_op.get_name())
     V.graph.name_to_buffer[copy_name] = copy_buf
     insert_after(operations, tiled_op, copy_buf)
     return copy_buf

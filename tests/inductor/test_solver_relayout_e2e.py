@@ -39,6 +39,7 @@ import torch
 import torch_spyre  # noqa: F401
 from torch_spyre._inductor import config
 from torch_spyre._inductor.scratchpad import allocator as alloc_mod
+from torch_spyre._inductor.scratchpad.sog import apply_plan as apply_plan_mod
 from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 
 
@@ -115,7 +116,7 @@ class _Observed:
         self.consumer_reads: dict[str, set[str]] = {}
         # The plans whose source is the storage of a counted-loop carry.
         self.carry_plans: list = []
-        real_materialize = alloc_mod.materialize_lx_relayouts
+        real_materialize = apply_plan_mod.materialize_lx_relayouts
 
         def spy_materialize(graph, plans):
             from torch_spyre._inductor.pass_utils import op_read_writes
@@ -188,7 +189,7 @@ class _Observed:
                 self.emitted_ops.append(_check(args))
             return result
 
-        monkeypatch.setattr(alloc_mod, "materialize_lx_relayouts", spy_materialize)
+        monkeypatch.setattr(apply_plan_mod, "materialize_lx_relayouts", spy_materialize)
         monkeypatch.setattr(sched_mod, "demote_lx_relayout_group", spy_demote)
         monkeypatch.setattr(sdsc_mod, "is_lx_relayout_identity", spy_identity_codegen)
         monkeypatch.setattr(sk_mod, "is_lx_relayout_identity", spy_identity_kernel)
@@ -923,7 +924,7 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
         alloc_mod.CoOptimizingAllocator, "_cd_parent_relayouts", spy_tables
     )
 
-    real_materialize = alloc_mod.materialize_lx_relayouts
+    real_materialize = apply_plan_mod.materialize_lx_relayouts
 
     def spy_mat(graph, plans):
         for plan in plans:
@@ -933,7 +934,7 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
                 )
         return real_materialize(graph, plans)
 
-    monkeypatch.setattr(alloc_mod, "materialize_lx_relayouts", spy_mat)
+    monkeypatch.setattr(apply_plan_mod, "materialize_lx_relayouts", spy_mat)
 
     torch._inductor.codecache.FxGraphCache.clear()
     torch._dynamo.reset()
@@ -1407,7 +1408,7 @@ def test_attention_output_repack_handoff(monkeypatch, rows):
 
     observed = _Observed(monkeypatch, force=False)
     restickify_inputs = {}
-    real_materialize = alloc_mod.materialize_lx_relayouts
+    real_materialize = apply_plan_mod.materialize_lx_relayouts
 
     def capture_restickify_inputs(graph, plans):
         for plan in plans:
@@ -1435,7 +1436,7 @@ def test_attention_output_repack_handoff(monkeypatch, rows):
         return real_materialize(graph, plans)
 
     monkeypatch.setattr(
-        alloc_mod, "materialize_lx_relayouts", capture_restickify_inputs
+        apply_plan_mod, "materialize_lx_relayouts", capture_restickify_inputs
     )
 
     def fn(scores, values, weight):

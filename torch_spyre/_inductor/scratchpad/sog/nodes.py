@@ -92,6 +92,9 @@ class OpNode(ABC):
     view: PerCoreView | None = None
     live_from: int | None = None
     live_until: int | None = None
+    # The ops that read this value's HBM drain, the collective first, when the
+    # value is staged in LX and drained once before them.
+    drain_readers: tuple[str, ...] = ()
 
     def in_ports(self) -> tuple[InPort, ...]:
         """Every in port, in operand order."""
@@ -162,6 +165,9 @@ class OpaqueNode(OpNode):
 
     inputs: tuple[InPort, ...]
     out: OutPort | None
+    # The split factors the solve gave an op it does not model, by iteration symbol:
+    # the op has no axes here, but it may still be divided (an in-place update).
+    division: dict[sympy.Symbol, int] | None = None
 
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:

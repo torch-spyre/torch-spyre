@@ -124,6 +124,16 @@ class Relayout(Step):
     CHANGES = frozenset({"view"})
     # Lets a completed-reduction route read only the last core of each K group.
     reduction_split: int | None = None
+    # What materializing the copy needs: the source it reads, the consumers it
+    # serves, and the source's view, address, core count and per-core bytes.
+    source_name: str | None = None
+    consumer_names: tuple[str, ...] = ()
+    source_view: PerCoreView | None = None
+    source_address: int | None = None
+    num_cores: int = 0
+    source_footprint_bytes: int = 0
+    destination_footprint_bytes: int = 0
+    completed_producer_cores: tuple[int, ...] = ()
 
     def accepts(
         self, layout: FixedTiledLayout, view: PerCoreView | None, memory: Memory

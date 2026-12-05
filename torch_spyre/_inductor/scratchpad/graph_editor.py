@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
+
+import sympy
 
 from torch.fx import Node
 from torch.fx.graph import Graph
@@ -54,6 +56,10 @@ from torch_spyre._inductor.loop_node import (
     top_level_entry,
 )
 from torch_spyre._inductor.pass_utils import origin_in_graph
+from torch_spyre._inductor.work_division import divide_deferred_ops
+
+if TYPE_CHECKING:
+    from torch_spyre._inductor.scratchpad.sog.tiling import TileSpec
 
 # In-place collectives whose codegen reads exactly one tensor operand,
 # ``inputs[0]``, and only through ``codegen_reference``/``get_layout``.  The
@@ -137,6 +143,39 @@ class GraphEditor:
             return True
         else:
             return False
+
+    def apply_tilings(self, choices: Mapping[str, "TileSpec"]) -> None:
+        """Nest the ops ``choices`` tiles in loops, cutting where a consumer does
+        not read tile by tile."""
+        from torch_spyre._inductor.scratchpad.coarse_tiling import apply_tilings
+
+        apply_tilings(choices, self.lowering)
+
+    def commit_division(self, op: Operation, splits: dict[sympy.Symbol, int]) -> None:
+        """Give ``op`` the work division ``splits``, in the default core order."""
+        commit_iteration_space_ownership(op, splits)
+
+    def divide_deferred_ops(self) -> None:
+        """Divide the ops whose work division was left to the solve and no
+        decision reached."""
+        divide_deferred_ops(self.lowering)
+
+    def set_allocation(
+        self,
+        buffer: TensorBox | ComputedBuffer,
+        address: int,
+        lx_view: PerCoreView | None,
+    ) -> None:
+        """Place the buffer in LX at ``address``, sliced across cores as
+        ``lx_view``."""
+        if lx_view is None:
+            raise RuntimeError(
+                f"LX placement for {buffer.get_name()} has no accepted physical "
+                "ownership"
+            )
+        layout = buffer.get_layout()
+        layout.allocation["lx"] = address
+        layout.lx_view = lx_view
 
     def change_graph_output(
         self, old: ComputedBuffer | TensorBox, new: ComputedBuffer | TensorBox

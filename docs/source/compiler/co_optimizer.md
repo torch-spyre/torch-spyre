@@ -394,7 +394,7 @@ the tiled graph's ops, and the placement stands.
   buffer, and the first ladder stage charges that copy's traffic. The tile itself stays an LX
   candidate, but only under a division with no reduction split, since the copy reads it core
   for core. A buffer a tiled op reads lives until that op's nest ends, and an input clone it
-  reads is held from the nest's start. Once it picks a tiling, `apply_chosen_tilings`
+  reads is held from the nest's start. Once it picks a tiling, `apply_plan`
   applies it and each op takes the division the solve chose for it, a cut's copy op that of
   the op it drains. A division that splits a dim its tile no longer iterates raises
   `Unsupported`: the tilings are already applied by then, so the greedy fallback, which

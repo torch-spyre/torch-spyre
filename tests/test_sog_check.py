@@ -48,6 +48,7 @@ from torch_spyre._inductor.scratchpad.sog.graph import (
 from torch_spyre._inductor.scratchpad.sog.hardware import SPYRE_V1
 from torch_spyre._inductor.scratchpad.sog.nodes import InputNode, PointwiseNode
 from torch_spyre._inductor.scratchpad.sog.read_back_allocation import (
+    _read_cuts,
     read_back_allocation,
 )
 from torch_spyre._inductor.scratchpad.sog.steps import CopyOut, Relayout, Restickify
@@ -708,3 +709,16 @@ def test_read_back_does_not_mark_an_edge_that_goes_through_a_copy_as_in_place():
     (edge,) = graph.data_edges
     assert [type(step) for step in edge.steps] == [Relayout]
     assert edge.in_place is False
+
+
+@pytest.mark.parametrize("reduction, copies", [(False, 1), (True, 0)])
+def test_only_a_tile_not_along_a_reduction_axis_copies_out_across_a_cut(
+    reduction, copies
+):
+    graph, (a, b, _) = chain()
+    a.tiling = TileSpec((TileAxis(0, 2, is_reduction=reduction),))
+    _read_cuts(graph, {"n0"}, set())
+    steps = [s for e in graph.data_edges for s in e.steps if isinstance(s, CopyOut)]
+    assert len(steps) == copies
+    # The cut itself stands either way.
+    assert graph.step(a) in graph.cuts

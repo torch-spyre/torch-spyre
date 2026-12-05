@@ -959,7 +959,7 @@ def apply_splits(op: ComputedBuffer, splits: dict) -> None:
     write never goes through that transport, so nothing is checked for it
     here.
 
-    The LX co-optimizer (``scratchpad.allocator.commit_divisions``) does not
+    The LX co-optimizer (``scratchpad.sog.apply_plan``) does not
     go through this gate: it commits its chosen division directly via
     ``commit_iteration_space_ownership``, but its candidates come from
     ``enumerate_work_division_candidates``, which already filters through
@@ -1270,6 +1270,30 @@ def work_division_splits_are_legal(
         ctx.obeys_op_constraints(splits)
         and ctx.meets_span_floors(splits)
         and ctx.representable_by_index_coeff(splits)
+    )
+
+
+def hard_domain_violation(
+    op: ComputedBuffer,
+    splits: dict[Symbol, int],
+    described: str = "",
+    split_kind: str = "chosen",
+) -> str:
+    """The ``Unsupported`` message for ``splits`` failing ``op``'s hard domains;
+    ``described`` says what division produced them."""
+    ctx = work_division_context_for_op(op)
+    assert ctx is not None, "an op with no context passes every hard domain"
+    failed = []
+    if not ctx.obeys_op_constraints(splits):
+        failed.append("op constraints")
+    if not ctx.meets_span_floors(splits):
+        failed.append(f"span floors {ctx.span_min_splits}")
+    if not ctx.representable_by_index_coeff(splits):
+        failed.append("scheduler coefficient-keyed transport")
+    return (
+        f"{op.name}: {split_kind} split {splits} violates hard domain "
+        f"(fails {' and '.join(failed)}; {described}"
+        f"ranges {[str(r) for r in op.data.ranges]})"
     )
 
 

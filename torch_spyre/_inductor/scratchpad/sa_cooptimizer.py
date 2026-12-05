@@ -1517,7 +1517,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         term, and be paid for afterwards in the traffic residency frees.
 
         Only the per-tile scratch is sized: an escaping op's companion never
-        enters LX (``coarse_tiling.apply_chosen_tilings``).
+        enters LX (``apply_plan``).
 
         Clamped non-negative so the packer never sees a negative size from the
         ``mem_usage`` ``-1`` sentinel; what stops an unsized buffer from looking

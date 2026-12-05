@@ -852,9 +852,11 @@ def test_committed_work_split_reads_the_ownership_and_leaves_a_deferred_op_open(
     axes = tuple(
         Axis(symbol, extent) for symbol, extent in iteration_space_from_op(op).items()
     )
-    assert committed_work_split(op, axes, set()) == WorkSplit()
+    assert committed_work_split(op, axes, set(), True) == WorkSplit()
     op.iteration_space_ownership = make_iteration_space_ownership(
         op, {axes[0].symbol: 2}
     )
-    assert committed_work_split(op, axes, set()) == WorkSplit(((axes[0], 2),))
-    assert committed_work_split(op, axes, {"add"}) is None
+    assert committed_work_split(op, axes, set(), True) == WorkSplit(((axes[0], 2),))
+    assert committed_work_split(op, axes, {"add"}, True) is None
+    # Where the solve decides every division, the committed one is only a start.
+    assert committed_work_split(op, axes, set(), False) is None

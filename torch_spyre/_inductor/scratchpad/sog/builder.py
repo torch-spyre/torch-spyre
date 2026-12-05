@@ -110,11 +110,12 @@ def reads_overlapping_window(layout: FixedTiledLayout, dep: MemoryDep) -> bool:
 
 
 def committed_work_split(
-    op: Operation, axes: tuple[Axis, ...], deferred: set[str]
+    op: Operation, axes: tuple[Axis, ...], deferred: set[str], division_is_fixed: bool
 ) -> WorkSplit | None:
-    """The division the work-division pass committed for ``op``; ``None`` while the
-    solve still owns it."""
-    if op.get_name() in deferred:
+    """The division the work-division pass committed for ``op``, pinned only where
+    the allocator keeps it (``division_is_fixed``); ``None`` where the solve decides
+    it, as for every op under co-optimization or while the op is deferred."""
+    if not division_is_fixed or op.get_name() in deferred:
         return None
     ownership = getattr(op, "iteration_space_ownership", None)
     slices = {} if ownership is None else ownership.work_slices
@@ -203,7 +204,7 @@ class _Build:
         self.factory = builder.ops
         self.lowering = lowering
         self.division_is_fixed = division_is_fixed
-        self.graph = SpyreOptimizationGraph()
+        self.graph = SpyreOptimizationGraph(division_is_fixed=division_is_fixed)
         self.leaf_ops = list(all_ops(lowering.operations))
         self.op_of = {op.get_name(): op for op in self.leaf_ops}
         self.deferred = deferred_work_division(lowering)
@@ -261,7 +262,9 @@ class _Build:
         node.loop_path = counted_loop_path(op)
         node.stick = self._stick(node)
         if isinstance(node, ComputeNode):
-            node.work_split = committed_work_split(op, node.axes, self.deferred)
+            node.work_split = committed_work_split(
+                op, node.axes, self.deferred, self.division_is_fixed
+            )
             node.split_domain = split_domain(op, node.axes)
             node.tiling = loop_tiling(op)
             if is_loop_carry_update(op):
@@ -283,7 +286,9 @@ class _Build:
             write_stick_axis=stick_axis(op, _write(op), by_symbol),
             name=op.get_name(),
             axes=axes,
-            work_split=committed_work_split(op, axes, self.deferred),
+            work_split=committed_work_split(
+                op, axes, self.deferred, self.division_is_fixed
+            ),
             split_domain=split_domain(op, axes),
             pinned=True,
             position=depth,

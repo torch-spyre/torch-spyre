@@ -85,6 +85,7 @@ from torch_spyre._inductor.loop_node import LoopCarryRecord
 from torch_spyre._inductor.pass_utils import copy_op_metadata
 from torch_spyre._inductor.pass_utils import PerCoreView, SchedNodeArg, op_read_writes
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
+from torch_spyre._inductor.scratchpad import boundary_clones as boundary_clones_module
 from torch_spyre._inductor.scratchpad import coarse_tiling as coarse_tiling_module
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad.allocator import (
@@ -100,6 +101,15 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     LifetimeBoundBuffer,
 )
+from torch_spyre._inductor.scratchpad.sog import apply_plan as apply_plan_module
+from torch_spyre._inductor.scratchpad.sog.apply_plan import write_offsets_and_clones
+from torch_spyre._inductor.scratchpad.sog.graph import (
+    Axis,
+    OutPort,
+    SpyreOptimizationGraph,
+    WorkSplit,
+)
+from torch_spyre._inductor.scratchpad.sog.nodes import OpaqueNode, PointwiseNode
 from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.scratchpad.utils import (
     is_empty_tiled_layout,
@@ -206,6 +216,37 @@ def _computed_buffer(shape, name="buf0", reduction_type=None, reduction_ranges=(
     op = ComputedBuffer(name=name, layout=layout, data=data)
     op.operation_name = name
     return op
+
+
+def _solved_step(op, splits, *, tiling=None):
+    """A graph holding the division the solve chose for ``op``: one pinned step
+    per op, its axes the split symbols."""
+    from torch_spyre._inductor.scratchpad.sog.steps import Restickify
+
+    axes = tuple(Axis(symbol, sympy.Integer(8)) for symbol in splits)
+    graph = SpyreOptimizationGraph()
+    graph.add_pinned_step(
+        Restickify(
+            name=op.name,
+            axes=axes,
+            work_split=WorkSplit(
+                tuple((axis, factor) for axis, factor in zip(axes, splits.values()))
+            ),
+            pinned=True,
+            position=0,
+        )
+    )
+    return graph
+
+
+def _run_division_phase(ops, graph, deferred):
+    """apply_plan's division phase on a lowering of ``ops``, ``deferred`` of them
+    left to the solve; the editor it committed through."""
+    lowering = MagicMock(operations=list(ops))
+    setattr(lowering, work_division_module._DEFERRED_WORK_DIVISION, set(deferred))
+    editor = MagicMock()
+    apply_plan_module._commit_divisions(graph, lowering, editor, {})
+    return editor
 
 
 def _residency_graph(producer, output_names=()):
@@ -3423,7 +3464,11 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 {"side_effect": lambda op: op.get_name() == "matmul"},
             ),
         ]:
-            for module in (allocator_module, work_division_module):
+            for module in (
+                allocator_module,
+                boundary_clones_module,
+                work_division_module,
+            ):
                 if hasattr(module, target):
                     stack.enter_context(patch.object(module, target, **kwargs))
         return stack
@@ -3639,8 +3684,8 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             for target, kwargs in (
                 ("utils.op_read_writes", {"side_effect": lambda op: self.rw[op]}),
                 ("allocator.clone_at_graph_boundaries", {"return_value": True}),
+                ("boundary_clones.clone_at_graph_boundaries", {"return_value": True}),
                 ("allocator.mem_usage_by_buf", {"return_value": mem_usage}),
-                ("allocator.materialize_lx_relayouts", {}),
             ):
                 stack.enter_context(
                     patch(f"torch_spyre._inductor.scratchpad.{target}", **kwargs)
@@ -3657,7 +3702,6 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                     allocator, "_cd_parent_relayouts", side_effect=lambda *a, **k: {}
                 )
             )
-            stack.enter_context(patch.object(allocator, "_set_one_allocation"))
             editor_cls = stack.enter_context(
                 patch.object(allocator_module, "GraphEditor")
             )
@@ -3682,10 +3726,29 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             )
             solver = allocator.layout_planning(built, allocator.size)
             solved = {b.name: b for b in solver.plan_layout()}
-            # commit_divisions would record the committed ownership here.
+            # The division phase of apply_plan would record the ownership here.
             for op in graph.operations:
                 op.iteration_space_ownership = object()
-            allocator._push_allocation(graph, list(solved.values()), [])
+            for name, plan in plans.items():
+                if solved[name].address is not None:
+                    allocator_module._assert_drain_division_pairs(
+                        graph, solved[name], solved, plan
+                    )
+            sog = SpyreOptimizationGraph()
+            for buffer in solved.values():
+                sog.add(
+                    OpaqueNode(
+                        name=buffer.name,
+                        layout=None,
+                        inputs=(),
+                        out=None,
+                        resident=buffer.address is not None,
+                        offset=buffer.address,
+                        footprint=buffer.size,
+                        view=buffer.lx_view,
+                    )
+                )
+            write_offsets_and_clones(sog, graph, editor_cls.return_value, plans)
         return plans, {b.name: b for b in built}, solved, editor_cls
 
     def test_carry_read_gate_decides_whether_the_post_loop_drain_is_emitted(self):
@@ -3926,7 +3989,9 @@ class TestResidencyEdgeMatching(unittest.TestCase):
             with (
                 self._patches(),
                 patch.object(
-                    allocator_module, "clone_at_graph_boundaries", return_value=True
+                    boundary_clones_module,
+                    "clone_at_graph_boundaries",
+                    return_value=True,
                 ),
             ):
                 return allocator_module.validated_drain_plans(
@@ -4364,13 +4429,8 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             read_index=8 * i0 + 8 * i1,
             transport_it_space={i0: 8, i1: 8},
         )
-        with (
-            patch.object(
-                work_division_module, "work_division_context_for_op", return_value=ctx
-            ),
-            patch.object(
-                allocator_module, "work_division_context_for_op", return_value=ctx
-            ),
+        with patch.object(
+            work_division_module, "work_division_context_for_op", return_value=ctx
         ):
             with self.assertRaises(Unsupported) as caught:
                 allocator_module._legal_fixed_division(
@@ -4384,17 +4444,10 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             self.assertNotIn("span floors", message)
 
             op.iteration_space_ownership = MagicMock()
-            with (
-                patch.object(
-                    allocator_module,
-                    "planned_splits",
-                    return_value=({op.name: splits}, []),
-                ),
-                self.assertRaises(Unsupported) as caught,
-            ):
-                allocator_module.commit_divisions(MagicMock(operations=[op]), [])
+            with self.assertRaises(Unsupported) as caught:
+                _run_division_phase([op], _solved_step(op, {i0: 4}), deferred={op.name})
             message = str(caught.exception)
-            self.assertIn("chosen split {i0: 4, i1: 1} violates hard domain", message)
+            self.assertIn("chosen split {i0: 4} violates hard domain", message)
             self.assertIn("fails scheduler coefficient-keyed transport", message)
             self.assertNotIn("fails ;", message)
             self.assertNotIn("op constraints", message)
@@ -4450,34 +4503,24 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         self.assertEqual(is_legal.call_args_list[1].args[1], unsafe)
 
         op.iteration_space_ownership = MagicMock()
-        allocation = [
-            CoreDivisionBuffer(
-                name=op.name,
-                size=128,
-                uses=[0],
-                core_divisions=[CoreDivision(splits={batch: 4})],
-                chosen_division=0,
-            )
-        ]
         ctx = MagicMock(span_min_splits={batch: 8})
         ctx.obeys_op_constraints.return_value = True
         ctx.meets_span_floors.return_value = False
         with (
-            patch(
-                "torch_spyre._inductor.scratchpad.allocator._split_option_is_legal",
-                return_value=False,
+            patch.object(
+                apply_plan_module, "work_division_splits_are_legal", return_value=False
             ),
             patch.object(
-                allocator_module, "work_division_context_for_op", return_value=ctx
+                work_division_module, "work_division_context_for_op", return_value=ctx
             ),
             self.assertRaises(Unsupported) as caught,
         ):
-            allocator_module.commit_divisions(graph, allocation)
+            _run_division_phase([op], _solved_step(op, {batch: 4}), deferred={op.name})
         message = str(caught.exception)
         self.assertIn("chosen split {batch: 4} violates hard domain", message)
         self.assertIn("fails span floors {batch: 8}", message)
         self.assertNotIn("op constraints", message)
-        label = allocation[0].core_divisions[0].label
+        label = CoreDivision(splits={batch: 4}).label
         self.assertIn(f"division {label}, tiling untiled", message)
 
     def test_pruned_candidates_exclude_unrepresentable_transport_collision(self):
@@ -4556,14 +4599,16 @@ class TestCoOptimizingAllocator(unittest.TestCase):
     def test_a_division_the_tiled_graph_cannot_state_is_unsupported(self):
         # The tilings are applied by then, so a SolveError would send the
         # greedy fallback onto a graph the solve rewrote.
-        violation = "buf0: the division d0:4 splits a dim its tile no longer iterates"
-        with (
-            patch.object(
-                allocator_module, "planned_splits", return_value=({}, [violation])
-            ),
-            self.assertRaisesRegex(Unsupported, violation),
+        i0, i1 = _isym("i0"), _isym("i1")
+        op = _computed_buffer((8, 8), name="buf0")
+        # The tile iterates one dim, which the pre-tiling d1 became.
+        op.symbols_on_tile = {i1: i0}
+        with self.assertRaisesRegex(
+            Unsupported,
+            "buf0: the division si0/4 the solve chose splits a dim its tile no "
+            "longer iterates",
         ):
-            allocator_module.commit_divisions(MagicMock(operations=[]), [])
+            _run_division_phase([op], _solved_step(op, {i0: 4}), deferred=set())
 
     def test_no_enumerable_candidates_keeps_legal_fixed_division(self):
         op = MagicMock(spec=ComputedBuffer)
@@ -4659,37 +4704,41 @@ class TestCoOptimizingAllocator(unittest.TestCase):
     def test_a_tiling_the_applied_graph_outgrew_is_refused(self):
         """A tiled buffer's applied footprint must fit the one it was placed at."""
         spec = TileSpec((TileAxis(0, 4),))
-        buf = CoreDivisionBuffer(
+        node = PointwiseNode(
             name="buf0",
-            size=1024,
-            uses=[0, 1],
-            first_use_is_read=False,
-            in_place_parents=[],
-            residency_reason=None,
-            core_divisions=[CoreDivision(tiling=spec)],
-            chosen_division=0,
+            layout=None,
+            axes=(),
+            out=OutPort(),
+            inputs=(),
+            tiling=spec,
+            work_split=WorkSplit(),
+            resident=True,
+            offset=0,
+            footprint=256,
         )
-        graph = SimpleNamespace(
+        graph = SpyreOptimizationGraph()
+        graph.add(node)
+        lowering = SimpleNamespace(
             get_buffer=lambda name: SimpleNamespace(
                 layout=SimpleNamespace(device_layout=object())
             )
         )
-        # Priced at 1024 bytes over 1 core x 4 tiles = 256; a smaller applied
+        # Placed at 256 bytes (1024 over 1 core x 4 tiles); a smaller applied
         # footprint fits the interval.
         for applied in (256, 128):
             with patch.object(
-                allocator_module, "get_device_size_in_bytes", return_value=applied
+                apply_plan_module, "get_device_size_in_bytes", return_value=applied
             ):
-                allocator_module.check_priced_footprints(graph, [buf])
+                apply_plan_module._check_tiled_footprints(graph, lowering)
         # The graph kept the full extent: the address is spaced for a quarter of
         # what will be written there.
         with (
             patch.object(
-                allocator_module, "get_device_size_in_bytes", return_value=1024
+                apply_plan_module, "get_device_size_in_bytes", return_value=1024
             ),
             self.assertRaises(Unsupported) as caught,
         ):
-            allocator_module.check_priced_footprints(graph, [buf])
+            apply_plan_module._check_tiled_footprints(graph, lowering)
         self.assertIn("buf0", str(caught.exception))
 
 
@@ -4941,33 +4990,34 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
             )
             op.operation_name = op.name
             op.iteration_space_ownership = None
-            before = list(iteration_space_from_op(op))
             graph = MagicMock(operations=[op])
-            allocation = [
-                CoreDivisionBuffer(
+            axes = tuple(
+                Axis(sym, extent) for sym, extent in iteration_space_from_op(op).items()
+            )
+            solved = SpyreOptimizationGraph()
+            solved.add(
+                PointwiseNode(
                     name=op.name,
-                    size=2 * math.prod(sizes),
-                    uses=[0],
-                    core_divisions=[
-                        CoreDivision(
-                            splits={
-                                before[p]: f for p, f in splits_by_position.items()
-                            },
-                            tiling=tiling,
-                        )
-                    ],
-                    chosen_division=0,
+                    layout=None,
+                    axes=axes,
+                    out=OutPort(),
+                    inputs=(),
+                    work_split=WorkSplit(
+                        tuple((axes[p], f) for p, f in splits_by_position.items())
+                    ),
+                    tiling=tiling,
                 )
-            ]
-            with (
-                patch.object(coarse_tiling, "tile_groups", post_stickify(tiling)),
-                patch.object(
-                    allocator_module, "commit_iteration_space_ownership"
-                ) as commit,
-            ):
-                coarse_tiling.apply_chosen_tilings(graph, allocation)
+            )
+            with patch.object(coarse_tiling, "tile_groups", post_stickify(tiling)):
+                copy_sources = apply_plan_module._apply_tilings(
+                    solved, graph, GraphEditor(graph)
+                )
                 yield SimpleNamespace(
-                    graph=graph, allocation=allocation, op=op, commit=commit
+                    graph=graph,
+                    solved=solved,
+                    op=op,
+                    editor=MagicMock(),
+                    copy_sources=copy_sources,
                 )
 
     @staticmethod
@@ -4977,11 +5027,13 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
         extents = iteration_space_from_op(op)
         return {int(extents[sym]): factor for sym, factor in splits.items()}
 
-    def _committed(self, applied):
-        allocator_module.commit_divisions(applied.graph, applied.allocation)
+    def _committed(self, applied, copy_sources=None):
+        apply_plan_module._commit_divisions(
+            applied.solved, applied.graph, applied.editor, copy_sources or {}
+        )
         return {
             c.args[0].get_name(): self._by_extent(c.args[0], c.args[1])
-            for c in applied.commit.call_args_list
+            for c in applied.editor.commit_division.call_args_list
         }
 
     def test_splits_follow_their_axes_past_a_squeezed_dim(self):
@@ -5056,7 +5108,10 @@ class TestTiledSplitsAfterAUnitTile(unittest.TestCase):
             copy = self._minted("coarse_tile_copy_tiled", [1, 64, 256, 128], "tiled")
             applied.graph.operations.append(copy)
             self.assertEqual(
-                self._committed(applied)["coarse_tile_copy_tiled"], {64: 16, 256: 2}
+                self._committed(applied, {"coarse_tile_copy_tiled": "tiled"})[
+                    "coarse_tile_copy_tiled"
+                ],
+                {64: 16, 256: 2},
             )
 
 
