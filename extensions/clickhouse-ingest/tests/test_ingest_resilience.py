@@ -65,7 +65,7 @@ def ingest(monkeypatch, tmp_path, schema_gen, engine="MergeTree", *extra, files=
     live.ENGINE = engine
     monkeypatch.setenv("CLICKHOUSE_HOST", "ch.invalid")
     monkeypatch.setenv("CLICKHOUSE_DB_V2", "spyre_v2")
-    monkeypatch.setattr(results, "get_client", lambda: live)
+    monkeypatch.setattr(results, "get_client", lambda **_: live)
     results.main(
         ["--xml-dir", str(tmp_path), "--schema", schema_gen, "--run-id", RUN,
          "--run-attempt", "2", "--trigger-type", "regression", "--arch", "x86_64",
@@ -187,7 +187,7 @@ def perf_ingest(
     live = Logged()
     monkeypatch.setenv("CLICKHOUSE_HOST", "ch.invalid")
     monkeypatch.setenv("CLICKHOUSE_DB_V2", "spyre_v2")
-    monkeypatch.setattr(results, "get_client", lambda: live)
+    monkeypatch.setattr(results, "get_client", lambda **_: live)
     monkeypatch.setattr(results, "insert_benchmarks", insert_benchmarks)
     results.main(
         ["--xml-dir", str(tmp_path), "--schema", "v2", "--run-id", RUN, "--trigger-type", "perf",
@@ -223,7 +223,7 @@ def test_a_both_schema_cli_run_that_parks_exits_clean_with_a_warning(
     (tmp_path / "junit.xml").write_text(XML)
     monkeypatch.setenv("CLICKHOUSE_HOST", "ch.invalid")
     monkeypatch.setenv("CLICKHOUSE_DB_V2", "spyre_v2")
-    monkeypatch.setattr(results, "get_client", lambda: Logged())
+    monkeypatch.setattr(results, "get_client", lambda **_: Logged())
     args = ["--xml-dir", str(tmp_path), "--run-id", RUN, "--trigger-type", "regression",
             "--arch", "x86_64"]  # fmt: skip
     assert cli.main(["results", "--schema", "both", *args]) in (0, None)
@@ -251,7 +251,7 @@ def test_without_an_attempt_a_complete_file_is_skipped_and_a_partial_one_finishe
         (tmp_path / "junit.xml").write_text(XML)
         monkeypatch.setenv("CLICKHOUSE_HOST", "ch.invalid")
         monkeypatch.setenv("CLICKHOUSE_DB_V2", "spyre_v2")
-        monkeypatch.setattr(results, "get_client", lambda: live)
+        monkeypatch.setattr(results, "get_client", lambda **_: live)
         results.main(["--xml-dir", str(tmp_path), "--schema", "v2", "--run-id", RUN,
                       "--trigger-type", "regression", "--arch", "x86_64"])  # fmt: skip
         assert len(calls) == replaced, stored
