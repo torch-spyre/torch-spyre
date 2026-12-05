@@ -48,11 +48,11 @@ from torch_spyre._inductor.loop_facts import (
 from torch_spyre._inductor.loop_node import LoopNode, OpsView
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import op_read_writes
+from torch_spyre._inductor.scratchpad.lx_context_switching import _is_lx_resident
 from torch_spyre._inductor.scratchpad.utils import (
     calculate_liveness,
     counted_loop_lifetime_overrides,
 )
-from torch_spyre._inductor.scratchpad.lx_context_switching import _is_lx_resident
 
 from for_each_tile_fixtures import (
     paged_gather_kv_inputs,
@@ -312,7 +312,11 @@ def test_advancing_write_differences_stay_out_of_lx(case):
     buffer is a mutation target or alias, which the allocator refuses for LX, so it
     stays in HBM. Correctness of mutation aliases rests on that refusal: the HBM
     pool merges aliases, and LX does not. If one of these buffers became
-    LX-resident, the widened interval would no longer be the whole story."""
+    LX-resident, the widened interval would no longer be the whole story.
+
+    A positive control makes the pin non-vacuous: where a case has such a buffer,
+    some buffer of the same graphs is LX-resident, so ``_is_lx_resident`` is live
+    there and "not resident" means the allocator refused it."""
     resident = {
         f"{i}:{name}": {
             "model": a["model"],
@@ -326,6 +330,16 @@ def test_advancing_write_differences_stay_out_of_lx(case):
         and a["resident"]
     }
     assert not resident, f"advancing-write buffers placed in LX: {resident}"
+    graphs = _at_hand_off(case)
+    if any(
+        a["model"] != a["legacy"] and a["classification"] == "advancing-write"
+        for graph in graphs
+        for a in graph.values()
+    ):
+        assert any(a["resident"] for graph in graphs for a in graph.values()), (
+            "no buffer of this case is LX-resident at the hand-off, so the "
+            "residency check cannot tell refused from unplaceable"
+        )
 
 
 # The helpers on hand-built trees (CPU, stub ops). None of the compiled cases above
