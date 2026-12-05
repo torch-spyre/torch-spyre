@@ -534,7 +534,10 @@ def test_a_card_that_swaps_the_matmul_class_changes_only_matmul_nodes(ir, monkey
 def test_each_compute_class_carries_the_planned_restrictions(
     ir, factory, node_class, expected
 ):
-    assert restrictions(factory.make(OPS[node_class](ir))) == expected
+    assert (
+        restrictions(factory.make(OPS[node_class](ir)))
+        == expected | Restriction.ALIGNED_OWNERSHIP
+    )
 
 
 def test_input_node_is_not_a_compute_node():

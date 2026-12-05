@@ -39,6 +39,8 @@ class Restriction(Flag):
     # none of them
     RESTICKIFY_PADDING_UNSPLIT = auto()  # the stick dim of an unaligned restickify
     # stays on one core
+    ALIGNED_OWNERSHIP = auto()  # a split keeps every core's share one contiguous
+    # block after tensor alignment
     TOPK_SPLITS = auto()  # the reduction axes stay unsplit; the K axis splits only
     # in the factors that leave a core few enough results
 

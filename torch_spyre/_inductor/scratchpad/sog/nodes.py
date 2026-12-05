@@ -331,6 +331,8 @@ class ComputeNode(OpNode):
     """
 
     RESTRICTIONS: ClassVar[Restriction]
+    # What holds for every op kind, so no subclass lists it.
+    COMMON_RESTRICTIONS: ClassVar[Restriction] = Restriction.ALIGNED_OWNERSHIP
     axes: tuple[Axis, ...]
     out: OutPort
     writes_into: OpNode | None = None
@@ -694,4 +696,4 @@ class ScatterNode(ComputeNode):
 # the restrictions and the behaviour that varies by card. See "Subclass per card, or
 # a bridge" in the spyre-roadmap plan plans/lx-allocator.md.
 def restrictions(node: ComputeNode | Restickify) -> Restriction:
-    return type(node).RESTRICTIONS
+    return type(node).RESTRICTIONS | ComputeNode.COMMON_RESTRICTIONS

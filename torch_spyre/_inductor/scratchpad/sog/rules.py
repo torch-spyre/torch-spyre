@@ -21,10 +21,12 @@ enumerator, the passes that divide before planning, and ``check_decisions``.
 """
 
 import dataclasses
+import math
 from collections.abc import Callable, Iterable, Iterator
 from typing import TYPE_CHECKING
 
 import sympy
+from sympy import divisors
 from torch._inductor.ir import ComputedBuffer
 
 from torch_spyre._inductor import config
@@ -35,11 +37,18 @@ from torch_spyre._inductor.constants import (
     POOL_OPS,
     TOPK_MAX_K_PER_CORE,
 )
+from torch_spyre._inductor.core_mapping import aligned_split_keeps_blocks
 from torch_spyre._inductor.errors import Unsupported
-from torch_spyre._inductor.pass_utils import concretize_expr, is_restickify_coords
+from torch_spyre._inductor.pass_utils import (
+    AlignmentAccess,
+    build_operation_alignment_inputs,
+    concretize_expr,
+    is_restickify_coords,
+)
 from torch_spyre._inductor.scratchpad.sog.flags import PortFact, Restriction
 from torch_spyre._inductor.scratchpad.sog.graph import InPort, OutPort
 from torch_spyre._inductor.scratchpad.sog.steps import Restickify
+from torch_spyre._inductor.views import align_tensors_pure
 from torch_spyre._inductor.scratchpad.sog.hardware import HARDWARE, OpFactory
 from torch_spyre._inductor.scratchpad.sog.nodes import (
     ComputeNode,
@@ -452,6 +461,56 @@ def _restickify_padding_unsplit(
     )
 
 
+def _aligned_ownership(node: SplitHolder, frame: DivisionFrame) -> ConstraintResult:
+    """Keep every core's share of a dimension one contiguous block in codegen.
+
+    Tensor alignment cuts a loop dimension at each boundary an operand's
+    coordinates put on it, and codegen distributes the dimension's split over
+    the resulting segments outermost first (``distribute_aligned_split``). A
+    split that does not line up with those segments lands on an inner one and
+    interleaves the owners, while the scratchpad planner still assumes
+    contiguous blocks. ``x.repeat(3, 2)`` with ``x`` of shape (2, 64) reads
+    ``x`` at ``Mod(d0, 2)`` over ``d0 < 6``; a 2-way split of ``d0`` gives
+    core 0 output rows {0, 2, 4}, so an LX-resident consumer on the same
+    division reads the wrong rows (1 and 4). Admit only the factors
+    ``aligned_split_keeps_blocks`` accepts.
+    """
+    tensor_deps = [*frame.input_tds, frame.output_td]
+    accesses = [
+        AlignmentAccess(td.layout.device_layout, td.dep.index) for td in tensor_deps
+    ]
+    try:
+        alignment_inputs = build_operation_alignment_inputs(
+            frame.it_space,
+            accesses,
+            {symbol: (extent, 1) for symbol, extent in frame.it_space.items()},
+        )
+        _, _, segments = align_tensors_pure(alignment_inputs)
+    except Exception:
+        # The alignment input is rebuilt ahead of codegen. Codegen reports its
+        # own alignment failures; this rule only narrows splits it can prove bad.
+        return ConstraintResult()
+
+    allowed_splits: dict[sympy.Symbol, frozenset[int]] = {}
+    for symbol, parts in segments.items():
+        if len(parts) < 2 or symbol not in frame.it_space_adjusted:
+            continue
+        try:
+            extent = concretize_expr(frame.it_space_adjusted[symbol])
+        except Exception:
+            continue
+        bases = [int(basis) for _, basis in parts]
+        if math.prod(bases) != extent:
+            continue
+        allowed_splits[symbol] = frozenset(
+            factor
+            for factor in divisors(extent)
+            if aligned_split_keeps_blocks(factor, bases)
+        )
+
+    return ConstraintResult(allowed_splits=allowed_splits)
+
+
 # In evaluation order; an error names the first rule that finds a conflict.
 SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.PADDED_REDUCTION_UNSPLIT: _padded_reduction_unsplit,
@@ -459,6 +518,7 @@ SPLIT_RULES: dict[Restriction, SplitRule] = {
     Restriction.INDIRECT_ACCESS: _indirect_access_unsplit,
     Restriction.STRIDED_SPATIAL_UNSPLIT: _strided_spatial_unsplit,
     Restriction.WINDOW_UNSPLIT: _window_unsplit,
+    Restriction.ALIGNED_OWNERSHIP: _aligned_ownership,
     Restriction.MULTI_AXIS_REDUCTION_UNSPLIT: _multi_axis_reduction_unsplit,
     Restriction.RESTICKIFY_PADDING_UNSPLIT: _restickify_padding_unsplit,
     Restriction.TOPK_SPLITS: _topk_splits,
