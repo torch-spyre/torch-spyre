@@ -11176,6 +11176,28 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ),
             },
         },
+        # -----------------------------------------------------------------------
+        # Zero-divisor true division:
+        # tests division by zero in floating-point tensors producing +/-inf or NaN.
+        # -----------------------------------------------------------------------
+        ("test_div_zero_divisor", "test_div_zero_divisor_cpu"): {
+            "param_sets": {
+                "fp16_2d_broadcast": (
+                    # Include positive, negative, and exact-zero elements to
+                    # cover +inf, -inf, and NaN (0/0) branches with zero divisors.
+                    torch.tensor(
+                        [
+                            [2.0, -3.0, 0.0, 1.5] * 16,
+                            [-1.0, 4.0, 0.0, -2.5] * 16,
+                            [5.0, -2.0, 0.0, 3.0] * 16,
+                            [-4.0, 1.0, 0.0, -5.0] * 16,
+                        ],
+                        dtype=torch.float16,
+                    ),
+                    torch.tensor([[1.0], [0.0], [-2.0], [0.0]], dtype=torch.float16),
+                ),
+            },
+        },
     }
 
     def __init__(self, *args, **kwargs):
@@ -16964,6 +16986,11 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             scalar = 1.0
         tol_kwargs = {"atol": 0, "rtol": 0} if op is _floor_div else {}
         self.compare_with_cpu(op, x, scalar, **tol_kwargs)
+
+    @pytest.mark.filterwarnings("ignore:Backend Spyre does not support int64")
+    def test_div_zero_divisor_cpu(self, x, y):
+        """Test torch.div with zero divisors producing +/-inf and NaN."""
+        self.compare_with_cpu(torch.div, x, y)
 
     @pytest.mark.filterwarnings("ignore:Backend Spyre does not support int64")
     def test_floor_divide_eager_cpu(self, x, y, fn):
