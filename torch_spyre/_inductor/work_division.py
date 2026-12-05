@@ -2506,6 +2506,37 @@ def _decode_weight_delivery_us(
     return weight_bytes / (_decode_weight_delivery_gbps(cores, m, k) * 1000)
 
 
+def _typed_memo(fn):
+    """Memoize a pure function of hashable args, keyed on each arg's type as
+    well as its value: Python's ``2 == 2.0`` would otherwise let a sympy
+    ``Integer`` result answer a ``Float`` query (``Eq(x, 2)`` vs ``Eq(x, 2.0)``).
+    Building these sympy nodes runs the assumptions system on every call, and
+    the cost model asks the same questions once per operand of every op."""
+    cache: dict = {}
+
+    @functools.wraps(fn)
+    def wrapper(*args):
+        try:
+            key = tuple((type(a), a) for a in args)
+            hit = cache.get(key, _MISSING)
+        except TypeError:  # unhashable argument
+            return fn(*args)
+        if hit is _MISSING:
+            hit = cache[key] = fn(*args)
+            if len(cache) > _TYPED_MEMO_MAX:
+                cache.clear()
+                cache[key] = hit
+        return hit
+
+    wrapper.cache_clear = cache.clear  # type: ignore[attr-defined]
+    return wrapper
+
+
+_MISSING = object()
+_TYPED_MEMO_MAX = 1 << 16
+
+
+@_typed_memo
 def _matmul_multicast_penalty(consumers):
     """Existing bandwidth derate for cores sharing one operand load.
 

@@ -198,6 +198,7 @@ from sympy.utilities.lambdify import implemented_function
 from sympy.logic.boolalg import SOPform
 
 from .work_division import (
+    _typed_memo,
     _DECODE_MAX_ROWS,
     _decode_weight_delivery_gbps,
     _matmul_execution_cost,
@@ -1117,11 +1118,13 @@ def _is_sym(*vals) -> bool:
     return any(isinstance(v, sympy.Basic) and not v.is_number for v in vals)
 
 
+@_typed_memo
 def _eq(a, b):
     """``a == b``, as a sympy ``Eq`` only when either side is symbolic."""
     return sympy.Eq(a, b) if _is_sym(a, b) else a == b
 
 
+@_typed_memo
 def _ge(a, b):
     """``a >= b``, as a sympy ``Ge`` only when either side is symbolic."""
     return sympy.Ge(a, b) if _is_sym(a, b) else a >= b
@@ -2691,6 +2694,16 @@ def _composed_delivery_excess(reads) -> float:
     return composed - _owned_total((arg, part) for arg, part, _ in reads)
 
 
+@_typed_memo
+def _burst_at_most(value, limit):
+    """``value <= limit`` for a request count, with a positive multiple of
+    one split symbol folded into an integer bound on the split."""
+    coefficient, split = value.as_coeff_Mul()
+    if split.is_Symbol and coefficient > 0:
+        return sympy.Le(split, sympy.floor(limit / coefficient))
+    return sympy.Le(value, limit)
+
+
 def _read_burst_excess_ns(ops: list, p: "CostParams"):
     """DMA request time of short-burst HBM reads beyond their byte charge.
 
@@ -2742,11 +2755,7 @@ def _read_burst_excess_ns(ops: list, p: "CostParams"):
             max_requests = math.ceil(payload / p.transport_dma_word_bytes)
             byte_time = payload / p.bw_peak_gbps
 
-            def at_most(value, limit):
-                coefficient, split = value.as_coeff_Mul()
-                if split.is_Symbol and coefficient > 0:
-                    return sympy.Le(split, sympy.floor(limit / coefficient))
-                return sympy.Le(value, limit)
+            at_most = _burst_at_most
 
             def for_run(value):
                 branches = []
@@ -3347,10 +3356,142 @@ def predict_bundles(
     # (softmax reads its input in both ``amax`` and ``sub``). The rewrite
     # preserves bundle and op order, so the two lists zip positionally.
     buffer_of = {id(feat): name for name, feat in features_by_buffer.items()}
+    # Repeated blocks (transformer layers) price identical bundles that differ
+    # only in buffer names and the solver symbols built from them: price each
+    # shape once per call and rename the result (see _canonical_bundle).
+    memo: dict = {}
     return [
-        ([buffer_of.get(id(o), o.name) for o in names], predict_ops(bundle, params))
+        (
+            [buffer_of.get(id(o), o.name) for o in names],
+            _predict_ops_renamed(bundle, params, memo),
+        )
         for names, bundle in zip(grouped, priced)
     ]
+
+
+_BUF_RE = regex.compile(r"buf\d+|op\d+|arg\d+_\d+")
+# ``OpFeatures.name`` is a label (``bmm_3``, ``add_11``): only messages read it.
+_OP_SUFFIX_RE = regex.compile(r"_\d+$")
+
+
+def _canonical_bundle(ops: list):
+    """(hashable key, real-symbol map) for ``ops`` with every ``bufN`` renamed
+    in first-appearance order -- in argument names and in the names of the
+    solver symbols (``split_buf12_d0``, ``is_lx_buf3``), which keep their
+    assumptions. Returns ``(None, None)`` when a field is not hashable."""
+    bufs: dict[str, str] = {}
+
+    def canon_name(name: str) -> str:
+        # Graph inputs keep their ``arg`` prefix (ArgTraffic.is_graph_boundary
+        # tests it); buffers become ``cbufN``.
+        return _BUF_RE.sub(
+            lambda m: bufs.setdefault(
+                m.group(0),
+                f"argc{len(bufs)}"
+                if m.group(0).startswith("arg")
+                else f"cbuf{len(bufs)}",
+                # (``opN`` output names are renamed like buffers)
+            ),
+            name,
+        )
+
+    sym_map: dict = {}  # canonical symbol -> real symbol
+
+    def canon(v):
+        if isinstance(v, sympy.Basic):
+            if not v.free_symbols:
+                return v
+            sub = {}
+            for sym in sorted(v.free_symbols, key=lambda x: x.name):
+                c = sympy.Symbol(canon_name(sym.name), **sym.assumptions0)
+                prev = sym_map.setdefault(c, sym)
+                if prev != sym:
+                    raise TypeError("ambiguous canonical symbol")
+                sub[sym] = c
+            return v.xreplace(sub)
+        if isinstance(v, str):
+            return canon_name(v)
+        if isinstance(v, (list, tuple)):
+            return tuple(canon(x) for x in v)
+        if isinstance(v, dict):
+            return tuple(sorted((canon(k), canon(x)) for k, x in v.items()))
+        hash(v)
+        return v
+
+    try:
+        key = tuple(
+            (
+                type(op).__name__,
+                tuple(
+                    (f.name, _OP_SUFFIX_RE.sub("", op.name))
+                    if f.name == "name"
+                    else (f.name, canon(getattr(op, f.name)))
+                    if f.name != "args"
+                    else (
+                        "args",
+                        tuple(
+                            tuple(
+                                (g.name, canon(getattr(a, g.name)))
+                                for g in dataclasses.fields(a)
+                            )
+                            for a in op.args
+                        ),
+                    )
+                    for f in dataclasses.fields(op)
+                ),
+            )
+            for op in ops
+        )
+        hash(key)
+    except TypeError:
+        return None, None
+    return key, sym_map
+
+
+def _predict_ops_renamed(ops: list, params, memo: dict):
+    """``predict_ops(ops, params)``, priced once per canonical bundle shape."""
+    key, sym_map = _canonical_bundle(ops)
+    if key is None:
+        return predict_ops(ops, params)
+    hit = memo.get(key)
+    if hit is None:
+        # The first bundle of each shape is priced on its own features; later
+        # ones reuse it with their symbols substituted, without re-evaluating
+        # (``_rename``): the template is already in evaluated form.
+        result = predict_ops(ops, params)
+        back = {real: canon for canon, real in sym_map.items()}
+        memo[key] = _rename(result, back) if isinstance(result, sympy.Basic) else result
+        return result
+    if isinstance(hit, sympy.Basic):
+        return _rename(hit, sym_map)
+    return hit
+
+
+def _rename(expr, mapping: dict):
+    """``expr`` with symbols substituted per ``mapping``, rebuilt node by node
+    WITHOUT evaluation (``xreplace`` re-runs every node's eval, as costly as
+    pricing from scratch). Renaming symbols that share assumptions changes no
+    eval decision; only the argument order of commutative nodes, which the
+    CP-SAT rewrite re-canonicalizes (``sympy.expand``)."""
+    cache: dict = {}
+
+    def go(e):
+        if e in mapping:
+            return mapping[e]
+        if not e.args or not (e.free_symbols & mapping.keys()):
+            return e
+        got = cache.get(e)
+        if got is not None:
+            return got
+        args = tuple(go(a) for a in e.args)
+        try:
+            out = e.func(*args, evaluate=False)
+        except TypeError:
+            out = e.func(*args)
+        cache[e] = out
+        return out
+
+    return go(expr)
 
 
 def predict_by_bundle(

@@ -100,7 +100,9 @@ below are written once against whichever wrapper ``_wrap`` chose.
 
 from __future__ import annotations
 
+import collections
 import logging
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import cache
@@ -131,7 +133,10 @@ else:
         cp_model = None
         _CP_MODEL_IMPORT_ERROR = str(exc)
 
-from torch_spyre._inductor.scratchpad.cpsat_expr_printer import cost_expr_to_cpsat
+from torch_spyre._inductor.scratchpad.cpsat_expr_printer import (
+    _shape_key,
+    cost_expr_to_cpsat,
+)
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
@@ -618,6 +623,167 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
 
     def decision_variables(self) -> list:
         return [*super().decision_variables(), self.division]
+
+
+def _natural_key(name: str) -> list:
+    return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", name)]
+
+
+def _tie_signature(t: "_LifetimeBufferWithCpVars"):
+    """What must agree for two buffers to be able to share a plan: the
+    candidate menu (per-core sizes, core counts, split shapes), the footprint,
+    the lifetime length and the shape of the decision-variable list."""
+    b = t.buffer
+    divs = getattr(b, "core_divisions", None) or []
+    return (
+        type(t).__name__,
+        b.size,
+        b.end_time - b.start_time,
+        tuple(
+            (b.per_core_size(i), cd.cores_used, tuple(sorted(cd.splits.values())))
+            for i, cd in enumerate(divs)
+        ),
+        tuple(len(x) for x in (t.merge_vars, t.relayout_reads)),
+        len(t.decision_variables()),
+    )
+
+
+def _cost_signatures(cost_expr: sympy.Expr, tensors) -> dict[str, frozenset]:
+    """buffer name -> the multiset of objective terms that mention it, each
+    term with every buffer-owned symbol renamed by role (the term's k-th
+    buffer, in natural name order; which of its symbols) and paired with this
+    buffer's role in it. Two buffers of identical blocks see the same terms in
+    the same roles; two buffers that merely look alike but are priced
+    differently do not. A symbol no buffer owns keeps its real name, so a term
+    holding one matches no other term."""
+    owner: dict = {}
+    for t in tensors.values():
+        b = t.buffer
+        owner[b.sym_is_lx] = (b.name, "is_lx")
+        if isinstance(t, _CoreDivisionBufferWithCpVars):
+            owner[b.sym_division] = (b.name, "division")
+            for key, sym in b.sym_core_divs.items():
+                owner[sym] = (b.name, ("split", str(key)))
+            for key, sym in b.sym_tile_counts.items():
+                owner[sym] = (b.name, ("tiles", str(key)))
+    sigs: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    for term in sympy.Add.make_args(cost_expr):
+        syms = [s for s in term.free_symbols if s in owner]
+        if not syms:
+            continue
+        names = sorted({owner[s][0] for s in syms}, key=_natural_key)
+        role = {name: i for i, name in enumerate(names)}
+        to_role = {
+            s: sympy.Symbol(f"@{role[owner[s][0]]}:{owner[s][1]}", **s.assumptions0)
+            for s in syms
+        }
+        shape = _shape_key(term, to_role)
+        for name in names:
+            sigs[name][(shape, role[name])] += 1
+    return {name: frozenset(c.items()) for name, c in sigs.items()}
+
+
+def _tie_repeated_segments(model, tensors, cost_expr=None) -> Optional[int]:
+    """Tie the plan of each repeated block (transformer layer) to the block
+    before it: the k-th buffer created at step ``t`` and the k-th created at
+    step ``t + stride`` get equal decision variables (division, residency,
+    merge and served literals) when their signatures agree. ``stride`` is the
+    time shift that pairs the most buffers with equal signatures: the
+    buffer's own shape (``_tie_signature``) and the objective terms it appears
+    in (``_cost_signatures``).
+
+    The ties are gated on one literal, pinned true by the returned constraint
+    (index); clearing that pin restores the untied model. Offsets are never
+    tied, and every capacity / no-overlap / in-place constraint stays on the
+    full model, so any plan the tied model admits is a plan of the untied
+    model: the ties can only cost optimality, never correctness."""
+    order = sorted(
+        tensors.values(),
+        key=lambda t: (t.start_time, _natural_key(t.name)),
+    )
+    n = len(order)
+    if n < 8:
+        return None
+    # Without an objective there is nothing to tell an identical block from
+    # buffers that only look alike: tie nothing.
+    if cost_expr is None:
+        return None
+    priced = _cost_signatures(cost_expr, tensors)
+    # Buffers by creation step, in name order within a step. A block (layer)
+    # shows up as a time stride: the k-th buffer created at step t has the
+    # same signature as the k-th created at step t + stride. Matching by time
+    # rather than by list position keeps the first block's extra buffers (graph
+    # inputs, a long-lived output) from shifting every later pair.
+    by_step: dict[int, list] = collections.defaultdict(list)
+    for t in order:
+        sig = (_tie_signature(t), priced.get(t.name, frozenset()))
+        by_step[t.start_time].append((t, sig))
+    last = max(by_step)
+    best_pairs, stride = 0, None
+
+    def match(group, later) -> list:
+        """Pairs of group with later of equal signature, each buffer
+        used once, in creation order: by signature rather than by position,
+        so a step whose buffers are listed in another order still pairs."""
+        waiting: dict = collections.defaultdict(collections.deque)
+        for b, sig in later:
+            waiting[sig].append(b)
+        return [(a, waiting[sig].popleft()) for a, sig in group if waiting.get(sig)]
+
+    for s in range(4, last // 2 + 1):
+        pairs = sum(
+            len(match(group, by_step.get(step + s, ())))
+            for step, group in by_step.items()
+        )
+        if pairs > best_pairs:
+            best_pairs, stride = pairs, s
+    # At least two full blocks' worth of matches, else there is no repeat.
+    if stride is None or best_pairs < 0.4 * n:
+        return None
+    # Same signature one stride apart is necessary but not enough: unrelated
+    # ops of one shape (a run of independent buffers) match it too. Keep a
+    # pair only when the dataflow around it repeats as well -- each producer
+    # of ``a`` is the stride partner of a producer of ``b`` (or the very same
+    # buffer, e.g. one both read) -- and, for a buffer with no producers (a
+    # weight, a graph input), when one of its consumers is paired.
+    partner: dict[str, str] = {}
+    for step, group in by_step.items():
+        for a, b in match(group, by_step.get(step + stride, ())):
+            partner[a.name] = b.name
+    children: dict[str, set] = collections.defaultdict(set)
+    for t in tensors.values():
+        for p in t.parents:
+            children[p].add(t.name)
+
+    def dataflow_repeats(a, b) -> bool:
+        if len(a.parents) != len(b.parents):
+            return False
+        if a.parents:
+            return sorted(partner.get(p, p) for p in a.parents) == sorted(b.parents)
+        return any(partner.get(c) in children[b.name] for c in children[a.name])
+
+    gate = model.new_bool_var("tie_repeated_layers")
+    tied = 0
+    for a_name, b_name in partner.items():
+        a, b = tensors[a_name], tensors[b_name]
+        if not dataflow_repeats(a, b):
+            continue
+        for va, vb in zip(a.decision_variables(), b.decision_variables()):
+            if isinstance(va, int) or isinstance(vb, int):
+                continue
+            model.add(va == vb).only_enforce_if(gate)
+        tied += 1
+    if not tied:
+        return None
+    pin = model.add(gate == 1)
+    logger.info(
+        "[CP-SAT layout solver] tied %d/%d buffers across repeated blocks "
+        "(stride %d steps)",
+        tied,
+        n,
+        stride,
+    )
+    return pin.index
 
 
 class CpSatLayoutSolver(CoreDivisionLayoutSolver):
@@ -1364,6 +1530,20 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             objective=objective,
         ) as event:
             status = solver.Solve(model)
+            pin = getattr(self, "_tie_pin", None)
+            if pin is not None and status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                # The layer ties are a search restriction, never a correctness
+                # requirement: drop them (pin the gate literal free) and solve
+                # the model as it was.
+                logger.warning(
+                    "[CP-SAT layout solver] tied-layer solve returned %s; "
+                    "re-solving without the ties",
+                    solver.StatusName(status),
+                )
+                event.meta["ties_dropped"] = True
+                model.proto.constraints[pin].linear.domain[:] = [0, 1]
+                self._tie_pin = None
+                status = solver.Solve(model)
         event.meta["status"] = solver.StatusName(status)
         event.meta["solver_wall_s"] = round(solver.WallTime(), 3)
         self.last_solve_stats = {
@@ -1393,6 +1573,13 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         self._add_inplace_relaxation(model, tensors)
         self._add_core_division(model, tensors, children_of, forced_reasons, copies)
         self._constrain_relayout_copies(model, tensors, copies)
+
+        # Repeated blocks share one plan (see _tie_repeated_segments); the
+        # ties are dropped again in _solve_and_record if they make the model
+        # unsolvable.
+        self._tie_pin = None
+        if config.cpsat_tie_repeated_layers:
+            self._tie_pin = _tie_repeated_segments(model, tensors, cost_expr)
 
         solver = cp_model.CpSolver()
         if self._time_limit_seconds:

@@ -479,6 +479,29 @@ cpsat_time_limit_seconds: float = float(
     os.environ.get("CPSAT_TIME_LIMIT_SECONDS", "60")
 )
 
+# Rewrite each top-level term of the CP-SAT cost expression once per *shape*
+# and reuse it for terms that differ only in buffer names (every transformer
+# layer contributes the same terms over its own buffers). A term is shared only
+# when every buffer-map lookup the rewrite makes agrees, so the objective the
+# solver receives is unchanged. Set SPYRE_CPSAT_SHARED_TERM_REWRITE=0 to
+# rewrite the whole expression at once, as before.
+cpsat_shared_term_rewrite: bool = (
+    os.environ.get("SPYRE_CPSAT_SHARED_TERM_REWRITE", "1") == "1"
+)
+
+# Constrain repeated blocks (transformer layers) of the co-optimizing CP-SAT
+# solve to share one plan: matching buffers one block apart get equal
+# division / residency / merge decisions (LX offsets stay free). Every
+# constraint of the untied model still applies, so a tied plan is always a
+# valid plan; it can only cost optimality (measured at <0.03% of the
+# objective) in exchange for a much smaller search that typically finishes
+# with a proven optimum instead of at the time limit. If the tied model is
+# infeasible or finds no plan, the ties are dropped and the model re-solved.
+# Opt-in for now: SPYRE_CPSAT_TIE_REPEATED_LAYERS=1.
+cpsat_tie_repeated_layers: bool = (
+    os.environ.get("SPYRE_CPSAT_TIE_REPEATED_LAYERS", "0") == "1"
+)
+
 # Independent SA co-optimizer anneals per solve (layout_solver
 # "simulated_annealing" with co_optimizing_lx_planning). Each starts from the
 # same seed state with seed sa_cooptimizer._SEED + k; the lowest-energy plan
