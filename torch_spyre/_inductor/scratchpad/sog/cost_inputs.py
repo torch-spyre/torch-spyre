@@ -169,10 +169,14 @@ def extract_menu_op_features(
 
     op = graph.get_buffer(output_name) if op is None else op
     buffer = buffers[output_name]
-    division = CoreDivision(
-        splits=buffer.sym_core_divs,
-        reduction_syms=_reduction_syms(op, buffer.sym_core_divs),
-    )
+    if len(buffer.core_divisions) == 1 and not buffer.sym_tile_counts:
+        # One candidate leaves nothing to rank: price it by its own splits.
+        (division,) = buffer.core_divisions
+    else:
+        division = CoreDivision(
+            splits=buffer.sym_core_divs,
+            reduction_syms=_reduction_syms(op, buffer.sym_core_divs),
+        )
     ws = _work_slices(op, division)
     sym_tiling: dict = {}
     if menu is not None and len(menu) == 1:

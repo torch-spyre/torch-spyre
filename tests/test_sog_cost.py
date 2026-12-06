@@ -15,6 +15,10 @@
 """The ``SPYRE_V1`` cost function and the symbol names it is written over. No device
 and no lowering: the buffers and the bundle terms are handcrafted."""
 
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import patch
+
 import sympy
 
 from torch_spyre._inductor import cost_model
@@ -28,7 +32,10 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     RelayoutCharge,
 )
 from torch_spyre._inductor.scratchpad.sog.cost import relayout_charge, spyre_v1_cost
-from torch_spyre._inductor.scratchpad.sog.cost_inputs import CostInputs
+from torch_spyre._inductor.scratchpad.sog.cost_inputs import (
+    CostInputs,
+    extract_menu_op_features,
+)
 from torch_spyre._inductor.scratchpad.sog.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.scratchpad.sog.hardware import SPYRE_V1
 from torch_spyre._inductor.scratchpad.sog.symbols import Sym
@@ -132,3 +139,52 @@ def test_a_graph_without_bundles_or_copies_costs_nothing(monkeypatch):
 
 def test_the_hardware_carries_the_cost_function():
     assert SPYRE_V1.cost_model is spyre_v1_cost
+
+
+def _split_features_of(buffer: SimpleNamespace) -> dict:
+    """The splits ``extract_menu_op_features`` hands the feature extractor for
+    ``buffer``'s op."""
+    m, n = sympy.symbols("m n", integer=True, positive=True)
+    op = SimpleNamespace(get_name=lambda: "out")
+    with (
+        patch(
+            "torch_spyre._inductor.scratchpad.sa_cooptimizer.iteration_space_from_op",
+            return_value={m: 32, n: 128},
+        ),
+        patch("torch_spyre._inductor.cost_features.extract_op_features") as extract,
+        patch(
+            "torch_spyre._inductor.work_division._reduction_syms",
+            return_value=frozenset(),
+        ),
+    ):
+        extract_menu_op_features(
+            None,
+            "out",
+            {"out": buffer},
+            {},
+            program=cast(Any, SimpleNamespace()),
+            op=op,
+        )
+    return extract.call_args.args[1]
+
+
+def test_a_single_candidate_op_is_priced_by_its_own_splits():
+    m, n = sympy.symbols("m n", integer=True, positive=True)
+    only = CoreDivision(splits={m: 8})
+    buffer = SimpleNamespace(
+        sym_core_divs={m: sympy.Symbol("split_out_m")},
+        sym_tile_counts={},
+        core_divisions=[only],
+    )
+    assert _split_features_of(buffer) == {m: 8, n: 1}
+
+
+def test_an_op_with_several_candidates_is_priced_by_split_symbols():
+    m, n = sympy.symbols("m n", integer=True, positive=True)
+    split = sympy.Symbol("split_out_m")
+    buffer = SimpleNamespace(
+        sym_core_divs={m: split},
+        sym_tile_counts={},
+        core_divisions=[CoreDivision(splits={m: 8}), CoreDivision(splits={m: 4})],
+    )
+    assert _split_features_of(buffer) == {m: split, n: 1}
