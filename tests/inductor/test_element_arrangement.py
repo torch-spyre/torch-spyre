@@ -1420,6 +1420,136 @@ def test_ea_staggered_device_storage_offset():
     assert torch.equal(got_dl16, expected_dl16)
 
 
+@pytest.mark.parametrize(
+    "columns",
+    [(0, 64), (64, 128), (8, 40)],
+    ids=["pair0", "pair1", "inside_pair0"],
+)
+def test_ea_dl16_to_fp32_stick_dim_slice_d2h(columns):
+    """D2H of a DL16_TO_FP32 stick-dim slice whose sticks are whole pairs."""
+    x_dl16 = torch.arange(4 * 128, dtype=torch.float16).reshape(4, 128)
+    y_fp32 = _convert_one_row_per_core(x_dl16, torch.float32)
+    assert_ea(y_fp32, ElementArrangement.DL16_TO_FP32)
+
+    start, end = columns
+    got = y_fp32[:, start:end].cpu()
+    assert torch.equal(got, x_dl16[:, start:end].to(torch.float32))
+
+
+@pytest.mark.parametrize(
+    "columns",
+    [(32, 96), (0, 32), (64, 96)],
+    ids=["across_pairs", "first_stick_of_pair", "second_pair_first_stick"],
+)
+def test_ea_dl16_to_fp32_stick_dim_slice_d2h_split_pair(columns):
+    """D2H of a DL16_TO_FP32 slice that touches part of a stick pair.
+
+    A direct copy packs only the sticks the slice touches, and the EA shuffle,
+    which describes the whole tensor, then pairs the wrong sticks (#6705).
+    The copy stages the whole tensor and slices it on the CPU instead.
+    """
+    x_dl16 = torch.arange(4 * 128, dtype=torch.float16).reshape(4, 128)
+    y_fp32 = _convert_one_row_per_core(x_dl16, torch.float32)
+    assert_ea(y_fp32, ElementArrangement.DL16_TO_FP32)
+
+    start, end = columns
+    got = y_fp32[:, start:end].cpu()
+    assert torch.equal(got, x_dl16[:, start:end].to(torch.float32))
+
+
+@pytest.mark.parametrize(
+    "shape,index",
+    [
+        ((4, 128), (slice(1, 3),)),
+        ((4, 128), (1,)),
+        ((2, 3, 128), (1,)),
+        ((2, 3, 128), (slice(None), slice(1, 2))),
+    ],
+    ids=["rows", "2d_int_index", "3d_int_index", "3d_middle_dim"],
+)
+def test_ea_dl16_to_fp32_slice_d2h(shape, index):
+    """D2H of DL16_TO_FP32 row slices and selects returns the right values.
+
+    Before #6705, [1:3] returned wrong values and [1] failed in the data
+    conversion.
+    """
+    x_dl16 = (torch.arange(math.prod(shape)) % 1024).to(torch.float16).reshape(shape)
+    y_fp32 = _convert_one_row_per_core(x_dl16, torch.float32)
+    assert_ea(y_fp32, ElementArrangement.DL16_TO_FP32)
+    assert torch.equal(y_fp32[index].cpu(), x_dl16.to(torch.float32)[index])
+
+
+@expects_raise
+@pytest.mark.parametrize(
+    "to_dtype", [torch.float32, torch.float16], ids=["dl16_to_fp32", "fp32_to_dl16"]
+)
+@pytest.mark.parametrize(
+    "shape,index",
+    [
+        ((4, 128), (slice(None), slice(64, 128))),
+        ((4, 128), (slice(1, 3),)),
+        ((2, 3, 128), (slice(None), slice(1, 2))),
+    ],
+    ids=["columns", "rows", "3d_middle_dim"],
+)
+def test_ea_slice_h2d_raises(to_dtype, shape, index):
+    """H2D into a slice of an EA-shuffled tensor raises and leaves it unchanged.
+
+    Such a copy failed in the data conversion, leaving the stream in an error
+    state, or overwrote the rest of the sticks it touches (#6705); it needs a
+    read-modify-write (#3976). Every such copy is rejected, including the few
+    that happened to work before, such as [:, 1:2] of a (2, 3, 128)
+    FP32_TO_DL16 tensor: whether one works depends on how flex packs the
+    buffer, which the fix in flex will handle.
+    """
+    from_dtype = torch.float16 if to_dtype == torch.float32 else torch.float32
+    x = (torch.arange(math.prod(shape)) % 1024).to(from_dtype).reshape(shape)
+    y = _convert_one_row_per_core(x, to_dtype)
+    before = y.cpu()
+    view = y[index]
+    with pytest.raises(RuntimeError, match="slice of a device tensor"):
+        view.copy_(torch.zeros(view.shape, dtype=to_dtype))
+    assert torch.equal(y.cpu(), before)
+
+
+@pytest.mark.parametrize(
+    "shape,index",
+    [
+        ((4, 128), (slice(1, 3),)),
+        ((2, 3, 128), (slice(None), slice(1, 2))),
+    ],
+    ids=["rows", "3d_middle_dim"],
+)
+def test_ea_fp32_to_dl16_row_slice_d2h(shape, index):
+    """D2H of a FP32_TO_DL16 slice along a non-stick dim returns the right values.
+
+    The FP32_TO_DL16 stagger stays inside one stick, so unstaggering the packed
+    sticks of the slice gives the right elements.
+    """
+    x_fp32 = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
+    y_dl16 = _convert_one_row_per_core(x_fp32, torch.float16)
+    assert_ea(y_dl16, ElementArrangement.FP32_TO_DL16)
+    assert torch.equal(y_dl16[index].cpu(), x_fp32.to(torch.float16)[index])
+
+
+@pytest.mark.parametrize(
+    "shape,index",
+    [((4, 128), (1,)), ((2, 3, 128), (1,)), ((2, 3, 128), (slice(1, 2),))],
+    ids=["2d_int_index", "3d_int_index", "3d_rows"],
+)
+def test_ea_fp32_to_dl16_slice_d2h_selects(shape, index):
+    """D2H of FP32_TO_DL16 selects returns the right values.
+
+    A direct copy builds EA entries that reach past their extent, and the data
+    conversion failed its index check (#6705). The copy stages the whole
+    tensor and slices it on the CPU instead.
+    """
+    x_fp32 = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
+    y_dl16 = _convert_one_row_per_core(x_fp32, torch.float16)
+    assert_ea(y_dl16, ElementArrangement.FP32_TO_DL16)
+    assert torch.equal(y_dl16[index].cpu(), x_fp32.to(torch.float16)[index])
+
+
 # ---------------------------------------------------------------------------
 # Shuffle op correctness verification to apply or restore element arrangement
 # ---------------------------------------------------------------------------
