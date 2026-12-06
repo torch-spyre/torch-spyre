@@ -1155,6 +1155,47 @@ def test_annealer_relayout_move_is_one_re_place():
     _assert_eligible_count(solver)
 
 
+def _held_state(solver):
+    return (
+        [config.key for config in solver.chosen],
+        bytes(solver._eligible_mask),
+        sorted(solver._relayout_on),
+        solver._n_eligible,
+        list(solver.packer.addresses),
+    )
+
+
+def test_annealer_reassigning_held_divisions_with_copies_on_changes_nothing():
+    """Every op of the assignment already holds its division and both copies
+    are on and serving: nothing is recomputed and the packer is not touched."""
+    solver = _paying_chain_annealer()
+    first = _index(solver, relayout_copy_name("P", 0))
+    solver._apply_assignment(
+        solver._relayout_assignment(first), buy_seams=True, switch_on=(first,)
+    )
+    assert len(solver._relayout_on) == 2
+    held = {_index(solver, name): solver.chosen[_index(solver, name)] for name in "PM"}
+    before = _held_state(solver)
+    solver.packer = _CountingPacker(solver.packer)
+    assert solver._apply_assignment(held, buy_seams=True) == set()
+    assert solver.packer.updates == 0
+    assert _held_state(solver) == before
+
+
+def test_annealer_reassigning_held_divisions_still_switches_off_an_idle_copy():
+    """A copy switched on while its pair of divisions is not the one held serves
+    no consumer; the ripple of any assignment that reaches its source switches
+    it off, whether or not that assignment moves a division."""
+    solver = _paying_chain_annealer()
+    p = _index(solver, "P")
+    first = _index(solver, relayout_copy_name("P", 0))
+    solver._toggle_relayout(first)
+    assert first in solver._relayout_on and not solver._relayout_copy_serves(first)
+    solver._apply_assignment({p: solver.chosen[p]})
+    assert first not in solver._relayout_on
+    _assert_eligible_count(solver)
+
+
 @pytest.mark.parametrize("expr", ["default", None])
 def test_annealer_buys_seams_only_under_the_cost_objective(expr):
     """The memory-only fallback has no price for a shuffle, so a division

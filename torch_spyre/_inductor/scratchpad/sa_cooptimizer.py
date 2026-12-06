@@ -2559,6 +2559,17 @@ class SAFamily:
             affected |= self._parents_idx[op]
         affected.update(self._relayout_source[c] for c in switch_on)
         affected = self._with_relayout_copies(affected)
+        if not switch_on and all(
+            self.chosen[op] is config for op, config in assignment.items()
+        ):
+            # Every op already holds its division, so eligibility and sizes
+            # recompute to what the mask and the packer hold. The only change
+            # left is a seam the assignment would buy, or a switched-on copy no
+            # consumer reads through any more, which the ripple switches off.
+            if not (self._seam_copies(assignment) if buy_seams else ()) and all(
+                self._relayout_copy_serves(c) for c in affected & self._relayout_on
+            ):
+                return set()
         before = sum(self._eligible_mask[x] for x in affected)
         for op, config in assignment.items():
             self.chosen[op] = config

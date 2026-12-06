@@ -961,6 +961,41 @@ class SnapshotRestoreTest(TestCase):
             self.assertEqual(_live_state(solver), before, f"cap={cap}")
 
 
+class IdentityAssignmentTest(TestCase):
+    """An assignment that gives every op the division it holds changes nothing, so
+    it is applied without re-deriving the eligibility of the ops it names."""
+
+    def _spy_on_eligibility(self, solver):
+        asked = []
+        eligibility = solver._eligibility
+        solver._eligibility = lambda indices: (
+            asked.append(list(indices)) or eligibility(indices)
+        )
+        return asked
+
+    def test_reassigning_each_op_its_own_division_leaves_the_state_alone(self):
+        for cap in _chain_caps(_chain()):
+            solver = _primed(_chain(), cap)
+            before = _live_state(solver)
+            asked = self._spy_on_eligibility(solver)
+            assignment = dict(enumerate(solver.chosen))
+            seams = solver._apply_assignment(assignment, buy_seams=True)
+            self.assertEqual(seams, set(), f"cap={cap}")
+            self.assertEqual(_live_state(solver), before, f"cap={cap}")
+            self.assertEqual(asked, [], f"cap={cap}")
+
+    def test_a_changed_division_is_still_applied(self):
+        for cap in _chain_caps(_chain()):
+            solver = _primed(_chain(), cap)
+            before = _live_state(solver)
+            asked = self._spy_on_eligibility(solver)
+            assignment = dict(enumerate(solver.chosen))
+            assignment[2] = solver._sources[2].configs[2]
+            solver._apply_assignment(assignment)
+            self.assertNotEqual(_live_state(solver), before, f"cap={cap}")
+            self.assertTrue(asked, f"cap={cap}")
+
+
 class StepBudgetTest(TestCase):
     """``min(200 n, 50000)``. The literals pin the tuned constants: a retune
     has to update them here."""
