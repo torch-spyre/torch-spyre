@@ -2739,8 +2739,7 @@ const at::Tensor& spyre_resize_(
     return self;
   }
 
-  auto* self_impl = spyre_impl_or_reject(self, "resize_",
-                                         "Resize the original tensor instead.");
+  auto* self_impl = spyre_impl_or_reject(self, "resize_", kResizeAdvice);
 
   // If this tensor was allocated via tensor.to("spyre", dynamic=...), its
   // storage/layout are already sized for each reserved dim's max.

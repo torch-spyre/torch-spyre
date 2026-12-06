@@ -1825,9 +1825,15 @@ def test_set_of_plain_spyre_tensor_takes_the_source_layout():
     )
     dst = torch.zeros(8, 64, dtype=torch.float16).to("spyre")
     dst.set_(reserved_src)
+    # With the reservation, resize_ stays on the no-realloc branch and keeps
+    # the storage; without the reserved_dims assignment, growth falls through
+    # to the reallocation path and swaps in new storage — the data_ptr is
+    # what discriminates.
+    ptr = dst.untyped_storage().data_ptr()
     dst.resize_(32, 64)
     dst.copy_(torch.zeros(32, 64, dtype=torch.float16).to("spyre"))
     assert tuple(dst.shape) == (32, 64)
+    assert dst.untyped_storage().data_ptr() == ptr
 
 
 @requires_emulation
