@@ -264,9 +264,17 @@ def _mutation_target_names(graph: GraphLowering) -> set[str]:
 
 
 def _extern_kernel_in_live_range(
-    graph: GraphLowering, uses: list[int], *, excluded_op: Operation | None = None
+    graph: GraphLowering,
+    span: tuple[int, int] | None,
+    *,
+    excluded_op: Operation | None = None,
 ) -> bool:
     """True if an opaque extern kernel runs at any point while the buffer is live.
+
+    ``span`` is the inclusive slot range the buffer is live over, ``None`` when
+    it is unused.  For a residency check it is the program's
+    :meth:`LoopProgram.live_interval`, which covers the next trip of every loop
+    the buffer crosses; a caller that needs a narrower stretch passes it.
 
     The LX scratchpad is a fixed per-core resource shared by *every* compiled
     Spyre program, and it is not threaded through the generated wrapper as a
@@ -283,20 +291,24 @@ def _extern_kernel_in_live_range(
     live *across* one is equally fatal and is not visible from ``uses``
     membership alone.
     """
-    if not uses:
+    if span is None:
         return False
     return any(
         isinstance(graph.operations[i], ExternKernel)
         and not isinstance(graph.operations[i], SpyreEmptyFallback)
         and graph.operations[i] is not excluded_op
-        for i in range(min(uses), max(uses) + 1)
+        for i in range(span[0], span[1] + 1)
     )
 
 
 def _multi_output_extern_kernel_in_live_range(
-    graph: GraphLowering, uses: list[int]
+    graph: GraphLowering, span: tuple[int, int] | None
 ) -> bool:
     """True if a genuinely multi-output FallbackKernel runs while the buffer is live.
+
+    ``span`` is as for :func:`_extern_kernel_in_live_range`: the inclusive
+    slots the buffer is live over (the program's interval, covering the next
+    trip of every loop it crosses), or ``None`` when it is unused.
 
     ``LxContextSwitchingPass`` (lx_context_switching.py's ``_select_bracket_targets``)
     does not bracket multi-output FallbackKernels -- WeakDep target resolution in
@@ -307,9 +319,9 @@ def _multi_output_extern_kernel_in_live_range(
     only chooses between the old guard and the new pass for cases the new pass
     actually handles, and this is not one of them.
     """
-    if not uses:
+    if span is None:
         return False
-    for i in range(min(uses), max(uses) + 1):
+    for i in range(span[0], span[1] + 1):
         op = graph.operations[i]
         if not isinstance(op, FallbackKernel):
             continue
@@ -755,13 +767,17 @@ def _hoisted_input_clone_entry(
             return None
     start = graph.operations.index(entry)
     first_use = graph.operations.index(users[0])
-    if _extern_kernel_in_live_range(graph, list(range(start, first_use + 1))):
+    # A deliberate position-derived sub-range, loop entry to first consumer: this
+    # runs on a graph that push is editing (moving it is A3d's).
+    if _extern_kernel_in_live_range(graph, (start, first_use)):
         return None
     outer = counted_loop_path(entry)[:1]
     end = max(
         i for i, op in enumerate(graph.operations) if counted_loop_path(op)[:1] == outer
     )
-    if _multi_output_extern_kernel_in_live_range(graph, [start, end]):
+    # A deliberate position-derived sub-range, loop entry to the outer loop's
+    # last member, on the graph push is editing (as above).
+    if _multi_output_extern_kernel_in_live_range(graph, (start, end)):
         return None
     last_outer = counted_loop_path(users[-1])[:1]
     if last_outer and not any(
@@ -881,6 +897,8 @@ class _BufferResidencyChecks:
     graph: GraphLowering
     name: str
     uses: list[int]
+    # The program's live interval: what the extern checks span.
+    span: tuple[int, int] | None
     op: Optional[Operation]
     mutated_buffers: set[str]
     graph_output_names: set[str]
@@ -940,7 +958,7 @@ class _BufferResidencyChecks:
 
     def extern(self) -> Optional[str]:
         if not config.enable_lx_context_switching and _extern_kernel_in_live_range(
-            self.graph, self.uses
+            self.graph, self.span
         ):
             return "extern kernel user or live across extern kernel"
         return None
@@ -948,7 +966,7 @@ class _BufferResidencyChecks:
     def multi_output_extern(self) -> Optional[str]:
         if (
             config.enable_lx_context_switching
-            and _multi_output_extern_kernel_in_live_range(self.graph, self.uses)
+            and _multi_output_extern_kernel_in_live_range(self.graph, self.span)
         ):
             return "live across multi-output extern kernel"
         return None
@@ -1427,6 +1445,7 @@ class ScratchpadAllocator:
         uses: list[int],
         op: Optional[Operation],
         *,
+        span: tuple[int, int] | None,
         mutated_buffers: set[str],
         graph_output_names: set[str],
         reinterpret_output_names: set[str],
@@ -1454,6 +1473,8 @@ class ScratchpadAllocator:
                 :meth:`_input_residency_reason`).
             uses: ``name``'s liveness (the op indices where it is accessed).
             op: ``name``'s producing op, or ``None`` if it has none.
+            span: ``name``'s :meth:`LoopProgram.live_interval`, which the
+                extern-kernel checks span.
             division_is_fixed: True on the placement path, where each op's core
                 division was committed upstream and a mismatch between a buffer's
                 users is fatal. False on the joint path, where the solver chooses
@@ -1469,6 +1490,7 @@ class ScratchpadAllocator:
                 graph,
                 name,
                 uses,
+                span,
                 op,
                 mutated_buffers,
                 graph_output_names,
@@ -1505,6 +1527,7 @@ class ScratchpadAllocator:
         name: str,
         uses: list[int],
         *,
+        span: tuple[int, int] | None,
         mutated_buffers: Collection[str],
         ncores: Optional[dict[str, int]] = None,
         ncores_reasons: Optional[dict[str, str]] = None,
@@ -1525,7 +1548,8 @@ class ScratchpadAllocator:
 
         ``ncores``/``ncores_reasons`` are consulted only on the placement path
         (``division_is_fixed``); the joint path defers the core division to the
-        solver and passes neither.
+        solver and passes neither.  ``span`` is the input's
+        :meth:`LoopProgram.live_interval`, which the extern-kernel check spans.
         """
         if not clone_at_graph_boundaries():
             return "graph input (no clone)"
@@ -1542,7 +1566,7 @@ class ScratchpadAllocator:
         # PR3683 guard and LxContextSwitchingPass's dump/restore can be
         # compared during rollout.
         if not config.enable_lx_context_switching and _extern_kernel_in_live_range(
-            graph, uses
+            graph, span
         ):
             return "extern kernel user or live across extern kernel"
         if not GraphEditor.all_uses_are_rewritable(graph, uses):
@@ -1572,6 +1596,7 @@ class ScratchpadAllocator:
         *,
         division_is_fixed: bool,
         lifetimes: dict[str, list[int]],
+        program: LoopProgram,
         ncores: Optional[dict[str, int]] = None,
         ncores_reasons: Optional[dict[str, str]] = None,
         planned_lx_buffers: frozenset[str] = frozenset(),
@@ -1587,7 +1612,9 @@ class ScratchpadAllocator:
         already has it skips recomputing; ``ncores`` is built only on
         the placement path, since the joint path's slicing gate decides core
         division and ``_buffer_residency_reason`` skips that check when
-        ``division_is_fixed`` is False.
+        ``division_is_fixed`` is False.  The flat ``lifetimes`` feed the
+        read-count, indirect-access and back-gap checks; each buffer's span for
+        the extern-kernel checks is ``program.live_interval(name)``.
         """
         op_by_name = {op.name: op for op in graph.operations}
         mutated_buffers = _mutation_target_names(graph)
@@ -1609,6 +1636,7 @@ class ScratchpadAllocator:
                 name,
                 lifetimes.get(name, []),
                 op_by_name.get(name),
+                span=program.live_interval(name),
                 mutated_buffers=mutated_buffers,
                 graph_output_names=graph_output_names,
                 reinterpret_output_names=reinterpret_output_names,
@@ -1748,6 +1776,7 @@ class ScratchpadAllocator:
         reasons: dict[str, Optional[str]],
         *,
         lifetimes: dict[str, list[int]],
+        program: LoopProgram,
         ncores: dict[str, int],
         ncores_reasons: dict[str, str],
         lx_views: dict[str, PerCoreView],
@@ -1811,6 +1840,7 @@ class ScratchpadAllocator:
                 graph,
                 input_name,
                 uses,
+                span=program.live_interval(input_name),
                 mutated_buffers=mutated_buffers,
                 ncores=ncores,
                 ncores_reasons=ncores_reasons,
@@ -2047,6 +2077,7 @@ class ScratchpadAllocator:
             list(mem_usage),
             division_is_fixed=True,
             lifetimes=lifetimes,
+            program=program,
             ncores=ncores,
             ncores_reasons=ncores_reasons,
             planned_lx_buffers=planned_lx_buffers,
@@ -2066,6 +2097,7 @@ class ScratchpadAllocator:
             mem_usage,
             reasons,
             lifetimes=lifetimes,
+            program=program,
             ncores=ncores,
             ncores_reasons=ncores_reasons,
             lx_views=lx_views,
@@ -4059,7 +4091,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             # The collective and every later access read the HBM drain, so the
             # LX value lives only from the producer to the collective.
             lx_uses = uses[:2]
-            if _extern_kernel_in_live_range(graph, lx_uses, excluded_op=consumer):
+            # A deliberate position-derived sub-range, not the live interval: the
+            # producer-to-collective stretch, both outside every loop.
+            if _extern_kernel_in_live_range(
+                graph, (lx_uses[0], lx_uses[-1]), excluded_op=consumer
+            ):
                 continue
             if not _collective_stage_storage_is_private(graph, op, accesses):
                 continue
@@ -4591,6 +4627,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         lifetimes: dict[str, list[int]],
         drain_plans: Collection[str] = (),
         tileable: Collection[str] = (),
+        *,
+        program: LoopProgram,
     ) -> dict[str, Optional[str]]:
         """Per-buffer residency verdict: ``None`` if the buffer may be pinned in
         LX, else the reason it may not.
@@ -4609,6 +4647,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             list(mem_usage),
             division_is_fixed=False,
             lifetimes=lifetimes,
+            program=program,
             drain_plans=drain_plans,
             tileable=tileable,
         )
@@ -4683,7 +4722,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             if any(not cd.tiling.is_untiled for cd in divs)
         }
         residency_by_buf = self._residency_by_buf(
-            graph, mem_usage, lifetimes, drain_plans, tileable
+            graph, mem_usage, lifetimes, drain_plans, tileable, program=program
         )
 
         # Resolve every compiler-tagged carry before constructing any buffer.
@@ -4721,7 +4760,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         last_consumer_clones: dict[str, list[str]] = {}
         if clone_at_graph_boundaries():
             buffer_users = get_buffer_users(graph)
-            for input_name in self._eligible_clone_inputs(graph, lifetimes):
+            for input_name in self._eligible_clone_inputs(
+                graph, lifetimes, program=program
+            ):
                 consumers = [op for op in buffer_users.get(input_name, [])]
                 divs, matches = self._clone_divisions_and_matches(
                     input_name, consumers, divisions, prep_cache
@@ -5269,7 +5310,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         return build_op_split_space(op, config.sencores, tiling=tiling)
 
     def _eligible_clone_inputs(
-        self, graph: GraphLowering, lifetimes: dict[str, list[int]]
+        self,
+        graph: GraphLowering,
+        lifetimes: dict[str, list[int]],
+        *,
+        program: LoopProgram,
     ) -> list[str]:
         """Graph inputs eligible to be cloned into LX.
 
@@ -5287,6 +5332,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 graph,
                 name,
                 lifetimes.get(name, []),
+                span=program.live_interval(name),
                 mutated_buffers=mutated_buffers,
                 division_is_fixed=False,
             )

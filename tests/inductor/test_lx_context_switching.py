@@ -68,7 +68,7 @@ def _pr3683_guard_disabled():
     from torch_spyre._inductor.scratchpad import allocator as ts_allocator
 
     return patch.object(
-        ts_allocator, "_extern_kernel_in_live_range", lambda graph, uses: False
+        ts_allocator, "_extern_kernel_in_live_range", lambda graph, span: False
     )
 
 

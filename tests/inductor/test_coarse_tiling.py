@@ -9056,9 +9056,13 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         span=64,
         real_gaps=False,
         in_loop=None,
+        extern_after=False,
     ):
         """``in_loop`` is ``"producer"`` or ``"consumer"``: that op sits in a
-        LoopNode body in the program the staging builds after the solve."""
+        LoopNode body in the program the staging builds after the solve.
+        ``extern_after`` puts an extern kernel after the collective and a
+        repointable reader of the result after that, and runs the real extern
+        check."""
         from contextlib import nullcontext
 
         from torch_spyre._inductor.loop_node import LoopNode
@@ -9099,6 +9103,14 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         operations = [inserted, producer, collective]
         if extra_reader:
             operations.insert(2, access("reader", reads=("result",)))
+        if extern_after:
+            from torch._inductor.ir import ExternKernel
+
+            extern = MagicMock(spec=ExternKernel)
+            extern.get_name.return_value = "extern"
+            extern.origins = ()
+            extern.get_read_writes.return_value = access("extern").get_read_writes()
+            operations += [extern, access("late_reader", reads=("result",))]
         graph = SimpleNamespace(
             operations=operations,
             graph_input_names=[],
@@ -9142,8 +9154,21 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             ),
             patch.object(allocator_module, "origin_in_graph", return_value=object()),
             patch.object(
-                allocator_module, "_extern_kernel_in_live_range", return_value=False
+                allocator_module,
+                "_extern_kernel_in_live_range",
+                **(
+                    {"wraps": allocator_module._extern_kernel_in_live_range}
+                    if extern_after
+                    else {"return_value": False}
+                ),
             ) as external,
+            patch.object(
+                allocator_module.GraphEditor,
+                "is_repointable_access",
+                return_value=True,
+            )
+            if extern_after
+            else nullcontext(),
             patch.object(
                 allocator_module,
                 "_collective_stage_storage_is_private",
@@ -9214,9 +9239,28 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         allocator, buffer, graph, collective, external, gap, views = self._run_stage()
         self.assertEqual(allocator._collective_output_stages, {"result": (collective,)})
         self.assertEqual(buffer.address, 0)
-        external.assert_called_once_with(graph, [1, 2], excluded_op=collective)
+        external.assert_called_once_with(graph, (1, 2), excluded_op=collective)
         gap.assert_called_once_with(graph, "result", [1, 2])
         views.assert_called_once()
+
+    def test_collective_check_keeps_the_producer_to_collective_range(self):
+        """The LX value lives only from the producer to the collective: an
+        extern kernel after the collective, before a later reader that moves to
+        the HBM drain, does not block staging."""
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _extern_kernel_in_live_range,
+        )
+
+        allocator, buffer, graph, collective, external, *_ = self._run_stage(
+            extern_after=True
+        )
+        self.assertEqual(allocator._collective_output_stages["result"][0], collective)
+        self.assertEqual(buffer.address, 0)
+        external.assert_called_once_with(graph, (1, 2), excluded_op=collective)
+        # The buffer's whole range, to the late reader, reaches the extern kernel.
+        self.assertTrue(
+            _extern_kernel_in_live_range(graph, (1, 4), excluded_op=collective)
+        )
 
     def test_an_op_inside_a_loop_body_is_not_staged(self):
         # The loop-free twin is staged, so the declines below can fail.
