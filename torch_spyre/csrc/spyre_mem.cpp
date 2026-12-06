@@ -1055,14 +1055,15 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
     // only copies that fail without them. TODO(maxdebayser): support slices in
     // the EA shuffle, then drop them.
     if (is_ea_staggered(stl.element_arrangement)) {
-      // QFP8CH: every H2D copy into a slice tried either fails in the data
-      // conversion (leaving the stream in an error state) or overwrites the
-      // rest of the stick.
-      TORCH_CHECK(
-          !host2device || stl.element_arrangement != ElementArrangement::QFP8CH,
-          "Copying into a slice of a device tensor with element "
-          "arrangement QFP8CH is not supported; copy the whole tensor "
-          "instead");
+      // An H2D copy into a slice either fails in the data conversion
+      // (leaving the stream in an error state) or overwrites the rest of the
+      // sticks it touches, for every staggered arrangement (#6705). It needs
+      // a read-modify-write of those sticks (#3976).
+      TORCH_CHECK(!host2device,
+                  "Copying into a slice of a device tensor with element "
+                  "arrangement ",
+                  elementArrangementToString(stl.element_arrangement),
+                  " is not supported; copy the whole tensor instead");
 
       // DL16_TO_FP32 staggers across a pair of sticks, so a D2H copy of a
       // slice of the stick dim must touch whole pairs, or the packed buffer
@@ -2443,6 +2444,8 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
     //   (b) the tensor is sliced along a tiled dimension, starts in the middle
     //       of a tile, and goes beyond the tile it starts in.
     //   (c) the tensor is sliced along a dimension not in the stride_map.
+    //   (d) the tensor is a slice of a tensor with an element-arrangement
+    //       shuffle (DL16_TO_FP32, FP32_TO_DL16, QFP8CH).
     if (self_impl != nullptr) {
       auto* spyre_impl = self_impl;
       const bool expanded = std::ranges::any_of(
@@ -2459,6 +2462,14 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
         copy_to = &cpu_alloc;
       } else if (dma_numel > self.numel()) {
         auto stl = spyre_impl->spyre_layout;
+        // (d) A slice of a tensor with an element-arrangement shuffle: the
+        // shuffle in the DCI describes the whole tensor, while flex packs only
+        // the sticks a slice touches, so a direct copy of the slice can return
+        // wrong values or fail in the data conversion (#6705). Copy the whole
+        // allocation, which converts correctly, and slice it on the CPU.
+        if (is_ea_staggered(stl.element_arrangement)) {
+          non_overlapping_and_dense = false;
+        }
         const std::vector<std::vector<int>> tile_map =
             get_tile_map(spyre_impl->dma_sizes, spyre_impl->dma_strides,
                          stl.device_size, stl.stride_map);
