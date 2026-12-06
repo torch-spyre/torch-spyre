@@ -12,12 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The MoE per-expert MLP block on sharded tensors, in ONE compiled graph.
+"""The MoE block on sharded tensors: the per-expert MLP in ONE compiled
+graph, and the router on sharded input via unified-gather.
 
-Milestone A of the sharded-MoE epic (#6162 / #6985): the compute the
-dispatch/combine milestones will feed. Two forms of
+Milestones A and B of the sharded-MoE epic (#6162 / #6985): the compute the
+dispatch/combine milestone (C) will feed.
 
-    y = act(x @ W1) @ W2
+Milestone A -- the per-expert MLP, ``y = act(x @ W1) @ W2``:
 
 - the 2-D form a token-major graph sees: a column-parallel mm (W1 sharded
   on its output dim), the activation on the N-sharded intermediate, then a
@@ -29,10 +30,22 @@ dispatch/combine milestones will feed. Two forms of
   #6174 expert-GEMM shape, chained through the activation on a sharded
   intermediate (#6631).
 
-Inputs are small integers and multiples of 1/8, exact in fp16/DL16: the
-activation output stays a small integer and the final contraction sums
-multiples of 1/8 far below 2048, so comparisons against the CPU reference
-are ``torch.equal``.
+Milestone B -- the router (RFC 5979): the sharded activation is gathered to
+one unified copy through the whole-tensor copy (the merged direction runs
+through the host), and the router -- softmax mm + topk -- runs unchanged on
+the unified path in its own graph. The RFC's list-build ops
+(``non_zero_pos_to_idx``, ``count_non_zero_div_ceil``, ``is_any_non_zero``)
+are merged in DeepTools but have no torch-spyre op frontends, so the
+expert-view routing metadata (the per-expert token lists, addresses and
+tile counts milestone C's dispatch join consumes) is assembled on the host
+from the device router output -- the same precedent as
+``compute_grouped_mm_routing_tables``.
+
+MLP inputs are small integers and multiples of 1/8, exact in fp16/DL16, so
+MLP comparisons are ``torch.equal``. Router scores are well separated by
+construction (a tied topk order is implementation-defined); the selected
+experts match exactly and the score values within the DL16 tolerance (the
+device's logits carry one fraction bit fewer than fp16).
 
 The device tests need ``SENCORES`` in (8, 16) and a Flex device mode that
 admits sharded allocations (``FLEX_DEVICE=EMUL1p5``), fixed at process
@@ -244,3 +257,166 @@ def test_shared_expert_row_sharded_mm_with_plain_weight(launched):
     info = torch.spyre.sharding_info(y)
     assert info.placement == Shard(0) and info.num_shards == n
     assert torch.equal(y.cpu(), torch.mm(x_cpu, w_cpu))
+
+
+# ---------------------------------------------------------------------------
+# Milestone B: the router on sharded input via unified-gather (RFC 5979).
+# ---------------------------------------------------------------------------
+
+
+def _router_inputs(t: int, d: int, e: int, seed: int = 0):
+    """Well-separated router inputs: token t's activation is basis vector
+    t % d and the router weight row i is a half-unit-spaced pattern, so every
+    token's logits are spaced ~0.5 apart and the topk order is deterministic.
+    Continuous random scores tie at ~1e-6 over T rows, and the topk order
+    under a tie is implementation-defined -- the first smoke's small-integer
+    logits tied exactly and the indices differed for that reason alone."""
+    x = torch.zeros(t, d, dtype=torch.float16)
+    x[torch.arange(t), torch.arange(t) % d] = 1.0
+    generator = torch.Generator().manual_seed(seed)
+    noise = (torch.randn(d, e, generator=generator) * 0.05).to(torch.float16)
+    i = torch.arange(d).unsqueeze(1)
+    j = torch.arange(e).unsqueeze(0)
+    w = (((i * 7 + j * 3) % e).to(torch.float16) - e / 2) * 0.5 + noise
+    return x, w
+
+
+def _expert_view(
+    top_indices: torch.Tensor, t: int, num_experts: int, k: int, tile: int
+):
+    """The RFC 5979 expert-view routing metadata, assembled on the host.
+
+    The RFC builds this on device with ``non_zero_pos_to_idx`` (A11),
+    ``count_non_zero_div_ceil`` (A12) and the scatter (A17b); those ops are
+    merged in DeepTools but have no torch-spyre frontends, so this follows
+    the ``compute_grouped_mm_routing_tables`` precedent instead (host
+    assembly from the router output). Returns:
+
+    - ``tok_dst [num_experts, tiles * tile]`` int32: each expert's routed
+      token ids in token order, padded past its count with the pad token
+      ``t`` (every expert gets at least one all-pad tile, RFC A17a/A12);
+    - ``addr_k [t, k]`` int32: for each token, the flat slot addresses of
+      its k entries in ``tok_dst`` (the token view, RFC A15);
+    - ``nc [num_experts]`` int32: per-expert tile counts, ``max(1, ceil)``.
+    """
+    # Two passes: the row width must be fixed before any address is
+    # computed (a grown list would invalidate earlier flat addresses).
+    counts = torch.zeros(num_experts, dtype=torch.int64)
+    for token in range(t):
+        for slot in range(k):
+            counts[int(top_indices[token, slot])] += 1
+    width = max(1, int(counts.max()))
+    width = -(-width // tile) * tile  # round up to a whole tile
+    tok_dst = torch.full((num_experts, width), t, dtype=torch.int32)
+    addr_k = torch.zeros(t, k, dtype=torch.int32)
+    fill = torch.zeros(num_experts, dtype=torch.int64)
+    for token in range(t):
+        for slot in range(k):
+            expert = int(top_indices[token, slot])
+            pos = int(fill[expert])
+            tok_dst[expert, pos] = token
+            addr_k[token, slot] = expert * width + pos
+            fill[expert] += 1
+    nc = torch.maximum((counts + tile - 1) // tile, torch.ones_like(counts)).to(
+        torch.int32
+    )
+    return tok_dst, addr_k, nc
+
+
+@requires_emulation
+def test_router_on_sharded_input_via_unified_gather(launched):
+    """Milestone B: the sharded activation is gathered to one unified copy
+    through the whole-tensor copy (the merged direction runs through the
+    host), and the RFC's router -- softmax mm + topk -- runs unchanged on
+    the unified path in its own compiled graph. The selected experts match
+    the CPU reference exactly; the score values carry the DL16 tolerance
+    (the device's logits have one fraction bit fewer than fp16, so a score
+    may shift by the logit spacing times the score, < 2e-3, while the score
+    gap itself is ~0.06)."""
+    n = num_shards()
+    t_per_shard, d, e, k = 64, 64, 16, 2
+    t = t_per_shard * n
+    x_cpu, w_cpu = _router_inputs(t, d, e)
+    x = _sharded(x_cpu, 0, n)
+    w = w_cpu.to("spyre")
+
+    # The gather: sharded -> host -> one unified copy. The emulation's fp16
+    # last-bit DMA difference means the reference is computed from the
+    # gathered bytes (the same round trip the sharding suite uses).
+    x_gathered = x.to("cpu")
+    x_unified = x_gathered.to("spyre")
+    assert not torch.spyre.is_sharded(x_unified)
+    assert torch.equal(x_unified.to("cpu"), x_gathered)
+
+    def router(a, b):
+        scores = torch.softmax(a @ b, dim=-1, dtype=torch.float32)
+        return torch.topk(scores, k, dim=-1)
+
+    values, indices = torch.compile(router, dynamic=False)(x_unified, w)
+
+    # The whole router -- mm, softmax, topk -- is one kernel launch.
+    assert len(launched) == 1, launched
+
+    ref_scores = torch.softmax((x_gathered @ w_cpu).to(torch.float32), dim=-1)
+    ref_values, ref_indices = torch.topk(ref_scores, k, dim=-1)
+    # The scores must be well separated, or the comparison below says
+    # nothing about the topk itself.
+    srt = ref_scores.sort(dim=-1).values
+    assert (srt[:, -k] - srt[:, -k - 1]).min().item() > 1e-3
+
+    values_cpu, indices_cpu = values.to("cpu"), indices.to("cpu")
+    assert torch.equal(indices_cpu, ref_indices)
+    assert (values_cpu - ref_values).abs().max().item() < 2e-3
+
+
+@requires_emulation
+def test_router_routing_metadata_assembles_the_expert_view():
+    """The router output becomes milestone C's dispatch-join consumables:
+    the expert-view token lists (tok_dst), the per-token slot addresses
+    (addr_k) and the per-expert tile counts (nc), per RFC 5979's A11-A17
+    shapes. Assembled on the host because the RFC's list-build ops have no
+    torch-spyre frontends yet; checked against the routing itself, not just
+    self-consistency: every (token, expert) pair appears exactly once, each
+    expert's list holds exactly its routed tokens, and the pad slots hold
+    the pad token."""
+    n = num_shards()
+    t_per_shard, d, e, k = 64, 64, 16, 2
+    t = t_per_shard * n
+    tile = 8
+    x_cpu, w_cpu = _router_inputs(t, d, e)
+    x = _sharded(x_cpu, 0, n)
+    x_unified = x.to("cpu").to("spyre")
+
+    _, indices = torch.compile(
+        lambda a, b: torch.topk(
+            torch.softmax(a @ b, dim=-1, dtype=torch.float32), k, dim=-1
+        ),
+        dynamic=False,
+    )(x_unified, w_cpu.to("spyre"))
+    top = indices.to("cpu").to(torch.int64)
+
+    tok_dst, addr_k, nc = _expert_view(top, t, e, k, tile)
+
+    # Round trip through addr_k: each token's k addresses point at its own
+    # id in its expert's list (the token view of the expert view).
+    flat = tok_dst.reshape(-1)
+    for token in range(t):
+        for slot in range(k):
+            assert int(flat[int(addr_k[token, slot])]) == token
+
+    # Every (token, expert) pair exactly once across the lists.
+    pairs = sorted((tk, int(top[tk, slot])) for tk in range(t) for slot in range(k))
+    listed = sorted(
+        (int(tok_dst[expert, pos]), expert)
+        for expert in range(e)
+        for pos in range(int((tok_dst[expert] != t).sum()))
+    )
+    assert pairs == listed
+
+    # Counts and tiles: nc is ceil(count/tile) with a floor of 1, the pad
+    # slots past each count hold the pad token, and no expert overflows.
+    for expert in range(e):
+        count = int((tok_dst[expert] != t).sum())
+        assert int(nc[expert]) == max(1, -(-count // tile))
+        if count < tok_dst.shape[1]:
+            assert bool((tok_dst[expert, count:] == t).all())
