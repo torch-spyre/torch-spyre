@@ -325,7 +325,7 @@ stuck on HBM. That mismatch is what motivates co-optimization (below).
 Scratchpad planning has three layers with separate concerns:
 
 :::{figure} ../_static/images/lx/allocator-architecture.svg
-:alt: ScratchpadAllocator delegates to a pluggable MemoryPlanSolver and runs optional graph passes around it
+:alt: The allocator runs optional graph passes around a pluggable solver family
 :width: 480px
 :align: center
 
@@ -344,8 +344,7 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 | `firstfit_bestfit_solver.py` | `FirstFitLayoutSolver`, `BestFitLayoutSolver` |
 | `sog/ortools_family.py` | `OrToolsFamily` (OR-Tools CP-SAT) |
 | `cpsat_expr_printer.py` | `cost_expr_to_cpsat`, lowering the sympy cost expression into the CP-SAT objective |
-| `simulated_annealing.py` | `SimulatedAnnealingLayoutSolver` |
-| `cooling_schedules.py` | cooling schedules for the annealing search |
+| `sa_cooptimizer.py` | `SAFamily` (simulated annealing), `SolverToPermutation` |
 | `torch_spyre/csrc/perm_layout_native.cpp` | `NativePermutationLayoutSolver`, the C++ permutation packer |
 | `graph_editor.py` | `GraphEditor`, the clone/rewrite helper used by input- and output-boundary cloning |
 | `allocator.py` | `ScratchpadAllocator` and `CoOptimizingAllocator` |
@@ -356,7 +355,7 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 ### Entry point
 
 ```python
-scratchpad_planning(graph, allocator=ScratchpadAllocator())
+scratchpad_planning(graph, allocator=select_allocator())
 ```
 
 `ScratchpadAllocator` runs the following pipeline:
@@ -367,8 +366,8 @@ scratchpad_planning(graph, allocator=ScratchpadAllocator())
    becomes a fresh LX-eligible buffer. An input the graph writes in place is
    never cloned: the write lands in HBM, so the clone would go stale for every
    later read.
-2. **Buffer analysis.** `placement_buffers` produces one
-   `LifetimeBoundBuffer` per buffer, *including* the ones that may not
+2. **Buffer analysis.** The builder reads one
+   `LifetimeBoundBuffer` per buffer from the optimization graph, *including* the ones that may not
    reside. Nothing is filtered out; `residency_reason`
    (in `sog/buffer_reader.py`) decides eligibility and the verdict rides along as
    `residency_reason` (see
@@ -646,9 +645,8 @@ It requires the optional `ortools` package
 (`pip install torch-spyre[cpsat]`); when it is missing, the allocator logs
 a warning and serves a `"cpsat"` request as `"simulated_annealing"`. Without
 co-optimization the CP-SAT solver only *places* buffers on each op's
-pre-determined core division; with `co_optimizing_lx_planning` it is driven
-by the joint `CoOptimizingAllocator` (below), which additionally chooses
-each op's core division.
+pre-determined core division (the menus are pinned); with
+`co_optimizing_lx_planning` it also chooses each op's core division.
 
 A solve that ends with no plan, proven infeasible or out of time
 (`cpsat_time_limit_seconds`), warns with the reason and every op that
@@ -657,22 +655,12 @@ divides the ops whose division was left to the solve.
 
 Those two modes minimize two different objectives:
 
-- **Placement-only** (no `co_optimizing_lx_planning`): a lexicographic
-  ladder in `_solve_once`, each level pinning the previous level's optimum as a
-  constraint before optimizing the next -- (1) minimize total HBM transfer
-  traffic, (2) fewest coarse-tiling loop-group cuts, (3) maximize total
-  core usage, (4) prefer a balanced division (minimize the summed squared
-  split factors), (5) minimize the summed tile count. The traffic term is
-  *differential*: a resident buffer contributes 0, and a spill is charged
-  what it adds over residency -- `(consumers + 1) × size` for an
-  intermediate (one re-read each, plus the producer write residency would
-  have kept on-chip), `consumers × size` for a graph output, and
-  `(consumers - 1) × size` for a graph input, which pays a clone-in read
-  either way. With no candidate divisions or tilings to choose, levels
-  2--5 have nothing left to decide and the solve reduces to that traffic
-  term.
+- **Pinned** (no `co_optimizing_lx_planning`): the same co-optimizing
+  solve runs with every op's division menu pinned to the committed work
+  division, so the solve chooses placement alone and the objective is the
+  `cost_expr` below.
 - **Co-optimizing** (`co_optimizing_lx_planning`, the default): the
-  objective is instead the symbolic `cost_expr` the allocator builds from
+  objective is the symbolic `cost_expr` the allocator builds from
   the analytical cost model -- predicted runtime, not traffic alone, so
   the matmul roofline term can pay for a spill.
   `_register_symbols` (`scratchpad/sog/ortools_family.py`) maps each
@@ -689,21 +677,12 @@ Those two modes minimize two different objectives:
   solvers consume the same expression, and
   [Analytical Cost Model](cost_model.md) for the pricing itself.
 
-### SimulatedAnnealingLayoutSolver
+### SAFamily
 
-`config.layout_solver = "simulated_annealing"` selects
-`SimulatedAnnealingLayoutSolver`, which takes a first-fit or best-fit
-placement as the initial layout and then runs a simulated-annealing
-search over buffer orderings to reduce fragmentation. Each step reinserts a
-buffer and keeps or rejects the new ordering according to a cooling
-schedule, so the search can escape the local minima that trap the
-single-pass solvers. See
-[Simulated Annealing Layout Planner](simulated_annealing_layout.md) for the
-algorithm and the tunable schedule parameters.
-
-Note this is placement-only. With `co_optimizing_lx_planning` the same config
-value instead selects `SAFamily`, a *different* class that anneals
-the core divisions and the placement jointly. See
+`config.layout_solver = "simulated_annealing"` selects `SAFamily`, which
+anneals the core divisions and the placement jointly (with
+`co_optimizing_lx_planning` off, the divisions are pinned and it anneals
+the placement alone). See
 [Joint core-division + LX placement](sa_co_optimization.md).
 
 ## Co-optimization with work-distribution

@@ -595,7 +595,5 @@ Open items from drafting this page that are worth resolving before calling it do
   and the candidate space the co-optimizer searches
 - [Joint core-division + LX placement](sa_co_optimization.md) — the SA co-optimizer's search,
   objective, and test fixtures in full detail
-- [Simulated Annealing Layout Planner](simulated_annealing_layout.md) — the placement-only
-  annealer, a different class from the joint SA co-optimizer
 - [Counted Loops in the Spyre Compiler](loop_nodes.md) — how a tiled run is
   represented and survives scheduling and codegen, independent of who chooses the tiling

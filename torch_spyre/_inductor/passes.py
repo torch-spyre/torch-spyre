@@ -99,7 +99,6 @@ from .scratchpad.allocator import (
     solve_decides_work_division,
 )
 from .scratchpad.coarse_tiling import apply_planner_tilings
-from .scratchpad.lx_relayout import anchor_lx_relayout_ownership
 from .fusion import sink_collective_waits, spyre_fuse_nodes
 from .scheduler import (
     prepare_spyre_kernels,
@@ -438,14 +437,13 @@ def _distribute_work(graph: GraphLowering) -> None:
     work_distribution(graph, preassigned_ops)
 
 
-@_runs(anchor_lx_relayout_ownership, scratchpad_planning)
+@_runs(scratchpad_planning)
 def _maybe_scratchpad_planning(graph: GraphLowering) -> None:
     if not config.lx_planning:
         return
     # The allocator (and its layout solver) is selected from config by
     # scratchpad_planning -> select_allocator; no allocator wiring here.
-    plans = anchor_lx_relayout_ownership(graph)
-    scratchpad_planning(graph, lx_relayout_plans=plans)
+    scratchpad_planning(graph)
 
 
 def _log_after_pass(graph: GraphLowering, pass_name: str) -> None:

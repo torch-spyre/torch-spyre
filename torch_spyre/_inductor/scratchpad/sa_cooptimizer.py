@@ -70,13 +70,11 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     BestFitLayoutSolver,
     FirstFitLayoutSolver,
 )
-from torch_spyre._inductor.scratchpad.simulated_annealing import SolverToPermutation
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
     CoreDivision,
     LifetimeBoundBuffer,
-    MemoryPlanSolver,
     RelayoutCharge,
     ceil_div,
 )
@@ -116,13 +114,13 @@ logger = get_inductor_logger("scratchpad.sa_cooptimizer")
 _SEED = 0
 
 # The packers that can prime the search, by the ``sa_coopt_primer`` setting.
-_PRIMERS: dict[str, type[MemoryPlanSolver]] = {
+_PRIMERS: dict[str, type[FirstFitLayoutSolver]] = {
     "firstfit": FirstFitLayoutSolver,
     "bestfit": BestFitLayoutSolver,
 }
 
 
-def _primer_class() -> type[MemoryPlanSolver]:
+def _primer_class() -> type[FirstFitLayoutSolver]:
     """The packer ``sa_coopt_primer`` names."""
     try:
         return _PRIMERS[spyre_config.sa_coopt_primer]
@@ -133,10 +131,37 @@ def _primer_class() -> type[MemoryPlanSolver]:
         ) from None
 
 
-# Ceiling on the per-restart step budget, see _step_budget. It sits above the
-# layout-only annealer's clamp (``SelfCalibratingReheatingSchedule.max_steps``,
-# 5_000) since this engine searches divisions too, and binds only well past the
-# validated corpus. It bounds *steps*, not wall-clock.
+class SolverToPermutation:
+    def __init__(self, solver: FirstFitLayoutSolver):
+        self.solver = solver
+
+    def permutation(self, buffers: list[LifetimeBoundBuffer]) -> list[int]:
+        """Lay out ``self.solver``'s own buffers, then sort ``buffers`` by the
+        resulting addresses (looked up by name). Any non-allocated buffers come
+        after all allocated buffers. Return this ordering as a list of indices;
+        the first index is i such that buffers[i] is one of the buffers
+        allocated at address 0, etc. This yields a permutation that gives the
+        given layout, or an equivalent one, or occasionally even a better one.
+
+        ``buffers`` need not be (and, to protect them from mutation, should not
+        be) the same objects backing ``self.solver`` -- only their names need to
+        match, which is how the resulting addresses are looked up."""
+        allocated_buffers = self.solver.plan_layout()
+
+        max_address = max(
+            (b.address for b in allocated_buffers if b.address is not None), default=0
+        )
+        name_to_address = {
+            b.name: (b.address if b.address is not None else max_address + 1)
+            for b in allocated_buffers
+        }
+        return sorted(
+            list(range(len(buffers))), key=lambda i: name_to_address[buffers[i].name]
+        )
+
+
+# Ceiling on the per-restart step budget, see _step_budget. It binds only well
+# past the validated corpus. It bounds *steps*, not wall-clock.
 _MAX_STEPS = 50_000
 
 
@@ -2992,9 +3017,8 @@ class SAFamily:
         return upper
 
     def _step_reorder(self, temperature: float, cur: int) -> int:
-        """One best-first reinsertion reorder, the layout-only annealer's move
-        (:meth:`SimulatedAnnealingLayoutSolver.annealing_step_rotate`) ported to
-        the joint objective. Returns the objective after the step.
+        """One best-first reinsertion reorder. Returns the objective after the
+        step.
 
         Lift the buffer at position ``i`` out, probe every reinsertion position by
         rotating it to 0 and bubbling it forward one adjacent swap at a time, then

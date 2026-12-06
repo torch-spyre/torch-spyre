@@ -1700,3 +1700,30 @@ def test_fired_groups_regroup_edges_by_source_and_view():
     bare = PerCoreView(((1, 4),), ((1, sympy.Mod(_CORE + 1, 4)),))
     with pytest.raises(ValueError, match="no physical core count"):
         RelayoutCandidate("P", "C", 0, 0, 0, _view(0), bare, 1.0, 16, 16)
+
+
+def test_the_copy_ends_with_its_last_consumer_and_the_source_keeps_its_own_reads():
+    """Successor to the paired-destination lifetime tests: the copy is live from
+    the first to the last consumer of its group, and the source stays an
+    ordinary buffer live to its later, un-relaid-out reader."""
+    p = _producer([0, 1, 2, 6])
+    c1 = _consumer("C1", 1, 2, [_candidate("C1", 0, 5000.0)])
+    (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c1])
+    assert (copy.start_time, copy.end_time) == (1, 2)
+    assert p.uses == [0, 1, 2, 6]
+    assert p.end_time > copy.end_time
+
+
+@pytest.mark.parametrize("what", ["copy", "source"])
+def test_a_fired_group_whose_buffer_was_left_unplaced_is_refused(what):
+    p = _producer([0, 1])
+    c = _consumer("C", 1, 2, [_candidate("C", 0, 5000.0)])
+    buffers = _with_copies(p, c)
+    result = _solve("cpsat", buffers, expr=_objective(buffers))
+    allocator = object.__new__(CoOptimizingAllocator)
+    allocation = list(result.values())
+    assert _copy(result).address is not None
+    target = _copy(result) if what == "copy" else result["P"]
+    target.address = None
+    with pytest.raises(AssertionError):
+        allocator._finalize_lx_relayout_allocation(allocation, None)

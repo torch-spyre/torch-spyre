@@ -636,11 +636,11 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
             ),
             mock.patch.object(allocator, "plan_allocation", calls.solve),
         ):
-            allocator_module.scratchpad_planning(graph, allocator, lx_relayout_plans=[])
+            allocator_module.scratchpad_planning(graph, allocator)
         return calls.mock_calls
 
     def solve(menus):
-        return mock.call.solve(graph, lx_relayout_plans=[], span_overflow_menus=menus)
+        return mock.call.solve(graph, span_overflow_menus=menus)
 
     tile_kept = mock.call.tile(graph, ["kept"], hints)
     tile_left = mock.call.tile(graph, ["left"], hints)
@@ -664,7 +664,6 @@ def test_plan_allocation_passes_the_menus_to_the_candidates_and_the_solve():
     with (
         mock.patch.multiple(
             allocator,
-            _relayout_plans_for_solve=MagicMock(return_value=[]),
             _build_optimization_graph=calls.build,
             _prepare_buffers=MagicMock(),
             _build_solver=MagicMock(),

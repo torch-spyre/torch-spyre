@@ -104,10 +104,6 @@ class _Observed:
         from torch_spyre._inductor import op_spec as opspec_mod
 
         self.plans: list = []
-        # The committed path's own plans for the SAME committed graph, taken at
-        # the moment the solver's plans are materialized (see
-        # assert_fired_edges_are_committed_eligible).
-        self.committed: list = []
         self.demotions: list = []
         self.emitted: set[tuple[int, int]] = set()  # (src, dst) LX addresses
         # One entry per emitted LX relayout op, recorded where spyre_kernel
@@ -129,7 +125,6 @@ class _Observed:
         def spy_materialize(graph, plans):
             from torch_spyre._inductor.pass_utils import op_read_writes
             from torch_spyre._inductor.scratchpad.lx_relayout import (
-                collect_lx_relayout_plans,
                 materialized_lx_relayouts,
             )
             from torch_spyre._inductor.scratchpad.utils import is_loop_carry_storage
@@ -140,9 +135,6 @@ class _Observed:
                 for plan in plans
                 if is_loop_carry_storage(graph.get_buffer(plan.source_name))
             )
-            # Divisions are committed by now and nothing is materialized yet:
-            # exactly the state the committed collector expects.
-            self.committed.extend(collect_lx_relayout_plans(graph))
             result = real_materialize(graph, plans)
             self.copies = {
                 edge: copy_name
@@ -241,61 +233,6 @@ class _Observed:
                     f"{consumer} does not read the relayout copy {copy_name} "
                     f"(reads {sorted(self.consumer_reads[consumer])})"
                 )
-        self.assert_fired_edges_are_committed_eligible()
-
-    def assert_fired_edges_are_committed_eligible(self) -> None:
-        """Parity with the committed path.
-
-        The solver enumerates candidates before divisions exist, so it mirrors
-        the committed path's eligibility gates instead of calling them. Those
-        gates are being rewritten under it (#4284, #3440, #4153). This pins the
-        one direction that must always hold: every edge the solver fired is one
-        the committed collector, run on the same committed graph, also
-        certifies, with the same physical source and destination ownership,
-        core count and per-core LX spans (the sizes both allocators reserve for
-        the shuffle's endpoints, #3440). (The reverse need not hold: the solver may decline an
-        eligible edge on economics or capacity.) A solver segment's consumers
-        are a subset of the committed plan's, which groups every consumer of a
-        destination view together.
-
-        One source is outside this parity: the storage of a counted-loop
-        carry. The committed path never keeps a carry in LX (there it is a
-        mutation target), and its collector rejects a source that an in-place
-        update reads. So only the solver can fire such an edge, and for it
-        this asserts that the collector certifies nothing from that source.
-        """
-        for plan in self.plans:
-            if any(plan is carry_plan for carry_plan in self.carry_plans):
-                certified = [
-                    (c.source_name, c.consumer_names)
-                    for c in self.committed
-                    if c.source_name == plan.source_name
-                ]
-                assert not certified, (
-                    f"the committed collector now certifies the loop carry "
-                    f"{plan.source_name}: {certified}; give it the ordinary parity"
-                )
-                continue
-            twins = [
-                c
-                for c in self.committed
-                if c.source_name == plan.source_name
-                and set(plan.consumer_names) <= set(c.consumer_names)
-                and c.num_cores == plan.num_cores
-                and c.source_view.same_partition(plan.source_view)
-                and c.destination_view.same_partition(plan.destination_view)
-                and c.source_footprint_bytes == plan.source_footprint_bytes
-                and c.destination_footprint_bytes == plan.destination_footprint_bytes
-            ]
-            assert twins, (
-                f"solver fired {plan.source_name} -> {plan.consumer_names} "
-                f"(src {dict(plan.source_view.work_slice_dims)}, dst "
-                f"{dict(plan.destination_view.work_slice_dims)}, {plan.num_cores} "
-                f"cores, spans {plan.source_footprint_bytes}/"
-                f"{plan.destination_footprint_bytes} B) but the committed collector "
-                "certifies no such edge on the committed graph; committed plans: "
-                f"{[(c.source_name, c.consumer_names, dict(c.source_view.work_slice_dims), dict(c.destination_view.work_slice_dims), c.source_footprint_bytes, c.destination_footprint_bytes) for c in self.committed]}"
-            )
 
     def assert_nothing_emitted(self) -> None:
         """No plan, no demotion, and no identity op codegen took for an LX
@@ -629,7 +566,6 @@ def test_gather_respects_shuffle_register_budget(monkeypatch, fragments, coopt):
         observed.assert_emitted_in_lx(expected_plans=1)
     else:
         observed.assert_nothing_emitted()
-        assert observed.committed == []
     torch.testing.assert_close(out.cpu(), fn(hx, hw), rtol=2e-2, atol=2e-2)
 
 

@@ -435,17 +435,14 @@ bundle_symbolic_args: bool = os.environ.get("BUNDLE_SYMBOLIC_ARGS", "1") == "1"
 sdsc_cache: bool = os.environ.get("SPYRE_INDUCTOR_SDSC_CACHE", "1") == "1"
 
 # Layout solver used by the LX planner. Options:
-#  "simulated_annealing":  SAFamily, the joint work-division + LX-placement
-#              annealer, when ``co_optimizing_lx_planning`` is set; otherwise
-#              SimulatedAnnealingLayoutSolver, which anneals the placement alone.
-#              Two different solvers sharing one config value, not one solver
-#              in two modes.
+#  "simulated_annealing":  SAFamily, the work-division + LX-placement annealer.
 #  "cpsat":    OrToolsFamily (OR-Tools CP-SAT joint core-division +
 #              LX placement, minimizing HBM transfer traffic) (default).
 #
-# The value names a solver *family* whose joint-ness is selected by
-# ``co_optimizing_lx_planning``. The joint "simulated_annealing" solver's search
-# effort is set by ``sa_coopt_restarts`` and ``sa_coopt_steps_per_buffer`` below.
+# The value names a solver *family*. With ``co_optimizing_lx_planning`` off it
+# solves with every op's division pinned to the one work division committed.
+# The "simulated_annealing" solver's search effort is set by
+# ``sa_coopt_restarts`` and ``sa_coopt_steps_per_buffer`` below.
 
 layout_solver: Literal["cpsat", "simulated_annealing"] = os.environ.get(
     "LAYOUT_SOLVER", "cpsat"

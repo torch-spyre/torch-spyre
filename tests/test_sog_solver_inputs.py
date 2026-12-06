@@ -23,7 +23,6 @@ import sympy
 from torch_spyre._inductor import config
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivision,
     CoreDivisionBuffer,
@@ -46,7 +45,6 @@ from torch_spyre._inductor.scratchpad.sog.solve_facts import (
 )
 from torch_spyre._inductor.scratchpad.sog.nodes import OpaqueNode
 from torch_spyre._inductor.scratchpad.sog.solver_inputs import (
-    append_lx_relayout_destinations,
     carry_ownership,
     carry_read_pairs,
     drained_accesses,
@@ -55,7 +53,6 @@ from torch_spyre._inductor.scratchpad.sog.solver_inputs import (
     producer_division_pairs,
     op_buffer_names,
     relayout_edge_over_kept_divisions,
-    placement_buffers,
     residency_by_buffer,
     uses_by_name,
     widened_end_overrides,
@@ -73,65 +70,30 @@ def op(tick: int, **facts) -> BufferFacts:
     return BufferFacts(tick=tick, uses=(tick, tick + 1), size_per_core=64, **facts)
 
 
-def test_buffers_are_the_ops_in_program_order_then_the_inputs():
+def test_the_op_buffers_are_the_ops_in_program_order_without_the_inputs():
     graph = graph_of(
         ("b", op(0)),
         ("a", op(1)),
         ("x", BufferFacts(uses=(0, 1), size_per_core=32)),
     )
-    buffers = placement_buffers(graph)
-    assert [(b.name, b.first_use_is_read) for b in buffers] == [
-        ("b", False),
-        ("a", False),
-        ("x", True),
-    ]
     assert op_buffer_names(graph) == ["b", "a"]
 
 
-def test_a_buffer_with_no_lifetime_is_not_handed_over():
+def test_a_buffer_with_no_tick_is_not_an_op_buffer():
     graph = graph_of(("a", op(0)), ("unused", BufferFacts(size_per_core=32)))
-    assert [b.name for b in placement_buffers(graph)] == ["a"]
+    assert op_buffer_names(graph) == ["a"]
 
 
-def test_an_unsized_or_mismatched_buffer_has_no_footprint_and_keeps_its_reason():
-    graph = graph_of(
-        (
-            "unsized",
-            BufferFacts(
-                tick=0,
-                uses=(0, 1),
-                size=-1,
-                size_per_core=-1,
-                residency_reason="unsized (no device layout)",
-            ),
-        ),
-        (
-            "mismatch",
-            BufferFacts(
-                tick=1,
-                uses=(1, 2),
-                size_per_core=-8,
-                residency_reason="core div mismatch: reader",
-            ),
-        ),
-    )
-    buffers = placement_buffers(graph)
-    assert [(b.size, b.residency_reason) for b in buffers] == [
-        (0, "unsized (no device layout)"),
-        (0, "core div mismatch: reader"),
-    ]
-
-
-def test_in_place_parents_and_overrides_are_copied_to_the_buffer():
+def test_the_in_place_parents_and_lifetimes_are_copies_of_the_facts():
     facts = op(1, in_place_parents=("p", "q"), start_override=0, end_override=5)
-    buffers = placement_buffers(graph_of(("c", facts)))
-    assert buffers[0].in_place_parents == ["p", "q"]
-    assert (buffers[0].lifetime_start_override, buffers[0].lifetime_end_override) == (
-        0,
-        5,
-    )
-    buffers[0].in_place_parents.append("r")
+    graph = graph_of(("c", facts))
+    assert in_place_candidates(graph)["c"] == ["p", "q"]
+    in_place_candidates(graph)["c"].append("r")
+    uses_by_name(graph)["c"].append(99)
     assert facts.in_place_parents == ("p", "q")
+    assert uses_by_name(graph)["c"] == [1, 2]
+    assert widened_start_overrides(graph) == {"c": 0}
+    assert widened_end_overrides(graph) == {"c": 5}
 
 
 def test_a_drain_holds_a_storage_to_the_graph_exit_only_when_asked():
@@ -178,54 +140,7 @@ def test_candidates_and_uses_cover_ops_and_inputs_by_name():
 
 def test_a_graph_built_without_a_read_has_no_solver_inputs():
     with pytest.raises(AssertionError, match="without a read"):
-        placement_buffers(SpyreOptimizationGraph())
-
-
-def relayout_plan(source: str, consumers: tuple[str, ...]) -> LXRelayoutPlan:
-    view = PerCoreView(((0, 2),), ((0, 0),), num_cores=2)
-    return LXRelayoutPlan(
-        source_name=source,
-        consumer_names=consumers,
-        source_view=view,
-        destination_view=view,
-        source_footprint_bytes=64,
-        destination_footprint_bytes=128,
-        num_cores=2,
-    )
-
-
-def test_a_relayout_destination_sits_before_its_source_on_odd_half_ticks():
-    graph = graph_of(("producer", op(0)), ("consumer", op(1)))
-    source = placement_buffers(
-        graph_of(("s", BufferFacts(tick=0, uses=(0, 1), size_per_core=64)))
-    )[0]
-    source.lx_relayout_plans = [relayout_plan("s", ("consumer",))]
-    buffers = [source]
-    append_lx_relayout_destinations(graph, buffers)
-    destination = source.paired_with[0]
-    assert buffers == [destination, source]
-    assert source.uses == [1, 2]
-    assert destination.uses == [2, 3]
-    assert destination.size == 128
-
-
-def test_a_relayout_of_a_barred_source_is_dropped():
-    graph = graph_of(("producer", op(0)), ("consumer", op(1)))
-    source = placement_buffers(
-        graph_of(
-            (
-                "s",
-                BufferFacts(
-                    tick=0, uses=(0, 1), size_per_core=64, residency_reason="barred"
-                ),
-            )
-        )
-    )[0]
-    source.lx_relayout_plans = [relayout_plan("s", ("consumer",))]
-    buffers = [source]
-    append_lx_relayout_destinations(graph, buffers)
-    assert buffers == [source]
-    assert source.lx_relayout_plans == []
+        uses_by_name(SpyreOptimizationGraph())
 
 
 def test_the_facts_module_imports_no_solver():

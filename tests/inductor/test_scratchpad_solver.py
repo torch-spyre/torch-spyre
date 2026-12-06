@@ -33,7 +33,6 @@ from unittest import TestCase, mock
 from torch_spyre._inductor import config
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
-    ScratchpadAllocator,
     _lx_planning_size,
 )
 from torch_spyre._inductor.loop_node import LoopMember
@@ -50,6 +49,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.scratchpad.sog.cost import idle_core_tiebreak
 from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
+from sa_family_solver import SAFamilySolver
 from utils_inductor import cached_randn, compare_with_cpu
 
 try:
@@ -78,10 +78,6 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     _check_in_place_relationships,
     _topological_sort,
 )
-from torch_spyre._inductor.scratchpad.simulated_annealing import (
-    SimulatedAnnealingLayoutSolver,
-)
-from sa_family_solver import SAFamilySolver
 
 LARGE_SIZE = 512
 SMALL_SIZE = 10
@@ -126,17 +122,6 @@ class TestAllocatorSpillReasons(TestCase):
         )
         first = LifetimeBoundBuffer("first", 128, [0, 2])
         return FirstFitLayoutSolver([barred, first, *extra], 128, 1).plan_layout()
-
-    def test_placement_allocator(self):
-        # "late" is live while "first" fills the scratchpad.
-        allocation = self._solve(LifetimeBoundBuffer("late", 128, [1, 3]))
-        graph = types.SimpleNamespace(operations=[])
-        reasons = ScratchpadAllocator(FirstFitLayoutSolver, 128)._get_spill_reasons(
-            graph, allocation
-        )
-        self.assertEqual(set(reasons), {"barred", "late"})
-        self.assertEqual(reasons["barred"], "op not allowed")
-        self.assertIn("no room on scratchpad", reasons["late"])
 
     def test_joint_allocator_reports_only_what_the_solver_said(self):
         allocation = self._solve(LifetimeBoundBuffer("late", 128, [1, 3]))
@@ -3081,22 +3066,28 @@ class TestCpSatUnallocatedReads(TestCase):
         self.assertNotIn("b0", pinned)
 
 
-class TestSimulatedAnnealingLayoutSolver(
-    ScoreOrderingTests, BaseLayoutSolverTests, TestCase
-):
-    solver_class = SimulatedAnnealingLayoutSolver
+class TestSAFamilyJointDivision(JointDivisionSolverTests, TestCase):
+    """The SA family with every division pinned (whole-buffer only) places buffers
+    under the shared placement contract."""
+
+    solver_class = SAFamilySolver
 
     def test_largest_buffer_evicted_when_full(self):
-        # unlike other solvers, simulated annealing finds the optimal solution
-        self.verify_layout(
-            [
-                LifetimeBoundBuffer("a", 10, [0, 3]),
-                LifetimeBoundBuffer("b", 20, [0, 3]),
-                LifetimeBoundBuffer("c", 30, [0, 3]),
-            ],
-            [None, 0, 20],
-            size=50,
-        )
+        # The annealer finds the optimum: a is the cheapest buffer to evict.
+        result = {
+            b.name: b
+            for b in self.solve(
+                [
+                    self.make_buffer("a", 10, [0, 3]),
+                    self.make_buffer("b", 20, [0, 3]),
+                    self.make_buffer("c", 30, [0, 3]),
+                ],
+                size=50,
+            )
+        }
+        self.assertIsNone(result["a"].address)
+        self.assertIsNotNone(result["b"].address)
+        self.assertIsNotNone(result["c"].address)
 
 
 class TestTopologicalSort(TestCase):

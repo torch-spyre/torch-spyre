@@ -94,12 +94,9 @@ from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
     CoreDivision,
-    ScratchpadAllocator,
 )
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
-from torch_spyre._inductor.scratchpad.simulated_annealing import (
-    SimulatedAnnealingLayoutSolver,
-)
+from torch_spyre._inductor.scratchpad.sa_cooptimizer import SAFamily
 from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
@@ -210,7 +207,7 @@ from torch_spyre._inductor.wsr.enumerate_tilings import (
 
 # A solver class for allocator tests that never solve: never built, only asked
 # for its capabilities.
-_UNBUILT_SOLVER = SimulatedAnnealingLayoutSolver
+_UNBUILT_SOLVER = SAFamily
 
 
 def _isym(name):
@@ -303,9 +300,6 @@ def _residency_graph(producer, output_names=()):
 
 
 class TestLoopCarryLxEligibility(unittest.TestCase):
-    def setUp(self):
-        self.allocator = ScratchpadAllocator(SimulatedAnnealingLayoutSolver, 2**20)
-
     def test_shared_residency_facts_are_lazy_and_local_to_one_check(self):
         from torch_spyre._inductor.scratchpad.sog.buffer_reader import (
             _BufferResidencyChecks,
@@ -4151,10 +4145,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 graph, {}, allocator_module._DivisionMap(divisions, set())
             )
             solver = allocator._build_solver(built)
-            solved = {
-                b.name: b
-                for b in allocator._plan_with_family(solver, None, joint=False)
-            }
+            solved = {b.name: b for b in allocator._plan_jointly(solver, None)}
             # The division phase of apply_plan would record the ownership here.
             for op in graph.operations:
                 op.iteration_space_ownership = object()
@@ -5103,7 +5094,13 @@ class TestDeferredWorkDivision(unittest.TestCase):
                 except ValueError:
                     # Refused: the compile fails and nothing is planned.
                     allocator = None
-                expected = lx_planning and isinstance(allocator, CoOptimizingAllocator)
+                # With co-optimization off the allocator is the same class, but its
+                # menus are pinned, so the solve decides no division.
+                expected = (
+                    lx_planning
+                    and co_optimizing
+                    and isinstance(allocator, CoOptimizingAllocator)
+                )
                 self.assertEqual(
                     allocator_module.solve_decides_work_division(), expected
                 )
