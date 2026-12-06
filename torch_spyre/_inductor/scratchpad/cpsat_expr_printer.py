@@ -65,6 +65,28 @@ _CORE_INV_SCALE_MAX_VALUE = 32
 _MAX_PRODUCT_BOUND = 2**30
 
 
+_SCALED_ROUND_CACHE_LIMIT = 1 << 16
+_scaled_round_cache: dict = {}
+
+
+def _scaled_round(number: sympy.Number, scale: int) -> sympy.Expr:
+    """``(number * scale).round()``, remembered by the number's exact value: the
+    same few coefficients recur through a cost expression, and ``Expr.round`` costs
+    far more than the lookup."""
+    if isinstance(number, sympy.Float):
+        key = ("float", number._mpf_, number._prec, scale)
+    elif isinstance(number, sympy.Rational):
+        key = ("rational", number.p, number.q, scale)
+    else:
+        return (number * scale).round()
+    rounded = _scaled_round_cache.get(key)
+    if rounded is None:
+        if len(_scaled_round_cache) >= _SCALED_ROUND_CACHE_LIMIT:
+            _scaled_round_cache.clear()
+        rounded = _scaled_round_cache[key] = (number * scale).round()
+    return rounded
+
+
 _operator_map = {
     ">=": operator.ge,
     "<": operator.lt,
@@ -607,10 +629,10 @@ class _SympyExprToCpSat(Printer):
 
         def _process_inner(expr):
             if isinstance(expr, sympy.Mul) and isinstance(expr.args[0], sympy.Number):
-                a = (expr.args[0] * m).round()
+                a = _scaled_round(expr.args[0], m)
                 r = sympy.Mul(a, *expr.args[1:])
             elif isinstance(expr, sympy.Number):
-                r = (expr * m).round()
+                r = _scaled_round(expr, m)
             else:
                 r = expr * m
             return r
