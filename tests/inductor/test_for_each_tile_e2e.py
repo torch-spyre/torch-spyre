@@ -499,8 +499,9 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         """A gathered MoE's per-token step: the body casts its index and gathers.
 
         Repeated entries within a token are fine for a gather, which only reads.
-        Multiples of 1/64 below 5 survive the device's fp16 format exactly, so every
-        row must come back bit for bit, and no two rows hold the same values.
+        Multiples of 1/64 up to 4 survive the device's format (DL16) exactly, so
+        every row must come back bit for bit, and no two rows hold the same
+        values.
         """
         tokens, k, experts = 4, 8, 16
         picked = torch.randint(
