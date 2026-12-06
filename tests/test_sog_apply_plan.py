@@ -347,7 +347,7 @@ def test_apply_plan_imports_no_solver_and_not_the_allocator():
         "import torch_spyre._inductor.scratchpad.sog.apply_plan\n"
         "banned = ('ortools', 'torch_spyre._inductor.scratchpad.allocator',\n"
         "          'torch_spyre._inductor.scratchpad.sa_cooptimizer',\n"
-        "          'torch_spyre._inductor.scratchpad.greedy_solver',\n"
+        "          'torch_spyre._inductor.scratchpad.firstfit_bestfit_solver',\n"
         "          'torch_spyre._inductor.scratchpad.firstfit_solver',\n"
         "          'torch_spyre._inductor.scratchpad.sog.ortools_family')\n"
         "print(sorted(m for m in sys.modules if m.startswith(banned)))\n"

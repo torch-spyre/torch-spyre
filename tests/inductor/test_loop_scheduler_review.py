@@ -93,7 +93,7 @@ from for_each_tile_fixtures import (
     split_k_fn,
     triple_nested_stardep_multilevel_fn,
 )
-from utils_inductor import cached_xavier, dl16_round, strict_xfail
+from utils_inductor import cached_xavier, dl16_round
 
 _decompositions = sys.modules["torch_spyre._inductor.decompositions"]
 
@@ -400,10 +400,10 @@ def test_work_division_with_and_without_deferral(case, solve_decides):
 
 
 @pytest.mark.parametrize("case", ["split_k", "nested_online_softmax"])
-def test_deferred_division_when_the_solve_fails(case, request):
+def test_deferred_division_when_the_solve_fails(case):
     """On these graphs the solve commits every deferred op, so
-    ``divide_deferred_ops`` divides nothing.  When the solve fails, the
-    greedy fallback calls it with every op still deferred, loop bodies
+    ``divide_deferred_ops`` divides nothing.  When the solve fails,
+    ``plan_nothing`` calls it with every op still deferred, loop bodies
     included: each body op must be divided, as when the pass runs up
     front."""
     fn, make_args, extra_patch = _CASES[case]
@@ -432,27 +432,19 @@ def test_deferred_division_when_the_solve_fails(case, request):
 
     args = make_args()
     nodes = _compile(fn, args, patch)
-    # The fallback really divided body ops (everything was still deferred).
+    # plan_nothing really divided body ops (everything was still deferred).
     assert left and all(any("while_loop_body" in n for n in names) for names in left)
     _assert_compiled_with_nodes(nodes)
     # And each op got the split the pass gives it when it runs up front.
-    # (The greedy fallback may add ops of its own, so compare the ops the two
-    # compiles share; every body op is among them.)
+    # (The two compiles may differ in the ops they add, so compare the ops they
+    # share; every body op is among them.)
     reference = _compile(fn, args, upfront)
     shared = nodes["splits"].keys() & reference["splits"].keys()
     assert {n for n in nodes["splits"] if "while_loop_body" in n} <= shared
     assert {n: nodes["splits"][n] for n in shared} == {
         n: reference["splits"][n] for n in shared
     }
-    # The answer.  Only this check carries the xfail, so a failure above is not
-    # taken for the known one.
-    if case == "nested_online_softmax":
-        strict_xfail(
-            request,
-            AssertionError,
-            "greedy LX placement, which the fallback uses, gives a wrong answer "
-            "(62% error against the CPU reference) on this graph: #6633",
-        )
+    # The answer: every buffer in HBM is right on both graphs.
     _assert_matches_cpu(fn, args, nodes["out"])
 
 

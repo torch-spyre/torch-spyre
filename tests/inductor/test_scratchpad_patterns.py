@@ -38,7 +38,6 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     MemoryPlanSolver,
     LifetimeBoundBuffer as Buffer,
 )
-from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
 
 AVAILABLE_LX_SIZE = _lx_planning_size()
 
@@ -1065,19 +1064,6 @@ class PatternTests:
 
 class TestVerifyPatterns(PatternTests, TestCase, role="verify"):
     pass
-
-
-class TestGreedyPatterns(PatternTests, TestCase, role="solver"):
-    solver_type = GreedyLayoutSolver
-    expected_failures: ClassVar[frozenset[str]] = frozenset(
-        {
-            "simple_fragmentation",
-            "staircase",
-            "downward_staircase",
-            "simple_eviction",
-            "eviction_reallocation",
-        }
-    )
 
 
 class TestBestFitPatterns(PatternTests, TestCase, role="solver"):

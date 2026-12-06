@@ -424,24 +424,14 @@ class TestInGraphCpuComputedBuffers(unittest.TestCase):
             out.cpu(), ((x + 1.0) * (x - 1.0)) * 2.0, atol=0.05, rtol=0.05
         )
 
-    def test_cpu_pointwise_chain_compiles_greedy(self):
-        """Default greedy allocator: exercises the `_op_output_good_for_lx_reuse`
+    def test_cpu_pointwise_chain_compiles_default(self):
+        """Default allocator: exercises the `_op_output_good_for_lx_reuse`
         gate (mem_usage_by_buf over the filtered graph_view)."""
         self._run_and_check(self)
 
-    # Pin greedy: this covers the co-opt allocator over the greedy inner solver
-    # (ExhaustiveSearchSolver-wrapped), the path this CPU-buffer guard was written
-    # for. The cpsat *joint* co-opt path does not yet apply the same guard;
-    # enabling cpsat co-opt is deferred to the co-opt follow-up. greedy has no
-    # core-division-capable solver, so this must opt into the
-    # ExhaustiveSearchSolver fallback via allow_exhaustive_search=True.
-    @config.patch(
-        {
-            "co_optimizing_lx_planning": True,
-            "layout_solver": "greedy",
-            "allow_exhaustive_search": True,
-        }
-    )
+    # Pin cpsat: this covers the joint co-opt allocator over the OR-Tools family,
+    # the default solver.
+    @config.patch({"co_optimizing_lx_planning": True, "layout_solver": "cpsat"})
     def test_cpu_pointwise_chain_compiles_co_optimizing(self):
         """Co-optimizing allocator: `mem_usage_by_buf` runs on the RAW graph in
         `_build_cd_bound_buffers` / `_determine_in_place_division_invariant`,

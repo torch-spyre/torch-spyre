@@ -981,17 +981,8 @@ class NativeSolverDifferentialTests(TestCase):
         self.assertNotEqual(plan.addresses[0], plan.addresses[1])
 
     def test_loop_start_override_does_not_change_unrelated_preloop_plan(self):
-        import sympy
-
-        from torch_spyre._inductor.scratchpad.exhaustive_search import (
-            ExhaustiveSearchSolver,
-        )
         from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
             FirstFitLayoutSolver,
-        )
-        from torch_spyre._inductor.scratchpad.plan_solver import (
-            CoreDivision,
-            CoreDivisionBuffer,
         )
 
         loop_carry = LifetimeBoundBuffer(
@@ -1013,23 +1004,16 @@ class NativeSolverDifferentialTests(TestCase):
         self.assertEqual(preloop.start_time, 0)
         self.assertEqual(plan.addresses[0], plan.addresses[1])
 
-        q = sympy.Symbol("q")
-        unrelated = CoreDivisionBuffer(
-            "unrelated",
-            128,
-            [2, 3],
-            lifetime_end_override=5,
-            core_divisions=[CoreDivision(), CoreDivision(splits={q: 4})],
+        unrelated = LifetimeBoundBuffer(
+            "unrelated", 128, [2, 3], lifetime_end_override=5
         )
-        before = CoreDivisionBuffer(
-            "before", 128, [0, 1], core_divisions=[CoreDivision()]
-        )
-        result = ExhaustiveSearchSolver.wrapping(FirstFitLayoutSolver)(
+        before = LifetimeBoundBuffer("before", 128, [0, 1])
+        result = FirstFitLayoutSolver(
             [unrelated, before], 160, alignment=1
-        ).plan_layout_and_core_divisions()
+        ).plan_layout()
 
         self.assertEqual(result[0].start_time, 2)
-        self.assertEqual(result[0].chosen_division, 0)
+        self.assertEqual(result[0].address, result[1].address)
 
     def test_random_mixed_sequences_match_reference(self):
         seeds = 4000 if _STRESS else 800

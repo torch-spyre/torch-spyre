@@ -96,9 +96,10 @@ from torch_spyre._inductor.scratchpad.allocator import (
     CoreDivision,
     ScratchpadAllocator,
 )
-from torch_spyre._inductor.scratchpad.exhaustive_search import ExhaustiveSearchSolver
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
-from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
+from torch_spyre._inductor.scratchpad.simulated_annealing import (
+    SimulatedAnnealingLayoutSolver,
+)
 from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
@@ -209,7 +210,7 @@ from torch_spyre._inductor.wsr.enumerate_tilings import (
 
 # A solver class for allocator tests that never solve: never built, only asked
 # for its capabilities.
-_UNBUILT_SOLVER = ExhaustiveSearchSolver.wrapping(GreedyLayoutSolver)
+_UNBUILT_SOLVER = SimulatedAnnealingLayoutSolver
 
 
 def _isym(name):
@@ -303,7 +304,7 @@ def _residency_graph(producer, output_names=()):
 
 class TestLoopCarryLxEligibility(unittest.TestCase):
     def setUp(self):
-        self.allocator = ScratchpadAllocator(GreedyLayoutSolver, 2**20)
+        self.allocator = ScratchpadAllocator(SimulatedAnnealingLayoutSolver, 2**20)
 
     def test_shared_residency_facts_are_lazy_and_local_to_one_check(self):
         from torch_spyre._inductor.scratchpad.sog.buffer_reader import (
@@ -3666,7 +3667,7 @@ class TestSpanFloors(unittest.TestCase):
         op = _computed_buffer((8,), name="infeasible_floors")
         output_td = _tensor_dep("infeasible_floors", (8,), (o,))
         graph = MagicMock(operations=[op])
-        menus = DivisionMenus(prune=False, tilings_from_menu=False)
+        menus = DivisionMenus(tilings_from_menu=False)
         with self._context_inputs(
             op,
             {o: 8, r0: 8, r1: 8},
@@ -4824,7 +4825,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         op = _computed_buffer((2, 128, 1024), name="direct_read_restickify")
         op._read_copy_elision_record = MagicMock()
         graph = MagicMock(operations=[op])
-        menus = DivisionMenus(prune=False, tilings_from_menu=False)
+        menus = DivisionMenus(tilings_from_menu=False)
         fixed = CoreDivision(splits={head: 2, sequence: 16})
 
         with (
@@ -4836,11 +4837,6 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             patch(
                 "torch_spyre._inductor.scratchpad.sog.division_menus._fused_layout_group_ops",
                 return_value={},
-            ),
-            patch(
-                "torch_spyre._inductor.scratchpad.sog.division_menus."
-                "_find_distinct_matmul_splits",
-                return_value=((), ()),
             ),
             patch(
                 "torch_spyre._inductor.scratchpad.sog.division_menus.is_restickify_op",
@@ -4903,55 +4899,9 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             self.assertNotIn("op constraints", message)
             self.assertNotIn("span floors", message)
 
-    def test_pruned_candidates_and_commit_reject_illegal_division(self):
-        batch, m = _isym("batch"), _isym("m")
+    def test_commit_rejects_an_illegal_division(self):
+        batch = _isym("batch")
         op = _computed_buffer((4, 64), name="constrained_out")
-        graph = MagicMock(operations=[op])
-        menus = DivisionMenus(prune=True, tilings_from_menu=False)
-        safe = {batch: 1, m: 8}
-        unsafe = {batch: 4, m: 8}
-        rw = MagicMock(
-            writes=[MemoryDep(op.name, 64 * batch + m, (batch, m), (4, 64))],
-            reads=[],
-        )
-
-        with (
-            patch(
-                "torch_spyre._inductor.scratchpad.sog.division_menus."
-                "ops_in_offset_mutation_component",
-                return_value=set(),
-            ),
-            patch(
-                "torch_spyre._inductor.scratchpad.sog.division_menus."
-                "_find_distinct_matmul_splits",
-                return_value=((), ()),
-            ),
-            patch(
-                "torch_spyre._inductor.scratchpad.sog.division_menus._enum_split_options",
-                return_value=[safe, unsafe],
-            ),
-            patch(
-                "torch_spyre._inductor.scratchpad.sog.division_menus.op_read_writes",
-                return_value=rw,
-            ),
-            # ``_core_division`` reads the write dep from ``work_division``.
-            patch.object(work_division_module, "op_read_writes", return_value=rw),
-            patch(
-                "torch_spyre._inductor.scratchpad.sog.division_menus._split_fits_sticks",
-                return_value=True,
-            ),
-            patch(
-                "torch_spyre._inductor.scratchpad.sog.division_menus._split_option_is_legal",
-                side_effect=lambda _op, splits: splits == safe,
-            ) as is_legal,
-        ):
-            division_map, _ = _division_map(menus, graph)
-            divisions = division_map[op.name]
-
-        self.assertEqual(divisions, [CoreDivision(splits={m: 8})])
-        self.assertEqual(is_legal.call_args_list[0].args[1], safe)
-        self.assertEqual(is_legal.call_args_list[1].args[1], unsafe)
-
         op.iteration_space_ownership = MagicMock()
         ctx = MagicMock(span_min_splits={batch: 8})
         ctx.obeys_op_constraints.return_value = True
@@ -4972,79 +4922,6 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         self.assertNotIn("op constraints", message)
         label = CoreDivision(splits={batch: 4}).label
         self.assertIn(f"division {label}, tiling untiled", message)
-
-    def test_pruned_candidates_exclude_unrepresentable_transport_collision(self):
-        i0, i1, i2 = (_isym(name) for name in ("i0", "i1", "i2"))
-        op = _computed_buffer((8, 8, 64), name="transport_collision")
-        graph = MagicMock(operations=[op])
-        menus = DivisionMenus(prune=True, tilings_from_menu=False)
-        representable = {i0: 1, i1: 1, i2: 4}
-        unrepresentable = {i0: 4, i1: 1, i2: 1}
-        it_space = {i0: 8, i1: 8, i2: 64}
-        rw = MagicMock(
-            writes=[
-                MemoryDep(
-                    op.name,
-                    8 * i0 + 8 * i1 + i2,
-                    (i0, i1, i2),
-                    (8, 8, 64),
-                )
-            ],
-            reads=[],
-        )
-        output_td = _tensor_dep(op.name, (8, 8, 64), (i0, i1, i2))
-
-        with (
-            patch(
-                "torch_spyre._inductor.scratchpad.sog.division_menus."
-                "ops_in_offset_mutation_component",
-                return_value=set(),
-            ),
-            patch(
-                "torch_spyre._inductor.scratchpad.sog.division_menus."
-                "_find_distinct_matmul_splits",
-                return_value=((), ()),
-            ),
-            patch(
-                "torch_spyre._inductor.scratchpad.sog.division_menus._enum_split_options",
-                return_value=[representable, unrepresentable],
-            ),
-            patch(
-                "torch_spyre._inductor.scratchpad.sog.division_menus.op_read_writes",
-                return_value=rw,
-            ),
-            patch.object(work_division_module, "op_read_writes", return_value=rw),
-            patch.object(
-                work_division_module, "iteration_space_from_op", return_value=it_space
-            ),
-            patch.object(work_division_module, "get_mem_deps_from_rw", return_value=[]),
-            patch.object(
-                work_division_module,
-                "collect_tensor_deps",
-                return_value=([], output_td),
-            ),
-            patch.object(
-                work_division_module,
-                "adjust_it_space_for_sticks",
-                return_value=(it_space, {}),
-            ),
-            patch.object(
-                work_division_module,
-                "constraints_for_op",
-                return_value=ConstraintResult(),
-            ),
-            patch.object(work_division_module, "_compute_span_floors", return_value={}),
-            patch(
-                "torch_spyre._inductor.scratchpad.sog.division_menus._split_fits_sticks",
-                return_value=True,
-            ),
-        ):
-            division_map, _ = _division_map(menus, graph)
-
-        self.assertEqual(
-            division_map[op.name],
-            [CoreDivision(splits={i2: 4})],
-        )
 
     def test_a_division_the_tiled_graph_cannot_state_is_unsupported(self):
         # The tilings are applied by then, so a SolveError would send the
@@ -5067,7 +4944,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         rw = MagicMock()
         rw.writes = [MagicMock(index=0)]
         rw.reads = []
-        menus = DivisionMenus(prune=False, tilings_from_menu=False)
+        menus = DivisionMenus(tilings_from_menu=False)
 
         fixed = CoreDivision(splits={1: 2})
         with (
@@ -5101,14 +4978,13 @@ class TestCoOptimizingAllocator(unittest.TestCase):
         catches one: both engines pin an op's split symbols to a single enumerated
         candidate, and ``_matmul_split_cost``'s budget guard no-ops on symbolic
         splits, so an over-budget candidate is scored NEGATIVE and a minimizing
-        solve prefers it (issue #4387). The prune path is the one that could admit
-        one -- ``_legal_split_options`` tests stick validity and hard domains, never
-        a core budget -- so it is the one exercised here.
+        solve prefers it (issue #4387). The enumerator returns one here, as a
+        regression in it would.
         """
         batch, m = _isym("batch"), _isym("m")
         op = _computed_buffer((4, 64), name="over_budget_out")
         graph = MagicMock(operations=[op])
-        menus = DivisionMenus(prune=True, tilings_from_menu=False)
+        menus = DivisionMenus(tilings_from_menu=False)
         over_budget = {batch: 4, m: 16}  # 64 cores against a 32-core budget
         rw = MagicMock(
             writes=[MemoryDep(op.name, 64 * batch + m, (batch, m), (4, 64))],
@@ -5124,11 +5000,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             ),
             patch(
                 "torch_spyre._inductor.scratchpad.sog.division_menus."
-                "_find_distinct_matmul_splits",
-                return_value=((), ()),
-            ),
-            patch(
-                "torch_spyre._inductor.scratchpad.sog.division_menus._enum_split_options",
+                "enumerate_work_division_candidates",
                 return_value=[over_budget],
             ),
             patch(
@@ -5137,14 +5009,6 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             ),
             # ``_core_division`` reads the write dep from ``work_division``.
             patch.object(work_division_module, "op_read_writes", return_value=rw),
-            patch(
-                "torch_spyre._inductor.scratchpad.sog.division_menus._split_fits_sticks",
-                return_value=True,
-            ),
-            patch(
-                "torch_spyre._inductor.scratchpad.sog.division_menus._split_option_is_legal",
-                return_value=True,
-            ),
             self.assertRaisesRegex(
                 AssertionError, r"over_budget_out: .*over the 32-core budget"
             ),
@@ -5197,9 +5061,9 @@ class TestDeferredWorkDivision(unittest.TestCase):
 
     def test_solve_decides_work_division_matches_select_allocator(self):
         """The predicate holds exactly where ``select_allocator`` builds a
-        ``CoOptimizingAllocator`` that chooses every split itself: not the
-        pruned exhaustive search, which seeds its menus from the committed
-        split, and never when LX planning is off or the config is refused."""
+        ``CoOptimizingAllocator`` that chooses every split itself, and never
+        when LX planning is off, the solver is unavailable or the config is
+        refused."""
         from torch_spyre._inductor.scratchpad.sog import ortools_family
 
         # Forcing ortools absent covers the cpsat fallback on every host; the
@@ -5207,29 +5071,27 @@ class TestDeferredWorkDivision(unittest.TestCase):
         ortools_states = (
             (False, True) if ortools_family.cp_model is not None else (False,)
         )
-        solvers = ("greedy", "bestfit", "firstfit", "simulated_annealing", "cpsat")
+        solvers = ("simulated_annealing", "cpsat")
         cases = itertools.product(
             (True, False),
             (True, False),
-            # "bogus" is unknown: select_allocator's ValueError to raise.
-            (*solvers, "bogus"),
-            (True, False),
+            # The solvers that are no longer selectable, and an unknown one:
+            # select_allocator's ValueError to raise.
+            (*solvers, "greedy", "bestfit", "firstfit", "bogus"),
             ortools_states,
         )
-        for lx_planning, co_optimizing, solver, exhaustive, ortools in cases:
+        for lx_planning, co_optimizing, solver, ortools in cases:
             with (
                 self.subTest(
                     lx_planning=lx_planning,
                     co_optimizing=co_optimizing,
                     solver=solver,
-                    allow_exhaustive_search=exhaustive,
                     ortools=ortools,
                 ),
                 allocator_module.config.patch(
                     lx_planning=lx_planning,
                     co_optimizing_lx_planning=co_optimizing,
                     layout_solver=solver,
-                    allow_exhaustive_search=exhaustive,
                     _cpsat_warn_on_cost_expr=False,
                 ),
                 ExitStack() as stack,
@@ -5241,11 +5103,7 @@ class TestDeferredWorkDivision(unittest.TestCase):
                 except ValueError:
                     # Refused: the compile fails and nothing is planned.
                     allocator = None
-                expected = (
-                    lx_planning
-                    and isinstance(allocator, CoOptimizingAllocator)
-                    and not allocator.prune
-                )
+                expected = lx_planning and isinstance(allocator, CoOptimizingAllocator)
                 self.assertEqual(
                     allocator_module.solve_decides_work_division(), expected
                 )
@@ -5571,7 +5429,7 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
 
     def setUp(self):
         self.m, self.n = _isym("m"), _isym("n")
-        self.menus = DivisionMenus(prune=False, tilings_from_menu=False)
+        self.menus = DivisionMenus(tilings_from_menu=False)
 
     def test_consumer_map(self):
         """Only direct readers of an fp8 matmul are aligned; operand producers
@@ -5642,7 +5500,7 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
             ),
         ):
             consumer = _computed_buffer((4, 4096), "mul")
-            got = self.menus._seed_aligned_division(consumer, mm, (), (), 32, {})
+            got = self.menus._seed_aligned_division(consumer, mm, 32, {})
         return None if got is None else got.splits
 
     def test_alignment_rule(self):
@@ -5678,7 +5536,6 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
             patch.multiple(
                 division_menus_module,
                 ops_in_offset_mutation_component=lambda graph: set(),
-                _find_distinct_matmul_splits=lambda ops: ((), ()),
                 _fused_layout_group_ops=lambda graph, seeds: group,
                 _fp8_matmul_consumer_seeds=lambda g: {
                     name: [ops["mm"]] for name in ("mul", "mul2", "kbi")

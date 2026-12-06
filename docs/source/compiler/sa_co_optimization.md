@@ -39,7 +39,7 @@ The state is the pair `(pi, W)`: the layout permutation `pi`, held in a composed
 `NativePermutationLayoutSolver` packer, and the division vector `W`, one `DivisionConfig` per
 buffer. A config is a division as a *value* — the `CoreDivision` itself, a canonical hashable key
 identifying the choice it makes, and the menu position it came from, if any. The seed is every
-buffer at its first candidate with `pi` from a FirstFit pass. One geometric cool runs
+buffer at its first candidate with `pi` from a pass of the primer packer (`config.sa_coopt_primer`, env `SPYRE_SA_COOPT_PRIMER`; FirstFit by default). One geometric cool runs
 `min(sn, 50000)` steps at fixed proposal weights, where `n` counts the buffers that carry a division
 decision and `s` is `config.sa_coopt_steps_per_buffer` (default 200, env
 `SPYRE_SA_COOPT_STEPS_PER_BUFFER`).

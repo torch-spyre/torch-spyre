@@ -17,7 +17,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Optional
 
 import sympy
@@ -25,7 +25,6 @@ from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
     ComputedBuffer,
-    MutationLayoutSHOULDREMOVE,
     Operation,
     Pointwise,
     Reduction,
@@ -39,18 +38,14 @@ from torch_spyre._inductor.constants import (
     POOL_OPS,
 )
 from torch_spyre._inductor.errors import Unsupported
-from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.logging_utils import get_inductor_logger
 from torch_spyre._inductor.loop_facts import is_looped
 from torch_spyre._inductor.padding import is_restickify_op
 from torch_spyre._inductor.pass_utils import (
-    concretize_expr,
     indirect_access_subs_from_op,
     is_cpu_host_buffer,
-    iteration_space_from_op,
     op_read_writes,
     op_short_name,
-    _is_matmul_op,
 )
 from torch_spyre._inductor.read_copy_elision import ReadCopyElisionRecord
 from torch_spyre._inductor.scratchpad.coarse_tiling import MAX_SEARCH_TILE_DEPTH
@@ -72,7 +67,6 @@ from torch_spyre._inductor.work_division import (
     enumerate_work_division_candidates,
     has_resolved_work_div_hint,
     hard_domain_violation,
-    span_floors,
     work_division_splits_are_legal,
     _core_division,
 )
@@ -288,345 +282,6 @@ def _hard_domain_violation(
     return hard_domain_violation(op, splits, described, split_kind)
 
 
-def _legal_split_options(
-    op: Operation, options: Iterable[dict[sympy.Symbol, int]]
-) -> list[dict[sympy.Symbol, int]]:
-    """Return stick-valid candidates satisfying hard work-division domains."""
-    return [
-        option
-        for option in options
-        if _split_fits_sticks(op, option) and _split_option_is_legal(op, option)
-    ]
-
-
-DEFAULT_VARIANT_CAP = 6
-# Try larger batch factors first. Keeping more of the batch axis whole offers
-# the same reconciliation benefit with fewer co-optimization candidates.
-_FACTORED_B_FACTORS: tuple[int, ...] = (8, 4, 2)
-
-
-def _seed_splits(op: Operation) -> dict[sympy.Symbol, int]:
-    ownership = getattr(op, "iteration_space_ownership", None)
-    seed = ownership.work_slices if ownership is not None else span_floors(op)
-    return {sym: int(seed.get(sym, 1)) for sym in iteration_space_from_op(op)}
-
-
-def _output_stride_to_device_size(op: Operation) -> dict[int, int]:
-    """Map each output host stride to the device size of the device dim it lands on.
-
-    A stickified host dim decomposes into an outer-stick dim (size = stick count)
-    at stride ``stick_host_stride * elems_per_stick`` and a within-stick dim at
-    stride ``stick_host_stride``; sticks are atomic, so a split on that host dim
-    uses the outer-stick dim. Keying by stride lets a caller look up the true
-    splittable size for an output dim by its coefficient in the write index.
-    (Mirrors _per_core_view_on_buf's stride→device-dim placement.)
-    """
-    layout = op.layout
-    if isinstance(layout, MutationLayoutSHOULDREMOVE):
-        # In-place mutations keep the mutation wrapper at pre-scheduler time;
-        # the committed device layout lives on the mutation target.
-        layout = layout.real_layout()
-    dev_layout = layout.device_layout
-    device_size = dev_layout.device_size
-    stride_map = dev_layout.stride_map
-    elems_per_stick = dev_layout.device_dtype.elems_per_stick()
-    stride_to_size: dict[int, int] = {}
-    for i, s in enumerate(stride_map):
-        if s <= 0:  # sentinel for collapsed / broadcast dims
-            continue
-        if s not in stride_to_size or device_size[i] != 1:
-            stride_to_size[s] = device_size[i]
-    if stride_map[-1] > 0:  # stickified dim -> bound by the outer-stick count
-        stride_to_size[stride_map[-1]] = stride_to_size.get(
-            stride_map[-1] * elems_per_stick, 1
-        )
-    return stride_to_size
-
-
-def _split_fits_sticks(op: Operation, splits: dict[sympy.Symbol, int]) -> bool:
-    """True if every output split divides its physical device dimension.
-
-    A split factor must divide the device dimension it lands on. For the
-    stickified host dimension that is the outer-stick count, not the element
-    extent: an extent of 128 with 64 elements per stick has only two splittable
-    sticks. Reduction-only symbols are absent from the write index and are not
-    constrained here; work-division bounds those separately.
-
-    A positive-coefficient output symbol with no device-stride entry is
-    unplaceable (for example, a collapsed or broadcast dimension), so reject it
-    rather than relying on modulo arithmetic with a missing size.
-    """
-    layout = op.layout
-    if isinstance(layout, MutationLayoutSHOULDREMOVE):
-        layout = layout.real_layout()
-    # CPU ComputedBuffers participate in the joint division map but never in LX
-    # placement. They have no device geometry to validate against.
-    if not isinstance(layout, FixedTiledLayout):
-        return True
-    write = next(iter(op_read_writes(op).writes), None)
-    if write is None:
-        return False
-    sizes = _output_stride_to_device_size(op)
-    for sym, factor in splits.items():
-        stride = concretize_expr(write.index.coeff(sym))
-        size = sizes.get(stride, 0)
-        if factor > 1 and stride and (not size or size % factor):
-            return False
-    return True
-
-
-def _output_axis_symbols(
-    write: sympy.Expr, iter_syms: dict[sympy.Symbol, sympy.Expr]
-) -> dict[int, sympy.Symbol]:
-    """Map each output stride in ``write`` to the iteration symbol it scales.
-
-    Only iteration symbols are axes. Under dynamic shapes the index also carries
-    size symbols (``d0*s20 + d1``), whose coefficients are loop variables rather
-    than strides, so ``write.free_symbols`` cannot be used directly.
-    """
-    return {
-        concretize_expr(write.coeff(sym)): sym
-        for sym in iter_syms
-        if sym in write.free_symbols
-    }
-
-
-def _matmul_axis_parse(op: Operation) -> dict[str, tuple[sympy.Symbol, int, int]]:
-    """Parse a matmul into ``{B|M|N|K: (symbol, extent, seed_factor)}``.
-
-    Output symbols sorted by ascending write-index stride are N, M, B (with B
-    absent for 2D matmuls); the symbol added by a read index is K. Output
-    extents come from stick-aware device geometry, so generated split factors
-    divide stick counts rather than element extents. The returned symbols and
-    factors remain local and symbol-keyed.
-    """
-    rw = op_read_writes(op)
-    write = next(iter(rw.writes)).index
-    read = next((dep.index for dep in rw.reads), write)
-    iter_syms = iteration_space_from_op(op)
-    out_syms = _output_axis_symbols(write, iter_syms)
-    k_syms = {sym for sym in iter_syms if sym in read.free_symbols}
-    k_syms -= write.free_symbols
-    if not k_syms:
-        raise ValueError(f"matmul {op.get_name()} has no reduction axis")
-    sizes = _output_stride_to_device_size(op)
-    seed = _seed_splits(op)
-    roles: dict[str, tuple[sympy.Symbol, int, int]] = {}
-    for role, stride in zip(("N", "M", "B"), sorted(out_syms)):
-        sym = out_syms[stride]
-        roles[role] = (sym, sizes[stride], seed[sym])
-    k_sym = min(k_syms, key=str)
-    roles["K"] = (
-        k_sym,
-        concretize_expr(iter_syms[k_sym]),
-        seed[k_sym],
-    )
-    return roles
-
-
-def _bm_axes_from_roles(
-    roles: dict[str, tuple[sympy.Symbol, int, int]],
-) -> tuple[tuple[sympy.Symbol, int], tuple[sympy.Symbol, int]] | None:
-    """Return B/M ``(symbol, extent)`` pairs, or ``None`` when either is absent."""
-    b, m = roles.get("B"), roles.get("M")
-    return ((b[0], b[1]), (m[0], m[1])) if b is not None and m is not None else None
-
-
-def _reduction_bm_axes(
-    op: Operation,
-) -> tuple[tuple[sympy.Symbol, int], tuple[sympy.Symbol, int]] | None:
-    """Return stick-aware B/M output axes for a non-matmul reduction.
-
-    A reduction over N keeps B and M in its write. As in
-    :func:`_matmul_axis_parse`, the largest output stride is B and the next is
-    M. Reductions with fewer than two output axes cannot use this factorization.
-    """
-    write = next(iter(op_read_writes(op).writes)).index
-    out_syms = _output_axis_symbols(write, iteration_space_from_op(op))
-    if len(out_syms) < 2:
-        return None
-    m_stride, b_stride = sorted(out_syms)[-2:]
-    sizes = _output_stride_to_device_size(op)
-    return (out_syms[b_stride], sizes[b_stride]), (out_syms[m_stride], sizes[m_stride])
-
-
-def _factored_bm_splits(
-    bm_axes: tuple[tuple[sympy.Symbol, int], tuple[sympy.Symbol, int]] | None,
-) -> list[dict[sympy.Symbol, int]]:
-    """Offer at most one largest-B full-core B/M factorization.
-
-    Smaller B factors do not add a useful reconciliation option but multiply the
-    co-optimization search space. An empty result means B/M is absent or no
-    factorization divides both stick-aware extents.
-    """
-    if bm_axes is None:
-        return []
-    (b_sym, b_size), (m_sym, m_size) = bm_axes
-    for b_factor in _FACTORED_B_FACTORS:
-        m_factor = config.sencores // b_factor
-        if (
-            b_factor * m_factor == config.sencores
-            and b_size % b_factor == 0
-            and m_size % m_factor == 0
-        ):
-            return [{b_sym: b_factor, m_sym: m_factor}]
-    return []
-
-
-def _candidate_key(splits: dict[sympy.Symbol, int]) -> tuple[tuple[str, int], ...]:
-    """Return a stable, symbol-orderable deduplication key for one candidate."""
-    return tuple(sorted(((str(sym), factor) for sym, factor in splits.items())))
-
-
-def _output_profile(op: Operation, splits: dict[sympy.Symbol, int]) -> dict[int, int]:
-    """Project output splits onto physical strides for cross-operation transfer.
-
-    This is temporary candidate-generation metadata only; callers immediately
-    reconstruct a symbol-keyed candidate for the target operation.
-    """
-    write = next(iter(op_read_writes(op).writes)).index
-    return {
-        concretize_expr(write.coeff(sym)): factor
-        for sym, factor in splits.items()
-        if factor > 1 and write.coeff(sym) != 0
-    }
-
-
-def _from_output_profile(
-    op: Operation, profile: dict[int, int]
-) -> dict[sympy.Symbol, int]:
-    """Apply a transient physical output profile as a symbol-keyed candidate."""
-    write = next(iter(op_read_writes(op).writes)).index
-    return {
-        sym: profile.get(concretize_expr(write.coeff(sym)), 1)
-        if write.coeff(sym) != 0
-        else 1
-        for sym in iteration_space_from_op(op)
-    }
-
-
-def _find_distinct_matmul_splits(
-    ops: list[Operation],
-) -> tuple[tuple[dict[int, int], ...], tuple[dict[str, int], ...]]:
-    """Collect distinct physical profiles and B/M/N/K factors from matmul seeds.
-
-    Profiles let intervening pointwise operations offer a matching output
-    division. Role factors let another matmul transfer a split despite using
-    different local iteration symbols. Both are transient inputs to candidate
-    generation; committed divisions remain symbol-keyed.
-    """
-    profiles: list[dict[int, int]] = []
-    roles: list[dict[str, int]] = []
-    seen: set[tuple[tuple[int, int], ...]] = set()
-    for op in ops:
-        if not _is_matmul_op(op):
-            continue
-        parsed = _matmul_axis_parse(op)
-        candidates = [_output_profile(op, _seed_splits(op))]
-        candidates += [
-            _output_profile(op, candidate)
-            for candidate in _factored_bm_splits(_bm_axes_from_roles(parsed))
-        ]
-        for profile in candidates:
-            key = tuple(sorted(profile.items()))
-            if profile and key not in seen:
-                seen.add(key)
-                profiles.append(profile)
-        if candidates[0]:
-            roles.append(
-                {role: factor for role, (_sym, _size, factor) in parsed.items()}
-            )
-    return tuple(profiles), tuple(roles)
-
-
-def _check_and_add_matmul_options(
-    op: Operation,
-    seed: dict[sympy.Symbol, int],
-    matmul_roles: tuple[dict[str, int], ...],
-) -> list[dict[sympy.Symbol, int]]:
-    """Offer seed, cross-matmul, and factored B/M candidates for ``op``.
-
-    Work distribution may choose incompatible splits for two matmuls joined by
-    pointwise/reduction operations. Transferring each source's B/M/N/K factors
-    gives the co-optimizer a chance to choose a compatible assignment. Missing
-    roles or non-divisible extents default to one; view matching later rejects
-    candidates that cannot share a physical buffer view.
-    """
-    parsed = _matmul_axis_parse(op)
-    options = {_candidate_key(seed): seed}
-    for source in matmul_roles:
-        candidate = dict.fromkeys(iteration_space_from_op(op), 1)
-        for role, (sym, extent, _factor) in parsed.items():
-            factor = source.get(role, 1)
-            candidate[sym] = factor if factor > 1 and extent % factor == 0 else 1
-        options.setdefault(_candidate_key(candidate), candidate)
-    for candidate in _factored_bm_splits(_bm_axes_from_roles(parsed)):
-        full_candidate = {sym: 1 for sym in iteration_space_from_op(op)}
-        full_candidate.update(candidate)
-        options.setdefault(_candidate_key(full_candidate), full_candidate)
-    return _legal_split_options(op, options.values())
-
-
-def _enum_split_options(
-    op: Operation,
-    extra_profiles: tuple[dict[int, int], ...] = (),
-    matmul_roles: tuple[dict[str, int], ...] = (),
-) -> list[dict[sympy.Symbol, int]]:
-    """Enumerate symbol-keyed candidates for the pruned co-optimization path.
-
-    Matmuls use role transfer plus B/M factorizations. Other reductions offer
-    B/M factorizations only because their reduction axis is fixed. Pointwise
-    ops can move a single output split to another divisible output axis and can
-    adopt a matmul's transient physical output profile. The seed is always kept;
-    non-seed candidates must fit physical stick geometry.
-    """
-    seed = _seed_splits(op)
-    is_computed = isinstance(op, ComputedBuffer)
-    is_reduction = is_computed and isinstance(op.data, Reduction)
-    is_matmul = is_reduction and _is_matmul_op(op)
-    seed_profile = _output_profile(op, seed)
-    if is_matmul and matmul_roles:
-        return _check_and_add_matmul_options(op, seed, matmul_roles)
-    if is_reduction:
-        if not seed_profile:
-            return [seed]
-        options = {_candidate_key(seed): seed}
-        for candidate in _factored_bm_splits(_reduction_bm_axes(op)):
-            full_candidate = dict.fromkeys(iteration_space_from_op(op), 1)
-            full_candidate.update(candidate)
-            options.setdefault(_candidate_key(full_candidate), full_candidate)
-        return _legal_split_options(op, options.values())
-    if not is_computed or not seed_profile:
-        return [seed]
-
-    write = next(iter(op_read_writes(op).writes)).index
-    sliced = [
-        sym for sym, factor in seed.items() if factor > 1 and write.coeff(sym) != 0
-    ]
-    options = {_candidate_key(seed): seed}
-    if len(sliced) == 1:
-        source = sliced[0]
-        factor = seed[source]
-        # TODO(#741): host extents. An axis whose padded extent divides by
-        # ``factor`` but whose host extent does not is never offered.
-        for sym, extent in iteration_space_from_op(op).items():
-            if (
-                sym is not source
-                and write.coeff(sym) != 0
-                and (size := concretize_expr(extent)) > 1
-                and size % factor == 0
-            ):
-                candidate = dict(seed)
-                candidate[source], candidate[sym] = 1, factor
-                options.setdefault(_candidate_key(candidate), candidate)
-                if len(options) >= DEFAULT_VARIANT_CAP:
-                    break
-    for profile in extra_profiles:
-        candidate = _from_output_profile(op, profile)
-        options.setdefault(_candidate_key(candidate), candidate)
-    return _legal_split_options(op, options.values())
-
-
 def _op_read_span_is_evaluable(op: Operation) -> bool:
     """True when the read-distance filter can compute concrete post-tile spans.
 
@@ -824,14 +479,13 @@ def division_option(division: "CoreDivision") -> DivisionOption:
 class DivisionMenus:
     """Every op's core-division menu, with the pins the joint solve keeps.
 
-    ``prune`` takes the heuristic menus of the exhaustive search; ``tilings_from_menu``
-    offers coarse tilings on the menu, as the solver asks. Nothing here commits a
-    division to the lowering: an op whose work division was left to the solve is
-    read through a copy that carries the division work division would commit.
+    ``tilings_from_menu`` offers coarse tilings on the menu, as the solver asks.
+    Nothing here commits a division to the lowering: an op whose work division was
+    left to the solve is read through a copy that carries the division work division
+    would commit.
     """
 
-    def __init__(self, *, prune: bool, tilings_from_menu: bool) -> None:
-        self.prune = prune
+    def __init__(self, *, tilings_from_menu: bool) -> None:
         self._tilings_from_menu = tilings_from_menu
         self._committed_ops: dict[str, Operation] = {}
 
@@ -887,7 +541,6 @@ class DivisionMenus:
         """
         max_cores = config.sencores
         menus = span_overflow_menus or {}
-        profiles, matmul_roles = _find_distinct_matmul_splits(graph.operations)
         # Tilings are offered per op (``_tiling_candidates``), but whether an op
         # sits inside a for_each_tile region, and who reads its output, are
         # graph-level facts.
@@ -923,8 +576,6 @@ class DivisionMenus:
                 aligned = self._seed_aligned_division(
                     op,
                     fp8_consumer_seeds[op.name],
-                    profiles,
-                    matmul_roles,
                     max_cores,
                     prep_cache,
                     graph,
@@ -938,17 +589,6 @@ class DivisionMenus:
                     [self._upstream_core_division(graph, op)],
                     reason,
                 )
-            elif self.prune and isinstance(op, ComputedBuffer):
-                divs = [
-                    _core_division(op, splits)
-                    for splits in _legal_split_options(
-                        op, _enum_split_options(op, profiles, matmul_roles)
-                    )
-                ]
-                if not divs:
-                    divs = _legal_fixed_division(
-                        op, [_fixed_core_division(op)], "empty pruned candidate set"
-                    )
             else:
                 divs, is_enumeration = self._enumerate_core_divisions(
                     op, max_cores, graph, menu
@@ -964,7 +604,7 @@ class DivisionMenus:
                 # solve with the planner's tilings.
                 logger.warning(
                     "%s: core-division candidates off its span-overflow menu; "
-                    "falling back to the planner's tilings and greedy placement",
+                    "falling back to the planner's tilings and no LX plan",
                     op.name,
                 )
                 raise SolveError(f"{op.name}: candidates off its span-overflow menu")
@@ -973,9 +613,8 @@ class DivisionMenus:
             # downstream re-checks the product -- and `_matmul_split_cost`'s own budget
             # guard no-ops on symbolic splits, scoring an over-budget division NEGATIVE.
             # A minimizing solve then finds it maximally attractive rather than
-            # rejecting it (issue #4387). Only two of the three paths above take
-            # `max_cores` -- `_legal_split_options` asks nothing about a core budget --
-            # so check the menu itself, unconditionally: it is one product per candidate.
+            # rejecting it (issue #4387). So check the menu itself, unconditionally: it
+            # is one product per candidate.
             over = [d for d in divs if d.cores_used > max_cores]
             assert not over, (
                 f"{op.name}: enumerated core divisions over the {max_cores}-core "
@@ -1011,8 +650,6 @@ class DivisionMenus:
         self,
         op: Operation,
         seeds: list[Operation],
-        profiles: tuple[dict[int, int], ...],
-        matmul_roles: tuple[dict[str, int], ...],
         max_cores: int,
         prep_cache: dict,
         graph: GraphLowering | None = None,
@@ -1049,15 +686,7 @@ class DivisionMenus:
         src, dst = seed_div.cores_used, fixed.cores_used
         if core_domain_rejection(src, dst) is None and dst % src == 0:
             return None
-        if self.prune:
-            menu = [
-                _core_division(op, splits)
-                for splits in _legal_split_options(
-                    op, _enum_split_options(op, profiles, matmul_roles)
-                )
-            ]
-        else:
-            menu, _ = self._enumerate_core_divisions(op, max_cores, graph, tiling_menu)
+        menu, _ = self._enumerate_core_divisions(op, max_cores, graph, tiling_menu)
         menu = [
             d
             for d in menu

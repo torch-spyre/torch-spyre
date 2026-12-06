@@ -9,9 +9,8 @@ working on next.
 Scratchpad planning runs by default. The pass is gated by `lx_planning`,
 which has defaulted to `1` since [#2459](https://github.com/torch-spyre/torch-spyre/pull/2459).
 The OR-Tools CP-SAT solver (`config.layout_solver = "cpsat"`) is the
-default. Greedy, first-fit, and best-fit are available as opt-ins;
-`layout_solver` can also be set from the `LAYOUT_SOLVER` environment
-variable.
+default; `layout_solver` can also be `"simulated_annealing"`, and is set from
+the `LAYOUT_SOLVER` environment variable.
 
 Co-optimization with work distribution is on by default.
 `config.co_optimizing_lx_planning` (`CO_OPTIMIZING_LX_PLANNING=0` to opt
@@ -176,8 +175,7 @@ Two ordering constraints fix this slot:
   whether adjacent ops have compatible core splits. Incompatible splits
   trigger `core_div_mismatch` and disqualify shared buffers from LX (see
   [Current limitations](#current-limitations)). So without
-  co-optimization, and for the pruned exhaustive search, which seeds its
-  candidates from the committed split, `cost_model_matmul_division` and
+  co-optimization, `cost_model_matmul_division` and
   `work_distribution` run first.
 
   The co-optimizing solve (CP-SAT with ortools, or simulated annealing)
@@ -190,7 +188,7 @@ Two ordering constraints fix this slot:
   - when it pins the op to a fixed division (a hint, indirect access, a
     host buffer, a layout group, an op it cannot enumerate);
   - after the solve, for an op the solve committed no split to;
-  - before the greedy fallback, when the solve fails.
+  - in `plan_nothing`, when the solve has no plan.
 
   Every op still ends with a committed split, and a pinned op keeps the one
   the pass would have given it.
@@ -343,7 +341,6 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 |---|---|
 | `passes.py` | `ScratchpadOptimizationPass` ABC, `_NameSwapHandler` |
 | `plan_solver.py` | `MemoryPlanSolver` ABC (declarative exclusion via `partition`/`excluded`), `LifetimeBoundBuffer` |
-| `greedy_solver.py` | `GreedyLayoutSolver` |
 | `firstfit_bestfit_solver.py` | `FirstFitLayoutSolver`, `BestFitLayoutSolver` |
 | `sog/ortools_family.py` | `OrToolsFamily` (OR-Tools CP-SAT) |
 | `cpsat_expr_printer.py` | `cost_expr_to_cpsat`, lowering the sympy cost expression into the CP-SAT objective |
@@ -430,7 +427,7 @@ solver so it keeps participating in slicing matching and in-place chains: a
 forced-out consumer keeps its producers' residency viable instead of
 orphaning them, and an in-place parent reference always resolves. Honouring
 the verdict is therefore each solver's responsibility, via
-`MemoryPlanSolver.excluded`, and every solver (greedy, first-fit, best-fit,
+`MemoryPlanSolver.excluded`, and every solver (first-fit, best-fit,
 simulated annealing, CP-SAT) routes its exclusions through it.
 
 **Where a check belongs.** Precomputable from the graph ⇒ it lives in
@@ -611,28 +608,18 @@ Once `layout.allocation["lx"]` is set:
 
 ## Solvers
 
-`config.layout_solver`
-(`"greedy" | "firstfit" | "bestfit" | "cpsat" | "simulated_annealing"`)
-picks the solver; it defaults from the `LAYOUT_SOLVER` environment
-variable (falling back to `"cpsat"`).
-
-### GreedyLayoutSolver
-
-Walks transition points in chronological order. At each point it
-deallocates expired buffers, then for each newly-live buffer:
-
-1. If a declared in-place parent is alive at the previous time step and
-   the child fits in the parent's slot, reuse the parent's address.
-2. Otherwise find a free block. Try address 0, then above the high-water
-   mark, then gaps between live allocations.
-
-It is simple, easy to reason about, and in-place reuse is automatic.
-Decisions are local, though. Placing buffer A at address 0 can block a
-later large buffer C that would have benefited from a low address.
+`config.layout_solver` (`"cpsat" | "simulated_annealing"`) picks the solver;
+it defaults from the `LAYOUT_SOLVER` environment variable (falling back to
+`"cpsat"`). Any other value raises `ValueError`.
 
 ### FirstFitLayoutSolver and BestFitLayoutSolver
 
-Both solvers see *all* buffers up front, sort them topologically with
+Both are packers, not selectable solvers: the SA co-optimizer lays out its
+seed state with one of them and starts its search from the order of that
+layout. `config.sa_coopt_primer` (env `SPYRE_SA_COOPT_PRIMER`) picks
+`"firstfit"` (default) or `"bestfit"`.
+
+Both see *all* buffers up front, sort them topologically with
 ties broken by ascending lifetime, and place them shortest-life-first
 into the free address space.
 
@@ -641,15 +628,11 @@ subtracting the address intervals of every overlapping placed buffer.
 In-place parent addresses are kept as candidate gaps so the child can
 land on top of them.
 
-The two solvers differ only in the gap-selection policy:
+The two differ only in the gap-selection policy:
 
 - `FirstFitLayoutSolver` picks the first gap large enough.
 - `BestFitLayoutSolver` picks the gap that leaves the smallest remainder
   after placement.
-
-Both naturally avoid the "buffer at address 0 blocks everything else"
-failure mode of the greedy solver. They are not yet selected by default.
-Once a deeptools dependency clears, first-fit is the expected default.
 
 ### OrToolsFamily
 
@@ -661,14 +644,16 @@ tick, letting the in-place child legally share its slot.
 
 It requires the optional `ortools` package
 (`pip install torch-spyre[cpsat]`); when it is missing, the allocator logs
-a warning and falls back to the greedy solver, so a `"cpsat"` request
-without co-optimization always degrades to a correct plan. Without
+a warning and serves a `"cpsat"` request as `"simulated_annealing"`. Without
 co-optimization the CP-SAT solver only *places* buffers on each op's
 pre-determined core division; with `co_optimizing_lx_planning` it is driven
 by the joint `CoOptimizingAllocator` (below), which additionally chooses
-each op's core division -- see [The co-optimizer](co_optimizer.md) for what
-happens to that fallback when `ortools` is missing *and* co-optimization is
-requested.
+each op's core division.
+
+A solve that ends with no plan, proven infeasible or out of time
+(`cpsat_time_limit_seconds`), warns with the reason and every op that
+carries a user `spyre_hint`, and `plan_nothing` leaves every buffer in HBM and
+divides the ops whose division was left to the solve.
 
 Those two modes minimize two different objectives:
 
@@ -707,8 +692,8 @@ Those two modes minimize two different objectives:
 ### SimulatedAnnealingLayoutSolver
 
 `config.layout_solver = "simulated_annealing"` selects
-`SimulatedAnnealingLayoutSolver`, which takes a first-fit, best-fit, or
-greedy placement as the initial layout and then runs a simulated-annealing
+`SimulatedAnnealingLayoutSolver`, which takes a first-fit or best-fit
+placement as the initial layout and then runs a simulated-annealing
 search over buffer orderings to reduce fragmentation. Each step reinserts a
 buffer and keeps or rejects the new ordering according to a cooling
 schedule, so the search can escape the local minima that trap the
@@ -732,8 +717,7 @@ and disqualifies the shared buffer from LX even when it would have fit.
 treats split choices and LX placement jointly instead of leaving this
 interaction to two independent passes. See [The co-optimizer](co_optimizer.md)
 for why this joint search exists, how its production solvers (CP-SAT and
-simulated annealing), the pruned exhaustive-search fallback, and (for CP-SAT)
-solver-driven coarse tiling each work, and which decisions -- scratchpad
+simulated annealing) and (for CP-SAT) solver-driven coarse tiling each work, and which decisions -- scratchpad
 placement, work division, and coarse tiling -- it covers today.
 
 ## LX context switching
@@ -798,12 +782,6 @@ mechanism earns trust in production; removing the guard entirely is a follow-up 
 
 ## Current limitations
 
-### Greedy single-pass, no lookahead (default solver)
-
-The greedy solver processes ops in topological order making irrevocable
-placement decisions without considering future ops. First-fit and
-best-fit mitigate this by sorting all buffers up front before placing.
-
 ### No defragmentation
 
 `_find_free_block` can locate holes between allocations but cannot
@@ -818,13 +796,6 @@ shared batch-major `B/M` split for matmuls and reductions. It still never
 flips a matmul's split onto a single dim (to protect compute
 utilization). Remaining gaps:
 
-- **The search is exhaustive and per-leaf cost is high.** It scores the
-  full cross-product of candidates with no pruning; each leaf rebuilds the
-  filtered op view. Adding the reduction `B/M` option makes `mha_4h`
-  converge fully on `B/4·M/8` but pushes the search into the tens of
-  seconds (the per-leaf graph-view rebuild dominates). Hoisting the
-  split-invariant work out of the per-leaf path, or pruning the tree, is
-  needed before this is on by default.
 - **Not every producer reconciles.** A matmul input whose producer is a
   plain pointwise op (e.g. an attention `Q·scale` multiply) is not yet
   offered a split matching how the matmul reads it, so that producer can
@@ -854,18 +825,17 @@ ring transfer instructions in the SuperDSC schedule.
 
 ## Target patterns
 
-The test suite `test_scratchpad_patterns.py` encodes patterns the greedy
-allocator cannot handle (`@expectedFailure`). Each documents a class of
+The test suite `test_scratchpad_patterns.py` encodes patterns the
+allocatorss cannot handle (`@expectedFailure`). Each documents a class of
 problem to be solved:
 
 | Pattern | Problem | What's needed |
 |---|---|---|
-| Simple fragmentation | Greedy places A at addr 0, blocking later large allocation C | Placement aware of future deallocations |
-| Staircase (up/down) | Increasing or decreasing buffer sizes overflow LX under greedy append | Lookahead and placement-order optimization |
+| Simple fragmentation | A placed at addr 0 first, blocking later large allocation C | Placement aware of future deallocations |
+| Staircase (up/down) | Increasing or decreasing buffer sizes overflow LX under append-only placement | Lookahead and placement-order optimization |
 | GQ attention | Large/small buffer lifecycle alternation (Q_K, scores vs. max, denominators) | Size-aware packing exploiting lifecycle patterns |
 | MoE MLP | Many buffers of varying sizes and lifetimes, shared hidden state | Stack-like placement with complex lifetime management |
 
-Best-fit and first-fit pass several patterns the greedy solver fails.
 The remaining `@expectedFailure` cases motivate the items in
 [Future work](#future-work).
 
@@ -881,10 +851,6 @@ Current state: pointwise dim-flips, matmul-tiling seeding, cross-matmul
 split transfer, and a shared batch-major `B/M` split offered to matmuls
 and softmax reductions. Planned extensions:
 
-- **Make the search affordable.** Hoist the split-invariant graph-view /
-  mem-usage build out of the per-leaf path (or prune the cross-product)
-  so the exhaustive search does not run into tens of seconds once
-  reductions also carry options.
 - **Offer matmul-input producers a matching split.** A plain pointwise
   producer feeding a matmul should be able to adopt the split the matmul
   reads it with, so that producer pins to LX (closing the gap with the

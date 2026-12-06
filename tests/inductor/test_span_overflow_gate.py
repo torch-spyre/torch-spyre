@@ -465,8 +465,8 @@ def test_only_cpsat_with_ortools_takes_span_overflow_tilings():
     on = {"ignore_span_overflow_hints": False, "lx_planning": True}
     cases = [  # (config changes, ortools present, expected)
         ({"layout_solver": "cpsat"}, True, True),
-        # Without ortools this builds the exhaustive search, which takes no menus.
-        ({"layout_solver": "cpsat", "allow_exhaustive_search": True}, False, False),
+        # Without ortools "cpsat" is served by an annealer, which takes no menus.
+        ({"layout_solver": "cpsat"}, False, False),
         ({"layout_solver": "simulated_annealing"}, True, False),
         ({"layout_solver": "cpsat", "ignore_span_overflow_hints": True}, True, False),
         ({"layout_solver": "cpsat", "lx_planning": False}, True, False),
@@ -614,8 +614,8 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
     """Under CP-SAT ``scratchpad_planning`` runs the span-overflow planner. It
     tiles the kept groups with the planner's tilings and passes the menus of the
     others to the solve. If the solve fails, it tiles those groups too, then
-    divides what the solve left, then runs greedy placement. The allocator
-    stores none of it: the same one then plans a graph without menus."""
+    plans nothing, which divides what the solve left. The allocator stores none
+    of it: the same one then plans a graph without menus."""
     allocator, graph, hints = _cpsat_allocator(), object(), [("op", [])]
     stored = dict(vars(allocator))
     tilings = coarse_tiling.SpanOverflowTilings(
@@ -625,7 +625,6 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
     def steps(*, planner_in_pass=False, error=None):
         calls = MagicMock()
         calls.solve.side_effect = error
-        greedy = allocator_module.ScratchpadAllocator
         with (
             mock.patch.multiple(
                 allocator_module,
@@ -633,9 +632,9 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
                 span_overflow_tilings=lambda g: tilings,
                 apply_planner_tilings=calls.tile,
                 divide_deferred_ops=calls.divide,
+                work_div_hinted_op_names=lambda g: [],
             ),
             mock.patch.object(allocator, "plan_allocation", calls.solve),
-            mock.patch.object(greedy, "plan_allocation", calls.greedy),
         ):
             allocator_module.scratchpad_planning(graph, allocator, lx_relayout_plans=[])
         return calls.mock_calls
@@ -651,7 +650,6 @@ def test_lx_planning_runs_the_span_overflow_steps_in_order():
         solve(tilings.menus),
         tile_left,
         mock.call.divide(graph),
-        mock.call.greedy(graph),
     ]
     assert steps(planner_in_pass=True) == [solve({})]
     assert vars(allocator) == stored
@@ -695,7 +693,6 @@ def test_a_candidate_off_the_menu_fails_the_solve_instead_of_the_compile():
         mock.patch.multiple(
             division_menus,
             DivisionPins=pins,
-            _find_distinct_matmul_splits=lambda ops: ((), ()),
             _fp8_matmul_consumer_seeds=lambda graph: {},
             _legal_fixed_division=lambda op, divs, reason: divs,
         ),
@@ -706,7 +703,7 @@ def test_a_candidate_off_the_menu_fails_the_solve_instead_of_the_compile():
         ),
         pytest.raises(SolveError, match="buf0: candidates off its span-overflow menu"),
     ):
-        division_menus.DivisionMenus(prune=False, tilings_from_menu=False).build(
+        division_menus.DivisionMenus(tilings_from_menu=False).build(
             SimpleNamespace(operations=[op]), span_overflow_menus={"buf0": (_D0,)}
         )
 

@@ -15,7 +15,6 @@
 from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import replace
-import collections
 import json
 import logging
 import logging.handlers
@@ -89,11 +88,33 @@ from torch_spyre._inductor.scratchpad.sog.solver_inputs import (
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     FirstFitLayoutSolver,
 )
-from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
 from torch_spyre._inductor.spyre_kernel import SpyreKernel, _iter_op_specs
 from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
 from torch_spyre._inductor.core_mapping import remap_work_division
 from torch_spyre._inductor.spyre_kernel import simplify_op_spec
+
+
+@pytest.fixture
+def deterministic_solve():
+    """CP-SAT solves with one worker and a fixed seed, so a compile is
+    reproducible."""
+    was_on = torch.are_deterministic_algorithms_enabled()
+    was_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    try:
+        yield
+    finally:
+        torch.use_deterministic_algorithms(was_on, warn_only=was_warn_only)
+
+
+class _PairedBufferSolver(FirstFitLayoutSolver):
+    """A placement solver that asks for committed LX relayout plans, standing in
+    for the allocator tests that need one."""
+
+    @classmethod
+    def supports_paired_buffers(cls) -> bool:
+        return True
+
 
 _LAUNCH_JOBPLAN = "torch_spyre.execution.kernel_runner.launch_jobplan"
 _PREPARE_KERNEL = "torch_spyre.execution.kernel_runner.prepare_kernel"
@@ -121,32 +142,6 @@ def _emitted_kernels():
 
 
 _capture_backend_output_dirs = capture_backend_output_dirs
-
-
-@contextmanager
-def _captured_completed_reduction_routes():
-    """Record every real call to derive_completed_reduction_routes
-    (lx_relayout.py), without changing its behavior.
-
-    Intercepts by rebinding the module-global name; lx_relayout.py's only
-    call site, in collect_lx_relayout_plans, reaches the function through
-    that same name. A caller that imports the function directly
-    would bypass the patch silently -- route_calls would stay empty and
-    _matching_completed_reduction_routes would raise, with no indication
-    of why."""
-
-    calls = []
-    real = lx_relayout_module.derive_completed_reduction_routes
-
-    def wrapped(source, destination, reduction_split):
-        result = real(source, destination, reduction_split)
-        calls.append((source, destination, reduction_split, result))
-        return result
-
-    with mock_patch.object(
-        lx_relayout_module, "derive_completed_reduction_routes", wrapped
-    ):
-        yield calls
 
 
 def _matching_completed_reduction_routes(route_calls, completed_producer_cores):
@@ -872,7 +867,7 @@ def test_lx_anchor_pass_respects_planning_switch(enabled):
 def test_allocator_reuses_only_unmodified_plans(plans, prepass):
     graph = _allocation_graph()
     allocator = ScratchpadAllocator(
-        GreedyLayoutSolver,
+        _PairedBufferSolver,
         256,
         pre_optimization_passes=[SimpleNamespace(apply_pass=lambda graph: None)]
         if prepass
@@ -899,9 +894,9 @@ def test_allocator_reuses_only_unmodified_plans(plans, prepass):
     )
 
 
-def test_plan_reuse_keeps_materialization_guard_and_retry_recollects():
+def test_plan_reuse_keeps_materialization_guard_and_a_failed_solve_plans_nothing():
     graph = _allocation_graph()
-    allocator = ScratchpadAllocator(GreedyLayoutSolver, 256)
+    allocator = ScratchpadAllocator(_PairedBufferSolver, 256)
     with (
         config.patch({"lx_planner_relayout": True, "ktir_emitter": False}),
         mock_patch.object(
@@ -916,10 +911,13 @@ def test_plan_reuse_keeps_materialization_guard_and_retry_recollects():
         mock_patch.object(
             allocator, "plan_allocation", side_effect=allocator_module.SolveError
         ),
-        mock_patch.object(allocator_module, "ScratchpadAllocator") as fallback,
+        mock_patch.object(allocator_module, "ScratchpadAllocator") as replanned,
+        mock_patch.object(allocator_module, "plan_nothing") as plan_nothing,
     ):
         allocator_module.scratchpad_planning(graph, allocator, lx_relayout_plans=[])
-    fallback.return_value.plan_allocation.assert_called_once_with(graph)
+    replanned.assert_not_called()
+    plan_nothing.assert_called_once()
+    assert plan_nothing.call_args.args[0] is graph
 
 
 @pytest.mark.parametrize("plans", [[], [_relayout_plan()]])
@@ -949,7 +947,7 @@ def test_anchor_returns_unchanged_plans(plans, disabled):
 @pytest.mark.parametrize("mode", ["unsupported_solver", "off", "ktir"])
 def test_fixed_plan_handoff_keeps_feature_gates(mode):
     solver = (
-        FirstFitLayoutSolver if mode == "unsupported_solver" else GreedyLayoutSolver
+        FirstFitLayoutSolver if mode == "unsupported_solver" else _PairedBufferSolver
     )
     allocator = ScratchpadAllocator(solver, 256)
     graph = _allocation_graph()
@@ -965,7 +963,7 @@ def test_fixed_plan_handoff_keeps_feature_gates(mode):
 
 
 def test_joint_allocation_does_not_consume_fixed_plan_handoff():
-    allocator = allocator_module.CoOptimizingAllocator(GreedyLayoutSolver, 256)
+    allocator = allocator_module.CoOptimizingAllocator(_PairedBufferSolver, 256)
     graph = _allocation_graph()
     program = LoopProgram(graph.operations, input_names=())
     division_map = allocator_module._DivisionMap({}, set())
@@ -1139,12 +1137,13 @@ def test_restickify_lx_read_requires_the_same_physical_owners():
         "lx_planning": True,
         "allow_all_ops_in_lx_planning": True,
         "lx_planner_relayout": True,
-        "layout_solver": "greedy",
-        # co_optimizing_lx_planning defaults on; greedy has no core-division-
-        # capable solver to co-optimize with (select_allocator).
+        "layout_solver": "cpsat",
+        # co_optimizing_lx_planning defaults on: this plans placement only, on
+        # the committed divisions.
         "co_optimizing_lx_planning": False,
     }
 )
+@pytest.mark.usefixtures("deterministic_solve")
 def test_restickify_consumer_of_an_lx_source_stays_lx_resident_device():
     """Device counterpart of test_restickify_lx_read_requires_the_same_
     physical_owners: a restickify reading its LX-pinned producer at the SAME
@@ -1380,14 +1379,12 @@ def test_work_division_from_view_examples(
         "lx_planning": True,
         "allow_all_ops_in_lx_planning": True,
         # This checks core-mapping ordering (#4090), not relayout/co-opt --
-        # pin greedy so the test doesn't also depend on ortools being
-        # installed for the unrelated default cpsat layout_solver, and turn
-        # the co-optimizing path off: greedy has no core-division-capable
-        # solver to co-optimize with (select_allocator refuses the pair).
-        "layout_solver": "greedy",
+        # plan placement only, on the committed divisions.
+        "layout_solver": "cpsat",
         "co_optimizing_lx_planning": False,
     }
 )
+@pytest.mark.usefixtures("deterministic_solve")
 def test_late_core_mapping_keeps_blocks_after_alignment_device():
     """#4090: core mapping runs after alignment, so a split always lands on
     a segment boundary. x.repeat(3, 2) reads every input row three times at
@@ -1416,13 +1413,13 @@ def test_late_core_mapping_keeps_blocks_after_alignment_device():
         "lx_planning": True,
         "allow_all_ops_in_lx_planning": True,
         "lx_planner_relayout": True,
-        "layout_solver": "greedy",
-        # co_optimizing_lx_planning defaults on; greedy has no core-division-
-        # capable solver to co-optimize with (select_allocator).
-        "co_optimizing_lx_planning": False,
+        "layout_solver": "cpsat",
+        # co_optimizing_lx_planning defaults on: this plans placement only, on
+        # the committed divisions.
     }
 )
 @pytest.mark.parametrize("same_division", [True, False], ids=["same", "different"])
+@pytest.mark.usefixtures("deterministic_solve")
 def test_equal_ownership_needs_no_relayout_device(same_division):
     """#4283: two ops hinted onto the SAME division share one physical view
     by ownership VALUE, not by which formula spells it -- no LX copy may be
@@ -2180,11 +2177,7 @@ def test_lx_relayout_normalizes_ownership_and_lowers_only_in_superdsc():
         "lx_planning": True,
         "allow_all_ops_in_lx_planning": True,
         "lx_planner_relayout": True,
-        # LX relayout needs a paired-buffer-capable solver; only the greedy
-        # solver supports paired buffers. Pin it explicitly so this test
-        # keeps exercising relayout regardless of the default layout_solver.
-        "layout_solver": "greedy",
-        "co_optimizing_lx_planning": False,
+        "layout_solver": "cpsat",
     }
 )
 @pytest.mark.parametrize(
@@ -2196,6 +2189,7 @@ def test_lx_relayout_normalizes_ownership_and_lowers_only_in_superdsc():
         "matmul_rhs",
     ],
 )
+@pytest.mark.usefixtures("deterministic_solve")
 def test_lx_relayout_consumers_share_destination_view(second_consumer):
     """Compile every foundation operation class through one relayout source.
 
@@ -2284,13 +2278,13 @@ def test_lx_relayout_consumers_share_destination_view(second_consumer):
         "lx_planning": True,
         "allow_all_ops_in_lx_planning": True,
         "lx_planner_relayout": True,
-        "layout_solver": "greedy",
-        "co_optimizing_lx_planning": False,
+        "layout_solver": "cpsat",
     }
 )
 @pytest.mark.parametrize(
     "broadcast", [False, True], ids=["gather", "broadcast_2_to_32"]
 )
+@pytest.mark.usefixtures("deterministic_solve")
 def test_grouped_lx_relayout_device(broadcast):
     """Check numerical results, exact core domains, and the emitted LX copy.
 
@@ -2352,13 +2346,13 @@ def test_grouped_lx_relayout_device(broadcast):
         "sencores": 32,
         "lx_planning": True,
         "allow_all_ops_in_lx_planning": True,
-        "layout_solver": "greedy",
+        "layout_solver": "cpsat",
         "co_optimizing_lx_planning": False,
     }
 )
 @pytest.mark.parametrize("reader", ["pointwise", "split_matmul", "restickify"])
-@pytest.mark.parametrize("enabled", [False, True])
-def test_lx_relayout_read_expansion_device(reader, enabled):
+@pytest.mark.usefixtures("deterministic_solve")
+def test_lx_relayout_read_expansion_device(reader):
     """A reader's own reduction does not make its input partial."""
     torch.manual_seed(0)
     value = torch.randn(8, 128, 256, dtype=torch.float16) * 0.01
@@ -2392,8 +2386,7 @@ def test_lx_relayout_read_expansion_device(reader, enabled):
     torch._dynamo.reset()
     torch._inductor.codecache.FxGraphCache.clear()
     with (
-        config.patch(lx_planner_relayout=enabled),
-        _emitted_kernels() as kernels,
+        config.patch(lx_planner_relayout=False),
         _capture_backend_output_dirs() as directories,
     ):
         actual, code = run_and_get_code(
@@ -2410,12 +2403,7 @@ def test_lx_relayout_read_expansion_device(reader, enabled):
         and block.count("allocation={'lx':") == 2
         and block.count("TensorWorkDivision(") == 2
     ]
-    assert len(copies) == int(enabled)
-    if enabled:
-        assert re.findall(r"num_cores=(\d+)", copies[0]) == ["8", "32"]
-        # The text parse above checks the lowered shape; this independently
-        # verifies the real planner certification (is_lx_relayout_identity).
-        _assert_lx_only_relayout_kernels(kernels)
+    assert not copies
     if reader == "split_matmul":
         matmuls = [
             root
@@ -2434,18 +2422,17 @@ def test_lx_relayout_read_expansion_device(reader, enabled):
         "sencores": 32,
         "lx_planning": True,
         "allow_all_ops_in_lx_planning": True,
-        "layout_solver": "greedy",
+        "layout_solver": "cpsat",
         "co_optimizing_lx_planning": False,
     }
 )
-@pytest.mark.parametrize("enabled", [False, True])
-def test_unhinted_moe_down_route_preserves_the_chosen_split(enabled):
-    """Keep the chosen E=2 down->route split while changing only its storage.
+@pytest.mark.usefixtures("deterministic_solve")
+def test_unhinted_moe_down_route_preserves_the_chosen_split():
+    """Keep the chosen E=2 down->route split and its HBM boundary.
 
     The only loop is the two-expert for_each_tile; there is deliberately no work
-    division hint. The cost model chooses T=4, H=4 and reduction=2 in both
-    modes. ON gathers four finished H pieces into each reader's row slice;
-    OFF retains the HBM boundary. No change to the chooser is required.
+    division hint. The cost model chooses T=4, H=4 and reduction=2. No change to
+    the chooser is required.
     """
 
     experts, tokens, intermediate, hidden = 2, 64, 128, 256
@@ -2484,10 +2471,9 @@ def test_unhinted_moe_down_route_preserves_the_chosen_split(enabled):
     )
     torch._inductor.codecache.FxGraphCache.clear()
     with (
-        config.patch(lx_planner_relayout=enabled, core_id_k_fast_emission=True),
+        config.patch(lx_planner_relayout=False, core_id_k_fast_emission=True),
         _emitted_kernels() as kernels,
         _capture_backend_output_dirs() as directories,
-        _captured_completed_reduction_routes() as route_calls,
     ):
         actual, _ = run_and_get_code(
             torch.compile(
@@ -2542,33 +2528,6 @@ def test_unhinted_moe_down_route_preserves_the_chosen_split(enabled):
         if name.endswith(BATCH_MATMUL_OP)
     ]
     assert bmm_sdsc["numWkSlicesPerDim_"]["in"] == 2
-    if enabled:
-        copies = [spec for spec in specs if spec.completed_producer_cores]
-        assert len(copies) == 1
-        copy = copies[0]
-        assert set(down_arg.allocation) == {"lx"}
-        assert copy.args[0].allocation == down_arg.allocation
-        assert set(copy.args[-1].allocation) == {"lx"}
-        assert copy.completed_producer_cores == tuple(range(1, 32, 2))
-        # native_routes is derive_completed_reduction_routes's own return
-        # value, computed before lowering; only its keys (producer cores)
-        # reach the OpSpec, not the reader lists. This checks the planner's
-        # output on this fixture, not an end-to-end routing check -- unlike
-        # the removed prodConsList, which DeepTools produced downstream
-        # from the emitted SDSC.
-        native_routes = _matching_completed_reduction_routes(
-            route_calls, copy.completed_producer_cores
-        )
-        assert collections.Counter(
-            core for readers in native_routes.values() for core in readers
-        ) == {core: 4 for core in range(32)}
-        assert any(
-            arg.is_input and arg.allocation == copy.args[-1].allocation
-            for spec in specs
-            if spec.op != IDENTITY_OP
-            for arg in spec.args
-        )
-        return
     assert set(down_arg.allocation) == {"hbm_pool"}
     assert down_arg.work_division is None
     down_address = down_arg.allocation["hbm_pool"]
@@ -2589,13 +2548,13 @@ def test_unhinted_moe_down_route_preserves_the_chosen_split(enabled):
     )
 
 
-def test_lx_relayout_allocation_is_atomic_in_one_greedy_solve(caplog):
+def test_lx_relayout_allocation_refuses_a_group_the_solver_left_partial():
     alternate_view = PerCoreView(((1, 8),), ((1, _CORE_ID),))
     plans = [
         _relayout_plan("source", ("consumer_a", "consumer_b")),
         _relayout_plan("source", "consumer_c", destination_view=alternate_view),
     ]
-    allocator = ScratchpadAllocator(GreedyLayoutSolver, 256)
+    allocator = ScratchpadAllocator(_PairedBufferSolver, 256)
     graph = _allocation_graph(
         "producer", "consumer_a", "consumer_b", "consumer_c", "ordinary_consumer"
     )
@@ -2607,23 +2566,16 @@ def test_lx_relayout_allocation_is_atomic_in_one_greedy_solve(caplog):
 
     assert source.uses == [1, 2, 6]
     assert [buffer.uses for buffer in source.paired_with] == [[2, 3, 5], [6, 7]]
+    source.paired_with[1].residency_reason = "barred from LX"
 
     solver = allocator._build_solver(buffers)
-    with caplog.at_level(logging.DEBUG, logger="spyre.inductor.scratchpad.allocator"):
-        allocation = allocator._solve(
-            solver, graph, program=LoopProgram(graph.operations, input_names=())
-        )
-        allocator._finalize_lx_relayout_allocation(allocation, graph)
-
-    by_name = {buffer.name: buffer for buffer in allocation}
-    assert by_name["ordinary"].address == 0
-    assert by_name["source"].address is None
-    assert all(by_name[plan.destination_name].address is None for plan in plans)
-    assert not by_name["source"].lx_relayout_plans
-    assert any(
-        "rejected LX relayout group source=source" in record.message
-        for record in caplog.records
+    allocation = allocator._solve(
+        solver, graph, program=LoopProgram(graph.operations, input_names=())
     )
+    assert any(buffer.address is not None for buffer in allocation)
+    assert any(buffer.address is None for buffer in source.paired_with)
+    with pytest.raises(AssertionError, match="only partially allocated"):
+        allocator._finalize_lx_relayout_allocation(allocation, graph)
 
 
 @pytest.mark.parametrize(
@@ -2660,7 +2612,7 @@ def test_relayout_footprint_uses_device_storage_not_host_strides(host_strides):
 
 
 def _assert_live_buffers_do_not_share_addresses(graph, buffers, limit):
-    allocator = ScratchpadAllocator(GreedyLayoutSolver, limit)
+    allocator = ScratchpadAllocator(_PairedBufferSolver, limit)
     allocation = allocator._solve(
         allocator._build_solver(buffers),
         graph,
@@ -2885,10 +2837,7 @@ def test_for_each_tile_carried_sum_after_relayout_producer():
         "sencores": 32,
         "lx_planning": True,
         "allow_all_ops_in_lx_planning": True,
-        "layout_solver": "greedy",
-        # Greedy only emits relayout copies without co-optimization: under
-        # co-optimization select_allocator drops relayout for solvers that do
-        # not decide it, so enabled=True would count zero copies.
+        "layout_solver": "cpsat",
         "co_optimizing_lx_planning": False,
         "core_id_k_fast_emission": True,
     }
@@ -2908,10 +2857,8 @@ def test_for_each_tile_carried_sum_after_relayout_producer():
         (32, 1, 1, False),
     ],
 )
-@pytest.mark.parametrize("enabled", [False, True])
-def test_completed_reduction_relayout_device(
-    k, out_split, consumer_out, matmul_reader, enabled
-):
+@pytest.mark.usefixtures("deterministic_solve")
+def test_completed_reduction_relayout_device(k, out_split, consumer_out, matmul_reader):
     """Distinct exact sums catch copying a partial answer or an unwritten core."""
     rows, reduction, columns = 512, max(256, 64 * k), max(128, 64 * out_split)
     row_ids = torch.arange(rows)
@@ -2948,10 +2895,8 @@ def test_completed_reduction_relayout_device(
     torch._dynamo.reset()
     torch._inductor.codecache.FxGraphCache.clear()
     with (
-        config.patch(lx_planner_relayout=enabled),
-        _emitted_kernels() as kernels,
+        config.patch(lx_planner_relayout=False),
         _capture_backend_output_dirs() as directories,
-        _captured_completed_reduction_routes() as route_calls,
     ):
         actual, code = run_and_get_code(
             torch.compile(fn, dynamic=False, options={"epilogue_fusion": False}), *args
@@ -2971,23 +2916,7 @@ def test_completed_reduction_relayout_device(
         and set(next(iter(root["dscs_"][0].values()))["coreIdsUsed_"])
         == set(range(k - 1, 32, k))
     ]
-    assert len(copies) == int(enabled)
-    if enabled:
-        # Restores the LX-only guarantee this test asserted before #4984,
-        # now via the real planner certification (is_lx_relayout_identity)
-        # rather than the removed debug JSON payload.
-        copy = _assert_lx_only_relayout_kernels(kernels)
-        routes = _matching_completed_reduction_routes(
-            route_calls, copy.completed_producer_cores
-        )
-        # copy.completed_producer_cores is the real emitted value, so this
-        # compares it against the formula instead of re-checking the match
-        # criterion that selected `routes` in the first place.
-        assert sorted(map(int, routes)) == list(range(k - 1, 32, k))
-        assert collections.Counter(
-            c for readers in routes.values() for c in readers
-        ) == {core: out_split // consumer_out for core in range(32)}
-        assert "completed_producer_cores=" in "\n".join(code)
+    assert not copies
 
 
 def test_completed_reduction_split_is_independent_of_output_split():

@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from typing import Callable, TypeVarTuple, Unpack, Optional, override
 
 import unittest
-from unittest.mock import create_autospec, patch
+from unittest.mock import MagicMock, create_autospec, patch
 import torch
 
 from torch._inductor import config as t_inductor_config
@@ -42,6 +42,7 @@ from torch_spyre._inductor.passes import CustomPreSchedulingPasses
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import passes
 from torch_spyre._inductor import config as ts_inductor_config
+from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.pass_utils import op_read_writes
 from torch_spyre._inductor.patches import enable_spyre_context
 from torch_spyre._inductor.scratchpad.sog.graph import SpyreOptimizationGraph
@@ -213,9 +214,7 @@ def test_cooptimizing_allocator_rejects_relayout_results_without_asserts():
     ]
     allocator = allocator_module.CoOptimizingAllocator(
         # Never built: the test hands _solve the mock directly.
-        layout_planning=allocator_module.ExhaustiveSearchSolver.wrapping(
-            allocator_module.GreedyLayoutSolver
-        ),
+        layout_planning=allocator_module.SimulatedAnnealingLayoutSolver,
         size=0,
     )
     allocator._hardware = SPYRE_V1
@@ -560,13 +559,7 @@ class ParameterizedScratchpadUsage(
         return mlp, args, {"atol": 0.1, "rtol": 0.1}
 
     parameter_axes = {
-        "solver_method": (
-            "greedy",
-            "bestfit",
-            "firstfit",
-            "cpsat",
-            "simulated_annealing",
-        ),
+        "solver_method": ("cpsat", "simulated_annealing"),
         "sencores": (1, 32),
         "co_optimization": (False, True),
     }
@@ -581,11 +574,6 @@ class ParameterizedScratchpadUsage(
             layout_solver=params["solver_method"],
             sencores=params["sencores"],
             co_optimizing_lx_planning=params["co_optimization"],
-            # greedy/bestfit/firstfit have no core-division-capable solver, so
-            # co_optimization=True can only proceed via the ExhaustiveSearchSolver
-            # DFS fallback, which this sweep deliberately exercises. (No-op for
-            # cpsat/simulated_annealing, and for co_optimization=False.)
-            allow_exhaustive_search=True,
             _cpsat_warn_on_cost_expr=False,
         ):
             model, args, kwargs = factory(self)
@@ -960,13 +948,7 @@ class TestCloneAtGraphBoundaries(
         return fn, (x,), {"assertion_fn": assertion_fn}
 
     parameter_axes = {
-        "solver_method": (
-            "greedy",
-            "bestfit",
-            "firstfit",
-            "cpsat",
-            "simulated_annealing",
-        ),
+        "solver_method": ("cpsat", "simulated_annealing"),
         "sencores": (1, 32),
         "co_optimization": (False, True),
     }
@@ -1029,11 +1011,6 @@ class TestCloneAtGraphBoundaries(
             layout_solver=params["solver_method"],
             sencores=params["sencores"],
             co_optimizing_lx_planning=params["co_optimization"],
-            # greedy/bestfit/firstfit have no core-division-capable solver, so
-            # co_optimization=True can only proceed via the ExhaustiveSearchSolver
-            # DFS fallback, which this sweep deliberately exercises. (No-op for
-            # cpsat, and for co_optimization=False.)
-            allow_exhaustive_search=True,
             _cpsat_warn_on_cost_expr=False,
         ):
             model, args, kwargs = factory(self)
@@ -1154,7 +1131,7 @@ class CoOptAllocatorIntegrationTests(BaseTestScratchpadUsage):
     When enabled: the acceptance criterion for each model (its prescribed
     fingerprint) is defined *once* in that model's factory and swept over the
     ``solver_method`` axis by ``_ParameterizedScratchpadMeta``. The prescribed
-    plans are the *greedy* co-optimization plans; the joint CP-SAT allocator
+    plans are the plans of the dropped greedy solver; the joint CP-SAT allocator
     (``layout_solver="cpsat"``) optimises core division and placement jointly
     and is expected to land on a different (not yet pinned-down) plan, so the
     ``cpsat`` combos are marked ``expectedFailure`` via ``case_decorators``.
@@ -1382,7 +1359,7 @@ class CoOptAllocatorIntegrationTests(BaseTestScratchpadUsage):
             },
         )
 
-    parameter_axes = {"solver_method": ("greedy", "cpsat")}
+    parameter_axes = {"solver_method": ("cpsat",)}
     parameter_models = (
         ("softmax_prescribed_allocation", _softmax_case),
         ("mlp_prescribed_allocation", _mlp_case),
@@ -1554,21 +1531,14 @@ class TestLivenessIndicesAreDistinct(BaseTestScratchpadUsage):
 class TestCpSatAllocatorFallback(
     BaseTestScratchpadUsage, metaclass=_ParameterizedScratchpadMeta
 ):
-    """CP-SAT gracefully degrades to greedy placement when ortools is absent.
+    """CP-SAT is served by the SA family when ortools is absent.
 
     Forces the missing-ortools condition (``cp_model = None``) and drives the
     ``layout_solver="cpsat"`` path over the model sweep, in both the joint
     (``co_optimization=True``) and placement-only (``co_optimization=False``)
     routings. In every combination the compile must succeed and LX planning must
-    still reduce HBM traffic (the greedy fallback is correct, just not
-    CP-SAT-optimal). The metaclass injects one ``test_<model>__<combo>`` method
-    per ``(model, config-combo)``.
-
-    Without ortools, ``cpsat`` degrades to greedy placement, which is not
-    core-division-capable; the ``co_optimization=True`` cases must therefore opt
-    into the ``ExhaustiveSearchSolver`` DFS fallback via
-    ``allow_exhaustive_search=True`` (see ``run_case`` below), which is exactly
-    the degraded routing this class exists to cover.
+    still reduce HBM traffic. The metaclass injects one ``test_<model>__<combo>``
+    method per ``(model, config-combo)``.
     """
 
     # Models swept by the parameterized suites, as ``(label, factory)`` where
@@ -1615,12 +1585,6 @@ class TestCpSatAllocatorFallback(
                 layout_solver=params["solver_method"],
                 sencores=params["sencores"],
                 co_optimizing_lx_planning=params["co_optimization"],
-                # Without ortools, cpsat degrades to greedy placement, which is
-                # not core-division-capable, so co_optimization=True can only
-                # proceed via the ExhaustiveSearchSolver DFS fallback -- the
-                # degraded routing this class exists to cover. (No-op for
-                # co_optimization=False.)
-                allow_exhaustive_search=True,
                 _cpsat_warn_on_cost_expr=False,
             ):
                 model, args, kwargs = factory(self)
@@ -1656,7 +1620,7 @@ class TestCpSatAllocatorFallback(
     _HAS_ORTOOLS, "forcing a CP-SAT timeout requires the real ortools solver"
 )
 class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
-    """CP-SAT gracefully degrades to greedy placement when the solve times out."""
+    """CP-SAT plans nothing when the solve times out."""
 
     @contextmanager
     def _zero_solver_timeout(self):
@@ -1676,32 +1640,15 @@ class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
         with patch.object(cp_model.CpSolver, "Solve", zero_timeout_solve):
             yield
 
-    @contextmanager
-    def _count_greedy_plan_layouts(self):
-        """Count ``GreedyLayoutSolver.plan_layout`` invocations while still running
-        the real method.
-        """
-        from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
-
-        original_plan_layout = GreedyLayoutSolver.plan_layout
-        calls = {"count": 0}
-
-        def counting_plan_layout(solver_self, *args, **kwargs):
-            calls["count"] += 1
-            return original_plan_layout(solver_self, *args, **kwargs)
-
-        with patch.object(GreedyLayoutSolver, "plan_layout", counting_plan_layout):
-            yield calls
-
-    def _assert_timeout_falls_back_to_greedy(
+    def _assert_timeout_plans_nothing(
         self,
         model: Callable[[Unpack[Ts]], torch.Tensor],
         args: tuple[Unpack[Ts]],
         **kwargs,
     ) -> None:
         """Compile ``model`` on the CP-SAT solver with the solve forced to time
-        out, and assert the greedy fallback fires and still yields a correct,
-        HBM-reducing LX plan."""
+        out, and assert ``plan_nothing`` runs with its warning and yields the
+        result and HBM traffic of LX planning off."""
         with ts_inductor_config.patch(
             layout_solver="cpsat",
             sencores=32,
@@ -1716,22 +1663,23 @@ class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
             torch.compiler.reset()
             with (
                 self._zero_solver_timeout(),
-                self._count_greedy_plan_layouts() as greedy_calls,
+                patch.object(
+                    allocator_module,
+                    "plan_nothing",
+                    wraps=allocator_module.plan_nothing,
+                ) as plan_nothing,
+                self.assertLogs(allocator_module.logger, level="WARNING") as logs,
                 ts_inductor_config.patch(lx_planning=True),
             ):
                 result_with_lx, hbm_with_lx = self.measure_hbm_transfers(model, args)
 
-        self.assertGreater(
-            greedy_calls["count"],
-            0,
-            "Expected the CP-SAT timeout to trigger the greedy fallback, but "
-            "GreedyLayoutSolver.plan_layout was never called",
-        )
-        self.assertLess(
+        plan_nothing.assert_called()
+        self.assertIn("found no plan", "\n".join(logs.output))
+        self.assertEqual(
             hbm_with_lx,
             hbm_without_lx,
-            f"Expected the greedy fallback to still reduce HBM transfers, but it "
-            f"did not ({hbm_with_lx} vs {hbm_without_lx} bytes)",
+            "Expected every buffer in HBM, as with LX planning off "
+            f"({hbm_with_lx} vs {hbm_without_lx} bytes)",
         )
         # LX placement only moves buffers, so on/off should match within fp16
         # rounding (the difference is a couple of ULP).
@@ -1742,26 +1690,27 @@ class TestCpSatTimeoutFallback(BaseTestScratchpadUsage):
             "Results do not match between LX planning on and off",
         )
 
-    def test_softmax_timeout_falls_back_to_greedy(self):
-        """A reduction chain (softmax(dim=0)) falls back cleanly on timeout."""
+    def test_softmax_timeout_plans_nothing(self):
+        """A reduction chain (softmax(dim=0)) plans nothing cleanly on timeout."""
         f = functools.partial(torch.softmax, dim=0)
         x = self.rand_device((512, 1024))
-        self._assert_timeout_falls_back_to_greedy(f, (x,))
+        self._assert_timeout_plans_nothing(f, (x,))
 
 
 class TestSolveErrorFallback(unittest.TestCase):
-    """The greedy fallback after a SolveError keeps the failed allocator's
-    post-allocation passes. Pure dispatch, no device needed."""
+    """A solve with no plan warns and calls ``plan_nothing``, which leaves every
+    buffer in HBM, so the failed allocator's post-allocation passes have nothing
+    to bracket. Pure dispatch, no device needed."""
 
-    def test_fallback_keeps_lx_context_switching(self):
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
+    def test_a_solve_with_no_plan_calls_plan_nothing_and_skips_the_post_passes(self):
         from torch_spyre._inductor.scratchpad.lx_context_switching import (
             LxContextSwitchingPass,
         )
         from torch_spyre._inductor.scratchpad.plan_solver import SolveError
+        from torch_spyre._inductor.work_division import _DEFERRED_WORK_DIVISION
 
-        graph = object()
+        graph = SimpleNamespace(operations=[])
+        setattr(graph, _DEFERRED_WORK_DIVISION, set())
         with ts_inductor_config.patch(
             layout_solver="cpsat",
             co_optimizing_lx_planning=True,
@@ -1769,12 +1718,15 @@ class TestSolveErrorFallback(unittest.TestCase):
             _cpsat_warn_on_cost_expr=False,
         ):
             failing = allocator_module.select_allocator()
-            post_passes = failing.post_optimization_passes
             self.assertTrue(
-                any(isinstance(p, LxContextSwitchingPass) for p in post_passes)
+                any(
+                    isinstance(p, LxContextSwitchingPass)
+                    for p in failing.post_optimization_passes
+                )
             )
+            post_pass = MagicMock()
+            failing.post_optimization_passes = [post_pass]
             with (
-                patch.object(allocator_module.Builder, "build"),
                 patch.object(
                     failing, "plan_allocation", side_effect=SolveError("forced")
                 ) as failed,
@@ -1782,7 +1734,12 @@ class TestSolveErrorFallback(unittest.TestCase):
                     allocator_module.ScratchpadAllocator,
                     "plan_allocation",
                     autospec=True,
-                ) as fallback,
+                ) as replanned,
+                patch.object(
+                    allocator_module,
+                    "plan_nothing",
+                    wraps=allocator_module.plan_nothing,
+                ) as plan_nothing,
                 self.assertLogs(allocator_module.logger, level="INFO") as logs,
             ):
                 allocator_module.scratchpad_planning(
@@ -1792,14 +1749,13 @@ class TestSolveErrorFallback(unittest.TestCase):
         failed.assert_called_once_with(
             graph, lx_relayout_plans=[], span_overflow_menus={}
         )
-        fallback.assert_called_once()
-        greedy, replanned = fallback.call_args.args
-        self.assertIs(type(greedy), allocator_module.ScratchpadAllocator)
-        self.assertIs(greedy.layout_planning, GreedyLayoutSolver)
-        self.assertIs(greedy.post_optimization_passes, post_passes)
-        self.assertIs(replanned, graph)
-        self.assertEqual([record.levelname for record in logs.records], ["INFO"])
-        self.assertIn("falling back to greedy", "\n".join(logs.output))
+        replanned.assert_not_called()
+        post_pass.apply_pass.assert_not_called()
+        plan_nothing.assert_called_once()
+        self.assertIs(plan_nothing.call_args.args[0], graph)
+        self.assertEqual([record.levelname for record in logs.records], ["WARNING"])
+        self.assertIn("forced", "\n".join(logs.output))
+        self.assertIn("every buffer stays in HBM", "\n".join(logs.output))
 
 
 class TestSelectAllocator(unittest.TestCase):
@@ -1809,115 +1765,38 @@ class TestSelectAllocator(unittest.TestCase):
     def test_dispatch_by_config(self):
         from torch_spyre._inductor.scratchpad.allocator import (
             CoOptimizingAllocator,
-            ExhaustiveSearchSolver,
             ScratchpadAllocator,
             select_allocator,
         )
-        from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            BestFitLayoutSolver,
-            FirstFitLayoutSolver,
-        )
         from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
-
-        with ts_inductor_config.patch(
-            layout_solver="greedy", co_optimizing_lx_planning=False
-        ):
-            a = select_allocator()
-            self.assertIs(type(a), ScratchpadAllocator)
-            self.assertEqual(a.layout_planning, GreedyLayoutSolver)
-
-        with ts_inductor_config.patch(
-            layout_solver="bestfit", co_optimizing_lx_planning=False
-        ):
-            a = select_allocator()
-            self.assertIs(type(a), ScratchpadAllocator)
-            self.assertEqual(a.layout_planning, BestFitLayoutSolver)
-
-        with ts_inductor_config.patch(
-            layout_solver="firstfit", co_optimizing_lx_planning=False
-        ):
-            a = select_allocator()
-            self.assertIs(type(a), ScratchpadAllocator)
-            self.assertEqual(a.layout_planning, FirstFitLayoutSolver)
-
-        # greedy/bestfit/firstfit + co-optimization have no core-division-capable
-        # solver to co-optimize with, so they can only proceed by falling back to
-        # ExhaustiveSearchSolver -- disallowed unless allow_exhaustive_search is
-        # set. All three go through the same generic dict-driven dispatch in
-        # select_allocator(), so this exercises that shared path for each.
-        for solver_method, solver_cls in (
-            ("greedy", GreedyLayoutSolver),
-            ("bestfit", BestFitLayoutSolver),
-            ("firstfit", FirstFitLayoutSolver),
-        ):
-            with self.subTest(solver_method=solver_method):
-                with ts_inductor_config.patch(
-                    layout_solver=solver_method,
-                    co_optimizing_lx_planning=True,
-                    allow_exhaustive_search=False,
-                ):
-                    with self.assertRaises(ValueError):
-                        select_allocator()
-
-                with ts_inductor_config.patch(
-                    layout_solver=solver_method,
-                    co_optimizing_lx_planning=True,
-                    allow_exhaustive_search=True,
-                ):
-                    a = select_allocator()
-                    self.assertIsInstance(a, CoOptimizingAllocator)
-                    solver = a.layout_planning([], a.size)
-                    self.assertIsInstance(solver, ExhaustiveSearchSolver)
-                    self.assertIs(solver._inner_factory, solver_cls)
 
         # cpsat + co-optimization routes to the joint allocator when ortools
         # is present (OrToolsFamily is core-division-capable and is used
-        # directly); without ortools cpsat resolves to its greedy fallback,
-        # which would need an ExhaustiveSearchSolver wrapper -- likewise
-        # disallowed unless allow_exhaustive_search is set.
+        # directly); without ortools it is the SA family.
         with ts_inductor_config.patch(
             layout_solver="cpsat",
             co_optimizing_lx_planning=True,
-            allow_exhaustive_search=False,
-            _cpsat_warn_on_cost_expr=False,
-        ):
-            if _HAS_ORTOOLS:
-                a = select_allocator()
-                self.assertIsInstance(a, CoOptimizingAllocator)
-                self.assertIs(a.layout_planning, OrToolsFamily)
-            else:
-                with self.assertRaises(ValueError):
-                    select_allocator()
-
-        with ts_inductor_config.patch(
-            layout_solver="cpsat",
-            co_optimizing_lx_planning=True,
-            allow_exhaustive_search=True,
             _cpsat_warn_on_cost_expr=False,
         ):
             a = select_allocator()
-            self.assertIsInstance(a, CoOptimizingAllocator)
             if _HAS_ORTOOLS:
+                self.assertIsInstance(a, CoOptimizingAllocator)
                 self.assertIs(a.layout_planning, OrToolsFamily)
                 self.assertIsInstance(a._build_solver([]).family, OrToolsFamily)
             else:
-                solver = a.layout_planning([], a.size)
-                self.assertIsInstance(solver, ExhaustiveSearchSolver)
-                self.assertIs(solver._inner_factory, GreedyLayoutSolver)
+                self.assertIsInstance(a, CoOptimizingAllocator)
 
         # cpsat without co-optimization is placement-only: a ScratchpadAllocator
-        # driven by OrToolsFamily (GreedyLayoutSolver when ortools is
-        # absent) on the pre-determined core divisions.
+        # driven by OrToolsFamily on the pre-determined core divisions.
         with ts_inductor_config.patch(
             layout_solver="cpsat", co_optimizing_lx_planning=False
         ):
             a = select_allocator()
-            self.assertIs(type(a), ScratchpadAllocator)
-            self.assertIs(
-                a.layout_planning,
-                OrToolsFamily if _HAS_ORTOOLS else GreedyLayoutSolver,
-            )
+            if _HAS_ORTOOLS:
+                self.assertIs(type(a), ScratchpadAllocator)
+                self.assertIs(a.layout_planning, OrToolsFamily)
+            else:
+                self.assertIs(type(a), ScratchpadAllocator)
 
         # simulated_annealing + co-optimization routes to the joint allocator
         # driven by the SA co-optimizer. This is a *different class* from the
@@ -1937,9 +1816,7 @@ class TestSelectAllocator(unittest.TestCase):
             self.assertEqual(a.layout_planning, SAFamily)
 
         # Without co-optimization the same config value selects the layout-only
-        # annealer, placement-only -- deliberately NOT wrapped in
-        # ExhaustiveSearchSolver, which solves the layout once per enumerated
-        # division candidate.
+        # annealer, placement-only.
         with ts_inductor_config.patch(
             layout_solver="simulated_annealing", co_optimizing_lx_planning=False
         ):
@@ -1948,85 +1825,67 @@ class TestSelectAllocator(unittest.TestCase):
             self.assertEqual(a.layout_planning, SimulatedAnnealingLayoutSolver)
             self.assertNotEqual(a.layout_planning, SAFamily)
 
-        with ts_inductor_config.patch(
-            layout_solver="bogus", co_optimizing_lx_planning=False
-        ):
-            with self.assertRaises(ValueError):
-                select_allocator()
-
-    def test_exhaustive_search_guard_error_text(self):
-        """The ValueError raised for a non-core-division-capable solver names the
-        offending solver and every documented way out, regardless of host ortools
-        availability."""
+    def test_unsupported_layout_solver_names_the_two_supported(self):
+        """The ValueError raised for a layout solver that is not selectable
+        names the two that are, with or without co-optimization."""
         from torch_spyre._inductor.scratchpad.allocator import select_allocator
 
-        for solver_method in ("greedy", "bestfit", "firstfit"):
-            with self.subTest(solver_method=solver_method):
-                with ts_inductor_config.patch(
-                    layout_solver=solver_method,
-                    co_optimizing_lx_planning=True,
-                    allow_exhaustive_search=False,
+        for solver_method in ("greedy", "bestfit", "firstfit", "bogus"):
+            for co_optimizing in (False, True):
+                with self.subTest(
+                    solver_method=solver_method, co_optimizing=co_optimizing
                 ):
-                    with self.assertRaises(ValueError) as ctx:
-                        select_allocator()
-                message = str(ctx.exception)
-                self.assertIn(solver_method, message)
-                self.assertIn("allow_exhaustive_search", message)
-                self.assertIn("co_optimizing_lx_planning", message)
+                    with ts_inductor_config.patch(
+                        layout_solver=solver_method,
+                        co_optimizing_lx_planning=co_optimizing,
+                    ):
+                        with self.assertRaises(ValueError) as ctx:
+                            select_allocator()
+                    message = str(ctx.exception)
+                    self.assertIn(solver_method, message)
+                    self.assertIn("cpsat", message)
+                    self.assertIn("simulated_annealing", message)
 
-    def test_cpsat_co_optimization_guard_with_ortools_forced_absent(self):
+    def test_cpsat_with_ortools_forced_absent_selects_the_sa_family(self):
         """Forces the missing-ortools condition explicitly (rather than branching
-        on the host's actual ortools install) so this assertion runs the same way
-        on every machine: ``cpsat`` degrades to a greedy factory, which is not
-        core-division-capable, so co-optimization must raise unless
-        ``allow_exhaustive_search`` is set."""
-        from torch_spyre._inductor.scratchpad.sog import ortools_family
-        from torch_spyre._inductor.scratchpad.allocator import select_allocator
-
-        saved = ortools_family.cp_model
-        ortools_family.cp_model = None
-        try:
-            with ts_inductor_config.patch(
-                layout_solver="cpsat",
-                co_optimizing_lx_planning=True,
-                allow_exhaustive_search=False,
-                _cpsat_warn_on_cost_expr=False,
-            ):
-                with self.assertRaises(ValueError) as ctx:
-                    select_allocator()
-            self.assertIn("cpsat", str(ctx.exception))
-            self.assertIn("allow_exhaustive_search", str(ctx.exception))
-        finally:
-            ortools_family.cp_model = saved
-
-    def test_cpsat_without_ortools_is_greedy_with_its_capabilities(self):
-        """Without ortools, placement-only ``cpsat`` is resolved to the greedy
-        class at selection, so the allocator asks greedy about its capabilities
-        -- and so collects committed relayout plans, as
-        ``layout_solver="greedy"`` does."""
+        on the host's actual ortools install), by setting ``ortools_family.cp_model``
+        to ``None`` as a failed import leaves it, so this assertion runs the same
+        way on every machine: ``cpsat`` is served by the SA family when
+        co-optimizing and by the layout-only annealer otherwise, with a warning
+        that names the fallback."""
         from torch_spyre._inductor import logging_utils
-        from torch_spyre._inductor.scratchpad import allocator as allocator_module
-        from torch_spyre._inductor.scratchpad.sog import ortools_family
-        from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
-
-        logging_utils._warned_once.discard(
-            (allocator_module.logger.name, "cpsat_unavailable")
+        from torch_spyre._inductor.scratchpad.allocator import select_allocator
+        from torch_spyre._inductor.scratchpad.sa_cooptimizer import SAFamily
+        from torch_spyre._inductor.scratchpad.simulated_annealing import (
+            SimulatedAnnealingLayoutSolver,
         )
-        saved = ortools_family.cp_model
-        ortools_family.cp_model = None
-        try:
+        from torch_spyre._inductor.scratchpad.sog import ortools_family
+
+        for co_optimizing, expected, allocator_type in (
+            (True, SAFamily, allocator_module.CoOptimizingAllocator),
+            (
+                False,
+                SimulatedAnnealingLayoutSolver,
+                allocator_module.ScratchpadAllocator,
+            ),
+        ):
+            logging_utils._warned_once.discard(
+                (allocator_module.logger.name, "cpsat_unavailable")
+            )
             with (
+                self.subTest(co_optimizing=co_optimizing),
+                patch.object(ortools_family, "cp_model", None),
                 ts_inductor_config.patch(
-                    layout_solver="cpsat", co_optimizing_lx_planning=False
+                    layout_solver="cpsat",
+                    co_optimizing_lx_planning=co_optimizing,
+                    _cpsat_warn_on_cost_expr=False,
                 ),
                 self.assertLogs(allocator_module.logger, level="WARNING") as logs,
             ):
-                a = allocator_module.select_allocator()
-        finally:
-            ortools_family.cp_model = saved
-        self.assertIs(a.layout_planning, GreedyLayoutSolver)
-        self.assertTrue(a.layout_planning.supports_paired_buffers())
-        self.assertIn("falling back to the default greedy", "\n".join(logs.output))
+                a = select_allocator()
+            self.assertIs(type(a), allocator_type)
+            self.assertIs(a.layout_planning, expected)
+            self.assertIn("simulated_annealing", "\n".join(logs.output))
 
 
 class TestSolverCapabilities(unittest.TestCase):
@@ -2047,14 +1906,10 @@ class TestSolverCapabilities(unittest.TestCase):
         return {name: getattr(cls, name)() for name in self._NAMES}
 
     def test_production_solvers(self):
-        from torch_spyre._inductor.scratchpad.exhaustive_search import (
-            ExhaustiveSearchSolver,
-        )
         from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
             BestFitLayoutSolver,
             FirstFitLayoutSolver,
         )
-        from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
         from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
         from torch_spyre._inductor.scratchpad.sa_cooptimizer import (
             SAFamily,
@@ -2066,7 +1921,6 @@ class TestSolverCapabilities(unittest.TestCase):
         none = dict.fromkeys(self._NAMES, False)
         joint = {**none, "chooses_core_divisions": True}
         expected = {
-            GreedyLayoutSolver: {**none, "supports_paired_buffers": True},
             FirstFitLayoutSolver: none,
             BestFitLayoutSolver: none,
             SimulatedAnnealingLayoutSolver: none,
@@ -2083,31 +1937,10 @@ class TestSolverCapabilities(unittest.TestCase):
                 "tilings_from_menu": True,
                 "linear_cost_only": True,
             },
-            ExhaustiveSearchSolver.wrapping(GreedyLayoutSolver): joint,
         }
         for cls, answers in expected.items():
             with self.subTest(solver=cls.__name__):
                 self.assertEqual(self._answers(cls), answers)
-
-    def test_exhaustive_search_is_one_class_per_inner_solver(self):
-        from torch_spyre._inductor.scratchpad.exhaustive_search import (
-            ExhaustiveSearchSolver,
-        )
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
-        )
-        from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
-
-        greedy = ExhaustiveSearchSolver.wrapping(GreedyLayoutSolver)
-        self.assertIs(ExhaustiveSearchSolver.wrapping(GreedyLayoutSolver), greedy)
-        self.assertIsNot(ExhaustiveSearchSolver.wrapping(FirstFitLayoutSolver), greedy)
-        self.assertIs(greedy([], 1)._inner_factory, GreedyLayoutSolver)
-        self.assertEqual(greedy.__module__, ExhaustiveSearchSolver.__module__)
-        self.assertEqual(
-            greedy.__qualname__, "ExhaustiveSearchSolver[GreedyLayoutSolver]"
-        )
-        with self.assertRaisesRegex(TypeError, "wrapping"):
-            ExhaustiveSearchSolver([], 1)
 
     def test_definition_time_checks(self):
         from torch_spyre._inductor.scratchpad.plan_solver import (
@@ -2165,14 +1998,13 @@ class TestSolverCapabilities(unittest.TestCase):
 
 
 class TestCpsatFallbackWarning(unittest.TestCase):
-    """Without ortools, ``_cpsat_solver_class`` falls back to greedy on every
-    call but warns only once per process, naming what failed to import."""
+    """Without ortools, ``_cpsat_solver_class`` is the SA family on every call but
+    warns only once per process, naming what failed to import."""
 
     def test_two_resolutions_without_ortools_warn_once(self):
         from torch_spyre._inductor import logging_utils
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.sog import ortools_family
-        from torch_spyre._inductor.scratchpad.allocator import GreedyLayoutSolver
 
         logging_utils._warned_once.discard(
             (allocator_module.logger.name, "cpsat_unavailable")
@@ -2187,8 +2019,9 @@ class TestCpsatFallbackWarning(unittest.TestCase):
             self.assertLogs(allocator_module.logger, level="WARNING") as logs,
         ):
             solvers = [allocator_module._cpsat_solver_class() for _ in range(2)]
-        for solver in solvers:
-            self.assertIs(solver, GreedyLayoutSolver)
+        from torch_spyre._inductor.scratchpad.sa_cooptimizer import SAFamily
+
+        self.assertEqual(solvers, [SAFamily, SAFamily])
         self.assertEqual(len(logs.records), 1, logs.output)
         self.assertIn("No module named 'pandas'", logs.output[0])
 
@@ -2284,18 +2117,11 @@ class TestInplaceEdgeGate(unittest.TestCase):
 
 
 class TestInPlaceMutationCoOptimizing(BaseTestScratchpadUsage):
-    """Plain in-place mutations compile under the co-optimizing greedy path
-    (issue #3940).
-
-    With ``co_optimizing_lx_planning=True`` and the default ``greedy`` solver,
-    ``ExhaustiveSearchSolver`` runs with ``prune=True``, so
-    ``_split_fits_sticks`` calls ``_output_stride_to_device_size`` on every op.
-    An op whose buffer is mutated in place carries
-    ``MutationLayoutSHOULDREMOVE``, which has no ``device_layout`` -- the
-    helper must unwrap it via ``real_layout()``. Sliced mutations
-    (``x[:, 32:96] = ...``) never reach the helper because the
-    offset-mutation component routes them to a fixed division first, which is
-    exactly what masked this; hence the plain-mutation cases here."""
+    """Plain in-place mutations compile under the co-optimizing path
+    (issue #3940): an op whose buffer is mutated in place carries
+    ``MutationLayoutSHOULDREMOVE``, which has no ``device_layout``. Sliced
+    mutations (``x[:, 32:96] = ...``) are routed to a fixed division first,
+    which is what masked this; hence the plain-mutation cases here."""
 
     def _compile_and_compare(self, fn, args, cpu_args=None):
         if cpu_args is None:
@@ -2303,9 +2129,8 @@ class TestInPlaceMutationCoOptimizing(BaseTestScratchpadUsage):
         cpu_result = fn(*cpu_args)
         with ts_inductor_config.patch(
             lx_planning=True,
-            layout_solver="greedy",
+            layout_solver="simulated_annealing",
             co_optimizing_lx_planning=True,
-            allow_exhaustive_search=True,
         ):
             device_result = torch.compile(fn, fullgraph=True)(*args).to("cpu")
         torch.testing.assert_close(device_result, cpu_result, atol=1e-2, rtol=1e-3)
@@ -2361,7 +2186,7 @@ class TestOffsetMutationCoOptimizing(BaseTestScratchpadUsage):
             dst.copy_(hop3)
             return dst + torch.amax(dst, dim=-1, keepdim=True), x
 
-        for solver in ("greedy", "cpsat"):
+        for solver in ("simulated_annealing", "cpsat"):
             if solver == "cpsat" and not _HAS_ORTOOLS:
                 continue
             with self.subTest(solver=solver):
@@ -2376,7 +2201,6 @@ class TestOffsetMutationCoOptimizing(BaseTestScratchpadUsage):
                     lx_planning=True,
                     co_optimizing_lx_planning=True,
                     layout_solver=solver,
-                    allow_exhaustive_search=True,
                 ):
                     result = torch.compile(fn, fullgraph=True)(*args)
                 for actual, reference in zip(result, expected):
@@ -2447,7 +2271,7 @@ class TestOffsetMutationCoOptimizing(BaseTestScratchpadUsage):
 
 
 class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
-    """In-place reuse of boundary-clone buffers in the greedy build path (#3212).
+    """In-place reuse of boundary-clone buffers in the placement build path (#3212).
 
     These are assertion-style tests (they inspect the buffers the allocator builds
     and the final LX addresses), so they live in a plain non-parameterized class
@@ -2942,15 +2766,13 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                 }
 
         with self.pre_scheduling_iterating_pass(visit):
-            # In-place reuse of boundary-clone buffers is a paired-buffer feature
-            # of the greedy build path (only the greedy solver
-            # supports_paired_buffers()), which lives on the base placement
-            # allocator. Pin greedy *and* co-optimization off so the slot-sharing
-            # assertion holds regardless of the default layout_solver and the
-            # default co-optimization flip.
+            # In-place reuse of boundary-clone buffers lives on the base placement
+            # allocator. Pin simulated_annealing *and* co-optimization off so the
+            # slot-sharing assertion holds regardless of the default layout_solver
+            # and the default co-optimization flip.
             with ts_inductor_config.patch(
                 lx_planning=True,
-                layout_solver="greedy",
+                layout_solver="simulated_annealing",
                 co_optimizing_lx_planning=False,
             ):
                 result = torch.compile(fn, fullgraph=True)(x).to("cpu")
@@ -3062,7 +2884,6 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         """
         from torch_spyre._inductor.pass_utils import op_short_name
         from torch_spyre._inductor.scratchpad import allocator as alloc_mod
-        from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
 
         sencores = 32
         x = self.rand_device((64, 1024))
@@ -3090,20 +2911,13 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     "reads": [d.name for d in op.get_read_writes().reads],
                 }
 
-        # The joint solve is what this test is about, but ``scratchpad_planning``
-        # silently retries with greedy placement on SolveError -- and greedy also
-        # fires the merge (that is the sibling test), so without this the whole
-        # test would pass on the fallback path.
-        greedy_calls = {"count": 0}
-        original_greedy = GreedyLayoutSolver.plan_layout
-
-        def counting_greedy(solver_self, *args, **kwargs):
-            greedy_calls["count"] += 1
-            return original_greedy(solver_self, *args, **kwargs)
-
+        # The joint solve is what this test is about: on SolveError
+        # ``scratchpad_planning`` plans nothing.
         with self.pre_scheduling_iterating_pass(visit):
             with patch.object(alloc_mod, "_lx_planning_size", lambda: lx_budget):
-                with patch.object(GreedyLayoutSolver, "plan_layout", counting_greedy):
+                with patch.object(
+                    alloc_mod, "plan_nothing", wraps=alloc_mod.plan_nothing
+                ) as plan_nothing:
                     with ts_inductor_config.patch(
                         lx_planning=True,
                         layout_solver="cpsat",
@@ -3112,12 +2926,7 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
                     ):
                         result = torch.compile(fn, fullgraph=True)(x).to("cpu")
 
-        self.assertEqual(
-            greedy_calls["count"],
-            0,
-            "CP-SAT fell back to greedy placement, so this test did not "
-            "exercise the joint co-optimizer",
-        )
+        plan_nothing.assert_not_called()
 
         # Group LX-resident buffers by address; a shared address == in-place reuse.
         addr_to_buffers: dict[int, list[str]] = {}
