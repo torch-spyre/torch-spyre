@@ -420,3 +420,154 @@ def test_router_routing_metadata_assembles_the_expert_view():
         assert int(nc[expert]) == max(1, -(-count // tile))
         if count < tok_dst.shape[1]:
             assert bool((tok_dst[expert, count:] == t).all())
+
+
+# ---------------------------------------------------------------------------
+# Milestone C1: dispatch/combine as routing-matrix matmuls against a
+# contraction-sharded activation, with a Replicate()d routing matrix.
+# ---------------------------------------------------------------------------
+
+
+def _routing_block_inputs(n, experts_per_shard=2, slots=64, d=64, seed=3):
+    """Host-side dispatch + routing metadata for the block tests.
+
+    Returns the CPU tensors: the dispatched activation x_e [E, W, d] (each
+    expert's routed token rows, zero pad rows for the pad token), the
+    expert weights, the per-expert token masks A_b [E, T, W] (A_b[e, t, s]
+    = 1 iff expert e's slot s holds token t), and the shared-expert
+    residual."""
+    e = experts_per_shard * n
+    t = slots * n
+    inner = 4 * d
+    generator = torch.Generator().manual_seed(seed)
+    tok = torch.randint(0, t, (e, slots), generator=generator)
+    x_cpu = _sign((t, d))
+    x_pad = torch.cat([x_cpu, torch.zeros(1, d, dtype=torch.float16)])
+    x_e = x_pad[tok.reshape(-1).long()].reshape(e, slots, d).clone()
+    w1 = _sign((e, d, inner), seed=1)
+    w2 = _eighths((e, inner, d), seed=2)
+    a_b = torch.zeros(e, t, slots, dtype=torch.float16)
+    a_b[torch.arange(e).unsqueeze(1), tok, torch.arange(slots)] = 1.0
+    residual = _sign((t, d), seed=5) * 0.125
+    return x_e, w1, w2, a_b, residual
+
+
+@requires_emulation
+@expects_raise
+def test_routing_matrix_mm_rejects_a_plain_operand():
+    """Fail closed: only a Replicate()d operand is admitted opposite the
+    contraction-sharded one. A plain unified tensor keeps the row-parallel
+    rejection -- its layout must not be sliced per core."""
+    n = num_shards()
+    f_per_shard, d, t = 128, 64, 512
+    y_e_cpu = _sign((f_per_shard * n, d), seed=2)
+    y_e = _sharded(y_e_cpu, 0, n)
+    a_cpu = torch.zeros(t, f_per_shard * n, dtype=torch.float16)
+    a_cpu[torch.arange(t), (torch.arange(t) * 2) % (f_per_shard * n)] = 1.0
+
+    with pytest.raises(RuntimeError, match="or a Replicate..d operand opposite it"):
+        torch.compile(lambda a, z: torch.mm(a, z), dynamic=False)(
+            a_cpu.to("spyre"), y_e
+        )
+
+
+@requires_emulation
+@expects_raise
+def test_routing_matrix_mm_rejects_a_computed_operand():
+    """Fail closed: the routing matrix must be a graph input or constant
+    (the #6625 replica rule) -- a matrix computed in the graph has no
+    fixed unified copy to slice."""
+    n = num_shards()
+    f_per_shard, d, t = 128, 64, 512
+    y_e_cpu = _sign((f_per_shard * n, d), seed=2)
+    y_e = _sharded(y_e_cpu, 0, n)
+    a_cpu = torch.zeros(t, f_per_shard * n, dtype=torch.float16)
+    a_cpu[torch.arange(t), (torch.arange(t) * 2) % (f_per_shard * n)] = 1.0
+    a = torch.spyre.to_sharded(a_cpu, Replicate())
+
+    with pytest.raises(RuntimeError, match="scalar constant or a graph input"):
+        torch.compile(lambda a, z: torch.mm(a * 2, z), dynamic=False)(a, y_e)
+
+
+@requires_emulation
+def test_combine_routing_matrix_mm_matches_cpu(launched):
+    """The combine as a routing-matrix matmul: y = A @ y_e with A [T, F]
+    Replicate()d (host-built 0/1 routing matrix) against y_e [F, d]
+    Shard(0), the expert-major GEMM output whose shard dim IS the matmul's
+    contraction dim. Each core multiplies its K slice of y_e against its K
+    slice of the one replicated copy, and the ring combines the partials;
+    the result is ordinary, like any cross-core combine result."""
+    n = num_shards()
+    f_per_shard, d, t = 128, 64, 512
+    y_e_cpu = _sign((f_per_shard * n, d), seed=2)
+    y_e = _sharded(y_e_cpu, 0, n)
+    a_cpu = torch.zeros(t, f_per_shard * n, dtype=torch.float16)
+    a_cpu[torch.arange(t), (torch.arange(t) * 2) % (f_per_shard * n)] = 1.0
+    a_cpu[torch.arange(t), (torch.arange(t) * 2 + 7) % (f_per_shard * n)] = 1.0
+    a = torch.spyre.to_sharded(a_cpu, Replicate())
+
+    y = torch.compile(lambda a_, z: torch.mm(a_, z), dynamic=False)(a, y_e)
+
+    assert len(launched) == 1, launched
+    assert not torch.spyre.is_sharded(y)
+    assert torch.equal(y.cpu(), a_cpu @ y_e_cpu)
+
+
+@requires_emulation
+def test_dispatch_routing_matrix_mm_matches_cpu(launched):
+    """The dispatch direction is the same matmul: x_e = R @ x with R [F, T]
+    Replicate()d against the token-sharded activation x [T, d] Shard(0)
+    (x's shard dim is the contraction dim). The ring result is ordinary
+    [F, d] -- device-side dispatch into SHARDED storage additionally needs
+    a reduce-scatter ring variant (see #6985), so milestone C1 keeps the
+    dispatch itself host-side; this test pins the matmul direction."""
+    n = num_shards()
+    t_per_shard, d, f = 64, 64, 1024
+    x_cpu = _sign((t_per_shard * n, d))
+    x = _sharded(x_cpu, 0, n)
+    r_cpu = torch.zeros(f, t_per_shard * n, dtype=torch.float16)
+    r_cpu[torch.arange(f), (torch.arange(f) * 3) % (t_per_shard * n)] = 1.0
+    r = torch.spyre.to_sharded(r_cpu, Replicate())
+
+    x_e = torch.compile(lambda m, z: torch.mm(m, z), dynamic=False)(r, x)
+
+    assert len(launched) == 1, launched
+    assert not torch.spyre.is_sharded(x_e)
+    assert torch.equal(x_e.cpu(), r_cpu @ x_cpu)
+
+
+@requires_emulation
+def test_moe_block_with_device_combine_matches_cpu(launched):
+    """Milestone C1's assembly: the whole MoE block in ONE compiled graph.
+
+    Host-side dispatch (x_e built from the routing, to_sharded) -> the
+    milestone-A batched-expert MLP (both GEMMs Shard(0), activation on the
+    sharded intermediate) -> the device-side combine: bmm(A_b, y_e) with
+    A_b [E, T, W] Replicate()d (the per-expert token masks) against the
+    batch-sharded y_e -- each core masks its own experts' outputs, the
+    replica sliced per core on the batch dim -- then sum(0) over the shard
+    dim through the cross-shard ring (#6206), then the residual add
+    against a Replicate()d shared output. Bit-exact vs CPU; the combine
+    needs no reshape of the sharded GEMM output (an in-graph reshape of
+    sharded storage fails closed, measured), which is why the combine is a
+    bmm over the expert dim rather than an mm over the flattened [F, d]."""
+    n = num_shards()
+    x_e_cpu, w1_cpu, w2_cpu, a_b_cpu, r_cpu = _routing_block_inputs(n)
+    e, slots, d = x_e_cpu.shape
+    x_e = _sharded(x_e_cpu, 0, n)
+    w1 = _sharded(w1_cpu, 0, n)
+    w2 = _sharded(w2_cpu, 0, n)
+    a_b = torch.spyre.to_sharded(a_b_cpu, Replicate())
+    r = torch.spyre.to_sharded(r_cpu, Replicate())
+
+    def block(a, b, c, m, s_):
+        y_e = torch.relu(torch.bmm(a, b)) @ c
+        return torch.bmm(m, y_e).sum(0) + s_
+
+    y = torch.compile(block, dynamic=False)(x_e, w1, w2, a_b, r)
+
+    ref = torch.relu(torch.bmm(x_e_cpu, w1_cpu)) @ w2_cpu
+    ref = torch.bmm(a_b_cpu, ref).sum(0) + r_cpu
+    assert len(launched) == 1, launched
+    assert not torch.spyre.is_sharded(y)
+    assert torch.equal(y.cpu(), ref)
