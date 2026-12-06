@@ -13,7 +13,7 @@
 # limitations under the License.
 
 """The symbolic rewrite in front of the CP-SAT lowering of a cost objective, held to
-sympy's own ``Expr.round``. No device and no compile: each test
+sympy's own ``Basic.replace`` and ``Expr.round``. No device and no compile: each test
 builds its expression by hand."""
 
 import pytest
@@ -55,13 +55,49 @@ def _srepr_after_rewrite(expr: sympy.Expr) -> str:
     return sympy.srepr(_converter()._rewrite(expr))
 
 
-def test_the_rewrite_is_what_sympys_round_gives(monkeypatch):
+def test_the_rewrite_is_what_sympys_replace_and_round_give(monkeypatch):
     expr = _repeated_layer_cost()
     rewritten = _srepr_after_rewrite(expr)
+    monkeypatch.setattr(
+        printer,
+        "_replace_each_subtree_once",
+        lambda node, query, value: node.replace(query, value),
+    )
     monkeypatch.setattr(
         printer, "_scaled_round", lambda number, scale: (number * scale).round()
     )
     assert rewritten == _srepr_after_rewrite(expr)
+
+
+def test_a_repeated_subtree_is_rewritten_once():
+    x, y = sympy.symbols("x y")
+    shared = sympy.Max(x * 2.5, y + 1)
+    expr = shared + 3 * shared + sympy.Min(shared, y)
+    calls = []
+
+    def query(node):
+        calls.append(node)
+        return isinstance(node, sympy.Symbol)
+
+    printer._replace_each_subtree_once(expr, query, lambda node: node + 1)
+    assert len(calls) == len(set(calls))
+
+
+def test_a_rebuilt_node_equal_to_a_changed_argument_skips_the_callback():
+    # Basic.replace does not apply the callback to a node that became one of its own
+    # changed arguments; the replacement here makes Add(x, 0) collapse to x + 1.
+    x = sympy.Symbol("x")
+    expr = sympy.Add(x, sympy.Mul(2, x, evaluate=False), evaluate=False)
+
+    def query(node):
+        return node == x
+
+    def value(node):
+        return x + 1
+
+    assert printer._replace_each_subtree_once(expr, query, value) == expr.replace(
+        query, value
+    )
 
 
 @pytest.mark.parametrize(

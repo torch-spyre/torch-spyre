@@ -87,6 +87,45 @@ def _scaled_round(number: sympy.Number, scale: int) -> sympy.Expr:
     return rounded
 
 
+def _replace_each_subtree_once(expr: sympy.Expr, query, value) -> sympy.Expr:
+    """``expr.replace(query, value)`` for callable ``query`` and ``value``, with
+    each distinct subexpression walked and rebuilt once.
+
+    The walk is ``Basic.replace``'s -- arguments first, a rebuilt node skips the
+    callback only when it became one of its own changed arguments, the callback
+    applied to atoms too -- with the result of every subtree remembered by value,
+    which holds because ``query`` and ``value`` are functions of the node alone.
+    A cost expression repeats its subtrees (every layer of a transformer block
+    prices the same terms), and ``replace`` rebuilds each repetition."""
+    walked: dict = {}
+
+    def walk(node):
+        args = getattr(node, "args", None)
+        if args is None:
+            return node
+        done = walked.get(node)
+        if done is not None:
+            return done
+        rebuilt = node
+        if args:
+            new_args = tuple(walk(arg) for arg in args)
+            if args != new_args:
+                rebuilt = node.func(*new_args)
+                for old, new in zip(args, new_args):
+                    if rebuilt == old and old != new:
+                        walked[node] = rebuilt
+                        return rebuilt
+        matched = query(rebuilt)
+        if matched or matched == {}:
+            replacement = value(rebuilt)
+            if replacement is not None and replacement != rebuilt:
+                rebuilt = replacement
+        walked[node] = rebuilt
+        return rebuilt
+
+    return walk(expr)
+
+
 _operator_map = {
     ">=": operator.ge,
     "<": operator.lt,
@@ -362,21 +401,25 @@ class _SympyExprToCpSat(Printer):
         Min/Max/Piecewise, floats truncated. Min/Max are rebuilt lazily first
         (see :class:`_LazyMin`)."""
         cost_expr = _lazy_minmax(cost_expr)
-        cost_expr = cost_expr.replace(
+        cost_expr = _replace_each_subtree_once(
+            cost_expr,
             lambda e: e.func == sympy.floor,
             lambda e: e.args[0],
         )
         cost_expr = sympy.expand(cost_expr)
-        cost_expr = cost_expr.replace(
+        cost_expr = _replace_each_subtree_once(
+            cost_expr,
             lambda e: e.func in [sympy.log, sympy.Piecewise],
             lambda e: self._piecewise_canonical(self._log_min(e)),
         )
         cost_expr = sympy.expand(cost_expr)
-        cost_expr = cost_expr.replace(
+        cost_expr = _replace_each_subtree_once(
+            cost_expr,
             lambda e: e.func in [sympy.log, sympy.Pow, sympy.Mul],
             self._inv_log_sym,
         )
-        cost_expr = cost_expr.replace(
+        cost_expr = _replace_each_subtree_once(
+            cost_expr,
             lambda e: e.func == sympy.Mul,
             lambda e: self._min_piecewise_expand(e),
         )
@@ -593,7 +636,8 @@ class _SympyExprToCpSat(Printer):
                     return (apply(arg[0]), *arg[1:])
                 else:
                     new_arg = arg * abs(m)
-                    return new_arg.replace(
+                    return _replace_each_subtree_once(
+                        new_arg,
                         lambda e: e.func == sympy.Mul,
                         lambda e: _SympyExprToCpSat._min_piecewise_expand(e),
                     )
@@ -613,7 +657,8 @@ class _SympyExprToCpSat(Printer):
         # can erase a large cost multiplied by scaled reciprocal variables.
         # Keep upstream's lazy Min/Max classes when rebuilding their subtrees.
         if isinstance(expr, (sympy.Min, sympy.Max)):
-            return expr.replace(
+            return _replace_each_subtree_once(
+                expr,
                 lambda e: isinstance(e, (sympy.Min, sympy.Max, sympy.Piecewise)),
                 cls._truncate_floats_min,
             )
