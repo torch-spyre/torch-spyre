@@ -31,7 +31,11 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     RelayoutCharge,
 )
-from torch_spyre._inductor.scratchpad.sog.cost import relayout_charge, spyre_v1_cost
+from torch_spyre._inductor.scratchpad.sog.cost import (
+    bundle_cost_terms,
+    relayout_charge,
+    spyre_v1_cost,
+)
 from torch_spyre._inductor.scratchpad.sog.cost_inputs import (
     CostInputs,
     extract_menu_op_features,
@@ -129,6 +133,21 @@ def test_the_cost_is_the_bundle_terms_plus_one_charge_per_copy(monkeypatch):
         copy.sym_is_lx,
         p.sym_division,
     }
+
+
+def test_the_bundle_terms_are_built_once_per_inputs(monkeypatch):
+    p, c, _ = _buffers_and_copy()
+    built = []
+
+    def predict_bundles(*args, **kwargs):
+        built.append(args)
+        return [(["P"], 4000 * (1 - p.sym_is_lx))]
+
+    monkeypatch.setattr(cost_model, "predict_bundles", predict_bundles)
+    inputs = _inputs([p, c])
+    spyre_v1_cost(SpyreOptimizationGraph(), inputs)
+    assert bundle_cost_terms(inputs) is bundle_cost_terms(inputs)
+    assert len(built) == 1
 
 
 def test_a_graph_without_bundles_or_copies_costs_nothing(monkeypatch):

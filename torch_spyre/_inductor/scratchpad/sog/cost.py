@@ -40,11 +40,7 @@ def bundle_cost_terms(inputs: CostInputs) -> list[tuple[list[str], sympy.Expr]]:
     membership decides input dedup, the arity derate and the underfill derate, so a
     graph that fuses into several kernels is mispriced when scored flat.
     """
-    from torch_spyre._inductor.cost_model import predict_bundles
-
-    return predict_bundles(
-        inputs.pricing_operations, inputs.op_features, params=inputs.params
-    )
+    return inputs.bundle_terms
 
 
 def relayout_charge(copy: "RelayoutCopyBuffer") -> sympy.Expr:

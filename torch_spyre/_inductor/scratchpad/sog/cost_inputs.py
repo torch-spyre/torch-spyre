@@ -22,6 +22,7 @@ is a lowering read that the builder takes over once the menus are on the graph.
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 from torch._inductor.graph import GraphLowering
@@ -110,6 +111,16 @@ class CostInputs:
             for name in feature_names
         }
         return CostInputs(buffers, pricing_operations, features, params)
+
+    @cached_property
+    def bundle_terms(self) -> list[tuple[list[str], Any]]:
+        """One price term per estimated bundle (see :func:`predict_bundles`), built
+        on first use and shared by every reader of these inputs."""
+        from torch_spyre._inductor.cost_model import predict_bundles
+
+        return predict_bundles(
+            self.pricing_operations, self.op_features, params=self.params
+        )
 
     def priced_buffers(self) -> list["LifetimeBoundBuffer"]:
         """The buffers of the priced ops, in feature order."""
