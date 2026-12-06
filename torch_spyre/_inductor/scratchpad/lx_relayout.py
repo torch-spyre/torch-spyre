@@ -941,10 +941,10 @@ def solver_relayout_edge_context(
     # (the same marker _distribute_work's division gate checks): that
     # mechanism already owns this edge's placement, so relayout must not
     # also offer a candidate for it. The fitted relayout law still prices
-    # one tile's worth; _cd_parent_relayouts (allocator.py) scales that by
-    # the parent's own loop trip count before handing a same-group candidate
-    # to the solver, so a repeated shuffle is priced at its real total cost,
-    # not once.
+    # one tile's worth; the relayout reader (sog/relayout_edges.py) scales that
+    # by how often the parent runs before handing a same-group candidate to
+    # the solver, so a repeated shuffle is priced at its real total cost, not
+    # once.
     #
     # ``program.same_iteration`` answers "do the two run in the same
     # iteration of the same loops". It is also true for an LX clone the

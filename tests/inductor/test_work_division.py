@@ -164,6 +164,8 @@ from torch_spyre._inductor.scratchpad.sog.solve_facts import (
     BufferFacts,
     DivisionMenu,
     DrainFacts,
+    RelayoutEdge,
+    RelayoutOption,
     SolveFacts,
 )
 from torch_spyre._inductor.scratchpad.utils import (
@@ -4145,10 +4147,7 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 facts,
             )
             built = allocator._build_cd_bound_buffers(
-                graph,
-                {},
-                allocator_module._DivisionMap(divisions, set()),
-                program=program,
+                graph, {}, allocator_module._DivisionMap(divisions, set())
             )
             solver = allocator._build_solver(built)
             solved = {
@@ -4632,6 +4631,7 @@ class TestCarryWriterEdges(unittest.TestCase):
             SpyreOptimizationGraph(solve=facts), indices, self.residency
         )
         self.allocator._carry_ownership = carry
+        self.facts = facts
         return carry
 
     def _divisions(self):
@@ -4695,49 +4695,44 @@ class TestCarryWriterEdges(unittest.TestCase):
                 [LifetimeBoundBuffer("storage", 2048, [0, 1])]
             )
 
-    def _relayout_sources_asked(self):
-        """The parents that the relayout enumeration hands to the edge gate
-        for a reader of the carry after the loop."""
-        reader = self._op("reader", ["storage"])
+    def _relayout_sources_offered(self):
+        """The parents that the relayout conversion offers candidates for, for a
+        reader of the carry after the loop whose edge the graph holds."""
+        self._op("reader", ["storage"])
         carry_writers = self._carry().writers
-        asked = []
-        with (
-            patch.object(self.allocator, "_decides_lx_relayouts", True),
-            allocator_module.config.patch(lx_solver_relayout=True, ktir_emitter=False),
-            patch.object(
-                allocator_module,
-                "solver_relayout_edge_context",
-                lambda graph, producer, *args, **kwargs: asked.append(
-                    producer.get_name()
-                ),
-            ),
-        ):
-            relayouts = self.allocator._cd_parent_relayouts(
-                self.graph,
-                reader,
-                [CoreDivision()],
-                ["storage"],
-                {"storage": [CoreDivision()]},
-                {op.get_name(): op for op in self.graph.operations},
-                {},
-                self.residency,
-                carry_writers=carry_writers,
-                pair_costs={},
-                view_groups={},
-                program=LoopProgram(self.graph),
-            )
-        self.assertEqual(relayouts, {})
+        core = sympy.Symbol("core_id")
+        views = [
+            PerCoreView(((1, 4),), ((1, sympy.Mod(core + slot, 4)),), 4)
+            for slot in (0, 1)
+        ]
+        self.facts.relayouts = {
+            "reader": {
+                "storage": RelayoutEdge(
+                    (RelayoutOption(0, 0, views[0], views[1], 1.0, 16, 16),), False
+                )
+            }
+        }
+        self.allocator._optimization_graph = SpyreOptimizationGraph(solve=self.facts)
+        relayouts = self.allocator._cd_parent_relayouts(
+            "reader",
+            [CoreDivision()],
+            ["storage"],
+            {"storage": [0], "reader": [0]},
+            self.residency,
+            carry_writers=carry_writers,
+            view_groups={},
+        )
         self.assertIsNone(self.residency["storage"])
-        return asked
+        return list(relayouts)
 
     def test_a_carry_that_only_its_loop_writes_is_a_relayout_source(self):
-        self.assertEqual(self._relayout_sources_asked(), ["storage"])
+        self.assertEqual(self._relayout_sources_offered(), ["storage"])
 
     def test_a_carry_written_after_its_loop_is_no_relayout_source(self):
         """One copy serves every reader of its view, so a reader after the
         copy-back could get the values from before it."""
         self._copy_back("copy_back")
-        self.assertEqual(self._relayout_sources_asked(), [])
+        self.assertEqual(self._relayout_sources_offered(), [])
         self.assertEqual(
             self.allocator._carry_ownership.writers, {"storage": ["copy_back"]}
         )

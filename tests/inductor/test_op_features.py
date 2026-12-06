@@ -79,9 +79,12 @@ class CandidateDivisionTest(TestCase):
             self.assertEqual(_work_slices(op, division), expected)
 
     def test_symbolic_and_concrete_prices_receive_the_whole_legal_menu(self):
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.cost_model import CostParams
         from torch_spyre._inductor.scratchpad.sog.cost_inputs import (
             extract_menu_op_features,
+        )
+        from torch_spyre._inductor.scratchpad.sog.relayout_edges import (
+            relayout_consumer_costs,
         )
 
         m, n, k, split = sympy.symbols("m n k split", integer=True, positive=True)
@@ -99,7 +102,7 @@ class CandidateDivisionTest(TestCase):
             patch("torch_spyre._inductor.cost_features.extract_op_features") as extract,
             patch("torch_spyre._inductor.cost_model.predict_ops", return_value=1.0),
             patch(
-                "torch_spyre._inductor.scratchpad.allocator.op_read_writes",
+                "torch_spyre._inductor.scratchpad.sog.relayout_edges.op_read_writes",
                 return_value=SimpleNamespace(reads=[SimpleNamespace(name="weight")]),
             ),
             # The fake op has no read/writes to classify its split axes from;
@@ -120,11 +123,12 @@ class CandidateDivisionTest(TestCase):
 
             # Shortlisting prices only candidate 0, but applicability must still
             # see candidate 1. Otherwise symbolic and concrete prices disagree.
-            CoOptimizingAllocator._relayout_consumer_costs(
+            relayout_consumer_costs(
                 op,
                 divisions,
                 "weight",
                 [SimpleNamespace(consumer_division=0)],
+                CostParams(),
                 program=program,
             )
             extract.assert_called_once()

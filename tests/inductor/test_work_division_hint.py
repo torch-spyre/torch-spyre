@@ -982,7 +982,7 @@ def test_joint_allocation_does_not_consume_fixed_plan_handoff():
             graph, program=program, lx_relayout_plans=[_relayout_plan()]
         )
     collect.assert_not_called()
-    build.assert_called_once_with(graph, {}, division_map, program=program)
+    build.assert_called_once_with(graph, {}, division_map)
 
 
 @pytest.mark.parametrize(

@@ -20,8 +20,15 @@ import sys
 import pytest
 import sympy
 
+from torch_spyre._inductor import config
 from torch_spyre._inductor.core_mapping import PerCoreView
+from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
+from torch_spyre._inductor.scratchpad.plan_solver import (
+    CoreDivision,
+    CoreDivisionBuffer,
+)
+from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
 from torch_spyre._inductor.scratchpad.sog.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.scratchpad.sog.division_inputs import menu_indices
 from torch_spyre._inductor.scratchpad.sog.solve_facts import (
@@ -33,6 +40,8 @@ from torch_spyre._inductor.scratchpad.sog.solve_facts import (
     DivisionOption,
     DivisionPairs,
     DrainFacts,
+    RelayoutEdge,
+    RelayoutOption,
     SolveFacts,
 )
 from torch_spyre._inductor.scratchpad.sog.nodes import OpaqueNode
@@ -45,6 +54,7 @@ from torch_spyre._inductor.scratchpad.sog.solver_inputs import (
     input_clone_divisions,
     producer_division_pairs,
     op_buffer_names,
+    relayout_edge_over_kept_divisions,
     placement_buffers,
     residency_by_buffer,
     uses_by_name,
@@ -446,3 +456,221 @@ def test_an_input_clone_has_one_division_per_slicing_its_consumers_read_it_by():
 def test_an_input_nothing_can_clone_has_no_divisions():
     graph = graph_with_pairs(DivisionPairs(), first=1)
     assert input_clone_divisions(graph, "inp", menu_indices(graph)) == ([], {})
+
+
+def core_view(slot: int, owners: int = 4) -> PerCoreView:
+    """``owners`` ways of device dim 1, rotated by ``slot``: distinct slots are
+    distinct partitions, equal slots one partition."""
+    core = sympy.Symbol("core_id")
+    return PerCoreView(((1, owners),), ((1, sympy.Mod(core + slot, owners)),), 4)
+
+
+def relayout_option(i: int, j: int, slot: int, cost: float = 1.0) -> RelayoutOption:
+    return RelayoutOption(i, j, core_view(0), core_view(slot), cost, 16, 16)
+
+
+def graph_with_relayouts(
+    relayouts: dict[str, dict[str, RelayoutEdge]], **menus: int
+) -> SpyreOptimizationGraph:
+    graph = graph_with_pairs(DivisionPairs(), **menus)
+    assert graph.solve is not None
+    graph.solve.relayouts = relayouts
+    return graph
+
+
+def test_a_pinned_menu_entry_renumbers_the_relayout_options_and_their_prices():
+    # ``p`` lists its pin last (index 2), ``c`` offers three entries.
+    edge = RelayoutEdge(
+        (
+            relayout_option(0, 1, 1),
+            relayout_option(1, 2, 2),
+            relayout_option(2, 0, 3),
+            relayout_option(2, 2, 3),
+        ),
+        parent_coarse_tiled=True,
+        consumer_costs={0: 10.0, 1: 11.0, 2: 12.0},
+    )
+    graph = graph_with_relayouts({"c": {"p": edge}}, p=3, c=3)
+    kept = relayout_edge_over_kept_divisions(
+        graph, "c", "p", {"p": [0, 1], "c": [1, 2]}
+    )
+    assert kept is not None
+    assert [(o.source_division, o.consumer_division) for o in kept.options] == [
+        (0, 0),
+        (1, 1),
+    ]
+    assert kept.consumer_costs == {0: 11.0, 1: 12.0}
+    assert kept.parent_coarse_tiled
+    # Taking the pin leaves the options of the pin alone, in their order.
+    kept = relayout_edge_over_kept_divisions(
+        graph, "c", "p", {"p": [2], "c": [0, 1, 2]}
+    )
+    assert kept is not None
+    assert [(o.source_division, o.consumer_division) for o in kept.options] == [
+        (0, 0),
+        (0, 2),
+    ]
+    # A consumer pinned to an entry none of the options reach has nothing left.
+    assert (
+        relayout_edge_over_kept_divisions(graph, "c", "p", {"p": [0, 1], "c": [0]})
+        is None
+    )
+    assert relayout_edge_over_kept_divisions(graph, "c", "other", {}) is None
+
+
+def relayout_allocator(graph: SpyreOptimizationGraph) -> CoOptimizingAllocator:
+    allocator = CoOptimizingAllocator(OrToolsFamily, size=1 << 20)
+    allocator._optimization_graph = graph
+    return allocator
+
+
+def test_group_ids_are_interned_per_parent_across_consumers_in_first_seen_order():
+    # Slots 1 and 5 spell one partition over four owners.
+    graph = graph_with_relayouts(
+        {
+            "c1": {
+                "p": RelayoutEdge(
+                    (
+                        relayout_option(0, 0, 2),
+                        relayout_option(0, 1, 1),
+                        relayout_option(1, 1, 5),
+                    ),
+                    False,
+                )
+            },
+            "c2": {
+                "p": RelayoutEdge(
+                    (relayout_option(0, 0, 1), relayout_option(0, 1, 3)), False
+                )
+            },
+        },
+        p=2,
+        c1=2,
+        c2=2,
+    )
+    indices = {name: [0, 1] for name in ("p", "c1", "c2")}
+    allocator = relayout_allocator(graph)
+    view_groups: dict[str, dict[object, int]] = {}
+    with config.patch(lx_solver_relayout_groups_per_edge=0):
+        divisions = [CoreDivision(), CoreDivision()]
+        first, second = (
+            allocator._cd_parent_relayouts(
+                name,
+                divisions,
+                ["p"],
+                indices,
+                {"p": None},
+                carry_writers={},
+                view_groups=view_groups,
+            )
+            for name in ("c1", "c2")
+        )
+    assert [(c.source_division, c.consumer_division, c.group) for c in first["p"]] == [
+        (0, 0, 0),
+        (0, 1, 1),
+        (1, 1, 1),
+    ]
+    assert [(c.source_division, c.consumer_division, c.group) for c in second["p"]] == [
+        (0, 0, 1),
+        (0, 1, 2),
+    ]
+
+
+def test_a_barred_or_carry_written_parent_is_offered_no_relayout():
+    edge = RelayoutEdge((relayout_option(0, 0, 1),), False)
+    graph = graph_with_relayouts(
+        {"c": {"a": edge, "b": edge, "d": edge}}, a=1, b=1, c=1, d=1
+    )
+    indices = {name: [0] for name in "abcd"}
+    allocator = relayout_allocator(graph)
+    offered = allocator._cd_parent_relayouts(
+        "c",
+        [CoreDivision()],
+        ["a", "b", "d", "missing"],
+        indices,
+        {"a": None, "b": "no room", "d": None},
+        carry_writers={"d": ["copy_back"]},
+        view_groups={},
+    )
+    assert list(offered) == ["a"]
+
+
+def test_the_shortlist_keeps_the_cheapest_group_by_the_renumbered_consumer_price():
+    # Two groups; the cap keeps one. Raw copy costs favour group 0, the consumer
+    # prices (keyed by the full menu, renumbered with it) favour group 1.
+    edge = RelayoutEdge(
+        (relayout_option(0, 1, 1, 100.0), relayout_option(0, 2, 2, 200.0)),
+        False,
+        consumer_costs={1: 9000.0, 2: 10.0},
+    )
+    graph = graph_with_relayouts({"c": {"p": edge}}, p=1, c=3)
+    allocator = relayout_allocator(graph)
+    with config.patch(lx_solver_relayout_groups_per_edge=1):
+        kept = allocator._cd_parent_relayouts(
+            "c",
+            [CoreDivision()] * 2,
+            ["p"],
+            {"p": [0], "c": [1, 2]},
+            {"p": None},
+            carry_writers={},
+            view_groups={},
+        )
+    assert [(c.consumer_division, c.group) for c in kept["p"]] == [(1, 1)]
+
+
+def test_the_copies_follow_the_groups_and_skip_one_past_the_capacity():
+    graph = graph_with_relayouts(
+        {
+            "c1": {
+                "p": RelayoutEdge(
+                    (relayout_option(0, 0, 2), relayout_option(0, 0, 1)), False
+                )
+            },
+            "c2": {"p": RelayoutEdge((relayout_option(0, 0, 1),), False)},
+        },
+        p=1,
+        c1=1,
+        c2=1,
+    )
+    indices = {name: [0] for name in ("p", "c1", "c2")}
+    allocator = relayout_allocator(graph)
+    view_groups: dict[str, dict[object, int]] = {}
+    with config.patch(lx_solver_relayout_groups_per_edge=0):
+        by_consumer = {
+            name: allocator._cd_parent_relayouts(
+                name,
+                [CoreDivision()],
+                ["p"],
+                indices,
+                {"p": None},
+                carry_writers={},
+                view_groups=view_groups,
+            )
+            for name in ("c1", "c2")
+        }
+    producer = CoreDivisionBuffer(
+        "p", 64, [0, 3], core_divisions=[CoreDivision(splits={sympy.Symbol("x"): 4})]
+    )
+    consumers = [
+        CoreDivisionBuffer(
+            name,
+            64,
+            [tick, tick + 1],
+            core_divisions=[CoreDivision()],
+            parents=["p"],
+            cd_parent_relayouts=by_consumer[name],
+        )
+        for name, tick in (("c1", 1), ("c2", 2))
+    ]
+    copies = CoOptimizingAllocator._relayout_copy_buffers([producer, *consumers])
+    assert [(copy.relayout_parent, copy.group) for copy in copies] == [
+        ("p", 0),
+        ("p", 1),
+    ]
+    assert [c.consumer for c in copies[1].candidates] == ["c1", "c2"]
+    assert [c.consumer for c in copies[0].candidates] == ["c1"]
+    # Every destination spans 16 bytes per core: a budget below that drops them all.
+    assert (
+        CoOptimizingAllocator._relayout_copy_buffers([producer, *consumers], capacity=8)
+        == []
+    )

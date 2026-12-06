@@ -29,16 +29,28 @@ from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.scratchpad.sog.tiling import TileSpec
 
 if TYPE_CHECKING:
+    from torch_spyre._inductor.cost_model import CostParams
     from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
+
+
+@dataclass(frozen=True)
+class RelayoutPricing:
+    """What the solve's relayout candidates are priced and bounded by: the per-core
+    LX capacity a destination must fit and the cost model's parameters."""
+
+    capacity_bytes: int
+    cost_params: CostParams
 
 
 @dataclass(frozen=True)
 class SolveReadOptions:
     """What the allocator knows before the read: the relayout plans it collected,
-    and whether its solve decides relayouts itself."""
+    whether its solve decides relayouts itself, and how it prices them (``None``
+    where it reads no relayout candidates)."""
 
     lx_relayout_plans: Sequence[LXRelayoutPlan] = ()
     decides_lx_relayouts: bool = False
+    relayout_pricing: RelayoutPricing | None = None
 
 
 @dataclass(eq=False, kw_only=True)
@@ -138,19 +150,50 @@ class DivisionPairs:
     clone_reads: dict[str, tuple[CloneConsumerRead, ...]] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class RelayoutOption:
+    """One priced way for a producer to stay LX-resident for a consumer: the
+    producer division ``source_division`` shuffled into the view the consumer's
+    ``consumer_division`` reads, over the two ops' full menus. ``cost_ns`` is the
+    pair cost times the producer's loop trips; the footprints are per-core spans."""
+
+    source_division: int
+    consumer_division: int
+    source_view: PerCoreView
+    destination_view: PerCoreView
+    cost_ns: float
+    source_footprint_bytes: int
+    destination_footprint_bytes: int
+
+
+@dataclass(frozen=True)
+class RelayoutEdge:
+    """The relayout options of one (consumer, producer) edge, in the order the solve
+    enumerates them. ``parent_coarse_tiled`` is whether the producer sits in a coarse
+    tiling loop. ``consumer_costs`` prices each consumer division the options use with
+    the producer in LX, kept only where the edge has more destination views than the
+    shortlist holds, and ``None`` where that price is unavailable."""
+
+    options: tuple[RelayoutOption, ...]
+    parent_coarse_tiled: bool
+    consumer_costs: dict[int, float] | None = None
+
+
 @dataclass(eq=False)
 class SolveFacts:
     """Every buffer's facts, the ops in program order and then the graph inputs,
     with the graph's output names and its operation count.
 
-    ``drains`` is keyed by carry storage; ``pairs`` is filled once the graph holds the
-    division menus."""
+    ``drains`` is keyed by carry storage; ``pairs`` and ``relayouts`` are filled once the
+    graph holds the division menus. ``relayouts`` is keyed by consumer, then by the
+    producer it reads, in program order."""
 
     buffers: dict[str, BufferFacts] = field(default_factory=dict)
     output_names: frozenset[str] = frozenset()
     operation_count: int = 0
     drains: dict[str, DrainFacts] = field(default_factory=dict)
     pairs: DivisionPairs = field(default_factory=DivisionPairs)
+    relayouts: dict[str, dict[str, RelayoutEdge]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

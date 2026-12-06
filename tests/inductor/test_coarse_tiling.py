@@ -8428,7 +8428,6 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         divisions = {op.name: [CoreDivision(splits={})] for op in ops}
         with (
             patch.object(utils_module, "op_read_writes", side_effect=read_writes),
-            patch.object(allocator_module, "op_read_writes", side_effect=read_writes),
             patch.object(
                 allocator_module, "clone_at_graph_boundaries", return_value=False
             ),
@@ -8458,10 +8457,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             in_place = in_place_candidates(allocator._optimization_graph)
             self.assertEqual(in_place["reader"], ["carry"])
             built = allocator._build_cd_bound_buffers(
-                graph,
-                in_place,
-                allocator_module._DivisionMap(divisions, set()),
-                program=LoopProgram(graph.operations, input_names=()),
+                graph, in_place, allocator_module._DivisionMap(divisions, set())
             )
 
         # Before the fix this raises: carry.end_time=4 != reader.start_time+1=3.
@@ -8897,7 +8893,6 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         import dataclasses
 
         from torch_spyre._inductor.loop_node import LoopNode
-        from torch_spyre._inductor.loop_queries import LoopProgram
 
         from torch._inductor.ir import ComputedBuffer
 

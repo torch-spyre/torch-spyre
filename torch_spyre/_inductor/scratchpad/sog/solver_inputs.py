@@ -16,7 +16,7 @@
 
 from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from torch_spyre._inductor.constants import SPYRE_LX_ALLOCATION_GRANULARITY_BYTES
 from torch_spyre._inductor.logging_utils import get_inductor_logger
@@ -26,7 +26,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     LifetimeBoundBuffer,
 )
 from torch_spyre._inductor.scratchpad.sog.graph import SpyreOptimizationGraph
-from torch_spyre._inductor.scratchpad.sog.solve_facts import SolveFacts
+from torch_spyre._inductor.scratchpad.sog.solve_facts import RelayoutEdge, SolveFacts
 from torch_spyre._inductor.scratchpad.utils import round_up_to_alignment
 
 logger = get_inductor_logger("scratchpad.solver_inputs")
@@ -286,6 +286,46 @@ def producer_division_pairs(
         for parent in parent_names
         if parent in table and residency_by_buf.get(parent, "not in graph") is None
     }
+
+
+def relayout_edge_over_kept_divisions(
+    graph: SpyreOptimizationGraph,
+    consumer: str,
+    parent: str,
+    indices: Mapping[str, Sequence[int]],
+) -> RelayoutEdge | None:
+    """The relayout options of ``consumer``'s read of ``parent``, kept where both
+    divisions are among the ones the solve chooses from and renumbered to their
+    positions there; ``None`` where none is left."""
+    edge = solve_facts(graph).relayouts.get(consumer, {}).get(parent)
+    if edge is None:
+        return None
+    parent_positions = {entry: at for at, entry in enumerate(indices[parent])}
+    consumer_positions = {entry: at for at, entry in enumerate(indices[consumer])}
+    options = tuple(
+        replace(
+            option,
+            source_division=parent_positions[option.source_division],
+            consumer_division=consumer_positions[option.consumer_division],
+        )
+        for option in edge.options
+        if option.source_division in parent_positions
+        and option.consumer_division in consumer_positions
+    )
+    if not options:
+        return None
+    costs = edge.consumer_costs
+    return replace(
+        edge,
+        options=options,
+        consumer_costs=None
+        if costs is None
+        else {
+            consumer_positions[entry]: cost
+            for entry, cost in costs.items()
+            if entry in consumer_positions
+        },
+    )
 
 
 @dataclass
