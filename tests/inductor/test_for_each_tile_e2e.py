@@ -2887,10 +2887,6 @@ class TestForEachTileCallerOwnedOutputE2E(_DynamoResetTestCase):
         self.assertEqual(counters["stats"]["unique_graphs"], 1)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestForEachTileZeroTilesE2E(_DynamoResetTestCase):
     """A walk of zero tiles on the card: no loop runs, so the carry is init exactly.
 
@@ -2912,8 +2908,14 @@ class TestForEachTileZeroTilesE2E(_DynamoResetTestCase):
 
         init = torch.full((1, 64), 100.0, dtype=torch.float16)
         x = torch.ones(0, 64, dtype=torch.float16).to(DEVICE_NAME)
-        got = torch.compile(fn, dynamic=False, fullgraph=True)(x, init.to(DEVICE_NAME))
+        init_dev = init.to(DEVICE_NAME)
+        got = torch.compile(fn, dynamic=False, fullgraph=True)(x, init_dev)
         torch.testing.assert_close(got.cpu(), init, atol=0, rtol=0)
+        self.assertNotEqual(
+            got.untyped_storage().data_ptr(),
+            init_dev.untyped_storage().data_ptr(),
+            "the compiled carry aliases init",
+        )
 
     def test_empty_gather_index_returns_init(self):
         def fn(pool, idx, init):
@@ -2932,3 +2934,7 @@ class TestForEachTileZeroTilesE2E(_DynamoResetTestCase):
         compiled = torch.compile(fn, dynamic=False, fullgraph=True)
         got = compiled(pool, idx, init.to(DEVICE_NAME))
         torch.testing.assert_close(got.cpu(), init, atol=0, rtol=0)
+
+
+if __name__ == "__main__":
+    unittest.main()
