@@ -1705,13 +1705,43 @@ def test_expanded_host_source_scatters_exactly(dim):
 
 @requires_emulation
 def test_transposed_host_source_scatters_exactly():
-    """A transposed (non-dense, overlapping-free) H2D source copies exactly."""
+    """A transposed H2D source copies exactly through its DCI.
+
+    A transpose is permuted-contiguous — non-overlapping and dense — so
+    copy_sharded does NOT materialize it (the materialization branch is
+    for layouts the DCI cannot carry, like the expanded source above);
+    the per-shard slices keep their strides and the conversion honors
+    them. This pins that DCI-carried path.
+    """
     n = num_shards()
     base = _exact_source((64 * n, 4), torch.float16)
     src = base.t()
     assert not src.is_contiguous()
 
     x = _sharded(torch.zeros(4, 64 * n, dtype=torch.float16), 1, n)
+    x.copy_(src)
+
+    assert torch.equal(src.to("spyre").cpu(), src)
+    assert torch.equal(x.cpu(), src)
+
+
+@requires_emulation
+def test_gapped_host_source_scatters_exactly():
+    """A gapped (non-dense) H2D source is materialized before the scatter.
+
+    Unlike a transpose, a strided slice like base[::2] is non-overlapping
+    but not dense, so copy_sharded materializes it once up front (the
+    same branch the expanded source takes) instead of handing the gapped
+    strides to the DMA.
+    """
+    n = num_shards()
+    base = _exact_source((8 * n, 64), torch.float16)
+    src = base[::2]
+    # Non-overlapping (no stride is 0) but not dense: element 1 of the
+    # source is element 2 of the storage.
+    assert 0 not in src.stride() and not src.is_contiguous()
+
+    x = _sharded(torch.zeros(4 * n, 64, dtype=torch.float16), 0, n)
     x.copy_(src)
 
     assert torch.equal(src.to("spyre").cpu(), src)
