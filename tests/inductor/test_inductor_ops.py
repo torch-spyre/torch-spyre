@@ -2571,6 +2571,11 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     32,
                     1,
                 ),
+                "2d_k32_dim1_bf16": (
+                    unique_randn_along_dim((128, 64), dim=1, dtype=torch.bfloat16),
+                    32,
+                    1,
+                ),
                 "2d_k8_dim0_fp32": (
                     unique_randn_along_dim((128, 64), dim=0, dtype=torch.float32),
                     8,
@@ -3000,6 +3005,12 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     0,
                     False,
                 ),
+                # bf16
+                "bf16_peeling_n192_dim0": (
+                    _sort_ties((192, 32), 11, torch.bfloat16),
+                    0,
+                    False,
+                ),
                 # n=129 peels as 128 + 1. The last chunk reaches the real -inf and
                 # re-takes an element already taken, so the index is duplicated.
                 "2d_dim0_n129_peeled_neginf_desc_fp32": (
@@ -3025,6 +3036,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "2d_dim0_n1024_fp16": _TOPK_INDEX_D2H_REASON,
                 "2d_ties_dim1_desc_fp16": _TOPK_INDEX_D2H_REASON,
                 "2d_ties_last_dim_w60_fp16": _TOPK_INDEX_D2H_REASON,
+                "bf16_peeling_n192_dim0": _TOPK_INDEX_D2H_REASON,
                 "2d_ties_peeling_n165_dim0_desc_fp16": _TOPK_INDEX_D2H_REASON,
                 "2d_ties_unsplittable_n127_last_dim_fp16": _TOPK_INDEX_D2H_REASON,
                 "unsplittable_with_inf_dim0_fp16": _TOPK_INDEX_D2H_REASON,

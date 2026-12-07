@@ -1882,6 +1882,9 @@ def spyre_topk(
     mask value to finfo.min is not a clean fix: it aliases genuine finfo.min
     values (on fp16 a whole device-rounding band), and bf16 -inf already
     saturates to -2**32 on the device.
+
+    Padded input is currently limited to 8192 to avoid long compile times (#6261)
+    This is an arbitrary value: larger sizes work but take substantial time.
     """
     if not largest:
         raise Unsupported("topk with largest=False")
@@ -1943,6 +1946,14 @@ def spyre_topk(
         raise Unsupported(
             f"topk along a {name} dim of size {n + pad}: the indices are held in {name}, "
             f"which is exact only up to {max_dim}; use a float32 input"
+        )
+
+    # Padded input is currently limited to 8192 to avoid long compile times (#6261)
+    # This is an arbitrary value: larger sizes work but take substantial time.
+    if n + pad > 8192:
+        raise Unsupported(
+            f"topk along a  dim of size {n + pad}: Padded input is limited to 8192 "
+            f"currently due to long compile times from peeling (#6261)"
         )
 
     # Peel in chunks of at most TOPK_MAX_K elements. After each chunk its

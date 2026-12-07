@@ -1206,7 +1206,10 @@ def _default_pointwise_layout(
     # A pointwise op keeps each element where it was, so its output holds the
     # input's staggered arrangement even when the access is not an identity (e.g.
     # a narrow). Left STANDARD, insert_ea_shuffle sees nothing to reorder and a
-    # consumer mixes this staggered data with operands it has restored.
+    # consumer mixes this staggered data with operands it has restored. Note that
+    # readback is still wrong for a narrow of the stick dim at an offset that
+    # isn't pair-aligned, or for an access whose output stick dim differs from
+    # the input's (#5556)
     if stl.element_arrangement in STAGGERED_EAS and same_device_size(
         in_dtype_for_layout, out_dtype_for_layout
     ):
