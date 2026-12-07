@@ -40,10 +40,12 @@ if str(TESTS) not in sys.path:
     sys.path.insert(0, str(TESTS))
 
 from models import runner  # noqa: E402
+from models.model_cases_loader import case_key  # noqa: E402
 from oot_framework.oot_test_config_models import (  # noqa: E402
     InputArgTensor,
     InputsEdits,
     InputTensorSpec,
+    tensor_spec_of,
 )
 
 DEVICE = torch.device("meta")
@@ -266,3 +268,83 @@ def test_v2_positional_spec_carries_device_options():
     )
     assert edits.args[0].tensor.device_options is None
     assert edits.args[1].tensor.device_options == "indirect_access"
+
+
+# ---- the transfer sees each tensor's own spec, and dedupe keeps variants ----
+
+
+def test_v2_tensor_list_entries_resolve_to_their_spec():
+    """A tensor_list entry's spec is a bare InputTensorSpec; the transfer must
+    still find its device_options, as it does for a wrapped positional arg."""
+    edits = InputsEdits(
+        args=[
+            {"tensor": _entry(device_options="dim_order_swapped")},
+            {"tensor_list": [_entry(), _entry(device_options="indirect_access")]},
+            {"value": 1},
+        ]
+    )
+    positional, tensor_list, value = edits.args
+    assert tensor_spec_of(positional).device_options == "dim_order_swapped"
+    entries = [tensor_spec_of(t) for t in tensor_list.tensor_list]
+    assert [e.device_options for e in entries] == [None, "indirect_access"]
+    assert tensor_spec_of(tensor_list) is None  # the list itself is not a tensor
+    assert tensor_spec_of(value) is None
+    assert tensor_spec_of(None) is None
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        pytest.param(lambda e: {"tensor": e}, id="tensor"),
+        pytest.param(lambda e: {"tensor_list": [e]}, id="tensor_list"),
+    ],
+)
+def test_v1_dedupe_keeps_cases_that_differ_in_device_options(wrap):
+    def case(option):
+        return _v1_case(positional=[wrap(_entry(device_options=option))])
+
+    plain, swapped = case(None), case("dim_order_swapped")
+    assert case_key(plain, {}) != case_key(swapped, {})
+    assert case_key(swapped, {}) == case_key(case("dim_order_swapped"), {})
+
+
+# ---- device_options needs a contiguous tensor --------------------------------
+
+
+def _strided(stride, storage_offset=0, shape=(50, 128)):
+    entry = _entry(shape, device_options="dim_order_swapped")
+    entry["stride"] = stride
+    entry["storage_offset"] = storage_offset
+    return entry
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param(_strided([1, 50]), id="transposed-stride"),
+        pytest.param(_strided([256, 1]), id="padded-row-stride"),
+        pytest.param(_strided([128, 1], storage_offset=64), id="storage-offset"),
+    ],
+)
+def test_device_options_rejects_a_layout_the_upload_would_drop(entry):
+    """The DMA helpers upload a contiguous copy, so a strided entry would run
+    strided on CPU and contiguous on the device."""
+    with pytest.raises(ValueError, match="uploads a contiguous tensor"):
+        runner.input_device_options(_v1_case(positional=[{"tensor": entry}]))
+    with pytest.raises(ValidationError, match="uploads a contiguous tensor"):
+        InputTensorSpec(**entry)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param(_strided([128, 1]), id="contiguous"),
+        pytest.param({**_strided([128, 1]), "stride": None}, id="no-stride"),
+        # A size-1 dim is never stepped over, so its stride does not matter.
+        pytest.param(_strided([7, 1], shape=(1, 128)), id="size-1-dim"),
+    ],
+)
+def test_device_options_accepts_contiguous_layouts(entry):
+    case = _v1_case(positional=[{"tensor": entry}])
+    assert runner.input_device_options(case)[0] == ["dim_order_swapped"]
+    assert InputTensorSpec(**entry).device_options == "dim_order_swapped"
