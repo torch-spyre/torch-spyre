@@ -739,9 +739,9 @@ class _SympyExprToCpSat(Printer):
     def _print_gated_product(self, ints, name):
         """A product with boolean factors as the product of the others, gated
         by each boolean: a variable equal to it while the booleans hold and 0
-        otherwise, two linear constraints enforced on the literal (as in
-        ``_print_EdgeRelayoutCharge``), instead of a ``multiplication_equality``
-        the solver can only propagate through bounds."""
+        otherwise, two linear constraints enforced on the literal, instead of
+        a ``multiplication_equality`` the solver can only propagate through
+        bounds."""
         gates = [arg for arg in ints if arg.is_boolean]
         rest = [arg for arg in ints if not arg.is_boolean]
         if not rest:
@@ -802,11 +802,16 @@ class _SympyExprToCpSat(Printer):
 
     def _print_EdgeRelayoutCharge(self, expr):
         """``EdgeRelayoutCharge(is_relayout, division_src, division_dst, n_dst,
-        price_0, ...)`` (a read edge's relayout price) -> one ``element`` lookup
-        of the flattened pair index ``division_src * n_dst + division_dst`` into
-        the price table, charged while the edge's literal holds and 0 otherwise.
-        An edge the solve did not model (no literal bound to ``is_relayout``, or
-        an end with no division variable) can never relayout and prices 0."""
+        price_0, ...)`` (a read edge's relayout price) -> a charge variable
+        bounded below by the price of each priced pair (the flattened index
+        ``division_src * n_dst + division_dst``) while the edge's literal and
+        both ends' ``division_is`` literals hold. The objective minimizes the
+        charge, so it equals the chosen pair's price while the edge fires and 0
+        otherwise; this holds only because the charge enters the objective as a
+        positive term. A dense ``element`` over the padded table would make
+        presolve expand one indicator per entry. An edge the solve did not model
+        (no literal bound to ``is_relayout``, or an end with no division
+        variable) can never relayout and prices 0."""
         is_relayout, division_src, division_dst, n_dst, *prices = expr.args
         table = [int(p) for p in prices]
         n = int(n_dst)
@@ -838,17 +843,29 @@ class _SympyExprToCpSat(Printer):
             return 0
         name = f"{is_relayout.name}_{self._count}"
         self._count += 1
-        index = self._model.new_int_var(0, rows * n - 1, f"relayout_pair_{name}")
-        self._model.add(
-            index
-            == (src.division if src is not None else i) * n
-            + (dst.division if dst is not None else j)
-        )
-        price = self._model.new_int_var(0, top, f"relayout_price_{name}")
-        self._model.add_element(index, table, price)
+
+        def is_division(wrapper, fixed, k):
+            # The literals saying an end chose division k: [] when it is the
+            # end's only choice, None when it can never be chosen.
+            if wrapper is None:
+                return [] if k == fixed else None
+            if len(wrapper.buffer.core_divisions) == 1:
+                return [] if k == 0 else None
+            return [wrapper.division_is(k)]
+
+        # A lower bound per priced pair instead of an element over the dense
+        # (rows x n) table: the objective minimizes the charge, so it settles at
+        # the price of the chosen pair while the edge fires, and at 0 otherwise.
+        # Valid only because the charge enters the objective as a positive term.
         charge = self._model.new_int_var(0, top, f"relayout_charge_{name}")
-        self._model.add(charge == price).only_enforce_if(lit)
-        self._model.add(charge == 0).only_enforce_if(lit.Not())
+        for flat, price in enumerate(table):
+            if price <= 0:
+                continue
+            a = is_division(src, i, flat // n)
+            b = is_division(dst, j, flat % n)
+            if a is None or b is None:
+                continue
+            self._model.add(charge >= price).only_enforce_if([lit, *a, *b])
         return charge
 
     def _print_AppliedUndef(self, expr):
