@@ -317,6 +317,8 @@ class InputTensorSpec(BaseModel):
         )
         if self.device_options == "dim_order_swapped":
             return _dma_to_spyre_dim_order_swapped(cpu_tensor, device=device)
+        if self.device_options != "indirect_access":
+            raise ValueError(f"Unknown device_options {self.device_options!r}")
         dst = _dma_to_spyre_indirect_access(cpu_tensor, device=device)
         if dst is None:
             # The loader falls back to the default layout here; a spec that
@@ -796,6 +798,19 @@ class InputArgCache(BaseModel):
     max_cache_len: Optional[int] = None
     config_path: Optional[str] = None
     config_kwargs: Dict[str, Any] = {}
+
+    @model_validator(mode="after")
+    def reject_device_options(self) -> "InputArgCache":
+        # The cache tensors are built on the device inside the Cache object,
+        # never through the per-tensor transfer, so a layout asked for here
+        # would not be tested.
+        for name, spec in (("key", self.key), ("value", self.value)):
+            if spec.device_options is not None:
+                raise ValueError(
+                    f"device_options {spec.device_options!r} on cache {name} is "
+                    f"not supported: cache tensors are not uploaded per tensor"
+                )
+        return self
 
 
 # Union type for a single element of edits.inputs.args

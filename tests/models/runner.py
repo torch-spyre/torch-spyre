@@ -259,6 +259,12 @@ def to_spyre_with_device_options(
 
     if device_options == "dim_order_swapped":
         return _dma_to_spyre_dim_order_swapped(t, device=device)
+    if device_options != "indirect_access":
+        # Callers validate with input_device_options; never guess a layout.
+        raise ValueError(
+            f"Unknown device_options {device_options!r}. "
+            f"Valid values: {list(DEVICE_OPTIONS)}"
+        )
     dst = _dma_to_spyre_indirect_access(t, device=device)
     if dst is None:
         # The loader falls back to the default layout here; a case that asks
