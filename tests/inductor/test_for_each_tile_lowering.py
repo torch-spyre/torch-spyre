@@ -56,6 +56,8 @@ from for_each_tile_fixtures import (
     PAGE_LQ,
     capture_post_grad_while_loop,
     matmul_inputs,
+    nested_forwarded_carry_fn,
+    nested_forwarded_carry_old_value_fn,
     nested_split_m_then_k_fn,
     nested_split_m_then_k_reference,
     nested_two_inner_loops_shared_init_fn,
@@ -71,8 +73,13 @@ from for_each_tile_fixtures import (
     two_loops_shared_init_fn,
 )
 from torch_spyre._inductor.loop_carries import apply_loop_carries
-from torch_spyre._inductor.loop_facts import output_advance, read_advance
+from torch_spyre._inductor.loop_facts import (
+    counted_loop_path,
+    output_advance,
+    read_advance,
+)
 from torch_spyre._inductor.loop_node import all_ops, expand
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.wsr.for_each_tile_lowering import (
     try_prove_for_each_tile,
 )
@@ -280,6 +287,107 @@ class TestDelinearizeIndex(unittest.TestCase):
             512 * d2 + d1 + 192, size=[72, 64], stride=[64, 1], offset=0
         )
         self.assertEqual(coords, [8 * d2 + 3, d1])
+
+    def test_symbol_plus_constant_within_the_same_dim_recovers_both(self):
+        """Core #6329 repro: the upper half of a tile's own
+        ``t.chunk(2, dim=-1)`` reads column ``d1 + 12800`` from the full,
+        unsliced tile -- a loop symbol AND a same-dim compile-time offset
+        together. The symbol used to claim the whole dimension on its own,
+        leaving the chunk-boundary constant with no dim left to peel into
+        and raising instead of recovering ``d1 + 12800``.
+
+        ``fold_into_any_dim=True`` matches the real call site for this
+        case (``_InlineMarkerHandler.load`` with a marker that reads its
+        upstream at its own strides, confirmed for the Granite
+        silu(gate)*up fixture this issue was filed against) -- see
+        ``test_symbol_plus_constant_without_fold_into_any_dim_raises``
+        below for what happens without it."""
+        import sympy
+
+        d0, d1 = sympy.symbols("d0 d1")
+        coords = self._delinearize(
+            25600 * d0 + d1 + 12800,
+            size=[64, 25600],
+            stride=[25600, 1],
+            offset=0,
+            fold_into_any_dim=True,
+        )
+        self.assertEqual(coords, [d0, d1 + 12800])
+
+    def test_symbol_plus_constant_without_fold_into_any_dim_raises(self):
+        """The same index as above, but for a caller that does NOT compose
+        coordinates through the marker's own strides (``fold_into_any_dim``
+        defaults to False): combining the chunk-boundary digit with ``d1``'s
+        symbol is only in-bounds once recomposed through those strides, so
+        this must refuse rather than hand back a coordinate whose range
+        nothing here can vouch for."""
+        import sympy
+
+        d0, d1 = sympy.symbols("d0 d1")
+        with self.assertRaises(AssertionError):
+            self._delinearize(
+                25600 * d0 + d1 + 12800, size=[64, 25600], stride=[25600, 1], offset=0
+            )
+
+    def test_constant_carries_from_an_inner_dim_into_an_outer_symbol_dim(self):
+        """A constant big enough to spill past the inner dim's own stride
+        lands partly on the outer dim's symbol, the same carry a dense
+        mixed-radix index already relies on (digit 2 of 37 in base 10
+        carries into digit 1): 37450 over dim1's stride-1 width (size
+        25600) leaves 1 full unit of dim0's stride 25600 behind, so dim0's
+        symbol ``d0`` picks up that extra 1 on top of itself. Needs
+        ``fold_into_any_dim=True`` for the same reason as the test above --
+        both digits land on already-symbol-matched dims."""
+        import sympy
+
+        d0, d1 = sympy.symbols("d0 d1")
+        coords = self._delinearize(
+            25600 * d0 + d1 + 37450,
+            size=[64, 25600],
+            stride=[25600, 1],
+            offset=0,
+            fold_into_any_dim=True,
+        )
+        self.assertEqual(coords, [d0 + 1, d1 + 11850])
+
+    def test_constant_spans_a_symbol_free_dim_and_a_symbol_bearing_dim(self):
+        """A 3-dim constant that decomposes across a plain symbol-free
+        middle dim (a bare digit, as before #6329) AND a symbol-bearing
+        inner dim (a digit added onto its symbol, the new #6329 path) in
+        the same index -- pinning that the two kinds of dim can both
+        appear in one decomposition, not only in isolation. The inner dim's
+        nonzero digit landing on ``d2`` needs ``fold_into_any_dim=True``;
+        the symbol-free middle dim and dim0's own zero digit need no gate."""
+        import sympy
+
+        d0, d2 = sympy.symbols("d0 d2")
+        coords = self._delinearize(
+            800 * d0 + d2 + 250,
+            size=[4, 8, 100],
+            stride=[800, 100, 1],
+            offset=0,
+            fold_into_any_dim=True,
+        )
+        self.assertEqual(coords, [d0, sympy.Integer(2), d2 + 50])
+
+    def test_symbol_plus_out_of_range_digit_still_raises(self):
+        """A symbol on the dim does not relax the digit bound check: the
+        constant's own digit (30000, independent of ``d1``'s value) still
+        has to fit the dim's size (25600) on its own, same as a
+        symbol-free dim's out-of-range digit always has. Passes
+        ``fold_into_any_dim=True`` so the bound check -- not the
+        fold_into_any_dim gate -- is what's under test."""
+        import sympy
+
+        d1 = sympy.Symbol("d1")
+        with self.assertRaises(AssertionError):
+            self._delinearize(
+                d1 + 30000,
+                size=[25600],
+                stride=[1],
+                offset=0,
+                fold_into_any_dim=True,
+            )
 
     def test_layout_without_foldable_dim_recovers_zero(self):
         """A [1, 1] tile (tile_size=1 over an [N, 1] operand) or a broadcast
@@ -734,6 +842,7 @@ class TestSpliceWhileLoop(unittest.TestCase):
         before.inputs = []
 
         while_op = mock.Mock()
+        while_op.mutation_outputs = []
         while_op.carried_inputs = []
         while_op.inputs = []
         while_op.body_subgraph.graph.graph_outputs = []
@@ -755,6 +864,40 @@ class TestSpliceWhileLoop(unittest.TestCase):
         self.assertIn(body_op_a, graph.operations)
         self.assertIn(body_op_b, graph.operations)
 
+    def test_drops_the_while_ops_mutation_outputs(self):
+        """A MutationOutput naming the removed while_op as producer is unregistered.
+
+        It declares the body's write to an additional input, e.g.
+        for_each_tile(out=...)'s destination; after the splice the body's own write
+        declares it, and a buffer whose producer is gone must not stay behind.
+        """
+        import torch_spyre._inductor.wsr.while_loop_bridge as bridge
+
+        body_op = mock.Mock(name="body_op", spec=["get_operation_name"])
+        mutation = mock.Mock(name="mutation")
+        kept = mock.Mock(name="kept")
+
+        while_op = mock.Mock()
+        while_op.mutation_outputs = [mutation]
+        while_op.carried_inputs = []
+        while_op.inputs = []
+        while_op.body_subgraph.graph.graph_outputs = []
+        while_op.body_subgraph.graph.graph_inputs = {}
+        while_op.body_subgraph.graph.operations = [body_op]
+        while_op.body_subgraph.graph.name_to_op = {}
+        while_op.body_subgraph.graph.name_to_buffer = {}
+
+        graph = mock.Mock()
+        graph.operations = [while_op]
+        graph.name_to_op = {}
+        graph.name_to_buffer = {"buf9": mutation, "buf1": kept}
+        graph.buffers = [kept, mutation]
+
+        bridge.splice_while_loop(graph, while_op, carries=[])
+
+        self.assertEqual(graph.name_to_buffer, {"buf1": kept})
+        self.assertEqual(graph.buffers, [kept])
+
     def test_splices_at_while_op_position(self):
         import torch_spyre._inductor.wsr.while_loop_bridge as bridge
 
@@ -765,6 +908,7 @@ class TestSpliceWhileLoop(unittest.TestCase):
         after.inputs = []
 
         while_op = mock.Mock()
+        while_op.mutation_outputs = []
         while_op.carried_inputs = []
         while_op.inputs = []
         while_op.body_subgraph.graph.graph_outputs = []
@@ -835,6 +979,7 @@ class TestSpliceWhileLoop(unittest.TestCase):
         producer_op.inputs = []
 
         while_op = mock.Mock()
+        while_op.mutation_outputs = []
         while_op.carried_inputs = [real_carry_init]
         while_op.inputs = [real_carry_init, real_xs_input]
         while_op.body_subgraph.graph.graph_outputs = [carry_placeholder]
@@ -1515,6 +1660,50 @@ class TestCarryRealInputOwnership(unittest.TestCase):
 
 
 class TestSpliceWhileLoops(unittest.TestCase):
+    def test_nested_reduction_result_survives_splicing_and_deadcode(self):
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import splice_while_loops
+
+        values = torch.ones(3, 4, 32, 64)
+        counts = torch.ones(3, 1, 32)
+        init = torch.zeros(32, 64)
+        graph = self._run_graph(nested_forwarded_carry_fn, (values, counts, init))
+        with V.set_graph_handler(graph):
+            splice_while_loops(graph)
+            operations = list(all_ops(graph.operations))
+            names = {op.get_name() for op in operations} | set(graph.graph_inputs)
+            self.assertTrue(set(graph.get_output_names()) <= names)
+            self.assertFalse(
+                any(getattr(op, "_nested_carry_forward", False) for op in operations),
+                "a shared-storage carry needs no outer handoff copy",
+            )
+            self.assertTrue(
+                any(
+                    getattr(op, "_loop_carry_record", None) is not None
+                    and (member := loop_member_view(op)) is not None
+                    and member.loop_group_id == (0, 1)
+                    for op in operations
+                )
+            )
+
+    def test_nested_reduction_private_copy_handoff_stays_in_outer_loop(self):
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import splice_while_loops
+
+        graph = self._run_graph(
+            nested_forwarded_carry_old_value_fn,
+            (torch.ones(3, 4, 32, 64), torch.ones(3, 1, 32), torch.zeros(32, 64)),
+        )
+        with V.set_graph_handler(graph):
+            splice_while_loops(graph)
+            copies = [
+                op
+                for op in all_ops(graph.operations)
+                if getattr(op, "_nested_carry_forward", False)
+            ]
+            self.assertEqual(len(copies), 1)
+            self.assertEqual(loop_member_view(copies[0]).loop_group_id, (0,))
+            names = {op.get_name() for op in all_ops(graph.operations)}
+            self.assertTrue(set(graph.get_output_names()) <= names)
+
     @staticmethod
     def _advances(reader, record, source_name, copy_name):
         """Per-level advance (in elements) of the consumer's read of the staged copy,
@@ -2581,7 +2770,24 @@ class TestDrainMaterialization(unittest.TestCase):
     _run_graph = TestSpliceWhileLoops._run_graph
 
     @staticmethod
-    def _validate(graph):
+    def _program(graph):
+        """The program the allocator would build for the spliced graph.
+
+        The fixture expands its LoopNodes (``expand``) for the flat-list editors
+        these tests drive, but each member keeps the nodes it sits in
+        (``_loop_chain``). The allocator sees the nodes, so the program is built
+        from the top-level entries: each member's outermost node, once.
+        """
+        entries = []
+        for op in graph.operations:
+            chain = getattr(op, "_loop_chain", ())
+            entry = chain[0] if chain else op
+            if not any(e is entry for e in entries):
+                entries.append(entry)
+        return LoopProgram(entries, input_names=graph.graph_input_names)
+
+    @classmethod
+    def _validate(cls, graph, program=None):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
 
         # The validator reads op read/writes, which need an active graph
@@ -2589,7 +2795,9 @@ class TestDrainMaterialization(unittest.TestCase):
         # production call site inside _prepare_buffers.
         with V.set_graph_handler(graph):
             return allocator_module.validated_drain_plans(
-                graph, division_is_fixed=False
+                graph,
+                division_is_fixed=False,
+                program=cls._program(graph) if program is None else program,
             )
 
     @staticmethod
@@ -2735,9 +2943,8 @@ class TestDrainMaterialization(unittest.TestCase):
         plan = plans[storage.get_name()]
         self.assertIsInstance(plan, DrainPlan)
         self.assertEqual(plan.update_name, update.get_name())
-        self.assertEqual(plan.loop_group, (0,))
         self.assertIs(plan.loop_origin, record.loop_origin)
-        # The anchor is the last operation of the loop's group subtree.
+        # The anchor is the last operation of the update's loop span.
         expected_anchor = None
         for op in graph.operations:
             loop_member = loop_member_view(op)
@@ -2745,6 +2952,54 @@ class TestDrainMaterialization(unittest.TestCase):
                 expected_anchor = op
         self.assertIsNotNone(expected_anchor)
         self.assertIs(plan.anchor_op, expected_anchor)
+
+    def test_drain_plan_anchor_is_the_last_op_of_the_update_s_loop(self):
+        from types import SimpleNamespace
+
+        from torch._inductor.dependencies import ReadWrites
+        from torch.utils._ordered_set import OrderedSet
+
+        graph = self._spliced_graph()
+        storage, update, _record = self._carry_parts(graph)
+        # In the real graph the update is the loop's last op, so a plan that
+        # anchored on the update would pass. Put an op after it, in the update's
+        # loop body and in the flat list, so the two differ.
+        node = update._loop_chain[-1]
+        self.assertIs(node.body[-1], update, "fixture: the update closes the loop")
+        trailing = SimpleNamespace(
+            name="trailing_stub",
+            get_name=lambda: "trailing_stub",
+            get_read_writes=lambda: ReadWrites(
+                OrderedSet(), OrderedSet(), OrderedSet()
+            ),
+            get_origins=lambda: OrderedSet(),
+            origins=OrderedSet(),
+            _loop_chain=update._loop_chain,
+        )
+        node.body.append(trailing)
+        graph.operations.insert(graph.operations.index(update) + 1, trailing)
+        program = self._program(graph)
+        (loop,) = program.loops_of(update)
+        self.assertIs(program.ops()[program.span(loop)[1]], trailing)
+        plan = self._validate(graph, program)[storage.get_name()]
+        self.assertIs(plan.anchor_op, trailing)
+        self.assertIsNot(plan.anchor_op, update)
+
+    def test_no_drain_plan_for_an_update_two_levels_deep(self):
+        graph = self._spliced_graph()
+        storage, update, _record = self._carry_parts(graph)
+        program = self._program(graph)
+        self.assertIn(storage.get_name(), self._validate(graph, program))
+        real_loops_of = program.loops_of
+
+        # The update's loop nested in another. (The nodes own the loop facts, so
+        # the variant is made at the program the plan asks, not on the op.)
+        def nested(op):
+            loops = real_loops_of(op)
+            return loops + loops if op is update else loops
+
+        with mock.patch.object(program, "loops_of", nested):
+            self.assertEqual(self._validate(graph, program), {})
 
     def test_plan_declines_every_unproven_variant(self):
         import dataclasses
@@ -2784,16 +3039,7 @@ class TestDrainMaterialization(unittest.TestCase):
             broken = dataclasses.replace(record, storage_name="not_the_storage")
             with mock.patch.object(storage, "_loop_carry_record", broken):
                 self.assertEqual(self._validate(graph), {})
-        with self.subTest("nested loop level"):
-            from torch_spyre._inductor.loop_facts import counted_loop_path
-
-            # The update sits two loops deep. (The nodes own the loop facts, so the
-            # variant is made at the accessor the plan asks, not on the op.)
-            def nested_path(op):
-                return (0, 0) if op is update else counted_loop_path(op)
-
-            with mock.patch.object(allocator_module, "_access_group_path", nested_path):
-                self.assertEqual(self._validate(graph), {})
+        # An update two loops deep: test_no_drain_plan_for_an_update_two_levels_deep.
         with self.subTest("storage is itself a loop member"):
             from torch_spyre._inductor.loop_node import LoopMember
 
@@ -2834,7 +3080,9 @@ class TestDrainMaterialization(unittest.TestCase):
                 self.assertEqual(self._validate(graph), {})
         with self.subTest("fixed division"):
             self.assertEqual(
-                allocator_module.validated_drain_plans(graph, division_is_fixed=True),
+                allocator_module.validated_drain_plans(
+                    graph, division_is_fixed=True, program=self._program(graph)
+                ),
                 {},
             )
         with self.subTest("extra in-loop reader of the storage"):
@@ -3462,6 +3710,7 @@ class TestPassPipelineRegistration(unittest.TestCase):
         )
         from torch_spyre._inductor.wsr.for_each_tile_lowering import (
             splice_while_loops,
+            split_multi_ops_in_while_loop_bodies,
         )
 
         pipeline = CustomPreSchedulingPasses()
@@ -3472,8 +3721,14 @@ class TestPassPipelineRegistration(unittest.TestCase):
         # trip count / max extent. Reversing the order would make
         # splice_while_loops see Dynamo's loose default range instead of the
         # declared one.
+        #
+        # split_multi_ops_in_while_loop_bodies runs between the two: it must
+        # still see each WhileLoop's own (not yet spliced) body_subgraph.graph,
+        # so it has to run before splice_while_loops flattens it away -- see
+        # that function's own docstring.
         self.assertIs(pipeline.passes[0], apply_reserved_dims_contract)
-        self.assertIs(pipeline.passes[1], splice_while_loops)
+        self.assertIs(pipeline.passes[1], split_multi_ops_in_while_loop_bodies)
+        self.assertIs(pipeline.passes[2], splice_while_loops)
 
 
 def test_tile_dim_marker_lowering_produces_distinct_operation():
@@ -5918,7 +6173,6 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
         from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
         from torch_spyre._inductor.scratchpad.utils import (
             counted_loop_entry,
-            counted_loop_group_path,
             get_buffer_users,
         )
 
@@ -5928,7 +6182,7 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
             in_loop_inputs = [
                 name
                 for name in graph.graph_input_names
-                if users.get(name) and counted_loop_group_path(users[name][0])
+                if users.get(name) and counted_loop_path(users[name][0])
             ]
             self.assertTrue(in_loop_inputs, "fixture must read an input in its loop")
             name = in_loop_inputs[0]
@@ -5938,9 +6192,9 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
             # slot in place); otherwise it returns the loop entry.  The
             # placement below is checked at the loop entry either way.
             last = users[name][-1]
-            last_outer = counted_loop_group_path(last)[:1]
+            last_outer = counted_loop_path(last)[:1]
             ends_loop = bool(last_outer) and not any(
-                counted_loop_group_path(op)[:1] == last_outer
+                counted_loop_path(op)[:1] == last_outer
                 for op in graph.operations[graph.operations.index(last) + 1 :]
             )
             self.assertIs(
@@ -5966,7 +6220,7 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
 
             # Lowered order: immediately before the loop entry, outside it.
             self.assertIs(graph.operations[graph.operations.index(entry) - 1], clone)
-            self.assertEqual(counted_loop_group_path(clone), ())
+            self.assertEqual(counted_loop_path(clone), ())
             # The clone reads only the input.
             self.assertEqual({d.name for d in op_read_writes(clone).reads}, {name})
             # Consumers read the clone with exactly the indices they used for
@@ -6003,8 +6257,8 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
                 snode.max_order = order
 
         clone_node = next(n for n in snodes if getattr(n, "node", None) is clone)
-        self.assertEqual(counted_loop_group_path(clone), ())
-        members = [n for n in snodes if counted_loop_group_path(n.node)]
+        self.assertEqual(counted_loop_path(clone), ())
+        members = [n for n in snodes if counted_loop_path(n.node)]
         self.assertTrue(members)
         # In lowered order the clone is before every loop member, so a node
         # wrapping the loop's members starts after it and leaves it outside.
@@ -6032,7 +6286,6 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
         )
         from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
         from torch_spyre._inductor.scratchpad.utils import (
-            counted_loop_group_path,
             get_buffer_users,
         )
 
@@ -6042,7 +6295,7 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
             name = next(
                 name
                 for name in graph.graph_input_names
-                if users.get(name) and counted_loop_group_path(users[name][0])
+                if users.get(name) and counted_loop_path(users[name][0])
             )
             box = self._tile_input(graph, name)
             core_id = sympy.Symbol("core_id")

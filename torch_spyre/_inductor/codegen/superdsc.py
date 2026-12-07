@@ -48,9 +48,10 @@ from torch_spyre._inductor.constants import (
     POOL_OPS,
     QUANTSCALEPERTOKENFP8_OP,
     RESTICKIFY_OP,
+    SHUFFLE_OP,
     SPYRE_INT32_OPS,
     TOPK_OPS,
-    KEEP_BY_INDEX_OP,
+    INDEX_MASKING_OPS,
 )
 from torch_spyre._inductor.core_mapping import matmul_reduction_dim
 from torch_spyre._inductor.dtype_ops import DtypeOpTable
@@ -97,6 +98,13 @@ class SDSCArgs:
     is_index_tensor: bool = False
     related_value_tensor_idx: int = -1
     device_tile_advance_expr: Expr | None = None
+    element_arrangement: ElementArrangement = dataclasses.field(
+        default_factory=lambda: ElementArrangement.STANDARD
+    )
+    # Elements in the tensor's stick dim as laid out on the device (padded to
+    # whole sticks, and to whole stick pairs for DL16_TO_FP32), summed over all
+    # cores. None when the stick dim is not part of dim_order.
+    stick_device_size: int | None = None
     # Sharded storage: each core addresses its own chunk (see sharded_hbm.py).
     non_unified_shard_bytes: int = 0
     # SDSC-dim symbol of the shard dim (already mapped to the dim label),
@@ -105,8 +113,13 @@ class SDSCArgs:
     non_unified_shard_dim: Symbol | None = None
 
     @property
+    def bundle_local(self) -> bool:
+        """Kept in the bundle's HBM pool or in LX, not a kernel argument."""
+        return "hbm_pool" in self.allocation or "lx" in self.allocation
+
+    @property
     def non_unified(self) -> bool:
-        return self.non_unified_shard_bytes > 0
+        return self.non_unified_shard_bytes > 0 and not self.bundle_local
 
     def __str__(self) -> str:
         scales = ", ".join(f"{k}={v}" for k, v in self.scales.items())
@@ -149,10 +162,6 @@ class SDSCSpec:
     constants: dict[str, Any]
     coordinate_masking: dict[Symbol, Any]
     conv_params: dict[str, Any] = dataclasses.field(default_factory=dict)
-    # maps SDSC dim name -> (pytorch_sym_name, granularity, max_val)
-    symbolic_dims: dict[str, tuple[str, int, int]] = dataclasses.field(
-        default_factory=dict
-    )
     indirect_access_indices: list[int] = dataclasses.field(default_factory=list)
     debug_handle: DebugHandle | None = None
     # Index of "samv-maskvalue" in constants_. Constant ids are assigned by
@@ -339,7 +348,6 @@ def _get_matmul_coordinate_mask(
     arg: SDSCArgs,
     dim_padding: dict,
     inputs: list[SDSCArgs],
-    symbolic_dim_names: Iterable[str],
 ) -> dict:
     """Mask the pure-padding lanes of a matmul's padded dim with 0.
 
@@ -357,14 +365,12 @@ def _get_matmul_coordinate_mask(
       which reports the padding it added.
 
     The backend masks one dim at a time, so when both qualify only N is
-    masked and K's activation padding is left as it is. A symbolic dim is never masked (the iteration space
-    holds its maximum, so a mask computed from it would not match the runtime
-    extent).
+    masked and K's activation padding is left as it is. No symbolic dim reaches
+    here: a declared size runs as an explicit loop over concrete tiles.
     """
     if len(inputs) < 2:
         return {}
     activation, kernel = inputs[0], inputs[1]
-    symbolic = set(symbolic_dim_names)
     mask = {
         dim: [[iteration_space[dim] - padding, padding]]
         for dim, padding in dim_padding.items()
@@ -376,7 +382,6 @@ def _get_matmul_coordinate_mask(
             # K: reduction dim, iterated by both inputs but not the output.
             or (activation.scales.get(dim) == 1 and dim not in arg.scales)
         )
-        and str(dim) not in symbolic
     }
     if len(mask) > 1:
         # The backend masks one dim at a time: keep N, whose padding lanes
@@ -391,13 +396,12 @@ def _get_coordinate_mask(
     dim_padding: dict,
     op: str = "",
     inputs: list[SDSCArgs] | None = None,
-    symbolic_dim_names: Iterable[str] = (),
 ) -> dict:
     # Matmul path: mask the kernel's pure-padding columns (N) with 0, see
     # _get_matmul_coordinate_mask.
     if op == BATCH_MATMUL_OP:
         return _get_matmul_coordinate_mask(
-            iteration_space, arg, dim_padding, inputs or [], symbolic_dim_names
+            iteration_space, arg, dim_padding, inputs or []
         )
     # Reduction path: mask the stick dim being reduced (scale == -2), so the
     # padding lanes take the reduction identity.
@@ -644,8 +648,9 @@ def _is_depthwise_conv(op: str) -> bool:
     return op == DEPTHWISE_CONV2D_OP
 
 
-def _is_keep_by_index(op: str) -> bool:
-    return op == KEEP_BY_INDEX_OP
+def _is_index_masking_op(op: str) -> bool:
+    """True for keepbyindex and maskbyindex."""
+    return op in INDEX_MASKING_OPS
 
 
 # Canonical avgpool iteration-space order (NHWC) -> SDSC labels.  Codegen owns
@@ -1528,8 +1533,8 @@ def _create_sdsc_tensors(
         # (innermost) tile extent this arg is written/read at per
         # iteration, and the full extent it sits within -- to compute a
         # correct base offset/backGap, since device_coordinates cannot
-        # represent "which supertile" for these ops (see
-        # coarse_tiling_loops.md's IR-rewiring appendix). The innermost
+        # represent "which supertile" for these ops (see "Invariants and
+        # failure modes" in docs/source/compiler/loop_nodes.md). The innermost
         # level that tiles a given dim owns its true per-iteration
         # tile_size; the full extent is that tile_size times every level's
         # supertile_count for that dim.
@@ -1602,7 +1607,7 @@ def _create_sdsc_tensors(
             use_op_dims
             and dim_order != dims
             and not _is_topk(op_spec.op)
-            and not _is_keep_by_index(op_spec.op)
+            and not _is_index_masking_op(op_spec.op)
         ):
             if not (has_indirect_access and i in index_tensor_indices):
                 reduced_dims = [
@@ -1681,6 +1686,7 @@ def _create_sdsc_tensors(
             d for d in dim_order if d not in reduced_dims
         ] + reduced_dims
 
+        stick_device_size = None
         # The K axis of a QFP8WT 2D stick is device coordinate -2.
         qfp8wt_k_sym = None
         if is_qfp8wt_2d_stick and len(arg.device_coordinates) >= 2:
@@ -1746,8 +1752,8 @@ def _create_sdsc_tensors(
                 # dim at a different position for this (Case 2 / mutated) arg
                 # than for its sibling args, which makes the stride_idx-based
                 # arg.device_size[-stride_idx-2] lookup below read the wrong
-                # slot for this arg specifically (see
-                # coarse_tiling_loops.md's IR-rewiring appendix). Use the
+                # slot for this arg specifically (see "Invariants and failure
+                # modes" in docs/source/compiler/loop_nodes.md). Use the
                 # authoritative supertile count for dev_dim_size instead of
                 # trusting that slot. Scoped to the stick dim only: other
                 # coarse-tiled dims (e.g. mb) already read the correct slot
@@ -1780,6 +1786,8 @@ def _create_sdsc_tensors(
                     stick_size = arg.device_dtype.elems_per_stick()
                     dev_dim_size *= stick_size
                     it_dim_size = ((it_dim_size - 1) // stick_size + 1) * stick_size
+            if dim == stick_dim:
+                stick_device_size = dev_dim_size
 
             if has_indirect_access:
                 max_dim_sizes[dim] = compute_indirect_max_dim_sizes(
@@ -2046,6 +2054,8 @@ def _create_sdsc_tensors(
             is_index_tensor=is_idx_tensor,
             related_value_tensor_idx=related_val_idx,
             device_tile_advance_expr=arg.device_tile_advance_expr,
+            element_arrangement=arg.element_arrangement,
+            stick_device_size=stick_device_size,
             non_unified_shard_bytes=arg.non_unified_shard_bytes,
             non_unified_shard_dim=(
                 # Map the planner's raw pinned symbol to the emitted dim
@@ -2084,7 +2094,7 @@ def _get_op_func(
         and not _is_topk(op)
         and not _is_conv(op)
         and -2 not in output_scales.values()
-        and not _is_keep_by_index(op)
+        and not _is_index_masking_op(op)
     ):
         return op + "nonstick"
     return op
@@ -2093,15 +2103,11 @@ def _get_op_func(
 def _concretize_for_sdsc(expr: Expr) -> int:
     """Concretize a symbolic expression at the SDSC generation boundary.
 
-    SDSC generation (and the downstream DeepTools backend compiler) currently
-    requires all iteration-space sizes to be concrete integers.  This is the
-    final concretization point in the pipeline: everything upstream may be
-    symbolic, but the SDSC JSON emitted here is fully concrete.
-
-    TODO(issue#220): once SDSC generation emits ``symbolDefinitions_`` and
-    ``symbolicDimInfo_`` for the DeepTools VariableDefinition DAG, this
-    function can be replaced with symbolic expression serialisation and
-    iteration-space sizes can remain symbolic all the way through.
+    Every SDSC is fully concrete, so this is the final concretization point in
+    the pipeline. A declared dimension never reaches it: outside a
+    ``for_each_tile`` loop it is refused in ``create_op_spec``, and inside one
+    the body is a static tile. Any other size symbol is resolved to this
+    compile's size by ``guarding_hint_or_throw``, which raises when it cannot.
     """
     if isinstance(expr, int):
         return expr
@@ -2114,32 +2120,6 @@ def _concretize_for_sdsc(expr: Expr) -> int:
         # ones, rather than silently emitting a fallback (e.g. sys.maxsize) size.
         return V.graph.sizevars.guarding_hint_or_throw(expr)
     return int(expr)
-
-
-def _resolve_sdsc_size(expr: Expr, symbolic_dim_bounds: dict) -> int:
-    """Resolve an iteration-space size for SDSC generation.
-
-    For symbolic dims, reads the max from symbolic_dim_bounds (computed at
-    codegen time from ShapeEnv, serialized as plain ints into the generated
-    file) so this works during the reload phase when ShapeEnv is gone.
-    Falls back to _concretize_for_sdsc for concrete expressions.
-
-    The symbolic branch is deprecated: only the symbolic-SDSC route reaches it.
-    The explicit-loop route that supersedes that one puts no dimension symbol in
-    an SDSC, so every size here is already concrete and takes the fallback.
-    TODO(issue#5890): drop the symbolic branch with the symbolic-SDSC route.
-    """
-    # ``symbolic_dim_bounds`` is keyed by a single symbol name, so it can only
-    # answer for a single-symbol expression; a multi-symbol one falls through to
-    # ``_concretize_for_sdsc``, which resolves the whole expression. Reading one
-    # arbitrary symbol's bound out of the ``free_symbols`` set both answered the
-    # wrong question and made the answer depend on PYTHONHASHSEED.
-    syms = getattr(expr, "free_symbols", None)
-    if syms and len(syms) == 1:
-        sym_name = str(next(iter(syms)))
-        if sym_name in symbolic_dim_bounds:
-            return symbolic_dim_bounds[sym_name][0]  # max
-    return _concretize_for_sdsc(expr)
 
 
 def _merged_reduction_dim_order(op_spec, symbol_mapping):
@@ -2302,6 +2282,37 @@ def _extend_restickify_to_padded(
         )
 
 
+def extend_shuffle_to_padded(
+    op_spec: OpSpec,
+    sdsc_iteration_space: dict,
+    symbol_mapping: dict,
+) -> None:
+    """Extend sdsc_iteration_space[stick_sym] to the largest stick extent of any arg.
+
+    A staggered operand (DL16_TO_FP32) is padded to whole stick pairs, e.g. 4
+    fp32 sticks for 68 elements, while the stick-aligned iteration space only
+    covers 3. The staggered element order is only defined over whole pairs, so a
+    shuffle must iterate the full padded extent of its widest operand.
+    """
+    for arg in op_spec.args:
+        _, stick_sym = _get_device_dim_order(arg, symbol_mapping)
+        if stick_sym is None or stick_sym not in sdsc_iteration_space:
+            continue
+        extent = math.prod(
+            size
+            for size, coord in zip(arg.device_size, arg.device_coordinates)
+            if stick_sym in coord.subs(symbol_mapping).free_symbols
+        )
+        if extent > sdsc_iteration_space[stick_sym]:
+            logger.debug(
+                "extend_shuffle_to_padded: extending %s %d -> %d",
+                stick_sym,
+                sdsc_iteration_space[stick_sym],
+                extent,
+            )
+            sdsc_iteration_space[stick_sym] = extent
+
+
 def _inject_implicit_conv_kernel_dims(
     is_conv2d: bool,
     op_spec: OpSpec,
@@ -2436,11 +2447,21 @@ def _topk_injected_dims(
     return injected
 
 
+def _changes_element_arrangement(spec, is_ea_shuffle: bool) -> bool:
+    """True for ops that reorder elements within a stick."""
+    if is_ea_shuffle:
+        return True
+    if spec.op == IDENTITY_OP:
+        return False
+    return DtypeOpTable.is_dtype_op(spec.op) or spec.op in ("qfp8ch", "qfp8wt")
+
+
 def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
     is_matmul = _is_matmul(op_spec.op)
     is_conv2d = _is_conv(op_spec.op)
     is_relayout = is_lx_relayout_identity(op_spec.op, op_spec.args, op_spec.op_info)
     is_restickify = op_spec.op == RESTICKIFY_OP
+    is_ea_shuffle = op_spec.op == SHUFFLE_OP
     is_pool = _is_pool(op_spec.op)
     is_conv = _is_conv(op_spec.op)
     ndim = len(op_spec.iteration_space)
@@ -2476,12 +2497,7 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
         # Depthwise conv2d (#3510): size-based label matching. Forward conv2d is
         # handled by the CONV2D_FWD_OP branch above; matmul/elementwise stay
         # positional (falls through to the None-guard below).
-        if (
-            symbol_mapping is None
-            and is_conv2d
-            and op_spec.op_info
-            and "conv_params" in op_spec.op_info
-        ):
+        if is_conv2d and op_spec.op_info and "conv_params" in op_spec.op_info:
             symbol_mapping = _build_conv2d_symbol_mapping(op_spec, dim_labels)
     # Forward conv (structural recovery) and depthwise (above) may already have
     # set symbol_mapping; everything else gets a positional mapping.
@@ -2511,23 +2527,10 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
         ", ".join(f"{k} -> {v}" for k, v in symbol_mapping.items()),
     )
 
-    # For symbolic dims, use the max from symbolic_dim_bounds as the iteration-space size
-    # so the emitted SDSC JSON is generated max sizes baked in, not symbols.
     sdsc_iteration_space = {
-        symbol_mapping[sym]: _resolve_sdsc_size(size, op_spec.symbolic_dim_bounds)
+        symbol_mapping[sym]: _concretize_for_sdsc(size)
         for sym, (size, _) in op_spec.iteration_space.items()
     }
-
-    # Build the SDSC dim name -> (pytorch_sym_name, granularity, max_val) map
-    # for any iteration-space dims.
-    # This drives symbolicDimInfo_ and dimToSymbolMapping_ in the generated JSON.
-    symbolic_dims: dict[str, tuple[str, int, int]] = {}
-    for sym, (size_expr, _) in op_spec.iteration_space.items():
-        sdsc_dim_name = str(symbol_mapping[sym])
-        sym_str = str(size_expr)
-        if sym_str in op_spec.symbolic_dim_bounds:
-            max_val, granularity = op_spec.symbolic_dim_bounds[sym_str]
-            symbolic_dims[sdsc_dim_name] = (sym_str, granularity, max_val)
 
     dim_splits = {
         symbol_mapping[dim]: value[-1] for dim, value in op_spec.iteration_space.items()
@@ -2603,7 +2606,7 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
             not (is_matmul or is_pool or has_indirect_access)
             and not is_conv
             and not _is_topk(op_spec.op)
-            and not _is_keep_by_index(op_spec.op)
+            and not _is_index_masking_op(op_spec.op)
         ):
             op_dim_order, op_stick_dim = _merged_reduction_dim_order(
                 op_spec, symbol_mapping
@@ -2618,19 +2621,22 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
         )
 
     # A dtype conversion that changes the elements per stick (DL16TOFP32,
-    # FP32TODL16, FP8TODL16, qfp8ch, qfp8wt) requires at least one outer spatial
-    # dim beyond the stick; inject a virtual mb=1 row when the op's tensor has
-    # only the stick dim.
+    # FP32TODL16, FP8TODL16, qfp8ch, qfp8wt) and an EA shuffle both reorder
+    # elements within a stick, and require at least one outer spatial dim beyond
+    # the stick; inject a virtual mb=1 row when the op's tensor has only the
+    # stick dim.
     # op_dim_order is empty for a degenerate stick dim, which has no loop symbol.
     changes_stick_width = len(op_spec.args) == 2 and (
         op_spec.args[0].device_dtype.elems_per_stick()
         != op_spec.args[1].device_dtype.elems_per_stick()
     )
+    stick_only = op_dim_order in ([], [op_stick_dim])
     mb_sym: Symbol | None = None
-    if changes_stick_width and (op_dim_order == [] or op_dim_order == [op_stick_dim]):
-        assert op_spec.op != IDENTITY_OP and (
-            DtypeOpTable.is_dtype_op(op_spec.op) or op_spec.op in ("qfp8ch", "qfp8wt")
-        ), f"{op_spec.op} changes the elements per stick but is not a conversion"
+    if stick_only and (changes_stick_width or is_ea_shuffle):
+        assert _changes_element_arrangement(op_spec, is_ea_shuffle), (
+            f"{op_spec.op} changes the elements per stick but is not a "
+            "type conversion or shuffle"
+        )
         mb_sym = Symbol(INPUT_DIM_LABELS[0])
         sdsc_iteration_space = {mb_sym: 1, **sdsc_iteration_space}
         dim_splits = {mb_sym: 1, **dim_splits}
@@ -2772,6 +2778,8 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
         )
     elif is_restickify:
         _extend_restickify_to_padded(op_spec, sdsc_iteration_space, symbol_mapping)
+    elif is_ea_shuffle:
+        extend_shuffle_to_padded(op_spec, sdsc_iteration_space, symbol_mapping)
 
     injected_dims = {"mb_sym": mb_sym} if mb_sym else {}
     if reinstated_unit_spatial:
@@ -2808,6 +2816,14 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
                 work_slices,
             )
         )
+    elif _is_index_masking_op(op_spec.op) and op_stick_fallback_sym is not None:
+        # keep/mask_by_index share the same fallback-stick need as topk: when the
+        # op has no real stick dim, _create_sdsc_tensors Step 3 would pick an
+        # independent fallback symbol per arg (values vs. output), causing
+        # mismatched stick variables and a dbo-opt DtException.  Inject the
+        # op-level symbol so both args share one fallback stick.
+        # Unlike topk, keep/mask_by_index need no topk_missing_dim.
+        injected_dims["topk_stick_fallback_sym"] = op_stick_fallback_sym
 
     # For matmul N=1: inject N dimension into iteration space so y and output have it.
     if is_matmul:
@@ -2861,9 +2877,11 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
             [args[0]],
             [args[0].dim_order],
         )
-    elif is_restickify:
+    elif is_restickify or is_ea_shuffle:
         # Pad iteration space using all args so both the old stick (input) and
         # new stick (output) are rounded up to the nearest stick boundary.
+        # SHUFFLE_OP (element-arrangement shuffle) also has potentially
+        # different arrangements on input and output and needs both padded.
         pad_args, pad_sdsc_args, dim_order = (
             list(op_spec.args),
             args,
@@ -2934,7 +2952,6 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
         padding,
         op_spec.op,
         args[:-1],
-        symbolic_dim_names=symbolic_dims,
     )
     masking_const_id = -1
     if coordinate_masking:
@@ -2957,8 +2974,9 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
     if _is_topk(op_spec.op):
         num_inputs = 1  # topk has exactly 1 input tensor and 1 output tensor
 
-    if _is_keep_by_index(op_spec.op):
-        num_inputs = 2  # keep_by_index has exactly 2 input tensors (values, indices)
+    if _is_index_masking_op(op_spec.op):
+        # keep/mask_by_index have exactly 2 input tensors (values, indices)
+        num_inputs = 2
 
     if is_pool:
         num_inputs = 1  # avgpool has exactly 1 input tensor and 1 output tensor
@@ -3087,7 +3105,7 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
     value_arg_index = 1 if indirect_access_indices else 0
     opfunc = (
         "shuffle"
-        if is_relayout
+        if is_relayout or is_ea_shuffle
         else _get_op_func(
             op_spec.op,
             op_spec.is_reduction,
@@ -3121,7 +3139,6 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
             masking_const_id=masking_const_id,
             conv_params=conv_params,
             coordinate_masking=coordinate_masking,
-            symbolic_dims=symbolic_dims,
             indirect_access_indices=indirect_access_indices,
             completed_producer_cores=op_spec.completed_producer_cores,
             debug_handle=op_spec.debug_handle,

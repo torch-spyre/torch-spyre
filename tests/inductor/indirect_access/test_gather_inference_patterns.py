@@ -42,15 +42,17 @@ _INDEX_2D_EAGER = rejection(
     "Eager Spyre aten::index.Tensor supports only x[index] with a single 1-D int32/int64 index tensor on dim 0.",
     r"supports only x\[index\] with a single 1-D int32/int64 index tensor on dim 0",
 )
-_FP16_TO_FP32_EAGER = (
-    5856,
-    "Eager FP16 to FP32 device dtype conversion produces numerical mismatch.",
-    r"eager spyre <-> (precomputed )?cpu\S*( ref)? mismatch\s+Tensor-likes are not (?:close|equal)!",
-)
 _GATHER_OUT_EAGER = rejection(
     4328,
     "aten::gather.out is not registered on Spyre.",
     r"Could not run 'aten::gather.out'",
+)
+_DIAGONAL_COPY = rejection(
+    6969,
+    "compile gather: the test copies the .diagonal() of the result to the CPU, and "
+    "copies of a diagonal view are not supported yet (they used to return wrong values "
+    "silently). The gather values themselves still differ from CPU (#4327).",
+    r"spans several rows of the allocation",
 )
 _GATHER_STICK_MISMATCH = (
     4327,
@@ -60,8 +62,18 @@ _GATHER_STICK_MISMATCH = (
 )
 _CAST_STAGGERED_READ = rejection(
     5856,
-    "Eager topk of an fp16 tensor cast to fp32 on device: the fp16 to fp32 copy_from_d2d of a small tensor raises 'staggered read with no unique num-sticks dim'.",
-    r"staggered read with no unique num-sticks dim",
+    "Eager `topk` on device-converted FP32 tensors may produce incorrect indices due to FP16-to-FP32 conversion inaccuracies..",
+    r"eager spyre <-> cpu mismatch",
+)
+_CAST_STICK_INCOMPATIBLE = rejection(
+    5856,
+    "Eager topk of an fp16 tensor cast to fp32 on device: the topk reduction of the small fp32 tensor raises 'no mechanism to resolve stick incompatibility'.",
+    r"no mechanism to resolve stick incompatibility",
+)
+_CAST_WHOLE_STICK_PAIRS = rejection(
+    5856,
+    "Compiled topk of an fp16 tensor cast to fp32: the DL16_TO_FP32 shuffle of a small tensor raises 'requires whole stick pairs' (one stick per core).",
+    r"requires whole stick pairs",
 )
 _TOPK_CAST_EAGER = (
     5856,
@@ -82,11 +94,6 @@ _TOPK_K_PER_CORE = rejection(
     4716,
     "topk(k=16): no divisor within 1 cores gives k_per_core <= 4.",
     r"no divisor within 1 cores gives k_per_core",
-)
-_GATHER_EXPANDED_MISMATCH = (
-    4840,
-    "compile gather along dim>=1 with expanded index produces numerical mismatch vs CPU.",
-    r"compiled spyre <-> cpu\S* mismatch\s+Tensor-likes are not (?:close|equal)!",
 )
 _INDEX_PUT_IMPL_EAGER = rejection(
     692,
@@ -200,8 +207,6 @@ class TestGatherInferencePatternsEagerCompile:
 
     def test_paged_kv_online_softmax(self, execution_mode):
         """K gather + attention scores + softmax."""
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/5856
-        _xfail_existing(execution_mode, eager=_FP16_TO_FP32_EAGER)
         kv = cached_randn((512, 8, 64), differentiation="gpa14", dtype=torch.float16)
         q = cached_randn((8, 4, 64), differentiation="gpa14q", dtype=torch.float16)
         idx = torch.randint(0, 512, (64,), dtype=torch.int64)
@@ -219,8 +224,6 @@ class TestGatherInferencePatternsEagerCompile:
 
     def test_paged_kv_full_attention(self, execution_mode):
         """Full paged attention: gather K + V + attention + weighted V sum."""
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/5856
-        _xfail_existing(execution_mode, eager=_FP16_TO_FP32_EAGER)
         kv_k = cached_randn((512, 8, 64), differentiation="gpa15k", dtype=torch.float16)
         kv_v = cached_randn((512, 8, 64), differentiation="gpa15v", dtype=torch.float16)
         q = cached_randn((8, 4, 64), differentiation="gpa15q", dtype=torch.float16)
@@ -315,10 +318,7 @@ class TestGatherInferencePatternsEagerCompile:
     def test_vllm_logit_extraction(self, execution_mode):
         """Decode-step per-request last-token gather: logits[b, last_pos[b], :] via torch.gather."""
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4328
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4840
-        _xfail_existing(
-            execution_mode, eager=_GATHER_OUT_EAGER, compiled=_GATHER_EXPANDED_MISMATCH
-        )
+        _xfail_existing(execution_mode, eager=_GATHER_OUT_EAGER)
         logits = cached_randn(
             (12, 4, 512), differentiation="vllm05", dtype=torch.float16
         )
@@ -386,7 +386,7 @@ class TestGatherInferencePatternsEagerCompile:
         _xfail_existing(
             execution_mode,
             eager=_GATHER_OUT_EAGER,
-            compiled=_GATHER_STICK_MISMATCH,
+            compiled=_DIAGONAL_COPY,
         )
         probs = cached_randn((512, 64), differentiation="vllm15", dtype=torch.float16)
         draft_tokens = torch.randint(0, 64, (5,), dtype=torch.int64)
@@ -492,7 +492,11 @@ class TestGatherInferencePatternsEagerCompile:
     def test_topk_moe_routing_top1(self, execution_mode):
         """MoE top-1 routing: softmax → topk(1) → index → gather expert weights."""
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/5856
-        _xfail_existing(execution_mode, eager=_CAST_STAGGERED_READ)
+        _xfail_existing(
+            execution_mode,
+            eager=_CAST_STICK_INCOMPATIBLE,
+            compiled=_CAST_WHOLE_STICK_PAIRS,
+        )
         n_experts = 8
         expert_w = cached_randn(
             (n_experts, 64, 32), differentiation="topk01", dtype=torch.float16
@@ -514,7 +518,11 @@ class TestGatherInferencePatternsEagerCompile:
     def test_topk_moe_routing_top2(self, execution_mode):
         """MoE top-2 routing: topk(2) flattened → gather 2 experts per token."""
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/5856
-        _xfail_existing(execution_mode, eager=_CAST_STAGGERED_READ)
+        _xfail_existing(
+            execution_mode,
+            eager=_CAST_STICK_INCOMPATIBLE,
+            compiled=_CAST_WHOLE_STICK_PAIRS,
+        )
         n_experts = 8
         expert_w = cached_randn(
             (n_experts, 32, 64), differentiation="topk02", dtype=torch.float16
@@ -538,7 +546,7 @@ class TestGatherInferencePatternsEagerCompile:
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6390
         _xfail_existing(
             execution_mode,
-            eager=_CAST_STAGGERED_READ,
+            eager=_CAST_STICK_INCOMPATIBLE,
             compiled=_WEIGHTED_NO_LAYOUT,
         )
         n_experts = 8
@@ -583,7 +591,9 @@ class TestGatherInferencePatternsEagerCompile:
         """Beam search: topk beam scores → gather KV rows for top beams."""
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/5856
         _xfail_existing(
-            execution_mode, eager=_CAST_STAGGERED_READ, compiled=_TOPK_CAST_COMPILED
+            execution_mode,
+            eager=_CAST_STAGGERED_READ,
+            compiled=_TOPK_CAST_COMPILED,
         )
         kv = cached_randn((8, 8, 64), differentiation="topk05", dtype=torch.float16)
         beam_scores = cached_randn((8,), differentiation="topk05s", dtype=torch.float16)

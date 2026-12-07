@@ -31,6 +31,7 @@ from torch_spyre._C import (
     SpyreTensorLayout,
     reinterpret_tensor_with_layout,
 )
+from torch_spyre.constants import DEVICE_NAME
 
 import unittest
 from typing import Any, TYPE_CHECKING
@@ -39,7 +40,10 @@ if TYPE_CHECKING:
     from torch_spyre._inductor.work_division import OpSplitSpace
     from torch_spyre._inductor.wsr.enumerate_tilings import TilingSpace
 
-DEVICE = torch.device("spyre")
+# A string, not ``torch.device("spyre")``: that call fails until the backend has
+# registered the device, and conftests import this module in the xdist
+# controller, which runs with autoload off (#6672).
+DEVICE = DEVICE_NAME
 
 try:
     from ortools.sat.python import cp_model as _cp_model  # noqa: F401
@@ -135,6 +139,13 @@ def dl16_round(t: torch.Tensor) -> torch.Tensor:
     exact match.
     """
     return t.bfloat16().float()
+
+
+def assert_layout_equal(
+    tc: unittest.TestCase, actual: SpyreTensorLayout, expected: SpyreTensorLayout
+) -> None:
+    """Assert two SpyreTensorLayouts are equal, valid_elements included."""
+    tc.assertEqual(actual, expected)
 
 
 @functools.lru_cache(maxsize=None)
@@ -1324,3 +1335,26 @@ def loop_member_view(op):
         ],
         strict_loop_vars=strict_loop_vars(op),
     )
+
+
+def total_core_split(source: str) -> int:
+    """Return the product of split factors in the emitted ``iteration_space``.
+
+    Co-optimization spreads the work division across several ``c`` dims rather
+    than loading all cores onto ``c0``, so the total core usage is the product
+    of the per-dim split factors (e.g. ``c0:(256, 2), c1:(128, 4), c2:(512, 4)``
+    uses ``2 * 4 * 4 == 32`` cores).
+
+    Reads the first ``iteration_space`` in ``source``, i.e. the first kernel;
+    pass a source with one kernel or slice it first.
+    """
+    match = re.search(r"iteration_space=\{([^}]*)\}", source)
+    assert match, "no iteration_space found in emitted source"
+    factors = [
+        int(f) for f in re.findall(r"sympify\('\d+'\),\s*(\d+)\)", match.group(1))
+    ]
+    assert factors, f"no split factors found in {match.group(1)!r}"
+    product = 1
+    for f in factors:
+        product *= f
+    return product

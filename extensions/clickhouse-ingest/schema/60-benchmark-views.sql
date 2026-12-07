@@ -2,13 +2,16 @@
 -- backend ratio v1 stored as a column. Regression verdicts are 62-benchmark-verdicts.sql.
 
 -- Record types that are not a benchmark's own measurement series: a comparison target
--- (reference) or a run's internal trace. The trend, backend-compare and verdict views skip them by
--- record_type; v_benchmark_results_enriched keeps cases of these types (readers of the trace) and
--- drops only runs marked as references (v_benchmark_runs_measured).
+-- (reference), a run's internal trace, or a model's prediction (kernel_cost -- what the cost model
+-- said a compiled kernel would cost, keyed by provenance_key; see docs/trace-views.md). The trend,
+-- backend-compare and verdict views skip them by record_type; v_benchmark_results_enriched keeps
+-- cases of these types (readers of the trace) and drops only runs marked as references
+-- (v_benchmark_runs_measured).
 CREATE VIEW IF NOT EXISTS benchmark_excluded_record_types AS
 SELECT * FROM values(
     'record_type String',
-    'reference', 'step_trace', 'span', 'trace_phase', 'trace_step', 'trace_kernel', 'compile_pass'
+    'reference', 'step_trace', 'span', 'trace_phase', 'trace_step', 'trace_kernel', 'compile_pass',
+    'kernel_cost'
 );
 
 -- benchmark_runs without comparison targets. A reference value is stored as a run row
