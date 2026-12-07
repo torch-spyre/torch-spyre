@@ -15,6 +15,7 @@
 
 import math
 from collections.abc import Collection, Mapping, Sequence
+from sympy import Expr, Symbol
 from typing import Any, Optional
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
@@ -27,6 +28,7 @@ from torch.utils._sympy.value_ranges import ValueRanges, bound_sympy
 
 
 from torch_spyre._C import get_device_size_in_bytes
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.loop_facts import (
     counted_loop_path,
@@ -35,6 +37,7 @@ from torch_spyre._inductor.loop_facts import (
     read_advances_anywhere,
 )
 from torch_spyre._inductor.loop_node import LoopCarryRecord
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import (
     PerCoreView,
     _per_core_view_on_buf,
@@ -119,15 +122,19 @@ def calculate_liveness(graph: GraphLowering) -> dict[str, list[int]]:
     return liveness
 
 
-def counted_loop_group_path(op: Operation) -> tuple[int, ...]:
-    """The counted-loop group path ``op`` runs in, outermost first; ``()`` if none.
+def liveness(program: LoopProgram) -> dict[str, list[int]]:
+    """:func:`calculate_liveness` of the program's graph, from the program.
 
-    Only SchedulerNodes join a counted loop.
-    An extern kernel keeps its loop membership (e.g. a loop-body constant that
-    dedup_and_promote_constants hoisted to the graph head) but runs once,
-    outside the loop.
-    """
-    return counted_loop_path(op)
+    The same dict: every graph input first, seeded with ``[]``, then each buffer
+    some op accesses, in order of first access, mapped to its sorted distinct
+    slots.  ``program`` must be built from the graph, or with ``input_names=``
+    (it needs the graph's input names).  Call
+    ``program.check_current(graph, where=...)`` first where the graph may have
+    been edited since the program was built."""
+    uses: dict[str, list[int]] = {name: [] for name in program.input_names()}
+    for name in program.accessed_buffers():
+        uses[name] = program.uses(name)
+    return uses
 
 
 def counted_loop_entry(
@@ -141,12 +148,10 @@ def counted_loop_entry(
     inside the interval those overrides already reserve for a value born
     outside the loop and read inside it.
     """
-    outer = counted_loop_group_path(op)[:1]
+    outer = counted_loop_path(op)[:1]
     if not outer:
         return None
-    return next(
-        (o for o in operations if counted_loop_group_path(o)[:1] == outer), None
-    )
+    return next((o for o in operations if counted_loop_path(o)[:1] == outer), None)
 
 
 def counted_loop_lifetime_overrides(
@@ -160,12 +165,12 @@ def counted_loop_lifetime_overrides(
     A value born outside a loop and read inside it must stay alive through that
     loop, including the backedge from its last textual read to its first read in
     the next iteration. Model it as live for the loop's full textual interval.
-    This records that storage fact without adding fake reads to
-    :func:`calculate_liveness`, while unrelated loop-local temporaries retain
+    This records that storage fact without adding fake reads to the flat uses
+    (:func:`liveness`), while unrelated loop-local temporaries retain
     their ordinary per-iteration lifetimes.
     """
 
-    group_path = counted_loop_group_path
+    group_path = counted_loop_path
 
     loop_start: dict[tuple[int, ...], int] = {}
     loop_end: dict[tuple[int, ...], int] = {}
@@ -744,6 +749,19 @@ def get_op_pointwise_inputs(op: Operation) -> list[str]:
     ]
 
 
+def _padded_it_space(op: Operation) -> dict[Symbol, Expr]:
+    """``op``'s padded iteration extents, or ``{}`` (keep ``dep.ranges``) for
+    an op that is not divided by work division."""
+    from torch_spyre._inductor.work_division import padded_iteration_space
+
+    if not isinstance(op, ComputedBuffer):
+        return {}
+    try:
+        return padded_iteration_space(op)
+    except Unsupported:
+        return {}
+
+
 def _would_produce_lx_back_gap(
     graph: GraphLowering,
     buf_name: str,
@@ -756,6 +774,9 @@ def _would_produce_lx_back_gap(
     Generic LX gaps remain unsupported. The allocator may admit only a
     certified prefix-slice gather whose unsplit-K consumer uses a uniform
     outer tail gap, with a guaranteed disjoint full-buffer copy.
+
+    The coverage is measured over the padded extents that codegen actually
+    iterates over, so a padded dim that is fully iterated has no gap.
     """
     from .lx_relayout import local_lx_subrange_geometry
 
@@ -765,6 +786,7 @@ def _would_produce_lx_back_gap(
 
     for use_idx in uses:
         op = graph.operations[use_idx]
+        padded = _padded_it_space(op)
         rw = op_read_writes(op)
         for dep in rw.reads | rw.writes:
             if dep.name != buf_name:
@@ -780,13 +802,16 @@ def _would_produce_lx_back_gap(
                 coords = device_coordinates(stl, dep, None)
             except Exception:
                 continue
+            ranges: dict[Symbol, Expr] = {
+                sym: padded.get(sym, extent) for sym, extent in dep.ranges.items()
+            }
             for d, coord_expr in enumerate(coords[:-1]):
                 syms = coord_expr.free_symbols
                 if not syms:
                     if device_size[d] > 1:
                         return True
                     continue
-                if any(sym not in dep.ranges for sym in syms):
+                if any(sym not in ranges for sym in syms):
                     continue
                 # A device coordinate may be walked by several iteration symbols
                 # (``2*d0 + floor(d2/64)``), so the covered extent is the
@@ -797,10 +822,7 @@ def _would_produce_lx_back_gap(
                     int(
                         bound_sympy(
                             coord_expr,
-                            {
-                                sym: ValueRanges(0, int(dep.ranges[sym]) - 1)
-                                for sym in syms
-                            },
+                            {sym: ValueRanges(0, int(ranges[sym]) - 1) for sym in syms},
                         ).upper
                     )
                     + 1
@@ -818,7 +840,7 @@ def _would_produce_lx_back_gap(
                 )
 
                 if overlapping_coordinate_extents(
-                    coord_expr, {sym: int(dep.ranges[sym]) for sym in syms}
+                    coord_expr, {sym: int(ranges[sym]) for sym in syms}
                 ):
                     return True
     return False

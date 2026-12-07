@@ -71,6 +71,13 @@ them with `PARAMS`, and `pr-review` checks them.
 - `expect_fail_unstable` (non-strict) is only for an outcome that really varies between
   runs or backend builds, with a reason and an issue. It is not a way to silence a
   strict XPASS you do not understand.
+- In the model-ops suite (`tests/configs/model_ops_tests/`) the test entry is
+  `mode: mandatory_success` and a known failure declares itself on its own
+  `edits.ops.include` item — one item is one case — with `mode: xfail_strict`, a
+  `reason` naming the failure and an open issue, and `raises` naming the exception it
+  must fail with. A blanket `mode: xfail` on the entry would cover every case of the
+  model and could not fail (#6937). Annotating a case does not rename it: the case name
+  is a digest of `sample_inputs_func` alone.
 - A deliberate rejection, or a missing feature that fails with a stable error
   (`Unsupported`, `Could not run 'aten::X'`, a layout rejection), is an assertion, not
   an xfail: `expect_raise` with a message fragment, or, in a hand-written test,

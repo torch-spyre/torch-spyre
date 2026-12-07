@@ -104,6 +104,44 @@
         }
       }
     },
+    "OpsNamedItem": {
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": false,
+      "description": "An op in an include list. With sample_inputs_func it is one test case (one op with one set of inputs), as the model-ops suite uses, and mode/reason/raises then declare the expectation for that one case.",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Name of the op."
+        },
+        "description": {
+          "type": "string",
+          "description": "Optional free-text description, e.g. where the model calls this op."
+        },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Pytest marks applied to variants generated from this op."
+        },
+        "mode": {
+          "$ref": "#/$defs/TestMode",
+          "description": "Expectation for this one case, overriding the test entry's mode. Absent inherits it."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Required with an xfail mode: what fails today, citing an open issue. A strict XPASS quotes it, so it names the expectation to delete when the bug is fixed."
+        },
+        "raises": {
+          "type": "string",
+          "description": "Exception the case must fail with, e.g. RuntimeError or torch._inductor.exc.InductorError. Any other failure is a real failure.",
+          "examples": ["RuntimeError", "torch._inductor.exc.InductorError"]
+        },
+        "sample_inputs_func": {
+          "type": "object",
+          "description": "Inputs this case runs with. Same args/kwargs structure as edits.inputs; see tests/docs/input_args_enablement.md."
+        }
+      }
+    },
     "DtypeNamedItem": {
       "type": "object",
       "required": ["name"],
@@ -124,7 +162,7 @@
       "properties": {
         "include": {
           "type": "array",
-          "items": { "$ref": "#/$defs/NamedItem" },
+          "items": { "$ref": "#/$defs/OpsNamedItem" },
           "description": "Inject ops into @ops.op_list for this test. Only needed when the upstream test uses a pre-filtered op list (e.g. binary_ufuncs_with_references) that excludes an op you want to test."
         },
         "exclude": {

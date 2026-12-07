@@ -18,6 +18,8 @@ python -m pytest -q -p no:cacheprovider tests
 
 import contextlib
 import copy
+import importlib
+import importlib.util
 import io
 import json
 import shutil
@@ -32,7 +34,7 @@ from pathlib import Path
 
 import yaml
 
-from spyre_bench import analysis, demo, engine, gen_schemas, placement
+from spyre_bench import analysis, cli, demo, engine, gen_schemas, placement
 from spyre_bench import explain as ex
 from spyre_bench import validate as val
 from spyre_bench.cli import main as cli_main
@@ -112,14 +114,28 @@ class Schemas(unittest.TestCase):
             ("spyre-bench", "spyre_bench", "bench", "bench/v1alpha1"),
         )
         self.assertEqual(gen_schemas.TOOL, "spyre-bench")
+
+    def test_declared_runners_are_supplied(self):
+        """Every declared runner and probe can be run: nothing stands in for a product's own adapter."""
         reg = engine.Registry()
         for d in ["llm-serving", "spyre", "kernel", "comms"]:
             reg.load(PKG / "packs" / d)
-        cmds = [
-            c for r in list(reg.runners.values()) + list(reg.probes.values()) for c in r.get("command", []) if "." in c
-        ]
-        self.assertTrue(cmds and all(c.startswith("spyre_bench.") for c in cmds), cmds)
-        self.assertEqual(reg.probes["host"]["command"][0], "spyre-bench")
+        reg.load(PKG / "core")
+        declared = [(k, n, r) for k, reg_ in (("runner", reg.runners), ("probe", reg.probes)) for n, r in reg_.items()]
+        self.assertTrue(declared, "nothing declared, so this test would prove nothing")
+        for kind, name, r in declared:
+            with self.subTest(kind=kind, name=name):
+                if "entry_point" in r:
+                    mod, _, attr = r["entry_point"].partition(":")
+                    self.assertTrue(hasattr(importlib.import_module(mod), attr), r["entry_point"])
+                    continue
+                cmd = r.get("command", [])
+                self.assertTrue(cmd, f"{kind} {name} declares neither command nor entry_point")
+                if cmd[:2] == ["python3", "-m"]:
+                    self.assertIsNotNone(importlib.util.find_spec(cmd[2]), cmd[2])
+                else:
+                    self.assertEqual(cmd[0], engine.TOOL, f"{kind} {name}: {cmd[0]} is not this CLI")
+                    self.assertIn(cmd[1], cli.VERBS, f"{kind} {name}: {engine.TOOL} has no verb {cmd[1]!r}")
 
     def test_kind_set(self):
         self.assertEqual(len(engine.AUTHORED), 16)
@@ -135,7 +151,8 @@ class Schemas(unittest.TestCase):
         reg.finish()
         self.assertEqual(reg.errors, [])
         self.assertEqual(sorted(reg.packs), ["comms", "core", "kernel", "llm", "pg", "spyre"])
-        self.assertGreaterEqual(len(reg.types), 20)
+        # 19 since llm/vllm, llm/hf-transformers and llm/lm-eval-model became the one llm/engine type.
+        self.assertGreaterEqual(len(reg.types), 19)
         self.assertGreaterEqual(len(reg.metrics), 20)
         self.assertGreaterEqual(len(reg.attrs), 50)
         self.assertIn("spyre/pf", reg.device_classes)
@@ -1478,8 +1495,8 @@ NEG = [  # (case, catalog, file, old, new, expected message fragment)
         "base cycle",
         "llm-demo",
         "encoder/serve-demo-embed-a.yaml",
-        "metadata: {name: demo-embed-a-tp1-fp16}\nspec:\n  type: llm/vllm",
-        "metadata: {name: demo-embed-a-tp1-fp16}\nspec:\n  base: demo-embed-a-tp1-fp16-pc\n  type: llm/vllm",
+        "metadata: {name: demo-embed-a-tp1-fp16}\nspec:\n  type: llm/engine",
+        "metadata: {name: demo-embed-a-tp1-fp16}\nspec:\n  base: demo-embed-a-tp1-fp16-pc\n  type: llm/engine",
         "cyclic",
     ),
     (
@@ -2025,6 +2042,9 @@ def fake_proc(root, procs, start=1000):
         (d / "stat").write_text(f"{pid} ({comm}) " + " ".join(map(str, fields)) + " 0 0\n")
         if "cgroup" in opts:
             (d / "cgroup").write_text(f"0::{opts['cgroup']}\n")
+        # The main-thread view real Linux also offers; throttling.own_cpu_set reads it.
+        if tasks:
+            (d / "status").write_text(f"Name:\t{comm}\nCpus_allowed_list:\t{next(iter(tasks.values()))}\n")
         for tid, cpus in tasks.items():
             (d / "task" / str(tid)).mkdir(exist_ok=True)
             (d / "task" / str(tid) / "status").write_text(f"Name:\tx\nCpus_allowed_list:\t{cpus}\nMems_allowed:\t1\n")
@@ -2162,11 +2182,11 @@ class PinningRequest(unittest.TestCase):
         c = cat("llm-demo")
         case = next(x for x in c.cases if x["name"] == "latency_pinned_demo-llm-c_tp1_in64_out64")
         ids = c.ids(case)
-        self.assertEqual(ids["benchmark_id"], "57055cb0-da70-500e-963e-fe15615233f9")
+        self.assertEqual(ids["benchmark_id"], "4676df4f-99c0-5500-b7b0-2ab9c291088c")
         env = c.effective("Environment", case["environment"])
         self.assertNotIn("env.label.cpu_pinning", c.env_labels(env))
         series = {k: c.env_labels(env)[k] for k in c.project.spec["series_labels"]}
-        self.assertEqual(engine.series_key(ids["benchmark_id"], series), "85eb2a6f-9f13-58a0-af9d-5af87ebbe25b")
+        self.assertEqual(engine.series_key(ids["benchmark_id"], series), "7d100b59-a410-599d-93db-45ce42db8991")
         self.assertEqual(
             engine.env_id_of({"env.fp.kernel": "6.8", "env.fp.cpu.base_ghz": 2.4}),
             "c01117b6-9647-50f1-9012-21b539e2ba65",
@@ -2245,6 +2265,56 @@ class PinningRequest(unittest.TestCase):
         old = {k: v for k, v in rows[0]["labels"].items() if k != "env.label.cpu_pinning"}
         self.assertIsNotNone(engine.reuse_lookup([{**rows[0], "labels": old}], [], want, NOW)[0])
 
+    def test_a_profiled_run_never_satisfies_an_unprofiled_request(self):
+        """The profiler's own cost is in every wall-clock number, so the levels are different measurements."""
+        row = {
+            "benchmark_id": "b",
+            "subject_id": "s",
+            "env_id": "e",
+            "labels": {},
+            "validity": "valid",
+            "ts": "2026-11-13T00:00:00Z",
+            "repeats": [{}],
+        }
+        want = {
+            "benchmark_id": "b",
+            "subject_id": "s",
+            "env_id": "e",
+            "repeats": 1,
+            "environment": "id",
+            "floor": "valid",
+            "labels": {},
+        }
+        look = lambda r, w: engine.reuse_lookup([r], [], w, NOW)  # noqa: E731
+        self.assertEqual(look({**row, "profile_level": "full"}, want), (None, "different_profile_level"))
+        self.assertEqual(look(row, {**want, "profile_level": "full"}), (None, "different_profile_level"))
+        # A stored row from before the level was projected, and a request that asks for none, are both `off`.
+        self.assertIsNotNone(look(row, want)[0])
+        self.assertIsNotNone(look({**row, "profile_level": "off"}, {**want, "profile_level": "off"})[0])
+        self.assertIsNotNone(look({**row, "profile_level": "full"}, {**want, "profile_level": "full"})[0])
+
+    def test_a_baseline_is_never_anchored_across_profile_levels(self):
+        policy = {"purposes": {"nightly": {"floor": "valid", "requires": {}, "baseline": True, "reference": False}}}
+        exp = {"baseline": {"kind": "rolling", "purposes": ["nightly"], "match": {"environment": "id"}}}
+        prior = {
+            "benchmark_id": "b",
+            "run_id": "r1",
+            "env_id": "e",
+            "labels": {},
+            "purpose": "nightly",
+            "validity": "valid",
+            "ts": "2026-11-01T00:00:00Z",
+        }
+        current = {"benchmark_id": "b", "run_id": "r2", "env_id": "e", "labels": {}, "ts": "2026-11-13T00:00:00Z"}
+        self.assertEqual(engine.select_baseline(policy, exp, [prior], current), [prior])
+        self.assertEqual(engine.select_baseline(policy, exp, [{**prior, "profile_level": "full"}], current), [])
+        self.assertEqual(
+            engine.select_baseline(
+                policy, exp, [{**prior, "profile_level": "full"}], {**current, "profile_level": "full"}
+            ),
+            [{**prior, "profile_level": "full"}],
+        )
+
     def test_series_default_covers_results_built_without_the_label(self):
         c = cat(self.D)
         case = c.cases[0]
@@ -2321,9 +2391,14 @@ def mk_result(
     failed=(),
     props=True,
     run_props=None,
+    profile="off",
 ):
-    """A minimal Result: repeats = [samples-list per repeat], numbered by repeat_ids; props=False omits repeat props."""
+    """A minimal Result: repeats = [samples-list per repeat], numbered by repeat_ids; props=False omits repeat props.
+
+    `profile` is the run.profile_level each repeat carries, or a list of them to make one Result self-inconsistent.
+    """
     ids = repeat_ids or list(range(1, len(repeats) + 1))
+    levels = profile if isinstance(profile, (list, tuple)) else [profile] * len(repeats)
     vals = [statistics.median(s) for s in repeats]
     return {
         "metadata": {"name": case},
@@ -2339,10 +2414,10 @@ def mk_result(
                 {
                     "run.repeat": i,
                     "status": "failed" if i in failed else "ok",
-                    **({"props": {"run.exec.cpu_pinning": pin}} if props else {}),
+                    **({"props": {"run.exec.cpu_pinning": pin, "run.profile_level": lvl}} if props else {}),
                     "samples": {metric: s},
                 }
-                for i, s in zip(ids, repeats)
+                for i, s, lvl in zip(ids, repeats, levels)
             ],
             **({"run_props": run_props} if run_props else {}),
             "aggregate": {
@@ -3059,6 +3134,27 @@ class AnalysisHardening(unittest.TestCase):
             self.assertIn(want, str(cm.exception))
         rep = analysis.analyze(self.cmp_spec(across=["env.node"]), [base, mk_result("c", [[1.0]], node="n-2")])
         self.assertEqual(sorted(c["env.node"] for c in rep["compare"]["cells"]), ["n-1", "n-2"])
+
+    def test_profiled_and_unprofiled_results_are_never_combined(self):
+        """23.6s under a profiler and 18.3s without it are not two samples of one measurement."""
+        off = mk_result("c", [[1.0], [1.1]])
+        full = mk_result("c", [[1.0]], profile="full")
+        self.assertIn("different profile level", analysis.incomparable(off, full))
+        self.assertEqual(analysis.incomparable(off, mk_result("c", [[1.0]])), [])
+        # The relax list makes the difference the point of the comparison, as cpu-clock-sweep.yaml asks.
+        self.assertEqual(analysis.incomparable(off, full, relax=["run.profile_level"]), [])
+        self.assertEqual(analysis.incomparable(off, full, relax=["run.*"]), [])
+
+    def test_a_result_whose_own_repeats_disagree_on_profile_level_is_never_comparable(self):
+        mixed = mk_result("c", [[1.0], [1.1]], profile=["off", "full"])
+        plain = mk_result("d", [[1.0]])
+        self.assertIn("mixed profile levels within c", analysis.incomparable(mixed, plain))
+        self.assertIn("mixed profile levels within c", analysis.incomparable(plain, mixed))
+        # Mixing within one Result is a broken measurement, not a dimension to relax away.
+        self.assertIn("mixed profile levels within c", analysis.incomparable(mixed, plain, relax=["run.profile_level"]))
+
+    def test_a_result_without_repeat_props_counts_as_unprofiled(self):
+        self.assertEqual(analysis.incomparable(mk_result("c", [[1.0]], props=False), mk_result("d", [[1.0]])), [])
 
     def test_missing_repeat_props_count_as_the_label_policy(self):
         long = mk_result("long", [[13.0]] * 3, props=False)

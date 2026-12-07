@@ -59,9 +59,8 @@ def old_engine(tmp_path):
     return f"{sys.executable} {script}"
 
 
-@pytest.mark.parametrize(
-    "target", ["bench-plan", "bench-run", "bench-verdict", "bench-report"]
-)
+# No bench-report: the engine has no `report` verb, so that target never worked and is gone.
+@pytest.mark.parametrize("target", ["bench-plan", "bench-run", "bench-verdict"])
 def test_an_older_engine_is_noticed_and_tolerated(target, old_engine, tmp_path):
     base = [target, f"BENCH={old_engine}", f"BENCH_RESULTS_DIR={tmp_path / 'r'}"]
     out = make(*base, "BENCH_OPTIONAL=1")
@@ -343,10 +342,13 @@ def _card_guard_snippet():
         ({"AIU_WORLD_SIZE": "not-a-number"}, 1),
     ],
 )
-def test_the_card_guard_passes_only_with_a_device(env, rc):
+def test_the_card_guard_passes_only_with_a_device(env, rc, tmp_path):
+    # The snippet also checks the prebaked venv exists (PR 6912), so give it one.
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "activate").write_text("")
     r = subprocess.run(
         ["bash", "-euo", "pipefail", "-c", _card_guard_snippet()],
-        env={"PATH": os.environ["PATH"], **env},
+        env={"PATH": os.environ["PATH"], "PREBAKED_VENV_PATH": str(tmp_path), **env},
         capture_output=True,
         text=True,
     )
