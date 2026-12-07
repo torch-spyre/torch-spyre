@@ -329,6 +329,34 @@ def _mutation_target(op: ComputedBuffer) -> str | None:
     return target.get_name() if hasattr(target, "get_name") else None
 
 
+def _require_in_place_target(
+    name: str,
+    target: str,
+    placement: ShardedPlacement,
+    target_placement: ShardedPlacement,
+) -> None:
+    """Admit an in-place write into the sharded buffer ``target``.
+    The write reuses the target's chunks: core c stores to chunk c through the
+    target's own shard addresses, bound at launch like any sharded operand's,
+    and no sharded storage is allocated for the op. That is the same plan as a
+    read only if the target is sharded as the op's sharded reads are (same
+    shard dim, shard count and shard bytes); any other placement would move
+    data between cores, so it fails closed.
+    The aliasing rule is not checked here. The pointwise path of
+    ``plan_sharded_hbm`` already requires every sharded read to use the
+    write's index, so each core reads an element of its chunk before it stores
+    that element.
+    """
+    if target_placement != placement:
+        raise Unsupported(
+            f"{name}: in-place write into {target} needs the target and the "
+            f"sharded operands to share one placement; the target is "
+            f"{_describe_placements({target_placement})} and the operands are "
+            f"{_describe_placements({placement})}; moving data between "
+            "placements is not supported"
+        )
+
+
 def verify_mixed_args(sdsc_spec, shard_kernel_args) -> None:
     """Codegen guard for a kernel that mixes sharded and ordinary tensors.
 
@@ -1010,11 +1038,9 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
         if not isinstance(op, ComputedBuffer):
             continue
         target = _mutation_target(op)
-        if target is not None and target in placements:
-            raise Unsupported(
-                f"{op.get_name()}: in-place writes into sharded tensors are not "
-                "supported by non-unified kernels"
-            )
+        # A write into sharded storage (x.add_(y), torch.add(x, y, out=z)):
+        # admitted below as a pointwise op whose output is the target itself.
+        target_sharded = target is not None and target in placements
         rw = op_read_writes(op)
         reads = [dep for dep in rw.reads if isinstance(dep, MemoryDep)]
         operand_placements: list[Placement] = [
@@ -1022,6 +1048,13 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
         ]
         placement = combine_placements(op.get_name(), operand_placements)
         if placement is None:
+            if target_sharded:
+                # No sharded operand pins the split, so this would compile as
+                # a unified kernel writing chunked storage as one pointer.
+                raise Unsupported(
+                    f"{op.get_name()}: writes of unsharded data into a sharded "
+                    f"tensor ({target}) are not supported by non-unified kernels"
+                )
             continue
         name = op.get_name()
         # An unsharded tensor mutated in place from a sharded value, such as
@@ -1030,7 +1063,7 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
         # MutationLayout op that reads it. Replicas are read-only: writing
         # sharded data into one has no defined semantics yet, so fail closed.
         # TODO: positive once writes into replicas are designed (#5820).
-        if target is not None:
+        if target is not None and not target_sharded:
             raise Unsupported(
                 f"{name}: in-place writes of sharded data into an unsharded "
                 f"tensor ({target}) are not supported by non-unified kernels"
@@ -1067,6 +1100,15 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
                 f"{name}: non-unified kernels need BUNDLE_SYMBOLIC_ARGS=1"
             )
         _check_core_match(placement)
+        if target_sharded:
+            assert target is not None
+            if is_reduction:
+                raise Unsupported(
+                    f"{name}: in-place writes into sharded tensors are supported "
+                    f"for pointwise ops only ({target} is the target of a "
+                    "reduction)"
+                )
+            _require_in_place_target(name, target, placement, placements[target])
         if is_reduction:
             write = next(iter(rw.writes))
             sharded_reads = [dep for dep in reads if dep.name in placements]
