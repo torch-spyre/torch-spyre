@@ -12,8 +12,8 @@ For the surrounding allocator and the other solvers, see
 ## Where it sits
 
 `config.layout_solver = "simulated_annealing"` with `co_optimizing_lx_planning` routes to
-`CoOptimizingAllocator(layout_planning=SAFamily)`. `SAFamily` is a solver family over the
-optimization graph, as the CP-SAT family is. The allocator builds one `CoreDivisionBuffer` per
+`plan_allocation` with `SAFamily`. `SAFamily` is a solver family over the
+optimization graph, as the CP-SAT family is. `plan_allocation` builds one `CoreDivisionBuffer` per
 graph buffer — carrying the candidate division menu, the `cd_parent_matches` compatibility
 relation, and, where it could derive them, the per-candidate machinery that stands in for both
 (`division_space` and `residency_edges`). `SAFamily.encode` turns the list into an `AnnealModel`
@@ -109,7 +109,7 @@ tiling. What a tiling does is divide `_per_core_size` by `output_tile_count` as 
 `output_partition`, which can bring a buffer under `_eligible`'s capacity gate and be repaid in the
 HBM traffic residency then frees.
 
-The tiling half is attached only where `CoOptimizingAllocator._solver_chooses_tilings` holds: a
+The tiling half is attached only where `family_chooses_tilings` holds: a
 solver that both `generates_divisions()` and `chooses_tilings()` (this engine), and
 `config.auto_coarse_tiling` (off by default; see its comment).
 
@@ -234,7 +234,7 @@ Its price term is summed directly over the resident copies rather than compiled 
 
 ## The apply round
 
-`CoOptimizingAllocator._push_allocation` reads the plan back onto the optimization graph and
+`_push_allocation` reads the plan back onto the optimization graph and
 `apply_plan` writes it into the lowering. It applies the chosen `TileSpec`s first, so the
 ownership is built against the already-tiled op, the same apply the CP-SAT solve uses. It checks
 that each tiled buffer's applied per-core footprint is the one it was placed at, then restates
@@ -246,7 +246,7 @@ around.
 
 ## The objective
 
-**`cost_expr`** is `CoOptimizingAllocator._solve`'s symbolic prediction for the whole graph —
+**`cost_expr`** is `_solve`'s symbolic prediction for the whole graph —
 `sympy.sympify(predict_by_bundle(graph.operations, op_features, params=_COST_PARAMS))`, built from
 every buffer's own `sym_is_lx`/`sym_core_divs` (the same symbols the CP-SAT engine's cost
 expression is built from). `plan_layout_and_core_divisions(cost_expr)` compiles it once, per

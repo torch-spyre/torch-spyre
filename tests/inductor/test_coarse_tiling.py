@@ -8375,7 +8375,6 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
 
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad import utils as utils_module
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
         from torch_spyre._inductor.scratchpad.plan_solver import (
             CoreDivision,
             _check_in_place_relationships,
@@ -8424,19 +8423,18 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             OrToolsFamily,
         )
 
-        allocator = CoOptimizingAllocator(OrToolsFamily, size=4096)
         divisions = {op.name: [CoreDivision(splits={})] for op in ops}
         with (
             patch.object(utils_module, "op_read_writes", side_effect=read_writes),
             patch.object(
                 allocator_module, "clone_at_graph_boundaries", return_value=False
             ),
-            patch.object(allocator, "_cd_parent_relayouts", return_value={}),
+            patch.object(allocator_module, "_cd_parent_relayouts", return_value={}),
         ):
             uses = utils_module.calculate_liveness(graph)
             # The candidates the read gives before any drain extends a lifetime.
             candidates = {"reader": ("carry",), "tail": ("reader",)}
-            allocator._optimization_graph = SpyreOptimizationGraph(
+            optimization_graph = SpyreOptimizationGraph(
                 solve=SolveFacts(
                     buffers={
                         op.name: BufferFacts(
@@ -8454,10 +8452,15 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
                     drains={"carry": DrainFacts("update")},
                 )
             )
-            in_place = in_place_candidates(allocator._optimization_graph)
+            in_place = in_place_candidates(optimization_graph)
             self.assertEqual(in_place["reader"], ["carry"])
-            built = allocator._build_cd_bound_buffers(
-                graph, in_place, allocator_module._DivisionMap(divisions, set())
+            built, _ = allocator_module._build_cd_bound_buffers(
+                graph,
+                optimization_graph,
+                OrToolsFamily,
+                in_place,
+                allocator_module._DivisionMap(divisions, set()),
+                4096,
             )
 
         # Before the fix this raises: carry.end_time=4 != reader.start_time+1=3.

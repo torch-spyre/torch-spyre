@@ -94,15 +94,14 @@ different solver backends can drive this search; the sections below cover each i
 [Cost model](#cost-model) covers the model itself — how it plugs into the solvers, how to
 inspect it, and how to recalibrate it.
 
-The co-optimizer is reached through `CoOptimizingAllocator`
+The co-optimizer is reached through `plan_allocation`
 (`torch_spyre/_inductor/scratchpad/allocator.py`), gated by `config.co_optimizing_lx_planning`
 (env `CO_OPTIMIZING_LX_PLANNING`, **on by default**) and selected via `config.layout_solver`. It
 runs as a pre-scheduling pass: `V.graph` is live but `V.graph.scheduler` is still `None`, so
 fusion hasn't happened yet. The cost model therefore can't read a kernel's real fused grouping
 off the scheduler — it has to *estimate* one from the flat, ordered operation list instead.
-Without `co_optimizing_lx_planning`, each solver can still be selected on its own, but then it
-only *places* buffers against divisions some earlier pass already fixed — it never searches
-divisions itself. The joint behavior is what `CoOptimizingAllocator` adds on top.
+Without `co_optimizing_lx_planning`, `plan_allocation` runs the same model with every op's menu pinned to the division some earlier pass already fixed: the solve only *places* buffers
+and decides relayouts, and never searches divisions itself.
 
 `layout_solver`'s options are `"cpsat"` and `"simulated_annealing"`; any other value raises
 `ValueError`. Both are natively core-division-capable and reach a purpose-built joint solver
@@ -234,7 +233,7 @@ into the memory-only fallback for the whole graph; see the warning under [The
 objective](sa_co_optimization.md#the-objective) for the paths that still read it.
 :::
 
-The allocator adds one term to `cost_expr` that is not a latency: the idle-core tie-break (`CoOptimizingAllocator._idle_core_tiebreak`).
+LX planning adds one term to `cost_expr` that is not a latency: the idle-core tie-break (`idle_core_tiebreak` in `sog/cost.py`).
 Most of the model does not depend on an op's core count, so plans that differ only in how many cores an op uses are priced equally, and without the term the solver returns any of them, 1 core as readily as 32 (issues `#6330` and `#6753`).
 The term charges `CostParams.idle_core_tiebreak_ns` (1/32 ns) for every core an op leaves idle, at most 1 ns per op on 32 cores, so it orders ties toward more cores and cannot outweigh a difference the model does price.
 It is never part of `predict_ops` or the `SPYRE_DUMP_COST` report, and the `SPYRE_DUMP_COST_EXPR_FILE` record lists it apart from the bundles as `core_tiebreak`.
@@ -326,7 +325,7 @@ the tiled graph's ops, and the placement stands.
   falling back, since `OpSplitSpace.admits` is meant to offer only tilings the apply can build.
   See [The apply round](sa_co_optimization.md#the-apply-round) for the mechanics.
 
-- **Span-overflow tilings (CP-SAT)**: `scratchpad_planning` runs the span-overflow planner
+- **Span-overflow tilings (CP-SAT)**: `plan_allocation` runs the span-overflow planner
   before the solve. Each op it tiles is offered a menu of the tilings the solve can take, for now the
   planner's alone, and the solve picks one with the split. `cost_expr` prices a one-tiling menu with its concrete tile counts.
   See [Span-overflow tiling in the solve](scratchpad_planning.md#span-overflow-tiling-in-the-solve).
@@ -571,7 +570,7 @@ Open items from drafting this page that are worth resolving before calling it do
 ### Solver performance:
 
 - Nothing memoizes a co-optimizer solve across compiles. Every `torch.compile` that reaches
-  `CoOptimizingAllocator` runs a full CP-SAT solve or SA anneal from scratch, even for a graph
+  `plan_allocation` runs a full CP-SAT solve or SA anneal from scratch, even for a graph
   shape the search has already solved before. The caching that does exist
   (`torch_spyre/execution/kernel_cache.py`) is a different thing: its hash
   (`compute_specs_hash`) covers the *already-resolved* `OpSpec`/`LoopSpec` tree — the solver's

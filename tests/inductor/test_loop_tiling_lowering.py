@@ -93,8 +93,8 @@ def _before_tile_groups(before):
         # The one switch for who runs the planner: the pass and LX planning ask it.
         mock.patch.object(
             allocator_module,
-            "allocator_plans_span_overflow",
-            lambda allocator, g: False,
+            "family_plans_span_overflow",
+            lambda family, g: False,
         ),
     ):
         yield

@@ -54,8 +54,10 @@ from torch_spyre._inductor.loop_node import all_ops
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
 from torch_spyre._inductor.scratchpad import sa_cooptimizer as sa
 from torch_spyre._inductor.scratchpad.allocator import (
-    select_allocator,
+    _division_menus,
+    _planning_hardware,
 )
+from torch_spyre._inductor.scratchpad.sog.family import family_for
 from torch_spyre._inductor.scratchpad.sog.division_menus import (
     DivisionMenus,
     _spec_within_read_distance,
@@ -744,8 +746,8 @@ class DiscoveryReadDistanceTests(unittest.TestCase):
     def _candidates(self, op, **overrides):
         cfg = {**self._AUTO_CFG, **overrides}
         with ts_inductor_config.patch(cfg):
-            alloc = select_allocator()
-            return alloc._division_menus()._tiling_candidates(op, cfg["sencores"])
+            family = family_for(cfg["layout_solver"], _planning_hardware())
+            return _division_menus(family)._tiling_candidates(op, cfg["sencores"])
 
     def test_untiled_dropped_for_overspan_unhinted_op(self):
         op = _pointwise_op(_OVERFLOW_SHAPE)

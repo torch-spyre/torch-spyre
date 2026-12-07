@@ -25,6 +25,7 @@ from torch._inductor.graph import GraphLowering
 
 from torch_spyre._inductor import config
 from torch_spyre._inductor.core_mapping import PerCoreView
+from torch_spyre._inductor.logging_utils import get_inductor_logger, warn_once
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
 from torch_spyre._inductor.scratchpad.plan_solver import CoreDivision
 from torch_spyre._inductor.scratchpad.sog.flags import Optimization, Restriction, Rule
@@ -32,6 +33,8 @@ from torch_spyre._inductor.scratchpad.sog.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.scratchpad.sog.hardware import Hardware
 from torch_spyre._inductor.scratchpad.sog.steps import Step
 from torch_spyre._inductor.scratchpad.sog.tiling import TileSpec
+
+logger = get_inductor_logger("scratchpad.family")
 
 # What a rule is called in a provenance entry when no rule can be named for it.
 UNATTRIBUTED = "unattributed"
@@ -152,6 +155,34 @@ class Family(Protocol):
     OPTIMIZATIONS: ClassVar[Optimization]
     hardware: Hardware
 
+    @classmethod
+    def decides_lx_relayouts(cls) -> bool:
+        """Places the copy of an LX relayout and writes the relayouts it fires onto
+        the consumers it serves; the builder enumerates candidates only for it."""
+        ...
+
+    @classmethod
+    def generates_divisions(cls) -> bool:
+        """Generates each op's candidate divisions from its split space rather than
+        choosing among the menu."""
+        ...
+
+    @classmethod
+    def chooses_tilings(cls) -> bool:
+        """Chooses each op's coarse tiling together with its division."""
+        ...
+
+    @classmethod
+    def tilings_from_menu(cls) -> bool:
+        """Takes each op's tilings off the menu rather than generating its own."""
+        ...
+
+    @classmethod
+    def linear_cost_only(cls) -> bool:
+        """Minimizes only a cost expression that lowers to linear terms, so the
+        objective must avoid the cost model's fractional powers."""
+        ...
+
     def encode(
         self,
         graph: SpyreOptimizationGraph,
@@ -179,9 +210,28 @@ def register_family(solver: str, family: Callable[[Hardware], Family]) -> None:
 
 
 def family_for(solver: str, hardware: Hardware) -> Family:
-    """The family for a ``config.layout_solver`` value, made for ``hardware``."""
-    importlib.import_module("torch_spyre._inductor.scratchpad.sog.ortools_family")
+    """The family for a ``config.layout_solver`` value, made for ``hardware``.
+
+    ``"cpsat"`` without ortools gives the ``"simulated_annealing"`` family.
+    """
+    ortools_family = importlib.import_module(
+        "torch_spyre._inductor.scratchpad.sog.ortools_family"
+    )
     importlib.import_module("torch_spyre._inductor.scratchpad.sa_cooptimizer")
     if solver not in FAMILIES:
-        raise ValueError(f"layout_solver '{solver}' has no solver family")
+        raise ValueError(
+            f"Invalid layout_solver config option '{solver}': expected "
+            + " or ".join(repr(name) for name in sorted(FAMILIES))
+            + "."
+        )
+    if solver == "cpsat" and ortools_family.cp_model is None:
+        # Once per process: this runs for every compile.
+        warn_once(
+            logger,
+            "cpsat_unavailable",
+            "cpsat layout solver unavailable (%s); falling back to the "
+            "simulated_annealing family.",
+            ortools_family._CP_MODEL_IMPORT_ERROR or "ortools is not installed",
+        )
+        solver = "simulated_annealing"
     return FAMILIES[solver](hardware)

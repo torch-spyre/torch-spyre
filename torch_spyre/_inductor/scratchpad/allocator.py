@@ -15,7 +15,7 @@
 import functools
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
@@ -63,6 +63,7 @@ from torch_spyre._inductor.scratchpad.sog.division_pairs import (
     parent_residency_edges,
 )
 from torch_spyre._inductor.scratchpad.sog.division_menus import DivisionMenus
+from torch_spyre._inductor.scratchpad.sog.family import Family, family_for
 from torch_spyre._inductor.scratchpad.sog.cost import (
     bundle_cost_terms,
     idle_core_tiebreak,
@@ -113,14 +114,13 @@ from torch_spyre._inductor.constants import (
 )
 
 from torch_spyre._inductor import config, timing_recorder
-from torch_spyre._inductor.logging_utils import get_inductor_logger, warn_once
+from torch_spyre._inductor.logging_utils import get_inductor_logger
 from torch_spyre._inductor.loop_facts import (
     enclosing_loops,
 )
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.scratchpad.lx_relayout import (
     FiredRelayoutGroup,
-    LXRelayoutPlan,
     RelayoutCandidate,
 )
 from torch_spyre._inductor.cost_model import CostParams
@@ -260,308 +260,195 @@ class ScratchpadOptimizationPass(ABC):
         pass
 
 
-#: ``plan_allocation``'s template hooks, timed as one region each. The per-pass
-#: timer sees the whole pass as a single region, and that region is a significant
-#: fraction of frontend compile -- with nothing to say which part. These are the
-#: finest attribution available without guessing at internals. The measured share
-#: belongs in the pull request, not here, where it would go stale.
-#:
-#: Named rather than wrapped at the call sites, for two reasons: an override is a
-#: different function object and gets timed without touching its call site, and
-#: main reshapes ``plan_allocation``'s skeleton often enough that a block of
-#: ``with`` statements would conflict where this table does not.
-#:
-#: Hook name -> region suffix. The suffix is spelled out rather than derived from
-#: the method name so a rename upstream can keep the metric the sweeps already
-#: hold. ``tests/test_scratchpad_substage_timers.py`` fails if an entry here times
-#: nothing, so a rename is caught by the change that makes it.
-_TIMED_HOOKS = {
-    "_run_passes": "run_passes",
-    "_prepare_buffers": "prepare_buffers",
-    "_build_solver": "build_solver",
-    "_solve": "solve",
-    "_finalize_lx_relayout_allocation": "finalize_relayout",
-    "_post_solve": "post_solve",
-    "_get_spill_reasons": "spill_reasons",
-    "_push_allocation": "push_allocation",
-    "_log_lx_pinning": "log_pinning",
-}
+def _timed(suffix: str) -> Callable[[Callable], Callable]:
+    """Time the function as the region ``stage:Scratchpad:<suffix>``.
 
-
-def _time_hooks(cls: type) -> type:
-    """Wrap each of ``_TIMED_HOOKS`` the class defines in a timing region.
-
-    Applied to the subclass as well as the base: an override is a different
-    function object, and timing the base's method would miss it entirely.
-    ``timing_recorder.stage`` is inert unless ``TORCH_SPYRE_TIMING=1``, so this
-    costs one Python frame per hook on a production compile.
+    The per-pass timer sees the whole of LX planning as one region, which is a
+    significant fraction of frontend compile and says nothing of which part.
+    ``timing_recorder.stage`` is inert unless ``TORCH_SPYRE_TIMING=1``, so this costs
+    one Python frame per call on a production compile. A suffix is spelled out
+    rather than derived from the function name so a rename keeps the metric the
+    sweeps already hold; ``tests/test_scratchpad_substage_timers.py`` lists them.
     """
-    for name, suffix in _TIMED_HOOKS.items():
-        attr = cls.__dict__.get(name)
-        if attr is None:
-            continue
-        # A hook may be a staticmethod -- _run_passes is -- and wrapping the
-        # function it holds without putting it back in the same descriptor adds
-        # a self argument the original does not take.
-        kind = type(attr) if isinstance(attr, (staticmethod, classmethod)) else None
-        function = attr.__func__ if kind else attr
-        if getattr(function, "_ts_timed", False):
-            continue
-        region = f"stage:Scratchpad:{suffix}"
+    region = f"stage:Scratchpad:{suffix}"
 
+    def decorate(function: Callable) -> Callable:
         @functools.wraps(function)
-        def timed(*args, _f=function, _r=region, **kwargs):
-            with timing_recorder.stage(_r):
-                return _f(*args, **kwargs)
+        def timed(*args, **kwargs):
+            with timing_recorder.stage(region):
+                return function(*args, **kwargs)
 
-        timed._ts_timed = True  # type: ignore[attr-defined]
-        setattr(cls, name, kind(timed) if kind else timed)
-    return cls
+        timed._stage = region  # type: ignore[attr-defined]
+        return timed
+
+    return decorate
 
 
-@_time_hooks
-class ScratchpadAllocator:
+def plan_allocation(lowering: GraphLowering) -> None:
+    """Plan the LX scratchpad of a lowered graph: tile what the solve leaves to the
+    span-overflow planner, solve, check and apply the plan, and run the post passes.
+
+    A solve with no plan leaves every buffer in HBM (:func:`plan_nothing`). Runs
+    after stickification, with the ops in topological order.
     """
-    Class for allocating on scratchpad
-    """
-
-    _decides_lx_relayouts: bool = False
-
-    def __init__(
-        self,
-        layout_planning: Any,
-        size: int,
-        pre_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
-        post_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
-    ):
-        """Configure the allocator with a solver class and graph passes.
-
-        Args:
-            layout_planning: Class of the solver that assigns LX addresses to
-                lifetime-bound buffers, asked for its capabilities before any
-                solve: a :class:`MemoryPlanSolver`, or a solver family
-                (``OrToolsFamily``). A solver is single-use -- buffers are
-                required at its construction -- so the allocator builds a fresh
-                one per solve (see :meth:`_build_solver`) rather than holding a
-                live instance.
-            size: LX size
-            pre_optimization_passes: Graph passes applied before layout planning.
-                Defaults to no passes.
-            post_optimization_passes: Graph passes applied after layout planning.
-                Defaults to no passes.
-        """
-        if pre_optimization_passes is None:
-            pre_optimization_passes = []
-        if post_optimization_passes is None:
-            post_optimization_passes = []
-
-        # Populated during plan_allocation: maps buffer/op name → reason string.
-        # Stamped by _record_spill_reasons from the solver's own spill_reasons
-        # (the declared residency verdict, or its capacity check)
-        # (for the solver decision). Reset at the start of each plan_allocation.
-        self.pre_optimization_passes = pre_optimization_passes
-        self.post_optimization_passes = post_optimization_passes
-        self.layout_planning: Any = layout_planning
-        self.size = size
-        # The loop carries the joint allocator ties to their writers, kept for the
-        # post-solve checks.  The placement path leaves this empty.
-        self._carry_ownership = CarryOwnership()
-        # Staged matmul result -> its collective (first) and every later access.
-        self._collective_output_stages: dict[str, tuple[Operation, ...]] = {}
-        # The graph and card of the plan being made, set by plan_allocation.
-        self._optimization_graph: SpyreOptimizationGraph | None = None
-        self._hardware: Hardware | None = None
-        # The family and its solution, when a family planned the buffers.
-        self._planned: BufferedFamily | None = None
-
-    def _planning_hardware(self) -> Hardware:
-        """The card for this plan, with the cores and LX capacity the pass runs at."""
-        return replace(
-            HARDWARE[config.hardware], cores=config.sencores, lx_bytes=self.size
+    hardware = _planning_hardware()
+    family = family_for(config.layout_solver, hardware)
+    span_overflow = _plan_span_overflow(family, lowering)
+    try:
+        _solve_and_apply_plan(
+            lowering, family, hardware, span_overflow_menus=span_overflow.menus
         )
+    except SolveError as error:
+        # Strong exception guarantee: SolveError comes from the solve, or from the
+        # span-overflow menu check before it (``_division_map``), before anything
+        # commits divisions, relayouts or addresses, and no pass runs before it.
+        # The one change to the graph before it is _plan_span_overflow's: the
+        # span-overflow groups the solve cannot take, tiled with the planner's
+        # tilings. The groups left to the failed solve take the planner's tilings
+        # too, before the deferred ops are divided.
+        apply_planner_tilings(
+            lowering, span_overflow.left, span_overflow.dim_hint_assignments
+        )
+        plan_nothing(lowering, f"layout_solver={config.layout_solver}: {error}")
 
-    def _build_solver(self, buffers: Sequence[Any]) -> BufferedFamily:
-        """The family from :attr:`layout_planning`, bound to ``buffers``."""
-        assert self.layout_planning is not None
-        return BufferedFamily(
-            family=self.layout_planning(
-                self._hardware
-                if self._hardware is not None
-                else self._planning_hardware()
+
+def _planning_hardware() -> Hardware:
+    """The card for this plan, with the cores and LX capacity the pass runs at."""
+    return replace(
+        HARDWARE[config.hardware],
+        cores=config.sencores,
+        lx_bytes=_lx_planning_size(),
+    )
+
+
+def _post_optimization_passes(family: Family) -> list[ScratchpadOptimizationPass]:
+    """The passes that run after the plan is applied.
+
+    LxContextSwitchingPass replaces PR3683's blanket "never pin a buffer to LX
+    across an extern kernel" guard with a real fix (bracket the risky call with
+    per-buffer dump/restore instead). Both are gated by the same flag -- see the
+    matching comments on _extern_kernel_in_live_range's two call sites -- so this
+    list is empty exactly when that guard is active.
+    """
+    if config.co_optimizing_lx_planning and isinstance(family, SAFamily):
+        return []
+    # Imported locally: lx_context_switching imports ScratchpadOptimizationPass
+    # from this module, so a top-level import here would be circular.
+    from torch_spyre._inductor.scratchpad.lx_context_switching import (
+        LxContextSwitchingPass,
+    )
+
+    return [LxContextSwitchingPass()] if config.enable_lx_context_switching else []
+
+
+def _solve_and_apply_plan(
+    lowering: GraphLowering,
+    family: Family,
+    hardware: Hardware,
+    *,
+    span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
+) -> None:
+    """Build the optimization graph, solve it with ``family``, write the plan into
+    ``lowering`` and run the post passes.
+
+    Args:
+        span_overflow_menus: Name of each op whose span-overflow tiling is left to
+            the solve -> the tilings the solve picks from. Only a family that takes
+            tilings off the menu is given any (:func:`family_plans_span_overflow`).
+    """
+    post_passes = _post_optimization_passes(family)
+    graph = _build_optimization_graph(
+        lowering, hardware, family, span_overflow_menus=span_overflow_menus
+    )
+    # The state the solve prices: built once, and passed down as an argument.
+    # Nothing edits the graph between here and the solve (measured over 419
+    # plan_allocation runs for loop queries A1); a stale program is not detected
+    # (an open question for #6675 A2/A3), though an op it does not hold raises
+    # ``KeyError``.
+    program = LoopProgram(lowering)
+    buffers, carry = _prepare_buffers(
+        lowering, graph, family, hardware.lx_bytes, program=program
+    )
+    solver = BufferedFamily(family=family, graph=graph, buffers=list(buffers))
+    allocation = _solve(
+        solver,
+        lowering,
+        hardware,
+        program=program,
+        span_overflow_menus=span_overflow_menus,
+    )
+    _finalize_lx_relayout_allocation(allocation)
+    _post_solve(allocation, carry)
+    _push_allocation(lowering, solver, hardware, carry)
+    log_solver_decisions(lowering, allocation)
+    _log_lx_pinning(lowering, _get_spill_reasons(lowering, allocation))
+    _run_passes(post_passes, lowering)
+
+
+@_timed("run_passes")
+def _run_passes(
+    passes: Sequence[ScratchpadOptimizationPass], lowering: GraphLowering
+) -> None:
+    for p in passes:
+        p.apply_pass(lowering)
+
+
+def _build_optimization_graph(
+    lowering: GraphLowering,
+    hardware: Hardware,
+    family: Family,
+    span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
+) -> SpyreOptimizationGraph:
+    """Read the lowering into the optimization graph the solve is built from."""
+    with timing_recorder.stage("stage:Scratchpad:build_graph"):
+        return Builder(hardware).build(
+            lowering,
+            division_is_fixed=False,
+            solve=SolveReadOptions(
+                [],
+                family.decides_lx_relayouts(),
+                RelayoutPricing(hardware.lx_bytes, _COST_PARAMS),
             ),
-            graph=self._optimization_graph or SpyreOptimizationGraph(),
-            buffers=list(buffers),
+            menus=_division_menus(family),
+            span_overflow_menus=span_overflow_menus,
         )
 
-    def plan_allocation(
-        self,
-        graph: GraphLowering,
-        *,
-        span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
-    ):
-        """Run pre-passes, assign LX addresses to eligible buffers, then run post-passes.
 
-        This is a template method: the skeleton (pre-passes ->
-        generate buffers -> solve -> commit -> record reasons ->
-        push -> log -> post-passes) is fixed, while subclasses override the
-        ``_prepare_buffers`` / ``_solve`` / ``_post_solve`` /
-        ``_record_spill_reasons`` hooks to swap in their buffer type, solver
-        call, and post-solve commit.
+def _division_menus(family: Family) -> DivisionMenus:
+    """The division menus the optimization graph is built with. Without
+    ``co_optimizing_lx_planning`` every op keeps the division work division
+    committed, so the solve places buffers and decides relayouts only."""
+    return DivisionMenus(
+        tilings_from_menu=family.tilings_from_menu(),
+        pin_all=not config.co_optimizing_lx_planning,
+    )
 
-        Subclasses override hooks, never this body. A solve that must act on its
-        own result -- coarse tiling applies the tilings it selected -- does so
-        in ``_post_solve`` rather than by copying the skeleton: a copy silently
-        misses every later change to the shared steps (it already did, on
-        ``_solve``'s arity).
 
-        Args:
-            graph: Lowered graph whose buffers will be assigned LX scratchpad
-                addresses where viable.
-            span_overflow_menus: Name of each op whose span-overflow tiling is
-                left to the solve -> the tilings the solve picks from. Only an
-                allocator that takes them is given any
-                (:func:`allocator_plans_span_overflow`).
-        """
-        self._run_passes(self.pre_optimization_passes, graph)
-        self._build_optimization_graph(graph, span_overflow_menus=span_overflow_menus)
-        # The state the solve prices: built once, after the pre-passes, and passed
-        # down as an argument (never kept on ``self``). Nothing edits the graph
-        # between here and the solve (measured over 419 plan_allocation runs for
-        # loop queries A1); a stale program is not detected (an open question
-        # for #6675 A2/A3), though an op it does not hold raises ``KeyError``.
-        program = LoopProgram(graph)
-        buffers = self._prepare_buffers(graph, program=program)
-        solver = self._build_solver(buffers)
-        allocation = self._solve(
-            solver, graph, program=program, span_overflow_menus=span_overflow_menus
-        )
-        self._planned = solver
-        accepted_lx_relayouts = self._finalize_lx_relayout_allocation(allocation, graph)
-        self._post_solve(graph, allocation, accepted_lx_relayouts)
-        self._push_allocation(graph, allocation, accepted_lx_relayouts)
-        self._log_applied_plan(graph, allocation)
-        reasons = self._get_spill_reasons(graph, allocation)
-        self._log_lx_pinning(graph, reasons)
-        self._run_passes(self.post_optimization_passes, graph)
+@_timed("log_pinning")
+def _log_lx_pinning(lowering: GraphLowering, reasons: dict) -> None:
+    """Log the final LX pinning decision for every op in the graph."""
+    # Skip the per-op getattr walk unless DEBUG is on.
+    if not logger.isEnabledFor(logging.DEBUG):
+        return
+    for op in lowering.operations:
+        reason = reasons.get(op.name, "lx")
+        logger.debug("lx_pinning: %s (%s) → %s", op.name, op_short_name(op), reason)
 
-    @staticmethod
-    def _run_passes(
-        passes: Sequence[ScratchpadOptimizationPass], graph: GraphLowering
-    ) -> None:
-        for p in passes:
-            p.apply_pass(graph)
 
-    def _build_optimization_graph(
-        self,
-        graph: GraphLowering,
-        span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
-    ) -> None:
-        """Read the lowering into the optimization graph the solve is built from."""
-        self._hardware = self._planning_hardware()
-        with timing_recorder.stage("stage:Scratchpad:build_graph"):
-            self._optimization_graph = Builder(self._hardware).build(
-                graph,
-                division_is_fixed=False,
-                solve=SolveReadOptions(
-                    [],
-                    self._decides_lx_relayouts,
-                    self._relayout_pricing(),
-                ),
-                menus=self._division_menus(),
-                span_overflow_menus=span_overflow_menus,
-            )
-
-    def _division_menus(self) -> DivisionMenus:
-        """The division menus the optimization graph is built with."""
-        raise NotImplementedError
-
-    def _relayout_pricing(self) -> RelayoutPricing:
-        """What the graph's relayout options are priced by."""
-        raise NotImplementedError
-
-    def _prepare_buffers(
-        self, graph: GraphLowering, *, program: LoopProgram
-    ) -> Sequence[Any]:
-        """The buffers to hand the solver. ``program`` is ``graph``'s, built by
-        ``plan_allocation``."""
-        raise NotImplementedError
-
-    def _solve(
-        self,
-        solver: BufferedFamily,
-        graph: GraphLowering,
-        *,
-        program: LoopProgram,
-        span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
-    ) -> Sequence[Any]:
-        """Assign LX addresses and divisions."""
-        raise NotImplementedError
-
-    def _finalize_lx_relayout_allocation(
-        self,
-        allocation: Sequence[LifetimeBoundBuffer],
-        graph: GraphLowering,
-    ) -> list[LXRelayoutPlan]:
-        """The relayout plans the solve fired."""
-        raise NotImplementedError
-
-    def _post_solve(
-        self,
-        graph: GraphLowering,
-        allocation: Sequence[Any],
-        accepted_lx_relayouts: Sequence[LXRelayoutPlan],
-    ) -> None:
-        """Hook run after the solve and the relayout finalization, before
-        reasons/push. Base: nothing to commit."""
-
-    def _get_spill_reasons(
-        self,
-        graph: GraphLowering,
-        allocation: Sequence[LifetimeBoundBuffer],
-    ) -> dict:
-        """The spill reason of every buffer that did not land in LX."""
-        raise NotImplementedError
-
-    def _get_op_name(self, op: Any) -> str:
-        return op_short_name(op)
-
-    def _log_lx_pinning(self, graph: GraphLowering, reasons: dict) -> None:
-        """Log the final LX pinning decision for every op in the graph."""
-        # Skip the per-op getattr walk unless DEBUG is on.
-        if not logger.isEnabledFor(logging.DEBUG):
-            return
-        for op in graph.operations:
-            reason = reasons.get(op.name, "lx")
-            logger.debug(
-                "lx_pinning: %s (%s) → %s",
-                op.name,
-                self._get_op_name(op),
-                reason,
-            )
-
-    def _push_allocation(
-        self,
-        graph: GraphLowering,
-        buffers: Sequence[LifetimeBoundBuffer],
-        accepted_lx_relayouts: list[LXRelayoutPlan],
-    ):
-        """Decode the plan onto the optimization graph, then write it into the
-        lowering."""
-        assert self._optimization_graph is not None and self._hardware is not None
-        assert self._planned is not None and self._planned.solution is not None
-        buffers_by_name = {buffer.name: buffer for buffer in buffers}
-        _assert_drain_division_pairs(
-            self._optimization_graph, self._carry_ownership, buffers_by_name
-        )
-        self._planned.family.read_back(
-            self._planned.solution, self._optimization_graph, graph
-        )
-        apply_plan(self._optimization_graph, graph, self._hardware)
-
-    def _log_applied_plan(
-        self, graph: GraphLowering, allocation: Sequence[Any]
-    ) -> None:
-        """Hook run after the plan is written into the lowering. Base: nothing."""
+@_timed("push_allocation")
+def _push_allocation(
+    lowering: GraphLowering,
+    solver: BufferedFamily,
+    hardware: Hardware,
+    carry: CarryOwnership,
+) -> None:
+    """Decode the plan onto the optimization graph, then write it into the
+    lowering."""
+    assert solver.solution is not None
+    buffers_by_name = {buffer.name: buffer for buffer in solver.buffers}
+    _assert_drain_division_pairs(solver.graph, carry, buffers_by_name)
+    solver.family.read_back(solver.solution, solver.graph, lowering)
+    apply_plan(solver.graph, lowering, hardware)
 
 
 def _lx_planning_size() -> int:
@@ -636,1172 +523,1005 @@ class _DivisionMap(NamedTuple):
     menu_indices: dict[str, list[int]] | None = None
 
 
-@_time_hooks
-class CoOptimizingAllocator(ScratchpadAllocator):
-    def __init__(
-        self,
-        layout_planning: Any,
-        size: int,
-        pre_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
-        post_optimization_passes: list[ScratchpadOptimizationPass] | None = None,
-        pin_divisions: bool = False,
-    ):
-        """Joint core-division + LX-placement allocator.
-
-        Args:
-            layout_planning: Class of a solver family -- the OR-Tools
-                ``OrToolsFamily`` (ILP) or ``SAFamily``. The ortools-missing
-                fallback to ``SAFamily`` lives in :func:`select_allocator`,
-                which never constructs this allocator without a valid factory.
-            pre_optimization_passes: Graph passes applied before layout planning.
-            post_optimization_passes: Graph passes applied after layout planning.
-            pin_divisions: Keep every op at the division work division committed,
-                so the solve places buffers and decides relayouts only.
-        """
-        super().__init__(
-            layout_planning=layout_planning,
-            size=size,
-            pre_optimization_passes=pre_optimization_passes,
-            post_optimization_passes=post_optimization_passes,
+@_timed("prepare_buffers")
+def _prepare_buffers(
+    lowering: GraphLowering,
+    graph: SpyreOptimizationGraph,
+    family: Family,
+    lx_bytes: int,
+    *,
+    program: LoopProgram,
+) -> tuple[list[CoreDivisionBuffer], CarryOwnership]:
+    """The buffers to hand the solver, and the loop carries the solve ties to
+    their writers. ``program`` is ``lowering``'s, built by the caller."""
+    in_place = in_place_candidates(graph)
+    division_map = _division_map(graph)
+    divisions = division_map.divisions
+    pending = pending_pin_menus(graph)
+    lowering_ops = {op.get_name(): op for op in lowering.operations}
+    while True:
+        buffers, carry = _build_cd_bound_buffers(
+            lowering, graph, family, in_place, division_map, lx_bytes
         )
-        self.layout_planning = layout_planning
-        self.pin_divisions = pin_divisions
-        self._decides_lx_relayouts = layout_planning.decides_lx_relayouts()
-        self._tilings_from_menu = layout_planning.tilings_from_menu()
-        if config.lx_planner_relayout and not self._decides_lx_relayouts:
-            logger.debug(
-                "%s does not decide LX relayouts; continuing without relayout",
-                layout_planning.__name__,
-            )
-
-    def _prepare_buffers(
-        self, graph: GraphLowering, *, program: LoopProgram
-    ) -> Sequence[Any]:
-        assert self._optimization_graph is not None
-        in_place = in_place_candidates(self._optimization_graph)
-        division_map = self._division_map(graph)
-        divisions = division_map.divisions
-        pending = pending_pin_menus(self._optimization_graph)
-        lowering_ops = {op.get_name(): op for op in graph.operations}
-        while True:
-            buffers = self._build_cd_bound_buffers(graph, in_place, division_map)
-            if not pending:
-                return buffers
-            pricing = {
-                op.get_name(): op for op in self._pricing_operations(graph, buffers)
-            }
-            rejected = [
-                name
-                for name in pending
-                if pricing.get(name) is None
-                or pricing.get(name) is lowering_ops[name]
-                # The priced op is the projection's stand-in for ``op``, which is
-                # the one the program holds.
-                or not self._direct_read_candidates_priced(
-                    pricing[name],
-                    divisions[name],
-                    buffers,
-                    program=program,
-                    stands_in_for=stood_in_for(pricing[name], lowering_ops),
-                )
-            ]
-            if not rejected:
-                return buffers
-            for name in rejected:
-                menu = pending.pop(name)
-                assert menu.pin_index is not None
-                fixed = core_division(menu.options[menu.pin_index])
-                assert fixed.cores_used <= config.sencores, (
-                    f"{name}: fixed direct-read division over the "
-                    f"{config.sencores}-core budget"
-                )
-                if menu.pin_violation is not None:
-                    raise Unsupported(menu.pin_violation)
-                logger.debug(
-                    "keep upstream division for %s: %s",
-                    name,
-                    "unproved or unpriced direct read",
-                )
-                divisions[name] = [fixed]
-                assert division_map.menu_indices is not None
-                division_map.menu_indices[name] = [menu.pin_index]
-                division_map.enumerated.discard(name)
-            # Menus affect input clones and relayouts. Rebuild their actual
-            # allocation context and recheck the remaining expanded reads.
-            # Rejection is monotonic, so this terminates after at most one pin
-            # per deferred read, without changing the graph or the late proof.
-
-    @property
-    def takes_span_overflow_tilings(self) -> bool:
-        """Takes span-overflow menus (``plan_allocation``'s
-        ``span_overflow_menus``): it takes tilings off its menus."""
-        return self._tilings_from_menu
-
-    @staticmethod
-    def _direct_read_candidates_priced(
-        op,
-        divisions,
-        buffers,
-        *,
-        program: LoopProgram,
-        stands_in_for: Operation | None,
-    ) -> bool:
-        """Whether every candidate division of ``op``, the projected direct read
-        standing in for ``stands_in_for`` (the graph's op), has a transport
-        price. The trip is asked of ``stands_in_for``: ``program`` does not hold
-        ``op``."""
-        from torch_spyre._inductor.cost_model import transport_dma_cost_available
-        from torch_spyre._inductor.cost_features import extract_op_features
-        from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
-
-        if op is None or not any(buf.name == op.get_name() for buf in buffers):
-            return False
-        is_lx = {buf.name: buf.sym_is_lx for buf in buffers}
-        return all(
-            transport_dma_cost_available(
-                extract_op_features(
-                    op,
-                    _work_slices(op, division),
-                    program=program,
-                    stands_in_for=stands_in_for,
-                    is_lx=is_lx,
-                ),
-                _COST_PARAMS,
-            )
-            for division in divisions
-        )
-
-    @staticmethod
-    def _pricing_operations(graph, buffers):
-        from torch_spyre._inductor.read_copy_elision import (
-            project_transport_read_copies,
-        )
-
-        return project_transport_read_copies(
-            graph,
-            {buf.name: [cd.splits for cd in buf.core_divisions] for buf in buffers},
-            relayout_sources={
-                buf.relayout_parent
-                for buf in buffers
-                if isinstance(buf, RelayoutCopyBuffer)
-            },
-        )
-
-    def _solve(
-        self,
-        solver: BufferedFamily,
-        graph: GraphLowering,
-        *,
-        program: LoopProgram,
-        span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
-    ) -> Sequence[Any]:
-        pricing_ops = self._pricing_operations(graph, solver.buffers)
-
-        if (
-            config.auto_coarse_tiling
-            and self.layout_planning.chooses_tilings()
-            and self.layout_planning.linear_cost_only()
-        ):
-            # The cost model is flat in both axes the tiling search moves along:
-            # it has no term for tile size and none for cut count, so every
-            # candidate tiling scores identically and the choice falls to
-            # whichever optimum the multi-worker portfolio reaches first (the
-            # same graph drew 1, 2, 3 or 4 cuts run to run at one identical
-            # objective value). Worse, it is not merely uninformative there --
-            # #3810 makes it raise on symbolic args once an op is output-tiled.
-            # Hand the solver no cost expression at all and let its
-            # lexicographic ladder rank residency, cuts, parallelism and
-            # division shape instead. Off this path the expression is unchanged
-            # and still the objective.
-            logger.debug(
-                "cost objective skipped: auto_coarse_tiling makes tile size and "
-                "cut count decision axes the cost model cannot score"
-            )
-            result = self._plan_jointly(solver, None)
-            assert not any(buffer.lx_relayout_plans for buffer in result), (
-                "CoOptimizingAllocator does not support LX relayout"
-            )
-            return result
-
-        # Feature extraction runs inside the same fallback: a candidate tiling
-        # can raise Unsupported (an axis with no resolvable loop variable) or
-        # ValueError (candidates on an already coarse-tiled op), and either
-        # costs the objective, not the compile.
-        assert self._hardware is not None and self._optimization_graph is not None
-        # TypeError is in the set because a cost-model branch over an undecided
-        # `is_lx`/`output_split` raises "cannot determine truth value of Relational"
-        # rather than anything the model raises itself (issue #4233); every tiling
-        # surface that did so now skips a symbolic tile height in `cost_model`, so this
-        # only has to keep a FUTURE symbolic-hostile branch from killing a compile.
-        # Losing the expression costs the objective, not correctness -- but it costs it
-        # in BOTH engines now that #4164 has the annealer consume cost_expr: CP-SAT falls
-        # back to its lexicographic solve and `_build_score_fn` returns None, dropping
-        # the annealer to the memory-only objective. Nothing downstream reports that, so
-        # log it here -- with the traceback, since the message alone ("cannot determine
-        # truth value of Relational") names no op, bundle or term -- and honour
-        # `_cpsat_warn_on_cost_expr` as `OrToolsFamily._lower_cost_expr` does.
-        # Without that escape hatch a TypeError from ordinary drift, say a signature
-        # change or a None in a term, is a silent objective loss no test can fail on.
-        inputs: CostInputs | None = None
-        try:
-            inputs = CostInputs.from_lowering(
-                graph,
-                self._optimization_graph,
-                solver.buffers,
-                pricing_ops,
-                _COST_PARAMS,
+        if not pending:
+            return buffers, carry
+        pricing = {op.get_name(): op for op in _pricing_operations(lowering, buffers)}
+        rejected = [
+            name
+            for name in pending
+            if pricing.get(name) is None
+            or pricing.get(name) is lowering_ops[name]
+            # The priced op is the projection's stand-in for ``op``, which is
+            # the one the program holds.
+            or not _direct_read_candidates_priced(
+                pricing[name],
+                divisions[name],
+                buffers,
                 program=program,
-                span_overflow_menus=span_overflow_menus,
+                stands_in_for=stood_in_for(pricing[name], lowering_ops),
             )
-            cost_expr = self._hardware.cost_model(self._optimization_graph, inputs)
-        except (ValueError, RuntimeError, TypeError) as e:
-            logger.warning(
-                "cost objective unavailable (%s: %s); the solver falls back to its "
-                "own objective",
-                type(e).__name__,
-                e,
-                exc_info=True,
+        ]
+        if not rejected:
+            return buffers, carry
+        for name in rejected:
+            menu = pending.pop(name)
+            assert menu.pin_index is not None
+            fixed = core_division(menu.options[menu.pin_index])
+            assert fixed.cores_used <= config.sencores, (
+                f"{name}: fixed direct-read division over the "
+                f"{config.sencores}-core budget"
             )
-            if not config._cpsat_warn_on_cost_expr:
-                raise
-            cost_expr = None
+            if menu.pin_violation is not None:
+                raise Unsupported(menu.pin_violation)
+            logger.debug(
+                "keep upstream division for %s: %s",
+                name,
+                "unproved or unpriced direct read",
+            )
+            divisions[name] = [fixed]
+            assert division_map.menu_indices is not None
+            division_map.menu_indices[name] = [menu.pin_index]
+            division_map.enumerated.discard(name)
+        # Menus affect input clones and relayouts. Rebuild their actual
+        # allocation context and recheck the remaining expanded reads.
+        # Rejection is monotonic, so this terminates after at most one pin
+        # per deferred read, without changing the graph or the late proof.
 
-        result = self._plan_jointly(solver, cost_expr)
-        if any(buffer.lx_relayout_plans for buffer in result):
-            raise AssertionError("CoOptimizingAllocator does not support LX relayout")
-        if config.dump_cost_expr_file and cost_expr is not None:
-            assert inputs is not None
-            # The objective as solved: its terms, the chosen symbol values and
-            # the evaluated prices, for the summarize-sdsc skill.
-            from torch_spyre._inductor.dump_common import (
-                emit_json_line,
-                origin_op_name,
-            )
 
-            # No graph identity: the kernel name and directory hash are
-            # assigned at codegen, and `get_output_names()` is empty here. A
-            # reader pairs records to kernels by position -- they are appended
-            # in solve order -- so a counter would add only process-global state.
-            #
-            # Ops are named twice because the numeric cost dump names them
-            # twice: `op_names` matches its block heading and is what a human
-            # reads, `op_ids` matches its `output opN` line and is unique, so it
-            # is the key that joins the two dumps.
-            op_names, op_ids = {}, {}
-            for op in graph.operations or ():
-                # All three names or none: a half-written pair would leave the
-                # two maps disagreeing about which ops exist.
-                try:
-                    named = (op.get_name(), origin_op_name(op), op.get_operation_name())
-                except Exception:  # pragma: no cover - naming is best-effort
-                    continue
-                op_names[named[0]], op_ids[named[0]] = named[1], named[2]
-            context = {
-                "op_names": op_names,
-                "op_ids": op_ids,
-                "env": {
-                    # Per SOLVE, not per run: the head-major attention path
-                    # caps it for its own compile and leaves the rest at 32.
-                    "sencores": config.sencores,
-                    "lx_capacity": self.size,
-                    "solver": self.layout_planning.__name__,
-                    "allocator": type(self).__name__,
-                },
-                "solve": self._solve_stats(solver),
-            }
-            emit_json_line(
-                config.dump_cost_expr_file,
-                cost_expr_record(
-                    cost_expr,
-                    bundle_cost_terms(inputs),
-                    result,
-                    _COST_PARAMS,
-                    self._solve_stats(solver).get("off_expression_ns", {}),
-                    self._solve_stats(solver).get("score_ns"),
-                    context=context,
-                    core_tiebreak=idle_core_tiebreak(
-                        inputs.priced_buffers(), _COST_PARAMS
-                    ),
-                ),
-            )
+def _direct_read_candidates_priced(
+    op,
+    divisions,
+    buffers,
+    *,
+    program: LoopProgram,
+    stands_in_for: Operation | None,
+) -> bool:
+    """Whether every candidate division of ``op``, the projected direct read
+    standing in for ``stands_in_for`` (the graph's op), has a transport
+    price. The trip is asked of ``stands_in_for``: ``program`` does not hold
+    ``op``."""
+    from torch_spyre._inductor.cost_model import transport_dma_cost_available
+    from torch_spyre._inductor.cost_features import extract_op_features
+    from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
+
+    if op is None or not any(buf.name == op.get_name() for buf in buffers):
+        return False
+    is_lx = {buf.name: buf.sym_is_lx for buf in buffers}
+    return all(
+        transport_dma_cost_available(
+            extract_op_features(
+                op,
+                _work_slices(op, division),
+                program=program,
+                stands_in_for=stands_in_for,
+                is_lx=is_lx,
+            ),
+            _COST_PARAMS,
+        )
+        for division in divisions
+    )
+
+
+def _pricing_operations(lowering, buffers):
+    from torch_spyre._inductor.read_copy_elision import (
+        project_transport_read_copies,
+    )
+
+    return project_transport_read_copies(
+        lowering,
+        {buf.name: [cd.splits for cd in buf.core_divisions] for buf in buffers},
+        relayout_sources={
+            buf.relayout_parent
+            for buf in buffers
+            if isinstance(buf, RelayoutCopyBuffer)
+        },
+    )
+
+
+@_timed("solve")
+def _solve(
+    solver: BufferedFamily,
+    lowering: GraphLowering,
+    hardware: Hardware,
+    *,
+    program: LoopProgram,
+    span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
+) -> Sequence[Any]:
+    """Assign LX addresses and divisions."""
+    pricing_ops = _pricing_operations(lowering, solver.buffers)
+
+    if (
+        config.auto_coarse_tiling
+        and solver.family.chooses_tilings()
+        and solver.family.linear_cost_only()
+    ):
+        # The cost model is flat in both axes the tiling search moves along:
+        # it has no term for tile size and none for cut count, so every
+        # candidate tiling scores identically and the choice falls to
+        # whichever optimum the multi-worker portfolio reaches first (the
+        # same graph drew 1, 2, 3 or 4 cuts run to run at one identical
+        # objective value). Worse, it is not merely uninformative there --
+        # #3810 makes it raise on symbolic args once an op is output-tiled.
+        # Hand the solver no cost expression at all and let its
+        # lexicographic ladder rank residency, cuts, parallelism and
+        # division shape instead. Off this path the expression is unchanged
+        # and still the objective.
+        logger.debug(
+            "cost objective skipped: auto_coarse_tiling makes tile size and "
+            "cut count decision axes the cost model cannot score"
+        )
+        result = _plan_jointly(solver, None)
+        assert not any(buffer.lx_relayout_plans for buffer in result), (
+            "LX planning does not support fixed LX relayout plans"
+        )
         return result
 
-    def _plan_jointly(self, solver: BufferedFamily, cost_expr: Any) -> Sequence[Any]:
-        """Choose each buffer's division and LX placement together."""
-        solver.solution = plan_buffers(
-            solver.family, solver.graph, solver.buffers, cost_expr, joint=True
+    # Feature extraction runs inside the same fallback: a candidate tiling
+    # can raise Unsupported (an axis with no resolvable loop variable) or
+    # ValueError (candidates on an already coarse-tiled op), and either
+    # costs the objective, not the compile.
+    # TypeError is in the set because a cost-model branch over an undecided
+    # `is_lx`/`output_split` raises "cannot determine truth value of Relational"
+    # rather than anything the model raises itself (issue #4233); every tiling
+    # surface that did so now skips a symbolic tile height in `cost_model`, so this
+    # only has to keep a FUTURE symbolic-hostile branch from killing a compile.
+    # Losing the expression costs the objective, not correctness -- but it costs it
+    # in BOTH engines now that #4164 has the annealer consume cost_expr: CP-SAT falls
+    # back to its lexicographic solve and `_build_score_fn` returns None, dropping
+    # the annealer to the memory-only objective. Nothing downstream reports that, so
+    # log it here -- with the traceback, since the message alone ("cannot determine
+    # truth value of Relational") names no op, bundle or term -- and honour
+    # `_cpsat_warn_on_cost_expr` as `OrToolsFamily._lower_cost_expr` does.
+    # Without that escape hatch a TypeError from ordinary drift, say a signature
+    # change or a None in a term, is a silent objective loss no test can fail on.
+    inputs: CostInputs | None = None
+    try:
+        inputs = CostInputs.from_lowering(
+            lowering,
+            solver.graph,
+            solver.buffers,
+            pricing_ops,
+            _COST_PARAMS,
+            program=program,
+            span_overflow_menus=span_overflow_menus,
         )
-        return solver.buffers
-
-    @staticmethod
-    def _solve_stats(solver: BufferedFamily) -> dict:
-        """What the solve cost and returned, for the cost-expression dump."""
-        return dict(solver.solution.stats) if solver.solution else {}
-
-    def _finalize_lx_relayout_allocation(
-        self,
-        allocation: Sequence[LifetimeBoundBuffer],
-        graph: GraphLowering,
-    ) -> list[LXRelayoutPlan]:
-        """Turn the solver's fired relayouts into materializable plans.
-
-        The solver already guaranteed everything the placement path checks
-        after the fact: the copy's residency IS the decision, the served consumers'
-        division pairs are pinned by the literals that require the copy
-        resident, and the 2D no-overlap kept source and copy disjoint. The
-        fired ``ChosenRelayout`` records carry the views the enumeration
-        priced, so nothing is re-derived here: the fired edges regroup by
-        (source, destination view), the committed divisions and the copy's
-        address are checked against them, and ``materialize_lx_relayouts``
-        gets one plan per fired group.
-        """
-        by_name = {b.name: b for b in allocation}
-        fired = FiredRelayoutGroup.from_chosen(
-            chosen
-            for consumer in allocation
-            for chosen in getattr(consumer, "chosen_relayouts", {}).values()
+        cost_expr = hardware.cost_model(solver.graph, inputs)
+    except (ValueError, RuntimeError, TypeError) as e:
+        logger.warning(
+            "cost objective unavailable (%s: %s); the solver falls back to its "
+            "own objective",
+            type(e).__name__,
+            e,
+            exc_info=True,
         )
-        plans: list[LXRelayoutPlan] = []
-        for group in fired:
-            source = by_name[group.parent]
-            copy = by_name[relayout_copy_name(group.parent, group.group)]
-            assert source.chosen_division == group.source_division, (
-                f"relayout group {group.parent}/g{group.group} chose source "
-                f"division {group.source_division} but {source.chosen_division} "
-                "was committed"
-            )
-            assert source.address is not None, (
-                f"relayout source {group.parent} has no LX address"
-            )
-            assert copy.address == group.destination_address, (
-                f"relayout group {group.parent}/g{group.group}: consumers read the "
-                f"copy at {group.destination_address} but it was placed at "
-                f"{copy.address}"
-            )
-            for member in group.members:
-                consumer = by_name[member.candidate.consumer]
-                assert consumer.chosen_division == member.candidate.consumer_division, (
-                    f"relayout pair ({group.source_division}, "
-                    f"{member.candidate.consumer_division}) disagrees with committed "
-                    f"division {consumer.chosen_division} on {group.parent} -> "
-                    f"{consumer.name}"
-                )
-            plans.append(group.plan(source.address))
-        return plans
+        if not config._cpsat_warn_on_cost_expr:
+            raise
+        cost_expr = None
 
-    def _post_solve(
-        self,
-        graph: GraphLowering,
-        allocation: Sequence[Any],
-        accepted_lx_relayouts: Sequence[LXRelayoutPlan],
-    ) -> None:
-        self._warn_spilled_carries(allocation)
-
-    def _log_applied_plan(
-        self, graph: GraphLowering, allocation: Sequence[Any]
-    ) -> None:
-        log_solver_decisions(graph, allocation)
-
-    def _warn_spilled_carries(self, allocation: Sequence[Any]) -> None:
-        """Warn for each carry whose extra writers all had an ownership edge
-        but which the solve still left in HBM."""
-        for buffer in allocation:
-            writers = self._carry_ownership.writers.get(buffer.name)
-            if writers and buffer.address is None:
-                logger.warning(
-                    "loop carry %s with writers %s spilled to HBM: %s",
-                    buffer.name,
-                    ", ".join(writers),
-                    buffer.spill_reason or "not chosen by the solve",
-                )
-
-    def _get_spill_reasons(
-        self,
-        graph: GraphLowering,
-        allocation: Sequence[LifetimeBoundBuffer],
-    ) -> dict:
-        # Surface the solver's per-buffer spill causes so the LX-pinning debug
-        # log reports why each buffer landed in HBM, on par with the other
-        # allocators.
-        reasons = {
-            b.name: b.spill_reason for b in allocation if b.spill_reason is not None
-        }
-        if any(
-            getattr(op, JOINT_TILING_AND_DIVISION_ATTR, False)
-            for op in graph.operations
-        ):
-            # The ops a tiling added to the graph were never in the solve, and
-            # the log reads an op with no reason as resident.
-            planned = {buffer.name for buffer in allocation}
-            for op in graph.operations:
-                if op.name not in planned:
-                    reasons.setdefault(op.name, "added by coarse tiling")
-        return reasons
-
-    def _relayout_pricing(self) -> RelayoutPricing:
-        return RelayoutPricing(self.size, _COST_PARAMS)
-
-    def _division_menus(self) -> DivisionMenus:
-        return DivisionMenus(
-            tilings_from_menu=self._tilings_from_menu, pin_all=self.pin_divisions
+    result = _plan_jointly(solver, cost_expr)
+    if any(buffer.lx_relayout_plans for buffer in result):
+        raise AssertionError("LX planning does not support fixed LX relayout plans")
+    if config.dump_cost_expr_file and cost_expr is not None:
+        assert inputs is not None
+        # The objective as solved: its terms, the chosen symbol values and
+        # the evaluated prices, for the summarize-sdsc skill.
+        from torch_spyre._inductor.dump_common import (
+            emit_json_line,
+            origin_op_name,
         )
 
-    def _division_map(self, graph: GraphLowering) -> "_DivisionMap":
-        """Per-op core-division candidates for the joint-division solve, read from
-        the optimization graph, which the builder filled with the menus."""
-        assert self._optimization_graph is not None
-        divisions, enumerated = division_lists(self._optimization_graph)
-        return _DivisionMap(
-            divisions, enumerated, menu_indices(self._optimization_graph)
-        )
-
-    def _build_cd_bound_buffers(
-        self,
-        graph: GraphLowering,
-        in_place: Optional[dict[str, list[str]]],
-        division_map: "_DivisionMap",
-    ) -> list[CoreDivisionBuffer]:
-        """Build the ``CoreDivisionBuffer``s handed to the solver.
-
-        Every buffer carries its candidate divisions and is sized by its
-        *total* device footprint plus its producer edges (``parent_proj``); the
-        solver picks a division and divides by its ``output_partition``.
-        Counted-loop lifetimes still filter unsafe in-place handoffs before the
-        solver compares those total footprints.
-
-        Each buffer also carries the same two relations *per candidate*, for a
-        solver that generates divisions rather than indexing the list: the
-        residency edge to each divided producer, and -- where
-        :class:`_DivisionMap` allows one and the solver is one that generates
-        (see :attr:`_solver_generates_divisions`) -- its op's split space.
-        """
-        divisions = division_map.divisions
-        indices = (
-            {name: list(range(len(divs))) for name, divs in divisions.items()}
-            if division_map.menu_indices is None
-            else division_map.menu_indices
-        )
-        # Per-plan interning of relayout destination views, per parent (see
-        # _cd_parent_relayouts): group ids are only meaningful within one plan.
-        relayout_view_groups: dict[str, dict[object, int]] = {}
-        assert self._optimization_graph is not None
-        facts = solve_facts(self._optimization_graph)
-        lifetimes = uses_by_name(self._optimization_graph)
-        lifetime_start_overrides = widened_start_overrides(self._optimization_graph)
-        # A planned drain is a new post-solve op that reads the carry storage
-        # after the loop, so a graph-output storage must stay live to the graph
-        # exit.  This is inside the solve, so the extension only removes reuse
-        # and stays priced -- it adds no cost term and no capacity.
-        lifetime_end_overrides = widened_end_overrides(
-            self._optimization_graph, with_drains=True
-        )
-        # A collective has no division pair with any resident buffer, so its
-        # edge to a carry would force the carry into HBM.  A planned drain is
-        # what that collective (and every later access) reads instead, so those
-        # edges do not exist.
-        drained = drained_accesses(self._optimization_graph)
-        in_place = {} if in_place is None else in_place
-        op_by_name = {op.name: op for op in graph.operations}
-        graph_output_names = set(facts.output_names)
-        readers_by_name: dict[str, list[ComputedBuffer]] = {}
-        if self._solver_chooses_tilings:
-            for reader in graph.operations:
-                if isinstance(reader, ComputedBuffer):
-                    for name in {read.name for read in reader.get_read_writes().reads}:
-                        readers_by_name.setdefault(name, []).append(reader)
-
-        prep_cache: dict = {}
-        buffers: list[CoreDivisionBuffer] = []
-        # Ops whose menu offers a tiling: the solve decides their untiled-only
-        # bars (``untiled_bar``) instead of the allocator.
-        tileable = {
-            name
-            for name, divs in divisions.items()
-            if any(not cd.tiling.is_untiled for cd in divs)
-        }
-        residency_by_buf = residency_by_buffer(self._optimization_graph, tileable)
-
-        # Resolve every compiler-tagged carry before constructing any buffer.
-        # If its aliased update cannot be represented as a physical-ownership
-        # edge, fail closed by leaving the storage in HBM.  The storage usually
-        # precedes its update in graph order, so doing this up front avoids
-        # discovering the malformed contract after its solver record is built.
-        carry = carry_ownership(self._optimization_graph, indices, residency_by_buf)
-        self._carry_ownership = carry
-
-        input_clone_matches: dict[str, dict[str, list[tuple[int, int]]]] = {}
-        # Consumer op name -> input clones for which it is the last reader, and so
-        # may reuse the clone's LX slot in place (reverse-parent, #3212). Stays
-        # empty unless cloning is on, making the reverse-parent block in the output
-        # loop a no-op otherwise.
-        last_consumer_clones: dict[str, list[str]] = {}
-        op_name_by_tick = {
-            buffer.tick: name
-            for name, buffer in facts.buffers.items()
-            if buffer.tick is not None
-        }
-        if clone_at_graph_boundaries():
-            for input_name in self._eligible_clone_inputs():
-                divs, matches = input_clone_divisions(
-                    self._optimization_graph, input_name, indices
-                )
-                # No division matched any consumer -> the clone has no valid core
-                # division and could never reside, so don't hand an unplaceable
-                # buffer to the solver (it would trip the >=1-division invariant).
-                # The input simply stays in HBM, as it would uncloned.
-                if not divs:
-                    continue
-                input_clone_matches[input_name] = matches
-                residency_by_buf[input_name] = None
-                # Only the op at the clone's last-use tick both reads the clone and
-                # writes its own output, so only it satisfies the single handoff
-                # tick for reusing the clone's slot in place.
-                last_use = lifetimes[input_name][-1]
-                last_consumer_clones.setdefault(op_name_by_tick[last_use], []).append(
-                    input_name
-                )
-                buffers.append(
-                    CoreDivisionBuffer(
-                        input_name,
-                        facts.buffers[input_name].size,
-                        lifetimes[input_name],
-                        first_use_is_read=True,
-                        in_place_parents=[],
-                        core_divisions=divs,
-                        parents=[],
-                        cd_parent_matches={},
-                        residency_reason=None,
-                        lifetime_start_override=lifetime_start_overrides.get(
-                            input_name
-                        ),
-                        lifetime_end_override=lifetime_end_overrides.get(input_name),
-                        boundary=BufferType.Input,
-                    )
-                )
-
-        for output_name in op_buffer_names(self._optimization_graph):
-            info = facts.buffers[output_name]
-            uses = lifetimes[output_name]
-
-            op = op_by_name.get(output_name)
-            residency_reason = residency_by_buf[output_name]
-
-            buf_divisions = divisions[output_name]
-            # Drain plans can extend a parent's lifetime after the in-place
-            # candidates were computed. Recheck adjacency with the same final
-            # bounds handed to the solver so stale handoffs cannot reach it.
-            parents = [
-                parent
-                for parent in in_place.get(output_name, [])
-                if handoff_parent_end(parent, lifetimes, lifetime_end_overrides)
-                == handoff_child_start(output_name, lifetimes, lifetime_start_overrides)
-            ]
-            size = info.size  # total footprint; solver divides per chosen cd
-            parent_proj = [
-                parent
-                for parent in info.read_names
-                if output_name not in drained.get(parent, ())
-            ]
-            # The SA-only inputs (residency_edges, division_space, tile_reads) hold
-            # IR, so they are built from the lowering here, not read from the graph.
-            residency_edges = (
-                parent_residency_edges(
-                    op,
-                    parent_proj,
-                    op_by_name,
-                    prep_cache,
-                    residency_by_buf,
-                    graph=graph,
-                )
-                if self._solver_generates_divisions
-                else {}
-            )
-            cd_parent_matches = producer_division_pairs(
-                self._optimization_graph,
-                output_name,
-                parent_proj,
-                indices,
-                residency_by_buf,
-            )
-
-            # A for_each_tile update writes through a MutationLayout whose
-            # dependency is named after the update op, even though the bytes
-            # belong to the persistent carry storage.  Model that write as a
-            # producer -> consumer edge so a resident carry is legal only when
-            # the solver chooses identical physical ownership for the initial
-            # storage and every update.  A relayout cannot satisfy an in-place
-            # write, so this edge deliberately has match pairs only.
-            #
-            # Folded into cd_parent_matches BEFORE _cd_parent_relayouts runs
-            # (not after, as a prior version of this did): a sibling parent's
-            # own relayout candidates get capped against cd_parent_matches
-            # inside that call, and a cap that ran before the carry's matches
-            # existed could prune away the one candidate that would have let
-            # that sibling land on a division the carry already occupies for
-            # free (cyang49's PR #5057 review). original_parent_proj (the
-            # pre-carry snapshot) is what every "already a direct read"
-            # membership check below is against, so a storage this same op
-            # also reads directly keeps getting the intersected (update AND
-            # read) match pairs either block alone would have produced,
-            # independent of which block runs first -- and is what
-            # _cd_parent_relayouts is called with: no carry-touched storage
-            # name is ever added to parent_proj before that call, so it is
-            # never offered as a relayout candidate at all (a relayout copy
-            # taken before the update would be stale, whether or not the
-            # storage happens to also be an ordinary read). Carry-touched
-            # names are appended to the real parent_proj only afterward.
-            original_parent_proj = list(parent_proj)
-            carry_storage_names: list[str] = []
-            carry_edge = carry.writer_pairs.get(output_name)
-            if carry_edge is not None:
-                storage_name, update_matches = carry_edge
-                update_matches = list(update_matches)
-                if storage_name in original_parent_proj:
-                    # If the update also reads the carry directly, both that
-                    # read and the aliased write must agree with its storage.
-                    read_matches = cd_parent_matches.get(storage_name)
-                    if read_matches is None:
-                        update_matches = []
-                    else:
-                        update_set = set(update_matches)
-                        update_matches = [p for p in read_matches if p in update_set]
-                carry_storage_names.append(storage_name)
-                cd_parent_matches[storage_name] = update_matches
-
-            # A read of a carry update reads the storage's bytes, so it must
-            # agree with the storage's ownership too; otherwise a resident
-            # carry reaches a reader that slices it differently, and kernel
-            # preparation demotes it (#4990). A relayout copy taken before the
-            # update would be stale, so this edge also has match pairs only.
-            for storage_name, read_matches in carry_read_pairs(
-                self._optimization_graph, carry, output_name, indices
-            ).items():
-                # Also checks carry_storage_names, not just original_parent_proj:
-                # a storage that is THIS op's own carry-update target (recorded
-                # above) but not a direct read never enters original_parent_proj,
-                # so without this a self-overlap -- two sequential mutations of
-                # one carry, where this op both updates storage S and reads
-                # another update that also writes S -- would overwrite the
-                # update-edge's match_pairs with the unfiltered read-edge ones
-                # instead of intersecting them, same loss of constraint the
-                # direct-read branch above exists to prevent.
-                if storage_name in original_parent_proj or storage_name in (
-                    carry_storage_names
-                ):
-                    known = set(cd_parent_matches.get(storage_name, []))
-                    read_matches = [p for p in read_matches if p in known]
-                if storage_name not in carry_storage_names:
-                    carry_storage_names.append(storage_name)
-                cd_parent_matches[storage_name] = read_matches
-
-            relayout_parent_names = [
-                parent for parent in parent_proj if parent not in carry_storage_names
-            ]
-            # Merge clone-supplied free divisions BEFORE the call: the
-            # cap-and-rank step inside _cd_parent_relayouts pins the candidate
-            # group that would let a parent join a division another parent
-            # already occupies for free, and an input clone's reusable slot
-            # (#3212) is one such free division -- merged only after the call,
-            # a positive lx_solver_relayout_groups_per_edge cap could prune the
-            # one group matching it and silently drop a residency option
-            # (cyang49's PR #5057 review). The carry branch above has already
-            # run, so the intersection it applies to a carry storage's
-            # match_pairs is unaffected by this merge; the re-merge after
-            # the call below stays for carry storages that only join
-            # parent_proj between the two points.
-            for input_name in parent_proj:
-                if input_name in input_clone_matches:
-                    cd_parent_matches[input_name] = input_clone_matches[input_name][
-                        output_name
-                    ]
-            cd_parent_relayouts = self._cd_parent_relayouts(
-                output_name,
-                buf_divisions,
-                relayout_parent_names,
-                indices,
-                residency_by_buf,
-                cd_parent_matches,
-                carry_writers=carry.writers,
-                view_groups=relayout_view_groups,
-            )
-            for storage_name in carry_storage_names:
-                if storage_name not in parent_proj:
-                    parent_proj.append(storage_name)
-
-            for input_name in parent_proj:
-                if input_name in input_clone_matches:
-                    cd_parent_matches[input_name] = input_clone_matches[input_name][
-                        output_name
-                    ]
-
-            # Reverse-parent edge (#3212): when this op is an input clone's last
-            # reader, let it reuse the clone's LX slot in place. Division-invariant
-            # gate (pointwise child reading the clone + matching device layout;
-            # single tick guaranteed by "last reader"); per-core size and core
-            # division are deferred to the solver, which also gates the merge on the
-            # cd_parent_matches entry set just above. Multi-output ops carry a
-            # MultiOutputLayout with no single device_layout and cannot alias one
-            # clone, so they are skipped.
-            for clone_name in last_consumer_clones.get(output_name, []):
-                if clone_name in parents:
-                    continue
-                if clone_name in info.in_place_input_clones and handoff_parent_end(
-                    clone_name, lifetimes, lifetime_end_overrides
-                ) == handoff_child_start(
-                    output_name, lifetimes, lifetime_start_overrides
-                ):
-                    parents.append(clone_name)
-
-            buffer = CoreDivisionBuffer(
-                output_name,
-                size,
-                uses,
-                # An op output is a computed buffer: ``uses[0]`` is the
-                # producing write, as on the placement path above. (Only the
-                # input-clone loop above sets this True.)
-                first_use_is_read=False,
-                in_place_parents=parents,
-                core_divisions=buf_divisions,
-                parents=parent_proj,
-                cd_parent_matches=cd_parent_matches,
-                cd_parent_relayouts=cd_parent_relayouts,
-                residency_edges=residency_edges,
-                residency_reason=residency_reason,
-                untiled_bar=info.untiled_bar if output_name in tileable else None,
-                lifetime_start_override=lifetime_start_overrides.get(output_name),
-                lifetime_end_override=lifetime_end_overrides.get(output_name),
-                op_position=info.tick,
-                boundary=BufferType.Output
-                if output_name in graph_output_names
-                else BufferType.Intermediate,
-            )
-            if (
-                op is not None
-                and output_name in division_map.enumerated
-                and self._solver_generates_divisions
-            ):
-                buffer.division_space = self._division_space(
-                    op, readers_by_name.get(output_name, ())
-                )
-            if self._solver_chooses_tilings and isinstance(op, ComputedBuffer):
-                buffer.tile_reads = self._tile_reads(graph, op, op_by_name)
-            buffers.append(buffer)
-        buffers.extend(self._relayout_copy_buffers(buffers, self.size))
-        return buffers
-
-    @staticmethod
-    def _tile_reads(
-        graph: GraphLowering, op: ComputedBuffer, op_by_name: dict[str, Operation]
-    ) -> dict[str, "TileReads"]:
-        """``CoreDivisionBuffer.tile_reads`` for ``op``: one per computed
-        buffer it reads."""
-        # Local import: ``coarse_tiling`` imports this module.
-        from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
-
-        return {
-            name: TileReads(graph, producer, op)
-            for name in sorted({read.name for read in op.get_read_writes().reads})
-            if isinstance(producer := op_by_name.get(name), ComputedBuffer)
-        }
-
-    @staticmethod
-    def _relayout_copy_buffers(
-        buffers: Sequence[CoreDivisionBuffer],
-        capacity: int | None = None,
-    ) -> list[RelayoutCopyBuffer]:
-        """One :class:`RelayoutCopyBuffer` per relayout group enumerated across
-        ``buffers``: the destination the solver places, live from the group's
-        first consumer to its last, carrying every priced candidate that lands
-        on it. A group whose source is not among the buffers has nothing to
-        shuffle from and gets no copy; the solver then ignores its candidates.
-
-        ``capacity`` is the planner's per-core LX budget. A group whose
-        destination span alone exceeds it can never be resident, so building a
-        copy for it only adds a buffer the solver must place and prove out; such
-        groups get no copy either (the residency gate ignores candidates whose
-        group has none). On the 304-op decode attention graph these copies are a
-        measurable share of a model whose presolve alone outlived the time limit.
-        """
-        by_name = {b.name: b for b in buffers}
-        groups: dict[tuple[str, int], list[RelayoutCandidate]] = {}
-        for consumer in buffers:
-            for candidates in consumer.cd_parent_relayouts.values():
-                for candidate in candidates:
-                    groups.setdefault(candidate.group_key, []).append(candidate)
-        ticks = {b.name: b.start_time for b in buffers}
-        copies: list[RelayoutCopyBuffer] = []
-        oversized = 0
-        for (parent, group), candidates in sorted(groups.items()):
-            source = by_name.get(parent)
-            if source is None:
-                logger.debug(
-                    "[lx solver relayout] %s/g%d: source is not in the solve; "
-                    "no copy built",
-                    parent,
-                    group,
-                )
+        # No graph identity: the kernel name and directory hash are
+        # assigned at codegen, and `get_output_names()` is empty here. A
+        # reader pairs records to kernels by position -- they are appended
+        # in solve order -- so a counter would add only process-global state.
+        #
+        # Ops are named twice because the numeric cost dump names them
+        # twice: `op_names` matches its block heading and is what a human
+        # reads, `op_ids` matches its `output opN` line and is unique, so it
+        # is the key that joins the two dumps.
+        op_names, op_ids = {}, {}
+        for op in lowering.operations or ():
+            # All three names or none: a half-written pair would leave the
+            # two maps disagreeing about which ops exist.
+            try:
+                named = (op.get_name(), origin_op_name(op), op.get_operation_name())
+            except Exception:  # pragma: no cover - naming is best-effort
                 continue
-            copy = build_relayout_copy(source, group, candidates, ticks)
-            if capacity is not None and copy.per_core_footprint > capacity:
-                oversized += 1
-                continue
-            copies.append(copy)
-        if oversized:
-            logger.debug(
-                "[lx solver relayout] %d relayout group(s) skipped: destination "
-                "span exceeds the %d-byte LX budget",
-                oversized,
-                capacity,
-            )
-        return copies
-
-    @property
-    def _solver_generates_divisions(self) -> bool:
-        """Whether the solver this allocator feeds generates divisions at all
-        (``generates_divisions()``).
-
-        The others read ``core_divisions`` and ``cd_parent_matches`` exactly as
-        before and would never look at a space. Building one is not free -- a
-        ``WorkDivisionContext`` and a factor domain per axis, per buffer -- so an
-        engine that would ignore the answer does not pay for it.
-        """
-        assert self.layout_planning is not None
-        return self.layout_planning.generates_divisions()
-
-    @property
-    def _solver_chooses_tilings(self) -> bool:
-        """Whether the solver this allocator feeds picks coarse tilings that
-        this allocator applies: off the split space of a solver that generates
-        its divisions. CP-SAT takes its tilings off the menu instead
-        (``tilings_from_menu()``); ``apply_plan`` applies either.
-        """
-        assert self.layout_planning is not None
-        return (
-            config.auto_coarse_tiling
-            and self.layout_planning.chooses_tilings()
-            and self.layout_planning.generates_divisions()
-        )
-
-    def _division_space(
-        self, op: Operation, readers: Sequence[ComputedBuffer] = ()
-    ) -> Optional[OpSplitSpace]:
-        """The op's split space; ``readers`` are the ops reading its output.
-
-        The tiling half is attached only for the solver that can use it (see
-        :attr:`_solver_chooses_tilings`): deriving it costs a stick-alignment
-        analysis per output dim, so an engine that would ignore the answer does
-        not pay for it. A restickify gets none, as on the menu
-        (:meth:`_tiling_candidates`): the graph holds it as a step, which has no
-        tiling.
-        """
-        # Local: enumerate_tilings imports scratchpad.coarse_tiling, which
-        # imports this module.
-        from torch_spyre._inductor.wsr.enumerate_tilings import build_tiling_space
-
-        tiling = (
-            build_tiling_space(op, max_dims=MAX_SEARCH_TILE_DEPTH, readers=readers)
-            if self._solver_chooses_tilings and self._get_op_name(op) != "restickify"
-            else None
-        )
-        return build_op_split_space(op, config.sencores, tiling=tiling)
-
-    def _eligible_clone_inputs(self) -> list[str]:
-        """Graph inputs eligible to be cloned into LX.
-
-        The same shared predicate the placement path's input loop uses, with
-        ``division_is_fixed=False``: the core division is deferred to the solver,
-        since a clone can take any division for which some valid choice
-        satisfies all its children. That constraint is enforced by requiring
-        each child to match the parent, not by pre-rejecting here.
-        """
-        assert self._optimization_graph is not None
-        facts = solve_facts(self._optimization_graph)
-        return [
-            name
-            for name, buffer in facts.buffers.items()
-            if buffer.tick is None and buffer.residency_reason is None
-        ]
-
-    @staticmethod
-    def _cap_relayout_groups(
-        parent: str,
-        consumer: str,
-        candidates: list[RelayoutCandidate],
-        consumer_divs: list[CoreDivision],
-        consumer_costs: dict[int, float] | None = None,
-        pinned_consumer_divisions: frozenset[int] = frozenset(),
-    ) -> list[RelayoutCandidate]:
-        """Keep the candidates of the ``config.lx_solver_relayout_groups_per_edge``
-        cheapest destination views of one (source, consumer) edge, retaining
-        coverage of a fully replicated operand when one is available.
-
-        Each distinct consumer read partition is its own
-        relayout group, and every group becomes a copy buffer the solver must
-        place, though the consumer will read through at most one of them. A
-        group is ranked by copy plus consumer execution cost, not copy cost
-        alone: a cheap copy can feed an expensive matmul division. This is a
-        shortlist estimate, not the whole-graph objective. A full replica
-        serves consumer divisions that do not split this operand at all.
-        Partial views can crowd it out under this isolated-op estimate even
-        when the whole graph chooses such a division to preserve its other
-        LX handoffs. Reserve one of the existing slots for the cheapest full
-        replica if a slot remains after sibling-pinned groups; never add an
-        unpriced pair or increase the cap for a replica. Ties favor more
-        consumer cores, the solver's existing preference. Dropping a group only
-        removes an option:
-        a consumer division without a copy is treated exactly like an unpriced
-        pair (match for free or spill), and every fired relayout is still
-        certified at materialization.
-
-        ``pinned_consumer_divisions`` (divisions another parent already
-        matches for free, per ``read_division_pairs``) are kept regardless of
-        cost rank: cost alone can't see that reaching one of them lets every
-        parent land on the same division, so the cap must not drop it.
-        """
-        cap = config.lx_solver_relayout_groups_per_edge
-        if cap <= 0 or not candidates:
-            return candidates
-        by_group: dict[int, list[RelayoutCandidate]] = {}
-        for candidate in candidates:
-            by_group.setdefault(candidate.group, []).append(candidate)
-        if len(by_group) <= cap:
-            return candidates
-
-        pinned_groups = {
-            group
-            for group, members in by_group.items()
-            if any(c.consumer_division in pinned_consumer_divisions for c in members)
+            op_names[named[0]], op_ids[named[0]] = named[1], named[2]
+        context = {
+            "op_names": op_names,
+            "op_ids": op_ids,
+            "env": {
+                # Per SOLVE, not per run: the head-major attention path
+                # caps it for its own compile and leaves the rest at 32.
+                "sencores": config.sencores,
+                "lx_capacity": hardware.lx_bytes,
+                "solver": type(solver.family).__name__,
+            },
+            "solve": _solve_stats(solver),
         }
-
-        def rank(item: tuple[int, list[RelayoutCandidate]]) -> tuple:
-            group, members = item
-            best = min(
-                c.cost_ns
-                + (
-                    consumer_costs[c.consumer_division]
-                    if consumer_costs is not None
-                    else 0.0
-                )
-                for c in members
-            )
-            cores = max(consumer_divs[c.consumer_division].cores_used for c in members)
-            return (best, -cores, group)
-
-        ranked = sorted(by_group.items(), key=rank)
-        remaining = max(cap - len(pinned_groups), 0)
-        unpinned = [group for group, _ in ranked if group not in pinned_groups]
-        cost_kept = set(unpinned[:remaining])
-        kept = pinned_groups | cost_kept
-        full_replica = next(
-            (
-                group
-                for group, members in ranked
-                if members[0].destination_view.split_product == 1
-                and members[0].destination_num_cores > 1
+        emit_json_line(
+            config.dump_cost_expr_file,
+            cost_expr_record(
+                cost_expr,
+                bundle_cost_terms(inputs),
+                result,
+                _COST_PARAMS,
+                _solve_stats(solver).get("off_expression_ns", {}),
+                _solve_stats(solver).get("score_ns"),
+                context=context,
+                core_tiebreak=idle_core_tiebreak(inputs.priced_buffers(), _COST_PARAMS),
             ),
-            None,
+        )
+    return result
+
+
+def _plan_jointly(solver: BufferedFamily, cost_expr: Any) -> Sequence[Any]:
+    """Choose each buffer's division and LX placement together."""
+    solver.solution = plan_buffers(
+        solver.family, solver.graph, solver.buffers, cost_expr, joint=True
+    )
+    return solver.buffers
+
+
+def _solve_stats(solver: BufferedFamily) -> dict:
+    """What the solve cost and returned, for the cost-expression dump."""
+    return dict(solver.solution.stats) if solver.solution else {}
+
+
+@_timed("finalize_relayout")
+def _finalize_lx_relayout_allocation(
+    allocation: Sequence[LifetimeBoundBuffer],
+) -> None:
+    """Check each fired relayout group against the plan: the source keeps the
+    division the group was priced for and has an LX address, the copy sits where
+    its consumers read it, and each consumer keeps its priced division.
+
+    The fired ``ChosenRelayout`` records carry the views the enumeration priced,
+    so nothing is re-derived here; the native read-back makes the plans.
+    """
+    by_name = {b.name: b for b in allocation}
+    fired = FiredRelayoutGroup.from_chosen(
+        chosen
+        for consumer in allocation
+        for chosen in getattr(consumer, "chosen_relayouts", {}).values()
+    )
+    for group in fired:
+        source = by_name[group.parent]
+        copy = by_name[relayout_copy_name(group.parent, group.group)]
+        assert source.chosen_division == group.source_division, (
+            f"relayout group {group.parent}/g{group.group} chose source "
+            f"division {group.source_division} but {source.chosen_division} "
+            "was committed"
+        )
+        assert source.address is not None, (
+            f"relayout source {group.parent} has no LX address"
+        )
+        assert copy.address == group.destination_address, (
+            f"relayout group {group.parent}/g{group.group}: consumers read the "
+            f"copy at {group.destination_address} but it was placed at "
+            f"{copy.address}"
+        )
+        for member in group.members:
+            consumer = by_name[member.candidate.consumer]
+            assert consumer.chosen_division == member.candidate.consumer_division, (
+                f"relayout pair ({group.source_division}, "
+                f"{member.candidate.consumer_division}) disagrees with committed "
+                f"division {consumer.chosen_division} on {group.parent} -> "
+                f"{consumer.name}"
+            )
+
+
+@_timed("post_solve")
+def _post_solve(allocation: Sequence[Any], carry: CarryOwnership) -> None:
+    _warn_spilled_carries(allocation, carry)
+
+
+def _warn_spilled_carries(allocation: Sequence[Any], carry: CarryOwnership) -> None:
+    """Warn for each carry whose extra writers all had an ownership edge
+    but which the solve still left in HBM."""
+    for buffer in allocation:
+        writers = carry.writers.get(buffer.name)
+        if writers and buffer.address is None:
+            logger.warning(
+                "loop carry %s with writers %s spilled to HBM: %s",
+                buffer.name,
+                ", ".join(writers),
+                buffer.spill_reason or "not chosen by the solve",
+            )
+
+
+@_timed("spill_reasons")
+def _get_spill_reasons(
+    lowering: GraphLowering,
+    allocation: Sequence[LifetimeBoundBuffer],
+) -> dict:
+    """The spill reason of every buffer that did not land in LX, so the
+    LX-pinning debug log says why each landed in HBM."""
+    reasons = {b.name: b.spill_reason for b in allocation if b.spill_reason is not None}
+    if any(
+        getattr(op, JOINT_TILING_AND_DIVISION_ATTR, False) for op in lowering.operations
+    ):
+        # The ops a tiling added to the graph were never in the solve, and
+        # the log reads an op with no reason as resident.
+        planned = {buffer.name for buffer in allocation}
+        for op in lowering.operations:
+            if op.name not in planned:
+                reasons.setdefault(op.name, "added by coarse tiling")
+    return reasons
+
+
+def _division_map(graph: SpyreOptimizationGraph) -> "_DivisionMap":
+    """Per-op core-division candidates for the joint-division solve, read from
+    the optimization graph, which the builder filled with the menus."""
+    divisions, enumerated = division_lists(graph)
+    return _DivisionMap(divisions, enumerated, menu_indices(graph))
+
+
+def _build_cd_bound_buffers(
+    lowering: GraphLowering,
+    graph: SpyreOptimizationGraph,
+    family: Family,
+    in_place: Optional[dict[str, list[str]]],
+    division_map: "_DivisionMap",
+    lx_bytes: int,
+) -> tuple[list[CoreDivisionBuffer], CarryOwnership]:
+    """Build the ``CoreDivisionBuffer``s handed to the solver.
+
+    Every buffer carries its candidate divisions and is sized by its
+    *total* device footprint plus its producer edges (``parent_proj``); the
+    solver picks a division and divides by its ``output_partition``.
+    Counted-loop lifetimes still filter unsafe in-place handoffs before the
+    solver compares those total footprints.
+
+    Each buffer also carries the same two relations *per candidate*, for a
+    solver that generates divisions rather than indexing the list: the
+    residency edge to each divided producer, and -- where
+    :class:`_DivisionMap` allows one and the solver is one that generates
+    (``family.generates_divisions()``) -- its op's split space.
+    """
+    divisions = division_map.divisions
+    indices = (
+        {name: list(range(len(divs))) for name, divs in divisions.items()}
+        if division_map.menu_indices is None
+        else division_map.menu_indices
+    )
+    # Per-plan interning of relayout destination views, per parent (see
+    # _cd_parent_relayouts): group ids are only meaningful within one plan.
+    relayout_view_groups: dict[str, dict[object, int]] = {}
+    facts = solve_facts(graph)
+    lifetimes = uses_by_name(graph)
+    lifetime_start_overrides = widened_start_overrides(graph)
+    # A planned drain is a new post-solve op that reads the carry storage
+    # after the loop, so a graph-output storage must stay live to the graph
+    # exit.  This is inside the solve, so the extension only removes reuse
+    # and stays priced -- it adds no cost term and no capacity.
+    lifetime_end_overrides = widened_end_overrides(graph, with_drains=True)
+    # A collective has no division pair with any resident buffer, so its
+    # edge to a carry would force the carry into HBM.  A planned drain is
+    # what that collective (and every later access) reads instead, so those
+    # edges do not exist.
+    drained = drained_accesses(graph)
+    in_place = {} if in_place is None else in_place
+    op_by_name = {op.name: op for op in lowering.operations}
+    graph_output_names = set(facts.output_names)
+    readers_by_name: dict[str, list[ComputedBuffer]] = {}
+    if family_chooses_tilings(family):
+        for reader in lowering.operations:
+            if isinstance(reader, ComputedBuffer):
+                for name in {read.name for read in reader.get_read_writes().reads}:
+                    readers_by_name.setdefault(name, []).append(reader)
+
+    prep_cache: dict = {}
+    buffers: list[CoreDivisionBuffer] = []
+    # Ops whose menu offers a tiling: the solve decides their untiled-only
+    # bars (``untiled_bar``) instead of the allocator.
+    tileable = {
+        name
+        for name, divs in divisions.items()
+        if any(not cd.tiling.is_untiled for cd in divs)
+    }
+    residency_by_buf = residency_by_buffer(graph, tileable)
+
+    # Resolve every compiler-tagged carry before constructing any buffer.
+    # If its aliased update cannot be represented as a physical-ownership
+    # edge, fail closed by leaving the storage in HBM.  The storage usually
+    # precedes its update in graph order, so doing this up front avoids
+    # discovering the malformed contract after its solver record is built.
+    carry = carry_ownership(graph, indices, residency_by_buf)
+
+    input_clone_matches: dict[str, dict[str, list[tuple[int, int]]]] = {}
+    # Consumer op name -> input clones for which it is the last reader, and so
+    # may reuse the clone's LX slot in place (reverse-parent, #3212). Stays
+    # empty unless cloning is on, making the reverse-parent block in the output
+    # loop a no-op otherwise.
+    last_consumer_clones: dict[str, list[str]] = {}
+    op_name_by_tick = {
+        buffer.tick: name
+        for name, buffer in facts.buffers.items()
+        if buffer.tick is not None
+    }
+    if clone_at_graph_boundaries():
+        for input_name in _eligible_clone_inputs(graph):
+            divs, matches = input_clone_divisions(graph, input_name, indices)
+            # No division matched any consumer -> the clone has no valid core
+            # division and could never reside, so don't hand an unplaceable
+            # buffer to the solver (it would trip the >=1-division invariant).
+            # The input simply stays in HBM, as it would uncloned.
+            if not divs:
+                continue
+            input_clone_matches[input_name] = matches
+            residency_by_buf[input_name] = None
+            # Only the op at the clone's last-use tick both reads the clone and
+            # writes its own output, so only it satisfies the single handoff
+            # tick for reusing the clone's slot in place.
+            last_use = lifetimes[input_name][-1]
+            last_consumer_clones.setdefault(op_name_by_tick[last_use], []).append(
+                input_name
+            )
+            buffers.append(
+                CoreDivisionBuffer(
+                    input_name,
+                    facts.buffers[input_name].size,
+                    lifetimes[input_name],
+                    first_use_is_read=True,
+                    in_place_parents=[],
+                    core_divisions=divs,
+                    parents=[],
+                    cd_parent_matches={},
+                    residency_reason=None,
+                    lifetime_start_override=lifetime_start_overrides.get(input_name),
+                    lifetime_end_override=lifetime_end_overrides.get(input_name),
+                    boundary=BufferType.Input,
+                )
+            )
+
+    for output_name in op_buffer_names(graph):
+        info = facts.buffers[output_name]
+        uses = lifetimes[output_name]
+
+        op = op_by_name.get(output_name)
+        residency_reason = residency_by_buf[output_name]
+
+        buf_divisions = divisions[output_name]
+        # Drain plans can extend a parent's lifetime after the in-place
+        # candidates were computed. Recheck adjacency with the same final
+        # bounds handed to the solver so stale handoffs cannot reach it.
+        parents = [
+            parent
+            for parent in in_place.get(output_name, [])
+            if handoff_parent_end(parent, lifetimes, lifetime_end_overrides)
+            == handoff_child_start(output_name, lifetimes, lifetime_start_overrides)
+        ]
+        size = info.size  # total footprint; solver divides per chosen cd
+        parent_proj = [
+            parent
+            for parent in info.read_names
+            if output_name not in drained.get(parent, ())
+        ]
+        # The SA-only inputs (residency_edges, division_space, tile_reads) hold
+        # IR, so they are built from the lowering here, not read from the graph.
+        residency_edges = (
+            parent_residency_edges(
+                op,
+                parent_proj,
+                op_by_name,
+                prep_cache,
+                residency_by_buf,
+                graph=lowering,
+            )
+            if family.generates_divisions()
+            else {}
+        )
+        cd_parent_matches = producer_division_pairs(
+            graph,
+            output_name,
+            parent_proj,
+            indices,
+            residency_by_buf,
+        )
+
+        # A for_each_tile update writes through a MutationLayout whose
+        # dependency is named after the update op, even though the bytes
+        # belong to the persistent carry storage.  Model that write as a
+        # producer -> consumer edge so a resident carry is legal only when
+        # the solver chooses identical physical ownership for the initial
+        # storage and every update.  A relayout cannot satisfy an in-place
+        # write, so this edge deliberately has match pairs only.
+        #
+        # Folded into cd_parent_matches BEFORE _cd_parent_relayouts runs
+        # (not after, as a prior version of this did): a sibling parent's
+        # own relayout candidates get capped against cd_parent_matches
+        # inside that call, and a cap that ran before the carry's matches
+        # existed could prune away the one candidate that would have let
+        # that sibling land on a division the carry already occupies for
+        # free (cyang49's PR #5057 review). original_parent_proj (the
+        # pre-carry snapshot) is what every "already a direct read"
+        # membership check below is against, so a storage this same op
+        # also reads directly keeps getting the intersected (update AND
+        # read) match pairs either block alone would have produced,
+        # independent of which block runs first -- and is what
+        # _cd_parent_relayouts is called with: no carry-touched storage
+        # name is ever added to parent_proj before that call, so it is
+        # never offered as a relayout candidate at all (a relayout copy
+        # taken before the update would be stale, whether or not the
+        # storage happens to also be an ordinary read). Carry-touched
+        # names are appended to the real parent_proj only afterward.
+        original_parent_proj = list(parent_proj)
+        carry_storage_names: list[str] = []
+        carry_edge = carry.writer_pairs.get(output_name)
+        if carry_edge is not None:
+            storage_name, update_matches = carry_edge
+            update_matches = list(update_matches)
+            if storage_name in original_parent_proj:
+                # If the update also reads the carry directly, both that
+                # read and the aliased write must agree with its storage.
+                read_matches = cd_parent_matches.get(storage_name)
+                if read_matches is None:
+                    update_matches = []
+                else:
+                    update_set = set(update_matches)
+                    update_matches = [p for p in read_matches if p in update_set]
+            carry_storage_names.append(storage_name)
+            cd_parent_matches[storage_name] = update_matches
+
+        # A read of a carry update reads the storage's bytes, so it must
+        # agree with the storage's ownership too; otherwise a resident
+        # carry reaches a reader that slices it differently, and kernel
+        # preparation demotes it (#4990). A relayout copy taken before the
+        # update would be stale, so this edge also has match pairs only.
+        for storage_name, read_matches in carry_read_pairs(
+            graph, carry, output_name, indices
+        ).items():
+            # Also checks carry_storage_names, not just original_parent_proj:
+            # a storage that is THIS op's own carry-update target (recorded
+            # above) but not a direct read never enters original_parent_proj,
+            # so without this a self-overlap -- two sequential mutations of
+            # one carry, where this op both updates storage S and reads
+            # another update that also writes S -- would overwrite the
+            # update-edge's match_pairs with the unfiltered read-edge ones
+            # instead of intersecting them, same loss of constraint the
+            # direct-read branch above exists to prevent.
+            if storage_name in original_parent_proj or storage_name in (
+                carry_storage_names
+            ):
+                known = set(cd_parent_matches.get(storage_name, []))
+                read_matches = [p for p in read_matches if p in known]
+            if storage_name not in carry_storage_names:
+                carry_storage_names.append(storage_name)
+            cd_parent_matches[storage_name] = read_matches
+
+        relayout_parent_names = [
+            parent for parent in parent_proj if parent not in carry_storage_names
+        ]
+        # Merge clone-supplied free divisions BEFORE the call: the
+        # cap-and-rank step inside _cd_parent_relayouts pins the candidate
+        # group that would let a parent join a division another parent
+        # already occupies for free, and an input clone's reusable slot
+        # (#3212) is one such free division -- merged only after the call,
+        # a positive lx_solver_relayout_groups_per_edge cap could prune the
+        # one group matching it and silently drop a residency option
+        # (cyang49's PR #5057 review). The carry branch above has already
+        # run, so the intersection it applies to a carry storage's
+        # match_pairs is unaffected by this merge; the re-merge after
+        # the call below stays for carry storages that only join
+        # parent_proj between the two points.
+        for input_name in parent_proj:
+            if input_name in input_clone_matches:
+                cd_parent_matches[input_name] = input_clone_matches[input_name][
+                    output_name
+                ]
+        cd_parent_relayouts = _cd_parent_relayouts(
+            graph,
+            output_name,
+            buf_divisions,
+            relayout_parent_names,
+            indices,
+            residency_by_buf,
+            cd_parent_matches,
+            carry_writers=carry.writers,
+            view_groups=relayout_view_groups,
+        )
+        for storage_name in carry_storage_names:
+            if storage_name not in parent_proj:
+                parent_proj.append(storage_name)
+
+        for input_name in parent_proj:
+            if input_name in input_clone_matches:
+                cd_parent_matches[input_name] = input_clone_matches[input_name][
+                    output_name
+                ]
+
+        # Reverse-parent edge (#3212): when this op is an input clone's last
+        # reader, let it reuse the clone's LX slot in place. Division-invariant
+        # gate (pointwise child reading the clone + matching device layout;
+        # single tick guaranteed by "last reader"); per-core size and core
+        # division are deferred to the solver, which also gates the merge on the
+        # cd_parent_matches entry set just above. Multi-output ops carry a
+        # MultiOutputLayout with no single device_layout and cannot alias one
+        # clone, so they are skipped.
+        for clone_name in last_consumer_clones.get(output_name, []):
+            if clone_name in parents:
+                continue
+            if clone_name in info.in_place_input_clones and handoff_parent_end(
+                clone_name, lifetimes, lifetime_end_overrides
+            ) == handoff_child_start(output_name, lifetimes, lifetime_start_overrides):
+                parents.append(clone_name)
+
+        buffer = CoreDivisionBuffer(
+            output_name,
+            size,
+            uses,
+            # An op output is a computed buffer: ``uses[0]`` is the
+            # producing write, as on the placement path above. (Only the
+            # input-clone loop above sets this True.)
+            first_use_is_read=False,
+            in_place_parents=parents,
+            core_divisions=buf_divisions,
+            parents=parent_proj,
+            cd_parent_matches=cd_parent_matches,
+            cd_parent_relayouts=cd_parent_relayouts,
+            residency_edges=residency_edges,
+            residency_reason=residency_reason,
+            untiled_bar=info.untiled_bar if output_name in tileable else None,
+            lifetime_start_override=lifetime_start_overrides.get(output_name),
+            lifetime_end_override=lifetime_end_overrides.get(output_name),
+            op_position=info.tick,
+            boundary=BufferType.Output
+            if output_name in graph_output_names
+            else BufferType.Intermediate,
         )
         if (
-            config.lx_extended_ownership
-            and full_replica is not None
-            and full_replica not in kept
-            and cost_kept
+            op is not None
+            and output_name in division_map.enumerated
+            and family.generates_divisions()
         ):
-            kept.remove(unpinned[remaining - 1])
-            kept.add(full_replica)
-        logger.debug(
-            "[lx solver relayout] %s -> %s: keeping %d of %d destination views"
-            " (%d pinned by a sibling parent match)",
-            parent,
-            consumer,
-            len(kept),
-            len(by_group),
-            len(pinned_groups),
-        )
-        return [c for c in candidates if c.group in kept]
-
-    def _cd_parent_relayouts(
-        self,
-        consumer: str,
-        consumer_divs: list[CoreDivision],
-        parent_names: list[str],
-        indices: Mapping[str, Sequence[int]],
-        residency_by_buf: dict[str, Optional[str]],
-        cd_parent_matches: Optional[dict[str, list[tuple[int, int]]]] = None,
-        *,
-        carry_writers: Mapping[str, Sequence[str]],
-        view_groups: dict[str, dict[object, int]],
-    ) -> dict[str, list[RelayoutCandidate]]:
-        """Priced relayout candidates for each divided producer ``consumer`` reads,
-        from the options the graph holds, kept to the divisions the solve chooses
-        from, with their view groups interned per producer in the order the
-        consumers are visited and shortlisted per edge.
-
-        A producer is no source where it may not reside in LX, or where another op
-        writes it after its loop: that copy would have readers before and after the
-        write, and ``carry_writers`` is what ``carry_ownership`` returns.
-        ``cd_parent_matches`` gives a coarse-tiled producer's shortlist the other
-        producers' divisions that already match for free.
-
-        ``view_groups`` is the plan's interning table of destination views,
-        per parent, shared by every consumer's call in one plan so that two
-        consumers reading the same view of a parent share one group. The caller
-        owns it; it is a required argument so a call cannot silently start a
-        fresh table and split a group.
-        """
-        assert self._optimization_graph is not None
-        relayouts: dict[str, list[RelayoutCandidate]] = {}
-        for parent in parent_names:
-            # The source must be residency-eligible: a relayout keeps it in LX.
-            if residency_by_buf.get(parent, "not in graph") is not None:
-                continue
-            # One copy serves every reader of its view. A carry that another op
-            # writes after the loop (the copy-back of an in-place collective)
-            # has readers before and after that write, so it is no source.
-            if parent in carry_writers:
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.debug(
-                        "relayout source %s declined for %s: written after its "
-                        "loop by %s",
-                        parent,
-                        consumer,
-                        ", ".join(carry_writers[parent]),
-                    )
-                continue
-            edge = relayout_edge_over_kept_divisions(
-                self._optimization_graph, consumer, parent, indices
+            buffer.division_space = _division_space(
+                op, family, readers_by_name.get(output_name, ())
             )
-            if edge is None:
-                continue
-            # Destination views are interned per parent across every consumer
-            # of this solve: two consumers whose candidates land on the same
-            # physical view of the same parent share one group, hence one
-            # shuffle (interned by ownership, so spelling cannot split a group).
-            parent_groups = view_groups.setdefault(parent, {})
-            candidates = [
-                RelayoutCandidate(
-                    parent=parent,
-                    consumer=consumer,
-                    source_division=option.source_division,
-                    consumer_division=option.consumer_division,
-                    group=intern_view_group(parent_groups, option.destination_view),
-                    source_view=option.source_view,
-                    destination_view=option.destination_view,
-                    cost_ns=option.cost_ns,
-                    source_footprint_bytes=option.source_footprint_bytes,
-                    destination_footprint_bytes=option.destination_footprint_bytes,
-                )
-                for option in edge.options
-            ]
-            candidates = self._cap_relayout_groups(
+        if family_chooses_tilings(family) and isinstance(op, ComputedBuffer):
+            buffer.tile_reads = _tile_reads(lowering, op, op_by_name)
+        buffers.append(buffer)
+    buffers.extend(_relayout_copy_buffers(buffers, lx_bytes))
+    return buffers, carry
+
+
+def _tile_reads(
+    graph: GraphLowering, op: ComputedBuffer, op_by_name: dict[str, Operation]
+) -> dict[str, "TileReads"]:
+    """``CoreDivisionBuffer.tile_reads`` for ``op``: one per computed
+    buffer it reads."""
+    # Local import: ``coarse_tiling`` imports this module.
+    from torch_spyre._inductor.scratchpad.coarse_tiling import TileReads
+
+    return {
+        name: TileReads(graph, producer, op)
+        for name in sorted({read.name for read in op.get_read_writes().reads})
+        if isinstance(producer := op_by_name.get(name), ComputedBuffer)
+    }
+
+
+def _relayout_copy_buffers(
+    buffers: Sequence[CoreDivisionBuffer],
+    capacity: int | None = None,
+) -> list[RelayoutCopyBuffer]:
+    """One :class:`RelayoutCopyBuffer` per relayout group enumerated across
+    ``buffers``: the destination the solver places, live from the group's
+    first consumer to its last, carrying every priced candidate that lands
+    on it. A group whose source is not among the buffers has nothing to
+    shuffle from and gets no copy; the solver then ignores its candidates.
+
+    ``capacity`` is the planner's per-core LX budget. A group whose
+    destination span alone exceeds it can never be resident, so building a
+    copy for it only adds a buffer the solver must place and prove out; such
+    groups get no copy either (the residency gate ignores candidates whose
+    group has none). On the 304-op decode attention graph these copies are a
+    measurable share of a model whose presolve alone outlived the time limit.
+    """
+    by_name = {b.name: b for b in buffers}
+    groups: dict[tuple[str, int], list[RelayoutCandidate]] = {}
+    for consumer in buffers:
+        for candidates in consumer.cd_parent_relayouts.values():
+            for candidate in candidates:
+                groups.setdefault(candidate.group_key, []).append(candidate)
+    ticks = {b.name: b.start_time for b in buffers}
+    copies: list[RelayoutCopyBuffer] = []
+    oversized = 0
+    for (parent, group), candidates in sorted(groups.items()):
+        source = by_name.get(parent)
+        if source is None:
+            logger.debug(
+                "[lx solver relayout] %s/g%d: source is not in the solve; "
+                "no copy built",
                 parent,
-                consumer,
-                candidates,
-                consumer_divs,
-                edge.consumer_costs,
-                _sibling_pinned_divisions(
-                    parent, edge.parent_coarse_tiled, cd_parent_matches
-                ),
+                group,
             )
-            if candidates:
-                relayouts[parent] = candidates
+            continue
+        copy = build_relayout_copy(source, group, candidates, ticks)
+        if capacity is not None and copy.per_core_footprint > capacity:
+            oversized += 1
+            continue
+        copies.append(copy)
+    if oversized:
+        logger.debug(
+            "[lx solver relayout] %d relayout group(s) skipped: destination "
+            "span exceeds the %d-byte LX budget",
+            oversized,
+            capacity,
+        )
+    return copies
+
+
+def family_chooses_tilings(family: Family) -> bool:
+    """Whether ``family`` picks coarse tilings that ``apply_plan`` applies: off the
+    split space of a family that generates its divisions. CP-SAT takes its tilings
+    off the menu instead (``tilings_from_menu()``).
+    """
+    return (
+        config.auto_coarse_tiling
+        and family.chooses_tilings()
+        and family.generates_divisions()
+    )
+
+
+def _division_space(
+    op: Operation, family: Family, readers: Sequence[ComputedBuffer] = ()
+) -> Optional[OpSplitSpace]:
+    """The op's split space; ``readers`` are the ops reading its output.
+
+    The tiling half is attached only for a family that can use it (see
+    :func:`family_chooses_tilings`): deriving it costs a stick-alignment
+    analysis per output dim, so an engine that would ignore the answer does
+    not pay for it. A restickify gets none, as on the menu
+    (:meth:`_tiling_candidates`): the graph holds it as a step, which has no
+    tiling.
+    """
+    # Local: enumerate_tilings imports scratchpad.coarse_tiling, which
+    # imports this module.
+    from torch_spyre._inductor.wsr.enumerate_tilings import build_tiling_space
+
+    tiling = (
+        build_tiling_space(op, max_dims=MAX_SEARCH_TILE_DEPTH, readers=readers)
+        if family_chooses_tilings(family) and op_short_name(op) != "restickify"
+        else None
+    )
+    return build_op_split_space(op, config.sencores, tiling=tiling)
+
+
+def _eligible_clone_inputs(graph: SpyreOptimizationGraph) -> list[str]:
+    """Graph inputs eligible to be cloned into LX.
+
+    The same shared predicate the placement path's input loop uses, with
+    ``division_is_fixed=False``: the core division is deferred to the solver,
+    since a clone can take any division for which some valid choice
+    satisfies all its children. That constraint is enforced by requiring
+    each child to match the parent, not by pre-rejecting here.
+    """
+    facts = solve_facts(graph)
+    return [
+        name
+        for name, buffer in facts.buffers.items()
+        if buffer.tick is None and buffer.residency_reason is None
+    ]
+
+
+def _cap_relayout_groups(
+    parent: str,
+    consumer: str,
+    candidates: list[RelayoutCandidate],
+    consumer_divs: list[CoreDivision],
+    consumer_costs: dict[int, float] | None = None,
+    pinned_consumer_divisions: frozenset[int] = frozenset(),
+) -> list[RelayoutCandidate]:
+    """Keep the candidates of the ``config.lx_solver_relayout_groups_per_edge``
+    cheapest destination views of one (source, consumer) edge, retaining
+    coverage of a fully replicated operand when one is available.
+
+    Each distinct consumer read partition is its own
+    relayout group, and every group becomes a copy buffer the solver must
+    place, though the consumer will read through at most one of them. A
+    group is ranked by copy plus consumer execution cost, not copy cost
+    alone: a cheap copy can feed an expensive matmul division. This is a
+    shortlist estimate, not the whole-graph objective. A full replica
+    serves consumer divisions that do not split this operand at all.
+    Partial views can crowd it out under this isolated-op estimate even
+    when the whole graph chooses such a division to preserve its other
+    LX handoffs. Reserve one of the existing slots for the cheapest full
+    replica if a slot remains after sibling-pinned groups; never add an
+    unpriced pair or increase the cap for a replica. Ties favor more
+    consumer cores, the solver's existing preference. Dropping a group only
+    removes an option:
+    a consumer division without a copy is treated exactly like an unpriced
+    pair (match for free or spill), and every fired relayout is still
+    certified at materialization.
+
+    ``pinned_consumer_divisions`` (divisions another parent already
+    matches for free, per ``read_division_pairs``) are kept regardless of
+    cost rank: cost alone can't see that reaching one of them lets every
+    parent land on the same division, so the cap must not drop it.
+    """
+    cap = config.lx_solver_relayout_groups_per_edge
+    if cap <= 0 or not candidates:
+        return candidates
+    by_group: dict[int, list[RelayoutCandidate]] = {}
+    for candidate in candidates:
+        by_group.setdefault(candidate.group, []).append(candidate)
+    if len(by_group) <= cap:
+        return candidates
+
+    pinned_groups = {
+        group
+        for group, members in by_group.items()
+        if any(c.consumer_division in pinned_consumer_divisions for c in members)
+    }
+
+    def rank(item: tuple[int, list[RelayoutCandidate]]) -> tuple:
+        group, members = item
+        best = min(
+            c.cost_ns
+            + (
+                consumer_costs[c.consumer_division]
+                if consumer_costs is not None
+                else 0.0
+            )
+            for c in members
+        )
+        cores = max(consumer_divs[c.consumer_division].cores_used for c in members)
+        return (best, -cores, group)
+
+    ranked = sorted(by_group.items(), key=rank)
+    remaining = max(cap - len(pinned_groups), 0)
+    unpinned = [group for group, _ in ranked if group not in pinned_groups]
+    cost_kept = set(unpinned[:remaining])
+    kept = pinned_groups | cost_kept
+    full_replica = next(
+        (
+            group
+            for group, members in ranked
+            if members[0].destination_view.split_product == 1
+            and members[0].destination_num_cores > 1
+        ),
+        None,
+    )
+    if (
+        config.lx_extended_ownership
+        and full_replica is not None
+        and full_replica not in kept
+        and cost_kept
+    ):
+        kept.remove(unpinned[remaining - 1])
+        kept.add(full_replica)
+    logger.debug(
+        "[lx solver relayout] %s -> %s: keeping %d of %d destination views"
+        " (%d pinned by a sibling parent match)",
+        parent,
+        consumer,
+        len(kept),
+        len(by_group),
+        len(pinned_groups),
+    )
+    return [c for c in candidates if c.group in kept]
+
+
+def _cd_parent_relayouts(
+    graph: SpyreOptimizationGraph,
+    consumer: str,
+    consumer_divs: list[CoreDivision],
+    parent_names: list[str],
+    indices: Mapping[str, Sequence[int]],
+    residency_by_buf: dict[str, Optional[str]],
+    cd_parent_matches: Optional[dict[str, list[tuple[int, int]]]] = None,
+    *,
+    carry_writers: Mapping[str, Sequence[str]],
+    view_groups: dict[str, dict[object, int]],
+) -> dict[str, list[RelayoutCandidate]]:
+    """Priced relayout candidates for each divided producer ``consumer`` reads,
+    from the options the graph holds, kept to the divisions the solve chooses
+    from, with their view groups interned per producer in the order the
+    consumers are visited and shortlisted per edge.
+
+    A producer is no source where it may not reside in LX, or where another op
+    writes it after its loop: that copy would have readers before and after the
+    write, and ``carry_writers`` is what ``carry_ownership`` returns.
+    ``cd_parent_matches`` gives a coarse-tiled producer's shortlist the other
+    producers' divisions that already match for free.
+
+    ``view_groups`` is the plan's interning table of destination views,
+    per parent, shared by every consumer's call in one plan so that two
+    consumers reading the same view of a parent share one group. The caller
+    owns it; it is a required argument so a call cannot silently start a
+    fresh table and split a group.
+    """
+    relayouts: dict[str, list[RelayoutCandidate]] = {}
+    for parent in parent_names:
+        # The source must be residency-eligible: a relayout keeps it in LX.
+        if residency_by_buf.get(parent, "not in graph") is not None:
+            continue
+        # One copy serves every reader of its view. A carry that another op
+        # writes after the loop (the copy-back of an in-place collective)
+        # has readers before and after that write, so it is no source.
+        if parent in carry_writers:
+            if logger.isEnabledFor(logging.DEBUG):
                 logger.debug(
-                    "[lx solver relayout] %s -> %s: %d priced candidate pair(s), "
-                    "cheapest %.1f ns",
+                    "relayout source %s declined for %s: written after its loop by %s",
                     parent,
                     consumer,
-                    len(candidates),
-                    min(c.cost_ns for c in candidates),
+                    ", ".join(carry_writers[parent]),
                 )
-        return relayouts
-
-
-def _cpsat_solver_class() -> Any:
-    """``OrToolsFamily``, or ``SAFamily`` when ortools is unavailable.
-
-    Resolved to a class once, when the allocator is selected, so the
-    capabilities the allocator asks of it are the chosen solver's.
-    ``ortools_family`` imports without ortools and leaves ``cp_model``
-    ``None``; it is imported lazily so every non-cpsat path skips it.
-    """
-    from torch_spyre._inductor.scratchpad.sog import ortools_family
-
-    if ortools_family.cp_model is not None:
-        return ortools_family.OrToolsFamily
-    # Once per process: this runs for every compile.
-    warn_once(
-        logger,
-        "cpsat_unavailable",
-        "cpsat layout solver unavailable (%s); falling back to the "
-        "simulated_annealing family.",
-        ortools_family._CP_MODEL_IMPORT_ERROR or "ortools is not installed",
-    )
-    return SAFamily
-
-
-_LAYOUT_SOLVERS = ("cpsat", "simulated_annealing")
-
-
-def select_allocator() -> CoOptimizingAllocator:
-    """Build the scratchpad allocator and inject its solver family from config.
-
-    This is the single place that maps config to an (allocator, family) pair, so
-    the allocator takes an explicit family and never inspects config. The family
-    is :class:`SAFamily` for ``"simulated_annealing"`` and the OR-Tools family for
-    ``"cpsat"``, which is served as ``"simulated_annealing"`` without ortools.
-
-    Without ``co_optimizing_lx_planning`` the same allocator keeps every op at the
-    division work division committed, so the solve places buffers and decides
-    relayouts only.
-    """
-    size = _lx_planning_size()
-
-    if config.layout_solver not in _LAYOUT_SOLVERS:
-        raise ValueError(
-            f"Invalid layout_solver config option '{config.layout_solver}': "
-            "expected 'cpsat' or 'simulated_annealing'."
+            continue
+        edge = relayout_edge_over_kept_divisions(graph, consumer, parent, indices)
+        if edge is None:
+            continue
+        # Destination views are interned per parent across every consumer
+        # of this solve: two consumers whose candidates land on the same
+        # physical view of the same parent share one group, hence one
+        # shuffle (interned by ownership, so spelling cannot split a group).
+        parent_groups = view_groups.setdefault(parent, {})
+        candidates = [
+            RelayoutCandidate(
+                parent=parent,
+                consumer=consumer,
+                source_division=option.source_division,
+                consumer_division=option.consumer_division,
+                group=intern_view_group(parent_groups, option.destination_view),
+                source_view=option.source_view,
+                destination_view=option.destination_view,
+                cost_ns=option.cost_ns,
+                source_footprint_bytes=option.source_footprint_bytes,
+                destination_footprint_bytes=option.destination_footprint_bytes,
+            )
+            for option in edge.options
+        ]
+        candidates = _cap_relayout_groups(
+            parent,
+            consumer,
+            candidates,
+            consumer_divs,
+            edge.consumer_costs,
+            _sibling_pinned_divisions(
+                parent, edge.parent_coarse_tiled, cd_parent_matches
+            ),
         )
-    if config.layout_solver == "cpsat":
-        family_cls = _cpsat_solver_class()
-    else:
-        family_cls = SAFamily
-
-    # LxContextSwitchingPass replaces PR3683's blanket "never pin a buffer to
-    # LX across an extern kernel" guard with a real fix (bracket the risky
-    # call with per-buffer dump/restore instead). Both are gated by the same
-    # flag -- see the matching comments on _extern_kernel_in_live_range's two
-    # call sites -- so this list is empty exactly when that guard is active.
-    # Imported locally: lx_context_switching imports ScratchpadOptimizationPass
-    # from this module, so a top-level import here would be circular.
-    from torch_spyre._inductor.scratchpad.lx_context_switching import (
-        LxContextSwitchingPass,
-    )
-
-    post_optimization_passes: list[ScratchpadOptimizationPass] = (
-        [LxContextSwitchingPass()] if config.enable_lx_context_switching else []
-    )
-
-    pin_divisions = not config.co_optimizing_lx_planning
-    if config.co_optimizing_lx_planning and (
-        family_cls is SAFamily or config.layout_solver == "simulated_annealing"
-    ):
-        return CoOptimizingAllocator(layout_planning=SAFamily, size=size)
-    return CoOptimizingAllocator(
-        layout_planning=family_cls,
-        size=size,
-        post_optimization_passes=post_optimization_passes,
-        pin_divisions=pin_divisions,
-    )
+        if candidates:
+            relayouts[parent] = candidates
+            logger.debug(
+                "[lx solver relayout] %s -> %s: %d priced candidate pair(s), "
+                "cheapest %.1f ns",
+                parent,
+                consumer,
+                len(candidates),
+                min(c.cost_ns for c in candidates),
+            )
+    return relayouts
 
 
 def solve_decides_work_division() -> bool:
     """Whether the LX planning solve chooses the split of every op it can
     enumerate, so work division can be left to it (``defer_work_division``).
 
-    True exactly when :func:`select_allocator` builds a
-    :class:`CoOptimizingAllocator`: simulated annealing, or CP-SAT, which falls
-    back to simulated annealing without ortools.
-    Every placement-only allocator keeps the committed split as it is.
+    True exactly when ``config.co_optimizing_lx_planning`` is on and the solver is
+    simulated annealing, or CP-SAT, which falls back to simulated annealing without
+    ortools. Otherwise every op keeps the committed split as it is.
     """
     if not (config.lx_planning and config.co_optimizing_lx_planning):
         return False
@@ -1841,20 +1561,18 @@ def plan_nothing(graph: GraphLowering, reason: str) -> None:
     divide_deferred_ops(graph)
 
 
-def allocator_plans_span_overflow(
-    allocator: ScratchpadAllocator, graph: GraphLowering
-) -> bool:
-    """Whether LX planning with ``allocator`` runs the span-overflow planner on
+def family_plans_span_overflow(family: Family, graph: GraphLowering) -> bool:
+    """Whether LX planning with ``family`` runs the span-overflow planner on
     ``graph``, in place of the span-overflow pass, so that the solve picks the
     tilings (:func:`_plan_span_overflow`).
 
     This is the one switch for who runs the planner. LX planning asks it about
-    the allocator it runs, and the pass about the configured allocator
+    the family it runs, and the pass about the configured family
     (:func:`solve_decides_span_overflow_tiling`), so a patch here switches both.
 
-    Span-overflow tiling must be on, and the allocator must take span-overflow
-    menus. That is CP-SAT with ortools. The annealer and the placement-only
-    allocators keep the pass. Work division must
+    Span-overflow tiling must be on, and the family must take span-overflow
+    menus. That is CP-SAT with ortools. The annealer keeps the pass, and so does
+    every plan that pins its divisions. Work division must
     be left to the solve as well (:func:`solve_decides_work_division`), because
     the planner's tilings are then applied after work division. A graph with
     sharded placements keeps the pass: the shard plan, which runs after the
@@ -1865,86 +1583,46 @@ def allocator_plans_span_overflow(
 
     if config.ignore_span_overflow_hints or not solve_decides_work_division():
         return False
-    if not (
-        isinstance(allocator, CoOptimizingAllocator)
-        and allocator.takes_span_overflow_tilings
-    ):
+    if not family.tilings_from_menu():
         return False
     return not graph_placements(graph)
 
 
 def solve_decides_span_overflow_tiling(graph: GraphLowering) -> bool:
-    """Whether LX planning with the allocator :func:`select_allocator` builds
-    runs the span-overflow planner on ``graph``, in place of the pass
-    (:func:`allocator_plans_span_overflow`). The span-overflow pass asks this.
+    """Whether LX planning with the family ``config.layout_solver`` names runs the
+    span-overflow planner on ``graph``, in place of the pass
+    (:func:`family_plans_span_overflow`). The span-overflow pass asks this.
     """
-    # The cheap checks first, so no allocator is built when the answer is no.
+    # The cheap checks first, so no family is built when the answer is no.
     if config.ignore_span_overflow_hints or not solve_decides_work_division():
         return False
     try:
-        allocator = select_allocator()
+        family = family_for(config.layout_solver, _planning_hardware())
     except ValueError:
-        # A solver config select_allocator refuses; scratchpad_planning raises it.
+        # A solver config family_for refuses; plan_allocation raises it.
         return False
-    return allocator_plans_span_overflow(allocator, graph)
+    return family_plans_span_overflow(family, graph)
 
 
-def _plan_span_overflow(
-    allocator: ScratchpadAllocator, graph: GraphLowering
-) -> SpanOverflowTilings:
+def _plan_span_overflow(family: Family, graph: GraphLowering) -> SpanOverflowTilings:
     """Run the span-overflow planner here, in place of its pass, when
-    ``allocator``'s solve picks the tilings. Otherwise return no tilings.
+    ``family``'s solve picks the tilings. Otherwise return no tilings.
 
-    :func:`allocator_plans_span_overflow` decides whether it does. The pass
-    calls the same function with the configured allocator, so exactly one of
+    :func:`family_plans_span_overflow` decides whether it does. The pass
+    calls the same function with the configured family, so exactly one of
     the two runs the planner.
 
     A group the solve cannot take is tiled at once, with the planner's
-    tilings, before the allocator reads the graph. The caller passes the menus
-    of the other groups' ops to ``plan_allocation``, and tiles those groups
+    tilings, before the optimization graph is built. The caller passes the menus
+    of the other groups' ops to the solve, and tiles those groups
     (``left``) itself if the solve fails.
     """
-    if not allocator_plans_span_overflow(allocator, graph):
+    if not family_plans_span_overflow(family, graph):
         return SpanOverflowTilings({}, [], [], [])
-    with timing_recorder.stage(
-        "stage:CoOptimizingAllocator:span_overflow_tilings"
-    ) as event:
+    with timing_recorder.stage("stage:Scratchpad:span_overflow_tilings") as event:
         tilings = span_overflow_tilings(graph)
     event.meta["menu_ops"] = len(tilings.menus)
     event.meta["left_groups"] = len(tilings.left)
     event.meta["kept_groups"] = len(tilings.kept)
     apply_planner_tilings(graph, tilings.kept, tilings.dim_hint_assignments)
     return tilings
-
-
-def scratchpad_planning(
-    graph: GraphLowering,
-    allocator: Optional[ScratchpadAllocator] = None,
-) -> None:
-    """Assign LX scratchpad addresses to eligible buffers in a lowered graph.
-
-    Called after stickification and core-division are complete. Graph operations
-    are expected to be in topological order as guaranteed by GraphLowering.
-
-    Args:
-        graph: Lowered graph to plan scratchpad memory for.
-        allocator: Allocator strategy to use. Defaults to the config-selected
-            allocator (see :func:`select_allocator`).
-    """
-    if allocator is None:
-        allocator = select_allocator()
-    span_overflow = _plan_span_overflow(allocator, graph)
-    try:
-        allocator.plan_allocation(graph, span_overflow_menus=span_overflow.menus)
-    except SolveError as error:
-        # Strong exception guarantee: SolveError comes from the solve, or from the
-        # span-overflow menu check before it (``_division_map``), before the
-        # allocator commits divisions, relayouts or addresses, and select_allocator
-        # configures no pre-passes. The one change to the graph before it is
-        # _plan_span_overflow's: the span-overflow groups the solve cannot take,
-        # tiled with the planner's tilings. The groups left to the failed solve
-        # take the planner's tilings too, before the deferred ops are divided.
-        apply_planner_tilings(
-            graph, span_overflow.left, span_overflow.dim_hint_assignments
-        )
-        plan_nothing(graph, f"layout_solver={config.layout_solver}: {error}")

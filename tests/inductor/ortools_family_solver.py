@@ -24,7 +24,6 @@ import sympy
 from torch_spyre._inductor import config
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
-    CoreDivisionLayoutSolver,
     LifetimeBoundBuffer,
 )
 from torch_spyre._inductor.scratchpad.sog.family import SolveSettings
@@ -34,31 +33,7 @@ from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
 from torch_spyre._inductor.scratchpad.sog.ortools_inputs import plan_buffers
 
 
-class OrToolsFamilySolver(CoreDivisionLayoutSolver):
-    @classmethod
-    def supports_paired_buffers(cls) -> bool:
-        return OrToolsFamily.supports_paired_buffers()
-
-    @classmethod
-    def decides_lx_relayouts(cls) -> bool:
-        return OrToolsFamily.decides_lx_relayouts()
-
-    @classmethod
-    def generates_divisions(cls) -> bool:
-        return OrToolsFamily.generates_divisions()
-
-    @classmethod
-    def chooses_tilings(cls) -> bool:
-        return OrToolsFamily.chooses_tilings()
-
-    @classmethod
-    def tilings_from_menu(cls) -> bool:
-        return OrToolsFamily.tilings_from_menu()
-
-    @classmethod
-    def linear_cost_only(cls) -> bool:
-        return OrToolsFamily.linear_cost_only()
-
+class OrToolsFamilySolver:
     def __init__(
         self,
         buffers: Sequence[LifetimeBoundBuffer],
@@ -67,7 +42,9 @@ class OrToolsFamilySolver(CoreDivisionLayoutSolver):
         time_limit_seconds: Optional[float] = None,
         bottom_justify: bool = True,
     ) -> None:
-        super().__init__(buffers, size, alignment)
+        self.buffers: list[LifetimeBoundBuffer] = list(buffers)
+        self.limit = size
+        self.alignment = alignment
         self.family = OrToolsFamily(
             replace(SPYRE_V1, lx_bytes=size, alignment=alignment),
             bottom_justify=bottom_justify,

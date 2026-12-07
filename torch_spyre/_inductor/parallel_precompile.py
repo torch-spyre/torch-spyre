@@ -434,20 +434,11 @@ def _count_time_limited_solves() -> None:
     """Child: count the LX planning solves that stop at ``cpsat_time_limit_seconds``.
 
     CP-SAT then returns the best feasible plan it found (status ``FEASIBLE``, not
-    ``OPTIMAL``), and the FX graph cache keeps that plan for every later start. The
-    allocator imports the solver module lazily, so the hook sits on its accessor and
-    reaches the solver class when the first plan asks for it.
+    ``OPTIMAL``), and the FX graph cache keeps that plan for every later start.
     """
-    from torch_spyre._inductor.scratchpad import allocator
+    from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
 
-    original = allocator._cpsat_solver_class
-
-    def solver_class() -> type:
-        cls = original()
-        _hook_time_limited_solves(cls)
-        return cls
-
-    allocator._cpsat_solver_class = solver_class
+    _hook_time_limited_solves(OrToolsFamily)
 
 
 def _hook_time_limited_solves(cls: type) -> None:

@@ -420,7 +420,6 @@ def test_a_time_limited_solve_is_counted_not_failed(monkeypatch):
 
 def test_the_solver_hook_counts_feasible_plans_under_a_time_limit(monkeypatch):
     cp_model = pytest.importorskip("ortools.sat.python.cp_model")
-    from torch_spyre._inductor.scratchpad import allocator
     from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
 
     monkeypatch.setattr(
@@ -428,14 +427,12 @@ def test_the_solver_hook_counts_feasible_plans_under_a_time_limit(monkeypatch):
         "_solve_and_record",
         lambda self, solver, model, **kw: solver.status,
     )
-    monkeypatch.setattr(allocator, "_cpsat_solver_class", lambda: OrToolsFamily)
     monkeypatch.setattr(pp, "_time_limited", 0)
     monkeypatch.setattr(pp, "_label", "graph 7 (9 nodes)")
     warnings = []
     monkeypatch.setattr(pp.logger, "warning", lambda *a: warnings.append(a))
     pp._count_time_limited_solves()  # what a child does at setup
-    assert allocator._cpsat_solver_class() is OrToolsFamily  # the first plan asks
-    assert allocator._cpsat_solver_class() is OrToolsFamily  # and it hooks once
+    pp._count_time_limited_solves()  # and it hooks once
     parameters = types.SimpleNamespace(max_time_in_seconds=60.0, num_search_workers=16)
     solver = types.SimpleNamespace(
         status=cp_model.FEASIBLE, parameters=parameters, WallTime=lambda: 60.2

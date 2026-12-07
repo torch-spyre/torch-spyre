@@ -834,10 +834,10 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
             f"{cons_info.loop_group_id}"
         )
 
-    orig_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
+    orig_tables = alloc_mod._cd_parent_relayouts
 
-    def spy_tables(self, consumer, consumer_divs, parent_names, *args, **kwargs):
-        out = orig_tables(self, consumer, consumer_divs, parent_names, *args, **kwargs)
+    def spy_tables(graph, consumer, consumer_divs, parent_names, *args, **kwargs):
+        out = orig_tables(graph, consumer, consumer_divs, parent_names, *args, **kwargs)
         op_by_name = {op.get_name(): op for op in V.graph.operations}
         consumer_op = op_by_name[consumer]
         for op in [consumer_op, *(op_by_name.get(name) for name in parent_names)]:
@@ -849,9 +849,7 @@ def test_cross_group_coarse_tiled_edges_are_never_offered(monkeypatch, coopt):
                 assert_same_scope(op_by_name[parent], consumer_op)
         return out
 
-    monkeypatch.setattr(
-        alloc_mod.CoOptimizingAllocator, "_cd_parent_relayouts", spy_tables
-    )
+    monkeypatch.setattr(alloc_mod, "_cd_parent_relayouts", spy_tables)
 
     real_materialize = apply_plan_mod.materialize_lx_relayouts
 
@@ -947,11 +945,11 @@ def test_same_group_coarse_tiled_edge_is_offered_and_priced_per_trip(monkeypatch
 
     def run_and_collect_candidates(parents_run_once=False):
         tables = []
-        orig_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
+        orig_tables = alloc_mod._cd_parent_relayouts
         orig_edge = relayout_edges_mod._RelayoutReader._edge
 
-        def spy_tables(self, *args, **kwargs):
-            out = orig_tables(self, *args, **kwargs)
+        def spy_tables(*args, **kwargs):
+            out = orig_tables(*args, **kwargs)
             if out:
                 tables.append(out)
             return out
@@ -965,9 +963,7 @@ def test_same_group_coarse_tiled_edge_is_offered_and_priced_per_trip(monkeypatch
                 self.program = program
 
         with monkeypatch.context() as m:
-            m.setattr(
-                alloc_mod.CoOptimizingAllocator, "_cd_parent_relayouts", spy_tables
-            )
+            m.setattr(alloc_mod, "_cd_parent_relayouts", spy_tables)
             if parents_run_once:
                 m.setattr(
                     relayout_edges_mod._RelayoutReader,
@@ -1027,16 +1023,14 @@ def test_sibling_pins_leave_an_untiled_edge_capped(monkeypatch):
     sum's other parent matches most of each add's divisions, so pinning them
     would leave most edges uncapped."""
     kept_per_edge = []
-    orig_cap = alloc_mod.CoOptimizingAllocator._cap_relayout_groups
+    orig_cap = alloc_mod._cap_relayout_groups
 
     def spy_cap(*args):
         out = orig_cap(*args)
         kept_per_edge.append(len({c.group for c in out}))
         return out
 
-    monkeypatch.setattr(
-        alloc_mod.CoOptimizingAllocator, "_cap_relayout_groups", staticmethod(spy_cap)
-    )
+    monkeypatch.setattr(alloc_mod, "_cap_relayout_groups", spy_cap)
 
     def fn(x):
         producer = torch.relu(x)
@@ -2053,11 +2047,11 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
 
     observed = _Observed(monkeypatch, force=False)
     prefix_sources, removed_candidates, source_residency = set(), [], []
-    real_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
+    real_tables = alloc_mod._cd_parent_relayouts
 
-    def tables(allocator, consumer_name, consumer_divs, parents, *args, **kwargs):
+    def tables(graph, consumer_name, consumer_divs, parents, *args, **kwargs):
         result = real_tables(
-            allocator, consumer_name, consumer_divs, parents, *args, **kwargs
+            graph, consumer_name, consumer_divs, parents, *args, **kwargs
         )
         op_by_name = {op.get_name(): op for op in V.graph.operations}
         consumer = op_by_name[consumer_name]
@@ -2073,18 +2067,18 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
                 removed_candidates.extend(result.pop(parent, []))
         return result
 
-    real_post_solve = alloc_mod.CoOptimizingAllocator._post_solve
+    real_post_solve = alloc_mod._post_solve
 
-    def post_solve(allocator, graph, allocation, plans):
+    def post_solve(allocation, carry):
         source_residency.extend(
             (buffer.name, buffer.address)
             for buffer in allocation
             if buffer.name in prefix_sources
         )
-        return real_post_solve(allocator, graph, allocation, plans)
+        return real_post_solve(allocation, carry)
 
-    monkeypatch.setattr(alloc_mod.CoOptimizingAllocator, "_cd_parent_relayouts", tables)
-    monkeypatch.setattr(alloc_mod.CoOptimizingAllocator, "_post_solve", post_solve)
+    monkeypatch.setattr(alloc_mod, "_cd_parent_relayouts", tables)
+    monkeypatch.setattr(alloc_mod, "_post_solve", post_solve)
 
     rejected, restored, final_kernels = [], [], []
     if mode == "demoted":

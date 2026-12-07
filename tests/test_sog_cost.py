@@ -81,7 +81,7 @@ def _buffers_and_copy():
             ]
         },
     )
-    (copy,) = allocator_module.CoOptimizingAllocator._relayout_copy_buffers([p, c])
+    (copy,) = allocator_module._relayout_copy_buffers([p, c])
     return p, c, copy
 
 

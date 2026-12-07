@@ -25,7 +25,7 @@ from torch_spyre._inductor import config
 from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.dump_common import emit_json_line
 from torch_spyre._inductor.pass_utils import PerCoreView
-from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+from torch_spyre._inductor.scratchpad.allocator import _relayout_copy_buffers
 from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
 from torch_spyre._inductor.scratchpad.sog.cost import (
     idle_core_tiebreak,
@@ -121,7 +121,7 @@ def test_solved_bindings_bind_the_chosen_tiling_per_axis():
 
 def test_record_evaluates_every_term_under_the_solved_plan():
     p, c = _buffers()
-    (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
+    (copy,) = _relayout_copy_buffers([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
     copy.address = 32
@@ -286,7 +286,7 @@ def test_record_carries_the_divisions_the_choice_was_made_over():
     p, c = _buffers()
     # The gate admits only P's axis-1 split as a per-core match for C.
     c.cd_parent_matches = {"P": [(0, 0)]}
-    (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
+    (copy,) = _relayout_copy_buffers([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
     copy.address = 32
@@ -317,7 +317,7 @@ def test_a_parent_the_gate_refused_outright_is_still_listed():
     """
     p, c = _buffers()
     c.cd_parent_matches = {}  # the gate built no edge for P at all
-    (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
+    (copy,) = _relayout_copy_buffers([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
     copy.address = 32

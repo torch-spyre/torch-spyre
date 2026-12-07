@@ -790,7 +790,7 @@ def test_the_planning_pass_respects_the_planning_switch(enabled):
     graph = SimpleNamespace()
     with (
         config.patch({"lx_planning": enabled}),
-        mock_patch.object(passes, "scratchpad_planning") as allocate,
+        mock_patch.object(passes, "plan_allocation") as allocate,
     ):
         passes._maybe_scratchpad_planning(graph)
     if enabled:
@@ -801,14 +801,18 @@ def test_the_planning_pass_respects_the_planning_switch(enabled):
 
 def test_a_failed_solve_plans_nothing():
     graph = _allocation_graph()
-    allocator = allocator_module.CoOptimizingAllocator(allocator_module.SAFamily, 256)
     with (
         mock_patch.object(
-            allocator, "plan_allocation", side_effect=allocator_module.SolveError
+            allocator_module,
+            "_solve_and_apply_plan",
+            side_effect=allocator_module.SolveError,
+        ),
+        mock_patch.object(
+            allocator_module, "family_plans_span_overflow", return_value=False
         ),
         mock_patch.object(allocator_module, "plan_nothing") as plan_nothing,
     ):
-        allocator_module.scratchpad_planning(graph, allocator)
+        allocator_module.plan_allocation(graph)
     plan_nothing.assert_called_once()
     assert plan_nothing.call_args.args[0] is graph
 

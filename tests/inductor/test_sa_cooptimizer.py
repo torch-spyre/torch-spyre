@@ -2264,12 +2264,6 @@ class TestCoarseTilingIsGatedOnTheFlag(TestCase):
     """Only the annealer may choose a coarse tiling, and only with
     ``auto_coarse_tiling`` on."""
 
-    @staticmethod
-    def _allocator(layout_planning):
-        return allocator_module.CoOptimizingAllocator(
-            layout_planning=layout_planning, size=1
-        )
-
     def test_only_the_annealer_is_offered_them_and_only_with_the_flag_on(self):
         """Only a search that generates divisions can carry a ``TileSpec``:
         CP-SAT chooses tilings too, but off the menu."""
@@ -2283,10 +2277,9 @@ class TestCoarseTilingIsGatedOnTheFlag(TestCase):
                 mock.patch.object(ts_config, "auto_coarse_tiling", flag),
             ):
                 self.assertEqual(
-                    self._allocator(SAFamily)._solver_chooses_tilings,
-                    flag,
+                    allocator_module.family_chooses_tilings(SAFamily), flag
                 )
-                self.assertFalse(self._allocator(OrToolsFamily)._solver_chooses_tilings)
+                self.assertFalse(allocator_module.family_chooses_tilings(OrToolsFamily))
 
 
 def _run_buffer(name, position, space=None):
@@ -2458,7 +2451,7 @@ class ApplyGroupAgreementTest(TestCase):
         self.enterContext(patch_row_major_out_coords())
 
     def _solver(self, operations):
-        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.scratchpad.allocator import _tile_reads
 
         from torch._inductor.virtualized import V
 
@@ -2468,7 +2461,7 @@ class ApplyGroupAgreementTest(TestCase):
             buf = _run_buffer(
                 op.get_name(), at, _two_axis_space(tiling=_tiling_space())
             )
-            buf.tile_reads = CoOptimizingAllocator._tile_reads(V.graph, op, op_by_name)
+            buf.tile_reads = _tile_reads(V.graph, op, op_by_name)
             buf.parents = sorted(buf.tile_reads)
             bufs.append(buf)
         solver = _primed(bufs, 1 << 30)

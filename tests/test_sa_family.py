@@ -59,9 +59,6 @@ from torch_spyre._inductor.scratchpad.sog.ortools_inputs import (
     plan_buffers,
     write_decisions,
 )
-from torch_spyre._inductor.scratchpad.sog.read_back_allocation import (
-    read_back_allocation,
-)
 
 SPYRE = torch.device("spyre", 0)
 HARDWARE = dataclasses.replace(SPYRE_V1, cores=4, lx_bytes=4096)
@@ -239,7 +236,7 @@ def test_solve_is_the_same_plan_for_the_same_seed():
     assert one.stats["restarts"] == two.stats["restarts"]
 
 
-def test_read_back_fills_the_graph_as_the_old_read_back_does():
+def test_read_back_fills_the_graph_with_what_the_solve_decided():
     solver, bufs = family([(1, 1), (2, 2)])
     solution = plan_buffers(
         solver,
@@ -248,16 +245,14 @@ def test_read_back_fills_the_graph_as_the_old_read_back_does():
         1000 * (1 - bufs[1].sym_is_lx),
         SolveSettings(),
     )
-    native, old = chain(), chain()
+    native = chain()
     solver.read_back(solution, native, lowering())
-    read_back_allocation(old, HARDWARE, lowering(), bufs, [])
-    for new_node, old_node in zip(native.nodes, old.nodes):
-        for name in ("resident", "offset", "footprint", "view", "tiling"):
-            assert getattr(new_node, name) == getattr(old_node, name), name
-        assert new_node.work_split == old_node.work_split
-    assert [e.in_place for e in native.data_edges] == [
-        e.in_place for e in old.data_edges
-    ]
+    for node in native.nodes:
+        decision = solution.decisions[node.name]
+        assert node.resident == (decision.address is not None)
+        if decision.address is not None:
+            assert node.offset == decision.address
+            assert node.footprint == decision.footprint
     assert native.nodes[0].resident is not None
     assert all(node.work_split is not None for node in native.nodes)
     assert check_decisions(native, HARDWARE) == []

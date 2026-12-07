@@ -191,7 +191,7 @@ def hbm_pool_planning(nodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]
     """Pool-allocate buffers so non-overlapping tensors share the HBM intermediates segment.
 
     This is a *distinct* pass from LX scratchpad planning
-    (`scratchpad/allocator.py`, `scratchpad_planning()`). Both passes decide
+    (`scratchpad/allocator.py`, `plan_allocation()`). Both passes decide
     where an intermediate tensor's data lives, but:
     - This pass runs in `CustomPostFusionPasses`, **after** Inductor's
       scheduler fusion has already run.

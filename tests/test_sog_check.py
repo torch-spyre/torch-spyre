@@ -27,11 +27,7 @@ from torch_spyre._C import SpyreTensorLayout
 from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    CoreDivision,
-    CoreDivisionBuffer,
-    LifetimeBoundBuffer,
-)
+from torch_spyre._inductor.scratchpad.sog.family import NodeDecision, Solution
 from torch_spyre._inductor.scratchpad.sog.check import (
     ALWAYS,
     Violation,
@@ -47,9 +43,11 @@ from torch_spyre._inductor.scratchpad.sog.graph import (
 )
 from torch_spyre._inductor.scratchpad.sog.hardware import SPYRE_V1
 from torch_spyre._inductor.scratchpad.sog.nodes import InputNode, PointwiseNode
-from torch_spyre._inductor.scratchpad.sog.read_back_allocation import (
+from torch_spyre._inductor.scratchpad.sog.decode_solution import (
     _read_cuts,
-    read_back_allocation,
+    _read_in_place,
+    _read_relayouts,
+    decode_solution,
 )
 from torch_spyre._inductor.scratchpad.sog.steps import CopyOut, Relayout, Restickify
 from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
@@ -607,109 +605,105 @@ def test_a_violation_names_its_rule_subject_and_detail():
 LOWERING = SimpleNamespace(operations=[], get_output_names=lambda: [])
 
 
-def solved(name, address, size=130, **fields):
-    return LifetimeBoundBuffer(name, size, [0, 1], address=address, **fields)
+def decoded(graph, *decisions):
+    """Decode the plan ``decisions`` describe onto ``graph``."""
+    solution = Solution(status="OPTIMAL", decisions={d.name: d for d in decisions})
+    decode_solution(graph, solution, HARDWARE.alignment, LOWERING)
 
 
-def test_read_back_decides_residency_address_footprint_and_view():
+def test_decode_decides_residency_address_footprint_and_view():
     graph, (a, b, _) = chain()
     view = per_core_view(2)
-    read_back_allocation(
+    decoded(
         graph,
-        HARDWARE,
-        LOWERING,
-        [solved("n0", 256, lx_view=view), solved("n1", None)],
-        [],
+        NodeDecision(name="n0", address=256, footprint=256, view=view),
+        NodeDecision(name="n1"),
     )
     assert (a.resident, a.offset, a.footprint, a.view) == (True, 256, 256, view)
     assert (b.resident, b.offset, b.footprint) == (False, None, None)
 
 
-def test_read_back_leaves_every_pinned_field_as_it_was():
+def test_decode_leaves_every_pinned_field_as_it_was():
     graph, (a, _, _) = chain()
     pinned_view = per_core_view(4)
     pinned_split = WorkSplit(((ROWS, 4),))
     pinned_tiling = TileSpec((TileAxis(0, 2),))
     a.resident, a.offset, a.footprint, a.view = False, 64, 32, pinned_view
     a.work_split, a.tiling = pinned_split, pinned_tiling
-    buffer = CoreDivisionBuffer(
-        "n0",
-        512,
-        [0, 1],
-        address=0,
-        lx_view=per_core_view(2),
-        core_divisions=[CoreDivision({ROWS.symbol: 2})],
-        chosen_division=0,
+    decoded(
+        graph,
+        NodeDecision(
+            name="n0",
+            address=0,
+            footprint=256,
+            view=per_core_view(2),
+            division=0,
+            splits={ROWS.symbol: 2},
+            tiling=TileSpec(()),
+        ),
     )
-    read_back_allocation(graph, HARDWARE, LOWERING, [buffer], [])
     assert (a.resident, a.offset, a.footprint) == (False, 64, 32)
     assert a.view is pinned_view
     assert a.work_split is pinned_split and a.tiling is pinned_tiling
 
 
-def test_read_back_gives_a_node_the_chosen_division_and_its_per_core_footprint():
+def test_decode_gives_a_node_the_chosen_division():
     graph, (a, _, _) = chain()
-    division = CoreDivision(
-        {ROWS.symbol: 2, REDUCED.symbol: 2}, frozenset({REDUCED.symbol})
+    decoded(
+        graph,
+        NodeDecision(
+            name="n0",
+            address=128,
+            footprint=512,
+            view=per_core_view(2),
+            division=1,
+            splits={ROWS.symbol: 2, REDUCED.symbol: 2},
+            tiling=TileSpec(()),
+        ),
     )
-    buffer = CoreDivisionBuffer(
-        "n0",
-        1000,
-        [0, 1],
-        address=128,
-        lx_view=per_core_view(2),
-        core_divisions=[CoreDivision(), division],
-        chosen_division=1,
-    )
-    read_back_allocation(graph, HARDWARE, LOWERING, [buffer], [])
     assert a.work_split == WorkSplit(((ROWS, 2), (REDUCED, 2)))
     assert a.footprint == 512
     assert a.tiling is not None and a.tiling.is_untiled
 
 
-def test_read_back_refuses_a_tiling_the_solve_chose_for_a_step():
-    graph, _, _, _ = restickified()
-    buffer = CoreDivisionBuffer(
-        "r",
-        512,
-        [0, 1],
-        core_divisions=[CoreDivision(tiling=TileSpec((TileAxis(0, 2),)))],
-        chosen_division=0,
+def in_place_decisions(parent_address, child_address):
+    parent = NodeDecision(name="n0", address=parent_address, start_time=0, end_time=2)
+    child = NodeDecision(
+        name="n1",
+        address=child_address,
+        start_time=1,
+        end_time=3,
+        in_place_parents=("n0",),
     )
-    with pytest.raises(AssertionError, match="a step, which holds no tiling"):
-        read_back_allocation(graph, HARDWARE, LOWERING, [buffer], [])
+    return parent, child
 
 
-def test_read_back_marks_a_shared_address_at_a_one_tick_handover_as_in_place():
+def test_decode_marks_a_shared_address_at_a_one_tick_handover_as_in_place():
     graph, (a, b, c) = chain()
-    parent = solved("n0", 0, size=128)
-    parent.uses = [0, 1]
-    child = LifetimeBoundBuffer("n1", 128, [1, 2], address=0, in_place_parents=["n0"])
-    other = LifetimeBoundBuffer("n2", 128, [2, 3], address=128)
-    read_back_allocation(graph, HARDWARE, LOWERING, [parent, child, other], [])
+    decoded(
+        graph,
+        *in_place_decisions(0, 0),
+        NodeDecision(name="n2", address=128, start_time=2, end_time=4),
+    )
     edges = [e.in_place for e in graph.data_edges]
     assert edges == [True, False]
 
 
-def test_read_back_does_not_mark_a_pair_that_got_different_addresses():
+def test_decode_does_not_mark_a_pair_that_got_different_addresses():
     graph, _ = chain(2)
-    parent = solved("n0", 0, size=128)
-    child = LifetimeBoundBuffer("n1", 128, [1, 2], address=128, in_place_parents=["n0"])
-    read_back_allocation(graph, HARDWARE, LOWERING, [parent, child], [])
+    decoded(graph, *in_place_decisions(0, 128))
     assert [e.in_place for e in graph.data_edges] == [False]
 
 
-def test_read_back_keeps_a_pinned_in_place_edge():
+def test_decode_keeps_a_pinned_in_place_edge():
     graph, _ = chain(2)
     graph.data_edges[0].in_place = True
-    read_back_allocation(graph, HARDWARE, LOWERING, [], [])
+    decoded(graph)
     assert graph.data_edges[0].in_place is True
 
 
-def test_read_back_does_not_mark_an_edge_that_goes_through_a_copy_as_in_place():
+def test_decode_does_not_mark_an_edge_that_goes_through_a_copy_as_in_place():
     graph, _ = chain(2)
-    parent = solved("n0", 0, size=128)
-    child = LifetimeBoundBuffer("n1", 128, [1, 2], address=0, in_place_parents=["n0"])
     plan = LXRelayoutPlan(
         "n0",
         ("n1",),
@@ -719,7 +713,12 @@ def test_read_back_does_not_mark_an_edge_that_goes_through_a_copy_as_in_place():
         destination_footprint_bytes=128,
         destination_address=256,
     )
-    read_back_allocation(graph, HARDWARE, LOWERING, [parent, child], [plan])
+    _read_relayouts(graph, [plan], HARDWARE.alignment)
+    parent, child = in_place_decisions(0, 0)
+    _read_in_place(
+        graph,
+        Solution(status="OPTIMAL", decisions={"n0": parent, "n1": child}),
+    )
     (edge,) = graph.data_edges
     assert [type(step) for step in edge.steps] == [Relayout]
     assert edge.in_place is False

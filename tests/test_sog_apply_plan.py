@@ -47,7 +47,7 @@ from torch_spyre._inductor.scratchpad.sog.graph import (
 )
 from torch_spyre._inductor.scratchpad.sog.hardware import SPYRE_V1
 from torch_spyre._inductor.scratchpad.sog.nodes import OpaqueNode, PointwiseNode
-from torch_spyre._inductor.scratchpad.sog.read_back_allocation import _read_relayouts
+from torch_spyre._inductor.scratchpad.sog.decode_solution import _read_relayouts
 from torch_spyre._inductor.scratchpad.sog.steps import CopyOut, Relayout, Restickify
 from torch_spyre._inductor.work_division import _DEFERRED_WORK_DIVISION
 from torch_spyre._inductor.wsr.loop_tiling_lowering import CUT_COPY_OF_ATTR

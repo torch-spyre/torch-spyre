@@ -54,9 +54,6 @@ from torch_spyre._inductor.scratchpad.sog.ortools_family import (
     first_fit_pack,
 )
 from torch_spyre._inductor.scratchpad.sog.ortools_inputs import plan_buffers
-from torch_spyre._inductor.scratchpad.sog.read_back_allocation import (
-    read_back_allocation,
-)
 
 SPYRE = torch.device("spyre", 0)
 ROWS = Axis(sympy.Symbol("d0"), sympy.Integer(8))
@@ -247,23 +244,6 @@ def chain_buffers():
     ]
 
 
-def node_fields(graph):
-    fields = {
-        node.name: (
-            node.resident,
-            node.offset,
-            node.footprint,
-            node.view,
-            node.work_split,
-            node.tiling,
-        )
-        for node in graph.nodes
-    }
-    fields["edges"] = [(e.in_place, len(e.steps)) for e in graph.data_edges]
-    fields["cuts"] = sorted(step.name for step in graph.cuts)
-    return fields
-
-
 # A lowering with no ops: the chain's plans tile nothing, so the read asks it for no
 # loop groups.
 EMPTY_LOWERING = SimpleNamespace(operations=[], get_output_names=lambda: [])
@@ -282,13 +262,10 @@ def test_read_back_fills_the_graph_with_what_the_solve_decided():
     assert [e.in_place for e in graph.data_edges] == [n1.offset == n0.offset, False]
 
 
-def test_read_back_agrees_with_the_decode_of_the_buffers_field_for_field():
+def test_read_back_places_the_resident_nodes():
     graph, _ = chain()
-    other, _ = chain()
     buffers = chain_buffers()
     family = OrToolsFamily(hardware(1024), bottom_justify=False)
     solution = plan_buffers(family, graph, buffers, None, SETTINGS)
     family.read_back(solution, graph, EMPTY_LOWERING)
-    read_back_allocation(other, family.hardware, EMPTY_LOWERING, buffers, [])
-    assert node_fields(graph) == node_fields(other)
     assert all(n.resident for n in graph.nodes[:2])

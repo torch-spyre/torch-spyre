@@ -686,6 +686,17 @@ def test_projection_declines_without_a_universal_proof(
         ]
 
 
+def _lx_planning_inputs(graph):
+    """The hardware, family and optimization graph the real joint solve starts
+    from."""
+    from torch_spyre._inductor.scratchpad import allocator as am
+    from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
+
+    hardware = replace(am._planning_hardware(), lx_bytes=2**20)
+    family = OrToolsFamily(hardware)
+    return hardware, family, am._build_optimization_graph(graph, hardware, family, [])
+
+
 def test_real_allocator_keeps_proven_priced_direct_read_candidates(
     staged_transport_graph,
 ):
@@ -694,8 +705,8 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
         commit_iteration_space_ownership,
         iteration_space_from_op,
     )
-    from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-    from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
+    from torch_spyre._inductor.scratchpad import allocator as am
+    from torch_spyre._inductor.scratchpad.sog.ortools_inputs import BufferedFamily
 
     graph, stage, consumer = staged_transport_graph
     b, x, n = iteration_space_from_op(consumer)
@@ -703,23 +714,24 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
     commit_iteration_space_ownership(consumer, committed)
     original_body = consumer.data
     original_ownership = consumer.iteration_space_ownership
-    allocator = CoOptimizingAllocator(OrToolsFamily, size=2**20)
-    ordinary, _ = allocator._division_menus()._enumerate_core_divisions(
+    hardware, family, optimization_graph = _lx_planning_inputs(graph)
+    ordinary, _ = am._division_menus(family)._enumerate_core_divisions(
         consumer, config.sencores
     )
     assert len(ordinary) > 1
     # No hand-built menu: go through the same candidate, clone and relayout
     # construction as the real joint solve.
-    allocator._build_optimization_graph(graph, [])
     program = LoopProgram(graph.operations, input_names=())
-    buffers = allocator._prepare_buffers(graph, program=program)
+    buffers, _ = am._prepare_buffers(
+        graph, optimization_graph, family, hardware.lx_bytes, program=program
+    )
     actual = next(buf for buf in buffers if buf.name == consumer.name)
     assert actual.core_divisions == ordinary
-    solver = allocator._build_solver(buffers)
-    result = allocator._solve(solver, graph, program=program)
+    solver = BufferedFamily(family=family, graph=optimization_graph, buffers=buffers)
+    result = am._solve(solver, graph, hardware, program=program)
     selected = next(buf for buf in result if buf.name == consumer.name)
     chosen = selected.core_divisions[selected.chosen_division]
-    direct = allocator._pricing_operations(graph, buffers)[0]
+    direct = am._pricing_operations(graph, buffers)[0]
     costs = [
         cm._transport_dma_excess_ns(
             [dcm.extract_op_features(direct, splits)], cm.CostParams()
@@ -744,8 +756,8 @@ def test_a_projected_direct_read_is_priced_with_its_consumer_s_executions(
         commit_iteration_space_ownership,
         iteration_space_from_op,
     )
-    from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-    from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
+    from torch_spyre._inductor.scratchpad import allocator as am
+    from torch_spyre._inductor.scratchpad.sog.ortools_inputs import BufferedFamily
 
     graph, stage, consumer = staged_transport_graph
     b, x, n = iteration_space_from_op(consumer)
@@ -762,11 +774,15 @@ def test_a_projected_direct_read_is_priced_with_its_consumer_s_executions(
         return features
 
     monkeypatch.setattr(cost_features, "extract_op_features", spy)
-    allocator = CoOptimizingAllocator(OrToolsFamily, size=2**20)
     with config.patch({"_cpsat_warn_on_cost_expr": False}):
-        allocator._build_optimization_graph(graph, [])
-        buffers = allocator._prepare_buffers(graph, program=program)
-        allocator._solve(allocator._build_solver(buffers), graph, program=program)
+        hardware, family, optimization_graph = _lx_planning_inputs(graph)
+        buffers, _ = am._prepare_buffers(
+            graph, optimization_graph, family, hardware.lx_bytes, program=program
+        )
+        solver = BufferedFamily(
+            family=family, graph=optimization_graph, buffers=buffers
+        )
+        am._solve(solver, graph, hardware, program=program)
     stand_ins = [entry for entry in priced if not entry[0]]
     assert stand_ins, "no projected direct read was priced"
     for _is_consumer, stands_in_for, features in stand_ins:
@@ -801,7 +817,6 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
     )
     from torch_spyre._inductor.scratchpad import allocator as am
     from torch_spyre._inductor.scratchpad.sog import division_menus
-    from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
 
     graph, stage, consumer = staged_transport_graph
     b, x, n = iteration_space_from_op(consumer)
@@ -856,7 +871,6 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
             monkeypatch.setattr(
                 division_menus, "has_resolved_work_div_hint", lambda op: op is consumer
             )
-        allocator = am.CoOptimizingAllocator(OrToolsFamily, size=2**20)
         if failure in ("source_clone", "relayout"):
             from torch_spyre._inductor.scratchpad.plan_solver import (
                 CoreDivision,
@@ -864,10 +878,10 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
                 RelayoutCopyBuffer,
             )
 
-            build = allocator._build_cd_bound_buffers
+            build = am._build_cd_bound_buffers
 
             def with_allocation_choice(*args, **kwargs):
-                buffers = build(*args, **kwargs)
+                buffers, carry = build(*args, **kwargs)
                 # Inject only the allocation-dependent choice, not divisions or
                 # the proof. Preparation must use the same context as pricing.
                 if failure == "source_clone":
@@ -882,20 +896,26 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
                         core_divisions=[CoreDivision()],
                         relayout_parent=stage.name,
                     )
-                return [*buffers, extra]
+                return [*buffers, extra], carry
 
-            monkeypatch.setattr(
-                allocator, "_build_cd_bound_buffers", with_allocation_choice
-            )
-        allocator._build_optimization_graph(graph, [])
+            monkeypatch.setattr(am, "_build_cd_bound_buffers", with_allocation_choice)
+        hardware, family, optimization_graph = _lx_planning_inputs(graph)
         if failure == "core_budget":
             with pytest.raises(AssertionError, match="fixed direct-read division over"):
-                allocator._prepare_buffers(
-                    graph, program=LoopProgram(graph.operations, input_names=())
+                am._prepare_buffers(
+                    graph,
+                    optimization_graph,
+                    family,
+                    hardware.lx_bytes,
+                    program=LoopProgram(graph.operations, input_names=()),
                 )
             return
-        buffers = allocator._prepare_buffers(
-            graph, program=LoopProgram(graph.operations, input_names=())
+        buffers, _ = am._prepare_buffers(
+            graph,
+            optimization_graph,
+            family,
+            hardware.lx_bytes,
+            program=LoopProgram(graph.operations, input_names=()),
         )
         actual = next(buf for buf in buffers if buf.name == consumer.name)
         assert actual.core_divisions == [division_menus._fixed_core_division(consumer)]

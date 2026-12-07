@@ -22,12 +22,14 @@ import sympy
 
 from torch_spyre._inductor import config
 from torch_spyre._inductor.core_mapping import PerCoreView
-from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+from torch_spyre._inductor.scratchpad.allocator import (
+    _cd_parent_relayouts,
+    _relayout_copy_buffers,
+)
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivision,
     CoreDivisionBuffer,
 )
-from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
 from torch_spyre._inductor.scratchpad.sog.graph import SpyreOptimizationGraph
 from torch_spyre._inductor.scratchpad.sog.division_inputs import menu_indices
 from torch_spyre._inductor.scratchpad.sog.solve_facts import (
@@ -433,12 +435,6 @@ def test_a_pinned_menu_entry_renumbers_the_relayout_options_and_their_prices():
     assert relayout_edge_over_kept_divisions(graph, "c", "other", {}) is None
 
 
-def relayout_allocator(graph: SpyreOptimizationGraph) -> CoOptimizingAllocator:
-    allocator = CoOptimizingAllocator(OrToolsFamily, size=1 << 20)
-    allocator._optimization_graph = graph
-    return allocator
-
-
 def test_group_ids_are_interned_per_parent_across_consumers_in_first_seen_order():
     # Slots 1 and 5 spell one partition over four owners.
     graph = graph_with_relayouts(
@@ -464,12 +460,12 @@ def test_group_ids_are_interned_per_parent_across_consumers_in_first_seen_order(
         c2=2,
     )
     indices = {name: [0, 1] for name in ("p", "c1", "c2")}
-    allocator = relayout_allocator(graph)
     view_groups: dict[str, dict[object, int]] = {}
     with config.patch(lx_solver_relayout_groups_per_edge=0):
         divisions = [CoreDivision(), CoreDivision()]
         first, second = (
-            allocator._cd_parent_relayouts(
+            _cd_parent_relayouts(
+                graph,
                 name,
                 divisions,
                 ["p"],
@@ -497,8 +493,8 @@ def test_a_barred_or_carry_written_parent_is_offered_no_relayout():
         {"c": {"a": edge, "b": edge, "d": edge}}, a=1, b=1, c=1, d=1
     )
     indices = {name: [0] for name in "abcd"}
-    allocator = relayout_allocator(graph)
-    offered = allocator._cd_parent_relayouts(
+    offered = _cd_parent_relayouts(
+        graph,
         "c",
         [CoreDivision()],
         ["a", "b", "d", "missing"],
@@ -519,9 +515,9 @@ def test_the_shortlist_keeps_the_cheapest_group_by_the_renumbered_consumer_price
         consumer_costs={1: 9000.0, 2: 10.0},
     )
     graph = graph_with_relayouts({"c": {"p": edge}}, p=1, c=3)
-    allocator = relayout_allocator(graph)
     with config.patch(lx_solver_relayout_groups_per_edge=1):
-        kept = allocator._cd_parent_relayouts(
+        kept = _cd_parent_relayouts(
+            graph,
             "c",
             [CoreDivision()] * 2,
             ["p"],
@@ -548,11 +544,11 @@ def test_the_copies_follow_the_groups_and_skip_one_past_the_capacity():
         c2=1,
     )
     indices = {name: [0] for name in ("p", "c1", "c2")}
-    allocator = relayout_allocator(graph)
     view_groups: dict[str, dict[object, int]] = {}
     with config.patch(lx_solver_relayout_groups_per_edge=0):
         by_consumer = {
-            name: allocator._cd_parent_relayouts(
+            name: _cd_parent_relayouts(
+                graph,
                 name,
                 [CoreDivision()],
                 ["p"],
@@ -577,7 +573,7 @@ def test_the_copies_follow_the_groups_and_skip_one_past_the_capacity():
         )
         for name, tick in (("c1", 1), ("c2", 2))
     ]
-    copies = CoOptimizingAllocator._relayout_copy_buffers([producer, *consumers])
+    copies = _relayout_copy_buffers([producer, *consumers])
     assert [(copy.relayout_parent, copy.group) for copy in copies] == [
         ("p", 0),
         ("p", 1),
@@ -585,7 +581,4 @@ def test_the_copies_follow_the_groups_and_skip_one_past_the_capacity():
     assert [c.consumer for c in copies[1].candidates] == ["c1", "c2"]
     assert [c.consumer for c in copies[0].candidates] == ["c1"]
     # Every destination spans 16 bytes per core: a budget below that drops them all.
-    assert (
-        CoOptimizingAllocator._relayout_copy_buffers([producer, *consumers], capacity=8)
-        == []
-    )
+    assert _relayout_copy_buffers([producer, *consumers], capacity=8) == []

@@ -28,19 +28,18 @@ from fractions import Fraction
 import pytest
 import sympy
 import torch
+from typing import Any
 from unittest import TestCase, mock
 
 from torch_spyre._inductor import config
 from torch_spyre._inductor.scratchpad.allocator import (
-    CoOptimizingAllocator,
+    _get_spill_reasons,
     _lx_planning_size,
 )
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
-    CoreDivisionLayoutSolver,
-    MemoryPlanSolver,
     CoreDivision,
     CoreDivisionBuffer,
     LifetimeBoundBuffer,
@@ -126,9 +125,7 @@ class TestAllocatorSpillReasons(TestCase):
     def test_joint_allocator_reports_only_what_the_solver_said(self):
         allocation = self._solve(LifetimeBoundBuffer("late", 128, [1, 3]))
         graph = types.SimpleNamespace(operations=[])
-        reasons = CoOptimizingAllocator(FirstFitLayoutSolver, 128)._get_spill_reasons(
-            graph, allocation
-        )
+        reasons = _get_spill_reasons(graph, allocation)
         self.assertEqual(reasons, {"barred": "op not allowed"})
 
 
@@ -520,7 +517,7 @@ def _assert_legal_layout(test, result, size, alignment):
 
 
 class BaseLayoutSolverTests:
-    solver_class: type[MemoryPlanSolver] = None  # type: ignore[assignment]
+    solver_class: Any = None
 
     def make_buffer(self, name, size, uses, **kwargs):
         """Build the buffer flavour the solver under test consumes.
@@ -1211,7 +1208,7 @@ class JointDivisionSolverTests(BaseLayoutSolverTests):
     """
 
     # Narrower than the base suite's: these tests drive the joint entry point.
-    solver_class: type[CoreDivisionLayoutSolver] = None  # type: ignore[assignment]
+    solver_class: Any = None
 
     def make_buffer(self, name, size, uses, **kwargs):
         # The joint solver requires every buffer to carry at least one core

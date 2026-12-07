@@ -1241,15 +1241,7 @@ class SAFamily:
         | Optimization.COARSE_TILING
     )
 
-    # What the allocator asks of a solver before any solve.
-    @classmethod
-    def chooses_core_divisions(cls) -> bool:
-        return True
-
-    @classmethod
-    def supports_paired_buffers(cls) -> bool:
-        return False
-
+    # What LX planning asks of a family before any solve.
     @classmethod
     def decides_lx_relayouts(cls) -> bool:
         return True

@@ -34,7 +34,6 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivision,
     CoreDivisionBuffer,
-    MemoryPlanSolver,
     LifetimeBoundBuffer as Buffer,
 )
 from sa_family_solver import SAFamilySolver
@@ -497,7 +496,7 @@ class PatternTests:
 
         return hbm_usage
 
-    def run_pattern(self, solver_type: type[MemoryPlanSolver], pattern: Pattern):
+    def run_pattern(self, solver_type: type, pattern: Pattern):
         buffers_to_plan = [
             copy.deepcopy(buf)
             for buf in pattern.buffers.values()
