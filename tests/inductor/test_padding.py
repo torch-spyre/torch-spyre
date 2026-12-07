@@ -63,6 +63,49 @@ from utils_inductor import try_reinterpret_host_shape
 Ts = TypeVarTuple("Ts")
 
 
+class TestRestickifyInputLoop(unittest.TestCase):
+    def test_padded_input_clone_in_dynamic_gather_loop(self) -> None:
+        def selected_columns(score, ids, count):
+            def body(carry, tiles):
+                index, weights = tiles
+                return carry + weights.index_select(1, index.squeeze(0)), None
+
+            return for_each_tile(
+                body,
+                (ids, score),
+                dims=(0, None),
+                tile_size=1,
+                init=torch.zeros(
+                    (score.shape[0], 32), device=score.device, dtype=score.dtype
+                ),
+                active_count=count.abs(),
+            )[0]
+
+        ids = torch.tensor([2, 4, 65, 127], dtype=torch.int64)
+        for batch in (1, 8, 32):
+            with self.subTest(batch=batch):
+                torch.compiler.reset()
+                # Binary fractions keep every addition exact in DF16.
+                score = (torch.arange(batch * 128).reshape(batch, 128) % 13).to(
+                    torch.float16
+                ) / 64
+                score_device = score.to("spyre")
+                ids_device = ids[:, None].expand(-1, 32).contiguous().to("spyre")
+                compiled = torch.compile(
+                    selected_columns, fullgraph=True, dynamic=False
+                )
+                for trips in (3, 1, 4):
+                    count = torch.full((1, 32), float(trips)).to("spyre")
+                    actual = compiled(score_device, ids_device, count).cpu()
+                    expected = (
+                        score.float()
+                        .index_select(1, ids[:trips])
+                        .sum(1, keepdim=True)
+                        .expand(batch, 32)
+                    )
+                    torch.testing.assert_close(actual.float(), expected, rtol=0, atol=0)
+
+
 class TestRestickifyInputCoordinate(unittest.TestCase):
     def test_dense_flattened_coordinate(self) -> None:
         head, feature = sympy.symbols("head feature", integer=True)

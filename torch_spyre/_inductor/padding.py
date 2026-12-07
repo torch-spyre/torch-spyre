@@ -85,6 +85,7 @@ from .pass_utils import (
     host_coordinates,
     identify_matmul_inputs,
     is_restickify_coords,
+    join_consumer_loops,
     loop_induction_symbols,
     lower_pad_sequence,
     op_read_writes,
@@ -1239,6 +1240,8 @@ def _clone_input_for_padding(
         insert_before=next(iter(op.origins)),
     )
     _move_ops_before(graph.operations, new_ops, op)
+    # This copy reads the whole input, so it has no per-trip tiled axes.
+    join_consumer_loops(clone_buf, op, tiled=False)
     redirect_computed_buffer_reads(
         op,
         {in_dep.name: clone_buf.get_name()},
