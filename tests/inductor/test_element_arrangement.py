@@ -1541,11 +1541,6 @@ def _rms_norm_fp32(h):
     return (x * torch.rsqrt((x * x).mean(-1, keepdim=True) + 1e-6)).to(h.dtype)
 
 
-# Reductions over the stick dim of a staggered operand. With a (2, 32) operand the
-# stick dim covers half of a stick pair.
-_STICK_DIM_REDUCTIONS = ("sum_dim1", "mean_dim1")
-
-
 class TestEAShuffle:
     # Shapes for both directions: stick-aligned, shorter than a stick, ending
     # inside a stick; ranks 1 to 4. (256,) has more than one fp32 stick pair, to
@@ -1765,28 +1760,39 @@ class TestEAShuffle:
             pytest.param(program, shape, id=f"{program}-{shapes2key((shape,))}")
             for program in MIXED_EA_REDUCTIONS
             for shape in [(2, 32), (2, 64), (4, 128), (64, 256)]
-            if not (shape == (2, 32) and program in _STICK_DIM_REDUCTIONS)
         ],
     )
     def test_mixed_ea_reduction(self, program, shape, fp16):
         """A reduction op on a staggered and a STANDARD operand matches the CPU."""
         self._check(self.MIXED_EA_REDUCTIONS[program], shape, fp16, reset_dynamo=True)
 
-    @expects_raise
+    # A stick dim that ends inside a staggered group of 64: within its first run
+    # of 4, where coordinate masking selects the live elements (65, 130), and past
+    # it (32, 69, 96, 100), where the operand is shuffled first.
+    _STICK_REDUCTION_WIDTHS = (32, 65, 69, 96, 100, 130)
+    STICK_REDUCTIONS = {
+        "sum": lambda x: x.sum(dim=-1),
+        "amax": lambda x: x.amax(dim=-1),
+        "mean": lambda x: x.mean(dim=-1),
+        "mul_sum": lambda x: (x * x).sum(dim=-1),
+    }
+
     @_FP16
-    @pytest.mark.parametrize("program", _STICK_DIM_REDUCTIONS)
-    def test_mixed_ea_reduction_within_stick_pair_rejected(self, program, fp16):
-        """A reduction over a staggered stick dim ending inside its stick pair."""
-        # TODO(#4014): positive once a reduction reads only the live lanes of a
-        # staggered stick.
-        x, y = self._operands(EA.DL16_TO_FP32, (2, 32), fp16)
-        with pytest.raises(InductorError, match="which holds them in groups of 64"):
-            _run(
-                self.MIXED_EA_REDUCTIONS[program],
-                x.to(DEVICE_NAME),
-                y.to(DEVICE_NAME),
-                reset_dynamo=True,
-            )
+    @pytest.mark.parametrize(
+        "ea", [EA.DL16_TO_FP32, EA.FP32_TO_DL16], ids=["dl16_to_fp32", "fp32_to_dl16"]
+    )
+    @pytest.mark.parametrize("width", _STICK_REDUCTION_WIDTHS)
+    @pytest.mark.parametrize("program", list(STICK_REDUCTIONS))
+    def test_staggered_stick_reduction(self, program, width, ea, fp16):
+        """A reduction along the stick of a staggered value of any width."""
+        reduce = self.STICK_REDUCTIONS[program]
+        self._check(
+            self._cast_then(lambda x, y: reduce(x)),
+            (4, width),
+            fp16,
+            ea,
+            reset_dynamo=True,
+        )
 
     @pytest.mark.xfail(
         raises=InductorError,

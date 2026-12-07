@@ -71,7 +71,7 @@ from .lx_read_contracts import (
     normalize_local_read as normalize_local_lx_subrange,
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
-from .padding import write_group_elems
+from .padding import stick_reduction_reads_padding, write_group_elems
 from .sharded_hbm import placement_of
 from .scratchpad.lx_relayout import (
     materialized_lx_relayout_for_destination,
@@ -2485,19 +2485,12 @@ def _has_staggered_ea(op_spec: OpSpec) -> bool:
     )
 
 
-# Elements a staggered arrangement keeps together: it interleaves runs of this many
-# across the sticks of a write group.
-_STAGGER_RUN_ELEMS = 4
-
-
 def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
-    """Refuse a reduction over a staggered stick dim ending past a group's first run.
+    """Refuse a reduction over a staggered stick dim whose live lanes masking misses.
 
-    A staggered write group (``write_group_elems``) interleaves runs of
-    ``_STAGGER_RUN_ELEMS`` elements across its sticks, and a reduction over the
-    stick dim iterates only the live elements. That reads them all when the last
-    group holds no more than its first run, which stays in place; past it, the
-    reduction reads part of the live elements and part of the padding.
+    ``insert_ea_shuffle`` shuffles such an operand to STANDARD first
+    (``stick_reduction_reads_padding``), so this catches only a reduction it does
+    not recognize.
     """
     if not op_spec.is_reduction:
         return
@@ -2517,15 +2510,14 @@ def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
         if stick_var in output_vars or stick_var not in op_spec.iteration_space:
             continue
         extent = sympy.sympify(op_spec.iteration_space[stick_var][0])
-        group_elems = write_group_elems(
-            {arg.element_arrangement}, [arg.device_size[-1]]
-        )
-        if extent.is_Integer and extent % group_elems > _STAGGER_RUN_ELEMS:
-            # TODO(#4014): reduce over the live lanes of a staggered stick.
+        if extent.is_Integer and stick_reduction_reads_padding(
+            arg.element_arrangement, arg.device_size[-1], int(extent)
+        ):
+            # TODO(#4014): mask the live lanes of each stick of a staggered group.
             raise Unsupported(
                 f"{op_spec.op} over a stick dim of {extent} elements of a "
-                f"{arg.element_arrangement.name} input, which holds them in "
-                f"groups of {group_elems}"
+                f"{arg.element_arrangement.name} input, whose live elements "
+                "coordinate masking cannot select"
             )
 
 

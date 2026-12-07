@@ -20,11 +20,12 @@ raises Unsupported when not compatible. It runs after
 
 ``insert_ea_shuffle`` runs after ``finalize_layouts`` commits the layouts and
 after ``insert_restickify``. It finds the ops that mix STANDARD and
-staggered operands and not broadcast (layout propagation case 3.3), and the
-copies from a DL16_TO_FP32 operand into a mutation target short of whole stick
-pairs, and inserts a shuffle op for each EA mismatched operand. The committed
-output EA is retained, so layouts are not re-propagated. It first marks all such
-ops, then inserts the shuffles.
+staggered operands and not broadcast (layout propagation case 3.3), the copies
+from a DL16_TO_FP32 operand into a mutation target short of whole stick pairs,
+and the reductions along the stick of a staggered operand whose live elements
+coordinate masking cannot select. It inserts a shuffle op for each EA mismatched
+operand. The committed output EA is retained, so layouts are not re-propagated.
+It first marks all such ops, then inserts the shuffles.
 """
 
 import sympy
@@ -50,12 +51,15 @@ from .logging_utils import get_inductor_logger
 from .loop_facts import enclosing_loops, is_looped
 from .loop_node import move_before
 from .pass_utils import (
+    concretize_expr,
     drop_loop_terms,
     indirect_info_from_op,
     is_topk,
     origin_in_graph,
     place_copy_in_consumer_loops,
     redirect_computed_buffer_reads,
+    reduced_loop_vars,
+    try_device_coordinates,
 )
 from .provenance import decompose_provenance
 
@@ -420,6 +424,40 @@ def _copies_into_partial_stick_pair(
     return write_group_shortfall(op, out_layout, group_elems) is not None
 
 
+def _staggered_stick_reductions(op, stls: dict[str, SpyreTensorLayout]) -> set[str]:
+    """Staggered operands that ``op`` reduces along their stick, past masking's reach.
+
+    Coordinate masking keeps the live elements of a stick-unaligned dim as one run at
+    its end, which a staggered arrangement breaks up once the last write group holds
+    more than its first run (``stick_reduction_reads_padding``). In STANDARD order
+    they are that run, so these operands are shuffled first.
+    """
+    from .padding import stick_reduction_reads_padding
+
+    if not isinstance(op.data, Reduction):
+        return set()
+    (out_dep,) = op.get_read_writes().writes
+    names = set()
+    for dep in _memory_reads(op):
+        stl = stls.get(dep.name)
+        if stl is None or stl.element_arrangement not in STAGGERED_EAS:
+            continue
+        coords = try_device_coordinates(stl, dep, None)
+        if coords is None:
+            continue
+        stick_vars = coords[-1].free_symbols & reduced_loop_vars((dep,), out_dep)
+        if any(
+            stick_reduction_reads_padding(
+                stl.element_arrangement,
+                stl.device_size[-1],
+                concretize_expr(dep.ranges[var]),
+            )
+            for var in stick_vars
+        ):
+            names.add(dep.name)
+    return names
+
+
 def _without_constants(
     graph: GraphLowering, stls: dict[str, SpyreTensorLayout]
 ) -> dict[str, SpyreTensorLayout]:
@@ -485,6 +523,20 @@ def _mark_mismatched_ea(
                 in_str,
                 targets,
                 "output_holds_partial_stick_pair",
+            )
+            marked.append((op, targets))
+            continue
+        staggered_reduced = _staggered_stick_reductions(op, stls_no_const)
+        if staggered_reduced:
+            targets = {name: EA.STANDARD for name in staggered_reduced}
+            _log_ea_decision(
+                op_name,
+                op_type,
+                out_shape,
+                out_ea,
+                in_str,
+                targets,
+                "stick_reduction_reads_padding",
             )
             marked.append((op, targets))
             continue
