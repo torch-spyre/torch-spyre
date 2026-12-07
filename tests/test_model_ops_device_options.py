@@ -348,3 +348,19 @@ def test_device_options_accepts_contiguous_layouts(entry):
     case = _v1_case(positional=[{"tensor": entry}])
     assert runner.input_device_options(case)[0] == ["dim_order_swapped"]
     assert InputTensorSpec(**entry).device_options == "dim_order_swapped"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        pytest.param(["indirect_access"], id="list"),
+        pytest.param({"kind": "indirect_access"}, id="dict"),
+    ],
+)
+def test_v1_malformed_device_options_reaches_validation(bad):
+    """The dedupe key is built before validation; a list or dict value must not
+    crash it as unhashable, so validation can name the bad value."""
+    case = _v1_case(positional=[{"tensor": {**_entry(), "device_options": bad}}])
+    hash(case_key(case, {}))
+    with pytest.raises(ValueError, match="Unknown device_options"):
+        runner.input_device_options(case)
