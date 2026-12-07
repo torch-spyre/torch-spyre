@@ -327,7 +327,7 @@ class TestCollectivesAreNotBracketed(unittest.TestCase):
         # Every op would otherwise be bracketed: one LX buffer straddles them all.
         at_risk = [mock.sentinel.lx_resident]
         with (
-            patch.object(lcs, "calculate_liveness", return_value={}),
+            patch.object(lcs, "liveness", return_value={}),
             patch.object(lcs, "_at_risk_buffers", return_value=at_risk),
         ):
             self.assertEqual(lcs._select_bracket_targets(V.graph), [])

@@ -37,6 +37,7 @@ from torch_spyre._inductor.loop_facts import (
     read_advances_anywhere,
 )
 from torch_spyre._inductor.loop_node import LoopCarryRecord
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import (
     PerCoreView,
     _per_core_view_on_buf,
@@ -121,6 +122,21 @@ def calculate_liveness(graph: GraphLowering) -> dict[str, list[int]]:
     return liveness
 
 
+def liveness(program: LoopProgram) -> dict[str, list[int]]:
+    """:func:`calculate_liveness` of the program's graph, from the program.
+
+    The same dict: every graph input first, seeded with ``[]``, then each buffer
+    some op accesses, in order of first access, mapped to its sorted distinct
+    slots.  ``program`` must be built from the graph, or with ``input_names=``
+    (it needs the graph's input names).  Call
+    ``program.check_current(graph, where=...)`` first where the graph may have
+    been edited since the program was built."""
+    uses: dict[str, list[int]] = {name: [] for name in program.input_names()}
+    for name in program.accessed_buffers():
+        uses[name] = program.uses(name)
+    return uses
+
+
 def counted_loop_entry(
     operations: list[Operation], op: Operation
 ) -> Optional[Operation]:
@@ -149,8 +165,8 @@ def counted_loop_lifetime_overrides(
     A value born outside a loop and read inside it must stay alive through that
     loop, including the backedge from its last textual read to its first read in
     the next iteration. Model it as live for the loop's full textual interval.
-    This records that storage fact without adding fake reads to
-    :func:`calculate_liveness`, while unrelated loop-local temporaries retain
+    This records that storage fact without adding fake reads to the flat uses
+    (:func:`liveness`), while unrelated loop-local temporaries retain
     their ordinary per-iteration lifetimes.
     """
 
