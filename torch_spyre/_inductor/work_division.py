@@ -655,6 +655,30 @@ def raise_if_per_core_overflow(
             )
 
 
+def fits_span_without_tiling(op: ComputedBuffer, max_cores: int) -> bool:
+    """Whether work division alone keeps every per-core span within the limit.
+
+    Runs the search ``work_distribution_pass`` runs and the check it then
+    applies, committing nothing.
+    """
+    try:
+        ctx = work_division_context_for_op(op, max_cores)
+        assert ctx is not None  # untiled contexts always exist
+        splits = must_split_vars(
+            ctx.tensor_deps,
+            ctx.it_space,
+            ctx.it_space_adjusted,
+            ctx.stick_vars,
+            max_cores,
+            allowed_splits=ctx.constraints.allowed_splits,
+            blocked=ctx.constraints.blocked,
+        )
+        raise_if_per_core_overflow(ctx.tensor_deps, ctx.it_space, splits, op.get_name())
+    except Unsupported:
+        return False
+    return True
+
+
 def must_split_vars(
     tensor_deps: list[TensorDep],
     it_space_orig: dict[Symbol, Expr],
@@ -2319,9 +2343,14 @@ def _minmax(sympy_fn, builtin_fn, args, kwargs):
     Accepts both the variadic (``max(a, b)``) and single-iterable
     (``max([a, b])``) forms. Dispatches to ``sympy_fn`` when any value is a
     sympy expression and no ``key`` is given (``sympy.Max`` has no ``key``);
-    otherwise defers to ``builtin_fn``, which also handles ``default``."""
+    otherwise defers to ``builtin_fn``, which also handles ``default``.
+
+    A single iterable is materialized once and that list is what both branches
+    see: a generator yields its items only once, so passing the original
+    argument on after scanning it would hand the builtin an empty iterable."""
     if len(args) == 1:
         values = list(args[0])
+        args = (values,)
     else:
         values = args
     if "key" not in kwargs and any(isinstance(a, sympy.Basic) for a in values):

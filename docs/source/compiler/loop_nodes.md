@@ -257,7 +257,9 @@ through `tile_groups(graph, groups, group_idx_offset)`:
 
 - the **span-overflow planner's tilings** (`apply_planner_tilings` in
   `scratchpad/coarse_tiling.py`), for ops whose per-core span would exceed the
-  hardware limit. It is opt-in (`config.ignore_span_overflow_hints = False`).
+  hardware limit. It is opt-in (`config.ignore_span_overflow_hints = False`)
+  for every op except one taking part in an indirect access, which is always
+  considered because work division cannot bring a large one under the limit.
   The span-overflow pass (`_maybe_coarse_tile_span_overflow`) calls it. Under
   CP-SAT the pass does nothing: `scratchpad_planning` runs the planner
   instead, before the solve, so that the solve picks the tilings, and calls it
@@ -389,7 +391,14 @@ list without input names it answers the loop queries but refuses buffer queries,
 since it cannot tell a graph input from a buffer born in a loop. A program describes
 one state of the graph: build it once per pass and ask it everything, and build a new
 one after an edit. Building one per query, inside a loop over candidates, turns a
-linear walk into a quadratic one.
+linear walk into a quadratic one. Where a stale program would give a wrong answer
+silently, `program.check_current(graph, where="<site>")` raises a `RuntimeError`
+naming the site when the graph's leaf ops, or the loops they run in, are no longer
+the ones the program was built from (an op re-wrapped in a new node, or moved into
+or out of a body, is caught; a trip count changed in place on the same node is not,
+and nor is adding or removing an empty `LoopNode`, which is harmless since it has no
+ops and no span); it runs only while the loop checks are on
+(`TORCH_SPYRE_CHECK_LOOPS`, or under pytest) and costs nothing otherwise.
 
 | Method | Answer |
 |---|---|
@@ -398,6 +407,7 @@ linear walk into a quadratic one.
 | `shared_loops(a, b)`, `same_iteration(a, b)` | the loops two ops both run in, and whether they run in the same iteration of all of them |
 | `span(loop)`, `loop_for(node)` | the slots a loop covers, and the loop of a `LoopNode` |
 | `slot(op)` | the op's position in program order |
+| `accessed_buffers()` | the buffers some op reads or writes, in order of first access (a graph input no op names is not listed) |
 | `uses(buffer)`, `runtime_reads(buffer)`, `live_interval(buffer)` | the slots of the ops that touch a buffer, how many times it is read when run, and the slots it is live over |
 
 `live_interval` starts from the range of the buffer's uses and widens it over a

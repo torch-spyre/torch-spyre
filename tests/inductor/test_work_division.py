@@ -235,6 +235,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             graph=_residency_graph(op),
             name="buf",
             uses=[0, 1],
+            span=(0, 1),
             op=op,
             mutated_buffers={"buf"},
             graph_output_names={"buf"},
@@ -293,6 +294,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                 graph=_residency_graph(op),
                 name="buf",
                 uses=[0, 1],
+                span=(0, 1),
                 op=op,
                 mutated_buffers=set(),
                 graph_output_names=set(),
@@ -360,6 +362,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                     "graph": _residency_graph(op),
                     "name": "buf",
                     "uses": [0, 1],
+                    "span": (0, 1),
                     "op": op,
                     "mutated_buffers": set(),
                     "graph_output_names": set(),
@@ -480,6 +483,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             "graph": graph,
             "name": "carry",
             "uses": [0, 1],
+            "span": (0, 1),
             "mutated_buffers": {"carry"},
             "graph_output_names": set(),
             "reinterpret_output_names": set(),
@@ -540,6 +544,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             "graph": graph,
             "name": "carry",
             "uses": [0, 1],
+            "span": (0, 1),
             "mutated_buffers": {"carry"},
             "graph_output_names": {"carry"},
             "reinterpret_output_names": set(),
@@ -611,6 +616,7 @@ class TestRestickifyBarrierDeferredOnJointPath(unittest.TestCase):
             "graph": _residency_graph(self.op),
             "name": "buf",
             "uses": [0, 1],
+            "span": (0, 1),
             "op": self.op,
             "mutated_buffers": set(),
             "graph_output_names": set(),
@@ -702,7 +708,12 @@ class TestEmptyLxEligibility(unittest.TestCase):
             allocator_module, "clone_at_graph_boundaries", return_value=True
         ):
             reason = allocator._input_residency_reason(
-                graph, "value", [0, 1], mutated_buffers=set(), division_is_fixed=False
+                graph,
+                "value",
+                [0, 1],
+                span=(0, 1),
+                mutated_buffers=set(),
+                division_is_fixed=False,
             )
         self.assertEqual(reason, "empty tensor")
         with patch.object(allocator, "_op_output_good_for_lx_reuse", return_value=True):
@@ -711,6 +722,7 @@ class TestEmptyLxEligibility(unittest.TestCase):
                 "value",
                 [0, 1],
                 SimpleNamespace(layout=empty),
+                span=(0, 1),
                 mutated_buffers=set(),
                 graph_output_names=set(),
                 reinterpret_output_names=set(),
@@ -746,6 +758,7 @@ class TestMutatedInputLxEligibility(unittest.TestCase):
                             nonempty,
                             "value",
                             [0, 1],
+                            span=(0, 1),
                             mutated_buffers={"value"},
                             division_is_fixed=division_is_fixed,
                         ),
@@ -757,6 +770,7 @@ class TestMutatedInputLxEligibility(unittest.TestCase):
                     empty,
                     "value",
                     [0, 1],
+                    span=(0, 1),
                     mutated_buffers={"other"},
                     division_is_fixed=False,
                 ),
@@ -3646,6 +3660,13 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 stack.enter_context(
                     patch(f"torch_spyre._inductor.scratchpad.{target}", **kwargs)
                 )
+            # The program reads each op's accesses through its own import.
+            stack.enter_context(
+                patch(
+                    "torch_spyre._inductor.loop_queries.op_read_writes",
+                    side_effect=lambda op: self.rw[op],
+                )
+            )
             stack.enter_context(
                 patch.object(
                     allocator,
@@ -6562,3 +6583,35 @@ class TestRestickifySweepSpan(unittest.TestCase):
         work_division_module._mark_restickify_sweep_dim(op, [src], dst)
         self.assertIsNone(src.sweep_dim)
         self.assertIsNone(dst.sweep_dim)
+
+
+class TestSymbolicMinMax(unittest.TestCase):
+    """``work_division.max``/``min`` behave like the builtins for every argument
+    form, including a single generator (issue #6536)."""
+
+    def test_generator_matches_builtin(self):
+        for fn, builtin in (
+            (work_division_module.max, max),
+            (work_division_module.min, min),
+        ):
+            with self.subTest(fn=fn.__name__):
+                self.assertEqual(fn(x for x in [3, 7, 5]), builtin([3, 7, 5]))
+                self.assertEqual(
+                    fn((x for x in [3, 7, 5]), default=0), builtin([3, 7, 5])
+                )
+                self.assertEqual(
+                    fn((x for x in [3, 7, 5]), key=lambda v: -v),
+                    builtin([3, 7, 5], key=lambda v: -v),
+                )
+
+    def test_empty_generator_uses_default(self):
+        self.assertEqual(work_division_module.max((x for x in []), default=-1), -1)
+        with self.assertRaises(ValueError):
+            work_division_module.max(x for x in [])
+
+    def test_symbolic_generator(self):
+        s = Symbol("s", positive=True, integer=True)
+        self.assertEqual(
+            work_division_module.max(x for x in [s, 2 * s]),
+            sympy.Max(s, 2 * s),
+        )

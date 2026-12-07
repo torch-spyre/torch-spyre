@@ -82,6 +82,7 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
 from torch_spyre._inductor.scratchpad.simulated_annealing import (
     SimulatedAnnealingLayoutSolver,
 )
+from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
 
 LARGE_SIZE = 512
 SMALL_SIZE = 10
@@ -3541,6 +3542,76 @@ class TestObjectiveCostParams(TestCase):
         self.assertFalse(eff.free_symbols)
         self.assertEqual(float(eff), 1.0)
         self.assertLess(coarse_underfill_eff(2.0, 512, CostParams()), 1)
+
+
+def _core_ladder(name, start):
+    """A buffer no residency can help, offered 1 to 32 cores on one axis."""
+    return CoreDivisionBuffer(
+        name,
+        64,
+        [start, start + 1],
+        core_divisions=[CoreDivision()]
+        + [CoreDivision(splits={1: cores}) for cores in (2, 4, 8, 16, 32)],
+        residency_reason="no consumer reads it from LX",
+    )
+
+
+def _cores_used(planned, prefix=""):
+    return [
+        b.core_divisions[b.chosen_division].cores_used
+        for b in planned
+        if b.name.startswith(prefix)
+    ]
+
+
+@unittest.skipUnless(_HAS_ORTOOLS, "needs ortools")
+@mock.patch.object(config, "sencores", 32)
+class TestIdleCoreTiebreak(TestCase):
+    """Plans the cost model prices equally go to the one with more cores, in
+    both co-optimizing engines (issues #6330 and #6753)."""
+
+    SOLVERS = (CpSatLayoutSolver, SaCoOptimizingSolver)
+
+    @staticmethod
+    def _plan(solver_class, buffers, priced):
+        cost_expr = priced + CoOptimizingAllocator._idle_core_tiebreak(buffers)
+        return solver_class(
+            buffers, size=LARGE_SIZE, alignment=1
+        ).plan_layout_and_core_divisions(cost_expr)
+
+    def test_equally_priced_divisions_go_to_the_most_cores(self):
+        """A price that ignores the core count left the choice to chance."""
+        for solver_class in self.SOLVERS:
+            with self.subTest(solver=solver_class.__name__):
+                buffer = _core_ladder("tied", 0)
+                planned = self._plan(
+                    solver_class, [buffer], 5000 * (1 - buffer.sym_is_lx)
+                )
+                self.assertEqual(_cores_used(planned), [32])
+
+    def test_a_priced_difference_outweighs_the_tiebreak(self):
+        """The term only orders ties: 5 ns in favour of one core still wins."""
+        for solver_class in self.SOLVERS:
+            with self.subTest(solver=solver_class.__name__):
+                buffer = _core_ladder("priced", 0)
+                planned = self._plan(solver_class, [buffer], 5 * buffer.sym_cores)
+                self.assertEqual(_cores_used(planned), [1])
+
+    def test_ties_are_broken_beside_terms_orders_of_magnitude_larger(self):
+        """Six ops priced in tens of microseconds per core beside five the
+        price ignores: the first set the scale of the search, the tie-break of
+        the rest is under a nanosecond."""
+        for solver_class in self.SOLVERS:
+            with self.subTest(solver=solver_class.__name__):
+                priced = [_core_ladder(f"priced{i}", i) for i in range(6)]
+                tied = [_core_ladder(f"tied{i}", i + 6) for i in range(5)]
+                planned = self._plan(
+                    solver_class,
+                    [*priced, *tied],
+                    sum(50_000 * b.sym_cores for b in priced),
+                )
+                self.assertEqual(_cores_used(planned, "priced"), [1] * 6)
+                self.assertEqual(_cores_used(planned, "tied"), [32] * 5)
 
 
 if __name__ == "__main__":

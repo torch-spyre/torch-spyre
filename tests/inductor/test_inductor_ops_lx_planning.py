@@ -283,6 +283,8 @@ INHERITED_TEST_ATTRIBUTES = [
     # tests are self-contained, but test_conv3d_via_conv2d_base delegates here.
     "_run_conv3d_via_conv2d",
     "_assert_conversion_on_device",
+    # Shared body of the index_reduce cases.
+    "_index_reduce_all_modes",
 ]
 
 POINTWISE_TEST_FAILURES = []
