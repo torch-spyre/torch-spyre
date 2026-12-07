@@ -2482,8 +2482,8 @@ class TestBoundaryCloneInPlace(BaseTestScratchpadUsage):
         called = [False]
         orig = CoOptimizingAllocator._determine_in_place_division_invariant
 
-        def spy(self, graph):
-            result = orig(self, graph)
+        def spy(self, graph, **kwargs):
+            result = orig(self, graph, **kwargs)
             called[0] = True
             op_by_name = {op.name: op for op in graph.operations}
             for buf_name, parents in result.items():

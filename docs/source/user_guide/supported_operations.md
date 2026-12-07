@@ -100,10 +100,12 @@ host. `torch.fft.*` itself is not supported on the device (it is complex).
 | `torch.amax` | Y | Y | Spyre | |
 | `torch.amin` | | Y | Spyre | Custom decomposition |
 | `torch.prod` | | Y | Spyre | Requires `dim` argument; custom decomposition + lowering |
-| `torch.max` | Y | Y | Spyre | `max.dim` via custom decomposition; int64 falls back to CPU |
-| `torch.min` | | Y | Spyre | `min.dim` via custom decomposition; eager `aten::min.dim_min` is not yet supported; int64 falls back to CPU |
+| `torch.max` | Y | Y | Spyre | `max.dim` via custom decomposition, its index as `torch.argmax`; int64 falls back to CPU. A float16/bfloat16 index of at most 32 elements does not read back to the host yet |
+| `torch.min` | | Y | Spyre | `min.dim` via custom decomposition, its index as `torch.argmin`; eager `aten::min.dim_min` is not yet supported; int64 falls back to CPU. A float16/bfloat16 index of at most 32 elements does not read back to the host yet |
 | `torch.topk` | | Y | Spyre | Custom decomposition + custom ops (`spyre::topkvalue`, `spyre::topkindex`) |
 | `torch.histc` | Y | Y | Spyre | Custom decomposition + `spyre::histc_count`. 1-D int32, int64, float32 or float16 input; counts have the input's dtype. float16: at most 1024 elements and 1024 bins. The device counts with a compare table of N x bins (bins rounded up to a full stick) x the element size (4 bytes; 2 for float16), and its time grows with that table. A table over 16 MB, or an input whose length is not known at compile time, is counted on the CPU instead (`spyre::histc_cpu`). On the device a value within a float step of a bin edge may fall in the neighbouring bin, while the CPU applies torch's rule exactly, so the bin of such a value can depend on the input's size; integers are exact below `2**24`. DL16 host input rounding applies to float16. N-D input raises `Unsupported` |
+| `torch.argmax` | Y | Y | Spyre | Via k=1 `spyre::topkindex`, in chunks of 1024 past 1024 elements. float32, float16 and bfloat16; integer inputs are ranked in float32, exact for values of magnitude up to 2**24. Dims (or `dim=None` tensors) of more than 2**24 elements raise, as does a float16/bfloat16 dim of more than 1,049,599 elements that is not a multiple of 1024, and a dim of more than 1024 elements ranked in float32 (float32 and integer inputs, and float16/bfloat16 past 1,049,599 elements) whose float32 chunked buffer, about rows × elements × 4 bytes, exceeds 256 MiB: the chunk topk walks the whole buffer on every core (#6972). A float16/bfloat16 index of at most 32 elements does not read back to the host yet |
+| `torch.argmin` | Y | Y | Spyre | As `torch.argmax` |
 | `torch.linalg.vector_norm` | | Y | Spyre | Compiled only; eager misroutes the `ord` argument |
 | `torch.linalg.matrix_norm` | | Y | Spyre | Compiled only; eager misroutes the `ord` argument |
 | `torch.linalg.norm` | | Y | Spyre | Compiled only; eager misroutes the `ord` argument |
@@ -160,8 +162,6 @@ host. `torch.fft.*` itself is not supported on the device (it is complex).
 | `torch.isin` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
 | `torch.bitwise_xor` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
 | `torch.bitwise_or` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
-| `torch.argmax` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
-| `torch.argmin` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
 
 > **Column key:**
 >
