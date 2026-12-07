@@ -155,8 +155,8 @@ class SpyreTensorLayout {
    * device memory layout, but callers are responsible for ensuring that all
    * device layout invariants are satisfied. valid_elements is required so
    * callers supply accurate padding information; pass {} when the valid
-   * extents are unknown. No consumer uses valid_elements for layout decisions
-   * yet, but one that does must not treat {} as "every device element is
+   * extents are unknown. The host copy reads it to tell a padding dim from a
+   * dim of data; a consumer must not treat {} as "every device element is
    * valid".
    */
   SpyreTensorLayout(
