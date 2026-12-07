@@ -365,10 +365,36 @@ ID_PROFILES = {
 }
 GENERIC_PROFILE = "generic"
 DEFAULT_PROFILE = "perf-kernel"
+# How a profile binds its keys when a definition does not; only keys every producer reads the same way.
+_SERVE_BINDINGS = {
+    "record_type": {"key": "record_type", "value": "model"},
+    "tensor_parallel": {"key": "tensor_parallel", "from": "system.tp"},
+    "input_len": {"key": "input_len", "value": ""},
+    "output_len": {"key": "output_len", "value": ""},
+}
+PROFILE_BINDINGS = {
+    "serve": _SERVE_BINDINGS,
+    "serve-sweep": _SERVE_BINDINGS,
+    "vllm": _SERVE_BINDINGS,
+    "vllm-sweep": _SERVE_BINDINGS,
+}
 ID_SOURCES = ("case.", "system.", "input.")
 TAG_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,62}\Z"
 IDENT_NAME = r"^[a-z0-9_][a-z0-9._@:/-]{0,199}\Z"
 RUN_LEVEL_TAGS = ("tier", "suite", "run")
+
+
+def profile_discriminators(blk):
+    """A block's discriminators in profile order, with the keys it leaves to its profile filled in."""
+    discs = list(blk.get("discriminators", []))
+    profile = blk.get("profile", DEFAULT_PROFILE)
+    fill = PROFILE_BINDINGS.get(profile)
+    if not fill:
+        return discs
+    given = {d.get("key"): d for d in discs}
+    order = ID_PROFILES[profile]
+    done = [given[k] if k in given else dict(fill[k]) for k in order if k in given or k in fill]
+    return done + [d for d in discs if d.get("key") not in order]
 
 
 def check_profile(profile):
@@ -1457,7 +1483,7 @@ class Catalog:
             elif not re.match(TAG_PATTERN, t):
                 bad.append(f"tags: {t!r} does not match {TAG_PATTERN}")
         profile = blk.get("profile", DEFAULT_PROFILE)
-        discs = blk.get("discriminators", [])
+        discs = profile_discriminators(blk)
         keys = [d.get("key") for d in discs]
         for k in dict.fromkeys(keys):
             nk = norm(k)
@@ -1474,9 +1500,16 @@ class Catalog:
         if not bad and profile == GENERIC_PROFILE and keys != sorted(keys):
             bad.append(f"discriminators: profile generic hashes the sorted prop names; list {sorted(keys)}, not {keys}")
         if not bad and profile in ID_PROFILES and keys != list(ID_PROFILES[profile]):
+            missing = [k for k in ID_PROFILES[profile] if k not in keys]
+            how = (
+                f"so bind {missing} too (use value: '' for an empty one); it fills "
+                f"{sorted(PROFILE_BINDINGS.get(profile, {}))} on its own"
+                if missing
+                else f"not {keys}"
+            )
             bad.append(
-                f"discriminators: profile {profile} hashes exactly {list(ID_PROFILES[profile])} in that order "
-                f"(use value: '' for an empty one), not {keys}: any other list derives an id that producer never writes"
+                f"discriminators: profile {profile} hashes exactly {list(ID_PROFILES[profile])} in that order, "
+                f"{how}: any other list derives an id that producer never writes"
             )
         for n, d in enumerate(discs):
             at = f"discriminators[{n}] ({d.get('key')})"
@@ -2300,7 +2333,7 @@ class Catalog:
         raw = self._identity(c)["disc"]
         bad = [] if errs is None else errs
         disc, keys = {}, []
-        for n, d in enumerate(blk.get("discriminators", [])):
+        for n, d in enumerate(profile_discriminators(blk)):
             keys.append(d.get("key"))
             if "from" not in d:
                 disc[d.get("key")] = dstr(d.get("value"))
