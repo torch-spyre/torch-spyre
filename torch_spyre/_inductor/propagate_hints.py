@@ -100,7 +100,7 @@ def get_id():
 
     try:
         tx = InstructionTranslator.current_tx()
-    except AttributeError:  # no Dynamo trace ever started on this thread
+    except AttributeError:  # no Dynamo trace is active on this thread
         tx = None
     if tx is None:
         # The graph's own call of this leaf, run after the trace (aot_compile calls
