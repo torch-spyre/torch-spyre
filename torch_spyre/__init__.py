@@ -21,6 +21,8 @@ import importlib
 _initializing = True
 # Set when torch called _autoload() while _initializing was True.
 _autoload_deferred = False
+# Attribute of the torch module that holds the exception of a failed load.
+_LOAD_ERROR_ATTR = "_torch_spyre_load_error"
 
 
 def _autoload():
@@ -44,10 +46,10 @@ def _autoload():
 
 
 def _load(*, log_failure: bool):
-    """Run the backend load once per process.
+    """Run the backend load once per module object.
 
     ``log_failure`` is for a call from torch, which wraps the error: see the
-    comment below. A load that fails cannot be retried (see the end of this file).
+    comment below. A failed load is not retried (see the end of this file).
     """
     # guard if autoload may run more than once
     if getattr(_autoload, "_ran", False):
@@ -56,7 +58,11 @@ def _load(*, log_failure: bool):
 
     try:
         _autoload_impl()
-    except BaseException:
+    except BaseException as exc:
+        # Kept on torch, which outlives this module when Python drops a module
+        # that failed to import from sys.modules. The end of this file chains it
+        # onto the error a second import raises.
+        setattr(torch, _LOAD_ERROR_ATTR, exc)
         # When torch calls _autoload(), PyTorch's _import_device_backends()
         # catches whatever it raises and re-raises a generic "Failed to load the
         # backend extension: torch_spyre" RuntimeError. In CI logs the chained
@@ -66,7 +72,8 @@ def _load(*, log_failure: bool):
         # mystery. Log the full traceback here, before control returns to
         # PyTorch, then re-raise so behaviour is otherwise unchanged. A load
         # deferred to the end of this file raises out of ``import torch_spyre``
-        # unwrapped, and Python prints that traceback itself.
+        # unwrapped, and Python prints that traceback itself, unless the caller
+        # catches it; a later import then shows it (see the end of this file).
         if log_failure:
             import sys
             import traceback
@@ -498,8 +505,15 @@ elif torch._C._get_privateuse1_backend_name() == DEVICE_NAME:
     # backend is not renamed yet. A retry after a failure in that order is
     # not supported either: the failure makes ``import torch`` itself fail,
     # and torch_spyre stays cached with _autoload._ran set.
-    raise ImportError(
+    #
+    # The first failure is chained on, because its traceback may never have
+    # been printed: a caller such as ``try: import torch_spyre`` /
+    # ``except ImportError:`` swallows it.
+    _first_error = getattr(torch, _LOAD_ERROR_ATTR, None)
+    _message = (
         "torch_spyre failed to load earlier in this process and cannot be "
-        "loaded again; restart the interpreter. The first failure's traceback "
-        "has the cause."
+        "loaded again; restart the interpreter."
     )
+    if _first_error is not None:
+        _message += " The error that made it fail is shown above."
+    raise ImportError(_message) from _first_error

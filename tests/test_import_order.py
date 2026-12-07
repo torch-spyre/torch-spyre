@@ -53,6 +53,17 @@ facts["ran"] = getattr(ts._autoload, "_ran", False)
 print(MARKER, json.dumps(facts))
 """.replace("MARKER", repr(_MARKER))
 
+# Run in the child before anything is imported, for a child that is expected to
+# fail. find_spec() on a top-level name does not import the package.
+_REPORT_ORIGINS = """
+import importlib.util
+import json
+print(MARKER, json.dumps({
+    "torch_spyre_file": importlib.util.find_spec("torch_spyre").origin,
+    "torch_file": importlib.util.find_spec("torch").origin,
+}))
+""".replace("MARKER", repr(_MARKER))
+
 # Makes the backend load fail inside _autoload_impl() and nowhere else: the module
 # body of torch_spyre never imports torch_spyre.ops.eager, and _autoload_impl()
 # imports it only after it has registered the device with torch.
@@ -63,6 +74,8 @@ _BANNER = "torch_spyre backend autoload failed"
 # torch's RuntimeError around an exception from a backend's autoload hook.
 _TORCH_WRAPPER = "Failed to load the backend extension"
 _RETRY_ERROR = "torch_spyre failed to load earlier in this process"
+# Python's line between an exception and the one raised ``from`` it.
+_CHAINED = "The above exception was the direct cause of the following exception"
 
 
 def _package_origin() -> str:
@@ -102,9 +115,8 @@ def _spawn(code: str, autoload: bool, cwd: Path) -> subprocess.CompletedProcess:
     )
 
 
-def _run(imports: str, autoload: bool, cwd: Path) -> dict:
-    proc = _spawn(imports + "\n" + _REPORT, autoload, cwd)
-    assert proc.returncode == 0, proc.stderr
+def _report(proc: subprocess.CompletedProcess) -> dict:
+    """Parse the child's one marked line and check it used this process's files."""
     reports = [
         line.removeprefix(_MARKER)
         for line in proc.stdout.splitlines()
@@ -118,6 +130,20 @@ def _run(imports: str, autoload: bool, cwd: Path) -> dict:
     )
     assert os.path.realpath(facts.pop("torch_file")) == os.path.realpath(torch.__file__)
     return facts
+
+
+def _run(imports: str, autoload: bool, cwd: Path) -> dict:
+    proc = _spawn(imports + "\n" + _REPORT, autoload, cwd)
+    assert proc.returncode == 0, proc.stderr
+    return _report(proc)
+
+
+def _run_failing(code: str, cwd: Path) -> subprocess.CompletedProcess:
+    """Run ``code`` with the backend load broken; it must exit nonzero."""
+    proc = _spawn(_REPORT_ORIGINS + _BREAK_LOAD + code, autoload=True, cwd=cwd)
+    assert proc.returncode != 0
+    assert _report(proc) == {}
+    return proc
 
 
 @pytest.mark.parametrize(
@@ -161,8 +187,7 @@ def test_import_without_autoload_registers_nothing(imports, tmp_path):
 def test_failed_load_torch_first(tmp_path):
     # torch calls the hook and wraps its error, so torch_spyre prints the cause
     # first.
-    proc = _spawn(_BREAK_LOAD + "import torch", autoload=True, cwd=tmp_path)
-    assert proc.returncode != 0
+    proc = _run_failing("import torch", tmp_path)
     assert _LOAD_ERROR in proc.stderr
     assert _BANNER in proc.stderr
     assert _TORCH_WRAPPER in proc.stderr
@@ -171,8 +196,7 @@ def test_failed_load_torch_first(tmp_path):
 def test_failed_load_torch_spyre_first(tmp_path):
     # The deferred load raises out of `import torch_spyre` itself: no torch
     # wrapper, and the traceback is printed once, by Python.
-    proc = _spawn(_BREAK_LOAD + "import torch_spyre", autoload=True, cwd=tmp_path)
-    assert proc.returncode != 0
+    proc = _run_failing("import torch_spyre", tmp_path)
     assert _LOAD_ERROR in proc.stderr
     assert _BANNER not in proc.stderr
     assert _TORCH_WRAPPER not in proc.stderr
@@ -182,16 +206,18 @@ def test_failed_load_torch_spyre_first(tmp_path):
 def test_failed_load_cannot_be_retried(tmp_path):
     # After a failed deferred load, the device is already registered with
     # torch, so importing torch_spyre again must fail rather than return a
-    # half-loaded backend.
-    code = _BREAK_LOAD + (
+    # half-loaded backend. The first error is swallowed, as an optional-dependency
+    # guard would, so it reaches stderr only chained onto the second.
+    proc = _run_failing(
         "try:\n"
         "    import torch_spyre\n"
         "except ImportError:\n"
         "    pass\n"
         "else:\n"
         '    raise SystemExit("the first import did not fail")\n'
-        "import torch_spyre\n"
+        "import torch_spyre\n",
+        tmp_path,
     )
-    proc = _spawn(code, autoload=True, cwd=tmp_path)
-    assert proc.returncode != 0
     assert _RETRY_ERROR in proc.stderr
+    assert _LOAD_ERROR in proc.stderr
+    assert _CHAINED in proc.stderr
