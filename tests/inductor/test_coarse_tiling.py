@@ -9056,9 +9056,13 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         span=64,
         real_gaps=False,
         in_loop=None,
+        extern_after=False,
     ):
         """``in_loop`` is ``"producer"`` or ``"consumer"``: that op sits in a
-        LoopNode body in the program the staging builds after the solve."""
+        LoopNode body in the program the staging builds after the solve.
+        ``extern_after`` puts an extern kernel after the collective and a
+        repointable reader of the result after that, and runs the real extern
+        check."""
         from contextlib import nullcontext
 
         from torch_spyre._inductor.loop_node import LoopNode
@@ -9099,6 +9103,14 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         operations = [inserted, producer, collective]
         if extra_reader:
             operations.insert(2, access("reader", reads=("result",)))
+        if extern_after:
+            from torch._inductor.ir import ExternKernel
+
+            extern = MagicMock(spec=ExternKernel)
+            extern.get_name.return_value = "extern"
+            extern.origins = ()
+            extern.get_read_writes.return_value = access("extern").get_read_writes()
+            operations += [extern, access("late_reader", reads=("result",))]
         graph = SimpleNamespace(
             operations=operations,
             graph_input_names=[],
@@ -9142,8 +9154,21 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             ),
             patch.object(allocator_module, "origin_in_graph", return_value=object()),
             patch.object(
-                allocator_module, "_extern_kernel_in_live_range", return_value=False
+                allocator_module,
+                "_extern_kernel_in_live_range",
+                **(
+                    {"wraps": allocator_module._extern_kernel_in_live_range}
+                    if extern_after
+                    else {"return_value": False}
+                ),
             ) as external,
+            patch.object(
+                allocator_module.GraphEditor,
+                "is_repointable_access",
+                return_value=True,
+            )
+            if extern_after
+            else nullcontext(),
             patch.object(
                 allocator_module,
                 "_collective_stage_storage_is_private",
@@ -9214,9 +9239,28 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         allocator, buffer, graph, collective, external, gap, views = self._run_stage()
         self.assertEqual(allocator._collective_output_stages, {"result": (collective,)})
         self.assertEqual(buffer.address, 0)
-        external.assert_called_once_with(graph, [1, 2], excluded_op=collective)
+        external.assert_called_once_with(graph, (1, 2), excluded_op=collective)
         gap.assert_called_once_with(graph, "result", [1, 2])
         views.assert_called_once()
+
+    def test_collective_check_keeps_the_producer_to_collective_range(self):
+        """The LX value lives only from the producer to the collective: an
+        extern kernel after the collective, before a later reader that moves to
+        the HBM drain, does not block staging."""
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _extern_kernel_in_live_range,
+        )
+
+        allocator, buffer, graph, collective, external, *_ = self._run_stage(
+            extern_after=True
+        )
+        self.assertEqual(allocator._collective_output_stages["result"][0], collective)
+        self.assertEqual(buffer.address, 0)
+        external.assert_called_once_with(graph, (1, 2), excluded_op=collective)
+        # The buffer's whole range, to the late reader, reaches the extern kernel.
+        self.assertTrue(
+            _extern_kernel_in_live_range(graph, (1, 4), excluded_op=collective)
+        )
 
     def test_an_op_inside_a_loop_body_is_not_staged(self):
         # The loop-free twin is staged, so the declines below can fail.
@@ -9452,7 +9496,10 @@ class _LoopOp:
         self.name = name
         self.operation_name = name
         if path is not None:
-            self.loop_member = SimpleNamespace(loop_group_id=path)
+            # loop_count lets LoopProgram read each level's trip count.
+            self.loop_member = SimpleNamespace(
+                loop_group_id=path, loop_count=[2] * len(path)
+            )
         self._mutates = list(mutates)
 
     def get_name(self):
@@ -9490,7 +9537,7 @@ class TestHoistedInputClone(unittest.TestCase):
     """An LX clone of a graph input read inside a counted loop runs once, before it.
 
     The clone copies the whole input, so re-running it every trip rewrites the
-    same LX bytes; ``counted_loop_lifetime_overrides`` already reserves the
+    same LX bytes; ``loop_lifetime_overrides`` already reserves the
     input's address from the loop's entry.  These tests pin the entry choice,
     the decline cases and the push call shape.
     """
@@ -9515,7 +9562,7 @@ class TestHoistedInputClone(unittest.TestCase):
         self.assertIsNone(counted_loop_entry(ops, pre))
 
     def test_extern_kernel_with_loop_info_is_not_a_member(self):
-        # Same rule as counted_loop_lifetime_overrides: an extern kernel runs once.
+        # Same rule as loop_lifetime_overrides: an extern kernel runs once.
         from torch_spyre._inductor.loop_facts import counted_loop_path
         from torch_spyre._inductor.scratchpad.utils import counted_loop_entry
 
@@ -9526,6 +9573,8 @@ class TestHoistedInputClone(unittest.TestCase):
 
     def test_entry_is_the_loop_start_the_lifetime_overrides_reserve_from(self):
         """The hoist position and the reserved interval are the same index."""
+        from torch_spyre._inductor import loop_queries as loop_queries_module
+        from torch_spyre._inductor.loop_queries import LoopProgram
         from torch_spyre._inductor.scratchpad import utils as utils_module
         from torch_spyre._inductor.scratchpad.utils import counted_loop_entry
 
@@ -9544,10 +9593,17 @@ class TestHoistedInputClone(unittest.TestCase):
             "tail": SimpleNamespace(reads=[], writes=[SimpleNamespace(name="tail")]),
         }
         graph = SimpleNamespace(operations=ops, graph_input_names=["x"])
-        with patch.object(
-            utils_module, "op_read_writes", side_effect=lambda op: rw[op.name]
+        with (
+            patch.object(
+                utils_module, "op_read_writes", side_effect=lambda op: rw[op.name]
+            ),
+            patch.object(
+                loop_queries_module,
+                "op_read_writes",
+                side_effect=lambda op: rw[op.name],
+            ),
         ):
-            starts, ends = utils_module.counted_loop_lifetime_overrides(graph)
+            starts, ends = utils_module.loop_lifetime_overrides(LoopProgram(graph))
         entry = counted_loop_entry(ops, reader)
         self.assertEqual(starts["x"], ops.index(entry))
         self.assertEqual(ends["x"], len(ops))
@@ -9719,6 +9775,8 @@ class TestHoistedInputClone(unittest.TestCase):
         """
         from collections import namedtuple
 
+        from torch_spyre._inductor import loop_queries as loop_queries_module
+        from torch_spyre._inductor.loop_queries import LoopProgram
         from torch_spyre._inductor.scratchpad import utils as utils_module
         from torch_spyre._inductor.scratchpad.allocator import (
             ScratchpadAllocator,
@@ -9753,11 +9811,22 @@ class TestHoistedInputClone(unittest.TestCase):
                     ),
                 }
                 graph = SimpleNamespace(operations=ops, graph_input_names=["x"])
-                with patch.object(
-                    utils_module, "op_read_writes", side_effect=lambda op: rw[op.name]
+                with (
+                    patch.object(
+                        utils_module,
+                        "op_read_writes",
+                        side_effect=lambda op: rw[op.name],
+                    ),
+                    patch.object(
+                        loop_queries_module,
+                        "op_read_writes",
+                        side_effect=lambda op: rw[op.name],
+                    ),
                 ):
                     lifetimes = utils_module.calculate_liveness(graph)
-                    starts, ends = utils_module.counted_loop_lifetime_overrides(graph)
+                    starts, ends = utils_module.loop_lifetime_overrides(
+                        LoopProgram(graph)
+                    )
                 last_reader = ops[lifetimes["x"][-1]]
                 edge = ScratchpadAllocator._inplace_edge_ok(
                     child_pointwise_inputs=["x"],

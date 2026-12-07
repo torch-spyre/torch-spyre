@@ -53,7 +53,6 @@ from torch_spyre._inductor.pass_utils import (
 )
 from torch_spyre._inductor.scratchpad.allocator import ScratchpadOptimizationPass
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
-from torch_spyre._inductor.scratchpad.utils import liveness
 from torch_spyre.ops.fallbacks import fallback_ops
 
 logger = get_inductor_logger("lx_context_switching")
@@ -96,22 +95,26 @@ def _is_lx_resident(graph: GraphLowering, name: str) -> bool:
 def _at_risk_buffers(
     graph: GraphLowering,
     fk_idx: int,
-    liveness: dict[str, list[int]],
+    program: LoopProgram,
 ) -> list[Buffer]:
-    """LX-resident buffers whose live range strictly straddles `fk_idx`.
+    """LX-resident buffers whose live interval strictly straddles slot `fk_idx`.
 
-    `liveness` is `scratchpad.utils.liveness(program)`'s {buf_name: sorted
-    use-indices} (the same helper the allocator itself calls `lifetimes` for solver
-    input).
-    A buffer's live range is (uses[0], uses[-1] + 1) -- the op that writes it
-    through the last op that reads it -- straddling `fk_idx` means already
-    produced, still needed after: `uses[0] < fk_idx < uses[-1] + 1`.
+    `program` is a `LoopProgram` of `graph`, and `fk_idx` the kernel's slot in it.
+    A buffer's live interval is `program.live_interval(name)` (inclusive slots,
+    `None` when no op names it): the op that writes it through the last op that
+    reads it, widened over a loop that reads it on every trip. Straddling
+    `fk_idx` means already produced, still needed at or after it:
+    `span[0] < fk_idx <= span[1]`. So a buffer read in a body before a fallback in
+    the same body is at risk: the next trip reads it after the fallback has run.
+    Buffers are visited in `program.input_names()` then `accessed_buffers()`
+    order, as `scratchpad.utils.liveness` lists them.
     """
     at_risk = []
-    for name, uses in liveness.items():
-        if not uses or not _is_lx_resident(graph, name):
+    for name in dict.fromkeys((*program.input_names(), *program.accessed_buffers())):
+        span = program.live_interval(name)
+        if span is None or not _is_lx_resident(graph, name):
             continue
-        if uses[0] < fk_idx < uses[-1] + 1:
+        if span[0] < fk_idx <= span[1]:
             at_risk.append(graph.get_buffer(name))
     return at_risk
 
@@ -127,14 +130,16 @@ def _select_bracket_targets(
     regardless of buffer lifetimes.
 
     Layer 2 (load-bearing): otherwise, bracket only if some LX-resident
-    buffer's live range strictly straddles this op -- already produced, still
-    needed after. This is the gate that actually matters: classifying op
-    behavior by namespace/registry is unreliable in general (ops/eager.py
-    registers many aten ops, e.g. mm/add/softmax/embedding, whose eager
-    dispatch is itself a nested single-op torch.compile through the full
-    Inductor pipeline including LX planning -- exactly this hazard), so
-    buffer lifetime -- data this graph owns outright -- is what decides,
-    not op identity.
+    buffer's live interval (asked of a `LoopProgram` built here, from the graph
+    as it stands after the solve) strictly straddles this op -- already produced,
+    still needed at or after it, which includes a buffer the next trip of an
+    enclosing loop reads again (_at_risk_buffers). This is the gate that
+    actually matters: classifying op behavior by namespace/registry is
+    unreliable in general (ops/eager.py registers many aten ops, e.g.
+    mm/add/softmax/embedding, whose eager dispatch is itself a nested
+    single-op torch.compile through the full Inductor pipeline including LX
+    planning -- exactly this hazard), so buffer lifetime -- data this graph
+    owns outright -- is what decides, not op identity.
 
     Genuinely multi-output FallbackKernels (more than one trailing
     MultiOutput -- upstream's FallbackKernel.create() wraps *every*
@@ -149,10 +154,9 @@ def _select_bracket_targets(
     PR3683-style guard for this one case, same as when the flag is off.
     """
     program = LoopProgram(graph)
-    live = liveness(program)
     targets: list[tuple[FallbackKernel, list[Buffer]]] = []
 
-    for fk_idx, op in enumerate(graph.operations):
+    for op in graph.operations:
         if not isinstance(op, FallbackKernel):
             continue
         if isinstance(op, _CollectiveKernel):
@@ -188,7 +192,9 @@ def _select_bracket_targets(
             if getattr(op_overload, "_spyre_lx_safe", False):
                 continue
 
-        at_risk = _at_risk_buffers(graph, fk_idx, live)
+        # Its slot, which is its flat index in graph.operations; asked of the
+        # program so that _at_risk_buffers and the spans share one numbering.
+        at_risk = _at_risk_buffers(graph, program.slot(op), program)
         if at_risk:
             targets.append((op, at_risk))
 
