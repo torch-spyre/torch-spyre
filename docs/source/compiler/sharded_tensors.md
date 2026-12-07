@@ -33,6 +33,25 @@ allocation. Sharded tensors are the smallest faithful implementation of that mod
   them compiles as one graph, and chaining also works across compiled
   calls. Everything else that would touch sharded storage is rejected at
   compile time with a message saying why.
+* **Matmuls on sharded tensors (2-D operands).** torch-spyre lowers
+  `mm`/`bmm` to one two-loader reduction, so every matmul shape the
+  planner admits is a shard-local reduction with the same contract:
+  exactly one pinned split, one core per shard, and a result whose
+  placement the planner records. Three shapes are admitted:
+  *batch-sharded bmm* (#6174): both operands `Shard(0)` with the same
+  shard count, core *c* multiplies shard *c* of each, result `Shard(0)`;
+  *row-parallel mm* (#6177): `x` `[T, d]` `Shard(0)` with a plain weight
+  every core reads whole, result `Shard(0)`; and *column-parallel mm*
+  (#6176): `W` `[K, N]` `Shard(1)` with `x` `[M, K]` a 2-D plain or
+  `Replicate()`d graph input — core *c* reads all of `x`, multiplies it
+  by its own columns of `W`, and writes its own columns of the result,
+  so no data crosses cores and the result is sharded on its last dim
+  with `W`'s count (the first-MLP-layer / QKV-projection pattern). Only
+  2-D untransposed operands reach the column-parallel admission: a 3-D
+  `x` or a transposed weight (`F.linear`'s `[out, in]` `Shard(0)` read
+  through `.t()`) is rejected at the shard-dim remap check, and a
+  per-core output slice must be whole sticks. The sharded result feeds
+  later compiled pointwise ops unchanged.
 * **Host copies and fills.** Sharded tensors copy to and from the CPU
   (whole-tensor; copies to the CPU may change the dtype, copies to the
   device may not), and eager `fill_`/`zero_` fill each shard's own
@@ -60,7 +79,10 @@ everything outside it fails at compile time with a specific message:
   graph input of the op's shape or broadcast to it, such as a bias along the
   non-shard dims. Every core reads it with ordinary unified addressing;
   the result takes the sharded operand's placement. An unsharded operand
-  computed inside the graph, or read by a reduction, is rejected, and so is
+  computed inside the graph is rejected — the matmul family above is the
+  one reduction class that may read one (row-parallel's weight,
+  column-parallel's input); a single-operand reduction, such as `sum` of
+  one sharded tensor with a plain bias, still rejects one — and so is
   one mutated in place from a sharded value (`plan_sharded_hbm` has an
   explicit guard: replicas are read-only, and writing sharded data into one
   has no defined semantics yet). The
@@ -374,7 +396,10 @@ The Inductor side is led by
 whose `plan_sharded_hbm` admits a graph for sharded compilation or raises
 `Unsupported`. Its checks, in order:
 
-1. Only pointwise ops are admitted, over sharded operands of the op's shape
+1. Pointwise ops and the matmul family of shard-local reductions (the
+   three shapes in the Scope bullet above, planned by
+   `_plan_shard_local_reduction`) are admitted; pointwise ones run over
+   sharded operands of the op's shape
    or broadcast to it along non-shard dims (the op-kind check is
    generic — not limited to `add`); mixed dtypes, dynamic shapes, and
    views of sharded inputs are rejected with specific messages. Each

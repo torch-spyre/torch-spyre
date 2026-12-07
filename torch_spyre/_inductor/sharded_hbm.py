@@ -515,6 +515,30 @@ def _reduced_input_dims(
     return reduced, kept, dim_symbol
 
 
+def _check_mixed_matmul_output_dim(
+    name: str, out_shard_dim: int, out_rank: int
+) -> None:
+    """Gate the output position of a mixed matmul's shard dim.
+
+    The mixed matmul shapes are row-parallel (#6177, the input sharded on
+    its row dim, the weight an unsharded replica read whole) and
+    column-parallel (#6176, the weight sharded on the output-features dim,
+    the input an unsharded replica read whole): the shard dim must be the
+    output's first or last dim. A shard on any other output dim also
+    passes the read-whole check -- the unsharded operand walks none of the
+    split candidates -- but only those two are validated shapes for a
+    matmul with an unsharded operand, so anything else fails closed here.
+    """
+    if out_shard_dim not in (0, out_rank - 1):
+        raise Unsupported(
+            f"{name}: non-unified matmuls with an unsharded operand are "
+            "supported with the shard dim on the output's first dim (a "
+            "row-sharded input, #6177) or its last dim (a column-sharded "
+            f"weight, #6176) only; this one shards output dim "
+            f"{out_shard_dim}"
+        )
+
+
 def _check_reduction_family(
     name: str, data: object, n_sharded_reads: int, unsharded_reads: list
 ) -> None:
@@ -740,27 +764,24 @@ def _plan_shard_local_reduction(
     out_shard_dim = out_dims[0]
     expected = s if len(out_size) == len(in_size) else s - sum(r < s for r in reduced)
     if out_shard_dim != expected:
+        # TODO(#6980 review follow-up; file an issue for 3-D inputs and
+        # transposed weights): the remap assumes the output rank is the
+        # input rank minus the reduced dims, so a read through a leading
+        # batch dim (a [B, T, d] activation against a 2-D weight) or a
+        # transpose (F.linear's [out, in] weight read through w.t()) lands
+        # the shard dim at an unexpected output position and fails here.
+        # Positive once the remap tracks a read's dim mapping through
+        # those; the rejections are pinned by tests in test_sharded_bmm.py.
         raise Unsupported(
             f"{name}: reduction result puts shard dim {s} at {out_shard_dim}, "
             f"expected {expected}"
         )
-    if unsharded_reads and out_shard_dim != 0:
+    if unsharded_reads:
         # The mixed matmul shapes: row-parallel (#6177, the input sharded on
         # its row dim, the weight an unsharded replica read whole) and
         # column-parallel (#6176, the weight sharded on the output-features
-        # dim, the input an unsharded replica read whole). A shard on any
-        # other output dim also passes the read-whole check -- the unsharded
-        # input walks none of the split candidates -- but only the output's
-        # leading and trailing dims are validated shapes for a matmul with
-        # an unsharded operand. Fail closed.
-        if out_shard_dim not in (0, len(out_size) - 1):
-            raise Unsupported(
-                f"{name}: non-unified matmuls with an unsharded operand are "
-                "supported with the shard dim on the output's first dim (a "
-                "row-sharded input, #6177) or its last dim (a column-sharded "
-                f"weight, #6176) only; this one shards output dim "
-                f"{out_shard_dim}"
-            )
+        # dim, the input an unsharded replica read whole).
+        _check_mixed_matmul_output_dim(name, out_shard_dim, len(out_size))
     out_placement = ShardedPlacement(
         shard_dim=out_shard_dim,
         num_shards=placement.num_shards,
