@@ -98,13 +98,25 @@ _RE_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
 # TestLogAnalyzer patterns
 # ---------------------------------------------------------------------------
 
+# The suite is mandatory_success (#6937), so a case that works logs PASSED, not
+# XPASS, and a regression logs FAILED; only a case with a declared per-case
+# expectation still logs XFAIL. Both are read as the status they replace, so the
+# records keep the XPASS/XFAIL vocabulary the dashboard queries.
+_STATUS_ALIASES = {"PASSED": "XPASS", "FAILED": "XFAIL"}
+_STATUS_PATTERN = "XPASS|XFAIL|PASSED|FAILED"
+
+
+def _normalize_status(status: str) -> str:
+    return _STATUS_ALIASES.get(status, status)
+
+
 # GHA compact format (used in CI logs):
 #   "test_model_ops_v2.py::Class::test_name XPASS [TAGS...]  [N%]"
 #   Followed on subsequent lines by the [INPUT SHAPES] block.
 RE_TEST_INLINE = re.compile(
     r"test_model_ops_v2\.py::[^:]+::"
     r"(?P<test>test_model_ops_db_[\w]+)"
-    r"\s+(?P<status>XPASS|XFAIL)"
+    rf"\s+(?P<status>{_STATUS_PATTERN})"
 )
 
 # [TAGS = tag1 tag2 …] block on the test result line.
@@ -130,12 +142,12 @@ RE_TEST_STALL = re.compile(
 RE_TEST_SEP_ONLY = re.compile(
     r"test_model_ops_v2\.py::[^:]+::"
     r"(?P<test>test_model_ops_db_[\w]+)"
-    r"(?!\s+(?:XPASS|XFAIL))"  # negative lookahead — no inline status
+    rf"(?!\s+(?:{_STATUS_PATTERN}))"  # negative lookahead — no inline status
 )
 
 # Standalone XPASS/XFAIL line (stall-watcher or legacy verbose)
-RE_XPASS_ALONE = re.compile(r"^XPASS\b")
-RE_XFAIL_ALONE = re.compile(r"^XFAIL\b")
+RE_XPASS_ALONE = re.compile(r"^(?:XPASS|PASSED)\b")
+RE_XFAIL_ALONE = re.compile(r"^(?:XFAIL|FAILED)\b")
 
 # Legacy: "Op: torch.mul | Test: test_model_ops_db_torch_mul__1_float16"
 RE_OP_LINE = re.compile(
@@ -143,8 +155,8 @@ RE_OP_LINE = re.compile(
 )
 
 # Legacy: XPASS / XFAIL on their own line
-RE_XPASS_LINE = re.compile(r"^\s*XPASS")
-RE_XFAIL_LINE = re.compile(r"^\s*XFAIL")
+RE_XPASS_LINE = re.compile(r"^\s*(?:XPASS|PASSED)")
+RE_XFAIL_LINE = re.compile(r"^\s*(?:XFAIL|FAILED)")
 
 # [INPUT SHAPES] section header (GHA format, appears AFTER the test+status line)
 RE_INPUT_SHAPES_HDR = re.compile(r"^\[INPUT SHAPES\]$")
@@ -501,7 +513,7 @@ class _TestLogAnalyzer:
             self._flush_pending()
             self._pending_test = m.group("test")
             self._pending_op = _op_from_test_name(self._pending_test)
-            self._pending_status = m.group("status")
+            self._pending_status = _normalize_status(m.group("status"))
             # Extract the yaml tag from [TAGS = …] on the same line
             mt = RE_TAGS.search(line)
             self._pending_tags = mt.group("tag") if mt else ""
