@@ -16,7 +16,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-import regex as re
 import sympy
 import torch
 from torch._dynamo.exc import BackendCompilerFailed
@@ -24,6 +23,7 @@ from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import (
     run_and_get_code,
 )
+from torch_spyre._inductor.errors import Unsupported
 from torch.testing import FileCheck
 
 from torch_spyre._C import (
@@ -222,15 +222,24 @@ class TestSpyreConfig(InductorTestCase):
 
 class TestConcretizeForSdsc(InductorTestCase):
     """Unit tests for superdsc._concretize_for_sdsc."""
+
+
 @pytest.mark.parametrize(
     "logical,mode,expected",
     [
         (8, "dense", tuple(range(8))),
         (8, "clamshell", (28, 29, 30, 31, 0, 1, 2, 3)),
         (24, "clamshell", tuple(range(20, 32)) + tuple(range(12))),
+        (9, "clamshell", (28, 29, 30, 31, 0, 1, 2, 3, 4)),
         (32, "clamshell", tuple(range(32))),
     ],
-    ids=["dense-eight", "clamshell-eight", "clamshell-twenty-four", "clamshell-full"],
+    ids=[
+        "dense-eight",
+        "clamshell-eight",
+        "clamshell-twenty-four",
+        "clamshell-nine",
+        "clamshell-full",
+    ],
 )
 def test_sdsc_dispatch_respects_physical_core_placement(logical, mode, expected):
     row, lane = sympy.symbols("row lane")
@@ -274,10 +283,13 @@ def test_sdsc_dispatch_respects_physical_core_placement(logical, mode, expected)
         assert placement.physical_ids == expected
         payload, *_ = compile_op_spec(0, spec, [])
     root = next(iter(payload.values()))
-    assert root["coreFoldProp_"]["factor_"] == placement.physical_span
-    assert root["numCoresUsed_"] == placement.physical_span
-    assert next(iter(root["dscs_"][0].values()))["numCoresUsed_"] == logical
-    assert set(root["coreIdToDsc_"]) == {str(core) for core in placement.active_ids}
+    # Main no longer emits coreFoldProp_/coreIdToDsc_ (the backend derives
+    # folds and dispatch from coreIdsUsed_); the active physical IDs and the
+    # positional span live in the nested DSC and per-core address data.
+    dsc = next(iter(root["dscs_"][0].values()))
+    assert root["numCoresUsed_"] == logical
+    assert dsc["numCoresUsed_"] == logical
+    assert set(dsc["coreIdsUsed_"]) == set(placement.active_ids)
     assert len(root["coreIdToWkSlice_"]) == logical
     for logical_id, physical in enumerate(expected):
         assert root["coreIdToWkSlice_"][str(physical)]["mb"] == logical_id
@@ -366,9 +378,8 @@ def test_non_unified_shards_stay_on_matching_dense_cores_with_clamshell_enabled(
     ):
         payload, *_ = compile_op_spec(0, spec, [])
     root = next(iter(payload.values()))
-    assert root["coreFoldProp_"]["factor_"] == 8
     assert root["numCoresUsed_"] == 8
-    assert set(root["coreIdToDsc_"]) == {str(core) for core in range(8)}
+    assert set(next(iter(root["dscs_"][0].values()))["coreIdsUsed_"]) == set(range(8))
     assert [root["coreIdToWkSlice_"][str(core)]["mb"] for core in range(8)] == list(
         range(8)
     )
@@ -437,7 +448,9 @@ def test_split_k_physical_chains_preserve_logical_slice_order(k_splits, mode):
         placement = superdsc._core_placement(k_splits * row_splits)
         payload, *_ = compile_op_spec(0, spec, [])
         root = next(iter(payload.values()))
-        assert set(root["coreIdToDsc_"]) == {str(core) for core in placement.active_ids}
+        assert set(next(iter(root["dscs_"][0].values()))["coreIdsUsed_"]) == set(
+            placement.active_ids
+        )
         for group in range(row_splits):
             for k_slice in range(k_splits):
                 logical = group * k_splits + k_slice
