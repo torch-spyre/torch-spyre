@@ -471,6 +471,7 @@ class TestAllReduceCompiled(TestCase):
         operand for LX, and a plan that kept it there left the wrapper calling
         ``allreduce_run`` on a buffer it never allocated (#6563).
         """
+        from torch._inductor import config as inductor_config
         from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
 
         g = torch.Generator().manual_seed(0)
@@ -490,6 +491,9 @@ class TestAllReduceCompiled(TestCase):
 
         compiled = torch.compile(_matmul_then_allreduce, fullgraph=True)
         with (
+            # The check runs only while Inductor lowers the graph: a graph cache hit
+            # (a second run, or another rank under torchrun) would skip it.
+            inductor_config.patch(fx_graph_cache=False),
             spyre_config.patch(
                 {
                     "lx_planning": True,
