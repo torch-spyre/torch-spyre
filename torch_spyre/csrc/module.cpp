@@ -622,6 +622,8 @@ PYBIND11_MODULE(_C, m) {
       .def("publish", &flex::SharedMetadata::publish, py::arg("hash"),
            py::arg("pool_id"), py::arg("slot_id"), py::arg("generation"),
            py::arg("chunks"))
+      .def("abort", &flex::SharedMetadata::abort, py::arg("hash"),
+           py::arg("pool_id"), py::arg("slot_id"), py::arg("generation"))
 
       // End of Shared Metadata bindings
 
