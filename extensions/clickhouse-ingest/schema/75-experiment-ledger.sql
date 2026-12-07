@@ -5,7 +5,7 @@
 -- The bundle format writers emit is in README.md.
 --
 -- Not a second benchmark store: a sample taken by a CI run carries that run's run_id and
--- benchmark_id, and traces stay in otel_traces or Artifactory (experiment_links). Samples exist
+-- benchmark_id, and traces stay in otel_traces or the artifact store (experiment_links). Samples exist
 -- because pod and offline runs have no artifact_results run, and A/B needs arm, pair and order.
 
 -- One row per lifecycle event. A campaign is an experiment whose children name it in parent_id.
@@ -252,7 +252,7 @@ CREATE TABLE IF NOT EXISTS run_env_reports
     git_shas        Map(String, String),           -- repo -> sha
     packages        Map(String, String),           -- rpm or pip name -> version
     env             Map(String, String),
-    profiler_build  Nullable(Bool),                -- libaiupti linked; NULL = not checked
+    profiler_build  Nullable(Bool),                -- profiler library linked; NULL = not checked
     load1           Float32 DEFAULT 0,
     raw             String DEFAULT '',             -- the report verbatim
     props           Map(LowCardinality(String), String),

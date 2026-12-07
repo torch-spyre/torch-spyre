@@ -70,10 +70,10 @@ def rows(s, sql):
 def chdb_session():
     session = pytest.importorskip("chdb.session")
     s = session.Session()
-    # 76- also reads the artifact tables and views; 80- (OTel) needs a newer server.
+    # 76- reads the artifact tables and views; only the files it needs, as 62- holds a refreshable MV over 85-.
     for path in SchemaApplier.sql_files(SCHEMA_DIR):
         f = path.name
-        if f.startswith("80-"):
+        if not f.startswith(("10-", "20-", "49-", "50-", "75-", "76-")):
             continue
         for stmt in SchemaApplier.statements((SCHEMA_DIR / f).read_text()):
             s.query(stmt)

@@ -42,7 +42,7 @@ Applying them in filename order works from an empty database.
 | `73-ci-access-audit.sql` | `ci_access_audit`, `v_ci_access_audit` | — |
 | `74-model-priority-events.sql` | `model_priority_events`, `v_model_priority` | — |
 | `75-experiment-ledger.sql` | `experiment_events`, `experiment_arms`, `experiment_samples`, `experiment_decisions`, `experiment_findings`, `experiment_links`, `run_env_reports` | — |
-| `76-experiment-views.sql` | `v_experiments`, `v_experiment_arms`, `v_experiment_samples`, `v_experiment_findings`, `v_arm_verdicts`, `v_noise_floors`, `v_experiment_progress`, `v_subject_tried`, `v_experiment_tag_results` | 20, 50, 75 |
+| `76-experiment-views.sql` | `v_experiments`, `v_experiment_arms`, `v_experiment_samples`, `v_experiment_findings`, `v_arm_verdicts`, `v_noise_floors`, `v_experiment_progress`, `v_subject_tried`, `v_experiment_tag_results` | 10, 20, 49, 50, 75 |
 | `81-bench-environments.sql` | `environments`, `node_classes`, `environment_fingerprints`, `environment_nodes`, `environment_qualifications`, `v_environments`, `v_node_classes`, `v_environment_fingerprints`, `v_environment_nodes`, `v_environment_qualified` | — |
 | `82-run-placements.sql` | `run_placements`, `v_run_placements_effective`, `v_run_devices` | — |
 | `83-result-invalidations.sql` | `result_invalidations`, `v_invalidation_state`, `v_invalidated_runs` | 49, 82 |
