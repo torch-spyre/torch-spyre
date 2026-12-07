@@ -21,6 +21,7 @@ import json
 import pytest
 import sympy
 
+from torch_spyre._inductor import config
 from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.dump_common import emit_json_line
 from torch_spyre._inductor.pass_utils import PerCoreView
@@ -328,3 +329,63 @@ def test_a_parent_the_gate_refused_outright_is_still_listed():
         "divisions"
     ]
     assert divs["C"]["matches"] == {"P": []}
+
+
+# ------------------------------------------------- the idle-core tie-break term
+
+
+def _tied_buffer(name="T"):
+    """A buffer no residency can help, with divisions of 1, 2, 4 and 4 cores."""
+    return CoreDivisionBuffer(
+        name,
+        64,
+        [0, 1],
+        core_divisions=[
+            CoreDivision(),
+            CoreDivision(splits={1: 2}),
+            CoreDivision(splits={1: 4}),
+            CoreDivision(splits={0: 2, 1: 2}),
+        ],
+        residency_reason="no consumer reads it from LX",
+    )
+
+
+def test_the_tiebreak_charges_each_idle_core(monkeypatch):
+    monkeypatch.setattr(config, "sencores", 32)
+    p, c = _buffers()
+    per_core = CostParams().idle_core_tiebreak_ns
+    term = CoOptimizingAllocator._idle_core_tiebreak([p, c])
+    p.address, p.chosen_division = 0, 1
+    c.address, c.chosen_division = 16, 0
+    rec = cost_expr_record(term, [], [p, c], CostParams(), core_tiebreak=term)
+    # Both ops run on 4 of the 32 cores.
+    assert rec["core_tiebreak"]["value_ns"] == pytest.approx(2 * 28 * per_core)
+    assert rec["objective_ns"] == rec["core_tiebreak"]["value_ns"]
+    assert term.free_symbols == set(p.sym_core_divs.values()) | set(
+        c.sym_core_divs.values()
+    )
+
+
+def test_the_tiebreak_stays_below_a_nanosecond_per_op(monkeypatch):
+    monkeypatch.setattr(config, "sencores", 32)
+    buffer = _tied_buffer()
+    term = CoOptimizingAllocator._idle_core_tiebreak([buffer])
+    worst = term.xreplace({sym: 1 for sym in term.free_symbols})
+    assert 0 < float(worst) < 1.0
+
+
+def test_no_tiebreak_term_without_a_rate(monkeypatch):
+    from torch_spyre._inductor.scratchpad import allocator
+
+    monkeypatch.setattr(
+        allocator, "_COST_PARAMS", CostParams(idle_core_tiebreak_ns=0.0)
+    )
+    assert CoOptimizingAllocator._idle_core_tiebreak([_tied_buffer()]) == 0
+
+
+def test_a_record_without_a_tiebreak_says_so():
+    p, c = _buffers()
+    p.address, p.chosen_division = 0, 1
+    c.address, c.chosen_division = 16, 0
+    rec = cost_expr_record(sympy.Integer(0), [], [p, c], CostParams())
+    assert rec["core_tiebreak"] is None

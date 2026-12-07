@@ -66,7 +66,13 @@ from .dtype_ops import (
     DtypeOpTable,
 )
 from .errors import Unsupported
-from .sharded_hbm import check_sharded_input, graph_placements, placement_from_tensor
+from .sharded_hbm import (
+    check_sharded_input,
+    graph_placements,
+    graph_replicas,
+    placement_from_tensor,
+    replica_from_tensor,
+)
 from .constants import (
     BATCH_MATMUL_OP,
     BATCH_MATMUL_FP8_OP,
@@ -511,6 +517,31 @@ def _check_supported_input_sticks(args: list[PropArg], op_label: str) -> None:
             )
 
 
+def _device_dims_match_read(
+    stl: SpyreTensorLayout, dep: MemoryDep, device_coords: list
+) -> bool:
+    """Whether each device dim that one loop variable indexes directly is exactly
+    as long as that variable's range.
+
+    A tensor declared with ``.to("spyre", dynamic=...)`` and then ``resize_``d
+    below its maximum keeps the layout of the maximum: 128 rows of ``[128, 64]``
+    fp16 sit in ``[1, 512, 64]``. A rescale keeps every device dim, so an fp32
+    conversion would get ``[2, 512, 32]`` for 128 rows, and copying that
+    staggered result to the host crashes or returns NaN (#6728). Such a read
+    takes the sliced path, which sizes the output from its host size.
+
+    Inside a compile over the declared dim, ``concretize_expr`` resolves the
+    range to the declared maximum, so the layout of the maximum still matches
+    and is rescaled. A coordinate that is not a bare variable (a tile index
+    ``floor(d/64)``, a stick position) is not checked.
+    """
+    return all(
+        stl.device_size[d] == concretize_expr(dep.ranges[c])
+        for d, c in enumerate(device_coords[:-1])
+        if isinstance(c, sympy.Symbol) and c in dep.ranges
+    )
+
+
 def _can_rescale_input_stl(
     in_layout: FixedLayout,
     output: FixedLayout,
@@ -542,6 +573,8 @@ def _can_rescale_input_stl(
     too, since the rescale has no dim to resize: a ``[16, 4096]`` hidden state
     with its 16 tokens on the stick reads at ``[d1, d0]``. Such a dim's coordinate
     carries the stick var, or is zero for a stick dim no longer than one stick.
+
+    So does a layout longer than the read (``_device_dims_match_read``).
     """
     device_coords = device_coordinates(stl, dep, None)
     stick_vars = device_coords[-1].free_symbols if device_coords else set()
@@ -550,6 +583,7 @@ def _can_rescale_input_stl(
         and dep.index == output_dep.index
         and host_coordinates(in_layout, dep, None)
         == host_coordinates(output, output_dep, None)
+        and _device_dims_match_read(stl, dep, device_coords)
         and all(len(c.free_symbols) <= 1 for c in device_coords)
         and (
             not stick_vars
@@ -1241,14 +1275,13 @@ def _single_arg_op_layout(
     )
 
 
-def _clone_absent_stick_input_target(
+def _broadcast_new_stick_input_target(
     arg: PropArg,
-    stick_expr: sympy.Expr,
     out_stl: SpyreTensorLayout,
     output_dep: MemoryDep,
 ) -> SpyreTensorLayout | None:
-    """Return the size-1-stick input STL for a clone that broadcasts into a new
-    stick, or None when the clone does not need split.
+    """Return the size-1-stick input STL for a clone or copy that broadcasts into
+    a new stick, or None when it does not need the split.
 
     The split is required when the output stick symbol is absent from every
     device coordinate of the input and the input stick is symbolic: RESTICKIFY_OP
@@ -1257,12 +1290,9 @@ def _clone_absent_stick_input_target(
     mirrors ``is_restickify_coords``: both sides are device coordinates, which
     ``device_coordinates`` sets over the op's iteration.
 
-    Returns None, keeping ``AnyInNode``, when any candidate input
-    layout already has a constant stick (the clone is an identity broadcast
-    fill from it) or no candidate has a size-1 restickify target.
+    Returns None when a candidate already has a constant stick, or none has a
+    size-1 restickify target.
     """
-    if not stick_expr.free_symbols:
-        return None
     out_coords = try_device_coordinates(out_stl, output_dep, None)
     if out_coords is None:
         return None
@@ -1343,8 +1373,8 @@ def _clone_layout(
     )
 
     if is_stick_expr_offset_free(stick_expr, stick_size):
-        required_in_stl = _clone_absent_stick_input_target(
-            args[0], stick_expr, out_stl, output_dep
+        required_in_stl = _broadcast_new_stick_input_target(
+            args[0], out_stl, output_dep
         )
         if required_in_stl is not None:
             # Case 1b: move the input stick onto a size-1 dim (target stick 0).
@@ -3983,6 +4013,12 @@ def propagate_spyre_tensor_layouts(
                             list(real_input.shape), real_input.dtype
                         )
                         graph_placements(graph)[name] = placement
+                    elif stl is not None:
+                        # A Replicate()-tagged input keeps its unified layout;
+                        # only its tag is recorded, for the placement algebra.
+                        replica = replica_from_tensor(real_input)
+                        if replica is not None:
+                            graph_replicas(graph)[name] = replica
                     if stl is None:
                         # A CPU tensor lifted as a graph input, or a host tensor
                         # feeding a FallbackKernel has no Spyre layout;
@@ -4175,9 +4211,20 @@ def propagate_spyre_tensor_layouts(
                     target_stl = qfp8wt_stl
 
                 op.layouts = [target_stl]
-                op.restick_cost_fn = AllSameNode.from_args(
-                    args, [target_stl], output_dep, op
-                )
+                split_stl = None
+                if alt_stl is None and len(args) == 1:
+                    split_stl = _broadcast_new_stick_input_target(
+                        args[0], target_stl, output_dep
+                    )
+                if split_stl is not None:
+                    # Broadcast into the target's stick: same split as a clone.
+                    op.restick_cost_fn = FixedInOutNode.from_args(
+                        args, target_stl, [split_stl], op, output_dep
+                    )
+                else:
+                    op.restick_cost_fn = AllSameNode.from_args(
+                        args, [target_stl], output_dep, op
+                    )
                 continue
             op.decide_layout()
             rw = op_read_writes(op)

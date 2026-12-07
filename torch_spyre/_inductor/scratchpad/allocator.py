@@ -52,7 +52,6 @@ from torch_spyre._inductor.pass_utils import (
     _per_core_view_on_buf,
     _is_matmul_op,
     op_short_name,
-    trip_count_estimate,
 )
 from torch_spyre._C import get_device_size_in_bytes
 from torch_spyre._inductor.work_division import (
@@ -124,7 +123,6 @@ from torch_spyre._inductor.scratchpad.utils import (
     _would_produce_lx_back_gap,
     OP_OUTPUT_NOT_GOOD_FOR_LX_REUSE,
     counted_loop_entry,
-    counted_loop_group_path,
     counted_loop_lifetime_overrides,
     is_loop_carry_storage as _is_loop_carry_storage,
 )
@@ -157,6 +155,7 @@ from torch_spyre._inductor.loop_facts import (
     is_looped,
 )
 from torch_spyre._inductor.loop_node import LoopCarryRecord
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.read_copy_elision import ReadCopyElisionRecord
 from torch_spyre._inductor.padding import is_restickify_op
 from torch_spyre._inductor.scratchpad.lx_relayout import (
@@ -383,25 +382,13 @@ def _sibling_pinned_divisions(
     )
 
 
-def _coarse_tile_loop_trip_count(op: Any) -> int:
-    """Total trip count of ``op``'s coarse-tiling loop, or 1 when untiled.
-
-    ``LoopMember.loop_count`` is one entry per nesting level, outermost
-    first; the real total is their product. An entry can be a symbolic
-    ``sympy.Expr`` under dynamic shapes
-    (``for_each_tile_lowering.py``'s ``_extract_trip_count``) rather than a
-    concrete ``int``; :func:`trip_count_estimate` resolves it, the same way
-    ``cost_features._loop_features`` does for this field.
-    """
-    if not _is_coarse_tiled(op):
-        return 1
-
-    return max(
-        1,
-        math.prod(
-            trip_count_estimate(level.trip_count) for level in enclosing_loops(op)
-        ),
-    )
+def _stood_in_for(op: Any, graph_op_by_name: Mapping[str, Any]) -> Any:
+    """The graph's op that pricing-view op ``op`` stands in for (a projected direct
+    read from ``project_transport_read_copies`` keeps its consumer's name), or
+    ``None`` when ``op`` is the graph's own. A stand-in runs where that op runs;
+    the program holds only the graph's op."""
+    original = graph_op_by_name.get(op.get_name())
+    return None if original is None or original is op else original
 
 
 @dataclass(frozen=True)
@@ -431,12 +418,11 @@ class DrainPlan:
         graph-output entry.
     update_name:
         Its one tagged in-loop mutator (``_loop_carry_record.update_name``).
-    loop_group:
-        The update's loop group path (``_access_group_path``) -- exactly one level.
     anchor_op:
-        The last operation of the loop's group subtree, as an ``Operation``
-        object (identity survives other clones; a saved index would not).
-        The drain is inserted immediately after it.
+        The last operation of the update's loop span in the program, as an
+        ``Operation`` object (identity survives other clones; a saved index
+        would not). The drain is inserted after the top-level entry that holds
+        it.
     loop_origin:
         The exact FX ``while_loop`` HOP node retained by the splice; the drain
         clone's FX node is inserted after it.
@@ -451,20 +437,10 @@ class DrainPlan:
 
     storage_name: str
     update_name: str
-    loop_group: tuple[int, ...]
     anchor_op: Operation
     loop_origin: Any
     collective: Optional[Operation] = None
     post_loop_accesses: tuple[Operation, ...] = ()
-
-
-def _access_group_path(op: Operation) -> tuple[int, ...]:
-    """The op's counted-loop group path; an extern kernel runs once, so ``()``.
-
-    The same answer as ``scratchpad.utils.counted_loop_group_path``; both are
-    kept as named entry points for their callers.
-    """
-    return counted_loop_path(op)
 
 
 def _is_reinterpret_output_entry(entry: Any) -> bool:
@@ -489,7 +465,7 @@ def _is_reinterpret_output_entry(entry: Any) -> bool:
 
 
 def validated_drain_plans(
-    graph: GraphLowering, *, division_is_fixed: bool
+    graph: GraphLowering, *, division_is_fixed: bool, program: LoopProgram
 ) -> dict[str, DrainPlan]:
     """The validated post-loop materialization plan for every eligible carry.
 
@@ -515,12 +491,12 @@ def validated_drain_plans(
     P4  that update is the only op mutating the storage, apart from P2b's
         post-loop accesses (an in-place collective and its waits mutate their
         operand through ``MutationOutput``s), which the push repoints;
-    P5  the update's group path is exactly one level, every in-loop access of
-        the storage is that update, and the storage itself (the initializer)
-        has no loop membership;
+    P5  the update runs in exactly one loop of ``program``, every in-loop
+        access of the storage is that update, and the storage itself (the
+        initializer) runs in no loop;
     P6  the retained FX ``while_loop`` origin lives in this graph;
-    P7  the loop's group subtree is non-empty, so its last member -- the
-        lowered insertion anchor -- exists;
+    P7  the anchor is the last op of the update's loop span in ``program``
+        (it exists: the update is in that span);
     P8  the storage has an FX origin in this graph: the drain's FX clone reads
         that node.  The pre-loop ownership copy of a caller's init is built
         without origins by design (``while_loop_bridge._make_copying_buffer``),
@@ -567,10 +543,10 @@ def validated_drain_plans(
         update_op = op_by_name.get(record.update_name)
         if update_op is None:
             continue
-        update_group = _access_group_path(update_op)
-        if len(update_group) != 1:
+        update_loops = program.loops_of(update_op)
+        if len(update_loops) != 1:
             continue
-        if _access_group_path(storage_op):
+        if program.loops_of(storage_op):
             continue
         storage_mutators = mutators.get(name, [])
         if [op for op in storage_mutators if op is update_op] != [update_op]:
@@ -587,15 +563,11 @@ def validated_drain_plans(
                 for dep in op_read_writes(op).reads | op_read_writes(op).writes
             )
         ]
-        if any(_access_group_path(op) for op in accessors):
+        if any(program.loops_of(op) for op in accessors):
             continue
-        anchor_op = None
-        for op in graph.operations:
-            op_group = _access_group_path(op)
-            if op_group and op_group[0] == update_group[0]:
-                anchor_op = op
-        if anchor_op is None:
-            continue
+        anchor_span = program.span(update_loops[0])
+        assert anchor_span is not None  # the update is in its own loop's span
+        anchor_op = program.ops()[anchor_span[1]]
         output_entries = [
             index
             for index, entry in enumerate(graph.graph_outputs)
@@ -626,7 +598,6 @@ def validated_drain_plans(
         plans[name] = DrainPlan(
             storage_name=name,
             update_name=record.update_name,
-            loop_group=update_group,
             anchor_op=anchor_op,
             loop_origin=loop_origin,
             collective=collective,
@@ -786,17 +757,15 @@ def _hoisted_input_clone_entry(
     first_use = graph.operations.index(users[0])
     if _extern_kernel_in_live_range(graph, list(range(start, first_use + 1))):
         return None
-    outer = counted_loop_group_path(entry)[:1]
+    outer = counted_loop_path(entry)[:1]
     end = max(
-        i
-        for i, op in enumerate(graph.operations)
-        if counted_loop_group_path(op)[:1] == outer
+        i for i, op in enumerate(graph.operations) if counted_loop_path(op)[:1] == outer
     )
     if _multi_output_extern_kernel_in_live_range(graph, [start, end]):
         return None
-    last_outer = counted_loop_group_path(users[-1])[:1]
+    last_outer = counted_loop_path(users[-1])[:1]
     if last_outer and not any(
-        counted_loop_group_path(op)[:1] == last_outer
+        counted_loop_path(op)[:1] == last_outer
         for op in graph.operations[graph.operations.index(users[-1]) + 1 :]
     ):
         return None
@@ -1222,13 +1191,22 @@ class ScratchpadAllocator:
                 logger.debug("Recollect LX relayout plans after allocator pre-passes")
             lx_relayout_plans = None
         self._run_passes(self.pre_optimization_passes, graph)
+        # The state the solve prices: built once, after the pre-passes, and passed
+        # down as an argument (never kept on ``self``). Nothing edits the graph
+        # between here and the solve (measured over 419 plan_allocation runs for
+        # loop queries A1); a stale program is not detected (an open question
+        # for #6675 A2/A3), though an op it does not hold raises ``KeyError``.
+        program = LoopProgram(graph)
         buffers = self._prepare_buffers(
             graph,
+            program=program,
             lx_relayout_plans=lx_relayout_plans,
             span_overflow_menus=span_overflow_menus,
         )
         solver = self._build_solver(buffers)
-        allocation = self._solve(solver, graph, span_overflow_menus=span_overflow_menus)
+        allocation = self._solve(
+            solver, graph, program=program, span_overflow_menus=span_overflow_menus
+        )
         accepted_lx_relayouts = self._finalize_lx_relayout_allocation(allocation, graph)
         self._post_solve(graph, allocation, accepted_lx_relayouts)
         reasons = self._get_spill_reasons(graph, allocation)
@@ -1247,10 +1225,14 @@ class ScratchpadAllocator:
         self,
         graph: GraphLowering,
         *,
+        program: LoopProgram,
         lx_relayout_plans: list[LXRelayoutPlan] | None = None,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
-        """Buffers to hand the solver. Base: fixed-division LifetimeBoundBuffers."""
+        """Buffers to hand the solver. Base: fixed-division LifetimeBoundBuffers.
+
+        ``program`` is ``graph``'s, built by ``plan_allocation``; the base prices
+        nothing and ignores it."""
         assert self.layout_planning is not None
         if not self.layout_planning.supports_paired_buffers():
             if config.lx_planner_relayout:
@@ -1278,9 +1260,11 @@ class ScratchpadAllocator:
         solver: MemoryPlanSolver,
         graph: GraphLowering,
         *,
+        program: LoopProgram,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
-        """Assign LX addresses. Base: placement-only ``plan_layout``."""
+        """Assign LX addresses. Base: placement-only ``plan_layout``; ``program``
+        (``graph``'s) is unused."""
         return solver.plan_layout(log_lx_usage=True)
 
     def _finalize_lx_relayout_allocation(
@@ -3037,6 +3021,8 @@ def _enum_split_options(
     if len(sliced) == 1:
         source = sliced[0]
         factor = seed[source]
+        # TODO(#741): host extents. An axis whose padded extent divides by
+        # ``factor`` but whose host extent does not is never offered.
         for sym, extent in iteration_space_from_op(op).items():
             if (
                 sym is not source
@@ -3436,6 +3422,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         self,
         graph: GraphLowering,
         *,
+        program: LoopProgram,
         lx_relayout_plans: list[LXRelayoutPlan] | None = None,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
@@ -3445,7 +3432,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # must all consume this same object.  Re-deriving it after the solve
         # could disagree with what residency actually admitted.
         self._validated_drain_plans = validated_drain_plans(
-            graph, division_is_fixed=False
+            graph, division_is_fixed=False, program=program
         )
         in_place = self._determine_in_place_division_invariant(graph)
         division_map = self._division_map(
@@ -3461,8 +3448,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             and is_restickify_op(op, graph)
             and divisions[op.name] != [_upstream_core_division(graph, op)]
         }
+        graph_op_by_name = {op.get_name(): op for op in graph.operations}
         while True:
-            buffers = self._build_cd_bound_buffers(graph, in_place, division_map)
+            buffers = self._build_cd_bound_buffers(
+                graph, in_place, division_map, program=program
+            )
             if not pending:
                 return buffers
             pricing = {
@@ -3471,9 +3461,16 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             rejected = [
                 name
                 for name, op in pending.items()
-                if pricing.get(name) is op
+                if pricing.get(name) is None
+                or pricing.get(name) is op
+                # The priced op is the projection's stand-in for ``op``, which is
+                # the one the program holds.
                 or not self._direct_read_candidates_priced(
-                    pricing.get(name), divisions[name], buffers
+                    pricing[name],
+                    divisions[name],
+                    buffers,
+                    program=program,
+                    stands_in_for=_stood_in_for(pricing[name], graph_op_by_name),
                 )
             ]
             if not rejected:
@@ -3502,7 +3499,18 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         return self._tilings_from_menu and not self.prune
 
     @staticmethod
-    def _direct_read_candidates_priced(op, divisions, buffers) -> bool:
+    def _direct_read_candidates_priced(
+        op,
+        divisions,
+        buffers,
+        *,
+        program: LoopProgram,
+        stands_in_for: Operation | None,
+    ) -> bool:
+        """Whether every candidate division of ``op``, the projected direct read
+        standing in for ``stands_in_for`` (the graph's op), has a transport
+        price. The trip is asked of ``stands_in_for``: ``program`` does not hold
+        ``op``."""
         from torch_spyre._inductor.cost_model import transport_dma_cost_available
         from torch_spyre._inductor.cost_features import extract_op_features
         from torch_spyre._inductor.scratchpad.sa_cooptimizer import _work_slices
@@ -3512,7 +3520,13 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         is_lx = {buf.name: buf.sym_is_lx for buf in buffers}
         return all(
             transport_dma_cost_available(
-                extract_op_features(op, _work_slices(op, division), is_lx=is_lx),
+                extract_op_features(
+                    op,
+                    _work_slices(op, division),
+                    program=program,
+                    stands_in_for=stands_in_for,
+                    is_lx=is_lx,
+                ),
                 _COST_PARAMS,
             )
             for division in divisions
@@ -3539,6 +3553,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         solver: MemoryPlanSolver,
         graph: GraphLowering,
         *,
+        program: LoopProgram,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> Sequence[Any]:
         assert isinstance(solver, CoreDivisionLayoutSolver)
@@ -3550,6 +3565,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         default_is_lx = {name: buf.sym_is_lx for name, buf in bufmap.items()}
         pricing_ops = self._pricing_operations(graph, solver.buffers)
         pricing_by_name = {op.get_name(): op for op in pricing_ops}
+        # The pricing view swaps a projected direct read in for its consumer
+        # (``project_transport_read_copies``). The program holds the graph's op,
+        # so a stand-in's trip is asked of the op of the same name here.
+        graph_op_by_name = {op.get_name(): op for op in graph.operations}
 
         # Keyed by buffer name, which is what ``predict_by_bundle`` needs to match
         # features to the ops in each estimated bundle. ``mem_usage_by_buf`` keys
@@ -3636,7 +3655,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     output_name,
                     bufmap,
                     default_is_lx,
+                    program=program,
                     op=pricing_by_name[output_name],
+                    stands_in_for=_stood_in_for(
+                        pricing_by_name[output_name], graph_op_by_name
+                    ),
                     menu=menus.get(output_name),
                 )
                 for output_name in feature_names
@@ -3676,6 +3699,12 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 key=lambda b: b.name,
             ):
                 cost_expr = cost_expr + copy.cost_term()
+            # Last, the tie-break: plans the terms above price equally are
+            # ranked by how many cores their ops use.
+            core_tiebreak = self._idle_core_tiebreak(
+                [bufmap[name] for name in feature_names]
+            )
+            cost_expr = cost_expr + core_tiebreak
         result = solver.plan_layout_and_core_divisions(cost_expr)
         if any(buffer.lx_relayout_plans for buffer in result):
             raise AssertionError("CoOptimizingAllocator does not support LX relayout")
@@ -3728,12 +3757,44 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     solver.off_expression_ns(),
                     solver.score_ns(),
                     context=context,
+                    core_tiebreak=core_tiebreak,
                 ),
             )
         return result
 
+    @staticmethod
+    def _idle_core_tiebreak(buffers: Sequence[LifetimeBoundBuffer]):
+        """``CostParams.idle_core_tiebreak_ns`` for every core each of ``buffers``'
+        ops leaves idle, over the same split symbols the cost model prices.
+
+        The cost model has no core-count term for most ops, so plans that differ
+        only in an op's cores tie and the solver could return any of them. This
+        term is too small to outweigh a difference the model does price, so it
+        only orders those ties, toward more cores. An op whose division is
+        already decided contributes a constant, and a buffer with no division
+        to choose contributes nothing."""
+        per_core = _COST_PARAMS.idle_core_tiebreak_ns
+        if per_core <= 0:
+            return sympy.Integer(0)
+        return sympy.sympify(
+            sum(
+                per_core * (config.sencores - buf.sym_cores)
+                for buf in buffers
+                if isinstance(buf, CoreDivisionBuffer)
+            )
+        )
+
     def _extract_op_features(
-        self, graph, output_name, buffers, is_lx, *, op=None, menu=None
+        self,
+        graph,
+        output_name,
+        buffers,
+        is_lx,
+        *,
+        program: LoopProgram,
+        op=None,
+        stands_in_for=None,
+        menu=None,
     ):
         """Build symbolic OpFeatures for one ComputedBuffer op (best-effort).
 
@@ -3753,6 +3814,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         ``auto_coarse_tiling`` says: with its concrete tile counts when the menu
         holds one tiling, so the expression keeps no tile-count symbol, and by
         the same symbolic counts when it holds several.
+
+        ``program`` is the graph's; ``stands_in_for`` is the graph's op when
+        ``op`` is a pricing view's stand-in for it (see ``extract_op_features``).
         """
         from torch_spyre._inductor.cost_features import extract_op_features
         from torch_spyre._inductor.scratchpad.coarse_tiling import (
@@ -3786,6 +3850,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         return extract_op_features(
             op,
             ws,
+            program=program,
+            stands_in_for=stands_in_for,
             is_lx=is_lx,
             sym_tiling=sym_tiling or None,
             candidate_work_slices=[
@@ -3915,6 +3981,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # Chosen tilings can insert operations after the solve. Read current
         # graph positions without changing the solver's lifetime records.
         current_uses = calculate_liveness(graph)
+        # Not the solve's program: the graph has been edited since it was built.
+        # Built on the first candidate that reaches the loop check.
+        program: LoopProgram | None = None
         by_name = {b.name: b for b in allocation}
         gaps = FirstFitLayoutSolver([], self.size)
         placed: list[LifetimeBoundBuffer] = []
@@ -3957,8 +4026,13 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 or op.get_name() != b.name
                 or not _is_matmul_op(op)
                 or not isinstance(op.layout, FixedTiledLayout)
-                or _access_group_path(op)
-                or _access_group_path(consumer)
+            ):
+                continue
+            if program is None:
+                program = LoopProgram(graph)
+            if (
+                program.loops_of(op)
+                or program.loops_of(consumer)
                 or _is_tiled_advancing(op)
                 or GraphEditor.collective_operand_name(consumer) != b.name
                 or origin_in_graph(op.origins, graph.graph) is None
@@ -4526,6 +4600,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         graph: GraphLowering,
         in_place: Optional[dict[str, list[str]]],
         division_map: "_DivisionMap",
+        *,
+        program: LoopProgram,
     ) -> list[CoreDivisionBuffer]:
         """Build the ``CoreDivisionBuffer``s handed to the solver.
 
@@ -4808,6 +4884,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 carry_writers=carry_writers,
                 pair_costs=relayout_pair_costs,
                 view_groups=relayout_view_groups,
+                program=program,
             )
             for storage_name in carry_storage_names:
                 if storage_name not in parent_proj:
@@ -5461,7 +5538,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         return [c for c in candidates if c.group in kept]
 
     @staticmethod
-    def _relayout_consumer_costs(consumer_op, consumer_divs, parent, candidates):
+    def _relayout_consumer_costs(
+        consumer_op, consumer_divs, parent, candidates, *, program: LoopProgram
+    ):
         """Reuse the execution model to shortlist copies feeding this consumer.
 
         Price this input in LX and the remaining arguments in HBM. The solver
@@ -5491,6 +5570,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                             extract_op_features(
                                 consumer_op,
                                 _work_slices(consumer_op, consumer_divs[j]),
+                                program=program,
                                 is_lx=is_lx,
                                 candidate_work_slices=candidate_work_slices,
                             )
@@ -5516,6 +5596,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         carry_writers: Mapping[str, Sequence[str]],
         pair_costs: dict[tuple, Optional[float]],
         view_groups: dict[str, dict[object, int]],
+        program: LoopProgram,
     ) -> dict[str, list[RelayoutCandidate]]:
         """Priced relayout candidates for each divided producer this op reads.
 
@@ -5549,6 +5630,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         consumers reading the same view of a parent share one group. The caller
         owns it; it is a required argument so a call cannot silently start a
         fresh table and split a group.
+
+        ``program`` is the graph's; it scales a candidate's copy cost by how
+        often the parent runs.
         """
         if (
             not self._decides_lx_relayouts
@@ -5581,7 +5665,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             parent_op = op_by_name[parent]
             padded_axis = prefix_lx_contraction_axis(parent_op, consumer_op)
             context = solver_relayout_edge_context(
-                graph, parent_op, consumer_op, parent, op_by_name
+                graph, parent_op, consumer_op, parent, op_by_name, program=program
             )
             if context is None:
                 continue
@@ -5644,10 +5728,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             # solver_relayout_edge_context's same-tile-group exception admits a
             # coarse-tiled parent/consumer pair: that candidate's copy runs
             # once per loop trip, not once total, so its price must scale by
-            # the loop's own trip count or the solver sees an under-priced
+            # how often the parent runs or the solver sees an under-priced
             # option that could out-rank a correctly-priced alternative whose
             # real total cost is actually lower (cyang49's PR #5057 review).
-            loop_trip_count = _coarse_tile_loop_trip_count(parent_op)
+            # The program answers for a parent placed in a body, member or not.
+            loop_trip_count = program.executions_estimate(parent_op)
 
             # The per-core LX span of a view (#3440's reservation for a relayout
             # member). Unavailable (non-standard arrangement, an unsplittable
@@ -5797,7 +5882,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             if cap > 0 and len({c.group for c in candidates}) > cap:
                 try:
                     consumer_costs = self._relayout_consumer_costs(
-                        consumer_op, consumer_divs, parent, candidates
+                        consumer_op,
+                        consumer_divs,
+                        parent,
+                        candidates,
+                        program=program,
                     )
                 except (ValueError, RuntimeError, TypeError) as exc:
                     logger.warning(
