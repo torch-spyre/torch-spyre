@@ -1054,7 +1054,7 @@ def execute(a, st=None, popen=subprocess.Popen):
         "ingest_timeout": ingest_timeout,
     }
     # A catalog is used only when one is named: ./benchmarks of whatever directory we happen to be in is not.
-    cat = cliutil.open_catalog(a.catalog, a.central, a.pack, required=False, implicit=False)
+    cat = cliutil.open_catalog(a.catalog, a.central, a.pack, required=False, implicit=False, suites=a.suite_dir)
     ctx["catalog"] = cat  # bandwidth_notes holds the observed quota against host.resources.cpu
     if cat is not None:
         check_catalog(cat, selected)
