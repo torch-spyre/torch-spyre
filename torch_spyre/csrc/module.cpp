@@ -642,6 +642,7 @@ PYBIND11_MODULE(_C, m) {
           py::arg("slot_id"))
       .def("release_slot", &flex::SharedMetadata::releaseSlot,
            py::arg("slot_id"))
+      .def("evict", &flex::SharedMetadata::evict, py::arg("hash"))
 
       // End of Shared Metadata bindings
 
