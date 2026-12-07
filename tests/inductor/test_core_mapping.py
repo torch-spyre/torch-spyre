@@ -163,6 +163,9 @@ def test_owner_evaluation_reuse_keeps_domain_and_range_checks():
     wrapped = {dim: sympy.Mod(_CORE_ID, 4)}
     evaluate = core_mapping_module._owner_at_core
     evaluate.cache_clear()
+    # core_mappings_equal answers from _owner_values when an earlier test has
+    # already compared these formulas, and then evaluates nothing to reuse.
+    core_mapping_module._owner_values.cache_clear()
     assert core_mappings_equal(direct, wrapped, 4)
     misses = evaluate.cache_info().misses
     assert core_mapping_module.owner_slots(direct, {dim: 4}, 4) == tuple(

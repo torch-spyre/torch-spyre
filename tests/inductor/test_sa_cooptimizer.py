@@ -28,6 +28,7 @@ misses. Runs over the real-shaped captured graphs at several capacities, so
 residency pressure (spills / eligibility toggles) is actually exercised.
 """
 
+import contextlib
 import copy
 import json
 import math
@@ -2658,3 +2659,70 @@ class CostDumpScoreTest(TestCase):
             record["objective_ns"], solver.best_score / 1000, places=2
         )
         self._assert_score(record, solver)
+
+
+class TestQuench(TestCase):
+    """The greedy descent after the cool: it settles differences far below the
+    cool's final temperature, which the cool accepts in either direction."""
+
+    @staticmethod
+    def _graph():
+        """Five ops offered 1 to 32 cores, priced only by the allocator's
+        idle-core tie-break: under a nanosecond per op."""
+        buffers = [
+            CoreDivisionBuffer(
+                f"tied{i}",
+                64,
+                [i, i + 1],
+                core_divisions=[CoreDivision()]
+                + [CoreDivision(splits={1: cores}) for cores in (2, 4, 8, 16, 32)],
+                residency_reason="no consumer reads it from LX",
+            )
+            for i in range(5)
+        ]
+        tiebreak = allocator_module.CoOptimizingAllocator._idle_core_tiebreak
+        return buffers, tiebreak(buffers)
+
+    def _plan_without_the_cool(self, *, quench):
+        """The plan with every cooling step refused, so the search state is
+        still the seed when the cool ends."""
+        buffers, cost_expr = self._graph()
+        patches = [
+            mock.patch.object(ts_config, "sencores", 32),
+            mock.patch.object(
+                SaCoOptimizingSolver, "_step", lambda self, *_: self._score()
+            ),
+        ]
+        if not quench:
+            patches.append(
+                mock.patch.object(
+                    SaCoOptimizingSolver, "_quench", lambda self, _: self._score()
+                )
+            )
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            planned = SaCoOptimizingSolver(
+                buffers, size=512, alignment=1
+            ).plan_layout_and_core_divisions(cost_expr)
+        return [b.core_divisions[b.chosen_division].cores_used for b in planned]
+
+    def test_it_climbs_to_the_most_cores_one_flip_at_a_time(self):
+        """From a seed of one core everywhere, 32 cores is five flips away for
+        each op, each lowering the score by less than a nanosecond."""
+        self.assertEqual(self._plan_without_the_cool(quench=False), [1] * 5)
+        self.assertEqual(self._plan_without_the_cool(quench=True), [32] * 5)
+
+    def test_it_stops_at_its_budget(self):
+        buffers, cost_expr = self._graph()
+        with mock.patch.object(ts_config, "sencores", 32):
+            solver = SaCoOptimizingSolver(buffers, size=512, alignment=1)
+            solver.plan_layout_and_core_divisions(cost_expr)
+            flips = []
+            with mock.patch.object(
+                SaCoOptimizingSolver,
+                "_flip_to",
+                lambda self, idx, config: flips.append(idx),
+            ):
+                solver._quench(7)
+        self.assertEqual(len(flips), 7)
