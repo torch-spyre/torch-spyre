@@ -50,7 +50,9 @@ allocation. Sharded tensors are the smallest faithful implementation of that mod
   gate admits the output's last dim for 2-D, 3-D batched, and 4-D
   operands (measured: plain `x` `[B, T, d]` with `W` `[B, d, out]`
   `Shard(2)`, and the 4-D equivalent, both bit-exact); higher ranks
-  fail closed at a later gate with a less specific message.
+  fail closed at a different, earlier check (`_reduced_input_dims`,
+  which runs on each read before the output-dim gate) with a less
+  specific message.
   A 3-D `x` against a 2-D sharded `W` (an activation read through a
   leading batch dim) or a transposed weight (`F.linear`'s `[out, in]`
   `Shard(0)` read through `.t()`) is rejected at the shard-dim remap

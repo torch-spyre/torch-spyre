@@ -28,7 +28,8 @@ Two shapes, one kernel class:
   (the first-MLP-layer / QKV-projection pattern). The batched 3-D form
   (plain x [B, T, d], w [B, d, out] Shard(2)) is the same admission: the
   gate takes the output's last dim for 2-D through 4-D operands (higher
-  ranks fail closed at a later gate). A 3-D x against a 2-D sharded w is
+  ranks fail closed at a different, earlier check). A 3-D x against a 2-D
+  sharded w is
   a different, still-rejected shape (#6998).
 
 torch-spyre lowers bmm and mm to one Reduction node with two loaders (a
