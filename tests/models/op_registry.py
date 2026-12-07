@@ -264,10 +264,14 @@ def _torch_ge(a, b):
 
 
 def _torch_histc(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
-    if x.device == torch.device("cpu"):
+    # CPU histc accepts floating-point input only, so the CPU reference bins an
+    # integer input (the model's int32 expert ids) on an fp32 copy, as
+    # transformers does on CPU. fp32 holds these ids and counts exactly (below
+    # 2**24); the counts are cast back to the input dtype, which is what the
+    # device returns. The device, and any floating input, run histc unchanged.
+    if x.device.type == "cpu" and not x.is_floating_point():
         return torch.histc(x.float(), *args, **kwargs).to(x.dtype)
-    histc_input = x.int()
-    return torch.histc(histc_input, *args, **kwargs)
+    return torch.histc(x, *args, **kwargs)
 
 
 def _tensor_truediv(x: torch.Tensor, other) -> torch.Tensor:

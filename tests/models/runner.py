@@ -128,9 +128,13 @@ def make_tensor_from_conf(
             #          shape[dim] values (scatter's index has the input's rank
             #          and only needs distinct values within each such slice).
             high = int(init_args.get("high", -1))
-            if high < 0:
+            if high <= 0:
                 raise ValueError(
                     "Invalid value (high for randperm): must be provided (via init_args) and must be positive"
+                )
+            if dtype.is_floating_point or dtype.is_complex or dtype == torch.bool:
+                raise ValueError(
+                    f"Invalid dtype for randperm: {dtype}; indices need an integer dtype"
                 )
             numel = math.prod(shape)
             if "numel" in init_args and int(init_args["numel"]) != numel:
