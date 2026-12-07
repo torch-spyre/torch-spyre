@@ -1123,7 +1123,7 @@ def test_sa_cooptimizer_binds_the_relayout_terms_it_is_handed(monkeypatch):
     observed.assert_emitted_in_lx(expected_plans=1)
     assert score_fns, "the annealer never built a score function"
     assert any(
-        str(sym).startswith("is_lx___spyre_lx_relayout__")
+        str(sym).startswith("is_relayout_")
         for cost_expr, _score_fn in score_fns
         if cost_expr is not None
         for sym in cost_expr.free_symbols
@@ -1312,36 +1312,40 @@ def _check_projection_rope_handoff(
         )
 
     # The test is a capability/correctness gate, not a performance result.
-    # Both consumers use one destination view and hence one allocated copy.
-    observed.assert_emitted_in_lx(expected_plans=1)
-    (plan,) = observed.plans
-    assert len(plan.consumer_names) == 2
-    dims, strides, logical_strides = observed.source_layouts[plan.edge]
-    row_axes = [
-        i
-        for i, (size, stride) in enumerate(zip(dims, strides))
-        if size == rows and stride == logical_strides[-2]
-    ]
-    column_axes = [
-        i
-        for i, (size, stride) in enumerate(zip(dims[:-1], strides[:-1]))
-        if size == features // 64 and stride == logical_strides[-1] * dims[-1]
-    ]
-    assert len(row_axes) == len(column_axes) == 1
-    row_axis, column_axis = row_axes[0], column_axes[0]
-    assert _core_slices(plan.source_view, cores) == {
-        c: {row_axis: c % 8, column_axis: c // 8} for c in range(cores)
-    }
-    assert _core_slices(plan.destination_view, destination_cores) == {
-        c: {row_axis: c} for c in range(destination_cores)
-    }
-    assert plan.source_footprint_bytes == rows * features * 2 // cores
-    assert plan.destination_footprint_bytes == rows * features * 2 // destination_cores
-    assert (
-        plan.source_address + plan.source_footprint_bytes <= plan.destination_address
-        or plan.destination_address + plan.destination_footprint_bytes
-        <= plan.source_address
-    ), "simultaneously live projection and its relayout copy overlap"
+    # Both consumers use one destination view, but a relayout belongs to its
+    # read edge: each consumer has its own copy and plan.
+    observed.assert_emitted_in_lx(expected_plans=2)
+    assert sorted(len(plan.consumer_names) for plan in observed.plans) == [1, 1]
+    for plan in observed.plans:
+        dims, strides, logical_strides = observed.source_layouts[plan.edge]
+        row_axes = [
+            i
+            for i, (size, stride) in enumerate(zip(dims, strides))
+            if size == rows and stride == logical_strides[-2]
+        ]
+        column_axes = [
+            i
+            for i, (size, stride) in enumerate(zip(dims[:-1], strides[:-1]))
+            if size == features // 64 and stride == logical_strides[-1] * dims[-1]
+        ]
+        assert len(row_axes) == len(column_axes) == 1
+        row_axis, column_axis = row_axes[0], column_axes[0]
+        assert _core_slices(plan.source_view, cores) == {
+            c: {row_axis: c % 8, column_axis: c // 8} for c in range(cores)
+        }
+        assert _core_slices(plan.destination_view, destination_cores) == {
+            c: {row_axis: c} for c in range(destination_cores)
+        }
+        assert plan.source_footprint_bytes == rows * features * 2 // cores
+        assert (
+            plan.destination_footprint_bytes == rows * features * 2 // destination_cores
+        )
+        assert (
+            plan.source_address + plan.source_footprint_bytes
+            <= plan.destination_address
+            or plan.destination_address + plan.destination_footprint_bytes
+            <= plan.source_address
+        ), "simultaneously live projection and its relayout copy overlap"
     assert torch.equal(out.cpu(), expected)
     assert torch.equal(side.cpu(), q_ref + 1)
 
@@ -1679,32 +1683,33 @@ def test_attention_cache_transpose_handoff(monkeypatch, rows, later_write):
             other_arg,
             mask.to("spyre"),
         )
-    observed.assert_emitted_in_lx(expected_plans=1)
-    (plan,) = observed.plans
-    assert plan.source_view.num_cores == plan.source_view.split_product == 2
-    assert plan.destination_view.num_cores == 32
-    assert plan.destination_view.split_product == 1
-    assert len(plan.consumer_names) == 2
-    assert plan.source_footprint_bytes == 131072
-    assert plan.destination_footprint_bytes == 262144
+    # Each QK reads its own replica of the snapshot: one plan per read edge.
+    observed.assert_emitted_in_lx(expected_plans=2)
+    assert sorted(len(plan.consumer_names) for plan in observed.plans) == [1, 1]
+    for plan in observed.plans:
+        assert plan.source_view.num_cores == plan.source_view.split_product == 2
+        assert plan.destination_view.num_cores == 32
+        assert plan.destination_view.split_product == 1
+        assert plan.source_footprint_bytes == 131072
+        assert plan.destination_footprint_bytes == 262144
+        assert (
+            plan.source_address + plan.source_footprint_bytes
+            <= plan.destination_address
+            or plan.destination_address + plan.destination_footprint_bytes
+            <= plan.source_address
+        ), "live K snapshot and its gathered replica overlap"
+    (source_address,) = {plan.source_address for plan in observed.plans}
     assert any(
-        len(args) == 2
-        and "lx" not in args[0]
-        and args[1] == {"lx": plan.source_address}
+        len(args) == 2 and "lx" not in args[0] and args[1] == {"lx": source_address}
         for args in restick_allocations
     ), "the transpose must read HBM cache and write the planned LX source"
     _assert_cache_update_persistence(
         list(parsed_specs.values()),
         cache_writes,
-        plan.source_address,
+        source_address,
         cache.numel(),
         later_write=later_write,
     )
-    assert (
-        plan.source_address + plan.source_footprint_bytes <= plan.destination_address
-        or plan.destination_address + plan.destination_footprint_bytes
-        <= plan.source_address
-    ), "live K snapshot and its gathered replica overlap"
     assert torch.equal(result.cpu(), expected)
     assert torch.equal(other.cpu(), expected_other)
     assert torch.equal(cache_arg.cpu(), expected_cache)
@@ -1844,7 +1849,8 @@ def test_v_projection_cache_handoff_preserves_persistent_alias(
 
 
 def test_gate_up_full_parent_repartition(monkeypatch):
-    """Saved TP4 geometry: one whole-parent copy, then two local half reads."""
+    """Saved TP4 geometry: a whole-parent copy per half reader, each read
+    locally."""
     import torch_spyre._inductor.spyre_kernel as sk_mod
     import torch_spyre._inductor.wsr.propagate_named_dims as _pnd
     from torch_spyre._inductor import spyre_hint
@@ -1901,23 +1907,27 @@ def test_gate_up_full_parent_repartition(monkeypatch):
     # Sparse projection is exact; the tolerance covers the existing FP16 SiLU.
     torch.testing.assert_close(out.cpu().float(), expected, rtol=0.01, atol=0.01)
     assert torch.equal(x.cpu(), before)
-    observed.assert_emitted_in_lx(expected_plans=1)
-    (plan,) = observed.plans
-    assert len(plan.consumer_names) == 2
-    assert plan.source_footprint_bytes == plan.destination_footprint_bytes == 204800
+    observed.assert_emitted_in_lx(expected_plans=2)
+    by_consumer = {}
+    for plan in observed.plans:
+        (consumer,) = plan.consumer_names
+        by_consumer[consumer] = plan
+        assert plan.source_footprint_bytes == plan.destination_footprint_bytes == 204800
+        assert _core_slices(plan.source_view, 32) == {
+            c: {0: c // 8, 1: c % 8} for c in range(32)
+        }
+        assert _core_slices(plan.destination_view, 32) == {c: {1: c} for c in range(32)}
     assert len(local_reads) == 2, local_reads
     assert sorted(
         r["read_allocation"]["lx"] - r["parent_allocation"]["lx"] for r in local_reads
     ) == [0, 102400]
     for record in local_reads:
+        # Each half reads the copy made for its own edge.
+        plan = by_consumer[record["consumer"]]
         assert record["parent_allocation"] == {"lx": plan.destination_address}
         assert set(record["child_allocation"]) == {"lx"}
         assert record["parent_shape"] == [100, rows, 64]
         assert record["child_shape"] == [50, rows, 64]
-    assert _core_slices(plan.source_view, 32) == {
-        c: {0: c // 8, 1: c % 8} for c in range(32)
-    }
-    assert _core_slices(plan.destination_view, 32) == {c: {1: c} for c in range(32)}
 
 
 def test_gate_up_halves_read_the_matmul_output_in_place(monkeypatch):
@@ -1972,21 +1982,18 @@ def test_gate_up_halves_read_the_matmul_output_in_place(monkeypatch):
     assert sorted(offsets) == [0, (half // 64) * (rows // 32) * 64 * 2]
 
 
-def test_relayout_destination_restored_across_an_opaque_kernel(monkeypatch):
-    """TP gemma-4 decode: the residual's relayout copy is read before and after
-    the opaque moe_forward, so LX context switching restores it from an HBM
-    dump. That restore writes the destination but is not the certified copy."""
+def test_no_relayout_copy_lives_across_an_opaque_kernel(monkeypatch):
+    """TP gemma-4 decode: the residual is relayouted for a reader before and a
+    reader after the opaque moe_forward. Each read edge has its own copy, alive
+    only at its consumer's tick, so no copy spans the opaque kernel and LX
+    context switching restores none of them."""
     import torch_spyre._inductor.scratchpad.lx_context_switching as ctx_mod
-    import torch_spyre._inductor.spyre_kernel as sk_mod
     import torch_spyre._inductor.wsr.propagate_named_dims as _pnd
-    from torch._inductor.virtualized import V
     from torch_spyre._inductor import spyre_hint
 
     observed = _Observed(monkeypatch, force=False)
     restores = {}
-    certified = {}
     restore = ctx_mod._restore_buffers
-    certify = sk_mod.is_lx_relayout_identity
 
     def spy_restore(graph, editor, target_op, target_fx_node, at_risk_bufs, dumped):
         restored = restore(
@@ -1996,13 +2003,7 @@ def test_relayout_destination_restored_across_an_opaque_kernel(monkeypatch):
             restores[buf.get_name()] = restored_buf.get_name()
         return restored
 
-    def spy_certify(op, args, op_info=None):
-        result = certify(op, args, op_info)
-        certified[V.kernel.current_node.node.get_name()] = (op, result)
-        return result
-
     monkeypatch.setattr(ctx_mod, "_restore_buffers", spy_restore)
-    monkeypatch.setattr(sk_mod, "is_lx_relayout_identity", spy_certify)
     rows, inner, width = 512, 128, 6400
 
     def fn(x, weight, y):
@@ -2031,12 +2032,14 @@ def test_relayout_destination_restored_across_an_opaque_kernel(monkeypatch):
         )
     torch.testing.assert_close(out.cpu().float(), fused * 0.5 - fused)
     torch.testing.assert_close(opaque.cpu(), y)
-    observed.assert_emitted_in_lx(expected_plans=1)
-    (plan,) = observed.plans
-    copy_name = observed.copies[plan.edge]
-    # The restore is emitted, as a plain copy into the destination's LX.
-    assert copy_name in restores, restores
-    assert certified[restores[copy_name]] == ("identity", False), certified
+    observed.assert_emitted_in_lx(expected_plans=2)
+    for plan in observed.plans:
+        assert len(plan.consumer_names) == 1
+        copy_name = observed.copies[plan.edge]
+        assert copy_name not in restores, (
+            f"relayout copy {copy_name} was restored across the opaque kernel: "
+            f"{restores}"
+        )
 
 
 def test_prefix_linear_reads_a_separate_full_backing_lx_gather(monkeypatch):
