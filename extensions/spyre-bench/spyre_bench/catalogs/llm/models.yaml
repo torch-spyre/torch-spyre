@@ -153,3 +153,11 @@ metadata: {name: bge-reranker-large}
 spec:
   assets: [{role: weights, asset: bge-reranker-large-weights}]
   architecture: encoder-only
+---
+apiVersion: bench/v1alpha1
+kind: Model
+metadata: {name: qwen3-0.6b, description: the decoder the shared question sets are scored on}
+spec:
+  assets: [{role: weights, asset: qwen3-0.6b-weights}]
+  family: qwen
+  architecture: decoder-only

@@ -65,7 +65,13 @@ from .dtype_ops import (
     DtypeOpTable,
 )
 from .errors import Unsupported
-from .sharded_hbm import check_sharded_input, graph_placements, placement_from_tensor
+from .sharded_hbm import (
+    check_sharded_input,
+    graph_placements,
+    graph_replicas,
+    placement_from_tensor,
+    replica_from_tensor,
+)
 from .constants import (
     BATCH_MATMUL_OP,
     BATCH_MATMUL_FP8_OP,
@@ -1265,14 +1271,13 @@ def _single_arg_op_layout(
     )
 
 
-def _clone_absent_stick_input_target(
+def _broadcast_new_stick_input_target(
     arg: PropArg,
-    stick_expr: sympy.Expr,
     out_stl: SpyreTensorLayout,
     output_dep: MemoryDep,
 ) -> SpyreTensorLayout | None:
-    """Return the size-1-stick input STL for a clone that broadcasts into a new
-    stick, or None when the clone does not need split.
+    """Return the size-1-stick input STL for a clone or copy that broadcasts into
+    a new stick, or None when it does not need the split.
 
     The split is required when the output stick symbol is absent from every
     device coordinate of the input and the input stick is symbolic: RESTICKIFY_OP
@@ -1281,12 +1286,9 @@ def _clone_absent_stick_input_target(
     mirrors ``is_restickify_coords``: both sides are device coordinates, which
     ``device_coordinates`` sets over the op's iteration.
 
-    Returns None, keeping ``AnyInNode``, when any candidate input
-    layout already has a constant stick (the clone is an identity broadcast
-    fill from it) or no candidate has a size-1 restickify target.
+    Returns None when a candidate already has a constant stick, or none has a
+    size-1 restickify target.
     """
-    if not stick_expr.free_symbols:
-        return None
     out_coords = try_device_coordinates(out_stl, output_dep, None)
     if out_coords is None:
         return None
@@ -1367,8 +1369,8 @@ def _clone_layout(
     )
 
     if is_stick_expr_offset_free(stick_expr, stick_size):
-        required_in_stl = _clone_absent_stick_input_target(
-            args[0], stick_expr, out_stl, output_dep
+        required_in_stl = _broadcast_new_stick_input_target(
+            args[0], out_stl, output_dep
         )
         if required_in_stl is not None:
             # Case 1b: move the input stick onto a size-1 dim (target stick 0).
@@ -3951,6 +3953,12 @@ def propagate_spyre_tensor_layouts(
                             list(real_input.shape), real_input.dtype
                         )
                         graph_placements(graph)[name] = placement
+                    elif stl is not None:
+                        # A Replicate()-tagged input keeps its unified layout;
+                        # only its tag is recorded, for the placement algebra.
+                        replica = replica_from_tensor(real_input)
+                        if replica is not None:
+                            graph_replicas(graph)[name] = replica
                     if stl is None:
                         # A CPU tensor lifted as a graph input, or a host tensor
                         # feeding a FallbackKernel has no Spyre layout;
@@ -4143,9 +4151,20 @@ def propagate_spyre_tensor_layouts(
                     target_stl = qfp8wt_stl
 
                 op.layouts = [target_stl]
-                op.restick_cost_fn = AllSameNode.from_args(
-                    args, [target_stl], output_dep, op
-                )
+                split_stl = None
+                if alt_stl is None and len(args) == 1:
+                    split_stl = _broadcast_new_stick_input_target(
+                        args[0], target_stl, output_dep
+                    )
+                if split_stl is not None:
+                    # Broadcast into the target's stick: same split as a clone.
+                    op.restick_cost_fn = FixedInOutNode.from_args(
+                        args, target_stl, [split_stl], op, output_dep
+                    )
+                else:
+                    op.restick_cost_fn = AllSameNode.from_args(
+                        args, [target_stl], output_dep, op
+                    )
                 continue
             op.decide_layout()
             rw = op_read_writes(op)

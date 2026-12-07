@@ -342,6 +342,22 @@ def _select_entry_by_op_index(method_name: str) -> Optional[Any]:
     return model_ops_entry_by_unique_name.get(m.group("unique"))
 
 
+def _select_case_by_op_index(method_name: str) -> Optional[Any]:
+    """Resolve the ops.include item behind a test_model_ops_db variant, whose
+    mode/reason/raises declare the expectation for this one case; None when the
+    name is not a model-ops variant or the suite is not loaded."""
+    m = _MODEL_OPS_VARIANT_RE.match(method_name)
+    if not m:
+        return None
+    try:
+        from models.test_model_ops_v2 import (  # type: ignore
+            model_ops_case_by_unique_name,
+        )
+    except ImportError:
+        return None
+    return model_ops_case_by_unique_name.get(m.group("unique"))
+
+
 def _platform_tags(entry: Any) -> List[str]:
     """Return YAML tags on *entry* that gate the entry to a host architecture."""
     return [
