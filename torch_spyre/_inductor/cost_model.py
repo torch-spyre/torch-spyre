@@ -1816,45 +1816,82 @@ def _loop_reread_bytes(ops: list) -> float:
     this excess back out of ``R`` (``_loop_reread_base_bytes``) whenever it prices it
     with the fitted term, so the repeats are charged once.
 
-    A GRAPH INPUT read by several ops of one fused bundle is one load:
-    ``_fused_hbm_bytes`` keeps only its largest use. Its repeats are counted the same
-    way -- the largest use's, never summed across readers -- so the excess never
-    exceeds what that input contributes to ``R``. Summing them removed the shared
-    weight's repeats once per reader, eating into the other operands' bytes (and could
-    drive ``R`` negative), while the fitted term charged them once per reader.
-    Internal buffers stay summed per read, as in ``_fused_hbm_bytes``.
+    The excess never exceeds what the arg contributes to ``R``:
+
+    * A PER-CORE REPLICA operand (``replicated_hbm_elems`` non-zero) has all of its
+      loads, repeats included, taken out of ``R`` and priced by
+      ``_replicated_operand_reads``, so it has no repeats left here.
+    * A GRAPH INPUT read by several ops of one fused bundle is one load:
+      ``_fused_hbm_bytes`` keeps only the use with the most HBM bytes. Its repeats are
+      that same use's -- not summed across readers, and not taken from a different
+      reader -- so they are part of what ``R`` holds for the input. Internal buffers
+      stay summed per read, as in ``_fused_hbm_bytes``.
     """
-    extra = 0.0
-    ext_in: dict = {}  # graph input name -> its largest use's repeats (one load)
+    extra = 0  # int, so sympy Integer sizes stay Integer (``R=75497472B``)
+    kept: dict = {}  # graph input name -> (bytes _fused_hbm_bytes keeps, its repeats)
     for o in ops:
-        if not getattr(o, "is_matmul", False):
-            continue
         for a in o.args:
             if a.role != "input":
                 continue
-            lf = getattr(a, "loop_factor", 1) or 1
-            # `!= 1`, not `> 1`: under a candidate tiling `lf` may be a tile-count
-            # symbol, whose comparison cannot be decided.
-            if lf != 1:
-                # `(1 - is_lx)` rather than `a.mem != "hbm"`: same value for a
-                # concrete bool, but `mem` REJECTS a symbolic `is_lx` and this term
-                # is reached unconditionally, so the co-optimizing path lost its
-                # whole cost objective on any output-tiled matmul bundle (flash
-                # attention). Same idiom as `OpFeatures.read_bytes`, and linear in
-                # the symbol.
-                repeats = _select(
-                    o.tiles_output_dim,
-                    a.elems * (lf - 1) * o.dtype_bytes * (1 - a.is_lx),
-                    0,
+            repeats = _arg_loop_repeat_bytes(o, a)
+            if not a.is_graph_boundary:
+                extra += repeats
+            elif a.name not in kept:
+                kept[a.name] = (a.hbm_elems() * o.dtype_bytes, repeats)
+            else:
+                kept[a.name] = _larger_use(
+                    kept[a.name], (a.hbm_elems() * o.dtype_bytes, repeats)
                 )
-                if a.is_graph_boundary:
-                    prev = ext_in.get(a.name)
-                    ext_in[a.name] = (
-                        repeats if prev is None else _lazy_max(prev, repeats)
-                    )
-                else:
-                    extra += repeats
-    return extra + sum(ext_in.values())
+    return extra + sum(repeats for _, repeats in kept.values())
+
+
+def _larger_use(kept, new):
+    """``(bytes, repeats)`` of the use ``_fused_hbm_bytes`` keeps for a graph input:
+    its ``max`` keeps the first of equal uses and a later one only when strictly
+    larger. Under solver symbols that ``max`` is a ``sympy.Max``, so the repeats
+    follow it as a ``Piecewise`` on the same comparison."""
+    (b_kept, r_kept), (b_new, r_new) = kept, new
+    if isinstance(b_kept, sympy.Basic) or isinstance(b_new, sympy.Basic):
+        if sympy.expand(b_new - b_kept) == 0:
+            return kept
+        larger = sympy.StrictGreaterThan(b_new, b_kept)
+        if larger not in (sympy.true, sympy.false):
+            return max(b_kept, b_new), sympy.Piecewise((r_new, larger), (r_kept, True))
+        return new if larger == sympy.true else kept
+    return new if b_new > b_kept else kept
+
+
+def _arg_loop_repeat_bytes(o, a):
+    """One read's loop-invariant repeats (see :func:`_loop_reread_bytes`): an input
+    of a matmul whose loop tiles an output dim, not LX-resident, not a per-core
+    replica load."""
+    if not getattr(o, "is_matmul", False):
+        return 0
+    lf = getattr(a, "loop_factor", 1) or 1
+    # `!= 1`, not `> 1`: under a candidate tiling `lf` may be a tile-count symbol,
+    # whose comparison cannot be decided.
+    if lf == 1:
+        return 0
+    # `(1 - is_lx)` rather than `a.mem != "hbm"`: same value for a concrete bool, but
+    # `mem` REJECTS a symbolic `is_lx` and this term is reached unconditionally, so the
+    # co-optimizing path lost its whole cost objective on any output-tiled matmul
+    # bundle (flash attention). Same idiom as `OpFeatures.read_bytes`, and linear in
+    # the symbol.
+    return _select(
+        o.tiles_output_dim,
+        a.elems * (lf - 1) * o.dtype_bytes * (1 - a.is_lx) * _shared_load_flag(a),
+        0,
+    )
+
+
+def _shared_load_flag(a):
+    """1 when none of the arg's loads are per-core replicas, else 0 -- the complement
+    of :meth:`ArgTraffic.replicated_hbm_elems`, with the same symbolic case."""
+    if a.broadcast or a.replication == 1:
+        return 1
+    if isinstance(a.replication, sympy.Basic):
+        return sympy.Piecewise((1, sympy.Eq(a.replication, 1)), (0, True))
+    return 0
 
 
 def _loop_reread_base_bytes(ops: list, p: "CostParams"):
@@ -1872,6 +1909,9 @@ def _loop_reread_base_bytes(ops: list, p: "CostParams"):
         return 0
     extra = _loop_reread_bytes(ops)
     # Whole bytes as an int, so the report prints ``R=75497472B``, not ``...0B``.
+    # Extracted sizes are sympy Integers.
+    if isinstance(extra, sympy.Integer):
+        return int(extra)
     if isinstance(extra, float) and extra.is_integer():
         return int(extra)
     return extra
@@ -2408,16 +2448,6 @@ def _lazy_min(r, w):
             return sympy.Min(r, w, evaluate=False)
         return sympy.Min(r, w)
     return min(r, w)
-
-
-def _lazy_max(a, b):
-    """``max`` counterpart of :func:`_lazy_min`: plain ``max`` for numbers, an
-    unevaluated ``sympy.Max`` when either side carries solver symbols."""
-    if isinstance(a, sympy.Basic) or isinstance(b, sympy.Basic):
-        if getattr(a, "free_symbols", None) or getattr(b, "free_symbols", None):
-            return sympy.Max(a, b, evaluate=False)
-        return sympy.Max(a, b)
-    return max(a, b)
 
 
 def _peak_mem_ns(r, w, p: CostParams):
@@ -3121,7 +3151,8 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
     # inside `mem`). Measured: at cores=32 each extra iteration costs 0.90-1.24x a full
     # HBM pass over B at 150 GB/s (B = 2/4/8/16 MB -> 1.24/0.99/0.97/0.90), while the
     # marginal cost itself spans 5.8x -- so it scales with the operand, and is not a
-    # fixed per-iteration overhead. 0 until the extractor sets per-arg `loop_factor`.
+    # fixed per-iteration overhead. These are the bytes `_loop_reread_base_bytes` took
+    # out of R above, so the repeats are charged here once.
     mem_t += p.loop_reread_scale * _loop_reread_bytes(ops) / p.mm_bw_read_gbps
 
     if p.use_bundled_cost_model:

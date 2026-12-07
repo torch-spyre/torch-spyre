@@ -36,6 +36,7 @@ from torch_spyre._inductor.cost_model import (
     ArgTraffic,
     CostParams,
     OpFeatures,
+    _eff_bw_cases,
     _fused_hbm_bytes,
     _loop_repeated_read_excess_ns,
     _loop_reread_base_bytes,
@@ -664,3 +665,91 @@ def test_unbundled_explain_prints_the_r_predict_ops_prices():
     assert f"R={r_looped - rep_bytes - _repeat_bytes()}B (read)" in text
     assert "replicated operand reads = " in text
     assert "loop_reread = " in text
+
+
+def _bias_add():
+    """A pointwise add of a broadcast bias to the matmul's output: its broadcast
+    operand sends the bundle down the per-op effective-bandwidth path."""
+    rows, cols = _MM_M, _MM_N
+    return OpFeatures(
+        name="add",
+        is_reduction=False,
+        out_elems=rows * cols,
+        cores=_MM_CORES,
+        dtype_bytes=2,
+        args=[
+            ArgTraffic(name="buf5", role="output", is_lx=False, elems=rows * cols),
+            ArgTraffic(name="buf0", role="input", is_lx=False, elems=rows * cols),
+            ArgTraffic(
+                name="arg9_1", role="input", is_lx=False, elems=cols, broadcast=True
+            ),
+        ],
+    )
+
+
+def test_the_per_op_bandwidth_path_charges_the_repeats_once():
+    looped = [_row_tiled_matmul(TRIPS), _bias_add()]
+    single = [_row_tiled_matmul(1), _bias_add()]
+    p = CostParams(overlap_gamma=0.0)
+    assert any(bw for o in looped for bw, _ in _eff_bw_cases(o, p))
+    extra = predict_ops(looped, p) - predict_ops(single, p)
+    once = p.loop_reread_scale * _repeat_bytes() / p.mm_bw_read_gbps
+    assert extra == pytest.approx(once, rel=1e-6)
+
+
+def test_a_replica_weight_has_no_repeats_to_take_out_of_r():
+    """Every load of a per-core replica operand, repeats included, already leaves R
+    for ``_replicated_operand_reads``; subtracting its repeats again took the
+    activation's bytes out of R."""
+    p = CostParams(overlap_gamma=0.0)
+    op = _row_tiled_matmul(TRIPS)
+    op.args[2].replication = 4
+    assert _loop_reread_bytes([op]) == 0
+    r, _ = _fused_hbm_bytes([op])
+    rep_bytes, _ = _replicated_operand_reads([op], p)
+    activation = op.args[1].elems * op.dtype_bytes
+    assert r - rep_bytes - _loop_reread_base_bytes([op], p) == activation
+
+    split = sympy.Symbol("split", positive=True, integer=True)
+    op.args[2].replication = split
+    repeats = sympy.sympify(_loop_reread_bytes([op]))
+    assert repeats.subs(split, 1) == _repeat_bytes()
+    assert repeats.subs(split, 4) == 0
+
+
+def test_a_shared_weight_repeats_from_the_use_r_keeps():
+    """Two readers of one weight: R keeps the larger use (here the second reader's
+    16 replica loads), so the repeats come from that use -- none -- and not from the
+    first reader's loop."""
+    p = CostParams(overlap_gamma=0.0)
+    ops = _bundle_sharing_the_weight(TRIPS)
+    second = ops[1]
+    second.args[2] = dataclasses.replace(second.args[2], loop_factor=1, replication=16)
+    second.tiles_output_dim = False
+    r, _ = _fused_hbm_bytes(ops)
+    rep_bytes, _ = _replicated_operand_reads(ops, p)
+    activations = sum(o.args[1].elems * o.dtype_bytes for o in ops)
+    assert _loop_reread_bytes(ops) == 0
+    assert r - rep_bytes - _loop_reread_base_bytes(ops, p) == activations
+
+
+def test_a_shared_weight_follows_the_symbolic_max_r_keeps():
+    """When the solver decides which reader's use is larger, ``_fused_hbm_bytes``
+    keeps a ``sympy.Max``; the repeats follow the same choice."""
+    tiles = sympy.Symbol("tiles", positive=True, integer=True)
+    ops = _bundle_sharing_the_weight(TRIPS)
+    ops[1].args[2] = dataclasses.replace(ops[1].args[2], loop_factor=tiles)
+    ops[1].tiles_output_dim = False  # this reader re-reads nothing invariant
+    repeats = sympy.sympify(_loop_reread_bytes(ops))
+    assert repeats.subs(tiles, 2) == _repeat_bytes()  # the looped reader is larger
+    assert repeats.subs(tiles, 16) == 0  # the other reader's use is kept
+
+
+def test_explain_prints_whole_bytes_for_extracted_sizes():
+    """Extracted sizes are sympy Integers; R must still print as whole bytes."""
+    op = _row_tiled_matmul(TRIPS)
+    op.args = [dataclasses.replace(a, elems=sympy.Integer(a.elems)) for a in op.args]
+    r, _ = _fused_hbm_bytes([op])
+    base = _loop_reread_base_bytes([op], CostParams())
+    assert isinstance(base, int)
+    assert f"R={int(r) - _repeat_bytes()}B (read)" in explain([op], CostParams())
