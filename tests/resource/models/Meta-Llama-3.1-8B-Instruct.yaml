@@ -930,6 +930,7 @@ cases:
           init: randperm
           init_args:
             high: 2048
+            numel: 12
       - tensor:
           shape: [1, 8, 12, 128]
           stride: [12288, 128, 1024, 1]
@@ -1927,6 +1928,7 @@ cases:
           init: randperm
           init_args:
             high: 2048
+            numel: 1
       - tensor:
           shape: [1, 8, 1, 128]
           stride: [1024, 128, 128, 1]
@@ -1959,6 +1961,7 @@ cases:
           init: randperm
           init_args:
             high: 2048
+            numel: 1
       - tensor:
           shape: [1, 8, 1, 128]
           stride: [1024, 128, 1024, 1]
