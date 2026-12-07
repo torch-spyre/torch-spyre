@@ -96,12 +96,15 @@ class _NoLayout(torch.Tensor):
         raise NotImplementedError(func)
 
 
+_NO_LAYOUT = "Spyre tensor without a device layout is not supported"
+
+
 def test_a_spyre_tensor_without_a_layout_fails_loudly():
     """As the Python guard did: ``device_tensor_layout()`` raised while building it."""
     tensor = _NoLayout(SHAPE)
-    with pytest.raises(RuntimeError, match="does not have SpyreTensorLayout"):
+    with pytest.raises(RuntimeError, match=_NO_LAYOUT):
         tensor.device_tensor_layout()
-    with pytest.raises(RuntimeError, match="does not have SpyreTensorLayout"):
+    with pytest.raises(RuntimeError, match=_NO_LAYOUT):
         _spyre_layout_guard(tensor)
 
 
