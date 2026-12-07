@@ -23,19 +23,23 @@ works out which entry of a table applies: ``value == values[index]``. Three laye
   node's realization. It prints a node's operands first, reads their tables, and
   computes the node's list on a position it builds from the node's inputs;
 - the build: a realization's ``cp_expr`` rounds it onto ``COST_SCALE`` and adds it to
-  the model. Each position and realization keeps its expression in the model it was
-  last built in, so one held by several readers is built once. Only ``cp_expr``
-  methods touch the model.
+  the model. Each ``cp_expr`` but a leaf position's is a ``memoize_method``, so a
+  position or realization held by several readers is built once per model. Only
+  ``cp_expr`` methods touch the model.
 
-A sum stays linear, so no table crosses two of its terms. A product that divides is
-one table, divided once. Any other product of several operands is a switch on one of
-them where that has fewer entries than its one table, so no table crosses that factor
-and the rest. Any other node is one table over its inputs, refused when they do not
-fit the cap together. Its list is the node computed from its operands' tables as
-lambdify computes it (lambdify_value): a product and a power by their structure, any
-other class by the numpy core's function of it (``cost_expr_numpy.py``, which the
-CP-SAT printer evaluates its candidates with); a class the core has no function for
-is refused. Nothing imports the module yet.
+A sum stays linear, so no table crosses two of its terms. A product of several
+operands is gated by one that reads a boolean literal only and is 0 at one of its
+values: its rest is the product with the literal at the other, so no table reads the
+literal, and it is a switch on the literal whose values are 0 and 1. A relayout
+charge is gated by its literal too. Any other product that divides is one table,
+divided once. Any other product is a switch on one of its operands where that has
+fewer entries than its one table, so no table crosses that factor and the rest. Any
+other node is one table over its inputs, refused when they do not fit the cap
+together. Its list is the node computed from its operands' tables as lambdify
+computes it (lambdify_value): a product and a power by their structure, any other
+class by the numpy core's function of it (``cost_expr_numpy.py``, which the CP-SAT
+printer evaluates its candidates with); a class the core has no function for is
+refused. Nothing imports the module yet.
 """
 
 from __future__ import annotations
@@ -43,9 +47,9 @@ from __future__ import annotations
 import math
 import sys
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, TypeAlias
+from typing import Any, Self, TypeAlias, TypeGuard
 
 import numpy as np
 import sympy
@@ -54,6 +58,7 @@ from sympy.logic.boolalg import Boolean
 from sympy.printing.printer import Printer
 
 from torch_spyre._inductor.scratchpad.cost_expr_numpy import numpy_eval
+from torch_spyre._inductor.scratchpad.cpsat_expr_printer import memoize_method
 
 # One cost unit is COST_SCALE objective units: a table entry is
 # rint(COST_SCALE * value).
@@ -91,19 +96,12 @@ class Index(ABC):
     position."""
 
     size: int  # the number of positions
-    _built: tuple[cp_model.CpModel, CpExpr] | None = None  # not a dataclass field
-
-    def cp_expr(self, model: cp_model.CpModel) -> CpExpr:
-        """The position in model, built once per model."""
-        built = self._built
-        if built is None or built[0] is not model:
-            built = (model, self.build(model))
-            object.__setattr__(self, "_built", built)
-        return built[1]
 
     @abstractmethod
-    def build(self, model: cp_model.CpModel) -> CpExpr:
-        """The position in model, its parts read through their cp_expr."""
+    def cp_expr(self, model: cp_model.CpModel) -> CpExpr:
+        """The position in model, its parts read through their cp_expr. A step's is a
+        memoize_method, built once per model; a leaf's is not, as its memo would keep
+        every model UNIT is built in."""
 
     def entries(self) -> int:
         """The entries of its own lookup."""
@@ -124,7 +122,7 @@ class InputIndex(Index):
     size: int
     lo: int = 0
 
-    def build(self, model: cp_model.CpModel) -> CpExpr:
+    def cp_expr(self, model: cp_model.CpModel) -> CpExpr:
         return self.var - self.lo if self.lo else self.var
 
     def on_grid(self, grid: Mapping[Index, np.ndarray]) -> Any:
@@ -137,7 +135,7 @@ class UnitIndex(Index):
 
     size: int = field(default=1, init=False)
 
-    def build(self, model: cp_model.CpModel) -> CpExpr:
+    def cp_expr(self, model: cp_model.CpModel) -> CpExpr:
         return 0
 
     def on_grid(self, grid: Mapping[Index, np.ndarray]) -> Any:
@@ -155,7 +153,8 @@ class CombineIndex(Index):
     def __post_init__(self) -> None:
         object.__setattr__(self, "size", self.left.size * self.right.size)
 
-    def build(self, model: cp_model.CpModel) -> CpExpr:
+    @memoize_method
+    def cp_expr(self, model: cp_model.CpModel) -> CpExpr:
         left = self.left.cp_expr(model)
         return left * self.right.size + self.right.cp_expr(model)
 
@@ -177,7 +176,8 @@ class CompactIndex(Index):
     def entries(self) -> int:
         return len(self.remap)
 
-    def build(self, model: cp_model.CpModel) -> CpExpr:
+    @memoize_method
+    def cp_expr(self, model: cp_model.CpModel) -> CpExpr:
         rank = model.new_int_var(0, self.size - 1, "rank")
         model.add_element(self.parent.cp_expr(model), list(self.remap), rank)
         return rank
@@ -216,21 +216,11 @@ def _rounded(values: Any) -> list[int]:
 class AbstractRealization(ABC):
     """What the printer returns for a node. It holds only finite values."""
 
-    _built: tuple[cp_model.CpModel, CpExpr] | None = None  # not a dataclass field
-
-    def cp_expr(self, model: cp_model.CpModel) -> CpExpr:
-        """The realization in model, built once per model: a realization that several
-        readers hold is one expression."""
-        built = self._built
-        if built is None or built[0] is not model:
-            built = (model, self.build(model))
-            object.__setattr__(self, "_built", built)
-        return built[1]
-
     @abstractmethod
-    def build(self, model: cp_model.CpModel) -> CpExpr:
+    def cp_expr(self, model: cp_model.CpModel) -> CpExpr:
         """The realization in model, in COST_SCALE units, its operands read through
-        their cp_expr."""
+        their cp_expr. Each kind's is a memoize_method: a realization that several
+        readers hold is one expression per model."""
 
     @abstractmethod
     def table(self, cap: int) -> TableRealization:
@@ -249,6 +239,16 @@ class AbstractRealization(ABC):
     def entries(self) -> int:
         """The table entries it adds to a model, which a node's choice weighs."""
 
+    def sum_key(self) -> Hashable:
+        """In a sum, terms with one key are one term (joined). By default the
+        realization itself: a term of its own."""
+        return self
+
+    def joined(self, others: Sequence[Self]) -> AbstractRealization:
+        """It and others, which have its sum_key, as one term. By default others are
+        itself again, so the term is it times their count."""
+        return self.scaled(1 + len(others))
+
 
 @dataclass(frozen=True, eq=False, kw_only=True)
 class TableRealization(AbstractRealization):
@@ -264,7 +264,8 @@ class TableRealization(AbstractRealization):
             raise TableLoweringError(None, "a value that is not finite")
         object.__setattr__(self, "values", values)
 
-    def build(self, model: cp_model.CpModel) -> CpExpr:
+    @memoize_method
+    def cp_expr(self, model: cp_model.CpModel) -> CpExpr:
         """A constant or affine list adds no table; any other is one add_element."""
         entries = _rounded(self.values)
         step = entries[1] - entries[0] if len(entries) > 1 else 0
@@ -293,6 +294,16 @@ class TableRealization(AbstractRealization):
     def entries(self) -> int:
         """Its list, counted before the rounding: none when it is one value."""
         return 0 if np.all(self.values == self.values[0]) else len(self.values)
+
+    def sum_key(self) -> Index:
+        """Its position: lists on one position are added in float, one lookup and one
+        rounding."""
+        return self.index
+
+    def joined(self, others: Sequence[Self]) -> TableRealization:
+        with np.errstate(over="ignore"):  # inf is refused by TableRealization
+            values = sum((other.values for other in others), self.values)
+        return TableRealization(values=values, index=self.index)
 
 
 class SymbolicRealization(AbstractRealization):
@@ -330,7 +341,8 @@ class SumRealization(SymbolicRealization):
     terms: tuple[AbstractRealization, ...]
     positions: tuple[Index, ...]
 
-    def build(self, model: cp_model.CpModel) -> CpExpr:
+    @memoize_method
+    def cp_expr(self, model: cp_model.CpModel) -> CpExpr:
         total = 0
         exprs = []
         for term in self.terms:
@@ -363,24 +375,32 @@ class SumRealization(SymbolicRealization):
 
 @dataclass(frozen=True, eq=False)
 class SwitchRealization(SymbolicRealization):
-    """A product as factor * rest, the factor's value values[index] (rule 4). The rest
-    is collapsed once into w, and one true/false per value, on where the factor takes
-    it, sets g to the value times w. No table crosses factor and rest."""
+    """values[index] * rest: a product on one of its factors (rule 4), or a gate on
+    its 0/1 literal, values 0 and 1 (rule 5). The rest is collapsed once into w, and
+    one true/false per value, on where index takes it, sets g to the value times w. No
+    table crosses index and rest."""
 
     values: tuple[float, ...]
     index: Index
     rest: AbstractRealization
     positions: tuple[Index, ...]
 
-    def build(self, model: cp_model.CpModel) -> CpExpr:
+    @memoize_method
+    def cp_expr(self, model: cp_model.CpModel) -> CpExpr:
         """A whole value is g == v * w; a fraction, p / q with q = denominator(), is
-        the floor: q * g <= p * w <= q * g + q - 1."""
+        the floor: q * g <= p * w <= q * g + q - 1. A rest of several terms that a
+        value other than 0 or 1 multiplies is one variable w, so p multiplies one
+        coefficient, not each term's: CP-SAT 9.15's presolve calls a model with p
+        times a list's step past 2^31 infeasible."""
         w = self.rest.cp_expr(model)
+        scales = any(value not in (0.0, 1.0) for value in self.values)
+        if scales and not isinstance(w, (int, cp_model.IntVar)):
+            rest = model.new_int_var(*self.rest.bounds(), "rest")
+            model.add(rest == w)
+            w = rest
         q = self.denominator()
-        cases = [model.new_bool_var("case") for _ in self.values]
-        model.add_map_domain(self.index.cp_expr(model), cases)
         g = model.new_int_var(*self.bounds(), "switch")
-        for value, case in zip(self.values, cases):
+        for value, case in zip(self.values, self._cases(model)):
             if value.is_integer():
                 model.add(g == int(value) * w).only_enforce_if(case)
             else:
@@ -388,6 +408,15 @@ class SwitchRealization(SymbolicRealization):
                 model.add(q * g <= p * w).only_enforce_if(case)
                 model.add(p * w <= q * g + q - 1).only_enforce_if(case)
         return g
+
+    def _cases(self, model: cp_model.CpModel) -> list[cp_model.IntVar]:
+        """One true/false per value, true where index takes it: a 0/1 literal's own
+        variable and its negation, or new ones mapped onto index."""
+        if _is_literal(self.index):
+            return [self.index.var.negated(), self.index.var]
+        cases = [model.new_bool_var("case") for _ in self.values]
+        model.add_map_domain(self.index.cp_expr(model), cases)
+        return cases
 
     def _list(
         self, index: Index, grid: Mapping[Index, np.ndarray], cap: int
@@ -409,7 +438,18 @@ class SwitchRealization(SymbolicRealization):
         return min(ends), max(ends)
 
     def entries(self) -> int:
-        return self.rest.entries() + len(self.values) + self.index.entries()
+        """Its rest's, its index's lookups, and one per case a literal does not
+        give."""
+        cases = 0 if _is_literal(self.index) else len(self.values)
+        return self.rest.entries() + cases + self.index.entries()
+
+    def sum_key(self) -> tuple[Index, tuple[float, ...]]:
+        """Its factor: switches on one factor are one switch over their rests' sum."""
+        return self.index, self.values
+
+    def joined(self, others: Sequence[Self]) -> SwitchRealization:
+        rest, positions = _joined((self, *others))
+        return SwitchRealization(self.values, self.index, rest, positions)
 
     def denominator(self) -> int:
         """q: 1 when every value is whole, otherwise the largest power of two up to
@@ -633,37 +673,101 @@ class TableLowering(Printer):
         return _sum(operands, tuple(self._inputs(expr)))
 
     def _print_Mul(self, expr: sympy.Mul) -> AbstractRealization | None:
-        """A product that divides (divides), 98*k/a, is declined: one table, divided
-        once (lambdify_value) as lambdify prints it, and no table of 1/a, so 98*k/a
-        is 2k at a = 49, where k times 98 * (1/49) is under 2k. Any other product of
-        several operands is a switch (_switch) on the one with the fewest distinct
-        values among those whose table fits the cap, the first in expr's order on a
-        tie, over the others' product, its constants applied to that rest. A constant
-        times one operand is the operand scaled in float, as lambdify prints a/49:
-        (1/49)*a, and any other product is declined."""
-        if any(divides(factor) for factor in expr.args):
-            return None
+        """A product of several operands is gated (_gated) where one of them is a
+        gate, its constants in the gate's rest. Otherwise a product that divides
+        (divides), 98*k/a, is declined: one table, divided once (lambdify_value) as
+        lambdify prints it, and no table of 1/a, so 98*k/a is 2k at a = 49, where k
+        times 98 * (1/49) is under 2k. Any other product of several operands is a
+        switch (_switched), its constants applied to the rest. A constant times one
+        operand is the operand scaled in float, as lambdify prints a/49: (1/49)*a, and
+        any other product is declined."""
         constants = [factor for factor in factors(expr) if not factor.free_symbols]
         symbolic = [factor for factor in expr.args if factor.free_symbols]
-        switch: AbstractRealization | None = None
         if len(symbolic) > 1:
-            tables = {
-                operand: self._table(operand)
-                for operand in symbolic
-                if math.prod(p.size for p in self._inputs(operand)) <= self.cap
-            }
-            if tables:
-                factor = min(tables, key=lambda o: len(np.unique(tables[o].values)))
-                values, index = _ranked(tables[factor])
-                index = self._ranks.setdefault(index, index)
-                rest = self._print(sympy.Mul(*(o for o in symbolic if o != factor)))
-                positions = tuple(self._inputs(expr))
-                switch = _switch(values, index, rest, positions, self.cap)
-        realization = self._print(symbolic[0]) if len(symbolic) == 1 else switch
+            gated = self._gated(expr, expr.args)
+            if gated is not None:
+                return gated
+        if any(divides(factor) for factor in expr.args):
+            return None
+        if len(symbolic) == 1:
+            realization: AbstractRealization | None = self._print(symbolic[0])
+        else:
+            realization = self._switched(expr, symbolic)
         if realization is None or not constants:
             return realization
         coefficient = math.prod(float(self._table(c).values[0]) for c in constants)
         return realization.scaled(coefficient)
+
+    def _gated(
+        self, expr: sympy.Basic, operands: Sequence[sympy.Basic]
+    ) -> AbstractRealization | None:
+        """expr, the product of operands, gated (_gate) by the first operand that is a
+        gate. Its rest is the product with the gate's literal at its kept value, so
+        nothing under the gate reads the literal. None when no operand is a gate."""
+        for operand in operands:
+            gate = self._literal(operand)
+            if gate is not None:
+                literal, kept = gate
+                product = sympy.Mul(*operands)
+                try:  # sympy evaluates the product at the kept value
+                    kept_product = product.xreplace(self._at(product, literal, kept))
+                except (TypeError, ValueError) as exc:
+                    raise TableLoweringError(
+                        expr, f"no value ({type(exc).__name__}: {exc})"
+                    ) from exc
+                rest = self._print(kept_product)
+                return _gate(literal, kept, rest, tuple(self._inputs(expr)))
+        return None
+
+    def _literal(self, operand: sympy.Basic) -> tuple[InputIndex, int] | None:
+        """The boolean literal that operand gates by, and its kept value: where operand
+        reads that literal only and is 0 at exactly one of its values, as x, 1 - x and
+        2 - 2*x are and 1 + x is not. None for any other operand."""
+        positions = self._inputs(operand)
+        one = len(positions) == 1 and not divides(operand)  # 1/a is never 0
+        literal = positions[0] if one else None
+        if literal is not None and _is_literal(literal):
+            zero = self._table(operand).values == 0
+            if np.count_nonzero(zero) == 1:
+                return literal, int(zero[0])
+        return None
+
+    def _at(
+        self, expr: sympy.Basic, literal: InputIndex, value: int
+    ) -> dict[sympy.Basic, sympy.Number]:
+        """Each of expr's symbols on literal, at its value where literal is value."""
+        return {
+            symbol: _number(self._table(symbol).values[value])
+            for symbol in expr.free_symbols
+            if self._table(symbol).index == literal
+        }
+
+    def _switched(
+        self, expr: sympy.Basic, operands: Sequence[sympy.Basic]
+    ) -> AbstractRealization | None:
+        """expr, the product of operands, as a switch (_switch) on the operand with
+        the fewest distinct values among those whose table fits the cap, the first in
+        expr's order on a tie, over the others' product. None where no operand's table
+        fits or the product keeps its table."""
+        tables = {
+            operand: self._table(operand) for operand in operands if self._fits(operand)
+        }
+        if not tables:
+            return None
+        factor = min(tables, key=lambda o: len(np.unique(tables[o].values)))
+        values, index = _ranked(tables[factor])
+        index = self._ranks.setdefault(index, index)
+        rest = self._print(sympy.Mul(*(o for o in operands if o != factor)))
+        return _switch(values, index, rest, tuple(self._inputs(expr)), self.cap)
+
+    def _print_RelayoutCharge(self, expr: sympy.Function) -> AbstractRealization | None:
+        """RelayoutCharge(is_lx, division, *prices), is_lx times the price at the
+        division, gated (_gated) as that product over its prices, one list on the
+        division. Declined where is_lx reads no variable or is no gate."""
+        is_lx, *others = expr.args
+        if not is_lx.free_symbols:
+            return None
+        return self._gated(expr, [is_lx, expr.func(sympy.S.One, *others)])
 
     def emptyPrinter(self, expr: sympy.Basic) -> None:
         """Any other node is declined. sympy's own returns str(expr)."""
@@ -696,6 +800,10 @@ class TableLowering(Printer):
             )
         return _combined(positions), _grid(positions)
 
+    def _fits(self, expr: sympy.Basic) -> bool:
+        """Whether one table over expr's inputs is within the cap."""
+        return math.prod(position.size for position in self._inputs(expr)) <= self.cap
+
     def _inputs(self, expr: sympy.Basic) -> list[Index]:
         """The positions of expr's inputs, in the order of its symbols."""
         symbols = sorted(expr.free_symbols, key=sympy.default_sort_key)
@@ -713,38 +821,25 @@ class TableLowering(Printer):
 def _sum(
     operands: Sequence[AbstractRealization], positions: tuple[Index, ...]
 ) -> SumRealization:
-    """operands added, kept linear. Lists on one position, constants among them, are
-    added in float: one lookup, one rounding. Switches on one factor are one switch.
-    Any other symbolic operand, as sqrt(2) * (a + b) is (sympy distributes only a
-    number), stays one term."""
-    lists: dict[Index, TableRealization] = {}
-    switches: dict[tuple[Index, tuple[float, ...]], list[SwitchRealization]] = {}
-    others: list[AbstractRealization] = []
+    """operands added, kept linear. Terms with one sum_key are joined into one: lists
+    on one position, constants among them, added in float, one lookup and one
+    rounding; switches on one factor, gates among them, one over their rests' sum.
+    Any other operand, as sqrt(2) * (a + b) is (sympy distributes only a number),
+    stays one term."""
+    groups: dict[Hashable, list[AbstractRealization]] = {}
     for operand in operands:
-        if isinstance(operand, SwitchRealization):
-            switches.setdefault((operand.index, operand.values), []).append(operand)
-        elif isinstance(operand, TableRealization):
-            index = operand.index
-            if index in lists:
-                # inf is refused by TableRealization
-                with np.errstate(over="ignore"):
-                    values = lists[index].values + operand.values
-                lists[index] = TableRealization(values=values, index=index)
-            else:
-                lists[index] = operand
-        else:
-            others.append(operand)
-    joined = [_joined(group) for group in switches.values()]
-    return SumRealization((*lists.values(), *joined, *others), positions)
+        groups.setdefault(operand.sum_key(), []).append(operand)
+    terms = (g[0] if len(g) == 1 else g[0].joined(g[1:]) for g in groups.values())
+    return SumRealization(tuple(terms), positions)
 
 
-def _joined(switches: list[SwitchRealization]) -> SwitchRealization:
-    """Switches on one factor as one, over the sum of their rests: one w."""
-    if len(switches) == 1:
-        return switches[0]
-    positions = tuple(dict.fromkeys(p for s in switches for p in s.positions))
-    rest = _sum([switch.rest for switch in switches], positions)
-    return SwitchRealization(switches[0].values, switches[0].index, rest, positions)
+def _joined(
+    group: Sequence[SwitchRealization],
+) -> tuple[SumRealization, tuple[Index, ...]]:
+    """The rest and positions of group, switches on one factor, gates among them,
+    joined into one: the sum of their rests, one w."""
+    positions = tuple(dict.fromkeys(p for r in group for p in r.positions))
+    return _sum([realization.rest for realization in group], positions), positions
 
 
 def _switch(
@@ -762,6 +857,34 @@ def _switch(
     switch = SwitchRealization(values, index, rest, positions)
     entries = math.prod(position.size for position in positions)
     return switch if entries > cap or switch.entries() < entries else None
+
+
+def _gate(
+    literal: InputIndex,
+    kept: int,
+    rest: AbstractRealization,
+    positions: tuple[Index, ...],
+) -> AbstractRealization:
+    """rest where literal is at kept and 0 at its other value (rule 5): a switch on
+    literal whose values are 0 and 1. A rest of one value makes it one list on the
+    literal, affine: no switch and no table."""
+    if isinstance(rest, TableRealization) and len(np.unique(rest.values)) == 1:
+        values = np.where(np.arange(2) == kept, float(rest.values[0]), 0.0)
+        return TableRealization(values=values, index=literal)
+    values = (0.0, 1.0) if kept else (1.0, 0.0)
+    return SwitchRealization(values, literal, rest, positions)
+
+
+def _is_literal(index: Index) -> TypeGuard[InputIndex]:
+    """Whether index is a 0/1 variable's own position, the true/false of two cases."""
+    return isinstance(index, InputIndex) and (index.lo, index.size) == (0, 2)
+
+
+def _number(value: float) -> sympy.Number:
+    """value as a sympy number: an Integer when it is whole."""
+    return (
+        sympy.Integer(int(value)) if float(value).is_integer() else sympy.Float(value)
+    )
 
 
 def _ranked(table: TableRealization) -> tuple[tuple[float, ...], Index]:
