@@ -1761,6 +1761,26 @@ def insert_staggered_ea_padding(graph: GraphLowering) -> None:
         # FP32 stick pair holds one FP16 stick's elements.
         if out_stl.element_arrangement == ElementArrangement.DL16_TO_FP32:
             _pad_upcast_output(op, out_layout, fp16_eps)
+            # Bidirectional EA shuffle (STANDARD -> DL16_TO_FP32): when a
+            # single FP32 STANDARD input is shuffled into DL16_TO_FP32, both
+            # sides must cover whole stick pairs so the shuffle does not read
+            # past an odd-stick STANDARD buffer.
+            reads = [r for r in op.get_read_writes().reads if hasattr(r, "name")]
+            if len(reads) == 1:
+                in_dep = reads[0]
+                in_buf = graph.get_buffer(in_dep.name)
+                if in_buf is not None:
+                    in_layout = in_buf.get_layout()
+                    if (
+                        isinstance(in_layout, FixedTiledLayout)
+                        and in_layout.device_layout.element_arrangement
+                        == ElementArrangement.STANDARD
+                        and in_layout.device_layout.stride_map[-1] > 0
+                        and in_layout.device_layout.device_size[-1] < fp16_eps
+                    ):
+                        _pad_downcast_input(
+                            op, op.get_layout(), in_dep, in_buf, in_layout, graph
+                        )
             continue
 
         # Other typecasts: a single input whose elements per stick differ from the
