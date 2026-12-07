@@ -421,6 +421,40 @@ def _output_write(op: ComputedBuffer) -> MemoryDep | None:
     )
 
 
+def _uneven_output_dim(
+    op: ComputedBuffer, position: int, device_layout: SpyreTensorLayout
+) -> tuple[int | None, list[Expr] | None]:
+    """The device dim of ``op``'s output that output range ``position`` tiles
+    unevenly into, and the output's device coordinates (for a message).
+
+    The dim is None unless the range is one non-stick device dim of the
+    output, with the range's symbol itself as its coordinate: only then can
+    the last tile run into padding on it. ``uneven_tiling_reason`` and
+    ``padded_full_device_layout`` both ask here, so they cannot disagree.
+    Call it before ``_divide_ranges`` divides the op: the coordinates pair
+    the layout with the op's undivided write.
+    """
+    write = _output_write(op)
+    coords = (
+        try_device_coordinates(device_layout, write, None)
+        if write is not None
+        else None
+    )
+    dim = bare_device_dim(coords, _tiled_symbol(op, position)) if coords else None
+    return dim, coords
+
+
+def _no_uneven_output_dim_reason(
+    op: ComputedBuffer, position: int, count: int, coords: list[Expr] | None
+) -> str:
+    return (
+        f"coarse_tile: {count} tiles do not divide range "
+        f"{op.data.ranges[position]} of {op.get_name()}, and that range is not "
+        f"one non-stick device dim of its output (coordinates {coords}), so the "
+        "last tile cannot run into padding"
+    )
+
+
 def uneven_tiling_reason(
     op: ComputedBuffer,
     position: int,
@@ -467,19 +501,10 @@ def uneven_tiling_reason(
             f"coarse_tile: {name} has no device layout yet, so {count} tiles of "
             f"range {extent} cannot be padded"
         )
+    dim, coords = _uneven_output_dim(op, position, layout.device_layout)
+    if dim is None:
+        return _no_uneven_output_dim_reason(op, position, count, coords)
     symbol = _tiled_symbol(op, position)
-    write = _output_write(op)
-    coords = (
-        try_device_coordinates(layout.device_layout, write, None)
-        if write is not None
-        else None
-    )
-    if not coords or bare_device_dim(coords, symbol) is None:
-        return (
-            f"coarse_tile: {count} tiles do not divide range {extent} of {name}, "
-            f"and that range is not one non-stick device dim of its output "
-            f"(coordinates {coords}), so the last tile cannot run into padding"
-        )
     for dep in op_read_writes(op).reads:
         if (
             not isinstance(dep, MemoryDep)
@@ -527,16 +552,15 @@ def padded_full_device_layout(
     tile that runs past the range. ``valid_elements`` keeps the real count.
 
     Call it before ``_divide_ranges``: the device coordinates pair the layout
-    with the op's undivided write. ``uneven_tiling_reason`` has checked that
-    the range is one bare non-stick device dim.
+    with the op's undivided write. Its one caller (``_facts`` in
+    ``loop_tiling_lowering.py``) has already asked ``uneven_tiling_reason``,
+    which finds the dim the same way (``_uneven_output_dim``); a caller that
+    has not gets ``Unsupported`` with the same reason.
     """
     needed = count * int(tile_extent(op.data.ranges[position], count))
-    write = _output_write(op)
-    assert write is not None, f"{op.get_name()} has no output write"
-    coords = try_device_coordinates(device_layout, write, None)
-    assert coords is not None, f"no device coordinates for {op.get_name()}"
-    dim = bare_device_dim(coords, _tiled_symbol(op, position))
-    assert dim is not None, f"{op.get_name()}: range {position} is not a bare dim"
+    dim, coords = _uneven_output_dim(op, position, device_layout)
+    if dim is None:
+        raise Unsupported(_no_uneven_output_dim_reason(op, position, count, coords))
     device_size = list(device_layout.device_size)
     if device_size[dim] >= needed:
         return device_layout

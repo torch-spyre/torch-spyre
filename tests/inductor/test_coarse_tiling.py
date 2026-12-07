@@ -2840,6 +2840,36 @@ class TestDivideRanges(unittest.TestCase):
                 ranges, _ = _undivided_ranges(op)
                 self.assertEqual(list(ranges), [expected_rows, 64])
 
+    def test_padded_full_device_layout_grows_to_whole_tiles(self):
+        """7 rows in 2 tiles of 4: the full buffer holds 8 rows, 7 valid. A
+        layout already padded to 8 is returned as is."""
+        from torch_spyre._C import SpyreTensorLayout
+        from torch_spyre._inductor.wsr.coarse_tile import padded_full_device_layout
+
+        op, layout = self._make_ftl_op([7, 64], [0, 1])
+        full = padded_full_device_layout(op, layout.device_layout, 0, 2)
+        expected = SpyreTensorLayout(
+            [1, 8, 64], [64, 64, 1], _FP16, {(0, 2): 64, (1,): 7}
+        )
+        assert_layout_equal(self, full, expected)
+        self.assertIs(padded_full_device_layout(op, full, 0, 2), full)
+
+    def test_padded_full_device_layout_refuses_the_stick_dim(self):
+        """192 columns in 5 tiles: the range is the stick dim, which it cannot
+        pad. It raises the reason ``uneven_tiling_reason`` gives, not an
+        assertion."""
+        from torch_spyre._inductor.wsr.coarse_tile import (
+            padded_full_device_layout,
+            uneven_tiling_reason,
+        )
+
+        op, layout = self._make_ftl_op([8, 192], [0, 1])
+        reason = uneven_tiling_reason(op, 1, 5, set())
+        self.assertIn("is not one non-stick device dim of its output", reason)
+        with self.assertRaises(Unsupported) as raised:
+            padded_full_device_layout(op, layout.device_layout, 1, 5)
+        self.assertIn(reason, str(raised.exception))
+
 
 class TestUnevenTileArithmetic(unittest.TestCase):
     """The tile extent and tile strides of an uneven coarse tiling (#741)."""
