@@ -675,10 +675,13 @@ def test_column_sharded_matmul_with_3d_input_fails_at_the_shard_dim_remap():
 
     TODO(#6998; 3-D inputs and transposed weights): positive once the
     remap tracks a read through a leading
-    batch dim. A bmm with BOTH operands 3-D and the weight sharded on
-    its last dim is admitted (see the column-sharded bmm test above);
-    what is rejected here is only the 3-D-activation x 2-D-sharded-
-    weight read, so this test pins that variant."""
+    batch dim. Distinguish the 3-D bmm variants: both operands 3-D with
+    the weight Shard(2) (its last dim, column-parallel) is admitted, bit-
+    exact (the positive test above); both operands 3-D with the weight
+    Shard(1) (its contraction dim) hits the cross-shard message instead
+    (#6175/#6979's shape, not this one). What this test pins is the
+    third shape: a 3-D activation against a 2-D column-sharded weight,
+    which reaches the remap check and fails there."""
     n = num_shards()
     x_cpu = _small_ints((3, 4 * n, 64))
     w_cpu = _small_ints((64, 8 * n), seed=9)
