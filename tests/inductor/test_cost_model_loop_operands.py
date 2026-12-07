@@ -41,6 +41,7 @@ from torch_spyre._inductor.cost_model import (
     _loop_reread_base_bytes,
     _loop_reread_bytes,
     _read_burst_excess_ns,
+    _replicated_operand_reads,
     explain,
     predict_ops,
 )
@@ -574,3 +575,92 @@ def test_explain_shows_the_loop_reread_outside_r():
     assert f"R={r_looped - _repeat_bytes()}B (read)" in text
     assert "loop_reread = " in text
     assert "loop_reread = " not in explain([_row_tiled_matmul(1)], p)
+
+
+def _bundle_sharing_the_weight(weight_loop_factor, weight_name="arg1_1"):
+    """Two row-tiled matmuls of one fused bundle reading the SAME weight (each with
+    its own activation and output)."""
+    first, second = (
+        _row_tiled_matmul(weight_loop_factor),
+        _row_tiled_matmul(weight_loop_factor),
+    )
+    second = dataclasses.replace(
+        second,
+        name="mm_2",
+        args=[
+            dataclasses.replace(second.args[0], name="buf1"),
+            dataclasses.replace(second.args[1], name="arg2_1"),
+            second.args[2],
+        ],
+    )
+    for op in (first, second):
+        op.args[2].name = weight_name
+    return [first, second]
+
+
+def test_a_weight_shared_by_a_bundle_repeats_once():
+    """A graph input read by two ops of a fused bundle is one load
+    (``_fused_hbm_bytes`` keeps its largest use), so its repeats are counted once.
+    Summed per reader, they took more out of R than the weight puts in."""
+    looped, single = _bundle_sharing_the_weight(TRIPS), _bundle_sharing_the_weight(1)
+    r_looped, _ = _fused_hbm_bytes(looped)
+    r_single, _ = _fused_hbm_bytes(single)
+    assert r_looped - r_single == _repeat_bytes()
+    assert _loop_reread_bytes(looped) == _repeat_bytes()
+
+    p = CostParams(overlap_gamma=0.0)
+    assert r_looped - _loop_reread_base_bytes(looped, p) == r_single
+    extra = predict_ops(looped, p) - predict_ops(single, p)
+    once = p.loop_reread_scale * _repeat_bytes() / p.mm_bw_read_gbps
+    assert extra == pytest.approx(once, rel=1e-6)
+
+
+def test_an_internal_buffer_read_by_two_ops_repeats_per_read():
+    """``_fused_hbm_bytes`` does not de-duplicate internal buffers, so each read's
+    repeats are in R and come out per read."""
+    looped = _bundle_sharing_the_weight(TRIPS, weight_name="buf7")
+    single = _bundle_sharing_the_weight(1, weight_name="buf7")
+    r_looped, _ = _fused_hbm_bytes(looped)
+    r_single, _ = _fused_hbm_bytes(single)
+    assert r_looped - r_single == 2 * _repeat_bytes()
+    assert _loop_reread_bytes(looped) == 2 * _repeat_bytes()
+    assert r_looped - _loop_reread_base_bytes(looped, CostParams()) == r_single
+
+
+def test_a_resident_weight_has_no_repeats_to_take_out_of_r():
+    """An LX-resident weight is not in R, so nothing is subtracted for it --
+    concretely or as a residency decision variable."""
+    resident = _row_tiled_matmul(TRIPS)
+    resident.args[2].is_lx = True
+    assert _loop_reread_base_bytes([resident], CostParams()) == 0
+
+    x = sympy.Symbol("x_lx")
+    symbolic = _row_tiled_matmul(TRIPS)
+    symbolic.args[2].is_lx = x
+    base = _loop_reread_base_bytes([symbolic], CostParams())
+    assert sympy.expand(base - _repeat_bytes() * (1 - x)) == 0
+
+
+def test_a_shared_weight_under_symbolic_residency_stays_one_load():
+    looped = _bundle_sharing_the_weight(TRIPS)
+    x = sympy.Symbol("x_lx")
+    for op in looped:
+        op.args[2].is_lx = x
+    extra = sympy.sympify(_loop_reread_bytes(looped))
+    for value in (0, 1):
+        assert extra.subs(x, value) == _repeat_bytes() * (1 - value)
+
+
+def test_unbundled_explain_prints_the_r_predict_ops_prices():
+    """The non-bundled matmul explain takes replica loads and the loop repeats out
+    of R, as ``predict_ops`` does, and prints each beside it."""
+    p = CostParams(use_bundled_cost_model=False)
+    looped = _row_tiled_matmul(TRIPS)
+    looped.args[1].replication = 4
+    rep_bytes, _ = _replicated_operand_reads([looped], p)
+    assert rep_bytes > 0
+    r_looped, _ = _fused_hbm_bytes([looped])
+    text = explain([looped], p)
+    assert f"R={r_looped - rep_bytes - _repeat_bytes()}B (read)" in text
+    assert "replicated operand reads = " in text
+    assert "loop_reread = " in text

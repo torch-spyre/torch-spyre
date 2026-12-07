@@ -1809,11 +1809,23 @@ def _loop_reread_bytes(ops: list) -> float:
     verified quantity. Charging them here made ``matmul_k`` 7.9 -> 32.4 % and
     ``bmm_3d2d`` 18.0 -> 38.8 %, so they are excluded until that inconsistency is fixed.
 
-    0.0 for every op the extractor emits today (output-dim-tiled matmuls carry
-    ``loop_factor = 1`` on all args), so this term is INERT until the extractor sets the
-    invariant input's factor -- verified by the gold gate.
+    LIVE: the extractor sets the invariant input's factor (``_loop_factor_for_index``
+    repeats an arg at every level whose tiled symbols its index lacks -- matmul B under
+    M-tiling), so an output-tiled matmul's B carries ``loop_factor = L`` and
+    ``OpFeatures.read_bytes`` already counts all ``L`` passes. ``predict_ops`` takes
+    this excess back out of ``R`` (``_loop_reread_base_bytes``) whenever it prices it
+    with the fitted term, so the repeats are charged once.
+
+    A GRAPH INPUT read by several ops of one fused bundle is one load:
+    ``_fused_hbm_bytes`` keeps only its largest use. Its repeats are counted the same
+    way -- the largest use's, never summed across readers -- so the excess never
+    exceeds what that input contributes to ``R``. Summing them removed the shared
+    weight's repeats once per reader, eating into the other operands' bytes (and could
+    drive ``R`` negative), while the fitted term charged them once per reader.
+    Internal buffers stay summed per read, as in ``_fused_hbm_bytes``.
     """
     extra = 0.0
+    ext_in: dict = {}  # graph input name -> its largest use's repeats (one load)
     for o in ops:
         if not getattr(o, "is_matmul", False):
             continue
@@ -1830,12 +1842,19 @@ def _loop_reread_bytes(ops: list) -> float:
                 # whole cost objective on any output-tiled matmul bundle (flash
                 # attention). Same idiom as `OpFeatures.read_bytes`, and linear in
                 # the symbol.
-                extra += _select(
+                repeats = _select(
                     o.tiles_output_dim,
                     a.elems * (lf - 1) * o.dtype_bytes * (1 - a.is_lx),
                     0,
                 )
-    return extra
+                if a.is_graph_boundary:
+                    prev = ext_in.get(a.name)
+                    ext_in[a.name] = (
+                        repeats if prev is None else _lazy_max(prev, repeats)
+                    )
+                else:
+                    extra += repeats
+    return extra + sum(ext_in.values())
 
 
 def _loop_reread_base_bytes(ops: list, p: "CostParams"):
@@ -2389,6 +2408,16 @@ def _lazy_min(r, w):
             return sympy.Min(r, w, evaluate=False)
         return sympy.Min(r, w)
     return min(r, w)
+
+
+def _lazy_max(a, b):
+    """``max`` counterpart of :func:`_lazy_min`: plain ``max`` for numbers, an
+    unevaluated ``sympy.Max`` when either side carries solver symbols."""
+    if isinstance(a, sympy.Basic) or isinstance(b, sympy.Basic):
+        if getattr(a, "free_symbols", None) or getattr(b, "free_symbols", None):
+            return sympy.Max(a, b, evaluate=False)
+        return sympy.Max(a, b)
+    return max(a, b)
 
 
 def _peak_mem_ns(r, w, p: CostParams):
@@ -3529,11 +3558,20 @@ def explain(ops: list, params: CostParams | None = None) -> str:
             )
             compute_ns += us * passes * 1000.0
         R, W = _fused_hbm_bytes(ops)  # external input counted once (fused kernel)
+        # The same R predict_ops prices: replica loads and loop-invariant repeats
+        # are charged by their own terms, printed below, not at the base rate.
+        rep_bytes, rep_ns = _replicated_operand_reads(ops, p)
         loop_bytes = _loop_reread_base_bytes(ops, p)
-        R = R - loop_bytes
+        R = R - rep_bytes - loop_bytes
         lines.append(
             f"     compute = {compute_ns / 1000:.2f} us   R={R}B (read) W={W}B (write)"
         )
+        if rep_bytes:
+            lines.append(
+                f"     replicated operand reads = {rep_bytes} B / cores / "
+                f"{p.mm_replicated_read_gbps_per_core:g} GB/s per core = "
+                f"{rep_ns / 1000:.2f} us  (not in R)"
+            )
         if loop_bytes:
             loop_ns = p.loop_reread_scale * loop_bytes / p.mm_bw_read_gbps
             lines.append(
