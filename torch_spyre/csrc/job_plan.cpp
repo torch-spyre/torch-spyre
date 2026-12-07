@@ -268,25 +268,17 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
     }
   }
 
-  // Take the buffer admitted for the whole batch, or reserve one for this step.
-  // Reserving here may wait for an earlier correction upload to finish, which
-  // is safe because that upload was already submitted.
-  std::shared_ptr<flex::ArenaLease> lease;
-  if (ctx.correction_reservation) {
-    lease = ctx.correction_reservation->claim(ctx.next_correction++);
-    if (ctx.next_correction == ctx.correction_reservation->count()) {
-      ctx.correction_reservation.reset();
-    }
-  } else {
-    lease = stream.reserveCorrections({correction_size_})->claim(0);
-  }
-
+  // Flex exclusively claims the selected entry, or reserves one automatically
+  // for a separate upload.
   std::unique_ptr<flex::HostComputeParams,
                   decltype(&flex::destroyHostComputeParams)>
       params(flex::createHostComputeParams(handle_.get(), correction_size_,
                                            input_buffer_, std::move(args)),
              flex::destroyHostComputeParams);
-  params->reserved_lease = std::move(lease);
+  params->correction_reservation = ctx.correction_reservation;
+  if (ctx.correction_reservation) {
+    params->correction_index = ctx.next_correction++;
+  }
 
   // Flex RuntimeStream::launchOperation(const HostComputeParams*) resolves
   // arguments and calls deeptools::processComputeOnHostCommand[Fast] inline
@@ -308,9 +300,11 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
   // The upload is separate from the HostCompute. It carries the buffer as its
   // owner and transfers exactly correction_size_ bytes.
   std::unique_ptr<flex::DmaParams, decltype(&flex::destroyDmaParams)>
-      dma_params(flex::createDmaParamsForCorrection(
-                     std::move(host_buffer), &device_address_,
-                     /*use_compute_pipeline=*/false, pipeline_barrier_),
+      dma_params(flex::createDmaParams(host_buffer->data(), host_buffer->size(),
+                                       true, &device_address_, nullptr, nullptr,
+                                       /*use_compute_pipeline=*/false,
+                                       pipeline_barrier_, false, std::nullopt,
+                                       host_buffer),
                  flex::destroyDmaParams);
   stream.launchH2D(dma_params.get());
 }

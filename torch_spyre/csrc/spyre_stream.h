@@ -74,12 +74,12 @@ class SpyreStream {
   flex::HostComputeBuffer* launchHostCompute(flex::HostComputeParams*) const;
   // Reserves correction buffers from this stream's correction arena. The whole
   // group is admitted together, waiting on the caller if the arena is full.
-  std::shared_ptr<flex::CorrectionReservation> reserveCorrections(
+  flex::CorrectionReservationHandle reserveCorrections(
       const std::vector<size_t>& sizes) const;
   // Largest group reserveCorrections can admit at once.
   size_t correctionArenaCapacity() const;
   void validateCorrectionSizes(const std::vector<size_t>& sizes) const;
-  flex::PerStreamCorrectionArena::Usage correctionArenaUsage() const;
+  flex::CorrectionArenaUsage correctionArenaUsage() const;
 
   // Conversions
   c10::Stream unwrap() const;

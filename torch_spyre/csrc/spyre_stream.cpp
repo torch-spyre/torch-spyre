@@ -537,7 +537,7 @@ flex::HostComputeBuffer* SpyreStream::launchHostCompute(
   return resolveRuntimeHandle()->launchOperation(params);
 }
 
-std::shared_ptr<flex::CorrectionReservation> SpyreStream::reserveCorrections(
+flex::CorrectionReservationHandle SpyreStream::reserveCorrections(
     const std::vector<size_t>& sizes) const {
   RECORD_FUNCTION("launch::ReserveCorrections", {});
   return resolveRuntimeHandle()->reserveCorrections(sizes);
@@ -551,7 +551,7 @@ void SpyreStream::validateCorrectionSizes(const std::vector<size_t>& sizes) cons
   resolveRuntimeHandle()->validateCorrectionSizes(sizes);
 }
 
-flex::PerStreamCorrectionArena::Usage SpyreStream::correctionArenaUsage() const {
+flex::CorrectionArenaUsage SpyreStream::correctionArenaUsage() const {
   return resolveRuntimeHandle()->correctionArenaUsage();
 }
 
@@ -670,6 +670,7 @@ void SpyreStream::launch(const JobPlan& plan,
   // enabled in both topologies, including the single-stream path.
   const bool should_split = get_hazard_tracker_enabled();
   CorrectionDestinationLock destination_lock;
+  size_t correction_reservation_end = 0;
   for (size_t i = 0; i < plan.steps.size(); ++i) {
     const auto& step = plan.steps[i];
     const auto kind = classifyStep(*step);
@@ -711,6 +712,7 @@ void SpyreStream::launch(const JobPlan& plan,
       ctx.batch_program_corrections = false;
       ctx.correction_reservation.reset();
       ctx.next_correction = 0;
+      correction_reservation_end = end;
       const size_t count = end - i;
       const size_t batch_limit =
           std::min(max_corrections, target.correctionArenaCapacity());
@@ -722,6 +724,12 @@ void SpyreStream::launch(const JobPlan& plan,
       }
     }
     step->construct(ctx, target);
+    if (kind == StepKind::HostCompute && i + 1 == correction_reservation_end) {
+      // Flex owns consumed buffers; release any unconsumed reservation at this
+      // group boundary.
+      ctx.correction_reservation.reset();
+      ctx.next_correction = 0;
+    }
     if (kind == StepKind::Compute) {
       destination_lock.release();
     }

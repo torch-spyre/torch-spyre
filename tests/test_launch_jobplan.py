@@ -371,6 +371,7 @@ class TestLaunchJobPlan(TestCase):
                 if capacity != 1:
                     self.skipTest("requires an effective pooled correction arena depth of 1")
                 held = torch_spyre._C._reserve_corrections_for_test([1024])
+                self.assertEqual(torch_spyre._C._correction_arena_usage(), (1, 0, 1))
 
                 def read():
                     try:

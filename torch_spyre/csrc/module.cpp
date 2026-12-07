@@ -880,14 +880,13 @@ PYBIND11_MODULE(_C, m) {
   // Test seams for a deterministic blocked-reader/GIL test. The capsule owns
   // only C++ state; destroying it releases capacity without a Python callback.
   m.def("_reserve_corrections_for_test", [](const std::vector<size_t>& sizes) {
-    auto holder =
-        std::make_unique<std::shared_ptr<flex::CorrectionReservation>>();
+    auto holder = std::make_unique<flex::CorrectionReservationHandle>();
     {
       py::gil_scoped_release release;
       *holder = spyre::getCurrentStream().reserveCorrections(sizes);
     }
     py::capsule result(holder.get(), [](void* pointer) {
-      delete static_cast<std::shared_ptr<flex::CorrectionReservation>*>(pointer);
+      delete static_cast<flex::CorrectionReservationHandle*>(pointer);
     });
     holder.release();
     return result;
@@ -896,7 +895,7 @@ PYBIND11_MODULE(_C, m) {
     auto stream = spyre::getCurrentStream();
     const auto usage = stream.correctionArenaUsage();
     return py::make_tuple(usage.busy_slots, usage.waiting_groups,
-                          stream.correctionArenaCapacity());
+                          usage.effective_capacity);
   });
 
   // Expose SpyreStream class to Python
@@ -1106,8 +1105,8 @@ PYBIND11_MODULE(_C, m) {
             buffer(nullptr, flex::destroyHostComputeBuffer);
         {
           py::gil_scoped_release release;
+          // Flex waits for arena capacity and produces the bytes synchronously.
           buffer.reset(spyre::getCurrentStream().launchHostCompute(params));
-          buffer->correction()->waitReady();
         }
         return py::bytes(static_cast<const char*>(buffer->data()),
                          buffer->size());

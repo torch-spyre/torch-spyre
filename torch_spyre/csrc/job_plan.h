@@ -334,14 +334,15 @@ struct LaunchContext {
   std::shared_ptr<c10::DataPtr> dynamic_alloc;
 
   /**
-   * @brief Correction buffers admitted for the current run of HostCompute steps.
+   * @brief Correction buffers admitted for the current run of HostCompute
+   * steps.
    *
    * Set by SpyreStream::launch when the whole run is batched, so every step
-   * claims its buffer without waiting. Null means each step reserves its own
+   * passes its entry index to Flex. Null means Flex reserves a single
    * buffer. Unclaimed buffers are returned if the launch fails.
    */
-  std::shared_ptr<flex::CorrectionReservation> correction_reservation;
-  size_t next_correction = 0;  ///< Next buffer to claim from the reservation
+  flex::CorrectionReservationHandle correction_reservation;
+  size_t next_correction = 0;  ///< Next reservation entry to submit to Flex.
 };
 
 /**
