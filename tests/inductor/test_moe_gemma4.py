@@ -1683,7 +1683,7 @@ def test_G4_AB_006_pad_activations_weights_token_ids(execution_mode, T):
 
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
-    _cases(eager=BINCOUNT, compiled=GROUPED_MOE_COMPILED, **SORT_AT_DECODE),
+    _cases(eager=SORT_STICK_EXPRESSION_EAGER, compiled=GROUPED_MOE_COMPILED, **SORT_AT_DECODE),
 )
 def test_G4_AB_007_per_tile_static_loop_scatter_add(execution_mode, T):
     _seed()
