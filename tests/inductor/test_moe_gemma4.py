@@ -1030,11 +1030,11 @@ def test_G4_RT_004_router_from_hidden_states(execution_mode, T):
 )
 def test_G4_GM_001_sort_dispatch(execution_mode, T):
     """
-        torch.sort by expert, then gather rows with perm // K.
+    torch.sort by expert, then gather rows with perm // K.
 
-        Note that sort is not officially supported eargerly, but
-        succeeds in certain cases (like this) depending on if
-        peeling/padding the input is needed
+    Note that sort is not officially supported eargerly, but
+    succeeds in certain cases (like this) depending on if
+    peeling/padding the input is needed
     """
     _seed()
     hidden = torch.randn(T, HIDDEN, dtype=torch.bfloat16)
