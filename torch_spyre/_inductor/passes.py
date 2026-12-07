@@ -131,6 +131,7 @@ from .split_multi_ops import split_multi_ops
 from .element_arrangement import (
     insert_ea_shuffle,
     validate_ops,
+    verify_element_arrangements,
 )
 
 
@@ -636,6 +637,7 @@ class CustomPreSchedulingPasses:
             insert_post_mutation_restickify,
             insert_restickify_padding,
             insert_staggered_ea_padding,
+            verify_element_arrangements,
             #
             dedup_and_promote_constants,
             #
