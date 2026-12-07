@@ -157,7 +157,7 @@ def _select_bracket_targets(
     program = LoopProgram(graph)
     targets: list[tuple[FallbackKernel, list[Buffer]]] = []
 
-    for fk_idx, op in enumerate(graph.operations):
+    for op in graph.operations:
         if not isinstance(op, FallbackKernel):
             continue
         if isinstance(op, _CollectiveKernel):
@@ -193,7 +193,8 @@ def _select_bracket_targets(
             if getattr(op_overload, "_spyre_lx_safe", False):
                 continue
 
-        at_risk = _at_risk_buffers(graph, fk_idx, program)
+        # The slot comes from the program, not from the op's list index.
+        at_risk = _at_risk_buffers(graph, program.slot(op), program)
         if at_risk:
             targets.append((op, at_risk))
 

@@ -68,7 +68,7 @@ def _pr3683_guard_disabled():
     from torch_spyre._inductor.scratchpad import allocator as ts_allocator
 
     return patch.object(
-        ts_allocator, "_extern_kernel_in_live_range", lambda graph, span: False
+        ts_allocator, "_extern_kernel_in_live_range", lambda graph, span, **_: False
     )
 
 
@@ -502,8 +502,9 @@ class TestAtRiskBuffers(unittest.TestCase):
         return LoopNode("loop", body, induction=None, trip_count=4)
 
     def test_a_buffer_read_in_the_body_before_a_fallback_in_the_body_is_at_risk(self):
-        # Review Focus 4, case 1: b is born before the loop and last read in the
-        # body before fk, so its flat uses end before fk.
+        # b is born before the loop and read in the body before an off-Spyre
+        # fallback in the same body, with no read after the loop: the next trip
+        # reads b after the fallback, though b's flat uses end before it.
         w = self._Op("w", writes=["b"])
         reader = self._Op("reader", reads=["b"], writes=["r"])
         fk = self._Op("fk", writes=["fk"])
@@ -515,7 +516,8 @@ class TestAtRiskBuffers(unittest.TestCase):
         )
 
     def test_a_buffer_last_read_in_a_loop_is_not_at_risk_at_a_fallback_after_it(self):
-        # Review Focus 4, case 2: the loop ends before fk; nothing reads b after.
+        # The loop ends before the fallback and nothing reads b after the loop,
+        # so no later trip reads b after the fallback has run.
         w = self._Op("w", writes=["b"])
         reader = self._Op("reader", reads=["b"], writes=["r"])
         fk = self._Op("fk", writes=["fk"])
@@ -523,8 +525,8 @@ class TestAtRiskBuffers(unittest.TestCase):
         self.assertEqual(self._at_risk(ops, fk), [])
 
     def test_a_buffer_never_accessed_is_not_at_risk(self):
-        # Review Focus 1: a graph input no op names has no live interval. x,
-        # which does straddle fk, shows the check still finds one.
+        # A graph input that no op names has no live interval. x, which does
+        # straddle fk, shows the check still finds one.
         fk = self._Op("fk", writes=["fk"])
         ops = [self._Op("a", writes=["x"]), fk, self._Op("z", reads=["x"])]
         self.assertEqual(self._at_risk(ops, fk, inputs=["unused"]), ["x"])

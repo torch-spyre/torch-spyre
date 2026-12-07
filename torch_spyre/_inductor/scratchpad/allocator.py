@@ -288,8 +288,8 @@ def _extern_kernel_in_live_range(
 
     Being *accessed by* the extern kernel is the narrow case (already fatal,
     since the value must be a real HBM tensor to be passed to it); merely being
-    live *across* one is equally fatal and is not visible from ``uses``
-    membership alone.
+    live *across* one is equally fatal and is not visible from the
+    buffer's accesses alone.
     """
     if span is None:
         return False
