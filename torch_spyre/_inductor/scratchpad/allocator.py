@@ -50,6 +50,7 @@ from torch_spyre._inductor.pass_utils import (
     origin_in_graph,
     _per_core_view_on_buf,
     _is_matmul_op,
+    is_topk,
     op_short_name,
 )
 from torch_spyre._C import get_device_size_in_bytes
@@ -1090,6 +1091,17 @@ def _time_hooks(cls: type) -> type:
     return cls
 
 
+_TOPK_LX_SCAN_LIMIT = 1024
+
+
+def _is_long_topk(op: Any) -> bool:
+    """True for a topk scanning at least ``_TOPK_LX_SCAN_LIMIT`` elements."""
+    if not is_topk(op):
+        return False
+    scanned = concretize_expr(sympy.Mul(*op.data.get_reduction_size()))
+    return scanned >= _TOPK_LX_SCAN_LIMIT
+
+
 @_time_hooks
 class ScratchpadAllocator:
     """
@@ -1341,6 +1353,10 @@ class ScratchpadAllocator:
         # A CPU-resident ComputedBuffer has a plain FixedLayout
         # with no device_layout and can never be LX-pinned.
         if not isinstance(op.layout, FixedTiledLayout):
+            return False
+        if _is_long_topk(op):
+            # TODO(#6652): a topk output kept in LX can be wrong once the topk
+            # scans 1024 or more elements; drop this guard when that is fixed.
             return False
         # A planned source intentionally bypasses the profitability denylist:
         # the relayout planner has already applied its stricter structural gates.
