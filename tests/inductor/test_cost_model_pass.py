@@ -40,7 +40,7 @@ import sympy
 import torch_spyre._inductor.cost_model_pass as cmp
 from torch_spyre._inductor import config
 from torch_spyre._inductor.constants import DEVICE_NAME
-from torch_spyre._inductor import cost_model
+from torch_spyre._inductor import cost_features, cost_model
 from torch_spyre._inductor.cost_model import ArgTraffic, OpFeatures
 
 
@@ -94,11 +94,11 @@ def _feats(
 
 def _ops(feats_list, monkeypatch, loop_infos=None):
     """Route prepared OpFeatures through the real grouping and pricing code."""
-    monkeypatch.setattr(cmp, "extract_op_features", lambda op: op)
+    monkeypatch.setattr(cmp, "extract_op_features", lambda op, program=None: op)
     monkeypatch.setattr(cmp, "ComputedBuffer", OpFeatures)
     for f, li in zip(feats_list, loop_infos or [None] * len(feats_list)):
         if li is not None:
-            f.loop_info = li
+            f.loop_member = li
     return feats_list
 
 
@@ -121,7 +121,7 @@ def test_contiguous_ops_form_one_kernel(monkeypatch):
 
 def test_an_unmodellable_op_breaks_the_kernel(monkeypatch):
     """A non-Spyre node breaks a real bundle; an unmodellable op breaks a group."""
-    monkeypatch.setattr(cmp, "extract_op_features", lambda op: op)
+    monkeypatch.setattr(cmp, "extract_op_features", lambda op, program=None: op)
     monkeypatch.setattr(cmp, "ComputedBuffer", OpFeatures)
     report = cmp.build_report(
         [_feats("a"), _feats("b"), _NotComputedBuffer(), _feats("c")]
@@ -151,7 +151,7 @@ def test_no_fusion_means_one_kernel_per_op(monkeypatch):
 def test_extraction_failure_also_breaks_the_kernel(monkeypatch):
     """An op the extractor rejects must not silently join its neighbours."""
 
-    def _flaky(op):
+    def _flaky(op, program=None):
         if op.name == "bad":
             raise ValueError("cannot model this one")
         return op
@@ -169,7 +169,7 @@ def test_loop_ids_are_recorded_for_labelling(monkeypatch):
     group = cmp.build_report(ops).groups[0]
     assert group.loop_group_ids == [(0,)]
     assert group.has_loop
-    assert group.loop_trip == 1  # loop_trip comes from OpFeatures, not loop_info
+    assert group.loop_trip == 1  # loop_trip comes from OpFeatures, not loop_member
 
 
 def test_a_malformed_loop_id_does_not_raise(monkeypatch):
@@ -206,6 +206,43 @@ def test_kernel_is_priced_once_not_per_op(monkeypatch):
     assert report.groups[0].predicted_us == pytest.approx(bundle_us, rel=1e-9)
     # The fixture must actually distinguish the two, or this guards nothing.
     assert parts_us > bundle_us * 1.1
+
+
+def test_per_op_hbm_bytes_sum_to_the_fused_totals():
+    """The de-dup decomposition the kernel sidecar splits a bundle's bytes with.
+
+    A shared external input is charged ONCE for the bundle, so it has to land on
+    exactly one op; the fixture shares ``arg0``, which is what makes it possible to
+    get this wrong in either direction.
+    """
+    from torch_spyre._inductor.cost_model import (
+        _fused_hbm_bytes,
+        _fused_hbm_bytes_per_op,
+    )
+
+    feats = [_feats("a", extra_reads=3), _feats("b"), _feats("c", write_mb=5)]
+    per_op = _fused_hbm_bytes_per_op(feats)
+
+    assert len(per_op) == len(feats)
+    assert (sum(r for r, _ in per_op), sum(w for _, w in per_op)) == _fused_hbm_bytes(
+        feats
+    )
+    # Charged once, not once per reader: the naive per-op sum is strictly larger.
+    assert sum(_fused_hbm_bytes([f])[0] for f in feats) > sum(r for r, _ in per_op)
+
+
+def test_priced_ops_carry_the_buffer_a_kernel_joins_on(monkeypatch):
+    """Without OpCost.buffer a kernel cannot be matched to the ops it holds."""
+    feats = [_feats("a"), _feats("b")]
+    for i, f in enumerate(feats):
+        f.get_name = lambda i=i: f"buf{i}"
+    report = cmp.build_report(_ops(feats, monkeypatch))
+    group = report.groups[0]
+
+    assert [o.buffer for o in group.ops] == ["buf0", "buf1"]
+    for key in ("hbm_read_bytes", "hbm_write_bytes", "macs"):
+        assert sum(getattr(o, key) for o in group.ops) == getattr(group, key)
+    assert max(o.cores for o in group.ops) == group.cores
 
 
 def test_attribution_sums_to_the_kernel_total(monkeypatch):
@@ -250,7 +287,7 @@ def test_op_with_no_main_memory_traffic_takes_no_share(monkeypatch):
 
 
 def test_total_is_the_sum_over_kernels(monkeypatch):
-    monkeypatch.setattr(cmp, "extract_op_features", lambda op: op)
+    monkeypatch.setattr(cmp, "extract_op_features", lambda op, program=None: op)
     monkeypatch.setattr(cmp, "ComputedBuffer", OpFeatures)
     report = cmp.build_report(
         [_feats("a"), _NotComputedBuffer(), _feats("b"), _NotComputedBuffer()]
@@ -263,7 +300,7 @@ def test_total_is_the_sum_over_kernels(monkeypatch):
 
 def test_one_unpriceable_kernel_does_not_lose_the_others(monkeypatch):
     """A group predict_ops cannot price is dropped; the rest still report."""
-    monkeypatch.setattr(cmp, "extract_op_features", lambda op: op)
+    monkeypatch.setattr(cmp, "extract_op_features", lambda op, program=None: op)
     monkeypatch.setattr(cmp, "ComputedBuffer", OpFeatures)
     real = cmp.predict_ops
 
@@ -319,7 +356,9 @@ def test_gate_parsing(value, expected):
 def test_disabled_returns_none_and_does_not_extract(monkeypatch):
     """Off must mean off: no extraction, so leaving it off is free."""
     calls = []
-    monkeypatch.setattr(cmp, "extract_op_features", lambda op: calls.append(op) or op)
+    monkeypatch.setattr(
+        cmp, "extract_op_features", lambda op, program=None: calls.append(op) or op
+    )
 
     class _Graph:
         operations = [_feats("a")]
@@ -331,7 +370,7 @@ def test_disabled_returns_none_and_does_not_extract(monkeypatch):
 
 
 def test_enabled_returns_a_report(monkeypatch):
-    monkeypatch.setattr(cmp, "extract_op_features", lambda op: op)
+    monkeypatch.setattr(cmp, "extract_op_features", lambda op, program=None: op)
     monkeypatch.setattr(cmp, "ComputedBuffer", OpFeatures)
 
     class _Graph:
@@ -351,7 +390,7 @@ def test_last_report_does_not_leak_across_threads(monkeypatch):
     over its own graph. When ``LAST_REPORT`` was a plain module global, whichever
     thread finished last won and the others silently read someone else's number.
     """
-    monkeypatch.setattr(cmp, "extract_op_features", lambda op: op)
+    monkeypatch.setattr(cmp, "extract_op_features", lambda op, program=None: op)
     monkeypatch.setattr(cmp, "ComputedBuffer", OpFeatures)
     # Enable the pass directly instead of through ``config.patch``. Whether a config
     # patch made on this thread is visible on a worker thread is a PyTorch detail that
@@ -670,7 +709,8 @@ def test_a_broken_attribution_keeps_the_price(monkeypatch):
 def test_ops_that_run_different_numbers_of_times_are_grouped_apart(monkeypatch):
     """A coarse_tile_fill sits OUTSIDE the loop and runs once beside ops that do not.
 
-    coarse_tiling_loops.md: the fill op is inserted "outside the loop, no loop_info".
+    The fill writes the identity once, before the loop, and is in no loop
+    (``_insert_fill`` in ``wsr/loop_tiling_lowering.py``).
     A kernel therefore has no single iteration count, so the count is stated per loop
     rather than in one column beside every op in the kernel.
     """
@@ -822,3 +862,24 @@ def test_relayout_attribution_lands_on_the_relayout_op(monkeypatch):
     rel_us = cost_model.relayout_ns(shuffle) / 1000.0
     assert by_name["Pointwise"].predicted_us == pytest.approx(rel_us, rel=1e-6)
     assert sum(o.predicted_us for o in group.ops) == pytest.approx(group.predicted_us)
+
+
+def test_build_report_prices_a_non_member_in_a_body_every_trip(monkeypatch):
+    """The trip is the program's, so an op with no ``loop_member`` placed in a
+    built body runs every trip."""
+    from test_loop_queries import _Op, _node
+
+    class _Stub(_Op):
+        pass
+
+    def extract(op, program=None):
+        f = _feats(op.get_name())
+        f.loop_trip = cost_features._loop_features(op, program)[0]
+        return f
+
+    monkeypatch.setattr(cmp, "ComputedBuffer", _Stub)
+    monkeypatch.setattr(cmp, "extract_op_features", extract)
+    monkeypatch.setattr(cmp, "_is_modellable", lambda op: True)
+    stub = _Stub("clone", device=DEVICE_NAME)
+    report = cmp.build_report([_node("n0", [stub], trip=4)])
+    assert report.groups[0].loop_trip == 4

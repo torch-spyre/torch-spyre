@@ -45,10 +45,10 @@ from torch_spyre._inductor import config as ts_inductor_config
 from torch_spyre._inductor import passes as ts_passes
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
-from torch_spyre._inductor.loop_info import LoopInfo
+from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.pass_utils import PerCoreView
 
-from utils_inductor import expects_raise
+from utils_inductor import assert_layout_equal, expects_raise, loop_member_view
 from torch_spyre._inductor.loop_facts import read_advance
 from torch_spyre._inductor.loop_node import all_ops
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
@@ -96,11 +96,11 @@ _TILING_SOLVERS = frozenset({"cpsat", "simulated_annealing"})
 _Counts = tuple[int, ...]
 
 
-def _counts(info: LoopInfo) -> _Counts:
+def _counts(info: LoopMember) -> _Counts:
     return tuple(int(count) for count in info.loop_count)
 
 
-def _describe(tiling: dict[str, LoopInfo]) -> str:
+def _describe(tiling: dict[str, LoopMember]) -> str:
     """One line per tiled op: its loop path, trip counts and tiled dims."""
     return "\n".join(
         f"  {name}: loop_group_id={info.loop_group_id} "
@@ -109,19 +109,19 @@ def _describe(tiling: dict[str, LoopInfo]) -> str:
     )
 
 
-def _nests(tiling: dict[str, LoopInfo]) -> dict[int, dict[str, LoopInfo]]:
+def _nests(tiling: dict[str, LoopMember]) -> dict[int, dict[str, LoopMember]]:
     """The tiled ops grouped into loop nests, keyed by outermost loop id.
 
     ``loop_group_id[0]`` names an op's outermost loop, so ops sharing it sit in
     one nest however deep each of them goes.
     """
-    nests: dict[int, dict[str, LoopInfo]] = {}
+    nests: dict[int, dict[str, LoopMember]] = {}
     for name, info in tiling.items():
         nests.setdefault(info.loop_group_id[0], {})[name] = info
     return nests
 
 
-def _nest_mismatch(nest: dict[str, LoopInfo], expected: _Counts) -> Optional[str]:
+def _nest_mismatch(nest: dict[str, LoopMember], expected: _Counts) -> Optional[str]:
     """Why ``nest`` is not a loop nest with trip counts ``expected``, or None.
 
     The longest ``loop_group_id`` in ``nest`` is its path.  Every op must sit
@@ -254,10 +254,10 @@ class CollectTilingPasses(CustomPreSchedulingPasses):
 
     ``torch_spyre._inductor.patches.enable_spyre_context`` installs
     ``CustomPreSchedulingPasses`` itself, so observing its result means
-    substituting this subclass for it.  ``coarse_tile`` stamps ``loop_info``
+    substituting this subclass for it.  ``coarse_tile`` stamps ``loop_member``
     well before the scheduler is built, so reading it here sees the final plan.
 
-    ``tiling`` maps every coarse-tiled op to its ``LoopInfo``: the loops
+    ``tiling`` maps every coarse-tiled op to its ``LoopMember``: the loops
     codegen will emit, whichever pass stamped them. ``core_splits`` maps each
     of them to its committed core division over its output: the split factor
     of each dim, keyed by that dim's stride in the output index.
@@ -266,7 +266,7 @@ class CollectTilingPasses(CustomPreSchedulingPasses):
     its ``read_advances`` entries.
     """
 
-    tiling: dict[str, LoopInfo] = {}
+    tiling: dict[str, LoopMember] = {}
     read_advances: dict[str, list[tuple]] = {}
     read_names: dict[str, list[str]] = {}
     core_splits: dict[str, dict[int, int]] = {}
@@ -275,13 +275,9 @@ class CollectTilingPasses(CustomPreSchedulingPasses):
     def __call__(self, graph: GraphLowering) -> None:
         super().__call__(graph)
         # Leaf ops: graph.operations keeps its LoopNodes after the pipeline
-        # (they reach the scheduler as nodes); a LoopNode has no loop_info.
-        tiled = [
-            op
-            for op in all_ops(graph.operations)
-            if getattr(op, "loop_info", None) is not None
-        ]
-        type(self).tiling = {op.get_name(): op.loop_info for op in tiled}
+        # (they reach the scheduler as nodes); a LoopNode is not an op in a loop.
+        tiled = [op for op in all_ops(graph.operations) if loop_member_view(op)]
+        type(self).tiling = {op.get_name(): loop_member_view(op) for op in tiled}
         # Per op, the advance of each read per trip at each level, from the record or
         # the index, whichever the op carries.
         type(self).read_advances = {
@@ -337,7 +333,7 @@ class AutomatedCoarseTilingTests(
         *,
         layout_solver: str,
         auto_tiling: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, LoopInfo]]:
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, LoopMember]]:
         """Compile ``case`` and return (cpu_result, device_result, tiling)."""
         # Only a joint solver chooses tilings; elsewhere the flag is inert.
         if auto_tiling and layout_solver not in _TILING_SOLVERS:
@@ -881,6 +877,32 @@ def _reads_graph_inputs_only(op) -> bool:
     return all(dep.name in graph_inputs for dep in op.get_read_writes().reads)
 
 
+def _hold_division_along_tiled_dim(cores: int):
+    """Narrow each tiled op's division menu to ``cores`` along its one tiled dim.
+
+    The hold has to be in the menu, ahead of the solve. The solve places a
+    buffer in LX at the per-core footprint of the division it chooses for it,
+    so a division swapped in after the solve keeps addresses spaced for
+    another footprint: two buffers the solve stacked then overlap, and one it
+    merged in place do not, whichever of the two equal plans CP-SAT returned.
+    """
+    enumerate_divisions = CoOptimizingAllocator._enumerate_core_divisions
+
+    def held(alloc, op, max_cores, graph=None, tiling_menu=None):
+        divisions, whole_space = enumerate_divisions(
+            alloc, op, max_cores, graph, tiling_menu
+        )
+        kept = [
+            division
+            for division in divisions
+            if len(division.tile_splits) == 1
+            and division.splits == {division.tile_splits[0][0]: cores}
+        ]
+        return (kept, False) if kept else (divisions, whole_space)
+
+    return patch.object(CoOptimizingAllocator, "_enumerate_core_divisions", held)
+
+
 @unittest.skipUnless(_HAS_ORTOOLS, "the cpsat solver needs ortools")
 class TileOwnershipGroupingTests(unittest.TestCase):
     """A consumer shares its producer's loop nest only where it reads it tile by
@@ -960,7 +982,10 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         """Compile ``fn`` as though the solve had tiled every op ``d0:4``.
 
         Bypasses the solve's own pairing, so what is left to split an
-        out-of-step group is ``apply_tilings`` itself.
+        out-of-step group is ``apply_tilings`` itself. The solve is offered no
+        tiling: it places every buffer untiled, and a tiling it chose itself
+        would place each buffer at that tiling's footprint, which ``d0:4``
+        then does not fit.
         """
 
         def chosen(graph, allocation):
@@ -970,7 +995,13 @@ class TileOwnershipGroupingTests(unittest.TestCase):
                 if isinstance(op, ComputedBuffer)
             }
 
-        with patch(_CHOSEN_TILINGS, chosen):
+        def offered(alloc, op, max_cores):
+            return [TileSpec()]
+
+        with (
+            patch.object(CoOptimizingAllocator, "_tiling_candidates", offered),
+            patch(_CHOSEN_TILINGS, chosen),
+        ):
             return self._compile(fn, args)
 
     def _assert_group_split(self, fn):
@@ -1130,15 +1161,15 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         self.assertIsNone(_nest_mismatch(nests[0], (4,)), _describe(tiling))
 
     def test_a_tile_is_divided_across_cores_along_its_tiled_dim(self):
-        # Every op runs one d0:4 nest, 16 rows to a tile. The solve owns each
-        # op's division and ties the divisions of the nest together, so it may
-        # give each core a slice of the tiled dim itself. The balanced division
-        # it prefers does: 4 cores along those 16 rows.
+        # Every op runs one d0:4 nest, 16 rows to a tile, and is held to 4
+        # cores along those 16 rows, whatever division the objective prefers:
+        # each core gets a slice of the tiled dim itself.
         x = torch.randn(64, 64, 128, dtype=torch.float16)
         y = torch.randn(64, 64, 128, dtype=torch.float16)
-        cpu, device, tiling = self._compile(
-            lambda x, y: (x + y) * 2 + 1, (x, y), consumer_menu=[_D0_BY_4]
-        )
+        with _hold_division_along_tiled_dim(4):
+            cpu, device, tiling = self._compile(
+                lambda x, y: (x + y) * 2 + 1, (x, y), consumer_menu=[_D0_BY_4]
+            )
         self._assert_close(device, cpu)
         (nest,) = _nests(tiling).values()
         model_ops = self._model_ops(nest)
@@ -1146,7 +1177,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         dim_0_stride = 64 * 128
         for name in model_ops:
             splits = CollectTilingPasses.core_splits[name]
-            self.assertGreater(splits.get(dim_0_stride, 1), 1, f"{name}: {splits}")
+            self.assertEqual(splits, {dim_0_stride: 4}, name)
 
     def test_a_cut_tile_resides_on_the_tiled_graph(self):
         # The producer is tiled and its readers are not, so it is a cut: its
@@ -1466,6 +1497,99 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         y = torch.randn(128, 128, dtype=torch.float16)
         cpu, device, _ = self._compile(lambda x, y: torch.tril(x) + y, (x, y))
         self._assert_close(device, cpu)
+
+
+@unittest.skipUnless(_HAS_ORTOOLS, "the cpsat solver needs ortools")
+class PaddedBufferTilingTests(unittest.TestCase):
+    """Coarse tiling a buffer whose device layout is padded on a dim (#6824).
+
+    The input is padded on the device only: the host shape is unchanged and
+    ``valid_elements`` records the real count. ``2 * x`` inherits that layout,
+    so the op coarse tiling divides has a padded output. ``_resize_device_layout``
+    used to match device dims to host dims by size, which a padded dim fails,
+    and refused the tiling. Every op is forced to ``d0:4``, since the solve
+    does not tile anything this small.
+    """
+
+    def setUp(self):
+        torch.manual_seed(0x6824)
+        torch.compiler.reset()
+        self.addCleanup(torch.compiler.reset)
+
+    def _run_tiled(self, shape, padded):
+        """Compile ``2 * x`` with every op tiled ``d0:4`` on an input of
+        ``shape`` whose device dims ``padded`` (``{device dim: extent}``) are
+        padded; check it against CPU exactly and return the tiling and the
+        input and output device layouts."""
+        # Rounding through bf16 makes the values, and their doubles, exact in
+        # dl16, Spyre's on-device format.
+        x_cpu = torch.randn(*shape).bfloat16().half()
+        base = SpyreTensorLayout(list(shape), torch.float16)
+        device_size = list(base.device_size)
+        for dim, extent in padded.items():
+            self.assertLess(device_size[dim], extent)
+            device_size[dim] = extent
+        stl = SpyreTensorLayout(
+            device_size, base.stride_map, base.device_dtype, base.valid_elements
+        )
+        x = x_cpu.to(device=DEVICE_NAME, device_layout=stl)
+
+        def chosen(graph, allocation):
+            return {
+                op.get_operation_name(): _D0_BY_4
+                for op in graph.operations
+                if isinstance(op, ComputedBuffer)
+            }
+
+        CollectTilingPasses.tiling = {}
+        with (
+            torch.no_grad(),
+            t_inductor_config.patch(force_disable_caches=True),
+            ts_inductor_config.patch(
+                sencores=4,
+                co_optimizing_lx_planning=True,
+                auto_coarse_tiling=True,
+                layout_solver="cpsat",
+                allow_all_ops_in_lx_planning=True,
+            ),
+            patch.object(ts_passes, "CustomPreSchedulingPasses", CollectTilingPasses),
+            patch(_CHOSEN_TILINGS, chosen),
+        ):
+            out = torch.compile(lambda t: 2 * t, dynamic=False)(x)
+
+        torch.testing.assert_close(out.cpu(), x_cpu * 2, atol=0.0, rtol=0.0)
+        return (
+            CollectTilingPasses.tiling,
+            x.device_tensor_layout(),
+            out.device_tensor_layout(),
+        )
+
+    def _assert_tiled_keeping_padding(self, shape, padded):
+        tiling, in_stl, out_stl = self._run_tiled(shape, padded)
+        nests = list(_nests(tiling).values())
+        self.assertEqual(len(nests), 1, _describe(tiling))
+        self.assertIsNone(_nest_mismatch(nests[0], (4,)), _describe(tiling))
+        # The full output buffer keeps the padded layout its tiles write into.
+        assert_layout_equal(self, out_stl, in_stl)
+
+    def test_tiles_the_padded_dim(self):
+        # Device dims [sticks, rows, 64]: 60 rows padded to 64, tiled 4 x 15.
+        # #6673 tested this tiling as rejected; this is the positive form its
+        # TODO(#741) asked for.
+        self._assert_tiled_keeping_padding((60, 64), {1: 64})
+
+    def test_tiles_beside_a_padded_dim(self):
+        # Device dims [d1, sticks, d0, 64]: d1's 60 padded to 64, d0 tiled.
+        self._assert_tiled_keeping_padding((4, 60, 128), {0: 64})
+
+    def test_tiles_beside_a_padded_dim_the_size_of_another(self):
+        # d1 padded to 64, the size of d0: matching by size cannot tell the
+        # two device dims of extent 64 apart.
+        self._assert_tiled_keeping_padding((64, 60, 128), {0: 64})
+
+    def test_tiles_beside_padded_sticks(self):
+        # 128 columns in 3 sticks rather than 2.
+        self._assert_tiled_keeping_padding((4, 60, 128), {1: 3})
 
 
 class SplitsOnTileTests(unittest.TestCase):

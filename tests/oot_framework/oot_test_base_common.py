@@ -54,6 +54,7 @@ from oot_framework.oot_upstream_patcher import (
 )
 from oot_framework.oot_test_config_models import (
     OOTTestConfig,
+    OpsNamedItem,
     Precision,
     SupportedOpConfig,
     SupportedModuleConfig,
@@ -72,6 +73,7 @@ from oot_framework.oot_test_utilities import (
     _platform_tags,
     _regex_entries_for_name,
     _build_test_entry_map,
+    _select_case_by_op_index,
     _select_entry_by_op_index,
     _select_entry_for_variant,
     _extract_op_name_from_method,
@@ -409,6 +411,7 @@ class OOTTestBase(PrivateUse1TestBase):  # type: ignore[name-defined]  # noqa: F
         base_test_name: str,
         generic_cls_name: str,
         entry: Optional["TestEntry"] = None,
+        case: Optional["OpsNamedItem"] = None,
     ) -> tuple:
         """Decide the behaviour of test variant based on config modes.
 
@@ -417,6 +420,10 @@ class OOTTestBase(PrivateUse1TestBase):  # type: ignore[name-defined]  # noqa: F
         ``instantiate_test``).  Passing it in avoids a second map lookup and
         ensures the correct entry is used when multiple entries share the same
         base test name.
+
+        ``case`` is the single ops.include item this variant was built from
+        (model-ops only).  A mode set there is the most specific declaration
+        there is, so it wins over the entry's blanket mode.
 
         Returns (enabled: bool, reason: Optional[str], xfail: bool, strict: bool)
         """
@@ -442,6 +449,12 @@ class OOTTestBase(PrivateUse1TestBase):  # type: ignore[name-defined]  # noqa: F
             effective_mode = entry.mode  # always set, default is mandatory_success
         else:
             effective_mode = cls.UNLISTED_TEST_MODE  # only for truly unlisted tests
+
+        # A per-case mode names one op with one set of inputs, so it overrides
+        # the entry's mode and the force_xfail flips below.
+        case_mode: Optional[str] = getattr(case, "mode", None)
+        if case_mode is not None:
+            effective_mode = case_mode
 
         # per-test label filter — skip if this entry's labels don't include the
         # active TEST_TYPE.  Empty labels means "no restriction; run whenever the
@@ -513,12 +526,12 @@ class OOTTestBase(PrivateUse1TestBase):  # type: ignore[name-defined]  # noqa: F
             ):
                 return False, f"Excluded op: {op_name}", False, False
 
-        if effective_mode == MODE_MANDATORY_SUCCESS:
+        if case_mode is None and effective_mode == MODE_MANDATORY_SUCCESS:
             op_cfg = cls.SUPPORTED_OPS_CONFIG.get(op_name) if op_name else None
             if op_cfg is not None and op_cfg.force_xfail:
                 effective_mode = MODE_XFAIL
 
-        if effective_mode == MODE_MANDATORY_SUCCESS and dtype_str:
+        if case_mode is None and effective_mode == MODE_MANDATORY_SUCCESS and dtype_str:
             try:
                 dtype = parse_dtype(dtype_str)
                 if dtype in cls.GLOBAL_DTYPE_FORCE_XFAIL:
@@ -786,6 +799,12 @@ class OOTTestBase(PrivateUse1TestBase):  # type: ignore[name-defined]  # noqa: F
                 list(resolved_entry.tags) if resolved_entry else []
             )
 
+            # The ops.include item behind this variant (model-ops only), whose
+            # mode/reason/raises declare the expectation for this one case.
+            resolved_case: Optional[OpsNamedItem] = _select_case_by_op_index(
+                method_name
+            )
+
             enabled, reason, is_xfail, is_strict = cls._should_run(
                 method_name=method_name,
                 base_test_name=name,
@@ -793,6 +812,7 @@ class OOTTestBase(PrivateUse1TestBase):  # type: ignore[name-defined]  # noqa: F
                 if generic_cls is not None
                 else "",
                 entry=resolved_entry,
+                case=resolved_case,
             )
 
             if not enabled:
@@ -889,8 +909,17 @@ class OOTTestBase(PrivateUse1TestBase):  # type: ignore[name-defined]  # noqa: F
             if is_xfail:
                 existing_fn = cls.__dict__.get(method_name)
                 if existing_fn is not None:
+                    # A per-case declaration says why it fails and with what;
+                    # an entry-level mode carries neither.
+                    xfail_kwargs: Dict[str, object] = {}
+                    if resolved_case is not None:
+                        if resolved_case.reason:
+                            xfail_kwargs["reason"] = resolved_case.reason
+                        raises = resolved_case.resolved_raises()
+                        if raises is not None:
+                            xfail_kwargs["raises"] = raises
 
-                    def _make_xfail_wrapper(fn, strict):
+                    def _make_xfail_wrapper(fn, strict, mark_kwargs=xfail_kwargs):
                         # Factory function to capture fn and strict per-method.
                         # Without this, all closures in the loop would share the
                         # last values of existing_fn and is_strict.
@@ -926,7 +955,7 @@ class OOTTestBase(PrivateUse1TestBase):  # type: ignore[name-defined]  # noqa: F
                         # since the unittest runner ignores pytest.mark.xfail on TestCase methods.
                         existing_marks = list(getattr(fn, "pytestmark", []))
                         _xfail_wrapper.pytestmark = existing_marks + [
-                            pytest.mark.xfail(strict=strict).mark
+                            pytest.mark.xfail(strict=strict, **mark_kwargs).mark
                         ]
                         # Copy per-variant tags onto wrapper so the hook can find them
                         # via fn._spyre_method_tags / fn._oot_method_tags when resolving

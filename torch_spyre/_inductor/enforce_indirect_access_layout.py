@@ -41,7 +41,11 @@ from torch._inductor.ir import (
 )
 from torch_spyre._C import SpyreTensorLayout
 
-from .constants import ELIDED_COPY_BACK_ATTR, RESTICKIFY_SUPPORTED_DEVICE_DTYPES
+from .constants import (
+    ELIDED_COPY_BACK_ATTR,
+    INDIRECT_RELAYOUT_ATTR,
+    RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
+)
 from .errors import Unsupported
 from .insert_restickify import (
     _fixed_tiled,
@@ -157,6 +161,7 @@ def _insert_relayout_copy(
     operations = graph.operations
     arg_name = value_buf.get_name()
     consumer_name = consumer_op.get_name()
+    before = {o.get_name() for o in operations}
     insert_restickify_on_node_inputs(
         consumer_op,
         [
@@ -169,6 +174,12 @@ def _insert_relayout_copy(
         ],
         operations,
     )
+    # Nothing about a restickify copy says it feeds an indirect access, so mark
+    # what this call inserted. The consumer keeps its name, so only the copy is
+    # new here.
+    for o in operations:
+        if isinstance(o, ComputedBuffer) and o.get_name() not in before:
+            setattr(o, INDIRECT_RELAYOUT_ATTR, True)
     logger.info(
         "enforce_indirect_access_layout: inserted relayout copy of %s before %s",
         arg_name,
@@ -329,7 +340,9 @@ def _materialize_unaligned_scatter_source(
             )
             continue
         dense_stl = _dense_scatter_source_stl(source_layout)
-        if dense_stl == source_layout.device_layout:
+        # Density is a question of geometry. dense_stl is rebuilt from host
+        # sizes, so its valid_elements need not match the source's.
+        if dense_stl.equals_ignoring_valid_elements(source_layout.device_layout):
             logger.debug(
                 "enforce_indirect_access_layout: scatter source candidate %s "
                 "is already dense",
@@ -454,6 +467,7 @@ def enforce_indirect_access_layout(graph: GraphLowering) -> None:
         if is_scatter:
             op = _materialize_unaligned_scatter_source(graph, op, dep_names)
             if op is not original_op:
+                # Check only: the materialized source must still carry the
+                # indirect-access requirement.
                 requirement = _get_indirect_access_dim_order_requirements(op)
                 assert requirement is not None
-                dep_names = requirement[0]

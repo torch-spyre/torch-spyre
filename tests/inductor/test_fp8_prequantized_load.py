@@ -45,7 +45,29 @@ import torch_spyre  # noqa: F401 — registers Spyre as the inductor backend
 from torch_spyre._inductor import config
 from torch_spyre._inductor.constants import FP8_E4M3FN_MAX
 
-DEVICE_TYPE = DEVICE.type  # 'spyre' — used for device.type comparisons
+
+def _assert_fp8_pipeline_close(out, ref):
+    """Compare an FP8 pipeline output with its CPU reference, in units of std(ref).
+
+    The device quantises the activation differently from the reference (fp16
+    is rounded to 9 mantissa bits on the device, and the E4M3 conversion rounds
+    ties away from zero), and its matmul has a gain of about +0.4%. Measured on
+    the card over 30 shapes (K 512 to 12800) and 3 to 20 seeds each (#5952),
+    out - ref had an rms of at most 1.97% of std(ref), and its largest element
+    was 0.084 * std(ref) beyond 0.02 * |ref|. Both scale with std(ref), i.e.
+    with sqrt(K), so a fixed atol fails at large K. Device and reference are
+    equally far from the exact fp64 product (rms 3.8% of its std).
+
+    Bounds: 0.15 * std(ref) per element (1.8x the largest seen; an exponential
+    fit to the measured tail puts a 1e-3 chance per seed of exceeding 0.116 *
+    std(ref) at 5M elements), and an rms of 3% of std(ref) (1.5x the largest
+    seen), which a 5% gain or scale error exceeds.
+    """
+    out, ref = out.float(), ref.float()
+    sd = ref.std().item()
+    rms = (out - ref).pow(2).mean().sqrt().item()
+    assert rms <= 0.03 * sd, f"rms(out - ref) = {rms:.4g} > 3% of std(ref) = {sd:.4g}"
+    torch.testing.assert_close(out, ref, atol=0.15 * sd, rtol=0.02)
 
 
 # ---------------------------------------------------------------------------
@@ -63,9 +85,7 @@ class TestDmaToSpyreFp8Kernel:
         weight = torch.randn(128, 256, dtype=torch.float16).to(torch.float8_e4m3fn)
         dev = _dma_to_spyre_fp8_kernel(weight)
 
-        assert dev.device.type == DEVICE_TYPE, (
-            f"Expected device {DEVICE}, got {dev.device}"
-        )
+        assert dev.device.type == DEVICE, f"Expected device {DEVICE}, got {dev.device}"
         assert dev.dtype == torch.float8_e4m3fn, f"Expected fp8, got {dev.dtype}"
         assert list(dev.shape) == [128, 256], f"Shape mismatch: {list(dev.shape)}"
 
@@ -85,7 +105,7 @@ class TestDmaToSpyreFp8Kernel:
         )
         dev = _dma_to_spyre_fp8_kernel(weight)
 
-        assert dev.device.type == DEVICE_TYPE
+        assert dev.device.type == DEVICE
         assert dev.dtype == torch.float8_e4m3fn
 
     def test_rejects_non_fp8(self):
@@ -119,7 +139,7 @@ class TestDmaToSpyreFp8Kernel:
                 torch.float8_e4m3fn
             )
             dev = _dma_to_spyre_fp8_kernel(weight)
-            assert dev.device.type == DEVICE_TYPE
+            assert dev.device.type == DEVICE
             assert dev.dtype == torch.float8_e4m3fn
             assert list(dev.shape) == [out_f, in_f]
 
@@ -156,7 +176,7 @@ class TestLoadModelToSpyreUseFp8Weights:
 
         for module in model.modules():
             if isinstance(module, nn.Linear):
-                assert module.weight.device.type == DEVICE_TYPE, (
+                assert module.weight.device.type == DEVICE, (
                     f"Expected weight on {DEVICE}, got {module.weight.device}"
                 )
                 assert module.weight.dtype == torch.float8_e4m3fn, (
@@ -190,7 +210,7 @@ class TestLoadModelToSpyreUseFp8Weights:
         )
         load_model_to_spyre(model, use_fp8_weights=True)
 
-        assert model[0].weight.device.type == DEVICE_TYPE
+        assert model[0].weight.device.type == DEVICE
         # dtype should be preserved (bfloat16 on device)
         assert model[0].weight.dtype == torch.bfloat16
 
@@ -239,8 +259,8 @@ class TestScaledMmWithPrequantizedWeight:
         assert q_weight.dtype == torch.float8_e4m3fn, (
             f"Expected float8_e4m3fn, got {q_weight.dtype}"
         )
-        assert q_weight.device.type == DEVICE_TYPE, (
-            f"Expected on {DEVICE_TYPE}, got {q_weight.device.type}"
+        assert q_weight.device.type == DEVICE, (
+            f"Expected on {DEVICE}, got {q_weight.device.type}"
         )
         assert q_weight.shape == torch.Size([n, k]), (
             f"Expected shape [{n}, {k}], got {q_weight.shape}"
@@ -478,9 +498,7 @@ class TestQuantScalePerTokenFp8WithPrequantizedWeight:
         cpu_ref = q_a_fp16 @ q_b_fp16.T
 
         out_cpu = result.to("cpu").to(torch.float16)
-        # atol=4.0: FP8 quantization error accumulated over K terms (see
-        # test_prequantized_closed_over for tolerance justification).
-        torch.testing.assert_close(out_cpu, cpu_ref, atol=4.0, rtol=0.1)
+        _assert_fp8_pipeline_close(out_cpu, cpu_ref)
 
 
 # ---------------------------------------------------------------------------
@@ -670,7 +688,7 @@ class TestPrequantizedFp8ModelShapes:
 
         w = _fp8_weight_exact(shape, ("SBDMA", shape))
         dev = _dma_to_spyre_fp8_kernel(w)
-        assert dev.device.type == DEVICE_TYPE
+        assert dev.device.type == DEVICE
         assert dev.dtype == torch.float8_e4m3fn
         assert list(dev.shape) == list(shape)
         with config.patch({"sencores": sencores}):
@@ -704,19 +722,12 @@ class TestPrequantizedFp8ModelShapes:
             for c in SENCORES_BASE
         ],
     )
-    def test_loader_matches_reference(self, n_out, k_in, variant, m, sencores, request):
+    def test_loader_matches_reference(self, n_out, k_in, variant, m, sencores):
         """SBDMA-08: the FP8 linear on a transferred weight gives the CPU result.
 
         "loader" transfers the weight through load_fp8_model_to_spyre, which passes
         the view p.t(); "contiguous" passes w.t().contiguous().
         """
-        if variant == "loader":
-            strict_xfail(
-                request,
-                raises=AssertionError,
-                reason="#6064: [fp8] FP8 model loader silently produces wrong weights:"
-                " it passes a transposed view, not a copy",
-            )
         from torch_spyre.model_utils import (
             _dma_to_spyre_fp8_kernel,
             load_fp8_model_to_spyre,
