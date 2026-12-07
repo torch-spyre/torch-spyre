@@ -949,7 +949,9 @@ def test_fixed_plan_handoff_keeps_feature_gates(mode):
         )
     collect.assert_not_called()
     assert generate.call_args.kwargs == (
-        {} if mode == "unsupported_solver" else {"lx_relayout_plans": []}
+        {"program": program}
+        if mode == "unsupported_solver"
+        else {"lx_relayout_plans": [], "program": program}
     )
 
 
