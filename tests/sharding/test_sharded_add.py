@@ -1674,6 +1674,51 @@ def test_noncontiguous_axis_round_trip(shape_per_shard, dim, dtype):
 
 
 @requires_emulation
+@pytest.mark.parametrize("dim", [0, 1])
+def test_expanded_host_source_scatters_exactly(dim):
+    """An expanded (stride-0) H2D source is materialized before the scatter.
+
+    The whole-tensor fast path narrows the host source per shard, and the
+    DataConversionInfo cannot describe an expanded dim (it is dropped,
+    #6543 case 1), so the DMA would read the source's storage layout
+    instead of the expanded one. The innermost-expanded case (Shard(1)
+    below) is the corrupting one; Shard(0) is pinned alongside it.
+    """
+    n = num_shards()
+    if dim == 0:
+        shape = (4 * n, 64)
+        seed = torch.arange(64, dtype=torch.float16).unsqueeze(0)
+    else:
+        shape = (4, 64 * n)
+        seed = torch.arange(4, dtype=torch.float16).unsqueeze(1)
+    expanded = seed.expand(shape)
+    assert 0 in expanded.stride()
+
+    x = _sharded(torch.zeros(shape, dtype=torch.float16), dim, n)
+    x.copy_(expanded)
+
+    # No unsharded control: the ordinary H2D path has the same
+    # expanded-source corruption (#6543 case 1, unfixed there), so it
+    # cannot serve as the reference here.
+    assert torch.equal(x.cpu(), expanded)
+
+
+@requires_emulation
+def test_transposed_host_source_scatters_exactly():
+    """A transposed (non-dense, overlapping-free) H2D source copies exactly."""
+    n = num_shards()
+    base = _exact_source((64 * n, 4), torch.float16)
+    src = base.t()
+    assert not src.is_contiguous()
+
+    x = _sharded(torch.zeros(4, 64 * n, dtype=torch.float16), 1, n)
+    x.copy_(src)
+
+    assert torch.equal(src.to("spyre").cpu(), src)
+    assert torch.equal(x.cpu(), src)
+
+
+@requires_emulation
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("dim", [0, 1])
 @pytest.mark.parametrize("box", [False, True], ids=["whole", "box_view"])

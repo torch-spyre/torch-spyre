@@ -20,11 +20,16 @@ emulation (or device) process::
     FLEX_DEVICE=EMUL1p5 SENCORES=8 \\
         python3 tests/sharding/bench_sharded_copy.py
 
-Measures the whole-tensor H2D scatter (``to_sharded``) and D2H gather
-(``.cpu()``) for ``Shard(0)`` (contiguous axis) against ``Shard(d>0)``
-(strided host slices), at 8 and 16 shards, on an LLM-style
-``[tokens, hidden]`` fp16 activation and a 3-D tensor. Prints the median
-and the Shard(d>0)/Shard(0) ratio per direction.
+Measures the whole-tensor H2D scatter and D2H gather (``.cpu()``) for
+``Shard(0)`` (contiguous axis) against ``Shard(d>0)`` (strided host
+slices), at 8 and 16 shards, on an LLM-style ``[tokens, hidden]`` fp16
+activation and a 3-D tensor. Prints the median per direction.
+
+Two H2D numbers are reported: ``to_sharded`` (the user-facing call) and
+``copy_`` into an already-allocated sharded tensor. ``to_sharded``
+includes the allocation of the sharded storage, shard planning and
+argument validation on top of the scatter itself, so it is an upper
+bound; the ``copy_`` number isolates the transfer.
 """
 
 from __future__ import annotations
@@ -57,7 +62,10 @@ def main() -> int:
         ("3d-fp16", (16, 128, 512), [0, 2], torch.float16),
     ]
     print(f"num_shards={shards} reps={reps}")
-    print(f"{'case':<18} {'dim':>3} {'H2D ms':>9} {'D2H ms':>9} {'bytes':>10}")
+    print(
+        f"{'case':<18} {'dim':>3} {'to_sharded ms':>13} {'copy_ ms':>9} "
+        f"{'D2H ms':>9} {'bytes':>10}"
+    )
     for name, shape, dims, dtype in cases:
         for dim in dims:
             cpu = torch.zeros(*shape, dtype=dtype)
@@ -65,10 +73,14 @@ def main() -> int:
             h2d = _bench(
                 lambda: torch.spyre.to_sharded(cpu, Shard(dim), num_shards=shards), reps
             )
+            # The same scatter without to_sharded's allocation, planning
+            # and validation.
+            h2d_copy = _bench(lambda: x.copy_(cpu), reps)
             d2h = _bench(lambda: x.cpu(), reps)
             total = cpu.numel() * cpu.element_size()
             print(
-                f"{name:<18} {dim:>3} {h2d * 1e3:>9.2f} {d2h * 1e3:>9.2f} {total:>10}"
+                f"{name:<18} {dim:>3} {h2d * 1e3:>13.2f} {h2d_copy * 1e3:>9.2f} "
+                f"{d2h * 1e3:>9.2f} {total:>10}"
             )
     return 0
 
