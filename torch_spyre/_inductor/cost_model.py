@@ -1809,29 +1809,21 @@ def _loop_reread_bytes(ops: list) -> float:
     verified quantity. Charging them here made ``matmul_k`` 7.9 -> 32.4 % and
     ``bmm_3d2d`` 18.0 -> 38.8 %, so they are excluded until that inconsistency is fixed.
 
-    LIVE: the extractor sets the invariant input's factor (``_loop_factor_for_index``
-    repeats an arg at every level whose tiled symbols its index lacks -- matmul B under
-    M-tiling), so an output-tiled matmul's B carries ``loop_factor = L`` and
-    ``OpFeatures.read_bytes`` already counts all ``L`` passes. ``predict_ops`` takes
-    this excess back out of ``R`` (``_loop_reread_base_bytes``) whenever it prices it
-    with the fitted term, so the repeats are charged once.
+    LIVE: the extractor gives an output-tiled matmul's B ``loop_factor = L``
+    (``_loop_factor_for_index``), so ``R`` already holds all ``L`` passes;
+    ``predict_ops`` moves this excess out of ``R`` into the fitted term.
 
-    The excess never exceeds what the arg contributes to ``R``:
+    It never exceeds what ``R`` holds for the arg:
 
-    * A PER-CORE REPLICA operand (``replicated_hbm_elems`` non-zero) has all of its
-      loads, repeats included, taken out of ``R`` and priced by
-      ``_replicated_operand_reads``, so it has no repeats left here.
-    * A GRAPH INPUT read by several ops of one fused bundle is one load:
-      ``_fused_hbm_bytes`` keeps only the use with the most HBM bytes. Its repeats are
-      that same use's -- not summed across readers, and not taken from a different
-      reader. ``_replicated_operand_reads`` may also take another reader's replica
-      loads of the same input out of ``R``, so the repeats are capped at what ``R``
-      still holds for the input after that. Internal buffers stay summed per read, as
-      in ``_fused_hbm_bytes``.
+    * a per-core replica operand has no repeats here: ``_replicated_operand_reads``
+      already moves all its loads out of ``R``;
+    * a graph input read by several ops counts the repeats of the use
+      ``_fused_hbm_bytes`` keeps, capped at what is left after another reader's
+      replica loads. Internal buffers are summed per read, as there.
     """
-    extra = 0  # int, so sympy Integer sizes stay Integer (``R=75497472B``)
-    kept: dict = {}  # graph input name -> (bytes _fused_hbm_bytes keeps, its repeats)
-    replicas: dict = {}  # graph input name -> replica bytes taken out of R for it
+    extra = 0  # int: sympy Integer sizes stay whole
+    kept: dict = {}  # graph input -> (bytes R keeps, their repeats)
+    replicas: dict = {}  # graph input -> its replica bytes (dedup as there)
     for o in ops:
         for a in o.args:
             if a.role != "input":
@@ -1846,7 +1838,6 @@ def _loop_reread_bytes(ops: list) -> float:
                 if a.name in kept
                 else (b, repeats)
             )
-            # The same per-name dedup as `_replicated_operand_reads`.
             rep = a.replicated_hbm_elems() * o.dtype_bytes
             if not (isinstance(rep, int) and rep == 0):
                 replicas[a.name] = (
@@ -1860,25 +1851,27 @@ def _loop_reread_bytes(ops: list) -> float:
 
 
 def _larger_use(kept, new):
-    """``(bytes, repeats)`` of the use ``_fused_hbm_bytes`` keeps for a graph input:
-    its ``max`` keeps the first of equal uses and a later one only when strictly
-    larger. Under solver symbols that ``max`` is a ``sympy.Max``, so the repeats
-    follow it as a ``Piecewise`` on the same comparison."""
+    """``(bytes, repeats)`` of the use ``_fused_hbm_bytes``'s ``max`` keeps. Equal
+    uses keep the larger repeats, so op order does not matter; over solver symbols
+    the choice is a ``Piecewise`` on the same comparisons."""
     (b_kept, r_kept), (b_new, r_new) = kept, new
+    tie = (b_kept, max(r_kept, r_new))
     if isinstance(b_kept, sympy.Basic) or isinstance(b_new, sympy.Basic):
         if sympy.expand(b_new - b_kept) == 0:
-            return kept
+            return tie
         larger = sympy.StrictGreaterThan(b_new, b_kept)
         if larger not in (sympy.true, sympy.false):
-            return max(b_kept, b_new), sympy.Piecewise((r_new, larger), (r_kept, True))
+            return max(b_kept, b_new), sympy.Piecewise(
+                (r_new, larger), (tie[1], sympy.Eq(b_new, b_kept)), (r_kept, True)
+            )
         return new if larger == sympy.true else kept
+    if b_new == b_kept:
+        return tie
     return new if b_new > b_kept else kept
 
 
 def _arg_loop_repeat_bytes(o, a):
-    """One read's loop-invariant repeats (see :func:`_loop_reread_bytes`): an input
-    of a matmul whose loop tiles an output dim, not LX-resident, not a per-core
-    replica load."""
+    """One read's repeats: an HBM, non-replica input of an output-tiled matmul."""
     if not getattr(o, "is_matmul", False):
         return 0
     lf = getattr(a, "loop_factor", 1) or 1
@@ -1899,8 +1892,7 @@ def _arg_loop_repeat_bytes(o, a):
 
 
 def _shared_load_flag(a):
-    """1 when none of the arg's loads are per-core replicas, else 0 -- the complement
-    of :meth:`ArgTraffic.replicated_hbm_elems`, with the same symbolic case."""
+    """0 for a per-core replica operand, else 1 (``replicated_hbm_elems``' cases)."""
     if a.broadcast or a.replication == 1:
         return 1
     if isinstance(a.replication, sympy.Basic):
@@ -1909,24 +1901,19 @@ def _shared_load_flag(a):
 
 
 def _loop_reread_base_bytes(ops: list, p: "CostParams"):
-    """Repeat bytes to take out of the base read ``R`` before the bandwidth model.
+    """Repeat bytes to move out of ``R`` when the fitted term prices them.
 
-    ``OpFeatures.read_bytes`` / ``_fused_hbm_bytes`` already scale each arg by its
-    ``loop_factor``, so ``R`` holds every pass of a loop-invariant matmul operand.
-    When ``loop_reread_scale`` is set, ``predict_ops`` prices those repeats with its
-    own fitted term (``loop_reread_scale * _loop_reread_bytes / mm_bw_read_gbps``),
-    so they leave ``R`` here and are charged once. With the term disabled
-    (``loop_reread_scale == 0``, as the scratchpad allocator sets it), ``R`` keeps
-    them at the base rate and nothing changes.
+    ``R`` scales each arg by its ``loop_factor``, so it holds every pass. With
+    ``loop_reread_scale`` set, the repeats leave ``R`` here and are charged once by
+    the fitted term; at 0 (the scratchpad allocator) ``R`` keeps them.
     """
     if not p.loop_reread_scale:
         return 0
     extra = _loop_reread_bytes(ops)
-    # Whole bytes as an int, so the report prints ``R=75497472B``, not ``...0B``.
-    # Extracted sizes are sympy Integers.
-    if isinstance(extra, sympy.Integer):
-        return int(extra)
-    if isinstance(extra, float) and extra.is_integer():
+    # Whole bytes, so the report prints ``R=75497472B``.
+    if isinstance(extra, sympy.Integer) or (
+        isinstance(extra, float) and extra.is_integer()
+    ):
         return int(extra)
     return extra
 
@@ -3165,8 +3152,8 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
     # inside `mem`). Measured: at cores=32 each extra iteration costs 0.90-1.24x a full
     # HBM pass over B at 150 GB/s (B = 2/4/8/16 MB -> 1.24/0.99/0.97/0.90), while the
     # marginal cost itself spans 5.8x -- so it scales with the operand, and is not a
-    # fixed per-iteration overhead. These are the bytes `_loop_reread_base_bytes` took
-    # out of R above, so the repeats are charged here once.
+    # fixed per-iteration overhead. The bundle path moved exactly these bytes out of R;
+    # the per-op path moved each op's own repeats, so the repeats cost the same.
     mem_t += p.loop_reread_scale * _loop_reread_bytes(ops) / p.mm_bw_read_gbps
 
     if p.use_bundled_cost_model:
@@ -3603,8 +3590,7 @@ def explain(ops: list, params: CostParams | None = None) -> str:
             )
             compute_ns += us * passes * 1000.0
         R, W = _fused_hbm_bytes(ops)  # external input counted once (fused kernel)
-        # The same R predict_ops prices: replica loads and loop-invariant repeats
-        # are charged by their own terms, printed below, not at the base rate.
+        # The bundle path's R: replica loads and loop repeats are priced below.
         rep_bytes, rep_ns = _replicated_operand_reads(ops, p)
         loop_bytes = _loop_reread_base_bytes(ops, p)
         R = R - rep_bytes - loop_bytes

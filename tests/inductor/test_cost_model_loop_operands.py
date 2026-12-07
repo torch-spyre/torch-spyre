@@ -619,13 +619,30 @@ def test_r_loses_only_what_it_holds_for_a_shared_weight(
     weight, tiles, name, repeats, weight_left
 ):
     ops = _shared_weight_bundle(weight, tiles, name)
-    p = CostParams()
+    single = [
+        dataclasses.replace(
+            o, args=[dataclasses.replace(a, loop_factor=1) for a in o.args]
+        )
+        for o in ops
+    ]
+    p = CostParams(overlap_gamma=0.0)
     r, _ = _fused_hbm_bytes(ops)
     rep_bytes, _ = _replicated_operand_reads(ops, p)
     activations = sum(o.args[1].elems * o.dtype_bytes for o in ops)
     assert _loop_reread_bytes(ops) == repeats * _PASS
     left = r - rep_bytes - _loop_reread_base_bytes(ops, p)
     assert left == activations + weight_left * _PASS
+    # The repeats cost one fitted charge on the bundle and the per-op path alike.
+    once = p.loop_reread_scale * repeats * _PASS / p.mm_bw_read_gbps
+    for bias in ([], [_bias_add()]):
+        cost = predict_ops(ops + bias, p) - predict_ops(single + bias, p)
+        assert cost == pytest.approx(once, rel=1e-6, abs=1e-6)
+
+
+def test_equal_uses_keep_the_repeats_in_either_order():
+    """Both readers move 8 passes; only the output-tiled one has repeats."""
+    ops = _shared_weight_bundle(None, tiles=False)
+    assert _loop_reread_bytes(ops) == _loop_reread_bytes(ops[::-1]) == _repeat_bytes()
 
 
 def test_a_shared_weight_follows_the_symbolic_max_r_keeps():
