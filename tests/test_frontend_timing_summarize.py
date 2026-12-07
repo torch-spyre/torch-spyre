@@ -830,9 +830,8 @@ class TestIdentityConflicts:
         assert "refusing to summarize" not in capsys.readouterr().err
 
     def test_an_arm_changing_the_config_is_not_a_conflict(self, tmp_path):
-        # An arm exists to change the config: the three shipped arms set
-        # lx_planner_relayout, lx_solver_relayout_groups_per_edge and sencores,
-        # all read at import. Comparing every record against every other
+        # An arm exists to change the config: the shipped arms set
+        # lx_planner_relayout and sencores, both read at import. Comparing every record against every other
         # therefore rejected every weekly sweep, which is the only tier holding
         # an arm and the only tier scaling.py can fit.
         for n in (1, 2):

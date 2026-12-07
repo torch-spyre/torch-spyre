@@ -37,10 +37,7 @@ from typing import Any
 import numpy as np
 import sympy
 
-from torch_spyre._inductor.scratchpad.plan_solver import (
-    EdgeRelayoutCharge,
-    RelayoutCharge,
-)
+from torch_spyre._inductor.scratchpad.plan_solver import EdgeRelayoutCharge
 
 
 def _fold(binary: Callable[[Any, Any], Any]) -> Callable[..., Any]:
@@ -66,15 +63,6 @@ def _piecewise(*parts: Any) -> Any:
     for value, condition in zip(reversed(values[:-1]), reversed(conditions[:-1])):
         result = np.where(condition, value, result)
     return result
-
-
-def _relayout_charge(is_lx: Any, division: Any, *prices: Any) -> Any:
-    """``RelayoutCharge(is_lx, division, *prices)``: is_lx times the price at the
-    division, 0 at a division past the prices, the division rounded to the nearest
-    integer as the class's own ``_imp_`` rounds it."""
-    index = _floats(np.rint)(division)
-    priced = [index == i for i in range(len(prices))]
-    return is_lx * (np.select(priced, prices, default=0.0) if priced else 0.0)
 
 
 def _edge_relayout_charge(
@@ -117,7 +105,6 @@ NUMPY_FUNC_MAP: dict[type, Callable[..., Any]] = {
     sympy.ITE: np.where,
     sympy.Piecewise: _piecewise,
     sympy.KroneckerDelta: np.equal,
-    RelayoutCharge: _relayout_charge,
     EdgeRelayoutCharge: _edge_relayout_charge,
 }
 

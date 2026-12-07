@@ -357,16 +357,6 @@ TRANSFER_CERTIFICATES = (
         (_CACHE_HANDOFF_E2E,),
     ),
     TransferCertificate(
-        "Full-replica shortlist reservation",
-        "torch_spyre._inductor.scratchpad.allocator.CoOptimizingAllocator._cap_relayout_groups",
-        "ownership flag ON; cheapest priced full replica; an existing unpinned "
-        "slot; sibling pins, prices and cap preserved; solver may decline the copy",
-        (
-            "test_solver_relayout_decision.py::test_relayout_full_replica_preserves_sibling_pins",
-        ),
-        (_CACHE_HANDOFF_E2E,),
-    ),
-    TransferCertificate(
         "Updated-input cache snapshot",
         "torch_spyre._inductor.scratchpad.lx_relayout._is_activation_source",
         "earlier direct cache mutation; immutable restickified snapshot; "
@@ -432,7 +422,7 @@ TRANSFER_CERTIFICATES = (
     TransferCertificate(
         "Full-parent copy for local subranges",
         "torch_spyre._inductor.scratchpad.lx_relayout.materialize_lx_relayouts",
-        "complete parent copied once per destination group; every partial reader "
+        "complete parent copied once per reading edge; every partial reader "
         "re-certified against the destination view; positive disjoint LX spans",
         (
             "test_subrange_transfer.py::test_gate_up_siblings_have_distinct_copy_identity",

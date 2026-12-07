@@ -837,21 +837,13 @@ class TableLowering(Printer):
         positions = tuple(self._inputs(expr))
         return _switch(tuple(values.tolist()), index, rest, positions, self.cap)
 
-    def _print_RelayoutCharge(self, expr: sympy.Function) -> AbstractRealization | None:
-        """RelayoutCharge(is_lx, division, *prices), is_lx times the price at the
-        division, gated (_gated) as that product over its prices, one list on the
-        division. Declined where is_lx reads no variable or is no gate."""
-        is_lx, *others = expr.args
-        if not is_lx.free_symbols:
-            return None
-        return self._gated(expr, [is_lx, expr.func(sympy.S.One, *others)])
-
     def _print_EdgeRelayoutCharge(
         self, expr: sympy.Function
     ) -> AbstractRealization | None:
         """EdgeRelayoutCharge(is_relayout, division_src, division_dst, n_dst,
-        *prices), gated by is_relayout as _print_RelayoutCharge is: the price
-        table over the two divisions under the literal."""
+        *prices), is_relayout times the price table over the two divisions,
+        gated (_gated) as that product, one list on the pair. Declined where
+        is_relayout reads no variable or is no gate."""
         is_relayout, *others = expr.args
         if not is_relayout.free_symbols:
             return None

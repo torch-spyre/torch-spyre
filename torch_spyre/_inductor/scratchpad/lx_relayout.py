@@ -123,10 +123,10 @@ class RelayoutCandidate:
     and to the enumeration that builds it, nowhere else.
 
     ``group`` identifies the DESTINATION per-core view of ``parent``, interned
-    per parent by the allocator for one solve: every candidate that lands on
-    the same view of the same parent shares one shuffle and one LX destination
-    (``RelayoutCopyBuffer``), so the solver prices and places the group once,
-    not per edge.
+    per parent by the allocator for one solve, so candidates that land on the
+    same view of the same parent can be told apart from the rest. Every read
+    edge relayouts into its own copy today; consumers sharing one copy of a
+    view is future work.
 
     Each view carries the physical core count it was built for (every core's
     owner slot within its split), so ``num_cores`` is the source view's and
@@ -217,10 +217,8 @@ class RelayoutCandidate:
 class ChosenRelayout:
     """A fired :class:`RelayoutCandidate` with the solved address of its copy.
 
-    Every consumer of one (parent, group) the solver served reads the group's
-    single copy (``RelayoutCopyBuffer``), so all of them carry the same
-    address; the commit path folds them into one plan
-    (:meth:`FiredRelayoutGroup.from_chosen`).
+    Each fired read edge has its own copy, placed at the consumer's tick; the
+    commit path builds one plan per edge (:meth:`FiredRelayoutGroup.from_chosen`).
     """
 
     candidate: RelayoutCandidate
@@ -235,12 +233,10 @@ class ChosenRelayout:
 
 @dataclasses.dataclass(frozen=True)
 class FiredRelayoutGroup:
-    """The consumers of one (parent, destination view) the solver served from
-    the group's copy: one shuffle, one LX residency at ``destination_address``.
-
-    Members share the source division, both views and the address by
-    construction (they read one buffer the solver placed once), which
-    :meth:`from_chosen` verifies rather than trusts.
+    """The consumers one LX copy of ``parent`` serves: one shuffle, one LX
+    residency at ``destination_address``. Every fired edge has its own copy
+    today, so a group has one member; the type keeps the shape a shared copy
+    would need.
     """
 
     parent: str
@@ -280,51 +276,21 @@ class FiredRelayoutGroup:
         )
 
     @classmethod
-    def from_chosen(
-        cls, chosen: Iterable[ChosenRelayout], shared: bool = True
-    ) -> list[FiredRelayoutGroup]:
-        """Regroup fired edges by (parent, destination view).
+    def from_chosen(cls, chosen: Iterable[ChosenRelayout]) -> list[FiredRelayoutGroup]:
+        """One group per fired edge, each edge having its own copy.
 
-        With ``shared`` False (implied relayouts, where every edge has its own
-        copy) each fired edge is its own group.
-
-        Deterministic order (sorted keys, members sorted by consumer name) so
-        plan construction, and hence destination naming, is reproducible.
+        Deterministic order (sorted by parent, destination view and consumer)
+        so plan construction, and hence destination naming, is reproducible.
         """
-        by_group: dict[tuple[str, int, str], list[ChosenRelayout]] = {}
-        for ch in chosen:
-            c = ch.candidate
-            key = (c.parent, c.group, "" if shared else c.consumer)
-            by_group.setdefault(key, []).append(ch)
-        groups: list[FiredRelayoutGroup] = []
-        for (parent, group, _), members in sorted(by_group.items()):
-            members.sort(key=lambda ch: ch.candidate.consumer)
-            first = members[0]
-            for m in members[1:]:
-                agree = (
-                    m.candidate.source_division == first.candidate.source_division
-                    and m.candidate.source_view.same_partition(
-                        first.candidate.source_view
-                    )
-                    and m.candidate.destination_view.same_partition(
-                        first.candidate.destination_view
-                    )
-                    and m.candidate.num_cores == first.candidate.num_cores
-                    and m.candidate.destination_num_cores
-                    == first.candidate.destination_num_cores
-                    and m.candidate.source_footprint_bytes
-                    == first.candidate.source_footprint_bytes
-                    and m.candidate.destination_footprint_bytes
-                    == first.candidate.destination_footprint_bytes
-                    and m.destination_address == first.destination_address
-                )
-                if not agree:
-                    raise AssertionError(
-                        f"relayout group {parent}/g{group}: members disagree on "
-                        f"geometry or placement: {first} vs {m}"
-                    )
-            groups.append(cls(parent, group, tuple(members)))
-        return groups
+        ordered = sorted(
+            chosen,
+            key=lambda ch: (
+                ch.candidate.parent,
+                ch.candidate.group,
+                ch.candidate.consumer,
+            ),
+        )
+        return [cls(ch.candidate.parent, ch.candidate.group, (ch,)) for ch in ordered]
 
 
 def relayouts_implied_by_plan(
@@ -377,7 +343,6 @@ def realize_relayouts(
     reserved: Mapping[tuple[str, str], ChosenRelayout],
     source_addresses: Mapping[str, int],
     *,
-    shared: bool = True,
     uncertifiable_sources: Iterable[str] = (),
 ) -> tuple[list[LXRelayoutPlan], list[tuple[str, str]]]:
     """Build the plans to materialize from the committed collector's plans.
@@ -388,11 +353,9 @@ def realize_relayouts(
     does. ``reserved`` is what the solve adds: per (source, consumer) edge it
     realizes, the LX address it reserved for the copy. A plan here is a
     certified plan cut down to the realized consumers, split into the copies
-    the solve placed, with both addresses set. With ``shared`` (candidate
-    copies) the consumers of one candidate group read one copy; without it
-    (implied relayouts) each edge has its own copy, alive only at its
-    consumer, so two edges' copies may share an address at different times
-    and are still two plans.
+    the solve placed, with both addresses set. Each edge has its own copy,
+    alive only at its consumer, so two edges' copies may share an address at
+    different times and are still two plans.
 
     The two must agree, and a disagreement raises: every realized edge must
     be certified, with the same source and destination views, core count and
@@ -415,9 +378,9 @@ def realize_relayouts(
         for consumer in plan.consumer_names:
             by_edge[plan.source_name, consumer] = (index, plan)
 
-    members: dict[tuple[str, int, tuple[int, str]], list[str]] = {}
-    plan_of: dict[tuple[str, int, tuple[int, str]], LXRelayoutPlan] = {}
-    address_of: dict[tuple[str, int, tuple[int, str]], int] = {}
+    members: dict[tuple[str, int, str], list[str]] = {}
+    plan_of: dict[tuple[str, int, str], LXRelayoutPlan] = {}
+    address_of: dict[tuple[str, int, str], int] = {}
     leftover: list[tuple[str, str]] = []
     for edge in sorted(reserved):
         source, consumer = edge
@@ -467,13 +430,7 @@ def realize_relayouts(
                 f"{dict(c.destination_view.work_slice_dims)}, {c.num_cores} cores, "
                 f"spans {c.source_footprint_bytes}/{c.destination_footprint_bytes} B)"
             )
-        key = (source, index, (c.group, "" if shared else consumer))
-        if key in address_of and address_of[key] != chosen.destination_address:
-            raise RuntimeError(
-                f"LX relayout {source} -> {consumer}: one copy of group "
-                f"{c.group} was placed at {address_of[key]} and at "
-                f"{chosen.destination_address}"
-            )
+        key = (source, index, consumer)
         address_of[key] = chosen.destination_address
         members.setdefault(key, []).append(consumer)
         plan_of[key] = plan

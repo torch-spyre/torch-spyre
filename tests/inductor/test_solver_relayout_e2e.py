@@ -57,17 +57,9 @@ if not hasattr(getattr(torch.ops, "test_solver_relayout_e2e", None), "opaque_clo
     _OPAQUE_LIB._register_fake("opaque_clone", lambda x: torch.empty_like(x))
 
 
-@pytest.fixture(params=["cpsat", "cpsat_implied", "simulated_annealing"])
+@pytest.fixture(params=["cpsat", "simulated_annealing"])
 def coopt(request):
-    """Co-optimizing planning under each layout solver that decides relayouts,
-    and CP-SAT again with relayouts implied by the plan
-    (``lx_solver_relayout_mode="implied"``)."""
-    if request.param == "cpsat_implied":
-        return {
-            "co_optimizing_lx_planning": True,
-            "layout_solver": "cpsat",
-            "lx_solver_relayout_mode": "implied",
-        }
+    """Co-optimizing planning under each layout solver that decides relayouts."""
     return {"co_optimizing_lx_planning": True, "layout_solver": request.param}
 
 
@@ -782,13 +774,10 @@ def test_two_relayout_edges_into_one_consumer(monkeypatch, coopt):
     torch.testing.assert_close(out.cpu(), ref, rtol=2**-8, atol=2**-6)
 
 
-def test_one_source_two_consumers_share_one_relayout(monkeypatch, coopt):
+def test_one_source_two_consumers_each_get_their_own_relayout(monkeypatch, coopt):
     """relu(h) and abs(h) from one h with both edges forced. Both consumers
-    want the same destination view of h, so they form one relayout GROUP: one
-    shuffle, one LX destination spanning both consumers' ticks, one plan read
-    by both, and the objective charges it once (see the decision tests for
-    the per-edge vs per-group economics). With implied relayouts
-    (``lx_solver_relayout_mode="implied"``) each edge has its own copy: two
+    want the same destination view of h, but a relayout is a property of its
+    read edge: each edge has its own copy at its consumer's tick, so two
     plans, one consumer each. Each output is correct."""
     forced = _arm_forced(monkeypatch)
     recorded = forced.plans
@@ -802,18 +791,11 @@ def test_one_source_two_consumers_share_one_relayout(monkeypatch, coopt):
     with config.patch(coopt):
         o1, o2 = torch.compile(fn, dynamic=False)(ht.to("spyre"))
 
-    if coopt.get("lx_solver_relayout_mode") == "implied":
-        forced.assert_emitted_in_lx(expected_plans=2)
-        consumers = sorted(name for plan in recorded for name in plan.consumer_names)
-        assert len(consumers) == 2 and len(set(consumers)) == 2, (
-            f"each consumer must have its own plan: {consumers}"
-        )
-    else:
-        forced.assert_emitted_in_lx(expected_plans=1)
-        (plan,) = recorded
-        assert len(plan.consumer_names) == 2, (
-            f"one shared plan must serve both consumers: {plan.consumer_names}"
-        )
+    forced.assert_emitted_in_lx(expected_plans=2)
+    consumers = sorted(name for plan in recorded for name in plan.consumer_names)
+    assert len(consumers) == 2 and len(set(consumers)) == 2, (
+        f"each consumer must have its own plan: {consumers}"
+    )
     torch.testing.assert_close(
         o1.cpu(),
         torch.relu(torch.neg(ht.float())).to(torch.float16),
@@ -1094,46 +1076,6 @@ def test_same_group_coarse_tiled_edge_is_offered_and_priced_per_trip(monkeypatch
 
     ref = ((torch.abs(ha.float()) + hb.float()) * 2).to(torch.float16)
     torch.testing.assert_close(out.cpu(), ref, rtol=2**-8, atol=2**-6)
-
-
-def test_sibling_pins_leave_an_untiled_edge_capped(monkeypatch):
-    """Outside a coarse-tiling loop no consumer division counts as pinned by a
-    sibling parent, so the per-edge cap holds there. On this fanout graph the
-    sum's other parent matches most of each add's divisions, so pinning them
-    would leave most edges uncapped."""
-    kept_per_edge = []
-    orig_cap = alloc_mod.CoOptimizingAllocator._cap_relayout_groups
-
-    def spy_cap(*args):
-        out = orig_cap(*args)
-        kept_per_edge.append(len({c.group for c in out}))
-        return out
-
-    monkeypatch.setattr(
-        alloc_mod.CoOptimizingAllocator, "_cap_relayout_groups", staticmethod(spy_cap)
-    )
-
-    def fn(x):
-        producer = torch.relu(x)
-        total = producer * 1.0
-        for i in range(2, 9):
-            total = total + producer * float(i)
-        return total
-
-    torch._inductor.codecache.FxGraphCache.clear()
-    torch._dynamo.reset()
-    torch.manual_seed(0)
-    host = torch.randn(256, 1024, dtype=torch.float16)
-    with config.patch(_COOPT):
-        out = torch.compile(fn, dynamic=False)(host.to("spyre"))
-
-    assert kept_per_edge, "no relayout edge reached the cap"
-    assert max(kept_per_edge) <= config.lx_solver_relayout_groups_per_edge
-    # Each op rounds to dl16 (9 fraction bits, unit roundoff 2**-10). Input
-    # conversion, one multiply and up to 7 adds give a relative error near
-    # 9 * 2**-10, under rtol.
-    ref = torch.relu(host.float()) * sum(range(1, 9))
-    torch.testing.assert_close(out.cpu().float(), ref, rtol=1e-2, atol=1e-2)
 
 
 def test_sa_cooptimizer_binds_the_relayout_terms_it_is_handed(monkeypatch):
@@ -2159,8 +2101,8 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
                 continue
             prefix_sources.add(parent)
             if mode == "no_copy":
-                # cap=0 means unlimited. Remove only the actual prefix edge's
-                # candidates, leaving all unrelated allocator choices intact.
+                # Remove only the actual prefix edge's candidates, leaving all
+                # unrelated allocator choices intact.
                 removed_candidates.extend(result.pop(parent, []))
         return result
 
@@ -2303,8 +2245,6 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
     )
     compiled = torch.compile(fn, dynamic=False, fullgraph=True)
     options = {**_COOPT, "sencores": 32, "lx_same_tile_group_relayout": False}
-    if mode == "no_copy":
-        options["lx_solver_relayout_groups_per_edge"] = 0
     with config.patch(options):
         for tail in (512.0, float("nan")):
             # One selected element per output makes the reduction exact. Every

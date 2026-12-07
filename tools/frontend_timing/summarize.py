@@ -545,8 +545,8 @@ def identity_conflicts(records: list[Record]) -> list[str]:
             shown = ", ".join(sorted(s[:60] for s in seen)[:3])
             conflicts.append(f"{key} differs across records: {shown}")
     # Config is compared within each arm, not across them. An arm exists to change
-    # the config -- the three shipped arms set lx_planner_relayout,
-    # lx_solver_relayout_groups_per_edge and sencores, all read at import -- so
+    # the config -- the shipped arms set lx_planner_relayout and sencores, both
+    # read at import -- so
     # comparing every record against every other rejected any sweep containing one,
     # which is every weekly sweep. An arm is already part of a point's identity and
     # is never averaged into its control; this makes the check agree with that.

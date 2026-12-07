@@ -384,11 +384,10 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
     tile_reads: dict[str, "TileReads"] = field(default_factory=dict)
     chosen_division: Optional[int] = None
     # Solver-chosen relayouts feeding this consumer: parent_buf_name -> the
-    # fired candidate with the destination address (bytes) of the group's copy
-    # (:class:`RelayoutCopyBuffer`). Written back by the solver when this
-    # consumer reads the parent through a resident copy. Every consumer served
-    # by one copy carries the same address; the commit path materializes one
-    # plan per fired group (``FiredRelayoutGroup.from_chosen``).
+    # fired candidate with the destination address (bytes) of the edge's copy.
+    # Written back by the solver when this consumer reads the parent through a
+    # relayout; each edge has its own copy, and the commit path materializes
+    # one plan per edge (``FiredRelayoutGroup.from_chosen``).
     chosen_relayouts: dict[str, "ChosenRelayout"] = field(default_factory=dict)
     boundary: BufferType = BufferType.Intermediate
 
@@ -420,7 +419,7 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
         The per-axis split symbols (:attr:`sym_core_divs`) carry the division's
         *shape* into the cost model; this carries its *identity*, for terms that
         are tables over candidates rather than functions of the splits - the
-        relayout price (:meth:`RelayoutCopyBuffer.cost_term`) is one. Engines
+        relayout price (:class:`EdgeRelayoutCharge`) is one. Engines
         bind it to their division variable (CP-SAT) or to the chosen index (the
         annealer's ``chosen``)."""
         return division_symbol(self.name)
@@ -480,69 +479,13 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
 def division_symbol(buffer_name: str) -> sympy.Symbol:
     """The objective symbol for ``buffer_name``'s chosen division index (see
     :attr:`CoreDivisionBuffer.sym_division`). One constructor so a term built
-    from a buffer's *name* (a relayout copy pricing its source) and the
+    from a buffer's *name* (a relayout edge pricing its two ends) and the
     engine's binding built from the buffer agree on name and assumptions."""
     return sympy.Symbol(f"division_{buffer_name}", integer=True, nonnegative=True)
 
 
-class RelayoutCharge(sympy.Function):
-    """``RelayoutCharge(is_lx, division, price_0, ..., price_n)``: the shuffle
-    price of a relayout copy as one objective node, ``is_lx * price[division]``.
-
-    A table lookup written as algebra (``is_lx * sum_i price_i *
-    KroneckerDelta(division, i)``) is one boolean product per priced division
-    once ``expand`` has been over it: on the 304-op spyre_attn decode graph its
-    5789 copies made a 39,948-term objective and 183 to 305 s of rewriting
-    before the solver saw it. As a single function node the term is opaque to
-    the rewrite passes and each engine lowers it in its own vocabulary: CP-SAT
-    as one ``element`` lookup plus a charge reified on residency
-    (``_SympyExprToCpSat._print_RelayoutCharge``), ``lambdify`` through
-    :meth:`_imp_`. The table is indexed by the source's division index and an
-    index past its end reads 0 (an unpriced division, which the engine forbids
-    while the copy is resident anyway).
-
-    ``eval`` folds the node to a number as soon as ``is_lx`` is 0 or both
-    ``is_lx`` and ``division`` are numeric, so a substituted objective
-    simplifies the way the algebraic form did.
-    """
-
-    is_real = True
-    is_nonnegative = True
-
-    @classmethod
-    def eval(cls, is_lx, division, *prices):
-        if is_lx.is_Number:
-            if is_lx.is_zero:
-                return sympy.S.Zero
-            if division.is_Integer:
-                i = int(division)
-                return is_lx * (prices[i] if 0 <= i < len(prices) else sympy.S.Zero)
-        return None
-
-    @staticmethod
-    def _imp_(is_lx, division, *prices):
-        i = int(round(division))
-        return is_lx * (prices[i] if 0 <= i < len(prices) else 0)
-
-    def _sympystr(self, printer):
-        """``str()`` names the priced divisions only, ``prices={4: 65, 12: 147}``:
-        the table is mostly zeros (a copy is priced on few of its source's
-        divisions), and positional prices make the reader count to find which
-        division a price belongs to. ``srepr`` is untouched, so the dump stays
-        lossless."""
-        is_lx, division, *prices = self.args
-        priced = ", ".join(
-            f"{i}: {printer._print(p)}" for i, p in enumerate(prices) if p != 0
-        )
-        return (
-            f"{self.func.__name__}({printer._print(is_lx)}, "
-            f"{printer._print(division)}, prices={{{priced}}})"
-        )
-
-
 def relayout_edge_symbol(parent: str, consumer: str) -> sympy.Symbol:
-    """The objective symbol for "``consumer`` reads ``parent`` through a copy"
-    under ``config.lx_solver_relayout_mode == "implied"``.
+    """The objective symbol for "``consumer`` reads ``parent`` through a copy".
 
     CP-SAT binds it to the edge's derived literal (``resident(parent)`` and the
     two chosen divisions do not match); :func:`solved_bindings` reads it off the
@@ -557,17 +500,21 @@ class EdgeRelayoutCharge(sympy.Function):
     price_0, ..., price_k)``: the shuffle price of one read edge's implied
     relayout, ``is_relayout * price[division_src * n_dst + division_dst]``.
 
-    The implied-mode counterpart of :class:`RelayoutCharge`. There the copy is a
-    group with a fixed destination view, so its price is a table over the
-    source's division alone. Here the copy belongs to the edge, and its
-    destination view is the consumer's read view, so the price is a table over
-    both ends' divisions, flattened row-major (``n_dst`` consumer divisions per
-    row). A pair the edge cannot relayout under prices 0: the engine forbids it
-    while ``is_relayout`` holds. An index past the table reads 0.
+    The copy belongs to the edge, and its destination view is the consumer's
+    read view, so the price is a table over both ends' divisions, flattened
+    row-major (``n_dst`` consumer divisions per row). A pair the edge cannot
+    relayout under prices 0: the engine forbids it while ``is_relayout`` holds.
+    An index past the table reads 0.
 
-    One node for the same reason as :class:`RelayoutCharge`: the rewrite passes
-    never expand it. ``eval`` folds it to a number once ``is_relayout`` is 0, or
-    once every argument is numeric.
+    A table lookup written as algebra (``is_relayout * sum_k price_k *
+    KroneckerDelta(...)``) is one boolean product per priced pair once
+    ``expand`` has been over it, which on a large graph made the objective
+    tens of thousands of terms and minutes of rewriting. As a single function
+    node the term is opaque to the rewrite passes and each engine lowers it in
+    its own vocabulary: CP-SAT as one ``element`` lookup plus a charge reified
+    on the literal (``_SympyExprToCpSat._print_EdgeRelayoutCharge``),
+    ``lambdify`` through :meth:`_imp_`. ``eval`` folds it to a number once
+    ``is_relayout`` is 0, or once every argument is numeric.
     """
 
     is_real = True
@@ -613,7 +560,7 @@ def edge_relayout_cost_term(
     num_consumer_divisions: int,
     candidates: Sequence["RelayoutCandidate"],
 ) -> sympy.Expr:
-    """The implied-mode objective term of one read edge: the fitted shuffle
+    """The objective term of one read edge's relayout: the fitted shuffle
     price of each priced (source division, consumer division) pair, charged
     while the edge relayouts. ``candidates`` are the edge's pairs, each with its
     price in nanoseconds (rounded to the objective's integer unit)."""
@@ -696,9 +643,9 @@ def cost_expr_record(
     its producers, its residency ``reason`` when one kept it out of LX, and the
     division pairs the residency gate admitted on each incoming edge -- the
     alternatives a decision was made over, which the objective alone cannot
-    show. ``priced_relayouts`` adds the alternatives per edge, the copies that
-    were available and not taken, which ``relayout_terms`` (the ones that fired)
-    cannot show.
+    show. ``relayout_terms`` holds one entry per read edge that could relayout,
+    with ``fired`` saying whether it did; ``priced_relayouts`` adds the division
+    pairs each such edge was priced over.
 
     ``core_tiebreak`` is the allocator's idle-core term, already part of
     ``cost_expr``: not a latency, so it is recorded apart from the bundles, and
@@ -712,7 +659,11 @@ def cost_expr_record(
     import dataclasses
 
     bindings = solved_bindings(buffers)
-    copies = [b for b in buffers if isinstance(b, RelayoutCopyBuffer)]
+    division_counts = {
+        b.name: len(b.core_divisions)
+        for b in buffers
+        if isinstance(b, CoreDivisionBuffer)
+    }
     bundles = [
         {
             "ops": list(names),
@@ -721,27 +672,20 @@ def cost_expr_record(
         }
         for names, term in bundle_terms
     ]
-    relayout_terms = [
-        {
-            "copy": copy.name,
-            "source": copy.relayout_parent,
-            "expr": sympy.srepr(copy.cost_term()),
-            "value_ns": _evaluate(copy.cost_term(), bindings),
-            "resident": copy.address is not None,
-        }
-        for copy in copies
-    ]
-    # The relayouts that were PRICED, as opposed to the ones that fired. A
-    # candidate the solver did not take is an alternative it declined, and
-    # without them a reader cannot tell "relayout was never on the table" from
-    # "relayout was available and lost". Keyed by consumer, like ``divisions``,
-    # and already bounded by ``lx_solver_relayout_groups_per_edge``.
+    # One entry per read edge the solver could relayout, fired or not, and the
+    # division pairs it was priced over. Without the declined ones a reader
+    # cannot tell "relayout was never on the table" from "relayout was
+    # available and lost". Keyed by consumer, like ``divisions``.
+    relayout_terms = []
     priced_relayouts: dict = {}
     for b in buffers:
-        if isinstance(b, RelayoutCopyBuffer):
-            continue  # excluded as from ``divisions``: a copy is not a consumer
-        by_parent = {
-            parent: [
+        per_edge = getattr(b, "cd_parent_relayouts", None) or {}
+        chosen = getattr(b, "chosen_relayouts", None) or {}
+        by_parent = {}
+        for parent, per_parent in per_edge.items():
+            if not per_parent:
+                continue
+            by_parent[parent] = [
                 {
                     "source_division": c.source_division,
                     "consumer_division": c.consumer_division,
@@ -750,21 +694,30 @@ def cost_expr_record(
                 }
                 for c in per_parent
             ]
-            for parent, per_parent in (
-                getattr(b, "cd_parent_relayouts", None) or {}
-            ).items()
-            if per_parent
-        }
+            term = edge_relayout_cost_term(
+                parent,
+                b.name,
+                division_counts.get(parent, 1),
+                division_counts[b.name],
+                per_parent,
+            )
+            relayout_terms.append(
+                {
+                    "source": parent,
+                    "consumer": b.name,
+                    "expr": sympy.srepr(term),
+                    "value_ns": _evaluate(term, bindings),
+                    "fired": parent in chosen,
+                }
+            )
         if by_parent:
             priced_relayouts[b.name] = by_parent
     objective_ns = _evaluate(cost_expr, bindings)
     record = {
-        "buffers": [b.name for b in buffers if not isinstance(b, RelayoutCopyBuffer)],
+        "buffers": [b.name for b in buffers],
         # Buffer sizes in bytes: with the names, a key that tells kernels apart
         # even though every kernel numbers its buffers from buf0.
-        "buffer_sizes": {
-            b.name: b.size for b in buffers if not isinstance(b, RelayoutCopyBuffer)
-        },
+        "buffer_sizes": {b.name: b.size for b in buffers},
         "params": dataclasses.asdict(params)
         if params is not None
         and dataclasses.is_dataclass(params)
@@ -789,9 +742,7 @@ def cost_expr_record(
         # ``cd_parent_matches`` are populated. A parent with an EMPTY pair list
         # divides no way this buffer can read locally; a parent absent from
         # ``matches`` altogether was refused an edge outright, which is the
-        # louder of the two signals (issue #4655 was of that kind). Relayout copies are excluded, as
-        # they are from ``buffers``: a large graph has thousands of them and
-        # each carries a single division.
+        # louder of the two signals (issue #4655 was of that kind).
         "divisions": {
             b.name: {
                 "cores": [cd.cores_used for cd in b.core_divisions],
@@ -810,9 +761,7 @@ def cost_expr_record(
                 },
             }
             for b in buffers
-            if isinstance(b, CoreDivisionBuffer)
-            and not isinstance(b, RelayoutCopyBuffer)
-            and b.core_divisions
+            if isinstance(b, CoreDivisionBuffer) and b.core_divisions
         },
         "bindings": {str(k): v for k, v in bindings.items()},
         "objective_ns": objective_ns,
@@ -841,177 +790,6 @@ def cost_expr_record(
             "" if objective_ns is not None else " (whole objective too)",
         )
     return record
-
-
-RELAYOUT_COPY_PREFIX = "__spyre_lx_relayout__:copy:"
-
-
-def relayout_copy_name(parent: str, group: int) -> str:
-    """Name of the copy buffer for relayout group ``group`` of ``parent``.
-
-    Shares the ``__spyre_lx_relayout__:`` prefix of the materialized
-    destination buffers so every synthetic-name gate in the allocator (nothing
-    to push, nothing to commit) applies, and differs from them so a copy can
-    never be mistaken for the buffer ``materialize_lx_relayouts`` creates."""
-    return f"{RELAYOUT_COPY_PREFIX}{parent}:g{group}"
-
-
-@dataclass
-class RelayoutCopyBuffer(CoreDivisionBuffer):
-    """The LX destination of one relayout group, as a buffer the solver places.
-
-    A group is one (source buffer, destination per-core view) pair, however many
-    consumers read it. Modelling its destination as an ordinary buffer is what
-    keeps the relayout decision solver-agnostic:
-
-    * **The decision is residency.** ``sym_is_lx`` of this buffer means "the
-      shuffle fires", so any engine that decides residency can decide relayouts.
-    * **Placement comes free.** The copy occupies real LX from the group's first
-      consumer to its last inside whatever no-overlap or packing the engine
-      already runs, so capacity vetoes it like any other buffer. One copy serves
-      every consumer of the group: the model never re-shuffles a view it
-      released, it spills the source instead.
-    * **The price is a plain objective term.** :meth:`cost_term` charges the
-      shuffle, priced by the SOURCE's chosen division, through the shared sympy
-      objective, so every engine charges it the same way and none needs a
-      private cost binding.
-
-    What an engine must add itself is the coupling this buffer cannot express as
-    data: a resident copy needs its source resident under a priced division, a
-    consumer reads the copy only under a division pair its candidates list, and
-    a resident copy must serve at least one consumer (``CpSatLayoutSolver``
-    carries the CP-SAT encoding; ``SaCoOptimizingSolver`` keeps the division
-    half as eligibility and the placement half after packing).
-
-    ``size`` is the destination's per-core span (the candidates'
-    ``destination_footprint_bytes``, the bound the committed path reserves for
-    a relayout destination) times the DESTINATION's core count, and
-    ``core_divisions`` holds one division sliced that many ways, so the
-    per-core footprint every engine derives through :meth:`per_core_size` is
-    exactly that span. For a broadcast the copy therefore lives on the
-    consumer's cores while its source stays on fewer. ``parents`` is
-    deliberately empty: the source edge is a relayout coupling, not a
-    slicing-match edge, and listing it would make engines that gate residency on
-    ``cd_parent_matches`` refuse the source outright.
-    """
-
-    relayout_parent: str = ""
-    group: int = -1
-    # Every priced (source division, consumer division) pair landing on this
-    # group's destination view, across all its consumers.
-    candidates: tuple["RelayoutCandidate", ...] = ()
-
-    @property
-    def num_cores(self) -> int:
-        return self.core_divisions[0].output_partition
-
-    @property
-    def group_key(self) -> tuple[str, int]:
-        return self.relayout_parent, self.group
-
-    @property
-    def per_core_footprint(self) -> int:
-        """The destination span: what one core must hold for the copy to be
-        resident (``size`` is that span times the destination core count)."""
-        # A relayout group has one untiled destination division.
-        return self.per_core_size(0)
-
-    @property
-    def consumers(self) -> tuple[str, ...]:
-        return tuple(sorted({c.consumer for c in self.candidates}))
-
-    def candidates_for(self, consumer: str) -> list["RelayoutCandidate"]:
-        return [c for c in self.candidates if c.consumer == consumer]
-
-    @property
-    def cost_by_source_division(self) -> dict[int, float]:
-        """Shuffle price per source division. The destination view is fixed by
-        the group and the source view by the division, so every candidate with
-        the same source division prices identically; a disagreement means the
-        enumeration and the interning disagree, which is asserted, not
-        averaged."""
-        prices: dict[int, float] = {}
-        for c in self.candidates:
-            known = prices.setdefault(c.source_division, c.cost_ns)
-            assert abs(known - c.cost_ns) <= 1e-6 * max(1.0, abs(c.cost_ns)), (
-                f"relayout group {self.relayout_parent}/g{self.group}: candidates "
-                f"disagree on the price for source division {c.source_division}: "
-                f"{known} vs {c.cost_ns}"
-            )
-        return prices
-
-    def cost_term(self) -> sympy.Expr:
-        """The group's objective contribution: the fitted shuffle price of the
-        source's chosen division, charged once, only while the copy is resident.
-
-        ``RelayoutCharge(is_lx_copy, division_source, price_0, ..., price_n)``,
-        the table of prices in nanoseconds (rounded to the objective's integer
-        unit) indexed by the source's division, 0 where a division is unpriced.
-        Every argument is a symbol an engine already binds (:attr:`sym_is_lx`,
-        :attr:`sym_division`) or a constant, so it lowers wherever the rest of
-        the objective does; see :class:`RelayoutCharge` for why it is one node
-        rather than a sum of deltas.
-        """
-        prices = self.cost_by_source_division
-        table = [
-            sympy.Integer(round(prices.get(i, 0.0)))
-            for i in range(max(prices, default=-1) + 1)
-        ]
-        return RelayoutCharge(
-            self.sym_is_lx, division_symbol(self.relayout_parent), *table
-        )
-
-
-def build_relayout_copy(
-    parent: CoreDivisionBuffer,
-    group: int,
-    candidates: Sequence["RelayoutCandidate"],
-    consumer_ticks: dict[str, int],
-) -> RelayoutCopyBuffer:
-    """The copy buffer for one relayout group, live from the group's first
-    consumer tick to its last. ``consumer_ticks`` maps each consumer to the
-    schedule position at which it reads (its own ``start_time``); the shuffle
-    that fills the copy is scheduled directly before the first of them."""
-    ordered = tuple(
-        sorted(
-            candidates,
-            key=lambda c: (c.consumer, c.source_division, c.consumer_division),
-        )
-    )
-    assert ordered, f"relayout group {parent.name}/g{group} has no candidates"
-    # The copy is the destination: its geometry is the destination view's span on
-    # the destination's cores. Candidates on one destination view may come from
-    # source divisions on DIFFERENT core counts (a producer's menu spans 1..32
-    # cores; every one of them may broadcast to a 32-core matmul consumer), each
-    # priced by its own source division, so only the destination count must agree.
-    cores = {c.destination_num_cores for c in ordered}
-    assert len(cores) == 1, (
-        f"relayout group {parent.name}/g{group} mixes destination core counts "
-        f"{sorted(cores)}"
-    )
-    assert all(c.parent == parent.name and c.group == group for c in ordered)
-    # One destination view per group, hence one span; the candidates were
-    # measured against the same layout, so a disagreement is an enumeration
-    # error, not something to take the max of.
-    spans = {c.destination_footprint_bytes for c in ordered}
-    assert len(spans) == 1, (
-        f"relayout group {parent.name}/g{group} mixes destination spans {sorted(spans)}"
-    )
-    num_cores = cores.pop()
-    return RelayoutCopyBuffer(
-        name=relayout_copy_name(parent.name, group),
-        size=spans.pop() * num_cores,
-        uses=sorted({consumer_ticks[c.consumer] for c in ordered}),
-        # A copy has no reduction axis.
-        core_divisions=[
-            CoreDivision(
-                splits={"relayout_copy": num_cores}, reduction_syms=frozenset()
-            )
-        ],
-        relayout_parent=parent.name,
-        group=group,
-        candidates=ordered,
-    )
 
 
 def check_in_place_parent_is_read(
@@ -1110,19 +888,15 @@ class MemoryPlanSolver(ABC):
     @classmethod
     @abstractmethod
     def decides_lx_relayouts(cls) -> bool:
-        """Places a :class:`RelayoutCopyBuffer` under the coupling its
-        docstring lists and writes ``chosen_relayouts`` back on the consumers it
-        serves. The allocator enumerates relayout candidates only for such a
-        solver; the others never see a copy and their objective carries no
-        relayout term."""
-
-    @classmethod
-    def supports_implied_relayouts(cls) -> bool:
-        """Models a relayout as a derived literal on each read edge
-        (``config.lx_solver_relayout_mode == "implied"``) instead of placing
-        :class:`RelayoutCopyBuffer` candidates. The allocator builds no copy
-        buffers and applies no per-edge cap for such a solver in that mode."""
-        return False
+        """Decides, per read edge with priced candidates
+        (``CoreDivisionBuffer.cd_parent_relayouts``), whether the consumer
+        reads a resident source through an LX copy in its own view: the edge
+        relayouts exactly when the source is resident and the two chosen
+        divisions do not match, the copy occupies LX at the consumer's tick,
+        and the edge's :class:`EdgeRelayoutCharge` prices it. Writes
+        ``chosen_relayouts`` back on each consumer that reads through one. The
+        allocator enumerates relayout candidates only for such a solver; the
+        others never see one and their objective carries no relayout term."""
 
     @classmethod
     @abstractmethod
@@ -1313,8 +1087,8 @@ class CoreDivisionLayoutSolver(MemoryPlanSolver):
         allocator to commit. Operates on :attr:`buffers`, each of which must
         carry its enumerated candidate core divisions.
 
-        ``cost_expr`` carries every :class:`RelayoutCopyBuffer`'s price as one
-        :class:`RelayoutCharge` node (:meth:`RelayoutCopyBuffer.cost_term`),
+        ``cost_expr`` carries each relayout edge's price as one
+        :class:`EdgeRelayoutCharge` node (:func:`edge_relayout_cost_term`),
         which each engine lowers in its own vocabulary.
 
         Returns:

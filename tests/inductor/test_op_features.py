@@ -115,23 +115,6 @@ class CandidateDivisionTest(TestCase):
             )
             self.assertIs(extract.call_args.kwargs["program"], program)
             self.assertEqual(extract.call_args.args[1], {m: split, n: 1, k: 1})
-            extract.reset_mock()
-
-            # Shortlisting prices only candidate 0, but applicability must still
-            # see candidate 1. Otherwise symbolic and concrete prices disagree.
-            CoOptimizingAllocator._relayout_consumer_costs(
-                op,
-                divisions,
-                "weight",
-                [SimpleNamespace(consumer_division=0)],
-                program=program,
-            )
-            extract.assert_called_once()
-            self.assertIs(extract.call_args.kwargs["program"], program)
-            self.assertEqual(
-                extract.call_args.kwargs["candidate_work_slices"], expected
-            )
-            self.assertEqual(extract.call_args.args[1], expected[0])
 
 
 class FixturePresentTest(TestCase):

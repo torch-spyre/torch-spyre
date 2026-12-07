@@ -68,7 +68,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
     CoreDivision,
     CoreDivisionBuffer,
-    RelayoutCharge,
+    EdgeRelayoutCharge,
     TileAxis,
     TileSpec,
     cost_expr_record,
@@ -1545,7 +1545,8 @@ class CostExprScoringTest(TestCase):
         buf = _cdbuf("A", [], {}, divisions=_TWO_AXIS_MENU)
         buf.division_space = _two_axis_space(tiling=_tiling_space())
         prices = [1000 * (position + 1) for position in range(len(_TWO_AXIS_MENU))]
-        cost_expr = RelayoutCharge(1, buf.sym_division, *prices)
+        # One consumer division, so the price is the source's alone.
+        cost_expr = EdgeRelayoutCharge(1, buf.sym_division, 0, 1, *prices)
         solver = SaCoOptimizingSolver([buf], 1 << 30, 128)
         solver.plan_layout_and_core_divisions(cost_expr)
         self.assertIsNotNone(solver._score_fn)
