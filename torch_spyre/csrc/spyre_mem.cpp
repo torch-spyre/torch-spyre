@@ -2141,11 +2141,23 @@ at::Tensor& spyre_set_storage(at::Tensor& result, at::Storage storage,
                          size.equals(c10::IntArrayRef(info.global_shape));
       if (geometry_ok) {
         // The base of sharded storage is contiguous, so the expected
-        // strides follow from the shape.
-        int64_t expected = 1;
-        for (size_t d = size.size(); d-- > 0;) {
-          geometry_ok = geometry_ok && stride[d] == expected;
-          expected *= std::max<int64_t>(size[d], 1);
+        // strides follow from the shape. An empty stride is PyTorch's
+        // "contiguous" default (as set_storage_cpu_ treats it): the schema
+        // of set_.source_Storage_storage_offset defaults stride=[], so
+        // x.set_(storage, 0, x.shape) passes an empty IntArrayRef. A
+        // non-empty stride must match the rank before indexing it -- a
+        // short one would read out of bounds here, before at::cpu::set_'s
+        // own check.
+        if (stride.empty()) {
+          // Contiguous by definition; nothing to verify.
+        } else if (stride.size() != size.size()) {
+          geometry_ok = false;
+        } else {
+          int64_t expected = 1;
+          for (size_t d = size.size(); d-- > 0;) {
+            geometry_ok = geometry_ok && stride[d] == expected;
+            expected *= std::max<int64_t>(size[d], 1);
+          }
         }
       }
       TORCH_CHECK(geometry_ok,
@@ -2158,6 +2170,14 @@ at::Tensor& spyre_set_storage(at::Tensor& result, at::Storage storage,
       // The tensor's device layout describes one shard; a plain (unified)
       // tensor set onto sharded storage takes it over now.
       auto* impl = spyre_impl_or_reject(out, "set_", kSetAdvice);
+      // A plain tensor can carry a max reservation (spyre_empty_reserved*/
+      // spyre_empty_with_layout) and still take sharded storage here. The
+      // reserved_dims map describes the old unified allocation, and must not
+      // survive onto a shard layout: a later resize_ would then keep the
+      // old reservation's layout instead of the shard-local one. The
+      // set_.source_Tensor path re-copies the source's reservation after
+      // this call.
+      impl->reserved_dims.clear();
       std::vector<int64_t> shard_size = info.global_shape;
       shard_size[info.shard_dim] /= info.num_shards;
       impl->spyre_layout = SpyreTensorLayout(shard_size, info.dtype);
@@ -2708,6 +2728,11 @@ const at::Tensor& spyre_resize_(
         " of a base with shape ", info.global_shape,
         " (resize the base tensor instead)");
     const int64_t rank = static_cast<int64_t>(size_int.size());
+    TORCH_CHECK(rank == static_cast<int64_t>(info.global_shape.size()),
+                "resize_ of a sharded Spyre tensor must keep its rank ",
+                info.global_shape.size(), " (its shard dim ", info.shard_dim,
+                " names an axis of that rank); requested shape ", size_int,
+                " has rank ", rank);
     TORCH_CHECK(rank > 0 && info.shard_dim < rank,
                 "resize_ of a sharded Spyre tensor to shape ", size_int,
                 " leaves its shard dim ", info.shard_dim, " out of range");
@@ -2716,6 +2741,17 @@ const at::Tensor& spyre_resize_(
                 "resize_ of a sharded Spyre tensor to shape ", size_int,
                 " would not divide into ", info.num_shards,
                 " non-empty shards along dim ", info.shard_dim);
+    // Name a zero-sized non-shard dim as the offending argument rather than
+    // letting allocateShardedStorage fail with "requires nonzero shard
+    // bytes".
+    for (int64_t d = 0; d < rank; d++) {
+      if (d == info.shard_dim) continue;
+      TORCH_CHECK(size_int[d] > 0,
+                  "resize_ of a sharded Spyre tensor to shape ", size_int,
+                  " has a zero-sized dim ", d,
+                  "; shard storage requires every dim outside the shard dim ",
+                  info.shard_dim, " to be nonzero");
+    }
     std::vector<int64_t> shard_size = size_int.vec();
     shard_size[info.shard_dim] /= info.num_shards;
     SpyreTensorLayout shard_layout(shard_size, dtype);
@@ -2729,6 +2765,11 @@ const at::Tensor& spyre_resize_(
     auto storage_impl = c10::make_intrusive<SpyreStorageImpl>(
         c10::StorageImpl::use_byte_size_t(), static_cast<int64_t>(total_bytes),
         std::move(data_ptr), &SpyreAllocator::instance());
+    // The old shard storage may still receive an in-flight device write.
+    // Replacing it below drops the last reference and frees it (the
+    // allocator has no deferred-free machinery), so wait for the stream
+    // first -- the same idiom the D2H staging copy uses.
+    getCurrentStream(self.device()).synchronize();
     self_impl->set_storage_keep_dtype(c10::Storage(std::move(storage_impl)));
     self_impl->set_sizes_contiguous(size_int);
     self_impl->spyre_layout = shard_layout;
@@ -3020,6 +3061,14 @@ at::Tensor spyre_fill_tensor(const at::Tensor& self, double value) {
 
 at::Tensor& spyre_set_source_tensor(at::Tensor& result,
                                     const at::Tensor& source) {
+  // Validate before mutating: spyre_set_storage rebinds result's storage,
+  // and if either tensor is rejected here after that rebinding, the failed
+  // set_ would leave result on the source's storage (e.g.
+  // a.set_(b.view(torch.int16).view(torch.float16))). The TensorImpl is the
+  // same object before and after the rebinding, so out_impl taken on result
+  // is still the one spyre_set_storage mutates.
+  auto* src_impl = spyre_impl_or_reject(source, "set_", kSetAdvice);
+  auto* out_impl = spyre_impl_or_reject(result, "set_", kSetAdvice);
   // set_(source_tensor) is set_ of the source's storage with its metadata;
   // the geometry rules in spyre_set_storage apply unchanged.
   auto& out =
@@ -3034,8 +3083,6 @@ at::Tensor& spyre_set_source_tensor(at::Tensor& result,
   // (A non-Spyre source never reaches this point: core PyTorch rejects
   // set_ across devices -- "the devices must match" -- before the
   // PrivateUse1 kernel runs.)
-  auto* src_impl = spyre_impl_or_reject(source, "set_", kSetAdvice);
-  auto* out_impl = spyre_impl_or_reject(out, "set_", kSetAdvice);
   out_impl->spyre_layout = src_impl->spyre_layout;
   out_impl->dma_sizes = src_impl->dma_sizes;
   out_impl->dma_strides = src_impl->dma_strides;

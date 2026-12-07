@@ -41,6 +41,7 @@ import os
 import pytest
 import sympy
 import torch
+import torch_spyre
 from device_env import num_shards
 from device_suite import (
     SMALL_DMA_SLICE_BYTES,
@@ -1718,9 +1719,10 @@ def test_resize_of_sharded_tensor_reallocates_sharded():
     """resize_ of a sharded tensor keeps it sharded (#5825).
 
     The same shape is a no-op. A dividing new shape reallocates as sharded
-    storage with the same placement and a recomputed shard layout --
-    contents are undefined, as resize_ allows, so the test refills and
-    round-trips. The tensor never silently becomes unified storage.
+    storage with the same placement and a recomputed shard layout. Contents
+    are a deviation from PyTorch's resize_ contract (see spyre_resize_):
+    they are undefined, so the test refills and round-trips. The tensor
+    never silently becomes unified storage.
     """
     n = num_shards()
     torch.manual_seed(0)
@@ -1753,6 +1755,34 @@ def test_resize_of_sharded_tensor_reallocates_sharded():
     a.copy_(shrink_fill)
     assert torch.equal(a.cpu(), shrink_fill)
 
+    # Growing again reallocates a second time; the growth path is not only
+    # the first reallocation.
+    a.resize_(8 * n, 64)
+    assert torch.spyre.is_sharded(a)
+    assert tuple(a.shape) == (8 * n, 64)
+    grow_fill = (torch.arange(8 * n * 64) % 83).reshape(8 * n, 64).to(torch.float16)
+    a.copy_(grow_fill)
+    assert torch.equal(a.cpu(), grow_fill)
+
+
+@requires_emulation
+def test_resize_of_sharded_tensor_on_stick_dim():
+    """resize_ with the shard dim on the stick-bearing axis keeps whole
+    sticks per shard: the new shard-local layout is rebuilt from the new
+    shape, and each core still holds a contiguous run of whole sticks."""
+    n = num_shards()
+    a = _sharded(torch.randn(4, 8 * n, dtype=torch.float16), 1, n)
+    a.resize_(4, 64 * n)
+    assert torch.spyre.is_sharded(a)
+    info = torch.spyre.sharding_info(a)
+    assert info.placement == Shard(1) and info.num_shards == n
+    assert tuple(a.shape) == (4, 64 * n)
+    # Each shard is [4, 64]: exactly one whole stick per row.
+    assert info.shard_device_bytes == 4 * 64 * 2
+    refill = (torch.arange(4 * 64 * n) % 79).reshape(4, 64 * n).to(torch.float16)
+    a.copy_(refill)
+    assert torch.equal(a.cpu(), refill)
+
 
 @requires_emulation
 @expects_raise
@@ -1760,14 +1790,17 @@ def test_resize_of_sharded_tensor_reallocates_sharded():
     "mode",
     [
         "non_dividing_shard_dim",
-        "shard_dim_out_of_range",
+        "rank_change",
+        "shard_dim_removed",
+        "zero_non_shard_dim",
         "box_view",
         "empty_view",
     ],
 )
 def test_resize_of_sharded_tensor_fails_closed(mode):
     """A new shape that does not divide into non-empty shards along the
-    shard dim, or that drops the rank below the shard dim, keeps failing
+    shard dim, changes the rank (the recorded shard dim then names a
+    different axis, or none), or zeroes a non-shard dim keeps failing
     closed; the tensor is left unchanged. So does resize_ of a VIEW of
     sharded storage: a box view (x[8:16]) and an empty view (x[5:5])
     fail the whole-base gate -- the reallocation addresses fresh storage
@@ -1777,9 +1810,18 @@ def test_resize_of_sharded_tensor_fails_closed(mode):
     if mode == "non_dividing_shard_dim":
         a = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
         shape, match = (4 * n + 3, 64), "shards along dim"
-    elif mode == "shard_dim_out_of_range":
+    elif mode == "rank_change":
+        # Rank 3 -> 2 with the shard dim still in range: the old code
+        # accepted this and re-sharded on the wrong axis.
         a = _sharded(torch.randn(4, 8 * n, 64, dtype=torch.float16), 1, n)
-        shape, match = (64,), "out of range"
+        shape, match = (8 * n, 64), "must keep its rank"
+    elif mode == "shard_dim_removed":
+        # Rank 3 -> 1: the shard dim no longer exists at all.
+        a = _sharded(torch.randn(4, 8 * n, 64, dtype=torch.float16), 1, n)
+        shape, match = (64,), "must keep its rank"
+    elif mode == "zero_non_shard_dim":
+        a = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
+        shape, match = (4 * n, 0), "zero-sized dim"
     elif mode == "empty_view":
         base = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
         a = base[5:5]
@@ -1854,6 +1896,13 @@ def test_set_of_sharded_storage_with_matching_geometry():
     assert torch.spyre.is_sharded(a)
     assert torch.equal(a.cpu(), values)
 
+    # set_ with the schema's default stride=[] means contiguous, as core
+    # set_ treats it: set_(storage, 0, shape) is the same identity
+    # rebinding, and must not read an empty stride array (PR #6866).
+    a.set_(a.untyped_storage(), 0, a.shape)
+    assert torch.spyre.is_sharded(a)
+    assert torch.equal(a.cpu(), values)
+
     # set_(other sharded tensor of the same geometry): the result aliases
     # the source's storage, with the source's shape and values.
     a.set_(b)
@@ -1869,17 +1918,101 @@ def test_set_of_sharded_storage_with_matching_geometry():
     assert torch.spyre.sharding_info(plain).placement == Shard(0)
     assert torch.equal(plain.cpu(), b.cpu())
 
+    # The Storage overload with explicit strides takes the sharded branch's
+    # own layout rebuild (not the source-tensor path): same result.
+    plain_strided = torch.randn(4 * n, 64, dtype=torch.float16).to("spyre")
+    plain_strided.set_(b.untyped_storage(), 0, b.shape, b.stride())
+    assert torch.spyre.is_sharded(plain_strided)
+    assert torch.equal(plain_strided.cpu(), b.cpu())
+
+    # The Tensor+offset overload (default stride=[]) reaches the same
+    # rebinding through core's composite, with an empty stride.
+    plain_tensor = torch.randn(4 * n, 64, dtype=torch.float16).to("spyre")
+    plain_tensor.set_(b, 0, b.shape)
+    assert torch.spyre.is_sharded(plain_tensor)
+    assert torch.equal(plain_tensor.cpu(), b.cpu())
+
+
+@requires_emulation
+def test_set_of_sharded_storage_clears_a_max_reservation():
+    """A plain tensor carrying a max reservation can take sharded storage
+    through set_(Storage, ...). The old reservation describes the unified
+    allocation it was sized for and must not survive onto a shard layout
+    (#6866)."""
+    n = num_shards()
+    b = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
+    reserved = torch_spyre._C.spyre_empty_reserved(
+        [4 * n, 64], [64, 1], torch.float16, 0, 4 * n, 8 * n, n
+    )
+    assert torch_spyre._C.get_reserved_dims(reserved) is not None
+
+    reserved.set_(b.untyped_storage(), 0, b.shape)
+    assert torch.spyre.is_sharded(reserved)
+    assert torch_spyre._C.get_reserved_dims(reserved) is None
+    assert torch.equal(reserved.cpu(), b.cpu())
+
+
+@requires_emulation
+@expects_raise
+def test_set_source_tensor_validates_before_mutating():
+    """A rejected set_(source) leaves the result on its own storage: the
+    validation runs before the storage rebinding (#6866)."""
+    n = num_shards()
+    b = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
+    r = torch.zeros(4 * n, 64, dtype=torch.float16).to("spyre")
+    ptr = r.untyped_storage().data_ptr()
+    shape = tuple(r.shape)
+
+    view = b.view(torch.int16).view(torch.float16)
+    with pytest.raises(RuntimeError, match="dtype view"):
+        r.set_(view)
+    assert r.untyped_storage().data_ptr() == ptr
+    assert tuple(r.shape) == shape
+
+
+@requires_emulation
+@expects_raise
+def test_set_of_wrong_dtype_onto_sharded_storage_fails():
+    """An fp32 tensor set onto fp16 sharded storage at the right geometry
+    would reinterpret bytes as the wrong dtype; it keeps failing closed
+    before mutating the tensor."""
+    n = num_shards()
+    a = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
+    f32 = torch.zeros(4 * n, 64, dtype=torch.float32).to("spyre")
+
+    with pytest.raises(RuntimeError, match="exact geometry"):
+        f32.set_(a.untyped_storage(), 0, a.shape)
+    assert not torch.spyre.is_sharded(f32)
+
+
+@requires_emulation
+def test_resize_of_sharded_tensor_leaves_aliases_on_old_storage():
+    """resize_ moves only THIS tensor to new storage (a deliberate deviation
+    from PyTorch, which grows the shared StorageImpl in place). An alias --
+    here a detach -- keeps the old storage and its values (#6866)."""
+    n = num_shards()
+    torch.manual_seed(0)
+    a = _sharded(torch.randn(8 * n, 64, dtype=torch.float16), 0, n)
+    alias = a.detach()
+    before = alias.cpu()
+
+    a.resize_(4 * n, 64)
+    assert torch.spyre.is_sharded(a)
+    assert tuple(a.shape) == (4 * n, 64)
+    assert torch.equal(alias.cpu(), before)
+
 
 @requires_emulation
 @expects_raise
 @pytest.mark.parametrize(
     "mode",
-    ["wrong_size", "nonzero_offset", "wrong_strides"],
+    ["wrong_size", "nonzero_offset", "wrong_strides", "short_stride", "long_stride"],
 )
 def test_set_of_sharded_storage_with_wrong_geometry_fails(mode):
     """Reinterpreting sharded storage with metadata other than its recorded
     geometry would leave the sharding record describing a different shape;
-    it keeps failing closed."""
+    it keeps failing closed. A stride array shorter or longer than the rank
+    is rejected too, rather than read out of bounds (PR #6866)."""
     n = num_shards()
     a = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
     before = a.cpu()
@@ -1887,6 +2020,8 @@ def test_set_of_sharded_storage_with_wrong_geometry_fails(mode):
         "wrong_size": (0, [2 * n, 64], [64, 1]),
         "nonzero_offset": (3, [4 * n, 64], [64, 1]),
         "wrong_strides": (0, [4 * n, 64], [1, 4 * n]),
+        "short_stride": (0, [4 * n, 64], [1]),
+        "long_stride": (0, [4 * n, 64], [64, 1, 1]),
     }[mode]
 
     with pytest.raises(RuntimeError, match="exact geometry"):
