@@ -625,6 +625,21 @@ PYBIND11_MODULE(_C, m) {
       .def("abort", &flex::SharedMetadata::abort, py::arg("hash"),
            py::arg("pool_id"), py::arg("slot_id"), py::arg("generation"))
       .def("lookup", &flex::SharedMetadata::lookup, py::arg("hash"))
+      .def(
+          "chunk_desc_at",
+          [](flex::SharedMetadata& self, uint32_t slotId) -> py::object {
+            flex::ChunkSpan span;
+
+            {
+              // Release the GIL; the closing brace takes it back
+              // before py:cast touches Python objects.
+              py::gil_scoped_release release;
+              span = self.chunkDescAt(slotId);
+            }
+
+            return py::cast(span);
+          },
+          py::arg("slot_id"))
 
       // End of Shared Metadata bindings
 
