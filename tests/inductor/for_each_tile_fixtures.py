@@ -37,6 +37,59 @@ from torch_spyre._inductor.wsr import for_each_tile
 M, K, N = 256, 256, 64
 
 
+def nested_forwarded_carry_fn(values, counts, init, *, active=True):
+    """The outer carry is the result of an inner reduction seeded from it."""
+
+    def outer(acc, operands):
+        values, count = operands
+
+        def inner(partial, tiles):
+            return partial + tiles[0].squeeze(0), None
+
+        result, _ = for_each_tile(
+            inner,
+            (values.squeeze(0),),
+            dims=(0,),
+            tile_size=1,
+            init=acc,
+            active_count=count.squeeze(0).abs() if active else None,
+        )
+        return result, None
+
+    return for_each_tile(outer, (values, counts), dims=(0, 0), tile_size=1, init=init)[
+        0
+    ]
+
+
+def nested_forwarded_carry_old_value_fn(values, counts, init):
+    """A second outer carry reads the accumulator's value before the inner loop."""
+
+    def outer(carry, operands):
+        acc, history = carry
+        values, count = operands
+
+        def inner(partial, tiles):
+            return partial + tiles[0].squeeze(0), None
+
+        result, _ = for_each_tile(
+            inner,
+            (values.squeeze(0),),
+            dims=(0,),
+            tile_size=1,
+            init=acc,
+            active_count=count.squeeze(0).abs(),
+        )
+        return (result, history + acc), None
+
+    return for_each_tile(
+        outer,
+        (values, counts),
+        dims=(0, 0),
+        tile_size=1,
+        init=(init, torch.zeros_like(init)),
+    )[0]
+
+
 def matmul_inputs() -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
     torch.manual_seed(0)
     X = torch.randn(M, K)
@@ -1641,6 +1694,24 @@ def scatter_carry_old_value_fn(values, indices, output):
     return for_each_tile(
         body, (values, indices), dims=(0, 0), tile_size=1, init=output, out_dim=0
     )
+
+
+def cast_to_int32_tiled_fn(x, *, tile_size):
+    """A plain cast to ``int32`` on each tile.
+
+    The device has no truncation op, so a float -> int cast routes through
+    ``lower_trunc``, synthesized as ``floor(|x|) * clip(x, -1, 1)``. A
+    ``float16``/``bfloat16`` source additionally round-trips through
+    ``float32`` first (``to_dtype``'s ``float16_format`` branch), fusing a
+    second conversion around the same ``lower_trunc`` body.
+    """
+    from torch_spyre._inductor.wsr import for_each_tile
+
+    def body(_carry, tiles):
+        return None, tiles[0].to(torch.int32)
+
+    _, out = for_each_tile(body, (x,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return out
 
 
 # ---------------------------------------------------------------------------
