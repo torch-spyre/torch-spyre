@@ -652,10 +652,12 @@ def test_row_parallel_mm_reads_only_its_own_shards(launched):
     (overlap or gap), which changes the multiset of constants and hence
     the sum. A pure swap of whole slices between cores would leave the sum
     unchanged and is NOT detected by this test; detecting it would need
-    per-core output attribution. All values are small integers, exact in
-    fp16, per the
-    convention of this file; the max is 64 * 136 = 8704 at 16 shards, an
-    exact fp16 integer. Running the pattern once per side covers both
+    per-core output attribution. All values are small integers; they are
+    exact on the device's DL16 grid too (one fraction bit fewer than IEEE
+    fp16): every product is an integer <= 16, every per-core partial is a
+    multiple of 64 <= 1024, and the final sum (64 * 136 = 8704 at 16
+    shards) is a multiple of 64, far coarser than the DL16 spacing at
+    these magnitudes. Running the pattern once per side covers both
     operands."""
     n = num_shards()
     m = k = out = 64
@@ -741,16 +743,29 @@ def test_row_parallel_mm_rejects_sub_stick_k():
 
 
 @requires_emulation
-def test_row_parallel_mm_rejects_mismatched_shard_counts():
-    """A different shard count cannot reach the compiler: to_sharded pins
-    one core per shard, so both operands must carry the process's shard
-    count. (combine_placements' differing-placement rejection remains as
-    defense in depth.)"""
+@expects_raise
+def test_row_parallel_linear_with_stored_transposed_weight_fails_closed():
+    """F.linear(x, w) with w stored [N, K] (nn.Linear's convention) reads
+    the weight through its in-graph transpose. The matched-contraction rule
+    keys structurally, so the planner admits the pair -- both shard dims
+    are the contraction dim and coincide numerically -- but the transpose
+    materializes as a pointwise copy of the sharded weight with a permuted
+    device layout, and a permuted layout is not chunk-addressable: each
+    core's chunk start is defined in the default layout. Fail closed at
+    that gate.
+    TODO(#6175): an in-graph pre-transpose of the sharded weight (a
+    sharded restickify) or a backend transposed-B read would make the
+    nn.Linear form work, and this test must then become a positive one;
+    until then, store the weight [K, N] and call torch.mm -- transpose it
+    on the host before to_sharded."""
     n = num_shards()
-    other = 16 if n == 8 else 8
+    x = _sharded(_small_ints((64, 64 * n)), 1, n)
+    w = _sharded(_small_ints((64, 64 * n), seed=3), 1, n)
 
-    with pytest.raises(ValueError, match="active cores"):
-        torch.spyre.to_sharded(_small_ints((64, 64 * n)), Shard(1), num_shards=other)
+    with pytest.raises(RuntimeError, match="same bytes as the default layout"):
+        torch.compile(lambda a, b: torch.nn.functional.linear(a, b), dynamic=False)(
+            x, w
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -959,15 +974,202 @@ def test_row_parallel_result_consumed_in_the_same_graph(launched):
     )
     x = _sharded(x_vals, 1, n)
     w = _sharded(w_vals, 0, n)
-    # The matmul total is 64 * sum(1..8) = 2304, and the device's DL16
-    # format keeps only multiples of 4 there (one fraction bit fewer than
-    # IEEE fp16), so the bias is a multiple of 4 to keep every sum exact.
-    bias = (torch.arange(out, dtype=torch.float16) * 4).unsqueeze(0).to("spyre")
+    # The matmul total is 64 * sum(1..n): 2304 at 8 shards, 8704 at 16.
+    # The device's DL16 format (one fraction bit fewer than IEEE fp16)
+    # keeps only multiples of 4 at 2304's magnitude but only multiples of
+    # 16 at 8704's ([8192, 16384) has DL16 spacing 16), so the bias is a
+    # multiple of 16 to keep every sum exact at both shard counts.
+    bias = (torch.arange(out, dtype=torch.float16) * 16).unsqueeze(0).to("spyre")
 
     y = torch.compile(lambda a, b, c: (a @ b) + c, dynamic=False)(x, w, bias)
 
     ref = x_vals @ torch.ones(k * n, out, dtype=torch.float16) + (
-        torch.arange(out, dtype=torch.float16) * 4
+        torch.arange(out, dtype=torch.float16) * 16
     ).unsqueeze(0)
     assert torch.equal(y.cpu(), ref)
     assert not torch.spyre.is_sharded(y)
+
+
+# ---------------------------------------------------------------------------
+# Unit tests for the row-parallel planner's matched-contraction rule (no
+# device needed). The rule is structural -- every sharded read's shard dim
+# is its own contraction dim, walking one shared symbol -- so the shard
+# dims may differ numerically (the mm form) or coincide (the nn.Linear
+# form, whose e2e shape fails later at the layout gate; see
+# test_row_parallel_linear_with_stored_transposed_weight_fails_closed).
+# ---------------------------------------------------------------------------
+
+
+def _fake_buf(size, dtype=torch.float16):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(get_dtype=lambda: dtype, get_size=lambda: list(size))
+
+
+def _mm_deps():
+    """The mm form's deps: x [64, 512] read (i, k), w [512, 64] read
+    (k, j), output [64, 64] written (i, j), over the shared iteration
+    space (i, j, k)."""
+    import sympy
+
+    i, j, k = sympy.symbols("i j k")
+    x = _dep("x", 512 * i + k, (i, j, k), (64, 64, 512))
+    w = _dep("w", 64 * k + j, (i, j, k), (64, 64, 512))
+    write = _dep("buf0", 64 * i + j, (i, j), (64, 64))
+    return x, w, write
+
+
+def test_row_parallel_planner_admits_the_matched_pair():
+    import sympy
+    from types import SimpleNamespace
+
+    from torch_spyre._inductor.sharded_hbm import (
+        ShardedPlacement,
+        _plan_row_parallel_matmul,
+    )
+
+    x, w, write = _mm_deps()
+    graph = SimpleNamespace(
+        get_buffer=lambda name: {"x": _fake_buf([64, 512]), "w": _fake_buf([512, 64])}[
+            name
+        ]
+    )
+    op = SimpleNamespace(get_dtype=lambda: torch.float16)
+    n = 8
+    assert _plan_row_parallel_matmul(
+        graph,
+        op,
+        "buf0",
+        [x, w],
+        [ShardedPlacement(1, n, 0), ShardedPlacement(0, n, 0)],
+        write,
+    )
+    k = sympy.Symbol("k")
+    assert op.shard_pinned_splits == {k: n}
+    assert op.shard_ring_reduction
+
+
+def test_row_parallel_planner_admits_the_linear_form_structurally():
+    """x [M, K] Shard(1) and the weight stored [N, K] Shard(1), read
+    through its transpose (index j * K + k): both shard dims are the
+    contraction dim and coincide numerically."""
+    import sympy
+    from types import SimpleNamespace
+
+    from torch_spyre._inductor.sharded_hbm import (
+        ShardedPlacement,
+        _plan_row_parallel_matmul,
+    )
+
+    x, _, write = _mm_deps()
+    i, j, k = sympy.symbols("i j k")
+    w = _dep("w", 512 * j + k, (i, j, k), (64, 64, 512))
+    graph = SimpleNamespace(
+        get_buffer=lambda name: {"x": _fake_buf([64, 512]), "w": _fake_buf([64, 512])}[
+            name
+        ]
+    )
+    op = SimpleNamespace(get_dtype=lambda: torch.float16)
+    assert _plan_row_parallel_matmul(
+        graph,
+        op,
+        "buf0",
+        [x, w],
+        [ShardedPlacement(1, 8, 0), ShardedPlacement(1, 8, 0)],
+        write,
+    )
+
+
+def test_row_parallel_planner_rejects_a_batch_sharded_pair():
+    """Batch-sharded bmm (both operands Shard(0), the batch kept, K
+    reduced) is not a matched contraction pair: the shard dim is not the
+    reduced dim."""
+    import sympy
+    from types import SimpleNamespace
+
+    from torch_spyre._inductor.sharded_hbm import (
+        ShardedPlacement,
+        _plan_row_parallel_matmul,
+    )
+
+    b, m, j, k = sympy.symbols("b m j k")
+    x = _dep("x", 4096 * b + 64 * m + k, (b, m, j, k), (16, 64, 64, 64))
+    w = _dep("w", 4096 * b + 64 * k + j, (b, m, j, k), (16, 64, 64, 64))
+    write = _dep("buf0", 4096 * b + 64 * m + j, (b, m, j), (16, 64, 64))
+    graph = SimpleNamespace(
+        get_buffer=lambda name: {
+            "x": _fake_buf([16, 64, 64]),
+            "w": _fake_buf([16, 64, 64]),
+        }[name]
+    )
+    op = SimpleNamespace(get_dtype=lambda: torch.float16)
+    assert not _plan_row_parallel_matmul(
+        graph,
+        op,
+        "buf0",
+        [x, w],
+        [ShardedPlacement(0, 8, 0), ShardedPlacement(0, 8, 0)],
+        write,
+    )
+
+
+def test_row_parallel_planner_rejects_unequal_contraction_extents():
+    import sympy
+    from types import SimpleNamespace
+
+    from torch_spyre._inductor.sharded_hbm import (
+        ShardedPlacement,
+        _plan_row_parallel_matmul,
+    )
+
+    i, j, k, k2 = sympy.symbols("i j k k2")
+    x = _dep("x", 512 * i + k, (i, j, k), (64, 64, 512))
+    w = _dep("w", 64 * k2 + j, (i, j, k2), (64, 64, 256))
+    write = _dep("buf0", 64 * i + j, (i, j), (64, 64))
+    graph = SimpleNamespace(
+        get_buffer=lambda name: {"x": _fake_buf([64, 512]), "w": _fake_buf([256, 64])}[
+            name
+        ]
+    )
+    op = SimpleNamespace(get_dtype=lambda: torch.float16)
+    assert not _plan_row_parallel_matmul(
+        graph,
+        op,
+        "buf0",
+        [x, w],
+        [ShardedPlacement(1, 8, 0), ShardedPlacement(0, 8, 0)],
+        write,
+    )
+
+
+def test_k_sharded_mm_with_unsharded_weight_fails_at_the_planner():
+    """The mixed shape's own message, at the planner level: an operand
+    sharded on its contraction dim needs the other sharded on the
+    contraction dim too."""
+    from types import SimpleNamespace
+
+    from torch_spyre._inductor.errors import Unsupported
+    from torch_spyre._inductor.sharded_hbm import (
+        ShardedPlacement,
+        _plan_shard_local_reduction,
+    )
+
+    x, w, write = _mm_deps()
+    graph = SimpleNamespace(
+        get_buffer=lambda name: {"x": _fake_buf([64, 512]), "w": _fake_buf([512, 64])}[
+            name
+        ]
+    )
+    op = SimpleNamespace(
+        data=SimpleNamespace(reduction_type="batchmatmul"),
+        get_dtype=lambda: torch.float16,
+        get_name=lambda: "buf0",
+        get_size=lambda: [64, 64],
+    )
+    with pytest.raises(
+        Unsupported,
+        match="needs the other operand sharded on the contraction dim too",
+    ):
+        _plan_shard_local_reduction(
+            graph, op, [x], [w], write, ShardedPlacement(1, 8, 0)
+        )

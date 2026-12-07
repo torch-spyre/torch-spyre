@@ -42,12 +42,15 @@ Two op kinds are admitted:
   may read two sharded operands and unsharded replicas (see
   ``_plan_shard_local_reduction``);
 - row-parallel matmuls (#6175): both operands sharded on the contraction
-  dim -- on *different* dims numerically, the two sides of the same
-  contraction, split the same way (a matched contraction pair). The
-  contraction symbol is pinned to ``num_shards``, so core c computes a
-  partial result from its own slices and the backend combines the
-  partials across cores, as for split-K of an ordinary matmul; the result
-  is an ordinary unsharded tensor, like a cross-shard reduction result.
+  dim -- a matched contraction pair, keyed structurally (every sharded
+  read's shard dim is its own contraction dim), so the two shard dims may
+  differ numerically (x [M, K] Shard(1) with W [K, N] Shard(0)) or
+  coincide (the nn.Linear form: the weight stored [N, K] Shard(1), read
+  through its transpose). The contraction symbol is pinned to
+  ``num_shards``, so core c computes a partial result from its own slices
+  and the backend combines the partials across cores, as for split-K of
+  an ordinary matmul; the result is an ordinary unsharded tensor, like a
+  cross-shard reduction result.
 
 The shard plan, not the work-division planner, sets the work split: this
 pass pins it to ``num_shards`` on the shard dim before work division runs.
@@ -633,72 +636,58 @@ def _plan_row_parallel_matmul(
     reads: list[MemoryDep],
     placements: list[ShardedPlacement],
     write: MemoryDep,
-) -> None:
+) -> bool:
     """Admit a row-parallel matmul (#6175): both operands sharded on K.
 
-    ``x`` is sharded on its contraction dim (its columns) and ``W`` on its
-    (its rows), so the two reads' shard dims differ numerically but are the
-    two sides of the same contraction, split the same way. The contraction
-    symbol is pinned to ``num_shards`` on the shard boundaries, so core c
-    multiplies its own slice of each operand into a partial result;
-    DeepTools combines the partials across cores -- the same cross-core
-    combine as split-K of an ordinary matmul and as a cross-shard
-    reduction. The result is an ordinary (unsharded) tensor; nothing is
-    recorded for the output in the shard plan.
+    The matched-contraction pair rule is structural, not numeric: every
+    sharded read's shard dim is its own contraction dim -- its only reduced
+    dim -- and all of them walk the same iteration symbol. The two shard
+    dims may then differ numerically (``x`` [M, K] ``Shard(1)`` with ``W``
+    [K, N] ``Shard(0)``) or coincide (the ``nn.Linear`` form, ``x`` [M, K]
+    ``Shard(1)`` with the weight stored [N, K] ``Shard(1)``, read through
+    its transpose). Returns whether the rule held; a pair that does not
+    match falls back to the ordinary shard-local path, whose placement
+    agreement and messages govern.
+
+    On a match, the contraction symbol is pinned to ``num_shards`` on the
+    shard boundaries, so core c multiplies its own slice of each operand
+    into a partial result; DeepTools combines the partials across cores --
+    the same cross-core combine as split-K of an ordinary matmul and as a
+    cross-shard reduction. The result is an ordinary (unsharded) tensor;
+    nothing is recorded for the output in the shard plan.
     """
     if len(reads) != len(placements) or len(reads) < 2:
-        raise Unsupported(
-            f"{name}: row-parallel matmuls read one sharded operand per "
-            "side of the contraction"
-        )
+        return False
     n = placements[0].num_shards
     per_read = []
     contraction_syms: set[sympy.Symbol] = set()
     contraction_extents: set[int] = set()
     for read, placement in zip(reads, placements):
-        in_buf = graph.get_buffer(read.name)
-        if in_buf is None or in_buf.get_dtype() != op.get_dtype():
+        in_size = [int(s) for s in graph.get_buffer(read.name).get_size()]
+        s = placement.shard_dim
+        reduced, _, dim_symbol = _reduced_input_dims(name, read, write, in_size, True)
+        if reduced != [s]:
+            return False
+        contraction_syms.add(dim_symbol[s])
+        contraction_extents.add(in_size[s])
+        per_read.append((read, in_size, placement))
+    # Defense in depth on the extents, currently unreachable through the
+    # symbols check: the symbol match requires each contraction symbol's
+    # RANGE to equal its dim's extent, so one shared symbol already implies
+    # equal extents; unequal extents produce two symbols and return False
+    # above first.
+    if len(contraction_syms) != 1 or len(contraction_extents) != 1:
+        return False
+    for read, in_size, placement in per_read:
+        if graph.get_buffer(read.name).get_dtype() != op.get_dtype():
             raise Unsupported(
                 f"{name}: non-unified kernels need operands and result of one "
                 f"dtype; got {read.name} -> {op.get_dtype()}"
             )
-        in_size = [int(s) for s in in_buf.get_size()]
-        s = placement.shard_dim
-        if in_size[s] % placement.num_shards:
+        if in_size[placement.shard_dim] % placement.num_shards:
             raise Unsupported(
                 f"{name}: non-unified kernels need the shard dim to divide evenly"
             )
-        reduced, _, dim_symbol = _reduced_input_dims(name, read, write, in_size, True)
-        # The matched-contraction pair rule: each operand is sharded on its
-        # own K dim -- its only reduced dim -- and both K dims walk the same
-        # iteration symbol with the same extent.
-        if reduced != [s]:
-            raise Unsupported(
-                f"{name}: non-unified matmuls cannot combine operands sharded "
-                f"differently; differing shard dims are admitted only for the "
-                f"row-parallel shape (each operand sharded on its contraction "
-                f"dim), but {read.name} is sharded on dim {s} while reducing "
-                f"dims {reduced}"
-            )
-        contraction_syms.add(dim_symbol[s])
-        contraction_extents.add(in_size[s])
-        per_read.append((read, in_size, placement))
-    if len(contraction_syms) != 1:
-        raise Unsupported(
-            f"{name}: row-parallel matmuls need both operands' shard dims to "
-            f"be the same contraction dim; got symbols "
-            f"{sorted(map(str, contraction_syms))}"
-        )
-    # Defense in depth, currently unreachable: the symbol match above
-    # requires each contraction symbol's RANGE to equal its dim's extent,
-    # so one shared symbol already implies equal extents; unequal extents
-    # produce two symbols and trip the symbols check first.
-    if len(contraction_extents) != 1:
-        raise Unsupported(
-            f"{name}: row-parallel matmuls need both operands' contraction "
-            f"dims to have the same extent; got {sorted(contraction_extents)}"
-        )
-    for read, in_size, placement in per_read:
         # The stick-dim rule lives here: the contraction dim may be an
         # operand's innermost (stick) dim -- x's columns -- as long as the
         # shard boundary falls on whole sticks; _check_shard_layout rejects
@@ -709,6 +698,7 @@ def _plan_row_parallel_matmul(
     (contraction_sym,) = contraction_syms
     op.shard_pinned_splits = {contraction_sym: n}
     op.shard_ring_reduction = True
+    return True
 
 
 def _plan_shard_local_reduction(
@@ -1272,27 +1262,26 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
                 reads,
                 operand_placements,
             )
-        placement = combine_placements(op.get_name(), operand_placements)
-
-        # The row-parallel matmul shape (#6175): the reads are sharded on
-        # different dims -- the two sides of the contraction -- but with the
-        # same shard count. combine_placements would reject that as a
-        # placement mismatch; the matched-contraction planner decides
-        # instead, and fails closed with its own message when the dims are
-        # not the matched contraction pair.
+        # A row-parallel matmul candidate (#6175): a matmul-family reduction
+        # with several sharded reads of one shard count. Whether it IS
+        # row-parallel -- every read sharded on its own contraction dim, a
+        # matched contraction pair -- is structural, decided per read in
+        # _plan_row_parallel_matmul; the shard dims may then differ
+        # numerically or coincide (the nn.Linear form). A candidate that
+        # does not match falls back to the ordinary shard-local path below,
+        # whose placement agreement and messages govern.
         sharded_placements = [
             p for p in operand_placements if isinstance(p, ShardedPlacement)
         ]
-        row_parallel = (
+        row_parallel_candidate = (
             isinstance(op.data, Reduction)
             and _mm_family(op.data)
             and len(sharded_placements) > 1
-            and len({p.shard_dim for p in sharded_placements}) > 1
             and len({p.num_shards for p in sharded_placements}) == 1
         )
         placement = (
             sharded_placements[0]
-            if row_parallel
+            if row_parallel_candidate
             else combine_placements(op.get_name(), operand_placements)
         )
         if placement is None:
@@ -1350,21 +1339,14 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
                     f"{name}: non-unified reductions need a plain write of a "
                     "plain buffer"
                 )
-            if row_parallel:
-                # Nothing else may be read: an unsharded operand opposite a
-                # contraction-sharded one is the mixed shape, rejected with
-                # its own message.
-                if len(sharded_reads) != len(reads):
-                    unsharded_name = next(
-                        d.name for d in reads if d.name not in placements
-                    )
-                    raise Unsupported(
-                        f"{name}: row-parallel matmuls read only their two "
-                        f"sharded operands; {unsharded_name} is unsharded (an "
-                        "unsharded operand is admitted only opposite an "
-                        "input sharded on its leading dim)"
-                    )
-                _plan_row_parallel_matmul(
+            # An unsharded read keeps the row-parallel admission out: an
+            # epilogue fused into the reduction (a bias) would be added to
+            # every core's partial and summed n times by the combine, so it
+            # fails closed here and the ordinary path's messages govern.
+            if (
+                row_parallel_candidate
+                and not unsharded
+                and _plan_row_parallel_matmul(
                     graph,
                     op,
                     name,
@@ -1372,8 +1354,19 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
                     [placements[d.name] for d in sharded_reads],
                     write,
                 )
+            ):
                 ring_reductions.add(name)
                 continue
+            if row_parallel_candidate:
+                # Not a matched contraction pair: the ordinary path decides,
+                # starting with the placement agreement its messages are
+                # known for (differing shard dims cannot combine). It cannot
+                # return None here -- at least two reads are sharded.
+                placement = combine_placements(name, operand_placements)
+                if placement is None:
+                    raise Unsupported(
+                        f"{name}: non-unified reductions need a sharded operand"
+                    )
             out_placement = _plan_shard_local_reduction(
                 graph, op, sharded_reads, unsharded, write, placement
             )
