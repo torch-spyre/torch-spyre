@@ -42,6 +42,7 @@ if str(TESTS) not in sys.path:
 from models import runner  # noqa: E402
 from models.model_cases_loader import case_key  # noqa: E402
 from oot_framework.oot_test_config_models import (  # noqa: E402
+    InputArgCache,
     InputArgTensor,
     InputsEdits,
     InputTensorSpec,
@@ -364,3 +365,29 @@ def test_v1_malformed_device_options_reaches_validation(bad):
     hash(case_key(case, {}))
     with pytest.raises(ValueError, match="Unknown device_options"):
         runner.input_device_options(case)
+
+
+def test_v1_upload_rejects_an_unvalidated_option(dma):
+    """to_test_device may be called without input_device_options; a typo must
+    not fall through to the indirect-access layout."""
+    with pytest.raises(ValueError, match="Unknown device_options 'dim_order_swaped'"):
+        runner.to_test_device(torch.ones(50, 128), DEVICE, "dim_order_swaped")
+    assert dma.calls == []
+
+
+@pytest.mark.parametrize("field", ["key", "value"])
+def test_v2_cache_tensors_reject_device_options(field):
+    """Cache tensors are built on the device inside the Cache, not uploaded
+    per tensor, so a layout asked for on them would not be tested."""
+    kv = {"shape": [1, 8, 16, 128], "dtype": "torch.float16", "init": "rand"}
+    spec = {
+        "cache_path": "transformers.cache_utils.StaticCache",
+        "layer_idx": 0,
+        "key": dict(kv),
+        "value": dict(kv),
+    }
+    spec[field] = {**_entry(), "device_options": "dim_order_swapped"}
+    with pytest.raises(ValidationError, match=f"on cache {field} is not supported"):
+        InputArgCache(**spec)
+    spec[field] = dict(kv)
+    assert InputArgCache(**spec).key.device_options is None
