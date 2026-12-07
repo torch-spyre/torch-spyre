@@ -438,7 +438,11 @@ def uneven_tiling_reason(
       and the full buffer a copy-out drains it into is padded to
       ``count * tile`` (``padded_full_device_layout``). Both need the dim to
       be one non-stick device dim of the output whose coordinate is the
-      range's symbol itself.
+      range's symbol itself. This holds for a graph output too: the graph
+      allocates its full buffer, so it is padded here and reaches the caller
+      padded, with ``valid_elements`` giving the real extent. An in-place
+      update of a graph input is the exception: it writes into the input's
+      own storage, which cannot be padded here, so it is refused.
     - Each read that advances along the dim, except of a tile the loop itself
       rewrites every trip (``scratch_names``): its source must already hold
       ``count * tile`` on that device dim. A graph input or a buffer another
@@ -451,6 +455,13 @@ def uneven_tiling_reason(
     tile = int(tile_extent(extent, count))
     needed = count * tile
     layout = op.layout
+    if isinstance(layout, MutationLayoutSHOULDREMOVE):
+        return (
+            f"coarse_tile: {count} tiles do not divide range {extent} of {name}, "
+            f"which updates {layout.get_buffer().get_name()} in place: the last "
+            "tile would write past that buffer's storage, which cannot be "
+            "padded here"
+        )
     if not isinstance(layout, FixedTiledLayout):
         return (
             f"coarse_tile: {name} has no device layout yet, so {count} tiles of "

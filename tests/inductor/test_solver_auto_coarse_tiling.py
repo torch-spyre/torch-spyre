@@ -1672,6 +1672,24 @@ class PaddedBufferTilingTests(unittest.TestCase):
                 (8, 192), {0: 4}, TileSpec((TileAxis(host_dim=1, count=5),))
             )
 
+    @expects_raise
+    def test_uneven_tiling_of_an_in_place_update_is_refused(self):
+        # The copy-back writes into the graph input's own storage, which the
+        # graph cannot pad, so the uneven tiling is refused even though the
+        # input arrives padded. (An even tiling of it is refused as well: the
+        # plan does not lower a mutation yet.) TODO(#741): accept it when the
+        # input's storage holds the padding.
+        def update_in_place(t):
+            t.mul_(2)
+            return t
+
+        with self.assertRaisesRegex(
+            Exception,
+            r"2 tiles do not divide range 7 of buf\d+, which updates arg0_1 in "
+            "place",
+        ):
+            self._run_tiled((7, 64), {1: 8}, _D0_BY_2, update_in_place)
+
 
 class SplitsOnTileTests(unittest.TestCase):
     """``splits_on_tile`` restates a core division on the symbols the tiled op
