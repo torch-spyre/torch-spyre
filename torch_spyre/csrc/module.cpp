@@ -611,7 +611,7 @@ PYBIND11_MODULE(_C, m) {
 
             {
               // Release the GIL; the closing brace takes it back
-              // before it touches Python objects.
+              // before py:cast touches Python objects.
               py::gil_scoped_release release;
               response = self.claim(hash, poolId);
             }
@@ -619,6 +619,9 @@ PYBIND11_MODULE(_C, m) {
             return py::cast(response);
           },
           py::arg("hash"), py::arg("pool_id"))
+      .def("publish", &flex::SharedMetadata::publish, py::arg("hash"),
+           py::arg("pool_id"), py::arg("slot_id"), py::arg("generation"),
+           py::arg("chunks"))
 
       // End of Shared Metadata bindings
 
