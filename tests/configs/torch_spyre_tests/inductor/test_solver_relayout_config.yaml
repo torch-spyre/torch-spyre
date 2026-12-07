@@ -1,6 +1,7 @@
 # Solver-relayout feature tests: candidate enumeration and pricing
 # (device-free), CP-SAT decision behavior on handcrafted instances
-# (device-free), and end-to-end firing on compiled graphs (device).
+# (device-free) in both relayout modes, and end-to-end firing on
+# compiled graphs (device, CP-SAT in both relayout modes).
 # The tests patch their own solver configuration, so no special
 # environment is needed. All E2E tests run (no skips): the former
 # coarse-tiled decline test is split into a cross-group decline test
@@ -14,4 +15,6 @@ test_suite_config:
     - path: ${TORCH_DEVICE_ROOT}/tests/inductor/test_solver_relayout_decision.py
       unlisted_test_mode: mandatory_success
     - path: ${TORCH_DEVICE_ROOT}/tests/inductor/test_solver_relayout_e2e.py
+      unlisted_test_mode: mandatory_success
+    - path: ${TORCH_DEVICE_ROOT}/tests/inductor/test_solver_relayout_implied.py
       unlisted_test_mode: mandatory_success

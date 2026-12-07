@@ -20,7 +20,7 @@ from functools import cache
 import logging
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from typing import cast
+from typing import Any, cast
 
 import sympy
 from torch._inductor.dependencies import MemoryDep
@@ -280,19 +280,24 @@ class FiredRelayoutGroup:
         )
 
     @classmethod
-    def from_chosen(cls, chosen: Iterable[ChosenRelayout]) -> list[FiredRelayoutGroup]:
+    def from_chosen(
+        cls, chosen: Iterable[ChosenRelayout], shared: bool = True
+    ) -> list[FiredRelayoutGroup]:
         """Regroup fired edges by (parent, destination view).
+
+        With ``shared`` False (implied relayouts, where every edge has its own
+        copy) each fired edge is its own group.
 
         Deterministic order (sorted keys, members sorted by consumer name) so
         plan construction, and hence destination naming, is reproducible.
         """
-        by_group: dict[tuple[str, int], list[ChosenRelayout]] = {}
+        by_group: dict[tuple[str, int, str], list[ChosenRelayout]] = {}
         for ch in chosen:
-            by_group.setdefault((ch.candidate.parent, ch.candidate.group), []).append(
-                ch
-            )
+            c = ch.candidate
+            key = (c.parent, c.group, "" if shared else c.consumer)
+            by_group.setdefault(key, []).append(ch)
         groups: list[FiredRelayoutGroup] = []
-        for (parent, group), members in sorted(by_group.items()):
+        for (parent, group, _), members in sorted(by_group.items()):
             members.sort(key=lambda ch: ch.candidate.consumer)
             first = members[0]
             for m in members[1:]:
@@ -320,6 +325,51 @@ class FiredRelayoutGroup:
                     )
             groups.append(cls(parent, group, tuple(members)))
         return groups
+
+
+def relayouts_implied_by_plan(
+    allocation: Iterable[Any],
+) -> dict[tuple[str, str], RelayoutCandidate]:
+    """The relayouts a solved plan implies, keyed by (source, consumer).
+
+    An edge relayouts when its source is resident (has an LX address) and the
+    two chosen divisions are one of the edge's priced pairs
+    (``cd_parent_relayouts``) and not a match (``cd_parent_matches``). Both
+    ends' divisions fix both views, so nothing else decides it. A priced pair
+    never has a tiled source division, so a consumer reading a tiled source's
+    copied-out full buffer (the solver's ``via_full``) is never one of these.
+
+    The buffers are duck-typed: anything with ``name``, ``address`` and, on a
+    divided buffer, ``chosen_division``, ``cd_parent_matches`` and
+    ``cd_parent_relayouts``.
+    """
+    buffers = list(allocation)
+    by_name = {b.name: b for b in buffers}
+    implied: dict[tuple[str, str], RelayoutCandidate] = {}
+    for consumer in buffers:
+        relayouts = getattr(consumer, "cd_parent_relayouts", None)
+        j = getattr(consumer, "chosen_division", None)
+        if not relayouts or j is None:
+            continue
+        for parent, candidates in relayouts.items():
+            source = by_name.get(parent)
+            if source is None or source.address is None:
+                continue
+            i = getattr(source, "chosen_division", None)
+            if i is None or (i, j) in consumer.cd_parent_matches.get(parent, ()):
+                continue
+            hits = [
+                c
+                for c in candidates
+                if (c.source_division, c.consumer_division) == (i, j)
+            ]
+            assert len(hits) <= 1, (
+                f"relayout {parent} -> {consumer.name}: {len(hits)} candidates "
+                f"for the pair ({i}, {j})"
+            )
+            if hits:
+                implied[parent, consumer.name] = hits[0]
+    return implied
 
 
 def work_division_from_view(

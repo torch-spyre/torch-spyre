@@ -28,7 +28,10 @@ from sympy.utilities.lambdify import implemented_function
 
 from torch_spyre._inductor.scratchpad import cpsat_expr_printer
 from torch_spyre._inductor.scratchpad.cost_expr_numpy import NUMPY_FUNC_MAP, numpy_eval
-from torch_spyre._inductor.scratchpad.plan_solver import RelayoutCharge
+from torch_spyre._inductor.scratchpad.plan_solver import (
+    EdgeRelayoutCharge,
+    RelayoutCharge,
+)
 
 x, y = sympy.symbols("split_x split_y", integer=True, positive=True)
 # One division's menu: its two splits move together, as a buffer's candidates do.
@@ -126,6 +129,22 @@ def test_a_relayout_charge_is_its_literal_times_the_price_at_its_division():
     assert list(numpy_eval(unpriced, [is_lx, division])) == [0.0] * 10
 
 
+def test_an_edge_relayout_charge_is_its_literal_times_the_price_at_its_pair():
+    """At every literal and pair of divisions, the value ``_imp_`` gives: the
+    prices are a row-major table over (source, consumer) with ``n_dst`` per
+    row, 0 where the literal is 0 and past the table. ``n_dst`` and the prices
+    may be numbers or lists, as the table lowering hands them."""
+    points = [(lit, i, j) for lit in (0, 1) for i in range(3) for j in range(2)]
+    is_relayout, src, dst = (np.asarray(col, dtype=float) for col in zip(*points))
+    prices = (0.0, 65.0, 147.5, 0.0)  # (0, 1) and (1, 0); row 2 is past the table
+    symbols = sympy.symbols("is_relayout division_src division_dst")
+    expr = EdgeRelayoutCharge(*symbols, 2, *prices)
+    expected = [EdgeRelayoutCharge._imp_(*point, 2, *prices) for point in points]
+    assert list(numpy_eval(expr, [is_relayout, src, dst, 2, *prices])) == expected
+    lists = [np.full(len(points), v) for v in (2, *prices)]
+    assert list(numpy_eval(expr, [is_relayout, src, dst, *lists])) == expected
+
+
 @pytest.mark.parametrize("expr", EXPRESSIONS, ids=str)
 def test_a_node_is_sympys_value_at_every_entry(expr):
     """Over a menu held as an object array, as the printer holds its candidates, each
@@ -138,15 +157,15 @@ def test_a_node_is_sympys_value_at_every_entry(expr):
 
 
 def test_every_function_is_reached():
-    """The expressions above, and the relayout charge, reach every class the core has
-    a function for."""
+    """The expressions above, and the relayout charges, reach every class the core
+    has a function for."""
     reached = {
         cls
         for expr in EXPRESSIONS + FLOAT_EXPRESSIONS
         for node in sympy.preorder_traversal(expr)
         for cls in type(node).__mro__
     }
-    assert set(NUMPY_FUNC_MAP) - reached == {RelayoutCharge}
+    assert set(NUMPY_FUNC_MAP) - reached == {RelayoutCharge, EdgeRelayoutCharge}
 
 
 def test_a_plain_int_stays_exact_at_any_size():

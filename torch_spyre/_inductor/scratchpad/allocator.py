@@ -89,6 +89,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     RelayoutCopyBuffer,
     TileAxis,
     build_relayout_copy,
+    edge_relayout_cost_term,
     relayout_copy_name,
 )
 from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
@@ -161,6 +162,7 @@ from torch_spyre._inductor.padding import is_restickify_op
 from torch_spyre._inductor.scratchpad.lx_relayout import (
     _unsupported_relayout_transition_reason,
     collect_lx_relayout_plans,
+    relayouts_implied_by_plan,
     materialized_lx_relayouts,
     FiredRelayoutGroup,
     core_domain_rejection,
@@ -380,6 +382,35 @@ def _sibling_pinned_divisions(
         if other_parent != parent
         for _, j in pairs
     )
+
+
+def _drop_oversized_relayouts(
+    buffers: Sequence[CoreDivisionBuffer], capacity: int
+) -> None:
+    """Implied mode's counterpart of the capacity skip in
+    ``_relayout_copy_buffers``: a pair whose destination span alone exceeds the
+    per-core LX budget can never relayout, so it leaves the edge's table. An
+    edge left with no pair keeps no entry."""
+    dropped = 0
+    for consumer in buffers:
+        for parent in list(consumer.cd_parent_relayouts):
+            kept = [
+                c
+                for c in consumer.cd_parent_relayouts[parent]
+                if c.destination_footprint_bytes <= capacity
+            ]
+            dropped += len(consumer.cd_parent_relayouts[parent]) - len(kept)
+            if kept:
+                consumer.cd_parent_relayouts[parent] = kept
+            else:
+                del consumer.cd_parent_relayouts[parent]
+    if dropped:
+        logger.debug(
+            "[lx solver relayout] %d implied relayout pair(s) dropped: destination "
+            "span exceeds the %d-byte LX budget",
+            dropped,
+            capacity,
+        )
 
 
 def _stood_in_for(op: Any, graph_op_by_name: Mapping[str, Any]) -> Any:
@@ -1109,6 +1140,7 @@ class ScratchpadAllocator:
     """
 
     _decides_lx_relayouts: bool = False
+    _implied_relayouts: bool = False
 
     def __init__(
         self,
@@ -3428,6 +3460,13 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         self.layout_planning: Optional[type[CoreDivisionLayoutSolver]] = layout_planning
         self.prune = prune
         self._decides_lx_relayouts = layout_planning.decides_lx_relayouts()
+        # Relayouts as derived per-edge literals, not candidate copies
+        # (``config.lx_solver_relayout_mode``): no copy buffers, no cap.
+        self._implied_relayouts = (
+            self._decides_lx_relayouts
+            and config.lx_solver_relayout_mode == "implied"
+            and layout_planning.supports_implied_relayouts()
+        )
         self._tilings_from_menu = layout_planning.tilings_from_menu()
         if config.lx_planner_relayout and not self._decides_lx_relayouts:
             logger.debug(
@@ -3876,33 +3915,88 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             ],
         )
 
+    @staticmethod
+    def _implied_relayout_cost(buffers: Sequence[Any]) -> sympy.Expr:
+        """One :class:`EdgeRelayoutCharge` per read edge with priced pairs whose
+        two ends both choose a division in this solve, in a stable order."""
+        by_name = {b.name: b for b in buffers}
+        total: sympy.Expr = sympy.S.Zero
+        for consumer in sorted(buffers, key=lambda b: b.name):
+            for parent, candidates in sorted(
+                getattr(consumer, "cd_parent_relayouts", {}).items()
+            ):
+                source = by_name.get(parent)
+                if not candidates or not getattr(source, "core_divisions", None):
+                    continue
+                total = total + edge_relayout_cost_term(
+                    parent,
+                    consumer.name,
+                    len(source.core_divisions),
+                    len(consumer.core_divisions),
+                    candidates,
+                )
+        return total
+
     def _finalize_lx_relayout_allocation(
         self,
         allocation: Sequence[LifetimeBoundBuffer],
         graph: GraphLowering,
     ) -> list[LXRelayoutPlan]:
-        """Turn the solver's fired relayouts into materializable plans.
+        """Turn the solved plan's relayouts into materializable plans.
 
-        The solver already guaranteed everything the greedy path checks after
-        the fact: the copy's residency IS the decision, the served consumers'
-        division pairs are pinned by the literals that require the copy
-        resident, and the 2D no-overlap kept source and copy disjoint. The
-        fired ``ChosenRelayout`` records carry the views the enumeration
-        priced, so nothing is re-derived here: the fired edges regroup by
-        (source, destination view), the committed divisions and the copy's
-        address are checked against them, and ``materialize_lx_relayouts``
-        gets one plan per fired group.
+        Which edges relayout is read off the plan, not off the solver's copy
+        choice: an edge relayouts when its source is resident and the two
+        committed divisions are a priced pair that does not match
+        (:func:`relayouts_implied_by_plan`). The solver contributes only the
+        address it reserved for each such copy (``chosen_relayouts``). Every
+        edge the plan implies must have one; an edge the solver served while
+        its divisions also match reads its source directly and is not
+        realized. With candidate copies, consumers of one (source, destination
+        view) share the group's copy; with implied relayouts
+        (``lx_solver_relayout_mode``) each edge has its own.
+
+        The solver already guaranteed what the greedy path checks after the
+        fact: the 2D no-overlap kept source and copy disjoint, and the copy's
+        address is checked against the copy buffer when there is one.
         """
         by_name = {b.name: b for b in allocation}
-        fired = FiredRelayoutGroup.from_chosen(
-            chosen
+        reserved = {
+            (chosen.candidate.parent, chosen.candidate.consumer): chosen
             for consumer in allocation
             for chosen in getattr(consumer, "chosen_relayouts", {}).values()
+        }
+        implied = relayouts_implied_by_plan(allocation)
+        missing = sorted(set(implied) - set(reserved))
+        if missing:
+            raise AssertionError(
+                "the solved plan implies relayouts the solver reserved no copy "
+                f"for: {missing}"
+            )
+        for edge, candidate in implied.items():
+            chosen = reserved[edge].candidate
+            assert (chosen.source_division, chosen.consumer_division) == (
+                candidate.source_division,
+                candidate.consumer_division,
+            ), (
+                f"relayout {edge}: the solver read pair "
+                f"({chosen.source_division}, {chosen.consumer_division}) but the "
+                f"plan committed ({candidate.source_division}, "
+                f"{candidate.consumer_division})"
+            )
+        unused = sorted(set(reserved) - set(implied))
+        if unused:
+            logger.debug(
+                "[lx solver relayout] copies reserved for edges whose committed "
+                "divisions match, not realized: %s",
+                unused,
+            )
+        fired = FiredRelayoutGroup.from_chosen(
+            (reserved[edge] for edge in sorted(implied)),
+            shared=not self._implied_relayouts,
         )
         plans: list[LXRelayoutPlan] = []
         for group in fired:
             source = by_name[group.parent]
-            copy = by_name[relayout_copy_name(group.parent, group.group)]
             assert source.chosen_division == group.source_division, (
                 f"relayout group {group.parent}/g{group.group} chose source "
                 f"division {group.source_division} but {source.chosen_division} "
@@ -3911,18 +4005,12 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             assert source.address is not None, (
                 f"relayout source {group.parent} has no LX address"
             )
-            assert copy.address == group.destination_address, (
-                f"relayout group {group.parent}/g{group.group}: consumers read the "
-                f"copy at {group.destination_address} but it was placed at "
-                f"{copy.address}"
-            )
-            for member in group.members:
-                consumer = by_name[member.candidate.consumer]
-                assert consumer.chosen_division == member.candidate.consumer_division, (
-                    f"relayout pair ({group.source_division}, "
-                    f"{member.candidate.consumer_division}) disagrees with committed "
-                    f"division {consumer.chosen_division} on {group.parent} -> "
-                    f"{consumer.name}"
+            if not self._implied_relayouts:
+                copy = by_name[relayout_copy_name(group.parent, group.group)]
+                assert copy.address == group.destination_address, (
+                    f"relayout group {group.parent}/g{group.group}: consumers read "
+                    f"the copy at {group.destination_address} but it was placed at "
+                    f"{copy.address}"
                 )
             plans.append(group.plan(source.address))
         return plans
@@ -4984,7 +5072,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             if self._solver_chooses_tilings and isinstance(op, ComputedBuffer):
                 buffer.tile_reads = self._tile_reads(graph, op, op_by_name)
             buffers.append(buffer)
-        buffers.extend(self._relayout_copy_buffers(buffers, self.size))
+        if self._implied_relayouts:
+            _drop_oversized_relayouts(buffers, self.size)
+        else:
+            buffers.extend(self._relayout_copy_buffers(buffers, self.size))
         return buffers
 
     @staticmethod
@@ -5894,8 +5985,14 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                         )
                     )
             consumer_costs = None
+            # Implied relayouts generate no copies, so there is nothing to cap:
+            # the edge keeps every legal pair.
             cap = config.lx_solver_relayout_groups_per_edge
-            if cap > 0 and len({c.group for c in candidates}) > cap:
+            if (
+                not self._implied_relayouts
+                and cap > 0
+                and len({c.group for c in candidates}) > cap
+            ):
                 try:
                     consumer_costs = self._relayout_consumer_costs(
                         consumer_op,
@@ -5911,17 +6008,18 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                         consumer_op.get_name(),
                         exc,
                     )
-            sibling_pinned = _sibling_pinned_divisions(
-                parent, parent_op, cd_parent_matches
-            )
-            candidates = self._cap_relayout_groups(
-                parent,
-                consumer_op.get_name(),
-                candidates,
-                consumer_divs,
-                consumer_costs,
-                sibling_pinned,
-            )
+            if not self._implied_relayouts:
+                sibling_pinned = _sibling_pinned_divisions(
+                    parent, parent_op, cd_parent_matches
+                )
+                candidates = self._cap_relayout_groups(
+                    parent,
+                    consumer_op.get_name(),
+                    candidates,
+                    consumer_divs,
+                    consumer_costs,
+                    sibling_pinned,
+                )
             if candidates:
                 relayouts[parent] = candidates
                 logger.debug(

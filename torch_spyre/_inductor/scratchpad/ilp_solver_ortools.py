@@ -84,6 +84,14 @@ gate thus becomes "slicing match, or a resident copy serving this edge". Under
 the fallback objective a shuffle is unpriced and would look free, so every copy
 is pinned out there.
 
+With ``config.lx_solver_relayout_mode == "implied"`` there are no copy buffers.
+Each read edge with priced pairs gets a *derived* literal (``_ImpliedRelayout``):
+true iff the source is resident and the edge neither matches nor reads the
+copied-out full buffer, and then only under one of its priced pairs. The literal
+owns an optional rectangle at the consumer's tick, as tall as the destination
+span of the consumer's chosen division, in the same 2D no-overlap, and an
+``EdgeRelayoutCharge`` price over both divisions. Consumers do not share a copy.
+
 The same model also serves plain :class:`LifetimeBoundBuffer`s via
 ``plan_layout`` (the ``MemoryPlanSolver`` contract the placement-only allocator
 calls). Those buffers carry no candidate divisions, so the division-dependent
@@ -142,6 +150,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     SolveError,
     BufferType,
     _check_in_place_relationships,
+    relayout_edge_symbol,
 )
 from torch_spyre._inductor import config, timing_recorder
 
@@ -181,6 +190,34 @@ class _PlacementUnit:
     end_time: int
     original_offset: int  # offset the solver chose, before bottom-justify
     justified_offset: int = 0  # final justified offset
+
+
+@dataclass
+class _ImpliedRelayout:
+    """One read edge's implied relayout (``lx_solver_relayout_mode ==
+    "implied"``): a literal the residency gate defines, not a free decision,
+    and the optional LX rectangle it reserves for the copy.
+
+    ``lit`` holds iff the source is resident and the edge neither matches nor
+    reads the source's copied-out full buffer (``constrain_residency`` posts
+    both directions); while it holds, the division pair is one of
+    ``candidates``. The copy lives for the consumer's tick only
+    (``[write_slot(tick), end_slot(tick + 1))``), at ``offset``, as tall as
+    ``height``, the destination span in alignment units of the consumer's
+    chosen division."""
+
+    name: str
+    parent: str
+    consumer: str
+    candidates: tuple[Any, ...]
+    lit: Any
+    offset: Any
+    height: Any
+    tick: int
+
+    @property
+    def x_span(self) -> tuple[int, int]:
+        return _Slots.write_slot(self.tick), _Slots.end_slot(self.tick + 1)
 
 
 @dataclass(frozen=True)
@@ -259,6 +296,22 @@ def _gate_divisions(model, compatible, src_div, dst_div, enforce_lit) -> None:
     )
 
 
+def _implied_relayouts(
+    bufs: dict[str, "_LifetimeBufferWithCpVars"],
+) -> list["_ImpliedRelayout"]:
+    """Every implied relayout edge of the solve, in a stable order."""
+    return [
+        implied
+        for name in sorted(bufs)
+        for _, implied in sorted(bufs[name].implied_reads.items())
+    ]
+
+
+def _value(solver: "cp_model.CpSolver", expr: Any) -> int:
+    """``expr``'s solved value; an int stands for itself."""
+    return expr if isinstance(expr, int) else solver.Value(expr)
+
+
 @dataclass
 class _LifetimeBufferWithCpVars(Generic[_BufT]):
     """A :class:`LifetimeBoundBuffer` bundled with the CP-SAT variables the
@@ -317,6 +370,9 @@ class _LifetimeBufferWithCpVars(Generic[_BufT]):
         # consumer reads the parent from that copy", which pins the division
         # pair and requires the copy resident.
         self.relayout_reads: dict[str, list[tuple[Any, Any]]] = {}
+        # Implied relayouts this buffer may read its parents through, by
+        # parent (``_add_implied_relayouts``; empty in candidates mode).
+        self.implied_reads: dict[str, _ImpliedRelayout] = {}
         # The (start, end) in slots the placement model gave this buffer's box,
         # set by ``_add_no_overlap_2d``.
         self.slot_span: Optional[tuple[_Bound, _Bound]] = None
@@ -578,6 +634,12 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
                 served.append(lit)
                 child_w.relayout_reads.setdefault(self.name, []).append((lit, copy_w))
                 copy_w.serves.append(lit)
+            implied = child_w.implied_reads.get(self.name)
+            if implied is not None:
+                # Derived, not free: the literal implies residency and neither
+                # of the other ways out; the clause below gives the converse.
+                model.add_implication(implied.lit, self.in_buffer)
+                served.append(implied.lit)
             # A consumer outside this tiled buffer's nest reads the copied-out
             # full buffer in HBM, not the tile, so its edge puts no division
             # demand on the tile (``via_full``; None when it cannot be tiled).
@@ -595,6 +657,10 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
             if exempt is not None:
                 ways.append(exempt)
             model.add_bool_or(ways).only_enforce_if(self.in_buffer)
+            if implied is not None:
+                model.add_implication(implied.lit, match_lit.Not())
+                if exempt is not None:
+                    model.add_implication(implied.lit, exempt.Not())
 
     def constrain_merge(self, model, parent, edge) -> None:
         """An active merge means the child reuses the parent's exact per-core
@@ -634,6 +700,10 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
     @classmethod
     def decides_lx_relayouts(cls) -> bool:
+        return True
+
+    @classmethod
+    def supports_implied_relayouts(cls) -> bool:
         return True
 
     @classmethod
@@ -841,6 +911,9 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         buffer_map = {}
         for t in tensors.values():
             sym_map[t.buffer.sym_is_lx.name] = t.in_buffer
+            for implied in t.implied_reads.values():
+                symbol = relayout_edge_symbol(implied.parent, implied.consumer)
+                sym_map[symbol.name] = implied.lit
             if not isinstance(t, _CoreDivisionBufferWithCpVars):
                 continue
             # The division index itself, and the wrapper behind it for the
@@ -1388,6 +1461,11 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         # in-place relaxation and its 2D no-overlap need nothing special); the
         # residency gate and the coupling below reference them by group.
         copies = self._relayout_copies(tensors)
+        if config.lx_solver_relayout_mode == "implied":
+            assert not copies, (
+                "implied relayouts: the allocator built relayout copy buffers"
+            )
+            self._add_implied_relayouts(model, tensors)
         self._add_tiling(model, tensors, children_of)
         self._add_lifetime_ends(model, tensors, children_of)
         self._add_inplace_relaxation(model, tensors)
@@ -1475,6 +1553,8 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             # under this objective, so every copy is pinned out.
             for copy_w in copies.values():
                 model.add(copy_w.in_buffer == 0)
+            for implied in _implied_relayouts(tensors):
+                model.add(implied.lit == 0)
 
             # -- 1. LX residency ------------------------------------------------
             hbm_terms = [
@@ -1596,6 +1676,80 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 assert isinstance(w, _CoreDivisionBufferWithCpVars)
                 copies[w.buffer.group_key] = w
         return copies
+
+    def _add_implied_relayouts(
+        self,
+        model: "cp_model.CpModel",
+        bufs: dict[str, _LifetimeBufferWithCpVars],
+    ) -> None:
+        """One :class:`_ImpliedRelayout` per read edge whose two ends choose a
+        division in this solve and which has a priced pair whose copy fits:
+        its literal gated on those pairs, and the copy's offset and height.
+        ``constrain_residency`` defines the literal, ``_add_no_overlap_2d``
+        places its rectangle and the objective prices it
+        (``EdgeRelayoutCharge``).
+
+        The copy's height mirrors what a :class:`RelayoutCopyBuffer` would
+        hold: the destination span over the destination's cores, rounded up
+        to alignment units, then per core."""
+        M = self._capacity_units
+        for child_w in bufs.values():
+            if not isinstance(child_w, _CoreDivisionBufferWithCpVars):
+                continue
+            consumer = child_w.buffer
+            for parent, candidates in sorted(consumer.cd_parent_relayouts.items()):
+                source_w = bufs.get(parent)
+                if not isinstance(source_w, _CoreDivisionBufferWithCpVars):
+                    continue
+                # A pair that also matches is read directly, never copied.
+                matches = set(consumer.cd_parent_matches.get(parent, ()))
+                height_of: dict[int, int] = {}
+                kept = []
+                for c in candidates:
+                    if (c.source_division, c.consumer_division) in matches:
+                        continue
+                    cores = c.destination_num_cores
+                    units = ceil_div(
+                        ceil_div(c.destination_footprint_bytes * cores, self.alignment),
+                        cores,
+                    )
+                    if units > M:
+                        continue
+                    kept.append(c)
+                    height_of[c.consumer_division] = max(
+                        units, height_of.get(c.consumer_division, 0)
+                    )
+                if not kept:
+                    continue
+                name = f"implied_relayout:{parent}:{consumer.name}"
+                lit = model.new_bool_var(f"relayout_{parent}__{consumer.name}")
+                _gate_divisions(
+                    model,
+                    sorted({(c.source_division, c.consumer_division) for c in kept}),
+                    source_w.division,
+                    child_w.division,
+                    lit,
+                )
+                heights = [
+                    height_of.get(j, 0) for j in range(len(consumer.core_divisions))
+                ]
+                if len(heights) == 1:
+                    height: Any = heights[0]
+                else:
+                    height = model.new_int_var(0, max(heights), f"height_{name}")
+                    model.add_element(child_w.division, heights, height)
+                offset = model.new_int_var(0, max(0, M - 1), f"off_{name}")
+                model.add(offset + height <= M).only_enforce_if(lit)
+                child_w.implied_reads[parent] = _ImpliedRelayout(
+                    name=name,
+                    parent=parent,
+                    consumer=consumer.name,
+                    candidates=tuple(kept),
+                    lit=lit,
+                    offset=offset,
+                    height=height,
+                    tick=consumer.start_time,
+                )
 
     @staticmethod
     def _constrain_relayout_copies(
@@ -1781,6 +1935,26 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                     f"y_{sb.name}",
                 )
             )
+        for implied in _implied_relayouts(bufs):
+            start, end = implied.x_span
+            x_intervals.append(
+                model.new_optional_interval_var(
+                    start, end - start, end, implied.lit, f"x_{implied.name}"
+                )
+            )
+            top = model.new_int_var(
+                0, 2 * max(1, self._capacity_units), f"top_{implied.name}"
+            )
+            model.add(top == implied.offset + implied.height)
+            y_intervals.append(
+                model.new_optional_interval_var(
+                    implied.offset,
+                    implied.height,
+                    top,
+                    implied.lit,
+                    f"y_{implied.name}",
+                )
+            )
         model.add_no_overlap_2d(x_intervals, y_intervals)
 
     def _get_children(
@@ -1889,7 +2063,21 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 return start, end
 
             lifetimes = {n: lifetime(n) for n in resident}
+            fired_implied = [
+                implied
+                for implied in _implied_relayouts(bufs)
+                if solver.BooleanValue(implied.lit)
+            ]
             units = [
+                _PlacementUnit(
+                    members=[implied.name],
+                    footprint=_value(solver, implied.height),
+                    start_time=implied.x_span[0],
+                    end_time=implied.x_span[1],
+                    original_offset=solver.Value(implied.offset),
+                )
+                for implied in fired_implied
+            ] + [
                 _PlacementUnit(
                     members=names,
                     footprint=max(footprint[n] for n in names),
@@ -1907,6 +2095,9 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 for name, sb in bufs.items()
                 if name not in spilled
             }
+            for implied in _implied_relayouts(bufs):
+                if solver.BooleanValue(implied.lit):
+                    offsets[implied.name] = solver.Value(implied.offset)
 
         for name, sb in bufs.items():
             t = sb.buffer
@@ -1941,6 +2132,26 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 ]
                 sb.buffer.chosen_relayouts[source_name] = ChosenRelayout(
                     candidate, offsets[copy_w.name]
+                )
+        # Implied relayouts: the edge's literal says the plan relayouts it, the
+        # two chosen divisions say which pair, and the edge's own rectangle
+        # holds the copy.
+        for name, sb in bufs.items():
+            for source_name, implied in sb.implied_reads.items():
+                if not solver.BooleanValue(implied.lit):
+                    continue
+                assert source_name not in spilled, (
+                    f"{name} relayouts {source_name}, which is spilled"
+                )
+                i = solver.Value(bufs[source_name].division)
+                j = solver.Value(sb.division)
+                (candidate,) = [
+                    c
+                    for c in implied.candidates
+                    if c.source_division == i and c.consumer_division == j
+                ]
+                sb.buffer.chosen_relayouts[source_name] = ChosenRelayout(
+                    candidate, offsets[implied.name]
                 )
         return by_name
 

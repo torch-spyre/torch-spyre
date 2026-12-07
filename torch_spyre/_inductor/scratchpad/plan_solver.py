@@ -540,6 +540,98 @@ class RelayoutCharge(sympy.Function):
         )
 
 
+def relayout_edge_symbol(parent: str, consumer: str) -> sympy.Symbol:
+    """The objective symbol for "``consumer`` reads ``parent`` through a copy"
+    under ``config.lx_solver_relayout_mode == "implied"``.
+
+    CP-SAT binds it to the edge's derived literal (``resident(parent)`` and the
+    two chosen divisions do not match); :func:`solved_bindings` reads it off the
+    solved plan (``consumer.chosen_relayouts``)."""
+    return sympy.Symbol(
+        f"is_relayout_{parent}__{consumer}", integer=True, nonnegative=True
+    )
+
+
+class EdgeRelayoutCharge(sympy.Function):
+    """``EdgeRelayoutCharge(is_relayout, division_src, division_dst, n_dst,
+    price_0, ..., price_k)``: the shuffle price of one read edge's implied
+    relayout, ``is_relayout * price[division_src * n_dst + division_dst]``.
+
+    The implied-mode counterpart of :class:`RelayoutCharge`. There the copy is a
+    group with a fixed destination view, so its price is a table over the
+    source's division alone. Here the copy belongs to the edge, and its
+    destination view is the consumer's read view, so the price is a table over
+    both ends' divisions, flattened row-major (``n_dst`` consumer divisions per
+    row). A pair the edge cannot relayout under prices 0: the engine forbids it
+    while ``is_relayout`` holds. An index past the table reads 0.
+
+    One node for the same reason as :class:`RelayoutCharge`: the rewrite passes
+    never expand it. ``eval`` folds it to a number once ``is_relayout`` is 0, or
+    once every argument is numeric.
+    """
+
+    is_real = True
+    is_nonnegative = True
+
+    @classmethod
+    def eval(cls, is_relayout, division_src, division_dst, n_dst, *prices):
+        if is_relayout.is_Number:
+            if is_relayout.is_zero:
+                return sympy.S.Zero
+            if division_src.is_Integer and division_dst.is_Integer:
+                k = int(division_src) * int(n_dst) + int(division_dst)
+                return is_relayout * (
+                    prices[k] if 0 <= k < len(prices) else sympy.S.Zero
+                )
+        return None
+
+    @staticmethod
+    def _imp_(is_relayout, division_src, division_dst, n_dst, *prices):
+        k = int(round(division_src)) * int(n_dst) + int(round(division_dst))
+        return is_relayout * (prices[k] if 0 <= k < len(prices) else 0)
+
+    def _sympystr(self, printer):
+        """``str()`` names the priced pairs only, ``prices={(4, 2): 65}``."""
+        is_relayout, division_src, division_dst, n_dst, *prices = self.args
+        n = int(n_dst)
+        priced = ", ".join(
+            f"({k // n}, {k % n}): {printer._print(p)}"
+            for k, p in enumerate(prices)
+            if p != 0
+        )
+        return (
+            f"{self.func.__name__}({printer._print(is_relayout)}, "
+            f"{printer._print(division_src)}, {printer._print(division_dst)}, "
+            f"prices={{{priced}}})"
+        )
+
+
+def edge_relayout_cost_term(
+    parent: str,
+    consumer: str,
+    num_parent_divisions: int,
+    num_consumer_divisions: int,
+    candidates: Sequence["RelayoutCandidate"],
+) -> sympy.Expr:
+    """The implied-mode objective term of one read edge: the fitted shuffle
+    price of each priced (source division, consumer division) pair, charged
+    while the edge relayouts. ``candidates`` are the edge's pairs, each with its
+    price in nanoseconds (rounded to the objective's integer unit)."""
+    table = [sympy.S.Zero] * (num_parent_divisions * num_consumer_divisions)
+    for c in candidates:
+        assert c.parent == parent and c.consumer == consumer
+        table[c.source_division * num_consumer_divisions + c.consumer_division] = (
+            sympy.Integer(round(c.cost_ns))
+        )
+    return EdgeRelayoutCharge(
+        relayout_edge_symbol(parent, consumer),
+        division_symbol(parent),
+        division_symbol(consumer),
+        sympy.Integer(num_consumer_divisions),
+        *table,
+    )
+
+
 def solved_bindings(buffers: Sequence["LifetimeBoundBuffer"]) -> dict:
     """The objective's symbols as the solved plan fixes them: ``is_lx`` is 1
     for a placed buffer and 0 for a spilled one; a core-division buffer with a
@@ -551,6 +643,11 @@ def solved_bindings(buffers: Sequence["LifetimeBoundBuffer"]) -> dict:
     bindings: dict = {}
     for buf in buffers:
         bindings[buf.sym_is_lx] = 1 if buf.address is not None else 0
+        chosen_relayouts = getattr(buf, "chosen_relayouts", None) or {}
+        for parent in getattr(buf, "cd_parent_relayouts", None) or {}:
+            bindings[relayout_edge_symbol(parent, buf.name)] = (
+                1 if parent in chosen_relayouts else 0
+            )
         chosen = getattr(buf, "chosen_division", None)
         divisions = getattr(buf, "core_divisions", None)
         if chosen is None or not divisions or not 0 <= chosen < len(divisions):
@@ -1018,6 +1115,14 @@ class MemoryPlanSolver(ABC):
         serves. The allocator enumerates relayout candidates only for such a
         solver; the others never see a copy and their objective carries no
         relayout term."""
+
+    @classmethod
+    def supports_implied_relayouts(cls) -> bool:
+        """Models a relayout as a derived literal on each read edge
+        (``config.lx_solver_relayout_mode == "implied"``) instead of placing
+        :class:`RelayoutCopyBuffer` candidates. The allocator builds no copy
+        buffers and applies no per-edge cap for such a solver in that mode."""
+        return False
 
     @classmethod
     @abstractmethod

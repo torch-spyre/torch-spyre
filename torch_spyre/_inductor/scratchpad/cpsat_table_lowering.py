@@ -846,6 +846,17 @@ class TableLowering(Printer):
             return None
         return self._gated(expr, [is_lx, expr.func(sympy.S.One, *others)])
 
+    def _print_EdgeRelayoutCharge(
+        self, expr: sympy.Function
+    ) -> AbstractRealization | None:
+        """EdgeRelayoutCharge(is_relayout, division_src, division_dst, n_dst,
+        *prices), gated by is_relayout as _print_RelayoutCharge is: the price
+        table over the two divisions under the literal."""
+        is_relayout, *others = expr.args
+        if not is_relayout.free_symbols:
+            return None
+        return self._gated(expr, [is_relayout, expr.func(sympy.S.One, *others)])
+
     def emptyPrinter(self, expr: sympy.Basic) -> None:
         """Any other node is declined. sympy's own returns str(expr)."""
         return None

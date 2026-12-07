@@ -57,9 +57,17 @@ if not hasattr(getattr(torch.ops, "test_solver_relayout_e2e", None), "opaque_clo
     _OPAQUE_LIB._register_fake("opaque_clone", lambda x: torch.empty_like(x))
 
 
-@pytest.fixture(params=["cpsat", "simulated_annealing"])
+@pytest.fixture(params=["cpsat", "cpsat_implied", "simulated_annealing"])
 def coopt(request):
-    """Co-optimizing planning under each layout solver that decides relayouts."""
+    """Co-optimizing planning under each layout solver that decides relayouts,
+    and CP-SAT again with relayouts implied by the plan
+    (``lx_solver_relayout_mode="implied"``)."""
+    if request.param == "cpsat_implied":
+        return {
+            "co_optimizing_lx_planning": True,
+            "layout_solver": "cpsat",
+            "lx_solver_relayout_mode": "implied",
+        }
     return {"co_optimizing_lx_planning": True, "layout_solver": request.param}
 
 
@@ -779,7 +787,9 @@ def test_one_source_two_consumers_share_one_relayout(monkeypatch, coopt):
     want the same destination view of h, so they form one relayout GROUP: one
     shuffle, one LX destination spanning both consumers' ticks, one plan read
     by both, and the objective charges it once (see the decision tests for
-    the per-edge vs per-group economics). Each output is correct."""
+    the per-edge vs per-group economics). With implied relayouts
+    (``lx_solver_relayout_mode="implied"``) each edge has its own copy: two
+    plans, one consumer each. Each output is correct."""
     forced = _arm_forced(monkeypatch)
     recorded = forced.plans
 
@@ -792,11 +802,18 @@ def test_one_source_two_consumers_share_one_relayout(monkeypatch, coopt):
     with config.patch(coopt):
         o1, o2 = torch.compile(fn, dynamic=False)(ht.to("spyre"))
 
-    forced.assert_emitted_in_lx(expected_plans=1)
-    (plan,) = recorded
-    assert len(plan.consumer_names) == 2, (
-        f"one shared plan must serve both consumers: {plan.consumer_names}"
-    )
+    if coopt.get("lx_solver_relayout_mode") == "implied":
+        forced.assert_emitted_in_lx(expected_plans=2)
+        consumers = sorted(name for plan in recorded for name in plan.consumer_names)
+        assert len(consumers) == 2 and len(set(consumers)) == 2, (
+            f"each consumer must have its own plan: {consumers}"
+        )
+    else:
+        forced.assert_emitted_in_lx(expected_plans=1)
+        (plan,) = recorded
+        assert len(plan.consumer_names) == 2, (
+            f"one shared plan must serve both consumers: {plan.consumer_names}"
+        )
     torch.testing.assert_close(
         o1.cpu(),
         torch.relu(torch.neg(ht.float())).to(torch.float16),

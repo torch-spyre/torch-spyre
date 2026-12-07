@@ -225,6 +225,22 @@ lx_solver_relayout_presolve_max_copies: int = int(
     os.getenv("SPYRE_LX_SOLVER_RELAYOUT_PRESOLVE_MAX_COPIES", "0")
 )
 
+# How the CP-SAT solve models a relayout (env SPYRE_LX_SOLVER_RELAYOUT_MODE).
+# "candidates" (the default): the allocator builds one RelayoutCopyBuffer per
+# (source, destination view) group, capped per edge by
+# lx_solver_relayout_groups_per_edge, and the solver decides each copy's
+# residency. "implied": no copy buffers and no cap. Each read edge carries a
+# derived literal, true iff the source is resident and the two chosen divisions
+# do not match, with a per-edge LX rectangle at the consumer's tick and a price
+# over the two divisions (EdgeRelayoutCharge). Consumers do not share a copy in
+# this mode. Solvers other than CP-SAT ignore it.
+lx_solver_relayout_mode: str = os.getenv("SPYRE_LX_SOLVER_RELAYOUT_MODE", "candidates")
+if lx_solver_relayout_mode not in ("candidates", "implied"):
+    raise ValueError(
+        "SPYRE_LX_SOLVER_RELAYOUT_MODE must be 'candidates' or 'implied', got "
+        f"{lx_solver_relayout_mode!r}"
+    )
+
 allow_all_ops_in_lx_planning: bool = False
 
 dxp_lx_frac_avail: float = float(os.environ.get("DXP_LX_FRAC_AVAIL", "0.2"))

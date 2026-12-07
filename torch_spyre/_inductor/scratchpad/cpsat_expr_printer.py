@@ -832,6 +832,57 @@ class _SympyExprToCpSat(Printer):
         self._model.add(charge == 0).only_enforce_if(lit.Not())
         return charge
 
+    def _print_EdgeRelayoutCharge(self, expr):
+        """``EdgeRelayoutCharge(is_relayout, division_src, division_dst, n_dst,
+        price_0, ...)`` (an implied relayout's price) -> one ``element`` lookup
+        of the flattened pair index ``division_src * n_dst + division_dst`` into
+        the price table, charged while the edge's literal holds and 0 otherwise.
+        An edge the solve did not model (no literal bound to ``is_relayout``, or
+        an end with no division variable) can never relayout and prices 0."""
+        is_relayout, division_src, division_dst, n_dst, *prices = expr.args
+        table = [int(p) for p in prices]
+        n = int(n_dst)
+        if is_relayout.is_Number:
+            if is_relayout.is_zero:
+                return 0
+            raise NotImplementedError(f"not implemented. expr: {expr}")
+        lit = self._sym_map.get(is_relayout.name)
+        if lit is None:
+            return 0
+
+        def index_of(division):
+            if division.is_Integer:
+                return int(division), None
+            wrapper = self._sym_map.get(f"_division_of_{division.name}")
+            if wrapper is None:
+                return None, None
+            return None, wrapper
+
+        i, src = index_of(division_src)
+        j, dst = index_of(division_dst)
+        if (i is None and src is None) or (j is None and dst is None):
+            return 0
+        rows = len(src.buffer.core_divisions) if src is not None else i + 1
+        table += [0] * (rows * n - len(table))
+        table = table[: rows * n]
+        top = max(table, default=0)
+        if top <= 0:
+            return 0
+        name = f"{is_relayout.name}_{self._count}"
+        self._count += 1
+        index = self._model.new_int_var(0, rows * n - 1, f"relayout_pair_{name}")
+        self._model.add(
+            index
+            == (src.division if src is not None else i) * n
+            + (dst.division if dst is not None else j)
+        )
+        price = self._model.new_int_var(0, top, f"relayout_price_{name}")
+        self._model.add_element(index, table, price)
+        charge = self._model.new_int_var(0, top, f"relayout_charge_{name}")
+        self._model.add(charge == price).only_enforce_if(lit)
+        self._model.add(charge == 0).only_enforce_if(lit.Not())
+        return charge
+
     def _print_AppliedUndef(self, expr):
         """An implemented function of one buffer's splits (a functor of its work
         division, e.g. ``cost_model._decode_delivery_price``) -> one ``element``

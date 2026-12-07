@@ -133,6 +133,7 @@ them with `PARAMS`, and `pr-review` checks them.
 | `LX_PLANNING=1` | Enable LX scratchpad memory planning |
 | `HBM_POOL_PLANNING=1` | Enable HBM-pool planning for intermediates not in LX |
 | `LAYOUT_SOLVER` | LX layout solver: `greedy`, `firstfit`, `bestfit`, `cpsat` (default), `simulated_annealing` |
+| `SPYRE_LX_SOLVER_RELAYOUT_MODE` | LX relayouts in CP-SAT: `candidates` (default; one copy buffer per relayout group) or `implied` (each read edge's relayout follows from the solved divisions) |
 | `SPYRE_SA_COOPT_RESTARTS` | SA co-optimizer restarts per solve, run in sequence; the best wins (default 1) |
 | `SPYRE_SA_COOPT_STEPS_PER_BUFFER` | SA co-optimizer anneal steps per division decision, per restart, capped at 50000 in total (default 200) |
 | `TORCH_LOGS="+inductor"` | Verbose Inductor logging |
