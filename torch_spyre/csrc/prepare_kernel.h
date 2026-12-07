@@ -162,6 +162,8 @@ class JobPlanBuilder {
   /// Device memory allocation for the job (set during preparation and moved to
   /// JobPlan in translation)
   std::vector<flex::CompositeAddress> job_allocation_;
+  /// dynamic allocation size
+  size_t dynamic_size_ = 0;
   /// Whether to bind inputs and outputs addresses for compute
   bool bind_io_addresses_;
 
@@ -230,5 +232,13 @@ std::unique_ptr<JobPlan> prepareKernel(
     const std::string& spyrecode_dir, const SpyreStream* stream = nullptr,
     std::optional<std::string> profiler_event_name = std::nullopt,
     std::string sdsc_bundle_dir_prefix = {});
+
+/**
+ * @brief Which host-compute input slots a correction's symbol definitions
+ * read, from a ComputeOnHost command's Hcm (its vdci.inputSym_ and
+ * vdci.variableDefs_). One entry per input slot. Empty when the metadata does
+ * not have that shape. Exposed for the host-only test of the loop-prefix gate.
+ */
+std::vector<bool> correctionReadsInputs(const nlohmann::json& hcm);
 
 }  // namespace spyre

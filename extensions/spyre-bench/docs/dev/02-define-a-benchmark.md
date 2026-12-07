@@ -318,8 +318,10 @@ spyre-bench ids --catalog examples/docs-ingest-identity --inputs
 
 The rules that matter when writing the block (the [reference](../README.md#ingest-identity) has all of them):
 
-- **Pick the profile of the producer that writes your rows.** `perf-kernel` is the kernel-report producer (six keys),
-  `vllm` and `vllm-sweep` the serving-benchmark producer, `generic` the bundle upload path. The block must list *exactly*
+- **Pick the profile of the producer that writes your rows.** `kernel` is the kernel-report producer (six keys),
+  `serve` and `serve-sweep` the serving-benchmark producer, `generic` the bundle upload path. A profile names a key
+  list, not a product, so every operator component shares `kernel` and every serving engine shares `serve`;
+  `perf-kernel`, `vllm` and `vllm-sweep` are the older spellings of the same lists and still work. The block must list *exactly*
   that profile's keys, in its order; use `value: ""` for a key the producer leaves absent. Any other list derives an id
   nothing ever writes.
 - A discriminator is a literal `value` or a `from` naming a `case.*`, `system.*` or `input.*` identity value. List
@@ -330,8 +332,7 @@ The rules that matter when writing the block (the [reference](../README.md#inges
 - After any change, run the repository's conformance check (it recomputes ids with the real ingest) and read the diff
   of the golden table. A changed id is a changed series. See [guide 10](10-contribute.md).
 
-Guide 12 has the real `vllm` and `vllm-sweep` blocks (serving benchmark) and the `perf-kernel` block (kernel report),
-with `explain` and `ids` output.
+Guide 12 has the real serving-benchmark and kernel-report blocks, with `explain` and `ids` output.
 
 ## Tiers, suites and reuse
 

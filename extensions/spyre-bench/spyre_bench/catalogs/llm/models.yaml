@@ -64,6 +64,14 @@ spec:
 ---
 apiVersion: bench/v1alpha1
 kind: Model
+metadata: {name: granite-vision-4.1-4b}
+spec:
+  assets: [{role: weights, asset: granite-vision-4.1-4b-weights}]
+  family: granite
+  architecture: decoder-only
+---
+apiVersion: bench/v1alpha1
+kind: Model
 metadata: {name: gemma-4-26b-a4b}
 spec:
   assets: [{role: weights, asset: gemma-4-26b-a4b-weights}]
@@ -145,3 +153,11 @@ metadata: {name: bge-reranker-large}
 spec:
   assets: [{role: weights, asset: bge-reranker-large-weights}]
   architecture: encoder-only
+---
+apiVersion: bench/v1alpha1
+kind: Model
+metadata: {name: qwen3-0.6b, description: the decoder the shared question sets are scored on}
+spec:
+  assets: [{role: weights, asset: qwen3-0.6b-weights}]
+  family: qwen
+  architecture: decoder-only
