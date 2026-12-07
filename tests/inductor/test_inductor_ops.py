@@ -2604,6 +2604,21 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     4,
                     1,
                 ),
+                # Degenerate (1, N) case with N > 64: unlike the lt64 variant
+                # above, this needs an actual restickify (multi-stick input ->
+                # synthetic-stick output), so it exercises index correctness
+                # through EdgeCostMap's forbidden-stick size-1 target.
+                "2d_batch1_k4_dim1_gt64": (
+                    unique_randn_along_dim((1, 128), dim=1),
+                    4,
+                    1,
+                ),
+                # A single candidate: index 0, not the value.
+                "3d_k1_size1_dim1": (
+                    unique_randn_along_dim((8, 1, 256), dim=1),
+                    1,
+                    1,
+                ),
                 "3d_batch1x1_k4_dim2_lt64": (
                     unique_randn_along_dim((1, 1, 32), dim=2),
                     4,
