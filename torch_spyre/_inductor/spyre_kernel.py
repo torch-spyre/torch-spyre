@@ -663,7 +663,7 @@ def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
     return placement.shard_device_bytes
 
 
-# TODO(#6175): share one symbol finder with sharded_hbm._shard_symbol
+# TODO(#6175): share one symbol finder with sharded_hbm._plain_pointwise_index
 # (and fold _reduced_input_dims in) when the matmul work shapes it.
 def _non_unified_shard_dim(
     name: str,
@@ -680,7 +680,7 @@ def _non_unified_shard_dim(
     name (measured: planner ``d0`` vs iteration space ``c0``). So the symbol
     is re-derived here, against the same iteration space the SDSC is emitted
     from, by the shard dim's coefficient and extent in this tensor's access
-    index -- the same identification ``sharded_hbm._shard_symbol`` uses when
+    index -- the same identification ``sharded_hbm._plain_pointwise_index`` uses when
     pinning the split. ``None`` when the tensor is not sharded storage.
     """
     placement = placement_of(name)

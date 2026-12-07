@@ -59,9 +59,8 @@ def old_engine(tmp_path):
     return f"{sys.executable} {script}"
 
 
-@pytest.mark.parametrize(
-    "target", ["bench-plan", "bench-run", "bench-verdict", "bench-report"]
-)
+# No bench-report: the engine has no `report` verb, so that target never worked and is gone.
+@pytest.mark.parametrize("target", ["bench-plan", "bench-run", "bench-verdict"])
 def test_an_older_engine_is_noticed_and_tolerated(target, old_engine, tmp_path):
     base = [target, f"BENCH={old_engine}", f"BENCH_RESULTS_DIR={tmp_path / 'r'}"]
     out = make(*base, "BENCH_OPTIONAL=1")

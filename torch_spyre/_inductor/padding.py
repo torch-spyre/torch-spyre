@@ -268,9 +268,12 @@ def pad_iteration_space(
     Returns:
         A new dict with the same keys, in the same order.
     """
-    # The enclosing_loops guard is unreachable today: _resize_device_layout
-    # refuses to tile a padded buffer, and it shrinks device_size to the
-    # per-tile extent, so a tiled op never sees device_size > extent.
+    # Inside a tile loop, _resize_device_layout has shrunk each tiled dim to the
+    # tile, which drops its padding, but an untiled padded dim keeps its padded
+    # device extent (#6824). This guard keeps that dim at its valid extent
+    # instead of growing it, so a padded dim is not split across cores inside a
+    # tile loop. Growing it would stay inside the device extent; lifting the
+    # guard is #741 work and needs a test where the split matters.
     if enclosing_loops(op):
         return dict(it_space)
 
@@ -1401,12 +1404,25 @@ def _clone_input_for_padding(
         insert_before=next(iter(op.origins)),
     )
     _move_ops_before(graph.operations, new_ops, op)
+    # The clone of a sliced input starts at 0, not at the offset: shift op's reads.
+    clone_read = next(
+        r for r in op_read_writes(clone_buf).reads if getattr(r, "name", None)
+    )
+    # The clone keeps the input's strides, so only the offset differs. Its
+    # strides are concrete, so concretize the input's size symbols too.
+    shift = concretize_index(
+        sympy.expand(clone_read.index - _write_dep(clone_buf).index),
+        set(clone_read.ranges),
+    )
+    assert shift.is_number, f"{pass_name}: non-constant clone read shift {shift}"
+    index_shift = {in_dep.name: shift} if shift != 0 else None
     redirect_computed_buffer_reads(
         op,
         {in_dep.name: clone_buf.get_name()},
         graph.operations,
         pass_name=pass_name,
         reason="redirect consumer to padded input",
+        index_shift=index_shift,
     )
     logger.debug(
         "%s: inserted clone %s for input of %s",

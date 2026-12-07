@@ -47,6 +47,13 @@ _GATHER_OUT_EAGER = rejection(
     "aten::gather.out is not registered on Spyre.",
     r"Could not run 'aten::gather.out'",
 )
+_DIAGONAL_COPY = rejection(
+    6969,
+    "compile gather: the test copies the .diagonal() of the result to the CPU, and "
+    "copies of a diagonal view are not supported yet (they used to return wrong values "
+    "silently). The gather values themselves still differ from CPU (#4327).",
+    r"spans several rows of the allocation",
+)
 _GATHER_STICK_MISMATCH = (
     4327,
     "compile gather at dim>=1 compiles and returns values that differ from CPU "
@@ -379,7 +386,7 @@ class TestGatherInferencePatternsEagerCompile:
         _xfail_existing(
             execution_mode,
             eager=_GATHER_OUT_EAGER,
-            compiled=_GATHER_STICK_MISMATCH,
+            compiled=_DIAGONAL_COPY,
         )
         probs = cached_randn((512, 64), differentiation="vllm15", dtype=torch.float16)
         draft_tokens = torch.randint(0, 64, (5,), dtype=torch.int64)

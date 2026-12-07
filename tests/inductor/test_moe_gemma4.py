@@ -212,11 +212,6 @@ def _cases(
 
 
 # Failures shared by every scenario that runs the full grouped MoE path.
-GROUPED_MOE_EAGER = _xfail(
-    InductorError,
-    "#3193: routing flatten raises no mechanism to resolve stick incompatibility",
-    "no mechanism to resolve stick incompatibility",
-)
 # The flatten of the [T, 8] topk ids is a view of a one-stick-per-row allocation,
 # whose stick holds 8 of 32 elements. Sort and topk of that view fail on its stick
 # expression, as cumsum and max(dim=0) do on main.
@@ -1688,7 +1683,7 @@ def test_G4_AB_006_pad_activations_weights_token_ids(execution_mode, T):
 
 @pytest.mark.parametrize(
     ("execution_mode", "T"),
-    _cases(eager=GROUPED_MOE_EAGER, compiled=GROUPED_MOE_COMPILED, **SORT_AT_DECODE),
+    _cases(eager=STABLE_SORT, compiled=GROUPED_MOE_COMPILED, **SORT_AT_DECODE),
 )
 def test_G4_AB_007_per_tile_static_loop_scatter_add(execution_mode, T):
     _seed()
