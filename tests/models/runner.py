@@ -190,7 +190,29 @@ def _tensor_device_options(tconf: Dict[str, Any]) -> Optional[str]:
         raise ValueError(
             f"device_options {option!r} requires a 2-D shape, got {tconf['shape']}"
         )
+    # The loader's DMA helpers upload a contiguous copy, so a strided entry
+    # would not be tested as written on the device.
+    shape, stride = list(tconf["shape"]), tconf.get("stride")
+    offset = tconf.get("storage_offset", 0)
+    if offset != 0 or not _is_contiguous_stride(shape, stride):
+        raise ValueError(
+            f"device_options {option!r} uploads a contiguous tensor; stride "
+            f"{stride} / storage_offset {offset} for shape {shape} would not be "
+            f"tested on the device"
+        )
     return option
+
+
+def _is_contiguous_stride(shape: List[int], stride: Optional[List[int]]) -> bool:
+    """True if ``stride`` is None or row-major contiguous for ``shape``."""
+    if stride is None:
+        return True
+    expected = 1
+    for size, step in reversed(list(zip(shape, stride))):
+        if size != 1 and step != expected:
+            return False
+        expected *= size
+    return True
 
 
 def _entry_device_options(entry: Any) -> Any:

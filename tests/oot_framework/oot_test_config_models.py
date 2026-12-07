@@ -96,6 +96,21 @@ class SpyreTensorLayoutSpec(BaseModel):
         return self
 
 
+def _is_contiguous_stride(shape: List[int], stride: Optional[List[int]]) -> bool:
+    """True if ``stride`` is None or row-major contiguous for ``shape``.
+
+    A size-1 dim is never stepped over, so its stride does not matter.
+    """
+    if stride is None:
+        return True
+    expected = 1
+    for size, step in reversed(list(zip(shape, stride))):
+        if size != 1 and step != expected:
+            return False
+        expected *= size
+    return True
+
+
 class InputTensorSpec(BaseModel):
     """Specification for constructing a single input tensor."""
 
@@ -199,6 +214,17 @@ class InputTensorSpec(BaseModel):
                 raise ValueError(
                     "device_options and device_layout both choose the device "
                     "layout; give only one"
+                )
+            # The loader's DMA helpers upload a contiguous copy, so a strided
+            # spec would run strided on CPU but contiguous on the device.
+            if self.storage_offset != 0 or not _is_contiguous_stride(
+                self.shape, self.stride
+            ):
+                raise ValueError(
+                    f"device_options {self.device_options!r} uploads a contiguous "
+                    f"tensor; stride {self.stride} / storage_offset "
+                    f"{self.storage_offset} for shape {self.shape} would not be "
+                    f"tested on the device"
                 )
         if self.stride is not None and len(self.stride) != len(self.shape):
             raise ValueError(
@@ -625,6 +651,20 @@ class InputArgTensorList(BaseModel):
     """A list of tensors as one positional argument (e.g. torch.cat)."""
 
     tensor_list: List[InputTensorSpec]
+
+
+def tensor_spec_of(arg_spec: Any) -> Optional[InputTensorSpec]:
+    """The InputTensorSpec behind an arg spec, or None.
+
+    Positional and kwarg tensors come wrapped in an InputArgTensor, while the
+    entries of a tensor_list are bare InputTensorSpecs; accept both, so a
+    tensor_list entry gets its device_layout / device_options too.
+    """
+    if isinstance(arg_spec, InputTensorSpec):
+        return arg_spec
+    if isinstance(arg_spec, InputArgTensor):
+        return arg_spec.tensor
+    return None
 
 
 class InputArgValue(BaseModel):
