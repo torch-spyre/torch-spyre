@@ -27,9 +27,7 @@ spec:
     mode: ingest
     profile: serve
     discriminators:
-      - {key: record_type, value: model}
       - {key: run_mode, value: throughput}
-      - {key: tensor_parallel, from: system.tp}
       - {key: input_len, from: case.input_len}
       - {key: output_len, from: case.output_len}
   matrix:
