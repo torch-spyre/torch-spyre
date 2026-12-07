@@ -477,3 +477,5 @@ def _autoload_impl():
 _initializing = False
 if _autoload_deferred:
     _autoload()
+
+# CI check only (do not merge).
