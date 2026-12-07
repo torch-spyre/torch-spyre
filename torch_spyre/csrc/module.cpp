@@ -624,6 +624,7 @@ PYBIND11_MODULE(_C, m) {
            py::arg("chunks"))
       .def("abort", &flex::SharedMetadata::abort, py::arg("hash"),
            py::arg("pool_id"), py::arg("slot_id"), py::arg("generation"))
+      .def("lookup", &flex::SharedMetadata::lookup, py::arg("hash"))
 
       // End of Shared Metadata bindings
 
