@@ -126,3 +126,12 @@ def test_floats_of_different_precision_do_not_share_a_rounding():
     )
     assert printer._scaled_round(low, 10**12) == (low * 10**12).round()
     assert printer._scaled_round(high, 10**12) == (high * 10**12).round()
+
+
+def test_a_scalar_is_pushed_into_min_as_the_uncached_rewrite_does():
+    x, y = _is_lx("A"), _is_lx("B")
+    expr = sympy.Mul(2.5, sympy.Max(x, 3 * y), y, evaluate=False)
+    expand = printer._SympyExprToCpSat._min_piecewise_expand
+    assert sympy.srepr(expand(expr)) == sympy.srepr(expand.__wrapped__(expr))
+    assert expand(expr) != expr
+    assert expand(expr) is expand(expr)

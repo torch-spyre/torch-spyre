@@ -30,7 +30,7 @@ import logging
 import math
 import operator
 from fractions import Fraction
-from functools import cache
+from functools import cache, lru_cache
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -610,6 +610,7 @@ class _SympyExprToCpSat(Printer):
         return rel_op(lhs, rhs)
 
     @staticmethod
+    @lru_cache(maxsize=1 << 14)
     def _min_piecewise_expand(expr):
         # re-writes 2.1*Min(x, y) as Min(2.1*x, 2.1*y)
         # len(expr.args) may exceed 2 when extra scalar factors ride alongside
