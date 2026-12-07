@@ -2844,6 +2844,29 @@ class TestDivideRanges(unittest.TestCase):
                 ranges, _ = _undivided_ranges(op)
                 self.assertEqual(list(ranges), [expected_rows, 64])
 
+    def test_undivided_ranges_restores_a_tiled_reduction_dim(self):
+        """A reduction dim tiled 4 ways, outside an output dim tiled 2 ways:
+        each is multiplied back by its own level's count, with or without an
+        uneven output dim recorded on the op."""
+        from torch_spyre._inductor.loop_node import LoopMember
+        from torch_spyre._inductor.wsr.loop_tiling_common import _undivided_ranges
+
+        for recorded, expected_rows in (({}, 8), ({0: 7}, 7)):
+            with self.subTest(recorded=recorded):
+                op = _make_op(_make_reduction([Integer(4)], [Integer(8)]))
+                if recorded:
+                    setattr(op, UNDIVIDED_EXTENTS_ATTR, recorded)
+                op.loop_member = LoopMember(
+                    loop_group_id=(0, 0),
+                    loop_count=[Integer(4), Integer(2)],
+                    loop_tiled_dims=[[], [0]],
+                    loop_tiled_reduction_dims=[[0], []],
+                    strict_loop_vars=True,
+                )
+                ranges, reduction_ranges = _undivided_ranges(op)
+                self.assertEqual(list(ranges), [expected_rows])
+                self.assertEqual(list(reduction_ranges), [32])
+
     def test_padded_full_device_layout_grows_to_whole_tiles(self):
         """7 rows in 2 tiles of 4: the full buffer holds 8 rows, 7 valid. A
         layout already padded to 8 is returned as is."""
@@ -6673,6 +6696,17 @@ class TestCopyOpMetadataAttrCoverage(unittest.TestCase):
         copy_op_metadata(src, dst)
 
         self.assertFalse(hasattr(dst, "_read_copy_elision_record"))
+
+    def test_copy_op_metadata_keeps_undivided_extents(self):
+        """A rebuild of an unevenly tiled op keeps the extents it was divided
+        from; without them ``_undivided_ranges`` takes the rounded-up tile."""
+        src = SimpleNamespace()
+        setattr(src, UNDIVIDED_EXTENTS_ATTR, {0: 7})
+        dst = SimpleNamespace()
+
+        copy_op_metadata(src, dst)
+
+        self.assertEqual(getattr(dst, UNDIVIDED_EXTENTS_ATTR), {0: 7})
 
 
 class TestCoeffThroughFloor(unittest.TestCase):

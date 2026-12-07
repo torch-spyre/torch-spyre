@@ -1618,6 +1618,13 @@ class PaddedBufferTilingTests(unittest.TestCase):
             (61, 64), {1: 64}, _D0_BY_4, lambda t: ((t + 1) * 2) - 3
         )
 
+    def test_tiles_unevenly_under_a_core_split_that_does_not_divide_the_tile(self):
+        # 10 rows padded to 12, in 4 tiles of 3, under the solve's 4-way core
+        # split of the rows. Codegen narrows the split to one that divides the
+        # tile (gcd(4, 3) = 1 core). TODO(#741): let a tile split its rows into
+        # padding once pad_iteration_space no longer skips ops in a loop.
+        self._assert_tiled_keeping_padding((10, 64), {1: 12}, _D0_BY_4)
+
     def test_tiles_a_padded_middle_dim_unevenly(self):
         # Device dims [d1, sticks, d0, 64]: d1's 7 padded to 8, in 2 tiles of 4.
         self._assert_tiled_keeping_padding(
@@ -1689,6 +1696,24 @@ class PaddedBufferTilingTests(unittest.TestCase):
             "place",
         ):
             self._run_tiled((7, 64), {1: 8}, _D0_BY_2, update_in_place)
+
+    @expects_raise
+    def test_uneven_tiling_of_a_gather_is_refused(self):
+        # A row gather through a 7-entry index, in 2 tiles of 4: the last tile
+        # would take the index's padding row as an index. TODO(#741): accept it
+        # once padded index rows are known to hold valid indices.
+        index = torch.tensor([6, 0, 5, 1, 4, 2, 3], dtype=torch.int32)
+        index_on_device = index.to(DEVICE_NAME)
+
+        def gather_rows(t):
+            return t[index_on_device if t.device.type == DEVICE_NAME else index]
+
+        with self.assertRaisesRegex(
+            Exception,
+            r"2 tiles do not divide range 7 of buf\d+, which reads or writes "
+            "through an index tensor",
+        ):
+            self._run_tiled((7, 64), {1: 8}, _D0_BY_2, gather_rows)
 
 
 class SplitsOnTileTests(unittest.TestCase):

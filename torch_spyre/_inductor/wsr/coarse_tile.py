@@ -56,6 +56,7 @@ from torch._inductor.ir import (
     Pointwise,
     Reduction,
     ReinterpretView,
+    Scatter,
     StorageBox,
     TensorBox,
 )
@@ -444,6 +445,19 @@ def _uneven_output_dim(
     return dim, coords
 
 
+def _has_indirect_access(op: ComputedBuffer) -> bool:
+    """True if ``op`` is a scatter or reads or writes through an index tensor
+    (an ``indirect``/``tmp`` symbol in an access's index)."""
+    if isinstance(op.data, Scatter):
+        return True
+    read_writes = op_read_writes(op)
+    return any(
+        isinstance(dep, MemoryDep)
+        and any(str(s).startswith(("indirect", "tmp")) for s in dep.index.free_symbols)
+        for dep in (*read_writes.reads, *read_writes.writes)
+    )
+
+
 def _no_uneven_output_dim_reason(
     op: ComputedBuffer, position: int, count: int, coords: list[Expr] | None
 ) -> str:
@@ -482,7 +496,10 @@ def uneven_tiling_reason(
       ``count * tile`` on that device dim. A graph input or a buffer another
       loop owns cannot be padded in place, so it must arrive padded.
 
-    The stick dim is refused for now: its tiles would have to be whole sticks.
+    An op that reads or writes through an index tensor (a gather or a
+    scatter) is refused: on the last trip the padding of that tensor, which
+    holds no valid indices, would be used as indices. The stick dim is refused
+    for now: its tiles would have to be whole sticks.
     """
     name = op.get_name()
     extent = op.data.ranges[position]
@@ -500,6 +517,14 @@ def uneven_tiling_reason(
         return (
             f"coarse_tile: {name} has no device layout yet, so {count} tiles of "
             f"range {extent} cannot be padded"
+        )
+    if _has_indirect_access(op):
+        # TODO(#741): accept it once the last tile's padded index rows are
+        # known to hold valid indices (or the access is masked there).
+        return (
+            f"coarse_tile: {count} tiles do not divide range {extent} of {name}, "
+            "which reads or writes through an index tensor: the last tile would "
+            "take the padding of that tensor as indices"
         )
     dim, coords = _uneven_output_dim(op, position, layout.device_layout)
     if dim is None:

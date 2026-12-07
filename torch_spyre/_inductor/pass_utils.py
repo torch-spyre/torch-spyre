@@ -140,6 +140,11 @@ _SPYRE_METADATA_ATTRS = (
     # work_division_constraints.JOINT_TILING_AND_DIVISION_ATTR, spelled out
     # since that module imports this one (through pass_utils).
     "_work_division_chosen_with_tiling",
+    # loop_tiling_common.UNDIVIDED_EXTENTS_ATTR, spelled out since that module
+    # imports this one. Set by _divide_ranges on an op it tiled unevenly; read
+    # by _undivided_ranges, which without it would take tile * count, the
+    # rounded-up extent, for the range. A rebuild of a tiled op must keep it.
+    "_coarse_tile_undivided_extents",
     # Marks an element-arrangement shuffle copy inserted by insert_ea_shuffle;
     # passes find them by this tag, and must still see it after any
     # rebuild of the buffer (e.g. when its input is redirected).

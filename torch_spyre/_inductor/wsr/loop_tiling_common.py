@@ -1367,11 +1367,11 @@ def _undivided_ranges(
         for d in level.tiled_dims:
             if d not in hinted:
                 ranges[d] = ranges[d] * count
-    for d, extent in recorded.items():
-        ranges[d] = extent
         for d in level.tiled_reduction_dims:
             if d not in hinted_reduction:
                 reduction_ranges[d] = reduction_ranges[d] * count
+    for d, extent in recorded.items():
+        ranges[d] = extent
     return tuple(ranges), tuple(reduction_ranges)
 
 
