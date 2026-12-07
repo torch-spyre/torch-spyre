@@ -21,7 +21,9 @@ each through its own start address (``nonUnifiedAllocInHBM_``).
 
 Two op kinds are admitted:
 
-- same-shape pointwise ops: the result has the sharded operands' placement.
+- pointwise ops whose sharded operands have the op's shape, or broadcast to
+  it along non-shard dims (each core's shard broadcasts locally): the result
+  has the sharded operands' placement.
   Such an op may also read *unsharded* operands, which act as read-only
   replicas: a scalar constant, or a plain unified graph input (a bias, or a
   full-size tensor), or one tagged ``Replicate()`` (``to_sharded``): the
@@ -254,21 +256,8 @@ def _check_core_match(placement: ShardedPlacement) -> None:
 
 
 # TODO(#6175): share one symbol finder with spyre_kernel._non_unified_shard_dim
-# (and fold _reduced_input_dims in) when the matmul work shapes it.
-def _shard_symbol(write: MemoryDep, size: list[int], shard_dim: int) -> sympy.Symbol:
-    """The iteration symbol that walks ``shard_dim`` of a contiguous output."""
-    stride = math.prod(size[shard_dim + 1 :])
-    matches = [
-        sym
-        for sym, extent in write.ranges.items()
-        if write.index.coeff(sym) == stride and int(extent) == size[shard_dim]
-    ]
-    if len(matches) != 1:
-        raise Unsupported(
-            f"cannot find the iteration dim for shard dim {shard_dim} in "
-            f"{write.index} (ranges {write.ranges})"
-        )
-    return matches[0]
+# (and fold _reduced_input_dims and _plain_pointwise_index in) when the
+# matmul work shapes it.
 
 
 def _check_shard_layout(
@@ -857,14 +846,146 @@ def _require_replica_read(
         )
 
 
+def _plain_pointwise_index(
+    name: str,
+    index: sympy.Expr,
+    ranges: dict,
+    size: list[int],
+    what: str,
+) -> dict[int, sympy.Symbol]:
+    """Dim -> symbol map when ``index`` is the plain contiguous walk of ``size``.
+
+    Each dim of ``size`` with extent > 1 is identified by the one symbol in
+    ``ranges`` whose coefficient is the dim's stride and whose range is its
+    extent (the same identification ``_reduced_input_dims`` does for
+    reductions and ``spyre_kernel._non_unified_shard_dim`` does at codegen).
+    The index is plain when it is exactly those symbols at those strides and
+    nothing else; a flipped, permuted, padded or otherwise reindexed access
+    fails closed here -- its coefficients are not the strides of a
+    contiguous walk, or it carries symbols no dim claims.
+
+    Broadcast dims (extent 1) contribute nothing to a plain walk: an index
+    that walks one is not plain either, and a size-1 dim claims no symbol.
+    """
+    strides = [math.prod(size[d + 1 :]) for d in range(len(size))]
+    dim_symbol: dict[int, sympy.Symbol] = {}
+    for d, extent in enumerate(size):
+        if extent == 1:
+            continue
+        matches = [
+            sym
+            for sym, rng in ranges.items()
+            if index.coeff(sym) == strides[d] and int(rng) == extent
+        ]
+        if len(matches) != 1:
+            raise Unsupported(
+                f"{name}: non-unified kernels need a plain contiguous "
+                f"{what}; cannot find dim {d} of size {size} in {index} "
+                f"(ranges {ranges})"
+            )
+        dim_symbol[d] = matches[0]
+    expected = sympy.Integer(0)
+    for d, sym in dim_symbol.items():
+        expected = expected + strides[d] * sym
+    if index != expected or index.free_symbols != set(dim_symbol.values()):
+        raise Unsupported(
+            f"{name}: non-unified kernels need the {what} of a pointwise op "
+            f"to be the plain contiguous walk of its own shape {size}, not a "
+            f"relayout or reindexing; got {index}, expected {expected}"
+        )
+    return dim_symbol
+
+
+def _require_sharded_pointwise_read(
+    graph: GraphLowering,
+    name: str,
+    dep: MemoryDep,
+    write: MemoryDep,
+    size: list[int],
+    placement: ShardedPlacement,
+    shard_sym: sympy.Symbol,
+) -> None:
+    """A sharded pointwise operand: the op's shape, or broadcast to it.
+
+    What is admitted: an operand of the op's rank whose every dim either
+    equals the op's or is 1, with the 1s on non-shard dims only and the
+    shard dim's extent equal to the op's, read with a plain contiguous
+    index (``_plain_pointwise_index``) whose shard-dim symbol is the write's
+    own shard symbol. Each core's shard then broadcasts locally -- core c's
+    slice of the iteration space covers exactly its shard of the operand on
+    the shard dim and the operand's own extent on every other dim, so no
+    data crosses chunks.
+
+    What fails closed, each with its own message:
+
+    - a 1 on the shard dim: every core would need all of the operand; that
+      operand belongs in ``to_sharded(x, Replicate())`` (#6658), which is
+      read as a replica, not in ``Shard``;
+    - a read whose index is not the plain contiguous walk of the operand's
+      own shape: a flipped, permuted or otherwise reindexed read can send a
+      core outside its shard even though its symbols are the write's own;
+    - a shard dim the pinned split does not walk (the unwalked-symbol shape
+      class of the #6702 incident);
+    - a shard layout that is not whole device dims of whole sticks (a
+      ``[1, 64]`` Shard(1) operand's shard is a padded stick no device dim
+      divides into, so it stays rejected here).
+
+    A sharded operand of a lower rank is not admitted either (missing
+    leading dims broadcast along the op's dim 0, which moves the shard dim
+    relative to the op's); broadcast it explicitly with a size-1 dim.
+    """
+    buf = graph.get_buffer(dep.name)
+    in_size = [int(s) for s in buf.get_size()] if buf is not None else None
+    s = placement.shard_dim
+    if (
+        in_size is None
+        or len(in_size) != len(size)
+        or any(got not in (1, want) for got, want in zip(in_size, size))
+    ):
+        raise Unsupported(
+            f"{name}: non-unified kernels need every sharded operand to have "
+            f"the op's shape or broadcast to it (operand {dep.name} has shape "
+            f"{in_size}, the op's is {size}; no views of sharded tensors)"
+        )
+    if in_size[s] != size[s]:
+        # The broadcast matcher above leaves only extent 1 here.
+        raise Unsupported(
+            f"{name}: non-unified kernels do not broadcast a sharded operand "
+            f"along the shard dim ({dep.name} has extent 1 on shard dim {s}; "
+            "every core would need all of it; pass it as "
+            "to_sharded(x, Replicate()) instead, which every core reads as "
+            "a replica)"
+        )
+    dim_symbol = _plain_pointwise_index(
+        name, dep.index, dep.ranges, in_size, f"read of sharded {dep.name}"
+    )
+    if not set(dim_symbol.values()) <= set(write.index.free_symbols):
+        raise Unsupported(
+            f"{name}: non-unified kernels need sharded operands read with "
+            f"the write's own iteration symbols; {dep.name} reads "
+            f"{dep.index} over {dep.ranges} but the write is {write.index}"
+        )
+    if dim_symbol.get(s) != shard_sym:
+        raise Unsupported(
+            f"{name}: non-unified kernels need every sharded operand's shard "
+            f"dim walked by the pinned split; {dep.name} walks "
+            f"{dim_symbol.get(s)} on dim {s} but the split is {shard_sym}"
+        )
+    _check_shard_layout(
+        f"{name} (operand {dep.name})", in_size, buf.get_dtype(), placement
+    )
+
+
 def plan_sharded_hbm(graph: GraphLowering) -> None:
     """Pin the work split of ops on sharded operands to their shard plan.
 
     Admits two kinds of op whose sharded reads all have one placement (no
     redistribution between placements):
 
-    - same-shape pointwise ops that read each sharded operand with the write's
-      index; the output gets the same placement. They may also read unsharded
+    - pointwise ops that read each sharded operand element for element or
+      broadcast to the op's shape along non-shard dims (see
+      ``_require_sharded_pointwise_read``); the output gets the same
+      placement. They may also read unsharded
       operands as read-only replicas (see ``_require_replica_source`` and
       ``_require_replica_read``): a scalar constant, or a graph input of the
       op's shape or broadcast to it;
@@ -963,25 +1084,32 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
                 ring_reductions.add(name)
             continue
         sharded_reads = [dep for dep in reads if dep.name in placements]
-        for dep in sharded_reads:
-            buf = graph.get_buffer(dep.name)
-            if buf is None or list(buf.get_size()) != list(op.get_size()):
-                raise Unsupported(
-                    f"{name}: non-unified kernels need every sharded operand "
-                    "to have the op's shape (no views of sharded tensors)"
-                )
-        write = next(iter(rw.writes))
-        if not isinstance(write, MemoryDep) or any(
-            d.index != write.index for d in sharded_reads
-        ):
-            raise Unsupported(
-                f"{name}: non-unified kernels need sharded operands read element "
-                "for element (no broadcast or reindexing)"
-            )
         size = [int(s) for s in op.get_size()]
         if len(size) == 0 or size[placement.shard_dim] % placement.num_shards:
             raise Unsupported(
                 f"{name}: non-unified kernels need the shard dim to divide evenly"
+            )
+        write = next(iter(rw.writes))
+        if not isinstance(write, MemoryDep):
+            raise Unsupported(
+                f"{name}: non-unified pointwise kernels need a plain write of "
+                "a plain buffer"
+            )
+        # The write must be the plain contiguous walk of the op's shape: a
+        # relayout (a padded or transposed copy) is not chunk-addressable,
+        # and the shard symbol the split is pinned to is identified from it.
+        write_dims = _plain_pointwise_index(
+            name, write.index, write.ranges, size, "write"
+        )
+        sym = write_dims.get(placement.shard_dim)
+        if sym is None:
+            raise Unsupported(
+                f"cannot find the iteration dim for shard dim "
+                f"{placement.shard_dim} in {write.index} (ranges {write.ranges})"
+            )
+        for dep in sharded_reads:
+            _require_sharded_pointwise_read(
+                graph, name, dep, write, size, placement, sym
             )
         dtypes = {graph.get_buffer(d.name).get_dtype() for d in reads}
         if dtypes != {op.get_dtype()}:
@@ -990,7 +1118,6 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
                 f"dtype; got {sorted(map(str, dtypes))} -> {op.get_dtype()}"
             )
         _check_shard_layout(name, size, op.get_dtype(), placement)
-        sym = _shard_symbol(write, size, placement.shard_dim)
         for dep in unsharded:
             _require_replica_read(graph, name, dep, write, size)
         op.shard_pinned_splits = {sym: placement.num_shards}

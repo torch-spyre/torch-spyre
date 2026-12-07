@@ -3646,6 +3646,13 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 stack.enter_context(
                     patch(f"torch_spyre._inductor.scratchpad.{target}", **kwargs)
                 )
+            # The program reads each op's accesses through its own import.
+            stack.enter_context(
+                patch(
+                    "torch_spyre._inductor.loop_queries.op_read_writes",
+                    side_effect=lambda op: self.rw[op],
+                )
+            )
             stack.enter_context(
                 patch.object(
                     allocator,
@@ -3670,15 +3677,16 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 GraphEditor.is_repointable_access
             )
 
+            program = LoopProgram(graph)
             plans = allocator_module.validated_drain_plans(
-                graph, division_is_fixed=False
+                graph, division_is_fixed=False, program=program
             )
             allocator._validated_drain_plans = plans
             built = allocator._build_cd_bound_buffers(
                 graph,
                 {},
                 allocator_module._DivisionMap(divisions, set()),
-                program=LoopProgram(graph.operations, input_names=()),
+                program=program,
             )
             solver = allocator.layout_planning(built, allocator.size)
             solved = {b.name: b for b in solver.plan_layout()}
@@ -3930,7 +3938,9 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 ),
             ):
                 return allocator_module.validated_drain_plans(
-                    graph, division_is_fixed=False
+                    graph,
+                    division_is_fixed=False,
+                    program=LoopProgram(graph),
                 )
 
         with self.subTest("the collective and its wait follow the drain"):
@@ -4206,7 +4216,9 @@ class TestCarryWriterEdges(unittest.TestCase):
             patch.object(
                 allocator_module,
                 "solver_relayout_edge_context",
-                lambda graph, producer, *args: asked.append(producer.get_name()),
+                lambda graph, producer, *args, **kwargs: asked.append(
+                    producer.get_name()
+                ),
             ),
         ):
             relayouts = self.allocator._cd_parent_relayouts(
@@ -4221,7 +4233,7 @@ class TestCarryWriterEdges(unittest.TestCase):
                 carry_writers=carry_writers,
                 pair_costs={},
                 view_groups={},
-                program=LoopProgram(self.graph.operations, input_names=()),
+                program=LoopProgram(self.graph),
             )
         self.assertEqual(relayouts, {})
         self.assertIsNone(self.residency["storage"])
@@ -6557,3 +6569,35 @@ class TestRestickifySweepSpan(unittest.TestCase):
         work_division_module._mark_restickify_sweep_dim(op, [src], dst)
         self.assertIsNone(src.sweep_dim)
         self.assertIsNone(dst.sweep_dim)
+
+
+class TestSymbolicMinMax(unittest.TestCase):
+    """``work_division.max``/``min`` behave like the builtins for every argument
+    form, including a single generator (issue #6536)."""
+
+    def test_generator_matches_builtin(self):
+        for fn, builtin in (
+            (work_division_module.max, max),
+            (work_division_module.min, min),
+        ):
+            with self.subTest(fn=fn.__name__):
+                self.assertEqual(fn(x for x in [3, 7, 5]), builtin([3, 7, 5]))
+                self.assertEqual(
+                    fn((x for x in [3, 7, 5]), default=0), builtin([3, 7, 5])
+                )
+                self.assertEqual(
+                    fn((x for x in [3, 7, 5]), key=lambda v: -v),
+                    builtin([3, 7, 5], key=lambda v: -v),
+                )
+
+    def test_empty_generator_uses_default(self):
+        self.assertEqual(work_division_module.max((x for x in []), default=-1), -1)
+        with self.assertRaises(ValueError):
+            work_division_module.max(x for x in [])
+
+    def test_symbolic_generator(self):
+        s = Symbol("s", positive=True, integer=True)
+        self.assertEqual(
+            work_division_module.max(x for x in [s, 2 * s]),
+            sympy.Max(s, 2 * s),
+        )

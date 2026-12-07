@@ -37,6 +37,7 @@ from torch_spyre._inductor.loop_facts import (
     read_advances_anywhere,
 )
 from torch_spyre._inductor.loop_node import LoopCarryRecord
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import (
     PerCoreView,
     _per_core_view_on_buf,
@@ -121,15 +122,19 @@ def calculate_liveness(graph: GraphLowering) -> dict[str, list[int]]:
     return liveness
 
 
-def counted_loop_group_path(op: Operation) -> tuple[int, ...]:
-    """The counted-loop group path ``op`` runs in, outermost first; ``()`` if none.
+def liveness(program: LoopProgram) -> dict[str, list[int]]:
+    """:func:`calculate_liveness` of the program's graph, from the program.
 
-    Only SchedulerNodes join a counted loop.
-    An extern kernel keeps its loop membership (e.g. a loop-body constant that
-    dedup_and_promote_constants hoisted to the graph head) but runs once,
-    outside the loop.
-    """
-    return counted_loop_path(op)
+    The same dict: every graph input first, seeded with ``[]``, then each buffer
+    some op accesses, in order of first access, mapped to its sorted distinct
+    slots.  ``program`` must be built from the graph, or with ``input_names=``
+    (it needs the graph's input names).  Call
+    ``program.check_current(graph, where=...)`` first where the graph may have
+    been edited since the program was built."""
+    uses: dict[str, list[int]] = {name: [] for name in program.input_names()}
+    for name in program.accessed_buffers():
+        uses[name] = program.uses(name)
+    return uses
 
 
 def counted_loop_entry(
@@ -143,12 +148,10 @@ def counted_loop_entry(
     inside the interval those overrides already reserve for a value born
     outside the loop and read inside it.
     """
-    outer = counted_loop_group_path(op)[:1]
+    outer = counted_loop_path(op)[:1]
     if not outer:
         return None
-    return next(
-        (o for o in operations if counted_loop_group_path(o)[:1] == outer), None
-    )
+    return next((o for o in operations if counted_loop_path(o)[:1] == outer), None)
 
 
 def counted_loop_lifetime_overrides(
@@ -162,12 +165,12 @@ def counted_loop_lifetime_overrides(
     A value born outside a loop and read inside it must stay alive through that
     loop, including the backedge from its last textual read to its first read in
     the next iteration. Model it as live for the loop's full textual interval.
-    This records that storage fact without adding fake reads to
-    :func:`calculate_liveness`, while unrelated loop-local temporaries retain
+    This records that storage fact without adding fake reads to the flat uses
+    (:func:`liveness`), while unrelated loop-local temporaries retain
     their ordinary per-iteration lifetimes.
     """
 
-    group_path = counted_loop_group_path
+    group_path = counted_loop_path
 
     loop_start: dict[tuple[int, ...], int] = {}
     loop_end: dict[tuple[int, ...], int] = {}
