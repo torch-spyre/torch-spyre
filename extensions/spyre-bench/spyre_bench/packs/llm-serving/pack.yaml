@@ -58,9 +58,6 @@ spec:
     - {key: run.quality.temperature, class: run, role: root, type: float, order: numeric, stored_in: benchmark_runs.props}
     - {key: run.quality.seed, class: run, role: root, type: int, order: numeric, stored_in: benchmark_runs.props, description: "a run attribute, never identity"}
     - {key: run.quality.samples_digest, class: run, role: root, type: string, stored_in: benchmark_runs.props, description: "digest of the per-sample attachment kept beside the Result"}
-  runners:
-    - {name: llm-bench, protocol: process/v1, command: [python3, -m, spyre_bench.llm.serving_runner]}
-    - {name: lm-eval, protocol: process/v1, command: [python3, -m, spyre_bench.llm.lm_eval_runner]}
   gates:
     - {id: llm.server_ready, phase: in, reason: SERVER_START_FAILED}
     - {id: llm.dataset_digest, phase: post, reason: DATASET_MISMATCH, check: "run.quality.dataset_digest equals the digest the Benchmark's input declares"}

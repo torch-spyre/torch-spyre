@@ -8,7 +8,7 @@ commands that check them, how a CI job invokes them, and how a result is read.
 | Catalog | Declares | Shape taken from |
 |---|---|---|
 | `examples/real-vllm-bench` | `vllm bench` latency, throughput and serving cases | `benchmarks/` of spyre-inference (public models and datasets substituted; see below) |
-| `examples/real-perf-suite` | `spyre-perf-suite` operator cases | `benchmarks/` of torch-spyre (the files are copies) |
+| `examples/real-perf-suite` | `spyre-perf-suite` operator and model cases | `benchmarks/` of torch-spyre (a copy of its two files; the Benchmarks come from the `kernel-ops` and `model-layer` bundles the engine ships) |
 | `examples/real-perf-suite-models` | `spyre-perf-suite` model cases | `benchmarks/` of hf-adapters (model files are copies; the model list and Selections are reduced to public models) |
 
 What is in a definition: names, shapes, flags and identity. What is never in one: a measured value, a score, a
@@ -546,8 +546,12 @@ a pack change ([guide 7](07-write-a-pack.md)). An operator Benchmark leaves `met
 
 ### The workload: an operator Benchmark
 
-```yaml validated file=real-perf-suite/ops/matmul.yaml
-# yaml-language-server: $schema=https://raw.githubusercontent.com/torch-spyre/torch-spyre/main/extensions/spyre-bench/spyre_bench/core/schemas/resources.schema.json
+This Benchmark is not in the producer repository at all. It ships with the engine, in the `kernel-ops`
+bundle (`spyre-bench suites --path kernel-ops`), because a matmul at `[[1, 512, 4096], [4096, 4096]]`
+is the same measurement wherever it runs:
+
+```yaml validated bundle=kernel-ops/ops/matmul.yaml
+# yaml-language-server: $schema=../../../core/schemas/resources.schema.json
 apiVersion: bench/v1alpha1
 kind: Benchmark
 metadata:
@@ -565,31 +569,6 @@ spec:
       executor: iterations
       iterations: 100
       warmup_iterations: 3
-  run:
-    est: 6m
-    command:
-      - python3
-      - benchmarks/tools/run_kernel_case.py
-      - --op
-      - '{benchmark}'
-      - --shape
-      - '{case.flags.input_shapes}'
-      - --suite-dir
-      - '{out_dir}/suite'
-      - --raw-dir
-      - '{raw_dir}'
-      - --repeat-dir
-      - '{repeat_dir}'
-  identity:
-    mode: ingest
-    profile: perf-kernel
-    discriminators:
-      - {key: record_type, value: op}
-      - {key: config_name, value: ''}
-      - {key: input_shapes, from: case.flags.input_shapes}
-      - {key: run_mode, value: op_benchmark}
-      - {key: kernel_name, value: ''}
-      - {key: is_total, value: ''}
   matrix:
     name_template: matmul_{shape}
     axes:
@@ -612,11 +591,49 @@ spec:
   shapes; each becomes a case `matmul_prefill-n1024`, `matmul_decode-n4096`, and so on. Replace the shape strings with the report's own when you add a
   real operator: a case whose operation and shape the report does not contain fails at run time instead of ingesting a
   row.
-- `perf-kernel` hashes six keys. An operator-level row has an empty `kernel_name` and `is_total`; per-kernel and total rows
+- **No `run` and no `identity`.** A bundle Benchmark says what to measure, never how to invoke it or
+  which stored series it joins; both are the adopter's. They are supplied once for the whole suite in
+  the Project's `adopts` block below, and anything a Benchmark does set still wins over them.
+- `kernel` hashes six keys. An operator-level row has an empty `kernel_name` and `is_total`; per-kernel and total rows
   are written by the ingest itself and are not cases.
-- `system: op-library` is the System in `systems.yaml`: the operator library under test, with `backend: spyre` as the
-  unhashed comparison axis.
+- `system: op-library` is named, not spelled out: the bundle refers to a System the adopting repository
+  declares in `systems.yaml`, so each one says for itself which library and harness are under test.
 - Cost lives in `est_hours`; the iteration counts are the workload.
+
+The adopting Project supplies the other half, once:
+
+```yaml validated in=real-perf-suite/project.yaml
+  adopts:
+    - bundle: kernel-ops
+      version: '0.1'
+      defaults:
+        ops:
+          run:
+            est: 6m
+            command:
+              - python3
+              - benchmarks/tools/run_kernel_case.py
+              - --op
+              - '{benchmark}'
+              - --shape
+              - '{case.flags.input_shapes}'
+              - --suite-dir
+              - '{out_dir}/suite'
+              - --raw-dir
+              - '{raw_dir}'
+              - --repeat-dir
+              - '{repeat_dir}'
+          identity:
+            mode: ingest
+            profile: kernel
+            discriminators:
+              - {key: record_type, value: op}
+              - {key: config_name, value: ''}
+              - {key: input_shapes, from: case.flags.input_shapes}
+              - {key: run_mode, value: op_benchmark}
+              - {key: kernel_name, value: ''}
+              - {key: is_total, value: ''}
+```
 
 The Environment is one device:
 
@@ -638,37 +655,71 @@ spec:
 
 ### The models (hf-adapters)
 
-hf-adapters keeps the model list in one file and generates a Benchmark per model. Each model expands to six cases, two
-`config` values (`full-model`, `one-block`) by three `mode` values (`prefill-only`, `decode-only`, `generate`):
+There is no Benchmark file here either. The `config` x `mode` grid is the same measurement for every
+adopter, so it ships with the engine in the `model-layer` bundle, with the model left open as a
+**slot**. Each row of that slot expands to six cases, two `config` values (`full-model`, `one-block`)
+by three `mode` values (`prefill-only`, `decode-only`, `generate`):
 
-```yaml validated in=real-perf-suite-models/hf-models/gpt2.yaml
+```yaml validated bundle=model-layer/models/model-layer.yaml
+# yaml-language-server: $schema=../../../core/schemas/resources.schema.json
+apiVersion: bench/v1alpha1
+kind: Benchmark
+metadata:
+  name: model-layer
+  description: A model or one of its blocks, timed in prefill, decode and generate.
 spec:
   type: perf
   level: layer
-  tier: sanity
-  system: hf-models-spyre-fp16
+  system: op-library
   workload:
     type: kernel/layer
-    model: "gpt2"
+    model: from-slot
     layer: full_model
-    flags: {run_mode: prefill_only}
-    load: {executor: iterations, iterations: 5}
   matrix:
+    name_template: '{model}/config={config}/mode={mode}'
     axes:
+      model:
+        slot: models
+        token: '{name}'
+        set:
+          tier: '{tier}'
+          est_hours: '{est_hours}'
+          workload.model: '{model}'
+          # The short name the row is recorded under: the stored series, and a {case.flags.bench_name}
+          # token for runners whose report names a model by that name rather than by its full path.
+          workload.flags.bench_name: '{name}'
+          identity.name: '{name}'
       config:
-        - {token: full-model, patch: {workload: {layer: full_model}}}
-        - {token: one-block, patch: {workload: {layer: one_block}}}
+        - token: full-model
+          patch: {workload: {layer: full_model}}
+        - token: one-block
+          patch: {workload: {layer: one_block}}
       mode:
-        - {token: prefill-only, patch: {workload: {flags: {run_mode: prefill_only}}}}
-        - {token: decode-only, patch: {workload: {flags: {run_mode: decode_only}}}}
-        - {token: generate, patch: {workload: {flags: {run_mode: generate}}}}
+        - token: prefill-only
+          patch: {workload: {bucket: [1, 512], flags: {run_mode: prefill_only}}}
+        - token: decode-only
+          patch: {workload: {bucket: [4, 128], flags: {run_mode: decode_only}}}
+        - token: generate
+          patch: {workload: {bucket: [4, 128], flags: {run_mode: generate}}}
 ```
 
-The tier follows the producer's model list: `core` for the two larger models, `extended` for the rest, `sanity` for the
-one model the `smoke` Selection uses. The default metric of `kernel/layer` is `kernel.total_duration`. These Benchmarks
-have no `identity` block and no `run.command`: the hf-adapters definitions' own README says nothing there runs in CI
-yet and that the engine's ids differ from the existing model rows' until it can pin a legacy discriminator set. They
-validate, explain and plan; the engine does not run them. Do not read their ids as the stored ones.
+The bundle owns where a row's values land, because that is portable; the adopting Project owns which
+rows exist, because that is not. `identity.name` comes from the row, so thirty models keep thirty
+stored series instead of collapsing into one. `load` is deliberately absent: torch-spyre measures 20
+iterations and hf-adapters 5, so how hard to push is the adopter's call while what to measure is not.
+
+The rows themselves, and the tier each carries, come from the producer's own model list:
+
+```yaml validated in=real-perf-suite-models/project.yaml
+      slots:
+        models:
+          - {name: gemma-4-26b-a4b-it, model: "google/gemma-4-26B-A4B-it", tier: core, est_hours: 1.0}
+          - {name: ministral-3-14b-instruct-2512, model: "mistralai/Ministral-3-14B-Instruct-2512", tier: core, est_hours: 1.0}
+          - {name: gpt2, model: "gpt2", tier: sanity, est_hours: 1.0}
+```
+
+`core` for the two larger models, `extended` for the rest, `sanity` for the one the `smoke` Selection
+uses. The default metric of `kernel/layer` is `kernel.total_duration`.
 
 ```yaml validated in=real-perf-suite-models/project.yaml
 apiVersion: bench/v1alpha1
@@ -701,7 +752,7 @@ ingest_identity:
   component: torch-spyre
   name: matmul
   disc: {record_type: op, config_name: '', input_shapes: '[[1, 512, 4096], [4096, 4096]]', run_mode: op_benchmark, kernel_name: '', is_total: ''}
-  profile: perf-kernel
+  profile: kernel
 ```
 
 The producer repository also has a conformance check that recomputes these ids with the ingest's own report parser over a
@@ -720,7 +771,7 @@ spyre-bench plan --catalog examples/real-perf-suite-models --purpose nightly --s
 {
   "purpose": "nightly",
   "summary": {"cases": 19, "run": 19, "reuse": 0, "skip": 0},
-  "cases": [{"name": "attention_prefill", "environment": "one-device", "id_mode": "ingest", "id_profile": "perf-kernel"}]
+  "cases": [{"name": "attention_prefill", "environment": "one-device", "id_mode": "ingest", "id_profile": "kernel"}]
 }
 ```
 

@@ -156,6 +156,10 @@ _KV_CACHE_WRITE_FAIL = (
     "index_copy_ on a cloned 4-D KV block in for_each_tile with a matmul-computed source compiles but writes the wrong slot row on Spyre (output mismatches CPU), #6412",
     AssertionError,
 )
+_KV_CACHE_WRITE_DROPPED = (
+    "index_copy_ on a cloned 4-D KV block in for_each_tile with a matmul-computed source compiles but drops the write on Spyre: the slot keeps the old cache value, so attention reads stale K/V (output mismatches CPU), #6412",
+    AssertionError,
+)
 _VISION_MASK_FAIL = (
     "AssertionError in _consume_tile_dim_markers: multiple newly-inlined MemoryDep reads, #6479",
     InductorError,
@@ -163,10 +167,6 @@ _VISION_MASK_FAIL = (
 _VISION_POOL_PROJ_FAIL = (
     "reshape(9, -1, C).sum(0) in for_each_tile: AssertionError Unsupported coordinate expression 64*c2/9 (non-unit fraction in views.py Term.from_coordinate), #1353",
     InductorError,
-)
-_MOE_CODEGEN_REJECT = (
-    "#6410",
-    r"unexpected argument PointwiseOp\(op='floor'",
 )
 _SIGLIP_ENCODER_REJECT = (
     "#6556",
@@ -2046,7 +2046,6 @@ CASES: tuple[Case, ...] = (
         op="matmul",
         n_dyn=2,
         chunked_reference=True,
-        reject=_MOE_CODEGEN_REJECT,
     ),
     Case(
         "gemma4_decoder_layer",
@@ -2059,7 +2058,7 @@ CASES: tuple[Case, ...] = (
         op="matmul",
         n_dyn=4,
         chunked_reference=True,
-        reject=_MOE_CODEGEN_REJECT,
+        xfail_reason=_KV_CACHE_WRITE_DROPPED,
     ),
     Case(
         "gemma4_vision_pool_proj",
