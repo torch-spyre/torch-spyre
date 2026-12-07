@@ -2608,7 +2608,7 @@ def test_lx_relayout_allocation_is_atomic_in_one_greedy_solve(caplog):
         allocation = allocator._solve(
             solver, graph, program=LoopProgram(graph.operations, input_names=())
         )
-        allocator._finalize_lx_relayout_allocation(allocation, graph)
+        allocator._post_solve(graph, allocation)
 
     by_name = {buffer.name: buffer for buffer in allocation}
     assert by_name["ordinary"].address == 0

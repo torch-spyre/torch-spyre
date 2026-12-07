@@ -2111,13 +2111,13 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
 
     real_post_solve = alloc_mod.CoOptimizingAllocator._post_solve
 
-    def post_solve(allocator, graph, allocation, plans):
+    def post_solve(allocator, graph, allocation):
         source_residency.extend(
             (buffer.name, buffer.address)
             for buffer in allocation
             if buffer.name in prefix_sources
         )
-        return real_post_solve(allocator, graph, allocation, plans)
+        return real_post_solve(allocator, graph, allocation)
 
     monkeypatch.setattr(alloc_mod.CoOptimizingAllocator, "_cd_parent_relayouts", tables)
     monkeypatch.setattr(alloc_mod.CoOptimizingAllocator, "_post_solve", post_solve)

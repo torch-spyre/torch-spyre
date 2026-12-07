@@ -1059,7 +1059,6 @@ _TIMED_HOOKS = {
     "_prepare_buffers": "prepare_buffers",
     "_build_solver": "build_solver",
     "_solve": "solve",
-    "_finalize_lx_relayout_allocation": "finalize_relayout",
     "_post_solve": "post_solve",
     "_get_spill_reasons": "spill_reasons",
     "_push_allocation": "push_allocation",
@@ -1228,10 +1227,7 @@ class ScratchpadAllocator:
         allocation = self._solve(
             solver, graph, program=program, span_overflow_menus=span_overflow_menus
         )
-        accepted_lx_relayouts = self._finalize_lx_relayout_allocation(allocation, graph)
-        accepted_lx_relayouts = self._post_solve(
-            graph, allocation, accepted_lx_relayouts
-        )
+        accepted_lx_relayouts = self._post_solve(graph, allocation)
         reasons = self._get_spill_reasons(graph, allocation)
         self._push_allocation(graph, allocation, accepted_lx_relayouts)
         self._log_lx_pinning(graph, reasons)
@@ -1292,11 +1288,17 @@ class ScratchpadAllocator:
         (``graph``'s) is unused."""
         return solver.plan_layout(log_lx_usage=True)
 
-    def _finalize_lx_relayout_allocation(
+    def _post_solve(
         self,
-        allocation: Sequence[LifetimeBoundBuffer],
         graph: GraphLowering,
+        allocation: Sequence[Any],
     ) -> list[LXRelayoutPlan]:
+        """Hook run after the solve, before reasons/push: commit what the solve
+        chose. Returns the relayout plans to push.
+
+        Base: keep each relayout group whose source and destinations were all
+        placed, with no destination overlapping its source; clear the rest.
+        """
         plans = [plan for buffer in allocation for plan in buffer.lx_relayout_plans]
         if not plans:
             return []
@@ -1323,17 +1325,6 @@ class ScratchpadAllocator:
                 )
             self._clear_lx_relayout_groups(allocation, rejected)
         return self._accepted_plans(allocation)
-
-    def _post_solve(
-        self,
-        graph: GraphLowering,
-        allocation: Sequence[Any],
-        accepted_lx_relayouts: Sequence[LXRelayoutPlan],
-    ) -> list[LXRelayoutPlan]:
-        """Hook run after the solve and the relayout finalization, before
-        reasons/push. Returns the relayout plans to push. Base: nothing to
-        commit; the finalized plans are pushed as they are."""
-        return list(accepted_lx_relayouts)
 
     def _get_spill_reasons(
         self,
@@ -3439,7 +3430,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         self._decides_lx_relayouts = layout_planning.decides_lx_relayouts()
         self._tilings_from_menu = layout_planning.tilings_from_menu()
         # The edges the last solve realized, with their reserved copies
-        # (``_finalize_lx_relayout_allocation``, read by ``_realize_lx_relayouts``).
+        # (``_reserved_relayout_plans``, read by ``_realize_lx_relayouts``).
         self._realized_relayouts: dict[tuple[str, str], ChosenRelayout] = {}
         if config.lx_planner_relayout and not self._decides_lx_relayouts:
             logger.debug(
@@ -3912,10 +3903,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 )
         return total
 
-    def _finalize_lx_relayout_allocation(
-        self,
-        allocation: Sequence[LifetimeBoundBuffer],
-        graph: GraphLowering,
+    def _reserved_relayout_plans(
+        self, allocation: Sequence[LifetimeBoundBuffer]
     ) -> list[LXRelayoutPlan]:
         """Turn the solved plan's relayouts into materializable plans.
 
@@ -3933,7 +3922,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
 
         The plans returned here are built from the solve's candidates. Once the
         divisions are committed, :meth:`_realize_lx_relayouts` replaces them
-        with the committed collector's (``_post_solve``).
+        with the committed collector's.
         """
         self._realized_relayouts = {}
         by_name = {b.name: b for b in allocation}
@@ -3989,12 +3978,13 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         self,
         graph: GraphLowering,
         allocation: Sequence[Any],
-        accepted_lx_relayouts: Sequence[LXRelayoutPlan],
     ) -> list[LXRelayoutPlan]:
         """Put what the joint solve chose onto the graph: tilings, then core
         divisions, then the relayouts they imply, then LX views. Returns the
         realized relayout plans.
         """
+        # Read the copies the solve reserved before anything is committed.
+        accepted_lx_relayouts = self._reserved_relayout_plans(allocation)
         apply_chosen_tilings(graph, allocation)
         check_priced_footprints(graph, allocation)
         commit_divisions(graph, allocation)
@@ -4025,7 +4015,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         """The relayout plans to materialize, from the committed divisions.
 
         The solve decides which edges relayout and where each copy goes
-        (``_realized_relayouts``, from ``_finalize_lx_relayout_allocation``).
+        (``_realized_relayouts``, from ``_reserved_relayout_plans``).
         What a relayout is (both views, core count, per-core spans) comes from the committed path's own collector,
         :func:`collect_lx_relayout_plans`, run on the graph with the solve's
         divisions committed, so realization does not depend on the solve's
