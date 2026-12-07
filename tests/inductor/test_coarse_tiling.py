@@ -1988,7 +1988,11 @@ class TestDivideRanges(unittest.TestCase):
         # every buffer holds the last tile's padding may ask for it.
         data = _make_pointwise([Integer(100)])
         op = _make_op(data)
-        with self.assertRaisesRegex(Unsupported, "not divisible"):
+        with self.assertRaisesRegex(
+            Unsupported,
+            "range 100 is not divisible by loop_count 3, and this tiling of it "
+            "must divide evenly",
+        ):
             _divide_ranges(op, Integer(3), tiled_dims=[0])
         self.assertEqual(data.ranges[0], Integer(100))
 

@@ -823,8 +823,10 @@ def _divide_ranges(
             if not allow_uneven:
                 raise Unsupported(
                     f"coarse_tile: op {op.get_name()!r} loop var d{i} range {r} "
-                    f"is not divisible by loop_count {loop_count}.  All tiled "
-                    f"dimensions must be evenly divisible by the loop trip count."
+                    f"is not divisible by loop_count {loop_count}, and this "
+                    "tiling of it must divide evenly: only the loop-tiling plan "
+                    "(lower_loop_tiling) lets a last tile run into padding, "
+                    "after uneven_tiling_reason has checked the op."
                 )
             undivided[i] = sympy.Integer(int(r))
         ranges[i] = tile_extent(r, loop_count)
