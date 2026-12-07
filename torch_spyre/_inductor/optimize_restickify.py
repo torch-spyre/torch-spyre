@@ -49,6 +49,15 @@ INF = math.inf
 logger = get_inductor_logger("optimize_restickify")
 
 
+def _weighted_device_bytes(stl: "SpyreTensorLayout") -> float:
+    """Device size of ``stl`` in bytes, weighted by its device dtype
+    (RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT)."""
+    return float(
+        get_device_size_in_bytes(stl)
+        * RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT[stl.device_dtype]
+    )
+
+
 class EdgeCostMap:
     """Lazy cost table mapping (in_stl, out_stl) -> restick cost for one op input.
 
@@ -91,9 +100,10 @@ class EdgeCostMap:
     ) -> None:
         """Populate _cost and _layout for (in_stl, target_stl).
 
-        Cost is 0 if stick-compatible, the input device size in bytes weighted by the
-        device dtype (RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT; 32-bit formats cost 2x fp16
-        per byte) if restickifiable, or INF if infeasible.
+        Cost is 0 if stick-compatible, the larger of the input and restickify-target
+        device sizes in bytes, each weighted by its device dtype
+        (RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT; 32-bit formats cost 2x fp16 per byte)
+        if restickifiable, or INF if infeasible.
         _layout stores:
           None               — compatible, no restickify needed
           INFEASIBLE         — restickify needed but compute_restickify_target_layout returned None
@@ -130,10 +140,9 @@ class EdgeCostMap:
             cost = INF  # infeasible restickify
             self._layout[in_stl][target_stl] = EdgeCostMap.INFEASIBLE
         else:
-            cost = float(
-                get_device_size_in_bytes(in_stl)
-                * RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT[in_stl.device_dtype]
-            )
+            # A restickify reads the input and writes the target, so the larger of
+            # the two bounds its cost: a padded target costs more than its input.
+            cost = max(_weighted_device_bytes(in_stl), _weighted_device_bytes(tgt))
             self._layout[in_stl][target_stl] = tgt
         self._cost[in_stl][target_stl] = cost
 
