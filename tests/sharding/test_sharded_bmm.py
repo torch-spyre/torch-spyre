@@ -27,8 +27,9 @@ Two shapes, one kernel class:
   it by its own columns of w, and writes its own columns of the output
   (the first-MLP-layer / QKV-projection pattern). The batched 3-D form
   (plain x [B, T, d], w [B, d, out] Shard(2)) is the same admission: the
-  output's last dim is the shard dim at any rank. A 3-D x against a 2-D
-  sharded w is a different, still-rejected shape (#6998).
+  gate takes the output's last dim for 2-D through 4-D operands (higher
+  ranks fail closed at a later gate). A 3-D x against a 2-D sharded w is
+  a different, still-rejected shape (#6998).
 
 torch-spyre lowers bmm and mm to one Reduction node with two loaders (a
 fused multiply-accumulate over the contraction dim), so both are two-read
@@ -395,8 +396,8 @@ def test_column_sharded_mm_feeds_a_sharded_pointwise_op(launched):
 @requires_emulation
 def test_column_sharded_bmm_with_plain_input_matches_cpu(launched):
     """The 3-D batched form of #6176: plain x [B, M, K], w [B, K, N]
-    Shard(2). The output's last dim is the shard dim at any rank, so the
-    gate admits this exactly like the 2-D mm: every core reads all of x,
+    Shard(2). The gate admits the output's last dim for 2-D through 4-D
+    operands, so it admits this exactly like the 2-D mm: every core reads all of x,
     multiplies by its own columns of w, and writes its own columns of the
     result, sharded on dim 2.
 
@@ -674,8 +675,10 @@ def test_column_sharded_matmul_with_3d_input_fails_at_the_shard_dim_remap():
 
     TODO(#6998; 3-D inputs and transposed weights): positive once the
     remap tracks a read through a leading
-    batch dim. The bmm variant of this shape (both operands 3-D) hits the
-    cross-shard message instead, so this test pins the matmul variant."""
+    batch dim. A bmm with BOTH operands 3-D and the weight sharded on
+    its last dim is admitted (see the column-sharded bmm test above);
+    what is rejected here is only the 3-D-activation x 2-D-sharded-
+    weight read, so this test pins that variant."""
     n = num_shards()
     x_cpu = _small_ints((3, 4 * n, 64))
     w_cpu = _small_ints((64, 8 * n), seed=9)

@@ -47,8 +47,10 @@ allocation. Sharded tensors are the smallest faithful implementation of that mod
   by its own columns of `W`, and writes its own columns of the result,
   so no data crosses cores and the result is sharded on its last dim
   with `W`'s count (the first-MLP-layer / QKV-projection pattern). The
-  output's last dim is the shard dim at any rank, so the batched 3-D
-  form works too (plain `x` `[B, T, d]`, `W` `[B, d, out]` `Shard(2)`).
+  gate admits the output's last dim for 2-D, 3-D batched, and 4-D
+  operands (measured: plain `x` `[B, T, d]` with `W` `[B, d, out]`
+  `Shard(2)`, and the 4-D equivalent, both bit-exact); higher ranks
+  fail closed at a later gate with a less specific message.
   A 3-D `x` against a 2-D sharded `W` (an activation read through a
   leading batch dim) or a transposed weight (`F.linear`'s `[out, in]`
   `Shard(0)` read through `.t()`) is rejected at the shard-dim remap
@@ -83,10 +85,9 @@ everything outside it fails at compile time with a specific message:
   the result takes the sharded operand's placement. An unsharded operand
   computed inside the graph is rejected — the matmul family above is the
   one reduction class that may read one (row-parallel's weight,
-  column-parallel's input); any other reduction still rejects one — a
-  fused reduction whose loaders read one sharded operand plus an
-  unsharded one, such as `(x + b).sum()` folded into a single reduction
-  node, fails closed — and so is
+  column-parallel's input); a non-matmul reduction *node* that reads an
+  unsharded operand fails closed at the reduction-family gate
+  (`_check_reduction_family` in `sharded_hbm.py`) — and so is
   one mutated in place from a sharded value (`plan_sharded_hbm` has an
   explicit guard: replicas are read-only, and writing sharded data into one
   has no defined semantics yet). The
