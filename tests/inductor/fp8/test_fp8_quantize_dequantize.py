@@ -186,6 +186,8 @@ class TestQuantizeFP8:
             ((4, 128), (slice(1, 3),)),
             ((4, 128), (1,)),
             ((2, 3, 128), (slice(None), slice(1, 2))),
+            ((2, 3, 128), (1,)),
+            ((2, 3, 128), (slice(1, 2),)),
         ],
         ids=[
             "part_of_stick",
@@ -195,14 +197,16 @@ class TestQuantizeFP8:
             "rows",
             "int_index",
             "3d_middle_dim",
+            "3d_int_index",
+            "3d_rows",
         ],
     )
     def test_activation_quantize_slice_cpu_copy(self, shape, index):
         """.cpu() of a slice of a QFP8CH tensor.
 
-        The copy packs the sticks the slice touches, and the EA shuffle is
-        applied to them as if they were the whole tensor. That gives the right
-        elements here, because the QFP8CH interleave stays inside one stick.
+        The copy stages the whole tensor and slices it on the CPU. A direct
+        copy of the slice built dimwise_ea entries that reach past their
+        extent for the 3D selects, and the data conversion failed (#6705).
         """
         x = _make_arange_fp16(shape)
         scale = torch.tensor(1.0, dtype=FP16, device=DEVICE)
@@ -234,7 +238,7 @@ class TestQuantizeFP8:
         The copy reorders elements with the DCI's dimwise_ea, which describes
         the whole device tensor rather than the slice, so every H2D copy into a
         slice is rejected (it needs a read-modify-write, #3976). D2H copies of
-        slices are staged whole: see test_activation_quantize_slice_copy_d2h.
+        slices are staged whole: see test_activation_quantize_slice_cpu_copy.
         """
         x = _make_arange_fp16(shape)
         scale = torch.tensor(1.0, dtype=FP16, device=DEVICE)
@@ -245,33 +249,6 @@ class TestQuantizeFP8:
                 view.copy_(torch.zeros(view.shape, dtype=E4M3))
             else:
                 view.cpu()
-
-    @pytest.mark.parametrize(
-        "shape,index",
-        [
-            ((2, 3, 128), (1,)),
-            ((2, 3, 128), (slice(1, 2),)),
-            ((4, 128), (slice(1, 3),)),
-            ((4, 256), (slice(None), slice(128, 256))),
-        ],
-        ids=["int_index", "3d_rows", "rows", "whole_sticks"],
-    )
-    def test_activation_quantize_slice_copy_d2h(self, shape, index):
-        """D2H copies of slices of a QFP8CH tensor return the right bytes.
-
-        A direct copy of a slice built dimwise_ea entries that reach past their
-        extent (#6705); the copy stages the whole tensor and slices it on the
-        CPU instead. Compared byte for byte with a slice of the whole copy.
-        """
-        x = _make_arange_fp16(shape)
-        scale = torch.tensor(1.0, dtype=FP16, device=DEVICE)
-        out = _compile(_quantize_fn)(x, scale)
-        whole = out.cpu()
-        got = out[index].cpu()
-        assert got.shape == whole[index].shape
-        assert torch.equal(
-            got.view(torch.uint8), whole[index].contiguous().view(torch.uint8)
-        )
 
     @pytest.mark.parametrize("op_name", _RAW_QUANTIZE_PARAMS)
     @pytest.mark.parametrize(
