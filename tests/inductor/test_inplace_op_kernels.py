@@ -237,7 +237,14 @@ def test_relu_inplace_is_not_a_compiled_kernel():
     """
     from torch_spyre.ops import eager
 
-    inplace = [op for op in eager.COMPILED_OPS if str(op).endswith("_")]
+    def is_inplace(op):
+        # A dunder op is in-place only in its __i*__ form: __lshift__ is not.
+        name = getattr(op, "overloadpacket", op).__name__
+        if name.startswith("__") and name.endswith("__"):
+            return name.startswith("__i")
+        return name.endswith("_")
+
+    inplace = [op for op in eager.COMPILED_OPS if is_inplace(op)]
     assert not inplace, (
         f"in-place ops must not be in COMPILED_OPS (found {inplace}); a compiled "
         "in-place kernel bakes its write address and can overwrite a live buffer"
