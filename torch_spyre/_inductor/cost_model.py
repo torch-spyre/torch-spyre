@@ -1824,11 +1824,14 @@ def _loop_reread_bytes(ops: list) -> float:
     * A GRAPH INPUT read by several ops of one fused bundle is one load:
       ``_fused_hbm_bytes`` keeps only the use with the most HBM bytes. Its repeats are
       that same use's -- not summed across readers, and not taken from a different
-      reader -- so they are part of what ``R`` holds for the input. Internal buffers
-      stay summed per read, as in ``_fused_hbm_bytes``.
+      reader. ``_replicated_operand_reads`` may also take another reader's replica
+      loads of the same input out of ``R``, so the repeats are capped at what ``R``
+      still holds for the input after that. Internal buffers stay summed per read, as
+      in ``_fused_hbm_bytes``.
     """
     extra = 0  # int, so sympy Integer sizes stay Integer (``R=75497472B``)
     kept: dict = {}  # graph input name -> (bytes _fused_hbm_bytes keeps, its repeats)
+    replicas: dict = {}  # graph input name -> replica bytes taken out of R for it
     for o in ops:
         for a in o.args:
             if a.role != "input":
@@ -1836,13 +1839,24 @@ def _loop_reread_bytes(ops: list) -> float:
             repeats = _arg_loop_repeat_bytes(o, a)
             if not a.is_graph_boundary:
                 extra += repeats
-            elif a.name not in kept:
-                kept[a.name] = (a.hbm_elems() * o.dtype_bytes, repeats)
-            else:
-                kept[a.name] = _larger_use(
-                    kept[a.name], (a.hbm_elems() * o.dtype_bytes, repeats)
+                continue
+            b = a.hbm_elems() * o.dtype_bytes
+            kept[a.name] = (
+                _larger_use(kept[a.name], (b, repeats))
+                if a.name in kept
+                else (b, repeats)
+            )
+            # The same per-name dedup as `_replicated_operand_reads`.
+            rep = a.replicated_hbm_elems() * o.dtype_bytes
+            if not (isinstance(rep, int) and rep == 0):
+                replicas[a.name] = (
+                    max(replicas[a.name], rep) if a.name in replicas else rep
                 )
-    return extra + sum(repeats for _, repeats in kept.values())
+    for name, (b, repeats) in kept.items():
+        if name in replicas:
+            repeats = min(repeats, max(0, b - replicas[name]))
+        extra += repeats
+    return extra
 
 
 def _larger_use(kept, new):

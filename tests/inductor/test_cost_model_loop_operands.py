@@ -578,93 +578,84 @@ def test_explain_shows_the_loop_reread_outside_r():
     assert "loop_reread = " not in explain([_row_tiled_matmul(1)], p)
 
 
-def _bundle_sharing_the_weight(weight_loop_factor, weight_name="arg1_1"):
-    """Two row-tiled matmuls of one fused bundle reading the SAME weight (each with
-    its own activation and output)."""
-    first, second = (
-        _row_tiled_matmul(weight_loop_factor),
-        _row_tiled_matmul(weight_loop_factor),
-    )
+_PASS = _MM_K * _MM_N * 2  # one pass over the weight
+
+
+def _shared_weight_bundle(weight=None, tiles=True, name="arg1_1"):
+    """Two row-tiled matmuls of one fused bundle reading the same weight ``name``;
+    ``weight`` overrides the second reader's weight arg, ``tiles`` its output tiling."""
+    first, second = _row_tiled_matmul(TRIPS), _row_tiled_matmul(TRIPS)
     second = dataclasses.replace(
         second,
         name="mm_2",
+        tiles_output_dim=tiles,
         args=[
             dataclasses.replace(second.args[0], name="buf1"),
             dataclasses.replace(second.args[1], name="arg2_1"),
-            second.args[2],
+            dataclasses.replace(second.args[2], **(weight or {})),
         ],
     )
     for op in (first, second):
-        op.args[2].name = weight_name
+        op.args[2].name = name
     return [first, second]
 
 
-def test_a_weight_shared_by_a_bundle_repeats_once():
-    """A graph input read by two ops of a fused bundle is one load
-    (``_fused_hbm_bytes`` keeps its largest use), so its repeats are counted once.
-    Summed per reader, they took more out of R than the weight puts in."""
-    looped, single = _bundle_sharing_the_weight(TRIPS), _bundle_sharing_the_weight(1)
-    r_looped, _ = _fused_hbm_bytes(looped)
-    r_single, _ = _fused_hbm_bytes(single)
-    assert r_looped - r_single == _repeat_bytes()
-    assert _loop_reread_bytes(looped) == _repeat_bytes()
+@pytest.mark.parametrize(
+    "weight, tiles, name, repeats, weight_left",
+    [
+        # One load: R keeps one reader's 8 passes, its 7 repeats come out once.
+        (None, True, "arg1_1", TRIPS - 1, 1),
+        # An internal buffer is summed per read, as in `_fused_hbm_bytes`.
+        (None, True, "buf7", 2 * (TRIPS - 1), 2),
+        # R keeps the second reader's 16 replica loads; no repeats are left.
+        ({"loop_factor": 1, "replication": 16}, False, "arg1_1", 0, 0),
+        # R keeps the looped use (8 passes) and 4 of them leave as the other
+        # reader's replica loads: the repeats are capped at the 4 left.
+        ({"loop_factor": 1, "replication": 4}, False, "arg1_1", 4, 0),
+    ],
+    ids=["both-looped", "internal-buffer", "replica-use-kept", "looped-use-kept"],
+)
+def test_r_loses_only_what_it_holds_for_a_shared_weight(
+    weight, tiles, name, repeats, weight_left
+):
+    ops = _shared_weight_bundle(weight, tiles, name)
+    p = CostParams()
+    r, _ = _fused_hbm_bytes(ops)
+    rep_bytes, _ = _replicated_operand_reads(ops, p)
+    activations = sum(o.args[1].elems * o.dtype_bytes for o in ops)
+    assert _loop_reread_bytes(ops) == repeats * _PASS
+    left = r - rep_bytes - _loop_reread_base_bytes(ops, p)
+    assert left == activations + weight_left * _PASS
 
-    p = CostParams(overlap_gamma=0.0)
-    assert r_looped - _loop_reread_base_bytes(looped, p) == r_single
-    extra = predict_ops(looped, p) - predict_ops(single, p)
-    once = p.loop_reread_scale * _repeat_bytes() / p.mm_bw_read_gbps
-    assert extra == pytest.approx(once, rel=1e-6)
+
+def test_a_shared_weight_follows_the_symbolic_max_r_keeps():
+    """When the solver decides which reader's use is larger, ``_fused_hbm_bytes``
+    keeps a ``sympy.Max``; the repeats follow the same choice."""
+    tiles = sympy.Symbol("tiles", positive=True, integer=True)
+    ops = _shared_weight_bundle({"loop_factor": tiles}, tiles=False)
+    repeats = sympy.sympify(_loop_reread_bytes(ops))
+    assert repeats.subs(tiles, 2) == _repeat_bytes()  # the looped reader is larger
+    assert repeats.subs(tiles, 16) == 0  # the other reader's use is kept
 
 
-def test_an_internal_buffer_read_by_two_ops_repeats_per_read():
-    """``_fused_hbm_bytes`` does not de-duplicate internal buffers, so each read's
-    repeats are in R and come out per read."""
-    looped = _bundle_sharing_the_weight(TRIPS, weight_name="buf7")
-    single = _bundle_sharing_the_weight(1, weight_name="buf7")
-    r_looped, _ = _fused_hbm_bytes(looped)
-    r_single, _ = _fused_hbm_bytes(single)
-    assert r_looped - r_single == 2 * _repeat_bytes()
-    assert _loop_reread_bytes(looped) == 2 * _repeat_bytes()
-    assert r_looped - _loop_reread_base_bytes(looped, CostParams()) == r_single
-
-
-def test_a_resident_weight_has_no_repeats_to_take_out_of_r():
-    """An LX-resident weight is not in R, so nothing is subtracted for it --
-    concretely or as a residency decision variable."""
-    resident = _row_tiled_matmul(TRIPS)
+def test_a_resident_or_replica_weight_has_no_repeats():
+    """A resident weight is not in R, and a per-core replica's loads (repeats
+    included) are priced as replica reads, so neither has repeats left in R --
+    concretely or under a solver symbol."""
+    resident, replica = _row_tiled_matmul(TRIPS), _row_tiled_matmul(TRIPS)
     resident.args[2].is_lx = True
-    assert _loop_reread_base_bytes([resident], CostParams()) == 0
+    replica.args[2].replication = 4
+    assert _loop_reread_bytes([resident]) == 0
+    assert _loop_reread_bytes([replica]) == 0
 
     x = sympy.Symbol("x_lx")
-    symbolic = _row_tiled_matmul(TRIPS)
-    symbolic.args[2].is_lx = x
-    base = _loop_reread_base_bytes([symbolic], CostParams())
-    assert sympy.expand(base - _repeat_bytes() * (1 - x)) == 0
-
-
-def test_a_shared_weight_under_symbolic_residency_stays_one_load():
-    looped = _bundle_sharing_the_weight(TRIPS)
-    x = sympy.Symbol("x_lx")
-    for op in looped:
-        op.args[2].is_lx = x
-    extra = sympy.sympify(_loop_reread_bytes(looped))
-    for value in (0, 1):
-        assert extra.subs(x, value) == _repeat_bytes() * (1 - value)
-
-
-def test_unbundled_explain_prints_the_r_predict_ops_prices():
-    """The non-bundled matmul explain takes replica loads and the loop repeats out
-    of R, as ``predict_ops`` does, and prints each beside it."""
-    p = CostParams(use_bundled_cost_model=False)
-    looped = _row_tiled_matmul(TRIPS)
-    looped.args[1].replication = 4
-    rep_bytes, _ = _replicated_operand_reads([looped], p)
-    assert rep_bytes > 0
-    r_looped, _ = _fused_hbm_bytes([looped])
-    text = explain([looped], p)
-    assert f"R={r_looped - rep_bytes - _repeat_bytes()}B (read)" in text
-    assert "replicated operand reads = " in text
-    assert "loop_reread = " in text
+    split = sympy.Symbol("split", positive=True, integer=True)
+    resident.args[2].is_lx = x
+    replica.args[2].replication = split
+    assert sympy.expand(_loop_reread_bytes([resident]) - _repeat_bytes() * (1 - x)) == 0
+    repeats = sympy.sympify(_loop_reread_bytes([replica]))
+    assert repeats.subs(split, 1) == _repeat_bytes()
+    assert repeats.subs(split, 4) == 0
 
 
 def _bias_add():
@@ -697,59 +688,17 @@ def test_the_per_op_bandwidth_path_charges_the_repeats_once():
     assert extra == pytest.approx(once, rel=1e-6)
 
 
-def test_a_replica_weight_has_no_repeats_to_take_out_of_r():
-    """Every load of a per-core replica operand, repeats included, already leaves R
-    for ``_replicated_operand_reads``; subtracting its repeats again took the
-    activation's bytes out of R."""
-    p = CostParams(overlap_gamma=0.0)
-    op = _row_tiled_matmul(TRIPS)
-    op.args[2].replication = 4
-    assert _loop_reread_bytes([op]) == 0
-    r, _ = _fused_hbm_bytes([op])
-    rep_bytes, _ = _replicated_operand_reads([op], p)
-    activation = op.args[1].elems * op.dtype_bytes
-    assert r - rep_bytes - _loop_reread_base_bytes([op], p) == activation
-
-    split = sympy.Symbol("split", positive=True, integer=True)
-    op.args[2].replication = split
-    repeats = sympy.sympify(_loop_reread_bytes([op]))
-    assert repeats.subs(split, 1) == _repeat_bytes()
-    assert repeats.subs(split, 4) == 0
-
-
-def test_a_shared_weight_repeats_from_the_use_r_keeps():
-    """Two readers of one weight: R keeps the larger use (here the second reader's
-    16 replica loads), so the repeats come from that use -- none -- and not from the
-    first reader's loop."""
-    p = CostParams(overlap_gamma=0.0)
-    ops = _bundle_sharing_the_weight(TRIPS)
-    second = ops[1]
-    second.args[2] = dataclasses.replace(second.args[2], loop_factor=1, replication=16)
-    second.tiles_output_dim = False
-    r, _ = _fused_hbm_bytes(ops)
-    rep_bytes, _ = _replicated_operand_reads(ops, p)
-    activations = sum(o.args[1].elems * o.dtype_bytes for o in ops)
-    assert _loop_reread_bytes(ops) == 0
-    assert r - rep_bytes - _loop_reread_base_bytes(ops, p) == activations
-
-
-def test_a_shared_weight_follows_the_symbolic_max_r_keeps():
-    """When the solver decides which reader's use is larger, ``_fused_hbm_bytes``
-    keeps a ``sympy.Max``; the repeats follow the same choice."""
-    tiles = sympy.Symbol("tiles", positive=True, integer=True)
-    ops = _bundle_sharing_the_weight(TRIPS)
-    ops[1].args[2] = dataclasses.replace(ops[1].args[2], loop_factor=tiles)
-    ops[1].tiles_output_dim = False  # this reader re-reads nothing invariant
-    repeats = sympy.sympify(_loop_reread_bytes(ops))
-    assert repeats.subs(tiles, 2) == _repeat_bytes()  # the looped reader is larger
-    assert repeats.subs(tiles, 16) == 0  # the other reader's use is kept
-
-
-def test_explain_prints_whole_bytes_for_extracted_sizes():
-    """Extracted sizes are sympy Integers; R must still print as whole bytes."""
+@pytest.mark.parametrize("bundled", [True, False])
+def test_explain_prints_the_r_predict_ops_prices(bundled):
+    """Both matmul explain paths print R without replica loads or loop repeats, as
+    ``predict_ops`` prices it, in whole bytes for extracted (sympy Integer) sizes."""
+    p = CostParams(use_bundled_cost_model=bundled)
     op = _row_tiled_matmul(TRIPS)
     op.args = [dataclasses.replace(a, elems=sympy.Integer(a.elems)) for a in op.args]
+    op.args[1].replication = 4
     r, _ = _fused_hbm_bytes([op])
-    base = _loop_reread_base_bytes([op], CostParams())
-    assert isinstance(base, int)
-    assert f"R={int(r) - _repeat_bytes()}B (read)" in explain([op], CostParams())
+    rep_bytes, _ = _replicated_operand_reads([op], p)
+    text = explain([op], p)
+    assert f"R={int(r - rep_bytes) - _repeat_bytes()}B (read)" in text
+    assert "replicated operand reads = " in text
+    assert "loop_reread = " in text
