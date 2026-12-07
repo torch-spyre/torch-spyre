@@ -296,6 +296,70 @@ class TestSpyreTensorLayout(TestCase):
         s = {x, y, z}
         self.assertEqual(len(s), 2)
 
+    def test_equals_ignoring_valid_elements(self):
+        geometry = ([4, 512, 64], [64, 256, 1], get_device_dtype(torch.float16))
+        populated = SpyreTensorLayout(*geometry, {(0, 2): 256, (1,): 512})
+        padded = SpyreTensorLayout(*geometry, {(0, 2): 200, (1,): 7})
+        unknown = SpyreTensorLayout(*geometry, {})
+
+        # Without this the assertions below would hold vacuously.
+        self.assertNotEqual(populated.valid_elements, padded.valid_elements)
+        self.assertEqual(unknown.valid_elements, {})
+
+        self.assertTrue(populated.equals_ignoring_valid_elements(populated))
+        for name, other in [("padded", padded), ("unknown", unknown)]:
+            with self.subTest(other=name):
+                self.assertTrue(populated.equals_ignoring_valid_elements(other))
+                self.assertTrue(other.equals_ignoring_valid_elements(populated))
+
+    def test_equals_ignoring_valid_elements_compares_everything_else(self):
+        valid_elements = {(0, 2): 256, (1,): 512}
+        fp16 = get_device_dtype(torch.float16)
+        base = SpyreTensorLayout([4, 512, 64], [64, 256, 1], fp16, valid_elements)
+        differs = {
+            "device_size": SpyreTensorLayout(
+                [8, 512, 64], [64, 256, 1], fp16, valid_elements
+            ),
+            "stride_map": SpyreTensorLayout(
+                [4, 512, 64], [256, 64, 1], fp16, valid_elements
+            ),
+            "device_dtype": SpyreTensorLayout(
+                [4, 512, 64],
+                [64, 256, 1],
+                get_device_dtype(torch.float32),
+                valid_elements,
+            ),
+            "element_arrangement": SpyreTensorLayout(
+                [4, 512, 64],
+                [64, 256, 1],
+                fp16,
+                valid_elements,
+                ElementArrangement.EXX2,
+            ),
+        }
+        for field, other in differs.items():
+            with self.subTest(field=field):
+                self.assertFalse(base.equals_ignoring_valid_elements(other))
+                self.assertFalse(other.equals_ignoring_valid_elements(base))
+
+    def test_equality_compares_valid_elements(self):
+        geometry = ([4, 512, 64], [64, 256, 1], get_device_dtype(torch.float16))
+        populated = SpyreTensorLayout(*geometry, {(0, 2): 256, (1,): 512})
+        same = SpyreTensorLayout(*geometry, {(0, 2): 256, (1,): 512})
+        padded = SpyreTensorLayout(*geometry, {(0, 2): 200, (1,): 7})
+        unknown = SpyreTensorLayout(*geometry, {})
+
+        self.assertEqual(populated, same)
+        self.assertEqual(hash(populated), hash(same))
+        for name, other in [("padded", padded), ("unknown", unknown)]:
+            with self.subTest(other=name):
+                # Same geometry, so only valid_elements tells them apart.
+                self.assertTrue(populated.equals_ignoring_valid_elements(other))
+                self.assertNotEqual(populated, other)
+                self.assertNotEqual(other, populated)
+                self.assertEqual(len({populated, same, other}), 2)
+                self.assertNotIn(other, {populated: None})
+
     def test_stl_pickleable(self):
         stl = SpyreTensorLayout(
             [512, 256],
@@ -685,6 +749,23 @@ class TestSpyreTensorLayout(TestCase):
         # for all overlapping dimensions.
         # Once this is implemented, this test should pass.
         self.assertEqual(x_expanded.contiguous(), x_dev.cpu())
+
+    def test_to_spyre_layout_explicit_expanded_d2d(self):
+        """A device-to-device copy into a layout that stores the broadcast.
+
+        ``dst`` keeps the 0 strides to match the layout, and the compiled copy
+        rejects writing through them.
+        TODO: make this a positive test when ``copy_from_d2d`` supports it.
+        """
+        x_stl = SpyreTensorLayout(
+            [1, 512, 64],
+            [60, 0, 1],
+            get_device_dtype(torch.float16),
+            _valid_elements_from_host([1, 60], [60, 1], [1, 512, 64], [60, 0, 1]),
+        )
+        x = torch.rand(1, 60, dtype=torch.float16).to("spyre").expand(512, 60)
+        with self.assertRaisesRegex(RuntimeError, "refers to a single memory location"):
+            x.to("spyre", device_layout=x_stl, copy=True)
 
     def _assert_d2h_bytes(self, prof, expected):
         with TemporaryFileName(mode="w+") as trace_path:
@@ -1306,6 +1387,35 @@ class TestSpyreTensorLayout(TestCase):
         self.assertTrue(
             _can_rescale_input_stl(in_layout, output, dep, output_dep, heads_stl)
         )
+
+    def test_convert_of_a_resized_reservation_reads_as_a_slice(self):
+        """A tensor reserved for 512 rows and resized to 128 keeps the 512-row
+        layout. Rescaling it would give the fp32 result a 512-row layout over 128
+        rows, which crashes the copy to the host (#6728), so it reads as a slice.
+        At 512 rows the same layout reads whole. Needs no device.
+        """
+        from torch_spyre._inductor.propagate_layouts import _can_rescale_input_stl
+
+        reserved = SpyreTensorLayout(
+            [1, 512, 64],
+            [64, 64, 1],
+            get_device_dtype(torch.float16),
+            {(0, 2): 64, (1,): 512},
+            ElementArrangement.STANDARD,
+        )
+        for rows, whole in ((128, False), (512, True)):
+            with self.subTest(rows=rows):
+                host_size = [rows, 64]
+                self.assertEqual(
+                    _can_rescale_input_stl(
+                        _host_layout(torch.float16, host_size),
+                        _host_layout(torch.float32, host_size),
+                        _dep("buf", host_size),
+                        _dep("out", host_size),
+                        reserved,
+                    ),
+                    whole,
+                )
 
     def test_qfp8ch_layout_rounds_a_partial_stick_up(self):
         """qfp8ch's fp16 -> fp8 output may end in a partially filled fp8 stick:

@@ -166,8 +166,9 @@ class GraphEditor:
         ``lower_anchor`` in the lowered operation order (and after ``after_fx``
         in the FX graph) instead of after the producer.  They exist for the
         post-loop drain of a resident loop carry, whose value only becomes
-        final after the whole counted loop: the drain must be inserted after the
-        loop's last member, not after the pre-loop initializer.  Both default
+        final after the whole counted loop: the anchor may be any op of the
+        loop, and the clone goes after the top-level entry that holds it (the
+        whole loop), not after the pre-loop initializer.  Both default
         to ``None``, which keeps every existing caller byte-identical.
 
         ``lower_before`` is the mirror image for an input clone: it places the
@@ -270,6 +271,9 @@ class GraphEditor:
             from torch_spyre._inductor.scratchpad.lx_relayout import (
                 work_division_from_view,
             )
+            from torch_spyre._inductor.work_division import (
+                padded_iteration_space,
+            )
 
             clone_writes = [
                 dep
@@ -283,11 +287,12 @@ class GraphEditor:
                 )
             clone_write = clone_writes[0]
             clone_space = iteration_space_from_op(new_com_buf)
+            padded_space = padded_iteration_space(new_com_buf)
             clone_ownership = work_division_from_view(
                 lx_view,
                 clone_layout.device_layout.device_size,
                 device_coordinates(clone_layout.device_layout, clone_write, None),
-                clone_space,
+                padded_space,
             )
             if clone_ownership is None:
                 raise ValueError("LX clone is missing its accepted physical ownership")
@@ -364,13 +369,14 @@ class GraphEditor:
         * a hoisted input clone (``lower_before``) runs once, before the loop its
           consumers run in, so it goes right before that outermost entry, when
           ``lower_before`` is the entry's first op. If ops that are not counted
-          loop members (extern kernels keep their ``loop_info``) come first in the
+          loop members (extern kernels keep their ``loop_member``) come first in the
           loop, ``lower_before`` is not the first op and the clone goes right before
           it, in the body, as before: the allocator's live-range gate only looked
           from ``lower_before`` on;
         * an output clone with no drain plan copies the buffer's final value and
-          carries the buffer's ``loop_info``, so it goes right after its last
-          writer, in that writer's list (a member stays a member);
+          takes the writer's loop membership (``copy_op_metadata``), so it goes
+          right after its last writer, in that writer's list (a member stays a
+          member);
         * any other clone goes right before its first consumer, in that
           consumer's list: it runs every trip when the consumer is in a loop body.
 

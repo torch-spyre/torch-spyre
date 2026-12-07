@@ -41,7 +41,7 @@ from utils_inductor import expects_raise
 from torch_spyre._inductor.codegen.bundle import generate_bundle
 from torch_spyre._inductor.codegen.compute_ops import SymbolKind
 from torch_spyre._inductor.errors import Unsupported
-from torch_spyre._inductor.op_spec import LoopSpec, OpSpec
+from torch_spyre._inductor.op_spec import CountSource, LoopSpec, OpSpec
 
 SYM = "s0"
 TILE = 64
@@ -62,7 +62,7 @@ def _sdsc_json(sdsc_idx: int = 0) -> dict:
     return {
         f"{sdsc_idx}_fused_test": {
             "numCoresUsed_": 1,
-            "dscs_": [{"op": {"dimToSymbolMapping_": {}, "scheduleTree_": []}}],
+            "dscs_": [{"op": {"scheduleTree_": []}}],
         }
     }
 
@@ -188,16 +188,6 @@ class TestTheDimensionReachesTheBundle(_BundleHarness):
         self.assertEqual(loop_dims[0].granularity, TILE)
         self.assertEqual(loop_dims[0].max_value, MAX)
 
-    def test_it_is_not_an_sdsc_dimension_symbol(self):
-        """So the compile-boundary gate keeps refusing the old route only."""
-        _bundle, kinds = self._run([self._symbolic_loop()], [self._entry(TILE_STRIDE)])
-
-        self.assertFalse(
-            any(k.is_dimension for k in kinds),
-            "a loop dimension was classified as an SDSC dimension symbol, which "
-            "async_compile refuses at the compile boundary",
-        )
-
     def test_the_parameter_comes_last(self):
         """Adding one must never shift an existing parameter's position.
 
@@ -311,7 +301,6 @@ class TestEveryPassScalesANestedLevelTheSameWay(_BundleHarness):
                 "dscs_": [
                     {
                         "op": {
-                            "dimToSymbolMapping_": {},
                             "scheduleTree_": [
                                 {
                                     "component_": "hbm",
@@ -367,6 +356,575 @@ class TestOneParameterServesEveryLoopOnThatDimension(_BundleHarness):
 
         self.assertEqual(bundle.count(f"%dim_{SYM}_base:"), 1)
         self.assertEqual(len([k for k in kinds if k.is_loop_dimension]), 1)
+
+
+class _DeviceReadHarness(_BundleHarness):
+    """A loop whose trip count an earlier op in the bundle writes to the pool."""
+
+    COUNT_OFFSET = 4096
+    MAX_TILES = 16
+    POOL_SIZE = 65536
+
+    @staticmethod
+    def _pool_entry(sdsc_idx):
+        """One compiled OpSpec that uses the pool, so ``%pool`` is defined."""
+        return (
+            _sdsc_json(sdsc_idx),
+            [0, 0],
+            [],
+            [SymbolKind.kernel(0), SymbolKind.pool()],
+        )
+
+    def _source(self, **overrides):
+        fields = {"pool_offset": self.COUNT_OFFSET, "max_value": self.MAX_TILES}
+        fields.update(overrides)
+        return CountSource(**fields)
+
+    def _device_read_loop(self, count=None, source=None):
+        return LoopSpec(
+            count=sympy.Integer(self.MAX_TILES if count is None else count),
+            body=[_op_spec()],
+            count_from_buffer=self._source() if source is None else source,
+        )
+
+    def _run_with_producer(self, loop):
+        """The count's producer op, then ``loop`` holding one op."""
+        entries = [self._pool_entry(i) for i in range(2)]
+        bundle, _kinds = self._run([_op_spec(), loop], entries, self.POOL_SIZE)
+        return bundle
+
+
+class TestADeviceReadCountIsReadRightBeforeItsLoop(_DeviceReadHarness):
+    """The read has to come after the op that writes the count and before the
+    loop that uses it, so it cannot sit with the other loop constants at the
+    top of the bundle.
+    """
+
+    def test_producer_then_read_then_loop(self):
+        bundle = self._run_with_producer(self._device_read_loop())
+
+        producer = bundle.index('sdsc_filename="sdsc_0.json"')
+        read = bundle.index("sdscbundle.load_value_at_address")
+        loop = bundle.index("scf.for %i_0")
+        self.assertLess(producer, read, bundle)
+        self.assertLess(read, loop, bundle)
+
+    def test_the_read_and_the_loop_form(self):
+        bundle = self._run_with_producer(self._device_read_loop())
+
+        self.assertIn(
+            "%n_0 = sdscbundle.load_value_at_address %cnt_addr_0 "
+            f"{{granularity = 1, max_value = {self.MAX_TILES}}} : index",
+            bundle,
+        )
+        self.assertIn("scf.for %i_0 = %c0 to %n_0 step %c1", bundle)
+        self.assertNotIn("%loop_bound_0", bundle)
+
+    def test_the_address_is_set_up_at_the_top(self):
+        """The address is a fixed offset into the pool, so it is a constant."""
+        bundle = self._run_with_producer(self._device_read_loop())
+
+        self.assertIn(
+            f"%cnt_off_0 = arith.constant {self.COUNT_OFFSET} : index", bundle
+        )
+        self.assertIn("%cnt_addr_0 = arith.addi %pool, %cnt_off_0 : index", bundle)
+        self.assertLess(
+            bundle.index("%pool = sdscbundle.device_mem_allocate"),
+            bundle.index("%cnt_addr_0 ="),
+        )
+        self.assertLess(
+            bundle.index("%cnt_addr_0 ="), bundle.index("sdscbundle.sdsc_execute")
+        )
+
+    def test_no_division_is_authored(self):
+        bundle = self._run_with_producer(self._device_read_loop())
+
+        for forbidden in ("divsi", "divui", "ceildiv", "floordiv"):
+            self.assertNotIn(forbidden, bundle, f"authored a {forbidden}")
+
+    def test_inside_a_constant_loop_the_read_is_inside_too(self):
+        outer = LoopSpec(count=sympy.Integer(4), body=[self._device_read_loop()])
+
+        bundle = self._run_with_producer(outer)
+
+        outer_loop = bundle.index("scf.for %i_0 = %c0 to %loop_bound_0 step %c1")
+        read = bundle.index("%n_1 = sdscbundle.load_value_at_address %cnt_addr_1")
+        inner_loop = bundle.index("scf.for %i_1 = %c0 to %n_1 step %c1")
+        self.assertLess(outer_loop, read, bundle)
+        self.assertLess(read, inner_loop, bundle)
+        # Same depth as the inner loop it bounds, one deeper than the outer one.
+        self.assertIn("\n\t\t\t%n_1 = sdscbundle.load_value_at_address", bundle)
+        self.assertIn("\n\t\t\tscf.for %i_1", bundle)
+
+    def test_a_count_written_inside_the_outer_loop_is_read_after_it(self):
+        """The count is rewritten on every outer trip, so the read has to follow
+        that write inside the outer body, not sit above the outer loop where it
+        would see the count only once, before anything wrote it."""
+        outer = LoopSpec(
+            count=sympy.Integer(4), body=[_op_spec(), self._device_read_loop()]
+        )
+        entries = [self._pool_entry(i) for i in range(3)]
+
+        bundle, _kinds = self._run([outer, _op_spec()], entries, self.POOL_SIZE)
+
+        def depth(marker):
+            line = next(line for line in bundle.splitlines() if marker in line)
+            return len(line) - len(line.lstrip("\t"))
+
+        outer_loop = "scf.for %i_0 = %c0 to %loop_bound_0 step %c1"
+        producer = 'sdsc_filename="sdsc_0.json"'
+        read = "%n_1 = sdscbundle.load_value_at_address %cnt_addr_1"
+        inner_loop = "scf.for %i_1 = %c0 to %n_1 step %c1"
+        after = 'sdsc_filename="sdsc_2.json"'
+        order = [outer_loop, producer, read, inner_loop, after]
+        positions = [bundle.index(marker) for marker in order]
+        self.assertEqual(positions, sorted(positions), bundle)
+        # The producer, the read and the inner loop all sit in the outer body,
+        # and the op after the outer loop is back at its level.
+        self.assertEqual(depth(producer), depth(outer_loop) + 1, bundle)
+        self.assertEqual(depth(read), depth(outer_loop) + 1, bundle)
+        self.assertEqual(depth(inner_loop), depth(outer_loop) + 1, bundle)
+        self.assertEqual(depth(after), depth(outer_loop), bundle)
+
+
+class TestADeviceReadCountRefusesRatherThanGuesses(_DeviceReadHarness):
+    """The backend plans every such loop for ``max_value`` trips, so a loop and
+    a source that disagree are refused rather than emitted."""
+
+    def _refuses(self, loop, fragment):
+        with self.assertRaises(Unsupported) as caught:
+            self._run_with_producer(loop)
+        self.assertIn(fragment, str(caught.exception))
+
+    @expects_raise
+    def test_a_non_positive_max_value(self):
+        self._refuses(
+            self._device_read_loop(source=self._source(max_value=0)),
+            "positive max_value and granularity",
+        )
+
+    @expects_raise
+    def test_a_non_positive_granularity(self):
+        self._refuses(
+            self._device_read_loop(source=self._source(granularity=0)),
+            "positive max_value and granularity",
+        )
+
+    @expects_raise
+    def test_a_max_value_other_than_the_static_count(self):
+        self._refuses(
+            self._device_read_loop(count=8, source=self._source(max_value=16)),
+            "planned for 8 trips",
+        )
+
+    @expects_raise
+    def test_a_max_value_not_a_multiple_of_the_granularity(self):
+        self._refuses(
+            self._device_read_loop(source=self._source(granularity=3)),
+            "not a multiple of granularity=3",
+        )
+
+    @expects_raise
+    def test_a_symbolic_count_too(self):
+        loop = dataclasses.replace(
+            self._symbolic_loop(), count_from_buffer=self._source()
+        )
+        self._refuses(loop, "one kind of bound")
+
+    @expects_raise
+    def test_no_pool_to_read_from(self):
+        """No op uses the pool, so ``%pool`` is never defined."""
+        loop = self._device_read_loop()
+
+        with self.assertRaises(Unsupported) as caught:
+            self._run([_op_spec(), loop], [self._entry(), self._entry()])
+
+        self.assertIn("only supported from the bundle's pool", str(caught.exception))
+
+    @expects_raise
+    def test_a_negative_pool_offset(self):
+        self._refuses(
+            self._device_read_loop(source=self._source(pool_offset=-128)),
+            "pool_offset=-128 is negative",
+        )
+
+    @expects_raise
+    def test_a_fixed_count_past_the_pool_end(self):
+        """A count that never moves is checked against the pool end too."""
+        self._refuses(
+            self._device_read_loop(source=self._source(pool_offset=self.POOL_SIZE)),
+            f"ends at byte {self.POOL_SIZE + 4}, past the {self.POOL_SIZE}-byte pool",
+        )
+
+    def test_a_fixed_count_in_the_last_four_bytes_of_the_pool(self):
+        """Its 4 bytes ending exactly at the pool end is inside it."""
+        last = self.POOL_SIZE - 4
+        bundle = self._run_with_producer(
+            self._device_read_loop(source=self._source(pool_offset=last))
+        )
+
+        self.assertIn(f"%cnt_off_0 = arith.constant {last} : index", bundle)
+
+
+class TestADeviceReadCountCanMoveWithItsEnclosingLoop(_DeviceReadHarness):
+    """With outer_strides, each trip of the enclosing loops reads its own count
+    at base + the sum of each loop's stride times its variable, as prefill
+    reads one count per expert."""
+
+    EXPERTS = 8
+    STICK = 128
+
+    def _strided_loop(self, **overrides):
+        fields = {"outer_strides": (self.STICK,)}
+        fields.update(overrides)
+        return self._device_read_loop(source=self._source(**fields))
+
+    def _run_ops(self, specs, n_ops, pool_size=None):
+        entries = [self._pool_entry(i) for i in range(n_ops)]
+        bundle, _kinds = self._run(specs, entries, pool_size or self.POOL_SIZE)
+        return bundle
+
+    def _in_experts(self, *body):
+        return LoopSpec(count=sympy.Integer(self.EXPERTS), body=list(body))
+
+    @staticmethod
+    def _depth(bundle, marker):
+        line = next(line for line in bundle.splitlines() if marker in line)
+        return len(line) - len(line.lstrip("\t"))
+
+    def _refuses(self, specs, fragment, n_ops=2, pool_size=None):
+        with self.assertRaises(Unsupported) as caught:
+            self._run_ops(specs, n_ops, pool_size)
+        self.assertIn(fragment, str(caught.exception))
+
+    def test_the_address_is_base_plus_stride_times_the_outer_variable(self):
+        bundle = self._run_ops([_op_spec(), self._in_experts(self._strided_loop())], 2)
+
+        for line in (
+            f"#map_0 = affine_map<(d0)[s0] -> (s0 + {self.STICK}*d0)>",
+            f"%cnt_off_1 = arith.constant {self.COUNT_OFFSET} : index",
+            "%cnt_base_1 = arith.addi %pool, %cnt_off_1 : index",
+            "%cnt_addr_1 = affine.apply #map_0(%i_0)[%cnt_base_1]",
+            "%n_1 = sdscbundle.load_value_at_address %cnt_addr_1 ",
+            "scf.for %i_1 = %c0 to %n_1 step %c1",
+        ):
+            self.assertIn(line, bundle)
+
+    def test_the_constants_sit_at_the_top_and_the_address_in_the_outer_body(self):
+        """The map and the base never change, so they are set up once; the
+        address uses the outer loop's variable, so it is computed inside it."""
+        bundle = self._run_ops([_op_spec(), self._in_experts(self._strided_loop())], 2)
+
+        outer_loop = "scf.for %i_0 = %c0 to %loop_bound_0 step %c1"
+        order = [
+            "#map_0 = affine_map",
+            "%cnt_base_1 = arith.addi",
+            outer_loop,
+            "%cnt_addr_1 = affine.apply",
+            "%n_1 = sdscbundle.load_value_at_address",
+            "scf.for %i_1",
+        ]
+        positions = [bundle.index(marker) for marker in order]
+        self.assertEqual(positions, sorted(positions), bundle)
+        for marker in order[3:]:
+            self.assertEqual(
+                self._depth(bundle, marker), self._depth(bundle, outer_loop) + 1
+            )
+
+    def test_a_stride_of_zero_keeps_the_fixed_address(self):
+        """Decode: a stride of 0 is the same bundle as no stride at all."""
+        explicit = self._run_ops(
+            [_op_spec(), self._in_experts(self._strided_loop(outer_strides=(0,)))], 2
+        )
+        default = self._run_ops(
+            [_op_spec(), self._in_experts(self._device_read_loop())], 2
+        )
+
+        self.assertEqual(explicit, default)
+        self.assertIn("%cnt_addr_1 = arith.addi %pool, %cnt_off_1 : index", explicit)
+        for absent in ("%cnt_base_", "affine_map", "affine.apply"):
+            self.assertNotIn(absent, explicit)
+
+    def test_a_count_written_inside_the_outer_loop_is_addressed_after_it(self):
+        """The per-trip case: the address and the read follow the write in the
+        same trip, and an op after the outer loop is back at its level."""
+        loop = self._in_experts(_op_spec(), self._strided_loop())
+
+        bundle = self._run_ops([loop, _op_spec()], 3)
+
+        outer_loop = "scf.for %i_0 = %c0 to %loop_bound_0 step %c1"
+        order = [
+            outer_loop,
+            'sdsc_filename="sdsc_0.json"',
+            "%cnt_addr_1 = affine.apply #map_0(%i_0)",
+            "%n_1 = sdscbundle.load_value_at_address",
+            "scf.for %i_1",
+            'sdsc_filename="sdsc_2.json"',
+        ]
+        positions = [bundle.index(marker) for marker in order]
+        self.assertEqual(positions, sorted(positions), bundle)
+        inside = self._depth(bundle, outer_loop) + 1
+        for marker in order[1:-1]:
+            self.assertEqual(self._depth(bundle, marker), inside, marker)
+        self.assertEqual(self._depth(bundle, order[-1]), inside - 1)
+
+    def _in_batches(self, strides):
+        """2 batches > 8 experts > a tile loop whose count moves by ``strides``."""
+        inner = self._in_experts(self._strided_loop(outer_strides=strides))
+        return LoopSpec(count=sympy.Integer(2), body=[inner])
+
+    def test_a_count_under_two_loops_moves_with_both(self):
+        """Batch b, expert e reads its own count at base + 1024 * b + 128 * e,
+        so each batch reads its own block of 8 counts."""
+        per_batch = self.EXPERTS * self.STICK
+
+        bundle = self._run_ops(
+            [_op_spec(), self._in_batches((per_batch, self.STICK))], 2
+        )
+
+        self.assertIn(
+            f"#map_0 = affine_map<(d0, d1)[s0] -> (s0 + {per_batch}*d0 + "
+            f"{self.STICK}*d1)>",
+            bundle,
+        )
+        self.assertIn(
+            "%cnt_addr_2 = affine.apply #map_0(%i_0, %i_1)[%cnt_base_2]", bundle
+        )
+
+    def test_a_count_that_moves_with_the_outer_loop_only(self):
+        """A 0 stride leaves that loop out of the map: every expert of batch b
+        reads the same count."""
+        per_batch = self.EXPERTS * self.STICK
+
+        bundle = self._run_ops([_op_spec(), self._in_batches((per_batch, 0))], 2)
+
+        self.assertIn(f"#map_0 = affine_map<(d0)[s0] -> (s0 + {per_batch}*d0)>", bundle)
+        self.assertIn("%cnt_addr_2 = affine.apply #map_0(%i_0)[%cnt_base_2]", bundle)
+
+    @expects_raise
+    def test_one_stride_under_two_loops(self):
+        """One stride for two loops would let the batch loop read the same
+        counts on every trip, so it is refused instead."""
+        self._refuses(
+            [_op_spec(), self._in_batches((self.STICK,))],
+            "1 outer_strides for 2 enclosing loops",
+        )
+
+    @expects_raise
+    def test_the_last_count_of_two_levels_past_the_pool(self):
+        """Batch 1, expert 7 starts at 1024 + 896 and ends at byte 1924."""
+        per_batch = self.EXPERTS * self.STICK
+        end = per_batch + self.STICK * (self.EXPERTS - 1) + 4
+        inner = self._in_experts(
+            self._strided_loop(pool_offset=0, outer_strides=(per_batch, self.STICK))
+        )
+        batch = LoopSpec(count=sympy.Integer(2), body=[inner])
+        self._refuses(
+            [_op_spec(), batch],
+            f"ends at byte {end}, past the {end - 1}-byte pool",
+            pool_size=end - 1,
+        )
+
+    def test_the_count_shares_a_tensor_map_with_the_same_stride(self):
+        """A tensor in the expert loop that steps 128 bytes per expert already
+        has s0 + 128*d0, so the count applies that map instead of adding one."""
+        loop = self._in_experts(_op_spec(), self._strided_loop())
+        tensor = TestEveryPassScalesANestedLevelTheSameWay._addressed_entry(
+            [{_sym(): self.STICK}]
+        )
+        entries = [self._pool_entry(0), tensor, self._pool_entry(2)]
+
+        bundle, _kinds = self._run([_op_spec(), loop], entries, self.POOL_SIZE)
+
+        self.assertEqual(bundle.count("= affine_map<"), 1, bundle)
+        self.assertIn(
+            f"#map_0 = affine_map<(d0)[s0] -> (s0 + {self.STICK}*d0)>", bundle
+        )
+        self.assertIn("%addr_0 = affine.apply #map_0(%i_0)", bundle)
+        self.assertIn("%cnt_addr_1 = affine.apply #map_0(%i_0)[%cnt_base_1]", bundle)
+
+    def test_two_moving_counts_keep_their_own_names_and_bases(self):
+        loop = self._in_experts(
+            self._strided_loop(),
+            self._strided_loop(pool_offset=self.COUNT_OFFSET * 2),
+        )
+
+        bundle = self._run_ops([_op_spec(), loop], 3)
+
+        for idx, offset in ((1, self.COUNT_OFFSET), (2, self.COUNT_OFFSET * 2)):
+            self.assertIn(f"%cnt_off_{idx} = arith.constant {offset} : index", bundle)
+            self.assertIn(
+                f"%cnt_addr_{idx} = affine.apply #map_0(%i_0)[%cnt_base_{idx}]", bundle
+            )
+            self.assertIn(
+                f"%n_{idx} = sdscbundle.load_value_at_address %cnt_addr_{idx} ", bundle
+            )
+        defined = [
+            line.split("=", 1)[0].strip()
+            for line in bundle.splitlines()
+            if line.strip().startswith("%") and "=" in line
+        ]
+        self.assertEqual(len(defined), len(set(defined)), "a name is defined twice")
+
+    def test_the_last_count_may_end_exactly_at_the_pool_end(self):
+        """The last of 8 counts starts at byte 896 and its 4 bytes end at 900."""
+        pool_size = self.STICK * (self.EXPERTS - 1) + 4
+        loop = self._in_experts(self._strided_loop(pool_offset=0))
+
+        bundle = self._run_ops([_op_spec(), loop], 2, pool_size=pool_size)
+
+        self.assertIn("%cnt_addr_1 = affine.apply #map_0(%i_0)", bundle)
+
+    @expects_raise
+    def test_a_negative_outer_stride(self):
+        loop = self._in_experts(self._strided_loop(outer_strides=(-self.STICK,)))
+        self._refuses(
+            [_op_spec(), loop], f"outer_strides=({-self.STICK},) has a negative stride"
+        )
+
+    @expects_raise
+    def test_no_enclosing_loop_to_step_over(self):
+        self._refuses(
+            [_op_spec(), self._strided_loop()], "1 outer_strides for 0 enclosing loops"
+        )
+
+    @expects_raise
+    def test_a_symbolic_enclosing_loop(self):
+        outer = LoopSpec(
+            count=FloorDiv(_sym(), TILE),
+            body=[self._strided_loop()],
+            count_symbol_bounds={SYM: (MAX, TILE)},
+        )
+        self._refuses([_op_spec(), outer], "only a concrete enclosing trip count")
+
+    @expects_raise
+    def test_a_last_count_one_byte_past_the_pool(self):
+        """The last of 8 counts ends at byte 900; an 899-byte pool is one short."""
+        end = self.STICK * (self.EXPERTS - 1) + 4
+        loop = self._in_experts(self._strided_loop(pool_offset=0))
+        self._refuses(
+            [_op_spec(), loop],
+            f"ends at byte {end}, past the {end - 1}-byte pool",
+            pool_size=end - 1,
+        )
+
+
+class TestADeviceReadCountSurvivesTheRealSerializer(unittest.TestCase):
+    """The generated wrapper rebuilds the LoopSpecs from source before the
+    bundle is written, so a count source the serializer drops never reaches it."""
+
+    @staticmethod
+    def _round_trip(spec):
+        from torch._inductor.utils import IndentedBuffer
+
+        from torch_spyre._inductor.spyre_kernel import (
+            _codegen_op_spec_list,
+            _sympy_literal,
+        )
+
+        buf = IndentedBuffer()
+        _codegen_op_spec_list([spec], buf, _sympy_literal)
+        source = buf.getvalue()
+        namespace = {
+            "LoopSpec": LoopSpec,
+            "CountSource": CountSource,
+            "sympify": sympy.sympify,
+        }
+        return eval(f"[{source}]", namespace), source  # noqa: S307
+
+    def test_the_count_source_comes_back_intact(self):
+        source = CountSource(pool_offset=4096, max_value=16)
+        spec = LoopSpec(count=sympy.Integer(16), body=[], count_from_buffer=source)
+
+        (reloaded,), text = self._round_trip(spec)
+
+        self.assertIn("count_from_buffer", text)
+        self.assertEqual(reloaded.count_from_buffer, source)
+
+    def test_a_loop_without_one_writes_nothing_new(self):
+        """Every existing generated wrapper stays byte-for-byte the same."""
+        spec = LoopSpec(count=sympy.Integer(16), body=[])
+
+        (reloaded,), text = self._round_trip(spec)
+
+        self.assertNotIn("count_from_buffer", text)
+        self.assertIsNone(reloaded.count_from_buffer)
+
+    def test_the_outer_stride_comes_back_intact(self):
+        source = CountSource(pool_offset=4096, max_value=16, outer_strides=(128,))
+        spec = LoopSpec(count=sympy.Integer(16), body=[], count_from_buffer=source)
+
+        (reloaded,), text = self._round_trip(spec)
+
+        self.assertIn("outer_strides=(128,)", text)
+        self.assertEqual(reloaded.count_from_buffer, source)
+
+    def test_strides_for_two_loops_come_back_intact(self):
+        source = CountSource(pool_offset=4096, max_value=16, outer_strides=(1024, 128))
+        spec = LoopSpec(count=sympy.Integer(16), body=[], count_from_buffer=source)
+
+        (reloaded,), text = self._round_trip(spec)
+
+        self.assertIn("outer_strides=(1024, 128)", text)
+        self.assertEqual(reloaded.count_from_buffer, source)
+
+
+class TestTheCacheKeySeparatesADeviceReadCount(unittest.TestCase):
+    """The read and its address live in the bundle, not in any SDSC JSON, so
+    without an entry of its own a device-read loop and a constant loop with the
+    same body and maximum share one binary."""
+
+    @staticmethod
+    def _key(source):
+        from torch_spyre.execution.kernel_cache import compute_specs_hash
+
+        return compute_specs_hash(
+            [LoopSpec(count=sympy.Integer(16), body=[], count_from_buffer=source)]
+        )
+
+    def test_a_constant_loop_and_a_device_read_one_do_not_share_an_entry(self):
+        self.assertNotEqual(
+            self._key(None), self._key(CountSource(pool_offset=0, max_value=16))
+        )
+
+    def test_two_pool_offsets_do_not_share_an_entry(self):
+        self.assertNotEqual(
+            self._key(CountSource(pool_offset=0, max_value=16)),
+            self._key(CountSource(pool_offset=4096, max_value=16)),
+        )
+
+    def test_two_maxima_do_not_share_an_entry(self):
+        self.assertNotEqual(
+            self._key(CountSource(pool_offset=0, max_value=16)),
+            self._key(CountSource(pool_offset=0, max_value=8)),
+        )
+
+    def test_two_outer_strides_do_not_share_an_entry(self):
+        """A fixed count and one that moves per trip are different bundles."""
+        self.assertNotEqual(
+            self._key(CountSource(pool_offset=0, max_value=16)),
+            self._key(CountSource(pool_offset=0, max_value=16, outer_strides=(128,))),
+        )
+
+    def test_the_order_of_the_strides_matters(self):
+        """(1024, 128) and (128, 1024) read different counts, so they are
+        different bundles."""
+        self.assertNotEqual(
+            self._key(
+                CountSource(pool_offset=0, max_value=16, outer_strides=(1024, 128))
+            ),
+            self._key(
+                CountSource(pool_offset=0, max_value=16, outer_strides=(128, 1024))
+            ),
+        )
+
+    def test_the_same_source_does_share_one(self):
+        """The count read at run time is not part of the key, so every call of
+        the same kernel, whatever count it reads, reuses one binary."""
+        self.assertEqual(
+            self._key(CountSource(pool_offset=0, max_value=16)),
+            self._key(CountSource(pool_offset=0, max_value=16)),
+        )
 
 
 if __name__ == "__main__":
