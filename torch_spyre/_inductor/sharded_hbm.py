@@ -46,7 +46,9 @@ Two op kinds are admitted:
   read's shard dim is its own contraction dim), so the two shard dims may
   differ numerically (x [M, K] Shard(1) with W [K, N] Shard(0)) or
   coincide (the nn.Linear form: the weight stored [N, K] Shard(1), read
-  through its transpose). The contraction symbol is pinned to
+  through its transpose -- admitted by the planner, but it fails later
+  at the chunk-addressability gate because the in-graph transpose
+  permutes the weight's layout; #7017). The contraction symbol is pinned to
   ``num_shards``, so core c computes a partial result from its own slices
   and the backend combines the partials across cores, as for split-K of
   an ordinary matmul; the result is an ordinary unsharded tensor, like a
@@ -270,7 +272,7 @@ def _check_core_match(placement: ShardedPlacement) -> None:
         )
 
 
-# TODO(#6175): share one symbol finder with spyre_kernel._non_unified_shard_dim
+# TODO(#7023): share one symbol finder with spyre_kernel._non_unified_shard_dim
 # (and fold _reduced_input_dims and _plain_pointwise_index in) when the
 # matmul work shapes it.
 
@@ -494,7 +496,7 @@ def _reduced_input_dims(
     never walks (a reduced broadcast/expand dim) is rejected: it would
     never land in ``reduced``, and a cross-shard plan could send a
     multi-dim reduction to the ring, which the backend does not support.
-    TODO(#6175): share one symbol finder with
+    TODO(#7023): share one symbol finder with
     spyre_kernel._non_unified_shard_dim instead of per-call sites.
     """
     strides = [math.prod(in_size[d + 1 :]) for d in range(len(in_size))]
@@ -682,7 +684,8 @@ def _plan_row_parallel_matmul(
         if graph.get_buffer(read.name).get_dtype() != op.get_dtype():
             raise Unsupported(
                 f"{name}: non-unified kernels need operands and result of one "
-                f"dtype; got {read.name} -> {op.get_dtype()}"
+                f"dtype; got {graph.get_buffer(read.name).get_dtype()} -> "
+                f"{op.get_dtype()}"
             )
         if in_size[placement.shard_dim] % placement.num_shards:
             raise Unsupported(
@@ -696,8 +699,10 @@ def _plan_row_parallel_matmul(
             f"{name} (operand {read.name})", in_size, op.get_dtype(), placement
         )
     (contraction_sym,) = contraction_syms
+    # No shard_ring_reduction flag here, unlike _plan_cross_shard_reduction:
+    # it is only read by plain_reduction_k_split_domains, which returns
+    # early for structured (matmul) reductions, so it would be inert.
     op.shard_pinned_splits = {contraction_sym: n}
-    op.shard_ring_reduction = True
     return True
 
 
@@ -742,7 +747,7 @@ def _plan_shard_local_reduction(
     out_size = [int(s) for s in op.get_size()]
     # Per-read dim/symbol analysis over the shared iteration space: the write
     # index carries the kept symbols of every read, so each read's dims are
-    # identified against it separately. TODO(#6175): share one symbol finder
+    # identified against it separately. TODO(#7023): share one symbol finder
     # with spyre_kernel._non_unified_shard_dim instead of per-call sites.
     per_read = []
     for read in reads:
@@ -1270,6 +1275,14 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
         # numerically or coincide (the nn.Linear form). A candidate that
         # does not match falls back to the ordinary shard-local path below,
         # whose placement agreement and messages govern.
+        #
+        # Host coverage note: the three wiring pieces around this branch --
+        # the candidate detection here, the no-unsharded-reads guard below,
+        # and the fallback to the ordinary path -- are exercised only by
+        # the device tests in tests/sharding/ (test_sharded_bmm.py), which
+        # the GHA sharding job skips; the host unit tests cover
+        # _plan_row_parallel_matmul itself. A regression in the wiring
+        # therefore surfaces in the EMUL runs, not the host-only CI jobs.
         sharded_placements = [
             p for p in operand_placements if isinstance(p, ShardedPlacement)
         ]

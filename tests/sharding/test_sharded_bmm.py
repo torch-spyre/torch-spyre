@@ -14,7 +14,7 @@
 
 """Compiled torch.bmm / torch.mm on sharded tensors (non-unified kernels).
 
-Two shapes, one kernel class:
+Four shapes, one kernel class:
 
 - batch-sharded bmm (the expert-parallel shape, #6174): both operands
   sharded on the batch dim, so core c multiplies input shard c of both
@@ -33,12 +33,14 @@ Two shapes, one kernel class:
   a different, still-rejected shape (#6998).
 
 - row-parallel mm/bmm (#6175): both operands sharded on the contraction
-  dim K -- x [M, K] Shard(1), w [K, N] Shard(0) -- so the shard dims
-  differ numerically but are the two sides of the same contraction, split
-  the same way. Core c multiplies its K slices into a partial [M, N] and
-  the backend combines the partials across cores (the split-K combine);
-  the result is an ordinary unsharded tensor, like a cross-shard
-  reduction result.
+  dim K, a matched contraction pair keyed structurally (every sharded
+  read's shard dim is its own contraction dim), so the shard dims may
+  differ numerically (x [M, K] Shard(1), w [K, N] Shard(0)) or coincide
+  (the nn.Linear form, which the planner admits but the layout gate
+  rejects; #7017). Core c multiplies its K slices into a partial [M, N]
+  and the backend combines the partials across cores (the split-K
+  combine); the result is an ordinary unsharded tensor, like a
+  cross-shard reduction result.
 
 torch-spyre lowers bmm and mm to one Reduction node with two loaders (a
 fused multiply-accumulate over the contraction dim), so both are two-read
@@ -128,12 +130,8 @@ def _bmm_shapes(expert_per_shard, t, d, out):
         (2, 64, 64, 64),  # the #6174 smoke shape
         (2, 32, 128, 64),  # T != d != out, K spans two sticks
         (1, 64, 64, 32),  # one expert per shard, narrow output
-        # Rows shorter than a stick (16 rows per core): positive since the
-        # matmul cost model learned to keep a shard pin (#6980). Kept here
-        # until #6979 merges its own test of the same shape.
-        (4, 16, 64, 128),
     ],
-    ids=["smoke_shape", "asymmetric", "one_expert", "sub_stick_rows"],
+    ids=["smoke_shape", "asymmetric", "one_expert"],
 )
 def test_batch_sharded_bmm_matches_cpu(launched, expert_per_shard, t, d, out):
     """Both operands Shard(0): core c multiplies shard c of each."""
@@ -753,7 +751,7 @@ def test_row_parallel_linear_with_stored_transposed_weight_fails_closed():
     device layout, and a permuted layout is not chunk-addressable: each
     core's chunk start is defined in the default layout. Fail closed at
     that gate.
-    TODO(#6175): an in-graph pre-transpose of the sharded weight (a
+    TODO(#7017): an in-graph pre-transpose of the sharded weight (a
     sharded restickify) or a backend transposed-B read would make the
     nn.Linear form work, and this test must then become a positive one;
     until then, store the weight [K, N] and call torch.mm -- transpose it
@@ -768,6 +766,44 @@ def test_row_parallel_linear_with_stored_transposed_weight_fails_closed():
         )
 
 
+@requires_emulation
+def test_row_parallel_result_consumed_in_the_same_graph(launched):
+    """The row-parallel result (ordinary, unsharded) feeds a consumer in the
+    SAME compiled graph, not across two compiled calls: the planner admits
+    the chain because the output is ordinary, so the consumer-check passes
+    it, one kernel follows the combine, and the consumer sees the ordinary
+    (unsharded) result."""
+    n = num_shards()
+    m = k = out = 64
+    x_vals = (
+        torch.stack([torch.full((m, k), c + 1) for c in range(n)], dim=1)
+        .reshape(m, k * n)
+        .to(torch.float16)
+    )
+    w_vals = (
+        torch.stack([torch.full((k, out), 1) for _ in range(n)], dim=0)
+        .reshape(k * n, out)
+        .to(torch.float16)
+    )
+    x = _sharded(x_vals, 1, n)
+    w = _sharded(w_vals, 0, n)
+    # The matmul total is 64 * sum(1..n): 2304 at 8 shards, 8704 at 16.
+    # The device's DL16 format (one fraction bit fewer than IEEE fp16)
+    # keeps only multiples of 4 at 2304's magnitude but only multiples of
+    # 16 at 8704's ([8192, 16384) has DL16 spacing 16), so the bias is a
+    # multiple of 16 to keep every sum exact at both shard counts.
+    bias = (torch.arange(out, dtype=torch.float16) * 16).unsqueeze(0).to("spyre")
+
+    y = torch.compile(lambda a, b, c: (a @ b) + c, dynamic=False)(x, w, bias)
+
+    assert len(launched) == 1, launched
+    ref = x_vals @ torch.ones(k * n, out, dtype=torch.float16) + (
+        torch.arange(out, dtype=torch.float16) * 16
+    ).unsqueeze(0)
+    assert torch.equal(y.cpu(), ref)
+    assert not torch.spyre.is_sharded(y)
+
+
 # ---------------------------------------------------------------------------
 # Unit tests for the planner's reduction contracts (no device needed).
 #
@@ -776,7 +812,7 @@ def test_row_parallel_linear_with_stored_transposed_weight_fails_closed():
 # broadcast/expand dim) would never land in ``reduced``, so a cross-shard
 # plan could send a multi-dim reduction to the ring. The relaxed form is
 # only for multi-read reductions, whose ranges carry the other reads'
-# symbols (PR #6702 review).
+# symbols.
 # ---------------------------------------------------------------------------
 
 
@@ -839,11 +875,12 @@ def test_reduced_input_dims_admits_other_reads_symbols_multi_read():
 def test_reduction_family_gate_messages():
     from types import SimpleNamespace
 
+    from torch_spyre._inductor.constants import BATCH_MATMUL_OP
     from torch_spyre._inductor.errors import Unsupported
     from torch_spyre._inductor.sharded_hbm import _check_reduction_family
 
     sum_op = SimpleNamespace(reduction_type="sum")
-    mm_op = SimpleNamespace(reduction_type="batchmatmul")
+    mm_op = SimpleNamespace(reduction_type=BATCH_MATMUL_OP)
     # Phase-2 single-read reductions.
     _check_reduction_family("buf0", sum_op, 1, [])
     # Matmul family: a second sharded read, or an unsharded weight.
@@ -890,12 +927,14 @@ def test_column_sharded_matmul_with_3d_input_fails_at_the_shard_dim_remap():
     TODO(#6998; 3-D inputs and transposed weights): positive once the
     remap tracks a read through a leading
     batch dim. Distinguish the 3-D bmm variants: both operands 3-D with
-    the weight Shard(2) (its last dim, column-parallel) is admitted, bit-
-    exact (the positive test above); both operands 3-D with the weight
-    Shard(1) (its contraction dim) hits the cross-shard message instead
-    (#6175/#6979's shape, not this one). What this test pins is the
-    third shape: a 3-D activation against a 2-D column-sharded weight,
-    which reaches the remap check and fails there."""
+    the weight Shard(2) (its last dim, column-parallel) is admitted,
+    bit-exact (the positive test above); both operands 3-D with the
+    weight Shard(1) (its contraction dim) is the row-parallel shape when
+    the activation is sharded on its contraction dim too, and is
+    rejected with the contraction-dim message when the activation is
+    plain. What this test pins is the third shape: a 3-D activation
+    against a 2-D column-sharded weight, which reaches the remap check
+    and fails there."""
     n = num_shards()
     x_cpu = _small_ints((3, 4 * n, 64))
     w_cpu = _small_ints((64, 8 * n), seed=9)
@@ -951,43 +990,6 @@ def test_mixed_bmm_middle_output_dim_fails():
 
     with pytest.raises(RuntimeError, match="shards output dim 1"):
         torch.compile(lambda a, b: torch.bmm(a, b), dynamic=False)(x, w)
-
-
-@requires_emulation
-def test_row_parallel_result_consumed_in_the_same_graph(launched):
-    """The row-parallel result (ordinary, unsharded) feeds a consumer in the
-    SAME compiled graph, not across two compiled calls: the planner admits
-    the chain because the output is ordinary, so the consumer-check passes
-    it and one kernel follows the combine (adversarial-review gap on
-    #6979)."""
-    n = num_shards()
-    m = k = out = 64
-    x_vals = (
-        torch.stack([torch.full((m, k), c + 1) for c in range(n)], dim=1)
-        .reshape(m, k * n)
-        .to(torch.float16)
-    )
-    w_vals = (
-        torch.stack([torch.full((k, out), 1) for _ in range(n)], dim=0)
-        .reshape(k * n, out)
-        .to(torch.float16)
-    )
-    x = _sharded(x_vals, 1, n)
-    w = _sharded(w_vals, 0, n)
-    # The matmul total is 64 * sum(1..n): 2304 at 8 shards, 8704 at 16.
-    # The device's DL16 format (one fraction bit fewer than IEEE fp16)
-    # keeps only multiples of 4 at 2304's magnitude but only multiples of
-    # 16 at 8704's ([8192, 16384) has DL16 spacing 16), so the bias is a
-    # multiple of 16 to keep every sum exact at both shard counts.
-    bias = (torch.arange(out, dtype=torch.float16) * 16).unsqueeze(0).to("spyre")
-
-    y = torch.compile(lambda a, b, c: (a @ b) + c, dynamic=False)(x, w, bias)
-
-    ref = x_vals @ torch.ones(k * n, out, dtype=torch.float16) + (
-        torch.arange(out, dtype=torch.float16) * 16
-    ).unsqueeze(0)
-    assert torch.equal(y.cpu(), ref)
-    assert not torch.spyre.is_sharded(y)
 
 
 # ---------------------------------------------------------------------------
@@ -1046,7 +1048,6 @@ def test_row_parallel_planner_admits_the_matched_pair():
     )
     k = sympy.Symbol("k")
     assert op.shard_pinned_splits == {k: n}
-    assert op.shard_ring_reduction
 
 
 def test_row_parallel_planner_admits_the_linear_form_structurally():
@@ -1148,6 +1149,7 @@ def test_k_sharded_mm_with_unsharded_weight_fails_at_the_planner():
     contraction dim too."""
     from types import SimpleNamespace
 
+    from torch_spyre._inductor.constants import BATCH_MATMUL_OP
     from torch_spyre._inductor.errors import Unsupported
     from torch_spyre._inductor.sharded_hbm import (
         ShardedPlacement,
@@ -1161,7 +1163,7 @@ def test_k_sharded_mm_with_unsharded_weight_fails_at_the_planner():
         ]
     )
     op = SimpleNamespace(
-        data=SimpleNamespace(reduction_type="batchmatmul"),
+        data=SimpleNamespace(reduction_type=BATCH_MATMUL_OP),
         get_dtype=lambda: torch.float16,
         get_name=lambda: "buf0",
         get_size=lambda: [64, 64],
