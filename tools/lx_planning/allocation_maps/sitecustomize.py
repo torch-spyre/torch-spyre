@@ -72,8 +72,10 @@ def _capture_extract(self, solver, bufs):
     return result
 
 
-def _capture_solve(self, solver, graph):
-    allocation = _ORIGINAL_SOLVE(self, solver, graph)
+def _capture_solve(self, solver, graph, *args, **kwargs):
+    # Forward every other argument unchanged: the allocator's _solve signature
+    # gains keyword-only inputs over time, and this wrapper must not pin it.
+    allocation = _ORIGINAL_SOLVE(self, solver, graph, *args, **kwargs)
     self._capture_slot_spans = (
         getattr(solver, "_capture_slot_spans", {} if not allocation else None)
         if isinstance(solver, CpSatLayoutSolver)
