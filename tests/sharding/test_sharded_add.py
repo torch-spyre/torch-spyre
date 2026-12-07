@@ -1727,12 +1727,15 @@ def test_transposed_host_source_scatters_exactly():
 
 @requires_emulation
 def test_gapped_host_source_scatters_exactly():
-    """A gapped (non-dense) H2D source is materialized before the scatter.
+    """A gapped (non-dense) H2D source takes the materialization branch.
 
     Unlike a transpose, a strided slice like base[::2] is non-overlapping
-    but not dense, so copy_sharded materializes it once up front (the
-    same branch the expanded source takes) instead of handing the gapped
-    strides to the DMA.
+    but not dense, so copy_sharded materializes it once up front, the
+    same branch the expanded source takes; this test pins that branch.
+    It is not the regression discriminator for the materialization fix —
+    the DCI path is exact for gapped slices, so the pre-fix code copied
+    them correctly too; only the expanded source corrupts, and that is
+    what test_expanded_host_source_scatters_exactly guards.
     """
     n = num_shards()
     base = _exact_source((8 * n, 64), torch.float16)
