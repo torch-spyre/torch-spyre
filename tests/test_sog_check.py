@@ -124,6 +124,7 @@ def test_always_names_one_function_per_always_on_rule():
     assert [f.__name__.lstrip("_") for f in ALWAYS] == [
         "split_in_domain",
         "restrictions_hold",
+        "sticks_legal",
         "core_budget",
         "residency",
         "lx_fit",

@@ -22,7 +22,10 @@ from torch_spyre._inductor.core_mapping import PerCoreView
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.scratchpad.sog.flags import Optimization, Rule
 from torch_spyre._inductor.scratchpad.sog.graph import (
+    Axis,
     DataEdge,
+    InPort,
+    OutPort,
     SpyreOptimizationGraph,
     WorkSplit,
 )
@@ -31,12 +34,16 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
     ComputeNode,
     InputNode,
     OpNode,
+    restrictions,
+    stick_host_dim,
 )
 from torch_spyre._inductor.scratchpad.sog.rules import (
     ConstraintResult,
     frame_from_node,
+    STICK_RULES,
     node_rules,
     splits_by_rule,
+    stick_tables,
 )
 from torch_spyre._inductor.scratchpad.sog.steps import (
     CopyOut,
@@ -506,9 +513,69 @@ def _restrictions_hold(
     return found
 
 
+def _stick_axes(port: InPort | OutPort, stick: int | None) -> frozenset[Axis]:
+    """The axes that walk the host dim ``stick`` of the tensor ``port`` reads or
+    writes, among them an axis that walks it and another dim (a flattened view).
+    A sparse stick walks no axis."""
+    return frozenset() if stick is None else port.axes_by_dim.get(stick, frozenset())
+
+
+def _decided_sticks(node: ComputeNode) -> list[frozenset[Axis]] | None:
+    """The axes walking each stick of ``node``, its out port first and then its in
+    ports in operand order; ``None`` while the node or an edge it reads has no
+    layout to read a stick from. A sparse stick walks no axis."""
+    if node.layout is None:
+        return None
+    found = [_stick_axes(node.out, stick_host_dim(node.layout))]
+    for port in node.in_ports():
+        edge = port.edge
+        if edge is None or edge.src.node is None:
+            return None
+        if edge.src.node.layout is None and all(s.layout is None for s in edge.steps):
+            return None
+        found.append(_stick_axes(port, stick_host_dim(edge.read_layout())))
+    return found
+
+
+def _stick_checked_nodes(graph: SpyreOptimizationGraph) -> list[ComputeNode]:
+    """The nodes whose class names a stick rule."""
+    return [
+        node
+        for node in graph.nodes
+        if isinstance(node, ComputeNode)
+        and any(flag in restrictions(node) for flag in STICK_RULES)
+    ]
+
+
+def _sticks_legal(graph: SpyreOptimizationGraph, hardware: Hardware) -> list[Violation]:
+    """Each node's sticks are a row of the tables its class's stick rules give."""
+    found = []
+    for node in _stick_checked_nodes(graph):
+        sticks = _decided_sticks(node)
+        if sticks is None:
+            continue
+        for flag in STICK_RULES:
+            for table in stick_tables(node, flag):
+                if table.allows(sticks):
+                    continue
+                walked = ", ".join(
+                    f"{port}: {sorted(str(a.symbol) for a in axes) or None}"
+                    for port, axes in zip(table.ports, sticks)
+                )
+                found.append(
+                    Violation(
+                        str(flag.name),
+                        node.name,
+                        f"sticks outside the table ({walked})",
+                    )
+                )
+    return found
+
+
 ALWAYS: tuple[Check, ...] = (
     _split_in_domain,
     _restrictions_hold,
+    _sticks_legal,
     _core_budget,
     _residency,
     _lx_fit,

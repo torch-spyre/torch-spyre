@@ -22,8 +22,8 @@ enumerator, the passes that divide before planning, and ``check_decisions``.
 
 import dataclasses
 import math
-from collections.abc import Callable, Iterable, Iterator
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from typing import TYPE_CHECKING, Any
 
 import sympy
 from sympy import divisors
@@ -50,13 +50,14 @@ from torch_spyre._inductor.pass_utils import (
     is_restickify_coords,
 )
 from torch_spyre._inductor.scratchpad.sog.flags import PortFact, Restriction
-from torch_spyre._inductor.scratchpad.sog.graph import InPort, OutPort
+from torch_spyre._inductor.scratchpad.sog.graph import Axis, InPort, OutPort
 from torch_spyre._inductor.scratchpad.sog.steps import Restickify
 from torch_spyre._inductor.views import align_tensors_pure
 from torch_spyre._inductor.scratchpad.sog.hardware import HARDWARE, OpFactory
 from torch_spyre._inductor.scratchpad.sog.nodes import (
     ComputeNode,
     GatherNode,
+    MatmulNode,
     PointwiseNode,
     ReductionNode,
     ScatterNode,
@@ -802,6 +803,61 @@ def splits_while_stuck(
     if rule is None or flag not in restrictions(node):
         return ConstraintResult()
     return rule(node, _frame_or_default(node, frame))
+
+
+@dataclasses.dataclass(frozen=True)
+class StickTable:
+    """The legal sticks of one node as allowed assignments. ``ports`` names the out
+    port first, then the in ports; each row gives, per port, the axis that walks the
+    port's stick dim, or ``None`` when no axis does (a broadcast or size-one stick).
+    A row is one legal choice of every port's stick at once."""
+
+    ports: tuple[str, ...]
+    rows: frozenset[tuple[Axis | None, ...]]
+
+    def allows(self, sticks: Sequence[frozenset[Axis]]) -> bool:
+        """Whether the sticks a plan chose, one set of axes per port in ``ports``
+        order, are one of the rows."""
+        return any(
+            all(
+                (not walking) if cell is None else cell in walking
+                for cell, walking in zip(row, sticks)
+            )
+            for row in self.rows
+        )
+
+
+def _pointwise_sticks(node: PointwiseNode) -> StickTable:
+    """Every input that indexes the out stick axis sticks on it; one that does not
+    (a broadcast over it) has no stick axis."""
+    rows = {
+        (axis, *(axis if axis in port.axis_map else None for port in node.inputs))
+        for axis in node.out.axis_map
+    }
+    rows.add((None, *(None for _ in node.inputs)))
+    return StickTable(("out", *(port.name for port in node.inputs)), frozenset(rows))
+
+
+def _matmul_sticks(node: MatmulNode) -> StickTable:
+    """``x`` sticks on K, ``y`` and the output on N. With N of size one no axis walks
+    N, so ``y`` and the output have no stick axis."""
+    n = node.n if node.n in node.y.axis_map else None
+    return StickTable(("out", "x", "y"), frozenset({(n, node.k, n)}))
+
+
+STICK_RULES: dict[Restriction, Callable[[Any], StickTable]] = {
+    Restriction.POINTWISE_STICKS: _pointwise_sticks,
+    Restriction.MATMUL_STICKS: _matmul_sticks,
+}
+
+
+def stick_tables(node: ComputeNode, flag: Restriction) -> tuple[StickTable, ...]:
+    """The tables of legal sticks ``flag`` gives ``node``. Empty when the node's
+    class does not carry the flag."""
+    rule = STICK_RULES.get(flag)
+    if rule is None or flag not in restrictions(node):
+        return ()
+    return (rule(node),)
 
 
 def splits_for_port_fact(

@@ -279,6 +279,24 @@ def iteration_axes(op: ComputedBuffer) -> tuple[Axis, ...]:
     )
 
 
+def _walks(
+    layout: Layout,
+    dep: MemoryDep,
+    op: ComputedBuffer,
+    axes: dict[sympy.Symbol, Axis],
+) -> tuple[dict[Axis, int], dict[int, frozenset[Axis]]]:
+    """The host dim of the tensor each axis walks (the first dim, if it walks two),
+    and the axes that walk each host dim."""
+    first: dict[Axis, int] = {}
+    by_dim: dict[int, frozenset[Axis]] = {}
+    for dim, coordinate in enumerate(host_coordinates(layout, dep, None, op=op)):
+        walking = [axes[s] for s in coordinate.free_symbols if s in axes]
+        for axis in walking:
+            first.setdefault(axis, dim)
+        by_dim[dim] = frozenset(walking)
+    return first, by_dim
+
+
 def _axis_map(
     layout: Layout,
     dep: MemoryDep,
@@ -286,12 +304,7 @@ def _axis_map(
     axes: dict[sympy.Symbol, Axis],
 ) -> dict[Axis, int]:
     """The host dim of the tensor each axis walks; the first dim, if it walks two."""
-    result: dict[Axis, int] = {}
-    for dim, coordinate in enumerate(host_coordinates(layout, dep, None, op=op)):
-        for symbol in coordinate.free_symbols:
-            if symbol in axes:
-                result.setdefault(axes[symbol], dim)
-    return result
+    return _walks(layout, dep, op, axes)[0]
 
 
 def stick_axis(
@@ -316,11 +329,15 @@ def _in_port(
     op: ComputedBuffer,
     axes: dict[sympy.Symbol, Axis],
 ) -> InPort:
+    axis_map, axes_by_dim = _walks(
+        _host_layout(V.graph.get_buffer(dep.name)), dep, op, axes
+    )
     return InPort(
         name=name,
         operand=operand,
         index=dep.index,
-        axis_map=_axis_map(_host_layout(V.graph.get_buffer(dep.name)), dep, op, axes),
+        axis_map=axis_map,
+        axes_by_dim=axes_by_dim,
         source=dep.name,
     )
 
@@ -329,11 +346,13 @@ def _destination_port(
     name: str, operand: int, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
 ) -> InPort:
     write = _write(op)
+    axis_map, axes_by_dim = _walks(_host_layout(op), write, op, axes)
     return InPort(
         name=name,
         operand=operand,
         index=write.index,
-        axis_map=_axis_map(_host_layout(op), write, op, axes),
+        axis_map=axis_map,
+        axes_by_dim=axes_by_dim,
     )
 
 
@@ -383,9 +402,9 @@ class ComputeNode(OpNode):
         assert isinstance(op, ComputedBuffer)
         axes = iteration_axes(op)
         by_symbol = {axis.symbol: axis for axis in axes}
+        axis_map, axes_by_dim = _walks(_host_layout(op), _write(op), op, by_symbol)
         out = OutPort(
-            axis_map=_axis_map(_host_layout(op), _write(op), op, by_symbol),
-            index=_write(op).index,
+            axis_map=axis_map, axes_by_dim=axes_by_dim, index=_write(op).index
         )
         node = cls(
             name=op.get_name(),

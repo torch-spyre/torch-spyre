@@ -75,6 +75,8 @@ class InPort:
     operand: int
     index: sympy.Expr
     axis_map: dict[Axis, int] = field(default_factory=dict)
+    # The axes that walk each tensor dim; an axis that walks two dims is in both.
+    axes_by_dim: dict[int, frozenset[Axis]] = field(default_factory=dict)
     facts: PortFact = PortFact.NONE
     source: str | None = None  # the buffer the operand reads, None if it reads none
     view: PerCoreView | None = None  # how the consumer slices what it reads
@@ -88,6 +90,8 @@ class OutPort:
     axis walks."""
 
     axis_map: dict[Axis, int] = field(default_factory=dict)
+    # The axes that walk each tensor dim; an axis that walks two dims is in both.
+    axes_by_dim: dict[int, frozenset[Axis]] = field(default_factory=dict)
     facts: PortFact = PortFact.NONE
     index: sympy.Expr | None = None  # None for a node that writes no index
     node: "OpNode | None" = None
