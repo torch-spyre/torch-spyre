@@ -637,8 +637,7 @@ def test_column_sharded_matmul_with_3d_input_fails_at_the_shard_dim_remap():
     gains a batch dim the sharded weight does not have, so its shard dim
     lands at a different output position than the remap expects.
 
-    TODO(#6980 review follow-up, 3-D inputs and transposed weights; file
-    an issue): positive once the remap tracks a read through a leading
+    TODO(#6998; 3-D inputs and transposed weights): positive once the remap tracks a read through a leading
     batch dim. The bmm variant of this shape (both operands 3-D) hits the
     cross-shard message instead, so this test pins the matmul variant."""
     n = num_shards()
@@ -660,8 +659,7 @@ def test_column_sharded_linear_weight_fails_at_the_shard_dim_remap():
     output's last dim while the storage's dim 0 maps elsewhere, so the
     shard-dim remap check rejects it.
 
-    TODO(#6980 review follow-up, 3-D inputs and transposed weights; file
-    an issue): positive once the remap tracks a read through a transpose;
+    TODO(#6998; 3-D inputs and transposed weights): positive once the remap tracks a read through a transpose;
     until then a column-parallel weight must be passed pre-transposed, as
     [in, out] Shard(1) (test_column_sharded_mm_with_plain_input_matches_cpu).
     """

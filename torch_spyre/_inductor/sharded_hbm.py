@@ -764,8 +764,7 @@ def _plan_shard_local_reduction(
     out_shard_dim = out_dims[0]
     expected = s if len(out_size) == len(in_size) else s - sum(r < s for r in reduced)
     if out_shard_dim != expected:
-        # TODO(#6980 review follow-up; file an issue for 3-D inputs and
-        # transposed weights): the remap assumes the output rank is the
+        # TODO(#6998; 3-D inputs and transposed weights): the remap assumes the output rank is the
         # input rank minus the reduced dims, so a read through a leading
         # batch dim (a [B, T, d] activation against a 2-D weight) or a
         # transpose (F.linear's [out, in] weight read through w.t()) lands
