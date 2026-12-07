@@ -2368,8 +2368,8 @@ def _core_placement(logical_cores: int) -> CorePlacement:
     if mode == "dense":
         shift, step = 0, 1
     elif mode == "clamshell":
-        # For full-card operations, use dense placement to avoid unnecessary rotation as it
-        # changes SDSC output and cache keys for no gain.
+        # A full-card operation uses dense placement: rotating it changes the
+        # SDSC output and cache keys for no gain.
         if logical_cores >= physical_cores:
             shift, step = 0, 1
         else:

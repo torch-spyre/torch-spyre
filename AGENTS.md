@@ -157,16 +157,19 @@ clamshell resolves to `(-(n // 2), 1)` for the op's `n` logical cores.
 An operation that uses all physical cores uses dense placement.
 The logical budget must not exceed `SENCORES_PHYSICAL`.
 
-The SDSC backend process receives `SENCORES_PHYSICAL` as its `SENCORES`
-topology. Python keeps `SENCORES` as the logical planner budget.
+With `SPYRE_CORE_PLACEMENT=clamshell`, the SDSC backend process receives
+`SENCORES_PHYSICAL` as its `SENCORES` topology. With `dense`, the backend
+receives the `SENCORES` of the environment, as before. Python keeps
+`SENCORES` as the logical planner budget in both modes.
 
-Cross-core reductions use the selected physical placement. Keep the
-backend topology equal to `SENCORES_PHYSICAL`. Wrapped placements
-(indirect routes and cross-core reductions) require a recent backend
-build.
+Cross-core reductions use the selected physical placement. With
+`clamshell`, keep `SENCORES_PHYSICAL` equal to the card's core count.
+Wrapped placements (indirect routes and cross-core reductions) require a
+recent backend build.
 
-In an LX shuffle, source holders determine dispatch cores; destination
-work slices do not add cores.
+An LX shuffle runs on the union of the source holders and the destination
+holders. A destination work slice describes an output piece. It does not
+add a core.
 
 ## Spyre Hardware Basics
 

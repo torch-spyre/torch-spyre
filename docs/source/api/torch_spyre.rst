@@ -713,11 +713,13 @@ Environment Variables
      - Purpose
    * - ``SENCORES``
      - Logical core budget for work division and LX planning (1--32,
-       default 32). It must not exceed ``SENCORES_PHYSICAL``. The SDSC
-       backend receives ``SENCORES_PHYSICAL`` instead.
+       default 32). It must not exceed ``SENCORES_PHYSICAL``. In
+       ``dense`` placement the SDSC backend receives this value. In
+       ``clamshell`` placement it receives ``SENCORES_PHYSICAL``.
    * - ``SENCORES_PHYSICAL``
-     - Physical core count for placement and SDSC backend compilation
-       (1--32, default ``32``). Set it to the card's physical core count.
+     - Physical core count for placement (1--32, default ``32``). Set it
+       to the card's physical core count. The SDSC backend uses it as its
+       ``SENCORES`` only in ``clamshell`` placement.
    * - ``SPYRE_CORE_PLACEMENT``
      - Physical placement mode: ``dense`` (default) or ``clamshell``.
        Each operation maps ``n`` logical cores with a shift and step.

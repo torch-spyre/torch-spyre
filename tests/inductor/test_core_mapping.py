@@ -188,20 +188,21 @@ def test_core_placement_maps_logical_owners_in_physical_order(
 
 
 @pytest.mark.parametrize(
-    "logical,physical,shift,step",
+    "logical,physical,shift,step,message",
     [
-        (9, 32, 0, 4),  # The ninth owner aliases physical core zero.
-        (2, 32, 0, 0),
-        (33, 32, 0, 1),
-        (8, 0, 0, 1),
-        (0, 32, 0, 1),
-        (17, 32, 0, -2),
+        # The ninth owner aliases physical core zero.
+        (9, 32, 0, 4, "cannot occupy distinct physical IDs"),
+        (2, 32, 0, 0, "cannot occupy distinct physical IDs"),
+        (33, 32, 0, 1, "cannot occupy distinct physical IDs"),
+        (8, 0, 0, 1, "needs positive logical and physical counts"),
+        (0, 32, 0, 1, "needs positive logical and physical counts"),
+        (17, 32, 0, -2, "cannot occupy distinct physical IDs"),
     ],
 )
 def test_core_placement_rejects_collisions_and_out_of_range_counts(
-    logical, physical, shift, step
+    logical, physical, shift, step, message
 ):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=message):
         core_mapping_module.CorePlacement(logical, physical, shift, step)
 
 

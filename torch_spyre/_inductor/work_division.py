@@ -2150,7 +2150,7 @@ def _compute_span_floors(
         ctx.it_space,
         ctx.it_space_adjusted,
         ctx.stick_vars,
-        _validate_max_cores(),
+        config.sencores,
         constraints.allowed_splits,
         constraints.blocked,
     )
@@ -2983,13 +2983,6 @@ def divide_reduction_op(
     pass_fn(op, args, max_cores)
 
 
-def _validate_max_cores() -> int:
-    max_cores = config.sencores
-    if max_cores > 32 or max_cores < 1:
-        raise Unsupported(f"invalid SENCORES value {max_cores}")
-    return max_cores
-
-
 def _iter_computed_buffers(operations: list[Operation]):
     """Yield ComputedBuffer ops, handling FallbackKernel/ExternKernel dispatch."""
     for op in operations:
@@ -3063,7 +3056,7 @@ def work_distribution(
     """
     operations = graph.operations
     preassigned_ops = preassigned_ops or []
-    max_cores = _validate_max_cores()
+    max_cores = config.sencores
     for op in _iter_computed_buffers(operations):
         if op in preassigned_ops:
             continue
@@ -3177,7 +3170,7 @@ def cost_model_matmul_division(graph: GraphLowering) -> list[Operation]:
     divided by exactly one pass.
     """
     operations = graph.operations
-    max_cores = _validate_max_cores()
+    max_cores = config.sencores
     cost_model_ops: list[Operation] = []
     for op in _iter_computed_buffers(operations):
         if _cost_model_divide_op(op, max_cores):
@@ -3230,7 +3223,7 @@ def divide_deferred_op(graph: GraphLowering, op: Operation) -> None:
         return
     deferred.discard(op.get_name())
     assert isinstance(op, ComputedBuffer)
-    max_cores = _validate_max_cores()
+    max_cores = config.sencores
     if not _cost_model_divide_op(op, max_cores):
         _work_distribution_op(op, max_cores)
 

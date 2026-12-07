@@ -628,7 +628,14 @@ def core_to_slice_mapping(
 
 @dataclass(frozen=True)
 class CorePlacement:
-    """Map logical core IDs to unique physical IDs on a card."""
+    """Map logical core IDs to unique physical IDs on a card.
+
+    Logical core ``i`` runs on physical core ``(shift + i * step) % physical_cores``.
+    The dense and clamshell modes use ``step == 1``. A ``step`` above one
+    spaces the cores out for a strided mode, which has no mode selector yet.
+    The inverse map in :meth:`logical_index` handles it, and unit tests cover
+    it, so a strided mode needs only a rule in ``_core_placement``.
+    """
 
     logical_cores: int
     physical_cores: int

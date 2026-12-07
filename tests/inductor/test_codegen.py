@@ -304,11 +304,17 @@ def test_sdsc_dispatch_respects_physical_core_placement(logical, mode, expected)
 
 
 @pytest.mark.parametrize(
-    "logical,physical,mode",
-    [(8, 4, "clamshell"), (8, 0, "dense"), (8, 33, "clamshell")],
+    "logical,physical,mode,message",
+    [
+        (8, 4, "clamshell", "cannot occupy distinct physical IDs"),
+        (8, 0, "dense", "SENCORES_PHYSICAL must be between 1 and 32"),
+        (8, 33, "clamshell", "SENCORES_PHYSICAL must be between 1 and 32"),
+    ],
     ids=["too-few-physical", "empty-card", "card-overflow"],
 )
-def test_sdsc_rejects_noninjective_or_out_of_range_placement(logical, physical, mode):
+def test_sdsc_rejects_noninjective_or_out_of_range_placement(
+    logical, physical, mode, message
+):
     row, lane = sympy.symbols("row lane")
     space = {row: (sympy.Integer(logical), logical), lane: (sympy.Integer(64), 1)}
     coordinates = [sympy.Integer(0), row, lane]
@@ -341,7 +347,7 @@ def test_sdsc_rejects_noninjective_or_out_of_range_placement(logical, physical, 
         config.patch(
             sencores=logical, sencores_physical=physical, core_placement_mode=mode
         ),
-        pytest.raises(ValueError),
+        pytest.raises(ValueError, match=message),
     ):
         compile_op_spec(0, spec, [])
 

@@ -2995,7 +2995,8 @@ def test_for_each_tile_carried_sum_after_relayout_producer():
     }
 )
 @pytest.mark.parametrize(
-    "k,out_split,consumer_out,matmul_reader,placement,consumer_cores,relayout_supported",
+    "k,out_split,consumer_out,matmul_reader,placement,consumer_cores,"
+    "relayout_supported",
     [
         (2, 1, 1, False, "dense", 32, True),
         (4, 1, 1, False, "dense", 32, True),

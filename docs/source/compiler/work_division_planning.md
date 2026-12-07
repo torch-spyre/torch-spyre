@@ -565,8 +565,10 @@ cores map to 20–31 and 0–11; eight logical cores map to 28–31 and 0–3.
 An operation that uses all physical cores uses dense placement.
 The logical budget must not exceed the physical core count.
 
-The SDSC backend process receives `SENCORES_PHYSICAL` as its `SENCORES`
-topology; the frontend keeps `SENCORES` as the logical planning budget.
+With `clamshell`, the SDSC backend process receives `SENCORES_PHYSICAL` as
+its `SENCORES` topology. With `dense`, it receives the `SENCORES` of the
+environment, as before. The frontend keeps `SENCORES` as the logical
+planning budget in both modes.
 
 Non-unified sharded kernels continue to use dense physical IDs. The
 source and destination of a cross-core copy resolve their placement

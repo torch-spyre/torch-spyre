@@ -712,6 +712,8 @@ class TestFfdcCollect:
                 "TORCH_LOGS",
                 "TORCHINDUCTOR_FORCE_DISABLE_CACHES",
                 "SENCORES",
+                "SENCORES_PHYSICAL",
+                "SPYRE_CORE_PLACEMENT",
                 "TORCH_SPYRE_FFDC",
             }
         )

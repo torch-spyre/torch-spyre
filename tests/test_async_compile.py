@@ -204,11 +204,37 @@ def test_single_worker_compiles_inline_without_starting_pool(unroll):
     compile_backend.assert_called_once_with(
         "sdsc_0",
         "/tmp/kernel",
-        {**os.environ, "SENCORES": str(spyre_config.sencores_physical)},
+        dict(os.environ),
         unroll,
         "/parent/device.mlir",
         123.0,
     )
+
+
+@pytest.mark.parametrize(
+    "mode, expected",
+    [("dense", "8"), ("clamshell", "32")],
+)
+def test_backend_topology_follows_placement_mode(mode, expected):
+    """Dense work keeps the SENCORES the backend always got; a placement that
+    moves work off dense IDs gets the card's physical core count."""
+    compiler = async_compile_mod.SpyreAsyncCompile()
+
+    with (
+        torch._inductor.config.patch({"compile_threads": 1}),
+        spyre_config.patch(sencores=8, sencores_physical=32, core_placement_mode=mode),
+        patch.dict(os.environ, {"SENCORES": "8"}),
+        patch.object(async_compile_mod, "_run_backend_compiler") as compile_backend,
+    ):
+        compiler._submit_backend_compile(
+            "sdsc_0",
+            "/tmp/kernel",
+            backend_loop_unroll=False,
+            ktir_device_mlir="",
+            timeout=None,
+        )
+
+    assert compile_backend.call_args.args[2]["SENCORES"] == expected
 
 
 def test_backend_settings_are_forwarded_to_pool_workers():
@@ -239,7 +265,6 @@ def test_backend_settings_are_forwarded_to_pool_workers():
 
         fn, args = pool.calls[-1]
         assert fn is async_compile_mod._run_backend_compiler
-        assert args[2]["SENCORES"] == str(spyre_config.sencores_physical)
         assert args[3] is False
         assert args[4] == "/parent/device.mlir"
         assert args[5] == expected
