@@ -3032,7 +3032,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "2d_dim0_n129_peeled_neginf_desc_fp32": (
                     "peeled sort masks taken elements to -inf, so the last chunk "
                     "re-takes one when it reaches a real -inf: its index is "
-                    "duplicated and the real one's lost; values are right"
+                    "duplicated and the real one's lost (#7012)"
                 ),
                 "int32_beyond_2e24_n3200_dim0": (
                     "integers beyond 2**24 are sorted as fp32, so neighbours round "

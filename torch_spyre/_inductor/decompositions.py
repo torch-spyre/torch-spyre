@@ -1878,7 +1878,7 @@ def spyre_topk(
     -inf keys, an already-taken element ties with a real -inf and wins (lowest
     index first). Its index is emitted twice and the real element's index is
     lost. The values are right; only the indices are wrong. It needs more than
-    one chunk (k or the dim over TOPK_MAX_K) and -inf in the data. Remapping the
+    one chunk (k or the dim over TOPK_MAX_K) and -inf in the datav (#7012). Remapping the
     mask value to finfo.min is not a clean fix: it aliases genuine finfo.min
     values (on fp16 a whole device-rounding band), and bf16 -inf already
     saturates to -2**32 on the device.
@@ -2002,7 +2002,7 @@ def spyre_sort(
     * Peeled infinities. A sort dim over TOPK_MAX_K is peeled (see
       ``spyre_topk``), so a descending sort over -inf, or an ascending sort over
       +inf (the key is negated), emits a taken element's index twice and loses
-      the real one's. The values are right; only the indices are wrong.
+      the real one's. The values are right; only the indices are wrong. (#7012)
     * Integer range. Integers are sorted as fp32, the same design point as the
       integer compares and div. That is exact within fp32's 24-bit significand,
       so past +-2**24 neighbouring values round together and the sort returns
