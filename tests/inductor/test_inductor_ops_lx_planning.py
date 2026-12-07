@@ -13,11 +13,17 @@
 # limitations under the License.
 
 import copy
+import dataclasses
 import functools
 import torch_spyre
 import os
 import sys
+from typing import Optional
+
+import pytest
+import regex as re
 import torch
+from torch._inductor.exc import InductorError
 from torch.utils import _pytree as pytree
 
 from torch._dynamo.testing import make_test_cls_with_patches
@@ -112,25 +118,123 @@ def _canonical_test_names(test_cls):
     return canonical
 
 
-# Delegator test methods in ``TestOps`` whose body simply calls a sibling
-# ``self.test_*()`` by its bare name (e.g. ``test_eq_scalar_constant_zero``
-# -> ``self.test_eq_scalar_zero()``). The LX-planning wrap renames every test
-# with a ``_{suffix}`` suffix, so those bare-name calls raise ``AttributeError``
-# on the wrapped class. They are redundant aliases of canonical tests that are
-# already wrapped, so skip wrapping them entirely. (The skip-lists below cannot
-# cover this because ``TEST_LX_PLANNING_RUN_SKIPS=1`` bypasses them.)
-_DELEGATOR_TESTS = frozenset(
-    {
-        "test_scalar_comparison",
-        "test_eq_scalar_constant_int",
-        "test_eq_scalar_constant_float",
-        "test_eq_scalar_constant_negative",
-        "test_eq_scalar_constant_zero",
-        "test_eq_scalar_constant_multidim",
-        "test_eq_scalar_constant_large_tensor",
-        "test_eq_scalar_vs_tensor_comparison",
-    }
+@dataclasses.dataclass(frozen=True)
+class _LxKnownFailure:
+    """A copy that fails although its base ``TestOps`` test passes.
+
+    The failure comes from the second op the wrap appends or from LX planning, so
+    it is declared here rather than in ``TestOps.PARAMS``. ``pattern`` is a regex
+    matched in full against the copy's name, suffix included. Give exactly one of:
+
+    - ``match``: the copy must raise an exception whose message contains this text
+      (a rejection, asserted like ``expect_raise``). ``reason`` says what is not
+      supported and cites the issue to make the copy a positive test again.
+    - ``raises``: the copy is a strict xfail that must fail with this exception
+      type. ``reason`` describes the failure today and cites an open issue.
+    """
+
+    pattern: str
+    reason: str
+    match: Optional[str] = None
+    raises: Optional[type] = None
+
+    def __post_init__(self):
+        assert (self.match is None) != (self.raises is None), (
+            f"{self.pattern}: give exactly one of match and raises"
+        )
+
+
+_LX_KNOWN_FAILURES = (
+    _LxKnownFailure(
+        r"test_transpose_2d_large_dim_0_[12](_nopad)?_lx_planning_(pointwise|reduction)",
+        "TODO(#6941): the second op materializes the 384.5 MB transpose, whose "
+        "per-core span exceeds the 256 MB limit",
+        match="per-core tensor span",
+    ),
+    _LxKnownFailure(
+        r"test_conv2d_mistral_model_lx_planning_(pointwise|reduction)",
+        "TODO(#6941): the second op over the 384 MB conv output exceeds the 256 MB "
+        "per-core span limit",
+        match="per-core tensor span",
+    ),
+    _LxKnownFailure(
+        r"test_flatten_3d_noncontig_(full_lx_planning_pointwise"
+        r"|partial_lx_planning_(pointwise|reduction))",
+        "TODO(#6940): flatten of a permuted tensor gives a sub-stick stick "
+        "expression, Mod(d, 3)",
+        match="Unexpected stick expression Mod(",
+    ),
+    _LxKnownFailure(
+        r"test_unbind_1d_dim0_lx_planning_(pointwise|reduction)",
+        "TODO(#6939): the 0-d results of unbind on a 1-D tensor have no supported "
+        "output layout for the second op",
+        match="no supported output layout found",
+    ),
+    _LxKnownFailure(
+        r"test_flatten_(2d_full|3d_full|3d_mixed_dims|3d_neg_full|3d_noncontig_full"
+        r"|4d_full|4d_large_full)_lx_planning_reduction",
+        "#6938: the sum over the flattened tensor splits more than one reduction dim "
+        "across cores, which dbo-opt rejects",
+        raises=InductorError,
+    ),
+    _LxKnownFailure(
+        r"test_unbind_(2d_dim1|2d_dimneg1|3d_dim2|3d_dimneg1|4d_dim3)"
+        r"_lx_planning_(pointwise|reduction)",
+        "#6435: assert device_dim is not None in _pad_restickify_output for the "
+        "second op on a size-1 trailing slice",
+        raises=InductorError,
+    ),
+    _LxKnownFailure(
+        r"test_log_log_zero_val_lx_planning_(pointwise|reduction)",
+        "#6054: log(0) = -inf, and the wrap's -inf + -inf gives NaN on the device",
+        raises=AssertionError,
+    ),
+    _LxKnownFailure(
+        r"test_t_2d_contiguous_4096x49280_lx_planning_reduction",
+        "#5719: a column of the sum(dim=0) wrap nearly cancels, so its DLFloat16 "
+        "accumulation error exceeds atol 1.0",
+        raises=AssertionError,
+    ),
+    _LxKnownFailure(
+        r"test_(to_dtype|round_trip_to_dtype_copy)_float32_to_float16_100"
+        r"_lx_planning_reduction",
+        "TODO(#4014): the wrap sums the FP32_TO_DL16 result over an unaligned "
+        "100-element stick, which is rejected until #4014 lands",
+        match="issue #4014",
+    ),
 )
+
+_used_lx_known_failures: set = set()
+
+
+def _lx_known_failure(copy_name):
+    """Return the first ``_LX_KNOWN_FAILURES`` entry that matches ``copy_name``."""
+    for entry in _LX_KNOWN_FAILURES:
+        if re.fullmatch(entry.pattern, copy_name):
+            _used_lx_known_failures.add(entry.pattern)
+            return entry
+    return None
+
+
+def _apply_lx_known_failure(test, copy_name):
+    entry = _lx_known_failure(copy_name)
+    if entry is None:
+        return test
+    if entry.match is not None:
+        return _expect_raise_test(test, re.escape(entry.match))
+    return pytest.mark.xfail(raises=entry.raises, strict=True, reason=entry.reason)(
+        test
+    )
+
+
+def _check_lx_known_failures_used():
+    """Fail if an ``_LX_KNOWN_FAILURES`` entry matched no copy (typo or stale)."""
+    unused = [
+        e.pattern
+        for e in _LX_KNOWN_FAILURES
+        if e.pattern not in _used_lx_known_failures
+    ]
+    assert not unused, f"_LX_KNOWN_FAILURES entries match no copied test: {unused}"
 
 
 def _has_xfail_mark(fn):
@@ -151,8 +255,8 @@ def _copy_canonical_tests(
     A test marked xfail in ``src_cls`` is not copied. It fails for a reason
     unrelated to LX planning (an unsupported op, wrong values), and the wrap can
     hide or change that failure: the reduction wrap's atol floor and dim-0 sum
-    pass some of them, so a copy would not reliably fail. Known failures that
-    are specific to LX planning are listed as ``mode: xfail`` in the lx configs."""
+    pass some of them, so a copy would not reliably fail. A copy that fails although
+    its base test passes is declared in ``_LX_KNOWN_FAILURES``."""
     keep = (
         None
         if tests_lx_planning_full
@@ -160,8 +264,6 @@ def _copy_canonical_tests(
     )
     for name, value in src_cls.__dict__.items():
         if not name.startswith("test_"):
-            continue
-        if name in _DELEGATOR_TESTS:
             continue
         if _has_xfail_mark(value) or getattr(value, "_expects_raise", False):
             continue
@@ -175,7 +277,9 @@ def _copy_canonical_tests(
         new_test.__dict__ = copy.deepcopy(value.__dict__)
         if test_failures and name in test_failures:
             new_test = unittest.skip("Skipped!")(new_test)
-        setattr(dst_cls, f"{name}_{suffix}", new_test)
+        copy_name = f"{name}_{suffix}"
+        new_test = _apply_lx_known_failure(new_test, copy_name)
+        setattr(dst_cls, copy_name, new_test)
     _copy_inherited_methods(src_cls, dst_cls, inherited_test_attributes)
 
 
@@ -186,6 +290,8 @@ INHERITED_TEST_ATTRIBUTES = [
     # tests are self-contained, but test_conv3d_via_conv2d_base delegates here.
     "_run_conv3d_via_conv2d",
     "_assert_conversion_on_device",
+    # Shared body of the index_reduce cases.
+    "_index_reduce_all_modes",
 ]
 
 POINTWISE_TEST_FAILURES = []
@@ -355,29 +461,6 @@ _copy_canonical_tests(
     INHERITED_TEST_ATTRIBUTES,
 )
 
-# Base tests that pass on their own but whose reduction wrap the compiler rejects.
-# The base test is not an expect_raise case, so the copy above keeps it; the rejection
-# only appears once the wrap's sum is appended. Each maps a base test name to a
-# fragment of the expected message. Such a copy asserts the rejection instead of
-# running as an xfail, which could not tell this failure from any other.
-REDUCTION_WRAP_EXPECT_RAISE = {
-    # fp32 -> fp16 on a 1D unaligned tensor (100 elements, not a multiple of 64): the
-    # wrap sums the FP32_TO_DL16 result over its stick, which the compiler rejects
-    # until the backend masking bug is fixed. The round-trip copy variant returns the
-    # fp16 destination as well, so its wrap sums the same staggered tensor.
-    # TODO(#4014): these become positive tests when #4014 lands.
-    "test_to_dtype_float32_to_float16_100": "issue #4014",
-    "test_round_trip_to_dtype_copy_float32_to_float16_100": "issue #4014",
-}
-
-for _base_name, _fragment in REDUCTION_WRAP_EXPECT_RAISE.items():
-    _wrapped_name = f"{_base_name}_lx_planning_reduction"
-    # Absent when TEST_LX_PLANNING_FULL is unset and the case is not canonical.
-    if hasattr(LxPlanningTwoOpReductionTest, _wrapped_name):
-        setattr(
-            LxPlanningTwoOpReductionTest,
-            _wrapped_name,
-            _expect_raise_test(
-                getattr(LxPlanningTwoOpReductionTest, _wrapped_name), _fragment
-            ),
-        )
+if tests_lx_planning_full:
+    # Only the full suite copies every case, so only it can tell a stale entry.
+    _check_lx_known_failures_used()

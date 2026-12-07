@@ -62,6 +62,7 @@ from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.op_spec import spyre_arange_tensor
 from torch_spyre._inductor.split_multi_ops import (
     _index_syms,
+    _unused_load_redirects,
     _validate_split_supported,
 )
 
@@ -615,6 +616,20 @@ def _dtype_name(dt):
 def _cached_randint(shape, dtype):
     gen = utils_inductor._make_generator(shape, dtype)
     return torch.randint(0, 512, shape, dtype=dtype, generator=gen)
+
+
+@functools.lru_cache(maxsize=None)
+def _counts_4754():
+    """The #4754 repro's counts input, verbatim: 128 experts, the first 8
+    with a count of 8 rows each, the rest 0.
+
+    The slice assignment runs on a fresh tensor before it is shared with any
+    test, so the no-mutation-of-shared-inputs invariant holds; the lru_cache
+    matches the other param-input builders.
+    """
+    counts = torch.zeros(128, dtype=torch.int64)
+    counts[:8] = 8
+    return counts
 
 
 @functools.lru_cache(maxsize=None)
@@ -2593,19 +2608,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     unique_randn_along_dim((1, 128), dim=1),
                     4,
                     1,
-                ),
-            },
-            # The cast's fp32 value lacks the second stick of a stick pair, so it
-            # reads memory that was never written: the result is wrong on most runs
-            # and right on some, and a pass is reported, not an error.
-            "expect_fail_unstable": {
-                "2d_batch1_k4_dim1_lt64": (
-                    "the cast's fp32 value lacks the second stick of a stick pair "
-                    "(#3999), so the indices come back wrong on most runs"
-                ),
-                "2d_batch1_k4_dim1_gt64": (
-                    "the cast's fp32 value lacks the second stick of a stick pair "
-                    "(#3999), so the indices come back wrong on some runs"
                 ),
             },
         },
@@ -5058,6 +5060,119 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     cached_randn((2, 100), dtype=torch.float16),
                     cached_randn((2, 56), dtype=torch.float16),
                 ),
+                # 1-D targets with no alternative stick dim (issue #3916): the
+                # second piece starts mid-stick and the target's only dim
+                # already produces the offset stick, so the layout falls back
+                # to a synthetic size-1 stick (_make_sparse_output_stl).
+                "1d_dim0_unaligned_fp16": (
+                    0,
+                    cached_randn((33,), dtype=torch.float16),
+                    cached_randn((33,), dtype=torch.float16, differentiation="b"),
+                ),
+                "1d_dim0_unaligned_bfloat16": (
+                    0,
+                    cached_randn((33,), dtype=torch.bfloat16),
+                    cached_randn((33,), dtype=torch.bfloat16, differentiation="b"),
+                ),
+                "1d_dim0_unaligned_fp32": (
+                    0,
+                    cached_randn((33,), dtype=torch.float32),
+                    cached_randn((33,), dtype=torch.float32, differentiation="b"),
+                ),
+                # Both writes after the first land mid-stick (offsets 33 and
+                # 66), so the mutation writers must agree on one alt layout.
+                "1d_dim0_unaligned_three_tensors": (
+                    0,
+                    cached_randn((33,), dtype=torch.float16),
+                    cached_randn((33,), dtype=torch.float16, differentiation="b"),
+                    cached_randn((33,), dtype=torch.float16, differentiation="c"),
+                ),
+                # The original #3916 length as a cat: the second piece starts
+                # 384.5 sticks in.  Scaled down for the LX-planning reduction
+                # wrap, which sums the whole [24640] fp16 output on device:
+                # at unit variance the chunked fp16 accumulation error (~1.6)
+                # exceeds the wrap's atol floor (1.0).  The error scales with
+                # the values; the layout under test does not.
+                "1d_dim0_unaligned_large_fp16": (
+                    0,
+                    cached_randn((24608,), dtype=torch.float16, scale=0.1),
+                    cached_randn((32,), dtype=torch.float16, scale=0.1),
+                ),
+            },
+        },
+        (
+            "test_cat_unaligned_1d_consumer",
+            "test_cat_unaligned_1d_consumer_cpu",
+        ): {
+            # The consumer half of issue #3916's 12-combination matrix: 3
+            # dtypes x 2 consumers x {eager, compiled} (compare_with_cpu runs
+            # both modes). The unconsumed cat is test_cat's
+            # 1d_dim0_unaligned_* params above.
+            "ops_dict": {
+                "pointwise": lambda t: t * 1.0,
+                # keepdim keeps the output [1]: the LX-planning reduction wrap
+                # sums dim 0 of the result, which a 0-d tensor rejects.
+                "sum": lambda t: t.sum(dim=-1, keepdim=True),
+            },
+            "param_sets": {
+                "fp16": (
+                    cached_randn((33,), dtype=torch.float16),
+                    cached_randn((33,), dtype=torch.float16, differentiation="b"),
+                ),
+                "bfloat16": (
+                    cached_randn((33,), dtype=torch.bfloat16),
+                    cached_randn((33,), dtype=torch.bfloat16, differentiation="b"),
+                ),
+                "fp32": (
+                    cached_randn((33,), dtype=torch.float32),
+                    cached_randn((33,), dtype=torch.float32, differentiation="b"),
+                ),
+            },
+        },
+        (
+            "test_stack_after_unaligned_split",
+            "test_stack_after_unaligned_split_cpu",
+        ): {
+            # Regression test for #3916: torch.stack lowers to a mutate_to
+            # writing the second piece at offset 8 into a flat [16] target,
+            # mid-stick at every dtype, with no alternative stick dim.
+            "param_sets": {
+                "fp16": (cached_randn((8, 130), dtype=torch.float16),),
+                "bfloat16": (cached_randn((8, 130), dtype=torch.bfloat16),),
+                "fp32": (cached_randn((8, 130), dtype=torch.float32),),
+                # Three chunks: the writes at offsets 8 and 16 both land
+                # mid-stick, so the mutation writers must agree on one alt
+                # layout.
+                "fp16_three_chunks": (cached_randn((8, 195), dtype=torch.float16),),
+            },
+        },
+        (
+            "test_stack_after_gather_chunk_sum",
+            "test_stack_after_gather_chunk_sum_cpu",
+        ): {
+            # Regression test for #3916: the gathered row-block's chunks sum
+            # to [32] pieces stacked into a flat [128] target, where every
+            # write is an offset-free sub-stick write (write stick d0, extent
+            # 32 inside a 64-wide stick) sharing sticks with its neighbour.
+            "param_sets": {
+                "fp16": (
+                    cached_randn((64, 256), dtype=torch.float16),
+                    torch.randint(0, 64, (32,), dtype=torch.int64),
+                ),
+            },
+        },
+        (
+            "test_cat_int64_pad_offsets",
+            "test_cat_int64_pad_offsets_cpu",
+        ): {
+            # Regression test for #4754: the Gemma 4 MoE tile-metadata
+            # construction, cat([zeros(1), padded.cumsum(0)]) into a [129]
+            # int64 target.  The cumsum piece starts 1 element into a stick
+            # (the issue's write stick Mod(d0, 32) + 1; int64 is stored as
+            # IEEE_INT32, a 32-element stick), and the 1-D target has no
+            # alternative stick dim, so it takes the synthetic size-1 stick.
+            "param_sets": {
+                "experts128_first8_count8": (_counts_4754(),),
             },
         },
         # A cat piece that needs a restickify is written straight into a slice of
@@ -5246,6 +5361,23 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "2d_last_dim_unaligned_fp16": (
                     cached_randn((1, 24608), dtype=torch.float16),
                     (0, 32),
+                ),
+                # The original #3916 repro shape: a 1-D target has no
+                # alternative stick dim, so the mid-stick fill write at offset
+                # 24608 takes the synthetic size-1 stick.
+                "1d_last_dim_unaligned_fp16": (
+                    cached_randn((24608,), dtype=torch.float16),
+                    (0, 32),
+                ),
+                "1d_last_dim_unaligned_fp32": (
+                    cached_randn((993,), dtype=torch.float32),
+                    (0, 31),
+                ),
+                # Left pad: here it is the input copy, not the constant fill,
+                # that writes mid-stick (at offset 32) and picks the alt.
+                "1d_last_dim_unaligned_left_fp16": (
+                    cached_randn((24608,), dtype=torch.float16),
+                    (32, 0),
                 ),
                 "2d_last_dim_unaligned_fp16_small_pad": (
                     cached_randn((1, 24608), dtype=torch.float16),
@@ -10277,6 +10409,16 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ),
             },
         },
+        # glu reads its input twice in one body, a * sigmoid(b) over the two
+        # halves of ``dim``. Only the read under the sigmoid may move to the
+        # sigmoid's buffer when the body is split (issue #6921).
+        ("test_glu", "test_glu_cpu"): {
+            "param_sets": {
+                "last_dim": (-1, cached_randn((4, 128))),
+                "first_dim": (0, cached_randn((4, 128))),
+                "rank3_wide": (-1, cached_randn((1, 64, 2048))),
+            },
+        },
         # A view that splits the stick dim into (heads, D) and then slices or
         # strides D makes the read walk the stick-tile dim in steps (``2*d1``).
         # That stride used to inflate the dim's footprint and double every
@@ -11205,30 +11347,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             return scalar_result, tensor_result
 
         _compare_op_with_cpu(fn, None, x, y, scalar)
-
-    def test_scalar_comparison(self):
-        self.test_eq_scalar_int_42()
-
-    def test_eq_scalar_constant_int(self):
-        self.test_eq_scalar_int_10()
-
-    def test_eq_scalar_constant_float(self):
-        self.test_eq_scalar_float_3_5()
-
-    def test_eq_scalar_constant_negative(self):
-        self.test_eq_scalar_negative_5()
-
-    def test_eq_scalar_constant_zero(self):
-        self.test_eq_scalar_zero()
-
-    def test_eq_scalar_constant_multidim(self):
-        self.test_eq_scalar_multidim_2d()
-
-    def test_eq_scalar_constant_large_tensor(self):
-        self.test_eq_scalar_multidim_large()
-
-    def test_eq_scalar_vs_tensor_comparison(self):
-        self.test_eq_scalar_vs_tensor_mixed()
 
     @pytest.mark.filterwarnings("ignore::torch_spyre.ops.fallbacks.FallbackWarning")
     def test_unary_op(self, op, x):
@@ -13360,6 +13478,77 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
 
         self.compare_with_cpu(fn, x, run_eager=False)
 
+    def test_cat_unaligned_1d_consumer_cpu(self, op, a, b):
+        """A 1-D cat whose second piece starts mid-stick, read by a consumer
+        (issue #3916).
+
+        The [66] target has no other dim to move the stick to, so the layout
+        falls back to a synthetic size-1 stick (one element per stick), where
+        the write at offset 33 lands on whole sticks. The consumer then reads
+        that sparse buffer pointwise or reduces it.
+        """
+
+        def fn(a, b):
+            return op(torch.cat([a, b]))
+
+        self.compare_with_cpu(fn, a, b)
+
+    def test_stack_after_unaligned_split_cpu(self, x):
+        """``torch.stack`` of per-chunk sums after an unaligned split (#3916).
+
+        The stack target is a flat buffer whose second piece is written at
+        offset 8 — mid-stick at every dtype — again with no alternative stick
+        dim.
+        """
+
+        def fn(t):
+            return torch.stack([c.sum(dim=-1) for c in t.split(65, dim=-1)])
+
+        self.compare_with_cpu(fn, x, run_eager=False)
+
+    def test_stack_after_gather_chunk_sum_cpu(self, t, i):
+        """``torch.stack`` of per-chunk sums of a gathered row-block (#3916).
+
+        The stack target is a flat [128] buffer whose pieces are sub-stick
+        writes: the write stick is a bare ``d0`` (no offset), but each piece's
+        extent (32) sits inside a 64-wide stick that the neighbouring piece
+        also writes, so writing one natively would zero the other's lanes. The
+        1-D target has no alternative stick dim, so it takes the synthetic
+        size-1 stick, where no two pieces share a stick.
+        """
+
+        def fn(t, i):
+            return torch.stack([c.sum(dim=-1) for c in torch.chunk(t[i], 4, dim=-1)])
+
+        self.compare_with_cpu(fn, t, i, run_eager=False)
+
+    @pytest.mark.filterwarnings("ignore::torch_spyre.ops.fallbacks.FallbackWarning")
+    @pytest.mark.filterwarnings("ignore:Backend Spyre does not support int64")
+    def test_cat_int64_pad_offsets_cpu(self, counts):
+        """``cat([zeros(1), padded.cumsum(0)])`` tile-metadata offsets (#4754).
+
+        The Gemma 4 MoE pad-offset construction the issue reports: the cumsum
+        piece is written 1 element into a stick of the flat [129] target (write
+        stick ``Mod(d0, 32) + 1``), which has no alternative stick dim, so the
+        target takes the synthetic size-1 stick.  The values are integer
+        metadata offsets that index tiles, so the match must be exact.
+
+        Eager is skipped: ``aten::floor_divide`` has no eager Spyre kernel (the
+        compiled path falls back per-op instead).
+        """
+
+        def fn(counts):
+            tiles = (counts + 31) // 32
+            padded = tiles * 32
+            return torch.cat(
+                [
+                    torch.zeros(1, dtype=counts.dtype, device=counts.device),
+                    padded.cumsum(0),
+                ]
+            )
+
+        self.compare_with_cpu(fn, counts, run_eager=False, atol=0, rtol=0)
+
     def test_pad_cpu(self, x, pad):
         """Compiled torch.nn.functional.pad (constant zero) on Spyre matches CPU."""
 
@@ -13520,6 +13709,72 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
     def test_split_multi_ops_view_loads_cpu(self, op, x):
         # Small integers convert to fp32 exactly, so any difference is a wrong row.
         self.compare_with_cpu(op, x, atol=0, rtol=0)
+
+    def test_glu_cpu(self, dim, x):
+        # Compiled path only: eager aten::glu is not registered (issue #496).
+        self.compare_with_cpu(
+            lambda x: torch.nn.functional.glu(x, dim), x, run_eager=False
+        )
+
+    def test_split_multi_ops_redirects_unused_loads_only(self):
+        """A load moves to an intermediate's buffer only if nothing else uses it."""
+
+        def load(vid, name, index):
+            return ("load", vid, (), {"_name": name, "_index": index})
+
+        (i0,) = _index_syms(1)
+        cases = {
+            # glu: the load under the sigmoid moves, the multiply's own does not.
+            "one_buffer_loaded_twice": (
+                [
+                    load(0, "arg", i0),
+                    load(1, "arg", i0 + 32),
+                    ("sigmoid", 2, (1,), {}),
+                    ("mul", 3, (0, 2), {}),
+                ],
+                {2: "buf_sigmoid"},
+                {1: "buf_sigmoid"},
+            ),
+            # One loaded value feeds both the intermediate and the final op.
+            "one_load_used_twice": (
+                [
+                    load(0, "arg", i0),
+                    ("sigmoid", 1, (0,), {}),
+                    ("mul", 2, (0, 1), {}),
+                ],
+                {1: "buf_sigmoid"},
+                {},
+            ),
+            # Every load feeds an intermediate; the final op reads none directly.
+            "all_loads_under_intermediates": (
+                [
+                    load(0, "a", i0),
+                    ("to_dtype", 1, (0,), {}),
+                    load(2, "b", i0),
+                    ("abs", 3, (2,), {}),
+                    ("add", 4, (1, 3), {}),
+                ],
+                {1: "buf_cast", 3: "buf_abs"},
+                {0: "buf_cast", 2: "buf_abs"},
+            ),
+            # A constant is not a buffer the load can move to.
+            "constant_is_not_an_intermediate": (
+                [
+                    load(0, "arg", i0),
+                    ("constant", 1, (), {"fill_value": 2.0, "dtype": torch.float32}),
+                    ("mul", 2, (0, 1), {}),
+                    ("abs", 3, (2,), {}),
+                ],
+                {2: "buf_mul"},
+                {0: "buf_mul"},
+            ),
+        }
+        for case, (trace, bufnames, expected) in cases.items():
+            with self.subTest(case):
+                compute = [e for e in trace if e[0] != "load"]
+                self.assertEqual(
+                    _unused_load_redirects(trace, compute[:-1], bufnames), expected
+                )
 
     def test_split_multi_ops_view_loads_guard(self):
         """split_multi_ops refuses an intermediate only if it combines view loads."""

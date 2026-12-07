@@ -41,9 +41,9 @@ decision and `s` is `config.sa_coopt_steps_per_buffer` (default 200, env
 
 A solve runs `config.sa_coopt_restarts` such cools (default 1, env `SPYRE_SA_COOPT_RESTARTS`), in
 sequence. Restart `k` draws from seed `_SEED + k` and starts from its own copy of the same seed
-state, which is built once. Each restart keeps the best state it saw, and the solve writes back
-the restart with the lowest `(score, seed)`, so a tie goes to the lowest seed. The result is never
-worse than the seed state.
+state, which is built once. Each restart ends with a greedy descent from the best state it saw, and
+the solve writes back the restart with the lowest `(score, seed)`, so a tie goes to the lowest seed.
+The result is never worse than the seed state.
 
 The restarts share only the per-buffer memo caches, and those return the same value whichever
 restart fills them. So restart `k` is exactly the one-restart solve with `_SEED` set to `_SEED + k`,
@@ -51,6 +51,13 @@ and adding restarts never makes the result worse. Each restart costs the whole s
 solve takes about `sa_coopt_restarts` times as long. The solver records every restart's seed, score
 and step count, and the winner, in `last_solve_stats`, and logs the best score and its spread over
 the restarts at info level.
+
+The descent (`_quench`) exists because the cool cannot resolve small differences.
+Its temperature starts at the size of a typical move and ends a thousand times lower, which on a graph with a residency worth winning is still tens of nanoseconds.
+A difference far below that, such as the allocator's idle-core tie-break of under a nanosecond per op, is accepted in either direction with near equal odds, so the best state seen holds it at an arbitrary value.
+The descent tries each op's one-step flips, takes any that lowers the score, and stops when none does or after as many tries as the cool had steps.
+It settles what one op's own division can improve, and leaves a gain that needs two ops to move together to the cool.
+On four hf-adapters models it takes 0.8% to 2.0% of the anneal's time.
 
 ### Where the candidates come from
 

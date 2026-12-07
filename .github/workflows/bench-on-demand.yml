@@ -306,6 +306,12 @@ jobs:
             echo "::error::no AIU device on this runner (AIU_WORLD_SIZE='${AIU_WORLD_SIZE:-unset}', SPYRE_DEVICES='${SPYRE_DEVICES:-unset}'); the op cases need one"
             exit 1
           fi
+          # Named for the same reason: a runner whose image bakes no shared venv fails inside `source`
+          # with a bare "No such file or directory" that names neither the venv nor what to ask for.
+          if [ ! -f "${PREBAKED_VENV_PATH}/bin/activate" ]; then
+            echo "::error::no shared venv at ${PREBAKED_VENV_PATH}; the benchmarks run from the image's venv, so this job needs an image runner set that bakes one (runner_label=image_spyre_backend, or a per-PR image_spyre_backend_pr_<component>_<sha12>)"
+            exit 1
+          fi
           # shellcheck disable=SC1091
           source "${PREBAKED_VENV_PATH}/bin/activate"
           make bench-run BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \

@@ -82,6 +82,14 @@ A reader that ports the vocabulary (the dashboard) must apply these:
 - `prefix_cache` has the values `off`, `on_cold`, `on_warm`; boolean `false` is `off`.
 - `none_ok: true` marks facets where `none` is a real answer: `device_type`, `quant_scheme`, `baseline`,
   `mem_alloc_policy`. `none` is also legal for facets that list it in `values`.
+- `profile_level` (`off`, `light`, `full`) is **required** on `latency_e2e`, `latency_ttft`, `latency_itl` and
+  `throughput`, and optional on `kernel_time`, `startup_time`, `utilisation` and `roofline_pct`. It is always known
+  (the engine supplies it and defaults it to `off`), so it never renders an empty chip; two numbers taken at
+  different levels come back from `compare` as `differs`, because a profiled run carries the profiler's own cost.
+- `throttled` (`true`, `false`) and `cpu_quota` (cores) are **optional** on the same wall-clock classes and on
+  `kernel_time`. They are probe-sourced and unreadable on a host without cgroups, so requiring them would make every
+  such number `incomplete` and drop it from comparisons; the raw `run.clean.throttled` also allows `unknown`, which
+  maps to the facet being missing.
 - Classes `diagnostic` (no requirements) and `collective` (`comms.*`) exist; `x-` classes and facets carry no
   requirements.
 - A metric of a non-built-in pack with no `class` is `unclassified`: no requirements. If it declares
