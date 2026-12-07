@@ -485,7 +485,11 @@ def _is_dtype_conversion(
     stls: dict[str, SpyreTensorLayout],
 ) -> bool:
     """True if ``op`` is a single-input dtype/format conversion."""
-    if not isinstance(op.data, Pointwise) or len(stls) != 1:
+    if (
+        not isinstance(op.data, Pointwise)
+        or isinstance(op.data, Scatter)
+        or len(stls) != 1
+    ):
         return False
     in_name, in_stl = next(iter(stls.items()))
     in_layout = _committed_layout(graph, in_name)

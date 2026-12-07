@@ -33,6 +33,7 @@ from torch._inductor.ir import (
     InputBuffer,
     Pointwise,
     Reduction,
+    Scatter,
     StorageBox,
     TensorBox,
 )
@@ -212,9 +213,33 @@ def _edge_ea_cost(
     if isinstance(in_buf, SpyreConstantFallback):
         return 0.0
 
+    # Indirect access: check index operands BEFORE typecast detection, because
+    # Scatter inherits from Pointwise and reads an int32/int64 index alongside
+    # float data (so in_stl.device_dtype != target_stl.device_dtype).
+    # Lane-0 index reads are stagger-invariant (#4714); non-lane-0 staggered
+    # indices require shuffling to STANDARD (#6849); STANDARD indices are free.
+    ind_names, _, _ = indirect_info_from_op(op)
+    if dep.name in ind_names:
+        in_dc = try_device_coordinates(in_stl, dep, None)
+        if in_dc is not None and in_dc[-1] == sympy.S.Zero:
+            return 0.0
+        if in_ea in STAGGERED_EAS:
+            if not _can_insert_ea_shuffle(dep.name, in_buf):
+                return INF
+            return _ea_shuffle_cost(
+                in_stl,
+                ElementArrangement.STANDARD,
+                dep=dep,
+                is_graph_input=dep.name in V.graph.graph_inputs,
+            )
+        return 0.0
+
     # Bitwidth / format typecasts define a deterministic EA transition.
+    # Scatter inherits from Pointwise and is never a typecast.
     if (
         isinstance(op.data, Pointwise)
+        and not isinstance(op.data, Scatter)
+        and not ind_names
         and in_stl.device_dtype != target_stl.device_dtype
     ):
         out_host = op.get_layout()
@@ -265,24 +290,6 @@ def _edge_ea_cost(
     # Two distinct staggered EAs cannot be bridged in one step.
     if in_ea in STAGGERED_EAS and out_ea in STAGGERED_EAS:
         return INF
-
-    # Indirect access: lane-0 index reads are stagger-invariant (#4714);
-    # non-lane-0 staggered indices require shuffling to STANDARD (#6849).
-    ind_names, _, _ = indirect_info_from_op(op)
-    if dep.name in ind_names:
-        in_dc = try_device_coordinates(in_stl, dep, None)
-        if in_dc is not None and in_dc[-1] == sympy.S.Zero:
-            return 0.0
-        if in_ea in STAGGERED_EAS:
-            if not _can_insert_ea_shuffle(dep.name, in_buf):
-                return INF
-            return _ea_shuffle_cost(
-                in_stl,
-                ElementArrangement.STANDARD,
-                dep=dep,
-                is_graph_input=dep.name in V.graph.graph_inputs,
-            )
-        return 0.0
 
     # Standard <-> staggered on a lane-independent op: feasible only when
     # insert_ea_shuffle can materialize a shuffle copy of this operand.
