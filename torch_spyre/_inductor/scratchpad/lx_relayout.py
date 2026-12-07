@@ -372,6 +372,139 @@ def relayouts_implied_by_plan(
     return implied
 
 
+def realize_relayouts(
+    certified: Iterable[LXRelayoutPlan],
+    reserved: Mapping[tuple[str, str], ChosenRelayout],
+    source_addresses: Mapping[str, int],
+    *,
+    shared: bool = True,
+    uncertifiable_sources: Iterable[str] = (),
+) -> tuple[list[LXRelayoutPlan], list[tuple[str, str]]]:
+    """Build the plans to materialize from the committed collector's plans.
+
+    ``certified`` is :func:`collect_lx_relayout_plans` run on the graph after
+    the solve's divisions are committed: it derives each relayout's views,
+    core count and per-core spans from those divisions, as the committed path
+    does. ``reserved`` is what the solve adds: per (source, consumer) edge it
+    realizes, the LX address it reserved for the copy. A plan here is a
+    certified plan cut down to the realized consumers, split into the copies
+    the solve placed, with both addresses set. With ``shared`` (candidate
+    copies) the consumers of one candidate group read one copy; without it
+    (implied relayouts) each edge has its own copy, alive only at its
+    consumer, so two edges' copies may share an address at different times
+    and are still two plans.
+
+    The two must agree, and a disagreement raises: every realized edge must
+    be certified, with the same source and destination views, core count and
+    spans as the candidate the solve priced and placed. The space reserved
+    was sized from the candidate, so a plan with other geometry could
+    overlap its neighbours.
+
+    Two differences are not errors:
+
+    - A certified consumer the solve did not realize reads its source
+      directly; the solve proved its division matches. It is left out.
+    - A source in ``uncertifiable_sources`` (the storage of a counted-loop
+      carry, which the committed path never keeps in LX) is not certified at
+      all. Its realized edges are returned as the second value, for the
+      caller to build from the solve's candidates.
+    """
+    uncertifiable = set(uncertifiable_sources)
+    by_edge: dict[tuple[str, str], tuple[int, LXRelayoutPlan]] = {}
+    for index, plan in enumerate(certified):
+        for consumer in plan.consumer_names:
+            by_edge[plan.source_name, consumer] = (index, plan)
+
+    members: dict[tuple[str, int, tuple[int, str]], list[str]] = {}
+    plan_of: dict[tuple[str, int, tuple[int, str]], LXRelayoutPlan] = {}
+    address_of: dict[tuple[str, int, tuple[int, str]], int] = {}
+    leftover: list[tuple[str, str]] = []
+    for edge in sorted(reserved):
+        source, consumer = edge
+        chosen = reserved[edge]
+        hit = by_edge.get(edge)
+        if hit is None:
+            if source in uncertifiable:
+                leftover.append(edge)
+                continue
+            raise RuntimeError(
+                f"LX relayout {source} -> {consumer}: the solve realized it but "
+                "the committed collector does not certify it on the committed "
+                "divisions"
+            )
+        index, plan = hit
+        c = chosen.candidate
+        disagreements = [
+            what
+            for what, same in (
+                ("source view", plan.source_view.same_partition(c.source_view)),
+                (
+                    "destination view",
+                    plan.destination_view.same_partition(c.destination_view),
+                ),
+                ("core count", plan.num_cores == c.num_cores),
+                (
+                    "source span",
+                    plan.source_footprint_bytes == c.source_footprint_bytes,
+                ),
+                (
+                    "destination span",
+                    plan.destination_footprint_bytes == c.destination_footprint_bytes,
+                ),
+                ("reduction routes", not plan.completed_producer_cores),
+            )
+            if not same
+        ]
+        if disagreements:
+            raise RuntimeError(
+                f"LX relayout {source} -> {consumer}: the committed collector "
+                f"and the solve disagree on {', '.join(disagreements)} "
+                f"(collector: src {dict(plan.source_view.work_slice_dims)}, dst "
+                f"{dict(plan.destination_view.work_slice_dims)}, "
+                f"{plan.num_cores} cores, spans {plan.source_footprint_bytes}/"
+                f"{plan.destination_footprint_bytes} B; solve: src "
+                f"{dict(c.source_view.work_slice_dims)}, dst "
+                f"{dict(c.destination_view.work_slice_dims)}, {c.num_cores} cores, "
+                f"spans {c.source_footprint_bytes}/{c.destination_footprint_bytes} B)"
+            )
+        key = (source, index, (c.group, "" if shared else consumer))
+        if key in address_of and address_of[key] != chosen.destination_address:
+            raise RuntimeError(
+                f"LX relayout {source} -> {consumer}: one copy of group "
+                f"{c.group} was placed at {address_of[key]} and at "
+                f"{chosen.destination_address}"
+            )
+        address_of[key] = chosen.destination_address
+        members.setdefault(key, []).append(consumer)
+        plan_of[key] = plan
+
+    realized_sources = {source for source, _ in reserved}
+    direct = sorted(
+        edge
+        for edge in by_edge
+        if edge[0] in realized_sources
+        and edge[0] not in uncertifiable
+        and edge not in reserved
+    )
+    if direct:
+        logger.debug(
+            "[lx relayout] certified edges the solve reads directly (matched "
+            "divisions), not realized: %s",
+            direct,
+        )
+
+    plans = [
+        dataclasses.replace(
+            plan_of[key],
+            consumer_names=tuple(sorted(consumers)),
+            source_address=source_addresses[key[0]],
+            destination_address=address_of[key],
+        )
+        for key, consumers in sorted(members.items())
+    ]
+    return plans, leftover
+
+
 def work_division_from_view(
     view: PerCoreView | None,
     device_size: Sequence[int],

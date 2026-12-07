@@ -64,7 +64,9 @@ from torch_spyre._inductor.scratchpad.sa_cooptimizer import logger as sa_logger
 from torch_spyre._inductor.scratchpad.lx_relayout import (
     ChosenRelayout,
     FiredRelayoutGroup,
+    LXRelayoutPlan,
     RelayoutCandidate,
+    realize_relayouts,
 )
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivision,
@@ -1697,3 +1699,111 @@ def test_fired_groups_regroup_edges_by_source_and_view():
     bare = PerCoreView(((1, 4),), ((1, sympy.Mod(_CORE + 1, 4)),))
     with pytest.raises(ValueError, match="no physical core count"):
         RelayoutCandidate("P", "C", 0, 0, 0, _view(0), bare, 1.0, 16, 16)
+
+
+# ---------------------------------------------------------------------------
+# Realizing relayouts from the committed collector (R1)
+# ---------------------------------------------------------------------------
+
+
+def _certified(*consumers, group=0, destination_span=16) -> LXRelayoutPlan:
+    """The committed collector's plan for P read by ``consumers`` through the
+    destination view of ``group``, with the spans :func:`_candidate` prices."""
+    return LXRelayoutPlan(
+        "P",
+        tuple(consumers),
+        _view(0),
+        _view(group + 1),
+        4,
+        source_footprint_bytes=16,
+        destination_footprint_bytes=destination_span,
+    )
+
+
+def _reserved(*edges):
+    """``(consumer, group, address)`` triples as the solve's reservations."""
+    return {
+        ("P", consumer): ChosenRelayout(_candidate(consumer, 0, 1.0, group), address)
+        for consumer, group, address in edges
+    }
+
+
+def test_realized_plans_carry_the_solved_addresses():
+    plans, leftover = realize_relayouts(
+        [_certified("C2", "C1")],
+        _reserved(("C1", 0, 32), ("C2", 0, 32)),
+        {"P": 0},
+    )
+    assert leftover == []
+    assert plans == [
+        replace(_certified("C1", "C2"), source_address=0, destination_address=32)
+    ]
+
+
+def test_implied_copies_are_one_plan_per_edge_even_at_one_address():
+    # Implied relayouts reserve one copy per edge, alive at its consumer only:
+    # two copies of one view may reuse an address at different ticks.
+    plans, _ = realize_relayouts(
+        [_certified("C1", "C2")],
+        _reserved(("C1", 0, 32), ("C2", 0, 32)),
+        {"P": 0},
+        shared=False,
+    )
+    assert [(p.consumer_names, p.destination_address) for p in plans] == [
+        (("C1",), 32),
+        (("C2",), 32),
+    ]
+
+
+def test_each_candidate_group_is_its_own_plan():
+    plans, _ = realize_relayouts(
+        [_certified("C1"), _certified("C2", group=1)],
+        _reserved(("C1", 0, 32), ("C2", 1, 48)),
+        {"P": 0},
+    )
+    assert [(p.consumer_names, p.destination_address) for p in plans] == [
+        (("C1",), 32),
+        (("C2",), 48),
+    ]
+
+
+def test_one_shared_copy_at_two_addresses_raises():
+    with pytest.raises(RuntimeError, match="placed at 32 and at 48"):
+        realize_relayouts(
+            [_certified("C1", "C2")],
+            _reserved(("C1", 0, 32), ("C2", 0, 48)),
+            {"P": 0},
+        )
+
+
+def test_a_certified_consumer_the_solve_reads_directly_is_left_out():
+    plans, _ = realize_relayouts(
+        [_certified("C1", "C2")], _reserved(("C1", 0, 32)), {"P": 0}
+    )
+    assert [p.consumer_names for p in plans] == [("C1",)]
+
+
+def test_an_uncertified_relayout_raises():
+    with pytest.raises(RuntimeError, match="does not certify"):
+        realize_relayouts([], _reserved(("C1", 0, 32)), {"P": 0})
+
+
+def test_an_uncertifiable_source_is_left_to_the_caller():
+    plans, leftover = realize_relayouts(
+        [], _reserved(("C1", 0, 32)), {"P": 0}, uncertifiable_sources={"P"}
+    )
+    assert plans == []
+    assert leftover == [("P", "C1")]
+
+
+@pytest.mark.parametrize(
+    "certified, what",
+    [
+        (_certified("C1", group=1), "destination view"),
+        (_certified("C1", destination_span=32), "destination span"),
+    ],
+    ids=["view", "span"],
+)
+def test_disagreeing_geometry_raises(certified, what):
+    with pytest.raises(RuntimeError, match=what):
+        realize_relayouts([certified], _reserved(("C1", 0, 32)), {"P": 0})

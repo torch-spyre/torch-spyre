@@ -162,6 +162,8 @@ from torch_spyre._inductor.padding import is_restickify_op
 from torch_spyre._inductor.scratchpad.lx_relayout import (
     _unsupported_relayout_transition_reason,
     collect_lx_relayout_plans,
+    ChosenRelayout,
+    realize_relayouts,
     relayouts_implied_by_plan,
     materialized_lx_relayouts,
     FiredRelayoutGroup,
@@ -1254,7 +1256,9 @@ class ScratchpadAllocator:
             solver, graph, program=program, span_overflow_menus=span_overflow_menus
         )
         accepted_lx_relayouts = self._finalize_lx_relayout_allocation(allocation, graph)
-        self._post_solve(graph, allocation, accepted_lx_relayouts)
+        accepted_lx_relayouts = self._post_solve(
+            graph, allocation, accepted_lx_relayouts
+        )
         reasons = self._get_spill_reasons(graph, allocation)
         self._push_allocation(graph, allocation, accepted_lx_relayouts)
         self._log_lx_pinning(graph, reasons)
@@ -1352,9 +1356,11 @@ class ScratchpadAllocator:
         graph: GraphLowering,
         allocation: Sequence[Any],
         accepted_lx_relayouts: Sequence[LXRelayoutPlan],
-    ) -> None:
+    ) -> list[LXRelayoutPlan]:
         """Hook run after the solve and the relayout finalization, before
-        reasons/push. Base: nothing to commit."""
+        reasons/push. Returns the relayout plans to push. Base: nothing to
+        commit; the finalized plans are pushed as they are."""
+        return list(accepted_lx_relayouts)
 
     def _get_spill_reasons(
         self,
@@ -3468,6 +3474,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             and layout_planning.supports_implied_relayouts()
         )
         self._tilings_from_menu = layout_planning.tilings_from_menu()
+        # The edges the last solve realized, with their reserved copies
+        # (``_finalize_lx_relayout_allocation``, read by ``_realize_lx_relayouts``).
+        self._realized_relayouts: dict[tuple[str, str], ChosenRelayout] = {}
         if config.lx_planner_relayout and not self._decides_lx_relayouts:
             logger.debug(
                 "%s does not decide LX relayouts; continuing without relayout",
@@ -3962,7 +3971,12 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         The solver already guaranteed what the greedy path checks after the
         fact: the 2D no-overlap kept source and copy disjoint, and the copy's
         address is checked against the copy buffer when there is one.
+
+        The plans returned here are built from the solve's candidates. Once the
+        divisions are committed, :meth:`_realize_lx_relayouts` replaces them
+        with the committed collector's (``_post_solve``).
         """
+        self._realized_relayouts = {}
         by_name = {b.name: b for b in allocation}
         reserved = {
             (chosen.candidate.parent, chosen.candidate.consumer): chosen
@@ -3994,6 +4008,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 "divisions match, not realized: %s",
                 unused,
             )
+        self._realized_relayouts = {edge: reserved[edge] for edge in implied}
         fired = FiredRelayoutGroup.from_chosen(
             (reserved[edge] for edge in sorted(implied)),
             shared=not self._implied_relayouts,
@@ -4024,9 +4039,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         graph: GraphLowering,
         allocation: Sequence[Any],
         accepted_lx_relayouts: Sequence[LXRelayoutPlan],
-    ) -> None:
+    ) -> list[LXRelayoutPlan]:
         """Put what the joint solve chose onto the graph: tilings, then core
-        divisions, then LX views.
+        divisions, then the relayouts they imply, then LX views. Returns the
+        realized relayout plans.
         """
         apply_chosen_tilings(graph, allocation)
         check_priced_footprints(graph, allocation)
@@ -4035,6 +4051,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # solve committed no division to keeps the split the pass would have
         # given it, exactly as when the pass ran up front.
         divide_deferred_ops(graph)
+        accepted_lx_relayouts = self._realize_lx_relayouts(
+            graph, allocation, accepted_lx_relayouts
+        )
         commit_lx_views(
             graph,
             allocation,
@@ -4044,6 +4063,62 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         self._stage_collective_outputs(graph, allocation, accepted_lx_relayouts)
         log_solver_decisions(graph, allocation)
         self._warn_spilled_carries(allocation)
+        return accepted_lx_relayouts
+
+    def _realize_lx_relayouts(
+        self,
+        graph: GraphLowering,
+        allocation: Sequence[Any],
+        solved: Sequence[LXRelayoutPlan],
+    ) -> list[LXRelayoutPlan]:
+        """The relayout plans to materialize, from the committed divisions.
+
+        The solve decides which edges relayout and where each copy goes
+        (``_realized_relayouts``, from ``_finalize_lx_relayout_allocation``).
+        What a relayout is (both views, core count, per-core spans, which
+        consumers share a copy) comes from the committed path's own collector,
+        :func:`collect_lx_relayout_plans`, run on the graph with the solve's
+        divisions committed, so realization does not depend on the solve's
+        copy buffers. :func:`realize_relayouts` checks that the two agree.
+
+        The storage of a counted-loop carry is the one source the collector
+        never certifies (the committed path keeps no carry in LX); its plans
+        stay as the solve built them (``solved``).
+        """
+        realized = self._realized_relayouts
+        if not realized:
+            return list(solved)
+        by_name = {b.name: b for b in allocation}
+        sources = {source for source, _ in realized}
+        addresses: dict[str, int] = {}
+        for source in sources:
+            address = by_name[source].address
+            assert address is not None, f"relayout source {source} has no LX address"
+            addresses[source] = address
+        carries = {
+            source
+            for source in sources
+            if _is_loop_carry_storage(graph.get_buffer(source))
+        }
+        # The collector is gated on the committed path's own switch; the solve
+        # already decided to relayout, so it runs whatever that switch says.
+        with config.patch(lx_planner_relayout=True):
+            certified = collect_lx_relayout_plans(graph, source_names=sources - carries)
+        plans, leftover = realize_relayouts(
+            certified,
+            realized,
+            addresses,
+            shared=not self._implied_relayouts,
+            uncertifiable_sources=carries,
+        )
+        from_solve = set(leftover)
+        plans.extend(
+            plan
+            for plan in solved
+            if any((plan.source_name, c) in from_solve for c in plan.consumer_names)
+        )
+        plans.sort(key=lambda plan: (plan.source_name, plan.consumer_names))
+        return plans
 
     def _warn_spilled_carries(self, allocation: Sequence[Any]) -> None:
         """Warn for each carry whose extra writers all had an ownership edge
