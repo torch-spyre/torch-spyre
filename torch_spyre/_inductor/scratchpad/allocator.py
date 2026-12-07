@@ -3926,7 +3926,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 getattr(consumer, "cd_parent_relayouts", {}).items()
             ):
                 source = by_name.get(parent)
-                if not candidates or not getattr(source, "core_divisions", None):
+                if (
+                    not candidates
+                    or source is None
+                    or not getattr(source, "core_divisions", None)
+                ):
                     continue
                 total = total + edge_relayout_cost_term(
                     parent,
