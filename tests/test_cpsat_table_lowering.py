@@ -58,7 +58,9 @@ from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
 from torch_spyre._inductor.cost_model import ArgTraffic, OpFeatures, predict_ops
 from torch_spyre._inductor.scratchpad import cpsat_table_lowering as lowering
 from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
-from torch_spyre._inductor.scratchpad.plan_solver import RelayoutCharge
+from torch_spyre._inductor.scratchpad.plan_solver import (
+    EdgeRelayoutCharge,
+)
 
 CAP = 8192
 
@@ -736,20 +738,26 @@ def test_a_piecewise_with_no_arm_true_is_refused():
     assert caught.value.node == expr
 
 
-def test_a_relayout_charge_is_one_table_over_its_literal_and_division():
+def test_an_edge_relayout_charge_is_one_table_over_its_literal_and_both_divisions():
+    """The relayout price: a 2 x 2 table over the source's and the
+    consumer's divisions, read row-major, zero while the edge does not
+    relayout."""
     case = Case()
     model = case.model
-    lit = model.new_bool_var("is_lx")
-    division = model.new_int_var(0, 2, "division_src")
-    is_lx = sympy.Symbol("is_lx", integer=True)
-    div = sympy.Symbol("division_src", integer=True, nonnegative=True)
-    case.inputs[is_lx] = (lit, [0, 1])
-    case.inputs[div] = (division, [0, 1, 2])
-    case.variables += [lit, division]
-    case.values[lit], case.values[division] = [0, 1], [0, 1, 2]
-    expr = RelayoutCharge(is_lx, div, 0, 65, 147)
-    case.assert_exact(expr)
-    assert TableLowering(case.inputs, cap=CAP).table(expr).index.size == 6
+    lit = model.new_bool_var("is_relayout")
+    src = model.new_int_var(0, 1, "division_src")
+    dst = model.new_int_var(0, 1, "division_dst")
+    is_relayout = sympy.Symbol("is_relayout", integer=True)
+    div_src = sympy.Symbol("division_src", integer=True, nonnegative=True)
+    div_dst = sympy.Symbol("division_dst", integer=True, nonnegative=True)
+    case.inputs[is_relayout] = (lit, [0, 1])
+    case.inputs[div_src] = (src, [0, 1])
+    case.inputs[div_dst] = (dst, [0, 1])
+    case.variables += [lit, src, dst]
+    case.values[lit], case.values[src], case.values[dst] = [0, 1], [0, 1], [0, 1]
+    case.assert_exact(
+        EdgeRelayoutCharge(is_relayout, div_src, div_dst, 2, 0, 65, 147, 0)
+    )
 
 
 @pytest.mark.parametrize(
@@ -1573,9 +1581,9 @@ GATED = [
         id="two_terms",
     ),
     pytest.param(
-        lambda s: RelayoutCharge(s["x"], s["d"], 0, 65, 147),
-        dict(d=(0, 4)),
-        id="relayout_charge",
+        lambda s: EdgeRelayoutCharge(s["x"], s["d"], s["e"], 2, 0, 65, 147, 0),
+        dict(d=(0, 2), e=(0, 2)),
+        id="edge_relayout_charge",
     ),
 ]
 
@@ -1751,13 +1759,16 @@ def test_a_gates_fractional_value_adds_no_rounding(monkeypatch):
     [(lambda c: c, SwitchRealization, [4]), (lambda c: c**2, TableRealization, [8])],
     ids=["linear", "power"],
 )
-def test_a_relayout_charge_is_a_gate_of_its_prices_on_its_division(
+def test_an_edge_relayout_charge_is_a_gate_of_its_prices_on_its_divisions(
     read, realization, tables
 ):
-    """As many entries as the menu; under a power it is one table over its literal and
-    its division."""
+    """As many entries as the pairs of divisions; under a power it is one table over
+    its literal and both divisions."""
     case, expr = _with(
-        lambda s: read(RelayoutCharge(s["x"], s["d"], 0, 65, 147)), x=(0, 2), d=(0, 4)
+        lambda s: read(EdgeRelayoutCharge(s["x"], s["d"], s["e"], 2, 0, 65, 147, 0)),
+        x=(0, 2),
+        d=(0, 2),
+        e=(0, 2),
     )
     assert type(case.assert_exact(expr)) is realization
     assert _tables(case.model) == tables

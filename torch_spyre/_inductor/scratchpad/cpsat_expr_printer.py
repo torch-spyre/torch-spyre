@@ -739,9 +739,9 @@ class _SympyExprToCpSat(Printer):
     def _print_gated_product(self, ints, name):
         """A product with boolean factors as the product of the others, gated
         by each boolean: a variable equal to it while the booleans hold and 0
-        otherwise, two linear constraints enforced on the literal (as in
-        ``_print_RelayoutCharge``), instead of a ``multiplication_equality``
-        the solver can only propagate through bounds."""
+        otherwise, two linear constraints enforced on the literal, instead of
+        a ``multiplication_equality`` the solver can only propagate through
+        bounds."""
         gates = [arg for arg in ints if arg.is_boolean]
         rest = [arg for arg in ints if not arg.is_boolean]
         if not rest:
@@ -800,36 +800,72 @@ class _SympyExprToCpSat(Printer):
             raise NotImplementedError(f"no division variable for {symbols[0]}")
         return wrapper.division_is(int(constants[0]))
 
-    def _print_RelayoutCharge(self, expr):
-        """``RelayoutCharge(is_lx, division_X, price_0, ...)`` (a relayout
-        copy's ``cost_term``) -> one ``element`` lookup of X's division into the
-        price table plus a charge variable equal to that price while the copy
-        is resident and 0 otherwise: two constraints per copy, against one
-        boolean product per (copy, priced division) had the table been written
-        as a sum of deltas. Divisions past the table read 0; a source that is
-        not a division-choosing buffer of this solve prices at 0, as it can
-        never fire (``_constrain_relayout_copies``)."""
-        is_lx, division, *prices = expr.args
+    def _print_EdgeRelayoutCharge(self, expr):
+        """``EdgeRelayoutCharge(is_relayout, division_src, division_dst, n_dst,
+        price_0, ...)`` (a read edge's relayout price) -> a charge variable
+        bounded below by the price of each priced pair (the flattened index
+        ``division_src * n_dst + division_dst``) while the edge's literal and
+        both ends' ``division_is`` literals hold. The objective minimizes the
+        charge, so it equals the chosen pair's price while the edge fires and 0
+        otherwise; this holds only because the charge enters the objective as a
+        positive term. A dense ``element`` over the padded table would make
+        presolve expand one indicator per entry. An edge the solve did not model
+        (no literal bound to ``is_relayout``, or an end with no division
+        variable) can never relayout and prices 0."""
+        is_relayout, division_src, division_dst, n_dst, *prices = expr.args
         table = [int(p) for p in prices]
-        lit = self._print(is_lx)
-        if division.is_Integer:
-            i = int(division)
-            return lit * (table[i] if 0 <= i < len(table) else 0)
-        wrapper = self._sym_map.get(f"_division_of_{division.name}")
-        if wrapper is None:
+        n = int(n_dst)
+        if is_relayout.is_Number:
+            if is_relayout.is_zero:
+                return 0
+            raise NotImplementedError(f"not implemented. expr: {expr}")
+        lit = self._sym_map.get(is_relayout.name)
+        if lit is None:
             return 0
-        table += [0] * (len(wrapper.buffer.core_divisions) - len(table))
-        table = table[: len(wrapper.buffer.core_divisions)]
+
+        def index_of(division):
+            if division.is_Integer:
+                return int(division), None
+            wrapper = self._sym_map.get(f"_division_of_{division.name}")
+            if wrapper is None:
+                return None, None
+            return None, wrapper
+
+        i, src = index_of(division_src)
+        j, dst = index_of(division_dst)
+        if (i is None and src is None) or (j is None and dst is None):
+            return 0
+        rows = len(src.buffer.core_divisions) if src is not None else i + 1
+        table += [0] * (rows * n - len(table))
+        table = table[: rows * n]
         top = max(table, default=0)
         if top <= 0:
             return 0
-        name = is_lx.name if is_lx.is_Symbol else str(self._count)
+        name = f"{is_relayout.name}_{self._count}"
         self._count += 1
-        price = self._model.new_int_var(0, top, f"relayout_price_{name}")
-        self._model.add_element(wrapper.division, table, price)
+
+        def is_division(wrapper, fixed, k):
+            # The literals saying an end chose division k: [] when it is the
+            # end's only choice, None when it can never be chosen.
+            if wrapper is None:
+                return [] if k == fixed else None
+            if len(wrapper.buffer.core_divisions) == 1:
+                return [] if k == 0 else None
+            return [wrapper.division_is(k)]
+
+        # A lower bound per priced pair instead of an element over the dense
+        # (rows x n) table: the objective minimizes the charge, so it settles at
+        # the price of the chosen pair while the edge fires, and at 0 otherwise.
+        # Valid only because the charge enters the objective as a positive term.
         charge = self._model.new_int_var(0, top, f"relayout_charge_{name}")
-        self._model.add(charge == price).only_enforce_if(lit)
-        self._model.add(charge == 0).only_enforce_if(lit.Not())
+        for flat, price in enumerate(table):
+            if price <= 0:
+                continue
+            a = is_division(src, i, flat // n)
+            b = is_division(dst, j, flat % n)
+            if a is None or b is None:
+                continue
+            self._model.add(charge >= price).only_enforce_if([lit, *a, *b])
         return charge
 
     def _print_AppliedUndef(self, expr):

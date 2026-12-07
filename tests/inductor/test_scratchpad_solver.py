@@ -431,7 +431,6 @@ def _relayout_candidate_costs(place_parent_in_body):
             {
                 "lx_solver_relayout": True,
                 "ktir_emitter": False,
-                "lx_solver_relayout_groups_per_edge": 0,
             }
         ),
         mock.patch.multiple(allocator_module, **patches),

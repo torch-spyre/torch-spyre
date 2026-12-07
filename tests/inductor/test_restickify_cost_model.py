@@ -858,7 +858,6 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
             from torch_spyre._inductor.scratchpad.plan_solver import (
                 CoreDivision,
                 CoreDivisionBuffer,
-                RelayoutCopyBuffer,
             )
 
             build = allocator._build_cd_bound_buffers
@@ -872,12 +871,15 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
                         "input", 128, [0, 1], core_divisions=[CoreDivision()]
                     )
                 else:
-                    extra = RelayoutCopyBuffer(
-                        "shuffle",
+                    # A reader that may relayout ``stage``: the pricing sees a
+                    # priced candidate on the edge, not a copy buffer.
+                    extra = CoreDivisionBuffer(
+                        "shuffle_reader",
                         128,
                         [0, 1],
                         core_divisions=[CoreDivision()],
-                        relayout_parent=stage.name,
+                        parents=[stage.name],
+                        cd_parent_relayouts={stage.name: [object()]},
                     )
                 return [*buffers, extra]
 

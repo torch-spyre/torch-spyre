@@ -202,29 +202,6 @@ lx_solver_relayout: bool = os.getenv("SPYRE_LX_SOLVER_RELAYOUT", "1").lower() in
     "yes",
 )
 
-# How many destination views the CP-SAT relayout enumeration keeps per
-# (source, consumer) edge, cheapest first: a consumer with many equal-core
-# divisions induces one distinct destination partition (one relayout copy the
-# solver must place) per division, though it will read through at most one.
-# On the spyre_attn decode graph with 16 unrolled KV blocks the unbounded
-# enumeration built 5789 copies and CP-SAT's presolve outlived the time limit.
-# 0 keeps every view.
-lx_solver_relayout_groups_per_edge: int = int(
-    os.getenv("SPYRE_LX_SOLVER_RELAYOUT_GROUPS_PER_EDGE", "4")
-)
-
-# Skip CP-SAT's presolve above this many free relayout copies in one solve;
-# 0 (the default) never skips it, priced or not. Presolve once scaled
-# super-linearly in the number of free copy residency literals (measured on the
-# spyre_attn decode graph: 16 copies 5 s, 64 copies 13 s, 160 copies 40 s, 312
-# copies past the 120 s limit). Constant-binding single-division copies and the
-# cost printer's lin_max proxy variables removed that cost, and a priced model
-# searched without presolve can exhaust memory in the LNS workers. Kept as an
-# escape hatch for a graph where presolve still outlives the time limit.
-lx_solver_relayout_presolve_max_copies: int = int(
-    os.getenv("SPYRE_LX_SOLVER_RELAYOUT_PRESOLVE_MAX_COPIES", "0")
-)
-
 allow_all_ops_in_lx_planning: bool = False
 
 dxp_lx_frac_avail: float = float(os.environ.get("DXP_LX_FRAC_AVAIL", "0.2"))

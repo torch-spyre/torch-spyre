@@ -9056,9 +9056,12 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         span=64,
         real_gaps=False,
         in_loop=None,
+        relayouts=(),
     ):
         """``in_loop`` is ``"producer"`` or ``"consumer"``: that op sits in a
-        LoopNode body in the program the staging builds after the solve."""
+        LoopNode body in the program the staging builds after the solve.
+        ``relayouts`` are realized relayout plans besides the one whose copy
+        ``result`` reads."""
         from contextlib import nullcontext
 
         from torch_spyre._inductor.loop_node import LoopNode
@@ -9118,6 +9121,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         buffer = LifetimeBoundBuffer("result", 64, [0, 1])
         allocator = CoOptimizingAllocator.__new__(CoOptimizingAllocator)
         allocator.size = 1024
+        allocator._realized_relayouts = {}
         gap_solver = MagicMock()
         gap_solver.alignment = 64
         gap_solver._pick_gap.return_value = SimpleNamespace(start=0)
@@ -9168,7 +9172,16 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             ),
         ):
             allocator._stage_collective_outputs(
-                graph, [*placed, buffer], [SimpleNamespace(consumer_names=("result",))]
+                graph,
+                [*placed, buffer],
+                [
+                    SimpleNamespace(
+                        consumer_names=("result",),
+                        destination_address=None,
+                        destination_footprint_bytes=0,
+                    ),
+                    *relayouts,
+                ],
             )
         self.assertEqual(buffer.uses, [0, 1])
         return allocator, buffer, graph, collective, external, gap, views
@@ -9245,10 +9258,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         views.assert_not_called()
 
     def test_real_gap_solver_keeps_stages_disjoint_or_declines(self):
-        from torch_spyre._inductor.scratchpad.plan_solver import (
-            LifetimeBoundBuffer,
-            RelayoutCopyBuffer,
-        )
+        from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
 
         out, reduction = sympy.symbols("out reduction", integer=True)
         placed = [
@@ -9265,16 +9275,15 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
                 ],
                 chosen_division=0,
             ),
-            RelayoutCopyBuffer(
-                "__spyre_lx_relayout__:copy",
-                128,
-                [91],
-                address=384,
-                core_divisions=[CoreDivision()],
-                chosen_division=0,
-            ),
             LifetimeBoundBuffer("late", 256, [92], address=768),
         ]
+        # A relayout copy is no buffer of the allocation, only an address its
+        # plan reserves.
+        copy = SimpleNamespace(
+            consumer_names=("reader",),
+            destination_address=384,
+            destination_footprint_bytes=128,
+        )
         # Reduction cores retain the full output part. Lifetimes do not
         # overlap the candidate, but staging must still avoid every span.
         self.assertEqual(placed[0].per_core_size(0), 256)
@@ -9285,8 +9294,9 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
                     placed=placed,
                     span=span,
                     real_gaps=True,
+                    relayouts=(copy,),
                 )
-                self.assertEqual([b.address for b in placed], [0, 384, 768])
+                self.assertEqual([b.address for b in placed], [0, 768])
                 if span == 384:
                     self.assertIsNone(staged.address)
                     self.assertEqual(allocator._collective_output_stages, {})

@@ -66,10 +66,8 @@ from torch_spyre._inductor.scratchpad.lx_relayout import LXRelayoutPlan
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivision,
     CoreDivisionBuffer,
-    RelayoutCopyBuffer,
     TileAxis,
     TileSpec,
-    relayout_copy_name,
 )
 from torch_spyre._inductor.scratchpad.utils import get_ncores_for_buffers
 from torch_spyre._inductor.wsr import for_each_tile
@@ -1656,21 +1654,11 @@ class CommitLxViewsTests(unittest.TestCase):
         )
         self.assertNotEqual(plan.source_view, self.judged["a"])
         source, consumer = self._buf("a", address=0), self._buf("b", address=128)
-        # The copy is in the allocation but is not a buffer of the graph:
-        # materialize_lx_relayouts gives its destination the plan's view.
-        copy = RelayoutCopyBuffer(
-            relayout_copy_name("a", 0),
-            128,
-            [1, 2],
-            core_divisions=[CoreDivision()],
-            address=256,
-            relayout_parent="a",
-            group=0,
-        )
-        commit_lx_views(self.graph, [source, copy, consumer], [plan])
+        # The copy is no buffer of the allocation: materialize_lx_relayouts
+        # gives its destination the plan's view.
+        commit_lx_views(self.graph, [source, consumer], [plan])
         self.assertIs(source.lx_view, plan.source_view)
         self.assertEqual(consumer.lx_view, self.judged["b"])
-        self.assertIsNone(copy.lx_view)
 
 
 class _HeldDivisions(sa._GeneratedDivisions):

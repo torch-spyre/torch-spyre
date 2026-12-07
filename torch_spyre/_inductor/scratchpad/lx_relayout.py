@@ -20,7 +20,7 @@ from functools import cache
 import logging
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from typing import cast
+from typing import Any, cast
 
 import sympy
 from torch._inductor.dependencies import MemoryDep
@@ -123,10 +123,10 @@ class RelayoutCandidate:
     and to the enumeration that builds it, nowhere else.
 
     ``group`` identifies the DESTINATION per-core view of ``parent``, interned
-    per parent by the allocator for one solve: every candidate that lands on
-    the same view of the same parent shares one shuffle and one LX destination
-    (``RelayoutCopyBuffer``), so the solver prices and places the group once,
-    not per edge.
+    per parent by the allocator for one solve, so candidates that land on the
+    same view of the same parent can be told apart from the rest. Every read
+    edge relayouts into its own copy today; consumers sharing one copy of a
+    view is future work.
 
     Each view carries the physical core count it was built for (every core's
     owner slot within its split), so ``num_cores`` is the source view's and
@@ -217,10 +217,8 @@ class RelayoutCandidate:
 class ChosenRelayout:
     """A fired :class:`RelayoutCandidate` with the solved address of its copy.
 
-    Every consumer of one (parent, group) the solver served reads the group's
-    single copy (``RelayoutCopyBuffer``), so all of them carry the same
-    address; the commit path folds them into one plan
-    (:meth:`FiredRelayoutGroup.from_chosen`).
+    Each fired read edge has its own copy, placed at the consumer's tick; the
+    commit path builds one plan per edge (:meth:`FiredRelayoutGroup.from_chosen`).
     """
 
     candidate: RelayoutCandidate
@@ -235,12 +233,10 @@ class ChosenRelayout:
 
 @dataclasses.dataclass(frozen=True)
 class FiredRelayoutGroup:
-    """The consumers of one (parent, destination view) the solver served from
-    the group's copy: one shuffle, one LX residency at ``destination_address``.
-
-    Members share the source division, both views and the address by
-    construction (they read one buffer the solver placed once), which
-    :meth:`from_chosen` verifies rather than trusts.
+    """The consumers one LX copy of ``parent`` serves: one shuffle, one LX
+    residency at ``destination_address``. Every fired edge has its own copy
+    today, so a group has one member; the type keeps the shape a shared copy
+    would need.
     """
 
     parent: str
@@ -281,45 +277,189 @@ class FiredRelayoutGroup:
 
     @classmethod
     def from_chosen(cls, chosen: Iterable[ChosenRelayout]) -> list[FiredRelayoutGroup]:
-        """Regroup fired edges by (parent, destination view).
+        """One group per fired edge, each edge having its own copy.
 
-        Deterministic order (sorted keys, members sorted by consumer name) so
-        plan construction, and hence destination naming, is reproducible.
+        Deterministic order (sorted by parent, destination view and consumer)
+        so plan construction, and hence destination naming, is reproducible.
         """
-        by_group: dict[tuple[str, int], list[ChosenRelayout]] = {}
-        for ch in chosen:
-            by_group.setdefault((ch.candidate.parent, ch.candidate.group), []).append(
-                ch
+        ordered = sorted(
+            chosen,
+            key=lambda ch: (
+                ch.candidate.parent,
+                ch.candidate.group,
+                ch.candidate.consumer,
+            ),
+        )
+        return [cls(ch.candidate.parent, ch.candidate.group, (ch,)) for ch in ordered]
+
+
+def relayouts_implied_by_plan(
+    allocation: Iterable[Any],
+) -> dict[tuple[str, str], RelayoutCandidate]:
+    """The relayouts a solved plan implies, keyed by (source, consumer).
+
+    An edge relayouts when its source is resident (has an LX address) and the
+    two chosen divisions are one of the edge's priced pairs
+    (``cd_parent_relayouts``) and not a match (``cd_parent_matches``). Both
+    ends' divisions fix both views, so nothing else decides it. A priced pair
+    never has a tiled source division, so a consumer reading a tiled source's
+    copied-out full buffer (the solver's ``via_full``) is never one of these.
+
+    The buffers are duck-typed: anything with ``name``, ``address`` and, on a
+    divided buffer, ``chosen_division``, ``cd_parent_matches`` and
+    ``cd_parent_relayouts``.
+    """
+    buffers = list(allocation)
+    by_name = {b.name: b for b in buffers}
+    implied: dict[tuple[str, str], RelayoutCandidate] = {}
+    for consumer in buffers:
+        relayouts = getattr(consumer, "cd_parent_relayouts", None)
+        j = getattr(consumer, "chosen_division", None)
+        if not relayouts or j is None:
+            continue
+        for parent, candidates in relayouts.items():
+            source = by_name.get(parent)
+            if source is None or source.address is None:
+                continue
+            i = getattr(source, "chosen_division", None)
+            if i is None or (i, j) in consumer.cd_parent_matches.get(parent, ()):
+                continue
+            hits = [
+                c
+                for c in candidates
+                if (c.source_division, c.consumer_division) == (i, j)
+            ]
+            assert len(hits) <= 1, (
+                f"relayout {parent} -> {consumer.name}: {len(hits)} candidates "
+                f"for the pair ({i}, {j})"
             )
-        groups: list[FiredRelayoutGroup] = []
-        for (parent, group), members in sorted(by_group.items()):
-            members.sort(key=lambda ch: ch.candidate.consumer)
-            first = members[0]
-            for m in members[1:]:
-                agree = (
-                    m.candidate.source_division == first.candidate.source_division
-                    and m.candidate.source_view.same_partition(
-                        first.candidate.source_view
-                    )
-                    and m.candidate.destination_view.same_partition(
-                        first.candidate.destination_view
-                    )
-                    and m.candidate.num_cores == first.candidate.num_cores
-                    and m.candidate.destination_num_cores
-                    == first.candidate.destination_num_cores
-                    and m.candidate.source_footprint_bytes
-                    == first.candidate.source_footprint_bytes
-                    and m.candidate.destination_footprint_bytes
-                    == first.candidate.destination_footprint_bytes
-                    and m.destination_address == first.destination_address
-                )
-                if not agree:
-                    raise AssertionError(
-                        f"relayout group {parent}/g{group}: members disagree on "
-                        f"geometry or placement: {first} vs {m}"
-                    )
-            groups.append(cls(parent, group, tuple(members)))
-        return groups
+            if hits:
+                implied[parent, consumer.name] = hits[0]
+    return implied
+
+
+def realize_relayouts(
+    certified: Iterable[LXRelayoutPlan],
+    reserved: Mapping[tuple[str, str], ChosenRelayout],
+    source_addresses: Mapping[str, int],
+    *,
+    uncertifiable_sources: Iterable[str] = (),
+) -> tuple[list[LXRelayoutPlan], list[tuple[str, str]]]:
+    """Build the plans to materialize from the committed collector's plans.
+
+    ``certified`` is :func:`collect_lx_relayout_plans` run on the graph after
+    the solve's divisions are committed: it derives each relayout's views,
+    core count and per-core spans from those divisions, as the committed path
+    does. ``reserved`` is what the solve adds: per (source, consumer) edge it
+    realizes, the LX address it reserved for the copy. A plan here is a
+    certified plan cut down to the realized consumers, split into the copies
+    the solve placed, with both addresses set. Each edge has its own copy,
+    alive only at its consumer, so two edges' copies may share an address at
+    different times and are still two plans.
+
+    The two must agree, and a disagreement raises: every realized edge must
+    be certified, with the same source and destination views, core count and
+    spans as the candidate the solve priced and placed. The space reserved
+    was sized from the candidate, so a plan with other geometry could
+    overlap its neighbours.
+
+    Two differences are not errors:
+
+    - A certified consumer the solve did not realize reads its source
+      directly; the solve proved its division matches. It is left out.
+    - A source in ``uncertifiable_sources`` (the storage of a counted-loop
+      carry, which the committed path never keeps in LX) is not certified at
+      all. Its realized edges are returned as the second value, for the
+      caller to build from the solve's candidates.
+    """
+    uncertifiable = set(uncertifiable_sources)
+    by_edge: dict[tuple[str, str], tuple[int, LXRelayoutPlan]] = {}
+    for index, plan in enumerate(certified):
+        for consumer in plan.consumer_names:
+            by_edge[plan.source_name, consumer] = (index, plan)
+
+    members: dict[tuple[str, int, str], list[str]] = {}
+    plan_of: dict[tuple[str, int, str], LXRelayoutPlan] = {}
+    address_of: dict[tuple[str, int, str], int] = {}
+    leftover: list[tuple[str, str]] = []
+    for edge in sorted(reserved):
+        source, consumer = edge
+        chosen = reserved[edge]
+        hit = by_edge.get(edge)
+        if hit is None:
+            if source in uncertifiable:
+                leftover.append(edge)
+                continue
+            raise RuntimeError(
+                f"LX relayout {source} -> {consumer}: the solve realized it but "
+                "the committed collector does not certify it on the committed "
+                "divisions"
+            )
+        index, plan = hit
+        c = chosen.candidate
+        disagreements = [
+            what
+            for what, same in (
+                ("source view", plan.source_view.same_partition(c.source_view)),
+                (
+                    "destination view",
+                    plan.destination_view.same_partition(c.destination_view),
+                ),
+                ("core count", plan.num_cores == c.num_cores),
+                (
+                    "source span",
+                    plan.source_footprint_bytes == c.source_footprint_bytes,
+                ),
+                (
+                    "destination span",
+                    plan.destination_footprint_bytes == c.destination_footprint_bytes,
+                ),
+                ("reduction routes", not plan.completed_producer_cores),
+            )
+            if not same
+        ]
+        if disagreements:
+            raise RuntimeError(
+                f"LX relayout {source} -> {consumer}: the committed collector "
+                f"and the solve disagree on {', '.join(disagreements)} "
+                f"(collector: src {dict(plan.source_view.work_slice_dims)}, dst "
+                f"{dict(plan.destination_view.work_slice_dims)}, "
+                f"{plan.num_cores} cores, spans {plan.source_footprint_bytes}/"
+                f"{plan.destination_footprint_bytes} B; solve: src "
+                f"{dict(c.source_view.work_slice_dims)}, dst "
+                f"{dict(c.destination_view.work_slice_dims)}, {c.num_cores} cores, "
+                f"spans {c.source_footprint_bytes}/{c.destination_footprint_bytes} B)"
+            )
+        key = (source, index, consumer)
+        address_of[key] = chosen.destination_address
+        members.setdefault(key, []).append(consumer)
+        plan_of[key] = plan
+
+    realized_sources = {source for source, _ in reserved}
+    direct = sorted(
+        edge
+        for edge in by_edge
+        if edge[0] in realized_sources
+        and edge[0] not in uncertifiable
+        and edge not in reserved
+    )
+    if direct:
+        logger.debug(
+            "[lx relayout] certified edges the solve reads directly (matched "
+            "divisions), not realized: %s",
+            direct,
+        )
+
+    plans = [
+        dataclasses.replace(
+            plan_of[key],
+            consumer_names=tuple(sorted(consumers)),
+            source_address=source_addresses[key[0]],
+            destination_address=address_of[key],
+        )
+        for key, consumers in sorted(members.items())
+    ]
+    return plans, leftover
 
 
 def work_division_from_view(

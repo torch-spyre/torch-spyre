@@ -26,14 +26,18 @@ from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.dump_common import emit_json_line
 from torch_spyre._inductor.pass_utils import PerCoreView
 from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
+from torch_spyre._inductor.scratchpad.lx_relayout import (
+    ChosenRelayout,
+    RelayoutCandidate,
+)
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivision,
     CoreDivisionBuffer,
-    RelayoutCharge,
+    EdgeRelayoutCharge,
     TileAxis,
     TileSpec,
     cost_expr_record,
+    relayout_edge_symbol,
     solved_bindings,
 )
 from torch_spyre._inductor.work_division import OpSplitSpace
@@ -118,46 +122,50 @@ def test_solved_bindings_bind_the_chosen_tiling_per_axis():
 
 def test_record_evaluates_every_term_under_the_solved_plan():
     p, c = _buffers()
-    (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
-    copy.address = 32
+    (candidate,) = c.cd_parent_relayouts["P"]
+    c.chosen_relayouts = {"P": ChosenRelayout(candidate, 32)}
     spill = 4000 * (1 - p.sym_is_lx) + 2000 * (1 - c.sym_is_lx)
     bundle_terms = [
         (["P"], 4000 * (1 - p.sym_is_lx)),
         (["C"], 2000 * (1 - c.sym_is_lx)),
     ]
-    cost_expr = spill + copy.cost_term()
-    rec = cost_expr_record(cost_expr, bundle_terms, [p, c, copy], CostParams())
+    cost_expr = spill + CoOptimizingAllocator._relayout_cost([p, c])
+    rec = cost_expr_record(cost_expr, bundle_terms, [p, c], CostParams())
     assert rec["buffers"] == ["P", "C"]
     assert [b["value_ns"] for b in rec["bundles"]] == [0.0, 0.0]
     (rt,) = rec["relayout_terms"]
-    assert rt["source"] == "P" and rt["resident"] is True
+    assert (rt["source"], rt["consumer"], rt["fired"]) == ("P", "C", True)
     assert rt["value_ns"] == 3000.0, "P chose division 1, priced 3000 ns"
     assert rec["objective_ns"] == 3000.0
     assert rec["params"]["bw_peak_gbps"] == CostParams().bw_peak_gbps
-    # srepr round-trips, including the RelayoutCharge node.
-    back = sympy.parse_expr(rt["expr"], local_dict={"RelayoutCharge": RelayoutCharge})
-    assert back.free_symbols == {copy.sym_is_lx, p.sym_division}
-
-
-def test_relayout_charge_prints_only_the_priced_divisions():
-    """``str()`` keys each nonzero price by its division; ``srepr`` keeps the
-    full positional table, so the dump still round-trips."""
-    is_lx = sympy.Symbol("is_lx_copy", integer=True, nonnegative=True)
-    division = sympy.Symbol("division_P", integer=True, nonnegative=True)
-    charge = RelayoutCharge(is_lx, division, 0, 0, 65, 0, 147)
-    assert str(charge) == (
-        "RelayoutCharge(is_lx_copy, division_P, prices={2: 65, 4: 147})"
-    )
-    assert str(2 * charge + 1) == (
-        "2*RelayoutCharge(is_lx_copy, division_P, prices={2: 65, 4: 147}) + 1"
-    )
-    assert str(RelayoutCharge(is_lx, division, 0, 0)) == (
-        "RelayoutCharge(is_lx_copy, division_P, prices={})"
-    )
+    # srepr round-trips, including the EdgeRelayoutCharge node.
     back = sympy.parse_expr(
-        sympy.srepr(charge), local_dict={"RelayoutCharge": RelayoutCharge}
+        rt["expr"], local_dict={"EdgeRelayoutCharge": EdgeRelayoutCharge}
+    )
+    assert back.free_symbols == {
+        relayout_edge_symbol("P", "C"),
+        p.sym_division,
+        c.sym_division,
+    }
+
+
+def test_edge_relayout_charge_prints_only_the_priced_pairs():
+    """``str()`` keys each nonzero price by its (source, consumer) division
+    pair; ``srepr`` keeps the full row-major table, so the dump still
+    round-trips."""
+    lit = sympy.Symbol("is_relayout_P__C", integer=True, nonnegative=True)
+    src = sympy.Symbol("division_P", integer=True, nonnegative=True)
+    dst = sympy.Symbol("division_C", integer=True, nonnegative=True)
+    charge = EdgeRelayoutCharge(lit, src, dst, 2, 0, 65, 147, 0)
+    assert str(charge) == (
+        "EdgeRelayoutCharge(is_relayout_P__C, division_P, division_C, "
+        "prices={(0, 1): 65, (1, 0): 147})"
+    )
+    assert str(2 * charge + 1).startswith("2*EdgeRelayoutCharge(")
+    back = sympy.parse_expr(
+        sympy.srepr(charge), local_dict={"EdgeRelayoutCharge": EdgeRelayoutCharge}
     )
     assert back == charge
 
@@ -257,13 +265,15 @@ def test_a_buffer_carries_the_reason_it_never_reached_the_solver():
 
 
 def test_priced_relayouts_record_the_copies_that_were_not_taken():
-    """``relayout_terms`` holds what fired. Without the priced candidates a
-    reader cannot tell "relayout was never on the table" from "it was available
-    and lost"."""
+    """``relayout_terms`` says per edge whether it fired. Without the priced
+    candidates a reader cannot tell "relayout was never on the table" from "it
+    was available and lost"."""
     p, c = _buffers()
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
     rec = cost_expr_record(sympy.Integer(0), [], [p, c], CostParams())
+    (rt,) = rec["relayout_terms"]
+    assert rt["fired"] is False and rt["value_ns"] == 0.0
     priced = rec["priced_relayouts"]
     assert list(priced) == ["C"], "keyed by the consumer, as divisions are"
     (cand,) = priced["C"]["P"]
@@ -283,13 +293,10 @@ def test_record_carries_the_divisions_the_choice_was_made_over():
     p, c = _buffers()
     # The gate admits only P's axis-1 split as a per-core match for C.
     c.cd_parent_matches = {"P": [(0, 0)]}
-    (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
-    copy.address = 32
-    rec = cost_expr_record(sympy.Integer(0), [], [p, c, copy], CostParams())
+    rec = cost_expr_record(sympy.Integer(0), [], [p, c], CostParams())
     divs = rec["divisions"]
-    # Relayout copies carry a single division each and are left out.
     assert list(divs) == ["P", "C"]
     assert divs["P"]["cores"] == [4, 4] and divs["P"]["chosen"] == 1
     assert divs["P"]["labels"] == ["s1/4", "s0/4"]
@@ -314,20 +321,14 @@ def test_a_parent_the_gate_refused_outright_is_still_listed():
     """
     p, c = _buffers()
     c.cd_parent_matches = {}  # the gate built no edge for P at all
-    (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
-    copy.address = 32
-    divs = cost_expr_record(sympy.Integer(0), [], [p, c, copy], CostParams())[
-        "divisions"
-    ]
+    divs = cost_expr_record(sympy.Integer(0), [], [p, c], CostParams())["divisions"]
     assert divs["C"]["parents"] == ["P"], "the edge exists in the graph"
     assert "P" not in divs["C"]["matches"], "and the gate refused it outright"
     # The weighed-but-empty case is the other one, and must stay distinguishable.
     c.cd_parent_matches = {"P": []}
-    divs = cost_expr_record(sympy.Integer(0), [], [p, c, copy], CostParams())[
-        "divisions"
-    ]
+    divs = cost_expr_record(sympy.Integer(0), [], [p, c], CostParams())["divisions"]
     assert divs["C"]["matches"] == {"P": []}
 
 

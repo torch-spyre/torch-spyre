@@ -450,17 +450,6 @@
         "SENCORES": "1"
       },
       "comment": "work-division arm: one core instead of 32 changes what span reduction and work division have to solve."
-    },
-    {
-      "workload": "granite_layer",
-      "tiers": [
-        "weekly"
-      ],
-      "S": 1,
-      "env": {
-        "SPYRE_LX_SOLVER_RELAYOUT_GROUPS_PER_EDGE": "0"
-      },
-      "comment": "unbounded relayout enumeration, on a DECODE shape. config.py records the 5789-copy blowup and the presolve that outlived its limit on a decode graph with unrolled KV blocks, so the arm has to run at S=1 to be the case it cites."
     }
   ]
 }

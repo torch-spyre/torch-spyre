@@ -37,7 +37,7 @@ from typing import Any
 import numpy as np
 import sympy
 
-from torch_spyre._inductor.scratchpad.plan_solver import RelayoutCharge
+from torch_spyre._inductor.scratchpad.plan_solver import EdgeRelayoutCharge
 
 
 def _fold(binary: Callable[[Any, Any], Any]) -> Callable[..., Any]:
@@ -65,13 +65,17 @@ def _piecewise(*parts: Any) -> Any:
     return result
 
 
-def _relayout_charge(is_lx: Any, division: Any, *prices: Any) -> Any:
-    """``RelayoutCharge(is_lx, division, *prices)``: is_lx times the price at the
-    division, 0 at a division past the prices, the division rounded to the nearest
-    integer as the class's own ``_imp_`` rounds it."""
-    index = _floats(np.rint)(division)
-    priced = [index == i for i in range(len(prices))]
-    return is_lx * (np.select(priced, prices, default=0.0) if priced else 0.0)
+def _edge_relayout_charge(
+    is_relayout: Any, division_src: Any, division_dst: Any, n_dst: Any, *prices: Any
+) -> Any:
+    """``EdgeRelayoutCharge(is_relayout, division_src, division_dst, n_dst,
+    *prices)``: is_relayout times the price at the flattened pair index, 0 past
+    the prices, each division rounded to the nearest integer as the class's own
+    ``_imp_`` rounds it."""
+    # n_dst may arrive as a list of one length with the divisions.
+    index = _floats(np.rint)(division_src) * n_dst + _floats(np.rint)(division_dst)
+    priced = [index == k for k in range(len(prices))]
+    return is_relayout * (np.select(priced, prices, default=0.0) if priced else 0.0)
 
 
 # Add, Mul, Pow and the relationals are Python's own: a numpy array takes them entry by
@@ -101,7 +105,7 @@ NUMPY_FUNC_MAP: dict[type, Callable[..., Any]] = {
     sympy.ITE: np.where,
     sympy.Piecewise: _piecewise,
     sympy.KroneckerDelta: np.equal,
-    RelayoutCharge: _relayout_charge,
+    EdgeRelayoutCharge: _edge_relayout_charge,
 }
 
 

@@ -177,9 +177,10 @@ Nothing gives that residency back yet; a tile-local staging copy, placed by the 
 
 ### LX relayouts
 
-The allocator hands the engine one `RelayoutCopyBuffer` per relayout group, as it does CP-SAT, and the objective carries each copy's `RelayoutCharge` price term.
-A copy is the LX destination of one (source, destination view) shuffle, and its residency is the decision that the shuffle fires.
-A candidate is keyed by the (source, consumer) pair of menu positions, and the consumer's division fixes the view it reads, so on a given edge the divisions alone name the copy that serves it.
+The allocator hands the engine each read edge's priced division pairs (`cd_parent_relayouts`), as it does CP-SAT, and the objective carries one `EdgeRelayoutCharge` price term per edge.
+The engine builds one copy per such edge (`_EdgeCopy`), live at the consumer's tick only: the LX destination of that edge's shuffle, whose residency is the decision that the shuffle fires.
+A candidate is keyed by the (source, consumer) pair of menu positions, and the consumer's division fixes the view it reads, so the copy's per-core size follows the consumer's current division and is updated whenever that division changes.
+Consumers do not share a copy.
 
 The coupling CP-SAT states as constraints splits in two here.
 The half that depends only on divisions is eligibility.
@@ -202,7 +203,7 @@ The packer places every eligible buffer that fits, which is right for a buffer w
 So each copy carries an on/off bit, part of the state and of every snapshot, and every copy starts off, so the seed is the plan without relayouts.
 The `relayout` move draws a copy uniformly among the ones that could ever be resident: a copy that does not fit, or whose source is pinned out of LX, is never offered.
 It switches a copy that is on off.
-It switches a copy that is off on together with one of its candidates' divisions, for the source and for every consumer the group can serve from it.
+It switches a copy that is off on together with one of its candidates' divisions, for the source and for the edge's consumer.
 Switching it on alone would pay only when the divisions already sat on one of its few priced pairs, so each half of the change would be worth nothing to the score on its own.
 Among the copy's source divisions, it draws from those that move the fewest buffers another eligible copy is priced for (one that is on but whose source is ineligible for another reason delivers nothing, so it anchors nothing), so a chain of relayouts (a buffer that is the consumer of one copy and the source of the next) does not lose one link for every link it gains.
 

@@ -68,21 +68,15 @@ a merged unit to one rectangle over the union of its members' lifetimes, which i
 conservative enough that the squeeze can occasionally need more room than the
 solver's own answer; when it would not fit, the solver's offsets are kept.
 
-**LX relayouts** ride on the same machinery. The allocator hands the solver one
-``RelayoutCopyBuffer`` per relayout group (a source and one destination per-core
-view, however many consumers read it), live from the group's first consumer to
-its last; the copy's residency IS the decision to shuffle, its rectangle sits in
-the same 2D no-overlap as every other buffer, and its price is an ordinary term
-of the shared objective (``RelayoutCopyBuffer.cost_term``: the fitted shuffle
-cost of the source's chosen division, charged while the copy is resident). What
-this module adds is only the coupling the data cannot carry
-(``_constrain_relayout_copies`` and the relaxed gate in
-``constrain_residency``): a resident copy needs its source resident under a
-division it was priced for, a consumer reads the copy only under a division
-pair its candidates list, and a resident copy serves at least one consumer. The
-gate thus becomes "slicing match, or a resident copy serving this edge". Under
-the fallback objective a shuffle is unpriced and would look free, so every copy
-is pinned out there.
+**LX relayouts** ride on the same machinery. Each read edge with priced pairs
+gets a *derived* literal (``_ImpliedRelayout``): true iff the source is resident
+and the edge neither matches nor reads the copied-out full buffer, and then only
+under one of its priced pairs. The gate thus becomes "slicing match, or a
+relayout". The literal owns an optional rectangle at the consumer's tick, as
+tall as the destination span of the consumer's chosen division, in the same 2D
+no-overlap, and an ``EdgeRelayoutCharge`` price over both divisions. Consumers
+do not share a copy. Under the fallback objective a shuffle is unpriced and
+would look free, so every relayout literal is pinned false there.
 
 The same model also serves plain :class:`LifetimeBoundBuffer`s via
 ``plan_layout`` (the ``MemoryPlanSolver`` contract the placement-only allocator
@@ -138,10 +132,10 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     ceil_div,
     CoreDivisionLayoutSolver,
     LifetimeBoundBuffer,
-    RelayoutCopyBuffer,
     SolveError,
     BufferType,
     _check_in_place_relationships,
+    relayout_edge_symbol,
 )
 from torch_spyre._inductor import config, timing_recorder
 
@@ -183,6 +177,33 @@ class _PlacementUnit:
     justified_offset: int = 0  # final justified offset
 
 
+@dataclass
+class _ImpliedRelayout:
+    """One read edge's implied relayout: a literal the residency gate defines, not a free decision,
+    and the optional LX rectangle it reserves for the copy.
+
+    ``lit`` holds iff the source is resident and the edge neither matches nor
+    reads the source's copied-out full buffer (``constrain_residency`` posts
+    both directions); while it holds, the division pair is one of
+    ``candidates``. The copy lives for the consumer's tick only
+    (``[write_slot(tick), end_slot(tick + 1))``), at ``offset``, as tall as
+    ``height``, the destination span in alignment units of the consumer's
+    chosen division."""
+
+    name: str
+    parent: str
+    consumer: str
+    candidates: tuple[Any, ...]
+    lit: Any
+    offset: Any
+    height: Any
+    tick: int
+
+    @property
+    def x_span(self) -> tuple[int, int]:
+        return _Slots.write_slot(self.tick), _Slots.end_slot(self.tick + 1)
+
+
 @dataclass(frozen=True)
 class _TilingGroups:
     """The loop nests the solve may form, as built by ``_add_tiling_groups``."""
@@ -213,14 +234,8 @@ def _op_readers(
     tensors: dict[str, "_LifetimeBufferWithCpVars"],
     name: str,
 ) -> list[tuple[str, list[tuple[int, int]]]]:
-    """``name``'s consumers that are operations. A relayout copy lists the
-    buffer it would copy as its parent too, but it is an option the solve may
-    leave unused, not a reader the buffer has to serve."""
-    return [
-        (child, pairs)
-        for child, pairs in children_of.get(name, [])
-        if not isinstance(tensors[child].buffer, RelayoutCopyBuffer)
-    ]
+    """``name``'s consumers: every child in the solve is an operation's output."""
+    return list(children_of.get(name, []))
 
 
 # TODO: replace the synthetic copy slots with variable lifetime bounds, so a
@@ -257,6 +272,22 @@ def _gate_divisions(model, compatible, src_div, dst_div, enforce_lit) -> None:
     model.add_allowed_assignments([src_div, dst_div], compatible).only_enforce_if(
         enforce_lit
     )
+
+
+def _implied_relayouts(
+    bufs: dict[str, "_LifetimeBufferWithCpVars"],
+) -> list["_ImpliedRelayout"]:
+    """Every implied relayout edge of the solve, in a stable order."""
+    return [
+        implied
+        for name in sorted(bufs)
+        for _, implied in sorted(bufs[name].implied_reads.items())
+    ]
+
+
+def _value(solver: "cp_model.CpSolver", expr: Any) -> int:
+    """``expr``'s solved value; an int stands for itself."""
+    return expr if isinstance(expr, int) else solver.Value(expr)
 
 
 @dataclass
@@ -310,13 +341,10 @@ class _LifetimeBufferWithCpVars(Generic[_BufT]):
             for parent in b.in_place_parents
         }
         self.core_cost = None
-        # Relayout state (populated only by the joint subclass; kept here so
-        # every solver method can iterate uniformly). Per parent this buffer
-        # could read through a relayout copy: the (served literal, copy wrapper)
-        # pairs minted in constrain_residency. A served literal means "this
-        # consumer reads the parent from that copy", which pins the division
-        # pair and requires the copy resident.
-        self.relayout_reads: dict[str, list[tuple[Any, Any]]] = {}
+        # Implied relayouts this buffer may read its parents through, by
+        # parent (``_add_implied_relayouts``; populated only for the joint
+        # subclass, kept here so every solver method can iterate uniformly).
+        self.implied_reads: dict[str, _ImpliedRelayout] = {}
         # The (start, end) in slots the placement model gave this buffer's box,
         # set by ``_add_no_overlap_2d``.
         self.slot_span: Optional[tuple[_Bound, _Bound]] = None
@@ -387,7 +415,7 @@ class _LifetimeBufferWithCpVars(Generic[_BufT]):
         reads_served = b.read_count - (1 if b.first_use_is_read else 0)
         return (reads_served + (1 if is_intermediate else 0)) * b.size
 
-    def constrain_residency(self, model, kids, bufs, copies) -> None:
+    def constrain_residency(self, model, kids, bufs) -> None:
         """Placement-only: any buffer may reside, so there is no slicing gate."""
 
     def constrain_merge(self, model, parent: "_LifetimeBufferWithCpVars", edge) -> None:
@@ -407,8 +435,7 @@ class _LifetimeBufferWithCpVars(Generic[_BufT]):
         """The CP-SAT variables that define this buffer's plan. The LX offset is
         left out: no objective prices an address, so every legal shift of a
         resident buffer would read as a tie."""
-        served = [lit for reads in self.relayout_reads.values() for lit, _ in reads]
-        return [self.in_buffer, *self.merge_vars.values(), *served]
+        return [self.in_buffer, *self.merge_vars.values()]
 
 
 @dataclass
@@ -446,19 +473,12 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
         core_cost = [
             sum(split**2 for split in cd.splits.values()) for cd in b.core_divisions
         ]
-        # For a relayout copy only: the served literals of the consumer edges
-        # it can carry, filled by the sources' constrain_residency and consumed
-        # by _constrain_relayout_copies ("a resident copy serves someone").
-        self.serves: list[Any] = []
         self.cores_used = cores_used
         if len(b.core_divisions) == 1:
             # Nothing to choose: bind every division-derived quantity as a
-            # constant instead of an element lookup on a fixed index. Every
-            # relayout copy is such a buffer, and with hundreds of them the
-            # free eff_size/cores/core_cost/split integers (domains up to a few
-            # thousand) behind one-entry elements made CP-SAT's presolve scale
-            # super-linearly in the copy count: 40 s at 160 copies, past the
-            # 120 s limit at 312, on the 304-op spyre_attn decode graph.
+            # constant instead of an element lookup on a fixed index. Free
+            # integers behind one-entry elements made CP-SAT's presolve scale
+            # super-linearly in the count of such buffers.
             self.division = m.new_constant(0)
             self.eff_size = per_core[0]
             self.core_cost = core_cost[0]
@@ -531,10 +551,10 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
     def match_pairs(self, parent: str) -> list[tuple[int, int]]:
         return self.buffer.cd_parent_matches.get(parent, [])
 
-    def constrain_residency(self, model, kids, bufs, copies) -> None:
+    def constrain_residency(self, model, kids, bufs) -> None:
         """Slicing-consistency gate: a resident buffer's division must match
         *every* consumer's division under the ``cd_parent_matches`` pairs, or
-        the consumer must read it through a resident relayout copy.
+        the edge must relayout (``implied_reads``).
 
         ``via_full`` exempts a consumer that reads this buffer's copied-out
         full buffer: that buffer is in HBM, so the consumer puts no demand on
@@ -548,41 +568,21 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
         correctly if it slips through: ``_gate_divisions`` forces ``in_buffer``
         false when the pair list is empty.
 
-        ``copies`` maps a relayout group key to the wrapper of its
-        ``RelayoutCopyBuffer``. For each consumer edge with priced candidates
-        on a group that has a copy in this solve, a *served* literal says "the
-        consumer reads this buffer from that copy": it pins the division pair
-        to one the candidates list (``_gate_divisions`` over the group's
-        pairs) and requires the copy resident. The gate then relaxes to
-        "match or served". The served literals are recorded on the consumer
-        (``relayout_reads``) for extraction and on the copy's tally for the
-        "a resident copy serves someone" constraint."""
+        An edge's relayout literal is derived, not free: it holds iff this
+        buffer is resident and the edge neither matches nor is exempt. The
+        gate then relaxes to "match, exempt or relayout"."""
         for child, compatible in kids:
             child_w = bufs[child]
-            served: list = []
-            by_group: dict[tuple[str, int], list] = {}
-            for candidate in child_w.buffer.cd_parent_relayouts.get(self.name, ()):
-                if candidate.group_key in copies:
-                    by_group.setdefault(candidate.group_key, []).append(candidate)
-            for key, candidates in sorted(by_group.items()):
-                copy_w = copies[key]
-                lit = model.new_bool_var(f"served_{self.name}__{child}__g{key[1]}")
-                _gate_divisions(
-                    model,
-                    [(c.source_division, c.consumer_division) for c in candidates],
-                    self.division,
-                    child_w.division,
-                    lit,
-                )
-                model.add_implication(lit, copy_w.in_buffer)
-                served.append(lit)
-                child_w.relayout_reads.setdefault(self.name, []).append((lit, copy_w))
-                copy_w.serves.append(lit)
+            implied = child_w.implied_reads.get(self.name)
+            if implied is not None:
+                # Derived, not free: the literal implies residency and neither
+                # of the other ways out; the clause below gives the converse.
+                model.add_implication(implied.lit, self.in_buffer)
             # A consumer outside this tiled buffer's nest reads the copied-out
             # full buffer in HBM, not the tile, so its edge puts no division
             # demand on the tile (``via_full``; None when it cannot be tiled).
             exempt = self.via_full.get(child)
-            if not served and exempt is None:
+            if implied is None and exempt is None:
                 _gate_divisions(
                     model, compatible, self.division, child_w.division, self.in_buffer
                 )
@@ -591,10 +591,16 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
             _gate_divisions(
                 model, compatible, self.division, child_w.division, match_lit
             )
-            ways = [match_lit, *served]
+            ways = [match_lit]
+            if implied is not None:
+                ways.append(implied.lit)
             if exempt is not None:
                 ways.append(exempt)
             model.add_bool_or(ways).only_enforce_if(self.in_buffer)
+            if implied is not None:
+                model.add_implication(implied.lit, match_lit.Not())
+                if exempt is not None:
+                    model.add_implication(implied.lit, exempt.Not())
 
     def constrain_merge(self, model, parent, edge) -> None:
         """An active merge means the child reuses the parent's exact per-core
@@ -801,9 +807,9 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         tensors: dict[str, _LifetimeBufferWithCpVars],
     ) -> bool:
         """Whether the optimum ``solver`` holds is the only one over the plan's
-        decision variables (residency, merges, served relayouts and division,
-        not placement). False when a different plan costs the same, or when the
-        probe ends without proving either way.
+        decision variables (residency, merges and division, which imply the
+        relayouts; not placement). False when a different plan costs the same,
+        or when the probe ends without proving either way.
         """
         decision = [v for sb in tensors.values() for v in sb.decision_variables()]
         probe = model.clone()
@@ -841,6 +847,9 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         buffer_map = {}
         for t in tensors.values():
             sym_map[t.buffer.sym_is_lx.name] = t.in_buffer
+            for implied in t.implied_reads.values():
+                symbol = relayout_edge_symbol(implied.parent, implied.consumer)
+                sym_map[symbol.name] = implied.lit
             if not isinstance(t, _CoreDivisionBufferWithCpVars):
                 continue
             # The division index itself, and the wrapper behind it for the
@@ -1140,7 +1149,6 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             for name, sb in divided.items()
             if sb.buffer.uses
             and not sb.buffer.first_use_is_read
-            and not isinstance(sb.buffer, RelayoutCopyBuffer)
             and any(not cd.tiling.is_untiled for cd in sb.buffer.core_divisions)
         }
         group: dict[str, "cp_model.IntVar"] = {}
@@ -1384,40 +1392,15 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         cost_expr: sympy.Expr | None,
     ) -> dict[str, LifetimeBoundBuffer]:
         children_of = self._get_children(tensors)
-        # Relayout copies are ordinary buffers to the placement model (the
-        # in-place relaxation and its 2D no-overlap need nothing special); the
-        # residency gate and the coupling below reference them by group.
-        copies = self._relayout_copies(tensors)
+        self._add_implied_relayouts(model, tensors)
         self._add_tiling(model, tensors, children_of)
         self._add_lifetime_ends(model, tensors, children_of)
         self._add_inplace_relaxation(model, tensors)
-        self._add_core_division(model, tensors, children_of, forced_reasons, copies)
-        self._constrain_relayout_copies(model, tensors, copies)
+        self._add_core_division(model, tensors, children_of, forced_reasons)
 
         solver = cp_model.CpSolver()
         if self._time_limit_seconds:
             solver.parameters.max_time_in_seconds = float(self._time_limit_seconds)
-        # Presolve runs on every model, priced or not: the lin_max proxy
-        # variables (see _SympyExprToCpSat._lin_max_operand) removed the
-        # subset-sum domain work that let it consume the budget, and without it
-        # the LNS workers on a priced model can run out of memory. The copy-count
-        # threshold remains as an opt-in escape hatch (off by default).
-        free_copies = sum(
-            isinstance(
-                tensors.get(copy_w.buffer.relayout_parent),
-                _CoreDivisionBufferWithCpVars,
-            )
-            for copy_w in copies.values()
-        )
-        max_copies = config.lx_solver_relayout_presolve_max_copies
-        if max_copies > 0 and free_copies > max_copies:
-            solver.parameters.cp_model_presolve = False
-            logger.info(
-                "[CP-SAT layout solver] %d relayout copies exceed the presolve "
-                "threshold of %d; solving without presolve",
-                free_copies,
-                max_copies,
-            )
         solver.parameters.num_search_workers = (
             1
             if torch.are_deterministic_algorithms_enabled()
@@ -1472,9 +1455,9 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             # Fallback discipline: the traffic objective below knows no relayout
             # price, and an unpriced shuffle looks free - the exact degeneracy
             # the cost term exists to remove. No relayout decision may be made
-            # under this objective, so every copy is pinned out.
-            for copy_w in copies.values():
-                model.add(copy_w.in_buffer == 0)
+            # under this objective, so every relayout is pinned out.
+            for implied in _implied_relayouts(tensors):
+                model.add(implied.lit == 0)
 
             # -- 1. LX residency ------------------------------------------------
             hbm_terms = [
@@ -1583,49 +1566,78 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
         return final_tensors
 
-    @staticmethod
-    def _relayout_copies(
-        bufs: dict[str, _LifetimeBufferWithCpVars],
-    ) -> dict[tuple[str, int], _CoreDivisionBufferWithCpVars]:
-        """group key -> wrapper of the group's ``RelayoutCopyBuffer`` (whose
-        ``serves`` tally the residency gate fills with the served literals of
-        the consumer edges it can carry)."""
-        copies: dict[tuple[str, int], _CoreDivisionBufferWithCpVars] = {}
-        for w in bufs.values():
-            if isinstance(w.buffer, RelayoutCopyBuffer):
-                assert isinstance(w, _CoreDivisionBufferWithCpVars)
-                copies[w.buffer.group_key] = w
-        return copies
-
-    @staticmethod
-    def _constrain_relayout_copies(
+    def _add_implied_relayouts(
+        self,
         model: "cp_model.CpModel",
         bufs: dict[str, _LifetimeBufferWithCpVars],
-        copies: dict[tuple[str, int], _CoreDivisionBufferWithCpVars],
     ) -> None:
-        """The coupling a ``RelayoutCopyBuffer`` cannot carry as data: a resident
-        copy needs its source resident under one of the divisions it was priced
-        for (its ``cost_term`` is a table over exactly those), and must serve at
-        least one consumer (a copy nobody reads is a shuffle for nothing; the
-        price already discourages it, this makes it infeasible). The consumer
-        side -- reading the copy pins the division pair and requires the copy
-        resident -- lives in ``constrain_residency``. A copy whose source is not
-        in this solve, or has no division to choose, can never fire."""
-        for copy_w in copies.values():
-            source = bufs.get(copy_w.buffer.relayout_parent)
-            if source is None or not isinstance(source, _CoreDivisionBufferWithCpVars):
-                model.add(copy_w.in_buffer == 0)
+        """One :class:`_ImpliedRelayout` per read edge whose two ends choose a
+        division in this solve and which has a priced pair whose copy fits:
+        its literal gated on those pairs, and the copy's offset and height.
+        ``constrain_residency`` defines the literal, ``_add_no_overlap_2d``
+        places its rectangle and the objective prices it
+        (``EdgeRelayoutCharge``).
+
+        The copy's height is the destination span over the destination's
+        cores, rounded up to alignment units, then per core."""
+        M = self._capacity_units
+        for child_w in bufs.values():
+            if not isinstance(child_w, _CoreDivisionBufferWithCpVars):
                 continue
-            model.add_implication(copy_w.in_buffer, source.in_buffer)
-            priced = [
-                source.division_is(i)
-                for i in sorted(copy_w.buffer.cost_by_source_division)
-            ]
-            model.add_bool_or(priced).only_enforce_if(copy_w.in_buffer)
-            if copy_w.serves:
-                model.add_bool_or(copy_w.serves).only_enforce_if(copy_w.in_buffer)
-            else:
-                model.add(copy_w.in_buffer == 0)
+            consumer = child_w.buffer
+            for parent, candidates in sorted(consumer.cd_parent_relayouts.items()):
+                source_w = bufs.get(parent)
+                if not isinstance(source_w, _CoreDivisionBufferWithCpVars):
+                    continue
+                # A pair that also matches is read directly, never copied.
+                matches = set(consumer.cd_parent_matches.get(parent, ()))
+                height_of: dict[int, int] = {}
+                kept = []
+                for c in candidates:
+                    if (c.source_division, c.consumer_division) in matches:
+                        continue
+                    cores = c.destination_num_cores
+                    units = ceil_div(
+                        ceil_div(c.destination_footprint_bytes * cores, self.alignment),
+                        cores,
+                    )
+                    if units > M:
+                        continue
+                    kept.append(c)
+                    height_of[c.consumer_division] = max(
+                        units, height_of.get(c.consumer_division, 0)
+                    )
+                if not kept:
+                    continue
+                name = f"implied_relayout:{parent}:{consumer.name}"
+                lit = model.new_bool_var(f"relayout_{parent}__{consumer.name}")
+                _gate_divisions(
+                    model,
+                    sorted({(c.source_division, c.consumer_division) for c in kept}),
+                    source_w.division,
+                    child_w.division,
+                    lit,
+                )
+                heights = [
+                    height_of.get(j, 0) for j in range(len(consumer.core_divisions))
+                ]
+                if len(heights) == 1:
+                    height: Any = heights[0]
+                else:
+                    height = model.new_int_var(0, max(heights), f"height_{name}")
+                    model.add_element(child_w.division, heights, height)
+                offset = model.new_int_var(0, max(0, M - 1), f"off_{name}")
+                model.add(offset + height <= M).only_enforce_if(lit)
+                child_w.implied_reads[parent] = _ImpliedRelayout(
+                    name=name,
+                    parent=parent,
+                    consumer=consumer.name,
+                    candidates=tuple(kept),
+                    lit=lit,
+                    offset=offset,
+                    height=height,
+                    tick=consumer.start_time,
+                )
 
     def _add_inplace_relaxation(
         self,
@@ -1781,6 +1793,26 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                     f"y_{sb.name}",
                 )
             )
+        for implied in _implied_relayouts(bufs):
+            start, end = implied.x_span
+            x_intervals.append(
+                model.new_optional_interval_var(
+                    start, end - start, end, implied.lit, f"x_{implied.name}"
+                )
+            )
+            top = model.new_int_var(
+                0, 2 * max(1, self._capacity_units), f"top_{implied.name}"
+            )
+            model.add(top == implied.offset + implied.height)
+            y_intervals.append(
+                model.new_optional_interval_var(
+                    implied.offset,
+                    implied.height,
+                    top,
+                    implied.lit,
+                    f"y_{implied.name}",
+                )
+            )
         model.add_no_overlap_2d(x_intervals, y_intervals)
 
     def _get_children(
@@ -1804,7 +1836,6 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         bufs: dict[str, _LifetimeBufferWithCpVars],
         children_of: dict[str, list[tuple[str, list[tuple[int, int]]]]],
         forced: dict[str, str],
-        copies: dict[tuple[str, int], _CoreDivisionBufferWithCpVars],
     ) -> None:
         """Pin out every buffer ``forced`` non-resident (decided declaratively by
         :meth:`MemoryPlanSolver.partition`) and install the per-buffer residency
@@ -1825,7 +1856,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 assert sb.tiled is not None, "a tileable op has a tiled literal"
                 model.add_implication(sb.in_buffer, sb.tiled)
         for sb in bufs.values():
-            sb.constrain_residency(model, children_of.get(sb.name, []), bufs, copies)
+            sb.constrain_residency(model, children_of.get(sb.name, []), bufs)
 
     # ------------------------------------------------------------------
     # Extract
@@ -1852,7 +1883,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         footprint = {name: sb.footprint(solver) for name, sb in bufs.items()}
 
         offsets: Optional[dict[str, int]] = None
-        # Relayout copies are resident buffers like any other here, so the
+        # Fired relayouts are placement units like any other here, so the
         # justify pass slides them with everything else and can never move a
         # buffer into a copy's space.
         if self._bottom_justify:
@@ -1889,7 +1920,21 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 return start, end
 
             lifetimes = {n: lifetime(n) for n in resident}
+            fired_implied = [
+                implied
+                for implied in _implied_relayouts(bufs)
+                if solver.BooleanValue(implied.lit)
+            ]
             units = [
+                _PlacementUnit(
+                    members=[implied.name],
+                    footprint=_value(solver, implied.height),
+                    start_time=implied.x_span[0],
+                    end_time=implied.x_span[1],
+                    original_offset=solver.Value(implied.offset),
+                )
+                for implied in fired_implied
+            ] + [
                 _PlacementUnit(
                     members=names,
                     footprint=max(footprint[n] for n in names),
@@ -1907,6 +1952,9 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 for name, sb in bufs.items()
                 if name not in spilled
             }
+            for implied in _implied_relayouts(bufs):
+                if solver.BooleanValue(implied.lit):
+                    offsets[implied.name] = solver.Value(implied.offset)
 
         for name, sb in bufs.items():
             t = sb.buffer
@@ -1916,31 +1964,25 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             else:
                 t.address = offsets[name]
 
-        # Read back the relayouts: a consumer whose served literal is set reads
-        # its parent from that copy, under the division pair the literal
-        # pinned. Recorded on the consumer with the copy's FINAL address (after
-        # the justify slide) for the commit path.
+        # Implied relayouts: the edge's literal says the plan relayouts it, the
+        # two chosen divisions say which pair, and the edge's own rectangle
+        # holds the copy.
         for name, sb in bufs.items():
-            for source_name, reads in sb.relayout_reads.items():
-                fired = [copy_w for lit, copy_w in reads if solver.BooleanValue(lit)]
-                if not fired:
+            for source_name, implied in sb.implied_reads.items():
+                if not solver.BooleanValue(implied.lit):
                     continue
-                assert len(fired) == 1, (
-                    f"{name} reads {source_name} through {len(fired)} copies at once"
-                )
-                (copy_w,) = fired
-                assert copy_w.name not in spilled, (
-                    f"{name} reads {source_name} from a spilled copy {copy_w.name}"
+                assert source_name not in spilled, (
+                    f"{name} relayouts {source_name}, which is spilled"
                 )
                 i = solver.Value(bufs[source_name].division)
                 j = solver.Value(sb.division)
                 (candidate,) = [
                     c
-                    for c in copy_w.buffer.candidates_for(name)
+                    for c in implied.candidates
                     if c.source_division == i and c.consumer_division == j
                 ]
                 sb.buffer.chosen_relayouts[source_name] = ChosenRelayout(
-                    candidate, offsets[copy_w.name]
+                    candidate, offsets[implied.name]
                 )
         return by_name
 

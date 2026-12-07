@@ -837,19 +837,12 @@ Environment Variables
        lowering with per-buffer LX dump and restore clones, so LX-resident
        buffers survive the call (default ``1``; set ``0`` to disable)
    * - ``SPYRE_LX_SOLVER_RELAYOUT``
-     - Let a co-optimizing solver that decides LX relayouts (today only
-       CP-SAT) choose them (default ``1``). Set ``0`` to offer it no relayout
+     - Let a co-optimizing solver that decides LX relayouts (CP-SAT and
+       the SA co-optimizer) choose them (default ``1``). Set ``0`` to offer it no relayout
        candidates, so an edge whose views differ spills to HBM and nothing
        else about the plan changes. Unlike ``SPYRE_LX_PLANNER_RELAYOUT=0``,
        restickify residency and fused-axis views stay on. Used by the
        cost-model sweep to measure the spill side of an edge
-   * - ``SPYRE_LX_SOLVER_RELAYOUT_GROUPS_PER_EDGE``
-     - Number of destination views the CP-SAT relayout enumeration keeps per
-       (source, consumer) edge, cheapest first (default ``4``; ``0`` keeps
-       every view)
-   * - ``SPYRE_LX_SOLVER_RELAYOUT_PRESOLVE_MAX_COPIES``
-     - For unpriced CP-SAT solves, skip presolve above this many relayout
-       copies (default ``0``, which disables the threshold)
    * - ``SPYRE_READ_COPY_ELISION``
      - Remove a proven-redundant read copy after LX planning; a failed proof
        leaves the graph unchanged (default ``1``; set ``0`` to disable)
