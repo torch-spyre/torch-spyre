@@ -2605,7 +2605,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     1,
                 ),
                 # A single candidate: index 0, not the value.
-                "git s_size1_dim1": (
+                "3d_k1_size1_dim1": (
                     unique_randn_along_dim((8, 1, 256), dim=1),
                     1,
                     1,
