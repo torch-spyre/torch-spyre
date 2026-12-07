@@ -908,13 +908,25 @@ def lower_topkvalue(x, k, dim):
     return result
 
 
+@register_spyre_lowering(torch.ops.spyre.to_int_floored)
+def lower_to_int_floored(x, dtype):
+    if dtype not in (torch.int32, torch.int64):
+        raise Unsupported(f"to_int_floored to {dtype}: expected int32 or int64")
+    # The device conversion floors, so skipping the trunc gives floor.
+    return to_dtype(x, dtype, skip_trunc=True)
+
+
 @register_spyre_lowering(torch.ops.spyre.topkindex)
 def lower_topkindex(x, k, dim):
-    result = Reduction.create(
-        reduction_type="topkindex",
-        input_node=x,
-        **_topk_reduction_kwargs(x, k, dim),
-    )
+    kwargs = _topk_reduction_kwargs(x, k, dim)
+    if V.graph.sizevars.statically_known_equals(kwargs["reduction_ranges"][0], 1):
+        # Inductor turns a reduction over one element into a pointwise op that
+        # returns the element, which for an index reduction is the value, not 0.
+        result = lower_full(
+            kwargs["ranges"], 0, dtype=kwargs["dst_dtype"], device=kwargs["device"]
+        )
+    else:
+        result = Reduction.create(reduction_type="topkindex", input_node=x, **kwargs)
     result.realize()
     return result
 
@@ -1078,6 +1090,49 @@ def _lower_pool2d(
     )
     result.realize()
     return result
+
+
+@register_spyre_lowering(torch.ops.spyre.histc_count)
+def lower_histc_count(idx, bin_ids, bins, out_dtype):
+    """Broadcast idx to (bins_pad, n), restickify so the bins are on the stick,
+    compare with 0..bins_pad-1 and sum down the rows in idx's dtype. Each
+    intermediate is its own realized op: split_multi_ops cannot split buffers
+    built here."""
+    aten = torch.ops.aten
+    sum_dtype = idx.get_dtype()
+    # bin_ids is the cached device ramp, shared between calls, and the count below
+    # has its shape and dtype. Inductor's buffer reuse is off on Spyre today
+    # (allow_buffer_reuse in patches.py); this keeps the ramp safe if that changes.
+    # TODO(#6700): drop this once the cached ramp is kept out of reuse.
+    V.graph.never_reuse_buffers.add(bin_ids.get_name())
+    n = int(idx.get_size()[0])
+    bins_pad = int(bin_ids.get_size()[0])
+
+    def realized(fn, *args):
+        out = fn(*args)
+        out.realize()
+        return out
+
+    def cast(t, dtype, skip_trunc=False):
+        # Synthetic origin, so the layout pass applies its dtype-conversion rule.
+        out = realized(lambda a, d: to_dtype(a, d, skip_trunc=skip_trunc), t, dtype)
+        args = (n_, dtype) if (n_ := t.get_origin_node()) is not None else ()
+        _ensure_synthetic_origin(
+            out, torch.ops.prims.convert_element_type.default, args
+        )
+        return out
+
+    rows = realized(
+        lowering.clone, lowering.expand(lowering.unsqueeze(idx, 0), [bins_pad, n])
+    )
+    xb = lowering.permute(lower_restickify(rows), [1, 0])  # (n, bins_pad)
+    eq = lowering.lowerings[aten.eq.Tensor]
+    match = realized(eq, xb, lowering.unsqueeze(bin_ids, 0))
+    counts = realized(lowering.sum_, cast(match, sum_dtype), [0])  # (bins_pad,)
+    if out_dtype != sum_dtype:
+        # Whole numbers: no trunc needed.
+        counts = cast(counts, out_dtype, skip_trunc=True)
+    return lowering.slice_(counts, 0, 0, bins)
 
 
 @register_spyre_lowering(torch.ops.aten.avg_pool2d.default)
@@ -1803,6 +1858,13 @@ def lower_spyre_from_d2d(src, dst, src_off, dst_off):
     # silently returns the first call's data. See _reoffset above.
     src = _reoffset(src, src_off)
     dst = _reoffset(dst, dst_off)
+    if list(src.get_size()) != list(dst.get_size()):
+        # Broadcast src (narrowed in copy_from_d2d, or an unexpanded copy_ source).
+        if src_off != 0:
+            # Copy a slice out first.
+            # The broadcast split can't start mid stick group.
+            src = clone(src)
+        src = lowering.expand(src, dst.get_size())
     lowering.mutate_to(dst, src)
 
 
@@ -1883,6 +1945,21 @@ def lower_slice_scatter(self, src, dim=0, start=None, end=None, step=1):
     sliced_output = ir.SliceView.create(output, dim, start, end)
     lowering.mutate_to(sliced_output, src)
     return output
+
+
+@register_spyre_lowering(torch.ops.spyre.copy)
+def lower_copy(x):
+    loader = x.make_loader()
+    pw = Pointwise.create(
+        device=x.get_device(),
+        dtype=x.get_dtype(),
+        inner_fn=loader,
+        ranges=x.get_size(),
+        origin_node=V.get_current_node(),
+        traceback=x.get_traceback(),
+    )
+    pw.realize()
+    return pw
 
 
 @register_spyre_lowering(torch.ops.spyre.restickify)

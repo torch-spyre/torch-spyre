@@ -16,6 +16,13 @@ test_suite_config:
             - TestOps::test_matrix_norm_keepdim.*
             - TestOps::test_linalg_norm_keepdim.*
             - TestOps::test_argmin_keepdim0
+            - TestOps::test_argmax_of_staggered_input_.*
+            - TestOps::test_argmax_of_too_long_dim_rejected
+            # argmin and the long cases run in the arg_reduce_argmin and
+            # arg_reduce_long shards.
+            - TestOps::test_arg_reduce_argmax_(?!\w*(dim_0_long|long_dim_of_transposed))\w*
+            - TestOps::test_arg_reduce_integer
+            - TestOps::test_spyre_arg_reduce_.*
             - TestOps::test_min_tuple_output_keepdim0
             - TestOps::test_logsumexp_keepdim0
             # test_mean has a param named "3d_dim0_keepdim" whose instantiated name
