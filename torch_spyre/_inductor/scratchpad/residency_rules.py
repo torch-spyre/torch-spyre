@@ -408,6 +408,8 @@ TRANSFER_CERTIFICATES = (
         (
             "test_solver_relayout_candidates.py::test_a_sum_takes_a_relayout_only_from_a_loop_carry",
             "test_solver_relayout_candidates.py::test_an_edge_needs_an_fx_origin_at_both_ends",
+            "test_solver_relayout_candidates.py::test_a_sum_the_program_puts_in_a_loop_takes_no_relayout",
+            "test_solver_relayout_candidates.py::test_a_post_loop_sum_of_a_carry_is_a_supported_consumer",
         ),
         (
             "test_solver_relayout_e2e.py::test_post_loop_sum_reads_a_relayout_of_a_grouped_carry",

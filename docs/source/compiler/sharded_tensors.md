@@ -26,7 +26,10 @@ allocation. Sharded tensors are the smallest faithful implementation of that mod
   points for a non-identity map exist but are pinned to identity (see
   [Roadmap extension points](#roadmap-extension-points)).
 * **Pointwise ops compiled end-to-end.** Any same-shape pointwise op runs
-  as a sharded kernel (`add` is the one the test suite pins); a chain of
+  as a sharded kernel (`add` is the one the test suite pins), and so does a
+  pointwise op whose sharded operands share one placement while one of them
+  broadcasts to the op's shape along a non-shard dim (a `[T, 1]` `Shard(0)`
+  column operand, or a `[1, 64·n]` `Shard(1)` row operand); a chain of
   them compiles as one graph, and chaining also works across compiled
   calls. Everything else that would touch sharded storage is rejected at
   compile time with a message saying why.
@@ -39,13 +42,19 @@ allocation. Sharded tensors are the smallest faithful implementation of that mod
 Beyond the op set, the compiled path admits only a narrow shape regime;
 everything outside it fails at compile time with a specific message:
 
-* Every sharded operand must share one placement and have the op's exact
-  shape — no views, slices, reshapes, broadcasts or reindexing (most views
+* Every sharded operand must share one placement and either have the op's
+  exact shape or broadcast to it along non-shard dims only, with the shard
+  dim's extent matching the op's — each core's shard then broadcasts
+  locally. No views, slices, reshapes or reindexing (most views
   of sharded storage are additionally rejected at construction; box views
   are allowed there but only for copies to the CPU; see
-  [Runtime](#runtime-storage-and-addressing-c)). Operands sharded
-  differently (`Shard(0)` with `Shard(1)`) are rejected with both placements
-  named: combining them needs data movement between shards.
+  [Runtime](#runtime-storage-and-addressing-c)). A broadcast along the
+  shard dim itself (an operand of extent 1 there would have to sit on every
+  core) is not a `Shard` operand: tag it `Replicate()` —
+  `to_sharded(x, Replicate())` gives every core one unified copy that is
+  read as a replica (see the placement table below). Operands
+  sharded differently (`Shard(0)` with `Shard(1)`) are rejected with both
+  placements named: combining them needs data movement between shards.
 * **Unsharded operands are read-only replicas.** A pointwise op on a sharded
   tensor may also read a scalar (a replicated constant) or a plain unified
   graph input of the op's shape or broadcast to it, such as a bias along the
@@ -323,12 +332,17 @@ implements:
   in-place `as_strided_` reject any view of sharded storage that keeps no
   mapping from its elements onto the shards (`check_sharded_view` in
   [spyre_views.cpp](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/csrc/spyre_views.cpp)).
-  Two kinds of view are allowed: identity views such as `detach`, and
-  *box views*: any view, with no more dimensions than the base, whose
-  elements map onto a block of the base in the base's order (`sharded_box`
-  in spyre_mem.cpp works this out from the recorded `global_shape`). Each
-  view dimension of extent greater than 1 is a base dimension with unit
-  step, in the base's order; dimensions of extent 1 may be dropped or added. So `x[8:16]`,
+  Three kinds of view are allowed: identity views such as `detach`, empty
+  views, and box views. *Empty views*, such as `x[64:]`, `x[:, 5:5]` or
+  `x[3, 0:0]`, address no element, so the mapping holds trivially; their
+  consumers see `numel() == 0` (copies return at once; fills raise "cannot
+  fill empty tensor", a current limitation for every Spyre tensor, #6268).
+  *Box views* are any view,
+  with no more dimensions than the base, whose elements map onto a block of
+  the base in the base's order (`sharded_box` in spyre_mem.cpp works this
+  out from the recorded `global_shape`). Each view dimension of extent
+  greater than 1 is a base dimension with unit step, in the base's order;
+  dimensions of extent 1 may be dropped or added. So `x[8:16]`,
   `x[:, 64:128]`, selects such as `x[3]`, `logits[:, -1]` and the scalar
   `x[3, 5]` are box views, and so are other ways to write the row `x[3]`:
   `x[3:4].squeeze(0)`, `x[3:4].t()`, `x[3].unsqueeze(0)` and
@@ -360,9 +374,14 @@ The Inductor side is led by
 whose `plan_sharded_hbm` admits a graph for sharded compilation or raises
 `Unsupported`. Its checks, in order:
 
-1. Only same-shape pointwise ops are admitted (the op-kind check is
+1. Only pointwise ops are admitted, over sharded operands of the op's shape
+   or broadcast to it along non-shard dims (the op-kind check is
    generic — not limited to `add`); mixed dtypes, dynamic shapes, and
-   views of sharded inputs are rejected with specific messages.
+   views of sharded inputs are rejected with specific messages. Each
+   sharded read must be the plain contiguous walk of its own shape with
+   the write's own iteration symbols (`_require_sharded_pointwise_read`):
+   a flipped, permuted or relaid read can send a core outside its shard,
+   so it fails closed even when its symbols look right.
 2. Every sharded input must agree with the others on placement (shard dim,
    count) — an operand-vs-operand check; each operand's own storage was
    already validated against its receipt when the tensor was created.
