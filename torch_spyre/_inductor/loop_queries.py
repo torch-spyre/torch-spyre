@@ -223,9 +223,11 @@ class LoopProgram:
         A fresh ``LoopProgram`` walks the source, so both sides come from the same
         walk. An op inserted, removed, reordered or reconstructed is caught, and so
         is a change of loop structure (an op wrapped in a new node, or moved into or
-        out of a body); a change made in place to the same op object is not. Adding
-        or removing an empty ``LoopNode`` is not caught either; that is harmless,
-        since an empty node has no ops and no span."""
+        out of a body); a change made in place to the same op object or node is not,
+        including a trip count changed in place. Adding or removing an empty
+        ``LoopNode`` is not caught either; that is harmless, since an empty node has
+        no ops and no span. A source the fresh walk cannot walk at all raises the
+        same error, with the walk's exception chained."""
         # Imported here, not at the top, so a patch of
         # ``loop_checker.checking_enabled`` takes effect (no import cycle exists).
         from .loop_checker import checking_enabled
@@ -240,7 +242,10 @@ class LoopProgram:
         try:
             now = LoopProgram(source)._built_from
         except Exception as e:
-            raise RuntimeError(stale) from e
+            raise RuntimeError(
+                f"{where}: this LoopProgram is stale, or the graph can no longer be "
+                f"walked: {type(e).__name__}: {e}"
+            ) from e
         if now != self._built_from:
             raise RuntimeError(stale)
 

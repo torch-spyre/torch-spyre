@@ -135,12 +135,11 @@ def _select_bracket_targets(
     still needed at or after it, which includes a buffer the next trip of an
     enclosing loop reads again (_at_risk_buffers). This is the gate that
     actually matters: classifying op behavior by namespace/registry is
-    unreliable in general (ops/eager.py
-    registers many aten ops, e.g. mm/add/softmax/embedding, whose eager
-    dispatch is itself a nested single-op torch.compile through the full
-    Inductor pipeline including LX planning -- exactly this hazard), so
-    buffer lifetime -- data this graph owns outright -- is what decides,
-    not op identity.
+    unreliable in general (ops/eager.py registers many aten ops, e.g.
+    mm/add/softmax/embedding, whose eager dispatch is itself a nested
+    single-op torch.compile through the full Inductor pipeline including LX
+    planning -- exactly this hazard), so buffer lifetime -- data this graph
+    owns outright -- is what decides, not op identity.
 
     Genuinely multi-output FallbackKernels (more than one trailing
     MultiOutput -- upstream's FallbackKernel.create() wraps *every*
@@ -193,7 +192,8 @@ def _select_bracket_targets(
             if getattr(op_overload, "_spyre_lx_safe", False):
                 continue
 
-        # The slot comes from the program, not from the op's list index.
+        # Its slot, which is its flat index in graph.operations; asked of the
+        # program so that _at_risk_buffers and the spans share one numbering.
         at_risk = _at_risk_buffers(graph, program.slot(op), program)
         if at_risk:
             targets.append((op, at_risk))

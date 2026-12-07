@@ -272,7 +272,8 @@ def _extern_kernel_in_live_range(
     """True if an opaque extern kernel runs at any point while the buffer is live.
 
     ``span`` is the inclusive slot range the buffer is live over, ``None`` when
-    it is unused.  For a residency check it is the program's
+    it is unused. Slots are program slots: the flat positions of
+    ``graph.operations``, which is what this scans. For a residency check it is the program's
     :meth:`LoopProgram.live_interval`, which covers the next trip of every loop
     the buffer crosses; a caller that needs a narrower stretch passes it.
 

@@ -395,9 +395,10 @@ linear walk into a quadratic one. Where a stale program would give a wrong answe
 silently, `program.check_current(graph, where="<site>")` raises a `RuntimeError`
 naming the site when the graph's leaf ops, or the loops they run in, are no longer
 the ones the program was built from (an op re-wrapped in a new node, or moved into
-or out of a body, is caught; adding or removing an empty `LoopNode` is not, which is
-harmless since it has no ops and no span); it runs only while the loop checks are on (`TORCH_SPYRE_CHECK_LOOPS`,
-or under pytest) and costs nothing otherwise.
+or out of a body, is caught; a trip count changed in place on the same node is not,
+and nor is adding or removing an empty `LoopNode`, which is harmless since it has no
+ops and no span); it runs only while the loop checks are on
+(`TORCH_SPYRE_CHECK_LOOPS`, or under pytest) and costs nothing otherwise.
 
 | Method | Answer |
 |---|---|

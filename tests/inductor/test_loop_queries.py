@@ -788,7 +788,9 @@ def test_check_current_raises_stale_when_the_walk_itself_fails(monkeypatch):
     tree = [node]
     p = LoopProgram(tree)
     node.body.append(_Extern("ext"))  # a Spyre extern in a body: the walk raises
-    with pytest.raises(RuntimeError, match=r"my_site.*stale") as info:
+    with pytest.raises(
+        RuntimeError, match=r"my_site.*stale, or the graph can no longer be walked"
+    ) as info:
         p.check_current(tree, where="my_site")
     assert "extern kernel ext" in str(info.value.__cause__)
 
