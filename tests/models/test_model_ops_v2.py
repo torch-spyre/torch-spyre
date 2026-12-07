@@ -182,6 +182,7 @@ def _build_model_ops_db() -> List[ModelOpInfo]:
                 )
             )
             model_ops_entry_by_unique_name[unique_name] = test_entry
+            model_ops_case_by_unique_name[unique_name] = ops_item
 
     return db
 
@@ -191,6 +192,9 @@ model_ops_db: List[ModelOpInfo] = []
 # variant resolver in spyre_test_base_common; dtype heuristics alone can
 # pick the wrong entry when merged YAML configs overlap in dtypes.
 model_ops_entry_by_unique_name: Dict[str, TestEntry] = {}
+# unique_name -> the ops.include item it was built from, so the framework can
+# read this one case's mode/reason/raises rather than the whole entry's mode.
+model_ops_case_by_unique_name: Dict[str, OpsNamedItem] = {}
 
 
 def _init_model_ops_db() -> None:

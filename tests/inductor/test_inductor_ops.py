@@ -62,6 +62,7 @@ from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.op_spec import spyre_arange_tensor
 from torch_spyre._inductor.split_multi_ops import (
     _index_syms,
+    _unused_load_redirects,
     _validate_split_supported,
 )
 
@@ -2603,19 +2604,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     unique_randn_along_dim((1, 128), dim=1),
                     4,
                     1,
-                ),
-            },
-            # The cast's fp32 value lacks the second stick of a stick pair, so it
-            # reads memory that was never written: the result is wrong on most runs
-            # and right on some, and a pass is reported, not an error.
-            "expect_fail_unstable": {
-                "2d_batch1_k4_dim1_lt64": (
-                    "the cast's fp32 value lacks the second stick of a stick pair "
-                    "(#3999), so the indices come back wrong on most runs"
-                ),
-                "2d_batch1_k4_dim1_gt64": (
-                    "the cast's fp32 value lacks the second stick of a stick pair "
-                    "(#3999), so the indices come back wrong on some runs"
                 ),
             },
         },
@@ -10297,6 +10285,16 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ),
             },
         },
+        # glu reads its input twice in one body, a * sigmoid(b) over the two
+        # halves of ``dim``. Only the read under the sigmoid may move to the
+        # sigmoid's buffer when the body is split (issue #6921).
+        ("test_glu", "test_glu_cpu"): {
+            "param_sets": {
+                "last_dim": (-1, cached_randn((4, 128))),
+                "first_dim": (0, cached_randn((4, 128))),
+                "rank3_wide": (-1, cached_randn((1, 64, 2048))),
+            },
+        },
         # A view that splits the stick dim into (heads, D) and then slices or
         # strides D makes the read walk the stick-tile dim in steps (``2*d1``).
         # That stride used to inflate the dim's footprint and double every
@@ -11225,30 +11223,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             return scalar_result, tensor_result
 
         _compare_op_with_cpu(fn, None, x, y, scalar)
-
-    def test_scalar_comparison(self):
-        self.test_eq_scalar_int_42()
-
-    def test_eq_scalar_constant_int(self):
-        self.test_eq_scalar_int_10()
-
-    def test_eq_scalar_constant_float(self):
-        self.test_eq_scalar_float_3_5()
-
-    def test_eq_scalar_constant_negative(self):
-        self.test_eq_scalar_negative_5()
-
-    def test_eq_scalar_constant_zero(self):
-        self.test_eq_scalar_zero()
-
-    def test_eq_scalar_constant_multidim(self):
-        self.test_eq_scalar_multidim_2d()
-
-    def test_eq_scalar_constant_large_tensor(self):
-        self.test_eq_scalar_multidim_large()
-
-    def test_eq_scalar_vs_tensor_comparison(self):
-        self.test_eq_scalar_vs_tensor_mixed()
 
     @pytest.mark.filterwarnings("ignore::torch_spyre.ops.fallbacks.FallbackWarning")
     def test_unary_op(self, op, x):
@@ -13614,6 +13588,72 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
     def test_split_multi_ops_view_loads_cpu(self, op, x):
         # Small integers convert to fp32 exactly, so any difference is a wrong row.
         self.compare_with_cpu(op, x, atol=0, rtol=0)
+
+    def test_glu_cpu(self, dim, x):
+        # Compiled path only: eager aten::glu is not registered (issue #496).
+        self.compare_with_cpu(
+            lambda x: torch.nn.functional.glu(x, dim), x, run_eager=False
+        )
+
+    def test_split_multi_ops_redirects_unused_loads_only(self):
+        """A load moves to an intermediate's buffer only if nothing else uses it."""
+
+        def load(vid, name, index):
+            return ("load", vid, (), {"_name": name, "_index": index})
+
+        (i0,) = _index_syms(1)
+        cases = {
+            # glu: the load under the sigmoid moves, the multiply's own does not.
+            "one_buffer_loaded_twice": (
+                [
+                    load(0, "arg", i0),
+                    load(1, "arg", i0 + 32),
+                    ("sigmoid", 2, (1,), {}),
+                    ("mul", 3, (0, 2), {}),
+                ],
+                {2: "buf_sigmoid"},
+                {1: "buf_sigmoid"},
+            ),
+            # One loaded value feeds both the intermediate and the final op.
+            "one_load_used_twice": (
+                [
+                    load(0, "arg", i0),
+                    ("sigmoid", 1, (0,), {}),
+                    ("mul", 2, (0, 1), {}),
+                ],
+                {1: "buf_sigmoid"},
+                {},
+            ),
+            # Every load feeds an intermediate; the final op reads none directly.
+            "all_loads_under_intermediates": (
+                [
+                    load(0, "a", i0),
+                    ("to_dtype", 1, (0,), {}),
+                    load(2, "b", i0),
+                    ("abs", 3, (2,), {}),
+                    ("add", 4, (1, 3), {}),
+                ],
+                {1: "buf_cast", 3: "buf_abs"},
+                {0: "buf_cast", 2: "buf_abs"},
+            ),
+            # A constant is not a buffer the load can move to.
+            "constant_is_not_an_intermediate": (
+                [
+                    load(0, "arg", i0),
+                    ("constant", 1, (), {"fill_value": 2.0, "dtype": torch.float32}),
+                    ("mul", 2, (0, 1), {}),
+                    ("abs", 3, (2,), {}),
+                ],
+                {2: "buf_mul"},
+                {0: "buf_mul"},
+            ),
+        }
+        for case, (trace, bufnames, expected) in cases.items():
+            with self.subTest(case):
+                compute = [e for e in trace if e[0] != "load"]
+                self.assertEqual(
+                    _unused_load_redirects(trace, compute[:-1], bufnames), expected
+                )
 
     def test_split_multi_ops_view_loads_guard(self):
         """split_multi_ops refuses an intermediate only if it combines view loads."""
