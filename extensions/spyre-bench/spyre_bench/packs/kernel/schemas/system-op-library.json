@@ -6,10 +6,9 @@
  "additionalProperties": false,
  "properties": {
   "library": {
-   "enum": [
-    "torch-spyre",
-    "torch-cpu"
-   ]
+   "type": "string",
+   "pattern": "^[a-z0-9][a-z0-9._-]*$",
+   "description": "the op library under test, named by whoever ships it (torch-spyre, torch-cpu, ...)"
   },
   "precision": {
    "enum": [
@@ -20,10 +19,9 @@
    ]
   },
   "harness": {
-   "enum": [
-    "harness-a",
-    "pytorch-benchmark"
-   ]
+   "type": "string",
+   "pattern": "^[a-z0-9][a-z0-9._-]*$",
+   "description": "the measuring harness; a runner this pack or the catalog declares"
   },
   "flags": {
    "type": "object",

@@ -9,14 +9,16 @@ spec:
   version: 0.2.0
   requires: {core: "0.2"}
   types:
-    - {name: vllm, for: System, schema: schemas/system-vllm.json, refs: {model: Model}}
-    - {name: hf-transformers, for: System, schema: schemas/system-hf-transformers.json, refs: {model: Model}}
-    - {name: lm-eval-model, for: System, schema: schemas/system-lm-eval.json, refs: {model: Model}}
+    # One System type for every engine: the `engine` field says which. Per-engine types (llm/vllm,
+    # llm/hf-transformers, llm/lm-eval-model) held identical fields and only multiplied the schemas.
+    - {name: engine, for: System, schema: schemas/system-engine.json, refs: {model: Model}}
+    # No runner on these Workload types: which harness drives a load depends on the serving engine
+    # under test, not on the load shape, so the System's `engine` (or a case's run.runner) names it.
+    # That is what lets one serve/latency/throughput definition measure vLLM, SGLang or any other.
     - name: serve
       for: Workload
       schema: schemas/workload-serve.json
       levels: [service]
-      runner: vllm-bench
       load: [closed, open, batch, ramp]
       default_metrics: [llm.ttft.p99, llm.itl.median, llm.output_throughput, core.host_mem.peak]
       scenarios:
@@ -24,21 +26,22 @@ spec:
         multi_stream: {executor: closed, concurrency: 8, requests: 1024}
         server: {executor: open, rate: 1.0, arrival: poisson, duration: 10m, warmup: 1m}
         offline: {executor: batch, requests: 2048}
-    - {name: latency, for: Workload, schema: schemas/workload-latency.json, levels: [model], runner: vllm-bench,
+    - {name: latency, for: Workload, schema: schemas/workload-latency.json, levels: [model],
        load: [iterations], default_metrics: [llm.batch_latency.mean]}
-    - {name: throughput, for: Workload, schema: schemas/workload-throughput.json, levels: [model], runner: vllm-bench,
+    - {name: throughput, for: Workload, schema: schemas/workload-throughput.json, levels: [model],
        load: [batch], default_metrics: [llm.output_throughput, llm.request_throughput]}
-    - {name: startup, for: Workload, schema: schemas/workload-startup.json, levels: [service], runner: vllm-bench,
+    - {name: startup, for: Workload, schema: schemas/workload-startup.json, levels: [service],
        load: [], default_metrics: [llm.startup.cold, llm.startup.warm]}
     - {name: lm-eval, for: Workload, schema: schemas/workload-lm-eval.json, levels: [model, service], runner: lm-eval,
        load: [], default_metrics: [llm.eval.exact_match], non_identity: [flags.output_path, flags.log_samples]}
-    - {name: parity, for: Workload, schema: schemas/workload-parity.json, levels: [service], runner: vllm-bench,
+    - {name: parity, for: Workload, schema: schemas/workload-parity.json, levels: [service],
        load: [], default_metrics: [llm.parity.greedy_match_ratio]}
-    - {name: generate, for: Workload, schema: schemas/workload-generate.json, levels: [service], runner: vllm-bench,
+    - {name: generate, for: Workload, schema: schemas/workload-generate.json, levels: [service],
        load: [batch], default_metrics: [core.duration]}
   vocabularies:
     levels: [model]
   attributes:
+    - {key: system.engine, class: identity, role: root, type: string, plot: true, stored_in: benchmarks.props, description: "the serving engine under test; identity, so two engines are separate series, and plottable, so one chart can compare them"}
     - {key: system.model, class: run, role: root, type: string, plot: true, stored_in: benchmarks.props}
     - {key: system.model_id, class: identity, role: root, type: string, stored_in: benchmarks.props}
     - {key: system.precision, class: identity, role: root, type: enum, values: [fp32, bf16, fp16, fp8, fp4, int8, int4], plot: true, stored_in: benchmarks.props}
@@ -55,9 +58,6 @@ spec:
     - {key: run.quality.temperature, class: run, role: root, type: float, order: numeric, stored_in: benchmark_runs.props}
     - {key: run.quality.seed, class: run, role: root, type: int, order: numeric, stored_in: benchmark_runs.props, description: "a run attribute, never identity"}
     - {key: run.quality.samples_digest, class: run, role: root, type: string, stored_in: benchmark_runs.props, description: "digest of the per-sample attachment kept beside the Result"}
-  runners:
-    - {name: vllm-bench, protocol: process/v1, command: [python3, -m, spyre_bench.llm.vllm_runner]}
-    - {name: lm-eval, protocol: process/v1, command: [python3, -m, spyre_bench.llm.lm_eval_runner]}
   gates:
     - {id: llm.server_ready, phase: in, reason: SERVER_START_FAILED}
     - {id: llm.dataset_digest, phase: post, reason: DATASET_MISMATCH, check: "run.quality.dataset_digest equals the digest the Benchmark's input declares"}

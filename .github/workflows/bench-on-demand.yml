@@ -306,6 +306,12 @@ jobs:
             echo "::error::no AIU device on this runner (AIU_WORLD_SIZE='${AIU_WORLD_SIZE:-unset}', SPYRE_DEVICES='${SPYRE_DEVICES:-unset}'); the op cases need one"
             exit 1
           fi
+          # Named for the same reason: a runner whose image bakes no shared venv fails inside `source`
+          # with a bare "No such file or directory" that names neither the venv nor what to ask for.
+          if [ ! -f "${PREBAKED_VENV_PATH}/bin/activate" ]; then
+            echo "::error::no shared venv at ${PREBAKED_VENV_PATH}; the benchmarks run from the image's venv, so this job needs an image runner set that bakes one (runner_label=image_spyre_backend, or a per-PR image_spyre_backend_pr_<component>_<sha12>)"
+            exit 1
+          fi
           # shellcheck disable=SC1091
           source "${PREBAKED_VENV_PATH}/bin/activate"
           make bench-run BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
@@ -367,6 +373,57 @@ jobs:
           branch: ${{ inputs.pr_number != '' && format('pr-{0}', inputs.pr_number) || inputs.ref || github.ref_name }}
           sha: ${{ inputs.ref || github.sha }}
           # The orchestrator's per-leg uuid when it dispatched this run, so the rows join its leg.
+          run-id: ${{ inputs.run_id || steps.collect.outputs.run_id }}
+          gha-run-id: ${{ github.run_id }}
+          component: torch-spyre
+          trigger-type: ${{ inputs.test_type || 'perf' }}
+          platform: x86_64
+          artifact-id: ${{ needs.artifact_identity.outputs.record }}
+          torch-spyre-dir: ${{ github.workspace }}
+          clickhouse-v2-host: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
+            || secrets.CLICKHOUSE_HOST_DEV)) }}
+          clickhouse-v2-port: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
+            && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
+            && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
+          clickhouse-v2-user: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV))
+            }}
+          clickhouse-v2-pass: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV))
+            }}
+          clickhouse-db-v2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV))
+            }}
+
+      # What the cost model predicted for each kernel the suite compiled, beside what the suite measured. Folded and
+      # ingested separately from the perf report: these are model outputs, so they are a benchmarks-dir kind
+      # (record_type kernel_cost), and both steps are advisory -- a cost-model problem must not fail a perf run.
+      #
+      # Cadence, not every run: a prediction is keyed by a content hash of the kernel and readers take the NEWEST row
+      # per key, so a row written from a PR-comment request would become the stored prediction the Perf Lab shows for
+      # every build sharing that kernel -- unmerged code silently answering for main. Only the scheduled cells
+      # (BENCH_PURPOSE nightly/weekly, set by the Jenkins bench preset) write the catalog; an on-demand run still
+      # produces the sidecars for whoever asked, it just does not record them.
+      - name: Fold the per-kernel cost sidecars
+        id: kernel_cost
+        if: ${{ steps.collect.outputs.ready == 'true' && contains(fromJSON('["nightly","weekly"]'), env.BENCH_PURPOSE) }}
+        continue-on-error: true
+        run: |
+          make bench-kernel-cost BENCH_INGEST=0 \
+            BENCH_KERNEL_COST_PY="${GITHUB_WORKSPACE}/.bench-venv/bin/python"
+          if [ -f "${BENCH_RESULTS_DIR}/kernel-cost/kernel_cost.json" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::no per-kernel cost records (the suite compiled none, or BENCH_KERNEL_COST=0)"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ingest the per-kernel cost model into ClickHouse (${{ env.BENCH_CLICKHOUSE_ENV }})
+        if: ${{ steps.kernel_cost.outputs.ready == 'true' }}
+        continue-on-error: true
+        uses: ./.github/actions/ingest-xml-to-clickhouse
+        with:
+          benchmarks-dir: ${{ env.BENCH_RESULTS_DIR }}/kernel-cost
+          workflow: bench-on-demand
+          branch: ${{ inputs.pr_number != '' && format('pr-{0}', inputs.pr_number) || inputs.ref || github.ref_name }}
+          sha: ${{ inputs.ref || github.sha }}
           run-id: ${{ inputs.run_id || steps.collect.outputs.run_id }}
           gha-run-id: ${{ github.run_id }}
           component: torch-spyre
