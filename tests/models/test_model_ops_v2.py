@@ -438,6 +438,9 @@ class TestSpyreModelOps(TestCase):
         assert not device_replace_disabled, (
             "Tentatively, --no-device-replace option is disabled"
         )
+        ignore_device_options: bool = bool(
+            pytestconfig.getoption("--ignore-device-options", default=False)
+        )
 
         method_name = self._testMethodName
         ops_item: OpsNamedItem = op.ops_item
@@ -538,6 +541,17 @@ class TestSpyreModelOps(TestCase):
                         f"[LAYOUT] calling to_spyre() for shape={list(x.shape)}"
                     )
                     return arg_spec.tensor.to_spyre(x)
+                if (
+                    not ignore_device_options
+                    and arg_spec is not None
+                    and hasattr(arg_spec, "tensor")
+                    and getattr(arg_spec.tensor, "device_options", None) is not None
+                ):
+                    logger.debug(
+                        f"[DEVICE_OPTIONS] {arg_spec.tensor.device_options} "
+                        f"for shape={list(x.shape)}"
+                    )
+                    return arg_spec.tensor.to_spyre_with_device_options(x, test_device)
                 logger.debug(f"[PLAIN]  plain .to(device) for shape={list(x.shape)}")
                 return x.to(test_device)
 
@@ -601,9 +615,14 @@ class TestSpyreModelOps(TestCase):
 
         # Tensor kwargs are taken from cpu_sample so both runs see identical
         # values; device_kwargs only contributes the device-resolved scalars.
+        # Their specs make the move honor a kwarg's device_options.
+        kwarg_specs = ops_item.sample_inputs_func.kwarg_tensor_specs()
+
         def _test_kwarg(k: str, v: Any) -> Any:
             cpu_v = cpu_sample.kwargs.get(k)
-            return _to_target_device(cpu_v if _contains_tensor(cpu_v) else v)
+            if _contains_tensor(cpu_v):
+                return _to_target_device(cpu_v, kwarg_specs.get(k))
+            return _to_target_device(v)
 
         # torch.to names its destination positionally.
         for idx, dev_value in device_arg_values.items():
@@ -614,10 +633,9 @@ class TestSpyreModelOps(TestCase):
             test_sample = SampleInput(
                 test_args[0],
                 args=tuple(test_args[1:]),
-                # NOTE: kwargs are plain values only (dim, dtype, keepdim, etc.) —
-                # resolved_kwargs() raises on a tensor/device_layout spec. If that
-                # changes, this needs the same arg_spec-based layout lookup as
-                # _to_target_device uses for positional args above.
+                # NOTE: a tensor kwarg is moved with its own spec (see
+                # _test_kwarg), so its device_options is honored; a bare
+                # device_layout dict is rejected by resolved_kwargs().
                 kwargs={k: _test_kwarg(k, v) for k, v in device_kwargs.items()},
             )
         else:

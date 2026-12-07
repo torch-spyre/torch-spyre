@@ -80,6 +80,13 @@ _VALID_INIT_STRATEGIES = {
     "uniform",
 }
 
+# Spyre upload layouts a tensor entry may request with ``device_options``. Each
+# names the torch_spyre.model_utils DMA helper that model.to("spyre") applies to
+# that kind of weight, so a weight-reading op is tested in its real layout:
+#   indirect_access   -> _dma_to_spyre_indirect_access (2D nn.Embedding table)
+#   dim_order_swapped -> _dma_to_spyre_dim_order_swapped (2D nn.Linear weight)
+_VALID_DEVICE_OPTIONS = {"indirect_access", "dim_order_swapped"}
+
 _VALID_TEST_MODES = {MODE_MANDATORY_SUCCESS, MODE_XFAIL, MODE_XFAIL_STRICT, MODE_SKIP}
 
 # --------------------

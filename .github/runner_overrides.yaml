@@ -23,6 +23,7 @@ test_ingest_kernel_xml_config.yaml: spyre_pf_x0
 test_ingest_xml_config.yaml: spyre_pf_x0
 test_mark_retried_config.yaml: spyre_pf_x0
 test_model_ops_capability_config.yaml: spyre_pf_x0
+test_model_ops_device_options_config.yaml: spyre_pf_x0
 test_model_ops_v1_parity_config.yaml: spyre_pf_x0
 test_oot_framework_utils_config.yaml: spyre_pf_x0
 test_regex_config.yaml: spyre_pf_x0

@@ -24,6 +24,7 @@ from .oot_test_constants import (
     MODE_MANDATORY_SUCCESS,
     MODE_XFAIL,
     MODE_XFAIL_STRICT,
+    _VALID_DEVICE_OPTIONS,
     _VALID_DTYPE_STRINGS,
     _VALID_INIT_STRATEGIES,
     _VALID_TEST_MODES,
@@ -108,6 +109,9 @@ class InputTensorSpec(BaseModel):
     stride: Optional[List[int]] = None
     storage_offset: int = 0
     device_layout: Optional["SpyreTensorLayoutSpec"] = None
+    # Upload with the model loader's layout for this kind of weight; see
+    # _VALID_DEVICE_OPTIONS and to_spyre_with_device_options().
+    device_options: Optional[str] = None
 
     @field_validator("dtype")
     @classmethod
@@ -117,6 +121,16 @@ class InputTensorSpec(BaseModel):
         if bare not in _VALID_DTYPE_STRINGS:
             raise ValueError(
                 f"Unknown dtype {v!r}. Valid values: {sorted(_VALID_DTYPE_STRINGS)}"
+            )
+        return v
+
+    @field_validator("device_options")
+    @classmethod
+    def validate_device_options(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and v not in _VALID_DEVICE_OPTIONS:
+            raise ValueError(
+                f"Unknown device_options {v!r}. "
+                f"Valid values: {sorted(_VALID_DEVICE_OPTIONS)}"
             )
         return v
 
@@ -174,6 +188,17 @@ class InputTensorSpec(BaseModel):
             if not low < high:
                 raise ValueError(
                     f"uniform requires low < high, got low={low} high={high}"
+                )
+        if self.device_options is not None:
+            if len(self.shape) != 2:
+                raise ValueError(
+                    f"device_options {self.device_options!r} requires a 2-D shape, "
+                    f"got {self.shape}"
+                )
+            if self.device_layout is not None:
+                raise ValueError(
+                    "device_options and device_layout both choose the device "
+                    "layout; give only one"
                 )
         if self.stride is not None and len(self.stride) != len(self.shape):
             raise ValueError(
@@ -246,6 +271,36 @@ class InputTensorSpec(BaseModel):
         if dtype_override is not None and resolved.is_floating_point:
             return dtype_override
         return resolved
+
+    def to_spyre_with_device_options(
+        self, cpu_tensor: torch.Tensor, device: torch.device
+    ) -> torch.Tensor:
+        """Upload a CPU tensor with the layout named by ``device_options``.
+
+        Calls the torch_spyre.model_utils DMA helper that ``model.to("spyre")``
+        applies to this kind of weight, so the op reads the weight in the same
+        device layout it has in the model.
+        """
+        from torch_spyre.model_utils import (
+            _dma_to_spyre_dim_order_swapped,
+            _dma_to_spyre_indirect_access,
+        )
+
+        assert self.device_options is not None, (
+            "to_spyre_with_device_options() needs device_options to be set"
+        )
+        if self.device_options == "dim_order_swapped":
+            return _dma_to_spyre_dim_order_swapped(cpu_tensor, device=device)
+        dst = _dma_to_spyre_indirect_access(cpu_tensor, device=device)
+        if dst is None:
+            # The loader falls back to the default layout here; a spec that
+            # asks for indirect_access must not silently test another layout.
+            raise ValueError(
+                f"device_options 'indirect_access' cannot lay out shape "
+                f"{list(cpu_tensor.shape)} {cpu_tensor.dtype}: its hidden dim is "
+                f"not a multiple of the Spyre stick size"
+            )
+        return dst
 
     def to_spyre(self, cpu_tensor: torch.Tensor) -> torch.Tensor:
         """Transfer a CPU tensor to Spyre with explicit SpyreTensorLayout.
@@ -999,6 +1054,18 @@ class InputsEdits(BaseModel):
 
     def has_inputs(self) -> bool:
         return bool(self.args) or bool(self.kwargs)
+
+    def kwarg_tensor_specs(self) -> Dict[str, InputArg]:
+        """Parsed specs of the tensor / tensor_list kwargs, by kwarg name.
+
+        kwargs stay raw dicts until resolved_kwargs builds them; this gives the
+        device transfer the same per-tensor spec positional args have.
+        """
+        return {
+            k: _parse_input_arg(v)
+            for k, v in self.kwargs.items()
+            if isinstance(v, dict) and ("tensor" in v or "tensor_list" in v)
+        }
 
     def build_cpu_args(
         self,
