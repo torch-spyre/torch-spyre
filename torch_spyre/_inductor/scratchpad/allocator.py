@@ -3530,8 +3530,10 @@ def check_priced_footprints(
     predicted tile by ``output_partition`` (``tile_sizes``); the apply divides
     the op's ranges per dim and rebuilds the device layout through
     ``_resize_device_layout``. Those agree only if resizing divides the
-    device byte size exactly -- plausible, since ``build_tiling_space`` never
-    tiles the stick dim, but per-dim device padding could re-round. An
+    device byte size exactly. That is plausible: ``build_tiling_space`` never
+    tiles the stick dim, and the one stick-dim tiling a span-overflow menu
+    holds is the planner's, which ``_post_tile_stick_alignment_error`` keeps to
+    whole sticks. But per-dim device padding could re-round. An
     applied footprint *larger* than the priced one would overlap whatever
     was packed above this buffer's LX interval; a smaller one only leaves
     part of the interval unused, so it is logged rather than refused.
@@ -3924,7 +3926,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             # lexicographic ladder rank residency, cuts, parallelism and
             # division shape instead. Off this path the expression is unchanged
             # and still the objective, also for span-overflow menus of several
-            # tilings (``_extra_tile_tiebreak`` orders their ties).
+            # tilings (``_extra_tile_tiebreak`` and ``_planner_tiling_tiebreak``
+            # order their ties).
             logger.debug(
                 "cost objective skipped: auto_coarse_tiling makes tile size and "
                 "cut count decision axes the cost model cannot score"
@@ -3997,10 +4000,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 [bufmap[name] for name in feature_names]
             )
             # Then the tilings of the span-overflow menus: among plans priced
-            # equally, an op takes the fewest tiles.
+            # equally, an op takes the fewest tiles, then the planner's tiling.
+            menu_buffers = [bufmap[name] for name in sorted(menus) if name in bufmap]
             tile_tiebreak = self._extra_tile_tiebreak(
-                [bufmap[name] for name in sorted(menus) if name in bufmap]
-            )
+                menu_buffers
+            ) + self._planner_tiling_tiebreak(menu_buffers, menus)
             cost_expr = cost_expr + core_tiebreak + tile_tiebreak
         result = solver.plan_layout_and_core_divisions(cost_expr)
         if any(buffer.lx_relayout_plans for buffer in result):
@@ -4107,6 +4111,42 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 for count in buf.sym_tile_counts.values()
             )
         )
+
+    @staticmethod
+    def _planner_tiling_tiebreak(
+        buffers: Sequence[LifetimeBoundBuffer],
+        menus: Mapping[str, tuple[TileSpec, ...]],
+    ):
+        """``CostParams.planner_tiling_tiebreak_ns`` for each of ``buffers``' ops
+        that takes a tiling other than the first on its span-overflow menu, the
+        planner's (``coarse_tiling._span_overflow_candidates``).
+
+        Tilings can tie on the cost and on the tile count too, for example the
+        same count on two dims. The solver could then return any of them,
+        depending on which search worker finishes first. This term is smaller
+        than one trip of the extra-tile term, so it only orders the ties that
+        term leaves, toward the tiling the pass would apply. It reads the
+        division symbol (``KroneckerDelta`` of each division with the first
+        tiling), which every engine binds. A buffer with no other tiling to
+        choose contributes nothing."""
+        rate = _COST_PARAMS.planner_tiling_tiebreak_ns
+        if rate <= 0:
+            return sympy.Integer(0)
+        terms = []
+        for buf in buffers:
+            menu = menus.get(buf.name)
+            if not isinstance(buf, CoreDivisionBuffer) or not menu:
+                continue
+            first = [
+                i for i, cd in enumerate(buf.core_divisions) if cd.tiling == menu[0]
+            ]
+            if not first or len(first) == len(buf.core_divisions):
+                continue
+            taken = sympy.Add(
+                *(sympy.KroneckerDelta(buf.sym_division, i) for i in first)
+            )
+            terms.append(rate * (1 - taken))
+        return sympy.sympify(sum(terms))
 
     def _extract_op_features(
         self,
@@ -6433,21 +6473,22 @@ def allocator_plans_span_overflow(
     menus. That is CP-SAT with ortools. The annealer, the pruned exhaustive
     search and the placement-only allocators keep the pass. Work division must
     be left to the solve as well (:func:`solve_decides_work_division`), because
-    the planner's tilings are then applied after work division. A graph with
-    sharded placements keeps the pass: the shard plan, which runs after the
-    pass, must see every op that reads a sharded buffer, and tiling adds such
-    ops.
-    """
-    from torch_spyre._inductor.sharded_hbm import graph_placements
+    the planner's tilings are then applied after work division.
 
+    A graph with sharded placements is planned here too. The shard plan then
+    runs before any tiling, on the untiled graph its checks are written for.
+    The readers a tiling adds are checked after LX planning
+    (``sharded_hbm.check_sharded_consumers``), and a group with an op on
+    sharded storage is refused (``coarse_tiling.span_overflow_tilings``). The
+    answer no longer depends on ``graph``; callers and tests still pass it.
+    """
+    del graph
     if config.ignore_span_overflow_hints or not solve_decides_work_division():
         return False
-    if not (
+    return (
         isinstance(allocator, CoOptimizingAllocator)
         and allocator.takes_span_overflow_tilings
-    ):
-        return False
-    return not graph_placements(graph)
+    )
 
 
 def solve_decides_span_overflow_tiling(graph: GraphLowering) -> bool:

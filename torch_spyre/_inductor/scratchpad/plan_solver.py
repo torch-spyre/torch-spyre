@@ -686,7 +686,8 @@ def cost_expr_record(
     ``core_tiebreak`` is the allocator's idle-core term, already part of
     ``cost_expr``: not a latency, so it is recorded apart from the bundles, and
     ``objective_ns`` exceeds the bundle and relayout terms by its value.
-    ``tile_tiebreak`` is its extra-tile term, recorded the same way.
+    ``tile_tiebreak`` is its two tiling terms (extra-tile, then planner's
+    tiling), recorded the same way.
 
     ``context`` is whatever the caller knows and this function cannot see -- the
     environment the plan was made in, and how the solve went -- so a reader gets

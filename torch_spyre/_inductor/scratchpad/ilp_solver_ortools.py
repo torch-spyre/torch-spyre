@@ -66,7 +66,9 @@ constraint model over :class:`CoreDivisionBuffer`s:
   only when it cannot be lowered. The cuts' copy traffic, which the expression
   cannot see, is added in ns. Ties between tilings go to the fewest tiles
   through a small term the allocator adds to the expression
-  (``CostParams.extra_tile_tiebreak_ns``).
+  (``CostParams.extra_tile_tiebreak_ns``), and ties left after that to the
+  tiling first on its menu, the planner's, through another
+  (``CostParams.planner_tiling_tiebreak_ns``).
 
 After the solve, ``_justify`` slides each in-place-merged placement unit down to
 the lowest free address, squeezing out float gaps the search leaves. It coarsens
@@ -342,6 +344,11 @@ class _LifetimeBufferWithCpVars(Generic[_BufT]):
         # a copy op writes each tile out to the full buffer in HBM. The
         # objective charges each cut.
         self.cut: Optional[cp_model.IntVar] = None
+        # True iff the chosen division tiles a reduction (K) axis; set only on a
+        # buffer whose menu holds such a tiling. A K-tiled op is always cut:
+        # each trip's combine op (in place of a copy) adds a partial result into
+        # an accumulator, which can be read only after the loop.
+        self.k_tiled: Optional[cp_model.IntVar] = None
         # Slot at which this op's nest finishes: right after its own write
         # (plus one slot for the copy when cut), or the end of the next op's
         # nest when the two are joined in one nest. ``None`` marks an op that
@@ -1055,6 +1062,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         cuts: dict[str, cp_model.IntVar] = {}
         for name, is_tiled in tiled.items():
             sb = divided[name]
+            sb.k_tiled = self._k_tiled_literal(model, sb)
             diffs: list["cp_model.IntVar"] = []
             # A graph output is copied out whatever its consumers do.
             unshareable = getattr(sb.buffer, "boundary", None) == BufferType.Output
@@ -1076,6 +1084,10 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 _gate_divisions(
                     model, pairs, sb.division, divided[child].division, d.negated()
                 )
+                if sb.k_tiled is not None:
+                    # A reader in the K-tiled op's nest would read a partial
+                    # result, so every reader is outside it.
+                    model.add_implication(sb.k_tiled, d)
                 diffs.append(d)
                 # An untiled producer's group id also differs from its
                 # consumer's, but there is no full buffer then: the consumer
@@ -1103,6 +1115,22 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
         self._add_nest_ends(model, divided, groups, cuts)
         self._add_nest_starts(model, divided, groups)
+
+    @staticmethod
+    def _k_tiled_literal(
+        model: "cp_model.CpModel", sb: _LifetimeBufferWithCpVars
+    ) -> Optional["cp_model.IntVar"]:
+        """The literal "the chosen division tiles a reduction (K) axis", or
+        ``None`` when no division on the menu does."""
+        flags = [
+            int(any(axis.is_reduction for axis in cd.tiling.axes))
+            for cd in sb.buffer.core_divisions
+        ]
+        if not any(flags):
+            return None
+        k_tiled = model.new_bool_var(f"k_tiled_{sb.name}")
+        model.add_element(sb.division, flags, k_tiled)
+        return k_tiled
 
     @staticmethod
     def _add_partial_reduction_cut_guard(
@@ -1402,6 +1430,19 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 getattr(b, "boundary", BufferType.Intermediate)
                 == BufferType.Intermediate
             )
+            unmodelled = max(0, b.read_count - len(kids))
+            if sb.k_tiled is not None:
+                # The copy-out terms below are for a cut whose tile a copy op
+                # drains. A K-tiled cut has a combine op instead, priced here.
+                terms += CpSatLayoutSolver._k_tile_traffic_terms(model, sb, unmodelled)
+                copy_cut = model.new_bool_var(f"copy_cut_{name}")
+                model.add_bool_and([cut, sb.k_tiled.negated()]).only_enforce_if(
+                    copy_cut
+                )
+                model.add_bool_or([cut.negated(), sb.k_tiled]).only_enforce_if(
+                    copy_cut.negated()
+                )
+                cut = copy_cut
             resident_cut = model.new_bool_var(f"resident_cut_{name}")
             model.add_bool_and([cut, sb.in_buffer]).only_enforce_if(resident_cut)
             model.add_bool_or([cut.negated(), sb.in_buffer.negated()]).only_enforce_if(
@@ -1431,7 +1472,6 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             # carry (an extern kernel, say), which can only be outside the nest.
             if is_intermediate:
                 terms.append(resident_cut_bytes)
-            unmodelled = max(0, b.read_count - len(kids))
             if unmodelled:
                 terms.append(unmodelled * b.size * resident_cut)
             for kid in kids:
@@ -1442,6 +1482,48 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                     [via_full.negated(), sb.in_buffer.negated()]
                 ).only_enforce_if(outside.negated())
                 terms.append(b.size * outside)
+        return terms
+
+    @staticmethod
+    def _k_tile_traffic_terms(
+        model: "cp_model.CpModel", sb: _LifetimeBufferWithCpVars, unmodelled: int
+    ) -> list[cp_model.LinearExprT]:
+        """HBM traffic of a K tiling, for each division on the menu that has one.
+
+        The lowering adds an accumulator the size of the output, in HBM. A fill
+        op writes it once, before the loop. On each of the ``T`` trips a combine
+        op reads the trip's partial result and the accumulator, and writes the
+        accumulator: ``2 * T + 1`` transfers of the output's size. The partial
+        result is full-size on every trip. Resident, it costs nothing more.
+        Spilled, each trip writes it to HBM and the combine reads it back. The
+        expression already prices the ``T`` writes (the op's write does not
+        advance on K, so its loop factor is ``T``), so this adds the ``T``
+        reads. The ladder's ``spill_cost`` prices one write, not ``T``, but the
+        ladder runs only when the expression cannot be lowered.
+
+        Readers outside the nest read the accumulator. The caller prices the
+        modelled ones as any cut's outside reads. ``spill_cost`` prices the
+        ``unmodelled`` ones while the partial result is spilled, and this prices
+        them while it resides.
+        """
+        b = sb.buffer
+        terms: list[cp_model.LinearExprT] = []
+        for i, cd in enumerate(b.core_divisions):
+            if not any(axis.is_reduction for axis in cd.tiling.axes):
+                continue
+            trips = cd.tiling.tile_count
+            chosen = sb.division_is(i)
+            terms.append((2 * trips + 1) * b.size * chosen)
+            spilled = model.new_bool_var(f"k_spilled_{sb.name}_{i}")
+            model.add_bool_and([chosen, sb.in_buffer.negated()]).only_enforce_if(
+                spilled
+            )
+            model.add_bool_or([chosen.negated(), sb.in_buffer]).only_enforce_if(
+                spilled.negated()
+            )
+            terms.append(trips * b.size * spilled)
+            if unmodelled:
+                terms.append(unmodelled * b.size * (chosen - spilled))
         return terms
 
     def _ns_per_unit(self) -> float:
