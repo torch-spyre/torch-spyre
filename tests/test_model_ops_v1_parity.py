@@ -152,6 +152,38 @@ def test_content_based_names_parse_into_the_same_v1_variants():
     }
 
 
+def test_mandatory_success_statuses_classify_as_the_statuses_they_replace():
+    """The suite is mandatory_success (#6937): a working case logs PASSED, not XPASS.
+
+    The parser reads PASSED/FAILED as XPASS/XFAIL, so the dashboard keeps one
+    record per case and one status vocabulary across the change.
+    """
+    log = LOG.replace(" XPASS [", " PASSED [").replace(" XFAIL [", " FAILED [")
+    log = log.replace("2 xpassed, 1 xfailed", "2 passed, 1 failed")
+    parsed = _parser().parse_log_file(log, "1", "M 1 Spyre", "m-1")
+    ops = parsed["operations"]
+
+    def names(kind):
+        return {v["test_name"] for g in ops[kind] for v in g.get("variants", [])}
+
+    assert names("spyre_enabled") == {
+        "test_model_ops_db_torch_mul__11111111_spyre_bfloat16"
+    }
+    assert names("not_implemented") == {
+        "test_model_ops_db_torch_add__22222222_spyre_bfloat16"
+    }
+    assert names("cpu_fallback") == {
+        "test_model_ops_db_torch_arange__33333333_spyre_float16"
+    }
+    statuses = {
+        v["status"]
+        for kind in ("spyre_enabled", "not_implemented")
+        for g in ops[kind]
+        for v in g.get("variants", [])
+    }
+    assert statuses == {"XPASS", "XFAIL"}
+
+
 def test_junit_verdicts_match_the_log_parser():
     parsed = _parser().parse_log_file(LOG, "1", "M 1 Spyre", "m-1")
     cases = [

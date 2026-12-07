@@ -32,8 +32,10 @@ from torch.testing._internal.common_utils import run_tests, TestCase
 
 import torch_spyre  # noqa: F401
 import torch_spyre._inductor as spyre_inductor
+from torch_spyre._monkey_patch import _reserved_dims_key
 from torch_spyre._C import (
     as_strided_with_layout,
+    carries_reservation,
     get_reserved_dims,
     reinterpret_tensor_with_layout,
     set_spyre_tensor_layout,
@@ -240,6 +242,52 @@ class TestGetReservedDims(TestCase):
         self.assertNotEqual(plain.device_tensor_layout(), other)
         set_spyre_tensor_layout(plain, other)
         self.assertEqual(plain.device_tensor_layout(), other)
+
+    def test_non_intact_view_has_its_own_reuse_key(self) -> None:
+        # A row view keeps the map, but get_reserved_dims() reports None for it,
+        # as for a never-declared tensor. The guard and FX-cache key must still
+        # tell them apart, or the view reuses a graph compiled for a plain tensor
+        # and skips propagate_layouts' refusal of a relayout of a reserved input.
+        _, x_dev = declared_tensor()
+        view = x_dev[:490]
+        plain = torch.rand(630, 1024, dtype=torch.float16).to(DEVICE)[:490]
+        self.assertIsNone(get_reserved_dims(view))
+        self.assertTrue(carries_reservation(view))
+        self.assertFalse(carries_reservation(plain))
+        self.assertIsNone(_reserved_dims_key(plain))
+        self.assertIsNotNone(_reserved_dims_key(view))
+        self.assertNotEqual(_reserved_dims_key(view), _reserved_dims_key(x_dev))
+        self.assertFalse(carries_reservation(torch.rand(4, 4)))
+
+    def test_layout_differing_only_in_valid_elements(self) -> None:
+        # The view constructors compare geometry only
+        # (equals_ignoring_valid_elements), so a view over the same bytes keeps
+        # the map. set_spyre_tensor_layout compares with strict ==, because new
+        # valid extents change what the tensor reports, so it refuses.
+        _, x_dev = declared_tensor()
+        layout = x_dev.device_tensor_layout()
+        valid = dict(layout.valid_elements)
+        key = next(k for k, n in valid.items() if n > 1)
+        valid[key] -= 1
+        changed = SpyreTensorLayout(
+            layout.device_size,
+            layout.stride_map,
+            layout.device_dtype,
+            valid,
+            layout.element_arrangement,
+        )
+        self.assertNotEqual(changed, layout)
+        self.assertTrue(changed.equals_ignoring_valid_elements(layout))
+
+        view = as_strided_with_layout(
+            x_dev, tuple(x_dev.shape), tuple(x_dev.stride()), 0, changed
+        )
+        self.assertEqual(get_reserved_dims(view), DECLARATION)
+
+        with self.assertRaisesRegex(RuntimeError, "changing the device layout"):
+            set_spyre_tensor_layout(x_dev, changed)
+        self.assertEqual(x_dev.device_tensor_layout(), layout)
+        self.assertEqual(get_reserved_dims(x_dev), DECLARATION)
 
     def test_same_geometry_views_share_the_base_data(self) -> None:
         # The host-to-device copy rounds fp16, so compare with what the device

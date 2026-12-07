@@ -424,6 +424,14 @@ def _(input: torch.Tensor):
     return input.new_empty(input.size())
 
 
+def _narrow_broadcast_dims(src: torch.Tensor) -> torch.Tensor:
+    # A stride-0 dim repeats one value: keep one, lower_spyre_from_d2d expands it.
+    for d in range(src.dim()):
+        if src.stride(d) == 0 and src.size(d) > 1:
+            src = src.narrow(d, 0, 1)
+    return src
+
+
 @torch.library.custom_op(
     "spyre::copy_from_d2d", mutates_args=("dst",), device_types="spyre"
 )
@@ -463,6 +471,7 @@ def copy_from_d2d(
     # #2084). Patch is call-scoped to leave process-wide dynamo behavior alone.
     # Note: one compiled binary per unique (input shape, offsets) tuple;
     # dynamo's cache_size_limit is bumped to 1024 in torch_spyre/__init__.py.
+    src = _narrow_broadcast_dims(src)
     with torch._dynamo.config.patch(specialize_int=True):
         return compiled(src, dst, src_off, dst_off)
 

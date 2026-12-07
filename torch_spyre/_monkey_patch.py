@@ -186,6 +186,28 @@ def _layout_to_non_blocking(args, kwargs) -> bool:
     return torch._C._nn._parse_to(*args, **kwargs)[2]
 
 
+def _layout_dst_stride(src, device_layout) -> tuple[int, ...]:
+    """Host strides of the ``dst`` of ``src.to(device_layout=...)``.
+
+    An expanded device ``src`` gets dense strides, as ``empty_like``, unless the
+    layout stores the broadcast (a 0 in ``stride_map`` on a device dim of size
+    > 1): then ``dst`` keeps the 0 strides so its host view matches the layout.
+    A host ``src`` keeps its strides: the host-to-device copy reads it through
+    them.
+    """
+    import torch
+
+    stride = src.stride()
+    if src.device.type == "cpu":
+        return stride
+    if not any(st == 0 and n > 1 for n, st in zip(src.size(), stride)):
+        return stride
+    layout = zip(device_layout.device_size, device_layout.stride_map)
+    if any(st == 0 and n > 1 for n, st in layout):
+        return stride
+    return torch.empty_like(src, device="meta").stride()
+
+
 def _reserve_and_copy(
     src, spec: _DynamicSpec, allocate, non_blocking: bool = False
 ) -> "torch.Tensor":
@@ -279,7 +301,10 @@ def _sharding_key(tensor) -> tuple | None:
 
     Part of guards and the FX graph cache key: a sharded input compiles to a
     non-unified kernel, so it must never reuse an unsharded kernel (or one
-    with another sharding), and vice versa.
+    with another sharding), and vice versa. A ``Replicate()``-tagged tensor
+    has its own signature, so its placement is part of what a kernel was
+    compiled for and a replicated tensor never shares an entry with a plain
+    unified one.
     """
     import torch
 
@@ -292,6 +317,10 @@ def _sharding_key(tensor) -> tuple | None:
         return None
     from torch_spyre import _C
 
+    if _C._spyre_is_replicated(tensor):
+        # (kind, copies): one unified copy today; a per-core replica would be
+        # a different copy count, hence a different key.
+        return ("replicate", 1)
     if not _C._spyre_is_sharded(tensor):
         return None
     info = _C._spyre_sharding_info(tensor)
@@ -451,7 +480,11 @@ def _patch_tensor_for_spyre():
             from torch_spyre._C import spyre_empty_with_layout
 
             dst = spyre_empty_with_layout(
-                self.size(), self.stride(), dtype, device_layout, device=device
+                self.size(),
+                _layout_dst_stride(self, device_layout),
+                dtype,
+                device_layout,
+                device=device,
             )
 
             if self.device.type == "cpu":
@@ -1653,12 +1686,18 @@ def _reserved_dims_key(tensor):
     the layout the cache and the guards already compare reflects only ``max``
     and the fake input carries only a symbol. Anything that decides whether a
     compiled result can be reused for this tensor has to compare this too.
+
+    A view that still carries a reservation but no longer matches its
+    allocation (``carries_reservation`` true, ``get_reserved_dims`` None) gets
+    its own marker rather than None. Otherwise it would reuse a graph compiled
+    for an undeclared tensor of the same layout, and skip the compile-time
+    refusal in propagate_layouts of a relayout of a reserved input.
     """
-    from torch_spyre._C import get_reserved_dims
+    from torch_spyre._C import carries_reservation, get_reserved_dims
 
     reserved = get_reserved_dims(tensor)
     if not reserved:
-        return None
+        return "non-intact reservation" if carries_reservation(tensor) else None
     return tuple(
         (dim, spec["min"], spec["max"], spec["granularity"])
         for dim, spec in sorted(reserved.items())
