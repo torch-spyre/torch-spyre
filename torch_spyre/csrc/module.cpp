@@ -640,6 +640,8 @@ PYBIND11_MODULE(_C, m) {
             return py::cast(span);
           },
           py::arg("slot_id"))
+      .def("release_slot", &flex::SharedMetadata::releaseSlot,
+           py::arg("slot_id"))
 
       // End of Shared Metadata bindings
 
