@@ -30,7 +30,12 @@ from torch._dynamo.guards import GuardBuilder
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from torch_spyre._C import SpyreTensorLayout, _spyre_empty_sharded, _spyre_layout_guard
+from torch_spyre._C import (
+    SpyreTensorLayout,
+    _spyre_empty_sharded,
+    _spyre_layout_guard,
+    _spyre_mark_replicated,
+)
 from torch_spyre._monkey_patch import _reserved_dims_key, _sharding_key
 
 DEVICE = "spyre"
@@ -169,6 +174,12 @@ def _verdicts(expected, candidates):
     return {name: entry.guard_manager.check({"x": c}) for name, c in candidates.items()}
 
 
+def _replicated(host: torch.Tensor) -> torch.Tensor:
+    tensor = host.to(DEVICE)
+    _spyre_mark_replicated(tensor)
+    return tensor
+
+
 def _candidates():
     host = _host()
     spec = {"min": 8, "max": SHAPE[0], "granularity": 8}
@@ -194,17 +205,20 @@ def _candidates():
         "sharded_8_twin": _spyre_empty_sharded(SHARDED_SHAPE, torch.float16, 0, 8),
         "sharded_16": _spyre_empty_sharded(SHARDED_SHAPE, torch.float16, 0, 16),
         "sharded_dim_1": _spyre_empty_sharded(SHARDED_SHAPE, torch.float16, 1, 8),
+        "replicated": _replicated(host),
+        "replicated_twin": _replicated(host),
     }
 
 
 @pytest.mark.parametrize(
-    "expected", ["contiguous", "offset_64", "reserved", "sharded_8"]
+    "expected", ["contiguous", "offset_64", "reserved", "sharded_8", "replicated"]
 )
 def test_dynamo_guards_match_the_python_guard_this_replaced(expected, monkeypatch):
     """Through TENSOR_MATCH as Dynamo builds it: the stock tensor check, then the Spyre one.
 
     The candidates differ from ``expected`` in what TENSOR_MATCH compares (rows, dtype,
-    device) and in what only the Spyre guard does (layout, offset, reservation, sharding).
+    device) and in what only the Spyre guard does (layout, offset, reservation, sharding,
+    Replicate() placement).
     """
     candidates = _candidates()
     with torch.no_grad():

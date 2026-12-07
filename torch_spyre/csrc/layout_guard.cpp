@@ -16,9 +16,10 @@
 
 // What a compiled graph baked in about a Spyre input beyond the sizes and
 // strides TENSOR_MATCH compares: its SpyreTensorLayout, storage offset
-// (#3770), sharding and dynamic= reservation. Dynamo evaluates the guard for
-// every guarded Spyre tensor, weights included, on every call of a compiled
-// function, so the guard manager calls this object directly: no Python runs.
+// (#3770), sharding or Replicate() placement and dynamic= reservation.
+// Dynamo evaluates the guard for every guarded Spyre tensor, weights
+// included, on every call of a compiled function, so the guard manager calls
+// this object directly: no Python runs.
 
 #include "layout_guard.h"
 
@@ -41,10 +42,13 @@
 namespace spyre {
 namespace {
 
+// _sharding_key's tuple: ("replicate", 1) for a Replicate()-tagged tensor,
+// which is never sharded, else (shard_dim, num_shards, shard_device_bytes).
 struct ShardingKey {
-  int64_t shard_dim;
-  uint32_t num_shards;
-  uint64_t shard_device_bytes;
+  bool replicated = false;
+  int64_t shard_dim = 0;
+  uint32_t num_shards = 0;
+  uint64_t shard_device_bytes = 0;
   bool operator==(const ShardingKey&) const = default;
 };
 
@@ -58,13 +62,18 @@ const SpyreTensorImpl* spyre_impl(const at::Tensor& tensor) {
 }
 
 std::optional<ShardingKey> sharding_key(const at::Tensor& tensor) {
+  if (spyre_is_replicated(tensor)) {
+    return ShardingKey{.replicated = true};
+  }
   if (!spyre_is_sharded(tensor)) {
     return std::nullopt;
   }
   const auto* ctx = static_cast<const SharedOwnerCtx*>(
       tensor.storage().data_ptr().get_context());
   const auto& info = *ctx->sharding;
-  return ShardingKey{info.shard_dim, info.num_shards, info.shard_device_bytes};
+  return ShardingKey{.shard_dim = info.shard_dim,
+                     .num_shards = info.num_shards,
+                     .shard_device_bytes = info.shard_device_bytes};
 }
 
 bool same_reserved(const ReservedDims& a, const ReservedDims& b) {
@@ -117,7 +126,9 @@ class LayoutGuard {
     std::ostringstream out;
     out << layout_.toString() << " and storage_offset == " << storage_offset_
         << " and sharding == ";
-    if (sharding_.has_value()) {
+    if (sharding_.has_value() && sharding_->replicated) {
+      out << "('replicate', 1)";
+    } else if (sharding_.has_value()) {
       out << "(" << sharding_->shard_dim << ", " << sharding_->num_shards
           << ", " << sharding_->shard_device_bytes << ")";
     } else {
