@@ -130,6 +130,7 @@ from torch_spyre._inductor.wsr.tile import (
     compute_tile_stride,
 )
 from utils_inductor import (
+    assert_layout_equal,
     expects_raise,
     ir_computed_buffer,
     ir_input_loader,
@@ -2618,6 +2619,140 @@ class TestDivideRanges(unittest.TestCase):
                     tile_size, tile_stride, torch.float16, [0, 1, 2]
                 )
                 self.assertEqual(result, expected)
+
+    # Padded layouts (#6824).
+
+    @staticmethod
+    def _padded(stl, padded):
+        """``stl`` with device dims ``padded`` (``{device dim: extent}``)
+        padded, keeping its valid_elements."""
+        from torch_spyre._C import SpyreTensorLayout
+
+        device_size = list(stl.device_size)
+        for dim, extent in padded.items():
+            assert device_size[dim] < extent, (device_size, padded)
+            device_size[dim] = extent
+        return SpyreTensorLayout(
+            device_size, stl.stride_map, stl.device_dtype, stl.valid_elements
+        )
+
+    def _divide_padded(self, host_size, padded, tiled_dim, count):
+        """Divide host dim ``tiled_dim`` of a buffer with ``padded`` device
+        dims by ``count``; return the identity map and the tile's layout."""
+        from torch_spyre._inductor.wsr.loop_tiling_common import _non_stick_host_dims
+
+        op, layout = self._make_ftl_op(host_size, list(range(len(host_size))))
+        layout.device_layout = self._padded(layout.device_layout, padded)
+        known = _non_stick_host_dims(op, layout.device_layout)
+        _divide_ranges(op, Integer(count), tiled_dims=[tiled_dim])
+        return known, layout.device_layout
+
+    def test_divide_ranges_shrinks_a_padded_dim(self):
+        """The issue's case: 60 rows padded to 64, tiled 4 ways. The tile is
+        15 rows on the device too; its padding was past the last tile."""
+        from torch_spyre._C import SpyreTensorLayout
+
+        known, tile = self._divide_padded([60, 64], {1: 64}, tiled_dim=0, count=4)
+        self.assertEqual(known, {1: 0})
+        expected = SpyreTensorLayout(
+            [1, 15, 64], [64, 64, 1], _FP16, {(0, 2): 64, (1,): 15}
+        )
+        assert_layout_equal(self, tile, expected)
+
+    def test_divide_ranges_keeps_an_untiled_dims_padding(self):
+        """d1's 60 padded to 64 stays padded when d0 is tiled."""
+        from torch_spyre._C import SpyreTensorLayout
+
+        known, tile = self._divide_padded([4, 60, 128], {0: 64}, tiled_dim=0, count=4)
+        self.assertEqual(known, {0: 1, 2: 0})
+        expected = SpyreTensorLayout(
+            [64, 2, 1, 64],
+            [128, 64, 0, 1],
+            _FP16,
+            {(0,): 60, (1, 3): 128, (2,): 1},
+        )
+        assert_layout_equal(self, tile, expected)
+
+    def test_divide_ranges_padded_dim_the_size_of_another(self):
+        """d1 padded to 64 has d0's size, so two device dims of extent 64
+        could each be d0. Coordinate identity names both."""
+        from torch_spyre._C import SpyreTensorLayout
+
+        known, tile = self._divide_padded([64, 60, 128], {0: 64}, tiled_dim=0, count=4)
+        self.assertEqual(known, {0: 1, 2: 0})
+        expected = SpyreTensorLayout(
+            [64, 2, 16, 64],
+            [128, 64, 7680, 1],
+            _FP16,
+            {(0,): 60, (1, 3): 128, (2,): 16},
+        )
+        assert_layout_equal(self, tile, expected)
+
+    def test_resize_device_layout_matches_a_padded_dim_by_count(self):
+        """Without coordinate identity, a padded dim is matched by its valid
+        count, not its device extent. A map that does not fit the layout (here
+        naming the inner stick) is ignored the same way."""
+        from torch_spyre._C import SpyreTensorLayout
+        from torch_spyre._inductor.wsr.coarse_tile import _resize_device_layout
+
+        stl = self._padded(SpyreTensorLayout([60, 64], torch.float16), {1: 64})
+        expected = SpyreTensorLayout(
+            [1, 15, 64], [64, 64, 1], _FP16, {(0, 2): 64, (1,): 15}
+        )
+        for known in (None, {2: 0}):
+            with self.subTest(known=known):
+                tile = _resize_device_layout(
+                    stl, [60, 64], [15, 64], non_stick_host_dims=known
+                )
+                assert_layout_equal(self, tile, expected)
+
+    def test_resize_device_layout_padded_sticks(self):
+        """A stick dim padded past ceil(host / 64) sticks keeps its padding
+        when another dim shrinks, and loses it when the stick dim does."""
+        from torch_spyre._C import SpyreTensorLayout
+        from torch_spyre._inductor.wsr.coarse_tile import _resize_device_layout
+
+        size = [4, 60, 256]
+        base = SpyreTensorLayout(size, torch.float16)
+        self.assertEqual(list(base.device_size), [60, 4, 4, 64])
+        stl = self._padded(base, {1: 5})
+        # (name, tile host size, the tile's device layout)
+        cases = (
+            (
+                "other dim",
+                [1, 60, 256],
+                SpyreTensorLayout(
+                    [60, 5, 1, 64],
+                    [256, 64, 0, 1],
+                    _FP16,
+                    {(0,): 60, (1, 3): 256, (2,): 1},
+                ),
+            ),
+            (
+                "stick dim",
+                [4, 60, 128],
+                SpyreTensorLayout(
+                    [60, 2, 4, 64],
+                    [128, 64, 7680, 1],
+                    _FP16,
+                    {(0,): 60, (1, 3): 128, (2,): 4},
+                ),
+            ),
+        )
+        for name, tile_size, expected in cases:
+            with self.subTest(name):
+                tile_stride = [
+                    int(s)
+                    for s in compute_tile_stride(size, [15360, 256, 1], tile_size)
+                ]
+                tile = _resize_device_layout(
+                    stl,
+                    size,
+                    tile_size,
+                    old_host_stride=[15360, 256, 1],
+                    new_host_stride=tile_stride,
+                )
+                assert_layout_equal(self, tile, expected)
 
 
 def _mock_op_out_coords(op):
