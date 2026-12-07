@@ -727,3 +727,73 @@ def test_a_member_whose_loop_depth_is_not_its_placement_raises():
     p = LoopProgram([_Op("pre"), _node("n0", [_Op("k"), w], trip=2)], input_names=())
     with pytest.raises(RuntimeError, match=r"w: 2 loop level\(s\).* 1 loop"):
         p.live_interval("OUT")
+
+
+def test_check_current_passes_on_an_unchanged_graph(monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    tree = [_Op("a"), _node("n0", [_Op("b")]), _Op("c")]
+    graph = SimpleNamespace(operations=tree)
+    p = LoopProgram(graph)
+    p.check_current(graph, where="site")
+    p.check_current(tree, where="site")
+    p.check_current(OpsView(tree), where="site")
+
+
+@pytest.mark.parametrize("edit", ["insert", "swap", "body_insert", "remove"])
+def test_check_current_raises_after_the_graph_changed(edit, monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    a, b, c = _Op("a"), _Op("b"), _Op("c")
+    node = _node("n0", [b])
+    tree = [a, node, c]
+    graph = SimpleNamespace(operations=tree)
+    p = LoopProgram(graph)
+    if edit == "insert":
+        tree.insert(1, _Op("x"))
+    elif edit == "swap":
+        tree[0], tree[2] = tree[2], tree[0]
+    elif edit == "body_insert":
+        node.body.append(_Op("y"))
+    else:
+        tree.remove(c)
+    with pytest.raises(RuntimeError, match=r"my_site.*stale"):
+        p.check_current(graph, where="my_site")
+
+
+def test_check_current_does_not_walk_when_checks_are_off(monkeypatch):
+    from torch_spyre._inductor import loop_queries
+
+    tree = [_Op("a")]
+    p = LoopProgram(tree)
+    tree.append(_Op("b"))
+
+    def boom(_):
+        raise AssertionError("walked")
+
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "0")
+    monkeypatch.setattr(loop_queries, "all_ops", boom)
+    p.check_current(tree, where="site")
+
+
+def test_scratchpad_liveness_of_a_program_equals_calculate_liveness():
+    from torch_spyre._inductor.scratchpad.utils import (
+        calculate_liveness,
+        liveness,
+    )
+
+    x = _Op("x", writes=["x"], reads=["in0"])
+    many = _Op("many", writes=["m"], reads=["c0", "c1", "c2", "c3", "c4"])
+    alloc = _Alloc("t")
+    w = _Op("w", writes=["t"], reads=["x"])
+    r = _Op("r", reads=["t", "x", "x@512"], writes=["y"])
+    ops = [x, many, _node("n0", [alloc, w, r], trip=4), _Op("z", reads=["y"])]
+    # in1 is a graph input no op names.
+    graph = SimpleNamespace(operations=ops, graph_input_names=["in0", "in1"])
+    flat = SimpleNamespace(operations=OpsView(ops), graph_input_names=["in0", "in1"])
+    got = liveness(LoopProgram(graph))
+    want = calculate_liveness(flat)
+    assert got == want
+    assert list(got) == list(want)  # the key order, whatever PYTHONHASHSEED is
+    assert got["in1"] == [] and got["t"] == [2, 3, 4]
+    assert list(got)[:2] == ["in0", "in1"]  # inputs first, as today
+    accessed = LoopProgram(graph).accessed_buffers()
+    assert "in1" not in accessed and set(accessed) == set(want) - {"in1"}

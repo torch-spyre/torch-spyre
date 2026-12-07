@@ -212,6 +212,71 @@ def _stick_host_dim(op: ComputedBuffer, device_layout) -> int | None:
         return None
 
 
+def _non_stick_host_dims(op: ComputedBuffer, device_layout) -> dict[int, int]:
+    """Host dim of each non-stick device dim of ``op``'s output, recovered from
+    coordinate identity (#6824).
+
+    A device dim belongs to host dim ``p`` when its device coordinate is the
+    same expression as host coordinate ``p``, and no other host coordinate is.
+    That holds whatever the two extents are, so it names a padded dim (device
+    extent larger than the host one) and tells apart two dims of equal size,
+    where the size-based inference in ``_resize_device_layout`` cannot. The
+    in-stick dim and the stick's tile-count dim are never included: their
+    coordinates are a remainder and a quotient of the stick host coordinate.
+
+    Like ``_stick_host_dim``, this extends the identity for a resize to more
+    dims; neither the host-to-device mapping nor any host state is stored on the
+    layout. A device dim whose coordinate is compound (``2*d0``, ``d0*K + d1``)
+    or constant is left out, and so is everything when the coordinates cannot
+    be computed; the caller falls back to inference for those dims.
+
+    Compute it on the full buffer, before ``_divide_ranges`` changes anything:
+    the device coordinates pair the layout's ``stride_map`` with the op's host
+    strides, and once the layout takes the tile's strides, a permuted layout's
+    old stride for one host dim can be another's new one.
+    """
+    from ..pass_utils import try_device_coordinates
+
+    try:
+        writes = op.get_read_writes().writes
+        if not writes:
+            return {}
+        out_dep = next(iter(writes))
+        host_layout = op.get_layout()
+        if not (
+            isinstance(out_dep, MemoryDep) and isinstance(host_layout, FixedLayout)
+        ):
+            return {}
+        ind_sizes = indirect_sizes_from_op(op)
+        dcoords = try_device_coordinates(device_layout, out_dep, ind_sizes)
+        if not dcoords:
+            return {}
+        hcoords = host_coordinates(host_layout, out_dep, ind_sizes)
+    except Exception:
+        # Identity recovery is best-effort; any failure falls back to inference.
+        # The fallback is the size match that a padded dim fails, so log the
+        # failure: a regression here should show up as more than a refused tiling.
+        logger.debug(
+            "_non_stick_host_dims(%s): coordinate identity failed; falling back "
+            "to size inference",
+            op.get_name(),
+            exc_info=True,
+        )
+        return {}
+
+    result: dict[int, int] = {}
+    for j, dcoord in enumerate(dcoords[:-1]):
+        if not dcoord.free_symbols:
+            continue
+        matches = [p for p, hcoord in enumerate(hcoords) if hcoord == dcoord]
+        if len(matches) == 1:
+            result[j] = matches[0]
+    # Two device dims on one host dim is a split or a broadcast, not a 1:1
+    # identity: leave both to inference.
+    claimed = list(result.values())
+    return {j: p for j, p in result.items() if claimed.count(p) == 1}
+
+
 def _op_reads(op: ComputedBuffer) -> set[str]:
     """Return the set of buffer names op reads (via MemoryDep).
 
@@ -681,6 +746,18 @@ def _divide_ranges(
 
     hinted_ranges = _loop_var_hinted_ranges(op)
 
+    # Name the output's non-stick device dims by coordinate identity (#6824)
+    # now, while the op's ranges and host strides still match the device
+    # layout's stride_map. Once the layout below takes the tile's strides, a
+    # permuted layout's old stride for one host dim can be another's new one,
+    # and the device coordinates would name the wrong host dim.
+    full_layout = getattr(op, "layout", None)
+    non_stick_hd = (
+        _non_stick_host_dims(op, full_layout.device_layout)
+        if isinstance(full_layout, FixedTiledLayout)
+        else {}
+    )
+
     before_symbols = None
     fused_before_symbols = None
     if tiled_dims and hasattr(op, "work_div_loop_info"):
@@ -792,6 +869,8 @@ def _divide_ranges(
     stick_hd = _stick_host_dim(op, layout.device_layout)
     # The real strides, not the contiguous ones of the two sizes: this op may
     # write its output in a permuted order, and its stride_map follows that.
+    # The non-stick dims are named by coordinate identity too, so a padded dim
+    # need not match its host dim by size (#6824).
     layout.device_layout = _resize_device_layout(
         layout.device_layout,
         old_host_size,
@@ -799,6 +878,7 @@ def _divide_ranges(
         stick_host_dim=stick_hd,
         old_host_stride=[int(s) for s in old_stride],
         new_host_stride=[int(s) for s in layout.stride],
+        non_stick_host_dims=non_stick_hd,
     )
     return _DivideRangesResult(retiled_info, symbol_remap)
 

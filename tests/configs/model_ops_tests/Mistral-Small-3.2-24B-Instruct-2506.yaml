@@ -81,13 +81,17 @@ test_suite_config:
       tests:
         - names:
             - TestSpyreModelOps::test_model_ops_db
-          mode: xfail
+          mode: mandatory_success
           tags:
             - model__Mistral-Small-3.2-24B-Instruct-2506
           edits:
             ops:
               include:
                 - name: torch.nn.functional.embedding
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: 'a restickify of the whole [131072, 5120] vocab table needs a per-core span of 320 MB, over the 256 MB limit (#6882, device side
+                    #4218)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -433,6 +437,9 @@ test_suite_config:
                     - tensorsoncpu
                     - torch.functional.meshgrid.1
                 - name: torch.getitem
+                  mode: xfail_strict
+                  raises: AssertionError
+                  reason: 'a zero-stride (expanded) int64 operand reads back wrong values (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor_list:
@@ -460,6 +467,9 @@ test_suite_config:
                     - tensorsoncpu
                     - torch.getitem.3
                 - name: torch.stack
+                  mode: xfail_strict
+                  raises: AssertionError
+                  reason: 'a zero-stride (expanded) int64 operand reads back wrong values (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor_list:
@@ -747,6 +757,9 @@ test_suite_config:
                     - fp32operation
                     - torch.to.5
                 - name: torch.full
+                  mode: xfail_strict
+                  raises: AssertionError
+                  reason: 'a bf16 fill of -3.3895e38 comes back wrong for every element (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - value: (1064, 1064)
@@ -1112,6 +1125,9 @@ test_suite_config:
                     - bf16operation
                     - torch.add.3
                 - name: torch.nn.functional.scaled_dot_product_attention
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: lower_pad_sequence asserts pad_extent=-488 for the non-stick-aligned 1064-row sequence (#3113)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -1783,6 +1799,9 @@ test_suite_config:
                     - constant
                     - torch.eq.1
                 - name: torch.sum
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: 'summing a bool tensor lowers to a dl16tofp32 argument the backend rejects (no issue yet; #6937)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -2839,6 +2858,9 @@ test_suite_config:
                     - constant
                     - torch.add_.1
                 - name: torch.index_copy_
+                  mode: xfail_strict
+                  raises: AssertionError
+                  reason: the index is drawn with repeats, where index_copy_ is undefined, so CPU and device keep different writers (#6883)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -3172,6 +3194,9 @@ test_suite_config:
                     - constant
                     - torch.getitem.17
                 - name: torch.nn.functional.linear
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: a restickify of the whole [131072, 5120] weight needs a per-core span of 320 MB, over the 256 MB limit (#6882)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -3196,6 +3221,10 @@ test_suite_config:
                     - constant
                     - torch.nn.functional.linear.12
                 - name: torch.nn.functional.embedding
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: 'a restickify of the whole [131072, 5120] vocab table needs a per-core span of 320 MB, over the 256 MB limit (#6882, device side
+                    #4218)'
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -4249,6 +4278,9 @@ test_suite_config:
                     - constant
                     - torch.getitem.21
                 - name: torch.nn.functional.linear
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: a restickify of the whole [131072, 5120] weight needs a per-core span of 320 MB, over the 256 MB limit (#6882)
                   sample_inputs_func:
                     args:
                       - tensor:
