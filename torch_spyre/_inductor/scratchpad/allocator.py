@@ -3559,8 +3559,10 @@ def check_priced_footprints(
     predicted tile by ``output_partition`` (``tile_sizes``); the apply divides
     the op's ranges per dim and rebuilds the device layout through
     ``_resize_device_layout``. Those agree only if resizing divides the
-    device byte size exactly -- plausible, since ``build_tiling_space`` never
-    tiles the stick dim, but per-dim device padding could re-round. An
+    device byte size exactly. That is plausible: ``build_tiling_space`` never
+    tiles the stick dim, and the one stick-dim tiling a span-overflow menu
+    holds is the planner's, which ``_post_tile_stick_alignment_error`` keeps to
+    whole sticks. But per-dim device padding could re-round. An
     applied footprint *larger* than the priced one would overlap whatever
     was packed above this buffer's LX interval; a smaller one only leaves
     part of the interval unused, so it is logged rather than refused.
@@ -4020,10 +4022,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 [bufmap[name] for name in feature_names]
             )
             # Then the tilings of the span-overflow menus: among plans priced
-            # equally, an op takes the fewest tiles.
+            # equally, an op takes the fewest tiles, then the planner's tiling.
+            menu_buffers = [bufmap[name] for name in sorted(menus) if name in bufmap]
             tile_tiebreak = self._extra_tile_tiebreak(
-                [bufmap[name] for name in sorted(menus) if name in bufmap]
-            )
+                menu_buffers
+            ) + self._planner_tiling_tiebreak(menu_buffers, menus)
             cost_expr = cost_expr + core_tiebreak + tile_tiebreak
         result = solver.plan_layout_and_core_divisions(cost_expr)
         if any(buffer.lx_relayout_plans for buffer in result):
@@ -4128,6 +4131,33 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 for buf in buffers
                 if isinstance(buf, CoreDivisionBuffer)
                 for count in buf.sym_tile_counts.values()
+            )
+        )
+
+    @staticmethod
+    def _planner_tiling_tiebreak(
+        buffers: Sequence[LifetimeBoundBuffer],
+        menus: Mapping[str, tuple[TileSpec, ...]],
+    ):
+        """``CostParams.planner_tiling_tiebreak_ns`` for each of ``buffers``' ops
+        that takes a tiling other than the first on its span-overflow menu, the
+        planner's. It orders the ties the extra-tile term leaves, such as the
+        same count on two dims, which the solver would otherwise break by
+        whichever search worker finishes first."""
+        rate = _COST_PARAMS.planner_tiling_tiebreak_ns
+        return sympy.sympify(
+            sum(
+                rate
+                * (
+                    1
+                    - sum(
+                        sympy.KroneckerDelta(buf.sym_division, i)
+                        for i, division in enumerate(buf.core_divisions)
+                        if division.tiling == menus[buf.name][0]
+                    )
+                )
+                for buf in buffers
+                if isinstance(buf, CoreDivisionBuffer) and len(menus[buf.name]) > 1
             )
         )
 
@@ -6439,21 +6469,18 @@ def allocator_plans_span_overflow(
     menus. That is CP-SAT with ortools. The annealer and the placement-only
     allocators keep the pass. Work division must
     be left to the solve as well (:func:`solve_decides_work_division`), because
-    the planner's tilings are then applied after work division. A graph with
-    sharded placements keeps the pass: the shard plan, which runs after the
-    pass, must see every op that reads a sharded buffer, and tiling adds such
-    ops.
-    """
-    from torch_spyre._inductor.sharded_hbm import graph_placements
+    the planner's tilings are then applied after work division.
 
+    A graph with sharded placements is planned here too, so the answer does not
+    depend on ``graph``; callers and tests still pass it.
+    """
+    del graph
     if config.ignore_span_overflow_hints or not solve_decides_work_division():
         return False
-    if not (
+    return (
         isinstance(allocator, CoOptimizingAllocator)
         and allocator.takes_span_overflow_tilings
-    ):
-        return False
-    return not graph_placements(graph)
+    )
 
 
 def solve_decides_span_overflow_tiling(graph: GraphLowering) -> bool:

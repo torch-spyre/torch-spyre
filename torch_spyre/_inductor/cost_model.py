@@ -1013,6 +1013,11 @@ class CostParams:
     # and one idle core still outweighs one trip. Never part of ``predict_ops``;
     # 0 disables it.
     extra_tile_tiebreak_ns: float = 1.0 / 64
+    # NOT a latency: charged for every op that takes a tiling other than the
+    # planner's, the first on its span-overflow menu. A quarter of one trip of the
+    # term above, so it orders only the ties that term leaves. Never part of
+    # ``predict_ops``; 0 disables it.
+    planner_tiling_tiebreak_ns: float = 1.0 / 256
     # Initial rate for contiguous indirect row stores, in GB/s per writing core.
     # Fitted to FP16 cache writes (256/512 rows, 128 values per row). This captures
     # the large 1-to-many-core gain, not the smaller measured 4-vs-16 ranking.

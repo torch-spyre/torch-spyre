@@ -2003,6 +2003,99 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                 )
                 self.assertEqual(solver.off_expression_ns(), expected)
 
+    def test_tied_tilings_go_to_the_tiling_first_on_the_menu(self):
+        # d1:2 and d0:2 tie on cost and tile count, so the first on the menu
+        # wins, in whichever order the divisions are listed. Against d1:4, d0:2
+        # has two trips fewer, which outweighs the term. At 8 MB a cut copy costs
+        # tens of thousands of ns, and the terms still decide.
+        d0, d1 = (TileSpec((TileAxis(host_dim=dim, count=2),)) for dim in (0, 1))
+        d1_4 = TileSpec((TileAxis(host_dim=1, count=4),))
+        cases = [
+            (size, alignment, menu, order, chosen)
+            for size, alignment in ((128, 1), (8 * 1024 * 1024, 128))
+            for menu, chosen in (((d1, d0), d1), ((d0, d1), d0), ((d1_4, d0), d0))
+            for order in (menu, menu[::-1])
+        ]
+        for size, alignment, menu, order, chosen in cases:
+            with self.subTest(
+                size=size,
+                menu=[spec.label for spec in menu],
+                divisions=[spec.label for spec in order],
+            ):
+                buf = CoreDivisionBuffer(
+                    "out",
+                    size,
+                    [0, 1],
+                    core_divisions=[CoreDivision(tiling=spec) for spec in order],
+                    residency_reason=self._BARRED,
+                )
+                solver = self.solver_class([buf], size=1 << 20, alignment=alignment)
+                (result,) = solver.plan_layout_and_core_divisions(
+                    sympy.Integer(1000)
+                    + CoOptimizingAllocator._extra_tile_tiebreak([buf])
+                    + CoOptimizingAllocator._planner_tiling_tiebreak(
+                        [buf], {"out": menu}
+                    )
+                )
+
+                self.assertEqual(
+                    result.core_divisions[result.chosen_division].tiling, chosen
+                )
+                self.assertTrue(solver.last_solve_stats["objective_used"])
+
+    def test_a_k_tiled_op_keeps_every_reader_out_of_its_nest(self):
+        # near may join p's nest of two trips (d0:2) or take its own (d0:4); far
+        # is always outside it. With p tiled on an output dim near joins: one cut
+        # fewer. With p tiled on K it would read a partial sum there, so it takes
+        # its own nest.
+        d2, d4 = (TileSpec((TileAxis(host_dim=0, count=c),)) for c in (2, 4))
+        k2 = TileSpec((TileAxis(host_dim=0, count=2, is_reduction=True),))
+        for producer_tiling, expected in ((d2, 0), (k2, 1)):
+            with self.subTest(producer=producer_tiling.label):
+                p = CoreDivisionBuffer(
+                    "p",
+                    128,
+                    [0, 1, 2],
+                    core_divisions=[CoreDivision(tiling=producer_tiling)],
+                )
+                near, far = (
+                    CoreDivisionBuffer(
+                        name,
+                        128,
+                        [slot, slot + 1],
+                        core_divisions=[CoreDivision(tiling=spec) for spec in menu],
+                        parents=["p"],
+                        cd_parent_matches={"p": [(0, i) for i in range(len(menu))]},
+                        residency_reason=self._BARRED,
+                    )
+                    for slot, name, menu in ((1, "near", (d2, d4)), (2, "far", (d4,)))
+                )
+                solver = self.solver_class([p, near, far], size=1 << 20, alignment=1)
+                result = {
+                    buf.name: buf for buf in solver.plan_layout_and_core_divisions(None)
+                }
+                self.assertEqual(result["near"].chosen_division, expected)
+
+    def test_a_k_tile_is_priced_by_its_accumulator_traffic(self):
+        # 4 trips, spilled: the fill and the combines move the accumulator
+        # 2 * 4 + 1 times, and the combines read the partial result back 4 times.
+        # No copy op drains the tile, so no copy-out is charged.
+        k4 = TileSpec((TileAxis(host_dim=0, count=4, is_reduction=True),))
+        buf = CoreDivisionBuffer(
+            "out",
+            128,
+            [0, 1],
+            core_divisions=[CoreDivision(tiling=k4)],
+            residency_reason=self._BARRED,
+        )
+        solver = self.solver_class([buf], size=1 << 20, alignment=1)
+        solver.plan_layout_and_core_divisions(sympy.Integer(1000))
+
+        self.assertEqual(
+            solver.off_expression_ns(),
+            {"cut copies": pytest.approx((9 + 4) * 128 * solver._ns_per_unit())},
+        )
+
     def test_a_cut_tile_resides_though_its_reader_is_outside_the_nest(self):
         # p can only be tiled and its reader c only untiled, so c reads p's
         # copied-out full buffer from HBM and asks nothing of the tile. The
