@@ -389,7 +389,9 @@ class EdgeCostMap:
         if (
             tgt is None
             and in_stl.element_arrangement in STAGGERED_EAS
-            and _can_insert_ea_shuffle(self.dep.name, V.graph.try_get_buffer(self.dep.name))
+            and _can_insert_ea_shuffle(
+                self.dep.name, V.graph.try_get_buffer(self.dep.name)
+            )
         ):
             # Compound edge (#5729): ReStickifyOpHBM requires STANDARD input,
             # so probe whether shuffling ``in_stl -> STANDARD`` unlocks a
@@ -1206,9 +1208,7 @@ def beam_global_min_cost(operations: list) -> None:
             logger.debug("\n".join(lines))
 
     terminal_indices = frozenset(
-        i
-        for i, name in enumerate(frontier.buf_names)
-        if last_use.get(name, -1) == -1
+        i for i, name in enumerate(frontier.buf_names) if last_use.get(name, -1) == -1
     )
     best = frontier.best(terminal_indices)
     logger.info(

@@ -547,9 +547,7 @@ def _indirect_index_required_eas(
     return required
 
 
-def classify_op_ea_contract(
-    graph: GraphLowering, op: ComputedBuffer
-) -> OpEAContract:
+def classify_op_ea_contract(graph: GraphLowering, op: ComputedBuffer) -> OpEAContract:
     """Classify ``op`` into its stick-axis EA contract.
 
     Every ``ComputedBuffer`` (``Pointwise`` or ``Reduction``) falls into one of
@@ -574,7 +572,10 @@ def classify_op_ea_contract(
         return OpEAContract(StickEABehavior.GENERATOR, reason=f"special_op:{op_name}")
     if isinstance(op.data, Reduction) and op.data.reduction_type == "exx2":
         return OpEAContract(StickEABehavior.GENERATOR, reason="exx2_reduction")
-    if isinstance(op.data, Reduction) and op.data.reduction_type in MATMUL_REDUCTION_OPS:
+    if (
+        isinstance(op.data, Reduction)
+        and op.data.reduction_type in MATMUL_REDUCTION_OPS
+    ):
         return OpEAContract(StickEABehavior.GENERATOR, reason="matmul_reduction")
 
     # 2. Order-sensitive ops: topk, restickify, and non-lane-0 indirect indices.
