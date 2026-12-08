@@ -3156,7 +3156,6 @@ def _first_max_index_of_chunk_view(
     largest: bool,
     nan_first: bool = True,
     hint_dtype: Optional[torch.dtype] = None,
-    index_stride: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Rank a chunk view [..., length, chunks, ...] (``length`` at ``dim``) whole.
 
@@ -3167,8 +3166,6 @@ def _first_max_index_of_chunk_view(
     float16/bfloat16 view needs ``length`` and ``chunks`` of at most 1024.
     ``hint_dtype`` sets the stick width the core split falls on, for a float32
     view upcast from float16/bfloat16, whose staggered sticks hold 64 elements.
-    ``index_stride`` replaces ``chunks`` in the index, for a view whose chunks are
-    padded past the elements they stand for.
     """
     length, chunks = xv.shape[dim], xv.shape[dim + 1]
     view = list(xv.shape)
@@ -3198,8 +3195,7 @@ def _first_max_index_of_chunk_view(
     no_match = l_min >= length
     l_min = torch.where(no_match, 0.0, l_min)
     c_min = torch.where(no_match, 0.0, c_min)
-    stride = chunks if index_stride is None else index_stride
-    index = l_min.to(torch.float32) * stride + c_min.to(torch.float32)
+    index = l_min.to(torch.float32) * chunks + c_min.to(torch.float32)
 
     return index, top, nan_count
 
@@ -3343,19 +3339,10 @@ def _flat_first_max_index_2d(
         # integer index. A float16/bfloat16 row or column index past 1024 is not
         # exact in its DLFloat16 index, so such an x is ranked in float32, which
         # holds every value and so keeps every tie.
-        # TODO(#6685): drop the pad once the element-arrangement shuffle takes a
-        # stick pair completed by padding. The upcast's staggered sticks hold 64
-        # elements, so fewer columns are first padded to 64 with a value that
-        # never wins.
         x = _key_for_upcast(x, largest, nan_first)
         largest, nan_first = True, False
-        pair = 2 * (_STICK_BYTES // torch.float32.itemsize)
-        if cols < pair:
-            x = torch.constant_pad_nd(x, [0, pair - cols], float("-inf"))
         x = x.to(torch.float32)
-    index, _, _ = _first_max_index_of_chunk_view(
-        x, 0, largest, nan_first, hint_dtype, index_stride=cols
-    )
+    index, _, _ = _first_max_index_of_chunk_view(x, 0, largest, nan_first, hint_dtype)
     return _index_in_dtype(index, dtype)
 
 
