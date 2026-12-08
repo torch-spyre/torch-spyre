@@ -4531,16 +4531,15 @@ def spyre_conv2d_with_bias_decomp(
 
 
 def _materialize(x: torch.Tensor, dim: int, rows: Optional[int] = None) -> torch.Tensor:
-    """Write ``x`` through a real kernel by padding ``dim`` and slicing it back.
+    """Force a copy of ``x`` by padding ``dim`` and slicing the pad back off.
 
-    A clone of a contiguous view is dropped, so a layout change that needs a
-    real buffer between two reads silently does not happen (see
-    ``_conv2d_im2col_matmul``).  ``dim`` must not be the stick dim.  By
-    default the pad takes ``dim`` up to the next whole number of sticks:
-    ``insert_restickify_padding`` cannot grow a pad buffer (it is allocated
-    empty and filled by mutation), so the allocation must already cover
-    whole-stick windows should ``dim`` later become the stick.  Pass
-    ``rows=1`` when it never does.
+    A clone of a contiguous view is dropped, so it cannot put a real buffer
+    between two reads (see ``_conv2d_im2col_matmul``).  ``dim`` must not be
+    the stick dim.
+
+    By default ``dim`` is padded to the next whole stick, for an output whose
+    ``dim`` may later become the stick: ``insert_restickify_padding`` cannot
+    grow a pad buffer afterwards.  Pass ``rows=1`` when it never does.
     """
     if rows is None:
         rows = STICK - x.shape[dim] % STICK
@@ -4696,9 +4695,9 @@ def spyre_im2col(
     ``aten.im2col``, so a decomposition cannot decline with ``NotImplemented``
     ("both a fallback and a decomp for same op").
     """
-    # Replacing the op means aten.im2col's own argument validation no longer
-    # runs; repeat it, raising what aten raises (RuntimeError: invalid
-    # arguments, not a Spyre limitation).
+    # aten.im2col's argument checks do not run once the op is replaced, so
+    # repeat them with aten's RuntimeError (invalid arguments, not a Spyre
+    # limitation).
     for name, value in (
         ("kernel_size", kernel_size),
         ("dilation", dilation),
@@ -4750,21 +4749,21 @@ def spyre_im2col(
         and (pad_h, pad_w) == (0, 0)
         and (K_h, K_w) == (stride_h, stride_w)
         and (H, W) == (H_out * K_h, W_out * K_w)
-        # The gather must stay a copy of its own. With one tap per axis or one
-        # window column it folds into the copy before or after it, which then
-        # reads strided or lands on a padded dim.
+        # With one tap on an axis or one window column, the gather folds into
+        # a neighbouring copy, which then reads strided or lands on a padded
+        # dim.
         and K_h > 1
         and K_w > 1
         and W_out > 1
-        # C carries the stick; a single channel leaves it no dim to sit on.
+        # C carries the stick, so it needs more than one channel.
         and C > 1
-        # The gather reads the input in place, so the input must be a whole
-        # buffer in NCHW or channel-last order, not a slice or an expand.
+        # The input is read in place: a whole buffer in NCHW or channel-last
+        # order, not a slice or an expand.
         and input.storage_offset() == 0
         and (input.is_contiguous() or input.permute(0, 2, 3, 1).is_contiguous())
-        # An input with W on the stick is restickified channel-last first,
-        # which pads W to whole sticks. A window view of the padded dim needs
-        # the window to divide it, which a divisor of the stick always does.
+        # Restickifying an input channel-last pads W to whole sticks, and a
+        # window view is only right when the window divides the padded W
+        # (#6738). A divisor of the stick always does.
         and STICK % K_w == 0
     )
     if tiled:

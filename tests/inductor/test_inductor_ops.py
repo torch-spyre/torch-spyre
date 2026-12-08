@@ -10484,6 +10484,14 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     (0, 0),
                     (16, 16),
                 ),
+                # Tiled, a single row of windows (H_out == 1).
+                "tile_one_row_fp16": (
+                    cached_randn((1, 64, 2, 8)),
+                    (2, 2),
+                    (1, 1),
+                    (0, 0),
+                    (2, 2),
+                ),
                 # Windows that tile the input but stay on the tap path: a width
                 # of 3 does not divide a stick, a single channel cannot carry
                 # the stick, and one tap per row is not a gather.
@@ -10583,9 +10591,9 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     (0, 0),
                     (2, 2),
                 ),
-                # H == 1 (a conv1d-shaped input): both tap gathers run
-                # channel-last. Tiling, then overlapping with padding on both
-                # axes (kH = 3 over the one padded row).
+                # H == 1 (a conv1d-shaped input), both on the tap path: windows
+                # that tile, then overlapping windows with padding on both axes
+                # (kH = 3 over the one padded row).
                 "h1_fp16": (
                     cached_randn((1, 64, 1, 16)),
                     (1, 2),
@@ -17115,6 +17123,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             "channel-last": ((1, 64, 8, 8), (2, 2)),
             "kH != kW": ((1, 64, 8, 16), (2, 4)),
             "16x16 patches": ((1, 3, 32, 48), (16, 16)),
+            "one window row": ((1, 64, 2, 8), (2, 2)),
         }
         taps = {
             "window of 3": ((1, 64, 12, 12), (3, 3)),
@@ -17165,6 +17174,17 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         x = cached_randn((1, 64, 12, 12), dtype=torch.bfloat16)
         self.compare_with_cpu(
             lambda a: F.unfold(a[:, :, 2:10, 4:], kernel_size=2, stride=2),
+            x,
+            atol=0,
+            rtol=0,
+        )
+
+    def test_im2col_computed_input(self):
+        """F.unfold of a tensor computed in the same graph: the tiled path reads
+        another op's output buffer, not a graph input."""
+        x = cached_randn((1, 64, 8, 8), dtype=torch.bfloat16)
+        self.compare_with_cpu(
+            lambda a: F.unfold(torch.relu(a), kernel_size=2, stride=2),
             x,
             atol=0,
             rtol=0,

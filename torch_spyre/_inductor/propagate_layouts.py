@@ -1374,8 +1374,9 @@ def _clone_layout(
     in_stl = next(iter(args[0].layouts))
     relocated_in_stl = None
     if try_device_coordinates(in_stl, in_dep, None) is None:
-        # As in _default_pointwise_layout: a dense relocation of the stick
-        # serves the read, so the cases below are derived from it.
+        # The input's stick cannot serve this read. As in
+        # _default_pointwise_layout, try the input with its stick on another
+        # dim and derive the cases below from that layout.
         relocated_in_stl = (
             None
             if output_is_indirectly_mutated(op)

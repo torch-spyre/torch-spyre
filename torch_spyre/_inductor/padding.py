@@ -1223,10 +1223,10 @@ def _restickify_input_required_extent(coord, ranges, stick_sym, dtype) -> int:
     at each outer digit's base.  Account for the last such base, then round only
     the innermost (unit-stride) stick digit's extent.
 
-    A view can also merge several input dimensions into the new stick, so the
-    coordinate is ``floor(stick / n)`` and an inner dimension carries
-    ``Mod(stick, n)``.  This dimension then only has to reach the row holding
-    the last element of the padded window.
+    A view can also merge input dimensions into the new stick.  The outermost
+    then has the coordinate ``floor(stick / n)``: it counts rows of ``n``
+    elements, so it only has to reach the row holding the last element of the
+    padded window.
     """
     syms = coord.free_symbols
     if stick_sym not in syms:
