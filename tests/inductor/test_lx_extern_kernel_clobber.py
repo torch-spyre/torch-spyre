@@ -43,7 +43,8 @@ is the deterministic signal that it still rejects the spanning case, and
 device.
 """
 
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -51,7 +52,12 @@ import torch
 import torch_spyre  # noqa: F401
 from torch._inductor.ir import ExternKernel
 from torch_spyre._inductor.ir import SpyreEmptyFallback
-from torch_spyre._inductor.scratchpad.allocator import _extern_kernel_in_live_range
+from torch_spyre._inductor.scratchpad import allocator as allocator_module
+from torch_spyre._inductor.scratchpad.allocator import (
+    ScratchpadAllocator,
+    _extern_kernel_in_live_range,
+)
+from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
 
 
 DEVICE = "spyre"
@@ -78,21 +84,80 @@ def test_extern_kernel_in_live_range():
     plain = Mock()
 
     spanning = _FakeGraph([plain, extern, plain])
-    assert _extern_kernel_in_live_range(spanning, [0, 2]), (
+    assert _extern_kernel_in_live_range(spanning, (0, 2)), (
         "a buffer live across an extern kernel must be rejected"
     )
-    assert _extern_kernel_in_live_range(spanning, [1]), "extern kernel user"
+    assert _extern_kernel_in_live_range(spanning, (1, 1)), "extern kernel user"
 
     # Live range entirely before the extern kernel: LX residency is fine.
-    assert not _extern_kernel_in_live_range(spanning, [0])
-    assert not _extern_kernel_in_live_range(_FakeGraph([plain, plain, plain]), [0, 2])
-    assert not _extern_kernel_in_live_range(spanning, [])
+    assert not _extern_kernel_in_live_range(spanning, (0, 0))
+    assert not _extern_kernel_in_live_range(_FakeGraph([plain, plain, plain]), (0, 2))
+    assert not _extern_kernel_in_live_range(spanning, None)
 
     # spyre.empty is represented as an ExternKernel in the IR, but its codegen
     # only allocates storage. It launches no program and cannot clobber LX.
     empty = Mock(spec=SpyreEmptyFallback)
     allocation_only = _FakeGraph([plain, empty, plain])
-    assert not _extern_kernel_in_live_range(allocation_only, [0, 2])
+    assert not _extern_kernel_in_live_range(allocation_only, (0, 2))
+
+
+class _StubProgram:
+    """Only ``live_interval``, the one query the residency checks make."""
+
+    def __init__(self, intervals):
+        self._intervals = intervals
+
+    def live_interval(self, name):
+        return self._intervals.get(name)
+
+
+def test_extern_check_uses_the_live_interval():
+    """The extern check spans the program's interval, not the flat uses.
+
+    ``x`` is accessed only at slot 0, so its flat range misses the extern kernel
+    at slot 1; a loop that reads ``x`` again on the next trip widens its interval
+    over that kernel, and the check must see it.
+    """
+    producer = SimpleNamespace(
+        name="x",
+        layout=SimpleNamespace(device_layout=object()),
+    )
+    extern = Mock(spec=ExternKernel)
+    extern.name = "extern"
+    extern.layout = None
+    plain = SimpleNamespace(name="plain", layout=None)
+    graph = SimpleNamespace(
+        operations=[producer, extern, plain],
+        get_output_names=lambda: [],
+        graph_outputs=[],
+    )
+    allocator = ScratchpadAllocator(GreedyLayoutSolver, 2**20)
+    with (
+        allocator_module.config.patch(enable_lx_context_switching=False),
+        patch.object(allocator, "_op_output_good_for_lx_reuse", return_value=True),
+        patch.object(allocator_module, "is_empty_tiled_layout", return_value=False),
+        patch.object(allocator_module, "_is_loop_carry_storage", return_value=False),
+        patch.object(allocator_module, "_is_tiled_advancing", return_value=False),
+        patch.object(
+            allocator_module, "_is_read_advancing_anywhere", return_value=False
+        ),
+        patch.object(allocator_module, "_get_buffer_user_deps", return_value={}),
+        # The next rule after the extern ones stops a check that clears them.
+        patch.object(allocator, "_is_index_or_indirectly_accessed", return_value=True),
+    ):
+
+        def reason(interval):
+            return allocator._residency_reasons(
+                graph,
+                ["x"],
+                division_is_fixed=False,
+                lifetimes={"x": [0]},
+                program=_StubProgram({"x": interval}),
+            )["x"]
+
+        assert reason((0, 2)) == "extern kernel user or live across extern kernel"
+        # The flat range, (0, 0), does not reach the extern kernel.
+        assert reason((0, 0)) == "index tensor or indirectly accessed"
 
 
 @pytest.mark.parametrize("layers", [1, 4])

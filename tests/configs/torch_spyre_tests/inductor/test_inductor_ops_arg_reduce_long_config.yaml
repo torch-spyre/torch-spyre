@@ -1,0 +1,15 @@
+# The long argmax/argmin cases (dims of 64768 to 1049900 elements, merged
+# views, a middle dim), split from the keepdim/index/norm/eager shard to keep
+# its run time near the other shards'.
+test_suite_config:
+  labels: [unit, regression, integration, trunk]
+  files:
+    - path: ${TORCH_DEVICE_ROOT}/tests/inductor/test_inductor_ops.py
+      unlisted_test_mode: skip
+      tests:
+        - names:
+            - TestOps::test_arg_reduce_long(er|est)_reduced_precision_dim\w*
+            - TestOps::test_arg_reduce_middle_dim
+            - TestOps::test_arg_reduce_of_merged_view\w*
+            - TestOps::test_arg_reduce_(argmax|argmin)_\w+_(dim_0_long(_stick)?|long_dim_of_transposed)
+          mode: mandatory_success
