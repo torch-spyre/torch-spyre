@@ -2839,3 +2839,33 @@ def test_slice_of_merged_non_stick_dims_6795():
         return t.reshape(2, 320, 64)[:, 24:, :] * 2
 
     compare_with_cpu(fn, x, atol=0, rtol=0, run_compile=True, run_eager=False)
+
+
+@pytest.mark.parametrize(
+    ("shape", "view", "index"),
+    [
+        # The sliced 64-wide dim is the stick.
+        pytest.param((4, 64), (-1,), (slice(None), slice(8, 48)), id="flat"),
+        pytest.param(
+            (2, 4, 64), (2, 160), (slice(None),) * 2 + (slice(8, 48),), id="3d"
+        ),
+        # The sliced 64-wide dim is not the stick (the last dim is).
+        pytest.param(
+            (2, 4, 64, 3),
+            (2, 160, 3),
+            (slice(None),) * 2 + (slice(8, 48), slice(None)),
+            id="4d_non_stick",
+        ),
+    ],
+)
+def test_slice_then_reshape_is_unaffected_6795(shape, view, index):
+    """A slice *then* a reshape reads rows that start at an offset inside each
+    row (``64*floor(c/40) + Mod(c, 40) + 8``).  The #6795 checks reject only a
+    carry the read needs; this read needs none, so it must still compile and
+    match CPU."""
+    x = torch.randint(-2, 3, shape).to(torch.float16)
+
+    def fn(t):
+        return t[index].reshape(view) * 2
+
+    compare_with_cpu(fn, x, atol=0, rtol=0, run_compile=True, run_eager=False)
