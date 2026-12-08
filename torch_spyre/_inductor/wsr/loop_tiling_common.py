@@ -59,7 +59,12 @@ from ..pass_utils import (
     replace_computed_buffer_body,
 )
 from ..ir import FixedTiledLayout, _resize_device_layout
-from .tile import compute_tile_index, compute_tile_stride, decompose_index_for_tiling
+from .tile import (
+    compute_tile_index,
+    compute_tile_stride,
+    compute_uneven_tile_stride,
+    decompose_index_for_tiling,
+)
 
 
 logger = get_logger("wsr.coarse_tile")
@@ -120,6 +125,36 @@ _REDUCTION_FREE_SYMS_KEY = _cache_key(Reduction.get_free_symbol_uses)
 _LAYOUT_FREE_SYMS_KEY = _cache_key(Layout.get_free_symbol_uses)
 _COMPUTED_BUF_FREE_SYMS_KEY = _cache_key(ComputedBuffer.get_free_symbol_uses)
 _COMPUTED_BUF_SIZES_KEY = _cache_key(ComputedBuffer.get_default_sizes_body)
+
+
+def tile_extent(extent: Expr, count: Expr) -> Expr:
+    """The extent of each of ``count`` equal tiles that together cover ``extent``.
+
+    Every tile is the same size (#741). When ``count`` does not divide
+    ``extent``, the tile is rounded up and the last one runs past ``extent``
+    into padding, which every buffer the tiled op touches must hold (see
+    ``uneven_tiling_reason`` in ``coarse_tile.py``). A symbolic extent or count
+    gives the plain quotient.
+    """
+    if isinstance(extent, (int, sympy.Integer)) and isinstance(
+        count, (int, sympy.Integer)
+    ):
+        return sympy.Integer(-(-int(extent) // int(count)))
+    return sympy.sympify(extent) / sympy.sympify(count)
+
+
+def is_uneven_tiling(extent: Expr, count: Expr) -> bool:
+    """Whether ``count`` tiles of ``extent`` leave padding in the last tile."""
+    return (
+        isinstance(extent, (int, sympy.Integer))
+        and isinstance(count, (int, sympy.Integer))
+        and int(extent) % int(count) != 0
+    )
+
+
+# Set by ``_divide_ranges`` on an op it tiled unevenly: ``{range position:
+# extent before the divide}``, which ``tile extent * count`` no longer gives.
+UNDIVIDED_EXTENTS_ATTR = "_coarse_tile_undivided_extents"
 
 
 def _clear_cache(obj: object, key: str) -> None:
@@ -705,8 +740,16 @@ def _divide_ranges(
     op: ComputedBuffer,
     loop_count: Expr,
     tiled_dims: list[int],
+    *,
+    allow_uneven: bool = False,
 ) -> _DivideRangesResult:
     """Divide the specified iteration ranges of op by loop_count.
+
+    A range ``loop_count`` does not divide raises ``Unsupported`` unless
+    ``allow_uneven``: then it is rounded up (``tile_extent``) and the last tile
+    runs into padding. A caller that allows it has checked that every buffer
+    the op touches holds that padding (``uneven_tiling_reason``). The extent
+    before the divide is recorded on the op (``UNDIVIDED_EXTENTS_ATTR``).
 
     For a ``Pointwise`` the full ranges are op.data.ranges.
     For a ``Reduction`` the non-reduction (outer) ranges are op.data.ranges;
@@ -743,6 +786,7 @@ def _divide_ranges(
     ranges = list(data.ranges)
     if not ranges:
         return _DivideRangesResult(None, None)
+    undivided_ranges = list(ranges)
 
     hinted_ranges = _loop_var_hinted_ranges(op)
 
@@ -766,6 +810,7 @@ def _divide_ranges(
         except Unsupported:
             fused_before_symbols = tuple(iteration_space_from_op(op))
 
+    undivided: dict[int, Expr] = {}
     for i in tiled_dims:
         assert 0 <= i < len(ranges), (
             f"coarse_tile: op {op.get_name()!r} tiled dim {i} out of bounds "
@@ -774,18 +819,23 @@ def _divide_ranges(
         if i in hinted_ranges:
             continue
         r = ranges[i]
-        if isinstance(r, (int, sympy.Integer)) and isinstance(
-            loop_count, (int, sympy.Integer)
-        ):
-            if int(r) % int(loop_count) != 0:
+        if is_uneven_tiling(r, loop_count):
+            if not allow_uneven:
                 raise Unsupported(
                     f"coarse_tile: op {op.get_name()!r} loop var d{i} range {r} "
-                    f"is not divisible by loop_count {loop_count}.  All tiled "
-                    f"dimensions must be evenly divisible by the loop trip count."
+                    f"is not divisible by loop_count {loop_count}, and this "
+                    "tiling of it must divide evenly: only the loop-tiling plan "
+                    "(lower_loop_tiling) lets a last tile run into padding, "
+                    "after uneven_tiling_reason has checked the op."
                 )
-            ranges[i] = sympy.Integer(int(r) // int(loop_count))
-        else:
-            ranges[i] = sympy.sympify(r) / sympy.sympify(loop_count)
+            undivided[i] = sympy.Integer(int(r))
+        ranges[i] = tile_extent(r, loop_count)
+    if undivided:
+        setattr(
+            op,
+            UNDIVIDED_EXTENTS_ATTR,
+            {**getattr(op, UNDIVIDED_EXTENTS_ATTR, {}), **undivided},
+        )
 
     # Loops is a frozen dataclass; use object.__setattr__ to mutate it.
     object.__setattr__(data, "ranges", ranges)
@@ -835,7 +885,8 @@ def _divide_ranges(
         new_size[i] = ranges[i]
 
     # Recompute strides for the smaller buffer preserving the order of dimensions
-    layout.stride = compute_tile_stride(layout.size, old_stride, new_size)
+    tile_stride = compute_uneven_tile_stride if undivided else compute_tile_stride
+    layout.stride = tile_stride(layout.size, old_stride, new_size)
 
     layout.size = new_size
 
@@ -854,14 +905,14 @@ def _divide_ranges(
     if not isinstance(layout, FixedTiledLayout):
         return _DivideRangesResult(retiled_info, symbol_remap)
     # Capture old/new sizes as ints here, after the FixedTiledLayout guard,
-    # so symbolic-size FixedLayout tests above are not affected.
-    # layout.size is already the new (divided) size; reconstruct the old size
-    # by multiplying tiled dims back up: old[i] = new[i] * loop_count.
+    # so symbolic-size FixedLayout tests above are not affected. The old size
+    # of a tiled dim is its range before the divide, not ``tile * loop_count``,
+    # which an uneven tiling rounds past it. A hinted dim did not shrink.
     old_host_size = [int(s) for s in layout.size]
     for i in tiled_dims:
         if i in hinted_ranges:
             continue
-        old_host_size[i] = int(new_size[i] * loop_count)
+        old_host_size[i] = int(undivided_ranges[i])
     new_size_ints = [int(s) for s in new_size]
     # Recover the authoritative stick host dim from coordinate identity so
     # _resize_device_layout does not have to infer it by size (ambiguous for
@@ -1302,13 +1353,15 @@ def _undivided_ranges(
 ) -> tuple[tuple[Expr, ...], tuple[Expr, ...]]:
     """``consumer``'s ranges and reduction ranges before ``_divide_ranges``.
 
-    Exact because ``_divide_ranges`` refuses a trip count that does not divide
-    its range; a non-exact tiling would have to record the original extent.
+    ``tile * count`` for each tiled dim, except where an uneven tiling rounded
+    the tile up: there ``_divide_ranges`` recorded the extent itself
+    (``UNDIVIDED_EXTENTS_ATTR``).
     """
     ranges = list(consumer.data.ranges)
     reduction_ranges = list(getattr(consumer.data, "reduction_ranges", None) or ())
     hinted = _loop_var_hinted_ranges(consumer)
     hinted_reduction = _loop_var_hinted_reduction_ranges(consumer)
+    recorded = getattr(consumer, UNDIVIDED_EXTENTS_ATTR, {})
     for level in enclosing_loops(consumer):
         count = level.trip_count
         for d in level.tiled_dims:
@@ -1317,6 +1370,8 @@ def _undivided_ranges(
         for d in level.tiled_reduction_dims:
             if d not in hinted_reduction:
                 reduction_ranges[d] = reduction_ranges[d] * count
+    for d, extent in recorded.items():
+        ranges[d] = extent
     return tuple(ranges), tuple(reduction_ranges)
 
 

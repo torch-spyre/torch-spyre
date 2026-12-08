@@ -759,18 +759,63 @@ def test_check_current_raises_after_the_graph_changed(edit, monkeypatch):
         p.check_current(graph, where="my_site")
 
 
-def test_check_current_does_not_walk_when_checks_are_off(monkeypatch):
-    from torch_spyre._inductor import loop_queries
+def test_check_current_raises_after_ops_are_rewrapped(monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    a, b, c = _Op("a"), _Op("b"), _Op("c")
+    tree = [a, b, c]
+    graph = SimpleNamespace(operations=tree)
+    p = LoopProgram(graph)
+    tree[1] = _node("n0", [b])  # the same leaf order, a new loop around b
+    with pytest.raises(RuntimeError, match=r"my_site.*stale"):
+        p.check_current(graph, where="my_site")
 
+
+def test_check_current_raises_after_an_op_moves_out_of_a_body(monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    a, b, c = _Op("a"), _Op("b"), _Op("c")
+    node = _node("n0", [a, b])
+    tree = [node, c]
+    p = LoopProgram(tree)
+    node.body.remove(b)
+    tree.insert(1, b)  # [n0[a], b, c]: the same leaf order
+    with pytest.raises(RuntimeError, match=r"my_site.*stale"):
+        p.check_current(tree, where="my_site")
+
+
+def test_check_current_raises_stale_when_the_walk_itself_fails(monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    node = _node("n0", [_Op("a")])
+    tree = [node]
+    p = LoopProgram(tree)
+    node.body.append(_Extern("ext"))  # a Spyre extern in a body: the walk raises
+    with pytest.raises(
+        RuntimeError, match=r"my_site.*stale, or the graph can no longer be walked"
+    ) as info:
+        p.check_current(tree, where="my_site")
+    assert "extern kernel ext" in str(info.value.__cause__)
+
+
+def test_check_current_passes_for_pending_loops(monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    a = _Op("a", gid=(0, 1), counts=[2, 3])
+    b = _Op("b", gid=(0,), counts=[2])
+    tree = [a, b, _Op("c")]
+    p = LoopProgram(tree)
+    assert p.loops_of(a)[0].node is None  # pending, identified by path
+    p.check_current(tree, where="site")
+
+
+def test_check_current_does_not_walk_when_checks_are_off(monkeypatch):
     tree = [_Op("a")]
     p = LoopProgram(tree)
     tree.append(_Op("b"))
 
-    def boom(_):
+    def boom(*_):
         raise AssertionError("walked")
 
     monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "0")
-    monkeypatch.setattr(loop_queries, "all_ops", boom)
+    # The on path walks a fresh program; patch that walk so a walk here fails.
+    monkeypatch.setattr(LoopProgram, "_walk", boom)
     p.check_current(tree, where="site")
 
 
@@ -797,3 +842,118 @@ def test_scratchpad_liveness_of_a_program_equals_calculate_liveness():
     assert list(got)[:2] == ["in0", "in1"]  # inputs first, as today
     accessed = LoopProgram(graph).accessed_buffers()
     assert "in1" not in accessed and set(accessed) == set(want) - {"in1"}
+
+
+def _both_overrides(ops, inputs=()):
+    """``loop_lifetime_overrides`` of the program and the legacy
+    ``counted_loop_lifetime_overrides`` of the flat graph, for ``ops``."""
+    from torch_spyre._inductor.scratchpad.utils import (
+        counted_loop_lifetime_overrides,
+        loop_lifetime_overrides,
+    )
+
+    graph = SimpleNamespace(operations=ops, graph_input_names=list(inputs))
+    flat = SimpleNamespace(operations=OpsView(ops), graph_input_names=list(inputs))
+    return (
+        loop_lifetime_overrides(LoopProgram(graph)),
+        counted_loop_lifetime_overrides(flat),
+    )
+
+
+def _stamped(name, gid=(0,), counts=(4,), **kw):
+    return _Op(name, gid=gid, counts=list(counts), **kw)
+
+
+def _program_ops(specs, built, path=()):
+    """Ops from ``specs``: ``(name, kw)`` is an op, ``[...]`` a loop around its
+    specs (trip 4, then 3 when nested), whose ops carry a stamped
+    ``loop_member``. ``built`` then collapses the loops into ``LoopNode``s."""
+    trips = (4, 3)
+    out = []
+    for spec in specs:
+        if isinstance(spec, list):
+            out.extend(_program_ops(spec, False, path + (len(path),)))
+        elif not path:
+            out.append(_Op(spec[0], **spec[1]))
+        else:
+            counts = trips[: len(path)]
+            out.append(_stamped(spec[0], gid=path, counts=counts, **spec[1]))
+    if built:
+        graph = SimpleNamespace(operations=out)
+        collapse(graph, inductions={0: _U[0], 1: _U[1]})
+        assert any(isinstance(op, LoopNode) for op in out)
+    return out
+
+
+@pytest.mark.parametrize("built", [False, True], ids=["stamped", "node"])
+@pytest.mark.parametrize(
+    "specs, inputs, want",
+    [
+        # An input read in a loop: alive from the loop's entry to its end.
+        (
+            [("pre", {}), [("k0", {}), ("r", {"reads": ["in0"]}), ("k1", {})]],
+            ["in0"],
+            ({"in0": 1}, {"in0": 4}),
+        ),
+        # A value born before the loop and read inside it.
+        (
+            [("v", {}), [("k0", {}), ("r", {"reads": ["v"]}), ("k1", {})]],
+            [],
+            ({}, {"v": 4}),
+        ),
+        # A value read inside the loop and after it: only the start moves.
+        (
+            [
+                ("pre", {}),
+                [("k0", {}), ("r", {"reads": ["in0"]}), ("k1", {})],
+                ("z", {"reads": ["in0"]}),
+            ],
+            ["in0"],
+            ({"in0": 1}, {}),
+        ),
+        # Born in the outer loop, read in the inner one: the inner loop decides.
+        (
+            [
+                ("pre", {}),
+                [
+                    ("v", {}),
+                    [("k0", {}), ("r", {"reads": ["v"]}), ("k1", {})],
+                    ("z", {}),
+                ],
+            ],
+            [],
+            ({}, {"v": 5}),
+        ),
+    ],
+    ids=["input", "born-before", "read-after", "nested"],
+)
+def test_loop_lifetime_overrides_equal_the_legacy_overrides_on_the_read_rule(
+    specs, inputs, want, built
+):
+    got, legacy = _both_overrides(_program_ops(specs, built), inputs)
+    assert got == legacy
+    assert got == want
+
+
+def test_loop_lifetime_overrides_skip_a_storage_reached_only_in_place():
+    # alias -> mid -> target, as above: mid is live over the loop but no op names
+    # it, so it has no uses and no buffer to bound.
+    init = _Op("target", writes=["target"])
+    k = _stamped("k")
+    w = _stamped("alias", writes=["alias"], advance={0: 64})
+    w.layout = _mutation(_storage("mid", _mutation(_storage("target"))))
+    ops = [init, k, w, _Op("z")]
+    (starts, ends), _ = _both_overrides(ops)
+    assert LoopProgram(ops, input_names=()).live_interval("mid") == (1, 2)
+    assert "mid" not in starts and "mid" not in ends
+    assert starts == {"alias": 1}  # the alias is live from the loop's entry
+    assert ends == {"target": 3}  # the storage some op names is widened
+
+
+def test_loop_lifetime_overrides_widen_an_advancing_write_over_its_loop():
+    # The one rule the legacy overrides lack: each trip writes the next tile of w,
+    # so w stays live to the end of the loop. The end is exclusive.
+    ops = [_Op("pre"), _stamped("w", writes=["w"], advance={0: 64}), _stamped("k")]
+    got, legacy = _both_overrides(ops)
+    assert got == ({}, {"w": 3})
+    assert legacy == ({}, {})
