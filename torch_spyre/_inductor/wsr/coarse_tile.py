@@ -56,6 +56,7 @@ from torch._inductor.ir import (
     Pointwise,
     Reduction,
     ReinterpretView,
+    Scatter,
     StorageBox,
     TensorBox,
 )
@@ -69,12 +70,15 @@ from ..errors import Unsupported
 from ..loop_facts import counted_loop_path
 from ..loop_node import move_before
 from ..pass_utils import (
+    bare_device_dim,
+    forward_valid_elements,
     op_out_coords,
     identify_matmul_inputs,
     invalidate_op_read_writes,
     iteration_space_from_op,
     op_read_writes,
     replace_computed_buffer_body,
+    try_device_coordinates,
 )
 from ..ir import FixedTiledLayout
 from ..ir import _resize_device_layout  # noqa: F401  (re-exported; tests import it here)
@@ -118,8 +122,10 @@ from .loop_tiling_common import (  # noqa: F401
     _squeezed_retile_dims,
     _stick_host_dim,
     _undivided_ranges,
+    is_uneven_tiling,
     logger,
     reduction_loop_vars,
+    tile_extent,
 )
 
 
@@ -285,9 +291,10 @@ def _planned_tile_extents_per_level(
 
     Mirrors the arithmetic _divide_ranges/_divide_reduction_ranges perform
     in place, but reads pre-mutation op.data.ranges/reduction_ranges and
-    never calls object.__setattr__ on op.data or touches op.layout. Raises
-    Unsupported on non-even division, matching _divide_ranges's own check
-    so the error surfaces at the same point in the pipeline it does today.
+    never calls object.__setattr__ on op.data or touches op.layout. An output
+    dim the count does not divide gets the rounded-up tile (``tile_extent``),
+    as in ``_divide_ranges``; a reduction dim must divide evenly, matching
+    ``_divide_reduction_ranges``, which raises Unsupported otherwise.
 
     Unlike the deleted _planned_tile_extents, a dim tiled at more than one
     level gets a DISTINCT extent value per level here: level i's extent is
@@ -323,21 +330,17 @@ def _planned_tile_extents_per_level(
             )
 
     def _divided(r: Expr, count: Expr, dim_desc: str) -> Expr:
-        if isinstance(r, (int, sympy.Integer)) and isinstance(
-            count, (int, sympy.Integer)
-        ):
-            if int(r) % int(count) != 0:
-                raise Unsupported(
-                    f"coarse_tile: op {op.get_name()!r} {dim_desc} range {r} "
-                    f"is not divisible by loop_count {count}.  All tiled "
-                    f"dimensions must be evenly divisible by the loop trip count."
-                )
-            return sympy.Integer(int(r) // int(count))
-        return sympy.sympify(r) / sympy.sympify(count)
+        if is_uneven_tiling(r, count):
+            raise Unsupported(
+                f"coarse_tile: op {op.get_name()!r} {dim_desc} range {r} "
+                f"is not divisible by loop_count {count}.  All tiled "
+                f"reduction dimensions must be evenly divisible by the loop "
+                f"trip count."
+            )
+        return tile_extent(r, count)
 
     final_dim_extents = {
-        d: _divided(op.data.ranges[d], count, f"loop var d{d}")
-        for d, count in counts_by_dim.items()
+        d: tile_extent(op.data.ranges[d], count) for d, count in counts_by_dim.items()
     }
     for d in hinted_ranges:
         final_dim_extents[d] = op.data.ranges[d]
@@ -399,6 +402,201 @@ def _planned_tile_extents_per_level(
             per_level_output[level_idx][dim_key] = extent
 
     return per_level_output
+
+
+def _tiled_symbol(op: ComputedBuffer, position: int) -> sympy.Symbol:
+    """The index symbol of ``op``'s output range at ``position``."""
+    from ..spyre_kernel import SpyreKernel  # deferred: avoids a circular import
+
+    return SpyreKernel._host_dim_to_index_symbol(op, position)
+
+
+def _output_write(op: ComputedBuffer) -> MemoryDep | None:
+    return next(
+        (
+            dep
+            for dep in op_read_writes(op).writes
+            if isinstance(dep, MemoryDep) and dep.name == op.get_name()
+        ),
+        None,
+    )
+
+
+def _uneven_output_dim(
+    op: ComputedBuffer, position: int, device_layout: SpyreTensorLayout
+) -> tuple[int | None, list[Expr] | None]:
+    """The device dim of ``op``'s output that output range ``position`` tiles
+    unevenly into, and the output's device coordinates (for a message).
+
+    The dim is None unless the range is one non-stick device dim of the
+    output, with the range's symbol itself as its coordinate: only then can
+    the last tile run into padding on it. ``uneven_tiling_reason`` and
+    ``padded_full_device_layout`` both ask here, so they cannot disagree.
+    Call it before ``_divide_ranges`` divides the op: the coordinates pair
+    the layout with the op's undivided write.
+    """
+    write = _output_write(op)
+    coords = (
+        try_device_coordinates(device_layout, write, None)
+        if write is not None
+        else None
+    )
+    dim = bare_device_dim(coords, _tiled_symbol(op, position)) if coords else None
+    return dim, coords
+
+
+def _has_indirect_access(op: ComputedBuffer) -> bool:
+    """True if ``op`` is a scatter or reads or writes through an index tensor
+    (an ``indirect``/``tmp`` symbol in an access's index)."""
+    if isinstance(op.data, Scatter):
+        return True
+    read_writes = op_read_writes(op)
+    return any(
+        isinstance(dep, MemoryDep)
+        and any(str(s).startswith(("indirect", "tmp")) for s in dep.index.free_symbols)
+        for dep in (*read_writes.reads, *read_writes.writes)
+    )
+
+
+def _no_uneven_output_dim_reason(
+    op: ComputedBuffer, position: int, count: int, coords: list[Expr] | None
+) -> str:
+    return (
+        f"coarse_tile: {count} tiles do not divide range "
+        f"{op.data.ranges[position]} of {op.get_name()}, and that range is not "
+        f"one non-stick device dim of its output (coordinates {coords}), so the "
+        "last tile cannot run into padding"
+    )
+
+
+def uneven_tiling_reason(
+    op: ComputedBuffer,
+    position: int,
+    count: int,
+    scratch_names: set[str],
+) -> str | None:
+    """Why ``op`` cannot tile output range ``position`` into ``count`` tiles that
+    do not divide it, or None when it can (#741 stage 2).
+
+    Every tile is ``tile_extent`` long, so the last trip touches positions up
+    to ``count * tile`` on that dim, past the range. That is safe only where
+    each buffer the op touches holds them:
+
+    - The op's output: the tile it writes every trip has the full tile extent,
+      and the full buffer a copy-out drains it into is padded to
+      ``count * tile`` (``padded_full_device_layout``). Both need the dim to
+      be one non-stick device dim of the output whose coordinate is the
+      range's symbol itself. This holds for a graph output too: the graph
+      allocates its full buffer, so it is padded here and reaches the caller
+      padded, with ``valid_elements`` giving the real extent. An in-place
+      update of a graph input is the exception: it writes into the input's
+      own storage, which cannot be padded here, so it is refused.
+    - Each read that advances along the dim, except of a tile the loop itself
+      rewrites every trip (``scratch_names``): its source must already hold
+      ``count * tile`` on that device dim. A graph input or a buffer another
+      loop owns cannot be padded in place, so it must arrive padded.
+
+    An op that reads or writes through an index tensor (a gather or a
+    scatter) is refused: on the last trip the padding of that tensor, which
+    holds no valid indices, would be used as indices. The stick dim is refused
+    for now: its tiles would have to be whole sticks.
+    """
+    name = op.get_name()
+    extent = op.data.ranges[position]
+    tile = int(tile_extent(extent, count))
+    needed = count * tile
+    layout = op.layout
+    if isinstance(layout, MutationLayoutSHOULDREMOVE):
+        return (
+            f"coarse_tile: {count} tiles do not divide range {extent} of {name}, "
+            f"which updates {layout.get_buffer().get_name()} in place: the last "
+            "tile would write past that buffer's storage, which cannot be "
+            "padded here"
+        )
+    if not isinstance(layout, FixedTiledLayout):
+        return (
+            f"coarse_tile: {name} has no device layout yet, so {count} tiles of "
+            f"range {extent} cannot be padded"
+        )
+    if _has_indirect_access(op):
+        # TODO(#741): accept it once the last tile's padded index rows are
+        # known to hold valid indices (or the access is masked there).
+        return (
+            f"coarse_tile: {count} tiles do not divide range {extent} of {name}, "
+            "which reads or writes through an index tensor: the last tile would "
+            "take the padding of that tensor as indices"
+        )
+    dim, coords = _uneven_output_dim(op, position, layout.device_layout)
+    if dim is None:
+        return _no_uneven_output_dim_reason(op, position, count, coords)
+    symbol = _tiled_symbol(op, position)
+    for dep in op_read_writes(op).reads:
+        if (
+            not isinstance(dep, MemoryDep)
+            or dep.name in scratch_names
+            or symbol not in dep.index.free_symbols
+        ):
+            continue
+        source = V.graph.try_get_buffer(dep.name)
+        source_layout = source.get_layout() if source is not None else None
+        if not isinstance(source_layout, FixedTiledLayout):
+            return (
+                f"coarse_tile: {name} reads {dep.name} along the range {extent} "
+                f"that {count} tiles do not divide, and {dep.name} has no device "
+                f"layout to check for padding"
+            )
+        source_coords = try_device_coordinates(source_layout.device_layout, dep, None)
+        dim = (
+            bare_device_dim(source_coords, symbol)
+            if source_coords is not None
+            else None
+        )
+        held = (
+            int(source_layout.device_layout.device_size[dim])
+            if dim is not None
+            else None
+        )
+        if held is None or held < needed:
+            return (
+                f"coarse_tile: {count} tiles of {tile} do not divide range {extent} "
+                f"of {name}, so the last tile reads {dep.name} up to {needed}, but "
+                f"{dep.name} holds {held} there; it would have to arrive padded "
+                f"on the device"
+            )
+    return None
+
+
+def padded_full_device_layout(
+    op: ComputedBuffer,
+    device_layout: SpyreTensorLayout,
+    position: int,
+    count: int,
+) -> SpyreTensorLayout:
+    """``device_layout``, the full buffer of ``op``'s copy-out, grown to hold
+    ``count`` whole tiles on output range ``position``: the last trip drains a
+    tile that runs past the range. ``valid_elements`` keeps the real count.
+
+    Call it before ``_divide_ranges``: the device coordinates pair the layout
+    with the op's undivided write. Its one caller (``_facts`` in
+    ``loop_tiling_lowering.py``) has already asked ``uneven_tiling_reason``,
+    which finds the dim the same way (``_uneven_output_dim``); a caller that
+    has not gets ``Unsupported`` with the same reason.
+    """
+    needed = count * int(tile_extent(op.data.ranges[position], count))
+    dim, coords = _uneven_output_dim(op, position, device_layout)
+    if dim is None:
+        raise Unsupported(_no_uneven_output_dim_reason(op, position, count, coords))
+    device_size = list(device_layout.device_size)
+    if device_size[dim] >= needed:
+        return device_layout
+    device_size[dim] = needed
+    return SpyreTensorLayout(
+        device_size,
+        list(device_layout.stride_map),
+        device_layout.device_dtype,
+        forward_valid_elements(device_layout),
+        device_layout.element_arrangement,
+    )
 
 
 def _check_matmul_broadcast_batch_tiling(
