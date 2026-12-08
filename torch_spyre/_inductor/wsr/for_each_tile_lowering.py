@@ -102,6 +102,7 @@ import torch
 
 from torch._inductor.ops_handler import DefaultHandler, WrapperHandler
 from torch._inductor.index_propagation import SymPyOps, TypedExpr
+from torch._prims_common import is_integer_dtype
 from torch._inductor.virtualized import V
 
 from .. import timing_recorder
@@ -462,10 +463,11 @@ class _ScatterPositionRecorder(DefaultHandler):
     Index arithmetic goes through Inductor's ``SymPyOps``, the typed sympy ops of its
     index propagation, and ``indirect_indexing`` returns the expression. A load of
     one of ``buffers``, the small Pointwise buffers the body computes the position
-    in, is evaluated through that buffer's ``inner_fn``, and a load of the cached
-    ``arange`` ramp among them is its index. Any other load is recorded
-    and returns a fresh symbol, so a position read from a buffer comes back in terms
-    of that load. An op ``SymPyOps`` cannot express is recorded in ``unexpected``.
+    in, is evaluated through that buffer's ``inner_fn``, and a load of a cached ramp
+    or integer constant among them is its value (``_cached_value``). Any other load
+    is recorded and returns a fresh symbol, so a position read from a buffer comes
+    back in terms of that load. An op ``SymPyOps`` cannot express is recorded in
+    ``unexpected``.
     """
 
     def __init__(self, buffers: dict[str, Any]) -> None:
@@ -477,8 +479,8 @@ class _ScatterPositionRecorder(DefaultHandler):
         if name == "load":
             buffer = self.buffers.get(args[0])
             if buffer is not None:
-                if _is_ramp(buffer):
-                    return TypedExpr(args[1], buffer.get_dtype())
+                if _is_cached(buffer):
+                    return _cached_value(buffer, args[1])
                 value = buffer.data.inner_fn([args[1]] if buffer.get_size() else [])
                 return getattr(value, "value", value)  # an OpsValue from ops.*
             symbol = sympy.Symbol(f"__load{len(self.loads)}__", integer=True)
@@ -499,24 +501,40 @@ class _ScatterPositionRecorder(DefaultHandler):
         return symbol if name == "indirect_indexing" else TypedExpr(symbol, torch.int64)
 
 
-def _is_ramp(buffer) -> bool:
-    """Whether ``buffer`` is the cached ``[0, length)`` ramp, which holds its index."""
+def _is_cached(buffer) -> bool:
+    """Whether ``buffer`` is the cached ``[0, length)`` ramp or an integer constant."""
+    from torch_spyre._inductor.ir import SpyreArangeFallback, SpyreConstantFallback
+
+    if isinstance(buffer, SpyreArangeFallback):
+        return len(buffer.get_size()) == 1
+    if isinstance(buffer, SpyreConstantFallback):
+        value = buffer.constant_args[0]
+        return is_integer_dtype(buffer.get_dtype()) and float(value).is_integer()
+    return False
+
+
+def _cached_value(buffer, index) -> TypedExpr:
+    """What a load of the ``_is_cached`` ``buffer`` at ``index`` reads."""
     from torch_spyre._inductor.ir import SpyreArangeFallback
 
-    return isinstance(buffer, SpyreArangeFallback) and len(buffer.get_size()) == 1
+    if isinstance(buffer, SpyreArangeFallback):
+        return TypedExpr(index, buffer.get_dtype())
+    value = sympy.Integer(int(buffer.constant_args[0]))
+    return TypedExpr(value, buffer.get_dtype())
 
 
 def _index_buffers(body_graph) -> dict[str, Any]:
-    """The body's 0-d and 1-d dense Pointwise buffers and its ramps, by name.
+    """The body's 0-d and 1-d dense Pointwise buffers and cached values, by name.
 
     The frontend computes an ``out_dim=int`` write's rows, ``step * extent +
-    arange(extent)``, in such buffers; the arange reads the cached ramp.
+    arange(extent)``, in such buffers; the arange reads the cached ramp, and
+    ``split_multi_ops`` moves ``extent`` into a cached constant.
     """
     from torch._inductor import ir
 
     buffers = {}
     for op in body_graph.operations:
-        if _is_ramp(op):
+        if _is_cached(op):
             buffers[op.get_name()] = op
             continue
         data = getattr(op, "data", None)
