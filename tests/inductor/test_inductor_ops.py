@@ -789,23 +789,6 @@ TO_DTYPE_OP_PARAMS_SETS = {
 }
 
 
-# After type conversion elements are staggered on device, in DCI path they are restored
-# to STANDARD format except for these cases.  fp16/bf16 -> fp32: a 16-bit stick dim
-# of at most 32 elements is converted to a single fp32 stick, so half of each stick
-# pair has nowhere to go and the EA DCI rejects it instead of reading back wrong
-# data. Wider dims are padded to whole stick pairs (#5048).
-_WHOLE_STICK_PAIRS = "requires whole stick pairs"
-_WHOLE_STICK_PAIRS_SHAPES = ("4x16", "4x32")
-TO_DTYPE_OP_WHOLE_STICK_PAIRS_REJECTED = {
-    f"{src}_to_float32_{shape}"
-    for src in ("float16", "bfloat16")
-    for shape in _WHOLE_STICK_PAIRS_SHAPES
-}
-
-TO_DTYPE_OP_EXPECT_RAISE = {
-    **dict.fromkeys(TO_DTYPE_OP_WHOLE_STICK_PAIRS_REJECTED, _WHOLE_STICK_PAIRS),
-}
-
 TO_DTYPE_OP_ROUND_TRIP_PARAMS_SETS = {
     f"{_dtype_name(src)}_to_{_dtype_name(dst)}_{shapes2key((shape,))}": (
         cached_randn(shape, dtype=src),
@@ -1206,12 +1189,6 @@ def _floordiv_inplace(x, y):
     return x
 
 
-# The host copy of a float16/bfloat16 index of at most 32 elements refuses its
-# staggered layout, whose stick pair is completed by padding; the values on the
-# device are right.
-_ARG_REDUCE_DL16_READBACK = r"requires whole stick pairs"
-
-
 def _attention_fn(q, k, v, scale=True):
     d_k = q.size(-1)
     scores = q @ k.transpose(-2, -1)
@@ -1533,22 +1510,6 @@ _SORT_CASES = {
     "unsplittable_with_inf_dim0": (lambda dt: _sort_inf_input(0, dt), 0, False),
     "unsplittable_with_inf_dim1": (lambda dt: _sort_inf_input(1, dt), 1, False),
 }
-
-# fp16 topk and sort indices come out tagged DL16_TO_FP32 (they
-# are cast through fp32), and when that index tensor is small enough to be
-# allocated a single stick along its stick dim, the D2H copy rejects it (#6685,
-# fix pending in #6848).
-# The values are correct. Any tiny fp16 -> fp32 result returned to the host
-# does the same, so this is not topk specific
-_TOPK_INDEX_D2H_REASON = (
-    "fp16 topk and sort indices come out tagged DL16_TO_FP32 (they are cast "
-    "through fp32), and when that index tensor is small enough to be allocated a "
-    "single stick along its stick dim, the D2H copy rejects it (#6685, fix "
-    "pending in #6848). The "
-    "values are correct. Any tiny fp16 -> fp32 result returned to the host does "
-    "the same, so this is not topk specific"
-)
-
 
 # keep_by_index / mask_by_index cases, as (shape, k, dim, fill value). Each runs
 # in fp16 (plain names) and fp32 (names suffixed _fp32) - see _masking_ops_params.
@@ -3220,16 +3181,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     ((None, False),),
                 ),
             },
-            "expect_raise": {
-                # TODO(#6685): positive once the host copy restores the layout of
-                # _ARG_REDUCE_DL16_READBACK. The 8 rows of a 262144 index share one
-                # stick once its last stage reads them densely.
-                **{
-                    f"{dtype}_{shape}": _ARG_REDUCE_DL16_READBACK
-                    for dtype in ("float16", "bfloat16")
-                    for shape in ("8x256", "8x262144")
-                },
-            },
         },
         ("test_sort", "test_sort_cpu"): {
             "param_sets": {
@@ -3311,14 +3262,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ),
             },
             "expect_fail": {
-                "2d_dim0_n999_fp16": _TOPK_INDEX_D2H_REASON,
-                "2d_dim0_n1024_fp16": _TOPK_INDEX_D2H_REASON,
-                "2d_ties_dim1_desc_fp16": _TOPK_INDEX_D2H_REASON,
-                "2d_ties_last_dim_w60_fp16": _TOPK_INDEX_D2H_REASON,
-                "2d_ties_peeling_n165_dim0_desc_fp16": _TOPK_INDEX_D2H_REASON,
-                "2d_ties_unsplittable_n127_last_dim_fp16": _TOPK_INDEX_D2H_REASON,
-                "unsplittable_with_inf_dim0_fp16": _TOPK_INDEX_D2H_REASON,
-                "unsplittable_with_inf_dim1_fp16": _TOPK_INDEX_D2H_REASON,
                 "2d_dim0_n129_peeled_neginf_desc_fp32": (
                     "peeled sort masks taken elements to -inf, so the last chunk "
                     "re-takes one when it reaches a real -inf: its index is "
@@ -9818,7 +9761,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         },
         ("test_to_dtype", "test_to_dtype_cpu"): {
             "param_sets": TO_DTYPE_OP_PARAMS_SETS,
-            "expect_raise": TO_DTYPE_OP_EXPECT_RAISE,
         },
         ("test_round_trip_to_dtype", "test_round_trip_to_dtype_cpu"): {
             "ops_dict": {"add": torch.add},
@@ -13962,17 +13904,13 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         with pytest.raises(Exception, match="the indices are held in float16"):
             _compile_and_run(lambda x: torch.topk(x, 4, dim=-1), [x], "spyre")
 
-    @expects_raise
     def test_min_tuple_output_keepdim0(self):
-        # TODO(#6685): positive once the host copy restores a float16 index of at
-        # most 32 elements (_ARG_REDUCE_DL16_READBACK).
         x = unique_randn_along_dim((5, 7), dim=1)
-        with pytest.raises(RuntimeError, match=_ARG_REDUCE_DL16_READBACK):
-            self.compare_with_cpu(
-                lambda x: torch.min(x, dim=1, keepdim=False),
-                x,
-                run_eager=False,
-            )
+        self.compare_with_cpu(
+            lambda x: torch.min(x, dim=1, keepdim=False),
+            x,
+            run_eager=False,
+        )
 
     def test_to_int_floored_base(self, src, dst):
         # Integers, and fractions of both signs: floor rounds -0.5 to -1 where a
@@ -14076,8 +14014,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         # The longest float16/bfloat16 dim ranked exactly: 1024 chunks, so chunk
         # indices l past 256 (exact in DLFloat16 but not in bfloat16), and a tail
         # of 1023. Each row's max is planted at a different l, and in the tail.
-        # 64 rows, as a float16/bfloat16 index of at most 32 elements does not
-        # read back yet (#6685).
         rows, v = 64, 1025 * 1024 - 1
         x = torch.randn(rows, v, generator=torch.Generator().manual_seed(v))
         for r in range(rows):
@@ -14241,9 +14177,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
     def test_spyre_arg_reduce_dtype(self):
         # spyre::argmax/argmin return the index in the dtype asked for. The eager
         # op raises by design, so the reference is torch.argmax on the host,
-        # converted to that dtype. Float16/bfloat16 runs use 64 rows, as a
-        # float16/bfloat16 index of at most 32 elements does not read back yet
-        # (#6685).
+        # converted to that dtype.
         cases = (
             # (rows, v, input dtype, index dtype): chunked and single-topk dims
             (8, 32000, torch.float32, torch.float32),
@@ -14318,17 +14252,13 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     dynamic=False,
                 )(x.to("spyre"))
 
-    @expects_raise
     def test_argmin_keepdim0(self):
-        # TODO(#6685): positive once the host copy restores a float16 index of at
-        # most 32 elements (_ARG_REDUCE_DL16_READBACK).
         x = unique_randn_along_dim((5, 7), dim=1)
-        with pytest.raises(RuntimeError, match=_ARG_REDUCE_DL16_READBACK):
-            self.compare_with_cpu(
-                lambda x: torch.argmin(x, dim=1, keepdim=False),
-                x,
-                run_eager=False,
-            )
+        self.compare_with_cpu(
+            lambda x: torch.argmin(x, dim=1, keepdim=False),
+            x,
+            run_eager=False,
+        )
 
     def test_count_nonzero_float_dim0(self):
         # count_nonzero is (x != 0).sum(0). The reduction runs over a non-stick dim.
