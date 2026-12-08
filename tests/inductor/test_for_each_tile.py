@@ -2090,10 +2090,110 @@ class TestTraceUnderMakeFx(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "init must"),
             ):
                 self._trace(lambda x: fn(x, init=init), torch.ones(3, 4))
-        with self.assertRaisesRegex(ValueError, "at least one tile"):
+        with self.assertRaisesRegex(ValueError, "over zero tiles has no output tile"):
             self._trace(fn, torch.ones(0, 4))
         with self.assertRaisesRegex(TypeError, "reverse must be a bool"):
             self._trace(lambda x: fn(x, reverse=1), torch.ones(3, 4))
+
+
+class TestZeroTileWalk(unittest.TestCase):
+    """A static count of zero tiles runs no loop at all.
+
+    The device loop runs its first trip before it tests its count, so a walk of no
+    tiles cannot be a loop of no trips; it is decided while tracing instead. The
+    carry is a copy of init and an out= destination is returned untouched.
+    """
+
+    def setUp(self):
+        torch._dynamo.reset()
+
+    @staticmethod
+    def _sum_rows(x, init):
+        return for_each_tile(
+            lambda carry, tiles: (carry + tiles[0], None),
+            (x,),
+            dims=0,
+            tile_size=1,
+            init=init,
+        )
+
+    def test_reduction_returns_a_copy_of_init(self):
+        init = torch.full((1, 4), 3.0)
+        carry, out = self._sum_rows(torch.ones(0, 4), init)
+        self.assertIsNone(out)
+        torch.testing.assert_close(carry, init)
+        self.assertNotEqual(carry.data_ptr(), init.data_ptr())
+
+    def test_pytree_carry_is_copied_leaf_by_leaf(self):
+        init = {"max": torch.full((2, 1), -1.0), "acc": (torch.ones(2, 4),)}
+        carry, _ = for_each_tile(
+            lambda c, tiles: (c, None),
+            (torch.ones(0, 4),),
+            dims=0,
+            tile_size=1,
+            init=init,
+        )
+        torch.testing.assert_close(carry, init)
+        self.assertNotEqual(carry["acc"][0].data_ptr(), init["acc"][0].data_ptr())
+
+    def test_compiled_reduction_emits_no_loop(self):
+        init = torch.full((1, 4), 3.0)
+        with post_grad_graphs() as graphs:
+            compiled = torch.compile(self._sum_rows, backend="inductor", fullgraph=True)
+            carry, _ = compiled(torch.ones(0, 4), init)
+        torch.testing.assert_close(carry, init)
+        for gm in graphs:
+            self.assertFalse(
+                [t for _, t in live_nodes(gm) if "while_loop" in t],
+                "a walk of zero tiles emitted a loop",
+            )
+
+    def test_empty_gather_index_returns_init(self):
+        pool = torch.arange(12.0).reshape(3, 4)
+        init = torch.zeros(1, 4)
+        carry, _ = for_each_tile(
+            lambda c, tiles: (c + tiles[0], None),
+            (pool,),
+            dims=Gather(0, torch.zeros(0, dtype=torch.int32)),
+            tile_size=1,
+            init=init,
+        )
+        torch.testing.assert_close(carry, init)
+
+    def test_out_destination_is_returned_unchanged(self):
+        dest = torch.full((3, 4), 7.0)
+        with torch.no_grad():
+            carry, out = for_each_tile(
+                lambda _, tiles: (None, tiles[0] * 2),
+                (torch.ones(0, 4),),
+                dims=0,
+                tile_size=1,
+                out_dim=Gather(0, torch.zeros(0, dtype=torch.int32)),
+                out=dest,
+            )
+        self.assertIsNone(carry)
+        self.assertIs(out, dest)
+        torch.testing.assert_close(dest, torch.full((3, 4), 7.0))
+
+    def test_stacked_output_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "over zero tiles has no output tile"):
+            for_each_tile(
+                lambda _, tiles: (None, tiles[0]),
+                (torch.ones(0, 4),),
+                dims=0,
+                tile_size=1,
+                out_dim=0,
+            )
+
+    def test_declared_size_of_zero_is_refused(self):
+        """A declared size that may be 0 would run one trip there: the reservation
+        refuses min=0 and points at the static walk."""
+        from torch_spyre._monkey_patch import _parse_dynamic_spec
+
+        with self.assertRaisesRegex(
+            ValueError, "min=0 is not supported.*statically empty"
+        ):
+            _parse_dynamic_spec({0: {"min": 0, "max": 8}}, (8, 64))
 
 
 class TestSliceTileSpecValidation(unittest.TestCase):
