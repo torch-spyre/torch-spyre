@@ -5252,6 +5252,15 @@ def arange_start_step_decomp(
             "which the float32 it computes in cannot hold exactly"
         )
     compute_dtype = torch.float32 if out_dtype in _RAMP_INTEGER_DTYPES else out_dtype
+    if (
+        compute_dtype != out_dtype
+        and step == 1
+        and start == 0
+        and length <= _ARANGE_MAX_LEN[False]
+    ):
+        # The lowering converts the float32 ramp to the integer type without
+        # the trunc a float -> int cast takes.
+        return torch.ops.spyre.arange(length, out_dtype, device)
     # torch.arange owes its caller a mutable tensor, not the shared ramp.  Every
     # other path computes a fresh one; the bare ramp asks the lowering for a copy.
     owned = step == 1 and start == 0 and compute_dtype == out_dtype

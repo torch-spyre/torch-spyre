@@ -2125,9 +2125,16 @@ def lower_arange(length, dtype, device, column=False, owned=False):
     op_overload = getattr(
         torch.ops.spyre.arange, V.graph.current_node.target._overloadname
     )
+    # An integer ramp is the float32 one converted: its values are exact
+    # integers, so the conversion needs no trunc, and it makes a fresh buffer.
+    integer = dtype in (torch.int32, torch.int64)
     coord = ir.TensorBox.create(
-        SpyreArangeFallback(op_overload, length, dtype, device, column)
+        SpyreArangeFallback(
+            op_overload, length, torch.float32 if integer else dtype, device, column
+        )
     )
+    if integer:
+        return to_dtype(coord, dtype, skip_trunc=True)
     # The copy is made here rather than in the decomposition because an FX-level
     # copy (``clone``, ``+ 0``) is removed by Inductor's no-op passes, which
     # would hand the caller the shared cached buffer.
