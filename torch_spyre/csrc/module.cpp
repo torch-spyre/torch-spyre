@@ -537,7 +537,7 @@ PYBIND11_MODULE(_C, m) {
         flex::AttachResult result;
         {
           // Release the GIL for attachPool; the closing brace takes it back
-          // before py::make_tuple() below touches Python objects.
+          // before the result
           py::gil_scoped_release release;
           result =
               flex::attachPool(spyre::GlobalRuntime::get(), descriptor_copy);
