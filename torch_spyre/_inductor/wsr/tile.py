@@ -49,6 +49,29 @@ def compute_tile_stride(size, stride, tile_size):
     return tile_stride
 
 
+def compute_uneven_tile_stride(size, stride, tile_size):
+    """
+    Tile strides for a tile at least one of whose sizes does not divide the
+    tensor's (an uneven coarse tiling, #741).
+
+    The tensor's strides cannot be scaled by tile counts then, so the tile is
+    laid out densely in the tensor's dimension order (increasing stride). It is
+    a buffer of its own -- the loop's tile -- so any dense order is a valid
+    layout for it; keeping the tensor's order keeps the device layout's
+    stick dim where it was. Irregular dimensions get stride zero, as in
+    ``compute_tile_stride``.
+    """
+    dims = [d for d, (s, t) in enumerate(zip(size, stride)) if s != 1 and t != 0]
+    dims.sort(key=lambda i: stride[i])
+    tile_stride = [sympy.S.Zero] * len(tile_size)
+    running = sympy.S.One
+    for d in dims:
+        if tile_size[d] > 1:
+            tile_stride[d] = running
+            running *= tile_size[d]
+    return tile_stride
+
+
 def compute_tile_offset(offset, paired_strides):
     """
     Convert tensor offset to tile offset.
