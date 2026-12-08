@@ -1611,6 +1611,22 @@ def extract_op_features(
         out_write_elems = _indirect_write_elems(op, out_elems)
 
     args: list = []
+    # Against the op's BUFFER name (and its mutation target), not the operation
+    # name the output arg carries. ``None`` means unstamped, not "not a
+    # boundary": no graph at all (see _graph_boundary_names), or an op
+    # _writes_graph_output could not read.
+    out_is_boundary = (
+        None if graph_outputs is None else _writes_graph_output(op, graph_outputs)
+    )
+    write_elems = out_elems if out_write_elems is None else out_write_elems
+    if not out_is_boundary:
+        # A graph output is written to HBM in full, one tile per trip, even when
+        # its tile is in LX, and that write stays charged (ArgTraffic.hbm_elems).
+        # Sized per tile, it would be charged for one trip only, and more tiles
+        # would always look cheaper.
+        write_elems = _per_tile_elems(
+            write_elems, out_is_lx, _tile_count(_write_index, sym_tiling)
+        )
     # Output arg (device-sized).
     args.append(
         ArgTraffic(
@@ -1619,23 +1635,11 @@ def extract_op_features(
             is_lx=out_is_lx,
             # `dims`/`logical` stay the destination's: they describe the buffer
             # this write lands in, while `elems` counts the bytes it moves.
-            elems=_per_tile_elems(
-                out_elems if out_write_elems is None else out_write_elems,
-                out_is_lx,
-                _tile_count(_write_index, sym_tiling),
-            ),
+            elems=write_elems,
             dims=list(out_dims),
             logical=[int(s) if isinstance(s, sympy.Integer) else s for s in out_size],
             loop_factor=out_factor,
-            # Against the op's BUFFER name (and its mutation target), not the
-            # operation name this arg carries. ``None`` means unstamped, not
-            # "not a boundary": no graph at all (see _graph_boundary_names), or
-            # an op _writes_graph_output could not read.
-            is_boundary=(
-                None
-                if graph_outputs is None
-                else _writes_graph_output(op, graph_outputs)
-            ),
+            is_boundary=out_is_boundary,
         )
     )
     # Input args, from the op's reads. Each read is sized by ITS OWN buffer's device

@@ -43,7 +43,6 @@ from sympy.printing.printer import Printer
 
 from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
     COST_SCALE,
-    UNIT,
     CombineIndex,
     CompactIndex,
     AbstractRealization,
@@ -176,9 +175,7 @@ def _printed(
     operands before their parents."""
     printer = Recording(case.inputs, cap)
     printer.print(expr)
-    return {
-        node: realization.table(cap) for node, realization in printer.printed.items()
-    }
+    return {node: printer.table(node) for node in list(printer.printed)}
 
 
 def _rounding_bound(plan: AbstractRealization) -> float:
@@ -268,14 +265,14 @@ def test_a_symbol_a_constant_and_an_operation_are_each_one_table():
     expr = sympy.Max(a, 3) ** root2
     printer = Recording(case.inputs)
     printer.print(expr)
-    for realization in printer.printed.values():
+    for node, realization in printer.printed.items():
         assert type(realization) is TableRealization
-        assert realization.table(CAP) is realization
+        assert printer.table(node) is realization
     printed = _printed(case, expr)
     assert printed[a].index == position and list(printed[a].values) == [1.0, 2.0, 4.0]
-    assert printed[sympy.Integer(3)].index == UNIT
+    assert printed[sympy.Integer(3)].index == UnitIndex()
     assert list(printed[sympy.Integer(3)].values) == [3.0]
-    assert printed[root2].index == UNIT  # an operation on numbers
+    assert printed[root2].index == UnitIndex()  # an operation on numbers
     assert list(printed[root2].values) == [2**0.5]
     assert printed[sympy.Max(a, 3)].index == position
     assert printed[expr].index == position
@@ -291,14 +288,14 @@ def test_the_lowering_is_a_sympy_printer_dispatching_on_the_sympy_class():
     case.inputs[dummy] = case.inputs[a]
     printer = TableLowering(case.inputs, cap=CAP)
     assert isinstance(printer, Printer)
-    column = printer.print(dummy).table(CAP)
+    column = printer.table(dummy)
     assert column.index == position and list(column.values) == [1.0, 2.0, 4.0]
-    logs = printer.print(sympy.log(a)).table(CAP)
+    logs = printer.table(sympy.log(a))
     assert logs.index == position
     assert list(logs.values) == pytest.approx([0.0, math.log(2), math.log(4)])
     number = sympy.log(sympy.Integer(2)) + sympy.pi
-    constant = printer.print(number).table(CAP)
-    assert constant.index == UNIT
+    constant = printer.table(number)
+    assert constant.index == UnitIndex()
     assert printer.emptyPrinter(sympy.log(a)) is None
     assert printer._print_Add(number) is None
     assert printer._print_Mul(a * sympy.log(a)) is None
@@ -340,20 +337,21 @@ def test_the_printer_makes_a_symbols_position_on_its_variable():
         assert caught.value.node == d0
 
 
-def test_an_operations_position_combines_its_inputs_in_symbol_order():
+def test_an_operations_position_combines_its_inputs_in_variable_order():
     """The printer builds an operation's position from its inputs' positions, in the
-    order of its symbols, however the expression is written."""
+    order of their variables, however the expression is written: b's variable is made
+    first, so b's position leads though a sorts first."""
     case = Case()
-    pa = case.add_input("a", a=[1.0, 2.0, 4.0])
     pb = case.add_input("b", b=[1.0, 3.0])
+    pa = case.add_input("a", a=[1.0, 2.0, 4.0])
     a, b = case.symbol("a"), case.symbol("b")
     expr = a**0.5 + 2 * b
     printed = _printed(case, expr)
-    assert printed[expr].index == CombineIndex(pa, pb)
+    assert printed[expr].index == CombineIndex(pb, pa)
     assert printed[2 * b].index == pb
-    assert printed[sympy.Integer(2)].index == UNIT
+    assert printed[sympy.Integer(2)].index == UnitIndex()
     assert _printed(case, sympy.log(b) * a)[sympy.log(b) * a].index == CombineIndex(
-        pa, pb
+        pb, pa
     )
 
 
@@ -361,7 +359,7 @@ def test_a_table_at_the_cap_is_made_and_one_past_it_is_refused():
     case = Case()
     position = case.add_input("a", a=[1.0, 2.0, 4.0])
     a = case.symbol("a")
-    root = TableLowering(case.inputs, cap=3).print(a**0.5).table(CAP)  # at the cap
+    root = TableLowering(case.inputs, cap=3).table(a**0.5)  # at the cap
     assert root.index == position
     assert list(root.values) == pytest.approx([1.0, 2**0.5, 2.0])
     with pytest.raises(
@@ -388,6 +386,9 @@ def _count_evaluations(monkeypatch) -> list[sympy.Basic]:
 
 
 def test_a_table_past_the_cap_is_never_evaluated(monkeypatch):
+    """A node's operands are printed first: its table from its parts reads their
+    lists. The product's table, over its inputs or its parts, is past the cap, so its
+    parent is refused at it, and neither table is computed."""
     case = Case()
     case.add_input("a", a=[1.0, 2.0, 4.0])
     case.add_input("b", b=[1.0, 3.0])
@@ -397,8 +398,8 @@ def test_a_table_past_the_cap_is_never_evaluated(monkeypatch):
         TableLoweringError, match="6 entries, past the cap of 5"
     ) as caught:
         TableLowering(case.inputs, cap=5).print(sympy.log(a**0.5 * b))
-    assert caught.value.node == sympy.log(a**0.5 * b)  # the root, refused first
-    assert calls == []  # not the root's table, and nothing under it
+    assert caught.value.node == a**0.5 * b
+    assert calls == [a**0.5]  # an operand's list, not the product's or the root's
 
 
 def test_a_table_builds_its_own_lookup_and_a_constant_one_adds_nothing():
@@ -459,7 +460,7 @@ def test_a_realization_is_abstract_and_a_table_is_one():
         AbstractRealization()  # type: ignore[abstract]
 
     class Built(AbstractRealization):
-        """A realization that builds itself but cannot be asked for its table."""
+        """A realization that builds itself and says nothing of its values."""
 
         def cp_expr(self, model: cp_model.CpModel) -> cp_model.LinearExprT:
             return 0
@@ -468,7 +469,6 @@ def test_a_realization_is_abstract_and_a_table_is_one():
         Built()  # type: ignore[abstract]
     table = TableRealization(values=[1.0, 2.0, 4.0], index=position)
     assert isinstance(table, AbstractRealization)
-    assert table.table(CAP) is table
     a = case.symbol("a")
     lowered = TableLowering(case.inputs, cap=CAP).print(a**0.5)
     assert isinstance(lowered, AbstractRealization)
@@ -487,21 +487,21 @@ def test_a_realization_with_a_value_that_is_not_finite_is_not_made():
         assert caught.value.node is None
 
 
-def test_a_parent_asks_an_operand_for_its_table_within_the_printers_cap(monkeypatch):
-    """table takes the cap: the bound on a table that has to be made. The printer
-    passes its own to every realization it asks."""
+def test_every_table_is_made_within_the_printers_cap(monkeypatch):
+    """The cap bounds a table that has to be made, and the printer makes each one
+    within its own."""
     case = Case()
     case.add_input("a", a=[1.0, 2.0, 4.0])
     case.add_input("b", b=[1.0, 3.0])
     a, b = case.symbol("a"), case.symbol("b")
     asked: list[int] = []
-    original = TableRealization.table
+    original = lowering._tabulated
 
-    def table(self: TableRealization, cap: int) -> TableRealization:
+    def tabulated(expr: sympy.Basic, parts: Any, cap: int) -> TableRealization:
         asked.append(cap)
-        return original(self, cap)
+        return original(expr, parts, cap)
 
-    monkeypatch.setattr(TableRealization, "table", table)
+    monkeypatch.setattr(lowering, "_tabulated", tabulated)
     TableLowering(case.inputs, cap=7).print(a**0.5 * b + sympy.log(a))
     assert asked and set(asked) == {7}
 
@@ -527,7 +527,8 @@ def test_a_step_takes_the_parts_it_names_and_equal_steps_are_one_position():
     assert pair.size == 6 and (pair.left, pair.right) == (a, b)
     assert pair == CombineIndex(a, b) and hash(pair) == hash(CombineIndex(a, b))
     assert pair != CombineIndex(b, a)
-    assert UNIT.size == 1 and UNIT == UnitIndex()
+    assert UnitIndex().size == 1 and UnitIndex() == UnitIndex()
+    assert hash(UnitIndex()) == hash(UnitIndex())
 
 
 def test_a_table_takes_values_and_index_only_and_its_list_is_read_only():
@@ -546,7 +547,7 @@ def test_a_table_takes_values_and_index_only_and_its_list_is_read_only():
     with pytest.raises(AttributeError):
         table.values = np.zeros(3)  # type: ignore[misc]
     with pytest.raises(AttributeError):
-        table.index = UNIT  # type: ignore[misc]
+        table.index = UnitIndex()  # type: ignore[misc]
 
 
 def test_a_combined_position_is_row_major_at_every_assignment():
@@ -593,8 +594,22 @@ def _stage_1(case: Case, expr: sympy.Basic) -> np.ndarray:
     return np.broadcast_to(result, (len(points),))
 
 
+def _at_inputs(
+    printed: dict[sympy.Basic, TableRealization], expr: sympy.Basic
+) -> np.ndarray:
+    """expr's table read at each joint assignment of its inputs, in Stage 1's order:
+    its position, ranks and pairs included, computed from the inputs'."""
+    symbols = sorted(expr.free_symbols, key=sympy.default_sort_key)
+    inputs = list(dict.fromkeys(printed[symbol].index for symbol in symbols))
+    grid = lowering._grid(inputs)
+    table = printed[expr]
+    return np.broadcast_to(
+        table.values[table.index.on_grid(grid)], (math.prod(p.size for p in inputs),)
+    )
+
+
 def _list(case: Case, expr: sympy.Basic) -> list[float]:
-    return list(TableLowering(case.inputs, cap=CAP).print(expr).table(CAP).values)
+    return list(TableLowering(case.inputs, cap=CAP).table(expr).values)
 
 
 def test_a_list_is_row_major_with_the_last_position_fastest():
@@ -685,8 +700,9 @@ def test_one_table_over_two_inputs_of_different_sizes_is_exact():
     case.add_input("a", a=[1.0, 2.0, 4.0])
     case.add_input("b", b=[1.0, 3.0, 5.0, 7.0])
     a, b = case.symbol("a"), case.symbol("b")
-    plan = case.assert_exact(a**2 * b + b**0.5 / a)
-    assert plan.table(CAP).index.size == 12
+    expr = a**2 * b + b**0.5 / a
+    case.assert_exact(expr)
+    assert TableLowering(case.inputs, cap=CAP).table(expr).index.size == 12
 
 
 def test_variables_above_and_below_zero_read_their_entries():
@@ -732,8 +748,8 @@ def test_a_relayout_charge_is_one_table_over_its_literal_and_division():
     case.variables += [lit, division]
     case.values[lit], case.values[division] = [0, 1], [0, 1, 2]
     expr = RelayoutCharge(is_lx, div, 0, 65, 147)
-    plan = case.assert_exact(expr)
-    assert plan.table(CAP).index.size == 6
+    case.assert_exact(expr)
+    assert TableLowering(case.inputs, cap=CAP).table(expr).index.size == 6
 
 
 @pytest.mark.parametrize(
@@ -800,14 +816,14 @@ def test_a_sum_is_exact_with_no_table_across_its_terms():
     case.add_input("c", c=[float(v) for v in range(1, 21)])
     a, b, c = case.symbol("a"), case.symbol("b"), case.symbol("c")
     expr = a**0.5 + b**0.5 + c**0.25
-    plan = case.assert_exact(expr, cap=4096)
+    case.assert_exact(expr, cap=4096)
     assert sorted(_tables(case.model)) == [11, 20, 21]
-    assert plan.table(CAP).index.size == 4620
+    assert TableLowering(case.inputs, cap=CAP).table(expr).index.size == 4620
     with pytest.raises(
         TableLoweringError, match="4620 entries, past the cap of 4096"
     ) as caught:
-        plan.table(4096)
-    assert caught.value.node is None  # refused by the sum, which holds no node
+        TableLowering(case.inputs, cap=4096).table(expr)
+    assert caught.value.node == expr  # the printer's table of the sum
 
 
 def test_a_node_with_one_list_is_a_table():
@@ -829,16 +845,17 @@ def test_a_sum_is_a_sum_realization_of_its_operands_realizations():
     printer = TableLowering(case.inputs, cap=CAP)
     root = printer.print(sympy.log(b) + a**0.5 + 2.5)
     assert type(root) is SumRealization
-    (constant,) = [term for term in root.terms if term.index == UNIT]
+    (constant,) = [term for term in root.terms if term.index == UnitIndex()]
     assert list(constant.values) == [2.5]
     operands = {printer.print(a**0.5), printer.print(sympy.log(b))}
     assert set(root.terms) == {constant, *operands}
-    assert root.positions == (pa, pb)
-    assert list(root.table(CAP).values) == pytest.approx(
+    table = printer.table(sympy.log(b) + a**0.5 + 2.5)
+    assert table.index == CombineIndex(pa, pb)
+    assert list(table.values) == pytest.approx(
         [2.5 + va**0.5 + math.log(vb) for va in (1.0, 2.0, 4.0) for vb in (1.0, 3.0)]
     )
     number = printer.print(sympy.log(sympy.Integer(2)) + sympy.pi)
-    assert type(number) is TableRealization and number.index == UNIT
+    assert type(number) is TableRealization and number.index == UnitIndex()
 
 
 def test_a_constant_times_one_operand_is_the_operand_with_the_constant_applied():
@@ -848,7 +865,7 @@ def test_a_constant_times_one_operand_is_the_operand_with_the_constant_applied()
     pb = case.add_input("b", b=[1.0, 3.0])
     a, b = case.symbol("a"), case.symbol("b")
     printer = TableLowering(case.inputs, cap=CAP)
-    roots = printer.print(a**0.5).table(CAP)
+    roots = printer.table(a**0.5)
     scaled = printer.print(7 * a**0.5)
     assert type(scaled) is TableRealization and scaled.index == pa
     assert list(scaled.values) == [7 * value for value in roots.values]
@@ -857,7 +874,7 @@ def test_a_constant_times_one_operand_is_the_operand_with_the_constant_applied()
     assert {term.index: list(term.values) for term in total.terms} == {
         pa: [-2 * value for value in roots.values],
         pb: [-2.0, -6.0],
-        UNIT: [-0.5],
+        UnitIndex(): [-0.5],
     }
     quotient = printer.print(98 / a)
     assert type(quotient) is TableRealization
@@ -898,7 +915,7 @@ def test_lists_on_one_position_are_added_before_the_rounding():
     assert round(1024 * 2**0.5) + round(1024 * 2**0.7) == 3111
     distributed = case.assert_exact(split**0.5 + 2 * (split**0.7 + b**0.5) + b**0.25)
     assert isinstance(distributed, SumRealization)
-    assert sorted(term.table(CAP).index.size for term in distributed.terms) == [3, 3]
+    assert sorted(term.index.size for term in distributed.terms) == [3, 3]
 
 
 def test_a_sum_under_a_constant_that_is_not_a_number_is_one_term():
@@ -940,8 +957,28 @@ def test_an_affine_list_adds_no_table():
     assert _tables(case.model) == [6]
 
 
+def test_an_affine_lists_entries_are_its_positions_lookups():
+    """entries() counts what cp_expr builds: a list and its lookups, only the lookups
+    where the list is affine, as it adds no table, and nothing for one value."""
+
+    def built(values: list[float], ranked: bool) -> tuple[int, list[int]]:
+        model = cp_model.CpModel()
+        index: Index = InputIndex(model.new_int_var(0, 3, "division"), size=4)
+        if ranked:
+            index = CompactIndex(index, (0, 1, 1, 2))
+        table = TableRealization(values=values, index=index)
+        table.cp_expr(model)
+        return table.entries(), _tables(model)
+
+    assert built([1.0, 2.5, 4.0, 5.5], ranked=False) == (0, [])
+    assert built([1.0, 2.5, 4.0], ranked=True) == (4, [4])
+    assert built([1.0, 2.0, 4.0], ranked=True) == (3 + 4, [4, 3])
+    assert built([2.0, 2.0, 2.0], ranked=True) == (0, [])
+
+
 def test_a_sum_under_a_power_is_read_as_its_table_and_refused_past_the_cap():
-    """Past the cap the parent is refused before the sum is printed."""
+    """Past the cap the parent is refused at the sum's table, over its inputs or its
+    terms' positions."""
     case = Case()
     pa = case.add_input("a", a=[1.0, 2.0, 4.0])
     pb = case.add_input("b", b=[1.0, 3.0])
@@ -955,8 +992,8 @@ def test_a_sum_under_a_power_is_read_as_its_table_and_refused_past_the_cap():
         TableLoweringError, match="6 entries, past the cap of 5"
     ) as caught:
         printer.print(expr)
-    assert caught.value.node == expr
-    assert a + 2 * b not in printer.printed
+    assert caught.value.node == a + 2 * b
+    assert expr not in printer.printed
 
 
 def test_a_sum_that_is_not_finite_is_refused_at_the_sum():
@@ -1120,8 +1157,11 @@ def test_a_literal_times_a_sum_is_a_gate():
 
 
 def test_a_product_takes_its_switch_or_its_table_by_entries():
-    """A factor with a repeated value times a short list keeps its table, 6 entries
-    against 7; the step-by-step graph's product is a switch on split_b's two rows,
+    """A factor with a repeated value times a list of two is a switch: the list is
+    affine and adds no table, so the switch holds the factor's lookup and two cases,
+    5 entries against one table's 6. Times a rest that reads the factor's input too,
+    a * (a + b), the switch holds that rest's list as well, 8 entries, and the product
+    keeps its table of 6. The step-by-step graph's product is a switch on split_b's two rows,
     its 0/1 variable its own cases, 3 against 6, with split_a**0.5 for its
     split_a**-2, which divides and makes it one table. A factor of one value scales
     the rest, with no lookup. Under a log or a power a product is read as its table,
@@ -1130,7 +1170,10 @@ def test_a_product_takes_its_switch_or_its_table_by_entries():
     case.add_input("a", a=[1.0, 1.0, 2.0])
     case.add_input("b", b=[3.0, 5.0])
     a, b = case.symbol("a"), case.symbol("b")
-    assert type(TableLowering(case.inputs, cap=CAP).print(a * b)) is TableRealization
+    switch = TableLowering(case.inputs, cap=CAP).print(a * b)
+    assert type(switch) is SwitchRealization and switch.entries() == 3 + 2
+    shared = TableLowering(case.inputs, cap=CAP).print(a * (a + b))
+    assert type(shared) is TableRealization and shared.entries() == 6
     case = Case()
     case.add_input("k", k=[0.5, 0.5, 0.5])
     k, (a, b, _) = case.symbol("k"), _abc(case)
@@ -1156,7 +1199,8 @@ def test_a_product_takes_its_switch_or_its_table_by_entries():
 
 
 def test_a_factor_with_more_values_than_the_cap_has_no_switch():
-    """With no table either, the product is refused, naming it."""
+    """With no table either, the product is refused at its first operand, which its
+    table would be made from."""
     case = Case()
     case.add_input("a", a=[1.0, 2.0, 4.0, 9.0, 16.0])
     case.add_input("b", b=[1.0, 3.0, 4.0, 5.0, 8.0])
@@ -1164,10 +1208,10 @@ def test_a_factor_with_more_values_than_the_cap_has_no_switch():
     expr = a**0.5 * sympy.log(b)
     assert type(TableLowering(case.inputs, cap=5).print(expr)) is SwitchRealization
     with pytest.raises(
-        TableLoweringError, match="25 entries, past the cap of 4"
+        TableLoweringError, match="5 entries, past the cap of 4"
     ) as caught:
         TableLowering(case.inputs, cap=4).print(expr)
-    assert caught.value.node == expr
+    assert caught.value.node == a**0.5
 
 
 def test_a_switched_product_past_2_60_is_refused_as_it_is_built():
@@ -1205,7 +1249,8 @@ def test_a_constant_is_read_as_the_double_it_is():
     c = case.symbol("c")
     expr = sympy.ceiling(sympy.Float(2) / 3 * c)
     root = case.assert_exact(expr)
-    assert list(root.table(CAP).values) == [1.0, 2.0, 4.0, 5.0, 6.0]
+    assert type(root) is TableRealization
+    assert list(root.values) == [1.0, 2.0, 4.0, 5.0, 6.0]
 
 
 def test_an_operation_on_numbers_is_computed_as_any_other_operation():
@@ -1221,12 +1266,12 @@ def test_an_operation_on_numbers_is_computed_as_any_other_operation():
     case.add_input("a", a=[1.0, 2.0, 3.0])
     a = case.symbol("a")
     root = case.assert_exact(sympy.ceiling(root2 * a - 3 * root2))
-    assert list(root.table(CAP).values) == [-2.0, -1.0, 0.0]
+    assert type(root) is TableRealization and list(root.values) == [-2.0, -1.0, 0.0]
     case = Case()
     case.add_input("a", a=[18.0, 19.0, 20.0])
     a = case.symbol("a")
     root = case.assert_exact(sympy.Piecewise((1, sympy.sqrt(a) > root19), (0, True)))
-    assert list(root.table(CAP).values) == [0.0, 0.0, 1.0]
+    assert type(root) is TableRealization and list(root.values) == [0.0, 0.0, 1.0]
 
 
 def test_a_quotient_is_divided_as_lambdify_prints_it():
@@ -1257,7 +1302,8 @@ def test_a_product_that_divides_is_divided_once_as_lambdify_prints_it():
     b = case.symbol("b")
     quotient = TableLowering(case.inputs, cap=CAP).print(b / 49)
     lambdified = sympy.lambdify(b, b / 49, modules="numpy")
-    assert list(quotient.table(CAP).values) == list(lambdified(np.asarray(menu)))
+    assert type(quotient) is TableRealization
+    assert list(quotient.values) == list(lambdified(np.asarray(menu)))
 
 
 def test_a_product_that_divides_is_one_table_and_no_switch():
@@ -1293,11 +1339,15 @@ def test_a_gated_or_tabled_quotient_is_divided_as_lambdify_prints_it(
     case.assert_exact(sympy.floor(product))
 
 
+# Expressions over a, b and c, each node's list, read at every assignment of its
+# inputs, compared with Stage 1's.
+
+
 # Forms lambdify prints by their node: a Mul with a negative power as one division and
 # a rational coefficient as a factor, (1/49)*x; a power of a half as sqrt(x) and of
 # minus a half as 1/sqrt(x). A Float exponent is printed as written, x**0.5 and
-# x**(-0.5): numpy computes the first as sqrt(x) only for a broadcast exponent (_on),
-# and the second is pow, not 1/sqrt(x), at x = 7.
+# x**(-0.5): numpy computes the first as sqrt(x) only for a broadcast exponent
+# (_values_at), and the second is pow, not 1/sqrt(x), at x = 7.
 PRINTED_FORMS = [
     lambda x, y: 98 / x,
     lambda x, y: x / 49,
@@ -1334,7 +1384,7 @@ def test_a_mul_or_a_pow_is_computed_as_lambdify_prints_it():
         case.add_input("a", **columns)
         x, y = case.symbol("x"), case.symbol("y")
         expr = form(x, y)
-        table = TableLowering(case.inputs, cap=CAP).print(expr).table(CAP)
+        table = TableLowering(case.inputs, cap=CAP).table(expr)
         lambdified = sympy.lambdify([x, y], expr, modules="numpy")
         expected = lambdified(*(np.asarray(column) for column in columns.values()))
         assert list(table.values) == list(expected), expr
@@ -1355,7 +1405,7 @@ def test_a_mul_multiplies_in_the_order_lambdify_prints_it():
     by_args = math.prod([0.00666666666666667, 1.09235648634148, 128000])
     printed = math.prod([0.00666666666666667, 128000, 1.09235648634148])
     assert by_args != printed
-    table = TableLowering(case.inputs, cap=CAP).print(expr).table(CAP)
+    table = TableLowering(case.inputs, cap=CAP).table(expr)
     lambdified = sympy.lambdify([x, y], expr, modules="numpy")
     expected = lambdified(*(np.asarray(column) for column in columns.values()))
     assert list(table.values) == list(expected)
@@ -1386,7 +1436,10 @@ def test_every_list_is_stage_1s(make):
     printed[expr].cp_expr(case.model)
     for node in _operations(printed):
         np.testing.assert_allclose(
-            printed[node].values, _stage_1(case, node), rtol=1e-12, err_msg=str(node)
+            _at_inputs(printed, node),
+            _stage_1(case, node),
+            rtol=1e-12,
+            err_msg=str(node),
         )
 
 
@@ -1442,12 +1495,13 @@ def test_the_cost_models_objective_has_the_annealers_values(rows):
     for k, split in enumerate((SPLIT_M, SPLIT_N, SPLIT_K)):
         case.inputs[split] = (candidate, [float(s[k]) for s in MENU])
     case.inputs[WEIGHT_LX] = (lit, [0.0, 1.0])
-    root = TableLowering(case.inputs, cap=CAP).print(expr)
+    printer = TableLowering(case.inputs, cap=CAP)
     prices = [f for f in expr.atoms(sympy.Function) if "delivery_price" in str(f)]
     assert bool(prices) == (rows == 8)
     symbols, points = _points(case, expr)
     annealer = sympy.lambdify(symbols, expr, modules="math")
-    values = root.table(CAP).values
+    printed = {s: printer.table(s) for s in symbols}
+    values = _at_inputs(printed | {expr: printer.table(expr)}, expr)
     assert len(values) == 2 * len(MENU)
     for value, point in zip(values, points):
         assert value == pytest.approx(annealer(*point), rel=1e-9), point
@@ -1709,6 +1763,28 @@ def test_a_relayout_charge_is_a_gate_of_its_prices_on_its_division(
     assert _tables(case.model) == tables
 
 
+def test_a_gated_term_is_0_where_its_literal_is_off_even_where_it_is_not_finite(
+    monkeypatch,
+):
+    """x * (a + 1/x) on a 0/1 variable x is a gate kept at 1, its rest a + 1. The rest
+    is never printed at x = 0, so the term is 0 there, where sympy's value is NaN.
+    Without the gate, 1/x is printed at x = 0, and the product is refused."""
+    case, expr = _with(lambda s: s["x"] * (s["a"] + 1 / s["x"]), x=(0, 2), a=3)
+    plan, objective = case.lower(expr)
+    assert _kept(plan) == 1
+    cost = case.model.new_int_var(-(2**60), 2**60, "cost")
+    case.model.add(cost == objective)
+    rows = sorted(case.solutions(case.variables + [cost]))
+    assert rows == [(0, i, 0) for i in range(3)] + [
+        (1, i, COST_SCALE * (i + 2)) for i in range(3)
+    ]
+    assert math.isnan(case.sympy_value(expr, (0, 0)))
+    _ungated(monkeypatch)
+    ungated, expr = _with(lambda s: s["x"] * (s["a"] + 1 / s["x"]), x=(0, 2), a=3)
+    with pytest.raises(TableLoweringError, match="not finite"):
+        ungated.lower(expr)
+
+
 def test_a_gated_product_with_no_value_at_the_kept_value_is_refused():
     """x and y on one literal, y at 3 and 1: where x keeps the term sqrt(y - 2) is
     imaginary, and sympy raises as it reads the rest there."""
@@ -1722,11 +1798,183 @@ def test_a_gated_product_with_no_value_at_the_kept_value_is_refused():
     assert caught.value.node == expr
 
 
+def test_a_gated_product_read_as_a_table_reads_only_its_kept_case():
+    """(1 - x) * (6 - 6*x + 6*x/t) * a**0.5 under a log: kept where x is 0, where its
+    rest is 6 * a**0.5, so its table is on x and a, 2 * 3 entries, where one over its
+    own operands would read t too, 2 * 4 * 3."""
+    case, expr = _with(
+        lambda s: sympy.log(
+            (1 - s["x"]) * (6 - 6 * s["x"] + 6 * s["x"] / s["t"]) * s["a"] ** 0.5 + 1
+        ),
+        x=(0, 2),
+        t=4,
+        a=3,
+    )
+    plan = case.assert_exact(expr)
+    x, _, a = (InputIndex(var, size=len(case.values[var])) for var in case.variables)
+    assert type(plan) is TableRealization and plan.index == CombineIndex(x, a)
+
+
+def _gate_inputs(name: str) -> tuple[Case, sympy.Basic]:
+    """A gate x on a 0/1 division and a buffer a, with log((gate) * a**0.5 + 1):
+    "constant" reads x and c, which is 3 at both of the division's values, so the
+    gate x + c - 3 is 0 where x is; "positive" reads x alone, a positive symbol that
+    is 0 where the gate keeps 1 - x."""
+    case = Case()
+    if name == "constant":
+        var = case.model.new_int_var(0, 1, "division_v")
+        x, c = sympy.Symbol("x"), sympy.Symbol("c")
+        case.inputs[x], case.inputs[c] = (var, [0.0, 1.0]), (var, [3.0, 3.0])
+        case.variables.append(var)
+        case.values[var] = [0, 1]
+        gate = x + c - 3
+    else:
+        case.add_input("v", x=[0.0, 1.0])
+        gate = 1 - case.symbol("x")
+    case.add_input("a", a=[1.0, 2.0, 4.0])
+    return case, sympy.log(gate * case.symbol("a") ** 0.5 + 1)
+
+
+@pytest.mark.parametrize("name", ["constant", "positive"])
+def test_a_gated_products_table_reads_its_literal_not_its_symbols(name):
+    """The gate's true/false is a list on the literal itself, so its table is exact
+    whatever the symbols on the literal are: one of them constant on it, or one whose
+    sympy assumptions decide a comparison with the kept value."""
+    case, expr = _gate_inputs(name)
+    case.assert_exact(expr)
+
+
 @pytest.mark.parametrize("read", [lambda p: sympy.log(p + 1), lambda p: 2**p])
 def test_a_gated_product_under_a_log_or_a_power_is_its_table(read):
     case, expr = _with(lambda s: read(s["x"] * s["a"] ** 0.5), x=(0, 2), a=5)
     assert type(case.assert_exact(expr)) is TableRealization
     assert _tables(case.model) == [10] and not _named(case.model, "switch")
+
+
+# ------------------------------------------------------------------ ranks and pairs
+
+
+def _ab(
+    a: list[float], b: list[float]
+) -> tuple[Case, Index, Index, sympy.Symbol, sympy.Symbol]:
+    """A Case with two buffers whose splits a and b take the values given."""
+    case = Case()
+    pa, pb = case.add_input("a", a=a), case.add_input("b", b=b)
+    return case, pa, pb, case.symbol("a"), case.symbol("b")
+
+
+A_REPEATS = [1.0, 2.0, 2.0, 4.0, 1.0, 4.0]  # three values over six divisions
+
+
+def test_a_menu_with_repeated_values_reads_its_entry_through_its_rank():
+    """Under a log the product is its table from its parts: a's rank, its three
+    values, paired with b. 9 entries and a rank lookup of 6, where one table over the
+    divisions holds 18, and each assignment reads its own entry."""
+    case, pa, pb, a, b = _ab(A_REPEATS, [1.0, 3.0, 5.0])
+    plan = case.assert_exact(sympy.log(a * b + 1))
+    assert type(plan) is TableRealization
+    assert plan.index == CombineIndex(CompactIndex(pa, (0, 1, 1, 2, 0, 2)), pb)
+    assert sorted(_tables(case.model)) == [6, 9]
+
+
+def test_a_product_read_under_a_power_is_exact_as_its_pair():
+    """Lists of different sizes, in a product not symmetric in them, so a pair read
+    the wrong way round reads the wrong entries: 3 * 2 entries against 24."""
+    case, _, _, a, b = _ab([1.0, 2.0, 1.0, 3.0, 2.0, 3.0], [2.0, 5.0, 5.0, 2.0])
+    plan = case.assert_exact(2 ** (a**2 * b / 8))
+    assert type(plan) is TableRealization and plan.index.size == 6
+
+
+def test_parts_on_one_position_share_a_rank_and_a_pair_past_the_cap_is_refused():
+    """u and v, one buffer's, take three distinct rows of five, which the Max pairs
+    with b's two values: 6 entries, where ranking u and v apart would pair 2 * 3 * 2,
+    some of no assignment. At a cap of 5 the pair is refused."""
+    case = Case()
+    pa = case.add_input("a", u=[1.0, 1.0, 2.0, 2.0, 1.0], v=[3.0, 3.0, 4.0, 5.0, 3.0])
+    pb = case.add_input("b", b=[2.0, 6.0, 6.0, 2.0])
+    u, v, b = (case.symbol(name) for name in "uvb")
+    expr = sympy.Max(u, v, b)
+    plan = case.assert_exact(expr)
+    assert type(plan) is TableRealization and isinstance(plan.index, CombineIndex)
+    assert {plan.index.left, plan.index.right} == {
+        CompactIndex(pa, (0, 0, 1, 2, 0)),
+        CompactIndex(pb, (0, 1, 1, 0)),
+    }
+    with pytest.raises(
+        TableLoweringError,
+        match="20 entries, past the cap of 5, and one from its parts 6",
+    ) as caught:
+        TableLowering(case.inputs, cap=5).print(expr)
+    assert caught.value.node == expr
+
+
+def test_a_function_of_one_list_adds_no_position():
+    """A node whose operands are on one position, constants aside, is on it, unranked:
+    the product's pair, the sum with 1 and the log over it share one, though the
+    pair's 9 entries take 5 values, and a's root is on a's division, though a repeats
+    values."""
+    case, pa, _, a, b = _ab(A_REPEATS, [1.0, 2.0, 4.0])
+    product = a * b
+    printed = _printed(case, sympy.log(product + 1) + sympy.sqrt(a))
+    pair = printed[product].index
+    assert isinstance(pair, CombineIndex)
+    assert printed[product + 1].index == printed[sympy.log(product + 1)].index == pair
+    assert printed[sympy.sqrt(a)].index == pa
+
+
+def test_a_node_takes_its_way_with_the_fewest_entries():
+    """Rule 3 over a node's ways. Read linearly, a * b is a switch, 4 + 3 + 6
+    entries, where its pair has 12 + 6 and one table 24; under a log it is its pair.
+    With a's menu [1, 1, 2] and b's [3, 5], one table of 6 wins over the pair's
+    4 + 3, and with b's [3, 5, 7] one table of 9 wins the tie with 6 + 3: it reads no
+    lookup."""
+    case, _, _, a, b = _ab(A_REPEATS, [1.0, 3.0, 5.0, 8.0])
+    switch = case.assert_exact(a * b)
+    assert type(switch) is SwitchRealization and switch.entries() == 4 + 3 + 6
+    case, _, _, a, b = _ab(A_REPEATS, [1.0, 3.0, 5.0, 8.0])
+    pair = case.assert_exact(sympy.log(a * b))
+    assert type(pair) is TableRealization and pair.entries() == 12 + 6
+    for b_menu in ([3.0, 5.0], [3.0, 5.0, 7.0]):
+        case, pa, pb, a, b = _ab([1.0, 1.0, 2.0], b_menu)
+        table = case.assert_exact(sympy.log(a * b))
+        assert type(table) is TableRealization and table.index == CombineIndex(pa, pb)
+        assert table.entries() == 3 * len(b_menu)
+
+
+def test_a_refusal_names_no_table_from_parts_that_are_on_its_inputs():
+    """a**0.5 reads a's column, which is on a's own division: a table from its parts
+    is the table over its inputs, so the refusal names that one only."""
+    case = Case()
+    case.add_input("a", a=[1.0, 2.0, 4.0])
+    with pytest.raises(TableLoweringError) as caught:
+        TableLowering(case.inputs, cap=2).print(case.symbol("a") ** 0.5)
+    assert caught.value.reason == (
+        "one table over its inputs would hold 3 entries, past the cap of 2"
+    )
+
+
+@pytest.mark.parametrize(
+    "offset, tables", [(9, [25, 120, 120]), (2, [3 * 40 * 3])], ids=["pair", "table"]
+)
+def test_a_pair_over_a_shared_input_is_taken_where_its_list_is_finite(offset, tables):
+    """x is on a's and b's divisions, y on b's and c's, and the pair of their ranks,
+    5 * 5 entries and two lookups of 120, holds x and y at two values of b too, which
+    no assignment reaches: there x - y is -4 to 4, at every assignment -1 to 1. Under
+    log(x - y + 9) the pair is the log's table; under log(x - y + 2) it reaches
+    log(-2), so the log is one table over the three divisions."""
+    case, expr = _with(
+        lambda s: sympy.log(
+            sympy.floor((s["a"] + s["b"]) / 10)
+            - sympy.floor((s["b"] + s["c"]) / 10)
+            + offset
+        ),
+        a=3,
+        b=40,
+        c=3,
+    )
+    plan = case.assert_exact(expr)
+    assert type(plan) is TableRealization
+    assert sorted(_tables(case.model)) == tables
 
 
 # ------------------------------------------ synthetic examples of later optimizations
@@ -1805,7 +2053,9 @@ EXAMPLES = [
     ),
     pytest.param(
         lambda: _with(
-            lambda s: (sympy.floor(s["a"] / 16) * sympy.floor(s["b"] / 32)) ** 0.5,
+            lambda s: sympy.log(
+                sympy.floor(s["a"] / 16) * sympy.floor(s["b"] / 32) + 1
+            ),
             a=128,
             b=128,
         ),
@@ -1822,9 +2072,10 @@ EXAMPLES = [
         CAP,
         id="rung",
         marks=_refused(
-            "a Max is one table over every input of its operands: three buffers need "
-            "8640 entries, past the cap of 8192, and a Max read from the order of its "
-            "operands' values is not built"
+            "a Max is one table over its operands' inputs or their ranks: three "
+            "buffers whose values are all distinct need 8640 entries either way, past "
+            "the cap of 8192, and a Max read from the order of its operands' values is "
+            "not built"
         ),
     ),
     pytest.param(
@@ -1838,9 +2089,9 @@ EXAMPLES = [
         CAP,
         id="lin_min",
         marks=_refused(
-            "a Min of two sums of 15 residency literals is one table of 32768 "
-            "entries, past the cap of 8192, neither sum fits a table either, and a "
-            "Min kept as a linear constraint is not built"
+            "a Min of two sums of 15 and 14 residency literals has no table: the "
+            "smaller sum's is 16384 entries, over its literals or their ranks, past "
+            "the cap of 8192, and a Min kept as a linear constraint is not built"
         ),
     ),
 ]
