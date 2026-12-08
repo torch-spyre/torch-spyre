@@ -9824,6 +9824,173 @@ class TestHoistedInputClone(unittest.TestCase):
         self.assertEqual(starts["x"], ops.index(entry))
         self.assertEqual(ends["x"], len(ops))
 
+    def test_loop_entry_is_the_first_op_of_the_outermost_loop(self):
+        from torch_spyre._inductor.scratchpad.utils import loop_entry
+
+        pre = _LoopOp("pre")
+        head = _LoopOp("head", (0,))
+        inner = _LoopOp("inner", (0, 1))
+        later = _LoopOp("later", (0,))
+        other = _LoopOp("other", (1,))
+        program = LoopProgram(self._graph([pre, head, inner, later, other]))
+        self.assertIs(loop_entry(program, inner), head)
+        self.assertIs(loop_entry(program, later), head)
+        self.assertIs(loop_entry(program, other), other)
+        self.assertIsNone(loop_entry(program, pre))
+
+    def test_hoist_allowed_when_a_non_member_op_follows_the_last_reader(self):
+        """In a built loop body, an op after the last reader keeps the hoist.
+
+        ``clone`` has no ``loop_member`` but runs in the body, after ``reader``,
+        so ``reader`` is not the loop's last op: the end override widens x
+        through the loop and the reverse-parent edge cannot take its slot.
+        """
+        from torch_spyre._inductor.loop_node import LoopNode, OpsView
+        from torch_spyre._inductor.scratchpad import utils as utils_module
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _hoisted_input_clone_entry,
+        )
+
+        pre = _LoopOp("pre")
+        head = _LoopOp("head")
+        reader = _LoopOp("reader")
+        clone = _LoopOp("clone")
+        loop = LoopNode("loop", [head, reader, clone], induction=None, trip_count=4)
+        rw = {
+            "pre": SimpleNamespace(reads=[], writes=[SimpleNamespace(name="pre")]),
+            "head": SimpleNamespace(reads=[], writes=[SimpleNamespace(name="head")]),
+            "reader": SimpleNamespace(
+                reads=[SimpleNamespace(name="x")],
+                writes=[SimpleNamespace(name="reader")],
+            ),
+            "clone": SimpleNamespace(reads=[], writes=[SimpleNamespace(name="clone")]),
+        }
+        graph = SimpleNamespace(
+            operations=OpsView([pre, loop]), graph_input_names=["x"]
+        )
+        with (
+            patch.object(
+                utils_module, "op_read_writes", side_effect=lambda op: rw[op.name]
+            ),
+            patch.object(
+                loop_queries_module,
+                "op_read_writes",
+                side_effect=lambda op: rw[op.name],
+            ),
+        ):
+            program = LoopProgram(graph)
+            self.assertIs(
+                _hoisted_input_clone_entry(graph, "x", [reader], program=program),
+                head,
+            )
+            self.assertIn("x", utils_module.loop_lifetime_overrides(program)[1])
+
+    def test_no_hoist_when_the_reader_ended_the_loop_before_push(self):
+        """The last-reader rule asks the program from before push (``before_push``).
+
+        Before push ``reader`` is the body's last op, so no end override widens
+        x and the reverse-parent edge may give x's slot to ``reader``. An earlier
+        push edit then puts an output clone after ``reader`` in the body (an
+        output clone with no drain plan follows its last writer). The program
+        built after that edit no longer sees ``reader`` end the loop; the hoist
+        must still be declined, or the next trip reads the overwritten bytes.
+        """
+        from torch_spyre._inductor.loop_node import LoopNode, OpsView, insert_after
+        from torch_spyre._inductor.scratchpad import utils as utils_module
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _hoisted_input_clone_entry,
+        )
+
+        pre = _LoopOp("pre")
+        head = _LoopOp("head")
+        reader = _LoopOp("reader")
+        clone = _LoopOp("clone")
+        loop = LoopNode("loop", [head, reader], induction=None, trip_count=4)
+        rw = {
+            "pre": SimpleNamespace(reads=[], writes=[SimpleNamespace(name="pre")]),
+            "head": SimpleNamespace(reads=[], writes=[SimpleNamespace(name="head")]),
+            "reader": SimpleNamespace(
+                reads=[SimpleNamespace(name="x")],
+                writes=[SimpleNamespace(name="reader")],
+            ),
+            "clone": SimpleNamespace(
+                reads=[SimpleNamespace(name="reader")],
+                writes=[SimpleNamespace(name="clone")],
+            ),
+        }
+        graph = SimpleNamespace(
+            operations=OpsView([pre, loop]), graph_input_names=["x"]
+        )
+        with (
+            patch.object(
+                utils_module, "op_read_writes", side_effect=lambda op: rw[op.name]
+            ),
+            patch.object(
+                loop_queries_module,
+                "op_read_writes",
+                side_effect=lambda op: rw[op.name],
+            ),
+        ):
+            before_push = LoopProgram(graph)
+            self.assertNotIn("x", utils_module.loop_lifetime_overrides(before_push)[1])
+            insert_after(graph.operations, reader, clone)
+            self.assertEqual(loop.body, [head, reader, clone])
+            program = LoopProgram(graph)
+            # The program after the edit alone would hoist.
+            self.assertIs(
+                _hoisted_input_clone_entry(graph, "x", [reader], program=program),
+                head,
+            )
+            self.assertIsNone(
+                _hoisted_input_clone_entry(
+                    graph, "x", [reader], program=program, before_push=before_push
+                )
+            )
+
+    def test_no_hoist_when_an_extern_kernel_is_the_first_op_of_the_body(self):
+        """An off-Spyre extern kernel first in a built body is the loop entry.
+
+        The clone would be live across it from the entry to the consumer, so the
+        extern-kernel gate declines the hoist.
+        """
+        from torch_spyre._inductor.loop_facts import runs_once_outside_loops
+        from torch_spyre._inductor.loop_node import LoopNode, OpsView
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _hoisted_input_clone_entry,
+        )
+        from torch_spyre._inductor.scratchpad.utils import loop_entry
+
+        extern = _extern_op("fallback")
+        # Off Spyre: rule 7 keeps a Spyre extern kernel out of a loop body.
+        object.__setattr__(extern, "get_device", lambda: torch.device("cpu"))
+        self.assertFalse(runs_once_outside_loops(extern))
+        consumer = _LoopOp("bmm")
+        tail = _LoopOp("add")
+        loop = LoopNode("loop", [extern, consumer, tail], induction=None, trip_count=4)
+        graph = SimpleNamespace(operations=OpsView([_LoopOp("pre"), loop]))
+        program = LoopProgram(graph)
+        self.assertIs(loop_entry(program, consumer), extern)
+        self.assertIsNone(
+            _hoisted_input_clone_entry(graph, "x", [consumer], program=program)
+        )
+
+    def test_hoist_check_raises_on_a_program_from_before_an_edit(self):
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _hoisted_input_clone_entry,
+        )
+
+        head = _LoopOp("head", (0,))
+        consumer = _LoopOp("bmm", (0,))
+        tail = _LoopOp("add", (0,))
+        graph = self._graph([_LoopOp("pre"), head, consumer, tail])
+        program = LoopProgram(graph)
+        graph.operations.insert(1, _LoopOp("inserted"))
+        with (
+            patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
+            self.assertRaisesRegex(RuntimeError, r"_hoisted_input_clone_entry.*stale"),
+        ):
+            _hoisted_input_clone_entry(graph, "x", [consumer], program=program)
+
     def test_hoist_entry_for_an_in_loop_first_consumer(self):
         from torch_spyre._inductor.scratchpad.allocator import (
             _hoisted_input_clone_entry,
@@ -9834,7 +10001,12 @@ class TestHoistedInputClone(unittest.TestCase):
         consumer = _LoopOp("bmm", (0,))
         tail = _LoopOp("add", (0,))  # loop ends with an op that does not read x
         graph = self._graph([pre, head, consumer, tail])
-        self.assertIs(_hoisted_input_clone_entry(graph, "x", [consumer]), head)
+        self.assertIs(
+            _hoisted_input_clone_entry(
+                graph, "x", [consumer], program=LoopProgram(graph)
+            ),
+            head,
+        )
 
     def test_no_hoist_when_the_first_consumer_is_outside_any_loop(self):
         from torch_spyre._inductor.scratchpad.allocator import (
@@ -9844,8 +10016,11 @@ class TestHoistedInputClone(unittest.TestCase):
         consumer = _LoopOp("add")
         in_loop = _LoopOp("bmm", (0,))
         graph = self._graph([consumer, in_loop])
-        self.assertIsNone(_hoisted_input_clone_entry(graph, "x", [consumer, in_loop]))
-        self.assertIsNone(_hoisted_input_clone_entry(graph, "x", []))
+        program = LoopProgram(graph)
+        self.assertIsNone(
+            _hoisted_input_clone_entry(graph, "x", [consumer, in_loop], program=program)
+        )
+        self.assertIsNone(_hoisted_input_clone_entry(graph, "x", [], program=program))
 
     def test_no_hoist_when_any_op_mutates_the_input(self):
         from torch_spyre._inductor.scratchpad.allocator import (
@@ -9855,7 +10030,11 @@ class TestHoistedInputClone(unittest.TestCase):
         consumer = _LoopOp("bmm", (0,))
         writer = _LoopOp("copy_", (0,), mutates=["x"])
         graph = self._graph([consumer, writer, _LoopOp("add", (0,))])
-        self.assertIsNone(_hoisted_input_clone_entry(graph, "x", [consumer, writer]))
+        self.assertIsNone(
+            _hoisted_input_clone_entry(
+                graph, "x", [consumer, writer], program=LoopProgram(graph)
+            )
+        )
 
     def test_no_hoist_across_an_extern_kernel_before_the_first_use(self):
         from torch_spyre._inductor.scratchpad.allocator import (
@@ -9866,7 +10045,11 @@ class TestHoistedInputClone(unittest.TestCase):
         extern = _extern_op("fallback")
         consumer = _LoopOp("bmm", (0,))
         graph = self._graph([head, extern, consumer, _LoopOp("add", (0,))])
-        self.assertIsNone(_hoisted_input_clone_entry(graph, "x", [consumer]))
+        self.assertIsNone(
+            _hoisted_input_clone_entry(
+                graph, "x", [consumer], program=LoopProgram(graph)
+            )
+        )
 
     def test_no_hoist_across_multi_output_fallback_after_the_last_use(self):
         from torch._inductor.ir import FallbackKernel
@@ -9895,8 +10078,11 @@ class TestHoistedInputClone(unittest.TestCase):
         tail.get_mutation_names.return_value = []
         ops = [head, reader, fallback, tail]
         with config.patch({"enable_lx_context_switching": True}):
+            graph = self._graph(ops)
             self.assertIsNone(
-                _hoisted_input_clone_entry(self._graph(ops), "x", [reader])
+                _hoisted_input_clone_entry(
+                    graph, "x", [reader], program=LoopProgram(graph)
+                )
             )
             result = self._run_input_push(ops, [reader])
         result.editor.push_allocation_with_clone.assert_called_once_with(
@@ -9946,6 +10132,85 @@ class TestHoistedInputClone(unittest.TestCase):
             lx_view=lx_view,
             set_alloc=set_alloc,
         )
+
+    def _push_two_inputs(self, path):
+        """Push two LX-resident inputs, ``x`` and ``y``, read by ops on loop
+        ``path`` (``None``: no loop), with the loop checks on. The mocked editor
+        does not edit the graph, so this records the call shape only: each hoist
+        decision with the program it got, every ``LoopProgram`` push built, and
+        the editor."""
+        from torch_spyre._inductor.scratchpad import allocator as allocator_module
+        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
+
+        allocator = ScratchpadAllocator(GreedyLayoutSolver, 2**20)
+        head = _LoopOp("head", path)
+        rx = _LoopOp("rx", path)
+        ry = _LoopOp("ry", path)
+        tail = _LoopOp("tail", path)
+        graph = MagicMock()
+        graph.operations = [head, rx, ry, tail]
+        graph.get_output_names.return_value = []
+        graph.graph_input_names = ["x", "y"]
+        graph.get_buffer.side_effect = lambda name: _SentinelOp(name)
+        buffers = [
+            SimpleNamespace(name=n, address=a, lx_view=object())
+            for n, a in (("x", 0x4000), ("y", 0x8000), ("tmp", 0xC000))
+        ]
+        users = {"x": [rx], "y": [ry], "tmp": [tail]}
+        built = []
+        seen = []
+        real_program = allocator_module.LoopProgram
+        real_entry = allocator_module._hoisted_input_clone_entry
+
+        def counting_program(g):
+            program = real_program(g)
+            built.append(program)
+            return program
+
+        def recording_entry(g, name, us, *, program, before_push):
+            seen.append((name, program, before_push, len(built)))
+            return real_entry(g, name, us, program=program, before_push=before_push)
+
+        with (
+            patch.dict("os.environ", {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
+            patch.object(allocator_module, "get_buffer_users", return_value=users),
+            patch.object(allocator_module, "GraphEditor") as graph_editor_cls,
+            patch.object(allocator_module, "materialize_lx_relayouts"),
+            patch.object(allocator_module, "LoopProgram", counting_program),
+            patch.object(
+                allocator_module, "_hoisted_input_clone_entry", recording_entry
+            ),
+            patch.object(allocator, "_set_one_allocation"),
+        ):
+            editor = graph_editor_cls.return_value
+            editor.push_allocation_with_clone.return_value = SimpleNamespace()
+            allocator._push_allocation(graph, buffers, [])
+        return seen, built, editor
+
+    def test_push_builds_a_program_per_input_clone(self):
+        """Each input clone is decided on a program built after the previous edit
+        (the mocked editor does not edit the graph: this pins the call shape), and
+        none is built for a buffer that is not an input."""
+        seen, built, editor = self._push_two_inputs((0,))
+        self.assertEqual([name for name, *_ in seen], ["x", "y"])
+        # One program of the graph before push, then one per input, built just
+        # before its own clone decision.
+        self.assertEqual([count for *_, count in seen], [2, 3])
+        self.assertIsNot(seen[0][1], seen[1][1])
+        self.assertEqual([before for _, _, before, _ in seen], [built[0], built[0]])
+        self.assertEqual(len(built), 3)
+        self.assertEqual(editor.push_allocation_with_clone.call_count, 2)
+
+    def test_push_builds_one_program_for_a_graph_with_no_loop(self):
+        """Push never adds a loop, so once the first program shows the graph has
+        none, no later input clone needs a program or a hoist decision."""
+        seen, built, editor = self._push_two_inputs(None)
+        self.assertEqual(seen, [])
+        self.assertEqual(len(built), 1)
+        self.assertEqual(editor.push_allocation_with_clone.call_count, 2)
+        for call in editor.push_allocation_with_clone.call_args_list:
+            self.assertIsNone(call.kwargs["lower_before"])
 
     def test_push_hoists_an_in_loop_input_clone_and_clears_membership(self):
         head = _LoopOp("head", (0,))
@@ -10057,7 +10322,9 @@ class TestHoistedInputClone(unittest.TestCase):
                     parent_size_per_core=2048,
                 )
                 users = [gate, tail] if tail_reads_x else [gate]
-                entry = _hoisted_input_clone_entry(graph, "x", users)
+                entry = _hoisted_input_clone_entry(
+                    graph, "x", users, program=LoopProgram(graph)
+                )
                 self.assertEqual(edge, tail_reads_x)
                 if tail_reads_x:
                     self.assertNotIn("x", ends)
@@ -10090,6 +10357,197 @@ class TestHoistedInputClone(unittest.TestCase):
                 lower_anchor=head,
                 lower_before=head,
             )
+
+
+class _RegionOp(_LoopOp):
+    """A ``_LoopOp`` that ``_is_spliced`` can read: ``spliced`` gives it the
+    ``DimHint`` ``_stamp_direct_loop_info`` appends to every op of a level."""
+
+    def __init__(self, name, path=None, *, spliced=False):
+        super().__init__(name, path)
+        self.dim_hints = (
+            [
+                DimHint(
+                    dim_names=[],
+                    split_count=1,
+                    loop_var=Symbol("u0"),
+                    is_reduction=False,
+                    loop_var_range=4,
+                )
+            ]
+            if spliced
+            else []
+        )
+
+    def get_operation_name(self):
+        return self.name
+
+
+class TestPrescribedRegions(unittest.TestCase):
+    """A ``for_each_tile`` region is the span of its outermost loop.
+
+    Spliced ops seed the regions; each region covers its loop's whole span in the
+    program, so an op of the loop body that no level stamped is held with it even
+    at the body's edges.
+    """
+
+    def test_region_is_the_outermost_loop_span(self):
+        from torch_spyre._inductor.loop_node import (
+            LoopNode,
+            OpsView,
+            _set_chain,
+            record_member,
+        )
+        from torch_spyre._inductor.scratchpad.coarse_tiling import (
+            prescribed_regions,
+        )
+
+        head = _RegionOp("unstamped_head")
+        a = _RegionOp("spliced_a", spliced=True)
+        b = _RegionOp("spliced_b", spliced=True)
+        tail = _RegionOp("unstamped_tail")
+        loop = LoopNode(
+            "loop", [head, a, b, tail], induction=None, trip_count=4, group_id=7
+        )
+        loop.facts_recorded = True
+        _set_chain(loop, ())
+        for op in (a, b):
+            record_member(op, [((), ())])
+        ops = OpsView([_RegionOp("pre"), loop, _RegionOp("post")])
+        (region,) = prescribed_regions(LoopProgram(ops))
+        self.assertEqual(region.loop_group_id, 7)
+        self.assertEqual((region.start, region.stop), (1, 5))
+        self.assertEqual(
+            region.names,
+            frozenset({"unstamped_head", "spliced_a", "spliced_b", "unstamped_tail"}),
+        )
+        self.assertEqual(region.unstamped, ("unstamped_head", "unstamped_tail"))
+
+    def test_region_of_nested_loops_is_the_outer_span(self):
+        """A seed in an inner node gives the region of its outermost node, over
+        the outer body's whole span."""
+        from torch_spyre._inductor.loop_node import (
+            LoopNode,
+            OpsView,
+            _set_chain,
+            record_member,
+        )
+        from torch_spyre._inductor.scratchpad.coarse_tiling import (
+            prescribed_regions,
+        )
+
+        seed = _RegionOp("spliced_inner", spliced=True)
+        inner = LoopNode("inner", [seed], induction=None, trip_count=2, group_id=0)
+        before = _RegionOp("outer_before")
+        after = _RegionOp("outer_after")
+        outer = LoopNode(
+            "outer", [before, inner, after], induction=None, trip_count=4, group_id=7
+        )
+        outer.facts_recorded = inner.facts_recorded = True
+        _set_chain(outer, ())
+        record_member(seed, [((), ()), ((), ())])
+        ops = OpsView([_RegionOp("pre"), outer, _RegionOp("post")])
+        regions = prescribed_regions(LoopProgram(ops))
+        self.assertEqual(len(regions), 1, regions)
+        (region,) = regions
+        self.assertEqual(region.loop_group_id, 7)
+        self.assertEqual((region.start, region.stop), (1, 4))
+        self.assertEqual(
+            region.names, frozenset({"outer_before", "spliced_inner", "outer_after"})
+        )
+        self.assertEqual(region.unstamped, ("outer_before", "outer_after"))
+
+    def test_an_extern_outside_its_node_does_not_stretch_the_region(self):
+        """A Spyre extern kernel the node build moved out of its loop keeps its
+        ``loop_member`` and splice ``DimHint``, but runs once, before the loop: it
+        seeds no region, and neither it nor the op between it and the node is
+        held with the loop's region."""
+        from torch_spyre._inductor.loop_facts import (
+            counted_loop_path,
+            runs_once_outside_loops,
+        )
+        from torch_spyre._inductor.loop_node import (
+            LoopNode,
+            OpsView,
+            _set_chain,
+            record_member,
+        )
+        from torch_spyre._inductor.scratchpad.coarse_tiling import (
+            _is_spliced,
+            prescribed_regions,
+        )
+
+        extern = _extern_op("extern", (0,))
+        object.__setattr__(extern, "operation_name", "extern")
+        object.__setattr__(extern.loop_member, "loop_count", [4])
+        object.__setattr__(extern, "dim_hints", _RegionOp("x", spliced=True).dim_hints)
+        object.__setattr__(extern, "get_operation_name", lambda: "extern")
+        self.assertTrue(runs_once_outside_loops(extern))
+        self.assertTrue(_is_spliced(extern))
+        self.assertEqual(counted_loop_path(extern, include_extern=True), (0,))
+        plain = _RegionOp("plain")
+        a = _RegionOp("spliced_a", spliced=True)
+        b = _RegionOp("spliced_b", spliced=True)
+        loop = LoopNode("loop", [a, b], induction=None, trip_count=4, group_id=0)
+        loop.facts_recorded = True
+        _set_chain(loop, ())
+        for op in (a, b):
+            record_member(op, [((), ())])
+        program = LoopProgram(OpsView([extern, plain, loop]))
+        self.assertEqual(program.loops_of(extern), ())
+        regions = prescribed_regions(program)
+        self.assertEqual(len(regions), 1, regions)
+        (region,) = regions
+        self.assertEqual(region.loop_group_id, 0)
+        self.assertEqual((region.start, region.stop - 1), program.span(loop))
+        self.assertEqual((region.start, region.stop), (2, 4))
+        self.assertEqual(region.names, frozenset({"spliced_a", "spliced_b"}))
+        self.assertNotIn("extern", region.names)
+        self.assertNotIn("plain", region.names)
+
+    def test_region_of_a_pending_loop(self):
+        from torch_spyre._inductor.scratchpad.coarse_tiling import (
+            prescribed_regions,
+        )
+
+        ops = [
+            _RegionOp("pre"),
+            _RegionOp("spliced_a", (3, 0), spliced=True),
+            _RegionOp("unstamped"),
+            _RegionOp("spliced_b", (3,), spliced=True),
+            _RegionOp("post"),
+        ]
+        (region,) = prescribed_regions(LoopProgram(ops))
+        self.assertEqual(region.loop_group_id, 3)
+        self.assertEqual((region.start, region.stop), (1, 4))
+        self.assertEqual(
+            region.names, frozenset({"spliced_a", "unstamped", "spliced_b"})
+        )
+        self.assertEqual(region.unstamped, ("unstamped",))
+
+    def test_regions_are_in_operation_order(self):
+        from torch_spyre._inductor.scratchpad.coarse_tiling import (
+            prescribed_regions,
+        )
+
+        ops = [
+            _RegionOp("first", (5,), spliced=True),
+            _RegionOp("second", (2,), spliced=True),
+        ]
+        regions = prescribed_regions(LoopProgram(ops))
+        self.assertEqual([r.loop_group_id for r in regions], [5, 2])
+        self.assertEqual([(r.start, r.stop) for r in regions], [(0, 1), (1, 2)])
+
+    def test_no_region_for_a_coarse_tile_loop(self):
+        """A coarse-tile loop's ops are looped but carry no ``loop_var_range``."""
+        from torch_spyre._inductor.loop_facts import is_looped
+        from torch_spyre._inductor.scratchpad.coarse_tiling import (
+            prescribed_regions,
+        )
+
+        ops = [_RegionOp("op0", (0,)), _RegionOp("op1", (0,))]
+        self.assertTrue(all(is_looped(op) for op in ops))
+        self.assertEqual(prescribed_regions(LoopProgram(ops)), [])
 
 
 if __name__ == "__main__":
