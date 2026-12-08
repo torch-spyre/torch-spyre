@@ -1501,6 +1501,9 @@ def test_ea_slice_h2d_raises(to_dtype, shape, index):
     that happened to work before, such as [:, 1:2] of a (2, 3, 128)
     FP32_TO_DL16 tensor: whether one works depends on how flex packs the
     buffer, which the fix in flex will handle.
+
+    TODO(#6705): make this a positive test once flex rebases dimwise_ea onto
+    the compact buffer.
     """
     from_dtype = torch.float16 if to_dtype == torch.float32 else torch.float32
     x = (torch.arange(math.prod(shape)) % 1024).to(from_dtype).reshape(shape)
@@ -1523,8 +1526,9 @@ def test_ea_slice_h2d_raises(to_dtype, shape, index):
 def test_ea_fp32_to_dl16_row_slice_d2h(shape, index):
     """D2H of a FP32_TO_DL16 slice along a non-stick dim returns the right values.
 
-    The FP32_TO_DL16 stagger stays inside one stick, so unstaggering the packed
-    sticks of the slice gives the right elements.
+    The copy stages the whole tensor and slices it on the CPU, like every slice
+    of an EA-shuffled tensor. A direct copy gave the right elements here too
+    (the FP32_TO_DL16 stagger stays inside one stick).
     """
     x_fp32 = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
     y_dl16 = _convert_one_row_per_core(x_fp32, torch.float16)
@@ -1537,8 +1541,8 @@ def test_ea_fp32_to_dl16_row_slice_d2h(shape, index):
     [((4, 128), (1,)), ((2, 3, 128), (1,)), ((2, 3, 128), (slice(1, 2),))],
     ids=["2d_int_index", "3d_int_index", "3d_rows"],
 )
-def test_ea_fp32_to_dl16_slice_d2h_selects(shape, index):
-    """D2H of FP32_TO_DL16 selects returns the right values.
+def test_ea_fp32_to_dl16_slice_d2h(shape, index):
+    """D2H of FP32_TO_DL16 selects and 3D row slices returns the right values.
 
     A direct copy builds EA entries that reach past their extent, and the data
     conversion failed its index check (#6705). The copy stages the whole

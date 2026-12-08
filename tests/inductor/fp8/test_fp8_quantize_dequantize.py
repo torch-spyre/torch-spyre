@@ -239,6 +239,9 @@ class TestQuantizeFP8:
         the whole device tensor rather than the slice, so every H2D copy into a
         slice is rejected (it needs a read-modify-write, #3976). D2H copies of
         slices are staged whole: see test_activation_quantize_slice_cpu_copy.
+
+        TODO(#6705): make this a positive test once flex rebases dimwise_ea
+        onto the compact buffer.
         """
         x = _make_arange_fp16(shape)
         scale = torch.tensor(1.0, dtype=FP16, device=DEVICE)
