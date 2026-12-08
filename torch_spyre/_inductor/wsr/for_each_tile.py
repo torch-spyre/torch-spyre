@@ -46,6 +46,7 @@ from torch.utils._pytree import (
     tree_flatten,
     tree_flatten_with_path,
     tree_leaves,
+    tree_map,
     tree_map_with_path,
     tree_unflatten,
 )
@@ -693,6 +694,24 @@ def _stacked_to_full(ys: torch.Tensor, dim: int) -> torch.Tensor:
     return _movedim(ys, 0, dim).flatten(dim, dim + 1)
 
 
+def _zero_tile_walk(init, out_dim, out):
+    """``for_each_tile`` over a static count of zero tiles: no loop to run.
+
+    Decided at trace time, so nothing reaches the device, whose loop always runs a
+    first trip. The carry is a copy of ``init`` (a scan's carry never aliases its
+    init), and an ``out=`` destination is returned as it is. Stacked output tiles
+    (``out_dim`` without ``out``) have no tile to take a shape from, and are refused.
+    """
+    if out_dim is not None and out is None:
+        raise ValueError(
+            "for_each_tile() over zero tiles has no output tile to stack along "
+            "out_dim; pass the destination as out= (returned unchanged), or carry "
+            "the result through init="
+        )
+    carry = None if init is None else tree_map(torch.clone, init)
+    return carry, out
+
+
 def for_each_tile(
     body,
     operands,
@@ -726,7 +745,10 @@ def for_each_tile(
         tile_size: the tile's size along each tiled axis for every plain ``int d`` dims
             entry. The loop's trip count is derived: ``shape[dim] // tile_size`` per
             such sliced operand, ``shape[dim] // extent`` per ``Slice``, ``len(index)``
-            per gathered one. All of them must agree.
+            per gathered one. All of them must agree. A static count of zero runs no
+            loop at all: the carry is a copy of ``init`` and ``out`` is left as it is
+            (see ``_zero_tile_walk``). A count that is zero only at run time is not
+            supported (see ``active_count``).
         init: carry init (tensor or pytree of tensors); ``None`` means no carry.
         out_dim: ``int d`` lays step ``i``'s tile at ``narrow(d, i*extent, extent)``
             of each returned output leaf. Output tiles may be a tensor or a
@@ -753,7 +775,8 @@ def for_each_tile(
         active_count: a device tensor whose first value (FP32, a whole number)
             is how many tiles actually run, read on the device right before the
             loop: on Spyre the loop stops after that many trips (at least one,
-            at most the static trip count). The loop is still written for the
+            at most the static trip count: the device loop runs its first trip
+            before it tests the count, so a count of zero still runs one). The loop is still written for the
             static trip count, which is what runs on CPU, so trips past the
             count must be harmless there (a pad row read, a sink row written).
             Needs a static trip count and ``reverse=False``. The count must be
@@ -802,8 +825,6 @@ def for_each_tile(
         if fake_mode is not None:
             fake_mode.allow_scalar_outputs = True
     specs, num_tiles = _normalize_in_specs(operands, dims, tile_size)
-    if num_tiles == 0:
-        raise ValueError("for_each_tile() requires at least one tile")
     if not isinstance(reverse, bool):
         raise TypeError("for_each_tile() reverse must be a bool")
     if active_count is not None:
@@ -879,6 +900,10 @@ def for_each_tile(
         if out_spec is not None:
             rows = min(t.shape[d] for t, d in zip(out_spec.leaves, out_spec.dims))
             _check_gather_rows(out_spec.index, rows, "out_dim=Gather index")
+
+    # TODO(#6996): also run no trip for a count that is zero only at run time.
+    if isinstance(num_tiles, int) and num_tiles == 0:
+        return _zero_tile_walk(init, out_dim, out)
 
     map_mode = init is None
     out_index = out_spec.index if out_spec is not None else None
