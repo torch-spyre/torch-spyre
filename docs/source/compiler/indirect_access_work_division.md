@@ -250,11 +250,19 @@ stick is left for section 3 to guard.
 
 **When it applies.** The index is 1-D int32 with a static entry count, it fills
 fewer sticks than there are cores, and the gather is outside a counted loop. A
-copy in front of a looped gather would have to join the loop. Every other index
-keeps its layout: a longer index, and any scatter index.
+copy in front of a looped gather would have to join the loop. The spread must
+also add cores: the largest divisor of `Q` within `SENCORES` must exceed the
+packed split, which is the stick count, or 1 when the last stick is partial. So
+a prime `Q = 37` keeps its layout and its one core, and so does `Q = 128` at 6
+cores, which splits 4 ways either way. A gather that reads several such indices
+spreads all of them or none, because one left packed would still cap the entry
+dim. Every other index keeps its layout: a longer index, and any scatter index.
 
-**Cost.** The copy (`_insert_relayout_copy`, a restickify) moves `Q` sticks of
-128 bytes: 4 KiB for 32 entries, 32 KiB for 256.
+**Cost.** The copy (`_insert_relayout_copy`, a restickify) is two kernels:
+`insert_restickify_padding` first pads the index to 32 sticks per index stick,
+and the restickify then writes one stick per entry. Each writes about `Q`
+sticks of 128 bytes, and at least 32: 4 KiB each for up to 32 entries, 32 KiB
+each for 256.
 
 ## Detection: load side vs. store side
 
@@ -319,11 +327,13 @@ In both cases the index sets the parallelism:
 ## Limitations and future work
 
 * **Parallelism is capped by the index size.** The current implementation
-  parallelises only over the index dimension: a gather over at most `Q` cores, a
-  scatter over at most `ceil(Q / 32)`. Workloads with a small, fixed index
-  but wide rows — MoE expert gathers (top-k routing), paged-attention KV reads
-  (short block tables), wide embedding lookups at small batch — get few cores
-  (often 1–2). They are **correct**, but not maximally parallel.
+  parallelises only over the index dimension: a gather with a spread index over
+  the largest divisor of `Q` within `SENCORES`, so at most `min(Q, SENCORES)`
+  cores, and any other gather or scatter over at most `ceil(Q / 32)`. Workloads
+  with a small, fixed index but wide rows — MoE expert gathers (top-k routing),
+  paged-attention KV reads (short block tables), wide embedding lookups at small
+  batch — get few cores (often 1–2). They are **correct**, but not maximally
+  parallel.
 
 * **Accumulating scatters run serially.** `scatter_add_` / `index_put(...,
   accumulate=True)` are left on a single core because a multi-core split would
@@ -336,6 +346,14 @@ In both cases the index sets the parallelism:
   gather's index is short enough to be spread (section 4). Splitting it would need
   the last core to iterate a shorter slice than the others, which the per-core
   iteration cannot express.
+
+* **The spread is capped at fewer index sticks than cores.** The copy grows the
+  index 32-fold, to one stick per entry. Under the cap each of its two kernels
+  writes at most 992 sticks (124 KiB) at 32 cores. That is small next to the
+  gather, and far too small to overflow a span, which is when span-overflow
+  planning acts on a tagged relayout copy. So a partial-stick gather index of
+  `SENCORES` sticks or more, such as `Q = 1000`, still runs on one core. Lifting
+  the cap is future work.
 
 * **Multi-index scatter is not divided.** When the destination index is built
   from more than one index tensor, `_build_indirect_store_subs` cannot

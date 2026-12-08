@@ -447,6 +447,43 @@ def _get_indirect_access_dim_order_requirements(
     return None
 
 
+def _largest_divisor_within(extent: int, cores: int) -> int:
+    """The most cores a dim of ``extent`` units splits over: the largest divisor of
+    ``extent`` within ``cores``, as work division picks it."""
+    return next(d for d in range(min(extent, cores), 0, -1) if extent % d == 0)
+
+
+def _spread_index_layout(
+    layout: FixedTiledLayout, cores: int
+) -> FixedTiledLayout | None:
+    """``layout`` with one entry per stick, or None where that adds no core.
+
+    Packed, an index of ``Q`` entries splits in whole sticks, and over one core
+    when its last stick is partial; spread, it splits over the largest divisor of
+    ``Q`` within ``cores``. Only a 1-D int32 index with a static entry count of
+    fewer sticks than ``cores`` is spread, which keeps the copy at most
+    ``32 * (cores - 1)`` sticks.
+    """
+    if len(layout.size) != 1 or layout.dtype != torch.int32:
+        return None
+    size = sympy.sympify(layout.size[0])
+    if not size.is_number:
+        return None
+    entries = int(size)
+    stl = layout.device_layout
+    eps = stl.elems_per_stick()
+    sticks = -(-entries // eps)
+    if sticks >= cores:
+        return None
+    packed = 1 if entries % eps else sticks
+    if _largest_divisor_within(entries, cores) <= packed:
+        return None
+    spread = SpyreTensorLayout(
+        [entries, eps], [1, 0], stl.device_dtype, {(0,): entries, (1,): 1}
+    )
+    return _fixed_tiled(layout, spread)
+
+
 def _spread_small_gather_index(
     graph: GraphLowering, op: ComputedBuffer
 ) -> ComputedBuffer:
@@ -459,9 +496,13 @@ def _spread_small_gather_index(
     divided either, so it cannot reside in LX, and a loop that reads it fetches it
     from HBM on every trip. A copy of the index with one entry per stick (the other
     lanes padding the gather never reads) lets the entry dim split per entry, at the
-    cost of moving the index's few sticks. Applied only while the index holds fewer
-    sticks than there are cores, to a static entry count, and to a gather outside a
-    counted loop: a copy in front of a looped gather would have to join its loop.
+    cost of moving the index's few sticks.
+
+    Applied only where the per-entry split uses more cores than the packed one
+    (``_spread_index_layout``), and to a gather outside a counted loop: a copy in
+    front of a looped gather would have to join its loop. Every index of the gather
+    whose entries share sticks is spread, or none is: one left packed would still
+    cap the entry dim.
     """
     from . import config
 
@@ -471,37 +512,31 @@ def _spread_small_gather_index(
     index_names = {
         e.args[0].name for e in indirect_access_subs_from_op(op).values() if e.args
     }
+    spreads: dict[str, FixedTiledLayout] = {}
     for dep in op_read_writes(op).reads:
         if not isinstance(dep, MemoryDep) or dep.name not in index_names:
             continue
-        index_buf = graph.get_buffer(dep.name)
-        layout = _fixed_read_layout(index_buf)
-        if not isinstance(layout, FixedTiledLayout) or len(layout.size) != 1:
-            continue
-        size = sympy.sympify(layout.size[0])
-        if layout.dtype != torch.int32 or not size.is_number:
-            continue
-        stl = layout.device_layout
+        layout = _fixed_read_layout(graph.get_buffer(dep.name))
+        if not isinstance(layout, FixedTiledLayout):
+            return op
         # The entry's position in its stick: one free symbol while entries share
         # sticks, none once each has a stick of its own.
-        stick_expr = device_coordinates(stl, dep, None, op=op)[-1]
+        stick_expr = device_coordinates(layout.device_layout, dep, None, op=op)[-1]
         if len(stick_expr.free_symbols) != 1:
             continue
-        entries = int(size)
-        eps = stl.elems_per_stick()
-        if -(-entries // eps) >= config.sencores:
-            continue
-        spread = SpyreTensorLayout(
-            [entries, eps], [1, 0], stl.device_dtype, {(0,): entries, (1,): 1}
-        )
+        spread = _spread_index_layout(layout, config.sencores)
+        if spread is None:
+            return op
+        spreads[dep.name] = spread
+    for name, spread in spreads.items():
         logger.info(
-            "enforce_indirect_access_layout: spreading the %d-entry index %s of %s "
+            "enforce_indirect_access_layout: spreading the %s-entry index %s of %s "
             "one entry per stick",
-            entries,
-            dep.name,
+            spread.size[0],
+            name,
             op.get_name(),
         )
-        return _insert_relayout_copy(graph, op, index_buf, _fixed_tiled(layout, spread))
+        op = _insert_relayout_copy(graph, op, graph.get_buffer(name), spread)
     return op
 
 
