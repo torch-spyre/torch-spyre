@@ -1714,6 +1714,33 @@ def cast_to_int32_tiled_fn(x, *, tile_size):
     return out
 
 
+def gather_by_body_index_tiled_fn(
+    entries: torch.Tensor, pool: torch.Tensor
+) -> torch.Tensor:
+    """Map mode, one token per trip: the body casts its index, then gathers with it.
+
+    ``entries`` is ``[T, K, 32]`` fp32 with entry ``k`` of token ``t`` in every lane
+    of its stick, as a gathered MoE builds them. The body reads the entry as the max
+    over the stick, casts it to int32 and gathers those ``K`` rows of ``pool``.
+    """
+
+    def body(_, ops):
+        e_tile, rows = ops
+        index = e_tile.amax(-1).to(torch.int32).reshape(-1)
+        return None, rows[index].unsqueeze(0)
+
+    _, out = for_each_tile(
+        body, (entries, pool), dims=(0, None), tile_size=1, out_dim=0
+    )
+    return out
+
+
+def gather_by_body_index_tiled_reference(
+    entries: torch.Tensor, pool: torch.Tensor
+) -> torch.Tensor:
+    return pool[entries[..., 0].to(torch.int64)]
+
+
 # ---------------------------------------------------------------------------
 # Graph-shape fixtures: for_each_tile bodies that interact with other passes
 # (restickify, views, broadcast, outside consumers, E-tiled matmul, carried
