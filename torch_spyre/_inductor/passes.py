@@ -57,7 +57,11 @@ from .temp_passes import (
 )
 from .wsr.coarse_tile import validate_coarse_tile_groups
 from .wsr.coarse_tile_span_overflow import span_overflow_groups
-from .wsr.for_each_tile_lowering import clear_marker_maps, splice_while_loops
+from .wsr.for_each_tile_lowering import (
+    clear_marker_maps,
+    splice_while_loops,
+    split_multi_ops_in_while_loop_bodies,
+)
 from . import config
 from .propagate_hints import (
     collect_spyre_hints,
@@ -116,6 +120,7 @@ from .dedup_constants import dedup_and_promote_constants
 from .read_copy_elision import elide_proven_read_copies
 from .materialize_hinted_views import materialize_hinted_views
 from .wsr.loop_tiling_lowering import tile_groups
+from .precision_cast_barriers import drop_precision_cast_barriers
 from .dump_cost_model import dump_cost_model
 
 # The module as well as the names: ``LAST_REPORT`` is per-thread storage resolved
@@ -325,6 +330,9 @@ class CustomPostPasses(_SpyreGraphPassPipeline):
                 strided_stick_slice_to_index_select,
                 mm_to_bmm_pass.apply,
                 bmm_unflatten_pass.apply,
+                # Last, so it also clears marks that an earlier post-grad pass
+                # copied onto a node it created.
+                drop_precision_cast_barriers,
             ]
         )
 
@@ -405,11 +413,16 @@ def _maybe_coarse_tile_span_overflow(graph: GraphLowering) -> None:
     would only produce an HBM-to-HBM copy with no layout-reconciliation
     benefit.
 
+    With span-overflow hints off (the default) only ops taking part in an
+    indirect access are planned; see ``span_overflow_groups``.  That is why the
+    hints flag is not checked here: ``solve_decides_span_overflow_tiling``
+    already returns False while it is set, so this pass keeps those ops.
+
     Under CP-SAT (``solve_decides_span_overflow_tiling``) the pass does nothing:
     ``scratchpad_planning`` runs the planner instead, before the solve, so that
     the solve picks the tilings.
     """
-    if config.ignore_span_overflow_hints or solve_decides_span_overflow_tiling(graph):
+    if solve_decides_span_overflow_tiling(graph):
         return
     groups, dim_hint_assignments = span_overflow_groups(graph)
     apply_planner_tilings(graph, groups, dim_hint_assignments)
@@ -536,6 +549,12 @@ class CustomPreSchedulingPasses:
             # into this compile's ShapeEnv. Runs first so that every pass that
             # reads size bounds sees the declared range.
             apply_reserved_dims_contract,
+            #
+            # Split any fused multi-op body (e.g. lower_trunc's floor(abs(x)))
+            # inside each for_each_tile WhileLoop's own body_subgraph.graph
+            # while that body's FX graph is still intact. Must run before
+            # splice_while_loops, below -- see that function's own docstring.
+            split_multi_ops_in_while_loop_bodies,
             #
             # Convert for_each_tile WhileLoops bodies into inlined IR with loop_infos
             splice_while_loops,

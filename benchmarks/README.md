@@ -132,11 +132,13 @@ The targets assume no GitHub Actions state: paths are relative to the checkout (
 
 ## Runner
 
-Cases run through the runner the Project names, `kernel-bench`, a neutral runner name. A case's command is
-`python3 benchmarks/tools/run_kernel_case.py --op <op> --shape <input_shapes> ...` (an `ops` case) or `--model <model>
---config <config> --mode <mode> ...` (a `models` case), plus `--suite-dir <dir> --raw-dir <dir>`, set as
-`spec.run.command` (argv array with the engine's `{benchmark}`, `{case.*}`, `{out_dir}` and `{raw_dir}` tokens). A case
-whose rows the perf report does not contain fails with exit 3 instead of ingesting a row.
+Cases run through this repository's `bench-case` target, the one adapter between the engine and the runner. A case's
+command is `make bench-case BENCH_CASE_OP=<op> BENCH_CASE_SHAPE=<input_shapes> ...` (an `ops` case) or
+`BENCH_CASE_MODEL=<model> BENCH_CASE_CONFIG=<config> BENCH_CASE_MODE=<mode> ...` (a `models` case), plus
+`BENCH_SUITE_DIR=<dir> BENCH_RAW_DIR=<dir>`, set as `spec.run.command` (argv array with the engine's `{benchmark}`,
+`{case.*}`, `{out_dir}` and `{raw_dir}` tokens). The target turns those into `tools/run_kernel_case.py`'s own options,
+so the runner's flag names live beside the runner and renaming one does not touch the catalog. A case whose rows the
+perf report does not contain fails with exit 3 instead of ingesting a row.
 
 `BENCH_SUITE_FROM=<dir>` points the runner at the output of a perf run that already finished (copied instead of running
 the suite again); pass the name through to the command with `BENCH_PASS_ENV=BENCH_SUITE_FROM`.

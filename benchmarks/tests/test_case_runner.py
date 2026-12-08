@@ -292,13 +292,16 @@ def test_the_ingest_parser_reads_a_collected_case_as_its_stored_id(suite, tmp_pa
     pytest.importorskip("spyre_bench")
     ids = load("check_identity_ids")
     results, benchmark_id = ids.load_ingest()
+    from spyre_bench import planfile
+
     suite_dir, _ = suite
     declared = {c[0]: c for c in ids.declared()}
     for case_name, args in [
         ("matmul_prefill-n1024", ("matmul", MM)),
-        ("granite_full-model_decode", ("full_model", "decode_only")),
+        # The model cases come from the engine's model-layer bundle, whose names carry '/'.
+        ("granite/config=full-model/mode=decode-only", ("full_model", "decode_only")),
     ]:
-        raw = tmp_path / case_name
+        raw = tmp_path / planfile.slug(case_name)
         code = (
             run_case(suite_dir, raw, *args)
             if len(args) == 2 and args[0] == "matmul"

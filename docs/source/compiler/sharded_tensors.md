@@ -26,36 +26,102 @@ allocation. Sharded tensors are the smallest faithful implementation of that mod
   points for a non-identity map exist but are pinned to identity (see
   [Roadmap extension points](#roadmap-extension-points)).
 * **Pointwise ops compiled end-to-end.** Any same-shape pointwise op runs
-  as a sharded kernel (`add` is the one the test suite pins); a chain of
+  as a sharded kernel (`add` is the one the test suite pins), and so does a
+  pointwise op whose sharded operands share one placement while one of them
+  broadcasts to the op's shape along a non-shard dim (a `[T, 1]` `Shard(0)`
+  column operand, or a `[1, 64·n]` `Shard(1)` row operand); a chain of
   them compiles as one graph, and chaining also works across compiled
   calls. Everything else that would touch sharded storage is rejected at
   compile time with a message saying why.
+* **Matmuls on sharded tensors.** torch-spyre lowers
+  `mm`/`bmm` to one two-loader reduction, so every matmul shape the
+  planner admits is a shard-local reduction with the same contract:
+  exactly one pinned split, one core per shard, and a result whose
+  placement the planner records. Three shapes are admitted today; a
+  fourth, the row-parallel shape with both operands sharded on the
+  contraction dim, lands with #6979:
+  *batch-sharded bmm* (#6174): both operands `Shard(0)` with the same
+  shard count, core *c* multiplies shard *c* of each, result `Shard(0)`;
+  *row-sharded mm* (#6177): `x` `[T, d]` `Shard(0)` with a plain weight
+  every core reads whole, result `Shard(0)`; and *column-parallel mm*
+  (#6176): `W` `[K, N]` `Shard(1)` with `x` `[M, K]` a plain or
+  `Replicate()`d graph input — core *c* reads all of `x`, multiplies it
+  by its own columns of `W`, and writes its own columns of the result,
+  so no data crosses cores and the result is sharded on its last dim
+  with `W`'s count (the first-MLP-layer / QKV-projection pattern). The
+  gate admits the output's last dim for 2-D, 3-D batched, and 4-D
+  operands (measured: plain `x` `[B, T, d]` with `W` `[B, d, out]`
+  `Shard(2)`, and the 4-D equivalent, both bit-exact); higher ranks
+  fail closed at a different, earlier check (`_reduced_input_dims`,
+  which runs on each read before the output-dim gate) with a less
+  specific message.
+  A 3-D `x` against a 2-D sharded `W` (an activation read through a
+  leading batch dim) or a transposed weight (`F.linear`'s `[out, in]`
+  `Shard(0)` read through `.t()`) is rejected at the shard-dim remap
+  check (#6998), and a per-core output slice must be whole sticks. The
+  sharded result feeds later compiled pointwise ops unchanged.
 * **Host copies and fills.** Sharded tensors copy to and from the CPU
   (whole-tensor; copies to the CPU may change the dtype, copies to the
   device may not), and eager `fill_`/`zero_` fill each shard's own
   allocation. Device-to-device copies are rejected because they take a
-  single device address.
+  single device address. Copies work for **any** `shard_dim`, including
+  axes the compiled-op layout rules reject — the stick-split rule
+  constrains kernels, not copies: a `(32, 32)` fp16 `Shard(1)` tensor
+  copies fine even though compiling an op over it fails closed. Copy
+  semantics are whole-tensor, CPU-only and same-dtype (into the device);
+  a copy of a `Shard(d>0)` tensor pays one strided host pass to
+  gather/scatter the shards (see `copy_sharded` below).
 
 Beyond the op set, the compiled path admits only a narrow shape regime;
 everything outside it fails at compile time with a specific message:
 
-* Every sharded operand must share one placement and have the op's exact
-  shape — no views, slices, reshapes, broadcasts or reindexing (most views
+* Every sharded operand must share one placement and either have the op's
+  exact shape or broadcast to it along non-shard dims only, with the shard
+  dim's extent matching the op's — each core's shard then broadcasts
+  locally. No views, slices, reshapes or reindexing (most views
   of sharded storage are additionally rejected at construction; box views
   are allowed there but only for copies to the CPU; see
-  [Runtime](#runtime-storage-and-addressing-c)). Operands sharded
-  differently (`Shard(0)` with `Shard(1)`) are rejected with both placements
-  named: combining them needs data movement between shards.
+  [Runtime](#runtime-storage-and-addressing-c)). A broadcast along the
+  shard dim itself (an operand of extent 1 there would have to sit on every
+  core) is not a `Shard` operand: tag it `Replicate()` —
+  `to_sharded(x, Replicate())` gives every core one unified copy that is
+  read as a replica (see the placement table below). Operands
+  sharded differently (`Shard(0)` with `Shard(1)`) are rejected with both
+  placements named: combining them needs data movement between shards.
 * **Unsharded operands are read-only replicas.** A pointwise op on a sharded
   tensor may also read a scalar (a replicated constant) or a plain unified
   graph input of the op's shape or broadcast to it, such as a bias along the
   non-shard dims. Every core reads it with ordinary unified addressing;
   the result takes the sharded operand's placement. An unsharded operand
-  computed inside the graph, or read by a reduction, is rejected. The
+  computed inside the graph is rejected — the matmul family above is the
+  one reduction class that may read one (row-sharded mm's weight,
+  column-parallel's input); a non-matmul reduction *node* that reads an
+  unsharded operand fails closed at the reduction-family gate
+  (`_check_reduction_family` in `sharded_hbm.py`) — and so is
+  one mutated in place from a sharded value (`plan_sharded_hbm` has an
+  explicit guard: replicas are read-only, and writing sharded data into one
+  has no defined semantics yet). The
   one-dtype rule below applies to replicas too, so an fp16 sharded tensor
   times an fp32 scale (including a 0-d one) is rejected: cast the scale to
-  fp16 first. There is no `Replicate()` placement for `to_sharded` yet: a
-  plain `.to("spyre")` tensor is the replica.
+  fp16 first.
+  `to_sharded(x, Replicate())` declares such an operand explicitly: one
+  unified copy, tagged `Replicate()` on its storage (see
+  [`to_sharded`](#to_sharded)). A plain `.to("spyre")` tensor is accepted
+  the same way. Placements combine in a pointwise op as follows:
+
+  | Operands | Result |
+  | --- | --- |
+  | `Shard(d)` with `Shard(d)` (same dim and shard count) | `Shard(d)` |
+  | `Shard(d)` with `Replicate()`, a plain tensor, or a scalar | `Shard(d)` |
+  | `Replicate()` with `Replicate()`, a plain tensor, or a scalar | an ordinary unified tensor; no sharded kernel is involved |
+  | `Shard(d1)` with `Shard(d2)` | rejected, naming both placements: it needs data movement between shards |
+
+  `combine_placements` (`_inductor/sharded_hbm.py`) is the single place this
+  table is implemented; a plain tensor or scalar is `None` there. The compiler
+  records a `Replicate()` tag from the real graph input as a
+  `ReplicatedPlacement(copies=1)`. Only the one-copy read path exists, so a
+  replica with any other copy count fails closed instead of compiling as a
+  unified operand.
 * Each shard must be a whole device dim of whole sticks: the shard keeps
   the global device layout's dim structure, the shard boundary falls on
   whole sticks for a last-dim shard (a stick cannot be split between
@@ -124,7 +190,8 @@ Copies a CPU tensor into a sharded Spyre tensor. Arguments:
 * **`placement`** — a `torch.distributed.tensor.Shard(dim)` naming the
   dimension to split, or the single-element list `[Shard(dim)]`. Exactly one
   placement is admitted (there is no multi-dimensional mesh); `dim` may be
-  negative. The named dimension must divide into `num_shards` equal,
+  negative. `Replicate()` (or `[Replicate()]`) is also accepted; see below.
+  The named dimension must divide into `num_shards` equal,
   non-empty shards: its size must be a multiple of `num_shards`. The shard
   count is never reduced to fit; an unshardable dimension is rejected before
   any allocation, and the error lists the dimensions that would divide.
@@ -141,14 +208,51 @@ shape; its storage holds `num_shards` placement slots with shard *i*
 (the *i*-th equal slice along `placement`'s dimension) in slot *i*, bound
 to core *i*.
 
+**`Replicate()`.** `to_sharded(x, Replicate())` returns one unified copy that
+every core reads, with a `Replicate()` tag on its storage. Replication is
+recorded as a tag rather than as per-core copies: the tensor keeps its
+ordinary layout and addressing, so no extra device memory is used and a
+kernel compiled for a plain unified operand is unchanged. The tag is part of
+the compile guards and cache key (address-free), so a replicated tensor never
+shares a compiled entry with a plain or sharded one. It takes no
+`num_shards` (that raises `ValueError`), needs no divisible dimension, and
+is not sharded: `is_sharded` is `False` and `sharding_info` raises
+`TypeError`. Use `torch.spyre.is_replicated(tensor)` to query the tag. There is
+exactly one copy; its compile signature is
+`("replicate", 1)`, where the second field is the copy count, so a later
+per-core replica (a different copy count) can never share a compiled entry with
+it.
+
+The tag costs compiles today: the same bias used once as a plain tensor and
+once as `Replicate()` compiles twice, to a bit-identical kernel. That
+separation has no behavioral benefit now. It is kept deliberately, as
+forward-compatibility, so that per-core replicas (`copies != 1`) can never hit
+a cache entry compiled for the one-copy path. The tag marks the storage, not
+the tensor, so it is only applied to a whole, contiguous base tensor.
+Per-HBM-group copies for locality are
+not provided: they need a receipt that can describe a whole-tensor replica per
+core, and are deferred until broadcasting (#5821) defines how a replica is
+read per core.
+
 The whole request is validated before the runtime is touched: the placement
-must be exactly `torch.distributed.tensor.Shard` (or a single-element list
-of one), the shard count must be 8 or 16 and match `SENCORES`, and the
+must be exactly `torch.distributed.tensor.Shard` or `Replicate` (or a
+single-element list of one), a `Shard` request's shard count must be 8 or 16
+and match `SENCORES`, and the
 source must be a contiguous, base-like, gradient-free CPU tensor of a
 supported dtype with compact storage. Degenerate shapes and out-of-range
 placement dims are rejected by the planner before allocation. If validation
 passes but allocation or any shard copy fails, no tensor is returned — the
 result is dropped and freed; nothing falls back to unified storage.
+
+### `is_replicated`
+
+```python
+torch.spyre.is_replicated(tensor) -> bool
+```
+
+Returns whether `tensor` carries the `Replicate()` tag from
+`to_sharded(x, Replicate())` — `False` for any other value, including
+non-Spyre tensors and sharded tensors; never raises.
 
 ### `is_sharded`
 
@@ -245,7 +349,27 @@ implements:
   shard-local `SpyreTensorLayout`, and contiguous global strides.
 * `copy_sharded` — host↔device copy, one shard at a time through
   `spyre_shard_view`, a single-chunk view of one shard's allocation that
-  keeps the parent storage alive. Copies are blocking by contract. A box
+  keeps the parent storage alive. Copies are blocking by contract. A
+  whole-tensor copy avoids waiting on each shard in turn:
+  host-to-device, every shard's DMA is enqueued before one synchronize;
+  for each shard whose host slice needs repacking, the strided gather
+  runs on the calling thread into a flex-owned buffer, so shard *i+1*'s
+  repack overlaps shard *i*'s in-flight DMA. The exception is the first
+  shard of a contiguous `Shard(0)` host tensor: it is dense at storage
+  offset 0, so its DMA reads the user's pages directly — safe only
+  because of the trailing synchronize. Each shard's repacked source is
+  held until its DMA completes, so peak H2D staging is bounded only by
+  DMA progress, up to the whole tensor — unlike the two shard-sized D2H
+  buffers described below. A non-dense host source — an expanded
+  (stride-0) or gapped layout the DCI cannot describe — is materialized
+  once as a whole-tensor host copy before the scatter (the extra host
+  memory a caller pays for such a source); a transposed
+  (permuted-contiguous) source keeps its strides in the DCI.
+  Device-to-host, the shards land in two shard-sized staging tensors and
+  each is written into the host tensor while the next shard's DMA is in
+  flight (a strided host slice cannot be a DMA destination, and a
+  contiguous one at a storage offset would be clobbered by the
+  conversion's zero-fill of the bytes before its offset). A box
   view (below) is copied to the CPU from only the shards it overlaps: each
   is copied whole into a CPU buffer and the part inside the box is taken
   from there (copying only the box's part of each shard is a planned
@@ -260,17 +384,39 @@ implements:
   per-shard bytes against what the kernel was compiled for, so a stale
   kernel or a differently-sharded tensor fails at launch, not silently. It
   also requires the whole tensor: a box view starts elsewhere in the shards.
-* Fail-closed guards: `set_` and `resize_` reject sharded storage (they
-  would reinterpret it); the view constructors and
+* `resize_` / `set_` semantics (#5825): `resize_` to the same shape is a
+  no-op. Any other shape reallocates as sharded storage with the same
+  placement (shard dim and count) and a recomputed shard-local layout,
+  provided the new shape keeps the tensor's rank, has no zero-sized dim,
+  still divides into non-empty shards along the shard dim, and the tensor
+  is the whole base (not a view). Two deviations
+  from PyTorch's `resize_` contract, deliberate: contents are undefined
+  (PyTorch preserves existing elements in flat order and keeps the
+  storage when shrinking; per-shard allocations cannot honor either),
+  and only the resized tensor moves to the new storage — aliases keep
+  the old storage and stay valid on it. The tensor never silently
+  becomes unified storage. `set_` onto sharded storage is
+  allowed only at the storage's exact recorded geometry (offset 0, the
+  global shape, contiguous strides — an omitted stride means contiguous —
+  the recorded dtype); setting
+  non-sharded storage onto a sharded tensor stays rejected. The rules are
+  documented next to `ShardedStorageInfo` in
+  [spyre_allocator.h](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/csrc/spyre_allocator.h).
+* Fail-closed guards: the view constructors and
   in-place `as_strided_` reject any view of sharded storage that keeps no
   mapping from its elements onto the shards (`check_sharded_view` in
   [spyre_views.cpp](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/csrc/spyre_views.cpp)).
-  Two kinds of view are allowed: identity views such as `detach`, and
-  *box views*: any view, with no more dimensions than the base, whose
-  elements map onto a block of the base in the base's order (`sharded_box`
-  in spyre_mem.cpp works this out from the recorded `global_shape`). Each
-  view dimension of extent greater than 1 is a base dimension with unit
-  step, in the base's order; dimensions of extent 1 may be dropped or added. So `x[8:16]`,
+  Three kinds of view are allowed: identity views such as `detach`, empty
+  views, and box views. *Empty views*, such as `x[64:]`, `x[:, 5:5]` or
+  `x[3, 0:0]`, address no element, so the mapping holds trivially; their
+  consumers see `numel() == 0` (copies return at once; fills raise "cannot
+  fill empty tensor", a current limitation for every Spyre tensor, #6268).
+  *Box views* are any view,
+  with no more dimensions than the base, whose elements map onto a block of
+  the base in the base's order (`sharded_box` in spyre_mem.cpp works this
+  out from the recorded `global_shape`). Each view dimension of extent
+  greater than 1 is a base dimension with unit step, in the base's order;
+  dimensions of extent 1 may be dropped or added. So `x[8:16]`,
   `x[:, 64:128]`, selects such as `x[3]`, `logits[:, -1]` and the scalar
   `x[3, 5]` are box views, and so are other ways to write the row `x[3]`:
   `x[3:4].squeeze(0)`, `x[3:4].t()`, `x[3].unsqueeze(0)` and
@@ -302,14 +448,23 @@ The Inductor side is led by
 whose `plan_sharded_hbm` admits a graph for sharded compilation or raises
 `Unsupported`. Its checks, in order:
 
-1. Only same-shape pointwise ops are admitted (the op-kind check is
+1. Pointwise ops and the matmul family of shard-local reductions (the
+   shapes in the Scope bullet above, planned by
+   `_plan_shard_local_reduction`) are admitted; pointwise ones run over
+   sharded operands of the op's shape
+   or broadcast to it along non-shard dims (the op-kind check is
    generic — not limited to `add`); mixed dtypes, dynamic shapes, and
-   views of sharded inputs are rejected with specific messages.
+   views of sharded inputs are rejected with specific messages. Each
+   sharded read must be the plain contiguous walk of its own shape with
+   the write's own iteration symbols (`_require_sharded_pointwise_read`):
+   a flipped, permuted or relaid read can send a core outside its shard,
+   so it fails closed even when its symbols look right.
 2. Every sharded input must agree with the others on placement (shard dim,
    count) — an operand-vs-operand check; each operand's own storage was
    already validated against its receipt when the tensor was created.
-   Unsharded operands of a pointwise op are admitted when they are a scalar
-   constant or a graph input (`_require_replica_source`) of the op's shape
+   Operand placements combine through `combine_placements` (the table
+   above). Unsharded operands of a pointwise op are admitted when they are a
+   scalar constant or a graph input (`_require_replica_source`) of the op's shape
    or broadcast to it (`_require_replica_read`); they keep ordinary unified
    addressing, and only the sharded arguments get per-core shard addresses
    (`verify_mixed_args`).
