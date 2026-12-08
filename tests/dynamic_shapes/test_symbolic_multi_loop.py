@@ -14,27 +14,16 @@
 
 """More than one ``for_each_tile`` loop over one declared dimension, on device.
 
-test_symbolic_loop_e2e.py covers ONE symbolic loop. This file covers what
-happens when a kernel or a graph holds several, which the unit tests of the
-bundle emitter only exercise on hand-built ``LoopSpec`` objects.
+test_symbolic_loop_e2e.py covers ONE symbolic loop. This file covers a graph
+or kernel that holds several.
 
-The contract these tests pin down:
-
-* Every loop over a declared dimension uses ``tile_size == granularity``, and
-  one compiled graph / one kernel serves every legal size (``TestMultiLoop``).
-* Loops over one dimension share ONE bundle parameter. If their tile sizes
-  differ the bundle cannot serve both and the compile refuses
-  (``test_loops_with_different_tile_sizes_are_refused``). That refusal is
-  deliberately stricter than needed (see ``_merge_loop_symbol_maps`` in
-  codegen/bundle.py); when the "every tile size divides the declared
-  granularity" rule lands, that one test is the one to change.
-* A declared dimension reaches a kernel only as a loop's trip count. Any op
-  whose own iteration space depends on it outside a loop is refused.
-* The declared contract is enforced on the host before a bad size can reach
-  the device (``TestHostRefusals``).
-
-The tests marked "pins current behaviour" assert an outcome the code does not
-document as a guarantee; each says what to revisit if it changes.
+* ``TestMultiLoop``: loops over a declared dimension use
+  ``tile_size == granularity``, and one compiled graph and kernel serve every
+  legal size with correct values.
+* ``TestCompileRefusals``: loops with different tile sizes, an op over the
+  declared dimension outside a loop, a missing declaration, an undeclared
+  operand and a tile size that does not divide the granularity are refused.
+* ``TestHostRefusals``: a refused ``resize_`` leaves the tensor usable.
 """
 
 import os
@@ -61,25 +50,19 @@ BIG_TILE = 128
 MIN_ROWS = TILE
 MAX_ROWS = 512
 SPEC = {"min": MIN_ROWS, "max": MAX_ROWS, "granularity": TILE}
-# Compile size first, then the minimum (one tile), the maximum, above and below
-# the compile size.
+# Granularity BIG_TILE: both TILE and BIG_TILE divide it.
+BIG_SPEC = {"min": BIG_TILE, "max": MAX_ROWS, "granularity": BIG_TILE}
+# Compile size first, then the minimum, the maximum, above and below the
+# compile size.
 SIZES = [ROWS, MIN_ROWS, MAX_ROWS, 448, 192]
 
 ATOL = 1e-2
 RTOL = 1e-2
 
-# Each refusal is pinned to the one message fragment of the check that should
-# raise it, so a test fails if the refusal moves to a different check. Keep the
-# fragments as specific as the source messages allow.
-#
-# The exception type is InductorError for every case below. If a case turns out
-# to raise BackendCompilerFailed instead, import it and use it for that case
-# only; do not widen back to a shared tuple.
+# Message fragments of the check that raises each refusal, so a test fails if
+# the refusal moves to a different check.
 DIFFERENT_TILES_MSG = r"two loops in one kernel disagree about"
 OUTSIDE_LOOP_MSG = r"outside any for_each_tile"
-# FIXME(review): fill in the exact fragments from reserved_dims_contract.py
-# before merging. These two do not match anything yet, so the tests that use
-# them fail until they are replaced.
 NO_DECLARATION_MSG = (
     r"for_each_tile trip count .* depends on .* "
     r"which no tensor\.to\(\"spyre\", dynamic=\.\.\.\) declaration covers"
@@ -183,7 +166,7 @@ def carry_over_declared_dim(x):
 
 def tile_sizes_differ(x):
     """Two loops over one dim with tile sizes TILE and BIG_TILE. Refused."""
-    _check_range(x.shape[0], tile=BIG_TILE)
+    _check_range(x.shape[0], tile=BIG_TILE, lo=BIG_TILE)
     y = _map_loop(x, torch.nn.functional.gelu, tile=TILE)
     return _map_loop(y, lambda t: t * 2.0, tile=BIG_TILE)
 
@@ -200,8 +183,7 @@ def tile_does_not_divide_granularity(x):
     rows = x.shape[0]
     torch._check(rows >= MIN_ROWS)
     torch._check(rows <= MAX_ROWS)
-    # Deliberately no ``torch._check(rows % 48 == 0)``: the test relies on the
-    # declaration and the loop disagreeing with nothing checking it at trace.
+    # No ``rows % 48`` check, so the refusal has to come from the compiler.
     return _map_loop(x, torch.nn.functional.gelu, tile=48)
 
 
@@ -228,8 +210,6 @@ class TestMultiLoop(_Base):
         layout = str(get_spyre_tensor_layout(y))
 
         with fresh_cache(), spyre_config.patch({"spyre_kernel_cache": True}):
-            print("SPYRE KERNEL CACHE ENABLED:", spyre_config.spyre_kernel_cache)
-            print("LIB_VERSION_FILE:", os.environ.get("LIB_VERSION_FILE"))
             compiled = torch.compile(fn, backend="inductor", fullgraph=True)
             for rows in SIZES:
                 if y.size(0) != rows:
@@ -248,11 +228,11 @@ class TestMultiLoop(_Base):
                     msg=f"at {rows} rows",
                 )
             self.assertEqual(counters["stats"]["unique_graphs"], 1)
-            # Sibling loops may fuse into one kernel or form two; what must
-            # hold is that the count does not grow with the number of sizes.
-            # The lower bound catches a silently disabled kernel cache, which
-            # would otherwise satisfy the upper bound at zero entries.
+            # Sibling loops may fuse into one kernel or form two. The count
+            # must not grow with the number of sizes, and must not be 0 (a
+            # disabled kernel cache).
             entries = _kernel_cache_entries()
+            self.assertGreaterEqual(entries, 1)
             self.assertLessEqual(entries, kernels)
 
     def test_sibling_loops_same_tile_size(self):
@@ -279,7 +259,6 @@ class TestMultiLoop(_Base):
             tiles = x[:rows].float().reshape(rows // TILE, TILE, COLS)
             return tiles.sum(0)
 
-        # fp16 accumulation over up to 8 tiles: loosen the tolerance.
         counters.clear()
         x = torch.randn(MAX_ROWS, COLS, dtype=torch.float16)
         y = _declare(x)
@@ -291,14 +270,14 @@ class TestMultiLoop(_Base):
                 if y.size(0) != rows:
                     y.resize_((rows, COLS))
                 out = compiled(y).cpu().float()
+                # Looser tolerance: fp16 accumulation over up to 8 tiles.
                 torch.testing.assert_close(
                     out, reference(x, rows), atol=5e-2, rtol=5e-2, msg=f"at {rows}"
                 )
             self.assertEqual(counters["stats"]["unique_graphs"], 1)
 
     def test_reserved_rows_above_the_size_are_never_read_by_either_loop(self):
-        """NaN in the reserved rows. A second loop built at the maximum that
-        read past the logical size would surface it, even if the first did not."""
+        """NaN in the reserved rows must not reach the output of either loop."""
         x = torch.randn(MAX_ROWS, COLS, dtype=torch.float16)
         x[ROWS:] = float("nan")
         y = _declare(x)
@@ -315,15 +294,22 @@ class TestMultiLoop(_Base):
 
 
 class TestCompileRefusals(_Base):
-    def _declared_at(self, rows=ROWS):
+    def _declared_at(self, rows=ROWS, spec=SPEC):
         x = torch.randn(MAX_ROWS, COLS, dtype=torch.float16)
-        y = _declare(x)
+        y = _declare(x, spec)
         y.resize_((rows, COLS))
         return y
 
     def test_loops_with_different_tile_sizes_are_refused(self):
-        """One bundle parameter cannot serve tile sizes 64 and 128 on one dim."""
-        y = self._declared_at(ROWS)
+        """Tile sizes 64 and 128 on one dim, declared with granularity 128.
+
+        Both divide the granularity, yet the compile refuses because a bundle
+        has one parameter per dimension.
+
+        TODO(#7034): the refusal is stricter than needed. When it is lifted,
+        this becomes a positive test.
+        """
+        y = self._declared_at(ROWS, BIG_SPEC)
         compiled = torch.compile(tile_sizes_differ, backend="inductor", fullgraph=True)
         with pytest.raises(InductorError, match=DIFFERENT_TILES_MSG):
             compiled(y)
@@ -335,8 +321,7 @@ class TestCompileRefusals(_Base):
             compiled(y)
 
     def test_two_loops_without_a_declaration_are_refused(self):
-        """The control: a bare mark_dynamic reserves nothing, so neither loop
-        may be made symbolic."""
+        """A bare mark_dynamic declares nothing, so the loops cannot be symbolic."""
         x = torch.randn(ROWS, COLS, dtype=torch.float16)
         y = x.to(DEVICE_NAME)
         torch._dynamo.mark_dynamic(y, 0)
@@ -345,8 +330,7 @@ class TestCompileRefusals(_Base):
             compiled(y)
 
     def test_undeclared_operand_in_the_second_loop_is_refused(self):
-        """The second loop pairs the declared tensor with an undeclared one that
-        is tied to it by torch._check. Same refusal as for a single loop."""
+        """The second loop reads an undeclared tensor tied to the declared one."""
 
         def fn(a, b):
             rows = a.shape[0]
@@ -371,13 +355,12 @@ class TestCompileRefusals(_Base):
             compiled(y, z)
 
     def test_tile_size_not_dividing_the_granularity_pins_current_behaviour(self):
-        """PINS CURRENT BEHAVIOUR. Declared granularity 64, loop tile_size 48.
+        """Declared granularity 64, loop tile_size 48.
 
         Compiled at 192 (a multiple of both), then resized to 64, which the
-        declaration allows but 48 does not divide. The declaration and the
-        loop disagree and nothing checks that at declare time, so this fails
-        somewhere between trace and launch. If a declare-time check is added,
-        move the failure to the compile of the first call and tighten this.
+        declaration allows but 48 does not divide. The call at 64 is refused
+        by for_each_tile. If a declare-time check is added, the refusal moves
+        to the first compile and this test changes.
         """
         y = self._declared_at(192)
         compiled = torch.compile(
@@ -400,13 +383,8 @@ class TestCompileRefusals(_Base):
 
 
 class TestHostRefusals(_Base):
-    def _declared(self):
-        x = torch.randn(MAX_ROWS, COLS, dtype=torch.float16)
-        return _declare(x)
-
     def test_a_refused_resize_leaves_the_tensor_usable_by_both_loops(self):
-        """A failed resize_ must not leave a half-changed size behind that the
-        next call, with two loops reading it, would run at."""
+        """A refused resize_ keeps the previous size, and two loops still run."""
         x = torch.randn(MAX_ROWS, COLS, dtype=torch.float16)
         y = _declare(x)
         y.resize_((ROWS, COLS))
