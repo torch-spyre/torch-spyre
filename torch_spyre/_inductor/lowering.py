@@ -1962,6 +1962,8 @@ def lower_take(x, index):
 def lower_take_out(x, index, out):
     res = lower_take(x, index)
     return lowering.copy_(out, res)
+
+
 @register_spyre_lowering(torch.ops.spyre.copy)
 def lower_copy(x):
     loader = x.make_loader()
