@@ -743,14 +743,25 @@ def test_unit_dim_view_that_changes_the_layout_fails_at_compile(fn):
 
 
 @requires_emulation
-def test_compiled_add_with_broadcast_operand_first(launched):
+@pytest.mark.parametrize(
+    "operand_shape,op_shape",
+    [
+        (lambda n: (4 * n, 1), lambda n: (4 * n, 128)),
+        (lambda n: (4 * n, 1, 64), lambda n: (4 * n, 4, 64)),
+    ],
+    ids=["col_vs_two_sticks", "rank3_mid"],
+)
+def test_compiled_add_with_broadcast_operand_first(launched, operand_shape, op_shape):
     """The result's per-shard size is its own, not the first sharded
-    operand's: with the [T, 1] broadcast operand read first, the [T, 64]
-    result's shards are still whole."""
+    operand's. With the broadcast operand read first, its shards are smaller
+    than the result's (512 B against 1024 B and 2048 B at 8 shards); the
+    result used to get the operand's size, and the launch rejected the
+    mismatch ("... shards of 1024 bytes, but the kernel was compiled for ...
+    shards of 512 bytes")."""
     n = num_shards()
     torch.manual_seed(17)
-    a_cpu = torch.randn(4 * n, 64, dtype=torch.float16)
-    b_cpu = torch.randn(4 * n, 1, dtype=torch.float16)
+    a_cpu = torch.randn(*op_shape(n), dtype=torch.float16)
+    b_cpu = torch.randn(*operand_shape(n), dtype=torch.float16)
     a, b = _sharded(a_cpu, 0, n), _sharded(b_cpu, 0, n)
 
     c = torch.compile(lambda y, x: y + x, dynamic=False)(b, a)

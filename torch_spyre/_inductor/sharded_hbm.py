@@ -171,10 +171,11 @@ def combine_placements(
     if not sharded:
         return None
     first = sharded[0]
-    # Agreement is on (shard dim, shard count): operands of a reduction may
-    # have different shapes, so their per-shard byte sizes legitimately differ.
-    # The pointwise path additionally requires every operand to have the op's
-    # shape, which implies equal bytes.
+    # Agreement is on (shard dim, shard count): operands may have different
+    # shapes (a reduction's inputs, a pointwise op's broadcast or unit-dim
+    # operands), so their per-shard byte sizes legitimately differ. The byte
+    # size of the result is not taken from here: both planners give the result
+    # a placement of its own, sized from its own shape.
     if any(
         (p.shard_dim, p.num_shards) != (first.shard_dim, first.num_shards)
         for p in sharded
