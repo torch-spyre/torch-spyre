@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Union
 
 from torch._dynamo.guards import GuardBuilder
 
+from torch_spyre._runtime import ensure_runtime_initialized
 from torch_spyre.constants import DEVICE_NAME
 
 if TYPE_CHECKING:
@@ -102,6 +103,15 @@ def _parse_dynamic_spec(dynamic, size) -> _DynamicSpec:
     # call's concrete size, because the declaration is a contract the
     # compiler and every later call will rely on, not just a fact about
     # today's tensor.
+    # TODO(#6996): accept min=0 once the device loop can run zero trips.
+    if isinstance(dim_min, int) and not isinstance(dim_min, bool) and dim_min == 0:
+        raise ValueError(
+            f"dynamic={{{dim}: ...}}: min=0 is not supported: a declared size must "
+            "be at least 1 (a for_each_tile over it would still run one trip at "
+            "size 0, because the device loop tests its count only after the first "
+            "trip). To walk no tiles, pass a statically empty tensor: for_each_tile "
+            "runs no loop over zero tiles."
+        )
     for name, value in (
         ("min", dim_min),
         ("max", dim_max),
@@ -224,10 +234,8 @@ def _reserve_and_copy(
     # dispatcher path that ordinarily self-inits the runtime (via the H2D
     # stream pool inside spyre_copy_from -> getCurrentStream). On a fresh
     # process this can be the very first device op, so the runtime must be
-    # brought up explicitly here first -- same idiom as manual_seed/CCL-backend/
-    # profiler init elsewhere in this package.
-    if not torch.spyre.is_initialized():
-        torch.spyre._impl._lazy_init()
+    # brought up explicitly here first.
+    ensure_runtime_initialized()
 
     # Local import, same lazy-import convention as the rest of this file
     # (see _UNSET above): torch_spyre._C is a native extension module and
@@ -477,6 +485,12 @@ def _patch_tensor_for_spyre():
             if device is not None:
                 device = torch.device(device)
 
+            # spyre_empty_with_layout is a direct pybind11 call that bypasses
+            # the ATen dispatcher path (which self-inits the runtime via the
+            # stream pool). On a fresh process this can be the very first Spyre
+            # device op, so bring up the runtime explicitly first (issue #6129).
+            ensure_runtime_initialized()
+
             from torch_spyre._C import spyre_empty_with_layout
 
             dst = spyre_empty_with_layout(
@@ -553,6 +567,12 @@ def _patch_tensor_for_spyre():
             # layout_opt is omitted; c10::Layout has no pybind11 type caster,
             # so py_empty_with_layout drops that parameter and always uses
             # the default (Strided).
+            # empty_with_layout is a direct pybind11 call that bypasses the
+            # ATen dispatcher path (which self-inits the runtime via the
+            # stream pool). On a fresh process this can be the very first Spyre
+            # device op, so bring up the runtime explicitly first (issue #6129).
+            ensure_runtime_initialized()
+
             from torch_spyre._C import empty_with_layout
 
             return empty_with_layout(
@@ -600,6 +620,25 @@ def _patch_tensor_for_spyre():
 
     _original_TENSOR_MATCH = GuardBuilder.TENSOR_MATCH
 
+    def _layout_guard_of(value):
+        """The check of what TENSOR_MATCH does not compare, or None if there is none.
+
+        The layout, storage offset (#3770), sharding (a sharded input compiles to a
+        non-unified kernel) and dynamic= reservation (the layout only reflects max).
+        None for a value that is not a Spyre tensor, or is a fake one, which has no
+        layout. Raises, as device_tensor_layout() does, for a Spyre tensor without a
+        SpyreTensorLayout.
+        """
+        if (
+            not isinstance(value, torch.Tensor)
+            or value.device.type != DEVICE_NAME
+            or isinstance(value, torch._subclasses.FakeTensor)
+        ):
+            return None
+        from torch_spyre._C import _spyre_layout_guard
+
+        return _spyre_layout_guard(value)
+
     def _spyre_TENSOR_MATCH(self, guard, value=None):
         # run original TENSOR_MATCH
         _original_TENSOR_MATCH(self, guard, value=value)
@@ -610,41 +649,17 @@ def _patch_tensor_for_spyre():
         if isinstance(value, torch.utils.weak.TensorWeakRef):
             value = value()
 
-        if value is None:
+        layout_guard = _layout_guard_of(value)
+        if layout_guard is None:
             return
 
-        # not a Spyre tensor → skip
-        if value.device.type != DEVICE_NAME:
-            return
-
-        # get layout safely
-        expected_layout = value.device_tensor_layout()
-        if expected_layout is None:
-            return
-
-        # Guard on storage_offset to prevent graph reuse across different offsets (#3770)
-        expected_offset = value.storage_offset()
-        # Sharded storage compiles to a different (non-unified) kernel.
-        expected_sharding = _sharding_key(value)
-        # The declared (min, max, granularity): the layout only reflects max.
-        expected_reserved = _reserved_dims_key(value)
-
-        # add lambda guard on tensor's child manager
-        # same node as TENSOR_MATCH!
+        # On the same node as TENSOR_MATCH. A C++ callable rather than a lambda:
+        # Dynamo checks it for every guarded Spyre tensor, weights included, on
+        # every call of a compiled function.
         tensor_guard_manager = self.get_guard_manager(guard)
         tensor_guard_manager.add_lambda_guard(
-            lambda x: (
-                x.device.type != DEVICE_NAME
-                or (
-                    x.device_tensor_layout() == expected_layout
-                    and x.storage_offset() == expected_offset
-                    and _sharding_key(x) == expected_sharding
-                    and _reserved_dims_key(x) == expected_reserved
-                )
-            ),
-            [
-                f"SpyreTensorLayout({guard.name}) == {expected_layout} and storage_offset == {expected_offset} and sharding == {expected_sharding} and reserved_dims == {expected_reserved}"
-            ],
+            layout_guard,
+            [f"SpyreTensorLayout({guard.name}) == {layout_guard!r}"],
             guard.user_stack,
         )
 
@@ -659,12 +674,11 @@ def _patch_tensor_for_spyre():
     # torch.compiler.nested_compile_region would abort once this patch is
     # installed.
     #
-    # Register a spec under our name that mirrors stock TENSOR_MATCH's
-    # metadata check AND additionally compares SpyreTensorLayout, matching
-    # what the runtime lambda guard above actually enforces — so a subgraph
-    # is only reused when both the standard tensor metadata and the device
-    # layout still match. Guarded behind availability so older torch without
-    # the reuse machinery is unaffected.
+    # Register a spec under our name that runs stock TENSOR_MATCH's metadata
+    # check and then the same layout guard object the runtime guard above
+    # adds, so the two cannot disagree on what a subgraph may be reused for.
+    # Guarded behind availability so older torch without the reuse machinery
+    # is unaffected.
     try:
         from torch._dynamo.guards import (
             GUARD_VALUE_DISPATCH,
@@ -677,43 +691,14 @@ def _patch_tensor_for_spyre():
     else:
 
         def _spyre_tensor_reuse_metadata(guard, value):
-            # Metadata including storage_offset for Spyre tensors (mirrors
-            # extract_tensor_metadata, plus offset awareness for #3770)
-            layout = None
-            offset = None
-            if getattr(value, "device", None) is not None and (
-                value.device.type == DEVICE_NAME
-            ):
-                layout = value.device_tensor_layout()
-                offset = value.storage_offset()
-            return (
-                extract_tensor_metadata(value),
-                layout,
-                offset,
-                _sharding_key(value),
-                _reserved_dims_key(value),
-            )
+            return extract_tensor_metadata(value), _layout_guard_of(value)
 
         def _spyre_tensor_reuse_eval(value, metadata):
-            (
-                base_metadata,
-                expected_layout,
-                expected_offset,
-                expected_sharding,
-                expected_reserved,
-            ) = metadata
-            if not isinstance(value, torch.Tensor):
-                return False
-            if extract_tensor_metadata(value) != base_metadata:
-                return False
-            # Spyre tensors must match both layout and offset (#3770)
-            if value.device.type != DEVICE_NAME:
-                return expected_layout is None and expected_offset is None
+            base_metadata, layout_guard = metadata
             return (
-                value.device_tensor_layout() == expected_layout
-                and value.storage_offset() == expected_offset
-                and _sharding_key(value) == expected_sharding
-                and _reserved_dims_key(value) == expected_reserved
+                isinstance(value, torch.Tensor)
+                and extract_tensor_metadata(value) == base_metadata
+                and (layout_guard is None or layout_guard(value))
             )
 
         _spyre_reuse_spec = GuardCheckSpec(

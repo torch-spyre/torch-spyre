@@ -584,8 +584,11 @@ def spyre_constant_tensor(const_val, device, dtype=torch.float16):
     (value, device, dtype). In-place mutation would corrupt all callers.
 
     Inductor enforces immutability via:
-      - SpyreConstantFallback.should_allocate() == False
+      - SpyreConstantFallback's buffer in V.graph.never_reuse_buffers, so no
+        later buffer or kernel output takes its storage
       - SpyreConstantFallback.get_mutation_names() == []
+      - SpyreConstantFallback.should_allocate() == False, so Inductor never
+        allocates a buffer of its own for the cached tensor
 
     Any pass that modifies this contract MUST update this function.
 
@@ -694,9 +697,11 @@ def spyre_arange_tensor(length, device, dtype=torch.float16, column=False):
 
     WARNING: returns a view of a buffer shared across every forward pass, which
     MUST NEVER be mutated in place.  Inductor upholds this via
-    ``SpyreArangeFallback.should_allocate() == False`` and its empty
-    ``get_mutation_names()``; any pass that changes that contract must update
-    this function.
+    ``SpyreArangeFallback``'s buffer in ``V.graph.never_reuse_buffers``, so no
+    later buffer or kernel output takes its storage, its empty
+    ``get_mutation_names()``, and ``should_allocate() == False``, so Inductor
+    never allocates a buffer of its own for it; any pass that changes that
+    contract must update this function.
 
     The slice is taken here rather than left to the caller because
     ``SpyreArangeFallback`` declares its device layout from the requested
