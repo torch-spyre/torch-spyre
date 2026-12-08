@@ -385,6 +385,11 @@ class _LxPlanningTwoOpTestBase(unittest.TestCase):
         else:
             ref_values = self.wrap_dlfloat16_reference(ref[0])
             ref_indices = ref[1]
+        # Compiled only, unlike TestOps.compare_values_and_indices. LX planning
+        # assigns scratchpad buffers across the ops of one compiled graph, and an
+        # eager call dispatches each op separately, so the wrap's appended op
+        # would not share a graph with the sort or topk. An eager run would repeat
+        # what TestOps already checks and exercise no LX planning.
         values, indices = _compile_and_run(wrapped, [x], DEVICE)
         torch.testing.assert_close(
             values,

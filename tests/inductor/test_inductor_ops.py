@@ -2561,6 +2561,20 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     165,
                     0,
                 ),
+                # largest=False runs topk on the negated input.
+                "2d_k4_dim0_smallest": (
+                    unique_randn_along_dim((64, 256), dim=0),
+                    4,
+                    0,
+                    False,
+                ),
+                # Smallest, peeled as 128 + 37 (padded to 40) and narrowed back.
+                "2d_k165_dim_0_peeling_padded_smallest_fp32": (
+                    unique_randn_along_dim((256, 64), dim=0, dtype=torch.float32),
+                    165,
+                    0,
+                    False,
+                ),
                 "2d_k8_dim1_fp16": (
                     unique_randn_along_dim((128, 64), dim=1),
                     8,
@@ -3005,9 +3019,9 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     0,
                     False,
                 ),
-                # bf16
-                "bf16_peeling_n192_dim0": (
-                    _sort_ties((192, 32), 11, torch.bfloat16),
+                # bf16 at its largest sort dim (BF16_TOPK_MAX_DIM), peeled as 2 x 128.
+                "bf16_n256_c64_dim0": (
+                    unique_randn_along_dim((256, 64), dim=0, dtype=torch.bfloat16),
                     0,
                     False,
                 ),
@@ -3019,6 +3033,15 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     ).index_fill(0, torch.tensor([5]), float("-inf")),
                     0,
                     True,
+                ),
+                # n=257 peels as 128 + 128 + 1. Ascending, the NaN ranks last and
+                # a masked element takes its place: +inf with a duplicated index.
+                "2d_dim0_n257_peeled_nan_asc_fp32": (
+                    unique_randn_along_dim(
+                        (257, 32), dim=0, dtype=torch.float32
+                    ).index_fill(0, torch.tensor([5]), float("nan")),
+                    0,
+                    False,
                 ),
                 # Past 2**24 (fp32's exact range) neighbouring integers round
                 # together. A permutation, as 7 is coprime to 3200.
@@ -3036,7 +3059,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "2d_dim0_n1024_fp16": _TOPK_INDEX_D2H_REASON,
                 "2d_ties_dim1_desc_fp16": _TOPK_INDEX_D2H_REASON,
                 "2d_ties_last_dim_w60_fp16": _TOPK_INDEX_D2H_REASON,
-                "bf16_peeling_n192_dim0": _TOPK_INDEX_D2H_REASON,
                 "2d_ties_peeling_n165_dim0_desc_fp16": _TOPK_INDEX_D2H_REASON,
                 "2d_ties_unsplittable_n127_last_dim_fp16": _TOPK_INDEX_D2H_REASON,
                 "unsplittable_with_inf_dim0_fp16": _TOPK_INDEX_D2H_REASON,
@@ -3045,6 +3067,11 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     "peeled sort masks taken elements to -inf, so the last chunk "
                     "re-takes one when it reaches a real -inf: its index is "
                     "duplicated and the real one's lost (#7012)"
+                ),
+                "2d_dim0_n257_peeled_nan_asc_fp32": (
+                    "ascending peeled sort: the NaN ranks last and a masked element "
+                    "takes its place, so the last value is +inf with a duplicated "
+                    "index (#7012)"
                 ),
                 "int32_beyond_2e24_n3200_dim0": (
                     "integers beyond 2**24 are sorted as fp32, so neighbours round "
@@ -11647,11 +11674,15 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         subclass can run more ops on it first.
         """
         ref_values, ref_indices = fn(x) if ref is None else ref
-        values, indices = _compile_and_run(fn, [x], utils_inductor.DEVICE)
-        torch.testing.assert_close(
-            values, ref_values.to(values.dtype), atol=0.1, rtol=0.1, equal_nan=True
-        )
-        torch.testing.assert_close(indices, ref_indices, atol=0, rtol=0)
+        # Eager and compiled: the eager kernel compiles the same decomposition.
+        for compile in (True, False):
+            values, indices = _compile_and_run(
+                fn, [x], utils_inductor.DEVICE, compile=compile
+            )
+            torch.testing.assert_close(
+                values, ref_values.to(values.dtype), atol=0.1, rtol=0.1, equal_nan=True
+            )
+            torch.testing.assert_close(indices, ref_indices, atol=0, rtol=0)
 
     def compare(self, *args, **kwargs):
         return utils_inductor.compare(*args, **kwargs)
@@ -12671,12 +12702,11 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                         f"{exc_info.type.__name__}: {exc_info.value!r}"
                     )
 
-    def test_topk_cpu(self, x, k: int, dim: int):
+    def test_topk_cpu(self, x, k: int, dim: int, largest: bool = True):
         # Values and indices both. The inputs are unique along dim, so there is
         # a single correct index (tie-breaking can differ between backends).
-        # aten::topk is not registered for Spyre eager dispatch.
         def fn(x):
-            values, indices = torch.topk(x, k, dim=dim)
+            values, indices = torch.topk(x, k, dim=dim, largest=largest)
             return values, indices.to(torch.int64)
 
         self.compare_values_and_indices(fn, x)
@@ -12822,18 +12852,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             out.cpu(), torch.histc(x, bins=8, min=0, max=1), rtol=0, atol=0
         )
 
-    @expects_raise
-    def test_topk_largest_false_rejected(self):
-        # largest=False cannot be served by the topkvalue/topkindex reduction
-        # (it always returns the largest elements), so compile must raise.
-        x = unique_randn_along_dim((64, 256), dim=0)
-        with pytest.raises(Exception, match="Unsupported"):
-            _compile_and_run(
-                lambda x: torch.topk(x, 4, dim=0, largest=False)[0],
-                [x],
-                "spyre",
-            )
-
     def test_topk_sparse_input(self):
         # amax over the stick dim produces a sparse output (constant 0 in the
         # rightmost device coord). topk.ddl does not accept sparse inputs
@@ -12889,6 +12907,21 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             x = torch.randn(max_dim + 1, 8).to(dtype)
             with pytest.raises(Exception, match="the indices are held in"):
                 _compile_and_run(lambda x: torch.sort(x, dim=0), [x], "spyre")
+
+    @expects_raise
+    def test_topk_sort_peel_gate_rejected(self):
+        # Peeling unrolls one topk per 128 elements into the graph, so compile time
+        # grows with k. Past 8192 (64 chunks) topk and sort are refused instead of
+        # compiling for a very long time. TODO(#6261): positive once the peel is a
+        # for_each_tile loop and the gate is lifted.
+        x = torch.randn(8193, 8)
+        for fn in (
+            lambda x: torch.topk(x, 8193, dim=0),
+            lambda x: torch.topk(x, 8193, dim=0, largest=False),
+            lambda x: torch.sort(x, dim=0),
+        ):
+            with pytest.raises(Exception, match="limited to 8192"):
+                _compile_and_run(fn, [x], "spyre")
 
     def test_masking_ops_cpu(self, op, x, k: int, dim: int, fill_value: float):
         _, indices = torch.topk(x, k, dim=dim, largest=True)

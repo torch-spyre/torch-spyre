@@ -1874,11 +1874,15 @@ def spyre_topk(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``topk`` along ``dim``; a k over TOPK_MAX_K is peeled in chunks of it.
 
+    topkvalue/topkindex only return the largest elements, so ``largest=False``
+    runs them on ``-input`` and negates the values back. +inf then plays the part
+    of -inf in the limit below.
+
     Known limit: the peel masks each taken chunk to -inf, if a later chunk reaches
     -inf keys, an already-taken element ties with a real -inf and wins (lowest
     index first). Its index is emitted twice and the real element's index is
     lost. The values are right; only the indices are wrong. It needs more than
-    one chunk (k or the dim over TOPK_MAX_K) and -inf in the datav (#7012). Remapping the
+    one chunk (k or the dim over TOPK_MAX_K) and -inf in the data (#7012). Remapping the
     mask value to finfo.min is not a clean fix: it aliases genuine finfo.min
     values (on fp16 a whole device-rounding band), and bf16 -inf already
     saturates to -2**32 on the device.
@@ -1891,12 +1895,15 @@ def spyre_topk(
             f"topk with k = {k}: Padded input is limited to 8192 "
             f"currently due to long compile times from peeling (#6261)"
         )
-    if not largest:
-        raise Unsupported("topk with largest=False")
     if dim is None:
         dim = -1
     if input.size(dim) == 1:
         return input.clone(), torch.zeros_like(input, dtype=torch.int64)
+    if not largest:
+        # The smallest k of x are the largest k of -x. Negating here, before the
+        # back-padding below, keeps the pad in topk's key space.
+        values, indices = spyre_topk(-input, k, dim, largest=True, sorted=sorted)
+        return -values, indices
     squeeze_1d = input.dim() == 1
     if squeeze_1d:
         # Back-padding needs an outer dim to carry the stick through
@@ -2001,18 +2008,22 @@ def spyre_sort(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``sort`` as a full-length topk (k = size of ``dim``).
 
-    topk only returns the largest elements, so an ascending sort runs it on
-    ``-input`` and negates the values back. Among equal keys topk emits the
-    lowest index first, which is the stable order, so sort is always stable
-    and ``stable`` needs no extra work.
+    An ascending sort is ``largest=False`` and a descending one ``largest=True``
+    (see ``spyre_topk``). Among equal keys topk emits the lowest index first,
+    which is the stable order, so sort is always stable and ``stable`` needs no
+    extra work.
 
     Currently limited to n=8192 through topk's (#6261) gate
 
     Known limits:
     * Peeled infinities. A sort dim over TOPK_MAX_K is peeled (see
       ``spyre_topk``), so a descending sort over -inf, or an ascending sort over
-      +inf (the key is negated), emits a taken element's index twice and loses
+      +inf (topk negates the key), emits a taken element's index twice and loses
       the real one's. The values are right; only the indices are wrong. (#7012)
+    * Peeled NaN. In an ascending peeled sort the NaN, which ranks last, is
+      reached only after the taken elements are masked, and one of them takes its
+      place: the last element is +inf with a duplicated index instead of NaN with
+      its own. Descending is unaffected, as the first chunk takes the NaN. (#7012)
     * Integer range. Integers are sorted as fp32, the same design point as the
       integer compares and div. That is exact within fp32's 24-bit significand,
       so past +-2**24 neighbouring values round together and the sort returns
@@ -2036,10 +2047,7 @@ def spyre_sort(
         # topkvalue/topkindex (and neg) only bind fp16/fp32 in DeepTools, so
         # sort integers as fp32 and cast the values back.
         input = input.to(torch.float32)
-    key = input if descending else -input
-    values, indices = spyre_topk(key, n, dim=dim, largest=True, sorted=True)
-    if not descending:
-        values = -values
+    values, indices = spyre_topk(input, n, dim=dim, largest=descending, sorted=True)
     if not orig_dtype.is_floating_point:
         values = values.to(orig_dtype)
     return values, indices.to(torch.int64)

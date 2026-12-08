@@ -1032,9 +1032,10 @@ def test_G4_GM_001_sort_dispatch(execution_mode, T):
     """
     torch.sort by expert, then gather rows with perm // K.
 
-    Note that sort is not officially supported eargerly, but
-    succeeds in certain cases (like this) depending on if
-    peeling/padding the input is needed
+    Sort runs eagerly through the same decomposition as compiled. The T=12 cases
+    fail in both modes, but at different points: eager cannot read the flattened
+    [T, 8] topk ids, a view of a sub-stick tensor (``Mod(d1, 8)``, #4531), and
+    compiled stops at a restickify (#4327). The T=1 cases pass.
     """
     _seed()
     hidden = torch.randn(T, HIDDEN, dtype=torch.bfloat16)
