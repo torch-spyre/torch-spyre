@@ -54,13 +54,15 @@ def _symbolic_arg(sk: SymbolKind, arg_offset: int) -> SymbolicArg:
         # allocated extent, and reading the allocated one would run the maximum
         # number of trips on every call while appearing to work. The declared
         # contract rides along so the launch can refuse a size the bundle was
-        # not built for.
+        # not built for, and so does whether the launch may cut this
+        # dimension's correction upload to the trip count.
         return SymbolicArg(
             kind=SymbolicArgKind.kDimension,
             tensor_id=sk.arg_index + arg_offset,
             dim_index=sk.dim_index,
             granularity=sk.granularity,
             max_value=sk.max_value,
+            outermost_loop=sk.outermost_loop,
         )
     return SymbolicArg(
         kind=SymbolicArgKind.kAddress, tensor_id=sk.arg_index + arg_offset

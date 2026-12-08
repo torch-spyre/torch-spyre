@@ -56,6 +56,7 @@ from .errors import Unsupported
 from .ir import (
     AllGatherKernel,
     AllReduceKernel,
+    AllToAllKernel,
     BroadcastKernel,
     SpyreConstantFallback,
     SpyreEmptyFallback,
@@ -362,8 +363,6 @@ def lower_scaled_mm(
     mat2,
     out_dtype=None,
 ):
-    mat1.realize()
-    mat2.realize()
     mat1_loader = mat1.make_loader()
     mat2_loader = mat2.make_loader()
 
@@ -427,8 +426,6 @@ def lower_bmm_fp8(
 ):
     # FP8 batched matmul: the FP8 dtype checks and BATCH_MATMUL_FP8_OP reduction
     # of lower_scaled_mm, with the per-batch-dim indexing of lower_bmm.
-    mat1.realize()
-    mat2.realize()
     mat1_loader = mat1.make_loader()
     mat2_loader = mat2.make_loader()
 
@@ -506,8 +503,6 @@ def lower_bmm_fp8(
 
 @register_spyre_lowering(torch.ops.aten.mm.default)
 def lower_mm(x, y):
-    x.realize()
-    y.realize()
     x_loader = x.make_loader()
     y_loader = y.make_loader()
 
@@ -560,7 +555,7 @@ def lower_mm(x, y):
         result_buf = V.graph.get_buffer(result.get_name())
         logger.debug(
             f"mm: x{list(x_size)} @ y{list(y_size)} -> {list(result_buf.get_size())}, "
-            f"x_layout={x.get_layout()}, y_layout={y.get_layout()}, out_layout={result_buf.get_layout()}"
+            f"out_layout={result_buf.get_layout()}"
         )
 
     return result
@@ -569,8 +564,6 @@ def lower_mm(x, y):
 @register_spyre_lowering(torch.ops.spyre.batched_matmul.default)
 @register_spyre_lowering(torch.ops.aten.bmm.default)
 def lower_bmm(x, y):
-    x.realize()
-    y.realize()
     x_loader = x.make_loader()
     y_loader = y.make_loader()
 
@@ -916,13 +909,25 @@ def lower_topkvalue(x, k, dim):
     return result
 
 
+@register_spyre_lowering(torch.ops.spyre.to_int_floored)
+def lower_to_int_floored(x, dtype):
+    if dtype not in (torch.int32, torch.int64):
+        raise Unsupported(f"to_int_floored to {dtype}: expected int32 or int64")
+    # The device conversion floors, so skipping the trunc gives floor.
+    return to_dtype(x, dtype, skip_trunc=True)
+
+
 @register_spyre_lowering(torch.ops.spyre.topkindex)
 def lower_topkindex(x, k, dim):
-    result = Reduction.create(
-        reduction_type="topkindex",
-        input_node=x,
-        **_topk_reduction_kwargs(x, k, dim),
-    )
+    kwargs = _topk_reduction_kwargs(x, k, dim)
+    if V.graph.sizevars.statically_known_equals(kwargs["reduction_ranges"][0], 1):
+        # Inductor turns a reduction over one element into a pointwise op that
+        # returns the element, which for an index reduction is the value, not 0.
+        result = lower_full(
+            kwargs["ranges"], 0, dtype=kwargs["dst_dtype"], device=kwargs["device"]
+        )
+    else:
+        result = Reduction.create(reduction_type="topkindex", input_node=x, **kwargs)
     result.realize()
     return result
 
@@ -1086,6 +1091,44 @@ def _lower_pool2d(
     )
     result.realize()
     return result
+
+
+@register_spyre_lowering(torch.ops.spyre.histc_count)
+def lower_histc_count(idx, bin_ids, bins, out_dtype):
+    """Broadcast idx to (bins_pad, n), restickify so the bins are on the stick,
+    compare with 0..bins_pad-1 and sum down the rows in idx's dtype. Each
+    intermediate is its own realized op: split_multi_ops cannot split buffers
+    built here."""
+    aten = torch.ops.aten
+    sum_dtype = idx.get_dtype()
+    n = int(idx.get_size()[0])
+    bins_pad = int(bin_ids.get_size()[0])
+
+    def realized(fn, *args):
+        out = fn(*args)
+        out.realize()
+        return out
+
+    def cast(t, dtype, skip_trunc=False):
+        # Synthetic origin, so the layout pass applies its dtype-conversion rule.
+        out = realized(lambda a, d: to_dtype(a, d, skip_trunc=skip_trunc), t, dtype)
+        args = (n_, dtype) if (n_ := t.get_origin_node()) is not None else ()
+        _ensure_synthetic_origin(
+            out, torch.ops.prims.convert_element_type.default, args
+        )
+        return out
+
+    rows = realized(
+        lowering.clone, lowering.expand(lowering.unsqueeze(idx, 0), [bins_pad, n])
+    )
+    xb = lowering.permute(lower_restickify(rows), [1, 0])  # (n, bins_pad)
+    eq = lowering.lowerings[aten.eq.Tensor]
+    match = realized(eq, xb, lowering.unsqueeze(bin_ids, 0))
+    counts = realized(lowering.sum_, cast(match, sum_dtype), [0])  # (bins_pad,)
+    if out_dtype != sum_dtype:
+        # Whole numbers: no trunc needed.
+        counts = cast(counts, out_dtype, skip_trunc=True)
+    return lowering.slice_(counts, 0, 0, bins)
 
 
 @register_spyre_lowering(torch.ops.aten.avg_pool2d.default)
@@ -1811,6 +1854,13 @@ def lower_spyre_from_d2d(src, dst, src_off, dst_off):
     # silently returns the first call's data. See _reoffset above.
     src = _reoffset(src, src_off)
     dst = _reoffset(dst, dst_off)
+    if list(src.get_size()) != list(dst.get_size()):
+        # Broadcast src (narrowed in copy_from_d2d, or an unexpanded copy_ source).
+        if src_off != 0:
+            # Copy a slice out first.
+            # The broadcast split can't start mid stick group.
+            src = clone(src)
+        src = lowering.expand(src, dst.get_size())
     lowering.mutate_to(dst, src)
 
 
@@ -1891,6 +1941,21 @@ def lower_slice_scatter(self, src, dim=0, start=None, end=None, step=1):
     sliced_output = ir.SliceView.create(output, dim, start, end)
     lowering.mutate_to(sliced_output, src)
     return output
+
+
+@register_spyre_lowering(torch.ops.spyre.copy)
+def lower_copy(x):
+    loader = x.make_loader()
+    pw = Pointwise.create(
+        device=x.get_device(),
+        dtype=x.get_dtype(),
+        inner_fn=loader,
+        ranges=x.get_size(),
+        origin_node=V.get_current_node(),
+        traceback=x.get_traceback(),
+    )
+    pw.realize()
+    return pw
 
 
 @register_spyre_lowering(torch.ops.spyre.restickify)
@@ -1979,6 +2044,43 @@ def lower_tile_dim_marker(x, dim):
     # _consume_tile_dim_markers can read it back without reverse-engineering
     # it from constant_args/op_overload plumbing.
     pw.data.data.tile_marker_dim = dim
+    return pw
+
+
+@register_spyre_lowering(
+    torch.ops.spyre.active_count_marker,
+    type_promotion_kind=None,
+    # Registered globally for the same reason as tile_dim_marker above.
+    lowering_dict=lowering.lowerings,
+)
+def lower_active_count_marker(count, max_value):
+    # A one-element op that reads the count's first value, so the read (buffer
+    # and index over the enclosing loop variables) survives the splice like any
+    # other. splice_while_loops records it on the loop and removes the op.
+    if not isinstance(sympy.sympify(max_value), sympy.Integer):
+        # for_each_tile's own check sees a plain int under Dynamo; a loop over a
+        # declared dynamic dimension shows its symbolic trip count only here.
+        raise Unsupported(
+            "for_each_tile() active_count needs a static trip count, got "
+            f"{max_value} (the loop walks a declared dynamic dimension)"
+        )
+    count.realize()
+    loader = count.make_loader()
+    first = [sympy.Integer(0)] * len(count.get_size())
+
+    def inner_fn(index):
+        return loader(first)
+
+    pw = Pointwise.create(
+        device=count.get_device(),
+        dtype=count.get_dtype(),
+        inner_fn=inner_fn,
+        ranges=[1],
+        origin_node=V.get_current_node(),
+        traceback=count.get_traceback(),
+    )
+    pw.realize()
+    pw.data.data.active_count_max = int(max_value)
     return pw
 
 
@@ -3333,6 +3435,63 @@ def lower_c10d_all_gather(tensor, group_size, group_name):
         group_name,
     )
     return _all_gather(tensor, group_size, group_name)
+
+
+@register_spyre_lowering(_c10d.all_to_all_single.default)
+def lower_c10d_all_to_all_single(
+    tensor, output_split_sizes, input_split_sizes, group_name
+):
+    """Out-of-place all_to_all along dim 0, with even or uneven splits.
+
+    Slice j (``input_split_sizes[j]`` rows) of this rank's input goes to rank
+    j; the output concatenates, by source rank, the ``output_split_sizes[j]``
+    rows received from rank j, so its dim 0 is ``sum(output_split_sizes)``.
+    Only static splits are supported.  Device-layout and alignment limits are
+    checked at codegen (``AllToAllKernel``); that the splits agree across ranks
+    is checked by spyre-comms when the plan is built.
+    """
+    group_size = len(input_split_sizes)
+    if group_size == 0 or len(output_split_sizes) != group_size:
+        raise Unsupported(
+            "all_to_all_single: input/output split lists must be non-empty and "
+            f"of equal length (input_split_sizes={input_split_sizes}, "
+            f"output_split_sizes={output_split_sizes})"
+        )
+    splits = [*input_split_sizes, *output_split_sizes]
+    if not all(isinstance(s, (int, sympy.Integer)) for s in splits):
+        raise Unsupported(
+            "all_to_all_single: split sizes must be static integers "
+            f"(input_split_sizes={input_split_sizes}, "
+            f"output_split_sizes={output_split_sizes})"
+        )
+    input_split_sizes = [int(s) for s in input_split_sizes]
+    output_split_sizes = [int(s) for s in output_split_sizes]
+    dim0 = tensor.get_size()[0]
+    if any(s < 0 for s in splits) or sum(input_split_sizes) != dim0:
+        raise Unsupported(
+            "all_to_all_single: split sizes must be non-negative and "
+            f"input_split_sizes must sum to dim 0 (input_split_sizes="
+            f"{input_split_sizes}, output_split_sizes={output_split_sizes}, "
+            f"dim0={dim0})"
+        )
+
+    logger.debug(
+        "Lowering _c10d_functional.all_to_all_single (input_split_sizes=%s, "
+        "output_split_sizes=%s, group_name='%s')",
+        input_split_sizes,
+        output_split_sizes,
+        group_name,
+    )
+    tensor = _realize_collective_input(tensor)
+    return ir.TensorBox.create(
+        AllToAllKernel.create_out_of_place(
+            _c10d.all_to_all_single.default,
+            tensor,
+            output_split_sizes,
+            input_split_sizes,
+            group_name,
+        )
+    )
 
 
 @register_spyre_lowering(_c10d.all_gather_into_tensor_coalesced.default)

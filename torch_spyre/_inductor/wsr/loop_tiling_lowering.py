@@ -79,14 +79,19 @@ from .coarse_tile import (
     _reduction_identity_value,
     _validate_contiguous,
     _validate_planned_reduction_tiling,
+    padded_full_device_layout,
     reject_nested_loops,
     resolve_level_positions,
+    uneven_tiling_reason,
 )
 from .loop_tiling_common import (
     _AddLoopTermHandler,
     _divide_ranges,
+    _loop_var_hinted_ranges,
     _patch_retiled_load_indexes,
     _RetiledBufferInfo,
+    is_uneven_tiling,
+    tile_extent,
 )
 
 logger = logging.getLogger(__name__)
@@ -146,8 +151,9 @@ def build_loop_tiling_plan(
     ``op_name`` in the plan is ``get_operation_name()``. Raises ``Unsupported`` for a
     nested group (one loop level only), reduction tiling while
     ``config.enable_reduction_tiling`` is off, a mixed or multi-dim reduction level,
-    an op that reads a reduction before it is complete, and a matmul tiled across a
-    broadcast batch.
+    an op that reads a reduction before it is complete, a matmul tiled across a
+    broadcast batch, and an output dim the trip count does not divide where the
+    last tile cannot run into padding (``uneven_tiling_reason``).
     """
     reject_nested_loops(groups, "build_loop_tiling_plan")
     planned_groups: list[LoopTilingGroup] = []
@@ -163,12 +169,32 @@ def build_loop_tiling_plan(
         group_op_names = {
             o.get_name() for o in group_ops if isinstance(o, ComputedBuffer)
         }
+        positions = {
+            id(op): resolve_level_positions(op, levels)
+            for op in group_ops
+            if isinstance(op, ComputedBuffer)
+        }
+        # The tiles the loop rewrites every trip: a read of one does not advance.
+        scratch_names = {
+            op.get_name()
+            for op in group_ops
+            if isinstance(op, ComputedBuffer)
+            and (any(positions[id(op)][0]) or any(positions[id(op)][1]))
+        }
+        trip = int(levels[0][1])
         siblings: dict[int, _PartialResult] = {}
         planned_ops: list[OpTiling] = []
         for op in group_ops:
             if not isinstance(op, ComputedBuffer):
                 continue
-            tiled_dims, tiled_reduction_dims, _ = resolve_level_positions(op, levels)
+            tiled_dims, tiled_reduction_dims, _ = positions[id(op)]
+            hinted = _loop_var_hinted_ranges(op)
+            for d in tiled_dims[0]:
+                if d in hinted or not is_uneven_tiling(op.data.ranges[d], trip):
+                    continue
+                reason = uneven_tiling_reason(op, d, trip, scratch_names)
+                if reason is not None:
+                    raise Unsupported(reason)
             if any(tiled_reduction_dims) and not config.enable_reduction_tiling:
                 raise Unsupported(
                     f"reduction-dim tiling for op {op.get_name()} "
@@ -448,20 +474,22 @@ def _outer_key(op: Any) -> int | None:
 
 
 def _extent(op: ComputedBuffer, tiled: TiledDim, trip: sympy.Integer) -> sympy.Integer:
-    """The tile's extent along the tiled dim, from the undivided range."""
+    """The tile's extent along the tiled dim, from the undivided range: rounded
+    up on an output dim the trip count does not divide (``tile_extent``), exact on
+    a reduction dim."""
     position = tiled.position
     size = sympy.sympify(
         op.data.reduction_ranges[position]
         if tiled.in_reduction
         else op.data.ranges[position]
     )
-    if not isinstance(size, sympy.Integer) or size % trip != 0:
+    if not isinstance(size, sympy.Integer) or (tiled.in_reduction and size % trip != 0):
         raise Unsupported(
             f"lower_loop_tiling: op {op.get_name()!r} loop var d{position} range "
-            f"{size} is not divisible by loop_count {trip}.  All tiled dimensions "
-            "must be evenly divisible by the loop trip count."
+            f"{size} is not divisible by loop_count {trip}.  All tiled reduction "
+            "dimensions must be evenly divisible by the loop trip count."
         )
-    return sympy.Integer(int(size) // int(trip))
+    return sympy.Integer(tile_extent(size, trip))
 
 
 def _tile_step(
@@ -588,6 +616,29 @@ def _facts(
                 "spliced loop body); the plan does not tile it."
             )
         full_ranges = list(member.data.ranges)
+        if (
+            tiled is not None
+            and not tiled.in_reduction
+            and is_uneven_tiling(full_ranges[tiled.position], trip)
+        ):
+            # Checked again here, not only by the builder: the lowering is
+            # what reads past the range.
+            reason = uneven_tiling_reason(
+                member, tiled.position, int(trip), scratch_names
+            )
+            if reason is not None:
+                raise Unsupported(f"lower_loop_tiling: {reason}")
+        full_device_layout = _planned_full_device_layout(member, full_ranges)
+        if (
+            kind == "copy_out"
+            and tiled is not None
+            and full_device_layout is not None
+            and is_uneven_tiling(full_ranges[tiled.position], trip)
+        ):
+            # The last trip drains a tile that runs past the range.
+            full_device_layout = padded_full_device_layout(
+                member, full_device_layout, tiled.position, int(trip)
+            )
         if tiled is None:
             reads_a_tile = sorted(
                 {
@@ -639,7 +690,7 @@ def _facts(
                 write_step,
                 full_ranges,
                 tuple(member.layout.stride),
-                _planned_full_device_layout(member, full_ranges),
+                full_device_layout,
                 is_graph_output,
             )
         )
@@ -829,7 +880,10 @@ def _lower_group(graph: Any, group: LoopTilingGroup, induction: sympy.Symbol) ->
                 fact.op, _divide_reduction_ranges(fact.op, trip, [fact.tiled.position])
             )
         elif fact.tiled is not None:
-            result = _divide_ranges(fact.op, trip, [fact.tiled.position])
+            # build_loop_tiling_plan checked any uneven dim (uneven_tiling_reason).
+            result = _divide_ranges(
+                fact.op, trip, [fact.tiled.position], allow_uneven=True
+            )
             _apply_work_div_symbol_remap(fact.op, result.symbol_remap)
             if result.retiled_info is not None:
                 retiled[fact.op.get_name()] = result.retiled_info

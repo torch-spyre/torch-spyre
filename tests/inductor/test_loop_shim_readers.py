@@ -25,11 +25,11 @@ import pytest
 import torch  # noqa: F401  (must precede torch_spyre._inductor imports)
 from torch._inductor.ir import ComputedBuffer
 
-from torch_spyre._inductor import passes
+from torch_spyre._inductor.scratchpad import coarse_tiling
 from torch_spyre._inductor.cost_features import extract_op_features
 from torch_spyre._inductor.loop_node import all_ops
 
-from test_span_overflow_gate import CASES, _shaped, compile_span_overflow
+from test_span_overflow_gate import case_inputs, compile_span_overflow
 from unittest import mock
 
 
@@ -38,7 +38,7 @@ def _features_of_the_looped_ops(case):
     every shim op of ``case``, in graph order, read straight after the lowering;
     ``advances`` is whether that operand moves with the loop variable."""
     rows = []
-    original = passes.tile_groups
+    original = coarse_tiling.tile_groups
 
     def spy(graph, groups, group_idx_offset=0):
         result = original(graph, groups=groups, group_idx_offset=group_idx_offset)
@@ -58,9 +58,8 @@ def _features_of_the_looped_ops(case):
                 )
         return result
 
-    fn, shapes, limit, *_ = CASES[case]
-    args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
-    with mock.patch.object(passes, "tile_groups", spy):
+    fn, args, limit = case_inputs(case)
+    with mock.patch.object(coarse_tiling, "tile_groups", spy):
         compile_span_overflow(fn, args, limit)
     return rows
 

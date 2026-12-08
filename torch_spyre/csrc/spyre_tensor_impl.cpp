@@ -289,11 +289,37 @@ at::intrusive_ptr<c10::TensorImpl> SpyreTensorImpl::shallow_copy_and_detach(
                                       allow_tensor_metadata_change);
 }
 
+// See spyre_tensor_impl.h. A static_cast in its callers segfaulted on
+// p.view(torch.uint8).cpu() and .zero_() (spyre-inference#1684), and on views,
+// resize_ and .data = of such a tensor (#6751).
+SpyreTensorImpl* spyre_impl_or_reject(c10::TensorImpl* impl, const char* op,
+                                      const char* advice) {
+  TORCH_CHECK(impl->device_type() == c10::DeviceType::PrivateUse1,
+              "spyre_impl_or_reject(", op,
+              "): expected a Spyre tensor, got one on ", impl->device_type());
+  auto* spyre_impl = dynamic_cast<SpyreTensorImpl*>(impl);
+  TORCH_CHECK(spyre_impl != nullptr, op,
+              " of a Spyre tensor without a device layout is not supported: "
+              "this is usually a dtype view such as t.view(torch.uint8), "
+              "which shares the storage but not the layout. ",
+              advice);
+  return spyre_impl;
+}
+
+SpyreTensorImpl* spyre_impl_or_reject(const at::TensorBase& tensor,
+                                      const char* op, const char* advice) {
+  return spyre_impl_or_reject(tensor.unsafeGetTensorImpl(), op, advice);
+}
+
 // FIXME: This is a temporary implementation to get the Spyre Tensor with CPU
 // storage basic operation (view) to work
 void SpyreTensorImpl::shallow_copy_from(
     const at::intrusive_ptr<at::TensorImpl>& impl) {
-  auto spyre_impl = static_cast<SpyreTensorImpl*>(impl.get());
+  // t.data = v runs here, with v's TensorImpl; read its layout only if it
+  // has one.
+  auto* spyre_impl = spyre_impl_or_reject(
+      impl.get(), "a .data assignment",
+      "Assign the original tensor, or a copy of it, instead.");
   at::TensorImpl::shallow_copy_from(impl);
   this->spyre_layout = spyre_impl->spyre_layout;
   this->reserved_dims = spyre_impl->reserved_dims;
@@ -326,29 +352,19 @@ uint64_t get_device_size_in_bytes(const std::vector<int64_t>& device_size,
   }
   return size_bytes;
 }
+namespace {
+constexpr const char* kLayoutAdvice = "Use the original tensor instead.";
+}  // namespace
+
 SpyreTensorLayout get_spyre_tensor_layout(const at::Tensor& tensor) {
-  TORCH_CHECK(tensor.is_privateuseone());
-  SpyreTensorLayout stl;
-  SpyreTensorImpl* impl;
-  if (impl = dynamic_cast<SpyreTensorImpl*>(tensor.unsafeGetTensorImpl())) {
-    stl = impl->spyre_layout;
-  } else {
-    TORCH_CHECK(false, "Error: Device tensor does not have SpyreTensorLayout");
-  }
-  return stl;
+  return spyre_impl_or_reject(tensor, "get_spyre_tensor_layout", kLayoutAdvice)
+      ->spyre_layout;
 }
 
 void set_spyre_tensor_layout(const at::Tensor& tensor,
                              const SpyreTensorLayout& stl) {
-  TORCH_CHECK(tensor.is_privateuseone());
-  SpyreTensorImpl* impl;
-  if (impl = dynamic_cast<SpyreTensorImpl*>(tensor.unsafeGetTensorImpl())) {
-    impl->spyre_layout = stl;
-  } else {
-    TORCH_CHECK(false,
-                "Error: Attempting to set a STL for a device tensor that does "
-                "not have SpyreTensorImpl");
-  }
+  spyre_impl_or_reject(tensor, "set_spyre_tensor_layout", kLayoutAdvice)
+      ->spyre_layout = stl;
 }
 
 int64_t valid_element_count(const SpyreTensorLayout& stl) {

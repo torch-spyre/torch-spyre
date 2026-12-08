@@ -34,10 +34,10 @@ from torch_spyre._inductor import config
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
     ScratchpadAllocator,
-    _coarse_tile_loop_trip_count,
     _lx_planning_size,
 )
 from torch_spyre._inductor.loop_node import LoopMember
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
     CoreDivisionLayoutSolver,
@@ -82,6 +82,7 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
 from torch_spyre._inductor.scratchpad.simulated_annealing import (
     SimulatedAnnealingLayoutSolver,
 )
+from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
 
 LARGE_SIZE = 512
 SMALL_SIZE = 10
@@ -268,10 +269,16 @@ class TestLxPlanningContract(TestCase):
                         _lx_planning_size()
 
 
-class TestCoarseTileLoopTripCount(TestCase):
-    """_coarse_tile_loop_trip_count: the same-group relayout cost multiplier
+def _executions(op):
+    """The same-group relayout cost multiplier ``_cd_parent_relayouts`` asks the
+    program for, on a one-op program (the op's pending levels)."""
+    return LoopProgram([op], input_names=()).executions_estimate(op)
+
+
+class TestRelayoutTripMultiplier(TestCase):
+    """The same-group relayout cost multiplier, ``LoopProgram.executions_estimate``
     (cyang49's PR #5057 review -- a same-group candidate's price must scale
-    by the loop's real trip count, not price one tile's worth as if it ran
+    by how often the parent runs, not price one tile's worth as if it ran
     once).
     """
 
@@ -286,15 +293,15 @@ class TestCoarseTileLoopTripCount(TestCase):
 
     def test_untiled_op_is_one_trip(self):
         op = types.SimpleNamespace(loop_member=None)
-        self.assertEqual(_coarse_tile_loop_trip_count(op), 1)
+        self.assertEqual(_executions(op), 1)
 
     def test_single_level_concrete_count(self):
         op = types.SimpleNamespace(loop_member=self._tiled([4]))
-        self.assertEqual(_coarse_tile_loop_trip_count(op), 4)
+        self.assertEqual(_executions(op), 4)
 
     def test_nested_levels_multiply(self):
         op = types.SimpleNamespace(loop_member=self._tiled([2, 4]))
-        self.assertEqual(_coarse_tile_loop_trip_count(op), 8)
+        self.assertEqual(_executions(op), 8)
 
     _UNRESOLVED = mock.patch(
         "torch_spyre._inductor.pass_utils.concretize_expr",
@@ -308,7 +315,7 @@ class TestCoarseTileLoopTripCount(TestCase):
         n = sympy.Symbol("n", positive=True, integer=True)
         op = types.SimpleNamespace(loop_member=self._tiled([n]))
         with self._UNRESOLVED:
-            self.assertEqual(_coarse_tile_loop_trip_count(op), 1)
+            self.assertEqual(_executions(op), 1)
 
     def test_unresolved_trip_count_warns_once(self):
         """Falling back to one trip logs a warning, once per exception type."""
@@ -329,7 +336,7 @@ class TestCoarseTileLoopTripCount(TestCase):
         n = sympy.Symbol("n", positive=True, integer=True)
         op = types.SimpleNamespace(loop_member=self._tiled([n, 4]))
         with self._UNRESOLVED:
-            self.assertEqual(_coarse_tile_loop_trip_count(op), 4)
+            self.assertEqual(_executions(op), 4)
 
     def test_unbacked_trip_count_is_one_trip(self):
         """An unbacked count is one trip, not the unbacked-symint fallback hint
@@ -339,7 +346,7 @@ class TestCoarseTileLoopTripCount(TestCase):
         with mock.patch(
             "torch_spyre._inductor.pass_utils.concretize_expr", return_value=1024
         ) as concretize:
-            self.assertEqual(_coarse_tile_loop_trip_count(op), 4)
+            self.assertEqual(_executions(op), 4)
         concretize.assert_not_called()
 
     def test_symbolic_trip_count_resolves_through_concretize_expr(self):
@@ -350,7 +357,7 @@ class TestCoarseTileLoopTripCount(TestCase):
         with mock.patch(
             "torch_spyre._inductor.pass_utils.concretize_expr", return_value=32
         ):
-            self.assertEqual(_coarse_tile_loop_trip_count(op), 64)
+            self.assertEqual(_executions(op), 64)
 
     def test_cost_features_loop_trip_resolves_a_symbolic_count(self):
         """cost_features prices a symbolic loop with the same resolved count."""
@@ -361,7 +368,99 @@ class TestCoarseTileLoopTripCount(TestCase):
         with mock.patch(
             "torch_spyre._inductor.pass_utils.concretize_expr", return_value=32
         ):
-            self.assertEqual(_loop_features(op)[0], 32)
+            self.assertEqual(_loop_features(op, None)[0], 32)
+
+
+def _relayout_candidate_costs(place_parent_in_body):
+    """The real ``_cd_parent_relayouts`` on one parent/consumer edge, with every
+    geometry gate stubbed to admit one candidate whose pair cost is 10 ns. The
+    parent has no loop membership; it is placed in a 4-trip body or at top level.
+    """
+    from torch_spyre._inductor.loop_node import LoopNode
+    from torch_spyre._inductor.scratchpad import allocator as allocator_module
+
+    def op(name):
+        return types.SimpleNamespace(
+            get_name=lambda: name,
+            name=name,
+            layout=types.SimpleNamespace(
+                device_layout=types.SimpleNamespace(device_size=[8, 64])
+            ),
+            get_dtype=lambda: torch.float16,
+        )
+
+    from torch_spyre._inductor.pass_utils import PerCoreView
+
+    core = sympy.Symbol("core_id")
+    # The measured configuration's two 8-core views (test_solver_relayout_candidates).
+    source = PerCoreView(
+        ((0, 2), (2, 4)),
+        ((0, sympy.floor(core / 4)), (2, sympy.Mod(core, 4))),
+        num_cores=8,
+    )
+    destination = PerCoreView(
+        ((0, 4), (2, 2)),
+        ((0, sympy.floor(core / 2)), (2, sympy.Mod(core, 2))),
+        num_cores=8,
+    )
+
+    parent, consumer = op("parent"), op("consumer")
+    tree = (
+        [LoopNode("loop", [parent, consumer], induction=None, trip_count=4)]
+        if place_parent_in_body
+        else [parent, LoopNode("loop", [consumer], induction=None, trip_count=4)]
+    )
+    program = LoopProgram(tree, input_names=())
+    division = CoreDivision(splits={sympy.Symbol("m"): 8})
+    allocator = CoOptimizingAllocator(GreedyLayoutSolver, size=2**20)
+    allocator._decides_lx_relayouts = True
+    patches = {
+        "solver_relayout_edge_context": lambda *a, **kw: (None,) * 6,
+        "prefix_lx_contraction_axis": lambda *a: None,
+        "local_lx_subrange_geometry": lambda *a: None,
+        "work_division_from_view": lambda *a: object(),
+        "core_domain_rejection": lambda *a: None,
+        "grouped_gather_rejection": lambda *a: None,
+        "_unsupported_relayout_transition_reason": lambda *a: None,
+        "partition_footprint": lambda *a: 64,
+        "solver_relayout_pair_cost": lambda *a, **k: 10.0,
+    }
+    views = iter([[(source, False, True)], [(destination, False, True)]])
+    with (
+        config.patch(
+            {
+                "lx_solver_relayout": True,
+                "ktir_emitter": False,
+                "lx_solver_relayout_groups_per_edge": 0,
+            }
+        ),
+        mock.patch.multiple(allocator_module, **patches),
+        mock.patch.object(
+            allocator, "_views_for_divs", side_effect=lambda *a: next(views)
+        ),
+    ):
+        relayouts = allocator._cd_parent_relayouts(
+            None,
+            consumer,
+            [division],
+            ["parent"],
+            {"parent": [division]},
+            {"parent": parent},
+            {},
+            {"parent": None},
+            carry_writers={},
+            pair_costs={},
+            view_groups={},
+            program=program,
+        )
+    return [candidate.cost_ns for candidate in relayouts["parent"]]
+
+
+def test_relayout_copy_cost_scales_by_a_non_member_parent_s_executions():
+    """A parent placed in a 4-trip body runs every trip, member or not, so its
+    candidate's copy is paid 4 times; at top level it runs once."""
+    assert _relayout_candidate_costs(place_parent_in_body=True) == [40.0]
+    assert _relayout_candidate_costs(place_parent_in_body=False) == [10.0]
 
 
 class TestTripCountEstimate(TestCase):
@@ -3443,6 +3542,76 @@ class TestObjectiveCostParams(TestCase):
         self.assertFalse(eff.free_symbols)
         self.assertEqual(float(eff), 1.0)
         self.assertLess(coarse_underfill_eff(2.0, 512, CostParams()), 1)
+
+
+def _core_ladder(name, start):
+    """A buffer no residency can help, offered 1 to 32 cores on one axis."""
+    return CoreDivisionBuffer(
+        name,
+        64,
+        [start, start + 1],
+        core_divisions=[CoreDivision()]
+        + [CoreDivision(splits={1: cores}) for cores in (2, 4, 8, 16, 32)],
+        residency_reason="no consumer reads it from LX",
+    )
+
+
+def _cores_used(planned, prefix=""):
+    return [
+        b.core_divisions[b.chosen_division].cores_used
+        for b in planned
+        if b.name.startswith(prefix)
+    ]
+
+
+@unittest.skipUnless(_HAS_ORTOOLS, "needs ortools")
+@mock.patch.object(config, "sencores", 32)
+class TestIdleCoreTiebreak(TestCase):
+    """Plans the cost model prices equally go to the one with more cores, in
+    both co-optimizing engines (issues #6330 and #6753)."""
+
+    SOLVERS = (CpSatLayoutSolver, SaCoOptimizingSolver)
+
+    @staticmethod
+    def _plan(solver_class, buffers, priced):
+        cost_expr = priced + CoOptimizingAllocator._idle_core_tiebreak(buffers)
+        return solver_class(
+            buffers, size=LARGE_SIZE, alignment=1
+        ).plan_layout_and_core_divisions(cost_expr)
+
+    def test_equally_priced_divisions_go_to_the_most_cores(self):
+        """A price that ignores the core count left the choice to chance."""
+        for solver_class in self.SOLVERS:
+            with self.subTest(solver=solver_class.__name__):
+                buffer = _core_ladder("tied", 0)
+                planned = self._plan(
+                    solver_class, [buffer], 5000 * (1 - buffer.sym_is_lx)
+                )
+                self.assertEqual(_cores_used(planned), [32])
+
+    def test_a_priced_difference_outweighs_the_tiebreak(self):
+        """The term only orders ties: 5 ns in favour of one core still wins."""
+        for solver_class in self.SOLVERS:
+            with self.subTest(solver=solver_class.__name__):
+                buffer = _core_ladder("priced", 0)
+                planned = self._plan(solver_class, [buffer], 5 * buffer.sym_cores)
+                self.assertEqual(_cores_used(planned), [1])
+
+    def test_ties_are_broken_beside_terms_orders_of_magnitude_larger(self):
+        """Six ops priced in tens of microseconds per core beside five the
+        price ignores: the first set the scale of the search, the tie-break of
+        the rest is under a nanosecond."""
+        for solver_class in self.SOLVERS:
+            with self.subTest(solver=solver_class.__name__):
+                priced = [_core_ladder(f"priced{i}", i) for i in range(6)]
+                tied = [_core_ladder(f"tied{i}", i + 6) for i in range(5)]
+                planned = self._plan(
+                    solver_class,
+                    [*priced, *tied],
+                    sum(50_000 * b.sym_cores for b in priced),
+                )
+                self.assertEqual(_cores_used(planned, "priced"), [1] * 6)
+                self.assertEqual(_cores_used(planned, "tied"), [32] * 5)
 
 
 if __name__ == "__main__":
