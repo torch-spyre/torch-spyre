@@ -62,8 +62,8 @@ class LifetimeBoundBuffer:
     Defines the data fields required for a plan solver.
 
     ``uses`` is the strictly increasing list of operation indices at which the
-    buffer is accessed (as returned by ``calculate_liveness``).  It is normally
-    non-empty, and callers that read ``start_time``/``end_time`` require that,
+    buffer is accessed (the program's uses, as returned by ``liveness``).  It is
+    normally non-empty, and callers that read ``start_time``/``end_time`` require that,
     since those properties index into it; the FirstFit/BestFit scoring divides
     by ``len(uses)`` plus a write bonus, which is non-zero for a computed buffer
     even when ``uses`` is empty.  Emptiness is nevertheless allowed at
