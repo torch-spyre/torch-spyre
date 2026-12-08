@@ -228,11 +228,16 @@ def get_indirect_layout_label(
     layout_labels: list[str],
     get_layout_label_func: Callable,
     logger: object,
+    split_differing_layouts: bool = False,
 ) -> str:
     """Get layout label for a tensor in an indirect access operation.
 
     Index tensors → KERNEL_IDX
     Value/Output tensors → OUTPUT
+
+    A plain gather or scatter lets its value and destination share OUTPUT even
+    when their sticks differ. With ``split_differing_layouts`` (a reduction fused
+    with a gather) a tensor of another layout gets a label of its own.
     """
     if tensor_idx in index_tensor_indices:
         label = "KERNEL_IDX"
@@ -253,7 +258,9 @@ def get_indirect_layout_label(
             "stick_dim_order": effective_stick,
             "stick_size": stick_size,
         }
-    elif not _same_layout(layouts[label], dim_order, effective_stick, stick_size):
+    elif split_differing_layouts and not _same_layout(
+        layouts[label], dim_order, effective_stick, stick_size
+    ):
         # A tensor with a different layout than the value tensor, e.g. the
         # output of a reduction fused with the gather, cannot share its label.
         return get_layout_label_func(
