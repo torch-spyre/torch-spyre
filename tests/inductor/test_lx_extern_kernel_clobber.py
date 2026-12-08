@@ -221,6 +221,7 @@ def test_loop_invariant_extern_kernel_in_a_for_each_tile_body():
     from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
 
     launch = False
+    calls = 0
 
     inner = torch.compile(lambda t: t * 2.0 + 1.0, dynamic=False)
     inner_arg = torch.ones(INNER_N, INNER_N, dtype=DTYPE, device=DEVICE)
@@ -228,6 +229,8 @@ def test_loop_invariant_extern_kernel_in_a_for_each_tile_body():
 
     @torch.library.custom_op("test_lx_clobber::opaque_invariant", mutates_args=())
     def opaque(x: torch.Tensor) -> torch.Tensor:
+        nonlocal calls
+        calls += 1
         if launch:
             inner(inner_arg)  # discarded; only the nested launch is under test
         return x.clone()
@@ -254,7 +257,11 @@ def test_loop_invariant_extern_kernel_in_a_for_each_tile_body():
 
     with config.patch(lx_planning=True):
         compiled = torch.compile(model, backend="inductor", fullgraph=True)
+        compiled(x, w)  # compile; tracing uses the fake, not the op's body
+        calls = 0
         without = compiled(x, w).to("cpu").float()
+        # Once, before the loop, not once per tile (N // tile trips).
+        assert calls == 1, f"opaque op ran {calls} times in one run"
         launch = True
         with_launch = compiled(x, w).to("cpu").float()
         launch = False
