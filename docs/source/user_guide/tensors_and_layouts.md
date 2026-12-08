@@ -728,7 +728,9 @@ def fn(x, routing):
 ```
 
 - The loop runs the first `cnt[0, 0]` tiles, at least one and at most its
-  static trip count; a larger value runs every tile, a value below one runs one.
+  static trip count; a larger value runs every tile, a value below one runs one,
+  since the device loop tests its count only after the first trip. A walk that
+  may run no trip at all needs a statically empty operand instead.
 - The loop is still written for its static trip count, which is what runs on
   CPU and in eager mode. Trips past the count must therefore be harmless: read a
   pad row and write to a row nobody reads.
