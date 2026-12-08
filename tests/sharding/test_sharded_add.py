@@ -33,11 +33,13 @@ unsharded tensors too).
 
 from __future__ import annotations
 
+import glob
 import json
 import math
 import os
 
 import pytest
+import sympy
 import torch
 from device_env import num_shards
 from device_suite import (
@@ -45,7 +47,7 @@ from device_suite import (
     make_device_suite_test,
     requires_emulation,
 )
-from torch.distributed.tensor import Shard
+from torch.distributed.tensor import Replicate, Shard
 
 from torch_spyre._inductor import config as spyre_config
 
@@ -404,6 +406,86 @@ def test_sharded_and_unified_second_operand_do_not_share_a_kernel(launched):
 
 
 @requires_emulation
+@pytest.mark.parametrize("case", ["shard0_bias_row", "shard1_bias_vec"])
+def test_sharded_plus_replicated_bias_matches_unsharded(launched, case):
+    """A Replicate() operand is the same single unified copy a plain one is:
+    the kernel and the result are the ones the unified bias gets."""
+    dim, shape_of, bias_shape_of = _BIAS_CASES[case]
+    n = num_shards()
+    torch.manual_seed(11)
+    a_cpu = torch.randn(*shape_of(n), dtype=torch.float16)
+    bias_cpu = torch.randn(*bias_shape_of(n), dtype=torch.float16)
+    a = _sharded(a_cpu, dim, n)
+    bias = torch.spyre.to_sharded(bias_cpu, Replicate())
+    add = torch.compile(lambda x, b: x + b, dynamic=False)
+
+    c = add(a, bias)
+
+    assert torch.spyre.is_sharded(c)
+    assert torch.spyre.sharding_info(c).placement == Shard(dim)
+    _assert_mixed_kernel(launched, n, sharded_inputs=1, plain_inputs=1)
+    assert torch.equal(c.cpu(), add(a_cpu.to("spyre"), bias_cpu.to("spyre")).cpu())
+
+
+@requires_emulation
+def test_replicated_and_plain_operands_do_not_share_a_compiled_graph(launched):
+    """The placement tag is in the guards: switching a bias between Replicate()
+    and a plain tensor recompiles rather than reusing the other's entry."""
+    n = num_shards()
+    torch.manual_seed(12)
+    a_cpu = torch.randn(4 * n, 64, dtype=torch.float16)
+    bias_cpu = torch.randn(64, dtype=torch.float16)
+    a = _sharded(a_cpu, 0, n)
+    add = torch.compile(lambda x, b: x + b, dynamic=False)
+    expected = add(a_cpu.to("spyre"), bias_cpu.to("spyre")).cpu()
+
+    torch._dynamo.utils.counters.clear()
+    plain = add(a, bias_cpu.to("spyre"))
+    replicated = add(a, torch.spyre.to_sharded(bias_cpu, Replicate()))
+    plain_again = add(a, bias_cpu.to("spyre"))
+
+    assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == 2
+    for got in (plain, replicated, plain_again):
+        assert torch.equal(got.cpu(), expected)
+
+
+@requires_emulation
+def test_replicated_operand_first_matches_unsharded(launched):
+    """Operand order does not matter for a Replicate() operand either."""
+    n = num_shards()
+    torch.manual_seed(13)
+    a_cpu = torch.randn(4 * n, 64, dtype=torch.float16)
+    bias_cpu = torch.randn(64, dtype=torch.float16)
+    a = _sharded(a_cpu, 0, n)
+    bias = torch.spyre.to_sharded(bias_cpu, Replicate())
+    add = torch.compile(lambda b, x: b + x, dynamic=False)
+
+    c = add(bias, a)
+
+    assert torch.spyre.is_sharded(c)
+    assert torch.spyre.sharding_info(c).placement == Shard(0)
+    _assert_mixed_kernel(launched, n, sharded_inputs=1, plain_inputs=1)
+    assert torch.equal(c.cpu(), add(bias_cpu.to("spyre"), a_cpu.to("spyre")).cpu())
+
+
+@requires_emulation
+def test_replicate_with_replicate_is_an_ordinary_unified_op(launched):
+    """No sharded operand, so no sharded kernel: the result is a plain
+    unified tensor, the same as for two plain operands."""
+    torch.manual_seed(14)
+    x_cpu = torch.randn(8, 64, dtype=torch.float16)
+    y_cpu = torch.randn(8, 64, dtype=torch.float16)
+    x = torch.spyre.to_sharded(x_cpu, Replicate())
+    y = torch.spyre.to_sharded(y_cpu, Replicate())
+    add = torch.compile(lambda a, b: a + b, dynamic=False)
+
+    c = add(x, y)
+
+    assert not torch.spyre.is_sharded(c)
+    assert torch.equal(c.cpu(), add(x_cpu.to("spyre"), y_cpu.to("spyre")).cpu())
+
+
+@requires_emulation
 def test_unsharded_operand_first_matches_unsharded(launched):
     """Operand order does not matter: the sharded operand need not come first."""
     n = num_shards()
@@ -438,6 +520,116 @@ def test_sharded_plus_full_size_unified_tensor_matches_unsharded(launched):
     assert torch.equal(c.cpu(), add(a_cpu.to("spyre"), b).cpu())
 
 
+# ---------------------------------------------------------------------------
+# Sharded broadcast operands (issue #5821): both operands sharded on the same
+# dim, the smaller one broadcasting to the op's shape along a non-shard dim.
+# Each core's shard broadcasts locally, so no data crosses chunks and the
+# result keeps the placement.
+# ---------------------------------------------------------------------------
+
+# name -> (shard dim, op shape, broadcast operand shape), as functions of the
+# shard count. The operand's shard dim extent equals the op's; its 1-dim is a
+# non-shard dim (a [T, 1] column operand's rows are padded to whole sticks by
+# the device layout, so its shards stay chunk-addressable).
+_BROADCAST_CASES = {
+    "col_shard0": (0, lambda n: (4 * n, 64), lambda n: (4 * n, 1)),
+    "row_shard1": (1, lambda n: (2, 64 * n), lambda n: (1, 64 * n)),
+    "rank3_mid_shard1": (1, lambda n: (3, 4 * n, 64), lambda n: (3, 4 * n, 1)),
+}
+
+
+@requires_emulation
+@pytest.mark.parametrize("case", list(_BROADCAST_CASES))
+def test_compiled_add_with_sharded_broadcast_operand(launched, case):
+    """x + y with both operands sharded on the same dim and y broadcasting
+    along a non-shard dim compiles to one non-unified kernel, bit-exact."""
+    dim, shape_of, operand_shape_of = _BROADCAST_CASES[case]
+    n = num_shards()
+    torch.manual_seed(11)
+    a_cpu = torch.randn(*shape_of(n), dtype=torch.float16)
+    b_cpu = torch.randn(*operand_shape_of(n), dtype=torch.float16)
+    a, b = _sharded(a_cpu, dim, n), _sharded(b_cpu, dim, n)
+    add = torch.compile(lambda x, y: x + y, dynamic=False)
+
+    c = add(a, b)
+
+    # Both operands and the result are chunk-addressed: one shard address
+    # per core for each of the three tensors.
+    _assert_one_non_unified_kernel(launched, n)
+    assert torch.spyre.is_sharded(c)
+    info = torch.spyre.sharding_info(c)
+    assert info.placement == Shard(dim) and info.num_shards == n
+    expected = (a_cpu.to("spyre") + b_cpu.to("spyre")).cpu()
+    assert torch.equal(c.cpu(), expected)
+    # The operands are only read.
+    assert torch.equal(a.cpu(), a_cpu.to("spyre").cpu())
+    assert torch.equal(b.cpu(), b_cpu.to("spyre").cpu())
+
+
+@requires_emulation
+def test_eager_add_with_sharded_broadcast_operand():
+    """The eager path also broadcasts a same-placement sharded operand
+    locally (no torch.compile)."""
+    n = num_shards()
+    torch.manual_seed(12)
+    a_cpu = torch.randn(4 * n, 64, dtype=torch.float16)
+    b_cpu = torch.randn(4 * n, 1, dtype=torch.float16)
+    a, b = _sharded(a_cpu, 0, n), _sharded(b_cpu, 0, n)
+
+    c = a + b
+
+    assert torch.spyre.is_sharded(c)
+    assert torch.spyre.sharding_info(c).placement == Shard(0)
+    expected = (a_cpu.to("spyre") + b_cpu.to("spyre")).cpu()
+    assert torch.equal(c.cpu(), expected)
+
+
+@requires_emulation
+def test_chained_compiled_adds_with_broadcast_operand(launched):
+    """A broadcast sharded operand feeds two ops in one graph: the
+    intermediate keeps the placement, so both ops are pinned to the shard
+    split and the whole chain is one kernel."""
+    n = num_shards()
+    torch.manual_seed(13)
+    a_cpu = torch.randn(4 * n, 64, dtype=torch.float16)
+    b_cpu = torch.randn(4 * n, 1, dtype=torch.float16)
+    a, b = _sharded(a_cpu, 0, n), _sharded(b_cpu, 0, n)
+
+    def fn(x, y):
+        return (x + y) * y
+
+    c = torch.compile(fn, dynamic=False)(a, b)
+
+    assert len(launched) == 1, [d for d, _ in launched]
+    assert torch.spyre.is_sharded(c)
+    expected = fn(a_cpu.to("spyre"), b_cpu.to("spyre")).cpu()
+    assert torch.equal(c.cpu(), expected)
+
+
+@requires_emulation
+@expects_raise
+def test_sharded_broadcast_across_two_placements_fails_at_compile():
+    """A broadcast whose operands are sharded on two different dims needs
+    data movement between placements (the probe case from issue #5821's
+    scope split): it fails closed at compile.
+
+    The other broadcast rejections are not reachable end-to-end from real
+    tensors: to_sharded refuses to shard a dim of extent 1 (a [1, 64]
+    Shard(0) operand, the broadcast-along-the-shard-dim shape, cannot be
+    created), and an operand whose shard dim extent merely differs from the
+    op's is not broadcastable, so Dynamo rejects it first. Their guards are
+    unit-tested below on the planner helper directly.
+    """
+    n = num_shards()
+    torch.manual_seed(14)
+    a_cpu = torch.randn(4 * n, 1, dtype=torch.float16)
+    b_cpu = torch.randn(1, 64, dtype=torch.float16)
+    a, b = _sharded(a_cpu, 0, n), _sharded(b_cpu, 1, n)
+
+    with pytest.raises(RuntimeError, match="cannot combine operands sharded"):
+        torch.compile(lambda x, y: x + y, dynamic=False)(a, b)
+
+
 @requires_emulation
 def test_chained_compiled_adds(launched):
     """A compiled sharded output feeds a second compiled call.
@@ -464,6 +656,125 @@ def test_chained_compiled_adds(launched):
     expected_d = (a_cpu.to("spyre") + b_cpu.to("spyre") + b_cpu.to("spyre")).cpu()
     assert torch.equal(c.cpu(), expected)
     assert torch.equal(d.cpu(), expected_d)
+
+
+def _sdsc_tensors(code_dir: str) -> list[list[tuple[str, bool]]]:
+    """Each SDSC's tensors in a launched bundle: (storage, chunk-addressed).
+
+    Storage is the allocation suffix in the SDSC: ``hbm`` (a kernel argument
+    or the HBM pool) or ``lx``.
+    """
+    result = []
+    for i in range(len(glob.glob(os.path.join(code_dir, "sdsc_*.json")))):
+        with open(os.path.join(code_dir, f"sdsc_{i}.json")) as f:
+            sdsc = json.load(f)
+        op = sdsc[next(iter(sdsc))]
+        dsc = op["dscs_"][0][next(iter(op["dscs_"][0]))]
+        result.append(
+            [
+                (t["name_"].rsplit("_", 1)[1], t.get("nonUnifiedAllocInHBM_") is True)
+                for t in dsc["scheduleTree_"]
+                if t["nodeType_"] == "allocate"
+            ]
+        )
+    return result
+
+
+# Where the intermediate of a sharded chain lives:
+# storage -> (lx_planning, hbm_pool_planning, shard tensors in the launch).
+_INTERMEDIATE_STORAGE = {
+    # In the bundle's HBM pool: unified storage; x, y and the output are shards.
+    "hbm_pool": (False, True, 3),
+    # In LX: unified storage; x, y and the output are shards.
+    "lx": (True, True, 3),
+    # Neither: allocated sharded by the wrapper, a fourth shard argument.
+    "wrapper": (False, False, 4),
+}
+
+
+@requires_emulation
+@pytest.mark.parametrize("storage", sorted(_INTERMEDIATE_STORAGE))
+def test_sharded_intermediate_compiles_as_one_graph(launched, storage):
+    """(x + y) * y on Shard(0) tensors is one graph and one kernel.
+
+    In the HBM pool or LX, the intermediate x + y is unified storage, so only
+    the graph inputs and output are chunk-addressed (nonUnifiedAllocInHBM_):
+    the launch resolves shard addresses for x, y and the output, and nothing
+    else. With both planners off, the wrapper allocates it sharded, and it is
+    a chunk-addressed kernel argument too.
+    """
+    from torch_spyre._C import SymbolicArgKind
+
+    lx_planning, hbm_pool_planning, shard_tensors = _INTERMEDIATE_STORAGE[storage]
+    n = num_shards()
+    torch.manual_seed(0)
+    a_cpu = torch.randn(4 * n, 64, dtype=torch.float16)
+    b_cpu = torch.randn(4 * n, 64, dtype=torch.float16)
+    a, b = _sharded(a_cpu, 0, n), _sharded(b_cpu, 0, n)
+
+    def fn(x, y):
+        return (x + y) * y
+
+    with spyre_config.patch(
+        lx_planning=lx_planning, hbm_pool_planning=hbm_pool_planning
+    ):
+        c = torch.compile(fn, dynamic=False)(a, b)
+
+    # One launch: the whole chain ran as one compiled kernel.
+    assert len(launched) == 1, [d for d, _ in launched]
+    code_dir, symbolic_args = launched[0]
+    # The shard tensors are kernel args 0..k-1, one shard address per core.
+    assert [(arg.kind, arg.tensor_id, arg.dim_index) for arg in symbolic_args] == [
+        (SymbolicArgKind.kShardAddress, t, core)
+        for t in range(shard_tensors)
+        for core in range(n)
+    ]
+    # Every tensor that is not a shard is where this storage mode puts it, so
+    # the lx case cannot silently test the pool again.
+    unified = [
+        where for s in _sdsc_tensors(code_dir) for where, chunk in s if not chunk
+    ]
+    if storage == "wrapper":
+        assert unified == []
+    else:
+        assert unified and set(unified) == {"lx" if storage == "lx" else "hbm"}
+    assert torch.spyre.is_sharded(c)
+    expected = fn(a_cpu.to("spyre"), b_cpu.to("spyre")).cpu()
+    assert torch.equal(c.cpu(), expected)
+
+
+@requires_emulation
+@pytest.mark.parametrize("lx_planning", [False, True], ids=["hbm_pool", "lx"])
+def test_sharded_intermediate_with_an_unsharded_operand(launched, lx_planning):
+    """(x + bias) * 2 with x sharded and bias an ordinary device tensor.
+
+    The bias is an unsharded read-only replica that every core reads whole
+    (a row bias on a Shard(0) activation). The intermediate x + bias keeps
+    x's placement, so both ops are pinned to the shard split, and stays in
+    the bundle (the HBM pool, or LX in the lx case) as unified storage. The
+    second op scales it by a scalar constant: one kernel, sharded result.
+    """
+    n = num_shards()
+    torch.manual_seed(0)
+    x_cpu = torch.randn(8 * n, 64, dtype=torch.float16)
+    bias_cpu = torch.randn(64, dtype=torch.float16)
+    x = _sharded(x_cpu, 0, n)
+
+    def fn(x, bias):
+        return (x + bias) * 2
+
+    with spyre_config.patch(lx_planning=lx_planning):
+        c = torch.compile(fn, dynamic=False)(x, bias_cpu.to("spyre"))
+
+    assert len(launched) == 1, [d for d, _ in launched]
+    # The lx case keeps x + bias in LX, so it does not test the pool again.
+    uses_lx = any(
+        where == "lx" for s in _sdsc_tensors(launched[0][0]) for where, _ in s
+    )
+    assert uses_lx == lx_planning
+    assert torch.spyre.is_sharded(c)
+    expected = fn(x_cpu.to("spyre"), bias_cpu.to("spyre")).cpu()
+    assert torch.equal(c.cpu(), expected)
 
 
 @requires_emulation
@@ -572,7 +883,6 @@ def test_unsupported_shardings_fail_at_compile(shape_per_shard, dim):
 
 def _split_spec(num_cores=8):
     """An SDSCSpec whose work division splits ``mb`` 8 ways, core c -> c."""
-    import sympy
 
     from torch_spyre._inductor.codegen.superdsc import SDSCSpec
     from torch_spyre._C import DataFormats
@@ -599,8 +909,6 @@ def _split_spec(num_cores=8):
 
 
 def _shard_arg(shard_dim, arg_index=0, indexed=("mb",)):
-    import sympy
-
     from torch_spyre._inductor.codegen.superdsc import SDSCArgs
 
     # ``scales`` says which dims the arg indexes in the emitted SDSC; a
@@ -624,16 +932,12 @@ def _shard_arg(shard_dim, arg_index=0, indexed=("mb",)):
 
 
 def test_verify_non_unified_split_passes_on_the_shard_dim():
-    import sympy
-
     from torch_spyre._inductor.sharded_hbm import verify_non_unified_split
 
     verify_non_unified_split(_split_spec(), [_shard_arg(sympy.Symbol("mb"))])
 
 
 def test_verify_non_unified_split_rejects_a_split_on_another_dim():
-    import sympy
-
     from torch_spyre._inductor.sharded_hbm import verify_non_unified_split
     from torch_spyre._inductor.errors import Unsupported
 
@@ -648,6 +952,162 @@ def test_verify_non_unified_split_rejects_a_split_on_another_dim():
     with pytest.raises(Unsupported, match="sharded on"):
         verify_non_unified_split(
             spec, [_shard_arg(sympy.Symbol("mb"), indexed=("mb", "out"))]
+        )
+
+
+# ---------------------------------------------------------------------------
+# _require_sharded_pointwise_read: the sharded-broadcast admission check
+# (issue #5821). Pure-python unit tests (no device): the shapes the guards
+# reject cannot be built end-to-end -- to_sharded refuses to shard a dim of
+# extent 1 (so a broadcast along the shard dim cannot be created), and an
+# operand whose shard-dim extent merely differs from the op's is not
+# broadcastable, so Dynamo rejects it before the planner runs.
+# ---------------------------------------------------------------------------
+
+
+def _fake_graph(sizes: dict, dtype=torch.float16):
+    """A GraphLowering stand-in whose buffers report fixed shapes."""
+    from types import SimpleNamespace
+
+    def get_buffer(name):
+        if name not in sizes:
+            return None
+        return SimpleNamespace(
+            get_size=lambda s=tuple(sizes[name]): list(s),
+            get_dtype=lambda d=dtype: d,
+        )
+
+    return SimpleNamespace(get_buffer=get_buffer)
+
+
+def test_pointwise_read_admits_a_column_broadcast():
+    """A [T, 1] Shard(0) operand of a [T, 64] op is admitted: its index
+    walks the write's shard symbol and its shard layout is whole sticks."""
+    from torch._inductor.dependencies import MemoryDep
+    from torch_spyre._inductor.sharded_hbm import (
+        ShardedPlacement,
+        _require_sharded_pointwise_read,
+    )
+
+    r, c = sympy.Symbol("r"), sympy.Symbol("c")
+    dep = MemoryDep("y", r, (r, c), (32, 64))
+    write = MemoryDep("out", 64 * r + c, (r, c), (32, 64))
+    # Does not raise.
+    _require_sharded_pointwise_read(
+        _fake_graph({"y": (32, 1)}),
+        "buf0",
+        dep,
+        write,
+        [32, 64],
+        ShardedPlacement(0, 8, 0),
+        r,
+    )
+
+
+@pytest.mark.parametrize(
+    "write_index,match",
+    [
+        # A padded copy: the write lands at an offset into its buffer.
+        (sympy.Symbol("r") * 64 + sympy.Symbol("c") + 1, "relayout or reindexing"),
+        # A flipped write: no symbol walks dim 0 at its own stride.
+        (
+            (31 - sympy.Symbol("r")) * 64 + sympy.Symbol("c"),
+            "plain contiguous write",
+        ),
+    ],
+    ids=["offset", "flipped"],
+)
+def test_pointwise_write_must_be_a_plain_walk(write_index, match):
+    """The write-side half of the guard (`plan_sharded_hbm` applies
+    `_plain_pointwise_index` to the write before any read is checked): a
+    relayout target over sharded storage -- a padded or flipped copy -- is
+    rejected by name, not admitted because its reads look plain. The old
+    element-for-element check compared read and write indices, so a write
+    reindexed consistently with a read could slip through; this pins the
+    fix the read-side cases above do not cover."""
+    from torch._inductor.dependencies import MemoryDep
+    from torch_spyre._inductor.errors import Unsupported
+    from torch_spyre._inductor.sharded_hbm import _plain_pointwise_index
+
+    r, c = sympy.Symbol("r"), sympy.Symbol("c")
+    write = MemoryDep("out", write_index, (r, c), (32, 64))
+    with pytest.raises(Unsupported, match=match):
+        # The same call plan_sharded_hbm makes for the write of a [32, 64]
+        # pointwise op over sharded operands.
+        _plain_pointwise_index("buf0", write.index, write.ranges, [32, 64], "write")
+
+
+@pytest.mark.parametrize(
+    "operand_shape,index,shard_sym,match",
+    [
+        # Broadcast along the shard dim: every core would need all of it.
+        ((1, 64), sympy.Symbol("c"), sympy.Symbol("r"), "along the shard dim"),
+        # Neither the op's shape nor a broadcast (a fake placement receipt:
+        # not constructible via to_sharded, which requires equal shards).
+        ((16, 64), None, sympy.Symbol("r"), "op's shape or broadcast to it"),
+        # A lower-rank sharded operand: the missing dim would broadcast
+        # along the op's dim 0, moving the shard dim relative to the op's.
+        ((64,), sympy.Symbol("c"), sympy.Symbol("r"), "op's shape or broadcast to it"),
+        # A flipped read: no symbol has dim 0's stride in it.
+        (
+            (32, 64),
+            sympy.Symbol("c") - 64 * sympy.Symbol("r"),
+            sympy.Symbol("r"),
+            "plain contiguous read",
+        ),
+        # An offset read: right symbols and coefficients, wrong index.
+        (
+            (32, 1),
+            sympy.Symbol("r") + 1,
+            sympy.Symbol("r"),
+            "relayout or reindexing",
+        ),
+        # An extra symbol no dim of the operand claims: the index is not
+        # the plain walk the identified dims reconstruct.
+        (
+            (32, 1),
+            sympy.Symbol("r") + 2 * sympy.Symbol("c"),
+            sympy.Symbol("r"),
+            "relayout or reindexing",
+        ),
+        # The shard dim identified on a symbol the split does not walk.
+        ((32, 1), sympy.Symbol("r"), sympy.Symbol("c"), "walked by the pinned split"),
+    ],
+    ids=[
+        "shard_dim_broadcast",
+        "shard_dim_extent",
+        "lower_rank",
+        "flipped",
+        "offset",
+        "extra_symbol",
+        "wrong_split_symbol",
+    ],
+)
+def test_pointwise_read_rejects_unadmittable_reads(
+    operand_shape, index, shard_sym, match
+):
+    from torch._inductor.dependencies import MemoryDep
+    from torch_spyre._inductor.errors import Unsupported
+    from torch_spyre._inductor.sharded_hbm import (
+        ShardedPlacement,
+        _require_sharded_pointwise_read,
+    )
+
+    r, c = sympy.Symbol("r"), sympy.Symbol("c")
+    if index is None:
+        # The shard-dim-extent case: the operand's own plain walk.
+        index = 64 * r + c
+    dep = MemoryDep("y", index, (r, c), (32, 64))
+    write = MemoryDep("out", 64 * r + c, (r, c), (32, 64))
+    with pytest.raises(Unsupported, match=match):
+        _require_sharded_pointwise_read(
+            _fake_graph({"y": operand_shape}),
+            "buf0",
+            dep,
+            write,
+            [32, 64],
+            ShardedPlacement(0, 8, 0),
+            shard_sym,
         )
 
 
@@ -669,7 +1129,6 @@ def test_verify_non_unified_split_rejects_an_arg_that_does_not_index_the_split()
     # records the shard dim), but the arg does not index the split dim in
     # the emitted SDSC -- e.g. a later tiling pass split the shard dim
     # into sub-dims. The guard must fail closed.
-    import sympy
 
     with pytest.raises(Unsupported, match="does not index"):
         verify_non_unified_split(
@@ -680,7 +1139,6 @@ def test_verify_non_unified_split_rejects_an_arg_that_does_not_index_the_split()
 def test_non_unified_shard_dim_rejects_an_unmatched_shard_dim(monkeypatch):
     """The derivation fails closed when no iteration symbol matches the
     shard dim's stride and extent in the iteration space."""
-    import sympy
     from types import SimpleNamespace
 
     from torch_spyre._inductor import spyre_kernel
@@ -709,7 +1167,6 @@ def test_non_unified_shard_dim_rejects_an_unmatched_shard_dim(monkeypatch):
 def test_non_unified_shard_dim_rejects_an_ambiguous_shard_dim(monkeypatch):
     """Two symbols matching the shard dim's stride and extent means the
     identification is not unique; the derivation must fail closed."""
-    import sympy
     from types import SimpleNamespace
 
     from torch_spyre._inductor import spyre_kernel
@@ -755,12 +1212,6 @@ def test_non_unified_shard_dim_rejects_an_ambiguous_shard_dim(monkeypatch):
         ),
         # TODO: in-place writes into sharded storage.
         (lambda x, y: x.add_(y), "shard0", "in-place writes into sharded"),
-        # TODO: sharded intermediates.
-        (
-            lambda x, y: (x + y) * y,
-            "shard0",
-            "every sharded result to be a graph output",
-        ),
     ],
 )
 @expects_raise
@@ -778,6 +1229,50 @@ def test_unsupported_ops_fail_at_compile(fn, other, match):
 
     with pytest.raises(RuntimeError, match=match):
         torch.compile(fn, dynamic=False)(a, b)
+
+
+def _write_back(b, c):
+    b.copy_(c)
+    return c
+
+
+# Ways to write a sharded value into an unsharded tensor in place. Each one
+# functionalizes to the sharded result (an intermediate) plus a MutationLayout
+# op that writes it back into b's storage.
+_SHARDED_WRITE_INTO_REPLICA = {
+    "add_then_use": lambda b, a: (b.add_(a), b * 2)[1],
+    "add_return_b": lambda b, a: (b.add_(a), b)[1],
+    "add_no_return": lambda b, a: b.add_(a),
+    "explicit_copy": lambda b, a: _write_back(b, b + a),
+}
+
+
+@requires_emulation
+@expects_raise
+@pytest.mark.parametrize("lx_planning", [False, True], ids=["hbm_pool", "lx"])
+@pytest.mark.parametrize("variant", sorted(_SHARDED_WRITE_INTO_REPLICA))
+def test_in_place_write_of_sharded_data_into_unsharded_fails(variant, lx_planning):
+    """b.add_(x_sharded) with b an ordinary device tensor fails at compile.
+
+    An unsharded operand is a read-only replica. Writing sharded data into
+    one has no defined semantics yet, so the planner rejects the write-back,
+    and b is left untouched.
+    TODO: positive once writes into replicas are designed (#5820).
+    """
+    n = num_shards()
+    torch.manual_seed(0)
+    a = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
+    b_cpu = torch.randn(4 * n, 64, dtype=torch.float16)
+    b = b_cpu.to("spyre")
+    b_before = b.cpu()
+
+    with spyre_config.patch(lx_planning=lx_planning):
+        with pytest.raises(
+            RuntimeError,
+            match=r"in-place writes of sharded data into an unsharded tensor",
+        ):
+            torch.compile(_SHARDED_WRITE_INTO_REPLICA[variant], dynamic=False)(b, a)
+    assert torch.equal(b.cpu(), b_before)
 
 
 @requires_emulation
@@ -945,21 +1440,66 @@ def test_dynamic_shapes_fail_at_compile():
 @requires_emulation
 @expects_raise
 def test_unsharded_operand_read_by_reduction_fails_at_compile():
-    """An unsharded operand is admitted only in a pointwise op, so a reduction
-    that reads one is rejected at compile, not at launch with an error that
-    names neither the op nor the sharding. cumsum decomposes to a matmul (a
-    reduction) over the sharded operand and an unsharded triu mask. The
-    computed-operand path is covered by
+    """An unsharded operand of a reduction must be a read-only replica: a
+    scalar constant or a graph input, so a reduction reading anything else
+    is rejected at compile, not at launch with an error that names neither
+    the op nor the sharding. cumsum decomposes to a matmul (a reduction)
+    over the sharded operand and an unsharded triu mask; matmul-family
+    reductions admit graph-input replicas (row-sharded mm), but the mask is
+    computed in the graph, so the replica-source check fires. The
+    pointwise-path variant of the computed-operand case is covered by
     test_scaled_unsharded_operand_fails_at_compile."""
     n = num_shards()
     torch.manual_seed(0)
     a = _sharded(torch.randn(8 * n, 64, dtype=torch.float16), 0, n)
     b = _sharded(torch.randn(8 * n, 64, dtype=torch.float16), 0, n)
 
-    with pytest.raises(
-        RuntimeError, match="admit an unsharded operand only in pointwise ops"
-    ):
+    with pytest.raises(RuntimeError, match="scalar constant or a graph input"):
         torch.compile(lambda x, y: torch.cumsum(x, dim=1) + 0 * y, dynamic=False)(a, b)
+
+
+@requires_emulation
+@expects_raise
+def test_permuted_unsharded_operand_fails_at_compile():
+    """A transposed read of a graph input is not a replica read: layout
+    propagation turns it into a restickify buffer, so it is rejected as computed
+    in the graph, never read through unified addressing with the wrong index."""
+    n = num_shards()
+    torch.manual_seed(0)
+    a = _sharded(torch.randn(8 * n, 8 * n, dtype=torch.float16), 0, n)
+    b = torch.randn(8 * n, 8 * n, dtype=torch.float16).to("spyre")
+
+    with pytest.raises(RuntimeError, match="computed in the graph.*pass it in"):
+        torch.compile(lambda x, y: x + y.t(), dynamic=False)(a, b)
+
+
+@requires_emulation
+@expects_raise
+@pytest.mark.parametrize(
+    "fn",
+    [
+        lambda x, y: y.add_(x),
+        lambda x, y: (y.add_(x), y * 2)[1],
+    ],
+    ids=["return_mutated", "return_derived"],
+)
+def test_in_place_write_into_unsharded_operand_fails_at_compile(fn):
+    """Mutating an unsharded operand from a sharded value is rejected, not
+    admitted as a replica write: functionalization writes the sharded result
+    back into the operand's storage through a mutation layout, and the
+    in-place-write guard in plan_sharded_hbm (sharded_hbm.py) fires. Sharded
+    intermediates are allowed (#5818), so that guard is what keeps this case
+    failing closed."""
+    n = num_shards()
+    torch.manual_seed(0)
+    a = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
+    b = torch.randn(4 * n, 64, dtype=torch.float16).to("spyre")
+
+    with pytest.raises(
+        RuntimeError,
+        match="in-place writes of sharded data into an unsharded tensor",
+    ):
+        torch.compile(fn, dynamic=False)(a, b)
 
 
 @requires_emulation
@@ -1161,6 +1701,20 @@ def test_dtype_view_of_sharded_fails_closed():
 
 @requires_emulation
 @expects_raise
+def test_uint8_view_of_sharded_fails_closed():
+    """A byte view changes the sizes, so it is not the base's shape either;
+    the copy must name the dtype view and leave the tensor unchanged."""
+    n = num_shards()
+    cpu = (torch.arange(4 * n * 64) % 1024).reshape(4 * n, 64).to(torch.float16)
+    a = _sharded(cpu, 0, n)
+
+    with pytest.raises(RuntimeError, match="dtype view of a sharded Spyre tensor"):
+        a.view(torch.uint8).cpu()
+    assert torch.equal(a.cpu(), cpu)
+
+
+@requires_emulation
+@expects_raise
 def test_resize_and_set_of_sharded_tensor_fail_closed():
     """resize_/set_ must not silently corrupt or un-shard sharded storage.
 
@@ -1224,6 +1778,22 @@ _BOX_VIEWS = {
         ("columns", lambda t, e: t[:, 16:48]),
         ("block", lambda t, e: t[e - 1 : 2 * e + 1, 5:37]),
         ("slice_of_slice", lambda t, e: t[e // 2 :][1 : 2 * e, 8:]),
+        # Rank-reducing selects: the box with the selected dimension dropped.
+        ("select_row", lambda t, e: t[3 * e + 1]),
+        ("select_last_row", lambda t, e: t[-1]),
+        ("select_column", lambda t, e: t[:, 5]),
+        ("select_last_column", lambda t, e: t[:, -1]),
+        ("select_in_block", lambda t, e: t[e - 1 : 2 * e + 1, 7]),
+        ("select_row_part", lambda t, e: t[e + 2, 8:40]),
+        # Other ways to write a row: acceptance depends on where the
+        # elements are, not on which op made the view.
+        ("row_squeezed", lambda t, e: t[3 * e + 1 : 3 * e + 2].squeeze(0)),
+        ("row_transposed", lambda t, e: t[3 * e + 1 : 3 * e + 2].t()),
+        ("select_unsqueezed", lambda t, e: t[3 * e + 1].unsqueeze(0)),
+        ("row_reshaped", lambda t, e: t[3 * e + 1 : 3 * e + 2].reshape(64)),
+        # A scalar select: a box with every extent 1.
+        ("scalar", lambda t, e: t[e + 1, 5]),
+        ("scalar_last", lambda t, e: t[-1, -1]),
     ],
     1: [
         ("inside_one_shard", lambda t, e: t[:, 1 : e - 1]),
@@ -1232,6 +1802,12 @@ _BOX_VIEWS = {
         ("rows", lambda t, e: t[3:11]),
         ("block", lambda t, e: t[2:9, e - 3 : 2 * e + 3]),
         ("slice_of_slice", lambda t, e: t[:, e // 2 :][1:, 1 : 2 * e]),
+        ("select_row", lambda t, e: t[3]),
+        ("select_column", lambda t, e: t[:, e + 2]),  # on the shard dimension
+        ("select_last_column", lambda t, e: t[:, -1]),
+        ("select_column_part", lambda t, e: t[2:9, e]),
+        ("row_squeezed", lambda t, e: t[3:4].squeeze(0)),
+        ("scalar", lambda t, e: t[1, e + 2]),  # in shard 1
     ],
 }
 
@@ -1269,16 +1845,84 @@ def test_box_view_of_sharded_prints_its_values():
 
 
 @requires_emulation
+@pytest.mark.parametrize(
+    "view",
+    [
+        lambda t: t,  # 16384 elements
+        lambda t: t[1],  # a 2048-element select
+        lambda t: t[2:4],  # a 4096-element box
+    ],
+)
+def test_large_box_view_of_sharded_prints_its_values(view):
+    # Above 1000 elements, print() summarizes, which indexes the tensor and
+    # concatenates the pieces. torch-spyre's __repr__ formats a CPU copy, so
+    # that never runs on the device, and large sharded views print too.
+    n = num_shards()
+    cpu = _box_source((8, 64 * n * 4), torch.float16)
+    x = _sharded(cpu, 1, n)
+
+    assert view(cpu).numel() > 1000
+    assert str(view(x)).replace(", device='spyre:0'", "") == str(view(cpu))
+
+
+@requires_emulation
+@pytest.mark.parametrize("dim", [0, 1])
+def test_scalar_select_of_sharded_reads_its_element(dim):
+    n = num_shards()
+    shape = (4 * n, 64) if dim == 0 else (16, 64 * n)
+    cpu = _box_source(shape, torch.float16)
+    x = _sharded(cpu, dim, n)
+    idx = (shape[0] - 3, shape[1] // n + 5)  # not in shard 0
+
+    assert x[idx].dim() == 0
+    assert x[idx].item() == cpu[idx].item()
+
+
+@requires_emulation
+@pytest.mark.parametrize(
+    "name, view",
+    [
+        ("select_batch", lambda t, e: t[1]),
+        ("select_sequence", lambda t, e: t[:, e + 1]),
+        ("select_hidden", lambda t, e: t[:, :, 3]),
+        ("select_batch_box", lambda t, e: t[1, e - 2 : 2 * e + 2]),
+        ("box", lambda t, e: t[1:2, e : 3 * e, 8:40]),
+    ],
+)
+def test_box_view_of_rank3_sharded_copies_to_cpu(name, view):
+    # A [B, S, H] tensor sharded on S (a middle dimension).
+    n = num_shards()
+    cpu = _box_source((2, 4 * n, 64), torch.float16)
+    x = _sharded(cpu, 1, n)
+    extent = 4
+
+    v = view(x, extent)
+
+    assert torch.spyre.is_sharded(v)
+    assert torch.equal(v.cpu(), view(cpu, extent))
+    assert torch.equal(x.cpu(), cpu)
+
+
+@requires_emulation
+def test_box_view_of_sharded_on_dim1_prints_its_values():
+    n = num_shards()
+    cpu = _box_source((16, 64 * n), torch.float16)
+    x = _sharded(cpu, 1, n)
+    assert str(x[2:7, 60:70]).replace(", device='spyre:0'", "") == str(cpu[2:7, 60:70])
+    assert str(x[3]).replace(", device='spyre:0'", "") == str(cpu[3])
+
+
+@requires_emulation
 @expects_raise
 @pytest.mark.parametrize(
     "view",
     [
-        lambda t: t[1],  # rank-reducing select
         lambda t: t[:, ::2],  # strided slice of the stick dimension
         lambda t: t[1:5].t(),  # a box, then transposed
         lambda t: t.view(-1)[3:70],  # flattened slice
         lambda t: t[:1].expand(4, 64),  # broadcast
         lambda t: t[2:4].unsqueeze(0),  # rank-increasing
+        lambda t: t[3:4].view(1, 1, 64),  # more dimensions than the base
     ],
 )
 def test_views_of_sharded_that_are_not_boxes_fail(view):
@@ -1308,8 +1952,22 @@ def test_box_views_of_sharded_fail_in_other_consumers():
         v.fill_(0)
     with pytest.raises(RuntimeError, match="only support whole-tensor fills"):
         v.zero_()
-    with pytest.raises(TypeError, match="does not support views of sharded"):
+    with pytest.raises(NotImplementedError, match="does not support views of sharded"):
         torch.spyre.sharding_info(v)
+    with pytest.raises(RuntimeError, match="no views, slices or reshapes"):
+        v + 1
+    # A rank-reducing select is a box view too, with the same limits.
+    s = x[3]
+    with pytest.raises(RuntimeError, match="copies into a view of a sharded"):
+        s.copy_(torch.zeros(s.shape, dtype=s.dtype))
+    with pytest.raises(RuntimeError, match="only support whole-tensor fills"):
+        s.fill_(0)
+    with pytest.raises(NotImplementedError, match="does not support views of sharded"):
+        torch.spyre.sharding_info(s)
+    with pytest.raises(RuntimeError, match="no views, slices or reshapes"):
+        s + 1
+    with pytest.raises(RuntimeError, match="no views, slices or reshapes"):
+        torch.compile(lambda a, b: a + b, dynamic=False)(s, s)
     with pytest.raises(RuntimeError, match="no views, slices or reshapes"):
         torch.compile(lambda a, b: a + b, dynamic=False)(v, v)
     # A detached block view has no _base, so the compile check must look at
@@ -1326,3 +1984,76 @@ def test_box_views_of_sharded_fail_in_other_consumers():
 
     assert torch.equal(x.cpu(), cpu)
     assert torch.spyre.sharding_info(x).num_shards == n
+
+
+@requires_emulation
+@pytest.mark.parametrize("dim", [0, 1])
+@pytest.mark.parametrize(
+    "view",
+    [
+        lambda t: t[t.shape[0] :],  # past the end
+        lambda t: t[:0],
+        lambda t: t[5:5],
+        lambda t: t[:, t.shape[1] :],
+        lambda t: t[2:2, 1:9],
+        lambda t: t[3, 0:0],  # an empty slice of a select
+    ],
+)
+def test_empty_views_of_sharded_copy_to_cpu(dim, view):
+    """An empty slice addresses no element, so it keeps the shard mapping:
+    it is built, copied to the CPU and printed, and copying into it does
+    nothing."""
+    n = num_shards()
+    shape = (4 * n, 64) if dim == 0 else (16, 64 * n)
+    cpu = _box_source(shape, torch.float16)
+    x = _sharded(cpu, dim, n)
+
+    v = view(x)
+
+    assert torch.spyre.is_sharded(v)
+    assert v.numel() == 0
+    assert v.shape == view(cpu).shape
+    assert torch.equal(v.cpu(), view(cpu))
+    assert str(v).replace(", device='spyre:0'", "") == str(view(cpu))
+    v.copy_(torch.empty(v.shape, dtype=v.dtype))
+    assert torch.equal(x.cpu(), cpu)
+
+
+@requires_emulation
+@pytest.mark.xfail(
+    raises=RuntimeError,
+    strict=True,
+    reason="spyre_fill_tensor rejects empty tensors, #6268",
+)
+@pytest.mark.parametrize("op", ["fill", "zero"])
+def test_empty_views_of_sharded_fill(op):
+    """Filling an empty view is a no-op in PyTorch. Spyre rejects fills of
+    empty tensors, sharded or not (#6268); this XPASSes once that is fixed."""
+    n = num_shards()
+    cpu = _box_source((4 * n, 64), torch.float16)
+    x = _sharded(cpu, 0, n)
+    v = x[5:5]
+
+    if op == "fill":
+        v.fill_(0)
+    else:
+        v.zero_()
+    assert torch.equal(x.cpu(), cpu)
+
+
+@requires_emulation
+@expects_raise
+def test_empty_views_of_sharded_reject_in_place_as_strided():
+    n = num_shards()
+    cpu = _box_source((4 * n, 64), torch.float16)
+    x = _sharded(cpu, 0, n)
+    v = x[5:5]
+
+    # In-place as_strided_ must keep the whole shape, even an empty one.
+    with pytest.raises(
+        RuntimeError, match="views of sharded Spyre tensors are not supported"
+    ):
+        x.as_strided_(v.shape, v.stride(), v.storage_offset())
+
+    assert torch.equal(x.cpu(), cpu)
+    assert x.shape == cpu.shape
