@@ -2789,3 +2789,37 @@ def test_reshape_then_slice_of_computed_tensor_6795(consumer):
         return s @ w if consumer == "matmul" else s * 2
 
     compare_with_cpu(fn, x, w, atol=0, rtol=0, run_compile=True, run_eager=False)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["split_mul", "split_matmul", "chunk_mul"],
+)
+def test_reshape_then_split_6795(case):
+    """split and chunk cut the same pieces as a slice, and must read them the same.
+
+    Upstream Inductor's split lowering bypasses the aten.slice lowering, so a
+    piece that starts inside a 40-wide row needs its own route (#6795).
+    """
+    x = torch.randint(-2, 3, (2, 8, 40)).to(torch.float16)
+    w = torch.randint(0, 2, (256, 64)).to(torch.float16)
+
+    def fn(t, w):
+        flat = t.reshape(2, 320)
+        if case == "chunk_mul":
+            return flat.chunk(5, dim=1)[1] * 2  # columns 64:128
+        piece = flat.split([64, 256], dim=1)[1]
+        return piece @ w if case == "split_matmul" else piece * 2
+
+    compare_with_cpu(fn, x, w, atol=0, rtol=0, run_compile=True, run_eager=False)
+
+
+def test_slice_of_merged_non_stick_dims_6795():
+    """A merge of non-stick dims only (the stick, 64, is left alone) is never
+    padded, so a slice inside its rows reads in place (#6795)."""
+    x = torch.randint(-2, 3, (2, 8, 40, 64)).to(torch.float16)
+
+    def fn(t):
+        return t.reshape(2, 320, 64)[:, 24:, :] * 2
+
+    compare_with_cpu(fn, x, atol=0, rtol=0, run_compile=True, run_eager=False)

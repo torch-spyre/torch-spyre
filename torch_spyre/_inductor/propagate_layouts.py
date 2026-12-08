@@ -44,7 +44,7 @@ from torch._inductor.ir import (
     TensorBox,
     _CollectiveKernel,
 )
-from torch._inductor.dependencies import MemoryDep
+from torch._inductor.dependencies import MemoryDep, is_indirect
 from torch._inductor.graph import GraphLowering
 from torch._inductor.scheduler import FusedSchedulerNode, SchedulerNode
 from torch._inductor.utils import ceildiv
@@ -1921,13 +1921,17 @@ def _stl_via_restickify(
         )
         if result is not None:
             result_coords = try_device_coordinates(result, arg.dep, None)
-            if result_coords is None:
+            if result_coords is None and not any(
+                is_indirect(s.name) for s in arg.dep.index.free_symbols
+            ):
                 # The target cannot serve the read (e.g. it pads a dim the read
-                # walks across, #6795); try the next candidate.
+                # walks across, #6795); try the next candidate.  Not for an
+                # indirect read: this probe has no indirect sizes, so it could
+                # reject a target that serves it.
                 continue
-            if (
-                nosplit_var is not None
-                and sum(nosplit_var in c.free_symbols for c in result_coords[:-1]) > 1
+            if nosplit_var is not None and (
+                result_coords is None
+                or sum(nosplit_var in c.free_symbols for c in result_coords[:-1]) > 1
             ):
                 logger.warning(
                     "[_stl_via_restickify] result splits nosplit_var=%s "
@@ -1982,7 +1986,8 @@ def generate_stl_with_required_stick(
         reasons: dict[str, None] = {}
         for layout in arg.layouts:
             try:
-                device_coordinates(layout, arg.dep, None)
+                # The checks _parseable_candidates made, alignment included.
+                device_coordinates(layout, arg.dep, None, check_alignable=True)
             except Unsupported as e:
                 reasons[str(e)] = None
         if reasons:

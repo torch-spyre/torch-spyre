@@ -2082,6 +2082,7 @@ def device_coordinates(
     *,
     check_stick_expr: bool = True,
     op: "Operation | None" = None,
+    check_alignable: bool = False,
 ) -> list[sympy.Expr]:
     """Compute device-space coordinate expressions for a tensor access.
 
@@ -2093,6 +2094,9 @@ def device_coordinates(
             matching) where indirect coordinates are irrelevant.
         op: when given, splice trip counters in the dep index are pinned to trip
             zero (``per_trip_index``), matching codegen's base coordinates.
+        check_alignable: also raise ``Unsupported`` when tensor alignment could
+            not read the access exactly (``check_coordinates_alignable``).
+            ``try_device_coordinates`` sets it; see there.
 
     Returns:
         One coordinate expression per device dimension; the last element is
@@ -2112,9 +2116,10 @@ def device_coordinates(
     )
     if check_stick_expr:
         _check_stick_expr_supported(coords[-1], stl.elems_per_stick())
+    if check_alignable:
         # A layout whose coordinates alignment would cut into partial groups,
         # or whose offset needs a carry, reads the wrong elements (issue
-        # #6795); report it here so layout selection moves on to another.
+        # #6795); report it so layout selection moves on to another.
         check_coordinates_alignable(
             stl.device_size, coords, dep.ranges, indirect_sizes, frozenset(repeat_info)
         )
@@ -2215,7 +2220,11 @@ def try_device_coordinates(
     op: "Operation | None" = None,
 ) -> list[sympy.Expr] | None:
     """Like ``device_coordinates`` but returns ``None`` instead of raising when
-    the layout's stick expression is one the backend cannot represent.
+    the layout's stick expression is one the backend cannot represent, or when
+    tensor alignment could not read it exactly (``check_coordinates_alignable``,
+    issue #6795).  The alignment check runs only here, in the probes that pick
+    layouts: a caller of ``device_coordinates`` keeps its own error handling, and
+    ``align_tensors`` still rejects such a read for the layout that is chosen.
 
     Use this to probe whether a layout is representable under a given dep —
     for example, when iterating candidate input STLs and wanting to skip any
@@ -2227,7 +2236,7 @@ def try_device_coordinates(
     returns ``None``.
     """
     try:
-        return device_coordinates(stl, dep, indirect_sizes, op=op)
+        return device_coordinates(stl, dep, indirect_sizes, op=op, check_alignable=True)
     except Unsupported:
         return None
 

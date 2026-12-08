@@ -1752,22 +1752,30 @@ def clone(x, *, memory_format=None):
     return result
 
 
-def _slice_cuts_padded_merge(x, dim, start, end, step) -> bool:
-    """Whether slicing ``x`` along ``dim`` reads a run of a merged dim that no
-    device layout of its base can address.
+def _padded_merge_row(x, dim, start, end, step) -> "int | None":
+    """The row length of a merged dim that slicing ``x`` cuts mid-row, or
+    ``None`` when the slice can be read in place.
 
     ``x`` is a reshape that merges base dims into ``dim`` (``[2, 8, 40]`` read as
-    ``[2, 320]``), and an inner merged dim is not a whole number of sticks, so
-    every layout of the base pads it: its rows are never contiguous with the
-    dim outside it.  A slice that starts or ends inside such a row (``[:, 64:]``,
-    ``[:, :256]``) is then not a box of device coordinates (issue #6795). A
-    slice on whole rows (``[:, 40:]``) is, and is left alone.
+    ``[2, 320]``), and the merge includes the base's innermost dim, which is not
+    a whole number of sticks.  That dim is the one every layout of the base pads
+    (it is the stick, or the former stick a restickify pads to whole sticks), so
+    its rows are never contiguous with the dims outside it.  A slice that starts
+    or ends inside a row (``[:, 64:]``, ``[:, :256]``) is then not a box of device
+    coordinates (issue #6795).  A slice on whole rows (``[:, 40:]``) is, and so
+    is any slice of a merge of non-stick dims only (``[2, 8, 40, 64]`` read as
+    ``[2, 320, 64]``), which no layout pads.
+
+    The stick width comes from the logical dtype.  It matches the device format
+    for every dtype except bool, which may be stored as fp16 (64 per stick, its
+    logical width) or as fp32 (32 per stick); a multiple of 64 is a multiple of
+    32, so a padded dim is never missed, at worst copied when it need not be.
     """
     if step != 1 or not isinstance(x, ir.TensorBox):
-        return False
+        return None
     view = x.data
     if not isinstance(view, ir.ReinterpretView):
-        return False
+        return None
     try:
         base_layout = view.data.get_layout()
         view_layout = view.get_layout()
@@ -1775,14 +1783,13 @@ def _slice_cuts_padded_merge(x, dim, start, end, step) -> bool:
         base_stride = [int(s) for s in base_layout.stride]
         size = int(view_layout.size[dim])
         stride = int(view_layout.stride[dim])
-        start = 0 if start is None else int(start)
-        end = size if end is None else int(end)
+        start, end = int(start), int(end)
     except (TypeError, NotImplementedError, AttributeError):
-        return False  # symbolic sizes or bounds, or no base layout
+        return None  # symbolic sizes or bounds, or no base layout
     start = max(start + size if start < 0 else start, 0)
     end = min(end + size if end < 0 else end, size)
     if start == 0 and end == size or stride <= 0:
-        return False
+        return None
     merged = sorted(
         (
             j
@@ -1792,12 +1799,15 @@ def _slice_cuts_padded_merge(x, dim, start, end, step) -> bool:
         key=lambda j: -base_stride[j],
     )
     if len(merged) < 2:
-        return False
+        return None
+    innermost = [j for j in merged[1:] if base_stride[j] == 1]
     eps = get_elem_in_stick(base_layout.dtype)
-    if all(base_size[j] % eps == 0 for j in merged[1:]):
-        return False
+    if not innermost or base_size[innermost[0]] % eps == 0:
+        return None
     row = base_stride[merged[0]] // stride
-    return start % row != 0 or (end - start) % row != 0
+    if start % row == 0 and (end - start) % row == 0:
+        return None
+    return row
 
 
 @register_spyre_lowering(torch.ops.aten.slice.Tensor, type_promotion_kind=None)
@@ -1805,18 +1815,54 @@ def slice_(x, dim=0, start=None, end=None, step=1):
     dim = dim % len(x.get_size())
     start = 0 if start is None else start
     end = sys.maxsize if end is None else end
-    if not _slice_cuts_padded_merge(x, dim, start, end, step):
+    row = _padded_merge_row(x, dim, start, end, step)
+    if row is None:
         return lowering.slice_(x, dim, start, end, step)
-    # Copy the merged view into a buffer of its own shape, where the merged dim
-    # is one dense dim and the slice is plain indexing, then copy the slice out
-    # so no offset reaches the consumer: a matmul reading the slice of the first
-    # copy at a mid-stick offset got wrong values instead of rejecting it.  An
-    # aten.clone in the graph cannot do this: Inductor drops it as a no-op.  The
-    # copies are built without this module's clone origin: the clone layout rule
-    # cannot read a reshape that cuts the stick, while the single-argument rule
-    # relocates the stick first, as it does for reshape(2, 320) * 2.
-    x = _dense_copy(x)
-    return _dense_copy(lowering.slice_(x, dim, start, end))
+    # Copy the whole rows that cover the slice into a buffer of their own
+    # shape, where the merged dim is one dense dim and the slice is plain
+    # indexing, then copy the slice out so no offset reaches the consumer: a
+    # matmul reading the slice of the first copy at a mid-stick offset got
+    # wrong values instead of rejecting it.  Whole rows are a box, so they read
+    # in place.  An aten.clone in the graph cannot do this: Inductor drops it as
+    # a no-op.  The copies are built without this module's clone origin: the
+    # clone layout rule cannot read a reshape that cuts the stick, while the
+    # single-argument rule relocates the stick first, as it does for
+    # reshape(2, 320) * 2.
+    size = int(x.get_size()[dim])
+    start = max(int(start) + size if int(start) < 0 else int(start), 0)
+    end = min(int(end) + size if int(end) < 0 else int(end), size)
+    hull_start = start // row * row
+    hull_end = min(-(-end // row) * row, size)
+    rows = _dense_copy(lowering.slice_(x, dim, hull_start, hull_end))
+    return _dense_copy(lowering.slice_(rows, dim, start - hull_start, end - hull_start))
+
+
+def _split_bounds(x, sizes, dim):
+    """The (start, end) of each piece of ``split(x, sizes, dim)``, as upstream
+    Inductor's ``split`` lowering cuts them."""
+    pieces = lowering.split(x, sizes, dim)
+    bounds, start = [], 0
+    for piece in pieces:
+        end = start + piece.get_size()[dim]
+        bounds.append((start, end))
+        start = end
+    return bounds
+
+
+@register_spyre_lowering(torch.ops.aten.split.Tensor, type_promotion_kind=None)
+def split(x, sizes, dim=0):
+    # Upstream's split calls its own slice_, which skips the copy above, so a
+    # piece of a padded merge (``reshape(2, 320).split([64, 256], 1)``, and
+    # ``chunk``, which lowers to split) is cut here instead.
+    dim = dim % len(x.get_size())
+    return [slice_(x, dim, s, e) for s, e in _split_bounds(x, sizes, dim)]
+
+
+@register_spyre_lowering(
+    torch.ops.aten.split_with_sizes.default, type_promotion_kind=None
+)
+def split_with_sizes(x, sizes, dim=0):
+    return split(x, sizes, dim)
 
 
 def _dense_copy(x):

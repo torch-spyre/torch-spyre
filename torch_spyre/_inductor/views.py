@@ -984,18 +984,13 @@ def normalize_coordinates(
             and fused_term.den == term.mod
             # Fusing *across* a placeholder must not change the address that
             # any (dim, coordinate) pair encodes.  It provably does not when
-            # the pair is densely packed (``den == term.den * term.dim_size``),
-            # the inner term skips no elements (``num == 1``), and the outer
-            # term carries no offset -- the outer offset counts in units of the
-            # outer ``den`` and is not rescaled when ``den`` shrinks on fusion.
-            # Adjacent terms keep the historical predicate unchanged.
+            # the pair is densely packed (``den == term.den * term.dim_size``)
+            # and the inner term skips no elements (``num == 1``); the outer
+            # offset is then rescaled exactly below.  Adjacent terms keep the
+            # historical predicate unchanged.
             and (
                 not skipped_placeholder
-                or (
-                    term.num == 1
-                    and fused_term.offset == 0
-                    and fused_term.den == term.den * term.dim_size
-                )
+                or (term.num == 1 and fused_term.den == term.den * term.dim_size)
             )
         ):
             # fuse terms.  The outer offset counts outer steps, each spanning the

@@ -1383,11 +1383,12 @@ class TestNormalizeCoordinatesFusion(TestCase):
         for val in range(2048):
             self.assertEqual(int(addr.xreplace({k: val})), val)
 
-    def test_fusion_declined_when_outer_term_has_offset(self):
+    def test_fusion_across_placeholder_rescales_outer_offset(self):
         """An offset on the outer term counts in units of that term's ``den``.
 
-        Fusing shrinks ``den``, which would silently rescale the offset, so the
-        fusion must not happen across a placeholder in that case.
+        Fusing shrinks ``den``, so the offset is rescaled into the inner dim's
+        steps (4 heads of 2 sticks = 8 sticks) and the fusion happens across the
+        placeholder; every value keeps its address.
         """
         k = sympy.Symbol("c1")
         terms = self._normalize(
@@ -1401,9 +1402,10 @@ class TestNormalizeCoordinatesFusion(TestCase):
                 sympy.Mod(k, 64),
             ],
         )
-        self.assertEqual([int(t.dim_size) for t in terms], [16, 2, 64])
+        self.assertEqual([int(t.dim_size) for t in terms], [32, 64])
+        self.assertEqual(terms[0].offset, 8)
         addr = self._addr(terms)
-        for val in (0, 1, 63, 64, 127, 128, 1023):
+        for val in range(1024):
             self.assertEqual(int(addr.xreplace({k: val})), 512 + val)
 
     def test_fusion_declined_when_pair_is_not_dense(self):
