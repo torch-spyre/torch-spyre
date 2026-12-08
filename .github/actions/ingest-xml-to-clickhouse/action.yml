@@ -345,7 +345,8 @@ runs:
       run: |
         # Create the ingest venv in the workspace, NOT the baked shared venv, so
         # the ingest deps never perturb the dev image's torch-spyre environment.
-        uv venv
+        # --clear: a job ingesting two input kinds calls this action twice.
+        uv venv --clear
         source .venv/bin/activate
         uv pip install requests clickhouse-driver clickhouse-connect lxml regex "${CHLIB}"
 

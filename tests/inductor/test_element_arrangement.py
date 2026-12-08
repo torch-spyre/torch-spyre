@@ -1420,6 +1420,87 @@ def test_ea_staggered_device_storage_offset():
     assert torch.equal(got_dl16, expected_dl16)
 
 
+@pytest.mark.parametrize(
+    "columns",
+    [(0, 64), (64, 128), (8, 40)],
+    ids=["pair0", "pair1", "inside_pair0"],
+)
+def test_ea_dl16_to_fp32_stick_dim_slice_d2h(columns):
+    """D2H of a DL16_TO_FP32 stick-dim slice whose sticks are whole pairs."""
+    x_dl16 = torch.arange(4 * 128, dtype=torch.float16).reshape(4, 128)
+    y_fp32 = _convert_one_row_per_core(x_dl16, torch.float32)
+    assert_ea(y_fp32, ElementArrangement.DL16_TO_FP32)
+
+    start, end = columns
+    got = y_fp32[:, start:end].cpu()
+    assert torch.equal(got, x_dl16[:, start:end].to(torch.float32))
+
+
+@expects_raise
+@pytest.mark.parametrize(
+    "columns",
+    [(32, 96), (0, 32), (64, 96)],
+    ids=["across_pairs", "first_stick_of_pair", "second_pair_first_stick"],
+)
+def test_ea_dl16_to_fp32_stick_dim_slice_d2h_split_pair_raises(columns):
+    """D2H of a DL16_TO_FP32 slice that touches part of a stick pair is rejected.
+
+    The copy packs only the sticks the slice touches, and the EA shuffle,
+    which describes the whole tensor, then pairs the wrong sticks. Before the
+    check, (32, 96) returned wrong values and the others raised in ea_shuffle.
+
+    TODO: once the EA shuffle supports slices, make this a positive test.
+    """
+    x_dl16 = torch.arange(4 * 128, dtype=torch.float16).reshape(4, 128)
+    y_fp32 = _convert_one_row_per_core(x_dl16, torch.float32)
+    assert_ea(y_fp32, ElementArrangement.DL16_TO_FP32)
+
+    start, end = columns
+    with pytest.raises(RuntimeError, match="whole stick pairs"):
+        y_fp32[:, start:end].cpu()
+
+
+@pytest.mark.parametrize(
+    "shape,index",
+    [
+        ((4, 128), (slice(1, 3),)),
+        ((2, 3, 128), (slice(None), slice(1, 2))),
+    ],
+    ids=["rows", "3d_middle_dim"],
+)
+def test_ea_fp32_to_dl16_row_slice_d2h(shape, index):
+    """D2H of a FP32_TO_DL16 slice along a non-stick dim returns the right values.
+
+    The FP32_TO_DL16 stagger stays inside one stick, so unstaggering the packed
+    sticks of the slice gives the right elements.
+    """
+    x_fp32 = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
+    y_dl16 = _convert_one_row_per_core(x_fp32, torch.float16)
+    assert_ea(y_dl16, ElementArrangement.FP32_TO_DL16)
+    assert torch.equal(y_dl16[index].cpu(), x_fp32.to(torch.float16)[index])
+
+
+@expects_raise
+@pytest.mark.parametrize(
+    "shape,index",
+    [((4, 128), (1,)), ((2, 3, 128), (1,)), ((2, 3, 128), (slice(1, 2),))],
+    ids=["2d_int_index", "3d_int_index", "3d_rows"],
+)
+def test_ea_fp32_to_dl16_slice_d2h_out_of_range_raises(shape, index):
+    """D2H of a slice whose EA entries reach past their extent is rejected.
+
+    Without the check the data conversion fails its index check and leaves the
+    stream in an error state.
+
+    TODO: once the EA shuffle supports slices, make this a positive test.
+    """
+    x_fp32 = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
+    y_dl16 = _convert_one_row_per_core(x_fp32, torch.float16)
+    assert_ea(y_dl16, ElementArrangement.FP32_TO_DL16)
+    with pytest.raises(RuntimeError, match="reaches device element"):
+        y_dl16[index].cpu()
+
+
 # ---------------------------------------------------------------------------
 # Shuffle op correctness verification to apply or restore element arrangement
 # ---------------------------------------------------------------------------
@@ -1804,3 +1885,48 @@ def test_ea_h2d_gapped_host_rows():
     assert_ea(y, ElementArrangement.DL16_TO_FP32)
     y.copy_(src)
     assert torch.equal(y.cpu(), src)
+
+
+@pytest.mark.parametrize("base_width", [192, 256], ids=lambda n: f"stride{n}")
+def test_ea_d2h_gapped_host_rows(base_width):
+    """D2H of a staggered tensor into a host view with gaps between rows."""
+    # Width 128 is whole stick pairs; 192 is not a multiple of it, 256 is.
+    x = (torch.arange(4 * 128) % 251).to(torch.float16).reshape(4, 128)
+    y = _convert_one_row_per_core(x, torch.float32)
+    assert_ea(y, ElementArrangement.DL16_TO_FP32)
+    base = torch.zeros(4, base_width, dtype=torch.float32)
+    base[:, :128].copy_(y)
+    expected = torch.zeros_like(base)
+    expected[:, :128] = x.to(torch.float32)
+    assert torch.equal(base, expected)
+
+
+@expects_raise
+def test_ea_d2h_gapped_host_rows_unrescalable_stride_raises():
+    """A pair-boundary width into a row stride the padded rescale cannot map."""
+    # Width 96 (3 fp32 sticks) pads to 128; row stride 160 is not a multiple of 96.
+    # TODO(#6932): positive once the staging rescale stops using the host stride.
+    x = (torch.arange(4 * 96) % 251).to(torch.float16).reshape(4, 96)
+    y = _convert_one_row_per_core(x, torch.float32)
+    assert_ea(y, ElementArrangement.DL16_TO_FP32)
+    base = torch.zeros(4, 160, dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="Cannot rescale host stride 160"):
+        base[:, :96].copy_(y)
+
+
+def test_qfp8ch_d2h_gapped_host_rows_matches_contiguous():
+    """D2H of a QFP8CH tensor into a gapped host view matches the dense copy."""
+    # Compared with the dense D2H, not the values: QFP8CH D2H order is #6699.
+    torch._dynamo.reset()
+    x = (torch.arange(4 * 128) % 251).to(torch.float16).reshape(4, 128)
+    scale = torch.ones(1, dtype=torch.float16)
+    dev = torch.ops.spyre.quantize_fp8_with_scale(
+        x.to(DEVICE_NAME), scale.to(DEVICE_NAME)
+    )
+    assert_ea(dev, ElementArrangement.QFP8CH)
+    dense = dev.cpu()
+    base = torch.zeros(4, 192, dtype=torch.float8_e4m3fn)
+    base[:, :128].copy_(dev)
+    # Raw bytes: CPU has no float8 comparison kernels.
+    assert torch.equal(base[:, :128].view(torch.uint8), dense.view(torch.uint8))
+    assert not base[:, 128:].view(torch.uint8).any()
