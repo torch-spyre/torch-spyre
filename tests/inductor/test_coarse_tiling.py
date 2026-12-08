@@ -18,7 +18,8 @@ Covers six areas, each in its own class group:
   1. LoopSpec data structure and codegen_kernel serialization (TestLoopSpec*,
      TestIterOpSpecs, TestCodegenOpSpecListRoundtrip)
   2. coarse_tile IR pass: range rewriting, attribute stamping, nested groups,
-     and consumer-redirect index rewriting (TestDivideRanges, TestCoarseTile,
+     and consumer-redirect index rewriting (TestDivideRanges,
+     TestUnevenTileArithmetic, TestCoarseTile,
      TestCoarseTileNested, TestRetileLoadIndexFromStrides,
      TestSqueezedRetileDims, TestIndexVarPrefix, TestConsumerOwnDimSymbol,
      TestRetileLoadIndexWithConsumer)
@@ -56,6 +57,7 @@ from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
 from torch_spyre._C import DataFormats
+from torch_spyre._inductor import loop_queries as loop_queries_module
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import config
 from torch_spyre._inductor.codegen.bundle import generate_bundle
@@ -73,6 +75,7 @@ from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.pass_utils import copy_op_metadata
 from torch_spyre._inductor.pass_utils import coeff_through_floor
 from torch_spyre._inductor.propagate_hints import DimHint
+from torch_spyre._inductor.wsr.loop_tiling_common import UNDIVIDED_EXTENTS_ATTR
 from torch_spyre._inductor.wsr.coarse_tile import (
     _LOOPS_FREE_SYMS_KEY,
     _REDUCTION_FREE_SYMS_KEY,
@@ -129,6 +132,7 @@ from torch_spyre._inductor.wsr.tile import (
     compute_tile_stride,
 )
 from utils_inductor import (
+    assert_layout_equal,
     expects_raise,
     ir_computed_buffer,
     ir_input_loader,
@@ -1980,11 +1984,15 @@ class TestDivideRanges(unittest.TestCase):
         self.assertEqual(data.ranges[0], Integer(16))
 
     def test_pointwise_non_dividing_count_raises(self):
-        # _undivided_ranges multiplies the count back in, so it is exact only
-        # while this refusal holds.
+        # Uneven tiling is opt-in (allow_uneven): only a caller that checked
+        # every buffer holds the last tile's padding may ask for it.
         data = _make_pointwise([Integer(100)])
         op = _make_op(data)
-        with self.assertRaisesRegex(Unsupported, "not divisible"):
+        with self.assertRaisesRegex(
+            Unsupported,
+            "range 100 is not divisible by loop_count 3, and this tiling of it "
+            "must divide evenly",
+        ):
             _divide_ranges(op, Integer(3), tiled_dims=[0])
         self.assertEqual(data.ranges[0], Integer(100))
 
@@ -2618,6 +2626,322 @@ class TestDivideRanges(unittest.TestCase):
                 )
                 self.assertEqual(result, expected)
 
+    # Padded layouts (#6824).
+
+    @staticmethod
+    def _padded(stl, padded):
+        """``stl`` with device dims ``padded`` (``{device dim: extent}``)
+        padded, keeping its valid_elements."""
+        from torch_spyre._C import SpyreTensorLayout
+
+        device_size = list(stl.device_size)
+        for dim, extent in padded.items():
+            assert device_size[dim] < extent, (device_size, padded)
+            device_size[dim] = extent
+        return SpyreTensorLayout(
+            device_size, stl.stride_map, stl.device_dtype, stl.valid_elements
+        )
+
+    def _divide_padded(self, host_size, padded, tiled_dim, count):
+        """Divide host dim ``tiled_dim`` of a buffer with ``padded`` device
+        dims by ``count``; return the identity map and the tile's layout."""
+        from torch_spyre._inductor.wsr.loop_tiling_common import _non_stick_host_dims
+
+        op, layout = self._make_ftl_op(host_size, list(range(len(host_size))))
+        layout.device_layout = self._padded(layout.device_layout, padded)
+        known = _non_stick_host_dims(op, layout.device_layout)
+        _divide_ranges(op, Integer(count), tiled_dims=[tiled_dim])
+        return known, layout.device_layout
+
+    def test_divide_ranges_shrinks_a_padded_dim(self):
+        """The issue's case: 60 rows padded to 64, tiled 4 ways. The tile is
+        15 rows on the device too; its padding was past the last tile."""
+        from torch_spyre._C import SpyreTensorLayout
+
+        known, tile = self._divide_padded([60, 64], {1: 64}, tiled_dim=0, count=4)
+        self.assertEqual(known, {1: 0})
+        expected = SpyreTensorLayout(
+            [1, 15, 64], [64, 64, 1], _FP16, {(0, 2): 64, (1,): 15}
+        )
+        assert_layout_equal(self, tile, expected)
+
+    def test_divide_ranges_keeps_an_untiled_dims_padding(self):
+        """d1's 60 padded to 64 stays padded when d0 is tiled."""
+        from torch_spyre._C import SpyreTensorLayout
+
+        known, tile = self._divide_padded([4, 60, 128], {0: 64}, tiled_dim=0, count=4)
+        self.assertEqual(known, {0: 1, 2: 0})
+        expected = SpyreTensorLayout(
+            [64, 2, 1, 64],
+            [128, 64, 0, 1],
+            _FP16,
+            {(0,): 60, (1, 3): 128, (2,): 1},
+        )
+        assert_layout_equal(self, tile, expected)
+
+    def test_divide_ranges_padded_dim_the_size_of_another(self):
+        """d1 padded to 64 has d0's size, so two device dims of extent 64
+        could each be d0. Coordinate identity names both."""
+        from torch_spyre._C import SpyreTensorLayout
+
+        known, tile = self._divide_padded([64, 60, 128], {0: 64}, tiled_dim=0, count=4)
+        self.assertEqual(known, {0: 1, 2: 0})
+        expected = SpyreTensorLayout(
+            [64, 2, 16, 64],
+            [128, 64, 7680, 1],
+            _FP16,
+            {(0,): 60, (1, 3): 128, (2,): 16},
+        )
+        assert_layout_equal(self, tile, expected)
+
+    def test_resize_device_layout_matches_a_padded_dim_by_count(self):
+        """Without coordinate identity, a padded dim is matched by its valid
+        count, not its device extent. A map that does not fit the layout (here
+        naming the inner stick) is ignored the same way."""
+        from torch_spyre._C import SpyreTensorLayout
+        from torch_spyre._inductor.wsr.coarse_tile import _resize_device_layout
+
+        stl = self._padded(SpyreTensorLayout([60, 64], torch.float16), {1: 64})
+        expected = SpyreTensorLayout(
+            [1, 15, 64], [64, 64, 1], _FP16, {(0, 2): 64, (1,): 15}
+        )
+        for known in (None, {2: 0}):
+            with self.subTest(known=known):
+                tile = _resize_device_layout(
+                    stl, [60, 64], [15, 64], non_stick_host_dims=known
+                )
+                assert_layout_equal(self, tile, expected)
+
+    def test_resize_device_layout_padded_sticks(self):
+        """A stick dim padded past ceil(host / 64) sticks keeps its padding
+        when another dim shrinks, and loses it when the stick dim does."""
+        from torch_spyre._C import SpyreTensorLayout
+        from torch_spyre._inductor.wsr.coarse_tile import _resize_device_layout
+
+        size = [4, 60, 256]
+        base = SpyreTensorLayout(size, torch.float16)
+        self.assertEqual(list(base.device_size), [60, 4, 4, 64])
+        stl = self._padded(base, {1: 5})
+        # (name, tile host size, the tile's device layout)
+        cases = (
+            (
+                "other dim",
+                [1, 60, 256],
+                SpyreTensorLayout(
+                    [60, 5, 1, 64],
+                    [256, 64, 0, 1],
+                    _FP16,
+                    {(0,): 60, (1, 3): 256, (2,): 1},
+                ),
+            ),
+            (
+                "stick dim",
+                [4, 60, 128],
+                SpyreTensorLayout(
+                    [60, 2, 4, 64],
+                    [128, 64, 7680, 1],
+                    _FP16,
+                    {(0,): 60, (1, 3): 128, (2,): 4},
+                ),
+            ),
+        )
+        for name, tile_size, expected in cases:
+            with self.subTest(name):
+                tile_stride = [
+                    int(s)
+                    for s in compute_tile_stride(size, [15360, 256, 1], tile_size)
+                ]
+                tile = _resize_device_layout(
+                    stl,
+                    size,
+                    tile_size,
+                    old_host_stride=[15360, 256, 1],
+                    new_host_stride=tile_stride,
+                )
+                assert_layout_equal(self, tile, expected)
+
+    # Uneven tiling (#741 stage 2).
+
+    def _divide_unevenly(self, host_size, padded, tiled_dim, count):
+        """Divide host dim ``tiled_dim`` of a buffer with ``padded`` device dims
+        into ``count`` tiles that do not divide it; return the op and its
+        layout."""
+        op, layout = self._make_ftl_op(host_size, list(range(len(host_size))))
+        layout.device_layout = self._padded(layout.device_layout, padded)
+        _divide_ranges(op, Integer(count), tiled_dims=[tiled_dim], allow_uneven=True)
+        return op, layout
+
+    def test_divide_ranges_rounds_an_uneven_tile_up(self):
+        """7 rows padded to 8, in 2 tiles: each tile is 4 rows, all valid, and
+        the last one runs into the padding. The op records the 7 rows it was
+        divided from, which ``tile * count`` no longer gives."""
+        from torch_spyre._C import SpyreTensorLayout
+
+        op, layout = self._divide_unevenly([7, 64], {1: 8}, tiled_dim=0, count=2)
+        self.assertEqual(list(op.data.ranges), [4, 64])
+        self.assertEqual([int(s) for s in layout.stride], [64, 1])
+        expected = SpyreTensorLayout(
+            [1, 4, 64], [64, 64, 1], _FP16, {(0, 2): 64, (1,): 4}
+        )
+        assert_layout_equal(self, layout.device_layout, expected)
+        self.assertEqual(getattr(op, UNDIVIDED_EXTENTS_ATTR), {0: 7})
+
+    def test_divide_ranges_uneven_middle_dim(self):
+        """[4, 7, 128] with d1 padded to 8, in 2 tiles of 4 rows. The tile is a
+        buffer of its own, dense in the tensor's dim order: [4, 4, 128] has
+        strides [512, 128, 1], which scaling [896, 128, 1] by tile counts
+        cannot give."""
+        from torch_spyre._C import SpyreTensorLayout
+
+        op, layout = self._divide_unevenly([4, 7, 128], {0: 8}, tiled_dim=1, count=2)
+        self.assertEqual(list(op.data.ranges), [4, 4, 128])
+        self.assertEqual([int(s) for s in layout.stride], [512, 128, 1])
+        expected = SpyreTensorLayout(
+            [4, 2, 4, 64],
+            [128, 64, 512, 1],
+            _FP16,
+            {(0,): 4, (1, 3): 128, (2,): 4},
+        )
+        assert_layout_equal(self, layout.device_layout, expected)
+
+    def test_divide_ranges_uneven_keeps_an_untiled_dims_padding(self):
+        """d0's 5 (padded to 6) in 2 tiles of 3; d1's 60 padded to 64 is not
+        tiled and stays padded."""
+        from torch_spyre._C import SpyreTensorLayout
+
+        _, layout = self._divide_unevenly(
+            [5, 60, 128], {0: 64, 2: 6}, tiled_dim=0, count=2
+        )
+        expected = SpyreTensorLayout(
+            [64, 2, 3, 64],
+            [128, 64, 7680, 1],
+            _FP16,
+            {(0,): 60, (1, 3): 128, (2,): 3},
+        )
+        assert_layout_equal(self, layout.device_layout, expected)
+
+    def test_undivided_ranges_reads_the_recorded_extent(self):
+        """In a loop of 2 trips, a 4-row tile was 8 rows if the tiling was
+        even, but the 7 recorded if it was not."""
+        from torch_spyre._inductor.loop_node import LoopMember
+        from torch_spyre._inductor.wsr.loop_tiling_common import _undivided_ranges
+
+        for padded, host_rows, expected_rows in (({}, 8, 8), ({1: 8}, 7, 7)):
+            with self.subTest(host_rows=host_rows):
+                op, _ = self._make_ftl_op([host_rows, 64], [0, 1])
+                if padded:
+                    op.layout.device_layout = self._padded(
+                        op.layout.device_layout, padded
+                    )
+                _divide_ranges(op, Integer(2), tiled_dims=[0], allow_uneven=True)
+                op.loop_member = LoopMember(
+                    loop_group_id=(0,),
+                    loop_count=[Integer(2)],
+                    loop_tiled_dims=[[0]],
+                    loop_tiled_reduction_dims=[[]],
+                    strict_loop_vars=True,
+                )
+                ranges, _ = _undivided_ranges(op)
+                self.assertEqual(list(ranges), [expected_rows, 64])
+
+    def test_undivided_ranges_restores_a_tiled_reduction_dim(self):
+        """A reduction dim tiled 4 ways, outside an output dim tiled 2 ways:
+        each is multiplied back by its own level's count, with or without an
+        uneven output dim recorded on the op."""
+        from torch_spyre._inductor.loop_node import LoopMember
+        from torch_spyre._inductor.wsr.loop_tiling_common import _undivided_ranges
+
+        for recorded, expected_rows in (({}, 8), ({0: 7}, 7)):
+            with self.subTest(recorded=recorded):
+                op = _make_op(_make_reduction([Integer(4)], [Integer(8)]))
+                if recorded:
+                    setattr(op, UNDIVIDED_EXTENTS_ATTR, recorded)
+                op.loop_member = LoopMember(
+                    loop_group_id=(0, 0),
+                    loop_count=[Integer(4), Integer(2)],
+                    loop_tiled_dims=[[], [0]],
+                    loop_tiled_reduction_dims=[[0], []],
+                    strict_loop_vars=True,
+                )
+                ranges, reduction_ranges = _undivided_ranges(op)
+                self.assertEqual(list(ranges), [expected_rows])
+                self.assertEqual(list(reduction_ranges), [32])
+
+    def test_padded_full_device_layout_grows_to_whole_tiles(self):
+        """7 rows in 2 tiles of 4: the full buffer holds 8 rows, 7 valid. A
+        layout already padded to 8 is returned as is."""
+        from torch_spyre._C import SpyreTensorLayout
+        from torch_spyre._inductor.wsr.coarse_tile import padded_full_device_layout
+
+        op, layout = self._make_ftl_op([7, 64], [0, 1])
+        full = padded_full_device_layout(op, layout.device_layout, 0, 2)
+        expected = SpyreTensorLayout(
+            [1, 8, 64], [64, 64, 1], _FP16, {(0, 2): 64, (1,): 7}
+        )
+        assert_layout_equal(self, full, expected)
+        self.assertIs(padded_full_device_layout(op, full, 0, 2), full)
+
+    def test_padded_full_device_layout_refuses_the_stick_dim(self):
+        """192 columns in 5 tiles: the range is the stick dim, which it cannot
+        pad. It raises the reason ``uneven_tiling_reason`` gives, not an
+        assertion."""
+        from torch_spyre._inductor.wsr.coarse_tile import (
+            padded_full_device_layout,
+            uneven_tiling_reason,
+        )
+
+        op, layout = self._make_ftl_op([8, 192], [0, 1])
+        reason = uneven_tiling_reason(op, 1, 5, set())
+        self.assertIn("is not one non-stick device dim of its output", reason)
+        with self.assertRaises(Unsupported) as raised:
+            padded_full_device_layout(op, layout.device_layout, 1, 5)
+        self.assertIn(reason, str(raised.exception))
+
+
+class TestUnevenTileArithmetic(unittest.TestCase):
+    """The tile extent and tile strides of an uneven coarse tiling (#741)."""
+
+    def test_tile_extent_rounds_up(self):
+        from torch_spyre._inductor.wsr.loop_tiling_common import (
+            is_uneven_tiling,
+            tile_extent,
+        )
+
+        for extent, count, tile, uneven in (
+            (8, 2, 4, False),
+            (7, 2, 4, True),
+            (61, 4, 16, True),
+            (13, 3, 5, True),
+        ):
+            with self.subTest(extent=extent, count=count):
+                self.assertEqual(tile_extent(Integer(extent), Integer(count)), tile)
+                self.assertEqual(
+                    is_uneven_tiling(Integer(extent), Integer(count)), uneven
+                )
+        n, k = Symbol("N", positive=True), Symbol("K", positive=True)
+        self.assertEqual(simplify(tile_extent(n, k) - n / k), 0)
+        self.assertFalse(is_uneven_tiling(n, k))
+
+    def test_compute_uneven_tile_stride_is_dense_in_the_tensors_order(self):
+        from torch_spyre._inductor.wsr.tile import compute_uneven_tile_stride
+
+        cases = (
+            # (name, size, stride, tile size, tile stride)
+            ("rows", [7, 64], [64, 1], [4, 64], [64, 1]),
+            ("middle dim", [4, 7, 128], [896, 128, 1], [4, 4, 128], [512, 128, 1]),
+            ("transposed", [7, 64], [1, 7], [4, 64], [1, 4]),
+            ("unit dim", [1, 7, 64], [448, 64, 1], [1, 4, 64], [0, 64, 1]),
+        )
+        for name, size, stride, tile_size, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(
+                    [
+                        int(s)
+                        for s in compute_uneven_tile_stride(size, stride, tile_size)
+                    ],
+                    expected,
+                )
+
 
 def _mock_op_out_coords(op):
     """Return pre-built coords stored on op by _make_hinted_op, or empty list."""
@@ -2812,15 +3136,32 @@ class TestCoarseTileNested(unittest.TestCase):
         # Inner level (count 2): extent = final_extent(32).
         self.assertEqual(per_level[1], {0: Integer(32)})
 
-    def test_planned_tile_extents_per_level_non_dividing_count_raises(self):
+    def test_planned_tile_extents_per_level_non_dividing_count_rounds_up(self):
+        # #741 stage 2: 100 in 3 tiles of 34, the last running into padding.
         from torch_spyre._inductor.wsr.coarse_tile import (
             _planned_tile_extents_per_level,
         )
 
         data = _make_pointwise([Integer(100)])
         op = _make_hinted_op(data, "op0", hints=((1, 0),))
-        with self.assertRaisesRegex(Unsupported, "not divisible"):
-            _planned_tile_extents_per_level(op, [[0]], [[]], [(1, Integer(3))])
+        self.assertEqual(
+            _planned_tile_extents_per_level(op, [[0]], [[]], [(1, Integer(3))]),
+            [{0: Integer(34)}],
+        )
+
+    @expects_raise
+    def test_planned_tile_extents_per_level_non_dividing_reduction_raises(self):
+        # A reduction dim still tiles evenly only: its padding would be summed.
+        from torch_spyre._inductor.wsr.coarse_tile import (
+            _planned_tile_extents_per_level,
+        )
+
+        data = _make_reduction([Integer(8)], [Integer(100)])
+        op = _make_hinted_op(data, "op0", hints=((1, 0),))
+        with self.assertRaisesRegex(
+            Unsupported, "reduction dimensions must be evenly divisible"
+        ):
+            _planned_tile_extents_per_level(op, [[]], [[0]], [(1, Integer(3))])
 
 
 # ===========================================================================
@@ -6356,6 +6697,17 @@ class TestCopyOpMetadataAttrCoverage(unittest.TestCase):
 
         self.assertFalse(hasattr(dst, "_read_copy_elision_record"))
 
+    def test_copy_op_metadata_keeps_undivided_extents(self):
+        """A rebuild of an unevenly tiled op keeps the extents it was divided
+        from; without them ``_undivided_ranges`` takes the rounded-up tile."""
+        src = SimpleNamespace()
+        setattr(src, UNDIVIDED_EXTENTS_ATTR, {0: 7})
+        dst = SimpleNamespace()
+
+        copy_op_metadata(src, dst)
+
+        self.assertEqual(getattr(dst, UNDIVIDED_EXTENTS_ATTR), {0: 7})
+
 
 class TestCoeffThroughFloor(unittest.TestCase):
     """Unit tests for pass_utils.coeff_through_floor.
@@ -8376,6 +8728,10 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         with (
             patch.object(utils_module, "op_read_writes", side_effect=read_writes),
             patch.object(allocator_module, "op_read_writes", side_effect=read_writes),
+            # The program reads each op's accesses through its own import.
+            patch.object(
+                loop_queries_module, "op_read_writes", side_effect=read_writes
+            ),
             patch.object(
                 allocator_module, "clone_at_graph_boundaries", return_value=False
             ),
@@ -8399,7 +8755,9 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             patch.object(allocator, "_cd_parent_matches", return_value={}),
             patch.object(allocator, "_cd_parent_relayouts", return_value={}),
         ):
-            in_place = allocator._determine_in_place_division_invariant(graph)
+            in_place = allocator._determine_in_place_division_invariant(
+                graph, program=LoopProgram(graph.operations, input_names=())
+            )
             self.assertEqual(in_place["reader"], ["carry"])
             built = allocator._build_cd_bound_buffers(
                 graph,
@@ -8414,6 +8772,72 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         self.assertEqual(buffers["carry"].end_time, len(ops))
         self.assertEqual(buffers["reader"].in_place_parents, [])
         self.assertEqual(buffers["tail"].in_place_parents, ["reader"])
+
+    def test_in_place_division_invariant_rejects_a_stale_program(self):
+        """The site checks its program: an op inserted after the program was
+        built raises, naming the site, instead of pricing the old graph."""
+        from torch_spyre._inductor.scratchpad import allocator as allocator_module
+        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+            CpSatLayoutSolver,
+        )
+
+        ops = [_LoopOp("a"), _LoopOp("b")]
+        graph = SimpleNamespace(operations=ops, graph_input_names=[])
+        program = LoopProgram(graph.operations, input_names=())
+        ops.insert(1, _LoopOp("x"))
+        allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=4096)
+        with (
+            patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
+            patch.object(allocator_module, "mem_usage_by_buf", return_value={}),
+            patch.object(allocator, "_op_inputs_good_for_lx_inplace", return_value=[]),
+            self.assertRaisesRegex(
+                RuntimeError, "_determine_in_place_division_invariant.*stale"
+            ),
+        ):
+            allocator._determine_in_place_division_invariant(graph, program=program)
+
+    def test_generate_buffers_rejects_a_stale_program(self):
+        """The placement path's site checks its program before reading uses."""
+        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+            FirstFitLayoutSolver,
+        )
+
+        ops = [_LoopOp("a"), _LoopOp("b")]
+        graph = SimpleNamespace(operations=ops, graph_input_names=[])
+        program = LoopProgram(graph.operations, input_names=())
+        ops.insert(1, _LoopOp("x"))
+        allocator = ScratchpadAllocator(FirstFitLayoutSolver, size=4096)
+        with (
+            patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
+            self.assertRaisesRegex(RuntimeError, "_generate_buffers.*stale"),
+        ):
+            allocator._generate_buffers(graph, program=program)
+
+    def test_build_cd_bound_buffers_rejects_a_stale_program(self):
+        """The co-opt path's per-plan site checks its program before reading
+        uses."""
+        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+            CpSatLayoutSolver,
+        )
+
+        ops = [_LoopOp("a"), _LoopOp("b")]
+        graph = SimpleNamespace(operations=ops, graph_input_names=[])
+        program = LoopProgram(graph.operations, input_names=())
+        ops[0], ops[1] = ops[1], ops[0]
+        allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=4096)
+        with (
+            patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
+            self.assertRaisesRegex(RuntimeError, "_build_cd_bound_buffers.*stale"),
+        ):
+            allocator._build_cd_bound_buffers(
+                graph,
+                None,
+                SimpleNamespace(divisions={}),
+                program=program,
+            )
 
     def test_missing_drain_anchor_raises_instead_of_falling_back(self):
         """After LX is committed there is no late decline."""
@@ -8848,9 +9272,13 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         span=64,
         real_gaps=False,
         in_loop=None,
+        extern_after=False,
     ):
         """``in_loop`` is ``"producer"`` or ``"consumer"``: that op sits in a
-        LoopNode body in the program the staging builds after the solve."""
+        LoopNode body in the program the staging builds after the solve.
+        ``extern_after`` puts an extern kernel after the collective and a
+        repointable reader of the result after that, and runs the real extern
+        check."""
         from contextlib import nullcontext
 
         from torch_spyre._inductor.loop_node import LoopNode
@@ -8891,6 +9319,14 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         operations = [inserted, producer, collective]
         if extra_reader:
             operations.insert(2, access("reader", reads=("result",)))
+        if extern_after:
+            from torch._inductor.ir import ExternKernel
+
+            extern = MagicMock(spec=ExternKernel)
+            extern.get_name.return_value = "extern"
+            extern.origins = ()
+            extern.get_read_writes.return_value = access("extern").get_read_writes()
+            operations += [extern, access("late_reader", reads=("result",))]
         graph = SimpleNamespace(
             operations=operations,
             graph_input_names=[],
@@ -8934,8 +9370,21 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             ),
             patch.object(allocator_module, "origin_in_graph", return_value=object()),
             patch.object(
-                allocator_module, "_extern_kernel_in_live_range", return_value=False
+                allocator_module,
+                "_extern_kernel_in_live_range",
+                **(
+                    {"wraps": allocator_module._extern_kernel_in_live_range}
+                    if extern_after
+                    else {"return_value": False}
+                ),
             ) as external,
+            patch.object(
+                allocator_module.GraphEditor,
+                "is_repointable_access",
+                return_value=True,
+            )
+            if extern_after
+            else nullcontext(),
             patch.object(
                 allocator_module,
                 "_collective_stage_storage_is_private",
@@ -8976,9 +9425,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         held = LifetimeBoundBuffer("held", 128, [0], address=64)
         with (
             allocator_module.config.patch(lx_collective_output_staging=False),
-            patch.object(
-                allocator_module, "calculate_liveness", return_value={}
-            ) as live,
+            patch.object(allocator_module, "liveness", return_value={}) as live,
             patch.object(allocator_module, "FirstFitLayoutSolver") as gaps,
             patch.object(
                 allocator_module, "clone_at_graph_boundaries", return_value=True
@@ -9008,9 +9455,28 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         allocator, buffer, graph, collective, external, gap, views = self._run_stage()
         self.assertEqual(allocator._collective_output_stages, {"result": (collective,)})
         self.assertEqual(buffer.address, 0)
-        external.assert_called_once_with(graph, [1, 2], excluded_op=collective)
+        external.assert_called_once_with(graph, (1, 2), excluded_op=collective)
         gap.assert_called_once_with(graph, "result", [1, 2])
         views.assert_called_once()
+
+    def test_collective_check_keeps_the_producer_to_collective_range(self):
+        """The LX value lives only from the producer to the collective: an
+        extern kernel after the collective, before a later reader that moves to
+        the HBM drain, does not block staging."""
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _extern_kernel_in_live_range,
+        )
+
+        allocator, buffer, graph, collective, external, *_ = self._run_stage(
+            extern_after=True
+        )
+        self.assertEqual(allocator._collective_output_stages["result"][0], collective)
+        self.assertEqual(buffer.address, 0)
+        external.assert_called_once_with(graph, (1, 2), excluded_op=collective)
+        # The buffer's whole range, to the late reader, reaches the extern kernel.
+        self.assertTrue(
+            _extern_kernel_in_live_range(graph, (1, 4), excluded_op=collective)
+        )
 
     def test_an_op_inside_a_loop_body_is_not_staged(self):
         # The loop-free twin is staged, so the declines below can fail.
@@ -9246,7 +9712,10 @@ class _LoopOp:
         self.name = name
         self.operation_name = name
         if path is not None:
-            self.loop_member = SimpleNamespace(loop_group_id=path)
+            # loop_count lets LoopProgram read each level's trip count.
+            self.loop_member = SimpleNamespace(
+                loop_group_id=path, loop_count=[2] * len(path)
+            )
         self._mutates = list(mutates)
 
     def get_name(self):
@@ -9284,7 +9753,7 @@ class TestHoistedInputClone(unittest.TestCase):
     """An LX clone of a graph input read inside a counted loop runs once, before it.
 
     The clone copies the whole input, so re-running it every trip rewrites the
-    same LX bytes; ``counted_loop_lifetime_overrides`` already reserves the
+    same LX bytes; ``loop_lifetime_overrides`` already reserves the
     input's address from the loop's entry.  These tests pin the entry choice,
     the decline cases and the push call shape.
     """
@@ -9309,7 +9778,7 @@ class TestHoistedInputClone(unittest.TestCase):
         self.assertIsNone(counted_loop_entry(ops, pre))
 
     def test_extern_kernel_with_loop_info_is_not_a_member(self):
-        # Same rule as counted_loop_lifetime_overrides: an extern kernel runs once.
+        # Same rule as loop_lifetime_overrides: an extern kernel runs once.
         from torch_spyre._inductor.loop_facts import counted_loop_path
         from torch_spyre._inductor.scratchpad.utils import counted_loop_entry
 
@@ -9320,6 +9789,8 @@ class TestHoistedInputClone(unittest.TestCase):
 
     def test_entry_is_the_loop_start_the_lifetime_overrides_reserve_from(self):
         """The hoist position and the reserved interval are the same index."""
+        from torch_spyre._inductor import loop_queries as loop_queries_module
+        from torch_spyre._inductor.loop_queries import LoopProgram
         from torch_spyre._inductor.scratchpad import utils as utils_module
         from torch_spyre._inductor.scratchpad.utils import counted_loop_entry
 
@@ -9338,10 +9809,17 @@ class TestHoistedInputClone(unittest.TestCase):
             "tail": SimpleNamespace(reads=[], writes=[SimpleNamespace(name="tail")]),
         }
         graph = SimpleNamespace(operations=ops, graph_input_names=["x"])
-        with patch.object(
-            utils_module, "op_read_writes", side_effect=lambda op: rw[op.name]
+        with (
+            patch.object(
+                utils_module, "op_read_writes", side_effect=lambda op: rw[op.name]
+            ),
+            patch.object(
+                loop_queries_module,
+                "op_read_writes",
+                side_effect=lambda op: rw[op.name],
+            ),
         ):
-            starts, ends = utils_module.counted_loop_lifetime_overrides(graph)
+            starts, ends = utils_module.loop_lifetime_overrides(LoopProgram(graph))
         entry = counted_loop_entry(ops, reader)
         self.assertEqual(starts["x"], ops.index(entry))
         self.assertEqual(ends["x"], len(ops))
@@ -9513,6 +9991,8 @@ class TestHoistedInputClone(unittest.TestCase):
         """
         from collections import namedtuple
 
+        from torch_spyre._inductor import loop_queries as loop_queries_module
+        from torch_spyre._inductor.loop_queries import LoopProgram
         from torch_spyre._inductor.scratchpad import utils as utils_module
         from torch_spyre._inductor.scratchpad.allocator import (
             ScratchpadAllocator,
@@ -9547,11 +10027,22 @@ class TestHoistedInputClone(unittest.TestCase):
                     ),
                 }
                 graph = SimpleNamespace(operations=ops, graph_input_names=["x"])
-                with patch.object(
-                    utils_module, "op_read_writes", side_effect=lambda op: rw[op.name]
+                with (
+                    patch.object(
+                        utils_module,
+                        "op_read_writes",
+                        side_effect=lambda op: rw[op.name],
+                    ),
+                    patch.object(
+                        loop_queries_module,
+                        "op_read_writes",
+                        side_effect=lambda op: rw[op.name],
+                    ),
                 ):
                     lifetimes = utils_module.calculate_liveness(graph)
-                    starts, ends = utils_module.counted_loop_lifetime_overrides(graph)
+                    starts, ends = utils_module.loop_lifetime_overrides(
+                        LoopProgram(graph)
+                    )
                 last_reader = ops[lifetimes["x"][-1]]
                 edge = ScratchpadAllocator._inplace_edge_ok(
                     child_pointwise_inputs=["x"],
