@@ -9885,6 +9885,68 @@ class TestHoistedInputClone(unittest.TestCase):
             )
             self.assertIn("x", utils_module.loop_lifetime_overrides(program)[1])
 
+    def test_no_hoist_when_the_reader_ended_the_loop_before_push(self):
+        """The last-reader rule asks the program from before push (``before_push``).
+
+        Before push ``reader`` is the body's last op, so no end override widens
+        x and the reverse-parent edge may give x's slot to ``reader``. An earlier
+        push edit then puts an output clone after ``reader`` in the body (an
+        output clone with no drain plan follows its last writer). The program
+        built after that edit no longer sees ``reader`` end the loop; the hoist
+        must still be declined, or the next trip reads the overwritten bytes.
+        """
+        from torch_spyre._inductor.loop_node import LoopNode, OpsView, insert_after
+        from torch_spyre._inductor.scratchpad import utils as utils_module
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _hoisted_input_clone_entry,
+        )
+
+        pre = _LoopOp("pre")
+        head = _LoopOp("head")
+        reader = _LoopOp("reader")
+        clone = _LoopOp("clone")
+        loop = LoopNode("loop", [head, reader], induction=None, trip_count=4)
+        rw = {
+            "pre": SimpleNamespace(reads=[], writes=[SimpleNamespace(name="pre")]),
+            "head": SimpleNamespace(reads=[], writes=[SimpleNamespace(name="head")]),
+            "reader": SimpleNamespace(
+                reads=[SimpleNamespace(name="x")],
+                writes=[SimpleNamespace(name="reader")],
+            ),
+            "clone": SimpleNamespace(
+                reads=[SimpleNamespace(name="reader")],
+                writes=[SimpleNamespace(name="clone")],
+            ),
+        }
+        graph = SimpleNamespace(
+            operations=OpsView([pre, loop]), graph_input_names=["x"]
+        )
+        with (
+            patch.object(
+                utils_module, "op_read_writes", side_effect=lambda op: rw[op.name]
+            ),
+            patch.object(
+                loop_queries_module,
+                "op_read_writes",
+                side_effect=lambda op: rw[op.name],
+            ),
+        ):
+            before_push = LoopProgram(graph)
+            self.assertNotIn("x", utils_module.loop_lifetime_overrides(before_push)[1])
+            insert_after(graph.operations, reader, clone)
+            self.assertEqual(loop.body, [head, reader, clone])
+            program = LoopProgram(graph)
+            # The program after the edit alone would hoist.
+            self.assertIs(
+                _hoisted_input_clone_entry(graph, "x", [reader], program=program),
+                head,
+            )
+            self.assertIsNone(
+                _hoisted_input_clone_entry(
+                    graph, "x", [reader], program=program, before_push=before_push
+                )
+            )
+
     def test_no_hoist_when_an_extern_kernel_is_the_first_op_of_the_body(self):
         """An off-Spyre extern kernel first in a built body is the loop entry.
 
@@ -10075,8 +10137,8 @@ class TestHoistedInputClone(unittest.TestCase):
         """Push two LX-resident inputs, ``x`` and ``y``, read by ops on loop
         ``path`` (``None``: no loop), with the loop checks on. The mocked editor
         does not edit the graph, so this records the call shape only: each hoist
-        decision with the program it got, every ``LoopProgram`` built, and the
-        editor."""
+        decision with the program it got, every ``LoopProgram`` push built, and
+        the editor."""
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
         from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
@@ -10106,9 +10168,9 @@ class TestHoistedInputClone(unittest.TestCase):
             built.append(program)
             return program
 
-        def recording_entry(g, name, us, *, program):
-            seen.append((name, program, len(built)))
-            return real_entry(g, name, us, program=program)
+        def recording_entry(g, name, us, *, program, before_push):
+            seen.append((name, program, before_push, len(built)))
+            return real_entry(g, name, us, program=program, before_push=before_push)
 
         with (
             patch.dict("os.environ", {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
@@ -10131,11 +10193,13 @@ class TestHoistedInputClone(unittest.TestCase):
         (the mocked editor does not edit the graph: this pins the call shape), and
         none is built for a buffer that is not an input."""
         seen, built, editor = self._push_two_inputs((0,))
-        self.assertEqual([name for name, _, _ in seen], ["x", "y"])
-        # One program per input, built just before its own clone decision.
-        self.assertEqual([count for _, _, count in seen], [1, 2])
+        self.assertEqual([name for name, *_ in seen], ["x", "y"])
+        # One program of the graph before push, then one per input, built just
+        # before its own clone decision.
+        self.assertEqual([count for *_, count in seen], [2, 3])
         self.assertIsNot(seen[0][1], seen[1][1])
-        self.assertEqual(len(built), 2)
+        self.assertEqual([before for _, _, before, _ in seen], [built[0], built[0]])
+        self.assertEqual(len(built), 3)
         self.assertEqual(editor.push_allocation_with_clone.call_count, 2)
 
     def test_push_builds_one_program_for_a_graph_with_no_loop(self):

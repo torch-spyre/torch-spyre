@@ -731,6 +731,7 @@ def _hoisted_input_clone_entry(
     users: Sequence[Operation],
     *,
     program: LoopProgram,
+    before_push: Optional[LoopProgram] = None,
 ) -> Optional[Operation]:
     """Where an LX clone of graph input ``name`` may run once, before its loop.
 
@@ -745,11 +746,14 @@ def _hoisted_input_clone_entry(
     happens.
 
     ``program`` is the loop program of ``graph`` as it is now (built after the
-    last push edit); the loops, their entries and ends are its answers.  They
-    agree with the lifetimes ``loop_lifetime_overrides`` reserved on any graph
-    state push has not edited; after earlier push edits the hoist asks the
-    graph as it stands, as the old membership scan did.  A stale program
-    raises ``RuntimeError`` while the loop checks are on.
+    last push edit); where the clone goes (the loop, its entry and end) is its
+    answer.  ``before_push`` is the program of the graph before push edited it
+    (``program`` when omitted, a graph push has not edited): the last-reader
+    rule below is a question about the lifetimes reserved before push, so it
+    asks ``before_push``.  An earlier push edit can put an op after the last
+    reader in the body (an output clone follows its last writer), and the
+    program after that edit would no longer see the reader end the loop.  A
+    stale ``program`` raises ``RuntimeError`` while the loop checks are on.
 
     Returns the loop's entry operation (:func:`loop_entry`), or ``None`` (clone
     stays where it is today) when the first consumer runs in no loop, when any
@@ -757,8 +761,9 @@ def _hoisted_input_clone_entry(
     writes), or when an opaque extern kernel runs between the loop entry and
     the first consumer (the clone's LX bytes would be live across it, which
     the residency gate only checked from the first use on), or when the
-    input's last reader is the last operation of its outermost loop's span
-    (whether or not that loop's operations carry ``loop_member``): no lifetime
+    input's last reader is the last operation of its outermost loop's span in
+    ``before_push`` (whether or not that loop's operations carry
+    ``loop_member``), or is an op ``before_push`` does not hold: no lifetime
     end override widens the clone then, so the reverse-parent in-place edge
     (``_handoff_parent_end``) may hand its slot to that reader, and the next
     trip would read the overwritten bytes that a per-trip clone re-copies.
@@ -793,11 +798,16 @@ def _hoisted_input_clone_entry(
     # of the program built after the last push edit (as above).
     if _multi_output_extern_kernel_in_live_range(graph, (start, end)):
         return None
-    last_outer = program.outermost(users[-1])
+    before = program if before_push is None else before_push
+    try:
+        last_outer = before.outermost(users[-1])
+        last_slot = before.slot(users[-1])
+    except KeyError:
+        return None
     if last_outer is not None:
-        last_span = program.span(last_outer)
+        last_span = before.span(last_outer)
         assert last_span is not None  # users[-1] runs in ``last_outer``
-        if last_span[1] == program.slot(users[-1]):
+        if last_span[1] == last_slot:
             return None
     return entry
 
@@ -2309,10 +2319,20 @@ class ScratchpadAllocator:
         drain_plans = self._validated_drain_plans
         op_by_name = {op.name: op for op in graph.operations} if drain_plans else {}
         buffers_by_name = {buf.name: buf for buf in buffers} if drain_plans else {}
-        # Push inserts clones and rewires their readers; it never adds a loop.
-        # So a graph with no loop at the first input clone has none later, and
-        # no clone can be hoisted: known after the first program (None: not yet).
-        graph_has_loops: Optional[bool] = None
+        # The graph before push edits it, built only when an input clone may be
+        # hoisted. The hoist's last-reader rule asks it: an earlier clone in this
+        # loop can put an op after that reader in a body (an output clone follows
+        # its last writer), which the program built after the edit would see.
+        # Push inserts clones and rewires their readers; it never adds a loop, so
+        # a graph with no loop here has none later and no clone can be hoisted.
+        before_push: Optional[LoopProgram] = None
+        if any(
+            b.address is not None and b.name in inputs and buffer_users[b.name]
+            for b in buffers
+        ):
+            before_push = LoopProgram(graph)
+            if not any(before_push.loops_of(op) for op in before_push.ops()):
+                before_push = None
 
         for b in buffers:
             if b.address is None or b.name.startswith("__spyre_lx_relayout__:"):
@@ -2326,16 +2346,14 @@ class ScratchpadAllocator:
                 # the graph.
                 hoist_before = None
                 users = buffer_users[b.name]
-                if users and graph_has_loops is not False:
-                    program = LoopProgram(graph)
-                    if graph_has_loops is None:
-                        graph_has_loops = any(
-                            program.loops_of(op) for op in program.ops()
-                        )
-                    if graph_has_loops:
-                        hoist_before = _hoisted_input_clone_entry(
-                            graph, b.name, users, program=program
-                        )
+                if users and before_push is not None:
+                    hoist_before = _hoisted_input_clone_entry(
+                        graph,
+                        b.name,
+                        users,
+                        program=LoopProgram(graph),
+                        before_push=before_push,
+                    )
                 new_buffer = graph_editor.push_allocation_with_clone(
                     buf,
                     buffer_users[b.name],
