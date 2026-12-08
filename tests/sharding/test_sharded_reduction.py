@@ -240,7 +240,9 @@ def test_shard_local_mean_close_to_cpu(keepdim):
     n = num_shards()
     src = _small_ints((3, 4 * n, 64), seed=2)
     x = _sharded(src, 1, n)
-    fn = lambda t: t.mean(0, keepdim=keepdim)  # noqa: E731
+
+    def fn(t):
+        return t.mean(0, keepdim=keepdim)
 
     y = torch.compile(fn, dynamic=False)(x)
 
@@ -544,43 +546,59 @@ def test_full_cross_shard_reduction_matches_cpu(launched, fn, exact):
     else:
         # fp16 accumulation order: the ring sums per-core partials, CPU sums
         # in its own order (measured: 0.06% at 8 shards, 0.24% at 16, where
-        # the sum is a few thousand and one fp16 ulp is 4).
+        # the sum is a few thousand and one DL16 ulp is 4; an fp16 ulp is 2).
         assert torch.allclose(y.cpu().float(), fn(src).float(), rtol=5e-3, atol=0)
 
 
 @requires_emulation
 def test_full_cross_shard_sum_combines_every_shard_exactly():
-    """Each column block of 4 holds one shard's index, so the full sum is
-    exactly 256 * (0 + 1 + ... + n-1) -- any missing, doubled or foreign
-    shard partial, or a wrongly-reduced non-shard dim, breaks the equality.
-    256 * 120 = 30720 at 16 shards is fp16-exact (a multiple of 2048 below
-    the fp16 limit)."""
+    """Every shard contributes a distinct, nonzero value, so a missing or
+    doubled shard partial -- or a wrongly-reduced non-shard dim -- breaks
+    the equality. (The earlier input of this test filled shard 0 with
+    zeros, so a missing or doubled shard-0 partial was invisible; it
+    happened to sum exactly on this device, but only in the ring's order --
+    a sequential DL16 accumulation rounds its running sums above 1024,
+    where the spacing is 2.)
+
+    One row per shard: input [1, n, 64] is Shard(1) (each core's shard is
+    [1, 1, 64]), column c is filled with c+1, so shard c contributes
+    64 * (c+1) <= 1024 and the full sum is 64 * n(n+1)/2 (2304 at 8 shards,
+    8704 at 16). Every partial and every running sum is a multiple of 64,
+    which is exact in the device's DL16 format at any magnitude below 32768
+    regardless of accumulation order -- the check does not depend on the
+    ring summing in any particular order.
+    """
     n = num_shards()
-    cols = 4 * n
-    shard_of_col = (torch.arange(cols) // 4).view(1, cols, 1)
-    src = shard_of_col.expand(1, cols, 64).to(torch.float16).contiguous()
+    src = (torch.arange(n) + 1).view(1, n, 1).expand(1, n, 64)
+    src = src.to(torch.float16).contiguous()
     x = _sharded(src, 1, n)
 
     y = torch.compile(lambda t: t.sum(), dynamic=False)(x)
 
-    assert y.cpu().item() == 64 * 4 * (n * (n - 1) // 2)
+    assert y.cpu().item() == 64 * (n * (n + 1) // 2)
 
 
 @requires_emulation
 def test_cross_shard_mean_of_multiple_dims_divides_by_the_global_extent():
     """mean over the shard dim and other dims divides once, by the global
     element count. Every element is the same constant c, so the true mean is
-    c exactly; a backend that divided by a core's local extent (3 * 4) would
-    return c * n, one that divided by the shard extent only would return
-    c * (3 * 4 * 64 / (4 * n))."""
+    c; a backend that divided by a core's local extent (3 * 4) would return
+    c * n, one that divided by the shard extent only would return
+    c * (3 * 4 * 64 / (4 * n)) -- factor errors, far outside the tolerance.
+    c is a power of two, so every partial and running sum is exact whatever
+    the accumulation order; the device's division itself is inexact by up
+    to one ulp (measured: 3.9961 for c=4). The tolerance covers two ulps,
+    for headroom across deeptools builds."""
     n = num_shards()
-    c = 5
+    c = 4
     src = torch.full((3, 4 * n, 64), float(c), dtype=torch.float16)
     x = _sharded(src, 1, n)
 
     y = torch.compile(lambda t: t.mean((0, 1)), dynamic=False)(x)
 
-    assert torch.equal(y.cpu(), torch.full((64,), float(c), dtype=torch.float16))
+    assert torch.allclose(
+        y.cpu(), torch.full((64,), float(c), dtype=torch.float16), rtol=2e-3, atol=0
+    )
 
 
 @requires_emulation
@@ -632,15 +650,20 @@ def test_two_full_cross_shard_reductions_in_one_graph(launched):
 @requires_emulation
 def test_full_cross_shard_mean_divides_by_the_global_extent():
     """The same pin for a full mean: the divisor is the whole tensor's
-    element count (3 * 4n * 64), not any per-core or per-dim extent."""
+    element count (3 * 4n * 64), not any per-core or per-dim extent -- a
+    wrong divisor is off by a factor, far outside the tolerance. c is a
+    power of two, so the sums are exact in any accumulation order; the
+    device's division is inexact by up to one ulp (measured: 3.9961 for
+    c=4). The tolerance covers two ulps, for headroom across deeptools
+    builds."""
     n = num_shards()
-    c = 5
+    c = 4
     src = torch.full((3, 4 * n, 64), float(c), dtype=torch.float16)
     x = _sharded(src, 1, n)
 
     y = torch.compile(lambda t: t.mean(), dynamic=False)(x)
 
-    assert y.cpu().item() == float(c)
+    assert abs(y.cpu().item() - c) <= 2e-3 * c
 
 
 @requires_emulation
@@ -802,7 +825,7 @@ def test_fused_flatten_sum_on_sharded_fails_closed():
     fused flatten+sum can split more than one reduced dim across cores
     (#6938); here _reduced_input_dims rejects the non-plain read before any
     split is chosen, and verify_non_unified_split backstops the committed
-    division even if one were (adversarial-review gap on #6984)."""
+    division even if a split slipped past that check."""
     n = num_shards()
     src = _small_ints((3, 4 * n, 64))
     x = _sharded(src, 1, n)

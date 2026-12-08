@@ -2219,13 +2219,12 @@ def test_set_of_plain_spyre_tensor_takes_the_source_layout():
     """set_(source) of a plain (unified) Spyre tensor takes the source's
     device layout, DMA metadata and reservation contract, not the result's
     old ones: the storage rebinding moves bytes, and a stale layout would
-    read them through the wrong shape's layout (PR #6866 review).
+    read them through the wrong shape's layout.
 
     The shapes are chosen so a stale layout MISREADS: [8, 64] rows are one
     stick, but [16, 128] rows are two sticks, so row r sits at a different
     device offset per layout — torch.equal cannot pass if the layout is
-    stale (rereview: the earlier [8,64]-vs-reserved-[8,64] pair addressed
-    the same bytes either way and did not discriminate).
+    stale.
     """
     b_cpu = (torch.arange(16 * 128) % 97).reshape(16, 128).to(torch.float16)
     a = torch.zeros(8, 64, dtype=torch.float16).to("spyre")
