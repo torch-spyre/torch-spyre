@@ -2768,6 +2768,9 @@ def _topk_layouts(
             # for a view [2, 3072] -> (8, 768), where moving the stick onto it
             # is infeasible (#5850). Where a dense restickify exists it is
             # cheaper and the beam search keeps choosing it.
+            # TODO(#7067): the size-1 path pads the data 64x, so for a split view
+            # it is slower than a dense restickify would be, e.g. (64,3072) ->
+            # (256,768) takes about 2.1 ms against 0.29 ms with a copy.
             # Only for a STANDARD input (or when no dim survives, as before):
             # the size-1 restickify target is built STANDARD, so on a staggered
             # input (DL16_TO_FP32, e.g. an fp16 -> fp32 cast on device) it would
