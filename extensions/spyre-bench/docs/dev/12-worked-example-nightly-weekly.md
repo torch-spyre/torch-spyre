@@ -610,19 +610,16 @@ The adopting Project supplies the other half, once:
         ops:
           run:
             est: 6m
+            # bench-case owns the runner's own flag names, so renaming one is a
+            # change to mk/bench.mk and never to this catalog.
             command:
-              - python3
-              - benchmarks/tools/run_kernel_case.py
-              - --op
-              - '{benchmark}'
-              - --shape
-              - '{case.flags.input_shapes}'
-              - --suite-dir
-              - '{out_dir}/suite'
-              - --raw-dir
-              - '{raw_dir}'
-              - --repeat-dir
-              - '{repeat_dir}'
+              - make
+              - bench-case
+              - BENCH_CASE_OP={benchmark}
+              - BENCH_CASE_SHAPE={case.flags.input_shapes}
+              - BENCH_SUITE_DIR={out_dir}/suite
+              - BENCH_RAW_DIR={raw_dir}
+              - BENCH_REPEAT_DIR={repeat_dir}
           identity:
             mode: ingest
             profile: kernel

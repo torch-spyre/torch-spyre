@@ -56,6 +56,7 @@ from .errors import Unsupported
 from .ir import (
     AllGatherKernel,
     AllReduceKernel,
+    AllToAllKernel,
     BroadcastKernel,
     SpyreConstantFallback,
     SpyreEmptyFallback,
@@ -908,13 +909,25 @@ def lower_topkvalue(x, k, dim):
     return result
 
 
+@register_spyre_lowering(torch.ops.spyre.to_int_floored)
+def lower_to_int_floored(x, dtype):
+    if dtype not in (torch.int32, torch.int64):
+        raise Unsupported(f"to_int_floored to {dtype}: expected int32 or int64")
+    # The device conversion floors, so skipping the trunc gives floor.
+    return to_dtype(x, dtype, skip_trunc=True)
+
+
 @register_spyre_lowering(torch.ops.spyre.topkindex)
 def lower_topkindex(x, k, dim):
-    result = Reduction.create(
-        reduction_type="topkindex",
-        input_node=x,
-        **_topk_reduction_kwargs(x, k, dim),
-    )
+    kwargs = _topk_reduction_kwargs(x, k, dim)
+    if V.graph.sizevars.statically_known_equals(kwargs["reduction_ranges"][0], 1):
+        # Inductor turns a reduction over one element into a pointwise op that
+        # returns the element, which for an index reduction is the value, not 0.
+        result = lower_full(
+            kwargs["ranges"], 0, dtype=kwargs["dst_dtype"], device=kwargs["device"]
+        )
+    else:
+        result = Reduction.create(reduction_type="topkindex", input_node=x, **kwargs)
     result.realize()
     return result
 
@@ -1933,6 +1946,21 @@ def lower_slice_scatter(self, src, dim=0, start=None, end=None, step=1):
     sliced_output = ir.SliceView.create(output, dim, start, end)
     lowering.mutate_to(sliced_output, src)
     return output
+
+
+@register_spyre_lowering(torch.ops.spyre.copy)
+def lower_copy(x):
+    loader = x.make_loader()
+    pw = Pointwise.create(
+        device=x.get_device(),
+        dtype=x.get_dtype(),
+        inner_fn=loader,
+        ranges=x.get_size(),
+        origin_node=V.get_current_node(),
+        traceback=x.get_traceback(),
+    )
+    pw.realize()
+    return pw
 
 
 @register_spyre_lowering(torch.ops.spyre.restickify)
@@ -3412,6 +3440,63 @@ def lower_c10d_all_gather(tensor, group_size, group_name):
         group_name,
     )
     return _all_gather(tensor, group_size, group_name)
+
+
+@register_spyre_lowering(_c10d.all_to_all_single.default)
+def lower_c10d_all_to_all_single(
+    tensor, output_split_sizes, input_split_sizes, group_name
+):
+    """Out-of-place all_to_all along dim 0, with even or uneven splits.
+
+    Slice j (``input_split_sizes[j]`` rows) of this rank's input goes to rank
+    j; the output concatenates, by source rank, the ``output_split_sizes[j]``
+    rows received from rank j, so its dim 0 is ``sum(output_split_sizes)``.
+    Only static splits are supported.  Device-layout and alignment limits are
+    checked at codegen (``AllToAllKernel``); that the splits agree across ranks
+    is checked by spyre-comms when the plan is built.
+    """
+    group_size = len(input_split_sizes)
+    if group_size == 0 or len(output_split_sizes) != group_size:
+        raise Unsupported(
+            "all_to_all_single: input/output split lists must be non-empty and "
+            f"of equal length (input_split_sizes={input_split_sizes}, "
+            f"output_split_sizes={output_split_sizes})"
+        )
+    splits = [*input_split_sizes, *output_split_sizes]
+    if not all(isinstance(s, (int, sympy.Integer)) for s in splits):
+        raise Unsupported(
+            "all_to_all_single: split sizes must be static integers "
+            f"(input_split_sizes={input_split_sizes}, "
+            f"output_split_sizes={output_split_sizes})"
+        )
+    input_split_sizes = [int(s) for s in input_split_sizes]
+    output_split_sizes = [int(s) for s in output_split_sizes]
+    dim0 = tensor.get_size()[0]
+    if any(s < 0 for s in splits) or sum(input_split_sizes) != dim0:
+        raise Unsupported(
+            "all_to_all_single: split sizes must be non-negative and "
+            f"input_split_sizes must sum to dim 0 (input_split_sizes="
+            f"{input_split_sizes}, output_split_sizes={output_split_sizes}, "
+            f"dim0={dim0})"
+        )
+
+    logger.debug(
+        "Lowering _c10d_functional.all_to_all_single (input_split_sizes=%s, "
+        "output_split_sizes=%s, group_name='%s')",
+        input_split_sizes,
+        output_split_sizes,
+        group_name,
+    )
+    tensor = _realize_collective_input(tensor)
+    return ir.TensorBox.create(
+        AllToAllKernel.create_out_of_place(
+            _c10d.all_to_all_single.default,
+            tensor,
+            output_split_sizes,
+            input_split_sizes,
+            group_name,
+        )
+    )
 
 
 @register_spyre_lowering(_c10d.all_gather_into_tensor_coalesced.default)
