@@ -3204,6 +3204,16 @@ def stick_compatible(coords: "list[list[sympy.Expr]]") -> bool:
     return len(stick_vars) <= 1 and stick_vars.isdisjoint(nonstick_vars)
 
 
+def is_broadcast_along_stick(target_stick: sympy.Expr, in_dep: MemoryDep) -> bool:
+    """Return True if the input is broadcast along the output's stick dimension.
+
+    The output stick coordinate depends on loop variables (a constant stick is
+    not a broadcast), and none of them appear in the input's index.
+    """
+    stick_vars = target_stick.free_symbols
+    return bool(stick_vars) and stick_vars.isdisjoint(in_dep.index.free_symbols)
+
+
 def is_sparse_stl(stl) -> bool:
     """Return True if stl has the stride_map pattern of a sparse Spyre layout.
 
@@ -3865,29 +3875,29 @@ def compute_restickify_needed(
                 return True, expanded_stl
             sparse_target = expanded_stl
 
+    # Stick expression to restickify the input to. Defaults to the output's stick,
+    # which requires its loop variable to index the input too. Overridden below
+    # when it does not (e.g. input broadcast along the output's stick dim).
+    restickify_target = target_stick
     if (
-        bool(target_stick.free_symbols)
-        and target_stick.free_symbols.isdisjoint(in_dep.index.free_symbols)
+        is_broadcast_along_stick(target_stick, in_dep)
         and sparse_target is None
         and in_stick_offset_free
         and not is_sparse_stl(in_stl)
         # Matmul edges target the input's own dep, so they are excluded.
         and not _is_matmul_op(op)
     ):
-        # Size-1 stick: the output stick is a variable that no device dim of the input
-        # carries (the input is broadcast along it). Target a size-1 stick instead
-        # (target_stick = 0), which compute_restickify_target_layout delegates to
-        # compute_size1_restickify_layout. Because target_stick's variable does not
-        # appear in in_dep.index, the resulting size-1 layout is guaranteed to be
-        # stick-compatible with the output.
-        target_stick = sympy.S.Zero
+        # The input has no dim for the output's stick variable, so the stick cannot
+        # move there. Use a size-1 stick (target 0) instead; it is stick-compatible
+        # with the output since that variable is absent from the input.
+        restickify_target = sympy.S.Zero
 
     # Local import avoids circular dependency (propagate_layouts imports pass_utils).
     from .propagate_layouts import PropArg  # noqa: PLC0415
 
     arg = PropArg(in_dep, in_host, [in_stl])
     target = compute_restickify_target_layout(
-        in_stl, in_host, target_stick, ic, idc, arg=arg
+        in_stl, in_host, restickify_target, ic, idc, arg=arg
     )
     return True, sparse_target if target is None else target
 
