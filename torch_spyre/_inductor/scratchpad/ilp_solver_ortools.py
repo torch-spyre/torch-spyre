@@ -1223,7 +1223,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
           the tile alive, along with the copy op when the buffer is cut.
         - An untiled buffer read by a tiled op is read again on every iteration
           of that op's nest, so it stays alive until the nest ends
-          (``counted_loop_lifetime_overrides`` on the applied graph). An input
+          (``loop_lifetime_overrides`` of the applied graph's program). An input
           clone read by a tiled op may also be hoisted to the nest's entry, so
           its ``start`` reaches back to that op's ``nest_start``.
 
