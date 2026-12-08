@@ -976,15 +976,17 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
           const int64_t boundary = dma_sizes[i] * dma_strides[i];
           const int64_t fit = boundary / dev_stride;
           if (size <= fit) break;
-          // A stride of more than half the row fits once (fit == 1): a split
-          // would leave the dim as it is, and the loop would never end
-          // (#6981). Such a view steps across rows; it cannot be split.
+          // A stride of more than half the row it falls in has fit == 1: a
+          // split would leave the dim as it is, and the loop would never end
+          // (#6981). Such a dim cannot be split into rows. Copies in both
+          // directions get here: a view whose stride is one of the layout's
+          // own strides passes the D2H staging pre-check.
           TORCH_CHECK(fit >= 2,
                       "copies of this view of a Spyre tensor are not supported "
                       "yet: a dimension of ",
                       dev_sizes[j], " elements with stride ", dev_strides[j],
-                      " steps across rows of the allocation (", dma_sizes,
-                      "). ", advice);
+                      " cannot be split into rows of the allocation (",
+                      dma_sizes, "). ", advice);
           TORCH_CHECK(size % fit == 0 && view_offset % boundary < dev_stride,
                       "copies of this view of a Spyre tensor are not supported "
                       "yet: a dimension of ",
