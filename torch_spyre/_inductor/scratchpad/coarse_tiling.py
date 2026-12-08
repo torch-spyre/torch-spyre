@@ -51,6 +51,7 @@ from ..ir import FixedTiledLayout
 from ..logging_utils import get_inductor_logger
 from ..loop_facts import counted_loop_path, is_looped
 from ..loop_node import request_loop_nodes
+from ..loop_queries import LoopProgram
 from ..pass_utils import (
     _prepare_per_core_view,
     iteration_space_from_op,
@@ -415,13 +416,14 @@ class PrescribedRegion:
     counts are the user's, so no compiler tiling may re-tile an op inside one.
 
     ``start``/``stop`` bound the region in ``graph.operations`` (``stop`` is
-    exclusive), and ``names`` holds every operation name in that slice.
-    ``unstamped`` names the ones no loop level stamped.  Lowering can place an
-    op that runs once, outside the loop, between the loop's body ops (the
-    buffer a map loop writes its tiles into, for one), and a later pass can
-    insert an op inside the loop without copying its metadata.  Both are held
-    with the region: tiling either would start a loop group in the middle of
-    the user's loop.
+    exclusive): the slots of the outermost loop's span (``LoopProgram.span``),
+    which are flat positions. ``names`` holds every operation name in that slice.
+    ``unstamped`` names the ones no loop level stamped: an op in the loop
+    node's body that is not a member of the loop, such as an allocation
+    lowering placed there (the buffer a map loop writes its tiles into, for
+    one), or an op a later pass inserted without copying its metadata.  Both
+    are held with the region: tiling either would start a loop group in the
+    middle of the user's loop.
     """
 
     loop_group_id: int
@@ -444,25 +446,37 @@ def _is_spliced(op: Operation) -> bool:
     )
 
 
-def prescribed_regions(operations: Sequence[Operation]) -> list[PrescribedRegion]:
-    """Every ``for_each_tile`` region in ``operations``, in operation order.
+def prescribed_regions(program: LoopProgram) -> list[PrescribedRegion]:
+    """Every ``for_each_tile`` region in ``program``, in operation order.
 
-    A region is seeded by the spliced ops sharing an outermost
-    ``loop_group_id``, and extends over every op between the first and last of
-    them.  Membership is by position rather than by attribute alone, so an op
-    sitting between the loop's body ops is covered whether or not a loop level
-    stamped it.
+    The spliced ops seed the regions (``_is_spliced``, a membership fact). A
+    seed's region is the span of its outermost loop (``program.outermost``), so
+    the seeds of one outermost loop give one region. The region covers every op
+    the loop spans, whether or not a loop level stamped it: in a built node that
+    is the whole body, edges included.
     """
-    spans: dict[int, list[int]] = {}
-    for pos, op in enumerate(operations):
+    ops = program.ops()
+    spans: dict[int, tuple[int, int]] = {}
+    for op in ops:
         if not _is_spliced(op):
             continue
-        outer = counted_loop_path(op, include_extern=True)[0]
-        span = spans.setdefault(outer, [pos, pos])
-        span[1] = pos
+        outer = program.outermost(op)
+        if outer is None:
+            # An extern kernel the lowering stamped runs once, outside its loop.
+            continue
+        if outer.node is not None:
+            group_id = outer.node.group_id
+            assert group_id is not None, f"loop {outer.node.get_name()} has no id"
+        else:
+            group_id = outer.path[0]
+        if group_id in spans:
+            continue
+        span = program.span(outer)
+        assert span is not None  # it holds ``op``
+        spans[group_id] = span
     regions: list[PrescribedRegion] = []
     for group_id, (first, last) in sorted(spans.items(), key=lambda kv: kv[1][0]):
-        members = operations[first : last + 1]
+        members = ops[first : last + 1]
         unstamped = tuple(
             op.get_operation_name() for op in members if not _is_spliced(op)
         )
@@ -750,7 +764,9 @@ def apply_tilings(choices: Mapping[str, TileSpec], graph: GraphLowering) -> None
     # its loop's tiling.  Candidate selection is expected to hold region ops
     # untiled, so reaching this is a bug upstream of the pass.
     region_ops = {
-        name for region in prescribed_regions(graph.operations) for name in region.names
+        name
+        for region in prescribed_regions(LoopProgram(graph))
+        for name in region.names
     }
     for group_ops, _nest in groups_specs:
         clash = [
@@ -971,7 +987,7 @@ class _SolveTilingContext:
         self.pins = _DivisionPins(graph, allow_deferred_read_candidates=True)
         self.region_ops = frozenset(
             name
-            for region in prescribed_regions(graph.operations)
+            for region in prescribed_regions(LoopProgram(graph))
             for name in region.names
         )
         self.readers: dict[str, list[Operation]] = {}

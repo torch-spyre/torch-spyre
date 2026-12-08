@@ -66,6 +66,7 @@ from torch_spyre._inductor import passes as ts_passes
 from torch_spyre._inductor.constants import RESTICKIFY_OP
 from torch_spyre._inductor.loop_facts import counted_loop_path
 from torch_spyre._inductor.loop_node import all_ops
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
 from torch_spyre._inductor.wsr.for_each_tile import Gather, for_each_tile
 import torch_spyre._inductor.wsr.propagate_named_dims as _pnd
@@ -1444,17 +1445,18 @@ class _CollectRegions(CustomPreSchedulingPasses):
         # The leaf ops in program order: graph.operations now keeps its
         # LoopNodes after the pipeline (they reach the scheduler as nodes),
         # and its leaf ops are exactly the flat list the pipeline used to
-        # leave.  The passes that call prescribed_regions run inside the pass
-        # loop, where they see this flat view (OpsView).
+        # leave.  The program is built from the tree (graph.operations), as
+        # the passes that call prescribed_regions build it; its slots are
+        # positions in the flat list, which the slicing assertions index.
         cls.operations = list(all_ops(graph.operations))
-        cls.regions = prescribed_regions(cls.operations)
+        cls.regions = prescribed_regions(LoopProgram(graph.operations))
 
 
 class TestPrescribedRegionsE2E(_DynamoResetTestCase):
     """``prescribed_regions`` on real spliced graphs.
 
-    A region is every op between the first and last op one outermost
-    ``for_each_tile`` loop stamped.  These tests compile the loop and read the
+    A region is the span of one outermost ``for_each_tile`` loop: every op its
+    node's body holds, stamped or not.  These tests compile the loop and read the
     regions off the graph at the end of the pre-scheduling pipeline.
     """
 
