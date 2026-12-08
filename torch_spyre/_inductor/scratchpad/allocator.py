@@ -3506,6 +3506,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         in_place = self._determine_in_place_division_invariant(graph, program=program)
         division_map = self._division_map(
             graph,
+            program=program,
             allow_deferred_read_candidates=True,
             span_overflow_menus=span_overflow_menus,
         )
@@ -4195,6 +4196,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         self,
         graph: GraphLowering,
         *,
+        program: LoopProgram,
         allow_deferred_read_candidates: bool = False,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> "_DivisionMap":
@@ -4218,6 +4220,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         An op in ``span_overflow_menus`` gets divisions of its menu's tilings
         only; any other candidate for it raises ``SolveError``.
 
+        ``program`` is ``graph``'s; the for_each_tile regions are read from it.
+
         Whatever the path, every candidate returned is within the ``sencores`` budget
         -- asserted here because nothing downstream re-checks it (issue #4387).
         """
@@ -4234,10 +4238,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 prescribed_regions,
             )
 
+            program.check_current(graph, where="_division_map")
             self._prescribed_ops = frozenset(
-                name
-                for region in prescribed_regions(graph.operations)
-                for name in region.names
+                name for region in prescribed_regions(program) for name in region.names
             )
             for reader in graph.operations:
                 for name in {dep.name for dep in reader.get_read_writes().reads}:

@@ -10218,5 +10218,114 @@ class TestHoistedInputClone(unittest.TestCase):
             )
 
 
+class _RegionOp(_LoopOp):
+    """A ``_LoopOp`` that ``_is_spliced`` can read: ``spliced`` gives it the
+    ``DimHint`` ``_stamp_direct_loop_info`` appends to every op of a level."""
+
+    def __init__(self, name, path=None, *, spliced=False):
+        super().__init__(name, path)
+        self.dim_hints = (
+            [
+                DimHint(
+                    dim_names=[],
+                    split_count=1,
+                    loop_var=Symbol("u0"),
+                    is_reduction=False,
+                    loop_var_range=4,
+                )
+            ]
+            if spliced
+            else []
+        )
+
+    def get_operation_name(self):
+        return self.name
+
+
+class TestPrescribedRegions(unittest.TestCase):
+    """A ``for_each_tile`` region is the span of its outermost loop.
+
+    Spliced ops seed the regions; each region covers its loop's whole span in the
+    program, so an op of the loop body that no level stamped is held with it even
+    at the body's edges.
+    """
+
+    def test_region_is_the_outermost_loop_span(self):
+        from torch_spyre._inductor.loop_node import (
+            LoopNode,
+            OpsView,
+            _set_chain,
+            record_member,
+        )
+        from torch_spyre._inductor.scratchpad.coarse_tiling import (
+            prescribed_regions,
+        )
+
+        head = _RegionOp("unstamped_head")
+        a = _RegionOp("spliced_a", spliced=True)
+        b = _RegionOp("spliced_b", spliced=True)
+        tail = _RegionOp("unstamped_tail")
+        loop = LoopNode(
+            "loop", [head, a, b, tail], induction=None, trip_count=4, group_id=7
+        )
+        loop.facts_recorded = True
+        _set_chain(loop, ())
+        for op in (a, b):
+            record_member(op, [((), ())])
+        ops = OpsView([_RegionOp("pre"), loop, _RegionOp("post")])
+        (region,) = prescribed_regions(LoopProgram(ops))
+        self.assertEqual(region.loop_group_id, 7)
+        self.assertEqual((region.start, region.stop), (1, 5))
+        self.assertEqual(
+            region.names,
+            frozenset({"unstamped_head", "spliced_a", "spliced_b", "unstamped_tail"}),
+        )
+        self.assertEqual(region.unstamped, ("unstamped_head", "unstamped_tail"))
+
+    def test_region_of_a_pending_loop(self):
+        from torch_spyre._inductor.scratchpad.coarse_tiling import (
+            prescribed_regions,
+        )
+
+        ops = [
+            _RegionOp("pre"),
+            _RegionOp("spliced_a", (3, 0), spliced=True),
+            _RegionOp("unstamped"),
+            _RegionOp("spliced_b", (3,), spliced=True),
+            _RegionOp("post"),
+        ]
+        (region,) = prescribed_regions(LoopProgram(ops))
+        self.assertEqual(region.loop_group_id, 3)
+        self.assertEqual((region.start, region.stop), (1, 4))
+        self.assertEqual(
+            region.names, frozenset({"spliced_a", "unstamped", "spliced_b"})
+        )
+        self.assertEqual(region.unstamped, ("unstamped",))
+
+    def test_regions_are_in_operation_order(self):
+        from torch_spyre._inductor.scratchpad.coarse_tiling import (
+            prescribed_regions,
+        )
+
+        ops = [
+            _RegionOp("first", (5,), spliced=True),
+            _RegionOp("second", (2,), spliced=True),
+        ]
+        regions = prescribed_regions(LoopProgram(ops))
+        self.assertEqual([r.loop_group_id for r in regions], [5, 2])
+        self.assertEqual([(r.start, r.stop) for r in regions], [(0, 1), (1, 2)])
+
+    def test_no_region_for_a_coarse_tile_loop(self):
+        """A coarse-tile loop's ops are looped but carry no ``loop_var_range``."""
+        from torch_spyre._inductor.loop_facts import is_looped
+        from torch_spyre._inductor.scratchpad.coarse_tiling import (
+            prescribed_regions,
+        )
+
+        ops = [_RegionOp("op0", (0,)), _RegionOp("op1", (0,))]
+        self.assertTrue(all(is_looped(op) for op in ops))
+        self.assertEqual(prescribed_regions(LoopProgram(ops)), [])
+
+
 if __name__ == "__main__":
     unittest.main()
