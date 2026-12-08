@@ -1136,13 +1136,13 @@ def _collect_splits(
                     splits.setdefault(term.var, set()).add(term.mod)
 
 
-def _check_splits_cover_ranges(
+def _split_coverage_error(
     splits: dict,
     var_ranges: dict,
     indirect_sizes: "dict[sympy.Symbol, int] | None",
-) -> None:
-    """Raise ``Unsupported`` when the loops cut from a variable's splits would
-    not reach every value of the variable.
+) -> "str | None":
+    """Why the loops cut from a variable's splits would not reach every value
+    of the variable, or ``None`` when they do.
 
     Each segment of a split chain becomes a loop of ``split[i + 1] // split[i]``
     iterations, so a boundary that does not divide the next one drops the last,
@@ -1168,19 +1168,21 @@ def _check_splits_cover_ranges(
         for low, high in zip(points, points[1:]):
             covered *= high // low
         if covered < min(var_range, points[-1]):
-            raise Unsupported(
+            return (
                 f"variable {var} (range {var_range}) splits at {points}, whose "
                 f"loops reach only {covered} of its values: a boundary that does "
                 "not divide the next one leaves a partial group"
             )
+    return None
 
 
-def _check_offsets_do_not_wrap(
+def _offset_wrap_error(
     terms: list[Term],
     var_ranges: dict,
     repeat_info: dict,
-) -> None:
-    """Raise ``Unsupported`` for a non-stick term that wraps and carries an offset.
+) -> "str | None":
+    """Why a non-stick term that wraps and carries an offset cannot be read, or
+    ``None`` when no term does.
 
     A coordinate ``Mod(v, m) + o`` built from a linear index (``v + 64`` read
     over a 40-wide dim gives ``Mod(c1, 40) + 24``) needs the carry of
@@ -1204,11 +1206,28 @@ def _check_offsets_do_not_wrap(
         except (TypeError, ValueError):
             continue  # symbolic modulus or range
         if wraps:
-            raise Unsupported(
+            return (
                 f"coordinate of {term.var} wraps at {term.mod} below its range "
                 f"{var_ranges[term.var]} and has offset {term.offset}; the carry "
                 "into the next dim cannot be expressed"
             )
+    return None
+
+
+def _alignment_error(
+    all_terms: list[list[Term]],
+    splits: dict,
+    var_ranges: dict,
+    repeat_info: dict,
+    indirect_sizes: "dict[sympy.Symbol, int] | None",
+) -> "str | None":
+    """Why these terms cannot be aligned without reading the wrong elements
+    (issue #6795), or ``None`` when they can."""
+    for terms in all_terms:
+        error = _offset_wrap_error(terms, var_ranges, repeat_info)
+        if error is not None:
+            return error
+    return _split_coverage_error(splits, var_ranges, indirect_sizes)
 
 
 def check_coordinates_alignable(
@@ -1223,35 +1242,49 @@ def check_coordinates_alignable(
 
     This is the single-tensor part of the checks ``align_tensors_pure`` makes, so
     layout selection can reject a layout that would fail them (issue #6795)
-    instead of committing to it.  Failures of ``normalize_coordinates`` itself are
-    not reported here; alignment reports them for the layout that is chosen.
+    instead of committing to it.  A coordinate form ``normalize_coordinates``
+    cannot express is not reported here; alignment reports it for the layout that
+    is chosen.
+
+    Memoized only when the arguments alone decide the result, as
+    ``_coordinates_memo_key`` does for ``compute_coordinates``: a symbolic range
+    or a size symbol in a coordinate is compared through ``V.graph``'s hints,
+    which differ between graphs.  The outcome is cached, a rejection included.
     """
-    ranges = {v: _concretize_for_cmp(r) for v, r in var_ranges.items()}
-    key = (
+    concrete = (int, sympy.Integer)
+    known = set(var_ranges) | set(indirect_sizes or ())
+    memoizable = (
+        all(isinstance(r, concrete) for r in var_ranges.values())
+        and all(isinstance(r, concrete) for r in (indirect_sizes or {}).values())
+        and all(getattr(c, "free_symbols", set()) <= known for c in coordinates)
+    )
+    args = (
         tuple(size),
         tuple(coordinates),
-        tuple(ranges.items()),
+        tuple(var_ranges.items()),
         None if indirect_sizes is None else tuple(indirect_sizes.items()),
         repeat_vars,
     )
-    try:
-        hash(key)
-    except TypeError:
-        _check_coordinates_alignable_uncached(*key)
-    else:
-        _check_coordinates_alignable_memo(*key)
+    error = (
+        _coordinates_alignment_error_memo(*args)
+        if memoizable
+        else _coordinates_alignment_error(*args)
+    )
+    if error is not None:
+        raise Unsupported(error)
 
 
 @clear_on_fresh_cache
 @functools.lru_cache(maxsize=1 << 16)
-def _check_coordinates_alignable_memo(*key) -> None:
-    _check_coordinates_alignable_uncached(*key)
+def _coordinates_alignment_error_memo(*args) -> "str | None":
+    return _coordinates_alignment_error(*args)
 
 
-def _check_coordinates_alignable_uncached(
+def _coordinates_alignment_error(
     size, coordinates, ranges, indirect_sizes, repeat_vars
-) -> None:
-    var_ranges = dict(ranges)
+) -> "str | None":
+    """Why ``coordinates`` cannot be aligned, or ``None`` when they can."""
+    var_ranges = {v: _concretize_for_cmp(r) for v, r in ranges}
     indirect = None if indirect_sizes is None else dict(indirect_sizes)
     counter = [0]
 
@@ -1263,13 +1296,15 @@ def _check_coordinates_alignable_uncached(
         terms = normalize_coordinates(
             dict(var_ranges), list(size), list(coordinates), synthetic_var, indirect
         )
-    except Exception:  # noqa: BLE001 - reported by align_tensors if chosen
-        return
+    except (Unsupported, AssertionError):
+        # A form normalize_coordinates cannot express (it asserts on some, such
+        # as a non-unit fraction); align_tensors reports it if this layout is
+        # chosen.
+        return None
     repeat_info = dict.fromkeys(repeat_vars)
-    _check_offsets_do_not_wrap(terms, var_ranges, repeat_info)
     splits: dict = {}
     _collect_splits([terms], [terms[-1].var], [terms[-1].dim_size], repeat_info, splits)
-    _check_splits_cover_ranges(splits, var_ranges, indirect)
+    return _alignment_error([terms], splits, var_ranges, repeat_info, indirect)
 
 
 def align_tensors_pure(
@@ -1348,9 +1383,6 @@ def align_tensors_pure(
 
     splits: dict[sympy.Symbol, sympy.Expr] = {var: set() for var in all_vars}
     _collect_splits(all_terms, stick_dim, stick_size, repeat_info, splits)
-    for terms in all_terms:
-        _check_offsets_do_not_wrap(terms, var_ranges, repeat_info)
-    _check_splits_cover_ranges(splits, var_ranges, indirect_sizes)
 
     # Insert restored size-1 dimensions with offset/gap to the other tensors
     for var in new_vars:
@@ -1393,6 +1425,12 @@ def align_tensors_pure(
                     int(boundary),
                     int(physical_stick_size),
                 )
+
+    # After the stick-split check, so a caller that recovers from
+    # UnalignedStickSplit (_materialize_unaligned_scatter_source) still sees it.
+    error = _alignment_error(all_terms, splits, var_ranges, repeat_info, indirect_sizes)
+    if error is not None:
+        raise Unsupported(error)
 
     # create new vars, var ranges, and work division for each variable
     # with one var per segment (split[i], split[i+1])
@@ -1495,19 +1533,7 @@ def align_tensors_pure(
                 else:
                     # upper bound of iteration range is split
                     size.append(splits[var][i + 1] // splits[var][i])
-                segment_offset = offset // splits[var][i]
-                if (
-                    i != high - 1
-                    and isinstance(segment_offset, (int, sympy.Integer))
-                    and segment_offset != 0
-                ):
-                    # An inner segment runs over its whole range, so any offset
-                    # on it overflows into the next segment without a carry.
-                    raise Unsupported(
-                        f"offset {segment_offset} on inner segment {i} of {var} "
-                        f"(splits {splits[var]}) would need a carry"
-                    )
-                coordinates.append(remap[var][i] + segment_offset)
+                coordinates.append(remap[var][i] + offset // splits[var][i])
                 offset %= splits[var][i]
             if var == stick_dim[j] and den == stick_size[j] and den not in splits[var]:
                 # outer stick dim

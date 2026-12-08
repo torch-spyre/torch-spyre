@@ -70,6 +70,7 @@ from torch_spyre._inductor import views as views_module
 from torch_spyre._inductor.views import (
     _compute_coordinates_memo,
     _compute_coordinates_uncached,
+    _coordinates_alignment_error_memo,
     _coordinates_memo_key,
     _decompose_constant_offset,
     align_tensors,
@@ -2562,6 +2563,49 @@ class TestSliceOfMergedDimAlignment(TestCase):
                 else:
                     with self.assertRaises(Unsupported):
                         check_coordinates_alignable(size, coords, ranges)
+
+    def test_offset_on_a_split_dense_dim_is_kept(self):
+        # One dense dim read at c1 + 24, split at 16 by another tensor whose
+        # two dims cannot fuse (the 16-wide one is outermost): the segments of
+        # one dense dim stay dense, so (z + 1, c1 + 8) on sizes [.., 16] is the
+        # address 16*z + c1 + 24 and must not be rejected.
+        c1, c2 = self.c1, sympy.Symbol("c2", integer=True, nonnegative=True)
+        it_space = {c1: (sympy.Integer(256), 1), c2: (sympy.Integer(64), 1)}
+        dense = {"size": [320, 1, 64], "coordinates": [c1 + 24, sympy.S.Zero, c2]}
+        split = {
+            "size": [16, 16, 64],
+            "coordinates": [sympy.Mod(c1, 16), sympy.floor(c1 / 16), c2],
+        }
+        space, tensors, _ = align_tensors(it_space, [dense, split])
+        (outer,) = (v for v, (r, _) in space.items() if int(r) == 16 and v != c1)
+        self.assertIn(outer + 1, tensors[0]["coordinates"])
+        self.assertIn(c1 + 8, tensors[0]["coordinates"])
+
+    def test_unaligned_stick_split_is_reported_first(self):
+        # Both a stick split (16 inside a 64-wide stick) and a partial group
+        # (16 x 6 < 100): UnalignedStickSplit must win, so a caller that recovers
+        # from it (_materialize_unaligned_scatter_source) still can.
+        v = sympy.Symbol("v", integer=True, nonnegative=True)
+        it_space = {v: (sympy.Integer(100), 1)}
+        stick = {
+            "size": [2, 64],
+            "coordinates": [sympy.floor(v / 64), sympy.Mod(v, 64)],
+        }
+        split = {
+            "size": [16, 7, 64],
+            "coordinates": [sympy.Mod(v, 16), sympy.floor(v / 16), sympy.S.Zero],
+        }
+        with self.assertRaises(UnalignedStickSplit):
+            align_tensors(it_space, [stick, split])
+
+    def test_rejected_layout_is_answered_from_the_cache(self):
+        size, coords, ranges = self._coords(self.PADDED, 64, 256)
+        _coordinates_alignment_error_memo.cache_clear()
+        for _ in range(2):
+            with self.assertRaises(Unsupported):
+                check_coordinates_alignable(size, coords, ranges)
+        info = _coordinates_alignment_error_memo.cache_info()
+        self.assertEqual((info.misses, info.hits), (1, 1))
 
 
 if __name__ == "__main__":

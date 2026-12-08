@@ -1803,14 +1803,10 @@ def _slice_cuts_padded_merge(x, dim, start, end, step) -> bool:
 @register_spyre_lowering(torch.ops.aten.slice.Tensor, type_promotion_kind=None)
 def slice_(x, dim=0, start=None, end=None, step=1):
     dim = dim % len(x.get_size())
+    start = 0 if start is None else start
+    end = sys.maxsize if end is None else end
     if not _slice_cuts_padded_merge(x, dim, start, end, step):
-        return lowering.slice_(
-            x,
-            dim,
-            0 if start is None else start,
-            sys.maxsize if end is None else end,
-            step,
-        )
+        return lowering.slice_(x, dim, start, end, step)
     # Copy the merged view into a buffer of its own shape, where the merged dim
     # is one dense dim and the slice is plain indexing, then copy the slice out
     # so no offset reaches the consumer: a matmul reading the slice of the first
@@ -1820,10 +1816,7 @@ def slice_(x, dim=0, start=None, end=None, step=1):
     # cannot read a reshape that cuts the stick, while the single-argument rule
     # relocates the stick first, as it does for reshape(2, 320) * 2.
     x = _dense_copy(x)
-    x = lowering.slice_(
-        x, dim, 0 if start is None else start, sys.maxsize if end is None else end
-    )
-    return _dense_copy(x)
+    return _dense_copy(lowering.slice_(x, dim, start, end))
 
 
 def _dense_copy(x):

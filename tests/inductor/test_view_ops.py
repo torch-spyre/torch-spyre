@@ -2772,3 +2772,20 @@ def test_reshape_then_slice_consumers_6795(start, end, consumer):
         return s.sum(-1 if consumer == "sum_last" else 0)
 
     compare_with_cpu(fn, x, w, atol=0, rtol=0, run_compile=True, run_eager=False)
+
+
+@pytest.mark.parametrize("consumer", ["mul", "matmul"])
+def test_reshape_then_slice_of_computed_tensor_6795(consumer):
+    """The same slice of a reshape of a tensor computed in the graph, not an input.
+
+    The reshape is then a view of a buffer the graph writes, which can take a
+    layout of its own; the result must still match CPU (#6795).
+    """
+    x = torch.randint(-2, 3, (2, 8, 40)).to(torch.float16)
+    w = torch.randint(0, 2, (256, 64)).to(torch.float16)
+
+    def fn(t, w):
+        s = (t + 1).reshape(2, 320)[:, 64:]
+        return s @ w if consumer == "matmul" else s * 2
+
+    compare_with_cpu(fn, x, w, atol=0, rtol=0, run_compile=True, run_eager=False)

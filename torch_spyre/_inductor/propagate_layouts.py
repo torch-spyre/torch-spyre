@@ -1920,18 +1920,22 @@ def _stl_via_restickify(
             label=label,
         )
         if result is not None:
-            if nosplit_var is not None:
-                result_coords = try_device_coordinates(result, arg.dep, None)
-                if result_coords is None or (
-                    sum(nosplit_var in c.free_symbols for c in result_coords[:-1]) > 1
-                ):
-                    logger.warning(
-                        "[_stl_via_restickify] result splits nosplit_var=%s "
-                        "across outer dims: %s; skipping candidate",
-                        nosplit_var,
-                        result_coords,
-                    )
-                    continue
+            result_coords = try_device_coordinates(result, arg.dep, None)
+            if result_coords is None:
+                # The target cannot serve the read (e.g. it pads a dim the read
+                # walks across, #6795); try the next candidate.
+                continue
+            if (
+                nosplit_var is not None
+                and sum(nosplit_var in c.free_symbols for c in result_coords[:-1]) > 1
+            ):
+                logger.warning(
+                    "[_stl_via_restickify] result splits nosplit_var=%s "
+                    "across outer dims: %s; skipping candidate",
+                    nosplit_var,
+                    result_coords,
+                )
+                continue
             return result
     return None
 
@@ -1973,12 +1977,16 @@ def generate_stl_with_required_stick(
 
     reason = ""
     if not candidates and arg.layouts:
-        # No layout could even be read; say why, rather than leave only the
-        # generic message below.
-        try:
-            device_coordinates(next(iter(arg.layouts)), arg.dep, None)
-        except Unsupported as e:
-            reason = f": {e}"
+        # No layout could even be read; say why for each, rather than leave only
+        # the generic message below.
+        reasons: dict[str, None] = {}
+        for layout in arg.layouts:
+            try:
+                device_coordinates(layout, arg.dep, None)
+            except Unsupported as e:
+                reasons[str(e)] = None
+        if reasons:
+            reason = ": " + "; ".join(reasons)
     raise Unsupported(
         f"{reduction_type}: cannot restickify any input layout of {label} "
         f"to carry {label}_var={stick_var}{reason}"
