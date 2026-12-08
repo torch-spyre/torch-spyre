@@ -647,8 +647,13 @@ PYBIND11_MODULE(_C, m) {
             return std::vector<flex::ChunkEntry>(span.begin(), span.end());
           },
           py::arg("slot_id"))
-      .def("release_slot", &flex::SharedMetadata::releaseSlot,
-           py::arg("slot_id"))
+      .def(
+          "release_slot",
+          [](flex::SharedMetadata& self, uint32_t slotId) {
+            py::gil_scoped_release release;
+            self.releaseSlot(slotId);
+          },
+          py::arg("slot_id"))
       .def("evict", &flex::SharedMetadata::evict, py::arg("hash"))
 
       // End of Shared Metadata bindings
