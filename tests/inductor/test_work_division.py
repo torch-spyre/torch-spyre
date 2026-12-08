@@ -475,6 +475,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             "name": "buf",
             "uses": [0, 1],
             "op": op,
+            "span": (0, 1),
             "mutated_buffers": set(),
             "graph_output_names": set(),
             "reinterpret_output_names": set(),
