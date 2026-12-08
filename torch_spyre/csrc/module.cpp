@@ -592,11 +592,11 @@ PYBIND11_MODULE(_C, m) {
 
   // Empty struct
   py::class_<flex::PoolUnavailable>(m, "PoolUnavailable")
-      // default constructor binding for testing
+      // Default constructor binding for testing
       .def(py::init<>());
 
   py::class_<flex::ChunkEntry>(m, "ChunkEntry")
-      // Callers need to supply chunks, so we add the constructor binding
+      // Callers need to supply chunks, hence the constructor binding
       .def(py::init<uint32_t, uint64_t>(), py::arg("domain_id"),
            py::arg("size"))
       .def_readonly("domain_id", &flex::ChunkEntry::domainId)
@@ -606,7 +606,6 @@ PYBIND11_MODULE(_C, m) {
       .def(
           "claim",
           [](flex::SharedMetadata& self, uint64_t hash, uint32_t poolId) {
-            // Release the GIL; the closing brace takes it back
             py::gil_scoped_release release;
             return self.claim(hash, poolId);  // ClaimResponse variant
           },
@@ -616,7 +615,6 @@ PYBIND11_MODULE(_C, m) {
           [](flex::SharedMetadata& self, uint64_t hash, uint32_t poolId,
              uint32_t slotId, uint32_t generation,
              const std::vector<flex::ChunkEntry>& chunks) {
-            // Release the GIL; the closing brace takes it back
             py::gil_scoped_release release;
             self.publish(hash, poolId, slotId, generation,
                          flex::ChunkSpan(chunks));
@@ -628,7 +626,6 @@ PYBIND11_MODULE(_C, m) {
           "abort",
           [](flex::SharedMetadata& self, uint64_t hash, uint32_t poolId,
              uint32_t slotId, uint32_t generation) {
-            // Release the GIL; the closing brace takes it back
             py::gil_scoped_release release;
             self.abort(hash, poolId, slotId, generation);
           },
@@ -637,24 +634,17 @@ PYBIND11_MODULE(_C, m) {
       .def(
           "lookup",
           [](flex::SharedMetadata& self, uint64_t hash) {
-            // Release the GIL; the closing brace takes it back
             py::gil_scoped_release release;
             return self.lookup(hash);  // std::optional<SlotRef>
           },
           py::arg("hash"))
       .def(
           "chunk_desc_at",
-          [](flex::SharedMetadata& self, uint32_t slotId) -> py::object {
-            flex::ChunkSpan span;
+          [](flex::SharedMetadata& self, uint32_t slotId) {
+            py::gil_scoped_release release;
 
-            {
-              // Release the GIL; the closing brace takes it back
-              // before py:cast touches Python objects.
-              py::gil_scoped_release release;
-              span = self.chunkDescAt(slotId);
-            }
-
-            return py::cast(span);
+            const flex::ChunkSpan span = self.chunkDescAt(slotId);
+            return std::vector<flex::ChunkEntry>(span.begin(), span.end());
           },
           py::arg("slot_id"))
       .def("release_slot", &flex::SharedMetadata::releaseSlot,
