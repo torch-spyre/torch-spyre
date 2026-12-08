@@ -344,6 +344,20 @@ def _git_sha(path: str) -> str:
     return sha if result.returncode == 0 and sha.isalnum() else ""
 
 
+def _compile_threads() -> Optional[int]:
+    """Inductor's worker count, which decides whether a backend region can be ours.
+
+    Read defensively: it is torch's setting, not ours, and a missing one must not
+    cost the whole record.
+    """
+    try:
+        from torch._inductor import config as inductor_config
+
+        return int(inductor_config.compile_threads)
+    except Exception:
+        return None
+
+
 def _run_metadata() -> dict[str, Any]:
     """Substrate a record was produced on.
 
@@ -369,6 +383,7 @@ def _run_metadata() -> dict[str, Any]:
 
     package_dir = os.path.dirname(os.path.abspath(torch_spyre.__file__))
     return {
+        "compile_threads": _compile_threads(),
         "torch_spyre_version": spyre_version,
         "torch_spyre_path": package_dir,
         "git_sha": _git_sha(package_dir),
@@ -398,6 +413,218 @@ def record_path(path: str, pid: Optional[int] = None) -> str:
 #: recorded as ``stage:torch:backend_compile`` -- and a suffix match would count
 #: the entire Inductor compile as backend time and report no frontend at all.
 BACKEND_COMPILE_EVENT = "stage:SpyreAsyncCompile:backend_compile"
+
+#: The Spyre compile region: one outermost entry per graph compiled. Exported
+#: because finding a compile is the first thing any reader of a record does, and
+#: separate readers had each copied this literal for want of anything to import.
+COMPILE_EVENT = "stage:compile_fx:spyre_compile"
+
+#: Where graph and FX sizes are reported, one named pipeline each rather than a max
+#: over every pipeline: the node pipelines reuse ``input_nodes`` for a *scheduler*
+#: node count, so a max over both would mix two units into one metric.
+GRAPH_PIPELINE = "pipeline:CustomPreSchedulingPasses"
+
+#: The FX-graph pipeline whose ``input_nodes`` is an FX node count.
+#: ``CustomPreGradPasses`` returns before opening its region unless a node carries
+#: ``meta["val"]`` on a Spyre device, and the pre-grad graph only carries
+#: ``example_value``, so it is absent from every real record. ``CustomPrePasses``
+#: is the pipeline that does run.
+FX_PIPELINE = "pipeline:CustomPrePasses"
+
+
+#: Event ``meta`` keys that describe the graph. Any other number on a pass event is a
+#: counter, so a counter added to the compiler shows up here with no edit.
+_GRAPH_META_KEYS = frozenset(
+    "input_operations output_operations input_nodes output_nodes passes".split()
+)
+
+
+#: Suffixes on a counter name that mean it is a duration, not a count. A pass
+#: reports both through the same ``meta`` dict, and the name is the only thing
+#: that distinguishes them: ``read_writes.extract_ns`` and
+#: ``cpsat_solve.solver_wall_s`` are clocks, and they spread 14% and 64% within
+#: one point on a real sweep where every count beside them was identical.
+#: Emitting them as ``counter.*`` made "the counters are reproducible" false of
+#: the prefix as a whole, which is the one property the counters are read for.
+#: They go under ``duration.*`` instead, and anything else a pass adds is still
+#: a counter with no edit here.
+_DURATION_SUFFIXES = ("_ns", "_s", "_ms", "_us", "_wall_s")
+
+
+def counter_metric_key(name: str) -> str:
+    """``counter.<name>`` for a count, ``duration.<name>`` for a clock."""
+    prefix = "duration" if name.endswith(_DURATION_SUFFIXES) else "counter"
+    return f"{prefix}.{name}"
+
+
+def metric_key(event_name: str) -> str:
+    """``stage:Owner:what`` -> ``stage.Owner.what_ms``, safe as a warehouse Map key.
+
+    Each region also gets a ``..._self_ms`` sibling. New metric names are additive, so
+    a reader written against an older rows file keeps working and simply does not see
+    them.
+    """
+    return event_name.replace(":", ".") + "_ms"
+
+
+def _has_ancestor(
+    event: dict[str, Any], ordinals: set[int], parent_of: dict[int, Any]
+) -> bool:
+    """Whether this event is inside another event of the same name.
+
+    Walks the whole parent chain rather than checking the immediate parent: a
+    region can recurse with other regions in between, and ``GraphLowering.run``
+    does. ``seen`` stops a cyclic chain: the recorder cannot emit one, because a
+    parent is always allocated before its child, but this reads records off disk
+    and hanging on a corrupt one is worse than failing on it.
+    """
+    parent, seen = event["parent_ordinal"], set()
+    while parent is not None and parent not in seen:
+        if parent in ordinals:
+            return True
+        seen.add(parent)
+        parent = parent_of.get(parent)
+    return False
+
+
+def summarize_events(
+    events: list[dict[str, Any]], meta: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """One process's record, interpreted: what compiled, how long, how much work.
+
+    The read side of this module: it writes these events, and this turns them back
+    into facts. Pure, and takes plain dicts, so one implementation serves a live
+    in-process read and a record loaded off disk, and no consumer has to rebuild
+    it from the event names.
+
+    Durations are nanoseconds, as the events are. ``backend_ns`` is None when no
+    backend region was recorded at all: a backend that ran and took no measurable
+    time and a backend that never ran are different facts, and only one of them is
+    a measurement.
+
+    ``meta`` is the record's run metadata when the caller has it. Without it the
+    warnings cannot separate a deliberate frontend-only run from a backend that
+    ran on a thread the recorder never saw, because neither records a region.
+    """
+    closed = [e for e in events if not e.get("open")]
+    parent_of = {e["ordinal"]: e.get("parent_ordinal") for e in closed}
+    by_name: dict[str, list[dict[str, Any]]] = {}
+    for event in closed:
+        by_name.setdefault(event["name"], []).append(event)
+
+    def outermost(name: str) -> list[dict[str, Any]]:
+        group = by_name.get(name, [])
+        ordinals = {e["ordinal"] for e in group}
+        return [e for e in group if not _has_ancestor(e, ordinals, parent_of)]
+
+    compile_ordinals = {e["ordinal"] for e in by_name.get(COMPILE_EVENT, [])}
+    total_ns = sum(e["inclusive_ns"] for e in outermost(COMPILE_EVENT))
+
+    # Only backend time inside a compile comes off the total, because only that
+    # time is inside the total it is being subtracted from.
+    backend_ns: int | None = None
+    if BACKEND_COMPILE_EVENT in by_name:
+        backend_ns = sum(
+            e["inclusive_ns"]
+            for e in outermost(BACKEND_COMPILE_EVENT)
+            if _has_ancestor(e, compile_ordinals, parent_of)
+        )
+
+    regions: dict[str, int] = {}
+    self_ns: dict[str, int] = {}
+    for name, group in by_name.items():
+        if not name.startswith(("stage:", "pass:", "pipeline:")):
+            continue
+        regions[name] = sum(e["inclusive_ns"] for e in outermost(name))
+        self_ns[name] = sum(int(e.get("self_ns", 0)) for e in group)
+
+    counters: dict[str, float] = {}
+    per_region: dict[str, float] = {}
+    for event in closed:
+        name = event["name"]
+        if not name.startswith(("pass:", "stage:")):
+            continue
+        base = metric_key(name)[: -len("_ms")]
+        # A pass's counts are per-instance measurements of one thing, so they sum
+        # under a bare key. A stage's are keyed by region, because two stages can
+        # carry one key for different things and summing those reports neither.
+        # Pipelines repeat the totals of the passes inside them, so they stay out
+        # of the summed view and remain in the per-region one.
+        summed_prefix: str | None = None
+        if name.startswith("pass:"):
+            summed_prefix = ""
+        elif name.startswith("stage:"):
+            summed_prefix = name[len("stage:") :].replace(":", ".") + "."
+        for key, value in (event.get("meta") or {}).items():
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                continue
+            if key in _GRAPH_META_KEYS:
+                sized = f"{base}.{key}"
+                per_region[sized] = per_region.get(sized, 0.0) + float(value)
+                continue
+            full = f"{base}.{counter_metric_key(key)}"
+            per_region[full] = per_region.get(full, 0.0) + float(value)
+            if summed_prefix is not None:
+                summed = summed_prefix + key
+                counters[summed] = counters.get(summed, 0) + value
+
+    def largest(pipeline: str, key: str) -> int | None:
+        sizes = [
+            (e.get("meta") or {})[key]
+            for e in by_name.get(pipeline, [])
+            if key in (e.get("meta") or {})
+        ]
+        return max(sizes) if sizes else None
+
+    warnings: list[str] = []
+    if not compile_ordinals:
+        warnings.append("no compile region recorded, so there is nothing to time")
+    elif not any(name.startswith("pass:") for name in by_name):
+        warnings.append(
+            "a compile was timed but recorded no pass regions, which is what a warm "
+            "Inductor FX graph cache looks like: clear it to measure the frontend"
+        )
+    if compile_ordinals and backend_ns is None and meta is not None:
+        if not meta.get("frontend_only"):
+            threads = meta.get("compile_threads")
+            warnings.append(
+                "no backend region was recorded while frontend_only is off, so "
+                "frontend_ns has absorbed the backend"
+                + (
+                    f": compile_threads is {threads}, and a backend compile on "
+                    "another thread does not share the recorder"
+                    if isinstance(threads, int) and threads > 1
+                    else ""
+                )
+            )
+    if backend_ns is not None and backend_ns > total_ns:
+        warnings.append(
+            f"backend regions total {backend_ns} ns inside compiles totalling "
+            f"{total_ns} ns, which a sound record cannot do; frontend_ns is "
+            "reported as 0 rather than negative"
+        )
+    still_open = len(events) - len(closed)
+    if still_open:
+        warnings.append(
+            f"{still_open} region(s) were still open when this record was taken; "
+            "their durations are not measurements and are excluded"
+        )
+
+    return {
+        "total_ns": total_ns,
+        "backend_ns": backend_ns,
+        # Clamped, and warned about above: only an unsound record can put more
+        # backend time inside the compiles than the compiles themselves took, and
+        # a bare subtraction would publish that as a negative frontend time.
+        "frontend_ns": max(total_ns - (backend_ns or 0), 0),
+        "regions": regions,
+        "self_ns": self_ns,
+        "counters": counters,
+        "per_region": per_region,
+        "graph_operations": largest(GRAPH_PIPELINE, "input_operations"),
+        "graph_nodes": largest(FX_PIPELINE, "input_nodes"),
+        "warnings": warnings,
+    }
 
 
 def is_enabled() -> bool:
@@ -452,6 +679,12 @@ def _dump_at_exit() -> None:
 
 __all__ = [
     "BACKEND_COMPILE_EVENT",
+    "COMPILE_EVENT",
+    "FX_PIPELINE",
+    "GRAPH_PIPELINE",
+    "counter_metric_key",
+    "metric_key",
+    "summarize_events",
     "RECORDER",
     "RECORDER_VERSION",
     "TimingRecorder",
