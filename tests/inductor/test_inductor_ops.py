@@ -13039,8 +13039,14 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         self._run_clamp_cpu(op, x, min_val, max_val, atol=0, rtol=0)
 
     def test_clamp_eager(self, op, x, bound):
-        """Eager clamp_min/clamp_max, functional and ``out=`` (#6340)."""
+        """Eager clamp_min/clamp_max: scalar & float tensor bounds, ``out=``, and in-place (#6340)."""
         atol, rtol = _clamp_tol(x.dtype)
+        inplace_op = (
+            torch.Tensor.clamp_min_
+            if op is torch.clamp_min
+            else torch.Tensor.clamp_max_
+        )
+        # Scalar bound: functional, out=, and in-place (fp16/fp32/int32)
         self.compare_with_cpu(
             lambda a: op(a, bound), x, run_compile=False, atol=atol, rtol=rtol
         )
@@ -13051,6 +13057,43 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             atol=atol,
             rtol=rtol,
         )
+        self.compare_with_cpu(
+            lambda a: inplace_op(a, bound),
+            x,
+            run_compile=False,
+            atol=atol,
+            rtol=rtol,
+            clone_inputs=True,
+        )
+        # Tensor bound lowers to maximum/minimum, which Spyre supports on
+        # floating-point dtypes (not IEEE_INT32).
+        if x.is_floating_point():
+            bound_t = torch.full_like(x, bound)
+            self.compare_with_cpu(
+                lambda a, b: op(a, b),
+                x,
+                bound_t,
+                run_compile=False,
+                atol=atol,
+                rtol=rtol,
+            )
+            self.compare_with_cpu(
+                lambda a, b: op(a, b, out=torch.empty_like(a)),
+                x,
+                bound_t,
+                run_compile=False,
+                atol=atol,
+                rtol=rtol,
+            )
+            self.compare_with_cpu(
+                lambda a, b: inplace_op(a, b),
+                x,
+                bound_t,
+                run_compile=False,
+                atol=atol,
+                rtol=rtol,
+                clone_inputs=True,
+            )
 
     def test_normalize_eager(self, x):
         """Eager F.normalize, which calls clamp_min on the norm (#6340)."""
