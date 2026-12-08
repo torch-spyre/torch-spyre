@@ -23,7 +23,6 @@ from utils_inductor import (
     DEVICE,
     cached_randn,
     compare_with_cpu,
-    expects_raise,
     strict_xfail,
 )
 
@@ -691,17 +690,15 @@ class TestNegativeScalarOperations:
         result = _run_spyre(execution_mode, int_float_add, x)
         assert result.dtype in (torch.float32, torch.float64)
 
-    @expects_raise
     def test_bool_tensor_scalar_multiply(self, execution_mode):
         """Bool tensor * float scalar."""
 
         def bool_mul(x):
             return x * 2.0
 
-        x = torch.tensor([[True, False], [False, True]], device=DEVICE)
-        with pytest.raises(RuntimeError, match="requires whole stick pairs"):
-            result = _run_spyre(execution_mode, bool_mul, x)
-            result.cpu()
+        x = torch.tensor([[True, False], [False, True]])
+        result = _run_spyre(execution_mode, bool_mul, x)
+        assert torch.equal(result.cpu(), bool_mul(x))
 
     # TODO: ISSUE: https://github.com/torch-spyre/torch-spyre/issues/1588
     @pytest.mark.skip(
