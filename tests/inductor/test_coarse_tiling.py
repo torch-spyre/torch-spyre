@@ -10071,27 +10071,23 @@ class TestHoistedInputClone(unittest.TestCase):
             set_alloc=set_alloc,
         )
 
-    def test_push_builds_a_program_per_input_clone(self):
-        """Each input clone is decided on a program built after the previous edit.
-
-        Two LX-resident inputs, ``x`` and ``y``, are read in one counted loop and
-        push runs with the loop checks on.  The mocked editor does not edit the
-        graph, so this pins the call shape only: a fresh ``LoopProgram`` per
-        input clone (never one shared across clones, none for a non-input
-        buffer) and no stale-program ``RuntimeError``.
-        """
+    def _push_two_inputs(self, path):
+        """Push two LX-resident inputs, ``x`` and ``y``, read by ops on loop
+        ``path`` (``None``: no loop), with the loop checks on. The mocked editor
+        does not edit the graph, so this records the call shape only: each hoist
+        decision with the program it got, every ``LoopProgram`` built, and the
+        editor."""
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
         from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
 
         allocator = ScratchpadAllocator(GreedyLayoutSolver, 2**20)
-        head = _LoopOp("head", (0,))
-        rx = _LoopOp("rx", (0,))
-        ry = _LoopOp("ry", (0,))
-        tail = _LoopOp("tail", (0,))
-        ops = [head, rx, ry, tail]
+        head = _LoopOp("head", path)
+        rx = _LoopOp("rx", path)
+        ry = _LoopOp("ry", path)
+        tail = _LoopOp("tail", path)
         graph = MagicMock()
-        graph.operations = list(ops)
+        graph.operations = [head, rx, ry, tail]
         graph.get_output_names.return_value = []
         graph.graph_input_names = ["x", "y"]
         graph.get_buffer.side_effect = lambda name: _SentinelOp(name)
@@ -10128,12 +10124,29 @@ class TestHoistedInputClone(unittest.TestCase):
             editor = graph_editor_cls.return_value
             editor.push_allocation_with_clone.return_value = SimpleNamespace()
             allocator._push_allocation(graph, buffers, [])
+        return seen, built, editor
+
+    def test_push_builds_a_program_per_input_clone(self):
+        """Each input clone is decided on a program built after the previous edit
+        (the mocked editor does not edit the graph: this pins the call shape), and
+        none is built for a buffer that is not an input."""
+        seen, built, editor = self._push_two_inputs((0,))
         self.assertEqual([name for name, _, _ in seen], ["x", "y"])
         # One program per input, built just before its own clone decision.
         self.assertEqual([count for _, _, count in seen], [1, 2])
         self.assertIsNot(seen[0][1], seen[1][1])
         self.assertEqual(len(built), 2)
         self.assertEqual(editor.push_allocation_with_clone.call_count, 2)
+
+    def test_push_builds_one_program_for_a_graph_with_no_loop(self):
+        """Push never adds a loop, so once the first program shows the graph has
+        none, no later input clone needs a program or a hoist decision."""
+        seen, built, editor = self._push_two_inputs(None)
+        self.assertEqual(seen, [])
+        self.assertEqual(len(built), 1)
+        self.assertEqual(editor.push_allocation_with_clone.call_count, 2)
+        for call in editor.push_allocation_with_clone.call_args_list:
+            self.assertIsNone(call.kwargs["lower_before"])
 
     def test_push_hoists_an_in_loop_input_clone_and_clears_membership(self):
         head = _LoopOp("head", (0,))

@@ -2309,6 +2309,10 @@ class ScratchpadAllocator:
         drain_plans = self._validated_drain_plans
         op_by_name = {op.name: op for op in graph.operations} if drain_plans else {}
         buffers_by_name = {buf.name: buf for buf in buffers} if drain_plans else {}
+        # Push inserts clones and rewires their readers; it never adds a loop.
+        # So a graph with no loop at the first input clone has none later, and
+        # no clone can be hoisted: known after the first program (None: not yet).
+        graph_has_loops: Optional[bool] = None
 
         for b in buffers:
             if b.address is None or b.name.startswith("__spyre_lx_relayout__:"):
@@ -2320,12 +2324,18 @@ class ScratchpadAllocator:
                 # loop its consumers run in, instead of on every trip.
                 # A fresh program per clone: the previous clone's push edited
                 # the graph.
-                hoist_before = _hoisted_input_clone_entry(
-                    graph,
-                    b.name,
-                    buffer_users[b.name],
-                    program=LoopProgram(graph),
-                )
+                hoist_before = None
+                users = buffer_users[b.name]
+                if users and graph_has_loops is not False:
+                    program = LoopProgram(graph)
+                    if graph_has_loops is None:
+                        graph_has_loops = any(
+                            program.loops_of(op) for op in program.ops()
+                        )
+                    if graph_has_loops:
+                        hoist_before = _hoisted_input_clone_entry(
+                            graph, b.name, users, program=program
+                        )
                 new_buffer = graph_editor.push_allocation_with_clone(
                     buf,
                     buffer_users[b.name],
