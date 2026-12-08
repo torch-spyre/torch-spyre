@@ -901,6 +901,7 @@ def for_each_tile(
             rows = min(t.shape[d] for t, d in zip(out_spec.leaves, out_spec.dims))
             _check_gather_rows(out_spec.index, rows, "out_dim=Gather index")
 
+    # TODO(#6996): also run no trip for a count that is zero only at run time.
     if isinstance(num_tiles, int) and num_tiles == 0:
         return _zero_tile_walk(init, out_dim, out)
 

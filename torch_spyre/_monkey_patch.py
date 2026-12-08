@@ -102,6 +102,7 @@ def _parse_dynamic_spec(dynamic, size) -> _DynamicSpec:
     # call's concrete size, because the declaration is a contract the
     # compiler and every later call will rely on, not just a fact about
     # today's tensor.
+    # TODO(#6996): accept min=0 once the device loop can run zero trips.
     if isinstance(dim_min, int) and not isinstance(dim_min, bool) and dim_min == 0:
         raise ValueError(
             f"dynamic={{{dim}: ...}}: min=0 is not supported: a declared size must "

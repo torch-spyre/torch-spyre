@@ -296,6 +296,9 @@ run one trip:
   refused with an error pointing at the static walk;
 - `active_count` documents its floor of one trip.
 
+A run-time zero is tracked in
+[#6996](https://github.com/torch-spyre/torch-spyre/issues/6996).
+
 A caller whose walk is sometimes empty compiles that case separately, with a
 statically empty operand. For example, a walk that continues an online softmax
 from a state computed before the loop has, on some calls, no tile left to read.
