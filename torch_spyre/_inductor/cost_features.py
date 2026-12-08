@@ -14,13 +14,13 @@
 
 """Extract cost features without printing reports or recording dump state."""
 
-import contextlib
-import contextvars
+import functools
 import math
-from typing import Callable, Iterator, Mapping, Optional, Sequence, TypeVar
+from typing import Mapping, Optional, Sequence
 
 import sympy
 from torch._inductor.ir import ComputedBuffer, MutationLayoutSHOULDREMOVE, Operation
+from torch._inductor.utils import clear_on_fresh_cache
 
 
 from .constants import BATCH_MATMUL_OP
@@ -34,6 +34,7 @@ from .cost_model import (
 from .loop_facts import enclosing_loops, in_built_node, is_looped
 from .loop_queries import LoopProgram
 from .logging_utils import get_logger, warn_once
+from .pass_counters import COUNTERS, DEVICE_COORDINATES_REQUESTS
 from .pass_utils import (
     _build_indirect_store_subs,
     apply_splits_from_index_coeff,
@@ -46,69 +47,34 @@ from .pass_utils import (
 
 logger = get_logger("cost_model")
 
-_T = TypeVar("_T")
-
-# A memo for the work-division-independent parts of feature extraction, live
-# only inside :func:`feature_memo`. Off by default, so every other caller
-# recomputes as before.
-_FEATURE_MEMO: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
-    "_spyre_feature_memo", default=None
-)
-
-
-@contextlib.contextmanager
-def feature_memo() -> Iterator[None]:
-    """Reuse what feature extraction derives from an op's reads alone (device
-    coordinates, a read's contiguous axes) across the calls made inside.
-
-    For a caller that extracts the same op's features under many candidate
-    work divisions while nothing mutates the graph -- the relayout shortlist
-    pricing one consumer across its divisions. Only the parts that do not
-    depend on the division are reused, so every result is what an unscoped call
-    returns. A nested scope shares the outer one.
-
-    An op's reads need no scope: ``op_read_writes`` memoizes them for every
-    caller, the post-pass cost report included, under its own contract (an
-    in-place edit of an op's reads must call ``invalidate_op_read_writes``).
-    """
-    if _FEATURE_MEMO.get() is not None:
-        yield
-        return
-    token = _FEATURE_MEMO.set({})
-    try:
-        yield
-    finally:
-        _FEATURE_MEMO.reset(token)
-
-
-def _memoized(key: tuple, compute: Callable[[], _T]) -> _T:
-    """``compute()``, reused under ``key`` inside :func:`feature_memo`."""
-    memo = _FEATURE_MEMO.get()
-    if memo is None:
-        return compute()
-    if key not in memo:
-        memo[key] = compute()
-    return memo[key]
-
 
 def _read_device_coordinates(src, read, op):
-    """``device_coordinates(src, read, None, op=op)``, reused inside
-    :func:`feature_memo`: a function of the op and the read (``src`` is the
-    read buffer's layout, fixed while nothing mutates the graph).
+    """``device_coordinates(src, read, None, op=op)``, memoized on ``op`` for
+    every caller.
+
+    The result is a function of the read, the read buffer's device layout
+    ``src``, and the op's WhileLoop-splice loop variables, which
+    ``per_trip_index`` pins to trip zero. All three are in the key, because
+    each can change while the op instance stays: a stick pass replaces a
+    buffer's device layout, and loop lowering adds loop-variable hints to an
+    op (``_stamp_direct_loop_info``). ``V.graph``'s size hints, which
+    ``concretize_index`` reads, need no key: an op belongs to one graph.
 
     ``compute_coordinates`` has a memo of its own, but it declines a symbolic
     range or a dynamic size, and it sits below the index concretization and
-    the stick-expression check that every call here would repeat."""
-    # Outside a scope, exactly the plain call: the key needs the op's name,
-    # which only a scoped caller (the allocator, over real ops) promises.
-    if _FEATURE_MEMO.get() is None:
+    the stick-expression check, which the relayout shortlist would otherwise
+    repeat for the same read under each of a consumer's divisions. A call that
+    raises is not memoized."""
+    if COUNTERS.enabled:
+        COUNTERS.bump(DEVICE_COORDINATES_REQUESTS)
+    memo = getattr(op, "__dict__", None)
+    if memo is None:
         return device_coordinates(src, read, None, op=op)
-    return list(
-        _memoized(
-            ("device_coordinates", op.get_name(), read),
-            lambda: tuple(device_coordinates(src, read, None, op=op)),
-        )
-    )
+    key = (read, src, tuple(sorted(loop_var_ranges_from_dim_hints(op), key=str)))
+    cache = memo.setdefault("_ts_device_coordinates", {})
+    if key not in cache:
+        cache[key] = tuple(device_coordinates(src, read, None, op=op))
+    return list(cache[key])
 
 
 def _int(x, default: int = 1) -> int:
@@ -591,18 +557,11 @@ def _contiguous_device_run(
     """Elements in a core's contiguous input run, or None if not provable.
 
     The access's affine axes do not depend on the work division, only the run
-    does, so the axes are derived once per access inside :func:`feature_memo`
-    (:func:`_device_run_axes`).
+    does, so the axes are derived once per access (:func:`_device_run_axes`
+    is memoized) however many divisions ask.
     """
-    found = _memoized(
-        (
-            "device_run_axes",
-            tuple(coords),
-            tuple(dims),
-            tuple(iteration_space.items()),
-            stick_planes,
-        ),
-        lambda: _device_run_axes(coords, dims, iteration_space, stick_planes),
+    found = _device_run_axes(
+        tuple(coords), tuple(dims), tuple(iteration_space.items()), stick_planes
     )
     if found is None:
         return None
@@ -627,11 +586,17 @@ def _contiguous_device_run(
     return int(run) if run.is_Integer else run
 
 
-def _device_run_axes(coords, dims, iteration_space, stick_planes):
+@clear_on_fresh_cache
+@functools.lru_cache(maxsize=1 << 14)
+def _device_run_axes(coords: tuple, dims: tuple, space_items: tuple, stick_planes):
     """The affine axes of a device access, innermost first, as ``(stride,
     symbol, size)``, and the ``(dim, stick plane)`` symbol renames the work
     slices need; ``None`` if the access is not provably affine with a
-    stride-one axis.
+    stride-one axis. ``space_items`` is the iteration space's ``(symbol,
+    size)`` items, in order.
+
+    Memoized: a pure function of its arguments, which reads no graph state, so
+    an answer holds for every caller in every graph.
 
     Flatten the *device* access, not the host index. Adjacent stick-plane and
     stick coordinates cancel back into an affine index; a real transpose within
@@ -647,6 +612,7 @@ def _device_run_axes(coords, dims, iteration_space, stick_planes):
     """
     from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
+    iteration_space = dict(space_items)
     index = sum(c * math.prod(dims[i + 1 :]) for i, c in enumerate(coords))
     index = sympy.sympify(index).replace(FloorDiv, lambda a, b: sympy.floor(a / b))
     index = index.replace(
