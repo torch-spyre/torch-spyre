@@ -22,8 +22,10 @@ each through its own start address (``nonUnifiedAllocInHBM_``).
 Two op kinds are admitted:
 
 - pointwise ops whose sharded operands have the op's shape, or broadcast to
-  it along non-shard dims (each core's shard broadcasts locally): the result
-  has the sharded operands' placement.
+  it along non-shard dims (each core's shard broadcasts locally), or differ
+  from it only by size-1 dims (an in-graph ``unsqueeze``/``squeeze`` of a
+  non-shard dim): the result is sharded on the op dim the operands' shard
+  dim lands on.
   Such an op may also read *unsharded* operands, which act as read-only
   replicas: a scalar constant, or a plain unified graph input (a bias, or a
   full-size tensor), or one tagged ``Replicate()`` (``to_sharded``): the
@@ -169,10 +171,11 @@ def combine_placements(
     if not sharded:
         return None
     first = sharded[0]
-    # Agreement is on (shard dim, shard count): operands of a reduction may
-    # have different shapes, so their per-shard byte sizes legitimately differ.
-    # The pointwise path additionally requires every operand to have the op's
-    # shape, which implies equal bytes.
+    # Agreement is on (shard dim, shard count): operands may have different
+    # shapes (a reduction's inputs, a pointwise op's broadcast or unit-dim
+    # operands), so their per-shard byte sizes legitimately differ. The byte
+    # size of the result is not taken from here: both planners give the result
+    # a placement of its own, sized from its own shape.
     if any(
         (p.shard_dim, p.num_shards) != (first.shard_dim, first.num_shards)
         for p in sharded
@@ -923,6 +926,88 @@ def _plain_pointwise_index(
     return dim_symbol
 
 
+def _pointwise_shard_dim(
+    name: str,
+    operand: str,
+    in_size: list[int],
+    size: list[int],
+    shard_dim: int,
+    dtype: torch.dtype,
+) -> int:
+    """The op dim that a sharded operand's shard dim lands on.
+
+    Same rank: the same dim (the broadcast rules are
+    ``_require_sharded_pointwise_read``'s). A different rank is admitted
+    only when the operand and the op have the same shape once their size-1
+    dims are dropped -- an ``unsqueeze`` or ``squeeze`` of a non-shard dim
+    inside the compiled function -- and the two shapes' default device
+    layouts address the same bytes. The operand's walk is then the op's
+    walk with unit dims in between, so the shard dim is the same non-unit
+    dim of both, and each core's output shard has its input shards' byte
+    order.
+
+    That holds for an interior size-1 dim. A leading one (``unsqueeze(0)``)
+    or one after the stick dim (``unsqueeze(-1)``) changes the default
+    layout's dim order, so each shard would need a relayout; it fails closed,
+    like a broadcast along a missing dim.
+    """
+    if len(in_size) == len(size):
+        return shard_dim
+    in_dims = [d for d, extent in enumerate(in_size) if extent != 1]
+    op_dims = [d for d, extent in enumerate(size) if extent != 1]
+    if shard_dim not in in_dims or [in_size[d] for d in in_dims] != [
+        size[d] for d in op_dims
+    ]:
+        raise Unsupported(
+            f"{name}: non-unified kernels need every sharded operand to have "
+            f"the op's shape or broadcast to it, or to differ from it only by "
+            f"size-1 dims (operand {operand} has shape {in_size}, the op's is "
+            f"{size})"
+        )
+    from torch_spyre._C import SpyreTensorLayout
+
+    from .spyre_kernel import _layout_addresses_same_bytes
+
+    if not _layout_addresses_same_bytes(
+        SpyreTensorLayout(in_size, dtype), SpyreTensorLayout(size, dtype)
+    ):
+        raise Unsupported(
+            f"{name}: non-unified kernels admit a size-1 dim view of a sharded "
+            f"operand only inside its shape; {operand} {in_size} -> {size} "
+            "changes the device layout (a leading size-1 dim, or one after the "
+            "stick dim, reorders each shard)"
+        )
+    return op_dims[in_dims.index(shard_dim)]
+
+
+def _op_dim_placements(
+    graph: GraphLowering,
+    name: str,
+    size: list[int],
+    reads: list[MemoryDep],
+    operand_placements: list[Placement],
+) -> list[Placement]:
+    """A pointwise op's operand placements with their shard dims moved to op
+    dims (``_pointwise_shard_dim``), so ``combine_placements`` compares
+    operands of different ranks by where they land: a ``[4, 1, 8n, 128]``
+    Shard(2) intermediate and an unsqueezed ``[4, 8n, 128]`` Shard(1) input
+    agree. Same-rank operands are unchanged.
+    """
+    out: list[Placement] = []
+    for dep, p in zip(reads, operand_placements):
+        if isinstance(p, ShardedPlacement):
+            buf = graph.get_buffer(dep.name)
+            in_size = [int(s) for s in buf.get_size()]
+            p = dataclasses.replace(
+                p,
+                shard_dim=_pointwise_shard_dim(
+                    name, dep.name, in_size, size, p.shard_dim, buf.get_dtype()
+                ),
+            )
+        out.append(p)
+    return out
+
+
 def _require_sharded_pointwise_read(
     graph: GraphLowering,
     name: str,
@@ -931,6 +1016,7 @@ def _require_sharded_pointwise_read(
     size: list[int],
     placement: ShardedPlacement,
     shard_sym: sympy.Symbol,
+    op_shard_dim: int | None = None,
 ) -> None:
     """A sharded pointwise operand: the op's shape, or broadcast to it.
 
@@ -957,14 +1043,24 @@ def _require_sharded_pointwise_read(
       ``[1, 64]`` Shard(1) operand's shard is a padded stick no device dim
       divides into, so it stays rejected here).
 
-    A sharded operand of a lower rank is not admitted either (missing
-    leading dims broadcast along the op's dim 0, which moves the shard dim
-    relative to the op's); broadcast it explicitly with a size-1 dim.
+    An operand of another rank is admitted only when it differs from the
+    op's shape by size-1 dims alone (``_pointwise_shard_dim``): an in-graph
+    ``unsqueeze``/``squeeze`` of a non-shard dim. Its shard dim then lands
+    on op dim ``op_shard_dim`` (the operand's own shard dim when the ranks
+    are equal). A lower-rank operand that broadcasts along a missing dim of
+    extent > 1 stays rejected; broadcast it explicitly with a size-1 dim.
     """
     buf = graph.get_buffer(dep.name)
     in_size = [int(s) for s in buf.get_size()] if buf is not None else None
     s = placement.shard_dim
-    if (
+    if in_size is not None and len(in_size) != len(size):
+        op_s = _pointwise_shard_dim(name, dep.name, in_size, size, s, buf.get_dtype())
+        if op_shard_dim is not None and op_s != op_shard_dim:
+            raise Unsupported(
+                f"{name}: sharded operand {dep.name}'s shard dim {s} lands on "
+                f"op dim {op_s}, but the op is sharded on {op_shard_dim}"
+            )
+    elif (
         in_size is None
         or len(in_size) != len(size)
         or any(got not in (1, want) for got, want in zip(in_size, size))
@@ -974,7 +1070,14 @@ def _require_sharded_pointwise_read(
             f"the op's shape or broadcast to it (operand {dep.name} has shape "
             f"{in_size}, the op's is {size}; no views of sharded tensors)"
         )
-    if in_size[s] != size[s]:
+    else:
+        op_s = s
+        if op_shard_dim is not None and op_shard_dim != s:
+            raise Unsupported(
+                f"{name}: sharded operand {dep.name} is sharded on dim {s}, "
+                f"but the op is sharded on {op_shard_dim}"
+            )
+    if in_size[s] != size[op_s]:
         # The broadcast matcher above leaves only extent 1 here.
         raise Unsupported(
             f"{name}: non-unified kernels do not broadcast a sharded operand "
@@ -1011,8 +1114,9 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
 
     - pointwise ops that read each sharded operand element for element or
       broadcast to the op's shape along non-shard dims (see
-      ``_require_sharded_pointwise_read``); the output gets the same
-      placement. They may also read unsharded
+      ``_require_sharded_pointwise_read``), or differ from it only by
+      size-1 dims (``_pointwise_shard_dim``); the output is sharded on the
+      op dim the operands' shard dim lands on. They may also read unsharded
       operands as read-only replicas (see ``_require_replica_source`` and
       ``_require_replica_read``): a scalar constant, or a graph input of the
       op's shape or broadcast to it;
@@ -1048,6 +1152,18 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
         operand_placements: list[Placement] = [
             placements.get(d.name) or replicas.get(d.name) for d in reads
         ]
+        if isinstance(op.data, Pointwise) and all(
+            isinstance(s, (int, sympy.Integer)) for s in op.get_size()
+        ):
+            # Compare sharded operands by the op dim they land on (an in-graph
+            # unsqueeze moves it); dynamic shapes are rejected below.
+            operand_placements = _op_dim_placements(
+                graph,
+                op.get_name(),
+                [int(s) for s in op.get_size()],
+                reads,
+                operand_placements,
+            )
         placement = combine_placements(op.get_name(), operand_placements)
         if placement is None:
             continue
@@ -1114,10 +1230,23 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
             continue
         sharded_reads = [dep for dep in reads if dep.name in placements]
         size = [int(s) for s in op.get_size()]
-        if len(size) == 0 or size[placement.shard_dim] % placement.num_shards:
+        # The op's shard dim: where the operands' shard dim lands, moved by
+        # an in-graph unsqueeze/squeeze of a non-shard dim if there is one.
+        # combine_placements already compared the operands in op dims.
+        op_shard_dim = placement.shard_dim
+        if len(size) == 0 or size[op_shard_dim] % placement.num_shards:
             raise Unsupported(
                 f"{name}: non-unified kernels need the shard dim to divide evenly"
             )
+        # The result's own placement: its shard dim, and the per-shard bytes
+        # of its own shape (a broadcast or unit-dim operand's differ).
+        out_placement = ShardedPlacement(
+            shard_dim=op_shard_dim,
+            num_shards=placement.num_shards,
+            shard_device_bytes=_shard_device_bytes(
+                size, op.get_dtype(), op_shard_dim, placement.num_shards
+            ),
+        )
         write = next(iter(rw.writes))
         if not isinstance(write, MemoryDep):
             raise Unsupported(
@@ -1130,15 +1259,22 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
         write_dims = _plain_pointwise_index(
             name, write.index, write.ranges, size, "write"
         )
-        sym = write_dims.get(placement.shard_dim)
+        sym = write_dims.get(op_shard_dim)
         if sym is None:
             raise Unsupported(
                 f"cannot find the iteration dim for shard dim "
-                f"{placement.shard_dim} in {write.index} (ranges {write.ranges})"
+                f"{op_shard_dim} in {write.index} (ranges {write.ranges})"
             )
         for dep in sharded_reads:
             _require_sharded_pointwise_read(
-                graph, name, dep, write, size, placement, sym
+                graph,
+                name,
+                dep,
+                write,
+                size,
+                placements[dep.name],
+                sym,
+                op_shard_dim,
             )
         dtypes = {graph.get_buffer(d.name).get_dtype() for d in reads}
         if dtypes != {op.get_dtype()}:
@@ -1146,11 +1282,11 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
                 f"{name}: non-unified kernels need operands and result of one "
                 f"dtype; got {sorted(map(str, dtypes))} -> {op.get_dtype()}"
             )
-        _check_shard_layout(name, size, op.get_dtype(), placement)
+        _check_shard_layout(name, size, op.get_dtype(), out_placement)
         for dep in unsharded:
             _require_replica_read(graph, name, dep, write, size)
         op.shard_pinned_splits = {sym: placement.num_shards}
-        placements[name] = placement
+        placements[name] = out_placement
     # Only pinned non-unified ops may read sharded storage. Any other
     # consumer (a fallback op, an unshaped buffer) would compile as a unified
     # kernel over sharded storage and fail only at launch, with an error that
