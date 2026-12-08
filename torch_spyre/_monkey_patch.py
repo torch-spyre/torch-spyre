@@ -103,6 +103,15 @@ def _parse_dynamic_spec(dynamic, size) -> _DynamicSpec:
     # call's concrete size, because the declaration is a contract the
     # compiler and every later call will rely on, not just a fact about
     # today's tensor.
+    # TODO(#6996): accept min=0 once the device loop can run zero trips.
+    if isinstance(dim_min, int) and not isinstance(dim_min, bool) and dim_min == 0:
+        raise ValueError(
+            f"dynamic={{{dim}: ...}}: min=0 is not supported: a declared size must "
+            "be at least 1 (a for_each_tile over it would still run one trip at "
+            "size 0, because the device loop tests its count only after the first "
+            "trip). To walk no tiles, pass a statically empty tensor: for_each_tile "
+            "runs no loop over zero tiles."
+        )
     for name, value in (
         ("min", dim_min),
         ("max", dim_max),
