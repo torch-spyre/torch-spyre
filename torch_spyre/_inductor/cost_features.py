@@ -1537,8 +1537,11 @@ def extract_op_features(
             # tiles. Not loop_trip, which also counts reduction tiles.
             rows = rows / output_tiles
         else:
-            # full-buffer alloc: per-tile slice is rows / loop_trip
-            rows = rows / loop_trip * (1 - out_is_lx) + rows * out_is_lx
+            # full-buffer alloc: per-tile slice is rows / loop_trip. A bool
+            # residency must enter as 0/1: a dynamic row count is a sympy
+            # Symbol, which does not multiply with a Python bool.
+            lx = int(out_is_lx) if isinstance(out_is_lx, bool) else out_is_lx
+            rows = rows / loop_trip * (1 - lx) + rows * lx
         # `loop_trip > 1` is guaranteed by the branch condition; `_row_split` can in
         # principle return 0 if a split map ever records one, and this term is a
         # diagnostic -- a ZeroDivisionError here would take down a compile for a number
