@@ -330,8 +330,9 @@ implements:
 * `resize_` / `set_` semantics (#5825): `resize_` to the same shape is a
   no-op. Any other shape reallocates as sharded storage with the same
   placement (shard dim and count) and a recomputed shard-local layout,
-  provided the new shape still divides into non-empty shards along the
-  shard dim and the tensor is the whole base (not a view). Two deviations
+  provided the new shape keeps the tensor's rank, has no zero-sized dim,
+  still divides into non-empty shards along the shard dim, and the tensor
+  is the whole base (not a view). Two deviations
   from PyTorch's `resize_` contract, deliberate: contents are undefined
   (PyTorch preserves existing elements in flat order and keeps the
   storage when shrinking; per-shard allocations cannot honor either),
@@ -339,7 +340,8 @@ implements:
   the old storage and stay valid on it. The tensor never silently
   becomes unified storage. `set_` onto sharded storage is
   allowed only at the storage's exact recorded geometry (offset 0, the
-  global shape, contiguous strides, the recorded dtype); setting
+  global shape, contiguous strides — an omitted stride means contiguous —
+  the recorded dtype); setting
   non-sharded storage onto a sharded tensor stays rejected. The rules are
   documented next to `ShardedStorageInfo` in
   [spyre_allocator.h](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/csrc/spyre_allocator.h).
