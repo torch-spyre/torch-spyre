@@ -3785,9 +3785,11 @@ def splice_while_loops(graph) -> None:
             )
             if failure is not None:
                 raise Unsupported(
-                    "for_each_tile(out=..., out_dim=int) cannot be lowered: "
-                    f"{while_op.get_name()}: {failure}. Use out_dim=Gather with a "
-                    "[trip count, rows] index table, or leave out=None."
+                    f"WhileLoop {while_op.get_name()}: a write at a position read "
+                    "from a carry (as for_each_tile(out=..., out_dim=int) makes) "
+                    f"cannot be lowered: {failure}. For out_dim=int, use "
+                    "out_dim=Gather with a [trip count, rows] index table, or leave "
+                    "out=None."
                 )
 
             # Operations synthesized while splicing this loop (notably a
