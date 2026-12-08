@@ -106,6 +106,18 @@ _FIRST_INT32_BEYOND_FP32 = 2**24 + 1
 # 2**31 - 1 = 2_147_483_647 — INT32_MAX.
 _INT32_MAX = 2**31 - 1
 
+
+def _distinct_ints_up_to_fp32_limit(rows, cols, dtype):
+    """Rows of distinct integers of magnitude 2**24 - cols + 1 to 2**24, negative
+    in odd rows: the largest magnitudes float32 still holds exactly."""
+    gen = torch.Generator().manual_seed(rows * cols)
+    rows_list = [
+        (torch.randperm(cols, generator=gen) + 2**24 - cols + 1) * (-1) ** r
+        for r in range(rows)
+    ]
+    return torch.stack(rows_list).to(dtype)
+
+
 CORE_REDUCTION_OPS_DICT = {
     "sum": torch.sum,
     "mean": torch.mean,
@@ -1686,6 +1698,28 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ]
             ),
         },
+        # The second operand has no zeros: a device division by zero gives NaN
+        # for int32 and int64 alike, where torch gives +-inf.
+        (
+            "test_pointwise_binary_op_int32",
+            "test_binary_op",
+        ): {
+            "ops_dict": POINTWISE_BINARY_OPS_DICT,
+            "param_sets": {
+                "1d": (
+                    torch.randint(-100, 100, (256,), dtype=torch.int32),
+                    torch.randint(1, 100, (256,), dtype=torch.int32),
+                ),
+                "2d_stick_bcast": (
+                    torch.randint(-100, 100, (67, 1), dtype=torch.int32),
+                    torch.randint(1, 100, (67, 256), dtype=torch.int32),
+                ),
+                "3d": (
+                    torch.randint(-100, 100, (67, 71, 256), dtype=torch.int32),
+                    -torch.randint(1, 100, (67, 71, 256), dtype=torch.int32),
+                ),
+            },
+        },
         (
             "test_pointwise_binary_op_int64",
             "test_binary_op",
@@ -2235,8 +2269,23 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "1d_int64": (unique_randn_along_dim((64,), dtype=torch.int64),),
                 "2d_int64": (unique_randn_along_dim((67, 256), dtype=torch.int64),),
                 "3d_int64": (unique_randn_along_dim((4, 8, 16), dtype=torch.int64),),
+                "1d_int32": (unique_randn_along_dim((64,), dtype=torch.int32),),
+                "2d_int32": (unique_randn_along_dim((67, 256), dtype=torch.int32),),
                 "1d_float32": (unique_randn_along_dim((64,), dtype=torch.float32),),
                 "2d_float32": (unique_randn_along_dim((8, 64), dtype=torch.float32),),
+            },
+        },
+        ("test_min_default", "test_reduce_cpu"): {
+            "ops_dict": {
+                "min": torch.min,
+            },
+            "param_sets": {
+                "2d_float16": (unique_randn_along_dim((8, 64), dtype=torch.float16),),
+                "2d_float32": (unique_randn_along_dim((8, 64), dtype=torch.float32),),
+                "1d_int32": (unique_randn_along_dim((64,), dtype=torch.int32),),
+                "2d_int32": (unique_randn_along_dim((67, 256), dtype=torch.int32),),
+                "1d_int64": (unique_randn_along_dim((64,), dtype=torch.int64),),
+                "3d_int64": (unique_randn_along_dim((4, 8, 16), dtype=torch.int64),),
             },
         },
         # Compare with cpu for now to avoid hitting eager mode coverage issue
@@ -2286,6 +2335,14 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                         (67, 256), dim=1, min_val=0, max_val=100, dtype=torch.int64
                     ),
                 ),
+                "2d_dim_0_int32": (
+                    0,
+                    unique_randn_along_dim((67, 256), dim=0, dtype=torch.int32),
+                ),
+                "2d_dim_1_int32": (
+                    1,
+                    unique_randn_along_dim((67, 256), dim=1, dtype=torch.int32),
+                ),
             },
         },
         ("test_max_keepdim1", "test_reduce_keepdim1_cpu"): {
@@ -2319,6 +2376,14 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     unique_randn_along_dim(
                         (67, 256), dim=1, min_val=0, max_val=100, dtype=torch.int64
                     ),
+                ),
+                "2d_dim_0_int32": (
+                    0,
+                    unique_randn_along_dim((67, 256), dim=0, dtype=torch.int32),
+                ),
+                "2d_dim_1_int32": (
+                    1,
+                    unique_randn_along_dim((67, 256), dim=1, dtype=torch.int32),
                 ),
             },
         },
@@ -3111,6 +3176,62 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                         0, 2, 3, 4, 1
                     ),
                 ),
+            },
+        },
+        ("test_int_reduce_keepdim0", "test_reduce_keepdim0_cpu"): {
+            "ops_dict": {
+                "amax": torch.amax,
+                "amin": torch.amin,
+                "max": torch.max,
+                "min": torch.min,
+            },
+            "param_sets": {
+                f"{name}_{str(dtype).removeprefix('torch.')}": (
+                    dim,
+                    unique_randn_along_dim(shape, dim=dim, dtype=dtype),
+                )
+                for name, dim, shape in [
+                    ("2d_dim_0", 0, (67, 256)),
+                    ("2d_dim_1", 1, (67, 256)),
+                    ("3d_dim_1", 1, (3, 71, 256)),
+                ]
+                for dtype in [torch.int32, torch.int64]
+            }
+            | {
+                # Integers are reduced in float32, exact up to a magnitude of 2**24.
+                f"2d_dim_{dim}_up_to_2pow24_{str(dtype).removeprefix('torch.')}": (
+                    dim,
+                    _distinct_ints_up_to_fp32_limit(4, 256, dtype),
+                )
+                for dim in [0, 1]
+                for dtype in [torch.int32, torch.int64]
+            },
+        },
+        ("test_int_reduce_keepdim1", "test_reduce_keepdim1_cpu"): {
+            "ops_dict": {
+                "amax": torch.amax,
+                "amin": torch.amin,
+            },
+            "param_sets": {
+                f"{name}_{str(dtype).removeprefix('torch.')}": (
+                    dim,
+                    unique_randn_along_dim(shape, dim=dim, dtype=dtype),
+                )
+                for name, dim, shape in [
+                    ("2d_dim_0", 0, (67, 256)),
+                    ("2d_dim_1", 1, (67, 256)),
+                    ("3d_dim_1", 1, (3, 71, 256)),
+                ]
+                for dtype in [torch.int32, torch.int64]
+            }
+            | {
+                # Integers are reduced in float32, exact up to a magnitude of 2**24.
+                f"2d_dim_{dim}_up_to_2pow24_{str(dtype).removeprefix('torch.')}": (
+                    dim,
+                    _distinct_ints_up_to_fp32_limit(4, 256, dtype),
+                )
+                for dim in [0, 1]
+                for dtype in [torch.int32, torch.int64]
             },
         },
         ("test_min_keepdim0", "test_reduce_keepdim0_cpu"): {
@@ -10381,6 +10502,9 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "fp16_64_dim0": ((64,), torch.float16, 0, False),
                 "fp16_64_dim0_keepdim": ((64,), torch.float16, 0, True),
                 "int64_2_dim0": ((2,), torch.int64, 0, False),
+                "int32_dim1_2x2": ((2, 2), torch.int32, -1, False),
+                "int32_dim0_2": ((64, 32), torch.int32, 0, False),
+                "int32_dim1_2_keepdim": ((64, 32), torch.int32, -1, True),
                 "fp16_dim0": ((128, 64), torch.float16, 0, False),
                 "fp16_dim0_keepdim": ((128, 64), torch.float16, 0, True),
                 "fp16_dim1": ((128, 64), torch.float16, -1, False),

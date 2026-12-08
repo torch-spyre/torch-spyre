@@ -256,30 +256,3 @@ def spyre__histc_cpu(input, bins, min, max, **kwargs):
     CPU fallback for torch.histc on inputs spyre_histc keeps off the device.
     """
     return torch.ops.spyre.histc_cpu(input, bins, min, max)
-
-
-@register_fallback(["spyre::max_dim_int64_fallback"])
-def spyre__max_dim_int64_fallback(input, dim, keepdim=False, **kwargs):
-    """
-    CPU fallback for torch.max(input, dim) when input is int64.
-    """
-    return torch.max(input, dim=dim, keepdim=keepdim, **kwargs)
-
-
-@register_fallback(["spyre::min_dim_int64_fallback"])
-def spyre__min_dim_int64_fallback(input, dim, keepdim=False, **kwargs):
-    """
-    CPU fallback for torch.min(input, dim) when input is int64.
-    """
-    return torch.min(input, dim=dim, keepdim=keepdim, **kwargs)
-
-
-@register_fallback(["spyre::max_default_int64_fallback"])
-def spyre__max_default_int64_fallback(input, **kwargs):
-    """
-    CPU fallback for torch.max(input) when input is int64.
-
-    Returns a scalar (0D) tensor containing the maximum value.
-    This avoids recursive decomposition by directly calling torch.max on CPU.
-    """
-    return torch.max(input, **kwargs)

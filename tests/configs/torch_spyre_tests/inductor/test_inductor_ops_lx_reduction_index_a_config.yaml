@@ -17,4 +17,5 @@ test_suite_config:
         - names:
             - LxPlanning.*::test_min_keepdim.*_lx_planning_(pointwise|reduction)
             - LxPlanning.*::test_max_keepdim.*_lx_planning_(pointwise|reduction)
+            - LxPlanning.*::test_int_reduce_keepdim.*_lx_planning_(pointwise|reduction)
           mode: mandatory_success
