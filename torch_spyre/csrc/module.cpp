@@ -619,9 +619,19 @@ PYBIND11_MODULE(_C, m) {
             return py::cast(response);
           },
           py::arg("hash"), py::arg("pool_id"))
-      .def("publish", &flex::SharedMetadata::publish, py::arg("hash"),
-           py::arg("pool_id"), py::arg("slot_id"), py::arg("generation"),
-           py::arg("chunks"))
+      .def(
+          "publish",
+          [](flex::SharedMetadata& self, uint64_t hash, uint32_t poolId,
+             uint32_t slotId, uint32_t generation,
+             const std::vector<flex::ChunkEntry>& chunks) {
+            // Release the GIL; the closing brace takes it back
+            py::gil_scoped_release release;
+            self.publish(hash, poolId, slotId, generation,
+                         flex::ChunkSpan(chunks));
+          },
+          py::arg("hash"), py::arg("pool_id"), py::arg("slot_id"),
+          py::arg("generation"),
+          py::arg("chunks") = std::vector<flex::ChunkEntry>{})
       .def("abort", &flex::SharedMetadata::abort, py::arg("hash"),
            py::arg("pool_id"), py::arg("slot_id"), py::arg("generation"))
       .def("lookup", &flex::SharedMetadata::lookup, py::arg("hash"))
