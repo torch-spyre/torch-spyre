@@ -614,6 +614,51 @@ class IndirectAccessTestCase(InductorTestCase):
             "splitting a shared table/destination dim silently corrupts results",
         )
 
+    def expected_gather_entry_split(self, index_size):
+        """The entry dim's core split for a gather through a 1-D int32 index.
+
+        Packed, the index splits in whole sticks, and a partial last stick keeps it
+        on one core (see ``assert_indexed_dim_split`` and
+        ``assert_entry_dim_unsplit``). An index of fewer sticks than cores is laid
+        out one entry per stick before the gather (``enforce_indirect_access_layout``)
+        where that splits it over more cores: the largest divisor of the entry count
+        that fits them.
+        """
+        from torch_spyre._inductor import config
+
+        def largest_divisor(extent):
+            return max(d for d in range(1, n + 1) if extent % d == 0)
+
+        n = config.sencores
+        eps = self.INDEX_ELEMS_PER_STICK
+        sticks = -(-index_size // eps)
+        packed = 1 if index_size % eps else largest_divisor(sticks)
+        if sticks < n:
+            return max(packed, largest_divisor(index_size))
+        return packed
+
+    def assert_gather_entry_split(self, code, index_size, data_size):
+        """Assert a gather's split map at the current SENCORES: the entry dim (c0)
+        splits by ``expected_gather_entry_split`` and the table data dim (c1) not at
+        all. Skips at sencores=1."""
+        from torch_spyre._inductor import config
+
+        n = config.sencores
+        if n == 1:
+            self.skipTest("no work division at sencores=1")
+        expected = self.expected_gather_entry_split(index_size)
+        self.assertIn(
+            f"sympify('c0'): (sympify('{index_size}'), {expected})",
+            code,
+            f"gather entry dim {index_size} must split by {expected} at {n} cores",
+        )
+        self.assertIn(
+            f"sympify('c1'): (sympify('{data_size}'), 1)",
+            code,
+            f"data dim {data_size} must stay unsplit (split=1) at {n} cores; "
+            "splitting a shared table dim silently corrupts results",
+        )
+
     def assert_entry_dim_unsplit(self, code, index_size, data_size=None):
         """Assert the index/entry dim is NOT core-split at the current SENCORES.
 

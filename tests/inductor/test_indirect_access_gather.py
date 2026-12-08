@@ -1133,9 +1133,10 @@ class _GatherMulticoreScenarios:
     # (c1 = K) -- splitting K makes every core read address 0 of the shared
     # table, silently returning wrong results. Shapes are chosen so the planner
     # *would* prefer K (its largest output-coordinate dim) if the guard were
-    # absent. Aligned c0 sizes split in whole sticks; partial-stick c0 sizes stay
-    # unsplit, since the last core would read the index's padding lanes as rows.
-    # c1 always stays unsplit.
+    # absent. An index of fewer sticks than cores is laid out one entry per stick
+    # first, so c0 splits per entry; a longer one splits in whole sticks, and a
+    # partial last stick stays unsplit, since the last core would read the index's
+    # padding lanes as rows (expected_gather_entry_split). c1 always stays unsplit.
     #
     # After the work-division check each scenario runs through the shared
     # _stage_and_e2e path (fresh inputs, since run_and_get_code has already
@@ -1161,12 +1162,13 @@ class _GatherMulticoreScenarios:
 
         fn = self._gather_fn
         _, source_codes = run_and_get_code(torch.compile(fn, dynamic=False), *make())
-        self.assert_indexed_dim_split(source_codes[0], index_size=1024, data_size=64)
+        self.assert_gather_entry_split(source_codes[0], index_size=1024, data_size=64)
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
     def test_work_division_index_split_capped(self):
-        """Index dim has only 8 sticks (Q=256): when SENCORES exceeds 8 the split
-        caps at 8 and must never spill onto the forbidden K dim."""
+        """Index dim has only 8 sticks (Q=256): up to 8 cores it splits in whole
+        sticks; with more cores the index is spread one entry per stick and splits
+        per entry. It must never spill onto the forbidden K dim."""
 
         def make():
             x = torch.rand(128, 64, 256, dtype=torch.float16).to("spyre")
@@ -1175,7 +1177,51 @@ class _GatherMulticoreScenarios:
 
         fn = self._gather_fn
         _, source_codes = run_and_get_code(torch.compile(fn, dynamic=False), *make())
-        self.assert_indexed_dim_split(source_codes[0], index_size=256, data_size=64)
+        self.assert_gather_entry_split(source_codes[0], index_size=256, data_size=64)
+        self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
+
+    def test_work_division_one_stick_index_splits_per_entry(self):
+        """A one-stick index (Q=32) is spread one entry per stick, so the gather
+        splits per entry instead of running on one core. A gather inside a loop that
+        cannot be divided cannot keep its output in LX either, so this decides
+        whether a loop re-reads it from HBM on every trip."""
+
+        def make():
+            x = torch.rand(128, 64, 256, dtype=torch.float16).to("spyre")
+            i = (torch.arange(32) * 7 % 128).int().to("spyre")
+            return x, i
+
+        fn = self._gather_fn
+        _, source_codes = run_and_get_code(torch.compile(fn, dynamic=False), *make())
+        self.assert_gather_entry_split(source_codes[0], index_size=32, data_size=64)
+        self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
+
+    def test_work_division_prime_index_is_not_spread(self):
+        """A prime entry count (Q=37) has no divisor but 1 within any core count, so
+        spreading its index would add no core: the index gets no relayout copy, and
+        the partial-stick entry dim stays on one core."""
+        from torch_spyre._inductor import enforce_indirect_access_layout as eial
+
+        def make():
+            x = torch.rand(128, 64, 256, dtype=torch.float16).to("spyre")
+            i = (torch.arange(37) * 7 % 128).int().to("spyre")
+            return x, i
+
+        fn = self._gather_fn
+        with patch.object(
+            eial, "_insert_relayout_copy", wraps=eial._insert_relayout_copy
+        ) as relayout:
+            _, source_codes = run_and_get_code(
+                torch.compile(fn, dynamic=False), *make()
+            )
+        # The value table may be relaid out too; only the index is int32.
+        index_copies = [
+            c.args[2].get_name()
+            for c in relayout.call_args_list
+            if c.args[2].get_dtype() == torch.int32
+        ]
+        self.assertEqual(index_copies, [], "the 37-entry index must not be spread")
+        self.assert_entry_dim_unsplit(source_codes[0], index_size=37, data_size=64)
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
     def test_work_division_unaligned_data_dim(self):
@@ -1189,7 +1235,7 @@ class _GatherMulticoreScenarios:
 
         fn = self._gather_fn
         _, source_codes = run_and_get_code(torch.compile(fn, dynamic=False), *make())
-        self.assert_indexed_dim_split(source_codes[0], index_size=256, data_size=48)
+        self.assert_gather_entry_split(source_codes[0], index_size=256, data_size=48)
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
     # -- stick-aligned vs partial-last-stick index-entry counts -----------
@@ -1201,9 +1247,10 @@ class _GatherMulticoreScenarios:
 
     def test_work_division_index_split_aligned_six_sticks(self):
         """Stick-aligned index with exactly 6 sticks (P=192): a non-power-of-two
-        stick count, so the split is the largest divisor of 6 that fits the core
-        count -- 6 at SENCORES>=6, 3 at 4 cores, 2 at 2 -- exercising the
-        SENCORES=6 case. Complements the 8- and 32-stick aligned cases.
+        stick count, so up to 6 cores the split is the largest divisor of 6 that
+        fits the core count -- 6 at SENCORES=6, 3 at 4 cores, 2 at 2 -- exercising
+        the SENCORES=6 case; with more cores the index is spread and splits per
+        entry. Complements the 8- and 32-stick aligned cases.
         """
 
         def make():
@@ -1213,12 +1260,14 @@ class _GatherMulticoreScenarios:
 
         fn = self._gather_fn
         _, source_codes = run_and_get_code(torch.compile(fn, dynamic=False), *make())
-        self.assert_indexed_dim_split(source_codes[0], index_size=192, data_size=64)
+        self.assert_gather_entry_split(source_codes[0], index_size=192, data_size=64)
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
     def test_work_division_index_split_partial_stick(self):
-        """Non-stick-aligned index (P=40 = one full stick + a partial second):
-        the entry dim stays on one core."""
+        """Non-stick-aligned index (P=40 = one full stick + a partial second): at
+        two cores the entry dim stays on one core; with more, the index is spread
+        one entry per stick, so the entry dim splits per entry and no core reads a
+        padding lane. The e2e leg checks the result under that split."""
 
         def make():
             x = torch.rand(128, 64, 256, dtype=torch.float16).to("spyre")
@@ -1227,11 +1276,12 @@ class _GatherMulticoreScenarios:
 
         fn = self._gather_fn
         _, source_codes = run_and_get_code(torch.compile(fn, dynamic=False), *make())
-        self.assert_entry_dim_unsplit(source_codes[0], index_size=40, data_size=64)
+        self.assert_gather_entry_split(source_codes[0], index_size=40, data_size=64)
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
     def test_work_division_index_split_partial_stick_mid(self):
-        """A larger partial-stick index (P=250) also stays unsplit."""
+        """A larger partial-stick index (P=250, 8 sticks) stays unsplit up to 8
+        cores and is spread, splitting per entry, beyond."""
 
         def make():
             x = torch.rand(128, 64, 256, dtype=torch.float16).to("spyre")
@@ -1240,11 +1290,12 @@ class _GatherMulticoreScenarios:
 
         fn = self._gather_fn
         _, source_codes = run_and_get_code(torch.compile(fn, dynamic=False), *make())
-        self.assert_entry_dim_unsplit(source_codes[0], index_size=250, data_size=64)
+        self.assert_gather_entry_split(source_codes[0], index_size=250, data_size=64)
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
     def test_work_division_index_split_partial_stick_full(self):
-        """A full-scale partial-stick index (P=1000) also stays unsplit."""
+        """A full-scale partial-stick index (P=1000, 32 sticks) is never spread at
+        up to 32 cores, so it stays unsplit."""
 
         def make():
             x = torch.rand(128, 64, 256, dtype=torch.float16).to("spyre")
@@ -1253,7 +1304,7 @@ class _GatherMulticoreScenarios:
 
         fn = self._gather_fn
         _, source_codes = run_and_get_code(torch.compile(fn, dynamic=False), *make())
-        self.assert_entry_dim_unsplit(source_codes[0], index_size=1000, data_size=64)
+        self.assert_gather_entry_split(source_codes[0], index_size=1000, data_size=64)
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
     def test_work_division_partial_stick_unsplit_by_indirect_rule(self):
@@ -1261,7 +1312,8 @@ class _GatherMulticoreScenarios:
 
         The planner sees a gather's only direct input, the index, whose stick dim
         differs from the output's, so the restickify-padding rule also blocks the
-        dim. With that rule disabled the entry dim must still stay on one core.
+        dim. With that rule disabled the entry dim must still stay on one core. The
+        index is not spread here, which would leave no partial stick to guard.
         """
 
         def make():
@@ -1274,7 +1326,12 @@ class _GatherMulticoreScenarios:
             "restickify_padding_blocked_vars",
             return_value=ConstraintResult(),
         )
-        with no_restickify_rule:
+        no_spread = patch(
+            "torch_spyre._inductor.enforce_indirect_access_layout."
+            "_spread_small_gather_index",
+            side_effect=lambda graph, op: op,
+        )
+        with no_restickify_rule, no_spread:
             _, source_codes = run_and_get_code(
                 torch.compile(self._gather_fn, dynamic=False), *make()
             )
