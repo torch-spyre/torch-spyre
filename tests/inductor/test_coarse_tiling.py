@@ -10316,6 +10316,54 @@ class TestPrescribedRegions(unittest.TestCase):
         )
         self.assertEqual(region.unstamped, ("outer_before", "outer_after"))
 
+    def test_an_extern_outside_its_node_does_not_stretch_the_region(self):
+        """A Spyre extern kernel the node build moved out of its loop keeps its
+        ``loop_member`` and splice ``DimHint``, but runs once, before the loop: it
+        seeds no region, and neither it nor the op between it and the node is
+        held with the loop's region."""
+        from torch_spyre._inductor.loop_facts import (
+            counted_loop_path,
+            runs_once_outside_loops,
+        )
+        from torch_spyre._inductor.loop_node import (
+            LoopNode,
+            OpsView,
+            _set_chain,
+            record_member,
+        )
+        from torch_spyre._inductor.scratchpad.coarse_tiling import (
+            _is_spliced,
+            prescribed_regions,
+        )
+
+        extern = _extern_op("extern", (0,))
+        object.__setattr__(extern, "operation_name", "extern")
+        object.__setattr__(extern.loop_member, "loop_count", [4])
+        object.__setattr__(extern, "dim_hints", _RegionOp("x", spliced=True).dim_hints)
+        object.__setattr__(extern, "get_operation_name", lambda: "extern")
+        self.assertTrue(runs_once_outside_loops(extern))
+        self.assertTrue(_is_spliced(extern))
+        self.assertEqual(counted_loop_path(extern, include_extern=True), (0,))
+        plain = _RegionOp("plain")
+        a = _RegionOp("spliced_a", spliced=True)
+        b = _RegionOp("spliced_b", spliced=True)
+        loop = LoopNode("loop", [a, b], induction=None, trip_count=4, group_id=0)
+        loop.facts_recorded = True
+        _set_chain(loop, ())
+        for op in (a, b):
+            record_member(op, [((), ())])
+        program = LoopProgram(OpsView([extern, plain, loop]))
+        self.assertEqual(program.loops_of(extern), ())
+        regions = prescribed_regions(program)
+        self.assertEqual(len(regions), 1, regions)
+        (region,) = regions
+        self.assertEqual(region.loop_group_id, 0)
+        self.assertEqual((region.start, region.stop - 1), program.span(loop))
+        self.assertEqual((region.start, region.stop), (2, 4))
+        self.assertEqual(region.names, frozenset({"spliced_a", "spliced_b"}))
+        self.assertNotIn("extern", region.names)
+        self.assertNotIn("plain", region.names)
+
     def test_region_of_a_pending_loop(self):
         from torch_spyre._inductor.scratchpad.coarse_tiling import (
             prescribed_regions,
