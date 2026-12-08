@@ -37,10 +37,12 @@ allocation. Sharded tensors are the smallest faithful implementation of that mod
   `mm`/`bmm` to one two-loader reduction, so every matmul shape the
   planner admits is a shard-local reduction with the same contract:
   exactly one pinned split, one core per shard, and a result whose
-  placement the planner records. Three shapes are admitted:
+  placement the planner records. Three shapes are admitted today; a
+  fourth, the row-parallel shape with both operands sharded on the
+  contraction dim, lands with #6979:
   *batch-sharded bmm* (#6174): both operands `Shard(0)` with the same
   shard count, core *c* multiplies shard *c* of each, result `Shard(0)`;
-  *row-parallel mm* (#6177): `x` `[T, d]` `Shard(0)` with a plain weight
+  *row-sharded mm* (#6177): `x` `[T, d]` `Shard(0)` with a plain weight
   every core reads whole, result `Shard(0)`; and *column-parallel mm*
   (#6176): `W` `[K, N]` `Shard(1)` with `x` `[M, K]` a plain or
   `Replicate()`d graph input — core *c* reads all of `x`, multiplies it
@@ -86,7 +88,7 @@ everything outside it fails at compile time with a specific message:
   non-shard dims. Every core reads it with ordinary unified addressing;
   the result takes the sharded operand's placement. An unsharded operand
   computed inside the graph is rejected — the matmul family above is the
-  one reduction class that may read one (row-parallel's weight,
+  one reduction class that may read one (row-sharded mm's weight,
   column-parallel's input); a non-matmul reduction *node* that reads an
   unsharded operand fails closed at the reduction-family gate
   (`_check_reduction_family` in `sharded_hbm.py`) — and so is
@@ -404,7 +406,7 @@ whose `plan_sharded_hbm` admits a graph for sharded compilation or raises
 `Unsupported`. Its checks, in order:
 
 1. Pointwise ops and the matmul family of shard-local reductions (the
-   three shapes in the Scope bullet above, planned by
+   shapes in the Scope bullet above, planned by
    `_plan_shard_local_reduction`) are admitted; pointwise ones run over
    sharded operands of the op's shape
    or broadcast to it along non-shard dims (the op-kind check is

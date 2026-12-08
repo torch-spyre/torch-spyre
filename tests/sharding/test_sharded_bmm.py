@@ -340,8 +340,11 @@ def test_column_sharded_mm_reads_only_its_own_weight_shard(launched):
     for c in range(n):
         # One distinct NONZERO value per shard (c - n/2 + 1/2: a zero at
         # shard n/2 would hide a missing write, since the reference result
-        # is zero there too), half-integers so sums over d stay exact in
-        # fp16 (in [-7.5, 7.5] at 16 shards, times x's +/-1/2 entries).
+        # is zero there too). The values are quarter-integers in
+        # [-7.5, 7.5] at 16 shards, times x's +/-1/2 entries, so every
+        # partial sum over d is a quarter-integer of magnitude <= 240 --
+        # exact on the device, which accumulates in DL16 (spacing 1/4
+        # there), and in fp16 on the host.
         w_cpu[:, c * out_per_shard : (c + 1) * out_per_shard] = c - n // 2 + 0.5
     x, w = x_cpu.to("spyre"), _sharded(w_cpu, 1, n)
 
@@ -653,7 +656,7 @@ def test_mixed_matmul_output_dim_gate_messages():
     from torch_spyre._inductor.errors import Unsupported
     from torch_spyre._inductor.sharded_hbm import _check_mixed_matmul_output_dim
 
-    # Row-parallel (dim 0) and column-parallel (last dim), 2-D and 3-D.
+    # Row-sharded (dim 0) and column-parallel (last dim), 2-D and 3-D.
     _check_mixed_matmul_output_dim("buf0", 0, 2)
     _check_mixed_matmul_output_dim("buf0", 1, 2)
     _check_mixed_matmul_output_dim("buf0", 0, 3)

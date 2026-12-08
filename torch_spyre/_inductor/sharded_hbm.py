@@ -520,7 +520,7 @@ def _check_mixed_matmul_output_dim(
 ) -> None:
     """Gate the output position of a mixed matmul's shard dim.
 
-    The mixed matmul shapes are row-parallel (#6177, the input sharded on
+    The mixed matmul shapes are row-sharded (#6177, the input sharded on
     its row dim, the weight an unsharded replica read whole) and
     column-parallel (#6176, the weight sharded on the output-features dim,
     the input an unsharded replica read whole): the shard dim must be the
@@ -777,7 +777,7 @@ def _plan_shard_local_reduction(
             f"expected {expected}"
         )
     if unsharded_reads:
-        # The mixed matmul shapes: row-parallel (#6177, the input sharded on
+        # The mixed matmul shapes: row-sharded (#6177, the input sharded on
         # its row dim, the weight an unsharded replica read whole) and
         # column-parallel (#6176, the weight sharded on the output-features
         # dim, the input an unsharded replica read whole).
