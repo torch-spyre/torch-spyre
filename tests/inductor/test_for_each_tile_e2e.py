@@ -112,6 +112,8 @@ from for_each_tile_fixtures import (
     embedding_restickify_inputs,
     embedding_restickify_table_fn,
     fill_add_tiled_fn,
+    gather_by_body_index_tiled_fn,
+    gather_by_body_index_tiled_reference,
     matmul_x_yt_nested_fn,
     matmul_x_yt_tile_m_fn,
     matmul_x_yt_tile_n_fn,
@@ -492,6 +494,36 @@ class TestForEachTileE2E(_DynamoResetTestCase):
                     actual = compiled(x.to(DEVICE_NAME), tile_size=tile_size)
 
                 torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+
+    def test_gather_by_body_index_tiled(self):
+        """A gathered MoE's per-token step: the body casts its index and gathers.
+
+        Repeated entries within a token are fine for a gather, which only reads.
+        Multiples of 1/64 up to 4 survive the device's format (DL16) exactly, so
+        every row must come back bit for bit, and no two rows hold the same
+        values.
+        """
+        tokens, k, experts = 4, 8, 16
+        picked = torch.randint(
+            0, experts, (tokens, k), generator=torch.Generator().manual_seed(0)
+        )
+        entries = picked.float()[..., None].expand(tokens, k, 32).contiguous()
+        pool = (torch.arange(experts * STICK_COLS) % 257 / 64).to(torch.float16)
+        pool = pool.reshape(experts, STICK_COLS)
+        compiled = torch.compile(
+            gather_by_body_index_tiled_fn,
+            backend="inductor",
+            fullgraph=True,
+            dynamic=False,
+        )
+        out = compiled(entries.to(DEVICE_NAME), pool.to(DEVICE_NAME))
+
+        torch.testing.assert_close(
+            out.cpu(),
+            gather_by_body_index_tiled_reference(entries, pool),
+            atol=0,
+            rtol=0,
+        )
 
     def test_computed_where_condition_in_broadcast_tile(self):
         from torch_spyre.ops.fallbacks import FallbackWarning
