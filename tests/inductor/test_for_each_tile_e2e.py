@@ -2887,5 +2887,54 @@ class TestForEachTileCallerOwnedOutputE2E(_DynamoResetTestCase):
         self.assertEqual(counters["stats"]["unique_graphs"], 1)
 
 
+class TestForEachTileZeroTilesE2E(_DynamoResetTestCase):
+    """A walk of zero tiles on the card: no loop runs, so the carry is init exactly.
+
+    The device loop runs its first trip before it tests its count (a device-read
+    ``active_count`` of 0 still runs one), so only a count that is zero at compile
+    time can skip the loop, and for_each_tile then emits none.
+    """
+
+    def test_static_zero_rows_return_init(self):
+        def fn(x, init):
+            (acc,), _ = for_each_tile(
+                lambda carry, tiles: ((carry[0] + tiles[0],), None),
+                (x,),
+                dims=0,
+                tile_size=1,
+                init=(init,),
+            )
+            return acc
+
+        init = torch.full((1, 64), 100.0, dtype=torch.float16)
+        x = torch.ones(0, 64, dtype=torch.float16).to(DEVICE_NAME)
+        init_dev = init.to(DEVICE_NAME)
+        got = torch.compile(fn, dynamic=False, fullgraph=True)(x, init_dev)
+        torch.testing.assert_close(got.cpu(), init, atol=0, rtol=0)
+        self.assertNotEqual(
+            got.untyped_storage().data_ptr(),
+            init_dev.untyped_storage().data_ptr(),
+            "the compiled carry aliases init",
+        )
+
+    def test_empty_gather_index_returns_init(self):
+        def fn(pool, idx, init):
+            (acc,), _ = for_each_tile(
+                lambda carry, tiles: ((carry[0] + tiles[0],), None),
+                (pool,),
+                dims=Gather(0, idx),
+                tile_size=1,
+                init=(init,),
+            )
+            return acc
+
+        pool = torch.ones(8, 64, dtype=torch.float16).to(DEVICE_NAME)
+        idx = torch.zeros(0, dtype=torch.int32).to(DEVICE_NAME)
+        init = torch.full((1, 64), 5.0, dtype=torch.float16)
+        compiled = torch.compile(fn, dynamic=False, fullgraph=True)
+        got = compiled(pool, idx, init.to(DEVICE_NAME))
+        torch.testing.assert_close(got.cpu(), init, atol=0, rtol=0)
+
+
 if __name__ == "__main__":
     unittest.main()
