@@ -17,6 +17,7 @@ import itertools
 import math
 from contextlib import contextmanager
 from contextvars import ContextVar
+import dataclasses
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -139,6 +140,11 @@ _SPYRE_METADATA_ATTRS = (
     # work_division_constraints.JOINT_TILING_AND_DIVISION_ATTR, spelled out
     # since that module imports this one (through pass_utils).
     "_work_division_chosen_with_tiling",
+    # loop_tiling_common.UNDIVIDED_EXTENTS_ATTR, spelled out since that module
+    # imports this one. Set by _divide_ranges on an op it tiled unevenly; read
+    # by _undivided_ranges, which without it would take tile * count, the
+    # rounded-up extent, for the range. A rebuild of a tiled op must keep it.
+    "_coarse_tile_undivided_extents",
     # Marks an element-arrangement shuffle copy inserted by insert_ea_shuffle;
     # passes find them by this tag, and must still see it after any
     # rebuild of the buffer (e.g. when its input is redirected).
@@ -5165,6 +5171,11 @@ def tile_ownership_view(
     covers only part of a dim looks like one that covers all of it. A caller
     must rule such reads out (``buffer_not_read_in_full``) before trusting a
     match.
+
+    A count need not divide its symbol's extent (#741): every tile is then
+    ``ceil(extent / count)`` long and the last one runs into padding, so the
+    view is taken over the extent rounded up to whole tiles
+    (:func:`_round_up_uneven_tiles`).
     """
     if prep is None:
         return None
@@ -5173,6 +5184,9 @@ def tile_ownership_view(
     if len(set(tile_syms)) != len(tile_syms) or not set(tile_syms) <= set(iter_symbols):
         return None
     counts = dict(tile_splits)
+    prep = _round_up_uneven_tiles(prep, counts)
+    if prep is None:
+        return None
     tiles = math.prod(counts.values())
     # core_to_slice_mapping varies its first dim fastest; the innermost level
     # must, so the levels go in reversed.
@@ -5193,6 +5207,56 @@ def tile_ownership_view(
         # the same ownership as no tiling at all, whatever the tile count.
         return PerCoreView(work_slice_dims=(), core_to_slot=(), num_cores=1)
     return view
+
+
+def bare_device_dim(coords: Sequence[Expr], symbol: sympy.Symbol) -> int | None:
+    """The one device dim whose coordinate is ``symbol`` itself, or None.
+
+    None as well when ``symbol`` also appears in another coordinate, or when
+    that dim is the in-stick one (the last).
+    """
+    carrying = [j for j, coord in enumerate(coords) if symbol in coord.free_symbols]
+    if len(carrying) != 1 or carrying[0] == len(coords) - 1:
+        return None
+    return carrying[0] if coords[carrying[0]] == symbol else None
+
+
+def _round_up_uneven_tiles(
+    prep: _ViewPrep, counts: Mapping[sympy.Symbol, int]
+) -> Optional[_ViewPrep]:
+    """``prep`` with every extent its count does not divide rounded up to whole
+    tiles, or None where that cannot be done.
+
+    Tiles of ``ceil(extent / count)`` cover the rounded-up extent exactly, and
+    the dim that ``symbol`` alone indexes is taken to be that long, as a padded
+    buffer or a tile-sized scratch would be. Producer and consumer of a buffer
+    round it the same way, so a view compares their partitions as it does an
+    even tiling's. Where the symbol indexes no such dim, the last tile has no
+    padding to run into, and the view is not representable. Symbolic extents
+    are left alone: a symbolic count divides them by construction.
+    """
+    iter_space = dict(prep.iter_space)
+    device_size = list(prep.device_size)
+    for sym, count in counts.items():
+        entry = iter_space[sym]
+        extent = entry[0] if isinstance(entry, tuple) else entry
+        if not sympy.sympify(extent).is_number or int(extent) % count == 0:
+            continue
+        dim = bare_device_dim(prep.dep_device_coordinates, sym)
+        if dim is None:
+            return None
+        padded = -(-int(extent) // count) * count
+        iter_space[sym] = (padded, *entry[1:]) if isinstance(entry, tuple) else padded
+        device_size[dim] = padded
+    if iter_space == prep.iter_space:
+        return prep
+    return dataclasses.replace(
+        prep,
+        iter_space=iter_space,
+        device_size=device_size,
+        view_cache={},
+        ownership_proofs={},
+    )
 
 
 def _view_placement(prep: _ViewPrep, host_stride: int) -> Optional[tuple[int, int]]:
