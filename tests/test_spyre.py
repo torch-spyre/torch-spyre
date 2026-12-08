@@ -2426,6 +2426,8 @@ class TestSpyre(TestCase):
         # staging pre-check, so its copy to the CPU reaches the split loop
         # too: d[:, ::64] of a [64, 96] tensor hit std::bad_alloc (#6981) and
         # now raises, leaving the tensor unchanged.
+        # TODO(#7063): make this a positive test once these copies take the
+        # staging path.
         base = self._flattened_source(shape, torch.float16)
         d = base.to("spyre")
         with self.assertRaisesRegex(RuntimeError, "cannot be split into rows"):
