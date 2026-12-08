@@ -2143,6 +2143,16 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "mm_out_dtype_unaligned_k": "is not a multiple of 64",
             },
         },
+        ("test_addmm_fp32", "test_addmm_fp32_cpu"): {
+            # (input shape, mat1 shape, mat2 shape, beta, alpha)
+            "param_sets": {
+                "bias_row": ((256,), (64, 2048), (2048, 256), 1, 1),
+                "full_input_scaled": ((67, 99), (67, 128), (128, 99), 0.5, 2.0),
+                "beta0_ignores_nan": ((64, 96), (64, 128), (128, 96), 0, 1),
+                # A 512 MiB [M, N, K] product, computed in M tiles that fit LX.
+                "tiled": ((512,), (512, 512), (512, 512), 1, 1),
+            },
+        },
         ("test_matmul_noncontiguous", "test_mm_relaxed"): {
             "ops_dict": {"matmul": torch.matmul},
             "param_sets": {
@@ -12012,6 +12022,22 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         self.assertEqual("LoopSpec(" in "\n".join(code), tiled)
         self.assertEqual(out.dtype, torch.float32)
         torch.testing.assert_close(out.cpu(), x_held @ y_held, atol=1e-5, rtol=1e-5)
+
+    def test_addmm_fp32_cpu(self, input_shape, x_shape, y_shape, beta, alpha):
+        bias = cached_randn(
+            input_shape, differentiation=2, dtype=torch.float32, scale=0.1
+        )
+        if beta == 0:
+            bias = torch.full(input_shape, float("nan"))
+        x = cached_randn(x_shape, dtype=torch.float32, scale=0.1)
+        y = cached_randn(y_shape, differentiation=1, dtype=torch.float32, scale=0.1)
+        torch._dynamo.reset()
+        out = torch.compile(torch.addmm, dynamic=False)(
+            *(t.to(utils_inductor.DEVICE) for t in (bias, x, y)), beta=beta, alpha=alpha
+        )
+        ref = torch.addmm(bias, x, y, beta=beta, alpha=alpha)
+        self.assertEqual(out.dtype, torch.float32)
+        torch.testing.assert_close(out.cpu(), ref, atol=1e-5, rtol=1e-5)
 
     def test_mm_autocast_cpu(self, enabled, a, b):
         def fn(a, b):

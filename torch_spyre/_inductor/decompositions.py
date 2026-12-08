@@ -2205,6 +2205,31 @@ def spyre_fp32_matmul(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return _fp32_mul_sum_matmul(x, y.transpose(-1, -2), _fp32_matmul_tile_rows(x, y))
 
 
+@register_spyre_decompositions([torch.ops.aten.addmm.default])
+def spyre_fp32_addmm(
+    input: torch.Tensor,
+    mat1: torch.Tensor,
+    mat2: torch.Tensor,
+    *,
+    beta: float = 1,
+    alpha: float = 1,
+) -> torch.Tensor:
+    """fp32 ``addmm``: ``beta * input + alpha * (mat1 @ mat2)``.
+
+    The product is :func:`spyre_fp32_matmul`'s. Other dtypes, and K = 1, keep
+    the existing path (a post-grad pass splits ``addmm`` into ``mm`` and
+    ``add``). With ``beta=0``, ``input`` is ignored, NaN and inf included.
+    """
+    product = spyre_fp32_matmul(mat1, mat2)
+    if product is NotImplemented or input.dtype != torch.float32:
+        return NotImplemented
+    if alpha != 1:
+        product = product * alpha
+    if beta == 0:
+        return product
+    return product + (input if beta == 1 else input * beta)
+
+
 @register_spyre_decompositions([torch.ops.aten.mm.dtype, torch.ops.aten.bmm.dtype])
 def spyre_fp16_matmul_fp32_out(
     x: torch.Tensor, y: torch.Tensor, out_dtype: torch.dtype
