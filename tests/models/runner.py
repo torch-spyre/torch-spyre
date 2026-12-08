@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import ast
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -165,6 +165,134 @@ def to_device(x: Any, device: torch.device) -> Any:
         return x.to(device)
     if isinstance(x, (tuple, list)):
         return type(x)(to_device(y, device) for y in x)
+    return x
+
+
+# ---------- device_options: model-loader upload layouts ----------
+# A tensor entry may carry ``device_options`` to be uploaded with the layout
+# model.to("spyre") gives that kind of weight, so a weight-reading op is tested
+# in its real layout:
+#   indirect_access   -> _dma_to_spyre_indirect_access (2D nn.Embedding table)
+#   dim_order_swapped -> _dma_to_spyre_dim_order_swapped (2D nn.Linear weight)
+DEVICE_OPTIONS = ("indirect_access", "dim_order_swapped")
+
+
+def _tensor_device_options(tconf: Dict[str, Any]) -> Optional[str]:
+    """The validated ``device_options`` of one tensor entry, or None."""
+    option = tconf.get("device_options")
+    if option is None:
+        return None
+    if option not in DEVICE_OPTIONS:
+        raise ValueError(
+            f"Unknown device_options {option!r}. Valid values: {list(DEVICE_OPTIONS)}"
+        )
+    if len(tconf["shape"]) != 2:
+        raise ValueError(
+            f"device_options {option!r} requires a 2-D shape, got {tconf['shape']}"
+        )
+    # The loader's DMA helpers upload a contiguous copy, so a strided entry
+    # would not be tested as written on the device.
+    shape, stride = list(tconf["shape"]), tconf.get("stride")
+    offset = tconf.get("storage_offset", 0)
+    if offset != 0 or not _is_contiguous_stride(shape, stride):
+        raise ValueError(
+            f"device_options {option!r} uploads a contiguous tensor; stride "
+            f"{stride} / storage_offset {offset} for shape {shape} would not be "
+            f"tested on the device"
+        )
+    return option
+
+
+def _is_contiguous_stride(shape: List[int], stride: Optional[List[int]]) -> bool:
+    """True if ``stride`` is None or row-major contiguous for ``shape``."""
+    if stride is None:
+        return True
+    expected = 1
+    for size, step in reversed(list(zip(shape, stride))):
+        if size != 1 and step != expected:
+            return False
+        expected *= size
+    return True
+
+
+def _entry_device_options(entry: Any) -> Any:
+    """device_options of an input/kwmap entry: a str, a list for tensor_list."""
+    if not isinstance(entry, dict):
+        return None
+    if "tensor" in entry:
+        return _tensor_device_options(entry["tensor"])
+    if "tensor_list" in entry:
+        return [_tensor_device_options(t) for t in entry["tensor_list"]]
+    return None
+
+
+def input_device_options(
+    case: Dict[str, Any],
+) -> Tuple[List[Any], Dict[str, Any]]:
+    """Per-input ``device_options`` of a case, laid out like make_SampleInput.
+
+    Returns (positional, kwargs): positional[i] belongs to inputs[i] (input
+    then args), kwargs[key] to kwmap[key]. Each is None, an option string, or
+    a list of them for a tensor_list.
+    """
+    positional = [_entry_device_options(e) for e in case.get("inputs", [])]
+    kwargs = {k: _entry_device_options(v) for k, v in case.get("kwmap", {}).items()}
+    return positional, kwargs
+
+
+def has_device_options(case: Dict[str, Any]) -> bool:
+    def _set(o: Any) -> bool:
+        return any(_set(x) for x in o) if isinstance(o, list) else o is not None
+
+    positional, kwargs = input_device_options(case)
+    return any(_set(o) for o in positional) or any(_set(o) for o in kwargs.values())
+
+
+def to_spyre_with_device_options(
+    t: torch.Tensor, device_options: str, device: torch.device
+) -> torch.Tensor:
+    """Upload ``t`` with the model loader's layout named by ``device_options``."""
+    from torch_spyre.model_utils import (
+        _dma_to_spyre_dim_order_swapped,
+        _dma_to_spyre_indirect_access,
+    )
+
+    if device_options == "dim_order_swapped":
+        return _dma_to_spyre_dim_order_swapped(t, device=device)
+    if device_options != "indirect_access":
+        # Callers validate with input_device_options; never guess a layout.
+        raise ValueError(
+            f"Unknown device_options {device_options!r}. "
+            f"Valid values: {list(DEVICE_OPTIONS)}"
+        )
+    dst = _dma_to_spyre_indirect_access(t, device=device)
+    if dst is None:
+        # The loader falls back to the default layout here; a case that asks
+        # for indirect_access must not silently test another layout.
+        raise ValueError(
+            f"device_options 'indirect_access' cannot lay out shape "
+            f"{list(t.shape)} {t.dtype}: its hidden dim is not a multiple of the "
+            f"Spyre stick size"
+        )
+    return dst
+
+
+def to_test_device(x: Any, device: torch.device, device_options: Any = None) -> Any:
+    """Move ``x`` to ``device`` like to_device, honoring ``device_options``.
+
+    ``device_options`` is what input_device_options gives for this input: None,
+    an option string for a tensor, or a list of them for a list of tensors.
+    """
+    if torch.is_tensor(x):
+        if device_options is None:
+            return x.to(device)
+        return to_spyre_with_device_options(x, device_options, device)
+    if isinstance(x, (tuple, list)):
+        options = device_options if isinstance(device_options, list) else []
+        return type(x)(
+            to_test_device(y, device, options[i] if i < len(options) else None)
+            for i, y in enumerate(x)
+        )
     return x
 
 

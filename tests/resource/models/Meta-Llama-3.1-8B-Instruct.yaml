@@ -1,3 +1,10 @@
+#%%% start parameters
+#parameters : {
+# batch_size : 1
+# input_token_length : 12
+# output_token_length : 20
+#}
+#%%% end parameters
 model: Meta-Llama-3.1-8B-Instruct
 defaults:
   dtype: fp16
@@ -7,6 +14,7 @@ defaults:
 dtypes:
   - name: bfloat16
     precision:
+      atol: 0.005
       # rtol 0.008 (> 2^-7 = 0.0078125, the max relative size of one bf16 step):
       # device results, computed via DLFloat16, can differ from the CPU reference
       # by one bf16 step.
@@ -31,179 +39,18 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
+          device_options: indirect_access
       - value: null
       - value: null
       - value: 2.0
       - value: false
       - value: false
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L381 in forward, code: inputs_embeds:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L370 in forward, code: inputs_embeds:
       torch.Tensor = self.embed_tokens(input_ids)'
     marks:
       - bf16operation
       - constant
-  - name: torch.arange.1
-    op: torch.arange
-    inputs:
-      - value: 1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L507 in sdpa_mask, code: batch_arange = torch.arange(batch_size,
-      device=device)'
-    marks: constant
-    kwmap:
-      device: cuda:0
-  - name: torch.add.1
-    op: torch.add
-    inputs:
-      - tensor:
-          shape: [12]
-          stride: [1]
-          storage_offset: 0
-          dtype: torch.int64
-          device: cuda:0
-          init: randint
-          init_args:
-            high: 1000
-      - value: 0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L509 in sdpa_mask, code: q_arange = torch.arange(q_length,
-      device=device) + q_offset'
-    marks: constant
-  - name: torch.add.2
-    op: torch.add
-    inputs:
-      - tensor:
-          shape: [2048]
-          stride: [1]
-          storage_offset: 0
-          dtype: torch.int64
-          device: cuda:0
-          init: randint
-          init_args:
-            high: 1000
-      - value: 0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L510 in sdpa_mask, code: kv_arange = torch.arange(kv_length,
-      device=device) + kv_offset'
-    marks: constant
   - name: torch.getitem.1
-    op: torch.getitem
-    inputs:
-      - tensor:
-          shape: [12]
-          stride: [1]
-          storage_offset: 0
-          dtype: torch.int64
-          device: cuda:0
-          init: randint
-          init_args:
-            high: 1000
-      - py: (None, None, slice(None, None, None), None)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L366 in _non_vmap_expansion_sdpa, code: q_indices
-      = q_indices[None, None, :, None]'
-    marks: constant
-  - name: torch.getitem.2
-    op: torch.getitem
-    inputs:
-      - tensor:
-          shape: [2048]
-          stride: [1]
-          storage_offset: 0
-          dtype: torch.int64
-          device: cuda:0
-          init: randint
-          init_args:
-            high: 1000
-      - py: (None, None, None, slice(None, None, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L367 in _non_vmap_expansion_sdpa, code: kv_indices
-      = kv_indices[None, None, None, :]'
-    marks: constant
-  - name: torch.le.1
-    op: torch.le
-    inputs:
-      - tensor:
-          shape: [1, 1, 1, 2048]
-          stride: [2048, 2048, 2048, 1]
-          storage_offset: 0
-          dtype: torch.int64
-          device: cuda:0
-          init: randint
-          init_args:
-            high: 1000
-      - tensor:
-          shape: [1, 1, 12, 1]
-          stride: [12, 12, 1, 1]
-          storage_offset: 0
-          dtype: torch.int64
-          device: cuda:0
-          init: randint
-          init_args:
-            high: 1000
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L80 in causal_mask_function, code: return kv_idx
-      <= q_idx'
-  - name: torch.Tensor.expand.1
-    op: torch.Tensor.expand
-    inputs:
-      - tensor:
-          shape: [1, 1, 12, 2048]
-          stride: [24576, 24576, 2048, 1]
-          storage_offset: 0
-          dtype: torch.bool
-          device: cuda:0
-      - value: 1
-      - value: -1
-      - value: 12
-      - value: 2048
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L518 in sdpa_mask, code: attention_mask = attention_mask.expand(batch_size,
-      -1, q_length, kv_length)'
-    marks: constant
-  - name: torch.getitem.3
-    op: torch.getitem
-    inputs:
-      - tensor:
-          shape: [64]
-          stride: [1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: rand
-      - py: (None, slice(None, None, None), None)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L115 in forward, code: self.inv_freq[None,
-      :, None].expand(position_ids.shape[0], -1, 1).to(dtype=torch.float, device=x.device)'
-    marks:
-      - fp32operation
-      - constant
-  - name: torch.Tensor.expand.2
-    op: torch.Tensor.expand
-    inputs:
-      - tensor:
-          shape: [1, 64, 1]
-          stride: [64, 1, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: rand
-      - value: 1
-      - value: -1
-      - value: 1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L115 in forward, code: self.inv_freq[None,
-      :, None].expand(position_ids.shape[0], -1, 1).to(dtype=torch.float, device=x.device)'
-    marks:
-      - fp32operation
-      - constant
-  - name: torch.to.1
-    op: torch.to
-    inputs:
-      - tensor:
-          shape: [1, 64, 1]
-          stride: [64, 1, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L115 in forward, code: self.inv_freq[None,
-      :, None].expand(position_ids.shape[0], -1, 1).to(dtype=torch.float, device=x.device)'
-    marks: fp32operation
-    kwmap:
-      dtype: torch.float32
-      device: cuda:0
-  - name: torch.getitem.4
     op: torch.getitem
     inputs:
       - tensor:
@@ -215,78 +62,77 @@ cases:
           init: randint
           init_args:
             high: 1000
-      - py: (slice(None, None, None), None, slice(None, None, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L117 in forward, code: position_ids_expanded
-      = position_ids[:, None, :].float()'
+      - value: (Ellipsis, None)
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L111 in forward, code: freqs
+      = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)'
     marks: constant
   - name: torch.float.1
     op: torch.float
     inputs:
       - tensor:
-          shape: [1, 1, 12]
-          stride: [12, 12, 1]
+          shape: [1, 12, 1]
+          stride: [12, 1, 1]
           storage_offset: 0
           dtype: torch.int64
           device: cuda:0
           init: randint
           init_args:
             high: 1000
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L117 in forward, code: position_ids_expanded
-      = position_ids[:, None, :].float()'
-  - name: torch.matmul.1
-    op: torch.matmul
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L111 in forward, code: freqs
+      = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)'
+  - name: torch.to.1
+    op: torch.to
     inputs:
       - tensor:
-          shape: [1, 64, 1]
-          stride: [64, 1, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: xavier
-      - tensor:
-          shape: [1, 1, 12]
-          stride: [12, 12, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L122 in forward, code: freqs
-      = (inv_freq_expanded @ position_ids_expanded).transpose(1, 2)'
-    marks: fp32operation
-  - name: torch.transpose.1
-    op: torch.transpose
-    inputs:
-      - tensor:
-          shape: [1, 64, 12]
-          stride: [768, 12, 1]
+          shape: [64]
+          stride: [1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
-      - value: 1
-      - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L122 in forward, code: freqs
-      = (inv_freq_expanded @ position_ids_expanded).transpose(1, 2)'
-    marks:
-      - fp32operation
-      - constant
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L111 in forward, code: freqs
+      = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)'
+    marks: fp32operation
+    kwmap:
+      device: cuda:0
+      dtype: torch.float32
+  - name: torch.mul.1
+    op: torch.mul
+    inputs:
+      - tensor:
+          shape: [1, 12, 1]
+          stride: [12, 1, 1]
+          storage_offset: 0
+          dtype: torch.float32
+          device: cuda:0
+          init: rand
+      - tensor:
+          shape: [64]
+          stride: [1]
+          storage_offset: 0
+          dtype: torch.float32
+          device: cuda:0
+          init: rand
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L111 in forward, code: freqs
+      = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)'
+    marks: fp32operation
   - name: torch.cat.1
     op: torch.cat
     inputs:
       - tensor_list:
           - shape: [1, 12, 64]
-            stride: [768, 1, 12]
+            stride: [768, 64, 1]
             storage_offset: 0
             dtype: torch.float32
             device: cuda:0
             init: rand
           - shape: [1, 12, 64]
-            stride: [768, 1, 12]
+            stride: [768, 64, 1]
             storage_offset: 0
             dtype: torch.float32
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L123 in forward, code: emb =
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L112 in forward, code: emb =
       torch.cat((freqs, freqs), dim=-1)'
     marks:
       - fp32operation
@@ -303,10 +149,10 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L124 in forward, code: cos =
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L113 in forward, code: cos =
       emb.cos() * self.attention_scaling'
     marks: fp32operation
-  - name: torch.mul.1
+  - name: torch.mul.2
     op: torch.mul
     inputs:
       - tensor:
@@ -317,7 +163,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1.0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L124 in forward, code: cos =
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L113 in forward, code: cos =
       emb.cos() * self.attention_scaling'
     marks:
       - fp32operation
@@ -332,7 +178,7 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L125 in forward, code: sin =
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L114 in forward, code: sin =
       emb.sin() * self.attention_scaling'
     marks: fp32operation
   - name: torch.to.2
@@ -345,7 +191,7 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L127 in forward, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L116 in forward, code: return
       cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)'
     marks: fp32operation
     kwmap:
@@ -354,7 +200,7 @@ cases:
     op: torch._C._log_api_usage_once
     inputs:
       - value: python.nn_module
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L402 in forward, code: for decoder_layer
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L391 in forward, code: for decoder_layer
       in self.layers[: self.config.num_hidden_layers]:'
     marks: constant
   - name: torch.to.3
@@ -368,7 +214,7 @@ cases:
           device: cuda:0
           init: rand
       - value: torch.float32
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L64 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L63 in forward, code: hidden_states
       = hidden_states.to(torch.float32)'
     marks:
       - bf16operation
@@ -384,7 +230,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L65 in forward, code: variance
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L64 in forward, code: variance
       = hidden_states.pow(2).mean(-1, keepdim=True)'
     marks:
       - fp32operation
@@ -400,14 +246,14 @@ cases:
           device: cuda:0
           init: rand
       - value: -1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L65 in forward, code: variance
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L64 in forward, code: variance
       = hidden_states.pow(2).mean(-1, keepdim=True)'
     marks:
       - fp32operation
       - constant
     kwmap:
       keepdim: true
-  - name: torch.add.3
+  - name: torch.add.1
     op: torch.add
     inputs:
       - tensor:
@@ -418,7 +264,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1.0e-05
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L66 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L65 in forward, code: hidden_states
       = hidden_states * torch.rsqrt(variance + self.variance_epsilon)'
     marks:
       - fp32operation
@@ -433,10 +279,10 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L66 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L65 in forward, code: hidden_states
       = hidden_states * torch.rsqrt(variance + self.variance_epsilon)'
     marks: fp32operation
-  - name: torch.mul.2
+  - name: torch.mul.3
     op: torch.mul
     inputs:
       - tensor:
@@ -453,7 +299,7 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L66 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L65 in forward, code: hidden_states
       = hidden_states * torch.rsqrt(variance + self.variance_epsilon)'
     marks: fp32operation
   - name: torch.to.4
@@ -467,12 +313,12 @@ cases:
           device: cuda:0
           init: rand
       - value: torch.bfloat16
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L67 in forward, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L66 in forward, code: return
       self.weight * hidden_states.to(input_dtype)'
     marks:
       - fp32operation
       - constant
-  - name: torch.mul.3
+  - name: torch.mul.4
     op: torch.mul
     inputs:
       - tensor:
@@ -489,7 +335,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L67 in forward, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L66 in forward, code: return
       self.weight * hidden_states.to(input_dtype)'
     marks: bf16operation
   - name: torch.nn.functional.linear.1
@@ -509,8 +355,9 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L254 in forward, code: query_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L243 in forward, code: query_states
       = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks:
       - bf16operation
@@ -526,12 +373,12 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 12, -1, 128)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L254 in forward, code: query_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L243 in forward, code: query_states
       = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks:
       - bf16operation
       - constant
-  - name: torch.transpose.2
+  - name: torch.transpose.1
     op: torch.transpose
     inputs:
       - tensor:
@@ -543,7 +390,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L254 in forward, code: query_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L243 in forward, code: query_states
       = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks:
       - bf16operation
@@ -565,8 +412,9 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L255 in forward, code: key_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L244 in forward, code: key_states
       = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks:
       - bf16operation
@@ -582,12 +430,12 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 12, -1, 128)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L255 in forward, code: key_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L244 in forward, code: key_states
       = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks:
       - bf16operation
       - constant
-  - name: torch.transpose.3
+  - name: torch.transpose.2
     op: torch.transpose
     inputs:
       - tensor:
@@ -599,7 +447,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L255 in forward, code: key_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L244 in forward, code: key_states
       = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks:
       - bf16operation
@@ -615,12 +463,12 @@ cases:
           device: cuda:0
           init: rand
       - value: 1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L156 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L145 in apply_rotary_pos_emb,
       code: cos = cos.unsqueeze(unsqueeze_dim)'
     marks:
       - bf16operation
       - constant
-  - name: torch.mul.4
+  - name: torch.mul.5
     op: torch.mul
     inputs:
       - tensor:
@@ -637,10 +485,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L158 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L147 in apply_rotary_pos_emb,
       code: q_embed = (q * cos) + (rotate_half(q) * sin)'
     marks: bf16operation
-  - name: torch.getitem.5
+  - name: torch.getitem.2
     op: torch.getitem
     inputs:
       - tensor:
@@ -651,7 +499,7 @@ cases:
           device: cuda:0
           init: rand
       - py: (Ellipsis, slice(None, 64, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L132 in rotate_half, code: x1
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L121 in rotate_half, code: x1
       = x[..., : x.shape[-1] // 2]'
     marks:
       - bf16operation
@@ -666,7 +514,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L134 in rotate_half, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L123 in rotate_half, code: return
       torch.cat((-x2, x1), dim=-1)'
     marks: bf16operation
   - name: torch.cat.2
@@ -685,14 +533,14 @@ cases:
             dtype: torch.bfloat16
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L134 in rotate_half, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L123 in rotate_half, code: return
       torch.cat((-x2, x1), dim=-1)'
     marks:
       - bf16operation
       - constant
     kwmap:
       dim: -1
-  - name: torch.mul.5
+  - name: torch.mul.6
     op: torch.mul
     inputs:
       - tensor:
@@ -709,10 +557,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L158 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L147 in apply_rotary_pos_emb,
       code: q_embed = (q * cos) + (rotate_half(q) * sin)'
     marks: bf16operation
-  - name: torch.add.4
+  - name: torch.add.2
     op: torch.add
     inputs:
       - tensor:
@@ -729,10 +577,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L158 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L147 in apply_rotary_pos_emb,
       code: q_embed = (q * cos) + (rotate_half(q) * sin)'
     marks: bf16operation
-  - name: torch.mul.6
+  - name: torch.mul.7
     op: torch.mul
     inputs:
       - tensor:
@@ -749,10 +597,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L159 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L148 in apply_rotary_pos_emb,
       code: k_embed = (k * cos) + (rotate_half(k) * sin)'
     marks: bf16operation
-  - name: torch.getitem.6
+  - name: torch.getitem.3
     op: torch.getitem
     inputs:
       - tensor:
@@ -763,7 +611,7 @@ cases:
           device: cuda:0
           init: rand
       - py: (Ellipsis, slice(None, 64, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L132 in rotate_half, code: x1
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L121 in rotate_half, code: x1
       = x[..., : x.shape[-1] // 2]'
     marks:
       - bf16operation
@@ -778,7 +626,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L134 in rotate_half, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L123 in rotate_half, code: return
       torch.cat((-x2, x1), dim=-1)'
     marks: bf16operation
   - name: torch.cat.3
@@ -797,14 +645,14 @@ cases:
             dtype: torch.bfloat16
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L134 in rotate_half, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L123 in rotate_half, code: return
       torch.cat((-x2, x1), dim=-1)'
     marks:
       - bf16operation
       - constant
     kwmap:
       dim: -1
-  - name: torch.mul.7
+  - name: torch.mul.8
     op: torch.mul
     inputs:
       - tensor:
@@ -821,10 +669,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L159 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L148 in apply_rotary_pos_emb,
       code: k_embed = (k * cos) + (rotate_half(k) * sin)'
     marks: bf16operation
-  - name: torch.add.5
+  - name: torch.add.3
     op: torch.add
     inputs:
       - tensor:
@@ -841,14 +689,14 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L159 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L148 in apply_rotary_pos_emb,
       code: k_embed = (k * cos) + (rotate_half(k) * sin)'
     marks: bf16operation
   - name: torch.zeros.1
     op: torch.zeros
     inputs:
       - value: (1, 8, 2048, 128)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L432 in lazy_initialization, code: self.keys
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L438 in lazy_initialization, code: self.keys
       = torch.zeros('
     marks: constant
     kwmap:
@@ -867,12 +715,21 @@ cases:
           init_args:
             high: 1000
       - value: cuda:0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L442 in lazy_initialization, code: self.cumulative_length
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L448 in lazy_initialization, code: self.cumulative_length
       = self.cumulative_length.to(self.device)'
     marks:
       - constant
       - tensorsoncpu
-  - name: torch.add.6
+  - name: torch.arange.1
+    op: torch.arange
+    inputs:
+      - value: 12
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L480 in update, code: cache_position = torch.arange(kv_length,
+      device=self.device) + self.cumulative_length'
+    marks: constant
+    kwmap:
+      device: cuda:0
+  - name: torch.add.4
     op: torch.add
     inputs:
       - tensor:
@@ -893,7 +750,7 @@ cases:
           init: randint
           init_args:
             high: 1000
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L474 in update, code: cache_position = torch.arange(kv_length,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L480 in update, code: cache_position = torch.arange(kv_length,
       device=self.device) + self.cumulative_length'
   - name: torch.add_.1
     op: torch.add_
@@ -908,7 +765,7 @@ cases:
           init_args:
             high: 1000
       - value: 12
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L476 in update, code: self.cumulative_length.add_(kv_length)'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L482 in update, code: self.cumulative_length.add_(kv_length)'
     marks: constant
   - name: torch.index_copy_.1
     op: torch.index_copy_
@@ -937,12 +794,12 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L480 in update, code: self.keys.index_copy_(2,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L486 in update, code: self.keys.index_copy_(2,
       cache_position, key_states)'
     marks:
       - bf16operation
       - constant
-  - name: torch.getitem.7
+  - name: torch.getitem.4
     op: torch.getitem
     inputs:
       - tensor:
@@ -952,45 +809,9 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-      - py: (slice(None, None, None), slice(None, None, None), None, slice(None, None, None), slice(None, None, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L23 in repeat_kv, code: hidden_states
-      = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)'
-    marks:
-      - bf16operation
-      - constant
-  - name: torch.Tensor.expand.3
-    op: torch.Tensor.expand
-    inputs:
-      - tensor:
-          shape: [1, 8, 1, 2048, 128]
-          stride: [2097152, 262144, 262144, 128, 1]
-          storage_offset: 0
-          dtype: torch.bfloat16
-          device: cuda:0
-          init: rand
-      - value: 1
-      - value: 8
-      - value: 4
-      - value: 2048
-      - value: 128
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L23 in repeat_kv, code: hidden_states
-      = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)'
-    marks:
-      - bf16operation
-      - constant
-  - name: torch.reshape.1
-    op: torch.reshape
-    inputs:
-      - tensor:
-          shape: [1, 8, 4, 2048, 128]
-          stride: [2097152, 262144, 0, 128, 1]
-          storage_offset: 0
-          dtype: torch.bfloat16
-          device: cuda:0
-          init: rand
-      - value: (1, 32, 2048, 128)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L24 in repeat_kv, code: return
-      hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)'
+      - py: (slice(None, None, None), slice(None, None, None), slice(None, 12, None), slice(None, None, None))
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L181 in sdpa_attention_forward,
+      code: key = key[:, :, :q_length, :]'
     marks:
       - bf16operation
       - constant
@@ -1003,29 +824,46 @@ cases:
           storage_offset: 0
           dtype: torch.bfloat16
           device: cuda:0
-          init: rand
+          init: xavier
       - tensor:
-          shape: [1, 32, 2048, 128]
-          stride: [8388608, 262144, 128, 1]
+          shape: [1, 8, 12, 128]
+          stride: [2097152, 262144, 128, 1]
           storage_offset: 0
           dtype: torch.bfloat16
           device: cuda:0
-          init: rand
+          init: xavier
       - tensor:
-          shape: [1, 32, 2048, 128]
-          stride: [8388608, 262144, 128, 1]
+          shape: [1, 8, 12, 128]
+          stride: [2097152, 262144, 128, 1]
           storage_offset: 0
           dtype: torch.bfloat16
           device: cuda:0
-          init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L154 in sdpa_attention_forward,
+          init: xavier
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L193 in sdpa_attention_forward,
       code: attn_output = torch.nn.functional.scaled_dot_product_attention('
     marks: bf16operation
     kwmap:
       dropout_p: 0.0
       scale: 0.08838834764831845
-      is_causal: false
-  - name: torch.transpose.4
+      is_causal: true
+      enable_gqa: true
+  - name: torch.reshape.1
+    op: torch.reshape
+    inputs:
+      - tensor:
+          shape: [1, 32, 12, 128]
+          stride: [49152, 1536, 128, 1]
+          storage_offset: 0
+          dtype: torch.bfloat16
+          device: cuda:0
+          init: rand
+      - value: (1, -1, 12, 128)
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L205 in sdpa_attention_forward,
+      code: attn_output = attn_output.reshape(attn_output.shape[0], -1, q_length, value.shape[-1])'
+    marks:
+      - bf16operation
+      - constant
+  - name: torch.transpose.3
     op: torch.transpose
     inputs:
       - tensor:
@@ -1037,7 +875,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L206 in sdpa_attention_forward,
       code: attn_output = attn_output.transpose(1, 2).contiguous()'
     marks:
       - bf16operation
@@ -1052,7 +890,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L206 in sdpa_attention_forward,
       code: attn_output = attn_output.transpose(1, 2).contiguous()'
     marks: bf16operation
   - name: torch.reshape.2
@@ -1066,7 +904,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 12, -1)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L279 in forward, code: attn_output
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L268 in forward, code: attn_output
       = attn_output.reshape(*input_shape, -1).contiguous()'
     marks:
       - bf16operation
@@ -1081,10 +919,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L279 in forward, code: attn_output
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L268 in forward, code: attn_output
       = attn_output.reshape(*input_shape, -1).contiguous()'
     marks: bf16operation
-  - name: torch.add.7
+  - name: torch.add.5
     op: torch.add
     inputs:
       - tensor:
@@ -1101,7 +939,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L317 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L306 in forward, code: hidden_states
       = residual + hidden_states'
     marks: bf16operation
   - name: torch.nn.functional.linear.3
@@ -1121,8 +959,9 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L175 in forward, code: down_proj
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L164 in forward, code: down_proj
       = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))'
     marks:
       - bf16operation
@@ -1137,9 +976,9 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/activations.py#L103 in forward, code: return nn.functional.silu(input)'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/activations.py#L103 in forward, code: return nn.functional.silu(input)'
     marks: bf16operation
-  - name: torch.mul.8
+  - name: torch.mul.9
     op: torch.mul
     inputs:
       - tensor:
@@ -1156,7 +995,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L175 in forward, code: down_proj
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L164 in forward, code: down_proj
       = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))'
     marks: bf16operation
   - name: torch.nn.functional.linear.4
@@ -1176,13 +1015,14 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L175 in forward, code: down_proj
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L164 in forward, code: down_proj
       = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))'
     marks:
       - bf16operation
       - constant
-  - name: torch.getitem.8
+  - name: torch.getitem.5
     op: torch.getitem
     inputs:
       - tensor:
@@ -1193,8 +1033,8 @@ cases:
           device: cuda:0
           init: rand
       - py: (slice(None, None, None), slice(-1, None, None), slice(None, None, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L480 in forward, code: logits
-      = self.lm_head(hidden_states[:, slice_indices, :])'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/modeling_utils.py#L5118 in slice_logits_to_keep, code: return
+      hidden_states[:, logits_to_keep, :]'
     marks:
       - bf16operation
       - constant
@@ -1215,9 +1055,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L480 in forward, code: logits
-      = self.lm_head(hidden_states[:, slice_indices, :])'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L468 in forward, code: logits
+      = self.lm_head(hidden_states)'
     marks:
       - bf16operation
       - constant
@@ -1240,17 +1081,18 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
+          device_options: indirect_access
       - value: null
       - value: null
       - value: 2.0
       - value: false
       - value: false
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L381 in forward, code: inputs_embeds:
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L370 in forward, code: inputs_embeds:
       torch.Tensor = self.embed_tokens(input_ids)'
     marks:
       - bf16operation
       - constant
-  - name: torch.getitem.9
+  - name: torch.getitem.6
     op: torch.getitem
     inputs:
       - tensor:
@@ -1262,9 +1104,9 @@ cases:
           init: randint
           init_args:
             high: 1000
-      - py: (slice(None, None, None), None, slice(None, None, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L117 in forward, code: position_ids_expanded
-      = position_ids[:, None, :].float()'
+      - value: (Ellipsis, None)
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L111 in forward, code: freqs
+      = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)'
     marks: constant
   - name: torch.float.2
     op: torch.float
@@ -1278,62 +1120,45 @@ cases:
           init: randint
           init_args:
             high: 1000
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L117 in forward, code: position_ids_expanded
-      = position_ids[:, None, :].float()'
-  - name: torch.matmul.2
-    op: torch.matmul
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L111 in forward, code: freqs
+      = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)'
+  - name: torch.mul.10
+    op: torch.mul
     inputs:
-      - tensor:
-          shape: [1, 64, 1]
-          stride: [64, 1, 1]
-          storage_offset: 0
-          dtype: torch.float32
-          device: cuda:0
-          init: xavier
       - tensor:
           shape: [1, 1, 1]
           stride: [1, 1, 1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
-          init: xavier
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L122 in forward, code: freqs
-      = (inv_freq_expanded @ position_ids_expanded).transpose(1, 2)'
-    marks: fp32operation
-  - name: torch.transpose.5
-    op: torch.transpose
-    inputs:
+          init: rand
       - tensor:
-          shape: [1, 64, 1]
-          stride: [64, 1, 1]
+          shape: [64]
+          stride: [1]
           storage_offset: 0
           dtype: torch.float32
           device: cuda:0
           init: rand
-      - value: 1
-      - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L122 in forward, code: freqs
-      = (inv_freq_expanded @ position_ids_expanded).transpose(1, 2)'
-    marks:
-      - fp32operation
-      - constant
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L111 in forward, code: freqs
+      = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)'
+    marks: fp32operation
   - name: torch.cat.4
     op: torch.cat
     inputs:
       - tensor_list:
           - shape: [1, 1, 64]
-            stride: [64, 1, 1]
+            stride: [64, 64, 1]
             storage_offset: 0
             dtype: torch.float32
             device: cuda:0
             init: rand
           - shape: [1, 1, 64]
-            stride: [64, 1, 1]
+            stride: [64, 64, 1]
             storage_offset: 0
             dtype: torch.float32
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L123 in forward, code: emb =
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L112 in forward, code: emb =
       torch.cat((freqs, freqs), dim=-1)'
     marks:
       - fp32operation
@@ -1350,10 +1175,10 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L124 in forward, code: cos =
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L113 in forward, code: cos =
       emb.cos() * self.attention_scaling'
     marks: fp32operation
-  - name: torch.mul.9
+  - name: torch.mul.11
     op: torch.mul
     inputs:
       - tensor:
@@ -1364,7 +1189,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1.0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L124 in forward, code: cos =
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L113 in forward, code: cos =
       emb.cos() * self.attention_scaling'
     marks:
       - fp32operation
@@ -1379,7 +1204,7 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L125 in forward, code: sin =
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L114 in forward, code: sin =
       emb.sin() * self.attention_scaling'
     marks: fp32operation
   - name: torch.to.6
@@ -1392,7 +1217,7 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L127 in forward, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L116 in forward, code: return
       cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)'
     marks: fp32operation
     kwmap:
@@ -1408,7 +1233,7 @@ cases:
           device: cuda:0
           init: rand
       - value: torch.float32
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L64 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L63 in forward, code: hidden_states
       = hidden_states.to(torch.float32)'
     marks:
       - bf16operation
@@ -1424,7 +1249,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L65 in forward, code: variance
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L64 in forward, code: variance
       = hidden_states.pow(2).mean(-1, keepdim=True)'
     marks:
       - fp32operation
@@ -1440,14 +1265,14 @@ cases:
           device: cuda:0
           init: rand
       - value: -1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L65 in forward, code: variance
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L64 in forward, code: variance
       = hidden_states.pow(2).mean(-1, keepdim=True)'
     marks:
       - fp32operation
       - constant
     kwmap:
       keepdim: true
-  - name: torch.add.8
+  - name: torch.add.6
     op: torch.add
     inputs:
       - tensor:
@@ -1458,7 +1283,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1.0e-05
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L66 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L65 in forward, code: hidden_states
       = hidden_states * torch.rsqrt(variance + self.variance_epsilon)'
     marks:
       - fp32operation
@@ -1473,10 +1298,10 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L66 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L65 in forward, code: hidden_states
       = hidden_states * torch.rsqrt(variance + self.variance_epsilon)'
     marks: fp32operation
-  - name: torch.mul.10
+  - name: torch.mul.12
     op: torch.mul
     inputs:
       - tensor:
@@ -1493,7 +1318,7 @@ cases:
           dtype: torch.float32
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L66 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L65 in forward, code: hidden_states
       = hidden_states * torch.rsqrt(variance + self.variance_epsilon)'
     marks: fp32operation
   - name: torch.to.8
@@ -1507,12 +1332,12 @@ cases:
           device: cuda:0
           init: rand
       - value: torch.bfloat16
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L67 in forward, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L66 in forward, code: return
       self.weight * hidden_states.to(input_dtype)'
     marks:
       - fp32operation
       - constant
-  - name: torch.mul.11
+  - name: torch.mul.13
     op: torch.mul
     inputs:
       - tensor:
@@ -1529,7 +1354,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L67 in forward, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L66 in forward, code: return
       self.weight * hidden_states.to(input_dtype)'
     marks: bf16operation
   - name: torch.nn.functional.linear.6
@@ -1549,8 +1374,9 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L254 in forward, code: query_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L243 in forward, code: query_states
       = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks:
       - bf16operation
@@ -1566,12 +1392,12 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 1, -1, 128)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L254 in forward, code: query_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L243 in forward, code: query_states
       = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks:
       - bf16operation
       - constant
-  - name: torch.transpose.6
+  - name: torch.transpose.4
     op: torch.transpose
     inputs:
       - tensor:
@@ -1583,7 +1409,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L254 in forward, code: query_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L243 in forward, code: query_states
       = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks:
       - bf16operation
@@ -1605,8 +1431,9 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L255 in forward, code: key_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L244 in forward, code: key_states
       = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks:
       - bf16operation
@@ -1622,12 +1449,12 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 1, -1, 128)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L255 in forward, code: key_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L244 in forward, code: key_states
       = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks:
       - bf16operation
       - constant
-  - name: torch.transpose.7
+  - name: torch.transpose.5
     op: torch.transpose
     inputs:
       - tensor:
@@ -1639,7 +1466,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L255 in forward, code: key_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L244 in forward, code: key_states
       = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)'
     marks:
       - bf16operation
@@ -1655,12 +1482,12 @@ cases:
           device: cuda:0
           init: rand
       - value: 1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L156 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L145 in apply_rotary_pos_emb,
       code: cos = cos.unsqueeze(unsqueeze_dim)'
     marks:
       - bf16operation
       - constant
-  - name: torch.mul.12
+  - name: torch.mul.14
     op: torch.mul
     inputs:
       - tensor:
@@ -1677,10 +1504,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L158 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L147 in apply_rotary_pos_emb,
       code: q_embed = (q * cos) + (rotate_half(q) * sin)'
     marks: bf16operation
-  - name: torch.getitem.10
+  - name: torch.getitem.7
     op: torch.getitem
     inputs:
       - tensor:
@@ -1691,7 +1518,7 @@ cases:
           device: cuda:0
           init: rand
       - py: (Ellipsis, slice(None, 64, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L132 in rotate_half, code: x1
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L121 in rotate_half, code: x1
       = x[..., : x.shape[-1] // 2]'
     marks:
       - bf16operation
@@ -1706,7 +1533,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L134 in rotate_half, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L123 in rotate_half, code: return
       torch.cat((-x2, x1), dim=-1)'
     marks: bf16operation
   - name: torch.cat.5
@@ -1725,14 +1552,14 @@ cases:
             dtype: torch.bfloat16
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L134 in rotate_half, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L123 in rotate_half, code: return
       torch.cat((-x2, x1), dim=-1)'
     marks:
       - bf16operation
       - constant
     kwmap:
       dim: -1
-  - name: torch.mul.13
+  - name: torch.mul.15
     op: torch.mul
     inputs:
       - tensor:
@@ -1749,10 +1576,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L158 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L147 in apply_rotary_pos_emb,
       code: q_embed = (q * cos) + (rotate_half(q) * sin)'
     marks: bf16operation
-  - name: torch.add.9
+  - name: torch.add.7
     op: torch.add
     inputs:
       - tensor:
@@ -1769,10 +1596,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L158 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L147 in apply_rotary_pos_emb,
       code: q_embed = (q * cos) + (rotate_half(q) * sin)'
     marks: bf16operation
-  - name: torch.mul.14
+  - name: torch.mul.16
     op: torch.mul
     inputs:
       - tensor:
@@ -1789,10 +1616,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L159 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L148 in apply_rotary_pos_emb,
       code: k_embed = (k * cos) + (rotate_half(k) * sin)'
     marks: bf16operation
-  - name: torch.getitem.11
+  - name: torch.getitem.8
     op: torch.getitem
     inputs:
       - tensor:
@@ -1803,7 +1630,7 @@ cases:
           device: cuda:0
           init: rand
       - py: (Ellipsis, slice(None, 64, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L132 in rotate_half, code: x1
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L121 in rotate_half, code: x1
       = x[..., : x.shape[-1] // 2]'
     marks:
       - bf16operation
@@ -1818,7 +1645,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L134 in rotate_half, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L123 in rotate_half, code: return
       torch.cat((-x2, x1), dim=-1)'
     marks: bf16operation
   - name: torch.cat.6
@@ -1837,14 +1664,14 @@ cases:
             dtype: torch.bfloat16
             device: cuda:0
             init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L134 in rotate_half, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L123 in rotate_half, code: return
       torch.cat((-x2, x1), dim=-1)'
     marks:
       - bf16operation
       - constant
     kwmap:
       dim: -1
-  - name: torch.mul.15
+  - name: torch.mul.17
     op: torch.mul
     inputs:
       - tensor:
@@ -1861,10 +1688,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L159 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L148 in apply_rotary_pos_emb,
       code: k_embed = (k * cos) + (rotate_half(k) * sin)'
     marks: bf16operation
-  - name: torch.add.10
+  - name: torch.add.8
     op: torch.add
     inputs:
       - tensor:
@@ -1881,10 +1708,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L159 in apply_rotary_pos_emb,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L148 in apply_rotary_pos_emb,
       code: k_embed = (k * cos) + (rotate_half(k) * sin)'
     marks: bf16operation
-  - name: torch.add.11
+  - name: torch.add.9
     op: torch.add
     inputs:
       - tensor:
@@ -1905,7 +1732,7 @@ cases:
           init: randint
           init_args:
             high: 1000
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L474 in update, code: cache_position = torch.arange(kv_length,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L480 in update, code: cache_position = torch.arange(kv_length,
       device=self.device) + self.cumulative_length'
   - name: torch.index_copy_.2
     op: torch.index_copy_
@@ -1934,7 +1761,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L480 in update, code: self.keys.index_copy_(2,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L486 in update, code: self.keys.index_copy_(2,
       cache_position, key_states)'
     marks:
       - bf16operation
@@ -1966,8 +1793,44 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/cache_utils.py#L481 in update, code: self.values.index_copy_(2,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/cache_utils.py#L487 in update, code: self.values.index_copy_(2,
       cache_position, value_states)'
+    marks:
+      - bf16operation
+      - constant
+  - name: torch.Tensor.expand.1
+    op: torch.Tensor.expand
+    inputs:
+      - tensor:
+          shape: [1, 8, 1, 2048, 128]
+          stride: [2097152, 262144, 262144, 128, 1]
+          storage_offset: 0
+          dtype: torch.bfloat16
+          device: cuda:0
+          init: rand
+      - value: 1
+      - value: 8
+      - value: 4
+      - value: 2048
+      - value: 128
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L28 in repeat_kv, code: hidden_states
+      = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)'
+    marks:
+      - bf16operation
+      - constant
+  - name: torch.reshape.3
+    op: torch.reshape
+    inputs:
+      - tensor:
+          shape: [1, 8, 4, 2048, 128]
+          stride: [2097152, 262144, 0, 128, 1]
+          storage_offset: 0
+          dtype: torch.bfloat16
+          device: cuda:0
+          init: rand
+      - value: (1, 32, 2048, 128)
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L29 in repeat_kv, code: return
+      hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)'
     marks:
       - bf16operation
       - constant
@@ -1980,29 +1843,45 @@ cases:
           storage_offset: 0
           dtype: torch.bfloat16
           device: cuda:0
-          init: rand
+          init: xavier
       - tensor:
           shape: [1, 32, 2048, 128]
           stride: [8388608, 262144, 128, 1]
           storage_offset: 0
           dtype: torch.bfloat16
           device: cuda:0
-          init: rand
+          init: xavier
       - tensor:
           shape: [1, 32, 2048, 128]
           stride: [8388608, 262144, 128, 1]
           storage_offset: 0
           dtype: torch.bfloat16
           device: cuda:0
-          init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L154 in sdpa_attention_forward,
+          init: xavier
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L193 in sdpa_attention_forward,
       code: attn_output = torch.nn.functional.scaled_dot_product_attention('
     marks: bf16operation
     kwmap:
       dropout_p: 0.0
       scale: 0.08838834764831845
       is_causal: false
-  - name: torch.transpose.8
+  - name: torch.reshape.4
+    op: torch.reshape
+    inputs:
+      - tensor:
+          shape: [1, 32, 1, 128]
+          stride: [4096, 128, 128, 1]
+          storage_offset: 0
+          dtype: torch.bfloat16
+          device: cuda:0
+          init: rand
+      - value: (1, -1, 1, 128)
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L205 in sdpa_attention_forward,
+      code: attn_output = attn_output.reshape(attn_output.shape[0], -1, q_length, value.shape[-1])'
+    marks:
+      - bf16operation
+      - constant
+  - name: torch.transpose.6
     op: torch.transpose
     inputs:
       - tensor:
@@ -2014,7 +1893,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L206 in sdpa_attention_forward,
       code: attn_output = attn_output.transpose(1, 2).contiguous()'
     marks:
       - bf16operation
@@ -2029,10 +1908,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L206 in sdpa_attention_forward,
       code: attn_output = attn_output.transpose(1, 2).contiguous()'
     marks: bf16operation
-  - name: torch.reshape.3
+  - name: torch.reshape.5
     op: torch.reshape
     inputs:
       - tensor:
@@ -2043,7 +1922,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 1, -1)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L279 in forward, code: attn_output
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L268 in forward, code: attn_output
       = attn_output.reshape(*input_shape, -1).contiguous()'
     marks:
       - bf16operation
@@ -2058,7 +1937,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L279 in forward, code: attn_output
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L268 in forward, code: attn_output
       = attn_output.reshape(*input_shape, -1).contiguous()'
     marks: bf16operation
   - name: torch.nn.functional.linear.8
@@ -2078,13 +1957,14 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L280 in forward, code: attn_output
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L269 in forward, code: attn_output
       = self.o_proj(attn_output)'
     marks:
       - bf16operation
       - constant
-  - name: torch.add.12
+  - name: torch.add.10
     op: torch.add
     inputs:
       - tensor:
@@ -2101,7 +1981,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L317 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L306 in forward, code: hidden_states
       = residual + hidden_states'
     marks: bf16operation
   - name: torch.nn.functional.linear.9
@@ -2121,8 +2001,9 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L175 in forward, code: down_proj
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L164 in forward, code: down_proj
       = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))'
     marks:
       - bf16operation
@@ -2137,9 +2018,9 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/activations.py#L103 in forward, code: return nn.functional.silu(input)'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/activations.py#L103 in forward, code: return nn.functional.silu(input)'
     marks: bf16operation
-  - name: torch.mul.16
+  - name: torch.mul.18
     op: torch.mul
     inputs:
       - tensor:
@@ -2156,7 +2037,7 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L175 in forward, code: down_proj
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L164 in forward, code: down_proj
       = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))'
     marks: bf16operation
   - name: torch.nn.functional.linear.10
@@ -2176,13 +2057,14 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L175 in forward, code: down_proj
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L164 in forward, code: down_proj
       = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))'
     marks:
       - bf16operation
       - constant
-  - name: torch.getitem.12
+  - name: torch.getitem.9
     op: torch.getitem
     inputs:
       - tensor:
@@ -2193,8 +2075,8 @@ cases:
           device: cuda:0
           init: rand
       - py: (slice(None, None, None), slice(-1, None, None), slice(None, None, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L480 in forward, code: logits
-      = self.lm_head(hidden_states[:, slice_indices, :])'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/modeling_utils.py#L5118 in slice_logits_to_keep, code: return
+      hidden_states[:, logits_to_keep, :]'
     marks:
       - bf16operation
       - constant
@@ -2215,9 +2097,10 @@ cases:
           dtype: torch.bfloat16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - value: null
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/llama/modeling_llama.py#L480 in forward, code: logits
-      = self.lm_head(hidden_states[:, slice_indices, :])'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/llama/modeling_llama.py#L468 in forward, code: logits
+      = self.lm_head(hidden_states)'
     marks:
       - bf16operation
       - constant

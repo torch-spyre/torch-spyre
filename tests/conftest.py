@@ -347,6 +347,15 @@ def pytest_addoption(parser):
         action="store_true",
         help="Disable cuda device replacement in kwargs.",
     )
+    parser.addoption(
+        "--ignore-device-options",
+        action="store_true",
+        default=False,
+        help=(
+            "Model-op tests (v1 and v2): ignore the device_options of YAML tensor "
+            "entries and copy every input to the device with a plain .to()."
+        ),
+    )
 
     # NEW: inventory modes
     parser.addoption(
