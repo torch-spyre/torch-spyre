@@ -1202,8 +1202,8 @@ def test_an_extern_outside_the_first_and_last_member_stays_where_it_is():
 
 def test_a_pending_build_keeps_the_record_of_an_extern_of_a_loop_it_does_not_build():
     """``build_pending_loop_nodes`` wraps only the loops a lowering asked for. An
-    extern at the edge of another loop keeps its record for that loop's build; one
-    at the edge of a built loop loses it."""
+    extern at the edge of another loop keeps its record for that loop's build, which
+    spends it; one at the edge of a built loop loses it."""
     a, b = _Op("a", (0,), [4]), _Op("b", (0,), [4])
     c, d = _Op("c", (1,), [4]), _Op("d", (1,), [4])
     e0, e1 = _Extern("e0", (0,), [4]), _Extern("e1", (1,), [4])
@@ -1213,6 +1213,12 @@ def test_a_pending_build_keeps_the_record_of_an_extern_of_a_loop_it_does_not_bui
     assert _names(graph.operations) == ["e0", "loopnode0", "e1", "c", "d"]
     assert not hasattr(e0, "loop_member")
     assert e1.loop_member.loop_group_id == (1,)
+    # That loop's own build spends the record it kept.
+    request_loop_nodes(graph, {1: sympy.Symbol("u1")})
+    build_pending_loop_nodes(graph)
+    assert _names(graph.operations) == ["e0", "loopnode0", "e1", "loopnode1"]
+    assert not hasattr(e1, "loop_member")
+    assert counted_loop_path(e1, include_extern=True) == ()
 
 
 def test_two_sibling_loops_each_get_their_own_extern_first():
