@@ -2731,6 +2731,9 @@ class TestSplitSize1:
         pytest.param((2, 8, 40), 1, 80, 200, id="whole_rows"),
         # A row slice at a storage offset, which was right already.
         pytest.param((4, 8, 40), 0, 2, None, id="rows"),
+        # Empty slices: left to upstream, which returns an empty view.
+        pytest.param((2, 8, 40), 1, 100, 50, id="inverted"),
+        pytest.param((2, 8, 40), 1, 64, 64, id="empty"),
     ],
 )
 def test_reshape_then_slice_compiled_6795(shape, dim, start, end):

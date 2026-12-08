@@ -109,6 +109,7 @@ from .pass_utils import (
     host_coordinates,
     device_coordinates,
     try_device_coordinates,
+    try_layout_coordinates,
     indirect_info_from_op,
     is_index_masking_op,
     is_stick_expr_offset_free,
@@ -382,7 +383,7 @@ def _make_sparse_output_stl(
     Returns None when the access cannot be coordinatized on the layout at all.
     """
     stl = sparse_stl_from_sizes_strides(c_size, c_stride, dtype)
-    coords = try_device_coordinates(stl, output_dep, None)
+    coords = try_layout_coordinates(stl, output_dep, None)
     if coords is None:
         return None
     if is_stick_expr_offset_free(coords[-1], get_elem_in_stick(dtype)):
@@ -483,7 +484,7 @@ def _check_supported_input_sticks(args: list[PropArg], op_label: str) -> None:
     for i, arg in enumerate(args):
         representable = 0
         for stl in arg.layouts:
-            coords = try_device_coordinates(stl, arg.dep, None)
+            coords = try_layout_coordinates(stl, arg.dep, None)
             if coords is None:
                 # This candidate layout has a stick expression the backend
                 # cannot represent (e.g. floor(var/N) from a cross-stick
@@ -744,7 +745,7 @@ def _typecast_layouts(
     Either layout holds only the sticks the live elements reach;
     ``insert_staggered_ea_padding`` adds the rest.
     """
-    in_device_coords = try_device_coordinates(stl, dep, None)
+    in_device_coords = try_layout_coordinates(stl, dep, None)
     relocated = None
     if in_device_coords is None:
         # As in _default_pointwise_layout: a dense relocation of the stick may
@@ -756,7 +757,7 @@ def _typecast_layouts(
         )
         if relocated is not None:
             stl = relocated
-            in_device_coords = try_device_coordinates(stl, dep, None)
+            in_device_coords = try_layout_coordinates(stl, dep, None)
     if in_device_coords is None:
         if (
             output.dtype != torch.float8_e4m3fn
@@ -844,7 +845,7 @@ def _typecast_layouts(
             # from the output's host size and may come out permuted.
             # TODO(#6239): offer restickify candidates for a sliced read too;
             # compute_restickify_target_layout cannot match its offset coordinates.
-            source_device_coords = try_device_coordinates(source_stl, dep, None)
+            source_device_coords = try_layout_coordinates(source_stl, dep, None)
             if source_device_coords is None:
                 continue
             source_stick_expr = source_device_coords[-1]
@@ -932,7 +933,7 @@ def _with_input_ea(
     STANDARD. Decided from the access coordinates, not ``stride_map[-1]``, as
     ``_typecast_layouts`` does.
     """
-    coords = try_device_coordinates(out_stl, output_dep, None)
+    coords = try_layout_coordinates(out_stl, output_dep, None)
     stick_vars = coords[-1].free_symbols if coords else ()
     if any(concretize_expr(output_dep.ranges[v]) > 1 for v in stick_vars):
         return out_stl.with_element_arrangement(ea)
@@ -965,7 +966,7 @@ def _reduction_layout_from_stl(
     c_size = [concretize_expr(s) for s in output.size]
     c_stride = [concretize_expr(s) for s in output.stride]
 
-    x_dev_coords = try_device_coordinates(stl, dep, None)
+    x_dev_coords = try_layout_coordinates(stl, dep, None)
     if x_dev_coords is None:
         # The stick moved to another real dim serves the read densely; derive the
         # output from the read on that layout, as for any other input layout.
@@ -990,7 +991,7 @@ def _reduction_layout_from_stl(
         )
         if relocated is not None:
             stl = relocated
-            x_dev_coords = try_device_coordinates(stl, dep, None)
+            x_dev_coords = try_layout_coordinates(stl, dep, None)
     if x_dev_coords is None:
         if sparse_target_for_unservable_read(stl, in_layout, dep) is not None:
             # As for a pointwise op below.
@@ -1151,7 +1152,7 @@ def _default_pointwise_layout(
 
     c_size = [concretize_expr(s) for s in output.size]
     c_stride = [concretize_expr(s) for s in output.stride]
-    in_device_coords = try_device_coordinates(stl, dep, None)
+    in_device_coords = try_layout_coordinates(stl, dep, None)
     if in_device_coords is None:
         # As in _reduction_layout: a dense relocation of the stick serves the
         # read, so the normal candidates below are derived from it.
@@ -1169,7 +1170,7 @@ def _default_pointwise_layout(
         )
         if relocated is not None:
             stl = relocated
-            in_device_coords = try_device_coordinates(stl, dep, None)
+            in_device_coords = try_layout_coordinates(stl, dep, None)
     if in_device_coords is None:
         if sparse_target_for_unservable_read(stl, in_layout, dep) is not None:
             # A read the input's layout cannot serve (flattening [8, 65] into
@@ -1307,7 +1308,7 @@ def _broadcast_new_stick_input_target(
     Returns None when a candidate already has a constant stick, or none has a
     size-1 restickify target.
     """
-    out_coords = try_device_coordinates(out_stl, output_dep, None)
+    out_coords = try_layout_coordinates(out_stl, output_dep, None)
     if out_coords is None:
         return None
     out_stick_syms = out_coords[-1].free_symbols & output_dep.ranges.keys()
@@ -1316,7 +1317,7 @@ def _broadcast_new_stick_input_target(
     in_dep = arg.dep
     feasible: list[tuple[SpyreTensorLayout, list[sympy.Expr]]] = []
     for cand in arg.layouts:
-        coords = try_device_coordinates(cand, in_dep, None)
+        coords = try_layout_coordinates(cand, in_dep, None)
         if coords is None:
             continue
         in_syms = set().union(*(c.free_symbols for c in coords))
@@ -1794,7 +1795,7 @@ def _parseable_candidates(
     return [
         (stl, coords)
         for stl in arg.layouts
-        if (coords := try_device_coordinates(stl, arg.dep, None)) is not None
+        if (coords := try_layout_coordinates(stl, arg.dep, None)) is not None
     ]
 
 
@@ -1886,6 +1887,22 @@ def _find_existing_candidate(
     return None
 
 
+def _alignable_target(stl: SpyreTensorLayout, dep: MemoryDep) -> bool:
+    """Whether tensor alignment can read ``dep`` from ``stl`` exactly (#6795).
+
+    Only that check: a stick expression the backend rejects is left to the
+    callers that checked it before.  An indirect read is not judged, since this
+    probe has no indirect sizes and could reject a target that serves it.
+    """
+    if any(is_indirect(s.name) for s in dep.index.free_symbols):
+        return True
+    try:
+        device_coordinates(stl, dep, None, check_stick_expr=False, check_alignable=True)
+    except Unsupported:
+        return False
+    return True
+
+
 def _stl_via_restickify(
     candidates: "list[tuple[SpyreTensorLayout, list]]",
     stick_var: sympy.Symbol,
@@ -1921,13 +1938,9 @@ def _stl_via_restickify(
         )
         if result is not None:
             result_coords = try_device_coordinates(result, arg.dep, None)
-            if result_coords is None and not any(
-                is_indirect(s.name) for s in arg.dep.index.free_symbols
-            ):
-                # The target cannot serve the read (e.g. it pads a dim the read
-                # walks across, #6795); try the next candidate.  Not for an
-                # indirect read: this probe has no indirect sizes, so it could
-                # reject a target that serves it.
+            if not _alignable_target(result, arg.dep):
+                # The target pads a dim the read walks across (#6795); try the
+                # next candidate.
                 continue
             if nosplit_var is not None and (
                 result_coords is None
@@ -2439,7 +2452,7 @@ def _is_supported_pointwise_layout(
             projected_dim_order,
             output_ea,
         )
-        coord = try_device_coordinates(in_stl, arg.dep, ind_sizes, op=op)
+        coord = try_layout_coordinates(in_stl, arg.dep, ind_sizes, op=op)
         if coord is None or not is_stick_expr_offset_free(coord[-1], stick_size):
             return False
         # For indirect-access value tensors, the stick dimension cannot
@@ -2477,7 +2490,7 @@ def _multi_arg_pointwise_layouts(
         return [
             stl
             for stl in arg.layouts
-            for coords in [try_device_coordinates(stl, arg.dep, ind_sizes, op=op)]
+            for coords in [try_layout_coordinates(stl, arg.dep, ind_sizes, op=op)]
             if coords is not None and coords[-1] == 0
         ]
 
@@ -2508,7 +2521,7 @@ def _multi_arg_pointwise_layouts(
         for arg in args
         for stl in arg.layouts
         if arg.dep.name not in ind_names
-        for dc in [try_device_coordinates(stl, arg.dep, ind_sizes, op=op)]
+        for dc in [try_layout_coordinates(stl, arg.dep, ind_sizes, op=op)]
         if dc is not None
         for stick in _compatible_output_stick_exprs(dc[-1], out_coords, arg.dep)
     }

@@ -993,13 +993,17 @@ def normalize_coordinates(
                 or (term.num == 1 and fused_term.den == term.den * term.dim_size)
             )
         ):
-            # fuse terms.  The outer offset counts outer steps, each spanning the
-            # inner dim, so it is rescaled into inner steps before the two add:
+            # fuse terms.  The outer offset counts outer steps, each of
+            # fused_term.den // term.den inner steps (the inner digit's extent),
+            # so it is rescaled into inner steps before the two add:
             # floor(c/40) + 1 and Mod(c, 40) + 24 fuse into c + 64, not c + 25
             # (issue #6795).
+            inner_extent = cast(sympy.Expr, fused_term.den) // cast(
+                sympy.Expr, term.den
+            )
+            fused_term.offset = fused_term.offset * inner_extent + term.offset
             fused_term.num = term.num
             fused_term.den = term.den
-            fused_term.offset = fused_term.offset * term.dim_size + term.offset
             fused_term.dim_size *= term.dim_size
         else:
             if fused_term.dim_size > 1 or fused_term.var is not None:
