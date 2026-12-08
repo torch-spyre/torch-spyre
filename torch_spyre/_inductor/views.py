@@ -787,7 +787,10 @@ def stick_dims_from_size(device_size: Sequence, elems_per_stick: int) -> list[in
     dims = [
         i
         for i, (d_size, d_stride) in enumerate(zip(size, stride))
+        # A dim whose extent reaches past one stick spans several sticks, so it is
+        # an outer dim, e.g. the 256 of [.., 256, 1, 64] with 128 per stick.
         if d_size > 1 and d_stride < elems_per_stick
+        if d_stride * d_size <= elems_per_stick
     ]
     return dims
 
@@ -796,7 +799,9 @@ def validate_stick_dims(device_size: Sequence, elems_per_stick: int) -> list[int
     """``stick_dims_from_size``, rejecting a layout whose stick dims are malformed.
 
     A valid layout's stick dims hold exactly one stick: each stride divides the
-    stick size, and their sizes multiply to it. Raises ``Unsupported`` otherwise.
+    stick size, and their sizes multiply to it. A single stick dim may hold only
+    part of a stick (a sub-stick layout such as ``[.., 256, 64]`` at 128 per
+    stick). Raises ``Unsupported`` otherwise.
     """
     dims = stick_dims_from_size(device_size, elems_per_stick)
     size = [int(s) for s in device_size]
@@ -810,7 +815,8 @@ def validate_stick_dims(device_size: Sequence, elems_per_stick: int) -> list[int
                 f"does not divide the stick size {elems_per_stick}"
             )
     stick_elems = math.prod(size[i] for i in dims)
-    if dims and stick_elems != elems_per_stick:
+    partial = len(dims) == 1 and elems_per_stick % stick_elems == 0
+    if dims and stick_elems != elems_per_stick and not partial:
         raise Unsupported(
             f"stick dimensions {dims} of {size} hold {stick_elems} elements, "
             f"expected a full stick of {elems_per_stick}"
