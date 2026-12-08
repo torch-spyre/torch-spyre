@@ -607,7 +607,7 @@ PYBIND11_MODULE(_C, m) {
           "claim",
           [](flex::SharedMetadata& self, uint64_t hash, uint32_t poolId) {
             py::gil_scoped_release release;
-            return self.claim(hash, poolId);  // ClaimResponse variant
+            return self.claim(hash, poolId);  // ClaimResponse
           },
           py::arg("hash"), py::arg("pool_id"))
       .def(
@@ -644,7 +644,9 @@ PYBIND11_MODULE(_C, m) {
             py::gil_scoped_release release;
 
             const flex::ChunkSpan span = self.chunkDescAt(slotId);
-            return std::vector<flex::ChunkEntry>(span.begin(), span.end());
+            return std::vector<flex::ChunkEntry>(
+                span.begin(),
+                span.end());  // vector copy, not span
           },
           py::arg("slot_id"))
       .def(
@@ -654,12 +656,17 @@ PYBIND11_MODULE(_C, m) {
             self.releaseSlot(slotId);
           },
           py::arg("slot_id"))
-      .def("evict", &flex::SharedMetadata::evict, py::arg("hash"))
+      .def(
+          "evict",
+          [](flex::SharedMetadata& self, uint64_t hash) {
+            py::gil_scoped_release release;
+            return self.evict(hash);  // bool
+          },
+          py::arg("hash"));
 
-      // End of Shared Metadata bindings
+  // End of Shared Metadata bindings
 
-      dci_cls
-      .def_readonly("device_size", &spyre::SpyreTensorLayout::device_size)
+  dci_cls.def_readonly("device_size", &spyre::SpyreTensorLayout::device_size)
       .def_readonly("stride_map", &spyre::SpyreTensorLayout::stride_map)
       .def_readonly("device_dtype", &spyre::SpyreTensorLayout::device_dtype)
       .def_readonly("element_arrangement",
