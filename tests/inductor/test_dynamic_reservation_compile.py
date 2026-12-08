@@ -37,6 +37,7 @@ import os
 import pytest
 import torch
 import torch.nn.functional as F
+from torch._dynamo.exc import BackendCompilerFailed
 from torch._dynamo.utils import counters
 from torch._inductor.exc import InductorError
 from torch._inductor.utils import fresh_cache
@@ -111,6 +112,20 @@ def test_a_plain_op_over_the_declared_dim_is_refused(case):
 
     with pytest.raises(InductorError, match="outside any for_each_tile loop"):
         torch.compile(fn)(y)
+
+
+@expects_raise
+def test_an_fp32_matmul_over_the_declared_dim_is_refused():
+    # TODO: an fp32 matmul over a declared M should become a for_each_tile loop
+    # over M at the declared granularity; then this becomes a positive test.
+    x = torch.rand(SPEC["max"], 128, dtype=torch.float32)
+    w = torch.rand(128, 96, dtype=torch.float32)
+    y = x.to(DEVICE, dynamic={0: SPEC})
+    y.resize_((SPEC["min"], 128))
+
+    # The decomposition refuses it while tracing, before Inductor lowers it.
+    with pytest.raises(BackendCompilerFailed, match="fp32 matmul .*: a dynamic dim"):
+        torch.compile(torch.mm)(y, w.to(DEVICE))
 
 
 @pytest.mark.parametrize("case", sorted(PLAIN_CASES))

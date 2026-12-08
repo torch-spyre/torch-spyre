@@ -2142,6 +2142,22 @@ def _fp32_matmul_tile_rows(x: torch.Tensor, y: torch.Tensor) -> int:
     return next(t for t in range(min(max_rows, m), 0, -1) if m % t == 0)
 
 
+def _check_fp32_matmul_static(x: torch.Tensor, y: torch.Tensor) -> None:
+    """Refuse an fp32 matmul with a dim declared ``.to("spyre", dynamic=...)``.
+
+    The M tile is a divisor of M picked at compile time, so a symbolic M would
+    be specialized to the size seen at compile, against its declared range;
+    the K and N checks would specialize those dims the same way.
+    """
+    if all(isinstance(d, int) for d in (*x.shape, *y.shape)):
+        return
+    # TODO: support a declared dynamic M, as a for_each_tile loop over M with
+    # the declared granularity as its tile size.
+    raise Unsupported(
+        f"fp32 matmul {list(x.shape)} @ {list(y.shape)}: a dynamic dim is not supported"
+    )
+
+
 def _check_fp32_matmul_k(x: torch.Tensor, y: torch.Tensor) -> None:
     """Refuse a K that does not fill whole sticks of the upcast operands.
 
@@ -2196,11 +2212,13 @@ def spyre_fp32_matmul(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     materializing an fp32 ``[..., M, N, K]`` product; M is tiled with
     ``for_each_tile`` so that each step's product fits LX
     (:func:`_fp32_matmul_tile_rows`). Other dtypes, and K = 1 (which the
-    lowerings already turn into a ``mul``), keep the matmul. K must be a
-    multiple of the fp16 stick width (:func:`_check_fp32_matmul_k`).
+    lowerings already turn into a ``mul``), keep the matmul. Every dim must be
+    static (:func:`_check_fp32_matmul_static`), and K a multiple of the fp16
+    stick width (:func:`_check_fp32_matmul_k`).
     """
     if x.dtype != torch.float32 or y.dtype != torch.float32 or x.shape[-1] == 1:
         return NotImplemented
+    _check_fp32_matmul_static(x, y)
     _check_fp32_matmul_k(x, y)
     return _fp32_mul_sum_matmul(x, y.transpose(-1, -2), _fp32_matmul_tile_rows(x, y))
 
@@ -2245,6 +2263,7 @@ def spyre_fp16_matmul_fp32_out(
         return NotImplemented
     if x.shape[-1] == 1:
         return x.float() * y.float()
+    _check_fp32_matmul_static(x, y)
     _check_fp32_matmul_k(x, y)
     return _fp32_mul_sum_matmul(
         x.float(), y.transpose(-1, -2).float(), _fp32_matmul_tile_rows(x, y)
