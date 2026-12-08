@@ -47,16 +47,18 @@ _GATHER_OUT_EAGER = rejection(
     "aten::gather.out is not registered on Spyre.",
     r"Could not run 'aten::gather.out'",
 )
+_DIAGONAL_COPY = rejection(
+    6969,
+    "compile gather: the test copies the .diagonal() of the result to the CPU, and "
+    "copies of a diagonal view are not supported yet (they used to return wrong values "
+    "silently). The gather values themselves still differ from CPU (#4327).",
+    r"spans several rows of the allocation",
+)
 _GATHER_STICK_MISMATCH = (
     4327,
     "compile gather at dim>=1 compiles and returns values that differ from CPU "
     "(the issue reported an 'op_spec has 3 args' abort, then a 'cannot re-tile' error).",
     r"compiled spyre <-> cpu\S* mismatch\s+Tensor-likes are not (?:close|equal)!",
-)
-_CAST_STAGGERED_READ = rejection(
-    5856,
-    "Eager `topk` on device-converted FP32 tensors may produce incorrect indices due to FP16-to-FP32 conversion inaccuracies..",
-    r"eager spyre <-> cpu mismatch",
 )
 _CAST_STICK_INCOMPATIBLE = rejection(
     5856,
@@ -68,25 +70,20 @@ _CAST_WHOLE_STICK_PAIRS = rejection(
     "Compiled topk of an fp16 tensor cast to fp32: the DL16_TO_FP32 shuffle of a small tensor raises 'requires whole stick pairs' (one stick per core).",
     r"requires whole stick pairs",
 )
-_TOPK_CAST_EAGER = (
+_TOPK_CAST_STICK_INCOMPATIBLE = rejection(
     5856,
-    "Eager topk of an fp16 tensor cast to fp32 on device: the cast gives wrong values, so topk picks different ids than on CPU and the gathered rows mismatch CPU.",
-    r"eager spyre <-> (precomputed )?cpu\S*( ref)? mismatch\s+Tensor-likes are not (?:close|equal)!",
-)
-_TOPK_CAST_COMPILED = (
-    5856,
-    "Compiled topk of an fp16 tensor cast to fp32 on device: the cast gives wrong values, so topk picks different ids than on CPU and the gathered rows mismatch CPU.",
-    r"compiled spyre <-> cpu\S* mismatch\s+Tensor-likes are not (?:close|equal)!",
+    "topk of an fp16 tensor cast to fp32 on device, eager and compiled: the cast "
+    "leaves a DL16_TO_FP32 layout, and the size-1-stick restickify that would "
+    "move the topk dim off the stick is built STANDARD, so it would drop the "
+    "stagger and read wrong data. That edge is infeasible, so topk raises 'no "
+    "mechanism to resolve stick incompatibility'. It used to compile and return "
+    "wrong ids, so the gathered rows mismatched CPU.",
+    r"no mechanism to resolve stick incompatibility",
 )
 _WEIGHTED_NO_LAYOUT = rejection(
     6390,
     "compile gather followed by a broadcast multiply by a size-1-last-dim tensor: Multi-arg pointwise has no supported output layout.",
     r"Multi-arg pointwise \(buf\d+\): no supported output layout found",
-)
-_TOPK_K_PER_CORE = rejection(
-    4716,
-    "topk(k=16): no divisor within 1 cores gives k_per_core <= 4.",
-    r"no divisor within 1 cores gives k_per_core",
 )
 _INDEX_PUT_IMPL_EAGER = rejection(
     692,
@@ -379,7 +376,7 @@ class TestGatherInferencePatternsEagerCompile:
         _xfail_existing(
             execution_mode,
             eager=_GATHER_OUT_EAGER,
-            compiled=_GATHER_STICK_MISMATCH,
+            compiled=_DIAGONAL_COPY,
         )
         probs = cached_randn((512, 64), differentiation="vllm15", dtype=torch.float16)
         draft_tokens = torch.randint(0, 64, (5,), dtype=torch.int64)
@@ -563,12 +560,14 @@ class TestGatherInferencePatternsEagerCompile:
         """Speculative decode: topk draft candidates → gather their token embeddings."""
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/5856
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4716
+        # (k=16 at 1 core: 'no divisor within 1 cores gives k_per_core' shows
+        # once the cast no longer stops topk, #5856)
         _xfail_existing(
             execution_mode,
             patch_sencores=patch_sencores,
-            eager=_TOPK_CAST_EAGER,
-            compiled_1=_TOPK_K_PER_CORE,
-            compiled_32=_TOPK_CAST_COMPILED,
+            eager=_TOPK_CAST_STICK_INCOMPATIBLE,
+            compiled_1=_TOPK_CAST_STICK_INCOMPATIBLE,
+            compiled_32=_TOPK_CAST_STICK_INCOMPATIBLE,
         )
         embed = cached_randn((512, 128), differentiation="topk04", dtype=torch.float16)
         scores = cached_randn((512,), differentiation="topk04s", dtype=torch.float16)
@@ -585,8 +584,8 @@ class TestGatherInferencePatternsEagerCompile:
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/5856
         _xfail_existing(
             execution_mode,
-            eager=_CAST_STAGGERED_READ,
-            compiled=_TOPK_CAST_COMPILED,
+            eager=_TOPK_CAST_STICK_INCOMPATIBLE,
+            compiled=_TOPK_CAST_STICK_INCOMPATIBLE,
         )
         kv = cached_randn((8, 8, 64), differentiation="topk05", dtype=torch.float16)
         beam_scores = cached_randn((8,), differentiation="topk05s", dtype=torch.float16)

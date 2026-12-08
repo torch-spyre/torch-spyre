@@ -36,6 +36,7 @@ from torch_spyre._C import SpyreTensorLayout, get_device_size_in_bytes
 from .constants import (
     RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT,
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
+    STAGGERED_EAS,
 )
 from .pass_utils import (
     compute_restickify_needed,
@@ -96,9 +97,12 @@ class EdgeCostMap:
     INFEASIBLE: "SpyreTensorLayout" = object()  # type: ignore[assignment]
 
     def _size1_target_pairs_with_synthetic_output(
-        self, tgt: "SpyreTensorLayout", target_stl: "SpyreTensorLayout"
+        self,
+        in_stl: "SpyreTensorLayout",
+        tgt: "SpyreTensorLayout",
+        target_stl: "SpyreTensorLayout",
     ) -> bool:
-        """Whether restickify target ``tgt`` may feed an output laid out as ``target_stl``.
+        """Whether restickify ``in_stl`` to ``tgt`` may feed an output laid out as ``target_stl``.
 
         A restickify target whose stick has no variable (a size-1 stick, one
         element per stick) is only valid for an op whose output stick is
@@ -110,10 +114,18 @@ class EdgeCostMap:
         check keeps a later change to a candidate set or to the target
         construction from introducing it: such an edge is infeasible, not
         trusted.
+
+        A size-1 target is built STANDARD, so from a staggered ``in_stl``
+        (DL16_TO_FP32, e.g. an fp16 -> fp32 cast on device) it would drop the
+        stagger and read wrong data (#5856). Such an edge is infeasible too. The
+        check is per ``in_stl`` because one candidate set can mix STANDARD and
+        staggered inputs while sharing the synthetic output.
         """
         tgt_stick = device_coordinates(tgt, self.dep, None)[-1]
         if tgt_stick.free_symbols:
             return True
+        if in_stl.element_arrangement in STAGGERED_EAS:
+            return False
         out_stick = device_coordinates(target_stl, self._target_dep, None)[-1]
         return not out_stick.free_symbols
 
@@ -159,7 +171,9 @@ class EdgeCostMap:
             needed
             and tgt is not None
             and self._forbidden_stick_sym is not None
-            and not self._size1_target_pairs_with_synthetic_output(tgt, target_stl)
+            and not self._size1_target_pairs_with_synthetic_output(
+                in_stl, tgt, target_stl
+            )
         ):
             tgt = None
         if not needed:

@@ -555,8 +555,10 @@ def _with_plan(rewrite):
 
 @expects_raise
 def test_a_trip_count_that_does_not_divide_the_tiled_range_is_refused():
-    """4096 and 1024 are not multiples of 3: the lowering says so before it divides
-    anything, instead of leaving a tile that is not a whole number of rows."""
+    """1024 is not a multiple of 3, so the last of three equal tiles would run past
+    the range into padding (#741). The loop tiles the stick dim, whose tiles would
+    have to be whole sticks, so the lowering refuses before it divides anything,
+    even for a plan the builder, which checks the same thing, would not have made."""
     import dataclasses
 
     from torch_spyre._inductor.wsr.loop_tiling_lowering import LoopTilingPlan
@@ -569,7 +571,9 @@ def test_a_trip_count_that_does_not_divide_the_tiled_range_is_refused():
     with (
         _with_plan(trip_of_three),
         pytest.raises(
-            Exception, match="lower_loop_tiling: .*not divisible by loop_count"
+            Exception,
+            match="lower_loop_tiling: coarse_tile: 3 tiles do not divide range 1024 "
+            "of buf0, and that range is not one non-stick device dim",
         ),
     ):
         compile_span_overflow(*case_inputs("pointwise_copy_out"))
@@ -643,7 +647,8 @@ def test_both_callers_tile_through_tile_groups():
 
 def test_a_plain_int_range_is_a_range():
     """Ranges built by hand (and by some lowerings) can be Python ints, not sympy
-    Integers; the tile extent must come out the same."""
+    Integers; the tile extent must come out the same. An output dim the count
+    does not divide gets the rounded-up tile (#741); a reduction dim does not."""
     from torch_spyre._inductor.wsr.loop_tiling_lowering import TiledDim, _extent
 
     op = _stub_op([512, 256])
@@ -652,8 +657,9 @@ def test_a_plain_int_range_is_a_range():
     assert _extent(op, TiledDim(0, False), sympy.Integer(4)) == 128
     op.data.reduction_ranges = [64]
     assert _extent(op, TiledDim(0, True), sympy.Integer(8)) == 8
+    assert _extent(op, TiledDim(1, False), sympy.Integer(3)) == 86
     with pytest.raises(Unsupported, match="not divisible"):
-        _extent(op, TiledDim(1, False), sympy.Integer(3))
+        _extent(op, TiledDim(0, True), sympy.Integer(3))
 
 
 @expects_raise

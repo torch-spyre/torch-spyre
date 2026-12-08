@@ -138,6 +138,19 @@ def _op_name(op) -> str:
     return origin_op_name(op)
 
 
+def _compute_op(op, not_pointwise: bool) -> str:
+    """``OpFeatures.compute_op`` of ``op``: "<inductor op>:<dtype>" for a pointwise
+    body with exactly one op besides its loads, else ""."""
+    if not_pointwise:
+        return ""
+    try:
+        used = set(op.data.inner_fn_opcount().used_ops) - {"load"}
+        dtype = str(op.get_dtype()).removeprefix("torch.")
+    except (AttributeError, TypeError):
+        return ""
+    return f"{used.pop()}:{dtype}" if len(used) == 1 else ""
+
+
 def _work_slices(op, write_index, read_index, iteration_space, work_slices=None):
     """Resolve explicit or committed pre-Scheduler ownership, then transport."""
     if work_slices is not None:
@@ -277,9 +290,8 @@ def _loop_features(
     ``stands_in_for`` is the op the graph holds when ``op`` is a projected stand-in
     for it, which runs where that op runs. Without a program, an op in a built loop
     node raises :class:`LoopProgramRequired`; any other op answers from a one-op
-    program, the
-    product over its pending levels, and 1 if it has none. The tiling flags always
-    come from ``op``'s membership (``loop_facts.enclosing_loops``):
+    program, the product over its pending levels, and 1 if it has none. The tiling
+    flags always come from ``op``'s membership (``loop_facts.enclosing_loops``):
     tiles_reduction_dim = some level's ``tiled_reduction_dims`` is non-empty
     (reduction-dim tiling); tiles_output_dim = some level's ``tiled_dims`` is
     non-empty (output / pointwise-dim tiling). NOTE the fill/combine ops are in the
@@ -1599,6 +1611,22 @@ def extract_op_features(
         out_write_elems = _indirect_write_elems(op, out_elems)
 
     args: list = []
+    # Against the op's BUFFER name (and its mutation target), not the operation
+    # name the output arg carries. ``None`` means unstamped, not "not a
+    # boundary": no graph at all (see _graph_boundary_names), or an op
+    # _writes_graph_output could not read.
+    out_is_boundary = (
+        None if graph_outputs is None else _writes_graph_output(op, graph_outputs)
+    )
+    write_elems = out_elems if out_write_elems is None else out_write_elems
+    if not out_is_boundary:
+        # A graph output is written to HBM in full, one tile per trip, even when
+        # its tile is in LX, and that write stays charged (ArgTraffic.hbm_elems).
+        # Sized per tile, it would be charged for one trip only, and more tiles
+        # would always look cheaper.
+        write_elems = _per_tile_elems(
+            write_elems, out_is_lx, _tile_count(_write_index, sym_tiling)
+        )
     # Output arg (device-sized).
     args.append(
         ArgTraffic(
@@ -1607,23 +1635,11 @@ def extract_op_features(
             is_lx=out_is_lx,
             # `dims`/`logical` stay the destination's: they describe the buffer
             # this write lands in, while `elems` counts the bytes it moves.
-            elems=_per_tile_elems(
-                out_elems if out_write_elems is None else out_write_elems,
-                out_is_lx,
-                _tile_count(_write_index, sym_tiling),
-            ),
+            elems=write_elems,
             dims=list(out_dims),
             logical=[int(s) if isinstance(s, sympy.Integer) else s for s in out_size],
             loop_factor=out_factor,
-            # Against the op's BUFFER name (and its mutation target), not the
-            # operation name this arg carries. ``None`` means unstamped, not
-            # "not a boundary": no graph at all (see _graph_boundary_names), or
-            # an op _writes_graph_output could not read.
-            is_boundary=(
-                None
-                if graph_outputs is None
-                else _writes_graph_output(op, graph_outputs)
-            ),
+            is_boundary=out_is_boundary,
         )
     )
     # Input args, from the op's reads. Each read is sized by ITS OWN buffer's device
@@ -1765,6 +1781,7 @@ def extract_op_features(
 
     features = OpFeatures(
         name=_op_name(op),
+        compute_op=_compute_op(op, is_reduction or is_matmul),
         is_reduction=is_reduction,
         out_elems=out_elems,
         cores=cores,
