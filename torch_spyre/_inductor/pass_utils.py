@@ -2953,33 +2953,84 @@ def _host_size_stride_for_expr(
     return host_size[d], host_stride[d]
 
 
-def _locate_stick_by_stride(
-    stl: SpyreTensorLayout, host_size: list, host_stride: list, stick_size: int
-) -> "tuple[int, int] | None":
-    """Return (host dim, stick-tile device dim) of stl's stick, found by stride.
+def _locate_stick_on_device(
+    stl: SpyreTensorLayout, stick_size: int
+) -> "tuple[int, int, int] | None":
+    """Return (element count, element stride, stick-tile device dim) of stl's stick.
 
-    The host dim is the one whose stride is the stick's element stride; the device
-    dim is the one whose stride_map steps by one stick of it. Unlike a lookup by the
-    access's coordinates, this does not depend on how the access reads the stick
-    dim. Returns None when either is not unique, or the stick is sparse.
+    Read from the device layout alone: the element stride is the stick's
+    stride_map, the stick-tile dim is the one whose stride_map steps by one stick,
+    and the count is the valid_elements entry of the stick's group.  Unlike a
+    lookup by the access's coordinates, this does not depend on how the access
+    reads the stick dim.  Returns None when the stick is sparse, the stick-tile
+    dim is not unique or not in the stick's group, or valid_elements is unknown.
     """
     stride_map = list(stl.stride_map)
     elem_stride = stride_map[-1]
     if elem_stride <= 0:
         return None
-    host_dims = [
-        d
-        for d, (size, stride) in enumerate(zip(host_size, host_stride))
-        if size > 1 and stride == elem_stride
-    ]
-    device_dims = [
+    tile_dims = [
         j
         for j in range(len(stride_map) - 1)
         if stride_map[j] == elem_stride * stick_size
     ]
-    if len(host_dims) != 1 or len(device_dims) != 1:
+    if len(tile_dims) != 1:
         return None
-    return host_dims[0], device_dims[0]
+    stick_dim = len(stride_map) - 1
+    stick_key = next((k for k in stl.valid_elements if stick_dim in k), None)
+    if stick_key is None or tile_dims[0] not in stick_key:
+        return None
+    return stl.valid_elements[stick_key], elem_stride, tile_dims[0]
+
+
+def _regroup_stick_within_host_dim(
+    stl: SpyreTensorLayout,
+    target_stick_expr: sympy.Expr,
+    idc: list,
+    stick_size: int,
+) -> "SpyreTensorLayout | None":
+    """Move the stick onto the stick-tile dim of the same host dim.
+
+    A view can fold the target variable and the old stick variable into one host
+    coordinate (``64*h + e`` for ``x.view(..., H, 64)``), so the target has no host
+    dim of its own.  The device layout already splits them: the stick-tile dim
+    holds ``h`` alone.  Swapping that dim with the stick puts ``h`` on the stick
+    (padded to a whole stick) and the in-stick elements on the outer dim.
+
+    Returns None unless the stick-tile dim's coordinate is exactly the target
+    variable and its extent fits in one stick.
+    """
+    var = next(iter(target_stick_expr.free_symbols))
+    if var in idc[-1].free_symbols:
+        return None
+    located = _locate_stick_on_device(stl, stick_size)
+    if located is None:
+        return None
+    _, _, tile_dim = located
+    if idc[tile_dim] != var:
+        return None
+    tiles = stl.device_size[tile_dim]
+    if tiles > stick_size:
+        # TODO: a target with more values than one stick holds needs a second
+        # stick-tile dim for it.
+        return None
+    stick_dim = len(stl.device_size) - 1
+    stick_key = next((k for k in stl.valid_elements if stick_dim in k), None)
+    if stick_key is None or tile_dim not in stick_key:
+        return None
+    device_size = list(stl.device_size)
+    device_size[tile_dim] = stick_size
+    stride_map = list(stl.stride_map)
+    stride_map[tile_dim], stride_map[stick_dim] = (
+        stride_map[stick_dim],
+        stride_map[tile_dim],
+    )
+    valid_elements = {k: v for k, v in stl.valid_elements.items() if k != stick_key}
+    for d in set(stick_key) - {tile_dim, stick_dim}:
+        valid_elements[(d,)] = 1
+    valid_elements[(tile_dim,)] = stick_size
+    valid_elements[(stick_dim,)] = tiles
+    return SpyreTensorLayout(device_size, stride_map, stl.device_dtype, valid_elements)
 
 
 def compute_restickify_target_layout(
@@ -3031,7 +3082,7 @@ def compute_restickify_target_layout(
         target_stick_expr, ic, host_size, host_stride, arg, label, stick_size
     )
     if new_sd_size_stride is None:
-        return None
+        return _regroup_stick_within_host_dim(stl, target_stick_expr, idc, stick_size)
     new_sd_host_size, new_sd_host_stride = new_sd_size_stride
     old_stick_expr = idc[-1]
     new_var = next(iter(target_stick_expr.free_symbols))
@@ -3053,24 +3104,24 @@ def compute_restickify_target_layout(
         coordinate_outer_dim = next(
             iter(old_var_outer_dims), _zero_outer_dim_for_stick(stl, idc)
         )
-    by_stride = old_var is not None and coordinate_outer_dim is None
+    stick_from_device = old_var is not None and coordinate_outer_dim is None
     old_device_size = list(stl.device_size)
     old_stride_map = list(stl.stride_map)
-    if by_stride:
+    if stick_from_device:
         # The coordinates do not place the old stick when the access reads the
         # stick dim from inside a later stick (host d1 + 96 for in-stick d1 + 32,
         # whose stick index went to the constant stick-tile coordinate) or
         # reads it through a view folding several loop variables into that
-        # host dim. A restickify relayouts the whole buffer, so locate both
-        # dims from its strides; the stick-tile dim then holds the old stick by
-        # construction, so the folded-axis guard below is skipped. An old stick
+        # host dim. A restickify relayouts the whole buffer, so read the old
+        # stick's extent, element stride and stick-tile dim from its device
+        # layout; that dim then holds the old stick by construction, so the
+        # folded-axis guard below is skipped. An old stick
         # var spread over several outer dims stays infeasible (matmul collapses
         # them before calling here).
-        located = _locate_stick_by_stride(stl, host_size, host_stride, stick_size)
+        located = _locate_stick_on_device(stl, stick_size)
         if located is None:
             return None
-        old_sd, old_sd_outer_dim = located
-        old_sd_host_size, old_sd_host_stride = host_size[old_sd], host_stride[old_sd]
+        old_sd_host_size, old_sd_host_stride, old_sd_outer_dim = located
         if (old_sd_host_size, old_sd_host_stride) == new_sd_size_stride:
             # TODO: regrouping sticks within one host dim is not supported.
             return None
@@ -3109,12 +3160,12 @@ def compute_restickify_target_layout(
     # into it (for example page * block_size + token in a paged cache).
     old_sd_free = (
         set()
-        if by_stride
+        if stick_from_device
         else idc[old_sd_outer_dim].free_symbols - ({old_var} if old_var else set())
     )
     if old_sd_free or idc[new_sd_outer_dim].free_symbols - {new_var}:
         return None
-    if by_stride and new_sd_outer_dim == old_sd_outer_dim:
+    if stick_from_device and new_sd_outer_dim == old_sd_outer_dim:
         return None
     device_size = restickify_device_size(
         old_device_size,

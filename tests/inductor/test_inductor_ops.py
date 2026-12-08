@@ -7377,12 +7377,25 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 # the element into the stick's host dim.
                 "heads2": (2, 64, 32, cached_randn((128, 128))),
                 "heads4": (4, 64, 32, cached_randn((64, 256))),
+                # Decode: one or two rows leave no sequence dim to take the
+                # stick, so the head moves onto it.
+                "heads8_seq1": (8, 64, 32, cached_randn((1, 512))),
+                "heads8_seq2": (8, 64, 32, cached_randn((2, 512))),
                 "heads2_fp32": (
                     2,
                     32,
                     16,
                     cached_randn((128, 64), dtype=torch.float32),
                 ),
+            },
+        },
+        ("test_slice_stick_rotate_half", "test_slice_stick_rotate_half_cpu"): {
+            "param_sets": {
+                # Hugging Face rotate_half over q.view(B, L, H, 64).transpose(1, 2),
+                # at prefill and at decode lengths.
+                "seq1": (8, 64, cached_randn((1, 1, 512))),
+                "seq2": (8, 64, cached_randn((1, 2, 512))),
+                "seq128": (8, 64, cached_randn((1, 128, 512))),
             },
         },
         ("test_slice_stick_folded_view_clone", "test_slice_stick_folded_view_cpu"): {
@@ -15291,6 +15304,14 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 return op(dim, x[:, :, start:end], *args)
 
         self.compare_with_cpu(fn, x, *args, clone_inputs=True, run_eager=False)
+
+    def test_slice_stick_rotate_half_cpu(self, heads, head_dim, x):
+        def fn(x):
+            q = x.view(*x.shape[:2], heads, head_dim).transpose(1, 2)
+            half = head_dim // 2
+            return torch.cat((-q[..., half:], q[..., :half]), dim=-1)
+
+        self.compare_with_cpu(fn, x, clone_inputs=True, run_eager=False)
 
     def test_slice_stick_folded_view_cpu(self, op, heads, head_dim, start, x):
         def fn(x):
