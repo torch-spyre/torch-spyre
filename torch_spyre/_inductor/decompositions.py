@@ -2115,25 +2115,30 @@ def spyre_pow_tensor_scalar(
     return torch.exp(e * torch.log(input))
 
 
+def _fp32_matmul_product_budget_bytes() -> int:
+    """Largest fp32 product one step of the fp32 matmul decomposition writes.
+
+    The frontend share of LX on every core (as for SDPA,
+    :func:`_sdpa_lx_budget_bytes`), so that the product of a step, divided
+    over the cores, can stay in LX. A step whose product spills to HBM runs
+    several times slower than smaller, more numerous steps that fit.
+    """
+    return _sdpa_lx_budget_bytes() * config.sencores
+
+
 def _fp32_matmul_tile_rows(x: torch.Tensor, y: torch.Tensor) -> int:
-    """Rows of M per step, so that one step's fp32 product fits the budget.
+    """Rows of M per step, so that one step's fp32 product fits LX.
 
     The largest divisor of M whose ``[..., tm, N, K]`` product fits
-    ``config.fp32_matmul_product_bytes``; M itself when the whole product fits.
+    :func:`_fp32_matmul_product_budget_bytes`; M itself when the whole product
+    fits, and one row, which spills, when not even one row fits.
     ``for_each_tile`` needs equal tiles, so an M with no large divisor (a prime
     M) runs many small steps.
     """
     *batch, m, k = x.shape
     n = y.shape[-1]
     row_bytes = math.prod(batch) * n * k * torch.float32.itemsize
-    max_rows = config.fp32_matmul_product_bytes // row_bytes
-    if max_rows == 0:
-        # TODO: tile N or the batch dims as well.
-        raise Unsupported(
-            f"fp32 matmul {list(x.shape)} @ {list(y.shape)}: one row of M needs a "
-            f"{row_bytes}-byte product, over SPYRE_FP32_MATMUL_PRODUCT_BYTES="
-            f"{config.fp32_matmul_product_bytes}"
-        )
+    max_rows = max(1, _fp32_matmul_product_budget_bytes() // row_bytes)
     return next(t for t in range(min(max_rows, m), 0, -1) if m % t == 0)
 
 
@@ -2189,8 +2194,8 @@ def spyre_fp32_matmul(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     The device matmul takes fp16 operands only. An fp32 matmul instead
     multiplies elementwise and sums over K (:func:`_fp32_mul_sum_matmul`),
     materializing an fp32 ``[..., M, N, K]`` product; M is tiled with
-    ``for_each_tile`` so that each step's product fits
-    ``config.fp32_matmul_product_bytes``. Other dtypes, and K = 1 (which the
+    ``for_each_tile`` so that each step's product fits LX
+    (:func:`_fp32_matmul_tile_rows`). Other dtypes, and K = 1 (which the
     lowerings already turn into a ``mul``), keep the matmul. K must be a
     multiple of the fp16 stick width (:func:`_check_fp32_matmul_k`).
     """

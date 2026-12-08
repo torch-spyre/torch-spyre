@@ -58,6 +58,7 @@ from torch._inductor.utils import fresh_inductor_cache, run_and_get_code
 from torch_spyre._C import DataFormats
 from torch_spyre._inductor.dtype_ops import DtypeOpTable, bool_equivalent_dtype
 from torch_spyre._inductor.constants import IDENTITY_OP
+from torch_spyre._inductor.decompositions import _fp32_matmul_product_budget_bytes
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.op_spec import spyre_arange_tensor
 from torch_spyre._inductor.split_multi_ops import (
@@ -2101,7 +2102,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     (128, 96),
                 ),
                 "linear": (_linear_of_kn, torch.float32, (64, 2048), (2048, 256)),
-                # A 512 MiB [M, N, K] product, computed in eight 64 MiB M tiles.
+                # A 512 MiB [M, N, K] product, computed in M tiles that fit LX.
                 "mm_tiled": (torch.mm, torch.float32, (512, 512), (512, 512)),
                 "upcast_mm": (_upcast_matmul, torch.float16, (64, 2048), (2048, 256)),
                 "upcast_bmm_unaligned_n": (
@@ -12007,7 +12008,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         )
         *batch, m, k = x_shape
         product_bytes = math.prod(batch) * m * y_shape[-1] * k * 4
-        tiled = k > 1 and product_bytes > inductor_config.fp32_matmul_product_bytes
+        tiled = k > 1 and product_bytes > _fp32_matmul_product_budget_bytes()
         self.assertEqual("LoopSpec(" in "\n".join(code), tiled)
         self.assertEqual(out.dtype, torch.float32)
         torch.testing.assert_close(out.cpu(), x_held @ y_held, atol=1e-5, rtol=1e-5)
