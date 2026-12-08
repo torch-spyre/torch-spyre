@@ -10071,6 +10071,70 @@ class TestHoistedInputClone(unittest.TestCase):
             set_alloc=set_alloc,
         )
 
+    def test_push_builds_a_program_per_input_clone(self):
+        """Each input clone is decided on a program built after the previous edit.
+
+        Two LX-resident inputs, ``x`` and ``y``, are read in one counted loop and
+        push runs with the loop checks on.  The mocked editor does not edit the
+        graph, so this pins the call shape only: a fresh ``LoopProgram`` per
+        input clone (never one shared across clones, none for a non-input
+        buffer) and no stale-program ``RuntimeError``.
+        """
+        from torch_spyre._inductor.scratchpad import allocator as allocator_module
+        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
+
+        allocator = ScratchpadAllocator(GreedyLayoutSolver, 2**20)
+        head = _LoopOp("head", (0,))
+        rx = _LoopOp("rx", (0,))
+        ry = _LoopOp("ry", (0,))
+        tail = _LoopOp("tail", (0,))
+        ops = [head, rx, ry, tail]
+        graph = MagicMock()
+        graph.operations = list(ops)
+        graph.get_output_names.return_value = []
+        graph.graph_input_names = ["x", "y"]
+        graph.get_buffer.side_effect = lambda name: _SentinelOp(name)
+        buffers = [
+            SimpleNamespace(name=n, address=a, lx_view=object())
+            for n, a in (("x", 0x4000), ("y", 0x8000), ("tmp", 0xC000))
+        ]
+        users = {"x": [rx], "y": [ry], "tmp": [tail]}
+        built = []
+        seen = []
+        real_program = allocator_module.LoopProgram
+        real_entry = allocator_module._hoisted_input_clone_entry
+
+        def counting_program(g):
+            program = real_program(g)
+            built.append(program)
+            return program
+
+        def recording_entry(g, name, us, *, program):
+            seen.append((name, program, len(built)))
+            return real_entry(g, name, us, program=program)
+
+        with (
+            patch.dict("os.environ", {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
+            patch.object(allocator_module, "get_buffer_users", return_value=users),
+            patch.object(allocator_module, "GraphEditor") as graph_editor_cls,
+            patch.object(allocator_module, "materialize_lx_relayouts"),
+            patch.object(allocator_module, "LoopProgram", counting_program),
+            patch.object(
+                allocator_module, "_hoisted_input_clone_entry", recording_entry
+            ),
+            patch.object(allocator, "_set_one_allocation"),
+        ):
+            editor = graph_editor_cls.return_value
+            editor.push_allocation_with_clone.return_value = SimpleNamespace()
+            allocator._push_allocation(graph, buffers, [])
+        self.assertEqual([name for name, _, _ in seen], ["x", "y"])
+        # One program per input, built just before its own clone decision.
+        self.assertEqual([count for _, _, count in seen], [1, 2])
+        self.assertIsNot(seen[0][1], seen[1][1])
+        self.assertEqual(len(built), 2)
+        self.assertEqual(editor.push_allocation_with_clone.call_count, 2)
+
     def test_push_hoists_an_in_loop_input_clone_and_clears_membership(self):
         head = _LoopOp("head", (0,))
         consumer = _LoopOp("bmm", (0,))

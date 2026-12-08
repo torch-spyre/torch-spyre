@@ -745,9 +745,11 @@ def _hoisted_input_clone_entry(
     happens.
 
     ``program`` is the loop program of ``graph`` as it is now (built after the
-    last push edit); the loops, their entries and ends are its answers, so the
-    hoist agrees with the lifetimes ``loop_lifetime_overrides`` reserved.  A
-    stale program raises ``RuntimeError`` while the loop checks are on.
+    last push edit); the loops, their entries and ends are its answers.  They
+    agree with the lifetimes ``loop_lifetime_overrides`` reserved on any graph
+    state push has not edited; after earlier push edits the hoist asks the
+    graph as it stands, as the old membership scan did.  A stale program
+    raises ``RuntimeError`` while the loop checks are on.
 
     Returns the loop's entry operation (:func:`loop_entry`), or ``None`` (clone
     stays where it is today) when the first consumer runs in no loop, when any
