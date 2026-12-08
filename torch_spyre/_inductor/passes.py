@@ -98,6 +98,7 @@ from .scratchpad.allocator import (
     solve_decides_span_overflow_tiling,
     solve_decides_work_division,
 )
+from .scratchpad import collective_audit
 from .scratchpad.coarse_tiling import apply_planner_tilings
 from .scratchpad.lx_relayout import anchor_lx_relayout_ownership
 from .fusion import sink_collective_waits, spyre_fuse_nodes
@@ -753,10 +754,14 @@ class CustomPreSchedulingPasses:
     def _run_pass_loop(self, graph: GraphLowering) -> None:
         """Run the pass list. Split out so it gets its own timed region."""
         pipeline = type(self).__name__
+        # spyre-inference#1942: a rejected collective drain names the first pass
+        # after which an all-reduce's operand is no longer the graph's buffer.
+        collective_audit.checkpoint(graph, f"{pipeline}: before the first pass")
         for pass_fn in self.passes:
             pass_name = _get_pass_name(pass_fn)
             with _flat_operations(graph, pass_name):
                 self._run_one_pass(graph, pipeline, pass_fn, pass_name)
+            collective_audit.checkpoint(graph, f"{pipeline}: after {pass_name}")
             # Loops a pass lowered (span-overflow tiling) become nodes here, once
             # the view is back and the pass has stopped iterating the list.
             build_pending_loop_nodes(graph)

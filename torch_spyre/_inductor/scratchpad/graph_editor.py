@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from torch.fx import Node
@@ -53,7 +53,9 @@ from torch_spyre._inductor.loop_node import (
     move_before,
     top_level_entry,
 )
+from torch_spyre._inductor.logging_utils import get_inductor_logger
 from torch_spyre._inductor.pass_utils import origin_in_graph
+from torch_spyre._inductor.scratchpad import collective_audit
 
 # In-place collectives whose codegen reads exactly one tensor operand,
 # ``inputs[0]``, and only through ``codegen_reference``/``get_layout``.  The
@@ -62,6 +64,72 @@ from torch_spyre._inductor.pass_utils import origin_in_graph
 # later reader together.  all_gather and broadcast are out of place and have no
 # test reading a loop carry yet.
 _REWRITABLE_COLLECTIVES = (AllReduceKernel,)
+
+logger = get_inductor_logger("scratchpad.graph_editor")
+
+# spyre-inference#1942: a rejected drain must explain itself in the exception
+# text, because the reporter's log is the only evidence. The editor keeps a
+# bounded trail of the graph edits it made, and the failure report prints it.
+_TRAIL_LIMIT = 200
+_LAYOUT_FIELDS = ("dtype", "size", "stride", "offset", "device_layout")
+_CONFIG_KEYS = (
+    "lx_planning",
+    "co_optimizing_lx_planning",
+    "lx_collective_output_staging",
+    "layout_solver",
+    "allow_exhaustive_search",
+    "cpsat_time_limit_seconds",
+    "dxp_lx_frac_avail",
+    "num_cpus",
+)
+
+
+def _layout_field(layout: Any, field: str) -> Any:
+    value = getattr(layout, field, None)
+    if field in ("size", "stride") and value is not None:
+        return list(value)
+    return value
+
+
+def layout_mismatches(old_layout: Any, new_layout: Any) -> list[str]:
+    """One line per layout field on which two layouts disagree, with both values."""
+    return [
+        f"  {field}: operand={_layout_field(old_layout, field)!r} "
+        f"drain={_layout_field(new_layout, field)!r}"
+        for field in _LAYOUT_FIELDS
+        if _layout_field(old_layout, field) != _layout_field(new_layout, field)
+    ]
+
+
+def _layout_text(layout: Any) -> str:
+    return f"{layout} offset={getattr(layout, 'offset', None)!r}"
+
+
+def _guarded(label: str, build: Callable[[], str]) -> str:
+    """``label: build()``; failing to build the text must not hide the error."""
+    try:
+        return f"{label}: {build()}"
+    except Exception as exc:  # noqa: BLE001 - diagnostics must never raise
+        return f"{label}: <unavailable: {type(exc).__name__}: {exc}>"
+
+
+def _environment_lines() -> list[str]:
+    import platform
+
+    from torch_spyre._inductor import config
+
+    def ortools_version() -> str:
+        import ortools  # type: ignore[import-not-found]
+
+        return str(ortools.__version__)
+
+    lines = [
+        _guarded("machine", platform.machine),
+        _guarded("cpus", lambda: str(config.get_cpu_count())),
+        _guarded("ortools", ortools_version),
+    ]
+    lines.extend(f"{key}: {getattr(config, key, '<unset>')!r}" for key in _CONFIG_KEYS)
+    return lines
 
 
 def unwrapped_buffer_name(node: Any) -> str | None:
@@ -84,6 +152,22 @@ class GraphEditor:
                 break
         else:
             raise KeyError("could not find the clone lowering op")
+
+    def note(self, message: str | Callable[[], str]) -> None:
+        """Record one graph edit for the failure report (and the debug log).
+
+        ``message`` may be a function building the text; a text that cannot be
+        built is recorded as such, so a note never fails the compile.
+        """
+        if callable(message):
+            try:
+                message = message()
+            except Exception as exc:  # noqa: BLE001 - diagnostics must never raise
+                message = f"<note unavailable: {type(exc).__name__}: {exc}>"
+        trail = self.__dict__.setdefault("_trail", [])
+        trail.append(message)
+        del trail[:-_TRAIL_LIMIT]
+        logger.debug("%s", message)
 
     def _graph_output_name(self, buffer: TensorBox | StorageBox | Buffer) -> str:
         # graph_outputs can hold TensorBox, StorageBox, or Buffer depending on how
@@ -349,6 +433,16 @@ class GraphEditor:
             lower_before=lower_before,
             first_user=first_user,
         )
+        self.note(
+            lambda: (
+                f"clone {new_buf_name} of {buf_name}: input={input} "
+                f"private={private} after_fx={getattr(after_fx, 'name', None)} "
+                f"lower_anchor={lower_anchor.get_name() if lower_anchor else None} "
+                f"lower_before={lower_before.get_name() if lower_before else None} "
+                f"source_layout={_layout_text(layout)} "
+                f"clone_layout={_layout_text(new_com_buf.get_layout())}"
+            )
+        )
         return new_com_buf
 
     def _place_clone(
@@ -534,11 +628,19 @@ class GraphEditor:
                     f"{op.get_name()} is not a repointable access of {old_name}"
                 )
         new_name = new.get_name()
-        for op in accesses:
-            if self.is_rewritable_consumer(op):
-                self._replace_loop_input(op, old_name, new_name)
-            else:
-                self._replace_sole_operand(op, old_name, new)
+        repointed: list[str] = []
+        try:
+            for op in accesses:
+                if self.is_rewritable_consumer(op):
+                    self._replace_loop_input(op, old_name, new_name)
+                else:
+                    self._replace_sole_operand(op, old_name, new)
+                repointed.append(op.get_name())
+        except ValueError as exc:
+            raise ValueError(
+                self._failure_report(exc, accesses, old_name, new, repointed)
+            ) from exc
+        self.note(f"repointed {repointed} from {old_name} to {new_name}")
 
         op_names = {op.get_name() for op in accesses}
         kept: list[IRNode] = []
@@ -548,6 +650,56 @@ class GraphEditor:
             (moved if is_op else kept).append(user)
         self.lowering.name_to_users[old_name] = kept
         self.lowering.name_to_users[new_name].extend(moved)
+
+    def _failure_report(
+        self,
+        exc: ValueError,
+        accesses: Sequence[Operation],
+        old_name: str,
+        new: ComputedBuffer,
+        repointed: list[str],
+    ) -> str:
+        """``exc``'s text plus the rewrite, the edit trail and the settings."""
+        trail = list(self.__dict__.get("_trail", []))
+        collective_audit.checkpoint(self.lowering, "drain rejected")
+        dump = collective_audit.dump_graph(
+            self.lowering,
+            old_name,
+            {
+                "error": str(exc),
+                "source": old_name,
+                "drain": _guarded("drain", new.get_name),
+                "repointed": repointed,
+                "trail": trail,
+            },
+        )
+        return "\n".join(
+            [
+                str(exc),
+                _guarded("drain rewrite", lambda: f"{old_name} -> {new.get_name()}"),
+                _guarded(
+                    "accesses",
+                    lambda: str(
+                        [f"{op.__class__.__name__} {op.get_name()}" for op in accesses]
+                    ),
+                ),
+                f"repointed before the failure: {repointed}",
+                _guarded(
+                    "users of the source",
+                    lambda: str(
+                        [
+                            unwrapped_buffer_name(user)
+                            for user in self.lowering.name_to_users.get(old_name, [])
+                        ]
+                    ),
+                ),
+                "graph edits so far (oldest first):",
+                *(f"  {entry}" for entry in trail),
+                *collective_audit.report_lines(self.lowering),
+                f"graph dump: {dump}",
+                _guarded("environment", lambda: "\n  ".join(_environment_lines())),
+            ]
+        )
 
     def _replace_sole_operand(
         self, op: Operation, old_name: str, new: ComputedBuffer
@@ -559,16 +711,10 @@ class GraphEditor:
             wrappers.append(type(node))
             node = node.data
         old_layout, new_layout = node.get_layout(), new.get_layout()
-        if (
-            old_layout.dtype != new_layout.dtype
-            or list(old_layout.size) != list(new_layout.size)
-            or list(old_layout.stride) != list(new_layout.stride)
-            or old_layout.offset != new_layout.offset
-            or getattr(old_layout, "device_layout", None)
-            != getattr(new_layout, "device_layout", None)
-        ):
+        mismatches = layout_mismatches(old_layout, new_layout)
+        if mismatches:
             raise ValueError(
-                f"{new.get_name()} is not addressing-equivalent to {old_name}"
+                self._mismatch_report(op, old_name, node, wrappers, new, mismatches)
             )
         replacement: IRNode = new
         for wrapper in reversed(wrappers):
@@ -594,6 +740,63 @@ class GraphEditor:
             self.lowering.mutated_buffers.add(new_name)
         invalidate_op_read_writes(op)
         op.get_free_symbol_uses.clear_cache(op)
+
+    def _mismatch_report(
+        self,
+        op: Operation,
+        old_name: str,
+        node: Buffer,
+        wrappers: list[type],
+        new: ComputedBuffer,
+        mismatches: list[str],
+    ) -> str:
+        """Why ``new`` cannot stand in for ``op``'s operand ``node``."""
+
+        def graph_buffer_facts() -> str:
+            graph_buffer = self.lowering.get_buffer(old_name)
+            vs_drain = layout_mismatches(graph_buffer.get_layout(), new.get_layout())
+            same_layout = node.get_layout() is graph_buffer.get_layout()
+            return (
+                f"operand is the graph's {old_name}: {node is graph_buffer}; "
+                f"same layout object: {same_layout}; "
+                f"graph buffer vs drain differing fields: {vs_drain or 'none'}"
+            )
+
+        def provenance() -> str:
+            graph_buffer = self.lowering.get_buffer(old_name)
+            return (
+                f"operand origins {collective_audit.origins_text(node)}, scheduled "
+                f"{collective_audit.is_scheduled(self.lowering, node)}; graph's "
+                f"origins {collective_audit.origins_text(graph_buffer)}, scheduled "
+                f"{collective_audit.is_scheduled(self.lowering, graph_buffer)}"
+            )
+
+        return "\n".join(
+            [
+                f"{new.get_name()} is not addressing-equivalent to {old_name}",
+                "differing layout fields (the all-reduce's operand vs the drain):",
+                *mismatches,
+                _guarded(
+                    "access",
+                    lambda: (
+                        f"{op.__class__.__name__} {op.get_name()}, operand chain "
+                        f"{[w.__name__ for w in wrappers]} -> "
+                        f"{node.__class__.__name__} {node.get_name()}"
+                    ),
+                ),
+                # FixedTiledLayout's str omits the offset, so print it alongside.
+                _guarded("operand layout", lambda: _layout_text(node.get_layout())),
+                _guarded("drain layout", lambda: _layout_text(new.get_layout())),
+                _guarded(
+                    "drain origins",
+                    lambda: str(
+                        sorted(getattr(n, "name", str(n)) for n in new.origins)
+                    ),
+                ),
+                _guarded("identity", graph_buffer_facts),
+                _guarded("provenance", provenance),
+            ]
+        )
 
     def _replace_loop_input(
         self, old_loop: Operation, old_name: str, new_name: str

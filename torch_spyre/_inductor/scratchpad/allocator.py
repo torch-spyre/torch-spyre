@@ -91,6 +91,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     build_relayout_copy,
     relayout_copy_name,
 )
+from torch_spyre._inductor.scratchpad import collective_audit
 from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
 from torch_spyre._inductor.scratchpad.residency_rules import buffer_residency_reason
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
@@ -1244,8 +1245,10 @@ class ScratchpadAllocator:
         )
         accepted_lx_relayouts = self._finalize_lx_relayout_allocation(allocation, graph)
         self._post_solve(graph, allocation, accepted_lx_relayouts)
+        collective_audit.checkpoint(graph, "allocator: after post-solve")
         reasons = self._get_spill_reasons(graph, allocation)
         self._push_allocation(graph, allocation, accepted_lx_relayouts)
+        collective_audit.checkpoint(graph, "allocator: after push")
         self._log_lx_pinning(graph, reasons)
         self._run_passes(self.post_optimization_passes, graph)
 
@@ -1255,6 +1258,7 @@ class ScratchpadAllocator:
     ) -> None:
         for p in passes:
             p.apply_pass(graph)
+            collective_audit.checkpoint(graph, f"allocator: after {type(p).__name__}")
 
     def _prepare_buffers(
         self,
@@ -2296,12 +2300,31 @@ class ScratchpadAllocator:
         drain_plans = self._validated_drain_plans
         op_by_name = {op.name: op for op in graph.operations} if drain_plans else {}
         buffers_by_name = {buf.name: buf for buf in buffers} if drain_plans else {}
+        # spyre-inference#1942: a rejected drain prints this trail.
+        graph_editor.note(
+            lambda: (
+                f"push begins: {len(buffers)} buffers, "
+                f"{len(accepted_lx_relayouts)} accepted relayouts, "
+                f"stages={sorted(self._collective_output_stages)}, "
+                f"drain_plans={sorted(drain_plans)}"
+            )
+        )
 
         for b in buffers:
             if b.address is None or b.name.startswith("__spyre_lx_relayout__:"):
                 continue
 
             buf = graph.get_buffer(b.name)
+            graph_editor.note(
+                lambda: (
+                    f"push {b.name}: address={b.address} "
+                    f"input={b.name in inputs} output={b.name in outputs} "
+                    f"stage={b.name in self._collective_output_stages} "
+                    f"drain_plan={b.name in drain_plans}"
+                )
+            )
+            # The state the earlier push steps left, before this one edits.
+            collective_audit.checkpoint(graph, f"push: before {b.name}")
             if b.name in inputs:
                 # A loop-invariant input clone runs once, before the counted
                 # loop its consumers run in, instead of on every trip.
@@ -3973,19 +3996,26 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         divisions, then LX views.
         """
         apply_chosen_tilings(graph, allocation)
+        collective_audit.checkpoint(graph, "allocator: after apply_chosen_tilings")
         check_priced_footprints(graph, allocation)
         commit_divisions(graph, allocation)
         # Work division left to this solve (``defer_work_division``): an op the
         # solve committed no division to keeps the split the pass would have
         # given it, exactly as when the pass ran up front.
         divide_deferred_ops(graph)
+        collective_audit.checkpoint(graph, "allocator: after divide_deferred_ops")
         commit_lx_views(
             graph,
             allocation,
             accepted_lx_relayouts,
             drained_readers=_drained_accesses(self._validated_drain_plans),
         )
+        collective_audit.checkpoint(graph, "allocator: after commit_lx_views")
         self._stage_collective_outputs(graph, allocation, accepted_lx_relayouts)
+        collective_audit.checkpoint(
+            graph,
+            f"allocator: after staging {sorted(self._collective_output_stages)}",
+        )
         log_solver_decisions(graph, allocation)
         self._warn_spilled_carries(allocation)
 

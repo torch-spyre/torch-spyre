@@ -9191,6 +9191,80 @@ class TestDrainedCollective(unittest.TestCase):
             )
         self.assertIs(all_reduce.inputs[0], operand)
 
+    def _mismatch_editor(self):
+        """An editor whose all_reduce reads ``carry``; the drain has another size."""
+        from collections import defaultdict
+
+        from torch._inductor.ir import StorageBox, TensorBox
+
+        from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
+
+        carry = self._buffer("carry")
+        all_reduce = self._collective(TensorBox(StorageBox(carry)))
+        editor = GraphEditor.__new__(GraphEditor)
+        editor.lowering = SimpleNamespace(
+            name_to_users=defaultdict(list),
+            mutated_buffers=set(),
+            get_buffer=lambda name: carry,
+        )
+        return editor, all_reduce, self._buffer("drain", size=(16, 64))
+
+    def _rejection(self, editor, all_reduce, drain):
+        with self.assertRaises(ValueError) as caught:
+            editor.replace_post_loop_accesses((all_reduce,), "carry", drain)
+        return str(caught.exception)
+
+    def test_rejection_names_each_differing_field_with_both_values(self):
+        message = self._rejection(*self._mismatch_editor())
+        self.assertTrue(
+            message.startswith("drain is not addressing-equivalent to carry")
+        )
+        self.assertIn("size: operand=[8, 64] drain=[16, 64]", message)
+        for agreeing in ("dtype:", "stride:", "offset:", "device_layout:"):
+            self.assertNotIn(f"  {agreeing} operand=", message)
+
+    def test_rejection_says_whether_the_operand_is_the_graphs_buffer(self):
+        editor, all_reduce, drain = self._mismatch_editor()
+        self.assertIn(
+            "operand is the graph's carry: True",
+            self._rejection(editor, all_reduce, drain),
+        )
+        editor.lowering.get_buffer = lambda name: self._buffer("carry")
+        self.assertIn(
+            "operand is the graph's carry: False",
+            self._rejection(editor, all_reduce, drain),
+        )
+
+    def test_rejection_carries_the_edit_trail_and_the_environment(self):
+        editor, all_reduce, drain = self._mismatch_editor()
+        editor.note("clone drain of carry: input=False")
+        message = self._rejection(editor, all_reduce, drain)
+        self.assertIn("clone drain of carry: input=False", message)
+        self.assertIn("repointed before the failure: []", message)
+        self.assertIn("all_reduce", message)
+        for setting in ("layout_solver:", "lx_collective_output_staging:", "ortools:"):
+            self.assertIn(setting, message)
+
+    def test_a_report_that_cannot_be_built_does_not_hide_the_rejection(self):
+        from collections import defaultdict
+
+        editor, all_reduce, drain = self._mismatch_editor()
+        editor.lowering = SimpleNamespace(
+            name_to_users=defaultdict(list), mutated_buffers=set()
+        )
+        message = self._rejection(editor, all_reduce, drain)
+        self.assertIn("not addressing-equivalent", message)
+        self.assertIn("identity: <unavailable", message)
+
+    def test_the_edit_trail_is_bounded(self):
+        from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
+
+        editor = GraphEditor.__new__(GraphEditor)
+        for i in range(250):
+            editor.note(f"edit {i}")
+        self.assertEqual(len(editor._trail), 200)
+        self.assertEqual(editor._trail[-1], "edit 249")
+
     def test_output_stage_rejects_overwrite_hidden_from_liveness(self):
         """A no-read mutation names its own write, not its storage target."""
         from torch._inductor.ir import (
@@ -9703,6 +9777,193 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
                 origin_in_graph(collective.origins, gm.graph).args[0], drain.origin_node
             )
             gm.graph.lint()
+
+    def _with_staged_matmul_collective(self, body):
+        """Run ``body(staged)`` inside the lowering of a matmul whose in-place
+        all_reduce, wait and reader are staged for the push, as above."""
+        from torch._inductor.ir import StorageBox, TensorBox
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        from torch_spyre._C import SpyreTensorLayout
+        from torch_spyre._inductor.ir import (
+            AllReduceKernel,
+            FixedTiledLayout,
+            WaitKernel,
+        )
+        from torch_spyre._inductor.lowering import enable_spyre_lowerings
+        from torch_spyre._inductor.pass_utils import op_read_writes
+        from torch_spyre._inductor.scratchpad.allocator import (
+            ScratchpadAllocator,
+            _post_loop_collective_accesses,
+        )
+        from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
+        from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
+        from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+
+        c10d = torch.ops._c10d_functional
+
+        def tiled(size):
+            stride = [size[1], 1]
+            return FixedTiledLayout(
+                torch.device("cpu"),
+                torch.float16,
+                size,
+                stride,
+                SpyreTensorLayout(size, stride, torch.float16, [0, 1]),
+            )
+
+        def fn(x, weight):
+            reduced = c10d.all_reduce_.default(x @ weight, "sum", "test_staging")
+            return c10d.wait_tensor.default(reduced) * 2.0
+
+        args = (
+            torch.empty(8, 16, dtype=torch.float16),
+            torch.empty(16, 64, dtype=torch.float16),
+        )
+        gm = make_fx(fn, tracing_mode="fake")(*args)
+        inputs = [n.meta["val"] for n in gm.graph.nodes if n.op == "placeholder"]
+        fake_mode = inputs[0].fake_mode
+        graph = GraphLowering(gm, example_inputs=inputs, shape_env=fake_mode.shape_env)
+        with (
+            V.set_graph_handler(graph),
+            V.set_fake_mode(fake_mode),
+            enable_spyre_lowerings(),
+        ):
+            graph.run(*inputs)
+            (collective,) = [
+                op for op in graph.operations if isinstance(op, AllReduceKernel)
+            ]
+            (wait,) = [op for op in graph.operations if isinstance(op, WaitKernel)]
+            source = graph.get_buffer(GraphEditor.collective_operand_name(collective))
+            name = source.get_name()
+            source.layout = tiled([8, 64])
+            readers = [
+                op
+                for op in graph.operations
+                if op is not source
+                and not isinstance(op, (AllReduceKernel, WaitKernel))
+                and name in {dep.name for dep in op_read_writes(op).reads}
+            ]
+            accesses = _post_loop_collective_accesses(
+                graph, name, [collective, wait, *readers], source
+            )
+            # CPU lowering does not index the extern operands' users.
+            for op in (collective, wait):
+                user = TensorBox(StorageBox(op))
+                if user not in graph.name_to_users[name]:
+                    graph.name_to_users[name].append(user)
+            allocator = ScratchpadAllocator(GreedyLayoutSolver, 4096)
+            allocator._collective_output_stages = {name: accesses}
+            body(
+                SimpleNamespace(
+                    graph=graph,
+                    allocator=allocator,
+                    source=source,
+                    name=name,
+                    tiled=tiled,
+                    push=lambda: allocator._push_allocation(
+                        graph,
+                        [
+                            LifetimeBoundBuffer(
+                                name, 1024, [0, 1], address=128, lx_view=object()
+                            )
+                        ],
+                        [],
+                    ),
+                )
+            )
+
+    def test_stale_operand_is_reported_with_the_checkpoint_that_saw_it(self):
+        """spyre-inference#1942's suspected cause: an edit rebuilds the staged
+        buffer, but the all_reduce keeps the old object. The rejection says so
+        and names the first checkpoint that saw it."""
+        import copy
+        import json
+
+        from torch_spyre._inductor.scratchpad import collective_audit
+
+        def body(staged):
+            graph, source = staged.graph, staged.source
+            collective_audit.checkpoint(graph, "staging captured")
+            rebuilt = copy.copy(source)
+            rebuilt.layout = staged.tiled([16, 64])
+            graph.name_to_buffer[staged.name] = rebuilt
+            position = next(i for i, op in enumerate(graph.operations) if op is source)
+            graph.operations[position] = rebuilt
+            collective_audit.checkpoint(graph, "after the rebuilding edit")
+
+            with self.assertRaises(ValueError) as caught:
+                staged.push()
+            message = str(caught.exception)
+            self.assertTrue(
+                message.startswith(
+                    f"buf6 is not addressing-equivalent to {staged.name}"
+                ),
+                message.splitlines()[0],
+            )
+            self.assertIn("size: operand=[8, 64] drain=[16, 64]", message)
+            self.assertIn(f"operand is the graph's {staged.name}: False", message)
+            self.assertIn(
+                "scheduled False; graph's origins ['mm'], scheduled True", message
+            )
+            self.assertIn("first broken at: after the rebuilding edit", message)
+            self.assertIn(f"push {staged.name}: address=128", message)
+            dump_line = next(
+                line for line in message.splitlines() if line.startswith("graph dump: ")
+            )
+            path = dump_line.removeprefix("graph dump: ")
+            try:
+                with open(path) as f:
+                    dumped = json.load(f)
+            finally:
+                os.remove(path)
+            operands = {
+                op["type"]: op["operand"]
+                for op in dumped["operations"]
+                if op["operand"] is not None
+            }
+            self.assertEqual(
+                operands["AllReduceKernel"],
+                f"{staged.name} (the graph's buffer: False)",
+            )
+
+        self._with_staged_matmul_collective(body)
+
+    def test_diagnostics_that_fail_never_fail_a_good_push(self):
+        """The audit, the notes and the layout text may all break; the push
+        still succeeds and records that they could not be built."""
+        from torch_spyre._inductor.ir import FixedTiledLayout
+        from torch_spyre._inductor.scratchpad import collective_audit
+
+        def broken(*args, **kwargs):
+            raise RuntimeError("diagnostic broke")
+
+        def body(staged):
+            with (
+                patch.object(collective_audit, "_rows", broken),
+                patch.object(FixedTiledLayout, "__str__", broken),
+            ):
+                collective_audit.checkpoint(staged.graph, "before push")
+                staged.push()
+            self.assertEqual(
+                staged.allocator._collective_output_stages.keys(), {"buf0"}
+            )
+            self.assertIn(
+                "<audit failed: RuntimeError: diagnostic broke>",
+                "\n".join(collective_audit.report_lines(staged.graph)),
+            )
+
+        self._with_staged_matmul_collective(body)
+
+    def test_checkpoint_without_a_collective_records_nothing(self):
+        from torch_spyre._inductor.scratchpad import collective_audit
+
+        graph = SimpleNamespace(operations=[], try_get_buffer=lambda name: None)
+        collective_audit.checkpoint(graph, "empty")
+        self.assertEqual(
+            collective_audit.report_lines(graph),
+            ["collective operand audit: no checkpoint saw an all-reduce"],
+        )
 
 
 class _LoopOp:
