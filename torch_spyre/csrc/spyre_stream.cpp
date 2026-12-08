@@ -23,11 +23,13 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <flex/flex.hpp>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -165,13 +167,26 @@ thread_local std::unordered_map<c10::DeviceIndex, c10::StreamId>
 // Per device:
 // - Stream 0: Default stream (always available, priority 0)
 // - Streams 1-32: Low priority streams (priority 0)
-// - Streams 33-64: High priority streams (priority -1)
+// - Streams 33-63: High priority streams (priority -1)
+// - Stream 64: Dedicated DMA stream (created when the hazard tracker is on;
+//   used only while DMA_STREAM=1)
 // - Stream 65+: Host compute streams (priority -1)
 constexpr int kStreamsPerDevice = 32;
-constexpr int kHighPriorityStreamsPerDevice = 32;
+constexpr int kHighPriorityStreamsPerDevice = 31;  // 33-63 inclusive
+constexpr c10::StreamId kDmaStreamId = 64;
 constexpr int kHostComputeStreamStartPerDevice = 65;
 constexpr int kDefaultHostComputeStreams = 4;
 constexpr int kMaxHostComputeStreams = 8;
+
+// True when DMA_STREAM is set to exactly "1". Deliberately NOT cached: it is
+// read on every launch() so the topology can be switched between runs inside
+// one process (e.g. a notebook setting os.environ["DMA_STREAM"]). Stream 64
+// itself is created at pool init whenever the hazard tracker is on, so
+// toggling this never needs a stream to be created later.
+inline bool isDmaStreamEnabled() {
+  const char* env = std::getenv("DMA_STREAM");
+  return env != nullptr && std::string_view(env) == "1";
+}
 
 // Read from environment variable, defaulting to kDefaultHostComputeStreams when
 // unset. An explicit value less than 1 (including malformed input, which parses
@@ -513,9 +528,13 @@ void SpyreStream::launch(const JobPlan& plan,
                 " must be on Spyre device, got ", args[i].device());
   }
 
-  // Two-stream overlap topology:
+  // Two-stream overlap topology (default):
   //   S_dev  = this stream (the default) — Compute (+ D2H).
-  //   S_prep = the persistent host-compute stream — HostCompute + separate H2D.
+  //   S_prep = the persistent host-compute stream — HostCompute + H2D.
+  // Three-stream topology (DMA_STREAM=1, requires the hazard tracker):
+  //   S_dev  = this stream — Compute (+ D2H).
+  //   S_prep = host-compute stream (ID 65) — HostCompute only.
+  //   S_dma  = dedicated DMA stream (ID 64) — standalone & unbatched H2D.
   // Batched correction uploads instead travel with their compute on S_dev.
   // HostCompute runs inline on the caller; only uploads and compute are queued.
   // S_dev compute can overlap preparation for subsequent launches. Every op
@@ -540,6 +559,11 @@ void SpyreStream::launch(const JobPlan& plan,
   // This switch controls stream splitting only: eligible correction batching is
   // enabled in both topologies, including the single-stream path.
   const bool should_split = get_hazard_tracker_enabled();
+  const bool use_dma_stream = should_split && isDmaStreamEnabled();
+  const SpyreStream s_dma =
+      use_dma_stream ? SpyreStream(c10::Stream(c10::Stream::UNSAFE, device(),
+                                               kDmaStreamId))
+                     : s_prep;
   for (size_t i = 0; i < plan.steps.size(); ++i) {
     const auto& step = plan.steps[i];
     const auto kind = classifyStep(*step);
@@ -563,9 +587,20 @@ void SpyreStream::launch(const JobPlan& plan,
           end - i <= max_corrections && end < plan.steps.size() &&
           classifyStep(*plan.steps[end]) == StepKind::Compute;
     }
-    const SpyreStream& target =
-        (should_split && step->role() == StreamRole::Prep) ? s_prep : s_dev;
-    step->construct(ctx, target);
+    if (kind == StepKind::HostCompute) {
+      const auto* hc = static_cast<const JobPlanStepHostCompute*>(step.get());
+      // HostCompute stays on S_prep; its unbatched correction H2D goes to
+      // S_dma when the three-stream topology is active.
+      const SpyreStream& prep_target = should_split ? s_prep : s_dev;
+      const SpyreStream* dma_target = use_dma_stream ? &s_dma : nullptr;
+      hc->construct(ctx, prep_target, dma_target);
+    } else {
+      const SpyreStream& target =
+          (use_dma_stream && kind == StepKind::H2D)            ? s_dma
+          : (should_split && step->role() == StreamRole::Prep) ? s_prep
+                                                               : s_dev;
+      step->construct(ctx, target);
+    }
   }
   TORCH_CHECK(ctx.program_corrections.empty(),
               "Program correction has no consuming compute step");
@@ -591,6 +626,16 @@ void initializeStreamPoolImpl(c10::DeviceIndex device_index) {
 
   // Register default stream (ID 0).
   pool.stream_handle_map[0] = runtime->getDefaultStream();
+
+  // Register the dedicated DMA stream (ID 64) whenever the hazard tracker is
+  // on, independent of DMA_STREAM. launch() decides per call whether to use it,
+  // so DMA_STREAM can be toggled within one process.
+  if (get_hazard_tracker_enabled()) {
+    pool.stream_handle_map[kDmaStreamId] =
+        runtime->createStream(flex::RuntimeStreamPriority::NORMAL,
+                              flex::RuntimeStreamMode::STRICT_ORDERING,
+                              /*track_hazards=*/get_hazard_tracker_enabled());
+  }
 
   // Register host compute streams (IDs 65+)
   int num_host_streams = getNumHostComputeStreams();
@@ -800,6 +845,11 @@ void synchronizeDevice(c10::optional<c10::Device> device) {
       collect(pool.low_priority_streams);
       collect(pool.high_priority_streams);
       collect(pool.host_compute_streams);
+      // The DMA stream exists only when the hazard tracker is on.
+      auto dma_it = pool.stream_handle_map.find(kDmaStreamId);
+      if (dma_it != pool.stream_handle_map.end()) {
+        handles_to_sync.push_back(dma_it->second);
+      }
     }  // lock released
 
     c10::DeviceGuard guard(dev);
