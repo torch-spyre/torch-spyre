@@ -9885,6 +9885,33 @@ class TestHoistedInputClone(unittest.TestCase):
             )
             self.assertIn("x", utils_module.loop_lifetime_overrides(program)[1])
 
+    def test_no_hoist_when_an_extern_kernel_is_the_first_op_of_the_body(self):
+        """An off-Spyre extern kernel first in a built body is the loop entry.
+
+        The clone would be live across it from the entry to the consumer, so the
+        extern-kernel gate declines the hoist.
+        """
+        from torch_spyre._inductor.loop_facts import runs_once_outside_loops
+        from torch_spyre._inductor.loop_node import LoopNode, OpsView
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _hoisted_input_clone_entry,
+        )
+        from torch_spyre._inductor.scratchpad.utils import loop_entry
+
+        extern = _extern_op("fallback")
+        # Off Spyre: rule 7 keeps a Spyre extern kernel out of a loop body.
+        object.__setattr__(extern, "get_device", lambda: torch.device("cpu"))
+        self.assertFalse(runs_once_outside_loops(extern))
+        consumer = _LoopOp("bmm")
+        tail = _LoopOp("add")
+        loop = LoopNode("loop", [extern, consumer, tail], induction=None, trip_count=4)
+        graph = SimpleNamespace(operations=OpsView([_LoopOp("pre"), loop]))
+        program = LoopProgram(graph)
+        self.assertIs(loop_entry(program, consumer), extern)
+        self.assertIsNone(
+            _hoisted_input_clone_entry(graph, "x", [consumer], program=program)
+        )
+
     def test_hoist_check_raises_on_a_program_from_before_an_edit(self):
         from torch_spyre._inductor.scratchpad.allocator import (
             _hoisted_input_clone_entry,

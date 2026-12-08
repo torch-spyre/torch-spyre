@@ -6231,6 +6231,9 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
             # Lowered order: immediately before the loop entry, outside it.
             self.assertIs(graph.operations[graph.operations.index(entry) - 1], clone)
             self.assertEqual(counted_loop_path(clone), ())
+            # Outside every loop, not at the head of the body (where it would run
+            # every trip and still sit right before the entry).
+            self.assertIsNone(LoopProgram(graph).outermost(clone))
             # The clone reads only the input.
             self.assertEqual({d.name for d in op_read_writes(clone).reads}, {name})
             # Consumers read the clone with exactly the indices they used for
