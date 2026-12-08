@@ -1892,8 +1892,8 @@ def spyre_topk(
     """
     if k > 8192:
         raise Unsupported(
-            f"topk with k = {k}: Padded input is limited to 8192 "
-            f"currently due to long compile times from peeling (#6261)"
+            f"topk with k = {k}: max k is currently limited to 8192 "
+            f"due to long compile times from peeling (#6261)"
         )
     if dim is None:
         dim = -1

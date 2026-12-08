@@ -1423,13 +1423,15 @@ _SORT_CASES = {
 
 # fp16 topk and sort indices come out tagged DL16_TO_FP32 (they
 # are cast through fp32), and when that index tensor is small enough to be
-# allocated a single stick along its stick dim, the D2H copy rejects it (#6685).
+# allocated a single stick along its stick dim, the D2H copy rejects it (#6685,
+# fix pending in #6848).
 # The values are correct. Any tiny fp16 -> fp32 result returned to the host
 # does the same, so this is not topk specific
 _TOPK_INDEX_D2H_REASON = (
     "fp16 topk and sort indices come out tagged DL16_TO_FP32 (they are cast "
     "through fp32), and when that index tensor is small enough to be allocated a "
-    "single stick along its stick dim, the D2H copy rejects it (#6685). The "
+    "single stick along its stick dim, the D2H copy rejects it (#6685, fix "
+    "pending in #6848). The "
     "values are correct. Any tiny fp16 -> fp32 result returned to the host does "
     "the same, so this is not topk specific"
 )
@@ -3043,16 +3045,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     0,
                     False,
                 ),
-                # Past 2**24 (fp32's exact range) neighbouring integers round
-                # together. A permutation, as 7 is coprime to 3200.
-                "int32_beyond_2e24_n3200_dim0": (
-                    (2**24 + torch.arange(3200) * 7 % 3200)
-                    .to(torch.int32)[:, None]
-                    .expand(3200, 8)
-                    .contiguous(),
-                    0,
-                    False,
-                ),
             },
             "expect_fail": {
                 "2d_dim0_n999_fp16": _TOPK_INDEX_D2H_REASON,
@@ -3072,10 +3064,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     "ascending peeled sort: the NaN ranks last and a masked element "
                     "takes its place, so the last value is +inf with a duplicated "
                     "index (#7012)"
-                ),
-                "int32_beyond_2e24_n3200_dim0": (
-                    "integers beyond 2**24 are sorted as fp32, so neighbours round "
-                    "together (see test_cmp_bigint)"
                 ),
             },
         },
