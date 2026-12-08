@@ -234,8 +234,9 @@ def histc_cpu(input: torch.Tensor, bins: int, min: float, max: float) -> torch.T
     have the input's dtype. Integer and fp16 input is binned in fp32, as on the
     device; CPU histc has no integer kernel.
 
-    Mirrors max_dim_int64_fallback: the Spyre kernel is registered in
-    fallbacks.py, and this body computes the real result for non-Spyre inputs.
+    The Spyre kernel is registered in fallbacks.py, and this body computes the
+    real result for non-Spyre inputs (PT 2.12 routes calls with non-Spyre tensor
+    inputs to it, so it must not raise).
     """
     x = input if input.dtype == torch.float32 else input.to(torch.float32)
     return torch.histc(x, bins=bins, min=min, max=max).to(input.dtype)
@@ -778,42 +779,6 @@ def restickify(  # type: ignore[empty-body]
     pass
 
 
-@torch.library.custom_op("spyre::max_dim_int64_fallback", mutates_args=())
-def max_dim_int64_fallback(
-    input: torch.Tensor, dim: int, keepdim: bool = False
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    CPU fallback for torch.max(input, dim) when input is int64.
-
-    The Spyre device kernel (registered in fallbacks.py via
-    register_kernel(op, ["spyre"])) handles spyre-tensor inputs. PT 2.12
-    routes calls with non-spyre tensor inputs (e.g. compare_with_cpu test
-    paths) to this CompositeExplicitAutograd body, so it must compute the
-    real result rather than raise.
-    """
-    return torch.max(input, dim=dim, keepdim=keepdim)
-
-
-@max_dim_int64_fallback.register_fake
-def _(input: torch.Tensor, dim: int, keepdim: bool = False):
-    """
-    Fake implementation for shape inference.
-    Returns the expected output shapes for torch.max(input, dim, keepdim).
-    """
-    # Compute output shape based on dim and keepdim
-    if keepdim:
-        output_shape = list(input.size())
-        output_shape[dim] = 1
-    else:
-        output_shape = list(input.size())
-        output_shape.pop(dim)
-
-    # Return tuple of (values, indices) with the computed shape
-    values = input.new_empty(output_shape)
-    indices = torch.empty(output_shape, dtype=torch.int64, device=input.device)
-    return (values, indices)
-
-
 @torch.library.custom_op("spyre::unfold", mutates_args=(), device_types="spyre")
 def spyre_unfold(
     input: torch.Tensor,
@@ -918,58 +883,6 @@ def spyre_cumsum_cpu_fallback(
 @spyre_cumsum_cpu_fallback.register_fake
 def _(input: torch.Tensor, dim: int, dtype: torch.dtype) -> torch.Tensor:
     return input.new_empty(input.shape, dtype=dtype)
-
-
-@torch.library.custom_op("spyre::min_dim_int64_fallback", mutates_args=())
-def min_dim_int64_fallback(
-    input: torch.Tensor, dim: int, keepdim: bool = False
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    CPU fallback for torch.min(input, dim) when input is int64. See
-    max_dim_int64_fallback for the rationale on the body computing the
-    real result instead of raising.
-    """
-    return torch.min(input, dim=dim, keepdim=keepdim)
-
-
-@min_dim_int64_fallback.register_fake
-def _(input: torch.Tensor, dim: int, keepdim: bool = False):
-    """
-    Fake implementation for shape inference.
-    Returns the expected output shapes for torch.min(input, dim, keepdim).
-    """
-    if keepdim:
-        output_shape = list(input.size())
-        output_shape[dim] = 1
-    else:
-        output_shape = list(input.size())
-        output_shape.pop(dim)
-
-    values = input.new_empty(output_shape)
-    indices = torch.empty(output_shape, dtype=torch.int64, device=input.device)
-    return (values, indices)
-
-
-@torch.library.custom_op("spyre::max_default_int64_fallback", mutates_args=())
-def max_default_int64_fallback(input: torch.Tensor) -> torch.Tensor:
-    """
-    CPU fallback for torch.max(input) when input is int64.
-    This custom op will be registered with a CPU fallback in fallbacks.py.
-    Returns a 1D tensor with shape [1] containing the maximum value.
-    """
-    # This should never be called directly; the fallback in fallbacks.py handles it
-    raise RuntimeError(
-        "spyre::max_default_int64_fallback should be handled by CPU fallback registration"
-    )
-
-
-@max_default_int64_fallback.register_fake
-def _(input: torch.Tensor):
-    """
-    Fake implementation for shape inference.
-    Returns a scalar (0D) tensor matching the input dtype.
-    """
-    return input.new_empty([])
 
 
 @torch.library.custom_op("spyre::batched_matmul", mutates_args=(), device_types="spyre")
@@ -1801,8 +1714,3 @@ mark_lx_safe(torch.ops.spyre.to_dtype_cpu.default)
 mark_lx_safe(torch.ops.spyre.unfold.default)
 mark_lx_safe(torch.ops.spyre.causal_mask.default)
 mark_lx_safe(torch.ops.spyre.compute_grouped_mm_routing_tables.default)
-# max_dim_int64_fallback/min_dim_int64_fallback/max_default_int64_fallback are
-# registered via ops/fallbacks.py's register_fallback, which already appends
-# them to fallback_ops -- _is_cpu_only_fallback (lx_context_switching.py)
-# catches them without help. Marking them here too would be redundant, not
-# wrong; leave them off so this list stays a signal for ops that need it.

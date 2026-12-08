@@ -3008,30 +3008,22 @@ def spyre_linear_attention(
 
 @register_spyre_decompositions([torch.ops.aten.max.default])
 def spyre_max_default_decomp(input):
-    """
-    Decompose torch.max(input) with conditional CPU fallback for int64.
+    """torch.max(input) over every element, as amax."""
+    return torch.ops.aten.amax(input)
 
-    For int64 tensors, use custom op spyre::max_default_int64_fallback which has
-    a CPU fallback registered in fallbacks.py.
-    For other dtypes (float16, float32, etc.), use amax.
-    """
-    if input.dtype == torch.int64:
-        # Use custom op with CPU fallback to avoid recursive decomposition
-        # Returns a scalar (0D) tensor
-        return torch.ops.spyre.max_default_int64_fallback(input)
-    else:
-        # Use amax for supported dtypes (can run on Spyre)
-        # Returns a scalar (0D) tensor
-        return torch.ops.aten.amax(input)
+
+@register_spyre_decompositions([torch.ops.aten.min.default])
+def spyre_min_default_decomp(input):
+    """torch.min(input) over every element, as amin."""
+    return torch.ops.aten.amin(input)
 
 
 @register_spyre_decompositions([torch.ops.aten.max.dim])
 def spyre_max_dim_decomp(input, dim, keepdim=False):
     """
-    Decompose torch.max(input, dim) with conditional handling for bool and int64.
+    Decompose torch.max(input, dim) with conditional handling for bool.
     For bool: convert to float16, perform max, convert back (bool stored as fp16 on Spyre).
-    For int64: use CPU fallback custom op (not supported on Spyre).
-    For other dtypes: use default PyTorch decomposition (amax + argmax).
+    For other dtypes: amax + argmax.
     """
     if input.dtype == torch.bool:
         # Reinterpret bool as float (fp16 or fp32) using prims.convert_element_type (zero-copy identity op)
@@ -3041,11 +3033,7 @@ def spyre_max_dim_decomp(input, dim, keepdim=False):
         indices = torch.ops.aten.argmax(input_float, dim=dim, keepdim=keepdim)
         values = torch.ops.prims.convert_element_type(values_float, torch.bool)
         return torch.return_types.max((values, indices))
-    elif input.dtype == torch.int64:
-        # Use CPU fallback custom op for int64
-        return torch.ops.spyre.max_dim_int64_fallback(input, dim=dim, keepdim=keepdim)
     else:
-        # Use amax and argmax for supported dtypes (can run on Spyre)
         values = torch.ops.aten.amax(input, dim=dim, keepdim=keepdim)
         indices = torch.ops.aten.argmax(input, dim=dim, keepdim=keepdim)
         return torch.return_types.max((values, indices))
@@ -3380,7 +3368,7 @@ def _arg_reduce(
     last long dim (``_flat_first_max_index_2d``), so it is never flattened.
 
     An integer input is ranked in float32, which is exact for values of
-    magnitude up to 2**24, as with_int64_fallback assumes for maximum/minimum.
+    magnitude up to 2**24, as with_int_as_float32 assumes for maximum/minimum.
 
     The index is a float until it is returned in ``dtype`` (see
     ``spyre::argmax``): converted for int64 and int32, or kept as a float.
@@ -3395,7 +3383,7 @@ def _arg_reduce(
         if input.dtype == torch.bool:
             # As torch.argmax: bool input is not supported.
             raise Unsupported("argmax/argmin of torch.bool")
-        # An integer input is ranked in float32, as with_int64_fallback
+        # An integer input is ranked in float32, as with_int_as_float32
         # computes maximum and minimum. That is exact for values of magnitude up
         # to 2**24; past it, distinct values can round to the same float, and an
         # earlier one can win. An integer holds no NaN, so the NaN pass is skipped.
@@ -3520,10 +3508,9 @@ def spyre_argmin_dtype(
 @register_spyre_decompositions([torch.ops.aten.min.dim])
 def spyre_min_dim_decomp(input, dim, keepdim=False):
     """
-    Decompose torch.min(input, dim) with conditional handling for bool and int64.
+    Decompose torch.min(input, dim) with conditional handling for bool.
     For bool: convert to float16, perform min, convert back (bool stored as fp16 on Spyre).
-    For int64: use CPU fallback custom op (not supported on Spyre).
-    For other dtypes: use default PyTorch decomposition (amin + argmin).
+    For other dtypes: amin + argmin.
     """
     if input.dtype == torch.bool:
         # Reinterpret bool as float (fp16 or fp32) using prims.convert_element_type (zero-copy identity op)
@@ -3533,11 +3520,7 @@ def spyre_min_dim_decomp(input, dim, keepdim=False):
         indices = torch.ops.aten.argmin(input_float, dim=dim, keepdim=keepdim)
         values = torch.ops.prims.convert_element_type(values_float, torch.bool)
         return torch.return_types.min((values, indices))
-    elif input.dtype == torch.int64:
-        # Use CPU fallback custom op for int64
-        return torch.ops.spyre.min_dim_int64_fallback(input, dim=dim, keepdim=keepdim)
     else:
-        # Use amin and argmin for supported dtypes (can run on Spyre)
         values = torch.ops.aten.amin(input, dim=dim, keepdim=keepdim)
         indices = torch.ops.aten.argmin(input, dim=dim, keepdim=keepdim)
         return torch.return_types.min((values, indices))
@@ -3547,46 +3530,50 @@ def spyre_min_dim_decomp(input, dim, keepdim=False):
 def spyre_amax_decomp(
     input: torch.Tensor, dim=None, keepdim: bool = False
 ) -> torch.Tensor:
+    """torch.amax of bool and integer tensors, which the device reduces as floats.
+
+    A bool is reinterpreted as the float format it is stored in. An integer is
+    reduced in float32, so it is exact for magnitudes up to 2**24, as for the
+    other integer ops (``with_int_as_float32``).
     """
-    Decompose torch.amax for boolean tensors.
-    For bool tensors: convert to float16, perform amax, convert back (bool stored as fp16 on Spyre).
-    For other dtypes: return NotImplemented to use default behavior.
-    """
-    if input.dtype != torch.bool:
-        # For non-bool types, don't decompose - use default lowering
+    if input.dtype == torch.bool:
+        float_dtype = _get_float_dtype_for_bool()
+    elif input.dtype in (torch.int32, torch.int64):
+        float_dtype = torch.float32
+    else:
         return NotImplemented
 
-    # For bool tensors: reinterpret as float (fp16 or fp32) using prims.convert_element_type (zero-copy identity op)
-    float_dtype = _get_float_dtype_for_bool()
     input_float = torch.ops.prims.convert_element_type(input, float_dtype)
     if dim is None:
         result_float = torch.ops.aten.amax(input_float, keepdim=keepdim)
     else:
         result_float = torch.ops.aten.amax(input_float, dim=dim, keepdim=keepdim)
-    return torch.ops.prims.convert_element_type(result_float, torch.bool)
+    return torch.ops.prims.convert_element_type(result_float, input.dtype)
 
 
 @register_spyre_decompositions([torch.ops.aten.amin.default])
 def spyre_amin_decomp(
     input: torch.Tensor, dim=None, keepdim: bool = False
 ) -> torch.Tensor:
+    """torch.amin of bool and integer tensors, which the device reduces as floats.
+
+    A bool is reinterpreted as the float format it is stored in. An integer is
+    reduced in float32, so it is exact for magnitudes up to 2**24, as for the
+    other integer ops (``with_int_as_float32``).
     """
-    Decompose torch.amin for boolean tensors.
-    For bool tensors: convert to float16, perform amin, convert back (bool stored as fp16 on Spyre).
-    For other dtypes: return NotImplemented to use default behavior.
-    """
-    if input.dtype != torch.bool:
-        # For non-bool types, don't decompose - use default lowering
+    if input.dtype == torch.bool:
+        float_dtype = _get_float_dtype_for_bool()
+    elif input.dtype in (torch.int32, torch.int64):
+        float_dtype = torch.float32
+    else:
         return NotImplemented
 
-    # For bool tensors: reinterpret as float (fp16 or fp32) using prims.convert_element_type (zero-copy identity op)
-    float_dtype = _get_float_dtype_for_bool()
     input_float = torch.ops.prims.convert_element_type(input, float_dtype)
     if dim is None:
         result_float = torch.ops.aten.amin(input_float, keepdim=keepdim)
     else:
         result_float = torch.ops.aten.amin(input_float, dim=dim, keepdim=keepdim)
-    return torch.ops.prims.convert_element_type(result_float, torch.bool)
+    return torch.ops.prims.convert_element_type(result_float, input.dtype)
 
 
 @register_spyre_decompositions([torch.ops.aten.ceil.default])
@@ -5199,8 +5186,8 @@ def arange_start_step_decomp(
 
     The shift and scale are exact for every served type; how far the values
     themselves stay exact is the element type's own property.  An integer type
-    computes in ``float32`` and converts once at the end, as int64 arithmetic
-    does through ``with_int64_fallback``, so it is served only while every value
+    computes in ``float32`` and converts once at the end, as integer arithmetic
+    does through ``with_int_as_float32``, so it is served only while every value
     stays within 2**24 and raises ``Unsupported`` past that.
     """
     assert layout in (torch.strided, None), f"doesn't support layout={layout}"

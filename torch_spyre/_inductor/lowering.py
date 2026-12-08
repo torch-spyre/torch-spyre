@@ -2445,26 +2445,33 @@ def to_dtype(x, dst_dtype, use_compute_types=True, *, skip_trunc=False):
     )
 
 
-def with_int64_fallback(fn, *args, convert_output=True):
-    """
-    Helper to handle int64 operations by converting to fp32.
+def with_int_as_float32(fn, *args, convert_output=True, out_dtype=None):
+    """Run an integer lowering in float32 on the device, as the hardware has no
+    integer kernel for it.
+
+    int32 and int64 arguments are converted to float32, ``fn`` runs on them, and
+    the result is converted back to the integer dtype. It is exact while every
+    value, inputs and result, stays within a magnitude of 2**24.
 
     Args:
         fn: The lowering function to call
-        *args: Arguments to pass to fn
-        convert_output: If True, convert output back to int64.
+        *args: Arguments to pass to fn; int and float literals pass through
+        convert_output: If True, convert output back to the integer dtype.
                        Set to False for operations like div that should return float.
+        out_dtype: The integer dtype to convert the output to, when it is not the
+                   input's (prod returns int64 for int32).
     """
-    # Skip constants (int/float literals) that don't have get_dtype()
-    has_int64 = False
-    for x in args:
-        if isinstance(x, (int, float)):
-            continue
-        if hasattr(x, "get_dtype") and x.get_dtype() == torch.int64:
-            has_int64 = True
-            break
-
-    if not has_int64:
+    int_dtype = next(
+        (
+            x.get_dtype()
+            for x in args
+            if not isinstance(x, (int, float))
+            and hasattr(x, "get_dtype")
+            and x.get_dtype() in (torch.int32, torch.int64)
+        ),
+        None,
+    )
+    if int_dtype is None:
         return fn(*args)
 
     def convert(x):
@@ -2489,7 +2496,7 @@ def with_int64_fallback(fn, *args, convert_output=True):
 
     if convert_output:
         # The ops served here combine integer values into integer values.
-        return to_dtype(output, torch.int64, skip_trunc=True)
+        return to_dtype(output, out_dtype or int_dtype, skip_trunc=True)
 
     return output
 
@@ -2702,8 +2709,8 @@ def lower_mul(x, y):
     return lowering.mul(*_broadcast_keeping_zero_dim_promotion(x, y))
 
 
-# NOTE (follow-up): int64 sub still goes through the fp32 round-trip in
-# with_int64_fallback, so unlike add/mul it is inexact above 2**24. The planned
+# NOTE (follow-up): integer sub still goes through the fp32 round-trip in
+# with_int_as_float32, so unlike add/mul it is inexact above 2**24. The planned
 # fix is to rewrite ``x - alpha * y`` as ``x + (-alpha) * y`` so that int32/int64
 # sub reuses the native addi32toi32 / muli32toi32 path.
 @register_spyre_lowering(
@@ -2721,9 +2728,9 @@ def lower_sub(x, y, *, alpha=1):
             device=y.get_device(),
         )
         alpha_tensor.realize()
-        y = with_int64_fallback(lowering.mul, y, alpha_tensor)
+        y = with_int_as_float32(lowering.mul, y, alpha_tensor)
         y.realize()
-    return with_int64_fallback(lowering.sub, x, y)
+    return with_int_as_float32(lowering.sub, x, y)
 
 
 def _realized(t):
@@ -2947,7 +2954,7 @@ def lower_floor_divide(x, y):
 )
 def lower_minimum(x, y):
     x, y = _broadcast_keeping_zero_dim_promotion(x, y)
-    return with_int64_fallback(lowering.minimum, x, y)
+    return with_int_as_float32(lowering.minimum, x, y)
 
 
 @register_spyre_lowering(
@@ -2957,7 +2964,7 @@ def lower_minimum(x, y):
 )
 def lower_maximum(x, y):
     x, y = _broadcast_keeping_zero_dim_promotion(x, y)
-    return with_int64_fallback(lowering.maximum, x, y)
+    return with_int_as_float32(lowering.maximum, x, y)
 
 
 # ---------------------------------------------------------------------------
@@ -3303,8 +3310,9 @@ def lower_quantscalepertokenfp8(x, scale_ub=FP8_E4M3FN_MAX):
     type_promotion_kind=None,
 )
 def lower_prod_dim(x, dim, keepdim=False):
-    # int64 is not natively supported by the hardware prod reduction; convert to
-    # fp32 via with_int64_fallback and cast the output back to int64.
+    # The hardware prod reduction has no integer kernel; with_int_as_float32
+    # runs it in fp32 and casts the output to int64, as torch.prod promotes
+    # every integer input to it.
     def _prod_dim_impl(x):
         kwargs = lowering._make_reduction_inner(
             x, axis=[dim], keepdims=keepdim, dtype=x.dtype, override_return_dtype=None
@@ -3313,7 +3321,7 @@ def lower_prod_dim(x, dim, keepdim=False):
         result.realize()
         return result
 
-    return with_int64_fallback(_prod_dim_impl, x)
+    return with_int_as_float32(_prod_dim_impl, x, out_dtype=torch.int64)
 
 
 @register_spyre_lowering(torch.ops.aten.any.dim, type_promotion_kind=None)
