@@ -21,6 +21,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -49,6 +50,20 @@ CorrectionUploadCounters& correction_upload_counters() {
   return counters;
 }
 
+using TransferParamsPtr =
+    std::unique_ptr<flex::TransferParams,
+                    decltype(&flex::destroyTransferParams)>;
+
+// The endpoint holds its own non-owning clone of the address, so the caller's
+// address need not outlive the launch.
+flex::LocalDeviceEndpoint makeDeviceEndpoint(
+    const flex::CompositeAddress& address) {
+  flex::LocalDeviceEndpoint endpoint;
+  endpoint.address = std::make_shared<const flex::CompositeAddress>(
+      address.clone_non_owning());
+  return endpoint;
+}
+
 }  // namespace
 
 CorrectionUploadStats correction_upload_stats() {
@@ -63,17 +78,20 @@ CorrectionUploadStats correction_upload_stats() {
 
 void JobPlanStepH2D::construct(LaunchContext&,
                                const SpyreStream& stream) const {
-  auto* params =
-      flex::createDmaParams(host_address_, device_address_.total_size(),
-                            /*to_device=*/true, &device_address_);
-  params->pipeline_barrier = pipeline_barrier_;
+  flex::HostEndpoint host;
+  host.address = host_address_;
   // The DMA reads host_buffer_ after this returns; the callback's reference
   // keeps the buffer alive until the transfer completes, even if the JobPlan
   // is destroyed first.
-  params->callback = [host_buffer = host_buffer_](
-                         void*, const flex::FlexCallbackMetadata*) {};
-  stream.launchH2D(params);
-  flex::destroyDmaParams(params);
+  TransferParamsPtr params(
+      flex::createTransferParams(
+          std::move(host), makeDeviceEndpoint(device_address_), std::nullopt,
+          /*use_compute_pipeline=*/false, pipeline_barrier_,
+          /*skip_hazard=*/false, /*op_name=*/"",
+          [host_buffer = host_buffer_](void*,
+                                       const flex::FlexCallbackMetadata*) {}),
+      &flex::destroyTransferParams);
+  stream.launchH2D(params.get());
 }
 
 void JobPlanStepH2D::write(std::ostream& os) const {
@@ -89,16 +107,19 @@ void JobPlanStepD2H::construct(LaunchContext& ctx,
   if (std::holds_alternative<flex::CompositeAddress>(device_address_)) {
     const auto& device_address =
         std::get<flex::CompositeAddress>(device_address_);
-    auto* params =
-        flex::createDmaParams(host_address_, device_address.total_size(),
-                              /*to_device=*/false, &device_address);
-    params->pipeline_barrier = pipeline_barrier_;
+    flex::HostEndpoint host;
+    host.address = host_address_;
     // The DMA writes host_buffer_ after this returns; keep it alive until the
     // transfer completes (see JobPlanStepH2D::construct).
-    params->callback = [host_buffer = host_buffer_](
-                           void*, const flex::FlexCallbackMetadata*) {};
-    stream.launchD2H(params);
-    flex::destroyDmaParams(params);
+    TransferParamsPtr params(
+        flex::createTransferParams(
+            makeDeviceEndpoint(device_address), std::move(host), std::nullopt,
+            /*use_compute_pipeline=*/false, pipeline_barrier_,
+            /*skip_hazard=*/false, /*op_name=*/"",
+            [host_buffer = host_buffer_](void*,
+                                         const flex::FlexCallbackMetadata*) {}),
+        &flex::destroyTransferParams);
+    stream.launchD2H(params.get());
   } else {
     const uint64_t device_ptr = std::get<Dmva>(device_address_).value;
     const auto [segment_id, segment_offset, segment_type] =
@@ -120,20 +141,21 @@ void JobPlanStepD2H::construct(LaunchContext& ctx,
                                      base_chunk.addr.offset + segment_offset);
     flex::Chunk offset_chunk(offset_addr, size_, base_chunk.domain_id);
 
-    // Create shared_ptr to manage lifetime - will be kept alive by callback
-    auto device_address =
-        std::make_shared<flex::CompositeAddress>(offset_chunk);
+    const flex::CompositeAddress device_address(offset_chunk);
 
-    auto* params =
-        flex::createDmaParams(host_address_, device_address->total_size(),
-                              /*to_device=*/false, device_address.get());
-    params->pipeline_barrier = pipeline_barrier_;
-    // Both the device address and the host buffer the DMA writes must outlive
-    // the transfer, which completes after this returns.
-    params->callback = [device_address, host_buffer = host_buffer_](
-                           void*, const flex::FlexCallbackMetadata*) {};
-    stream.launchD2H(params);
-    flex::destroyDmaParams(params);
+    flex::HostEndpoint host;
+    host.address = host_address_;
+    // The endpoint clones the device address, so only the host buffer the DMA
+    // writes must outlive the transfer, which completes after this returns.
+    TransferParamsPtr params(
+        flex::createTransferParams(
+            makeDeviceEndpoint(device_address), std::move(host), std::nullopt,
+            /*use_compute_pipeline=*/false, pipeline_barrier_,
+            /*skip_hazard=*/false, /*op_name=*/"",
+            [host_buffer = host_buffer_](void*,
+                                         const flex::FlexCallbackMetadata*) {}),
+        &flex::destroyTransferParams);
+    stream.launchD2H(params.get());
   }
 }
 
@@ -387,32 +409,25 @@ bool JobPlanStepHostCompute::uploadPrefix(const SpyreStream& stream,
   // flex sizes a DMA from the address it is given, so the destination is a
   // prefix-sized view of the region. As in the tensor copy path, the
   // allocation state rides along as the host lifetime so the bytes outlive
-  // the transfer. The address rides with it, so it stays valid for as long
-  // as the transfer may refer to it.
+  // the transfer. The device endpoint clones the address, so it needs no
+  // lifetime of its own.
   const auto& region = device_address_.chunks()[0];
-  struct Lifetime {
-    std::shared_ptr<PinnedAllocationState> owner;
-    flex::CompositeAddress address;
-  };
-  auto lifetime = std::make_shared<Lifetime>(
-      Lifetime{pinned.owner, flex::CompositeAddress(flex::Chunk(
-                                 region.addr, bytes, region.domain_id))});
-  auto* dma_params = flex::createDmaParamsWithPinnedBuffer(
-      pinned.buffer, pinned.offset, /*host_capacity=*/bytes, bytes,
-      /*to_device=*/true, &lifetime->address,
-      /*dci=*/nullptr, /*use_compute_pipeline=*/false,
-      /*pipeline_barrier=*/pipeline_barrier_, /*skip_hazard=*/false,
-      std::static_pointer_cast<void>(lifetime));
+  const flex::CompositeAddress prefix_address(
+      flex::Chunk(region.addr, bytes, region.domain_id));
+  flex::HostEndpoint host;
+  host.address = staging.get();
+  host.pinned_buffer = pinned.buffer;
+  host.buffer_offset = pinned.offset;
+  host.capacity = bytes;
+  host.lifetime = std::static_pointer_cast<void>(pinned.owner);
+  TransferParamsPtr params(
+      flex::createTransferParams(
+          std::move(host), makeDeviceEndpoint(prefix_address), std::nullopt,
+          /*use_compute_pipeline=*/false, pipeline_barrier_),
+      &flex::destroyTransferParams);
   // The transfer and its lifetime hold the staging buffer from here on.
   pinned = PinnedAllocation{};
-  try {
-    stream.launchH2D(dma_params);
-  }
-  catch (...) {
-    flex::destroyDmaParams(dma_params);
-    throw;
-  }
-  flex::destroyDmaParams(dma_params);
+  stream.launchH2D(params.get());
   return true;
 }
 
@@ -496,24 +511,19 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
     return;
   }
 
-  // Create DmaParams to transfer the host buffer.
-  auto* dma_params =
-      flex::createDmaParams(host_buffer->data(), host_buffer->size(),
-                            /*to_device=*/true, &device_address_);
-  dma_params->pipeline_barrier = pipeline_barrier_;
+  // Create TransferParams to transfer the host buffer.
+  flex::HostEndpoint host;
+  host.address = host_buffer->data();
   // The managed buffer is freed when the callback is destroyed, which happens
   // after the DMA completes or is cancelled.
-  dma_params->callback = [host_buffer](void*,
-                                       const flex::FlexCallbackMetadata*) {};
-
-  try {
-    stream.launchH2D(dma_params);
-  }
-  catch (...) {
-    flex::destroyDmaParams(dma_params);
-    throw;
-  }
-  flex::destroyDmaParams(dma_params);
+  TransferParamsPtr transfer_params(
+      flex::createTransferParams(
+          std::move(host), makeDeviceEndpoint(device_address_), std::nullopt,
+          /*use_compute_pipeline=*/false, pipeline_barrier_,
+          /*skip_hazard=*/false, /*op_name=*/"",
+          [host_buffer](void*, const flex::FlexCallbackMetadata*) {}),
+      &flex::destroyTransferParams);
+  stream.launchH2D(transfer_params.get());
 
   // managed goes out of scope here, leaving the callback with the only
   // remaining reference to the host buffer. The buffer will be freed when the
