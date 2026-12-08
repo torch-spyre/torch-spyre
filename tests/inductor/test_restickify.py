@@ -1652,6 +1652,52 @@ def test_size1_restickify_target_is_only_paired_with_a_synthetic_output():
             _compile_and_run(fn, [x], DEVICE)
 
 
+def test_size1_restickify_target_is_infeasible_from_a_staggered_input():
+    """A size-1 target built from a staggered input is infeasible, per input layout.
+
+    The size-1 restickify target is built STANDARD, so from a DL16_TO_FP32 input
+    (an fp16 -> fp32 cast on device) it would drop the stagger and read wrong
+    data (#5856). One candidate set can hold a STANDARD and a staggered input
+    that share the synthetic output, so the guard must tell them apart: the same
+    size-1 target and output are feasible from the STANDARD input and not from
+    the staggered one.
+    """
+    from torch_spyre._C import ElementArrangement
+    from torch_spyre._inductor import optimize_restickify as opt
+
+    guard = opt.EdgeCostMap._size1_target_pairs_with_synthetic_output
+    consulted = []
+
+    def recording(self, in_stl, tgt, target_stl):
+        verdict = guard(self, in_stl, tgt, target_stl)
+        consulted.append((self, in_stl, tgt, target_stl, verdict))
+        return verdict
+
+    def fn(x):
+        return torch.topk(x.float(), 16)
+
+    x = torch.randn(512, dtype=torch.float16)
+    with patch.object(
+        opt.EdgeCostMap, "_size1_target_pairs_with_synthetic_output", recording
+    ):
+        with pytest.raises(InductorError, match="no mechanism to resolve stick"):
+            _compile_and_run(fn, [x], DEVICE)
+
+    staggered = [
+        c for c in consulted if c[1].element_arrangement.name == "DL16_TO_FP32"
+    ]
+    assert staggered, "the guard was not consulted for the staggered input"
+    assert not any(c[4] for c in staggered), [c[4] for c in staggered]
+
+    # The same size-1 target and synthetic output, from a STANDARD input of the
+    # same shape, are feasible.
+    edge_map, staggered_stl, tgt, target_stl, _ = staggered[0]
+    standard_stl = SpyreTensorLayout([512], torch.float16)
+    assert standard_stl.element_arrangement == ElementArrangement.STANDARD
+    assert guard(edge_map, standard_stl, tgt, target_stl)
+    assert not guard(edge_map, staggered_stl, tgt, target_stl)
+
+
 def _stale_read_writes_memos(run, prefill_before=()):
     """Run ``run()`` and, after every pre-scheduling pass, compare each memoized
     op_read_writes entry with a fresh extraction. Returns ``(checked, stale)``:
