@@ -2793,13 +2793,21 @@ def test_reshape_then_slice_of_computed_tensor_6795(consumer):
 
 @pytest.mark.parametrize(
     "case",
-    ["split_mul", "split_matmul", "chunk_mul"],
+    [
+        "split_mul",
+        "split_matmul",
+        "chunk_mul",
+        "unsafe_split_mul",
+        "unsafe_split_with_sizes_mul",
+    ],
 )
 def test_reshape_then_split_6795(case):
     """split and chunk cut the same pieces as a slice, and must read them the same.
 
     Upstream Inductor's split lowering bypasses the aten.slice lowering, so a
     piece that starts inside a 40-wide row needs its own route (#6795).
+    unsafe_split and unsafe_split_with_sizes decompose to split and
+    split_with_sizes, so they take the same route.
     """
     x = torch.randint(-2, 3, (2, 8, 40)).to(torch.float16)
     w = torch.randint(0, 2, (256, 64)).to(torch.float16)
@@ -2808,6 +2816,11 @@ def test_reshape_then_split_6795(case):
         flat = t.reshape(2, 320)
         if case == "chunk_mul":
             return flat.chunk(5, dim=1)[1] * 2  # columns 64:128
+        if case == "unsafe_split_mul":
+            return flat.unsafe_split(64, 1)[1] * 2  # columns 64:128
+        if case == "unsafe_split_with_sizes_mul":
+            pieces = torch.ops.aten.unsafe_split_with_sizes(flat, [64, 256], 1)
+            return pieces[1] * 2
         piece = flat.split([64, 256], dim=1)[1]
         return piece @ w if case == "split_matmul" else piece * 2
 
