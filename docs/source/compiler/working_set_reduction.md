@@ -281,6 +281,28 @@ index values: a row outside the destination, or outside an input `Gather`'s
 pool, is written or read out of bounds. An eager call checks every `Gather`
 index on the host and raises `IndexError`.
 
+### Zero tiles
+
+A static trip count of zero runs no loop. `for_each_tile` sees the count while
+tracing, emits no `scan`, and returns a copy of `init` as the carry. An `out=`
+destination comes back untouched. Stacked output tiles (`out_dim` without
+`out=`) have no tile to take a shape from, so that combination is refused.
+
+Only the compile-time count can be zero. The device loop runs its first trip
+before it tests its bound, so a count that is zero only at run time would still
+run one trip:
+
+- a dimension declared with `dynamic=` must have `min >= 1`, and `min=0` is
+  refused with an error pointing at the static walk;
+- `active_count` documents its floor of one trip.
+
+A run-time zero is tracked in
+[#6996](https://github.com/torch-spyre/torch-spyre/issues/6996).
+
+A caller whose walk is sometimes empty compiles that case separately, with a
+statically empty operand. For example, a walk that continues an online softmax
+from a state computed before the loop has, on some calls, no tile left to read.
+
 ### Body contract when tracing a decomposition
 
 When reached under make_fx and outside Dynamo, `for_each_tile` emits `scan_op`

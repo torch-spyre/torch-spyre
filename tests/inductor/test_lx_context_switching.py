@@ -68,7 +68,7 @@ def _pr3683_guard_disabled():
     from torch_spyre._inductor.scratchpad import allocator as ts_allocator
 
     return patch.object(
-        ts_allocator, "_extern_kernel_in_live_range", lambda graph, uses: False
+        ts_allocator, "_extern_kernel_in_live_range", lambda graph, span, **_: False
     )
 
 
@@ -326,10 +326,7 @@ class TestCollectivesAreNotBracketed(unittest.TestCase):
 
         # Every op would otherwise be bracketed: one LX buffer straddles them all.
         at_risk = [mock.sentinel.lx_resident]
-        with (
-            patch.object(lcs, "liveness", return_value={}),
-            patch.object(lcs, "_at_risk_buffers", return_value=at_risk),
-        ):
+        with patch.object(lcs, "_at_risk_buffers", return_value=at_risk):
             self.assertEqual(lcs._select_bracket_targets(V.graph), [])
 
 
@@ -440,6 +437,99 @@ class TestBracketPlacement(unittest.TestCase):
         (_fx, dump_buf) = dumped["buf"]
         self.assertEqual(node.body, [dump_buf, target, y])
         self.assertEqual(real, [before, node])
+
+
+class TestAtRiskBuffers(unittest.TestCase):
+    """Which LX-resident buffers straddle a fallback, as the program sees it: a
+    buffer is at risk when its live interval holds a slot before the kernel and the
+    kernel's own. Driven with stubs: no compile, no device.
+
+    Only an extern kernel off Spyre may stay in a loop body (the loop checker's
+    rule 7 keeps Spyre ones out), so that is the one case where the interval and
+    the flat uses disagree.
+    """
+
+    class _Op:
+        """A stub op: a name and the buffers it reads and writes."""
+
+        def __init__(self, name, reads=(), writes=()):
+            from torch._inductor.dependencies import ReadWrites, StarDep
+            from torch.utils._ordered_set import OrderedSet
+
+            self.name = name
+            self.rw = ReadWrites(
+                OrderedSet(StarDep(r) for r in reads),
+                OrderedSet(StarDep(w) for w in writes),
+                OrderedSet(),
+            )
+
+        def get_name(self):
+            return self.name
+
+        def get_operation_name(self):
+            return self.name
+
+        def __repr__(self):
+            return f"_Op({self.name})"
+
+    def _at_risk(self, ops, fk, inputs=()):
+        """Names ``_at_risk_buffers`` returns at ``fk``'s slot, every buffer
+        resident."""
+        from types import SimpleNamespace
+
+        from torch_spyre._inductor import loop_queries
+        from torch_spyre._inductor.loop_node import OpsView
+        from torch_spyre._inductor.loop_queries import LoopProgram
+        from torch_spyre._inductor.scratchpad import lx_context_switching as lcs
+
+        graph = SimpleNamespace(
+            operations=OpsView(ops),
+            graph_input_names=list(inputs),
+            get_buffer=lambda name: name,
+        )
+        with (
+            patch.object(loop_queries, "op_read_writes", lambda op: op.rw),
+            patch.object(lcs, "_is_lx_resident", lambda graph, name: True),
+        ):
+            program = LoopProgram(graph)
+            fk_idx = list(graph.operations).index(fk)
+            return lcs._at_risk_buffers(graph, fk_idx, program)
+
+    @staticmethod
+    def _node(body):
+        from torch_spyre._inductor.loop_node import LoopNode
+
+        return LoopNode("loop", body, induction=None, trip_count=4)
+
+    def test_a_buffer_read_in_the_body_before_a_fallback_in_the_body_is_at_risk(self):
+        # b is born before the loop and read in the body before an off-Spyre
+        # fallback in the same body, with no read after the loop: the next trip
+        # reads b after the fallback, though b's flat uses end before it.
+        w = self._Op("w", writes=["b"])
+        reader = self._Op("reader", reads=["b"], writes=["r"])
+        fk = self._Op("fk", writes=["fk"])
+        ops = [w, self._node([reader, fk])]
+        self.assertIn(
+            "b",
+            self._at_risk(ops, fk),
+            "the next trip reads b after fk has run, so b straddles fk",
+        )
+
+    def test_a_buffer_last_read_in_a_loop_is_not_at_risk_at_a_fallback_after_it(self):
+        # The loop ends before the fallback and nothing reads b after the loop,
+        # so no later trip reads b after the fallback has run.
+        w = self._Op("w", writes=["b"])
+        reader = self._Op("reader", reads=["b"], writes=["r"])
+        fk = self._Op("fk", writes=["fk"])
+        ops = [w, self._node([reader, self._Op("k")]), fk]
+        self.assertEqual(self._at_risk(ops, fk), [])
+
+    def test_a_buffer_never_accessed_is_not_at_risk(self):
+        # A graph input that no op names has no live interval. x, which does
+        # straddle fk, shows the check still finds one.
+        fk = self._Op("fk", writes=["fk"])
+        ops = [self._Op("a", writes=["x"]), fk, self._Op("z", reads=["x"])]
+        self.assertEqual(self._at_risk(ops, fk, inputs=["unused"]), ["x"])
 
 
 class TestIsCpuOnlyFallback(unittest.TestCase):

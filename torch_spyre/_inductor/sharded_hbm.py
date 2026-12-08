@@ -337,7 +337,8 @@ def verify_mixed_args(sdsc_spec, shard_kernel_args) -> None:
     - a cross-shard (ring) reduction reads sharded storage (non-unified, one
       start per core) and writes an ordinary tensor that the ring chain's end
       core fills: the one ordinary argument is the output;
-    - a pointwise op, or a row-sharded mm with a plain weight (#6177), writes
+    - a pointwise op, or a mixed-operand matmul (row-sharded mm with a
+      plain weight #6177, column-parallel mm with a plain input #6176), writes
       a sharded output and may also read ordinary inputs (a scalar constant
       or a unified tensor, see ``plan_sharded_hbm``). Those are addressed as
       in any unified kernel, so only the output is constrained.
@@ -514,6 +515,30 @@ def _reduced_input_dims(
     return reduced, kept, dim_symbol
 
 
+def _check_mixed_matmul_output_dim(
+    name: str, out_shard_dim: int, out_rank: int
+) -> None:
+    """Gate the output position of a mixed matmul's shard dim.
+
+    The mixed matmul shapes are row-sharded (#6177, the input sharded on
+    its row dim, the weight an unsharded replica read whole) and
+    column-parallel (#6176, the weight sharded on the output-features dim,
+    the input an unsharded replica read whole): the shard dim must be the
+    output's first or last dim. A shard on any other output dim also
+    passes the read-whole check -- the unsharded operand walks none of the
+    split candidates -- but only those two are validated shapes for a
+    matmul with an unsharded operand, so anything else fails closed here.
+    """
+    if out_shard_dim not in (0, out_rank - 1):
+        raise Unsupported(
+            f"{name}: non-unified matmuls with an unsharded operand are "
+            "supported with the shard dim on the output's first dim (a "
+            "row-sharded input, #6177) or its last dim (a column-sharded "
+            f"weight, #6176) only; this one shards output dim "
+            f"{out_shard_dim}"
+        )
+
+
 def _check_reduction_family(
     name: str, data: object, n_sharded_reads: int, unsharded_reads: list
 ) -> None:
@@ -522,7 +547,8 @@ def _check_reduction_family(
     One sharded read and nothing else is the Phase-2 set
     (``sum``/``mean``/``max``/``min``). Anything more -- a second sharded
     read (batch-sharded bmm) or an unsharded read (row-sharded mm's plain
-    weight, #6177) -- is the matmul family only. An unsharded operand of
+    weight #6177, column-parallel mm's plain input #6176) -- is the matmul
+    family only. An unsharded operand of
     a single-operand reduction gets its own message naming the operand,
     not the generic family one.
     """
@@ -594,12 +620,13 @@ def _plan_shard_local_reduction(
 
     One sharded read and nothing else is the Phase-2 case
     (``sum``/``mean``/``max``/``min`` of one sharded operand). More reads
-    than that are the matmul family (#6174, #6177): a fused
+    than that are the matmul family (#6174, #6176, #6177): a fused
     multiply-accumulate whose contraction symbol is shared by every read
     (torch-spyre lowers ``bmm``/``mm`` as one ``Reduction`` node with two
     loaders, not a matmul template). The extra reads are either sharded on
     the same dim with the same shard count (batch-sharded bmm), or
-    unsharded read-only replicas (row-sharded mm with a plain weight: an
+    unsharded read-only replicas (row-sharded mm's plain weight, or
+    column-parallel mm's plain input: an
     unsharded graph input or scalar constant, per
     ``_require_replica_source``). An unsharded read must not walk the
     shard dim -- every core reads all of it through ordinary unified
@@ -697,7 +724,8 @@ def _plan_shard_local_reduction(
             f"be the same iteration symbol; got {sorted(map(str, shard_syms))}"
         )
     (shard_sym,) = shard_syms
-    # An unsharded read (row-sharded mm's weight) is addressed as in any
+    # An unsharded read (row-sharded mm's weight, or column-parallel
+    # mm's input) is addressed as in any
     # unified kernel: the pinned split divides only the row dim, which the
     # read's index must not walk, so every core reads all of it. Its source
     # was already checked (graph input or scalar constant,
@@ -736,26 +764,24 @@ def _plan_shard_local_reduction(
     out_shard_dim = out_dims[0]
     expected = s if len(out_size) == len(in_size) else s - sum(r < s for r in reduced)
     if out_shard_dim != expected:
+        # TODO(#6998; 3-D inputs and transposed weights): the remap
+        # assumes the output rank is the input rank minus the reduced
+        # dims, so a read through a leading
+        # batch dim (a [B, T, d] activation against a 2-D weight) or a
+        # transpose (F.linear's [out, in] weight read through w.t()) lands
+        # the shard dim at an unexpected output position and fails here.
+        # Positive once the remap tracks a read's dim mapping through
+        # those; the rejections are pinned by tests in test_sharded_bmm.py.
         raise Unsupported(
             f"{name}: reduction result puts shard dim {s} at {out_shard_dim}, "
             f"expected {expected}"
         )
-    if unsharded_reads and out_shard_dim != 0:
-        # The mixed matmul shape (#6177): input sharded on its row dim, the
-        # weight an unsharded replica read whole. A shard on any other
-        # output dim also passes the read-whole check -- the unsharded
-        # input walks none of the split candidates -- but the work division
-        # does not honor a non-leading pin for matmuls (measured: a column
-        # pin re-divides to {mb: 2, out: 4} and the codegen guard rejects
-        # the result). Fail closed here with the real reason; the
-        # column-sharded weight case is #6176.
-        last = out_shard_dim == len(out_size) - 1
-        raise Unsupported(
-            f"{name}: non-unified matmuls with an unsharded operand are "
-            "supported with the input sharded on its leading dim (the "
-            f"output's first dim) only; this one shards output dim "
-            f"{out_shard_dim}" + (" (a column-sharded weight: #6176)" if last else "")
-        )
+    if unsharded_reads:
+        # The mixed matmul shapes: row-sharded (#6177, the input sharded on
+        # its row dim, the weight an unsharded replica read whole) and
+        # column-parallel (#6176, the weight sharded on the output-features
+        # dim, the input an unsharded replica read whole).
+        _check_mixed_matmul_output_dim(name, out_shard_dim, len(out_size))
     out_placement = ShardedPlacement(
         shard_dim=out_shard_dim,
         num_shards=placement.num_shards,
@@ -788,7 +814,8 @@ def _describe_placements(placements: set[ShardedPlacement]) -> str:
 
 def _require_replica_source(graph: GraphLowering, name: str, dep: MemoryDep) -> None:
     """An unsharded operand of a sharded op -- a pointwise op's broadcast
-    input, or a row-sharded mm's weight (#6177) -- must be a read-only
+    input, a row-sharded mm's weight (#6177), or a column-parallel mm's
+    input (#6176) -- must be a read-only
     replica that exists before the kernel runs: a scalar constant or a graph
     input. Anything computed in the graph would be placed (LX, HBM pool) by
     planning passes that know nothing about the shard plan, so it fails closed.
@@ -992,7 +1019,8 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
     - shard-local reductions (see ``_plan_shard_local_reduction``) of sharded
       operands; the output gets the remapped placement. The matmul family
       may read several sharded operands (batch-sharded bmm) and unsharded
-      replicas (row-sharded mm with a plain weight, #6177); single-read
+      replicas (row-sharded mm with a plain weight #6177, column-parallel
+      mm with a plain input #6176); single-read
       reductions keep rejecting unsharded reads.
 
     The output is allocated sharded. The split is ``{shard_dim: num_shards}``;
@@ -1047,7 +1075,8 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
                 "dynamic=False"
             )
         unsharded = [dep for dep in reads if dep.name not in placements]
-        # Unsharded reads (pointwise replicas, or row-sharded mm's weight)
+        # Unsharded reads (pointwise replicas, or a mixed matmul's plain
+        # operand)
         # must exist before the kernel runs. Whether a reduction may carry
         # one is decided by the matmul-family gate in
         # _plan_shard_local_reduction; single-read reductions reject them

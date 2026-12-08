@@ -267,6 +267,9 @@ tile of 256.
 
 ## Not Supported Yet
 
+- A declared size of 0 (`min=0`): the device loop runs its first trip before it
+  tests the count. Walk a statically empty tensor instead; `for_each_tile` runs no
+  loop over zero tiles.
 - A declared dimension other than 0, or more than one declared dimension per
   tensor.
 - The declared size used as a value: in arithmetic, or as a start offset.
