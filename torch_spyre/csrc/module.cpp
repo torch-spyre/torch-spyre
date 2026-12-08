@@ -632,8 +632,16 @@ PYBIND11_MODULE(_C, m) {
           py::arg("hash"), py::arg("pool_id"), py::arg("slot_id"),
           py::arg("generation"),
           py::arg("chunks") = std::vector<flex::ChunkEntry>{})
-      .def("abort", &flex::SharedMetadata::abort, py::arg("hash"),
-           py::arg("pool_id"), py::arg("slot_id"), py::arg("generation"))
+      .def(
+          "abort",
+          [](flex::SharedMetadata& self, uint64_t hash, uint32_t poolId,
+             uint32_t slotId, uint32_t generation) {
+            // Release the GIL; the closing brace takes it back
+            py::gil_scoped_release release;
+            self.abort(hash, poolId, slotId, generation);
+          },
+          py::arg("hash"), py::arg("pool_id"), py::arg("slot_id"),
+          py::arg("generation"))
       .def("lookup", &flex::SharedMetadata::lookup, py::arg("hash"))
       .def(
           "chunk_desc_at",
