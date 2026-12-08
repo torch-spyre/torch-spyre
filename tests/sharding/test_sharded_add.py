@@ -1636,6 +1636,122 @@ def test_shards_larger_than_one_dma_slice_round_trip(shape_per_shard, dim, dtype
 
 
 @requires_emulation
+@pytest.mark.parametrize(
+    "shape_per_shard, dim, dtype",
+    [
+        # The LLM-style activation shape [tokens, hidden]: each shard is a
+        # strided column block, so every host slice is non-contiguous.
+        ((128, 4096), 1, torch.float16),
+        # A 3-D tensor sharded on its last axis.
+        ((8, 4, 512), 2, torch.float16),
+    ],
+    ids=["tokens-hidden-shard1", "3d-shard2"],
+)
+def test_noncontiguous_axis_round_trip(shape_per_shard, dim, dtype):
+    """H2D scatter and D2H gather of Shard(d>0) match the reference (#5832).
+
+    A shard on a non-contiguous axis is the case the compiled-op layout rules
+    reject (#5827); copies must be unaffected by the axis; the host slices
+    are strided on both directions.
+    """
+    n = num_shards()
+    shape = list(shape_per_shard)
+    shape[dim] *= n
+    cpu = _exact_source(shape, dtype)
+
+    x = _sharded(cpu, dim, n)
+
+    # Control: if the unsharded round trip fails too, the fault is not in
+    # the sharded path.
+    assert torch.equal(cpu.to("spyre").cpu(), cpu)
+    # H2D scatter happened inside to_sharded; gather it back and compare
+    # against the host original, then repeat the scatter from the gathered
+    # tensor so both directions are exercised twice.
+    gathered = x.cpu()
+    assert torch.equal(gathered, cpu)
+    x2 = _sharded(gathered, dim, n)
+    assert torch.equal(x2.cpu(), cpu)
+
+
+@requires_emulation
+@pytest.mark.parametrize("dim", [0, 1])
+def test_expanded_host_source_scatters_exactly(dim):
+    """An expanded (stride-0) H2D source is materialized before the scatter.
+
+    The whole-tensor fast path narrows the host source per shard, and the
+    DataConversionInfo cannot describe an expanded dim (it is dropped,
+    #6543 case 1), so the DMA would read the source's storage layout
+    instead of the expanded one. The innermost-expanded case (Shard(1)
+    below) is the corrupting one; Shard(0) is pinned alongside it.
+    """
+    n = num_shards()
+    if dim == 0:
+        shape = (4 * n, 64)
+        seed = torch.arange(64, dtype=torch.float16).unsqueeze(0)
+    else:
+        shape = (4, 64 * n)
+        seed = torch.arange(4, dtype=torch.float16).unsqueeze(1)
+    expanded = seed.expand(shape)
+    assert 0 in expanded.stride()
+
+    x = _sharded(torch.zeros(shape, dtype=torch.float16), dim, n)
+    x.copy_(expanded)
+
+    # No unsharded control: the ordinary H2D path has the same
+    # expanded-source corruption (#6543 case 1, unfixed there), so it
+    # cannot serve as the reference here.
+    assert torch.equal(x.cpu(), expanded)
+
+
+@requires_emulation
+def test_transposed_host_source_scatters_exactly():
+    """A transposed H2D source copies exactly through its DCI.
+
+    A transpose is permuted-contiguous — non-overlapping and dense — so
+    copy_sharded does NOT materialize it (the materialization branch is
+    for layouts the DCI cannot carry, like the expanded source above);
+    the per-shard slices keep their strides and the conversion honors
+    them. This pins that DCI-carried path.
+    """
+    n = num_shards()
+    base = _exact_source((64 * n, 4), torch.float16)
+    src = base.t()
+    assert not src.is_contiguous()
+
+    x = _sharded(torch.zeros(4, 64 * n, dtype=torch.float16), 1, n)
+    x.copy_(src)
+
+    assert torch.equal(src.to("spyre").cpu(), src)
+    assert torch.equal(x.cpu(), src)
+
+
+@requires_emulation
+def test_gapped_host_source_scatters_exactly():
+    """A gapped (non-dense) H2D source takes the materialization branch.
+
+    Unlike a transpose, a strided slice like base[::2] is non-overlapping
+    but not dense, so copy_sharded materializes it once up front, the
+    same branch the expanded source takes; this test pins that branch.
+    It is not the regression discriminator for the materialization fix —
+    the DCI path is exact for gapped slices, so the pre-fix code copied
+    them correctly too; only the expanded source corrupts, and that is
+    what test_expanded_host_source_scatters_exactly guards.
+    """
+    n = num_shards()
+    base = _exact_source((8 * n, 64), torch.float16)
+    src = base[::2]
+    # Non-overlapping (no stride is 0) but not dense: element 1 of the
+    # source is element 2 of the storage.
+    assert 0 not in src.stride() and not src.is_contiguous()
+
+    x = _sharded(torch.zeros(4 * n, 64, dtype=torch.float16), 0, n)
+    x.copy_(src)
+
+    assert torch.equal(src.to("spyre").cpu(), src)
+    assert torch.equal(x.cpu(), src)
+
+
+@requires_emulation
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("dim", [0, 1])
 @pytest.mark.parametrize("box", [False, True], ids=["whole", "box_view"])

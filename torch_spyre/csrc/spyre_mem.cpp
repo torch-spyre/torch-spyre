@@ -2364,7 +2364,11 @@ at::Tensor spyre_shard_view(const at::Tensor& sharded, int64_t shard_index) {
 
 // Copy between a CPU tensor and a sharded Spyre tensor one shard at a time:
 // each shard goes through the ordinary layout-aware copy into (or out of) a
-// single-chunk view of its own chunk. Synchronous; the destination is valid
+// single-chunk view of its own chunk. Whole-tensor copies use the fast path
+// below (H2D enqueues every DMA before one synchronize; D2H double-buffers
+// two shard-sized staging tensors so the write-back of shard i-1 overlaps
+// shard i's DMA); box views copy one shard at a time with a per-shard
+// synchronize. Either way the copy is blocking: the destination is valid
 // only after every shard copy has completed.
 //
 // A box view of a sharded tensor (see sharded_box) is copied to the
@@ -2424,6 +2428,124 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
   const at::Tensor host_box = host.as_strided(box->sizes, host_strides);
 
   SpyreStream stream = getCurrentStream(sharded.device());
+  if (whole) {
+    // Fast path for the whole tensor (issue #5832): enqueue one DMA per
+    // shard and synchronize once at the end, instead of a per-shard
+    // synchronize that serializes every transfer behind the previous one.
+    //
+    // The host slices are passed to copyAsync as they are — strided for a
+    // non-contiguous shard axis, at a storage offset for every shard but
+    // the first — so the DataConversionInfo carries the offsets and
+    // strides and flex's conversion honors them:
+    //   - H2D, launchOperation(DmaParams) runs deeptools::ConvertData on
+    //     the calling thread into a flex-owned staging buffer
+    //     (prepareDmaTransfer + attachStagedSource) whenever the DCI is
+    //     kept, so the user's pages are not read after copyAsync returns
+    //     and no torch-spyre staging tensor is needed. The repack of
+    //     shard i+1 (ConvertData on the calling thread) therefore overlaps
+    //     shard i's in-flight DMA. Exception: the identity raw-DMA case
+    //     below, where the scheduler thread reads the source pages after
+    //     return — safe only because this function synchronizes before
+    //     returning and the source outlives the loop; do not drop the
+    //     trailing synchronize. That flex-owned repack staging is held
+    //     per shard until its DMA completes, so peak H2D staging is
+    //     bounded only by DMA progress — up to the whole tensor for a
+    //     to_sharded of weights — unlike the two-buffer D2H window below.
+    //   - D2H, the DMA lands in a flex-owned staging buffer and the
+    //     write-back runs as the op's post-DMA callback whenever the DCI
+    //     is kept (a padded or dtype-changing shard); copyAsync holds the
+    //     host storage alive until the op completes. An unpadded
+    //     same-dtype shard is dense at offset 0 covering its staging
+    //     tensor, so copyAsync strips the DCI and the DMA writes straight
+    //     into it. Either way the host slices cannot be the DMA
+    //     destinations (a strided slice cannot be scattered into on the
+    //     host side, and deeptools::ConvertData zero-fills the destination
+    //     storage before the conversion's destination offset, which would
+    //     wipe the earlier shards of a contiguous-but-offset slice), so
+    //     every shard lands in one of two shard-sized staging tensors and
+    //     is written into the host tensor while the next shard's DMA is
+    //     in flight.
+    // The identity (DCI-less) raw-DMA path in copyAsync is only taken for
+    // a dense source/destination at storage offset 0 covering the
+    // allocation (dci_is_identity_copy rejects offsets, strides and
+    // padding), which for a whole-tensor copy is at most the first shard
+    // of a contiguous Shard(0) host tensor — where the raw DMA is also
+    // the correct byte range. Every other slice keeps its DCI.
+    //
+    // The shard views must outlive the DMAs: flex's RuntimeOperation keeps
+    // the raw CompositeAddress pointer, which lives in the view's
+    // ShardViewCtx and is freed when the view tensor is destroyed. Hold
+    // them until after the synchronize (the per-shard synchronize in the
+    // box path below provides the same guarantee one shard at a time).
+    // A host source whose layout the DCI cannot describe — an expanded
+    // (stride-0) source drops the expanded dim (#6543 case 1) — is
+    // materialized once up front; the narrow below then runs on the dense
+    // copy.
+    const at::Tensor host_src =
+        host2device && !host.is_non_overlapping_and_dense() ? host.contiguous()
+                                                            : host;
+    std::vector<at::Tensor> shard_views;
+    shard_views.reserve(info.num_shards);
+    // D2H only: the two staging tensors. Shard i lands in staging[i % 2];
+    // the buffer is reused for shard i + 2 only after the synchronize in
+    // iteration i + 2, by which time shard i's DMA (enqueued two
+    // iterations earlier) has completed and its write-back has already
+    // run on this thread. Bounded to two shard-sized buffers however many
+    // shards there are, so a multi-GB gather does not double host memory.
+    at::Tensor staging[2];
+    // If an enqueue throws, shards 0..k-1 are already in flight and still
+    // reference the views and staging below; synchronize before unwinding
+    // destroys them, or the DMAs read freed memory (the same hazard the
+    // keep-alive comment above describes). The stream may itself be the
+    // reason for the failure, so a throwing synchronize must not mask the
+    // original exception.
+    try {
+      for (int64_t i = 0; i < info.num_shards; ++i) {
+        shard_views.push_back(spyre_shard_view(sharded, i));
+        const at::Tensor& shard = shard_views.back();
+        at::Tensor host_slice =
+            (host2device ? host_src : host).narrow(dim, i * extent, extent);
+        if (host2device) {
+          stream.copyAsync(host_slice, shard);
+          continue;
+        }
+        at::Tensor& buf = staging[i % 2];
+        if (!buf.defined()) {
+          buf = at::empty(shard.sizes(), host.options());
+        }
+        if (i >= 1) {
+          // Shard i-1 has landed in staging[(i-1) % 2]; its write-back
+          // below overlaps shard i's DMA. The synchronize is stream-wide,
+          // so it retires everything enqueued so far — including shard
+          // i-1, which the write-back below reads — and in particular
+          // shard i-2, whose write-back already ran in iteration i-1,
+          // freeing staging[i % 2] for reuse.
+          stream.synchronize();
+        }
+        stream.copyAsync(shard, buf);
+        if (i >= 1) {
+          host.narrow(dim, (i - 1) * extent, extent)
+              .copy_(staging[(i - 1) % 2]);
+        }
+      }
+      // The copy is blocking by contract: return only after every shard
+      // has landed.
+      stream.synchronize();
+      if (!host2device && info.num_shards > 0) {
+        host.narrow(dim, (info.num_shards - 1) * extent, extent)
+            .copy_(staging[(info.num_shards - 1) % 2]);
+      }
+    }
+    catch (...) {
+      try {
+        stream.synchronize();
+      }
+      catch (...) {
+      }
+      throw;
+    }
+    return;
+  }
   for (int64_t i = box_lo / extent; i * extent < box_hi; ++i) {
     // The rows of shard i (along the shard dimension) inside the box.
     const int64_t lo = std::max(box_lo, i * extent);
