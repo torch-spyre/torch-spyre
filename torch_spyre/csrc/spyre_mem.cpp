@@ -2294,12 +2294,16 @@ void copy_kv_page_raw(const at::Tensor& cache, size_t block_id,
 
   const flex::Range range = derive_kv_page_range(cache, block_id);
 
-  // Owns params so they are destroyed even if launchCopyRaw() throws.
-  std::unique_ptr<flex::CopyRawParams, decltype(&flex::destroyCopyRawParams)>
-      params(flex::createCopyRawParams(&pool, slot_id, composite_address,
-                                       to_device, range),
-             &flex::destroyCopyRawParams);
-  stream.launchCopyRaw(params.get());
+  // Owns params so they are destroyed even if the launch throws.
+  std::unique_ptr<flex::TransferParams, decltype(&flex::destroyTransferParams)>
+      params(flex::createTransferParams(&pool, slot_id, composite_address,
+                                        to_device, range),
+             &flex::destroyTransferParams);
+  if (to_device) {
+    stream.launchH2D(params.get());
+  } else {
+    stream.launchD2H(params.get());
+  }
 
   // Always wait: nothing keeps the pool mapped while a DMA is in flight, so
   // returning early would let the caller detach or destroy it mid-copy.
@@ -2437,7 +2441,7 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
     // non-contiguous shard axis, at a storage offset for every shard but
     // the first — so the DataConversionInfo carries the offsets and
     // strides and flex's conversion honors them:
-    //   - H2D, launchOperation(DmaParams) runs deeptools::ConvertData on
+    //   - H2D, launchOperation(TransferParams) runs deeptools::ConvertData on
     //     the calling thread into a flex-owned staging buffer
     //     (prepareDmaTransfer + attachStagedSource) whenever the DCI is
     //     kept, so the user's pages are not read after copyAsync returns

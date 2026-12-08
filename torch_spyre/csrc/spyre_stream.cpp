@@ -419,93 +419,59 @@ void SpyreStream::copyAsyncImpl(void* cpu_ptr, size_t host_capacity,
       static_cast<SpyrePinnedAllocator*>(GetSpyrePinnedAllocator());
   const auto pinned_allocation = allocator->retain(cpu_ptr);
 
-  // Create and launch operation through SpyreStream's typed launch methods.
-  if (host2device) {
-    flex::DmaParams* params = nullptr;
-    if (pinned_allocation) {
-      TORCH_CHECK(host_capacity <= pinned_allocation.capacity,
-                  "H2D host storage exceeds pinned allocation capacity: ",
-                  host_capacity, " vs ", pinned_allocation.capacity, " bytes");
-      host_lifetime = std::static_pointer_cast<void>(pinned_allocation.owner);
-      params = flex::createDmaParamsWithPinnedBuffer(
-          pinned_allocation.buffer, pinned_allocation.offset, host_capacity,
-          device_address->total_size(), host2device, device_address,
-          std::move(dci_ptr),
-          /*use_compute_pipeline=*/false,
-          /*pipeline_barrier=*/false,
-          /*skip_hazard=*/false, std::move(host_lifetime));
-    } else if (host_capacity > 0) {
-      params = flex::createDmaParamsWithHostCapacity(
-          cpu_ptr, device_address->total_size(), host2device, device_address,
-          host_capacity, std::move(dci_ptr),
-          /*iova=*/nullptr,
-          /*use_compute_pipeline=*/false,
-          /*pipeline_barrier=*/false,
-          /*skip_hazard=*/false, std::move(host_lifetime));
-    } else {
-      // host_capacity == 0 means the caller cannot state the accessible
-      // extent (program uploads assume the buffer matches the device
-      // allocation); skip the bounds-checked factory, as before.
-      params = flex::createDmaParams(cpu_ptr, device_address->total_size(),
-                                     host2device, device_address,
-                                     std::move(dci_ptr));
-    }
-    try {
-      launchH2D(params);
-    }
-    catch (...) {
-      flex::destroyDmaParams(params);
-      throw;
-    }
-    flex::destroyDmaParams(params);
+  flex::HostEndpoint host;
+  host.address = cpu_ptr;
+  if (pinned_allocation) {
+    TORCH_CHECK(host_capacity <= pinned_allocation.capacity,
+                host2device ? "H2D" : "D2H",
+                " host storage exceeds pinned allocation capacity: ",
+                host_capacity, " vs ", pinned_allocation.capacity, " bytes");
+    host.pinned_buffer = pinned_allocation.buffer;
+    host.buffer_offset = pinned_allocation.offset;
+    host.lifetime = std::static_pointer_cast<void>(pinned_allocation.owner);
   } else {
-    flex::DmaParams* params = nullptr;
-    if (pinned_allocation) {
-      TORCH_CHECK(host_capacity <= pinned_allocation.capacity,
-                  "D2H host storage exceeds pinned allocation capacity: ",
-                  host_capacity, " vs ", pinned_allocation.capacity, " bytes");
-      host_lifetime = std::static_pointer_cast<void>(pinned_allocation.owner);
-      params = flex::createDmaParamsWithPinnedBuffer(
-          pinned_allocation.buffer, pinned_allocation.offset, host_capacity,
-          device_address->total_size(), host2device, device_address,
-          std::move(dci_ptr),
-          /*use_compute_pipeline=*/false,
-          /*pipeline_barrier=*/false,
-          /*skip_hazard=*/false, std::move(host_lifetime));
-    } else {
-      params = flex::createDmaParamsWithHostCapacity(
-          cpu_ptr, device_address->total_size(), host2device, device_address,
-          host_capacity, std::move(dci_ptr),
-          /*iova=*/nullptr,
-          /*use_compute_pipeline=*/false,
-          /*pipeline_barrier=*/false,
-          /*skip_hazard=*/false, std::move(host_lifetime));
-    }
-    try {
-      launchD2H(params);
-    }
-    catch (...) {
-      flex::destroyDmaParams(params);
-      throw;
-    }
-    flex::destroyDmaParams(params);
+    host.lifetime = std::move(host_lifetime);
+  }
+  // host_capacity == 0 means the caller cannot state the accessible extent
+  // (program uploads assume the buffer matches the device allocation), so the
+  // capacity is left unknown.
+  if (host_capacity > 0) {
+    host.capacity = host_capacity;
+  }
+
+  flex::LocalDeviceEndpoint device;
+  device.address = std::make_shared<const flex::CompositeAddress>(
+      device_address->clone_non_owning());
+
+  // Create and launch operation through SpyreStream's typed launch methods.
+  std::unique_ptr<flex::TransferParams, decltype(&flex::destroyTransferParams)>
+      params(host2device
+                 ? flex::createTransferParams(
+                       std::move(host), std::move(device), std::move(dci_ptr))
+                 : flex::createTransferParams(
+                       std::move(device), std::move(host), std::move(dci_ptr)),
+             &flex::destroyTransferParams);
+  if (host2device) {
+    launchH2D(params.get());
+  } else {
+    launchD2H(params.get());
   }
 }
 
-void SpyreStream::launchH2D(flex::DmaParams* params) const {
+void SpyreStream::launchH2D(flex::TransferParams* params) const {
   TORCH_DCHECK_EQ(static_cast<int>(params->getType()),
                   static_cast<int>(flex::RuntimeOperationType::H2D))
-      << "launchH2D called with params tagged as D2H — check createDmaParams' "
-         "to_device argument";
+      << "launchH2D called with params tagged as D2H — check the "
+         "createTransferParams source/destination order";
   RECORD_FUNCTION("launch::H2D", {});
   resolveRuntimeHandle()->launchOperation(params);
 }
 
-void SpyreStream::launchD2H(flex::DmaParams* params) const {
+void SpyreStream::launchD2H(flex::TransferParams* params) const {
   TORCH_DCHECK_EQ(static_cast<int>(params->getType()),
                   static_cast<int>(flex::RuntimeOperationType::D2H))
-      << "launchD2H called with params tagged as H2D — check createDmaParams' "
-         "to_device argument";
+      << "launchD2H called with params tagged as H2D — check the "
+         "createTransferParams source/destination order";
   RECORD_FUNCTION("launch::D2H", {});
   resolveRuntimeHandle()->launchOperation(params);
 }
@@ -522,11 +488,6 @@ void SpyreStream::launchHostCallback(flex::HostCallbackParams* params) const {
 
 void SpyreStream::launchFillAsync(flex::FillAsyncParams* params) const {
   RECORD_FUNCTION("launch::Memset", {});
-  resolveRuntimeHandle()->launchOperation(params);
-}
-
-void SpyreStream::launchCopyRaw(flex::CopyRawParams* params) const {
-  RECORD_FUNCTION("launch::CopyRaw", {});
   resolveRuntimeHandle()->launchOperation(params);
 }
 

@@ -61,15 +61,14 @@ class SpyreStream {
   // Typed flex operation launches. These are the single chokepoint through
   // which torch-spyre submits work to the underlying flex stream; the raw
   // flex::RuntimeStream handle never escapes SpyreStream.
-  void launchH2D(flex::DmaParams* params) const;
-  void launchD2H(flex::DmaParams* params) const;
+  void launchH2D(flex::TransferParams* params) const;
+  void launchD2H(flex::TransferParams* params) const;
   void launchCompute(flex::ComputeParams* params) const;
   void launchHostCallback(flex::HostCallbackParams* params) const;
   // Device-side MEMORY_FILL DMA. Routes through the typed
   // flex::RuntimeStream::launchOperation(FillAsyncParams*) wrapper, which
   // performs the value->pattern conversion internally.
   void launchFillAsync(flex::FillAsyncParams* params) const;
-  void launchCopyRaw(flex::CopyRawParams* params) const;
   // Host-side compute for deeptools host compute calls.
   flex::HostComputeBuffer* launchHostCompute(flex::HostComputeParams*) const;
 
