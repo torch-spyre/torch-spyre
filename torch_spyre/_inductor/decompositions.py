@@ -2006,6 +2006,8 @@ def spyre_sort(
     lowest index first, which is the stable order, so sort is always stable
     and ``stable`` needs no extra work.
 
+    Currently limited to n=8192 through topk's (#6261) gate
+
     Known limits:
     * Peeled infinities. A sort dim over TOPK_MAX_K is peeled (see
       ``spyre_topk``), so a descending sort over -inf, or an ascending sort over
