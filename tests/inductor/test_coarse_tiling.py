@@ -10282,6 +10282,40 @@ class TestPrescribedRegions(unittest.TestCase):
         )
         self.assertEqual(region.unstamped, ("unstamped_head", "unstamped_tail"))
 
+    def test_region_of_nested_loops_is_the_outer_span(self):
+        """A seed in an inner node gives the region of its outermost node, over
+        the outer body's whole span."""
+        from torch_spyre._inductor.loop_node import (
+            LoopNode,
+            OpsView,
+            _set_chain,
+            record_member,
+        )
+        from torch_spyre._inductor.scratchpad.coarse_tiling import (
+            prescribed_regions,
+        )
+
+        seed = _RegionOp("spliced_inner", spliced=True)
+        inner = LoopNode("inner", [seed], induction=None, trip_count=2, group_id=0)
+        before = _RegionOp("outer_before")
+        after = _RegionOp("outer_after")
+        outer = LoopNode(
+            "outer", [before, inner, after], induction=None, trip_count=4, group_id=7
+        )
+        outer.facts_recorded = inner.facts_recorded = True
+        _set_chain(outer, ())
+        record_member(seed, [((), ()), ((), ())])
+        ops = OpsView([_RegionOp("pre"), outer, _RegionOp("post")])
+        regions = prescribed_regions(LoopProgram(ops))
+        self.assertEqual(len(regions), 1, regions)
+        (region,) = regions
+        self.assertEqual(region.loop_group_id, 7)
+        self.assertEqual((region.start, region.stop), (1, 4))
+        self.assertEqual(
+            region.names, frozenset({"outer_before", "spliced_inner", "outer_after"})
+        )
+        self.assertEqual(region.unstamped, ("outer_before", "outer_after"))
+
     def test_region_of_a_pending_loop(self):
         from torch_spyre._inductor.scratchpad.coarse_tiling import (
             prescribed_regions,

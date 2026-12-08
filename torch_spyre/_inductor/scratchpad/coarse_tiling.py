@@ -418,12 +418,12 @@ class PrescribedRegion:
     ``start``/``stop`` bound the region in ``graph.operations`` (``stop`` is
     exclusive): the slots of the outermost loop's span (``LoopProgram.span``),
     which are flat positions. ``names`` holds every operation name in that slice.
-    ``unstamped`` names the ones no loop level stamped.  Lowering can place an
-    op that runs once, outside the loop, between the loop's body ops (the
-    buffer a map loop writes its tiles into, for one), and a later pass can
-    insert an op inside the loop without copying its metadata.  Both are held
-    with the region: tiling either would start a loop group in the middle of
-    the user's loop.
+    ``unstamped`` names the ones no loop level stamped: an op in the loop
+    node's body that is not a member of the loop, such as an allocation
+    lowering placed there (the buffer a map loop writes its tiles into, for
+    one), or an op a later pass inserted without copying its metadata.  Both
+    are held with the region: tiling either would start a loop group in the
+    middle of the user's loop.
     """
 
     loop_group_id: int
