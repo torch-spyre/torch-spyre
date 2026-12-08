@@ -16,8 +16,6 @@ spec:
        load: [iterations], default_metrics: [kernel.total_duration]}
   vocabularies:
     levels: [kernel, layer, graph]
-  runners:
-    - {name: kernel-bench, protocol: process/v1, command: [python3, -m, spyre_bench.kernel.bench_runner]}
   attributes:
     - {key: role.moe.expert_id, class: run, role: root, type: string, stored_in: benchmark_runs.props, description: "name of the trace signal that holds: MoE expert index of each tile; absent means not captured"}
     - {key: role.moe.tile_index, class: run, role: root, type: string, stored_in: benchmark_runs.props, description: "name of the trace signal that holds: tile index within the expert; absent means not captured"}
