@@ -9929,6 +9929,45 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
 
         self._with_staged_matmul_collective(body)
 
+    def test_rebuilding_a_collective_operand_repoints_the_collective(self):
+        """spyre-inference#1942: ``insert_bmm_padding`` rebuilds a matmul whose K
+        is not stick-aligned as a new object. The all_reduce and the wait that
+        read it must follow the rebuild, held bare or inside boxes; otherwise
+        they keep the pre-rebuild object, which never gets a device layout."""
+        from torch._inductor.ir import StorageBox, TensorBox
+
+        from torch_spyre._inductor.ir import AllReduceKernel, WaitKernel
+        from torch_spyre._inductor.pass_utils import replace_computed_buffer_body
+        from torch_spyre._inductor.scratchpad.collective_audit import operand_buffer
+
+        def rebuild(staged, wrap):
+            graph, source = staged.graph, staged.source
+            kernels = [
+                op
+                for op in graph.operations
+                if isinstance(op, (AllReduceKernel, WaitKernel))
+            ]
+            self.assertEqual(len(kernels), 2)
+            for kernel in kernels:
+                self.assertIs(operand_buffer(kernel), source)
+                if wrap:
+                    kernel.inputs[0] = TensorBox(StorageBox(source))
+            rebuilt = replace_computed_buffer_body(
+                source, source.data, graph.operations, pass_name="test"
+            )
+            self.assertIsNot(rebuilt, source)
+            self.assertIs(graph.get_buffer(staged.name), rebuilt)
+            for kernel in kernels:
+                with self.subTest(kernel=type(kernel).__name__, wrapped=wrap):
+                    self.assertIs(operand_buffer(kernel), rebuilt)
+                    if wrap:
+                        self.assertIsInstance(kernel.inputs[0], TensorBox)
+
+        for wrap in (False, True):
+            self._with_staged_matmul_collective(
+                lambda staged, wrap=wrap: rebuild(staged, wrap)
+            )
+
     def test_diagnostics_that_fail_never_fail_a_good_push(self):
         """The audit, the notes and the layout text may all break; the push
         still succeeds and records that they could not be built."""

@@ -3949,6 +3949,13 @@ def _repoint_mutation_targets(
       OUTER while_loop's own splice -- so the inner loop's carry can go
       stale one splice before it is itself spliced, producing the same
       "stuck at FixedLayout" crash as the mutation-target case above.
+    - An extern kernel's ``.inputs`` -- set once, when the kernel is lowered.
+      A collective and its wait (``AllReduceKernel``, ``WaitKernel``) read
+      their operand through ``inputs[0]``. Left unpatched they keep the old
+      object, which never gets a device layout; LX output staging then copies
+      its HBM drain from the new buffer and rejects it as not
+      addressing-equivalent to the operand (spyre-inference#1942, where
+      ``insert_bmm_padding`` rebuilt a matmul whose K is not stick-aligned).
 
     ``target``/a carry entry may be the bare buffer, or wrapped in one or
     more ``MutableBox``/``BaseView`` layers (``TensorBox(StorageBox(buf))``,
@@ -3989,6 +3996,16 @@ def _repoint_mutation_targets(
                         nested_inputs[i] = new_buf
                     else:
                         _repoint_reference_chain(inp)
+
+        # Extern kernels never sit in a loop body (``replace_op`` refuses one
+        # there), so the top-level ``operations`` holds every one of them.
+        if isinstance(candidate, ir.InputsKernel) and candidate.inputs:
+            if any(inp is old_buf for inp in candidate.inputs):
+                candidate.inputs = [
+                    new_buf if inp is old_buf else inp for inp in candidate.inputs
+                ]
+            for inp in candidate.inputs:
+                _repoint_reference_chain(inp)
 
 
 def replace_computed_buffer_body(
