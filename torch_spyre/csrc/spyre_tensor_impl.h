@@ -73,6 +73,7 @@ struct ReservedDimInfo {
   int64_t min;
   int64_t max;
   int64_t granularity;
+  bool operator==(const ReservedDimInfo&) const = default;
 };
 
 inline std::string elementArrangementToString(ElementArrangement ea) {
@@ -295,9 +296,23 @@ class SpyreTensorLayout {
     return spyre::elems_per_stick(this->device_dtype);
   }
 
+  /**
+   * Full equality, valid_elements included, matching std::hash below. An
+   * unknown map ({}) does not equal a populated one: unknown extents are not
+   * known to match.
+   */
   bool operator==(const SpyreTensorLayout& other) const {
-    // Include valid_elements (and update std::hash) after deprecated
-    // constructor call sites have migrated to the valid_elements overload.
+    return equals_ignoring_valid_elements(other) &&
+           this->valid_elements == other.valid_elements;
+  }
+
+  /**
+   * Equality of device geometry alone: device_size, stride_map, device_dtype
+   * and element_arrangement, but not valid_elements. Use it where the
+   * question is where the elements are, not which of them are meaningful
+   * (for example, whether a view can reuse its parent's DMA description).
+   */
+  bool equals_ignoring_valid_elements(const SpyreTensorLayout& other) const {
     return this->device_size == other.device_size &&
            this->stride_map == other.stride_map &&
            this->device_dtype == other.device_dtype &&
@@ -381,6 +396,17 @@ uint64_t get_device_size_in_bytes(const SpyreTensorLayout& stl);
 uint64_t get_device_size_in_bytes(const std::vector<int64_t>& device_size,
                                   const DataFormats& device_dtype);
 SpyreTensorLayout get_spyre_tensor_layout(const at::Tensor& tensor);
+
+// The SpyreTensorImpl behind a Spyre tensor, or an error for a tensor without
+// one. A view(dtype) of a Spyre tensor (t.view(torch.uint8)) shares the
+// storage but not the device layout: it is not a tracked view and its
+// TensorImpl is a plain TensorImpl, so a static_cast would read past it.
+// `op` names the operation ("a copy", "a view", "fill_/zero_") and `advice`
+// ends the message with what to do instead.
+SpyreTensorImpl* spyre_impl_or_reject(c10::TensorImpl* impl, const char* op,
+                                      const char* advice);
+SpyreTensorImpl* spyre_impl_or_reject(const at::TensorBase& tensor,
+                                      const char* op, const char* advice);
 void set_spyre_tensor_layout(const at::Tensor& tensor,
                              const SpyreTensorLayout& stl);
 std::vector<int64_t> get_spyre_tensor_sizes(const at::Tensor& tensor);
@@ -418,6 +444,12 @@ struct hash<spyre::SpyreTensorLayout> {
         seed, std::hash<size_t>{}(static_cast<size_t>(layout.device_dtype)));
     seed = c10::hash_combine(
         seed, std::hash<int>{}(static_cast<int>(layout.element_arrangement)));
+    for (const auto& [dims, count] : layout.valid_elements) {
+      seed = c10::hash_combine(seed, std::hash<size_t>{}(dims.size()));
+      for (int64_t d : dims)
+        seed = c10::hash_combine(seed, std::hash<int64_t>{}(d));
+      seed = c10::hash_combine(seed, std::hash<int64_t>{}(count));
+    }
     return seed;
   }
 };

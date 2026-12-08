@@ -163,6 +163,9 @@ def test_owner_evaluation_reuse_keeps_domain_and_range_checks():
     wrapped = {dim: sympy.Mod(_CORE_ID, 4)}
     evaluate = core_mapping_module._owner_at_core
     evaluate.cache_clear()
+    # core_mappings_equal answers from _owner_values when an earlier test has
+    # already compared these formulas, and then evaluates nothing to reuse.
+    core_mapping_module._owner_values.cache_clear()
     assert core_mappings_equal(direct, wrapped, 4)
     misses = evaluate.cache_info().misses
     assert core_mapping_module.owner_slots(direct, {dim: 4}, 4) == tuple(
@@ -1174,6 +1177,61 @@ def test_tile_ownership_view_runs_the_innermost_level_fastest():
     # The same two levels nested the other way walk the buffer differently.
     swapped = pass_utils_module.tile_ownership_view(prep, ((flat, 4), (head, 2)))
     assert not view.same_partition(swapped)
+
+
+def _prepare_rows_view(rows, device_rows):
+    """A view prep of a ``(rows, 64)`` buffer laid out ``[1, device_rows, 64]``,
+    read at ``64 * r + c``."""
+    r, c = sympy.symbols("r c", integer=True, nonnegative=True)
+    device_layout = pass_utils_module.SpyreTensorLayout(
+        [1, device_rows, 64],
+        [64, 64, 1],
+        DataFormats.SEN169_FP16,
+        {(0, 2): 64, (1,): rows},
+        ElementArrangement.STANDARD,
+    )
+    layout = pass_utils_module.FixedTiledLayout(
+        "spyre:0", pass_utils_module.torch.float16, [rows, 64], [64, 1], device_layout
+    )
+    iter_space = {r: rows, c: 64}
+    dep = pass_utils_module.MemoryDep(
+        "buf", 64 * r + c, tuple(iter_space), tuple(iter_space.values())
+    )
+    graph = SimpleNamespace(
+        _repeat_info={}, get_buffer=lambda name: SimpleNamespace(layout=layout)
+    )
+    rw = SimpleNamespace(writes={dep}, reads={dep})
+    with (
+        pass_utils_module.V.set_graph_handler(graph),
+        mock.patch.object(pass_utils_module, "op_read_writes", return_value=rw),
+        mock.patch.object(
+            pass_utils_module, "iteration_space_from_op", return_value=iter_space
+        ),
+    ):
+        prep = pass_utils_module._prepare_per_core_view(object(), dep, "buf")
+    assert prep is not None
+    return prep, r, c
+
+
+@pytest.mark.parametrize("device_rows", [7, 8])
+def test_tile_ownership_view_rounds_an_uneven_tiling_up(device_rows):
+    # 7 rows in 2 tiles of 4, the last running into an eighth row: the view an
+    # even tiling of 8 rows has, whether the buffer holds the eighth row
+    # (padded) or not (a tile of the loop, unpadded in its own layout).
+    prep, r, _ = _prepare_rows_view(7, device_rows)
+    view = pass_utils_module.tile_ownership_view(prep, ((r, 2),))
+    even, r8, _ = _prepare_rows_view(8, 8)
+    assert view is not None
+    assert view.same_partition(pass_utils_module.tile_ownership_view(even, ((r8, 2),)))
+    # The prep itself is left alone.
+    assert prep.iter_space[r] == 7 and prep.device_size[1] == device_rows
+
+
+def test_tile_ownership_view_refuses_an_uneven_tiling_of_the_stick_dim():
+    # 64 columns in 3 tiles: c indexes a stick and a place in it, not one
+    # device dim that a last tile could run into padding on.
+    prep, _, c = _prepare_rows_view(8, 8)
+    assert pass_utils_module.tile_ownership_view(prep, ((c, 3),)) is None
 
 
 def test_direct_axis_proof_budget_boundary():
