@@ -277,6 +277,9 @@ binds that write to the caller's buffer. Hence:
   below functionalization, so the write would be an undeclared side effect.
   A decomposition returns its result, or carries the destination and updates it
   with a functional `index_copy`.
+- With `active_count`, `out_dim` must be a `Gather`. On CPU every trip runs, so
+  an int `out_dim` would write the trips past the count into rows of `out` that
+  Spyre leaves alone. A `Gather` index can send those trips to a sink row.
 
 On Spyre:
 

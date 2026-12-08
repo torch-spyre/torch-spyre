@@ -774,7 +774,9 @@ def for_each_tile(
             at most the static trip count). The loop is still written for the
             static trip count, which is what runs on CPU, so trips past the
             count must be harmless there (a pad row read, a sink row written).
-            Needs a static trip count and ``reverse=False``. The count must be
+            Needs a static trip count and ``reverse=False``, and with ``out``,
+            ``out_dim=Gather``: an int ``out_dim`` writes those trips' tiles into
+            ``out`` on CPU, where Spyre leaves it alone. The count must be
             written on the device in the same kernel as the loop: a count passed
             straight from the host is a kernel input, which is not supported yet,
             so compute it with one device op (``active_count=cnt.abs()``).
@@ -849,6 +851,15 @@ def for_each_tile(
             raise ValueError(
                 "for_each_tile() active_count runs the first tiles only, which "
                 "reverse=True would not"
+            )
+        if (
+            out is not None
+            and isinstance(out_dim, int)
+            and not isinstance(out_dim, bool)
+        ):
+            raise ValueError(
+                "for_each_tile() active_count with out= and an int out_dim would "
+                "write past the count on CPU; use out_dim=Gather with a sink row"
             )
         if not isinstance(num_tiles, int):
             raise ValueError(
