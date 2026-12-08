@@ -351,15 +351,25 @@ implements:
   `spyre_shard_view`, a single-chunk view of one shard's allocation that
   keeps the parent storage alive. Copies are blocking by contract. A
   whole-tensor copy avoids waiting on each shard in turn:
-  host-to-device, every shard's DMA is enqueued before one synchronize,
-  and the strided gather of each shard runs on the calling thread into a
-  flex-owned buffer, so shard *i+1*'s repack overlaps shard *i*'s
-  in-flight DMA; device-to-host, the shards land in two shard-sized
-  staging tensors and each is written into the host tensor while the next
-  shard's DMA is in flight (a strided host slice cannot be a DMA
-  destination, and a contiguous one at a storage offset would be
-  clobbered by the conversion's zero-fill of the bytes before its
-  offset). A box
+  host-to-device, every shard's DMA is enqueued before one synchronize;
+  for each shard whose host slice needs repacking, the strided gather
+  runs on the calling thread into a flex-owned buffer, so shard *i+1*'s
+  repack overlaps shard *i*'s in-flight DMA. The exception is the first
+  shard of a contiguous `Shard(0)` host tensor: it is dense at storage
+  offset 0, so its DMA reads the user's pages directly — safe only
+  because of the trailing synchronize. Each shard's repacked source is
+  held until its DMA completes, so peak H2D staging is bounded only by
+  DMA progress, up to the whole tensor — unlike the two shard-sized D2H
+  buffers described below. A non-dense host source — an expanded
+  (stride-0) or gapped layout the DCI cannot describe — is materialized
+  once as a whole-tensor host copy before the scatter (the extra host
+  memory a caller pays for such a source); a transposed
+  (permuted-contiguous) source keeps its strides in the DCI.
+  Device-to-host, the shards land in two shard-sized staging tensors and
+  each is written into the host tensor while the next shard's DMA is in
+  flight (a strided host slice cannot be a DMA destination, and a
+  contiguous one at a storage offset would be clobbered by the
+  conversion's zero-fill of the bytes before its offset). A box
   view (below) is copied to the CPU from only the shards it overlaps: each
   is copied whole into a CPU buffer and the part inside the box is taken
   from there (copying only the box's part of each shard is a planned
