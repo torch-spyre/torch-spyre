@@ -75,7 +75,7 @@ from spyre_clickhouse_ingest.options import (
     artifact_spec,
     ci_tags,
 )
-from spyre_clickhouse_ingest.registry import MISC, tag_families
+from spyre_clickhouse_ingest.registry import MISC
 from spyre_clickhouse_ingest.resolver import (
     ensure,
     is_misc_fallback,
@@ -1739,12 +1739,6 @@ def _write_named_artifact_verdicts(client, v2db: str, args, legs: dict) -> bool:
         except ValueError as err:
             print(f"  [warn] v2: {err}; tag skipped", file=sys.stderr)
     options["tags"] = kept
-    if options["tag_family"] and options["tag_family"] not in tag_families():
-        print(
-            f"  [warn] v2: unknown --tag-family {options['tag_family']!r}; ignored",
-            file=sys.stderr,
-        )
-        options["tag_family"] = ""
     # A test leg did not build what it ran; the build's own record (write-once) wins.
     # A GHA delta is the leg's own build.
     if spec.startswith("gha:"):
