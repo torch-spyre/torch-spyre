@@ -17,6 +17,7 @@ import operator
 import os
 import logging
 import math
+import sys
 import threading
 from contextlib import contextmanager
 from typing import Any, Callable, Union
@@ -1749,6 +1750,90 @@ def clone(x, *, memory_format=None):
         result.realize()
         result.freeze_layout_with_stride_order(stride_order)
     return result
+
+
+def _slice_cuts_padded_merge(x, dim, start, end, step) -> bool:
+    """Whether slicing ``x`` along ``dim`` reads a run of a merged dim that no
+    device layout of its base can address.
+
+    ``x`` is a reshape that merges base dims into ``dim`` (``[2, 8, 40]`` read as
+    ``[2, 320]``), and an inner merged dim is not a whole number of sticks, so
+    every layout of the base pads it: its rows are never contiguous with the
+    dim outside it.  A slice that starts or ends inside such a row (``[:, 64:]``,
+    ``[:, :256]``) is then not a box of device coordinates (issue #6795). A
+    slice on whole rows (``[:, 40:]``) is, and is left alone.
+    """
+    if step != 1 or not isinstance(x, ir.TensorBox):
+        return False
+    view = x.data
+    if not isinstance(view, ir.ReinterpretView):
+        return False
+    try:
+        base_layout = view.data.get_layout()
+        view_layout = view.get_layout()
+        base_size = [int(s) for s in base_layout.size]
+        base_stride = [int(s) for s in base_layout.stride]
+        size = int(view_layout.size[dim])
+        stride = int(view_layout.stride[dim])
+        start = 0 if start is None else int(start)
+        end = size if end is None else int(end)
+    except (TypeError, NotImplementedError, AttributeError):
+        return False  # symbolic sizes or bounds, or no base layout
+    start = max(start + size if start < 0 else start, 0)
+    end = min(end + size if end < 0 else end, size)
+    if start == 0 and end == size or stride <= 0:
+        return False
+    merged = sorted(
+        (
+            j
+            for j in range(len(base_size))
+            if base_size[j] > 1 and stride <= base_stride[j] < stride * size
+        ),
+        key=lambda j: -base_stride[j],
+    )
+    if len(merged) < 2:
+        return False
+    eps = get_elem_in_stick(base_layout.dtype)
+    if all(base_size[j] % eps == 0 for j in merged[1:]):
+        return False
+    row = base_stride[merged[0]] // stride
+    return start % row != 0 or (end - start) % row != 0
+
+
+@register_spyre_lowering(torch.ops.aten.slice.Tensor, type_promotion_kind=None)
+def slice_(x, dim=0, start=None, end=None, step=1):
+    dim = dim % len(x.get_size())
+    if not _slice_cuts_padded_merge(x, dim, start, end, step):
+        return lowering.slice_(
+            x,
+            dim,
+            0 if start is None else start,
+            sys.maxsize if end is None else end,
+            step,
+        )
+    # Copy the merged view into a buffer of its own shape, where the merged dim
+    # is one dense dim and the slice is plain indexing, then copy the slice out
+    # so no offset reaches the consumer: a matmul reading the slice of the first
+    # copy at a mid-stick offset got wrong values instead of rejecting it.  An
+    # aten.clone in the graph cannot do this: Inductor drops it as a no-op.  The
+    # copies are built without this module's clone origin: the clone layout rule
+    # cannot read a reshape that cuts the stick, while the single-argument rule
+    # relocates the stick first, as it does for reshape(2, 320) * 2.
+    x = _dense_copy(x)
+    x = lowering.slice_(
+        x, dim, 0 if start is None else start, sys.maxsize if end is None else end
+    )
+    return _dense_copy(x)
+
+
+def _dense_copy(x):
+    """``x`` copied into a realized buffer with contiguous strides."""
+    x = lowering.clone(x)
+    x.realize()
+    x.freeze_layout_with_stride_order(
+        ir.get_stride_order(ir.FlexibleLayout.contiguous_strides(x.get_size()))
+    )
+    return x
 
 
 def _reoffset(node, offset):

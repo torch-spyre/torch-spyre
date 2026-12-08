@@ -101,6 +101,7 @@ from .provenance import preserve_provenance
 from .views import (
     AlignmentInputs,
     build_alignment_inputs,
+    check_coordinates_alignable,
     compute_coordinates,
 )
 
@@ -2105,9 +2106,18 @@ def device_coordinates(
         # single counter spanning both stops measuring either.
         COUNTERS.bump(DEVICE_COORDINATES)
     index = per_trip_index(op, dep.index) if op is not None else dep.index
-    coords = alignment_coordinates(stl, index, dep.ranges, indirect_sizes)
+    repeat_info: dict[sympy.Symbol, dict] = {}
+    coords = alignment_coordinates(
+        stl, index, dep.ranges, indirect_sizes, repeat_info_out=repeat_info
+    )
     if check_stick_expr:
         _check_stick_expr_supported(coords[-1], stl.elems_per_stick())
+        # A layout whose coordinates alignment would cut into partial groups,
+        # or whose offset needs a carry, reads the wrong elements (issue
+        # #6795); report it here so layout selection moves on to another.
+        check_coordinates_alignable(
+            stl.device_size, coords, dep.ranges, indirect_sizes, frozenset(repeat_info)
+        )
     return coords
 
 

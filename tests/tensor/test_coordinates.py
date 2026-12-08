@@ -73,6 +73,7 @@ from torch_spyre._inductor.views import (
     _coordinates_memo_key,
     _decompose_constant_offset,
     align_tensors,
+    check_coordinates_alignable,
     compute_coordinates,
     normalize_coordinates,
     tiling_expr_to_device_expr,
@@ -1065,16 +1066,24 @@ class TestFactorizedMatmulCandidates(TestCase):
         """Only a gap-free mixed-radix view, windowed on whole inner dims, collapses."""
         scenarios = (
             # Heads stride 256 over a 128-wide D leaves a gap between heads.
-            self._same_graph_attention_scenario(host_stride=(262144, 4096, 256, 1)),
+            (
+                self._same_graph_attention_scenario(host_stride=(262144, 4096, 256, 1)),
+                "contiguous host dimension",
+            ),
             # 2000 elements end in the middle of a head (not a multiple of D).
-            self._same_graph_attention_scenario(contraction_range=2000),
+            # No layout of x can be read: its loops would stop at the last whole
+            # head (issue #6795).
+            (
+                self._same_graph_attention_scenario(contraction_range=2000),
+                "leaves a partial group",
+            ),
         )
-        for arg, contraction, source in scenarios:
+        for (arg, contraction, source), match in scenarios:
             with self.subTest(
                 stride=arg.layout.stride,
                 contraction_range=arg.dep.ranges[contraction],
             ):
-                with self.assertRaisesRegex(Unsupported, "contiguous host dimension"):
+                with self.assertRaisesRegex(Unsupported, match):
                     generate_stl_with_required_stick(
                         arg, contraction, BATCH_MATMUL_OP, "x"
                     )
@@ -2481,6 +2490,78 @@ class TestOutputIsIndirectlyMutated(TestCase):
         """The host-only callers pass no op, and must still get a relocation."""
         self.assertFalse(output_is_indirectly_mutated(None))
         self.assertFalse(output_is_indirectly_mutated(self._op("buf0")))
+
+
+class TestSliceOfMergedDimAlignment(TestCase):
+    """A slice of ``[2, 8, 40].reshape(2, 320)`` along the merged dim (#6795).
+
+    The read ``320*c0 + c1 + start`` crosses the 40-wide rows.  Alignment must
+    either address it exactly or raise; it used to drop a row offset, fuse
+    offsets in the wrong units, cut off a partial last row, and lose a carry.
+    """
+
+    c0, c1 = sympy.symbols("c0 c1", integer=True, nonnegative=True)
+    # Restickified input: the 40-wide dim outermost and padded to a stick.
+    PADDED = ([64, 8, 1, 2, 64], [1, 40, 0, 320, 0])
+    # The same dims dense and in host order: [8, 40] is one 320-wide run.
+    DENSE = ([2, 8, 40, 64], [320, 40, 1, 0])
+
+    def _coords(self, layout, start, length):
+        size, stride = layout
+        ranges = {self.c0: 2, self.c1: length}
+        index = 320 * self.c0 + self.c1 + start
+        return size, compute_coordinates(size, stride, ranges, index), ranges
+
+    def _align(self, start, length):
+        size, coords, _ = self._coords(self.PADDED, start, length)
+        it_space = {self.c0: (sympy.Integer(2), 1), self.c1: (sympy.Integer(length), 1)}
+        out = {
+            "size": [length, 1, 2, 64],
+            "coordinates": [self.c1, sympy.S.Zero, self.c0, sympy.S.Zero],
+        }
+        return align_tensors(it_space, [{"size": size, "coordinates": coords}, out])
+
+    def test_fused_offset_counts_inner_elements(self):
+        size, coords, ranges = self._coords(self.DENSE, 64, 256)
+        terms = normalize_coordinates(
+            dict(ranges), size, coords, lambda: sympy.Symbol("z")
+        )
+        merged = next(t for t in terms if t.var == self.c1)
+        # floor(c1/40) + 1 and Mod(c1, 40) + 24 are c1 + 64, not c1 + 25.
+        self.assertEqual((merged.dim_size, merged.offset), (320, 64))
+
+    def test_row_offset_on_a_row_coordinate_is_kept(self):
+        # [:, 40:]: the row coordinate is floor(c1/40) + 1; 1 // 40 dropped it.
+        space, tensors, _ = self._align(40, 280)
+        (row_var,) = (v for v, (r, _) in space.items() if int(r) == 7)
+        self.assertIn(row_var + 1, tensors[0]["coordinates"])
+
+    def test_partial_last_row_raises(self):
+        # [:, :256]: 256 is 6 rows of 40 and 16 more; 40 x 6 loops lose 16.
+        with self.assertRaisesRegex(Unsupported, "leaves a partial group"):
+            self._align(0, 256)
+
+    def test_offset_needing_a_carry_raises(self):
+        # [:, 64:]: Mod(c1, 40) + 24 runs into the padding instead of the next row.
+        with self.assertRaisesRegex(Unsupported, "carry"):
+            self._align(64, 256)
+
+    def test_layout_check_rejects_only_unaddressable_reads(self):
+        for layout, start, length, ok in (
+            (self.PADDED, 40, 280, True),
+            (self.PADDED, 0, 320, True),
+            (self.PADDED, 0, 256, False),
+            (self.PADDED, 64, 256, False),
+            (self.DENSE, 64, 256, True),
+            (self.DENSE, 0, 256, True),
+        ):
+            with self.subTest(layout=layout, start=start, length=length):
+                size, coords, ranges = self._coords(layout, start, length)
+                if ok:
+                    check_coordinates_alignable(size, coords, ranges)
+                else:
+                    with self.assertRaises(Unsupported):
+                        check_coordinates_alignable(size, coords, ranges)
 
 
 if __name__ == "__main__":

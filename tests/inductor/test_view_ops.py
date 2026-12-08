@@ -35,6 +35,8 @@ Stick alignment reference:
   fp32         →  32 elements per stick  (128 B / 4 B)
 """
 
+import math
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -2712,3 +2714,61 @@ class TestSplitSize1:
             ),
             x,
         )
+
+
+@pytest.mark.parametrize(
+    ("shape", "dim", "start", "end"),
+    [
+        # Slices of the merged 320-wide dim that start or end inside a 40-wide
+        # row: copied into their own buffer before the slice.
+        pytest.param((2, 8, 40), 1, 64, None, id="start_in_row_and_stick"),
+        pytest.param((2, 8, 40), 1, 24, None, id="start_in_row"),
+        pytest.param((2, 8, 40), 1, 128, None, id="start_on_stick"),
+        pytest.param((2, 8, 40), 1, 0, 256, id="end_in_row"),
+        pytest.param((2, 8, 40), 1, 24, 300, id="both_in_row"),
+        # Slices on whole rows: read in place, with the row offset kept.
+        pytest.param((2, 8, 40), 1, 40, None, id="start_on_row"),
+        pytest.param((2, 8, 40), 1, 80, 200, id="whole_rows"),
+        # A row slice at a storage offset, which was right already.
+        pytest.param((4, 8, 40), 0, 2, None, id="rows"),
+    ],
+)
+def test_reshape_then_slice_compiled_6795(shape, dim, start, end):
+    """A slice of a reshape that merges an unaligned dim reads what CPU reads."""
+    # Integers below 251 are exact in fp16, so the comparison is exact.
+    x = (torch.arange(math.prod(shape)) % 251).to(torch.float16).reshape(shape)
+    index = (slice(None),) * dim + (slice(start, end),)
+
+    def fn(t):
+        return t.reshape(shape[0], 320)[index] * 2
+
+    compare_with_cpu(fn, x, atol=0, rtol=0, run_compile=True, run_eager=False)
+
+
+@pytest.mark.parametrize("consumer", ["matmul", "sum_last", "sum_first"])
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        pytest.param(64, None, id="start_on_stick"),
+        pytest.param(24, 300, id="start_mid_stick"),
+        pytest.param(0, 256, id="end_in_row"),
+    ],
+)
+def test_reshape_then_slice_consumers_6795(start, end, consumer):
+    """Non-pointwise consumers of the sliced reshape read what CPU reads.
+
+    A matmul read the slice of the merged copy at a mid-stick offset and got
+    wrong values, so the slice is copied out on its own (#6795).
+    """
+    # Small integers keep the sums and the {0, 1} matmul exact in fp16.
+    x = torch.randint(-2, 3, (2, 8, 40)).to(torch.float16)
+    width = len(range(320)[start:end])
+    w = torch.randint(0, 2, (width, 64)).to(torch.float16)
+
+    def fn(t, w):
+        s = t.reshape(2, 320)[:, start:end]
+        if consumer == "matmul":
+            return s @ w
+        return s.sum(-1 if consumer == "sum_last" else 0)
+
+    compare_with_cpu(fn, x, w, atol=0, rtol=0, run_compile=True, run_eager=False)

@@ -1971,9 +1971,17 @@ def generate_stl_with_required_stick(
     if stl is not None:
         return stl
 
+    reason = ""
+    if not candidates and arg.layouts:
+        # No layout could even be read; say why, rather than leave only the
+        # generic message below.
+        try:
+            device_coordinates(next(iter(arg.layouts)), arg.dep, None)
+        except Unsupported as e:
+            reason = f": {e}"
     raise Unsupported(
         f"{reduction_type}: cannot restickify any input layout of {label} "
-        f"to carry {label}_var={stick_var}"
+        f"to carry {label}_var={stick_var}{reason}"
     )
 
 

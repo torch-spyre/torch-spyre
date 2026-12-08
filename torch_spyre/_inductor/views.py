@@ -998,11 +998,14 @@ def normalize_coordinates(
                 )
             )
         ):
-            # fuse terms
+            # fuse terms.  The outer offset counts outer steps, each spanning the
+            # inner dim, so it is rescaled into inner steps before the two add:
+            # floor(c/40) + 1 and Mod(c, 40) + 24 fuse into c + 64, not c + 25
+            # (issue #6795).
             fused_term.num = term.num
             fused_term.den = term.den
+            fused_term.offset = fused_term.offset * term.dim_size + term.offset
             fused_term.dim_size *= term.dim_size
-            fused_term.offset += term.offset
         else:
             if fused_term.dim_size > 1 or fused_term.var is not None:
                 fused_terms.append(fused_term)
@@ -1109,6 +1112,166 @@ def _concrete_alignment_value(expr: sympy.Expr) -> int | float:
     return int(expr)
 
 
+def _collect_splits(
+    all_terms: list[list[Term]],
+    stick_dim: list,
+    stick_size: list,
+    repeat_info: dict,
+    splits: dict,
+) -> None:
+    """Add the split points (den and mod) of every term in ``all_terms`` to
+    ``splits``, leaving out the stick size of each tensor's stick variable."""
+    for i, terms in enumerate(all_terms):
+        for term in terms:
+            if term.var is not None:
+                if term.den != stick_size[i] or term.var != stick_dim[i]:
+                    # add den to splits unless stick dim and stick size
+                    splits.setdefault(term.var, set()).add(term.den)
+                if (
+                    term.mod != stick_size[i]
+                    or term.var != stick_dim[i]
+                    or term.var in repeat_info.keys()
+                ):
+                    # add mod to splits unless stick dim and stick size
+                    splits.setdefault(term.var, set()).add(term.mod)
+
+
+def _check_splits_cover_ranges(
+    splits: dict,
+    var_ranges: dict,
+    indirect_sizes: "dict[sympy.Symbol, int] | None",
+) -> None:
+    """Raise ``Unsupported`` when the loops cut from a variable's splits would
+    not reach every value of the variable.
+
+    Each segment of a split chain becomes a loop of ``split[i + 1] // split[i]``
+    iterations, so a boundary that does not divide the next one drops the last,
+    partial group: ``reshape(2, 320)[:, :256]`` over a 40-wide dim splits ``c1``
+    at ``{1, 40, 256}`` into 40 x 6 = 240 iterations and never touches the last
+    16 elements (issue #6795).
+    """
+    for var, split in splits.items():
+        if len(split) < 2:
+            continue
+        if var in var_ranges:
+            var_range = var_ranges[var]
+        elif indirect_sizes is not None and var in indirect_sizes:
+            var_range = indirect_sizes[var]
+        else:
+            continue
+        try:
+            points = [int(s) for s in sorted(split)]
+            var_range = int(var_range)
+        except (TypeError, ValueError):
+            continue  # a symbolic or unbounded split cannot be checked
+        covered = points[0]
+        for low, high in zip(points, points[1:]):
+            covered *= high // low
+        if covered < min(var_range, points[-1]):
+            raise Unsupported(
+                f"variable {var} (range {var_range}) splits at {points}, whose "
+                f"loops reach only {covered} of its values: a boundary that does "
+                "not divide the next one leaves a partial group"
+            )
+
+
+def _check_offsets_do_not_wrap(
+    terms: list[Term],
+    var_ranges: dict,
+    repeat_info: dict,
+) -> None:
+    """Raise ``Unsupported`` for a non-stick term that wraps and carries an offset.
+
+    A coordinate ``Mod(v, m) + o`` built from a linear index (``v + 64`` read
+    over a 40-wide dim gives ``Mod(c1, 40) + 24``) needs the carry of
+    ``Mod(v + o, m)``: past ``m - o`` it should wrap into the next dim, but it
+    runs into the padding of this one instead (issue #6795).  A repeat variable
+    is exempt: there the index itself holds ``Mod(v, m) + o``, which is exact.
+    The stick term is left to ``_check_stick_expr_supported``.
+    """
+    for term in terms[:-1]:
+        if (
+            term.var is None
+            or term.mod is None
+            or term.var in repeat_info
+            or not isinstance(term.offset, (int, sympy.Integer))
+            or term.offset == 0
+            or term.var not in var_ranges
+        ):
+            continue
+        try:
+            wraps = int(term.mod) < int(var_ranges[term.var])
+        except (TypeError, ValueError):
+            continue  # symbolic modulus or range
+        if wraps:
+            raise Unsupported(
+                f"coordinate of {term.var} wraps at {term.mod} below its range "
+                f"{var_ranges[term.var]} and has offset {term.offset}; the carry "
+                "into the next dim cannot be expressed"
+            )
+
+
+def check_coordinates_alignable(
+    size: Sequence[sympy.Expr],
+    coordinates: Sequence[sympy.Expr],
+    var_ranges: dict[sympy.Symbol, sympy.Expr],
+    indirect_sizes: "dict[sympy.Symbol, int] | None" = None,
+    repeat_vars: "frozenset[sympy.Symbol]" = frozenset(),
+) -> None:
+    """Raise ``Unsupported`` when one tensor's coordinates cannot be aligned
+    without reading or writing the wrong elements.
+
+    This is the single-tensor part of the checks ``align_tensors_pure`` makes, so
+    layout selection can reject a layout that would fail them (issue #6795)
+    instead of committing to it.  Failures of ``normalize_coordinates`` itself are
+    not reported here; alignment reports them for the layout that is chosen.
+    """
+    ranges = {v: _concretize_for_cmp(r) for v, r in var_ranges.items()}
+    key = (
+        tuple(size),
+        tuple(coordinates),
+        tuple(ranges.items()),
+        None if indirect_sizes is None else tuple(indirect_sizes.items()),
+        repeat_vars,
+    )
+    try:
+        hash(key)
+    except TypeError:
+        _check_coordinates_alignable_uncached(*key)
+    else:
+        _check_coordinates_alignable_memo(*key)
+
+
+@clear_on_fresh_cache
+@functools.lru_cache(maxsize=1 << 16)
+def _check_coordinates_alignable_memo(*key) -> None:
+    _check_coordinates_alignable_uncached(*key)
+
+
+def _check_coordinates_alignable_uncached(
+    size, coordinates, ranges, indirect_sizes, repeat_vars
+) -> None:
+    var_ranges = dict(ranges)
+    indirect = None if indirect_sizes is None else dict(indirect_sizes)
+    counter = [0]
+
+    def synthetic_var():
+        counter[0] += 1
+        return sympy.Symbol(f"_align_check_z{counter[0]}")
+
+    try:
+        terms = normalize_coordinates(
+            dict(var_ranges), list(size), list(coordinates), synthetic_var, indirect
+        )
+    except Exception:  # noqa: BLE001 - reported by align_tensors if chosen
+        return
+    repeat_info = dict.fromkeys(repeat_vars)
+    _check_offsets_do_not_wrap(terms, var_ranges, repeat_info)
+    splits: dict = {}
+    _collect_splits([terms], [terms[-1].var], [terms[-1].dim_size], repeat_info, splits)
+    _check_splits_cover_ranges(splits, var_ranges, indirect)
+
+
 def align_tensors_pure(
     inputs: AlignmentInputs,
 ) -> tuple[
@@ -1184,20 +1347,10 @@ def align_tensors_pure(
                 all_vars[term.var] = None
 
     splits: dict[sympy.Symbol, sympy.Expr] = {var: set() for var in all_vars}
-
-    for i, terms in enumerate(all_terms):
-        for term in terms:
-            if term.var is not None:
-                if term.den != stick_size[i] or term.var != stick_dim[i]:
-                    # add den to splits unless stick dim and stick size
-                    splits[term.var].add(term.den)
-                if (
-                    term.mod != stick_size[i]
-                    or term.var != stick_dim[i]
-                    or term.var in repeat_info.keys()
-                ):
-                    # add mod to splits unless stick dim and stick size
-                    splits[term.var].add(term.mod)
+    _collect_splits(all_terms, stick_dim, stick_size, repeat_info, splits)
+    for terms in all_terms:
+        _check_offsets_do_not_wrap(terms, var_ranges, repeat_info)
+    _check_splits_cover_ranges(splits, var_ranges, indirect_sizes)
 
     # Insert restored size-1 dimensions with offset/gap to the other tensors
     for var in new_vars:
@@ -1328,6 +1481,13 @@ def align_tensors_pure(
             if low == high:
                 size.append(dim_size)
                 coordinates.append(var + offset)
+            elif splits[var][low] == den:
+                # ``offset`` counts steps of this term's dim, each ``den``
+                # elements of ``var``; the segments below divide elements.
+                # Without this, floor(c1/40) + 1 lost its row: 1 // 40 == 0
+                # (issue #6795).  The outer stick dim (low forced to 0) keeps
+                # its offset in sticks for the adjustment after the loop.
+                offset *= den
             for i in reversed(range(low, high)):
                 if i == splits[var].index(mod) - 1:
                     # upper bound of iteration range is dim_size * den
@@ -1335,7 +1495,19 @@ def align_tensors_pure(
                 else:
                     # upper bound of iteration range is split
                     size.append(splits[var][i + 1] // splits[var][i])
-                coordinates.append(remap[var][i] + offset // splits[var][i])
+                segment_offset = offset // splits[var][i]
+                if (
+                    i != high - 1
+                    and isinstance(segment_offset, (int, sympy.Integer))
+                    and segment_offset != 0
+                ):
+                    # An inner segment runs over its whole range, so any offset
+                    # on it overflows into the next segment without a carry.
+                    raise Unsupported(
+                        f"offset {segment_offset} on inner segment {i} of {var} "
+                        f"(splits {splits[var]}) would need a carry"
+                    )
+                coordinates.append(remap[var][i] + segment_offset)
                 offset %= splits[var][i]
             if var == stick_dim[j] and den == stick_size[j] and den not in splits[var]:
                 # outer stick dim
