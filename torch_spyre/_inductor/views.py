@@ -1450,11 +1450,9 @@ def align_tensors_pure(
             low = 0 if stick_term else splits[var].index(den)
             if mod in splits[var]:
                 high = splits[var].index(mod)
-            elif stick_term:
-                high = 0
             else:
-                # A non-stick coordinate whose mod is not a split point cannot be
-                # decomposed; dropping it would silently lose the mod.
+                # A mod that is not a split point cannot be decomposed, and dropping
+                # it would lose the mod. This includes (x % 64) // 64 on a stick.
                 raise Unsupported(
                     f"coordinate for {var} has mod {mod} that is not a split point "
                     f"{sorted(splits[var])}"
