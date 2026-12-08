@@ -42,6 +42,7 @@
 
 #include "job_plan.h"
 #include "kernel_provenance_registry.h"
+#include "layout_guard.h"
 
 #ifdef USE_SPYRE_CCL
 #include <pybind11/chrono.h>
@@ -329,6 +330,7 @@ PYBIND11_MODULE(_C, m) {
 
   // Register the native scratchpad layout packer accelerator.
   torch_spyre::scratchpad::register_perm_layout_native(m);
+  spyre::register_layout_guard(m);
 
   py::enum_<spyre::ElementArrangement>(m, "ElementArrangement")
       .value("STANDARD", spyre::ElementArrangement::STANDARD)
