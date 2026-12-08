@@ -9824,6 +9824,84 @@ class TestHoistedInputClone(unittest.TestCase):
         self.assertEqual(starts["x"], ops.index(entry))
         self.assertEqual(ends["x"], len(ops))
 
+    def test_loop_entry_is_the_first_op_of_the_outermost_loop(self):
+        from torch_spyre._inductor.scratchpad.utils import loop_entry
+
+        pre = _LoopOp("pre")
+        head = _LoopOp("head", (0,))
+        inner = _LoopOp("inner", (0, 1))
+        later = _LoopOp("later", (0,))
+        other = _LoopOp("other", (1,))
+        program = LoopProgram(self._graph([pre, head, inner, later, other]))
+        self.assertIs(loop_entry(program, inner), head)
+        self.assertIs(loop_entry(program, later), head)
+        self.assertIs(loop_entry(program, other), other)
+        self.assertIsNone(loop_entry(program, pre))
+
+    def test_hoist_allowed_when_a_non_member_op_follows_the_last_reader(self):
+        """In a built loop body, an op after the last reader keeps the hoist.
+
+        ``clone`` has no ``loop_member`` but runs in the body, after ``reader``,
+        so ``reader`` is not the loop's last op: the end override widens x
+        through the loop and the reverse-parent edge cannot take its slot.
+        """
+        from torch_spyre._inductor.loop_node import LoopNode, OpsView
+        from torch_spyre._inductor.scratchpad import utils as utils_module
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _hoisted_input_clone_entry,
+        )
+
+        pre = _LoopOp("pre")
+        head = _LoopOp("head")
+        reader = _LoopOp("reader")
+        clone = _LoopOp("clone")
+        loop = LoopNode("loop", [head, reader, clone], induction=None, trip_count=4)
+        rw = {
+            "pre": SimpleNamespace(reads=[], writes=[SimpleNamespace(name="pre")]),
+            "head": SimpleNamespace(reads=[], writes=[SimpleNamespace(name="head")]),
+            "reader": SimpleNamespace(
+                reads=[SimpleNamespace(name="x")],
+                writes=[SimpleNamespace(name="reader")],
+            ),
+            "clone": SimpleNamespace(reads=[], writes=[SimpleNamespace(name="clone")]),
+        }
+        graph = SimpleNamespace(
+            operations=OpsView([pre, loop]), graph_input_names=["x"]
+        )
+        with (
+            patch.object(
+                utils_module, "op_read_writes", side_effect=lambda op: rw[op.name]
+            ),
+            patch.object(
+                loop_queries_module,
+                "op_read_writes",
+                side_effect=lambda op: rw[op.name],
+            ),
+        ):
+            program = LoopProgram(graph)
+            self.assertIs(
+                _hoisted_input_clone_entry(graph, "x", [reader], program=program),
+                head,
+            )
+            self.assertIn("x", utils_module.loop_lifetime_overrides(program)[1])
+
+    def test_hoist_check_raises_on_a_program_from_before_an_edit(self):
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _hoisted_input_clone_entry,
+        )
+
+        head = _LoopOp("head", (0,))
+        consumer = _LoopOp("bmm", (0,))
+        tail = _LoopOp("add", (0,))
+        graph = self._graph([_LoopOp("pre"), head, consumer, tail])
+        program = LoopProgram(graph)
+        graph.operations.insert(1, _LoopOp("inserted"))
+        with (
+            patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
+            self.assertRaisesRegex(RuntimeError, r"_hoisted_input_clone_entry.*stale"),
+        ):
+            _hoisted_input_clone_entry(graph, "x", [consumer], program=program)
+
     def test_hoist_entry_for_an_in_loop_first_consumer(self):
         from torch_spyre._inductor.scratchpad.allocator import (
             _hoisted_input_clone_entry,
@@ -9834,7 +9912,12 @@ class TestHoistedInputClone(unittest.TestCase):
         consumer = _LoopOp("bmm", (0,))
         tail = _LoopOp("add", (0,))  # loop ends with an op that does not read x
         graph = self._graph([pre, head, consumer, tail])
-        self.assertIs(_hoisted_input_clone_entry(graph, "x", [consumer]), head)
+        self.assertIs(
+            _hoisted_input_clone_entry(
+                graph, "x", [consumer], program=LoopProgram(graph)
+            ),
+            head,
+        )
 
     def test_no_hoist_when_the_first_consumer_is_outside_any_loop(self):
         from torch_spyre._inductor.scratchpad.allocator import (
@@ -9844,8 +9927,11 @@ class TestHoistedInputClone(unittest.TestCase):
         consumer = _LoopOp("add")
         in_loop = _LoopOp("bmm", (0,))
         graph = self._graph([consumer, in_loop])
-        self.assertIsNone(_hoisted_input_clone_entry(graph, "x", [consumer, in_loop]))
-        self.assertIsNone(_hoisted_input_clone_entry(graph, "x", []))
+        program = LoopProgram(graph)
+        self.assertIsNone(
+            _hoisted_input_clone_entry(graph, "x", [consumer, in_loop], program=program)
+        )
+        self.assertIsNone(_hoisted_input_clone_entry(graph, "x", [], program=program))
 
     def test_no_hoist_when_any_op_mutates_the_input(self):
         from torch_spyre._inductor.scratchpad.allocator import (
@@ -9855,7 +9941,11 @@ class TestHoistedInputClone(unittest.TestCase):
         consumer = _LoopOp("bmm", (0,))
         writer = _LoopOp("copy_", (0,), mutates=["x"])
         graph = self._graph([consumer, writer, _LoopOp("add", (0,))])
-        self.assertIsNone(_hoisted_input_clone_entry(graph, "x", [consumer, writer]))
+        self.assertIsNone(
+            _hoisted_input_clone_entry(
+                graph, "x", [consumer, writer], program=LoopProgram(graph)
+            )
+        )
 
     def test_no_hoist_across_an_extern_kernel_before_the_first_use(self):
         from torch_spyre._inductor.scratchpad.allocator import (
@@ -9866,7 +9956,11 @@ class TestHoistedInputClone(unittest.TestCase):
         extern = _extern_op("fallback")
         consumer = _LoopOp("bmm", (0,))
         graph = self._graph([head, extern, consumer, _LoopOp("add", (0,))])
-        self.assertIsNone(_hoisted_input_clone_entry(graph, "x", [consumer]))
+        self.assertIsNone(
+            _hoisted_input_clone_entry(
+                graph, "x", [consumer], program=LoopProgram(graph)
+            )
+        )
 
     def test_no_hoist_across_multi_output_fallback_after_the_last_use(self):
         from torch._inductor.ir import FallbackKernel
@@ -9895,8 +9989,11 @@ class TestHoistedInputClone(unittest.TestCase):
         tail.get_mutation_names.return_value = []
         ops = [head, reader, fallback, tail]
         with config.patch({"enable_lx_context_switching": True}):
+            graph = self._graph(ops)
             self.assertIsNone(
-                _hoisted_input_clone_entry(self._graph(ops), "x", [reader])
+                _hoisted_input_clone_entry(
+                    graph, "x", [reader], program=LoopProgram(graph)
+                )
             )
             result = self._run_input_push(ops, [reader])
         result.editor.push_allocation_with_clone.assert_called_once_with(
@@ -10057,7 +10154,9 @@ class TestHoistedInputClone(unittest.TestCase):
                     parent_size_per_core=2048,
                 )
                 users = [gate, tail] if tail_reads_x else [gate]
-                entry = _hoisted_input_clone_entry(graph, "x", users)
+                entry = _hoisted_input_clone_entry(
+                    graph, "x", users, program=LoopProgram(graph)
+                )
                 self.assertEqual(edge, tail_reads_x)
                 if tail_reads_x:
                     self.assertNotIn("x", ends)

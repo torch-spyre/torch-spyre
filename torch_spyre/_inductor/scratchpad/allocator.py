@@ -122,7 +122,7 @@ from torch_spyre._inductor.scratchpad.utils import (
     _get_buffer_user_deps,
     _would_produce_lx_back_gap,
     OP_OUTPUT_NOT_GOOD_FOR_LX_REUSE,
-    counted_loop_entry,
+    loop_entry,
     loop_lifetime_overrides,
     is_loop_carry_storage as _is_loop_carry_storage,
 )
@@ -150,7 +150,6 @@ from torch_spyre._inductor.constants import (
 from torch_spyre._inductor import config, timing_recorder
 from torch_spyre._inductor.logging_utils import get_inductor_logger, warn_once
 from torch_spyre._inductor.loop_facts import (
-    counted_loop_path,
     enclosing_loops,
     is_looped,
 )
@@ -727,7 +726,11 @@ def _read_after_mutation(graph: GraphLowering, name: str, uses: list[int]) -> bo
 
 
 def _hoisted_input_clone_entry(
-    graph: GraphLowering, name: str, users: Sequence[Operation]
+    graph: GraphLowering,
+    name: str,
+    users: Sequence[Operation],
+    *,
+    program: LoopProgram,
 ) -> Optional[Operation]:
     """Where an LX clone of graph input ``name`` may run once, before its loop.
 
@@ -741,51 +744,59 @@ def _hoisted_input_clone_entry(
     no address, no lifetime and no capacity -- only how often the HBM read
     happens.
 
-    Returns the loop's entry operation, or ``None`` (clone stays where it is
-    today) when the first consumer is not a counted-loop member, when any
+    ``program`` is the loop program of ``graph`` as it is now (built after the
+    last push edit); the loops, their entries and ends are its answers, so the
+    hoist agrees with the lifetimes ``loop_lifetime_overrides`` reserved.  A
+    stale program raises ``RuntimeError`` while the loop checks are on.
+
+    Returns the loop's entry operation (:func:`loop_entry`), or ``None`` (clone
+    stays where it is today) when the first consumer runs in no loop, when any
     operation mutates the input (a per-trip clone would then observe the
     writes), or when an opaque extern kernel runs between the loop entry and
     the first consumer (the clone's LX bytes would be live across it, which
     the residency gate only checked from the first use on), or when the
-    input's last reader is its outermost loop's last member: no lifetime end
-    override widens the clone then, so the reverse-parent in-place edge
+    input's last reader is the last operation of its outermost loop's span
+    (whether or not that loop's operations carry ``loop_member``): no lifetime
+    end override widens the clone then, so the reverse-parent in-place edge
     (``_handoff_parent_end``) may hand its slot to that reader, and the next
     trip would read the overwritten bytes that a per-trip clone re-copies.
     A multi-output fallback anywhere in the outer loop's span also prevents
     hoisting: it can run before the loop and overwrite the clone's LX bytes,
     and context switching does not bracket it.
     """
+    program.check_current(graph, where="_hoisted_input_clone_entry")
     if not users:
         return None
-    entry = counted_loop_entry(graph.operations, users[0])
-    if entry is None:
+    outer = program.outermost(users[0])
+    if outer is None:
         return None
-    for op in graph.operations:
+    entry = loop_entry(program, users[0])
+    assert entry is not None  # users[0] runs in ``outer``
+    for op in program.ops():
         try:
             if name in op.get_mutation_names():
                 return None
         except NotImplementedError:
             return None
-    start = graph.operations.index(entry)
-    first_use = graph.operations.index(users[0])
-    # A deliberate position-derived sub-range, loop entry to first consumer: this
-    # runs on a graph that push is editing (moving it is A3d's).
+    span = program.span(outer)
+    assert span is not None  # users[0] runs in ``outer``
+    start, end = span
+    first_use = program.slot(users[0])
+    # A deliberate sub-range, loop entry to first consumer, in slots of the
+    # program built after the last push edit: the clone is live from the entry,
+    # and the residency gate checked only from the first use on.
     if _extern_kernel_in_live_range(graph, (start, first_use)):
         return None
-    outer = counted_loop_path(entry)[:1]
-    end = max(
-        i for i, op in enumerate(graph.operations) if counted_loop_path(op)[:1] == outer
-    )
-    # A deliberate position-derived sub-range, loop entry to the outer loop's
-    # last member, on the graph push is editing (as above).
+    # A deliberate sub-range, loop entry to the outer loop's last op, in slots
+    # of the program built after the last push edit (as above).
     if _multi_output_extern_kernel_in_live_range(graph, (start, end)):
         return None
-    last_outer = counted_loop_path(users[-1])[:1]
-    if last_outer and not any(
-        counted_loop_path(op)[:1] == last_outer
-        for op in graph.operations[graph.operations.index(users[-1]) + 1 :]
-    ):
-        return None
+    last_outer = program.outermost(users[-1])
+    if last_outer is not None:
+        last_span = program.span(last_outer)
+        assert last_span is not None  # users[-1] runs in ``last_outer``
+        if last_span[1] == program.slot(users[-1]):
+            return None
     return entry
 
 
@@ -2305,8 +2316,13 @@ class ScratchpadAllocator:
             if b.name in inputs:
                 # A loop-invariant input clone runs once, before the counted
                 # loop its consumers run in, instead of on every trip.
+                # A fresh program per clone: the previous clone's push edited
+                # the graph.
                 hoist_before = _hoisted_input_clone_entry(
-                    graph, b.name, buffer_users[b.name]
+                    graph,
+                    b.name,
+                    buffer_users[b.name],
+                    program=LoopProgram(graph),
                 )
                 new_buffer = graph_editor.push_allocation_with_clone(
                     buf,

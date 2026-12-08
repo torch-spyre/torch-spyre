@@ -78,7 +78,7 @@ from torch_spyre._inductor.loop_facts import (
     output_advance,
     read_advance,
 )
-from torch_spyre._inductor.loop_node import all_ops, expand
+from torch_spyre._inductor.loop_node import OpsView, all_ops, expand
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.wsr.for_each_tile_lowering import (
     try_prove_for_each_tile,
@@ -6125,7 +6125,10 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
 
     _run_graph = TestSpliceWhileLoops._run_graph
 
-    def _spliced_graph(self):
+    def _spliced_graph(self, *, as_push_sees_it=False):
+        """The spliced graph, flattened by ``expand``; or, with
+        ``as_push_sees_it``, kept nested and shown as the flat ``OpsView``
+        a pre-scheduling pass (the allocator's push among them) works on."""
         from torch_spyre._inductor.wsr.for_each_tile_lowering import (
             splice_while_loops,
         )
@@ -6134,7 +6137,10 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
         graph = self._run_graph(split_m_fn, (X, Y))
         with V.set_graph_handler(graph):
             splice_while_loops(graph)
-            expand(graph)
+            if as_push_sees_it:
+                graph.operations = OpsView(graph.operations)
+            else:
+                expand(graph)
         return graph
 
     @staticmethod
@@ -6172,11 +6178,13 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
         from torch_spyre._inductor.scratchpad.utils import (
-            counted_loop_entry,
             get_buffer_users,
+            loop_entry,
         )
 
-        graph = self._spliced_graph()
+        # The program sees a loop only in its node: an expanded graph's ops
+        # keep their chain but no node holds them.
+        graph = self._spliced_graph(as_push_sees_it=True)
         with V.set_graph_handler(graph):
             users = get_buffer_users(graph)
             in_loop_inputs = [
@@ -6186,19 +6194,21 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
             ]
             self.assertTrue(in_loop_inputs, "fixture must read an input in its loop")
             name = in_loop_inputs[0]
-            entry = counted_loop_entry(graph.operations, users[name][0])
-            # The gate declines exactly when the input's last reader is its
-            # outermost loop's last member (that reader could take the clone's
-            # slot in place); otherwise it returns the loop entry.  The
+            program = LoopProgram(graph)
+            entry = loop_entry(program, users[name][0])
+            # The gate declines exactly when the input's last reader is the
+            # last op of its outermost loop's span (that reader could take the
+            # clone's slot in place); otherwise it returns the loop entry.  The
             # placement below is checked at the loop entry either way.
             last = users[name][-1]
-            last_outer = counted_loop_path(last)[:1]
-            ends_loop = bool(last_outer) and not any(
-                counted_loop_path(op)[:1] == last_outer
-                for op in graph.operations[graph.operations.index(last) + 1 :]
-            )
+            last_outer = program.outermost(last)
+            ends_loop = last_outer is not None and program.span(last_outer)[
+                1
+            ] == program.slot(last)
             self.assertIs(
-                allocator_module._hoisted_input_clone_entry(graph, name, users[name]),
+                allocator_module._hoisted_input_clone_entry(
+                    graph, name, users[name], program=program
+                ),
                 None if ends_loop else entry,
             )
             box = self._tile_input(graph, name)
