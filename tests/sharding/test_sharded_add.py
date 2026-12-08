@@ -1861,7 +1861,7 @@ def test_set_of_plain_spyre_tensor_takes_the_source_layout():
 
     # The reservation contract travels with the layout: a still-reserved
     # source hands its reservation to the result, so a later resize_
-    # within the reserved range reuses the storage instead of rejecting.
+    # within the reserved range reuses the storage instead of reallocating.
     reserved_src = torch.zeros(8, 64, dtype=torch.float16).to(
         "spyre", dynamic={0: {"min": 8, "max": 64}}
     )
