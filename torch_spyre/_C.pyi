@@ -70,6 +70,15 @@ __all__: list[str] = [
     "destroy_pool",
     "detach_pool",
     "open_pool",
+    "AttachResult",
+    "SlotStatus",
+    "SlotRef",
+    "SlotUtilized",
+    "SlotReservation",
+    "PoolFull",
+    "PoolUnavailable",
+    "ChunkEntry",
+    "SharedMetadata",
 ]
 
 AIUPTI_ACTIVITY_NAME_MAX_BYTES: int
@@ -727,5 +736,75 @@ def open_pool(name: str) -> tuple[PoolStatus, PoolDescriptor | None]: ...
 def destroy_pool(descriptor: PoolDescriptor) -> PoolStatus: ...
 def attach_pool(
     descriptor: PoolDescriptor,
-) -> tuple[PoolStatus, SharedPool | None]: ...
+) -> AttachResult: ...
 def detach_pool(pool: SharedPool) -> None: ...
+
+class AttachResult:
+    @property
+    def status(self) -> PoolStatus: ...
+    @property
+    def pool(self) -> SharedPool | None: ...
+    @property
+    def metadata(self) -> SharedMetadata | None: ...
+
+class SlotStatus:
+    EMPTY: typing.ClassVar[SlotStatus]
+    RESERVED: typing.ClassVar[SlotStatus]
+    VALID: typing.ClassVar[SlotStatus]
+
+class SlotRef:
+    @property
+    def pool_id(self) -> int: ...
+    @property
+    def slot_id(self) -> int: ...
+
+class SlotUtilized:
+    @property
+    def slot(self) -> SlotRef: ...
+    @property
+    def status(self) -> SlotStatus: ...
+
+class SlotReservation:
+    @property
+    def slot(self) -> SlotRef: ...
+    @property
+    def status(self) -> SlotStatus: ...
+    @property
+    def generation(self) -> int: ...
+
+class PoolFull:
+    @property
+    def pool_id(self) -> int: ...
+
+class PoolUnavailable:
+    def __init__(self) -> None: ...
+
+class ChunkEntry:
+    def __init__(self, domain_id: int, size: int) -> None: ...
+    @property
+    def domain_id(self) -> int: ...
+    @property
+    def size(self) -> int: ...
+
+# flex's ChunkSpan is a view, whereas Python receives and passes a list copy
+ChunkSpan: typing.TypeAlias = list[ChunkEntry]
+
+ClaimResponse: typing.TypeAlias = (
+    SlotReservation | SlotUtilized | PoolFull | PoolUnavailable
+)
+
+class SharedMetadata:
+    def claim(self, hash: int, pool_id: int) -> ClaimResponse: ...
+    def publish(
+        self,
+        hash: int,
+        pool_id: int,
+        slot_id: int,
+        generation: int,
+        chunks: ChunkSpan = [],
+    ) -> None: ...
+    def abort(self, hash: int, pool_id: int, slot_id: int, generation: int) -> None: ...
+    def lookup(self, hash: int) -> SlotRef | None: ...
+    def chunk_desc_at(self, slot_id: int) -> ChunkSpan: ...
+    def release_slot(self, slot_id: int) -> None: ...
+    def evict(self, hash: int) -> bool: ...
