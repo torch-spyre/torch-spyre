@@ -31,11 +31,8 @@ spec:
     mode: ingest
     profile: serve
     discriminators:
-      - {key: record_type, value: model}
       - {key: run_mode, value: serve}
-      - {key: tensor_parallel, from: system.tp}
       - {key: input_len, from: case.flags.id_input_len}
-      - {key: output_len, value: ""}
   matrix:
     name_template: '{case}'
     axes:

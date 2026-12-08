@@ -73,6 +73,15 @@ kind: Dataset
 metadata: {name: trace-db2-32k}
 spec: {asset: trace-db2-32k-files, role: trace}
 ---
+# Prompt-only records: no `output_len`, so the Benchmark fixes the length.
+apiVersion: bench/v1alpha1
+kind: Dataset
+metadata: {name: trace-rag, description: "retrieval-augmented prompts, replayed in recorded order"}
+spec:
+  asset: trace-rag-files
+  role: trace
+  schema: {record: {prompt: text}}
+---
 apiVersion: bench/v1alpha1
 kind: Dataset
 metadata: {name: vision-invoices, description: "invoice pages with their images, for the vision serve path"}
