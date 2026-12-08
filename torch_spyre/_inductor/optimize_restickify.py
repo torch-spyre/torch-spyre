@@ -24,29 +24,52 @@ import sympy
 
 from .logging_utils import get_inductor_logger
 
+import torch
+
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
+    ComputedBuffer,
     InputBuffer,
+    Pointwise,
+    Reduction,
+    Scatter,
     StorageBox,
     TensorBox,
 )
 from torch._inductor.virtualized import V
-from torch_spyre._C import SpyreTensorLayout, get_device_size_in_bytes
+from torch_spyre._C import (
+    DataFormats,
+    ElementArrangement,
+    SpyreTensorLayout,
+    get_device_size_in_bytes,
+)
 from .constants import (
+    MATMUL_REDUCTION_OPS,
     RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT,
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
+    STAGGERED_EAS,
 )
+from .dtype_ops import DtypeOpTable, bool_layout_dtype
+from .errors import Unsupported
+from .ir import SpyreConstantFallback
 from .pass_utils import (
     compute_restickify_needed,
     compute_size1_restickify_target,
+    concretize_expr,
     device_coordinates,
     host_coordinates,
+    indirect_info_from_op,
+    is_topk,
+    try_device_coordinates,
 )
 
 INF = math.inf
 
 logger = get_inductor_logger("optimize_restickify")
+
+
+_ALL_SHUFFLE_EAS = frozenset({ElementArrangement.STANDARD, *STAGGERED_EAS})
 
 
 def _weighted_device_bytes(stl: "SpyreTensorLayout") -> float:
@@ -55,6 +78,228 @@ def _weighted_device_bytes(stl: "SpyreTensorLayout") -> float:
     return float(
         get_device_size_in_bytes(stl)
         * RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT[stl.device_dtype]
+    )
+
+
+def _can_insert_ea_shuffle(dep_name: str, in_buf: Any) -> bool:
+    """True if ``insert_ea_shuffle`` can materialize a shuffle copy of ``dep_name``.
+
+    Matches ``element_arrangement._insert_shuffle_op``, which accepts graph
+    inputs and ``ComputedBuffer`` producers, and rejects other buffer kinds
+    (e.g. ``SpyreArangeFallback``, ``SpyreEmptyFallback``, ``MultiOutput``).
+    """
+    return dep_name in V.graph.graph_inputs or isinstance(in_buf, ComputedBuffer)
+
+
+def _stick_count_along_stick_dim(
+    stl: "SpyreTensorLayout", dep: "MemoryDep | None"
+) -> int | None:
+    """Return the number of allocated sticks along ``dep``'s stick dim, or None."""
+    if dep is None:
+        return None
+    coords = try_device_coordinates(stl, dep, None)
+    if not coords:
+        return None
+    stick_vars = coords[-1].free_symbols
+    if not stick_vars:
+        return 1
+    for dim, coord in enumerate(coords[:-1]):
+        if coord.free_symbols & stick_vars:
+            return int(stl.device_size[dim])
+    return 1
+
+
+def _ea_shuffle_cost(
+    stl: "SpyreTensorLayout",
+    target_ea: "ElementArrangement | None" = None,
+    *,
+    dep: "MemoryDep | None" = None,
+    is_graph_input: bool = False,
+) -> float:
+    """Estimated cost of an on-device EA shuffle on ``stl``.
+
+    Scaled consistently with restickify byte costs so the global beam search
+    can trade off restickify vs. EA shuffle and pick the smaller operand (e.g.
+    shuffling a small ``[H]`` weight instead of a large ``[B, S, H]``
+    activation, or preserving staggered EA to a free reverse cast).
+
+    When shuffling ``STANDARD -> DL16_TO_FP32`` on an odd stick count, accounts
+    for pair-alignment padding and (for graph inputs) the extra padding clone
+    inserted by ``insert_staggered_ea_padding``.
+    """
+    weight = RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT.get(stl.device_dtype, 1)
+    base_cost = float(get_device_size_in_bytes(stl) * weight)
+    fp16_eps = DataFormats.SEN169_FP16.elems_per_stick()
+    if (
+        target_ea == ElementArrangement.DL16_TO_FP32
+        and stl.element_arrangement == ElementArrangement.STANDARD
+        and stl.elems_per_stick() < fp16_eps
+    ):
+        sticks = _stick_count_along_stick_dim(stl, dep)
+        if sticks is not None and sticks % 2 == 1:
+            padded_cost = base_cost * ((sticks + 1) / sticks)
+            # Graph inputs cannot be padded in place; insert_staggered_ea_padding
+            # clones them first, adding a second full read/write copy.
+            return (2.0 * padded_cost) if is_graph_input else padded_cost
+    return base_cost
+
+
+def _typecast_expected_ea(
+    dep: "MemoryDep",
+    in_host: Any,
+    in_stl: "SpyreTensorLayout",
+    out_host: Any,
+    target_stl: "SpyreTensorLayout",
+) -> "ElementArrangement | None":
+    """Return the EA produced by a hardware dtype conversion, or None if invalid."""
+    if out_host.dtype == torch.float8_e4m3fn:
+        return (
+            ElementArrangement.QFP8WT
+            if target_stl.element_arrangement == ElementArrangement.QFP8WT
+            else ElementArrangement.QFP8CH
+        )
+    if in_stl.device_dtype == DataFormats.SEN143_FP8:
+        return ElementArrangement.STANDARD
+
+    ea_src_dtype = in_host.dtype
+    if ea_src_dtype == torch.bool:
+        ea_src_dtype = bool_layout_dtype(in_stl.device_dtype, "conversion source")
+    try:
+        out_ea = DtypeOpTable.ea_map(
+            ea_src_dtype, out_host.dtype, in_stl.element_arrangement
+        )
+    except Unsupported:
+        return None
+
+    if out_ea in STAGGERED_EAS:
+        if in_stl.stride_map[-1] <= 0 or target_stl.stride_map[-1] <= 0:
+            return ElementArrangement.STANDARD
+        in_dc = try_device_coordinates(in_stl, dep, None)
+        if in_dc is not None and all(
+            concretize_expr(dep.ranges[v]) == 1 for v in in_dc[-1].free_symbols
+        ):
+            return ElementArrangement.STANDARD
+    return out_ea
+
+
+def _edge_ea_cost(
+    op: Any,
+    dep: "MemoryDep",
+    in_host: Any,
+    in_stl: "SpyreTensorLayout",
+    target_stl: "SpyreTensorLayout",
+    target_dep: "MemoryDep",
+) -> float:
+    """Cost of reconciling ``in_stl.element_arrangement`` with ``target_stl``.
+
+    Returns:
+      - ``0.0`` when arrangements already match, a broadcast stick makes the
+        order unobservable, or a hardware typecast naturally maps ``in_ea`` to
+        ``out_ea`` (including free reverse-cast restoration).
+      - ``_ea_shuffle_cost(in_stl)`` when an on-device EA shuffle can bridge
+        ``in_ea`` and ``out_ea`` (either ``staggered -> STANDARD`` or
+        ``STANDARD -> staggered``).
+      - ``INF`` when the ``(in_ea, out_ea)`` transition is impossible on this op
+        (e.g. mismatched typecast branches or two distinct staggered EAs).
+    """
+    if op is None or not isinstance(op, ComputedBuffer):
+        return 0.0
+
+    in_ea = in_stl.element_arrangement
+    out_ea = target_stl.element_arrangement
+
+    # Constants hold identical values in every lane.
+    in_buf = V.graph.try_get_buffer(dep.name)
+    if isinstance(in_buf, SpyreConstantFallback):
+        return 0.0
+
+    # Indirect access: check index operands BEFORE typecast detection, because
+    # Scatter inherits from Pointwise and reads an int32/int64 index alongside
+    # float data (so in_stl.device_dtype != target_stl.device_dtype).
+    # Lane-0 index reads are stagger-invariant (#4714); non-lane-0 staggered
+    # indices require shuffling to STANDARD (#6849); STANDARD indices are free.
+    ind_names, _, _ = indirect_info_from_op(op)
+    if dep.name in ind_names:
+        in_dc = try_device_coordinates(in_stl, dep, None)
+        if in_dc is not None and in_dc[-1] == sympy.S.Zero:
+            return 0.0
+        if in_ea in STAGGERED_EAS:
+            if not _can_insert_ea_shuffle(dep.name, in_buf):
+                return INF
+            return _ea_shuffle_cost(
+                in_stl,
+                ElementArrangement.STANDARD,
+                dep=dep,
+                is_graph_input=dep.name in V.graph.graph_inputs,
+            )
+        return 0.0
+
+    # Bitwidth / format typecasts define a deterministic EA transition.
+    # Scatter inherits from Pointwise and is never a typecast.
+    if (
+        isinstance(op.data, Pointwise)
+        and not isinstance(op.data, Scatter)
+        and not ind_names
+        and in_stl.device_dtype != target_stl.device_dtype
+    ):
+        out_host = op.get_layout()
+        expected = _typecast_expected_ea(dep, in_host, in_stl, out_host, target_stl)
+        if expected is None or expected != out_ea:
+            return INF
+        return 0.0
+
+    # TopK is order-sensitive and requires STANDARD input.
+    if is_topk(op):
+        if in_ea == ElementArrangement.STANDARD or in_stl.stride_map[-1] <= 0:
+            return 0.0
+        if in_ea in STAGGERED_EAS:
+            if not _can_insert_ea_shuffle(dep.name, in_buf):
+                return INF
+            return _ea_shuffle_cost(
+                in_stl,
+                ElementArrangement.STANDARD,
+                dep=dep,
+                is_graph_input=dep.name in V.graph.graph_inputs,
+            )
+        return 0.0
+
+    if in_ea == out_ea:
+        return 0.0
+
+    # A sparse/broadcast stick carries one element; arrangement is unobservable.
+    if in_stl.stride_map[-1] <= 0 or target_stl.stride_map[-1] <= 0:
+        return 0.0
+
+    # Non-shuffle EAs (EXX2, QFP8WT, QFP8CH) are governed by dedicated handlers.
+    if not ({in_ea, out_ea} <= _ALL_SHUFFLE_EAS):
+        return 0.0
+
+    # Reductions: matmul/exx2 use dedicated paths; stick-dim reductions
+    # naturally eliminate input stagger into a STANDARD output.
+    if isinstance(op.data, Reduction):
+        if op.data.reduction_type in MATMUL_REDUCTION_OPS or (
+            op.data.reduction_type == "exx2"
+        ):
+            return 0.0
+        in_dc = try_device_coordinates(in_stl, dep, None)
+        if in_dc is not None:
+            reduction_vars = dep.index.free_symbols - target_dep.index.free_symbols
+            if reduction_vars & in_dc[-1].free_symbols:
+                return 0.0
+
+    # Two distinct staggered EAs cannot be bridged in one step.
+    if in_ea in STAGGERED_EAS and out_ea in STAGGERED_EAS:
+        return INF
+
+    # Standard <-> staggered on a lane-independent op: feasible only when
+    # insert_ea_shuffle can materialize a shuffle copy of this operand.
+    if not _can_insert_ea_shuffle(dep.name, in_buf):
+        return INF
+    return _ea_shuffle_cost(
+        in_stl,
+        out_ea,
+        dep=dep,
+        is_graph_input=dep.name in V.graph.graph_inputs,
     )
 
 
@@ -134,16 +379,106 @@ class EdgeCostMap:
                     ):
                         tgt = None
         if not needed:
-            cost = 0.0
-            self._layout[in_stl][target_stl] = None
-        elif tgt is None:
+            ea_cost = _edge_ea_cost(
+                self._op,
+                self.dep,
+                self._dep_layout,
+                in_stl,
+                target_stl,
+                self._target_dep,
+            )
+            self._cost[in_stl][target_stl] = ea_cost
+            self._layout[in_stl][target_stl] = (
+                EdgeCostMap.INFEASIBLE if ea_cost >= INF else None
+            )
+            return
+
+        if (
+            tgt is None
+            and in_stl.element_arrangement in STAGGERED_EAS
+            and _can_insert_ea_shuffle(
+                self.dep.name, V.graph.try_get_buffer(self.dep.name)
+            )
+        ):
+            # Compound edge (#5729): ReStickifyOpHBM requires STANDARD input,
+            # so probe whether shuffling ``in_stl -> STANDARD`` unlocks a
+            # feasible restickify. ``insert_ea_shuffle`` runs after
+            # ``insert_restickify`` and inserts the shuffle ahead of the
+            # restickify op via its ORDER_SENSITIVE contract.
+            in_std = in_stl.with_element_arrangement(ElementArrangement.STANDARD)
+            std_needed, std_tgt = compute_restickify_needed(
+                in_std,
+                self._dep_layout,
+                self.dep,
+                target_stl,
+                self._target_dep,
+                self._op,
+            )
+            if not std_needed and self._forbidden_stick_sym is not None:
+                stick_expr = device_coordinates(in_std, self.dep, None)[-1]
+                if self._forbidden_stick_sym in stick_expr.free_symbols:
+                    std_needed = True
+                    if in_std.device_dtype in RESTICKIFY_SUPPORTED_DEVICE_DTYPES:
+                        std_tgt = compute_size1_restickify_target(
+                            in_std, self._dep_layout, self.dep, self._op
+                        )
+                        if (
+                            std_tgt is not None
+                            and self._forbidden_stick_sym
+                            in device_coordinates(std_tgt, self.dep, None)[
+                                -1
+                            ].free_symbols
+                        ):
+                            std_tgt = None
+            if std_needed and std_tgt is not None:
+                post_ea_cost = _edge_ea_cost(
+                    self._op,
+                    self.dep,
+                    self._dep_layout,
+                    std_tgt,
+                    target_stl,
+                    self._target_dep,
+                )
+                if post_ea_cost < INF:
+                    restick_cost = max(
+                        _weighted_device_bytes(in_std),
+                        _weighted_device_bytes(std_tgt),
+                    )
+                    pre_shuffle_cost = _ea_shuffle_cost(
+                        in_stl,
+                        ElementArrangement.STANDARD,
+                        dep=self.dep,
+                        is_graph_input=self.dep.name in V.graph.graph_inputs,
+                    )
+                    self._cost[in_stl][target_stl] = (
+                        pre_shuffle_cost + restick_cost + post_ea_cost
+                    )
+                    self._layout[in_stl][target_stl] = std_tgt
+                    return
+
+        if tgt is None:
             cost = INF  # infeasible restickify
             self._layout[in_stl][target_stl] = EdgeCostMap.INFEASIBLE
         else:
             # A restickify reads the input and writes the target, so the larger of
             # the two bounds its cost: a padded target costs more than its input.
-            cost = max(_weighted_device_bytes(in_stl), _weighted_device_bytes(tgt))
-            self._layout[in_stl][target_stl] = tgt
+            post_ea_cost = _edge_ea_cost(
+                self._op,
+                self.dep,
+                self._dep_layout,
+                tgt,
+                target_stl,
+                self._target_dep,
+            )
+            if post_ea_cost >= INF:
+                cost = INF
+                self._layout[in_stl][target_stl] = EdgeCostMap.INFEASIBLE
+            else:
+                cost = (
+                    max(_weighted_device_bytes(in_stl), _weighted_device_bytes(tgt))
+                    + post_ea_cost
+                )
+                self._layout[in_stl][target_stl] = tgt
         self._cost[in_stl][target_stl] = cost
 
     def cost(
@@ -552,9 +887,26 @@ class Frontier:
         idx = self._buf_idx[name]
         return state.assignments[idx]
 
-    def best(self) -> BeamState:
+    def best(self, terminal_indices: "frozenset[int] | None" = None) -> BeamState:
         # At end of search, future costs are 0; use actual cost for final selection.
-        return min(self.states, key=lambda s: s.cost)
+        # On exact cost ties (e.g. equal-shape mixed-EA pointwise with no
+        # downstream reverse cast), prefer states with fewer staggered terminal
+        # outputs so callers receive STANDARD tensors without a D2H restore.
+        if not terminal_indices:
+            return min(self.states, key=lambda s: s.cost)
+        return min(
+            self.states,
+            key=lambda s: (
+                s.cost,
+                sum(
+                    1
+                    for i in terminal_indices
+                    if s.assignments[i] is not None
+                    and s.assignments[i].element_arrangement
+                    != ElementArrangement.STANDARD
+                ),
+            ),
+        )
 
     def trim(self) -> None:
         self.states.sort(key=lambda s: s.lower_bound)
@@ -808,6 +1160,21 @@ def beam_global_min_cost(operations: list) -> None:
             for i, name in enumerate(frontier.buf_names)
             if last_use.get(name, -1) > current_step
         )
+        dead_terminal_indices = frozenset(
+            i
+            for i, name in enumerate(frontier.buf_names)
+            if last_use.get(name, -1) == -1
+        )
+
+        def _merge_rank(s: BeamState) -> tuple[float, int]:
+            staggered_terminals = sum(
+                1
+                for i in dead_terminal_indices
+                if s.assignments[i] is not None
+                and s.assignments[i].element_arrangement != ElementArrangement.STANDARD
+            )
+            return (s.lower_bound, staggered_terminals)
+
         before_merge = len(next_states)
         canon: dict[tuple, BeamState] = {}
         for s in next_states:
@@ -815,7 +1182,7 @@ def beam_global_min_cost(operations: list) -> None:
                 s.assignments[i] if i in live_indices else None
                 for i in range(len(s.assignments))
             )
-            if key not in canon or s.lower_bound < canon[key].lower_bound:
+            if key not in canon or _merge_rank(s) < _merge_rank(canon[key]):
                 canon[key] = s
         next_states = list(canon.values())
         merged = before_merge - len(next_states)
@@ -847,15 +1214,18 @@ def beam_global_min_cost(operations: list) -> None:
                 lines.append(f"    ... {extra} additional states not logged")
             logger.debug("\n".join(lines))
 
+    terminal_indices = frozenset(
+        i for i, name in enumerate(frontier.buf_names) if last_use.get(name, -1) == -1
+    )
+    best = frontier.best(terminal_indices)
     logger.info(
         "beam search done: max states = %d, best cost = %s, total liveness-merged = %d",
         max_states,
-        frontier.best().cost,
+        best.cost,
         merged_total,
     )
 
     # Commit the best state's assignments to all ops.
-    best = frontier.best()
     for name, stl in zip(frontier.buf_names, best.assignments):
         op = V.graph.get_buffer(name)
         op.committed_stl = stl

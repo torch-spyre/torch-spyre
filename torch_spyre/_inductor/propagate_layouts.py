@@ -2244,31 +2244,28 @@ def _broadcast_split(
     return broadcast, non_broadcast
 
 
-def _operand_ea(arg: PropArg) -> ElementArrangement:
-    """The arrangement an operand's candidates hold their elements in.
+def _operand_eas(arg: PropArg) -> set[ElementArrangement]:
+    """The element arrangements held by ``arg``'s full-stick candidates.
 
     Candidates of one buffer may differ in arrangement: a conversion tags a
     candidate whose stick holds one element STANDARD (``_typecast_layouts``),
-    while its full-stick candidates keep the staggered arrangement. A
-    one-element stick reads the same in every arrangement, so the full-stick
-    candidates decide; an operand with only one-element sticks takes its first
-    candidate's.
+    and a Case 3.3 mixed-EA pointwise op offers both ``STANDARD`` and the
+    staggered arrangement so the global layout optimizer can choose the cheaper
+    shuffle direction. A one-element stick reads the same in every arrangement,
+    so the full-stick candidates decide; an operand with only one-element
+    sticks takes all its candidates' arrangements.
     """
     _, full = _broadcast_split(arg)
     full_eas = {stl.element_arrangement for stl in full}
-    if len(full_eas) > 1:
-        # TODO: split the operand's candidates by arrangement and resolve each.
-        raise Unsupported(
-            f"pointwise operand {arg.dep.name} has full-stick candidates in "
-            f"several arrangements: {full_eas}"
-        )
     if full_eas:
-        return full_eas.pop()
-    return arg.layouts[0].element_arrangement
+        return full_eas
+    return {stl.element_arrangement for stl in arg.layouts}
 
 
-def _resolve_pointwise_ea(ea_args: list[PropArg]) -> ElementArrangement:
-    """Resolve the output ElementArrangement for a multi-arg pointwise op.
+def _resolve_pointwise_ea(
+    ea_args: list[PropArg], *, allow_bidirectional: bool = True
+) -> list[ElementArrangement]:
+    """Resolve candidate output ElementArrangements for a multi-arg pointwise op.
 
     Enforces the mixed-EA compatibility rule over STAGGERED_EAS =
     {DL16_TO_FP32, FP32_TO_DL16}. As a side effect, prunes arg.layouts in
@@ -2276,17 +2273,19 @@ def _resolve_pointwise_ea(ea_args: list[PropArg]) -> ElementArrangement:
     solver sees only compatible candidates.
 
     Cases:
-      1.  all STANDARD                            -> STANDARD output
+      1.  all STANDARD                            -> [STANDARD]
       2a. >1 distinct staggered EA                -> unsupported (raise)
-      2b. one staggered EA, no STANDARD operands  -> staggered output (via 3.1)
+      2b. one staggered EA, no STANDARD operands  -> [staggered_ea] (via 3.1)
       3.  one staggered EA mixed with STANDARD operands:
-          3.1 every STANDARD operand can broadcast   -> staggered output
-          3.2 every staggered operand can broadcast  -> STANDARD output
-          3.3 otherwise (a STANDARD and a staggered full operand coexist)
-                                                     -> STANDARD output;
-                                                        insert_ea_shuffle
-                                                        shuffles the staggered
-                                                        operands to STANDARD
+          3.1 every STANDARD operand can broadcast   -> [staggered_ea]
+          3.2 every staggered operand can broadcast  -> [STANDARD]
+          3.3 otherwise (a STANDARD and a staggered full operand coexist, or an
+              upstream operand already offers both STANDARD and staggered_ea)
+              -> [STANDARD, staggered_ea] when ``allow_bidirectional`` is True
+                 (so the global layout optimizer can pick the cheaper shuffle
+                 direction, e.g. shuffling a small weight to staggered instead
+                 of a large activation, and preserving free downcast
+                 cancellation), with STANDARD first for tie-breaking.
     In the overlap, prefer the direction whose broadcast condition holds for
     every candidate of the opposite-EA inputs. That choice remains valid no
     matter which producer layouts the optimizer can actually reach. If both
@@ -2298,8 +2297,8 @@ def _resolve_pointwise_ea(ea_args: list[PropArg]) -> ElementArrangement:
     layernormnorm / layernormscale carrying EXX2 -- have dedicated layout
     handlers and never reach this path.
     """
-    operand_eas = {id(arg): _operand_ea(arg) for arg in ea_args if arg.layouts}
-    input_eas = set(operand_eas.values())
+    operand_ea_sets = {id(arg): _operand_eas(arg) for arg in ea_args if arg.layouts}
+    input_eas = set().union(*operand_ea_sets.values()) if operand_ea_sets else set()
 
     staggered_inputs = input_eas & STAGGERED_EAS
 
@@ -2311,9 +2310,24 @@ def _resolve_pointwise_ea(ea_args: list[PropArg]) -> ElementArrangement:
 
     if len(staggered_inputs) == 0:
         # Case 1: all STANDARD (or no staggered) EAs.
-        return ElementArrangement.STANDARD
+        return [ElementArrangement.STANDARD]
 
     staggered_ea = next(iter(staggered_inputs))
+
+    # If any operand already carries both STANDARD and staggered full-stick
+    # candidates (propagated from an upstream Case 3.3 op), keep both output EA
+    # candidates alive so the global beam search decides across the full chain
+    # (e.g. through a downstream fp32 -> fp16 cast).
+    has_multi_ea_operand = any(
+        len(eas & {ElementArrangement.STANDARD, staggered_ea}) > 1
+        for eas in operand_ea_sets.values()
+    )
+    if has_multi_ea_operand:
+        return (
+            [ElementArrangement.STANDARD, staggered_ea]
+            if allow_bidirectional
+            else [ElementArrangement.STANDARD]
+        )
 
     # A device *stick* is a broadcast (carries at most one distinct host
     # element) exactly when it maps to a size-1 / sparse host axis. In an STL
@@ -2332,12 +2346,12 @@ def _resolve_pointwise_ea(ea_args: list[PropArg]) -> ElementArrangement:
     std_split = [
         (arg, *_broadcast_split(arg))
         for arg in ea_args
-        if arg.layouts and operand_eas[id(arg)] == ElementArrangement.STANDARD
+        if arg.layouts and operand_ea_sets[id(arg)] == {ElementArrangement.STANDARD}
     ]
     stag_split = [
         (arg, *_broadcast_split(arg))
         for arg in ea_args
-        if arg.layouts and operand_eas[id(arg)] == staggered_ea
+        if arg.layouts and operand_ea_sets[id(arg)] == {staggered_ea}
     ]
 
     std_can_broadcast = all(broadcast for _, broadcast, _ in std_split)
@@ -2356,7 +2370,7 @@ def _resolve_pointwise_ea(ea_args: list[PropArg]) -> ElementArrangement:
         for arg, broadcast, non_broadcast in std_split:
             if non_broadcast:
                 arg.layouts[:] = broadcast
-        return staggered_ea
+        return [staggered_ea]
 
     if stag_can_broadcast:
         # Case 3.2: every staggered operand has a broadcast candidate, so
@@ -2375,13 +2389,16 @@ def _resolve_pointwise_ea(ea_args: list[PropArg]) -> ElementArrangement:
         for arg, broadcast, non_broadcast in stag_split:
             if non_broadcast:
                 arg.layouts[:] = broadcast
-        return ElementArrangement.STANDARD
+        return [ElementArrangement.STANDARD]
 
     # Case 3.3: a STANDARD operand and a staggered operand are both
-    # non-broadcast full tensors. The output is STANDARD, and
-    # insert_ea_shuffle shuffles the staggered operands to it.
+    # non-broadcast full tensors. Offer both STANDARD (first, for tie-breaking)
+    # and staggered_ea when bidirectional shuffle is allowed so the global
+    # layout optimizer can minimize total shuffle bytes across the graph.
     assert stag_split, "case 3.3 needs a staggered operand"
-    return ElementArrangement.STANDARD
+    if allow_bidirectional:
+        return [ElementArrangement.STANDARD, staggered_ea]
+    return [ElementArrangement.STANDARD]
 
 
 def _is_supported_pointwise_layout(
@@ -2470,9 +2487,13 @@ def _multi_arg_pointwise_layouts(
             ea_args.append(arg)
 
     # Phase 2 — EA resolution.
-    # Determine output ElementArrangement from inputs; prunes arg.layouts in
-    # place for EA compatibility so the cost solver sees only valid candidates.
-    output_ea = _resolve_pointwise_ea(ea_args)
+    # Determine candidate output ElementArrangements from inputs; prunes
+    # arg.layouts in place for broadcast EA compatibility so the cost solver
+    # sees only valid candidates. Case 3.3 emits [STANDARD, staggered_ea] so
+    # the global beam search can pick the cheaper shuffle direction.
+    output_eas = _resolve_pointwise_ea(ea_args, allow_bidirectional=not ind_names)
+    output_ea = output_eas[0]
+    alt_staggered_eas = [ea for ea in output_eas[1:] if ea in STAGGERED_EAS]
 
     # Phase 3 — candidate generation.
     # Collect candidate stick expressions from inputs, validate each via
@@ -2651,6 +2672,34 @@ def _multi_arg_pointwise_layouts(
             )
             for r in results
         ]
+    elif alt_staggered_eas:
+        # Case 3.3 (bidirectional EA candidates): append staggered twins for
+        # each layout whose stick matches an input staggered candidate's stick,
+        # keeping STANDARD candidates first so equal-cost ties prefer STANDARD.
+        staggered_stick_exprs = {
+            stick
+            for arg in ea_args
+            for stl in arg.layouts
+            if stl.element_arrangement in alt_staggered_eas
+            for dc in [try_device_coordinates(stl, arg.dep, ind_sizes, op=op)]
+            if dc is not None
+            for stick in _compatible_output_stick_exprs(dc[-1], out_coords, arg.dep)
+        }
+        base_results = list(results)
+        for stag_ea in alt_staggered_eas:
+            for r in base_results:
+                r_dc = try_device_coordinates(r, output_dep, ind_sizes, op=op)
+                if r_dc is None:
+                    continue
+                if staggered_stick_exprs and r_dc[-1] not in staggered_stick_exprs:
+                    continue
+                stag_stl = _with_input_ea(
+                    r.with_element_arrangement(ElementArrangement.STANDARD),
+                    output_dep,
+                    stag_ea,
+                )
+                if stag_stl not in results:
+                    results.append(stag_stl)
 
     if not results:
         # Reaches here when no stick-compatible output layout survives — e.g. in
@@ -2953,7 +3002,9 @@ def compute_layouts(
         result = _single_arg_op_layout(
             op, output, output_dep, args[0].dep, args[0].layout, stl
         )
-        layouts.extend(result)
+        for candidate in result:
+            if candidate not in layouts:
+                layouts.append(candidate)
     if any(stride == 0 for stride in output.stride):
         layouts = [_compact_broadcast_device_dims(stl) for stl in layouts]
     if not layouts:
