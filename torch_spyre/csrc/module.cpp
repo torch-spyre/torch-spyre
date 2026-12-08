@@ -605,18 +605,10 @@ PYBIND11_MODULE(_C, m) {
   py::classh<flex::SharedMetadata>(m, "SharedMetadata")
       .def(
           "claim",
-          [](flex::SharedMetadata& self, uint64_t hash,
-             uint32_t poolId) -> py::object {
-            flex::ClaimResponse response;
-
-            {
-              // Release the GIL; the closing brace takes it back
-              // before py:cast touches Python objects.
-              py::gil_scoped_release release;
-              response = self.claim(hash, poolId);
-            }
-
-            return py::cast(response);
+          [](flex::SharedMetadata& self, uint64_t hash, uint32_t poolId) {
+            // Release the GIL; the closing brace takes it back
+            py::gil_scoped_release release;
+            return self.claim(hash, poolId);  // ClaimResponse variant
           },
           py::arg("hash"), py::arg("pool_id"))
       .def(
@@ -642,7 +634,14 @@ PYBIND11_MODULE(_C, m) {
           },
           py::arg("hash"), py::arg("pool_id"), py::arg("slot_id"),
           py::arg("generation"))
-      .def("lookup", &flex::SharedMetadata::lookup, py::arg("hash"))
+      .def(
+          "lookup",
+          [](flex::SharedMetadata& self, uint64_t hash) {
+            // Release the GIL; the closing brace takes it back
+            py::gil_scoped_release release;
+            return self.lookup(hash);  // std::optional<SlotRef>
+          },
+          py::arg("hash"))
       .def(
           "chunk_desc_at",
           [](flex::SharedMetadata& self, uint32_t slotId) -> py::object {
