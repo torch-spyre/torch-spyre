@@ -261,19 +261,9 @@ def _run_backend_compiler(
     """
     _check_backend_compiler_on_path()
 
-    cmd = ["dbo-opt"]
-    # Only when configured: with no --device the dataflow scheduler falls back
-    # to the spyre_dd2_basic under DEEPTOOLS_PATH, so passing an empty value
-    # would be worse than omitting the flag.  KTIR_DEVICE_MLIR is reused rather
-    # than given a bundle-path spelling of its own.
-    if ktir_device_mlir:
-        cmd.append(f"--device={ktir_device_mlir}")
-    # Always pass the resolved value, including the default, so compilation
-    # matches the cache key instead of depending on dbo-opt's own default.
-    cmd.append(f"--enable-loop-unroll={int(backend_loop_unroll)}")
-    cmd += [
+    cmd = [
+        "dbo",
         f"--export-dir={compile_dir}",
-        "-kEmitSpyreCode",
         os.path.join(compile_dir, "bundle.mlir"),
     ]
 
