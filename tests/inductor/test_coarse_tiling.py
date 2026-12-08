@@ -509,7 +509,10 @@ def _divide_like_the_lowering(op, levels):
     if planned.tiled.in_reduction:
         remap = _divide_reduction_ranges(op, count, [planned.tiled.position])
     else:
-        remap = _divide_ranges(op, count, [planned.tiled.position]).symbol_remap
+        # build_loop_tiling_plan checked any uneven dim, as the lowering's does.
+        remap = _divide_ranges(
+            op, count, [planned.tiled.position], allow_uneven=True
+        ).symbol_remap
     _apply_work_div_symbol_remap(op, remap)
 
 
@@ -6868,8 +6871,9 @@ class TestPredictFrame(unittest.TestCase):
     def tearDown(self):
         self._graph_ctx.__exit__(None, None, None)
 
-    def _apply_and_compare(self, shape, tiling, levels, host_stride=None):
-        op = _ftl_pointwise(shape, host_stride=host_stride)
+    def _apply_and_compare(self, shape, tiling, levels, host_stride=None, op=None):
+        if op is None:
+            op = _ftl_pointwise(shape, host_stride=host_stride)
 
         # the predictor must not mutate the op.
         ranges_before = list(op.data.ranges)
@@ -6941,6 +6945,99 @@ class TestPredictFrame(unittest.TestCase):
         self._apply_and_compare(
             (512, 256, 128), TileSpec((TileAxis(0, 4),)), [(0, Integer(4))]
         )
+
+    @staticmethod
+    def _reading_rows(shape, held, name):
+        """A pointwise op over ``shape`` whose one input holds ``held`` rows
+        on the device, so dim 0 may be tiled into padding up to ``held``."""
+        from torch._inductor.ir import FlexibleLayout
+        from torch_spyre._C import SpyreTensorLayout
+        from torch_spyre._inductor.ir import FixedTiledLayout
+
+        dtype = torch.float16
+        size = [int(s) for s in shape]
+        stride = [int(s) for s in FlexibleLayout.contiguous_strides(size)]
+        held_size = [held, *size[1:]]
+        dims = list(range(len(size)))
+        return _real_pointwise_core(
+            name,
+            size,
+            [
+                FixedTiledLayout(
+                    "spyre:0",
+                    dtype,
+                    held_size,
+                    stride,
+                    SpyreTensorLayout(held_size, stride, dtype, dims),
+                )
+            ],
+            FixedTiledLayout(
+                "spyre:0",
+                dtype,
+                size,
+                stride,
+                SpyreTensorLayout(size, stride, dtype, dims),
+            ),
+            device=torch.device("spyre:0"),
+            dtype=dtype,
+        )
+
+    def test_an_uneven_output_axis(self):
+        """3 tiles of 4 over 10 rows (#741 stage 2): the frame is one tile of
+        4 rows, as the lowering divides it, over a source holding 12."""
+        tiling = TileSpec((TileAxis(0, 3),))
+        op = self._reading_rows((10, 64), held=12, name="uneven")
+        self.assertEqual([int(r) for r in predict_frame(op, tiling).ranges], [4, 64])
+        self._apply_and_compare(None, tiling, [(0, Integer(3))], op=op)
+
+    def test_the_allocator_sizes_an_uneven_tile_and_its_padding(self):
+        """What the solve prices an uneven tiling by: its footprint is the
+        predicted tile of 4 rows, not 10 / 3 of them, and it runs the op over
+        12 rows of a device extent of 10."""
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _uneven_padded_extents,
+            _uneven_tile_sizes,
+        )
+        from torch_spyre._inductor.scratchpad.plan_solver import (
+            CoreDivision,
+            CoreDivisionBuffer,
+        )
+
+        op = self._reading_rows((10, 64), held=12, name="sized")
+        even, uneven = (TileSpec((TileAxis(0, count),)) for count in (2, 3))
+        buffer = CoreDivisionBuffer(
+            "sized",
+            10 * 64 * 2,
+            [0, 1],
+            core_divisions=[
+                CoreDivision(),
+                CoreDivision(tiling=even),
+                CoreDivision(tiling=uneven),
+            ],
+        )
+        buffer.tile_sizes = _uneven_tile_sizes(op, buffer)
+        self.assertEqual(buffer.tile_sizes, {uneven: 4 * 64 * 2})
+        self.assertEqual([buffer.per_core_size(i) for i in range(3)], [1280, 640, 512])
+        buffer.padded_extents = _uneven_padded_extents(op, buffer)
+        self.assertEqual(buffer.padded_extents, {0: (10, 10)})
+        self.assertEqual(
+            [buffer.padded_extent(0, cd.tiling) for cd in buffer.core_divisions],
+            [10, 10, 12],
+        )
+        self.assertEqual(
+            [buffer.padding(0, cd.tiling) for cd in buffer.core_divisions], [0, 0, 2]
+        )
+        self.assertEqual(
+            [buffer.padded_size(cd.tiling) for cd in buffer.core_divisions],
+            [1280, 1280, 1536],
+        )
+
+    def test_an_uneven_output_axis_over_an_unpadded_source_is_refused(self):
+        tiling = TileSpec((TileAxis(0, 3),))
+        op = self._reading_rows((10, 64), held=10, name="unpadded")
+        self.assertIsNone(predict_frame(op, tiling))
+        self.assertIn("arrive padded", _rejection_reason(op, tiling))
+        self.assertIsNotNone(predict_frame(op, TileSpec((TileAxis(0, 2),))))
 
     def test_non_outermost_axis(self):
         self._apply_and_compare(
@@ -7223,6 +7320,15 @@ class TestValidateTiling(unittest.TestCase):
         spec = TileSpec((TileAxis(0, 2, is_reduction=True),))
         self.assertIsNone(predict_frame(op, spec))
 
+    def test_an_uneven_reduction_count_is_refused(self):
+        # Only an output range may run into padding (#741 stage 2): the
+        # padding of a reduced input would be summed into the result.
+        op = self._reduction_op([8], [10], [8, 10], [10, 1], "val_red_uneven")
+        spec = TileSpec((TileAxis(0, 2, is_reduction=True),))
+        self.assertIsNotNone(predict_frame(op, spec))  # non-vacuity
+        spec = TileSpec((TileAxis(0, 3, is_reduction=True),))
+        self.assertIsNone(predict_frame(op, spec))
+
     def test_reduction_host_dim_out_of_bounds_rejected(self):
         op = self._reduction_op([8], [16], [8, 16], [16, 1], "val_red_oob")
         spec = TileSpec((TileAxis(1, 2, is_reduction=True),))  # only 1 red var
@@ -7382,17 +7488,15 @@ class TestValidateTiling(unittest.TestCase):
         )
         self.assertIsNone(predict_frame(op, spec))
 
-    def test_indivisible_extent_returns_none(self):
-        """Coarse tiling emits equal-sized tiles, so an extent that is not a
-        multiple of its count has no per-tile frame.
-
-        Divisibility is the one rejection ``_rejection_reason`` does not screen
-        -- it is detected at each division site instead, so that the gate need
-        not restate the level-by-level layout walk. Those sites must drop the
-        candidate the same way the gate does, by value.
-        """
+    def test_indivisible_extent_over_an_unpadded_source_returns_none(self):
+        """Coarse tiling emits equal-sized tiles, so a count that does not
+        divide its extent runs the last tile into padding (#741 stage 2). Its
+        input holds only the extent, so the gate refuses it with
+        ``uneven_tiling_reason``'s reason, as the lowering would."""
         op = _ftl_pointwise((300, 256), name="val_indivisible")
-        self.assertIsNone(_rejection_reason(op, TileSpec((TileAxis(0, 8),))))
+        self.assertIn(
+            "arrive padded", _rejection_reason(op, TileSpec((TileAxis(0, 8),)))
+        )
         self.assertIsNone(predict_frame(op, TileSpec((TileAxis(0, 8),))))
         # ... and the divisible neighbour on the same op still predicts.
         frame = predict_frame(op, TileSpec((TileAxis(0, 4),)))
