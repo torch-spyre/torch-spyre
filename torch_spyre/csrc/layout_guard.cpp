@@ -19,7 +19,7 @@
 // (#3770), sharding or Replicate() placement and dynamic= reservation.
 // Dynamo evaluates the guard for every guarded Spyre tensor, weights
 // included, on every call of a compiled function, so the guard manager calls
-// this object directly: no Python runs.
+// this object directly: no Python code runs.
 
 #include "layout_guard.h"
 
@@ -76,26 +76,6 @@ std::optional<ShardingKey> sharding_key(const at::Tensor& tensor) {
                      .shard_device_bytes = info.shard_device_bytes};
 }
 
-bool same_reserved(const ReservedDims& a, const ReservedDims& b) {
-  if (a.has_value() != b.has_value()) {
-    return false;
-  }
-  if (!a.has_value()) {
-    return true;
-  }
-  if (a->size() != b->size()) {
-    return false;
-  }
-  for (auto ia = a->begin(), ib = b->begin(); ia != a->end(); ++ia, ++ib) {
-    if (ia->first != ib->first || ia->second.min != ib->second.min ||
-        ia->second.max != ib->second.max ||
-        ia->second.granularity != ib->second.granularity) {
-      return false;
-    }
-  }
-  return true;
-}
-
 class LayoutGuard {
  public:
   // None for a tensor not on Spyre. A Spyre tensor without a SpyreTensorLayout,
@@ -117,8 +97,7 @@ class LayoutGuard {
     const SpyreTensorImpl* impl = spyre_impl(tensor);
     return impl != nullptr && impl->spyre_layout == layout_ &&
            tensor.storage_offset() == storage_offset_ &&
-           sharding_key(tensor) == sharding_ &&
-           same_reserved(get_reserved_dims(tensor), reserved_);
+           sharding_key(tensor) == sharding_ && same_reservation(*impl);
   }
 
   // The text the Python lambda's verbose code part used to carry.
@@ -157,6 +136,14 @@ class LayoutGuard {
         storage_offset_(storage_offset),
         sharding_(sharding),
         reserved_(std::move(reserved)) {}
+
+  // get_reserved_dims's verdict without its copy of the map.
+  bool same_reservation(const SpyreTensorImpl& impl) const {
+    if (!impl.has_intact_reservation()) {
+      return !reserved_.has_value();
+    }
+    return reserved_.has_value() && impl.reserved_dims == *reserved_;
+  }
 
   SpyreTensorLayout layout_;
   int64_t storage_offset_;

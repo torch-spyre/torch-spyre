@@ -19,6 +19,8 @@ still compile to different kernels when their device layout, storage offset (#37
 sharding or ``dynamic=`` reservation differs, so a compiled graph must not be reused across them.
 The check is a C++ callable; it replaced a Python lambda that ran the same comparisons, and
 ``test_dynamo_guards_match_the_python_guard_this_replaced`` holds it to that lambda's verdicts.
+``nested_compile_region``'s subgraph reuse evaluates the same callable, and
+``test_subgraph_reuse_agrees_with_the_dynamo_guards`` holds that check to the same verdicts.
 """
 
 import inspect
@@ -26,7 +28,7 @@ import inspect
 import pytest
 import torch
 from torch._C._dynamo.eval_frame import _debug_get_cache_entry_list
-from torch._dynamo.guards import GuardBuilder
+from torch._dynamo.guards import GUARD_VALUE_DISPATCH, GuardBuilder
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -213,9 +215,10 @@ def _candidates():
     }
 
 
-@pytest.mark.parametrize(
-    "expected", ["contiguous", "offset_64", "reserved", "sharded_8", "replicated"]
-)
+_EXPECTED = ["contiguous", "offset_64", "reserved", "sharded_8", "replicated"]
+
+
+@pytest.mark.parametrize("expected", _EXPECTED)
 def test_dynamo_guards_match_the_python_guard_this_replaced(expected, monkeypatch):
     """Through TENSOR_MATCH as Dynamo builds it: the stock tensor check, then the Spyre one.
 
@@ -234,6 +237,21 @@ def test_dynamo_guards_match_the_python_guard_this_replaced(expected, monkeypatc
     assert cpp[expected] and cpp[f"{expected}_twin"]
     assert not cpp["on_host"] and not cpp["fp32"]
     assert sum(cpp.values()) == 2, f"only the tensor and its twin should pass: {cpp}"
+
+
+@pytest.mark.parametrize("expected", _EXPECTED)
+def test_subgraph_reuse_agrees_with_the_dynamo_guards(expected):
+    """nested_compile_region reuses a subgraph by the GUARD_VALUE_DISPATCH check, not by
+    the guards Dynamo installs, so the two must reach the same verdict on every tensor."""
+    spec = GUARD_VALUE_DISPATCH["_spyre_TENSOR_MATCH"]
+    candidates = _candidates()
+    with torch.no_grad():
+        guards = _verdicts(candidates[expected], candidates)
+    torch._dynamo.reset()
+
+    metadata = spec.get_metadata_fn(None, candidates[expected])
+    reuse = {name: spec.eval_fn(c, metadata) for name, c in candidates.items()}
+    assert reuse == guards
 
 
 def test_a_fake_tensor_input_gets_no_layout_guard(monkeypatch):
