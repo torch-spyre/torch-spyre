@@ -2927,6 +2927,61 @@ class TestForEachTileCallerOwnedOutputE2E(_DynamoResetTestCase):
                         )
                 self.assertEqual(counters["stats"]["unique_graphs"], 1)
 
+    def test_out_dim_1_with_a_declared_trip_count(self):
+        """A loop over a declared dim writes its tiles along dim 1 of ``dest``.
+
+        A stacked output refuses that (#6832); ``out=`` writes each tile in place.
+        ``w`` is ``[N, K]`` with ``N`` declared, as a linear layer stores it, and the
+        columns of ``dest`` past ``N`` keep their value.
+        """
+        from torch._dynamo.utils import counters
+
+        spec = {"min": 64, "max": 512, "granularity": 64}
+        x_cpu = cached_xavier((128, 128))
+        w_cpu = cached_xavier((512, 128), differentiation=1)
+        ref = dl16_round(x_cpu.float()) @ dl16_round(w_cpu.float()).T
+        x = x_cpu.to(DEVICE_NAME)
+
+        def fn(x, w, dest):
+            def body(_, ops):
+                a, b = ops
+                return None, a @ b.T
+
+            for_each_tile(
+                body, (x, w), dims=(None, 0), tile_size=64, out_dim=1, out=dest
+            )
+            _, doubled = for_each_tile(
+                lambda _, t: (None, t[0] * 2), (dest,), dims=0, tile_size=64, out_dim=0
+            )
+            return doubled
+
+        counters.clear()
+        w = w_cpu.to(DEVICE_NAME, dynamic={0: spec})
+        compiled = torch.compile(fn, fullgraph=True)
+        with torch.inference_mode(), config.patch(backend_loop_unroll=False):
+            for rows in (128, 64, 512, 192):
+                w.resize_((rows, 128))
+                initial = torch.full((128, 512), 3.0, dtype=torch.float16)
+                expected = initial.float()
+                expected[:, :rows] = ref[:, :rows]
+                dest = initial.to(DEVICE_NAME)
+                doubled = compiled(x, w, dest)
+                torch.testing.assert_close(
+                    dest.cpu().float(),
+                    expected,
+                    atol=1e-2,
+                    rtol=1e-2,
+                    msg=f"at {rows} rows",
+                )
+                torch.testing.assert_close(
+                    doubled.cpu().float(),
+                    expected * 2,
+                    atol=2e-2,
+                    rtol=1e-2,
+                    msg=f"read back at {rows} rows",
+                )
+        self.assertEqual(counters["stats"]["unique_graphs"], 1)
+
     def test_gather_rows_into_caller_pool(self):
         """KV-cache-style write into a pool uploaded with the default layout.
 

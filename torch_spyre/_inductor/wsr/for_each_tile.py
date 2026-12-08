@@ -1063,8 +1063,9 @@ def for_each_tile(
         if dim != 0 and not has_static_value(y.shape[0]):
             raise NotImplementedError(
                 f"for_each_tile() out_dim={out_dim} is not supported with a symbolic "
-                "trip count; return the tile with that axis first, use out_dim=0, "
-                "and movedim the result after the loop"
+                "trip count; pass a destination as out=, which takes any out_dim, "
+                "or return the tile with that axis first, use out_dim=0, and "
+                "movedim the result after the loop"
             )
         return _stacked_to_full(y, dim)
 

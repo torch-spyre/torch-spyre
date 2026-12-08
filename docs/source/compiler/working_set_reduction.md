@@ -296,6 +296,9 @@ On Spyre:
   Do not narrow a static tensor by a declared size, though: torch's
   functionalization compares the two sizes and so specializes the declared
   one. Pass the static tensor whole instead.
+- With a declared trip count, `out=` takes a non-zero `out_dim`, which a
+  returned output refuses because folding its stacked tiles needs a symbolic
+  stride order.
 
 For a `Gather` on Spyre, keep the destination in a layout with the indexed dimension
 outermost, such as the "indirect access" layout `torch_spyre.model_utils` gives
