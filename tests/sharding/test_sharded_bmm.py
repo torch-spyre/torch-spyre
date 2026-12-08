@@ -341,8 +341,12 @@ def test_row_sharded_mm_with_sub_stick_rows_matches_cpu(launched):
         # for bmm and re-divides; the codegen guard catches the result.
         (4, 16, 64, 128, "work split must be exactly num_shards"),
         # A real limit: a contraction dim below a stick forces a relayout
-        # of the operand, which is not chunk-addressable.
-        (4, 64, 32, 128, "read element for element"),
+        # of the operand, which is not chunk-addressable. Since sharded
+        # intermediates landed (#6631), this graph keeps its relayout
+        # intermediate alive and is rejected by the in-place-writes check
+        # before the element-for-element admission is reached -- still
+        # fail-closed, at a different gate.
+        (4, 64, 32, 128, "in-place writes of sharded data into an unsharded"),
     ],
     ids=["sub_stick_rows", "sub_stick_k"],
 )
@@ -362,14 +366,24 @@ def test_batch_sharded_bmm_rejects_sub_stick_dims(expert_per_shard, t, d, out, m
 @requires_emulation
 @expects_raise
 def test_mm_with_other_dtype_plain_weight_fails_at_compile():
-    """The one-dtype rule covers the unsharded weight too: an fp32 weight
-    against fp16 sharded input is rejected with the dtype message, not a
-    later backend failure."""
+    """Mixed-dtype mm is rejected by the pointwise cast, not the
+    reduction's unsharded-read check (#6855).
+
+    With fp16 x and fp32 w, type promotion inserts a pointwise fp16->fp32
+    cast of the sharded x, and the pointwise path's dtype check rejects
+    that cast first -- the mm reduction is never planned, so the
+    unsharded-read dtype check is not reached (it is effectively
+    unreachable today; see the review response on #6702). This test pins
+    the rejection that actually fires, matching the pointwise check's
+    list-form message so it cannot pass for the wrong reason."""
     n = num_shards()
     x = _sharded(_small_ints((64 * n, 64)), 0, n)
     w = _small_ints((64, 64), seed=11).to(torch.float32).to("spyre")
 
-    with pytest.raises(RuntimeError, match="operands and result of one dtype"):
+    with pytest.raises(
+        RuntimeError,
+        match=r"one dtype; got \['torch.float16'\] -> torch.float32",
+    ):
         torch.compile(lambda a, b: torch.mm(a, b), dynamic=False)(x, w)
 
 
@@ -407,6 +421,7 @@ def test_reduced_input_dims_rejects_an_unwalked_loop_symbol_single_read():
 
 
 @requires_emulation
+@expects_raise
 def test_broadcast_expand_reduction_fails_closed_e2e():
     """E2E pin for the single-read strictness: a reduction whose read never
     walks a reduced dim (unsqueeze+expand inside the compiled graph) must be

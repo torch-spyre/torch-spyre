@@ -1,0 +1,12 @@
+# argmin cases of test_arg_reduce, split from the keepdim/index/norm/eager
+# shard to keep its run time near the other shards'. The long cases run in
+# arg_reduce_long.
+test_suite_config:
+  labels: [unit, regression, integration, trunk]
+  files:
+    - path: ${TORCH_DEVICE_ROOT}/tests/inductor/test_inductor_ops.py
+      unlisted_test_mode: skip
+      tests:
+        - names:
+            - TestOps::test_arg_reduce_argmin_(?!\w*(dim_0_long|long_dim_of_transposed))\w*
+          mode: mandatory_success
