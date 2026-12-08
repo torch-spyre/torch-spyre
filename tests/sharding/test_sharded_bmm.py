@@ -398,34 +398,59 @@ def test_column_sharded_mm_feeds_a_sharded_pointwise_op(launched):
 
 
 @requires_emulation
-def test_column_sharded_bmm_with_plain_input_matches_cpu(launched):
-    """The 3-D batched form of #6176: plain x [B, M, K], w [B, K, N]
-    Shard(2). The gate admits the output's last dim for 2-D through 4-D
-    operands, so it admits this exactly like the 2-D mm: every core reads all of x,
-    multiplies by its own columns of w, and writes its own columns of the
-    result, sharded on dim 2.
+@pytest.mark.parametrize(
+    "batch_dims",
+    [(2,), (2, 2)],
+    ids=["3d", "4d"],
+)
+def test_column_sharded_bmm_with_plain_input_matches_cpu(launched, batch_dims):
+    """The batched form of #6176: plain x [.., M, K], w [.., K, N] sharded
+    on its last dim. The gate admits the output's last dim for 2-D through
+    4-D operands, so it admits this exactly like the 2-D mm: every core
+    reads all of x, multiplies it by its own columns of w, and writes its
+    own columns of the result, sharded on the last dim.
 
     Not to be conflated with the still-rejected 3-D shape of #6998: an
     ACTIVATION read through a leading batch dim (a 2-D column-sharded
     weight against a 3-D x, see
     test_column_sharded_matmul_with_3d_input_fails_at_the_shard_dim_remap).
-    Here both operands carry the batch dim, so the shard-dim remap is the
+    Here both operands carry the batch dims, so the shard-dim remap is the
     identity and only the output's last dim is pinned."""
     n = num_shards()
-    b, m, k, out_per_shard = 2, 16, 64, 64
-    x_cpu = _small_ints((b, m, k))
-    w_cpu = _small_ints((b, k, out_per_shard * n), seed=3)
+    m, k, out_per_shard = 16, 64, 64
+    shard_dim = len(batch_dims) + 1
+    x_cpu = _small_ints((*batch_dims, m, k))
+    w_cpu = _small_ints((*batch_dims, k, out_per_shard * n), seed=3)
     x = x_cpu.to("spyre")
-    w = _sharded(w_cpu, 2, n)
+    w = _sharded(w_cpu, shard_dim, n)
 
-    y = torch.compile(lambda a, c: torch.bmm(a, c), dynamic=False)(x, w)
+    y = torch.compile(lambda a, c: torch.matmul(a, c), dynamic=False)(x, w)
 
     assert len(launched) == 1, launched
     assert torch.spyre.is_sharded(y)
     info = torch.spyre.sharding_info(y)
-    assert info.placement == Shard(2) and info.num_shards == n
-    assert tuple(y.shape) == (b, m, out_per_shard * n)
-    assert torch.equal(y.cpu(), torch.bmm(x_cpu, w_cpu))
+    assert info.placement == Shard(shard_dim) and info.num_shards == n
+    assert tuple(y.shape) == (*batch_dims, m, out_per_shard * n)
+    assert torch.equal(y.cpu(), torch.matmul(x_cpu, w_cpu))
+
+
+@requires_emulation
+@expects_raise
+def test_column_sharded_matmul_rank_5_fails_at_the_read_check():
+    """A 5-D matmul with the weight sharded on its last dim (per-core
+    columns whole sticks) fails closed at the per-read dim analysis
+    (_reduced_input_dims), a different, earlier check than the
+    output-dim gate: it cannot identify the sharded read's input dims in
+    the 5-D iteration space. 2-D through 4-D are the measured, tested
+    range (the parametrized test above); this pins the rank-5 boundary."""
+    n = num_shards()
+    x_cpu = _small_ints((2, 2, 2, 16, 64))
+    w_cpu = _small_ints((2, 2, 2, 64, 64 * n), seed=3)
+    x = x_cpu.to("spyre")
+    w = _sharded(w_cpu, 4, n)
+
+    with pytest.raises(RuntimeError, match="cannot find input dim"):
+        torch.compile(lambda a, b: torch.matmul(a, b), dynamic=False)(x, w)
 
 
 @requires_emulation
