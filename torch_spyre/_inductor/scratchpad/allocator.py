@@ -241,7 +241,9 @@ def _with_widening(
 ) -> tuple[int, int]:
     """The lifetime ``(start, exclusive end)`` of a buffer with ``uses``, widened
     to ``start`` and ``end`` where they lie outside the uses' span; ``None`` is
-    no widening.  The inverse of :func:`_widening`."""
+    no widening.  ``uses`` must be non-empty: a buffer without uses has no span
+    to widen.  The inverse of :func:`_widening`."""
+    assert uses, "a lifetime needs at least one use"
     lo, hi = uses[0], uses[-1] + 1
     return (
         lo if start is None else min(lo, start),
@@ -252,7 +254,9 @@ def _with_widening(
 def _widening(buffer: LifetimeBoundBuffer) -> tuple[Optional[int], Optional[int]]:
     """How far ``buffer.lifetime`` reaches past its uses: the start when it is
     below ``uses[0]`` and the end when it is above ``uses[-1] + 1``, each
-    ``None`` otherwise.  The inverse of :func:`_with_widening`."""
+    ``None`` otherwise.  ``buffer.uses`` must be non-empty.  The inverse of
+    :func:`_with_widening`."""
+    assert buffer.uses, f"buffer {buffer.name} has no uses to widen past"
     if buffer.lifetime is None:
         return None, None
     start, end = buffer.lifetime

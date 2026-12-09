@@ -201,15 +201,18 @@ def _geometry_violations(buffers, capacity, alignment):
     # alignment and capacity checks above still covered it.
     live = [b for b in resident if b.uses]
 
+    def start(b):
+        return min(b.uses[0], b.lifetime[0] if b.lifetime else b.uses[0])
+
     def end(b):
         return max(b.uses[-1] + 1, b.lifetime[1] if b.lifetime else 0)
 
     for i, bi in enumerate(live):
         for bj in live[i + 1 :]:
-            # Lifetimes are the half-open [uses[0], end), re-derived here rather
-            # than taken from the buffer's own properties; ``end`` extends to a
-            # counted loop's end when the buffer carries a lifetime.
-            if not (bi.uses[0] < end(bj) and bj.uses[0] < end(bi)):
+            # Lifetimes are the half-open [start, end), re-derived here rather
+            # than taken from the buffer's own properties; both widen to a
+            # counted loop's bounds when the buffer carries a lifetime.
+            if not (start(bi) < end(bj) and start(bj) < end(bi)):
                 continue
             lo_i, hi_i = bi.address, bi.address + footprint[bi.name]
             lo_j, hi_j = bj.address, bj.address + footprint[bj.name]

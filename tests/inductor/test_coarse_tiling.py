@@ -3029,20 +3029,23 @@ class TestCoarseTile(unittest.TestCase):
         self.assertEqual(lifetimes["v"], (1, 6))
         self.assertEqual(lifetimes["local"], (1, 3))
 
-        def interval(name, uses):
+        def interval(name, uses, lifetime=None):
             buffer = LifetimeBoundBuffer(
                 name=name,
                 size=64,
                 uses=uses,
                 first_use_is_read=True,
                 in_place_parents=[],
-                lifetime=lifetimes[name],
+                lifetime=lifetime,
             )
             return buffer.start_time, buffer.end_time
 
-        v_start, v_end = interval("v", [3, 5])
+        # v carries its widened lifetime; local, whose lifetime is its uses'
+        # own span, carries none and takes its times from its uses.
+        v_start, v_end = interval("v", [3, 5], lifetime=(1, 6))
         local_start, local_end = interval("local", [1, 2])
         self.assertEqual((v_start, v_end), (1, 6))
+        self.assertEqual((local_start, local_end), (1, 3))
         self.assertTrue(
             v_start < local_end and local_start < v_end,
             "the crossing value must overlap the loop-local it could be aliased with",
