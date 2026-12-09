@@ -334,6 +334,11 @@ class TensorArg:
             symbol captured at planning time can be renamed by scheduling);
             the SDSC layer maps it to the emitted dim label alongside every
             other symbol.
+        non_unified_offset_bytes: Device bytes from the start of each core's
+            chunk to the start of its read, when the tensor is sharded
+            storage read as a box (an in-graph slice on non-shard dims; see
+            ``sharded_hbm.shard_box_offset_bytes``); 0 otherwise. The same on
+            every core: each chunk holds its shard in one layout.
     """
 
     is_input: bool
@@ -352,6 +357,7 @@ class TensorArg:
     replicated_scalar: bool = False
     non_unified_shard_bytes: int = 0
     non_unified_shard_dim: Symbol | None = None
+    non_unified_offset_bytes: int = 0
     stride_map: list[int] | None = None
 
 

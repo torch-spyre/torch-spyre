@@ -786,6 +786,90 @@ def test_unit_dim_view_broadcast_along_a_missing_dim_fails_at_compile():
         torch.compile(lambda x, y: x.unsqueeze(1) + y, dynamic=False)(a, b)
 
 
+# Box views inside the compiled function (#5817): an in-graph slice of a
+# sharded input on non-shard dims, in whole sticks of the last dim. Each core
+# reads its part of the box from its own chunk, starting at the box's offset
+# into the shard's layout (sharded_hbm.shard_box_offset_bytes). The cases put
+# the sliced dim inside and outside the shard dim in device order: outside it,
+# the shard's offset differs from the global layout's.
+_BOX_VIEW_CASES = {
+    "one_stick": (lambda n: (2 * n, 256), 0, lambda t: t[:, 64:128]),
+    "leading_sticks": (lambda n: (2 * n, 256), 0, lambda t: t[:, :128]),
+    "trailing_sticks": (lambda n: (2 * n, 256), 0, lambda t: t[:, 128:]),
+    # Tall: 32 rows per core, so the offset's rows-per-shard factor shows.
+    "tall": (lambda n: (32 * n, 128), 0, lambda t: t[:, 64:]),
+    "rows_of_shard_1": (lambda n: (4, 64 * n), 1, lambda t: t[1:3]),
+    "middle_dim": (lambda n: (2 * n, 4, 128), 0, lambda t: t[:, 1:3]),
+    "one_of_middle_dim": (lambda n: (2 * n, 4, 128), 0, lambda t: t[:, 2:3]),
+    "outer_dim_shard_1": (lambda n: (4, 2 * n, 128), 1, lambda t: t[1:3]),
+}
+
+
+@requires_emulation
+@pytest.mark.parametrize("case", list(_BOX_VIEW_CASES))
+def test_compiled_add_over_box_views_of_sharded(launched, case):
+    """The box of each sharded operand is read from each core's own chunk at
+    the box's offset, and the result is a sharded tensor of the box's shape.
+    Before, the planner rejected these; admitting them without the offset
+    read every core's box from the start of its shard (wrong values, no
+    error)."""
+    shape, dim, view = _BOX_VIEW_CASES[case]
+    n = num_shards()
+    torch.manual_seed(23)
+    a_cpu = torch.randn(*shape(n), dtype=torch.float16)
+    b_cpu = torch.randn(*shape(n), dtype=torch.float16)
+    a, b = _sharded(a_cpu, dim, n), _sharded(b_cpu, dim, n)
+
+    c = torch.compile(lambda x, y: view(x) + view(y), dynamic=False)(a, b)
+
+    _assert_one_non_unified_kernel(launched, n)
+    assert torch.spyre.is_sharded(c)
+    expected = (view(a_cpu.to("spyre")) + view(b_cpu.to("spyre"))).cpu()
+    assert torch.equal(c.cpu(), expected)
+
+
+@requires_emulation
+def test_compiled_add_of_box_view_and_whole_operand(launched):
+    """A box read and a whole-operand read of the box's shape in one op: the
+    two operands start at different offsets into their chunks."""
+    n = num_shards()
+    torch.manual_seed(24)
+    a_cpu = torch.randn(2 * n, 256, dtype=torch.float16)
+    b_cpu = torch.randn(2 * n, 64, dtype=torch.float16)
+    a, b = _sharded(a_cpu, 0, n), _sharded(b_cpu, 0, n)
+
+    c = torch.compile(lambda x, y: x[:, 128:192] + y, dynamic=False)(a, b)
+
+    _assert_one_non_unified_kernel(launched, n)
+    expected = (a_cpu.to("spyre")[:, 128:192] + b_cpu.to("spyre")).cpu()
+    assert torch.equal(c.cpu(), expected)
+
+
+@requires_emulation
+@expects_raise
+@pytest.mark.parametrize(
+    "view,match",
+    [
+        # Half a stick on each side: each stick would need repacking.
+        (lambda t: t[:, 32:96], "cuts its 64-element sticks"),
+        # A slice of the shard dim (3n of 4n rows, so the shard dim still
+        # divides evenly): core c's rows of the box sit in other cores'
+        # chunks.
+        (lambda t: t[t.shape[0] // 4 :], "only on non-shard dims"),
+    ],
+    ids=["cuts_sticks", "shard_dim"],
+)
+def test_box_view_of_sharded_that_is_not_chunk_local_fails_at_compile(view, match):
+    n = num_shards()
+    torch.manual_seed(25)
+    a_cpu = torch.randn(4 * n, 256, dtype=torch.float16)
+    b_cpu = torch.randn(4 * n, 256, dtype=torch.float16)
+    a, b = _sharded(a_cpu, 0, n), _sharded(b_cpu, 0, n)
+
+    with pytest.raises(RuntimeError, match=match):
+        torch.compile(lambda x, y: view(x) + view(y), dynamic=False)(a, b)
+
+
 @requires_emulation
 def test_chained_compiled_adds(launched):
     """A compiled sharded output feeds a second compiled call.
@@ -1160,6 +1244,105 @@ def test_pointwise_read_admits_a_column_broadcast():
     )
 
 
+def test_pointwise_read_admits_a_box_view():
+    """A [32, 64] box at column 64 of a [32, 256] Shard(0) operand (an
+    in-graph ``x[:, 64:128]``) is admitted: its index is the operand's walk
+    of the box plus the box's start."""
+    from torch._inductor.dependencies import MemoryDep
+    from torch_spyre._inductor.sharded_hbm import (
+        ShardedPlacement,
+        _box_pointwise_index,
+        _require_sharded_pointwise_read,
+    )
+
+    r, c = sympy.Symbol("r"), sympy.Symbol("c")
+    dep = MemoryDep("y", 256 * r + c + 64, (r, c), (32, 64))
+    write = MemoryDep("out", 64 * r + c, (r, c), (32, 64))
+    # Does not raise.
+    _require_sharded_pointwise_read(
+        _fake_graph({"y": (32, 256)}),
+        "buf0",
+        dep,
+        write,
+        [32, 64],
+        ShardedPlacement(0, 8, 0),
+        r,
+    )
+    assert _box_pointwise_index(
+        "buf0", dep.index, dep.ranges, [32, 256], [32, 64], "read"
+    ) == ({0: r, 1: c}, [0, 64])
+
+
+@pytest.mark.parametrize(
+    "size,shard_dim,index,want",
+    [
+        # [:, 64:128] of [16, 256] Shard(0): one stick of each core's 2 rows
+        # (the global layout would give 1024 elements, 2048 bytes).
+        ([16, 256], 0, "256*r + c + 64", 256),
+        ([16, 256], 0, "256*r + c + 128", 512),
+        # Tall: [:, 64:] of [256, 128] Shard(0) skips one stick of each
+        # core's 32 rows (the global layout would give 16384 elements).
+        ([256, 128], 0, "128*r + c + 64", 4096),
+        # [1:3] of [4, 512] Shard(1): one row of each core's one stick.
+        ([4, 512], 1, "512*r + c + 512", 128),
+        # [:, 1:3] of [16, 4, 128] Shard(0).
+        ([16, 4, 128], 0, "512*r + 128*m + c + 128", 512),
+        # [1:3] of [4, 16, 128] Shard(1): the global layout would give 2048
+        # elements, the shard's is 64.
+        ([4, 16, 128], 1, "2048*r + 128*m + c + 2048", 128),
+        # A whole-operand read has no offset.
+        ([16, 256], 0, "256*r + c", 0),
+    ],
+    ids=[
+        "stick",
+        "two_sticks",
+        "tall",
+        "row_shard_1",
+        "middle",
+        "outer_shard_1",
+        "whole",
+    ],
+)
+def test_shard_box_offset_bytes_is_shard_local(size, shard_dim, index, want):
+    from torch_spyre._inductor.sharded_hbm import (
+        ShardedPlacement,
+        shard_box_offset_bytes,
+    )
+
+    placement = ShardedPlacement(shard_dim, 8, 0)
+    got = shard_box_offset_bytes(
+        "buf0", size, torch.float16, placement, sympy.sympify(index)
+    )
+    assert got == want
+
+
+@pytest.mark.parametrize(
+    "index,match",
+    [
+        # Starts at row 2 of the shard dim: not in each core's own chunk.
+        ("256*r + c + 512", "on shard dim 0"),
+        # Starts half a stick in.
+        ("256*r + c + 32", "inside a stick"),
+    ],
+    ids=["shard_dim", "inside_stick"],
+)
+def test_shard_box_offset_bytes_rejects_non_chunk_local_starts(index, match):
+    from torch_spyre._inductor.errors import Unsupported
+    from torch_spyre._inductor.sharded_hbm import (
+        ShardedPlacement,
+        shard_box_offset_bytes,
+    )
+
+    with pytest.raises(Unsupported, match=match):
+        shard_box_offset_bytes(
+            "buf0",
+            [16, 256],
+            torch.float16,
+            ShardedPlacement(0, 8, 0),
+            sympy.sympify(index),
+        )
+
+
 @pytest.mark.parametrize(
     "in_size,size,shard_dim,want",
     [
@@ -1333,6 +1516,27 @@ def test_pointwise_write_must_be_a_plain_walk(write_index, match):
         ),
         # The shard dim identified on a symbol the split does not walk.
         ((32, 1), sympy.Symbol("r"), sympy.Symbol("c"), "walked by the pinned split"),
+        # A box on the shard dim: rows of other cores' chunks.
+        (
+            (64, 64),
+            64 * sympy.Symbol("r") + sympy.Symbol("c"),
+            sympy.Symbol("r"),
+            "only on non-shard dims",
+        ),
+        # A box that cuts sticks of the last dim.
+        (
+            (32, 256),
+            256 * sympy.Symbol("r") + sympy.Symbol("c") + 32,
+            sympy.Symbol("r"),
+            "cuts its 64-element sticks",
+        ),
+        # A box that runs past the operand's end.
+        (
+            (32, 256),
+            256 * sympy.Symbol("r") + sympy.Symbol("c") + 224,
+            sympy.Symbol("r"),
+            "relayout or reindexing",
+        ),
     ],
     ids=[
         "shard_dim_broadcast",
@@ -1342,6 +1546,9 @@ def test_pointwise_write_must_be_a_plain_walk(write_index, match):
         "offset",
         "extra_symbol",
         "wrong_split_symbol",
+        "box_on_shard_dim",
+        "box_cuts_sticks",
+        "box_past_the_end",
     ],
 )
 def test_pointwise_read_rejects_unadmittable_reads(

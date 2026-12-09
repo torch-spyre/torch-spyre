@@ -810,20 +810,22 @@ def generate_sdsc(
             arg_index=arg_index,
         )
 
-    def offset_as_symbol(s, kind: SymbolKind):
-        key: tuple | int
-        if kind.is_pool:
-            key = ("pool", s)
-        elif kind.kind == "kernel":
-            key = ("kernel", kind.arg_index)
-        elif kind.kind == "kernel_slice":
-            key = ("kernel_slice", kind.arg_index, kind.offset)
-        elif kind.is_shard_kernel:
-            key = ("shard_kernel", kind.arg_index, kind.core_idx)
-        else:
-            # kernel_derived: s is a large per-core HBM byte address,
-            # distinct from pool offsets and sentinel values.
-            key = s
+    def offset_as_symbol(s, kind: SymbolKind, key: tuple | int | None = None):
+        # ``key`` overrides the default lookup key: a derived symbol whose
+        # value ``s`` is a placeholder, not an address (a shard box address).
+        if key is None:
+            if kind.is_pool:
+                key = ("pool", s)
+            elif kind.kind == "kernel":
+                key = ("kernel", kind.arg_index)
+            elif kind.kind == "kernel_slice":
+                key = ("kernel_slice", kind.arg_index, kind.offset)
+            elif kind.is_shard_kernel:
+                key = ("shard_kernel", kind.arg_index, kind.core_idx)
+            else:
+                # kernel_derived: s is a large per-core HBM byte address,
+                # distinct from pool offsets and sentinel values.
+                key = s
         if key not in local_symbols:
             local_symbols[key] = -(symbol_id_offset + len(local_symbols) + 1)
             symbols.append(s)
@@ -874,8 +876,9 @@ def generate_sdsc(
                     f"only (arg {tensor.arg_index}, allocation {tensor.allocation})"
                 )
             shard_bytes = tensor.non_unified_shard_bytes
+            box_offset = tensor.non_unified_offset_bytes
             for c in range(sdsc_spec.num_cores):
-                offset_as_symbol(
+                shard_sym = offset_as_symbol(
                     tensor.arg_index,
                     SymbolKind.shard_kernel(
                         arg_index=tensor.arg_index,
@@ -884,6 +887,24 @@ def generate_sdsc(
                         shard_bytes=shard_bytes,
                     ),
                 )
+                if box_offset:
+                    # A box read (an in-graph slice on non-shard dims) starts
+                    # box_offset bytes into each core's own chunk. The shard
+                    # address stays the bundle parameter (shared by every
+                    # read of the tensor); this core's read address is
+                    # derived from it, which bundle.py emits as an
+                    # arith.addi on the parameter and kernel_cache hashes
+                    # by its offset. The value is a placeholder: a derived
+                    # symbol is always resolved through its base.
+                    offset_as_symbol(
+                        box_offset,
+                        SymbolKind.kernel_derived(
+                            base_sym_idx=abs(shard_sym) - 1,
+                            offset=box_offset,
+                            arg_index=tensor.arg_index,
+                        ),
+                        key=("shard_box", tensor.arg_index, c, box_offset),
+                    )
             affine_strides.append([{} for _ in tiled_symbols])
             continue
         if "lx" in tensor.allocation:
@@ -1052,9 +1073,14 @@ def generate_sdsc(
         # All per-core addresses were already registered by the per-tensor loop
         # above. Look them up using the same key scheme as offset_as_symbol.
         if tensor.non_unified:
+            box_offset = tensor.non_unified_offset_bytes
             return {
                 f"[{c}, 0, 0]": str(
-                    local_symbols[("shard_kernel", tensor.arg_index, c)]
+                    local_symbols[
+                        ("shard_box", tensor.arg_index, c, box_offset)
+                        if box_offset
+                        else ("shard_kernel", tensor.arg_index, c)
+                    ]
                 )
                 for c in range(sdsc_spec.num_cores)
             }

@@ -108,6 +108,9 @@ class SDSCArgs:
     # when this arg is sharded storage; None otherwise. Read only by the
     # codegen guard verify_non_unified_split.
     non_unified_shard_dim: Symbol | None = None
+    # Device bytes from each core's chunk start to its read, for a box read of
+    # sharded storage (TensorArg.non_unified_offset_bytes); 0 otherwise.
+    non_unified_offset_bytes: int = 0
 
     @property
     def bundle_local(self) -> bool:
@@ -2056,6 +2059,7 @@ def _create_sdsc_tensors(
             device_tile_advance_expr=arg.device_tile_advance_expr,
             element_arrangement=arg.element_arrangement,
             non_unified_shard_bytes=arg.non_unified_shard_bytes,
+            non_unified_offset_bytes=arg.non_unified_offset_bytes,
             non_unified_shard_dim=(
                 # Map the planner's raw pinned symbol to the emitted dim
                 # label, the same rename every other symbol gets, so the
