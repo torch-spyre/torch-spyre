@@ -102,37 +102,6 @@ def liveness(program: LoopProgram) -> dict[str, list[int]]:
     return uses
 
 
-def loop_lifetime_overrides(
-    program: LoopProgram,
-) -> tuple[dict[str, int], dict[str, int]]:
-    """Lifetime bounds past a buffer's flat uses, from ``program``'s loops.
-
-    For each buffer some op accesses, ``live_interval`` widens its uses' range
-    where a loop needs it: a value born outside a loop and read inside it stays
-    alive through that loop (the back edge), a carry through its own loop, and a
-    write that advances through the loop it advances in.  Returns
-    ``(starts, ends)``: ``starts[name]`` is the interval's first slot where it is
-    before the first use, and ``ends[name]`` one past its last slot (exclusive)
-    where it is after the last use.
-    A buffer with no uses (a storage reached only through an in-place write) is
-    skipped: it has no flat lifetime to extend.  Keys follow
-    ``program.accessed_buffers()``.  Call ``program.check_current(graph, ...)``
-    first where the graph may have changed since the program was built."""
-    starts: dict[str, int] = {}
-    ends: dict[str, int] = {}
-    for name in program.accessed_buffers():
-        uses = program.uses(name)
-        interval = program.live_interval(name)
-        if not uses or interval is None:
-            continue
-        lo, hi = interval
-        if lo < uses[0]:
-            starts[name] = lo
-        if hi > uses[-1]:
-            ends[name] = hi + 1
-    return starts, ends
-
-
 def buffer_lifetimes(program: LoopProgram) -> dict[str, tuple[int, int]]:
     """Each accessed buffer's lifetime ``(start, end)``, end exclusive.
 
@@ -158,9 +127,9 @@ def loop_entry(program: LoopProgram, op: Operation) -> Optional[Operation]:
 
     The loop is ``program.outermost(op)`` (a built ``LoopNode`` or a pending
     loop) and its first operation is the first slot of ``program.span``, which
-    is the start :func:`loop_lifetime_overrides` uses, so a value placed
-    immediately before the returned operation is inside the interval those
-    overrides reserve for a value born outside the loop and read inside it.
+    is where :func:`buffer_lifetimes` starts the lifetime of a value born
+    outside the loop and read inside it, so a value placed immediately before
+    the returned operation is inside the interval it reserves.
     ``None`` when ``op`` runs in no loop.  Call
     ``program.check_current(graph, ...)`` first where the graph may have
     changed since the program was built.

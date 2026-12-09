@@ -2261,7 +2261,7 @@ class TestInplaceEdgeGate(unittest.TestCase):
                     )
                 )
 
-    def test_counted_loop_overrides_block_handoff(self):
+    def test_counted_loop_lifetimes_block_handoff(self):
         """A buffer kept live across a counted loop cannot hand off in place.
 
         The parent's last use and the child's first use abut at tick 5, but a
@@ -2273,17 +2273,17 @@ class TestInplaceEdgeGate(unittest.TestCase):
             _handoff_parent_end,
         )
 
-        lifetimes = {"p": [2, 5], "c": [5, 7]}
-        for label, starts, ends, expected in (
-            ("no overrides", {}, {}, True),
-            ("parent live through the loop", {}, {"p": 9}, False),
-            ("child widened to the loop start", {"c": 0}, {}, False),
+        # Parent uses [2, 5], child uses [5, 7]: (start, exclusive end) pairs.
+        for label, live_ranges, expected in (
+            ("not widened", {"p": (2, 6), "c": (5, 8)}, True),
+            ("parent live through the loop", {"p": (2, 9), "c": (5, 8)}, False),
+            ("child widened to the loop start", {"p": (2, 6), "c": (0, 8)}, False),
         ):
             with self.subTest(label):
                 kwargs = {
                     **self._base_kwargs(),
-                    "child_start": _handoff_child_start("c", lifetimes, starts),
-                    "parent_end": _handoff_parent_end("p", lifetimes, ends),
+                    "child_start": _handoff_child_start("c", live_ranges),
+                    "parent_end": _handoff_parent_end("p", live_ranges),
                 }
                 self.assertIs(ScratchpadAllocator._inplace_edge_ok(**kwargs), expected)
 
