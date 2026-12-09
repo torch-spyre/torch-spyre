@@ -330,6 +330,23 @@ to pick the device for the current process:
 |---|---|
 | `LOCAL_RANK` | Per-process rank set by `torchrun`; used to select the device for each child process (defaults to 0 if unset) |
 
+Loading the backend reads none of the rank variables (`RANK`, `WORLD_SIZE`,
+`LOCAL_RANK`, `LOCAL_WORLD_SIZE`) and does not start the device runtime, so it
+does not open the card. This holds for both ways of loading it: `import torch`
+with backend autoload on, and, with `TORCH_DEVICE_BACKEND_AUTOLOAD=0`,
+`import torch_spyre` followed by `torch_spyre._autoload()` (the import alone
+does not load the backend then). The variables are read when the runtime
+starts, at the first device operation or at `init_process_group` with the
+`spyreccl` backend, and again by spyre-comms when that process group is
+created.
+
+A launcher therefore only has to set the variables before either of those. It
+does not need `TORCH_DEVICE_BACKEND_AUTOLOAD=0` to delay the load, nor to keep
+a parent process that loads the backend off the card;
+`tests/distributed/test_rank_env.py` checks this. Such a parent must still
+avoid device operations, including `torch.manual_seed`, which seeds the Spyre
+generator and so starts the runtime.
+
 Set by the OpenShift AIU operator (or manually); not read directly by
 torch-spyre's device-enumeration code:
 
