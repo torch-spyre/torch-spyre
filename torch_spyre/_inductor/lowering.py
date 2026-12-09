@@ -1101,11 +1101,6 @@ def lower_histc_count(idx, bin_ids, bins, out_dtype):
     built here."""
     aten = torch.ops.aten
     sum_dtype = idx.get_dtype()
-    # bin_ids is the cached device ramp, shared between calls, and the count below
-    # has its shape and dtype. Inductor's buffer reuse is off on Spyre today
-    # (allow_buffer_reuse in patches.py); this keeps the ramp safe if that changes.
-    # TODO(#6700): drop this once the cached ramp is kept out of reuse.
-    V.graph.never_reuse_buffers.add(bin_ids.get_name())
     n = int(idx.get_size()[0])
     bins_pad = int(bin_ids.get_size()[0])
 
@@ -2146,9 +2141,16 @@ def lower_arange(length, dtype, device, column=False, owned=False):
     op_overload = getattr(
         torch.ops.spyre.arange, V.graph.current_node.target._overloadname
     )
+    # An integer ramp is the float32 one converted: its values are exact
+    # integers, so the conversion needs no trunc, and it makes a fresh buffer.
+    integer = dtype in (torch.int32, torch.int64)
     coord = ir.TensorBox.create(
-        SpyreArangeFallback(op_overload, length, dtype, device, column)
+        SpyreArangeFallback(
+            op_overload, length, torch.float32 if integer else dtype, device, column
+        )
     )
+    if integer:
+        return to_dtype(coord, dtype, skip_trunc=True)
     # The copy is made here rather than in the decomposition because an FX-level
     # copy (``clone``, ``+ 0``) is removed by Inductor's no-op passes, which
     # would hand the caller the shared cached buffer.
