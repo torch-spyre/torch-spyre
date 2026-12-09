@@ -1393,7 +1393,8 @@ def spyre__to_copy(
         # a graph op that Inductor lowers, not a nested compiled call. It needs no
         # ``isinstance(self, FunctionalTensor)`` check: this PrivateUse1 kernel
         # only sees real Spyre tensors, since a FunctionalTensor unwraps and fake
-        # mode handles the op first.
+        # mode handles the op first. For the same reason the FakeTensor and
+        # functional tensor checks below are only defensive.
         and not torch.compiler.is_compiling()
         and not isinstance(self, torch._subclasses.FakeTensor)
         and not torch._is_functional_tensor(self)
