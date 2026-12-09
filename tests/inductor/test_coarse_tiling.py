@@ -9705,6 +9705,81 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             gm.graph.lint()
 
 
+    def test_rebuilding_a_collective_operand_repoints_the_collective(self):
+        """spyre-inference#1942: ``insert_bmm_padding`` rebuilds a matmul whose K
+        is not stick-aligned as a new object. The all_reduce and the wait that
+        read it must follow the rebuild, whether they hold it bare (as lowered)
+        or inside a ``TensorBox``; otherwise they keep the pre-rebuild object,
+        which never gets a device layout."""
+        from torch._inductor.ir import Buffer, StorageBox, TensorBox
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        from torch_spyre._inductor.ir import AllReduceKernel, WaitKernel
+        from torch_spyre._inductor.lowering import enable_spyre_lowerings
+        from torch_spyre._inductor.pass_utils import replace_computed_buffer_body
+        from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
+
+        c10d = torch.ops._c10d_functional
+
+        def fn(x, weight):
+            reduced = c10d.all_reduce_.default(x @ weight, "sum", "test_rebuild")
+            return c10d.wait_tensor.default(reduced) * 2.0
+
+        def operand(kernel):
+            node = kernel.inputs[0]
+            while not isinstance(node, Buffer):
+                node = node.data
+            return node
+
+        args = (
+            torch.empty(8, 16, dtype=torch.float16),
+            torch.empty(16, 64, dtype=torch.float16),
+        )
+        for holding in ("bare", "TensorBox"):
+            gm = make_fx(fn, tracing_mode="fake")(*args)
+            inputs = [n.meta["val"] for n in gm.graph.nodes if n.op == "placeholder"]
+            fake_mode = inputs[0].fake_mode
+            graph = GraphLowering(
+                gm, example_inputs=inputs, shape_env=fake_mode.shape_env
+            )
+            with (
+                V.set_graph_handler(graph),
+                V.set_fake_mode(fake_mode),
+                enable_spyre_lowerings(),
+            ):
+                graph.run(*inputs)
+                kernels = [
+                    op
+                    for op in graph.operations
+                    if isinstance(op, (AllReduceKernel, WaitKernel))
+                ]
+                self.assertEqual(len(kernels), 2)
+                (collective,) = [
+                    op for op in kernels if isinstance(op, AllReduceKernel)
+                ]
+                name = GraphEditor.collective_operand_name(collective)
+                source = graph.get_buffer(name)
+                for kernel in kernels:
+                    self.assertIs(operand(kernel), source)
+                    if holding == "bare":
+                        # The lowering hands the kernels the buffer itself.
+                        self.assertIs(kernel.inputs[0], source)
+                    else:
+                        kernel.inputs[0] = TensorBox(StorageBox(source))
+                rebuilt = replace_computed_buffer_body(
+                    source, source.data, graph.operations, pass_name="test"
+                )
+                self.assertIsNot(rebuilt, source)
+                self.assertIs(graph.get_buffer(name), rebuilt)
+                for kernel in kernels:
+                    with self.subTest(kernel=type(kernel).__name__, holding=holding):
+                        self.assertIs(operand(kernel), rebuilt)
+                        if holding == "bare":
+                            self.assertIs(kernel.inputs[0], rebuilt)
+                        elif holding == "TensorBox":
+                            self.assertIsInstance(kernel.inputs[0], TensorBox)
+
+
 class _LoopOp:
     """Operation stand-in with an optional counted-loop path and mutations."""
 
