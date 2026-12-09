@@ -70,11 +70,9 @@ from torch_spyre._inductor import views as views_module
 from torch_spyre._inductor.views import (
     _compute_coordinates_memo,
     _compute_coordinates_uncached,
-    _coordinates_alignment_error_memo,
     _coordinates_memo_key,
     _decompose_constant_offset,
     align_tensors,
-    check_coordinates_alignable,
     compute_coordinates,
     normalize_coordinates,
     tiling_expr_to_device_expr,
@@ -1067,24 +1065,16 @@ class TestFactorizedMatmulCandidates(TestCase):
         """Only a gap-free mixed-radix view, windowed on whole inner dims, collapses."""
         scenarios = (
             # Heads stride 256 over a 128-wide D leaves a gap between heads.
-            (
-                self._same_graph_attention_scenario(host_stride=(262144, 4096, 256, 1)),
-                "contiguous host dimension",
-            ),
+            self._same_graph_attention_scenario(host_stride=(262144, 4096, 256, 1)),
             # 2000 elements end in the middle of a head (not a multiple of D).
-            # No layout of x can be read: its loops would stop at the last whole
-            # head (issue #6795).
-            (
-                self._same_graph_attention_scenario(contraction_range=2000),
-                "leaves a partial group",
-            ),
+            self._same_graph_attention_scenario(contraction_range=2000),
         )
-        for (arg, contraction, source), match in scenarios:
+        for arg, contraction, source in scenarios:
             with self.subTest(
                 stride=arg.layout.stride,
                 contraction_range=arg.dep.ranges[contraction],
             ):
-                with self.assertRaisesRegex(Unsupported, match):
+                with self.assertRaisesRegex(Unsupported, "contiguous host dimension"):
                     generate_stl_with_required_stick(
                         arg, contraction, BATCH_MATMUL_OP, "x"
                     )
@@ -2549,23 +2539,6 @@ class TestSliceOfMergedDimAlignment(TestCase):
         with self.assertRaisesRegex(Unsupported, "carry"):
             self._align(64, 256)
 
-    def test_layout_check_rejects_only_unaddressable_reads(self):
-        for layout, start, length, ok in (
-            (self.PADDED, 40, 280, True),
-            (self.PADDED, 0, 320, True),
-            (self.PADDED, 0, 256, False),
-            (self.PADDED, 64, 256, False),
-            (self.DENSE, 64, 256, True),
-            (self.DENSE, 0, 256, True),
-        ):
-            with self.subTest(layout=layout, start=start, length=length):
-                size, coords, ranges = self._coords(layout, start, length)
-                if ok:
-                    check_coordinates_alignable(size, coords, ranges)
-                else:
-                    with self.assertRaises(Unsupported):
-                        check_coordinates_alignable(size, coords, ranges)
-
     def test_offset_on_a_split_dense_dim_is_kept(self):
         # One dense dim read at c1 + 24, split at 16 by another tensor whose
         # two dims cannot fuse (the 16-wide one is outermost): the segments of
@@ -2599,15 +2572,6 @@ class TestSliceOfMergedDimAlignment(TestCase):
         }
         with self.assertRaises(UnalignedStickSplit):
             align_tensors(it_space, [stick, split])
-
-    def test_rejected_layout_is_answered_from_the_cache(self):
-        size, coords, ranges = self._coords(self.PADDED, 64, 256)
-        _coordinates_alignment_error_memo.cache_clear()
-        for _ in range(2):
-            with self.assertRaises(Unsupported):
-                check_coordinates_alignable(size, coords, ranges)
-        info = _coordinates_alignment_error_memo.cache_info()
-        self.assertEqual((info.misses, info.hits), (1, 1))
 
 
 if __name__ == "__main__":

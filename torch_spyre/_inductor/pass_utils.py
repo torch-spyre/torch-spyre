@@ -101,7 +101,6 @@ from .provenance import preserve_provenance
 from .views import (
     AlignmentInputs,
     build_alignment_inputs,
-    check_coordinates_alignable,
     compute_coordinates,
 )
 
@@ -2082,7 +2081,6 @@ def device_coordinates(
     *,
     check_stick_expr: bool = True,
     op: "Operation | None" = None,
-    check_alignable: bool = False,
 ) -> list[sympy.Expr]:
     """Compute device-space coordinate expressions for a tensor access.
 
@@ -2094,9 +2092,6 @@ def device_coordinates(
             matching) where indirect coordinates are irrelevant.
         op: when given, splice trip counters in the dep index are pinned to trip
             zero (``per_trip_index``), matching codegen's base coordinates.
-        check_alignable: also raise ``Unsupported`` when tensor alignment could
-            not read the access exactly (``check_coordinates_alignable``).
-            ``try_device_coordinates`` sets it; see there.
 
     Returns:
         One coordinate expression per device dimension; the last element is
@@ -2110,19 +2105,9 @@ def device_coordinates(
         # single counter spanning both stops measuring either.
         COUNTERS.bump(DEVICE_COORDINATES)
     index = per_trip_index(op, dep.index) if op is not None else dep.index
-    repeat_info: dict[sympy.Symbol, dict] = {}
-    coords = alignment_coordinates(
-        stl, index, dep.ranges, indirect_sizes, repeat_info_out=repeat_info
-    )
+    coords = alignment_coordinates(stl, index, dep.ranges, indirect_sizes)
     if check_stick_expr:
         _check_stick_expr_supported(coords[-1], stl.elems_per_stick())
-    if check_alignable:
-        # A layout whose coordinates alignment would cut into partial groups,
-        # or whose offset needs a carry, reads the wrong elements (issue
-        # #6795); report it so layout selection moves on to another.
-        check_coordinates_alignable(
-            stl.device_size, coords, dep.ranges, indirect_sizes, frozenset(repeat_info)
-        )
     return coords
 
 
@@ -2218,15 +2203,9 @@ def try_device_coordinates(
     indirect_sizes: "dict[sympy.Symbol, int] | None",
     *,
     op: "Operation | None" = None,
-    check_alignable: bool = False,
 ) -> list[sympy.Expr] | None:
     """Like ``device_coordinates`` but returns ``None`` instead of raising when
-    the layout's stick expression is one the backend cannot represent, or, with
-    ``check_alignable``, when tensor alignment could not read it exactly
-    (``check_coordinates_alignable``, issue #6795).  Code that picks layouts
-    asks for that check through ``try_layout_coordinates``; other probes keep
-    their behaviour, and ``align_tensors`` still rejects such a read for the
-    layout that is chosen.
+    the layout's stick expression is one the backend cannot represent.
 
     Use this to probe whether a layout is representable under a given dep —
     for example, when iterating candidate input STLs and wanting to skip any
@@ -2238,24 +2217,9 @@ def try_device_coordinates(
     returns ``None``.
     """
     try:
-        return device_coordinates(
-            stl, dep, indirect_sizes, op=op, check_alignable=check_alignable
-        )
+        return device_coordinates(stl, dep, indirect_sizes, op=op)
     except Unsupported:
         return None
-
-
-def try_layout_coordinates(
-    stl: SpyreTensorLayout,
-    dep: MemoryDep,
-    indirect_sizes: "dict[sympy.Symbol, int] | None",
-    *,
-    op: "Operation | None" = None,
-) -> list[sympy.Expr] | None:
-    """``try_device_coordinates`` for code that picks layouts: a layout whose
-    read tensor alignment could not express exactly is rejected too (#6795), so
-    the choice moves on to another layout."""
-    return try_device_coordinates(stl, dep, indirect_sizes, op=op, check_alignable=True)
 
 
 def _shared_indirect_coords(op: "ComputedBuffer") -> list[list[Expr]]:
@@ -3506,7 +3470,7 @@ def dense_relocation_serves_read(
         stl.device_dtype not in RESTICKIFY_SUPPORTED_DEVICE_DTYPES
         or stl.element_arrangement != ElementArrangement.STANDARD
         or is_sparse_stl(stl)
-        or try_layout_coordinates(stl, dep, indirect_sizes, op=op) is not None
+        or try_device_coordinates(stl, dep, indirect_sizes, op=op) is not None
         or output_is_indirectly_mutated(op)
     ):
         return None
@@ -3559,7 +3523,7 @@ def dense_relocation_serves_read(
         )
         if target is None:
             continue
-        coords = try_layout_coordinates(target, dep, indirect_sizes, op=op)
+        coords = try_device_coordinates(target, dep, indirect_sizes, op=op)
         if coords is None:
             continue
         if forbidden_stick_syms and forbidden_stick_syms & coords[-1].free_symbols:
@@ -3653,7 +3617,7 @@ def sparse_target_for_unservable_read(
         stl.device_dtype not in RESTICKIFY_SUPPORTED_DEVICE_DTYPES
         or stl.element_arrangement != ElementArrangement.STANDARD
         or is_sparse_stl(stl)
-        or try_layout_coordinates(stl, dep, indirect_sizes, op=op) is not None
+        or try_device_coordinates(stl, dep, indirect_sizes, op=op) is not None
     ):
         return None
     candidates = [
@@ -3663,7 +3627,7 @@ def sparse_target_for_unservable_read(
     for target in candidates:
         if (
             target is not None
-            and try_layout_coordinates(target, dep, indirect_sizes, op=op) is not None
+            and try_device_coordinates(target, dep, indirect_sizes, op=op) is not None
         ):
             return target
     return None
@@ -3694,7 +3658,7 @@ def compute_restickify_needed(
     ind_names, _, ind_sizes = indirect_info_from_op(op)
     if in_dep.name in ind_names:
         return False, None
-    idc = try_layout_coordinates(in_stl, in_dep, ind_sizes, op=op)
+    idc = try_device_coordinates(in_stl, in_dep, ind_sizes, op=op)
     if idc is None:
         # A read the input cannot serve (flattening [8, 65] into [520] splits a
         # stick) may be served by the input's host shape in a sparse layout.
@@ -3721,8 +3685,8 @@ def compute_restickify_needed(
             # relocated stick.  A rule that relocated differently (it probes
             # without the indirect context this function has) also lands here,
             # and is rejected the same way.
-            dense_idc = try_layout_coordinates(dense, in_dep, ind_sizes, op=op)
-            out_idc = try_layout_coordinates(out_stl, out_dep, ind_sizes, op=op)
+            dense_idc = try_device_coordinates(dense, in_dep, ind_sizes, op=op)
+            out_idc = try_device_coordinates(out_stl, out_dep, ind_sizes, op=op)
             if (
                 dense_idc is not None
                 and out_idc is not None
@@ -3757,7 +3721,7 @@ def compute_restickify_needed(
         # EdgeCostMap._compute_and_cache_cost in optimize_restickify.py. This is
         # preferable to aborting the whole pass when another candidate is valid.
         return True, None
-    out_idc = try_layout_coordinates(out_stl, out_dep, ind_sizes, op=op)
+    out_idc = try_device_coordinates(out_stl, out_dep, ind_sizes, op=op)
     if idc is None or out_idc is None:
         # Same as above
         return True, None
@@ -3900,7 +3864,7 @@ def compute_restickify_needed(
             # consumer reads another stick (a stick-dim gather written into a wider
             # stick at an offset, as in cat), restickify straight to that stick: a
             # second, stick-padded restickify would write at offset 0 and past it.
-            expanded_idc = try_layout_coordinates(
+            expanded_idc = try_device_coordinates(
                 expanded_stl, in_dep, ind_sizes, op=op
             )
             if expanded_idc is not None and stick_compatible([expanded_idc, out_idc]):
@@ -3940,7 +3904,7 @@ def compute_size1_restickify_target(
     _, _, ind_sizes = indirect_info_from_op(op)
     if indirect_sizes is not None:
         ind_sizes = indirect_sizes
-    idc = try_layout_coordinates(in_stl, in_dep, ind_sizes, op=op)
+    idc = try_device_coordinates(in_stl, in_dep, ind_sizes, op=op)
     if idc is None:
         return None
     ic = host_coordinates(in_host, in_dep, ind_sizes, op=op)
