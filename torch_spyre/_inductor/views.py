@@ -562,7 +562,7 @@ def _compute_coordinates_uncached(
         last = index.xreplace(
             {
                 v: int(var_ranges[v]) - 1
-                for v in vars
+                for v in free_vars
                 if v in var_ranges and isinstance(var_ranges[v], (int, sympy.Integer))
             }
         )
@@ -576,11 +576,11 @@ def _compute_coordinates_uncached(
     def other_spans(var: sympy.Symbol) -> list[tuple[int, int]]:
         """``[step, step * range)`` of each other loop var's own term."""
         spans = []
-        for other in vars - {var}:
+        for other in free_vars - {var}:
             rng = var_ranges.get(other)
             if not isinstance(rng, (int, sympy.Integer)) or int(rng) <= 1:
                 continue
-            other_term = index.xreplace(dict.fromkeys(vars - {other}, 0))
+            other_term = index.xreplace(dict.fromkeys(free_vars - {other}, 0))
             other_step = other_term.xreplace({other: 1})
             if isinstance(other_step, (int, sympy.Integer)) and other_step > 0:
                 spans.append((int(other_step), int(other_step) * int(rng)))
