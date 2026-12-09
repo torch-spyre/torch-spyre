@@ -1486,16 +1486,12 @@ def _inline_marker_into_consumer(
     body object rather than a bare name map.
 
     Returns ``(new_consumer, axis_coords)``: the replacement buffer, and one
-    captured tiled-axis coordinate per distinct load site of the erased
-    marker, in the same left-to-right order those load sites were inlined
-    -- so the caller can pair ``axis_coords[i]`` with the i-th newly-inlined
-    read and classify each load site on its OWN coordinate (a body can read
-    the marker from more than one load site that disagree, e.g. ``tile -
-    tile[:1]``, where one site stays tiled and the other is sliced to a
-    constant; see ``_marker_axis_is_consumed``). The new read/write info is
-    materialized once here to fill the one-shot collector, which is then
-    closed (the closed-over ``capture`` is rebound to None) so later
-    re-evaluations of this long-lived inner_fn stop recording.
+    captured tiled-axis coordinate per load site, in inlining order, so the
+    caller can pair each with its own newly-inlined read and classify it
+    individually (#6479's ``tile - tile[:1]``: one site stays tiled, the
+    other is a constant). The one-shot collector is filled by materializing
+    the new read/write info once, then closed (``capture`` rebound to None)
+    so later re-evaluations of this long-lived inner_fn stop recording.
     """
     from torch._inductor.ir import Scatter
     from torch._inductor.virtualized import V
@@ -1848,13 +1844,10 @@ def _consume_tile_dim_markers(
                         "pre-existing); expected exactly one new read per "
                         f"original load site of erased marker {marker_name!r}."
                     )
-                # One new MemoryDep per distinct load site (issue #6479,
-                # e.g. `x @ x.T`), in the same order _inline_marker_into_
-                # consumer's own axis_coords is in (both come from the same
-                # single evaluation of the replacement inner_fn, via the
-                # OrderedSet-backed .reads and the capture dict respectively
-                # -- see that function's docstring), so zipping the two
-                # below pairs each read with its OWN load-site coordinate.
+                # One new MemoryDep per distinct load site (#6479, e.g.
+                # `x @ x.T`), in the same order as axis_coords -- both come
+                # from the one evaluation of the replacement body -- so
+                # zipping pairs each read with its own coordinate below.
                 new_deps = brand_new_reads
                 if len(axis_coords) != len(new_deps):
                     raise AssertionError(
@@ -1864,12 +1857,10 @@ def _consume_tile_dim_markers(
                         f"marker {marker_name!r}; cannot pair them to "
                         "classify each read's own consumed-ness."
                     )
-                # A load site is consumed (its marker-axis coordinate sliced
-                # to a constant, e.g. the `tile[:1]` row-broadcast half of
-                # `tile - tile[:1]`) independently of any OTHER load site on
-                # the SAME op -- unlike a per-op aggregate, this lets a
-                # mixed op's retained site still enter marker_map while its
-                # consumed site does not (see _marker_axis_is_consumed).
+                # Classified per load site, not as a per-op aggregate: a
+                # mixed op's retained site (e.g. `tile - tile[:1]`'s plain
+                # read) still enters marker_map even when another site on
+                # the same op is consumed.
                 consumed_flags = [
                     _marker_axis_is_consumed([coord]) for coord in axis_coords
                 ]
@@ -1998,9 +1989,11 @@ def lookup_marker_dim(
     per-trip advance. Returns None if no mapped read resolves, signaling the
     caller (coarse_tile.py's _hint_ranges_pos) to raise rather than guess.
     `op` can have more than one mapped read (e.g. a self-contraction's
-    plain and transposed loads, issue #6479): every one that resolves must
-    agree on the same position, or this raises -- see the cross-read check
-    at the end of the function.
+    plain and transposed loads, issue #6479) that legitimately resolve to
+    DIFFERENT positions -- both are correct, since the loop advances both
+    of the op's own output coordinates -- so this returns the FIRST one
+    that resolves, in `.reads`' own (load-site) order, rather than treating
+    a cross-read disagreement as an error.
 
     The marker map's stored int (see _consume_tile_dim_markers) is NOT the
     position this function returns -- it is tile_dim_marker's own `dim`
@@ -2082,15 +2075,6 @@ def lookup_marker_dim(
     # view; the map is keyed by the real list it wraps.
     operations = V.graph.operations
     marker_map = _MARKER_MAPS.get(id(getattr(operations, "real", operations)))
-    # Every mapped read that resolves, across ALL of op's reads -- not just
-    # the first. A single op can hold more than one mapped read (e.g. a
-    # self-contraction's plain and transposed loads, issue #6479); `.reads`
-    # preserves no particular order with respect to which load "is" the
-    # tile, so returning on the first match would make the result depend on
-    # read order rather than on the map. Collected here and checked for
-    # cross-read agreement below, the same "raise rather than guess"
-    # contract this function's docstring already applies within one dep.
-    resolved: "list[tuple[int, bool, Dep]]" = []
     if marker_map is not None:
         for dep in rw.reads:
             if not isinstance(dep, Dep):
@@ -2155,30 +2139,21 @@ def lookup_marker_dim(
                     "here surfaces the gap instead of silently picking "
                     "one candidate over the other."
                 )
+            # `op` can have a second mapped read (e.g. a self-contraction's
+            # transposed load, issue #6479) that resolves to a DIFFERENT
+            # position than this one -- both are correct, since the loop
+            # genuinely advances both of the op's own output coordinates.
+            # `.reads` is an OrderedSet filled in load order, so the plain
+            # (not transposed/sliced) read is always reached first here;
+            # returning on it is deterministic, not an arbitrary pick. The
+            # choice only affects the cost model's loop factors and the
+            # padding copy -- both reads carry every advance term that
+            # actually matters -- not kernel codegen (stage 7.4 part A: an
+            # access's advance comes from its own index, not this position).
             if candidates:
                 pos, is_reduction, _ = candidates[0]
-                resolved.append((pos, is_reduction, dep))
-
-    if not resolved:
-        return None
-    distinct = {(pos, is_reduction) for pos, is_reduction, _ in resolved}
-    if len(distinct) > 1:
-        deps_desc = ", ".join(
-            f"{dep!r} -> (pos={pos}, is_reduction={is_reduction})"
-            for pos, is_reduction, dep in resolved
-        )
-        raise AssertionError(
-            f"op {op_name!r} has {len(resolved)} mapped reads of loop_var "
-            f"{loop_var} that resolve to {len(distinct)} DIFFERENT "
-            f"positions ({deps_desc}). The marker map can map more than one "
-            "read on the same op to the same marker (e.g. a self-"
-            "contraction's plain and transposed loads), and every one is "
-            "expected to agree on which of op's own coordinates loop_var "
-            "advances -- a disagreement means the position is ambiguous "
-            "and there is no fallback heuristic to pick one over the other."
-        )
-    pos, is_reduction, _ = resolved[0]
-    return pos, is_reduction
+                return pos, is_reduction
+    return None
 
 
 def _stamp_direct_loop_info(

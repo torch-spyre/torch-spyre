@@ -4781,6 +4781,86 @@ class TestConsumeTileDimMarkers(unittest.TestCase):
         self.assertNotIn(marker_op, graph.operations)
         self.assertNotIn(marker_op, group_ops)
 
+    def test_lookup_marker_dim_picks_first_load_site_on_disagreement(self):
+        """A self-contraction's two mapped reads can resolve to DIFFERENT
+        positions -- both correct, since the loop advances both of the
+        op's own output coordinates (issue #6479) -- so lookup_marker_dim
+        must return the first one that resolves, not raise.
+
+        Same fixture/shape as test_marker_with_single_consumer_two_load_
+        sites_retain_advances above (symmetric_self_add_tile_fn's ``tile +
+        tile.T``, the CPU-reachable stand-in for gram_tile_fn's self-matmul
+        -- see that test's docstring for why the real matmul can't be
+        unit-tested here). The plain read advances dim 0 (rows); the
+        transposed read advances dim 1 (cols) instead. `.reads` is an
+        OrderedSet filled in load order, so the plain read is always
+        reached first: this pins position 0 as the deterministic answer,
+        so a future change to read order would show up here rather than
+        only in the slower e2e suite.
+        """
+        from torch._inductor import ir
+        from torch._inductor.dependencies import MemoryDep
+
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import (
+            _body_loop_var,
+            _consume_tile_dim_markers,
+            _stacking_carry_indices,
+            lookup_marker_dim,
+            try_prove_for_each_tile,
+        )
+        from torch_spyre._inductor.wsr.while_loop_bridge import (
+            carry_bindings_for,
+            splice_while_loop,
+        )
+
+        from for_each_tile_fixtures import symmetric_self_add_tile_fn
+
+        args = (torch.randn(256, 64),)
+        graph = self._run_graph(lambda X: symmetric_self_add_tile_fn(X, 64), args)
+
+        while_op = next(op for op in graph.operations if isinstance(op, ir.WhileLoop))
+        result = try_prove_for_each_tile(while_op)
+        self.assertTrue(result.accepted)
+        loop_var = _body_loop_var(while_op)
+        self.assertIsNotNone(loop_var)
+
+        with V.set_graph_handler(graph):
+            carries = carry_bindings_for(
+                while_op, _stacking_carry_indices(while_op, loop_var)
+            )
+            group_ops = splice_while_loop(
+                graph, while_op, carries, trip_count=result.trip_count
+            )
+            marker_op = next(
+                op
+                for op in group_ops
+                if getattr(op, "tile_marker_dim", None) is not None
+            )
+            marker_name = marker_op.get_name()
+            consumer_name = next(
+                op.get_name()
+                for op in group_ops
+                if isinstance(op, ir.ComputedBuffer)
+                and op is not marker_op
+                and any(
+                    isinstance(d, MemoryDep) and d.name == marker_name
+                    for d in op.get_read_writes().reads
+                )
+            )
+
+            _consume_tile_dim_markers(group_ops, graph.operations)
+
+            consumer = next(o for o in group_ops if o.get_name() == consumer_name)
+            result = lookup_marker_dim(consumer, loop_var)
+
+        self.assertEqual(
+            result,
+            (0, False),
+            "lookup_marker_dim must deterministically resolve to the plain "
+            "read's position (0), the first load site in .reads' own "
+            f"order; got {result!r}",
+        )
+
     def test_marker_with_mixed_consumed_and_retained_load_sites(self):
         """A single consumer reading one marker from two load sites that
         classify DIFFERENTLY: ``tile - tile[:1]`` retains the tiled axis on
