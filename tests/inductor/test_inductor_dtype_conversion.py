@@ -736,7 +736,11 @@ class TestImplicitPromotion(unittest.TestCase):
         """sum of fp32 -> fp16 casts with tail-run sizes (60, 63, 68): FP32_TO_DL16."""
         for n in (60, 63, 68):
             x = utils_inductor.cached_randint(
-                (n,), differentiation=f"fp32dl16_1d_{n}", low=1, high=5, dtype=torch.float32
+                (n,),
+                differentiation=f"fp32dl16_1d_{n}",
+                low=1,
+                high=5,
+                dtype=torch.float32,
             )
 
             def fn(t):
