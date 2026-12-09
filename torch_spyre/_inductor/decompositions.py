@@ -43,8 +43,10 @@ from torch._prims_common import (
 from .constants import (
     DEVICE_NAME,
     FP16_TOPK_MAX_DIM,
+    BF16_TOPK_MAX_DIM,
     FP8_E4M3FN_MAX,
     FP8_E4M3FN_MIN,
+    TOPK_MAX_K,
 )
 from .dtype_ops import DtypeOpTable
 from .errors import Unsupported
@@ -67,6 +69,7 @@ from .sliding_window_plan import (
     query_blocking,
     rejection_reason,
 )
+from .work_division_constraints import legal_topk_k_splits
 from . import config
 from .logging_utils import get_inductor_logger
 from .propagate_hints import spyre_hint
@@ -1869,26 +1872,185 @@ def spyre_topk(
     largest: bool = True,
     sorted: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if k > 128:
-        raise Unsupported(f"topk with k={k} is not supported (max k=128)")
-    if not largest:
-        raise Unsupported("topk with largest=False")
-    # The index is counted in the input dtype, so a longer fp16 search dim returns
-    # wrong indices without an error (#5847). The way around it is to search in
-    # float32, but the device float16 to float32 cast is not reliable yet (it
-    # permutes elements within a stick pair, #5856), so reject instead.
-    n = input.size(dim)
-    if input.dtype == torch.float16 and n > FP16_TOPK_MAX_DIM:
+    """``topk`` along ``dim``; a k over TOPK_MAX_K is peeled in chunks of it.
+
+    topkvalue/topkindex only return the largest elements, so ``largest=False``
+    runs them on ``-input`` and negates the values back. +inf then plays the part
+    of -inf in the limit below.
+
+    Known limit: the peel masks each taken chunk to -inf, if a later chunk reaches
+    -inf keys, an already-taken element ties with a real -inf and wins (lowest
+    index first). Its index is emitted twice and the real element's index is
+    lost. The values are right; only the indices are wrong. It needs more than
+    one chunk (k or the dim over TOPK_MAX_K) and -inf in the data (#7012). Remapping the
+    mask value to finfo.min is not a clean fix: it aliases genuine finfo.min
+    values (on fp16 a whole device-rounding band), and bf16 -inf already
+    saturates to -2**32 on the device.
+
+    k is currently limited to 8192 to avoid long compile times (#6261)
+    This is an arbitrary value: larger sizes work but take substantial time.
+    """
+    if k > 8192:
         raise Unsupported(
-            f"topk along a float16 dim of size {n}: the indices are held in float16, "
-            f"which is exact only up to {FP16_TOPK_MAX_DIM}; use a float32 input"
+            f"topk with k = {k}: max k is currently limited to 8192 "
+            f"due to long compile times from peeling (#6261)"
         )
+    if dim is None:
+        dim = -1
+    if input.size(dim) == 1:
+        return input.clone(), torch.zeros_like(input, dtype=torch.int64)
+    if not largest:
+        # The smallest k of x are the largest k of -x. Negating here, before the
+        # back-padding below, keeps the pad in topk's key space.
+        values, indices = spyre_topk(-input, k, dim, largest=True, sorted=sorted)
+        return -values, indices
+    squeeze_1d = input.dim() == 1
+    if squeeze_1d:
+        # Back-padding needs an outer dim to carry the stick through
+        # restickification. Run as (1, n) along dim 1 and squeeze at the end.
+        input = input.unsqueeze(0)
+        dim = 1
+    dim = dim % input.dim()
+
+    # topk splits k across cores, and k > TOPK_MAX_K is peeled into chunks of
+    # TOPK_MAX_K, so only the last chunk (the remainder) can be unsplittable
+    # (e.g. a prime remainder above 32). Bump it to the next size that can.
+    full_chunks, remainder = divmod(k, TOPK_MAX_K)
+    padded_k = full_chunks * TOPK_MAX_K
+    if remainder:
+        legal_remainder = next(
+            (m for m in range(remainder, TOPK_MAX_K + 1) if legal_topk_k_splits(m)),
+            None,
+        )
+        if legal_remainder is None:
+            raise Unsupported(
+                f"topk with k={k}: no chunk size in [{remainder}, {TOPK_MAX_K}] "
+                f"splits across {config.sencores} cores"
+            )
+        padded_k += legal_remainder
+
+    pad = 0
+    n = input.size(dim)
+    if padded_k != k or padded_k > TOPK_MAX_K:
+        if not isinstance(n, int):
+            raise Unsupported(f"topk along a dim of symbolic size {n}")
+        # Back-pad with -inf when the dim is shorter than padded_k. Among
+        # equal keys topk emits the lowest index first, so a pad (which has a
+        # higher index than every real element) comes out after any real
+        # element it ties with: the pads are always the last results, even
+        # when the input holds infinities, and real indices are unchanged.
+        pad = max(padded_k - n, 0)
+        if pad:
+            input = torch.constant_pad_nd(
+                input, [0, 0] * (input.dim() - 1 - dim) + [0, pad], float("-inf")
+            )
+    # The index is counted in the input dtype, so a longer fp16 or bf16 search dim
+    # returns wrong indices without an error (#5847). The way around it is to
+    # search in float32, but the device float16 to float32 cast is not reliable
+    # yet (it permutes elements within a stick pair, #5856), so reject instead.
+
+    max_dim = {
+        torch.float16: FP16_TOPK_MAX_DIM,
+        torch.bfloat16: BF16_TOPK_MAX_DIM,
+    }.get(input.dtype)
+    if max_dim is not None and n + pad > max_dim:
+        name = str(input.dtype).removeprefix("torch.")
+        raise Unsupported(
+            f"topk along a {name} dim of size {n + pad}: the indices are held in {name}, "
+            f"which is exact only up to {max_dim}; use a float32 input"
+        )
+
+    # Peel in chunks of at most TOPK_MAX_K elements. After each chunk its
+    # elements are masked to -inf so the next chunk takes the next largest ones.
     # sorted=False is a no-op: our reduction always returns sorted output.
     # Index stays in the input dtype (not int64) all the way out; topkindex's
     # fake reports it so Dynamo traces it with no meta conflict.
-    return torch.ops.spyre.topkvalue(input, k, dim), torch.ops.spyre.topkindex(
-        input, k, dim
-    )
+    vals_list = []
+    idxs_list = []
+    curr_input = input
+    remaining_k = padded_k
+
+    # TODO: (#6261) Reconfigure this peeling to use a for_each_tile instead of looping like this
+    while remaining_k > 0:
+        chunk_k = min(remaining_k, TOPK_MAX_K)
+        v = torch.ops.spyre.topkvalue(curr_input, chunk_k, dim)
+        i = torch.ops.spyre.topkindex(curr_input, chunk_k, dim)
+        vals_list.append(v)
+        idxs_list.append(i)
+        remaining_k -= chunk_k
+        if remaining_k > 0:
+            curr_input = torch.ops.spyre.mask_by_index(
+                curr_input, i, dim, float("-inf")
+            )
+
+    if len(vals_list) == 1:
+        values, indices = vals_list[0], idxs_list[0]
+    else:
+        values = torch.cat(vals_list, dim=dim)
+        indices = torch.cat(idxs_list, dim=dim)
+    if padded_k != k:
+        values = values.narrow(dim, 0, k)
+        indices = indices.narrow(dim, 0, k)
+    if squeeze_1d:
+        values, indices = values.squeeze(0), indices.squeeze(0)
+    return values, indices
+
+
+@register_spyre_decompositions(
+    [torch.ops.aten.sort.default, torch.ops.aten.sort.stable]
+)
+def spyre_sort(
+    input: torch.Tensor,
+    dim: int = -1,
+    descending: bool = False,
+    *,
+    stable: Optional[bool] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``sort`` as a full-length topk (k = size of ``dim``).
+
+    An ascending sort is ``largest=False`` and a descending one ``largest=True``
+    (see ``spyre_topk``). Among equal keys topk emits the lowest index first,
+    which is the stable order, so sort is always stable and ``stable`` needs no
+    extra work.
+
+    Currently limited to n=8192 through topk's (#6261) gate
+
+    Known limits:
+    * Peeled infinities. A sort dim over TOPK_MAX_K is peeled (see
+      ``spyre_topk``), so a descending sort over -inf, or an ascending sort over
+      +inf (topk negates the key), emits a taken element's index twice and loses
+      the real one's. The values are right; only the indices are wrong. (#7012)
+    * Peeled NaN. In an ascending peeled sort the NaN, which ranks last, is
+      reached only after the taken elements are masked, and one of them takes its
+      place: the last element is +inf with a duplicated index instead of NaN with
+      its own. Descending is unaffected, as the first chunk takes the NaN. (#7012)
+    * Integer range. Integers are sorted as fp32, the same design point as the
+      integer compares and div. That is exact within fp32's 24-bit significand,
+      so past +-2**24 neighbouring values round together and the sort returns
+      the rounded values, in index order among the ties.
+    """
+    if input.numel() == 0:
+        # Nothing to reorder, and topk rejects zero-size tensors.
+        return input.clone(), torch.empty_like(input, dtype=torch.int64)
+    if input.dim() == 0:
+        return input.clone(), torch.zeros_like(input, dtype=torch.int64)
+    dim = dim % input.dim()
+    n = input.size(dim)
+    if n == 1:
+        # A single-element sort is the identity; skip the reduction entirely.
+        return input.clone(), torch.zeros_like(input, dtype=torch.int64)
+    if not isinstance(n, int):
+        # k = n must be a concrete topk size.
+        raise Unsupported(f"sort along a dim of symbolic size {n}")
+    orig_dtype = input.dtype
+    if not orig_dtype.is_floating_point:
+        # topkvalue/topkindex (and neg) only bind fp16/fp32 in DeepTools, so
+        # sort integers as fp32 and cast the values back.
+        input = input.to(torch.float32)
+    values, indices = spyre_topk(input, n, dim=dim, largest=descending, sorted=True)
+    if not orig_dtype.is_floating_point:
+        values = values.to(orig_dtype)
+    return values, indices.to(torch.int64)
 
 
 def _histc_bin_index(x, lo, hi, width_den, bins, repair_division=False):
