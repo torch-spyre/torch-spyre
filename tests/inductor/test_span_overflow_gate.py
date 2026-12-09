@@ -61,6 +61,7 @@ import torch_spyre  # noqa: F401  registers the "spyre" device
 from torch_spyre._inductor import config
 from torch_spyre._inductor import nonstick_dim_order, work_division
 from torch_spyre._inductor.errors import Unsupported
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import coarse_tiling, ilp_solver_ortools
 from torch_spyre._inductor.scratchpad.coarse_tiling import MAX_SEARCH_TILE_DEPTH
@@ -709,8 +710,11 @@ def test_a_candidate_off_the_menu_fails_the_solve_instead_of_the_compile():
         ),
         pytest.raises(SolveError, match="buf0: candidates off its span-overflow menu"),
     ):
+        graph = SimpleNamespace(operations=[op])
         _cpsat_allocator()._division_map(
-            SimpleNamespace(operations=[op]), span_overflow_menus={"buf0": (_D0,)}
+            graph,
+            program=LoopProgram(graph),
+            span_overflow_menus={"buf0": (_D0,)},
         )
 
 

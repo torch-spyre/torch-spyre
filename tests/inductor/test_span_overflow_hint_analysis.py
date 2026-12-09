@@ -7723,6 +7723,28 @@ class TestReadDistanceDrop(InductorTestCase):
                 )
             )
 
+    def test_an_uneven_count_is_judged_by_the_untiled_span(self):
+        # The validator divides exactly, so a count that does not divide its
+        # range (#741 stage 2) is judged untiled: 6 tiles of 1366 rows over an
+        # extent of 8195 would read less than the 5 that fit, yet relieve
+        # nothing. That assertion is the guard: the validator fails open, so
+        # without the untiled judgment it would accept the count.
+        overflowing = _pointwise_op(_E2E_SHAPE)
+        uneven = TileSpec((TileAxis(host_dim=1, count=6),))
+        with config.patch({"sencores": 4}):
+            self.assertFalse(_spec_within_read_distance(overflowing, uneven, 4))
+        # And on an op whose untiled read fits, an uneven count fits too. The
+        # fail-open validator would accept it as well; this only keeps the
+        # untiled judgment from refusing what fits.
+        fitting = _pointwise_op((1, 10, 256, 64), name="fits")
+        with config.patch({"sencores": 4}):
+            self.assertTrue(_spec_within_read_distance(fitting, TileSpec(), 4))
+            self.assertTrue(
+                _spec_within_read_distance(
+                    fitting, TileSpec((TileAxis(host_dim=1, count=3),)), 4
+                )
+            )
+
 
 class TestSpanOverflowMutationE2E(InductorTestCase):
     """Span-overflow auto-tiling on a post-stickify mutation (no spyre_hint)."""

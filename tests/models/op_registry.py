@@ -385,6 +385,14 @@ def _tensor_index_copy_(
     return x.index_copy_(dim, index, source)
 
 
+def _tensor_index_copy_reference(
+    x: torch.Tensor, dim: int, index: torch.Tensor, source: torch.Tensor
+):
+    # The traced model passes an int32 index for some index_copy_ calls, but
+    # aten's CPU index_copy_ only accepts a long index.
+    return x.index_copy_(dim, index.long(), source)
+
+
 # -----------------------------
 # OP_REGISTRY: unique ops only
 # -----------------------------
@@ -478,7 +486,10 @@ OP_REGISTRY: Dict[str, OpAdapter] = {
     # "torch.scatter_": OpAdapter("torch.scatter_", torch.Tensor.scatter_, is_inplace=True),
     "torch.index_add": OpAdapter("torch.index_add", torch.index_add),
     "torch.index_copy_": OpAdapter(
-        "torch.index_copy_", _tensor_index_copy_, is_inplace=True
+        "torch.index_copy_",
+        _tensor_index_copy_,
+        is_inplace=True,
+        reference=_tensor_index_copy_reference,
     ),
     "torch.masked_fill": OpAdapter("torch.masked_fill", torch.masked_fill),
     "torch.masked_fill_": OpAdapter(
