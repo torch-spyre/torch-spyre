@@ -342,12 +342,16 @@ _SCAN_HOP_NAME = "torch.ops.higher_order.scan"
 # every cached graph that has a ``scan`` in it.
 _SCAN_CACHE_SALT = "torch-spyre-scan-v1"
 
-# torch-spyre's ``Tensor.to`` wrapper as AOTAutogradCache's check sees it. The
-# safety check already matched it by ``__module__`` and ``__name__``. Only the
-# cache key pickler needs the import path, so ``_patch_tensor_for_spyre`` makes
-# the wrapper a module global. ``spyre_empty`` is not listed: it is not
-# allow_in_graph, so Dynamo inlines it and it is not a node of a graph.
-_TENSOR_WRAPPER_NAMES = ("torch_spyre._monkey_patch.spyre_to",)
+# torch-spyre's ``Tensor.to`` and ``torch.empty`` wrappers as AOTAutogradCache's
+# check sees them. The safety check already matched them by ``__module__`` and
+# ``__name__``. Only the cache key pickler needs the import path, so
+# ``_patch_tensor_for_spyre`` makes the wrappers module globals. In one process
+# Dynamo inlines ``spyre_empty``, but ``init_process_group()`` clears Dynamo's
+# trace rules, and the rebuilt rules make it a graph node.
+_TENSOR_WRAPPER_NAMES = (
+    "torch_spyre._monkey_patch.spyre_to",
+    "torch_spyre._monkey_patch.spyre_empty",
+)
 
 
 def _allow_scan_graph_caching() -> None:
@@ -376,7 +380,7 @@ def _allow_scan_graph_caching() -> None:
 
 
 def _allow_tensor_wrapper_caching() -> None:
-    """Let AOTAutogradCache keep graphs that call torch-spyre's ``Tensor.to`` wrapper.
+    """Let AOTAutogradCache keep graphs that call torch-spyre's tensor wrappers.
 
     On by default; turn off with ``TORCH_SPYRE_CACHE_TENSOR_WRAPPERS=0``. Dynamo keeps
     ``.to`` as an allow_in_graph leaf, so the wrapper is itself a node of the graph,
@@ -396,13 +400,20 @@ def _allow_tensor_wrapper_caching() -> None:
 
     import torch._inductor.config as inductor_config
 
+    from torch_spyre._inductor.logging_utils import get_inductor_logger
+
+    logger = get_inductor_logger("tensor_wrapper_cache")
     spec = importlib.util.find_spec("torch_spyre._monkey_patch")
     if spec is None or spec.origin is None:
+        logger.debug("Tensor wrapper caching skipped: _monkey_patch not found")
         return
     try:
         with open(spec.origin, "rb") as f:
             digest = hashlib.sha256(f.read()).hexdigest()[:16]
-    except OSError:
+    except OSError as e:
+        logger.debug(
+            "Tensor wrapper caching skipped: cannot read %s: %s", spec.origin, e
+        )
         return
     marked = dict(inductor_config.unsafe_marked_cacheable_functions)
     for name in _TENSOR_WRAPPER_NAMES:
