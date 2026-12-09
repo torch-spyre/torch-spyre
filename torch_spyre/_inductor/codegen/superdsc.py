@@ -360,9 +360,10 @@ def _get_matmul_coordinate_mask(
       K zeroes those lanes. K is rounded up by ``_extend_matmul_k_to_padded``,
       which reports the padding it added.
 
-    The backend masks one dim at a time, so when both qualify only N is
-    masked and K's activation padding is left as it is. No symbolic dim reaches
-    here: a declared size runs as an explicit loop over concrete tiles.
+    When both qualify, both are masked: the backend gives the activation's
+    loads the K mask and the kernel's and output's the N mask. A symbolic dim
+    is never masked (the iteration space holds its maximum, so a mask computed
+    from it would not match the runtime extent).
     """
     if len(inputs) < 2:
         return {}
@@ -379,11 +380,7 @@ def _get_matmul_coordinate_mask(
             or (activation.scales.get(dim) == 1 and dim not in arg.scales)
         )
     }
-    if len(mask) > 1:
-        # The backend masks one dim at a time: keep N, whose padding lanes
-        # are uninitialized in both the kernel and the accumulated output.
-        mask = {dim: m for dim, m in mask.items() if dim in arg.scales}
-    return mask if len(mask) == 1 else {}
+    return mask
 
 
 def _get_coordinate_mask(
