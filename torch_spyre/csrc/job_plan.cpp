@@ -50,10 +50,6 @@ CorrectionUploadCounters& correction_upload_counters() {
   return counters;
 }
 
-using TransferParamsPtr =
-    std::unique_ptr<flex::TransferParams,
-                    decltype(&flex::destroyTransferParams)>;
-
 // The endpoint holds its own non-owning clone of the address, so the caller's
 // address need not outlive the launch.
 flex::LocalDeviceEndpoint makeDeviceEndpoint(
@@ -83,15 +79,13 @@ void JobPlanStepH2D::construct(LaunchContext&,
   // The DMA reads host_buffer_ after this returns; the callback's reference
   // keeps the buffer alive until the transfer completes, even if the JobPlan
   // is destroyed first.
-  TransferParamsPtr params(
-      flex::createTransferParams(
-          std::move(host), makeDeviceEndpoint(device_address_), std::nullopt,
-          /*use_compute_pipeline=*/false, pipeline_barrier_,
-          /*skip_hazard=*/false, /*op_name=*/"",
-          [host_buffer = host_buffer_](void*,
-                                       const flex::FlexCallbackMetadata*) {}),
-      &flex::destroyTransferParams);
-  stream.launchH2D(params.get());
+  auto* params = flex::createTransferParams(
+      std::move(host), makeDeviceEndpoint(device_address_), std::nullopt,
+      /*use_compute_pipeline=*/false, pipeline_barrier_,
+      /*skip_hazard=*/false, /*op_name=*/"",
+      [host_buffer = host_buffer_](void*, const flex::FlexCallbackMetadata*) {});
+  stream.launchH2D(params);
+  flex::destroyTransferParams(params);
 }
 
 void JobPlanStepH2D::write(std::ostream& os) const {
@@ -111,15 +105,14 @@ void JobPlanStepD2H::construct(LaunchContext& ctx,
     host.address = host_address_;
     // The DMA writes host_buffer_ after this returns; keep it alive until the
     // transfer completes (see JobPlanStepH2D::construct).
-    TransferParamsPtr params(
-        flex::createTransferParams(
-            makeDeviceEndpoint(device_address), std::move(host), std::nullopt,
-            /*use_compute_pipeline=*/false, pipeline_barrier_,
-            /*skip_hazard=*/false, /*op_name=*/"",
-            [host_buffer = host_buffer_](void*,
-                                         const flex::FlexCallbackMetadata*) {}),
-        &flex::destroyTransferParams);
-    stream.launchD2H(params.get());
+    auto* params = flex::createTransferParams(
+        makeDeviceEndpoint(device_address), std::move(host), std::nullopt,
+        /*use_compute_pipeline=*/false, pipeline_barrier_,
+        /*skip_hazard=*/false, /*op_name=*/"",
+        [host_buffer = host_buffer_](void*,
+                                     const flex::FlexCallbackMetadata*) {});
+    stream.launchD2H(params);
+    flex::destroyTransferParams(params);
   } else {
     const uint64_t device_ptr = std::get<Dmva>(device_address_).value;
     const auto [segment_id, segment_offset, segment_type] =
@@ -147,15 +140,14 @@ void JobPlanStepD2H::construct(LaunchContext& ctx,
     host.address = host_address_;
     // The endpoint clones the device address, so only the host buffer the DMA
     // writes must outlive the transfer, which completes after this returns.
-    TransferParamsPtr params(
-        flex::createTransferParams(
-            makeDeviceEndpoint(device_address), std::move(host), std::nullopt,
-            /*use_compute_pipeline=*/false, pipeline_barrier_,
-            /*skip_hazard=*/false, /*op_name=*/"",
-            [host_buffer = host_buffer_](void*,
-                                         const flex::FlexCallbackMetadata*) {}),
-        &flex::destroyTransferParams);
-    stream.launchD2H(params.get());
+    auto* params = flex::createTransferParams(
+        makeDeviceEndpoint(device_address), std::move(host), std::nullopt,
+        /*use_compute_pipeline=*/false, pipeline_barrier_,
+        /*skip_hazard=*/false, /*op_name=*/"",
+        [host_buffer = host_buffer_](void*,
+                                     const flex::FlexCallbackMetadata*) {});
+    stream.launchD2H(params);
+    flex::destroyTransferParams(params);
   }
 }
 
@@ -420,14 +412,19 @@ bool JobPlanStepHostCompute::uploadPrefix(const SpyreStream& stream,
   host.buffer_offset = pinned.offset;
   host.capacity = bytes;
   host.lifetime = std::static_pointer_cast<void>(pinned.owner);
-  TransferParamsPtr params(
-      flex::createTransferParams(
-          std::move(host), makeDeviceEndpoint(prefix_address), std::nullopt,
-          /*use_compute_pipeline=*/false, pipeline_barrier_),
-      &flex::destroyTransferParams);
+  auto* transfer_params = flex::createTransferParams(
+      std::move(host), makeDeviceEndpoint(prefix_address), std::nullopt,
+      /*use_compute_pipeline=*/false, pipeline_barrier_);
   // The transfer and its lifetime hold the staging buffer from here on.
   pinned = PinnedAllocation{};
-  stream.launchH2D(params.get());
+  try {
+    stream.launchH2D(transfer_params);
+  }
+  catch (...) {
+    flex::destroyTransferParams(transfer_params);
+    throw;
+  }
+  flex::destroyTransferParams(transfer_params);
   return true;
 }
 
@@ -516,14 +513,20 @@ void JobPlanStepHostCompute::construct(LaunchContext& ctx,
   host.address = host_buffer->data();
   // The managed buffer is freed when the callback is destroyed, which happens
   // after the DMA completes or is cancelled.
-  TransferParamsPtr transfer_params(
-      flex::createTransferParams(
-          std::move(host), makeDeviceEndpoint(device_address_), std::nullopt,
-          /*use_compute_pipeline=*/false, pipeline_barrier_,
-          /*skip_hazard=*/false, /*op_name=*/"",
-          [host_buffer](void*, const flex::FlexCallbackMetadata*) {}),
-      &flex::destroyTransferParams);
-  stream.launchH2D(transfer_params.get());
+  auto* transfer_params = flex::createTransferParams(
+      std::move(host), makeDeviceEndpoint(device_address_), std::nullopt,
+      /*use_compute_pipeline=*/false, pipeline_barrier_,
+      /*skip_hazard=*/false, /*op_name=*/"",
+      [host_buffer](void*, const flex::FlexCallbackMetadata*) {});
+
+  try {
+    stream.launchH2D(transfer_params);
+  }
+  catch (...) {
+    flex::destroyTransferParams(transfer_params);
+    throw;
+  }
+  flex::destroyTransferParams(transfer_params);
 
   // managed goes out of scope here, leaving the callback with the only
   // remaining reference to the host buffer. The buffer will be freed when the
