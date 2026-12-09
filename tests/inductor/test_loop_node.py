@@ -1186,7 +1186,8 @@ def test_an_extern_in_a_nested_body_moves_before_the_outermost_node():
 
 def test_an_extern_outside_the_first_and_last_member_stays_where_it_is():
     """An extern with a ``loop_member`` just before the first member or after the
-    last is in no span, so node build leaves it where it is (its record stays)."""
+    last is in no span, so node build leaves it where it is. It runs once, outside
+    the loop, like an extern node build moves, so its record is spent too (#7044)."""
     a, b = _Op("a", gid=(0,), counts=[4]), _Op("b", gid=(0,), counts=[4])
     before = _Extern("before", gid=(0,), counts=[4])
     after = _Extern("after", gid=(0,), counts=[4])
@@ -1194,6 +1195,30 @@ def test_an_extern_outside_the_first_and_last_member_stays_where_it_is():
     collapse(graph)
     assert _names(graph.operations) == ["before", "loopnode0", "after"]
     assert _names(graph.operations[1].body) == ["a", "b"]
+    assert not hasattr(before, "loop_member")
+    assert not hasattr(after, "loop_member")
+    assert counted_loop_path(before, include_extern=True) == ()
+
+
+def test_a_pending_build_keeps_the_record_of_an_extern_of_a_loop_it_does_not_build():
+    """``build_pending_loop_nodes`` wraps only the loops a lowering asked for. An
+    extern at the edge of another loop keeps its record for that loop's build, which
+    spends it; one at the edge of a built loop loses it."""
+    a, b = _Op("a", (0,), [4]), _Op("b", (0,), [4])
+    c, d = _Op("c", (1,), [4]), _Op("d", (1,), [4])
+    e0, e1 = _Extern("e0", (0,), [4]), _Extern("e1", (1,), [4])
+    graph = _graph([e0, a, b, e1, c, d])
+    request_loop_nodes(graph, {0: sympy.Symbol("u0")})
+    build_pending_loop_nodes(graph)
+    assert _names(graph.operations) == ["e0", "loopnode0", "e1", "c", "d"]
+    assert not hasattr(e0, "loop_member")
+    assert e1.loop_member.loop_group_id == (1,)
+    # That loop's own build spends the record it kept.
+    request_loop_nodes(graph, {1: sympy.Symbol("u1")})
+    build_pending_loop_nodes(graph)
+    assert _names(graph.operations) == ["e0", "loopnode0", "e1", "loopnode1"]
+    assert not hasattr(e1, "loop_member")
+    assert counted_loop_path(e1, include_extern=True) == ()
 
 
 def test_two_sibling_loops_each_get_their_own_extern_first():
