@@ -44,7 +44,7 @@ from torch._inductor.ir import (
 from torch._inductor.virtualized import V
 from torch_spyre._C import ElementArrangement, SpyreTensorLayout
 
-from .constants import STAGGERED_EAS, is_ea_compatible
+from .constants import BATCH_MATMUL_OP, STAGGERED_EAS, is_ea_compatible
 from .errors import Unsupported
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger
@@ -389,6 +389,43 @@ def _shuffle_targets_with_reason(
     return targets, "mixed_ea_needs_shuffle"
 
 
+def _staggered_stick_reductions(op, stls: dict[str, SpyreTensorLayout]) -> set[str]:
+    """Staggered operands that ``op`` reduces along their stick, past masking's reach.
+
+    Coordinate masking keeps the live elements of a stick-unaligned dim as one run at
+    its end, which a staggered arrangement breaks up once the last write group holds
+    more than its first run (``stick_reduction_reads_padding``). In STANDARD order
+    they are that run, so these operands are shuffled first.
+
+    A matmul is not one of these: whether its staggered operand needs a shuffle
+    depends on whether it is x or y, for every K, not on masking.
+    """
+    from .padding import stick_reduction_reads_padding
+
+    if not isinstance(op.data, Reduction) or op.data.reduction_type == BATCH_MATMUL_OP:
+        return set()
+    (out_dep,) = op.get_read_writes().writes
+    names = set()
+    for dep in _memory_reads(op):
+        stl = stls.get(dep.name)
+        if stl is None or stl.element_arrangement not in STAGGERED_EAS:
+            continue
+        coords = try_device_coordinates(stl, dep, None)
+        if coords is None:
+            continue
+        stick_vars = coords[-1].free_symbols & reduced_loop_vars((dep,), out_dep)
+        if any(
+            stick_reduction_reads_padding(
+                stl.element_arrangement,
+                stl.device_size[-1],
+                concretize_expr(dep.ranges[var]),
+            )
+            for var in stick_vars
+        ):
+            names.add(dep.name)
+    return names
+
+
 def _copies_into_partial_stick_pair(
     graph: GraphLowering, op, stls: dict[str, SpyreTensorLayout]
 ) -> bool:
@@ -422,40 +459,6 @@ def _copies_into_partial_stick_pair(
         (stl.device_size[-1], out_stl.device_size[-1]),
     )
     return write_group_shortfall(op, out_layout, group_elems) is not None
-
-
-def _staggered_stick_reductions(op, stls: dict[str, SpyreTensorLayout]) -> set[str]:
-    """Staggered operands that ``op`` reduces along their stick, past masking's reach.
-
-    Coordinate masking keeps the live elements of a stick-unaligned dim as one run at
-    its end, which a staggered arrangement breaks up once the last write group holds
-    more than its first run (``stick_reduction_reads_padding``). In STANDARD order
-    they are that run, so these operands are shuffled first.
-    """
-    from .padding import stick_reduction_reads_padding
-
-    if not isinstance(op.data, Reduction):
-        return set()
-    (out_dep,) = op.get_read_writes().writes
-    names = set()
-    for dep in _memory_reads(op):
-        stl = stls.get(dep.name)
-        if stl is None or stl.element_arrangement not in STAGGERED_EAS:
-            continue
-        coords = try_device_coordinates(stl, dep, None)
-        if coords is None:
-            continue
-        stick_vars = coords[-1].free_symbols & reduced_loop_vars((dep,), out_dep)
-        if any(
-            stick_reduction_reads_padding(
-                stl.element_arrangement,
-                stl.device_size[-1],
-                concretize_expr(dep.ranges[var]),
-            )
-            for var in stick_vars
-        ):
-            names.add(dep.name)
-    return names
 
 
 def _without_constants(
@@ -513,19 +516,6 @@ def _mark_mismatched_ea(
             if targets:
                 marked.append((op, targets))
             continue
-        if _copies_into_partial_stick_pair(graph, op, stls_no_const):
-            targets = {name: EA.STANDARD for name in stls_no_const}
-            _log_ea_decision(
-                op_name,
-                op_type,
-                out_shape,
-                out_ea,
-                in_str,
-                targets,
-                "output_holds_partial_stick_pair",
-            )
-            marked.append((op, targets))
-            continue
         staggered_reduced = _staggered_stick_reductions(op, stls_no_const)
         if staggered_reduced:
             targets = {name: EA.STANDARD for name in staggered_reduced}
@@ -537,6 +527,19 @@ def _mark_mismatched_ea(
                 in_str,
                 targets,
                 "stick_reduction_reads_padding",
+            )
+            marked.append((op, targets))
+            continue
+        if _copies_into_partial_stick_pair(graph, op, stls_no_const):
+            targets = {name: EA.STANDARD for name in stls_no_const}
+            _log_ea_decision(
+                op_name,
+                op_type,
+                out_shape,
+                out_ea,
+                in_str,
+                targets,
+                "output_holds_partial_stick_pair",
             )
             marked.append((op, targets))
             continue
