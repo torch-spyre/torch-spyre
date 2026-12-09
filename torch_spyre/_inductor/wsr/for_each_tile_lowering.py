@@ -954,17 +954,12 @@ class MarkerResolution(enum.Enum):
     were inlined.
 
     MUTATED_KEPT: some OTHER op in the group mutates the marker's own
-    buffer in place (a MutationLayoutSHOULDREMOVE targeting it -- e.g. an
-    index_copy_/Scatter writing a data-dependent row into the exact tile
-    this marker reads). Inlining the marker's pre-mutation read-index
-    transform into a consumer would substitute the marker's raw upstream
-    input for the read, silently discarding whatever the mutating op just
-    wrote -- so, like STAR_DEP_KEPT, the marker stays live as a real,
-    addressable buffer instead, and every ComputedBuffer consumer's
-    existing `ops.load(marker_name, ...)` is left exactly as it was: that
-    is what let Inductor's ordinary mutation-ordering machinery (not a
-    read dependency at all) make the consumer observe the mutation before
-    this pass ever ran.
+    buffer in place (e.g. an index_copy_/Scatter write into the exact tile
+    this marker reads), so inlining would substitute the marker's
+    pre-mutation input and silently discard that write. Like STAR_DEP_KEPT,
+    the marker stays live and every consumer's existing read is left as is,
+    so Inductor's own mutation ordering (not this pass) makes it observe
+    the write (#6412).
     """
 
     INLINE_ERASED = "inline_erased"
@@ -1674,6 +1669,7 @@ def _consume_tile_dim_markers(
     from torch._inductor.dependencies import MemoryDep, StarDep
     from torch._inductor.ir import MutableBox, MutationLayoutSHOULDREMOVE
 
+    from torch_spyre._inductor.errors import Unsupported
     from torch_spyre._inductor.wsr.while_loop_bridge import (
         _substitute_direct_input_refs,
     )
@@ -1694,23 +1690,10 @@ def _consume_tile_dim_markers(
         read_writes_cache[id(op)] = (op, rw)
         return rw
 
-    # Names of every buffer some op in group_ops mutates in place, e.g. an
-    # index_copy_/Scatter whose MutationLayoutSHOULDREMOVE targets a tile
-    # this group also reads through a marker. See MarkerResolution.MUTATED_KEPT.
-    #
-    # Raises rather than silently skipping an unresolved target: unlike a
-    # similar skip elsewhere in this module (e.g. _stacking_carry_indices,
-    # where declining falls back to an already-safe, pre-existing path),
-    # skipping HERE would mean "not recognized as mutated" -> falls through
-    # to the ordinary inline-and-erase path below -- i.e. the one unsafe
-    # branch this whole mechanism exists to avoid. Silently guessing
-    # "probably not mutated" is exactly how the #6412 class of bug (a
-    # marker's mutation silently discarded by inlining) would reappear for
-    # a target shape this unwrap doesn't yet handle, so this must fail
-    # loud instead. Every MutationLayoutSHOULDREMOVE target observed in
-    # practice resolves to a name after unwrapping MutableBox (confirmed
-    # across the full for_each_tile test suite), so this is not expected
-    # to ever fire.
+    # Names of every buffer some op in group_ops mutates in place (see
+    # MarkerResolution.MUTATED_KEPT, #6412). Raises rather than silently
+    # skipping an unresolved target: skipping would fall through to the
+    # unsafe inline-and-erase path below instead of failing loud.
     mutated_buffer_names: set[str] = set()
     for op in group_ops:
         layout = getattr(op, "layout", None)
@@ -1721,13 +1704,10 @@ def _consume_tile_dim_markers(
             target = target.data
         target_name = getattr(target, "get_name", lambda: None)()
         if target_name is None:
-            raise AssertionError(
-                f"{op.get_name()!r} has a MutationLayoutSHOULDREMOVE layout "
-                f"whose target {target!r} has no get_name() after unwrapping "
-                "MutableBox; cannot determine which buffer it mutates, so a "
-                "marker that buffer belongs to cannot be safely classified "
-                "as mutated or not. This is an unrecognized shape for this "
-                "check -- see the comment above."
+            raise Unsupported(
+                f"a for_each_tile group whose mutation target {target!r} on "
+                f"{op.get_name()!r} cannot be resolved to a buffer name "
+                "(unrecognized shape for the MUTATED_KEPT check, #6412)"
             )
         mutated_buffer_names.add(target_name)
 

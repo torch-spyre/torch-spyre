@@ -1782,6 +1782,8 @@ def index_copy_into_cloned_tile_fn(cache, value, slot, *, tile_size):
         out_dim=0,
     )
     return result
+
+
 def cast_to_int32_tiled_fn(x, *, tile_size):
     """A plain cast to ``int32`` on each tile.
 

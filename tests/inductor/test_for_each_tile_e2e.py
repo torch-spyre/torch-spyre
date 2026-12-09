@@ -592,6 +592,8 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             )
         torch.testing.assert_close(
             actual.cpu().float(), expected.float(), atol=0, rtol=0
+        )
+
     def test_cast_to_int32_in_tile_body_matches_eager(self):
         """`cast_to_int32_tiled_fn` matches a CPU `.to(torch.int32)` reference
         for every floating source dtype, inside a `for_each_tile` body.
