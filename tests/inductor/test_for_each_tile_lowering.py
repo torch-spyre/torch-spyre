@@ -78,7 +78,7 @@ from torch_spyre._inductor.loop_facts import (
     output_advance,
     read_advance,
 )
-from torch_spyre._inductor.loop_node import all_ops, expand
+from torch_spyre._inductor.loop_node import OpsView, all_ops, expand
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.wsr.for_each_tile_lowering import (
     try_prove_for_each_tile,
@@ -1767,8 +1767,8 @@ class TestSpliceWhileLoops(unittest.TestCase):
             graph.run(*placeholders)
         return graph
 
-    def _rewrite_counter_constant(self, while_op, which, mapping):
-        """Rewrite constants in a real loop's counter init ('init') or step ('step')."""
+    def _rewrite_counter_constant(self, while_op, which, mapping, carry=0):
+        """Rewrite constants in a counter carry's init ('init') or step ('step')."""
         from torch._inductor.ops_handler import WrapperHandler
 
         from torch_spyre._inductor.wsr.for_each_tile_lowering import (
@@ -1780,9 +1780,9 @@ class TestSpliceWhileLoops(unittest.TestCase):
                 return super().constant(mapping.get(value, value), dtype)
 
         buf = _unwrap_to_buffer(
-            while_op.carried_inputs[0]
+            while_op.carried_inputs[carry]
             if which == "init"
-            else while_op.body_subgraph.graph.graph_outputs[0]
+            else while_op.body_subgraph.graph.graph_outputs[carry]
         )
         data = buf.data
         original = data.inner_fn
@@ -1939,6 +1939,159 @@ class TestSpliceWhileLoops(unittest.TestCase):
             for op in tiled_ops:
                 info = loop_member_view(op)
                 self.assertEqual(info.loop_group_id, (0,))
+
+    # The tile extent ``_into_caller_tensor`` uses for each out_dim.
+    INTO_EXTENT = {0: 64, 1: 32}
+
+    def _into_caller_tensor(self, out_dim=0, reverse=False):
+        """``X @ Y`` tiled along ``out_dim`` with ``out=dest``, lowered to IR."""
+        from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
+
+        def fn(X, Y, dest):
+            def body(_, ops):
+                x, y = ops
+                return None, x @ y
+
+            for_each_tile(
+                body,
+                (X, Y),
+                dims=(0, None) if out_dim == 0 else (None, 1),
+                tile_size=self.INTO_EXTENT[out_dim],
+                out_dim=out_dim,
+                out=dest,
+                reverse=reverse,
+            )
+
+        (X, Y), _ref = matmul_inputs()
+        with torch.no_grad():
+            return self._run_graph(fn, (X, Y, torch.zeros(X.shape[0], Y.shape[1])))
+
+    def test_out_dim_int_write_advances_one_tile_per_trip(self):
+        """``out_dim=int`` writes at the step counter, which equals the loop variable.
+
+        The counter starts at 0 and steps by 1, so the spliced write is no Scatter but
+        a Pointwise whose index moves by one 64-row tile of the destination per trip.
+        """
+        from torch._inductor import ir
+
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import (
+            splice_while_loops,
+        )
+
+        graph = self._into_caller_tensor()
+        with V.set_graph_handler(graph):
+            splice_while_loops(graph)
+            expand(graph)
+            writes = [
+                op
+                for op in graph.operations
+                if isinstance(
+                    getattr(op, "layout", None), ir.MutationLayoutSHOULDREMOVE
+                )
+            ]
+            self.assertEqual(len(writes), 1, writes)
+            (write,) = writes
+            self.assertIsInstance(write.data, ir.Pointwise)
+            self.assertIn(write.layout.get_buffer().get_name(), graph.graph_inputs)
+            (dep,) = write.get_read_writes().writes
+        (loop_var,) = [s for s in dep.index.free_symbols if s.name.startswith("u")]
+        columns = write.layout.real_layout().size[-1]
+        self.assertEqual(dep.index.coeff(loop_var), 64 * columns)
+
+    def test_out_dim_int_with_reverse_is_refused(self):
+        """Under ``reverse=True`` the position is computed from the counter: refused."""
+        from torch_spyre._inductor.errors import Unsupported
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import (
+            splice_while_loops,
+        )
+
+        graph = self._into_caller_tensor(reverse=True)
+        with (
+            V.set_graph_handler(graph),
+            self.assertRaisesRegex(
+                Unsupported, r"reverse=True, which is not supported"
+            ),
+        ):
+            splice_while_loops(graph)
+
+    @staticmethod
+    def _counter_write(graph):
+        """The loop, its ``out_dim=int`` write, and the carry that write reads."""
+        from torch._inductor import ir
+
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import (
+            _counter_indexed_writes,
+        )
+
+        (while_op,) = [op for op in graph.operations if isinstance(op, ir.WhileLoop)]
+        ((op, (carry,)),) = _counter_indexed_writes(while_op)
+        return while_op, op, carry
+
+    def test_out_dim_int_write_position_is_extent_times_counter(self):
+        """Tile ``i`` is written at ``extent * counter + row`` along ``out_dim``.
+
+        The frontend computes those rows in separate body buffers, which the
+        evaluation follows back to the counter. Every other dim is written in place.
+        """
+        import sympy
+
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import (
+            _index_buffers,
+            _scatter_position,
+        )
+
+        for out_dim, extent in self.INTO_EXTENT.items():
+            with self.subTest(out_dim=out_dim):
+                graph = self._into_caller_tensor(out_dim=out_dim)
+                with V.set_graph_handler(graph):
+                    while_op, op, _ = self._counter_write(graph)
+                    buffers = _index_buffers(while_op.body_subgraph.graph)
+                    index, position, recorder = _scatter_position(op.data, buffers)
+                self.assertEqual(recorder.unexpected, [])
+                ((_, _, counter),) = recorder.loads
+                expected = list(index)
+                expected[out_dim] = extent * counter + index[out_dim]
+                self.assertEqual([sympy.expand(e) for e in position], expected)
+
+    def test_out_dim_int_write_that_may_not_fit_is_refused(self):
+        """A write the destination does not provably hold for every trip is refused.
+
+        Spyre does not bounds-check the write. Told it runs one trip more than the
+        destination has tiles for, the loop's write is no longer lowered.
+        """
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import (
+            _counter_write_dim,
+            try_prove_for_each_tile,
+        )
+
+        graph = self._into_caller_tensor()
+        with V.set_graph_handler(graph):
+            while_op, op, carry = self._counter_write(graph)
+            trips = try_prove_for_each_tile(while_op).trip_count
+            self.assertEqual(_counter_write_dim(while_op, op, carry, trips), (0, None))
+            dim, why = _counter_write_dim(while_op, op, carry, trips + 1)
+        self.assertIsNone(dim)
+        self.assertIn("less than the", why)
+
+    def test_counter_proofs_cover_the_step_counter_carry(self):
+        """The init and step proofs hold for the frontend's own counter carry too.
+
+        The ``out_dim=int`` write reads that counter, not the loop's. Stepped by 2
+        it no longer equals the loop variable, and the step proof says so.
+        """
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import (
+            _counter_init_failure,
+            _counter_step_failure,
+        )
+
+        graph = self._into_caller_tensor()
+        with V.set_graph_handler(graph):
+            while_op, _, carry = self._counter_write(graph)
+            self.assertNotEqual(carry, 0)
+            self.assertIsNone(_counter_init_failure(while_op, carry))
+            self.assertIsNone(_counter_step_failure(while_op, carry))
+            self._rewrite_counter_constant(while_op, "step", {1: 2}, carry=carry)
+            self.assertIn("by 2, not 1", _counter_step_failure(while_op, carry))
 
     def test_private_in_graph_fill_keeps_single_buffer(self):
         """A compiler-owned in-graph `torch.zeros` fill is not copied."""
@@ -6125,7 +6278,10 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
 
     _run_graph = TestSpliceWhileLoops._run_graph
 
-    def _spliced_graph(self):
+    def _spliced_graph(self, *, as_push_sees_it=False):
+        """The spliced graph, flattened by ``expand``; or, with
+        ``as_push_sees_it``, kept nested and shown as the flat ``OpsView``
+        a pre-scheduling pass (the allocator's push among them) works on."""
         from torch_spyre._inductor.wsr.for_each_tile_lowering import (
             splice_while_loops,
         )
@@ -6134,7 +6290,10 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
         graph = self._run_graph(split_m_fn, (X, Y))
         with V.set_graph_handler(graph):
             splice_while_loops(graph)
-            expand(graph)
+            if as_push_sees_it:
+                graph.operations = OpsView(graph.operations)
+            else:
+                expand(graph)
         return graph
 
     @staticmethod
@@ -6172,11 +6331,13 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
         from torch_spyre._inductor.scratchpad import allocator as allocator_module
         from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
         from torch_spyre._inductor.scratchpad.utils import (
-            counted_loop_entry,
             get_buffer_users,
+            loop_entry,
         )
 
-        graph = self._spliced_graph()
+        # The program sees a loop only in its node: an expanded graph's ops
+        # keep their chain but no node holds them.
+        graph = self._spliced_graph(as_push_sees_it=True)
         with V.set_graph_handler(graph):
             users = get_buffer_users(graph)
             in_loop_inputs = [
@@ -6186,19 +6347,21 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
             ]
             self.assertTrue(in_loop_inputs, "fixture must read an input in its loop")
             name = in_loop_inputs[0]
-            entry = counted_loop_entry(graph.operations, users[name][0])
-            # The gate declines exactly when the input's last reader is its
-            # outermost loop's last member (that reader could take the clone's
-            # slot in place); otherwise it returns the loop entry.  The
+            program = LoopProgram(graph)
+            entry = loop_entry(program, users[name][0])
+            # The gate declines exactly when the input's last reader is the
+            # last op of its outermost loop's span (that reader could take the
+            # clone's slot in place); otherwise it returns the loop entry.  The
             # placement below is checked at the loop entry either way.
             last = users[name][-1]
-            last_outer = counted_loop_path(last)[:1]
-            ends_loop = bool(last_outer) and not any(
-                counted_loop_path(op)[:1] == last_outer
-                for op in graph.operations[graph.operations.index(last) + 1 :]
-            )
+            last_outer = program.outermost(last)
+            ends_loop = last_outer is not None and program.span(last_outer)[
+                1
+            ] == program.slot(last)
             self.assertIs(
-                allocator_module._hoisted_input_clone_entry(graph, name, users[name]),
+                allocator_module._hoisted_input_clone_entry(
+                    graph, name, users[name], program=program
+                ),
                 None if ends_loop else entry,
             )
             box = self._tile_input(graph, name)
@@ -6221,6 +6384,9 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
             # Lowered order: immediately before the loop entry, outside it.
             self.assertIs(graph.operations[graph.operations.index(entry) - 1], clone)
             self.assertEqual(counted_loop_path(clone), ())
+            # Outside every loop, not at the head of the body (where it would run
+            # every trip and still sit right before the entry).
+            self.assertIsNone(LoopProgram(graph).outermost(clone))
             # The clone reads only the input.
             self.assertEqual({d.name for d in op_read_writes(clone).reads}, {name})
             # Consumers read the clone with exactly the indices they used for
