@@ -10770,6 +10770,8 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "start_below_s": (1, 15, cached_randn((1, 8, 8, 2, 64))),
                 # One outer index: the dims stay separate and nothing carries.
                 "aligned": (2, 4, cached_randn((1, 8, 8, 2, 64))),
+            },
+        },
         # A stride inside the stick (the even/odd split of GPT-J style RoPE) is
         # gathered. The views are those of q/k off a projection: [T, H*D] viewed
         # [T, H, D], and the rope part of a [T, H, 192] head split [128 | 64].
@@ -14543,6 +14545,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             return y[:, lo:hi] + 1.0
 
         self.compare_with_cpu(fn, x, run_eager=False)
+
     def test_strided_stick_slice_cpu(self, slicer, x):
         """Read a strided slice of the stick dim into real compute.
 
