@@ -987,7 +987,8 @@ def normalize_coordinates(
             # the pair is densely packed (``den == term.den * term.dim_size``)
             # and the inner term skips no elements (``num == 1``); the outer
             # offset is then rescaled exactly below.  Adjacent terms keep the
-            # historical predicate unchanged.
+            # historical predicate unchanged, but their outer offset is
+            # rescaled below too: the rescale applies to both kinds of fusion.
             and (
                 not skipped_placeholder
                 or (term.num == 1 and fused_term.den == term.den * term.dim_size)

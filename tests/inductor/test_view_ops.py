@@ -2781,8 +2781,12 @@ def test_reshape_then_slice_consumers_6795(start, end, consumer):
 def test_reshape_then_slice_of_computed_tensor_6795(consumer):
     """The same slice of a reshape of a tensor computed in the graph, not an input.
 
-    The reshape is then a view of a buffer the graph writes, which can take a
-    layout of its own; the result must still match CPU (#6795).
+    This is covered by the copy in the slice lowering, like a graph input: Inductor
+    realizes ``t + 1`` as its own buffer before the reshape, so the reshape is a
+    ``ReinterpretView`` of a realized buffer, which is what ``_padded_merge_row``
+    matches. The compiled code has the copy of the rows the slice touches
+    (``[2, 280]``) and of the slice (``[2, 256]``). The result must match CPU
+    (#6795).
     """
     x = torch.randint(-2, 3, (2, 8, 40)).to(torch.float16)
     w = torch.randint(0, 2, (256, 64)).to(torch.float16)

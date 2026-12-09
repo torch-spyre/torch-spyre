@@ -1848,6 +1848,9 @@ def slice_(x, dim=0, start=None, end=None, step=1):
     hull_start = start // row * row
     hull_end = min(-(-end // row) * row, int(x.get_size()[dim]))
     rows = _dense_copy(lowering.slice_(x, dim, hull_start, hull_end))
+    # TODO(#7073): this second copy is only needed because a matmul reading a
+    # slice that starts inside a stick gets wrong values; every consumer pays for
+    # it. Remove it once the matmul reads such a slice right or rejects it.
     return _dense_copy(lowering.slice_(rows, dim, start - hull_start, end - hull_start))
 
 
