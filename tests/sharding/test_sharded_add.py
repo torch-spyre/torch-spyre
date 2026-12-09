@@ -631,6 +631,161 @@ def test_sharded_broadcast_across_two_placements_fails_at_compile():
         torch.compile(lambda x, y: x + y, dynamic=False)(a, b)
 
 
+# ---------------------------------------------------------------------------
+# Unit-dim views inside the compiled function (#5817): an unsqueeze or squeeze
+# of an interior non-shard dim of a sharded graph input. The input stays a
+# base tensor; the view lives only in the op's read index, which is the
+# input's own walk with size-1 dims in between, and an interior size-1 dim
+# leaves the default device layout's byte order unchanged. The result is
+# sharded on the op dim the input's shard dim lands on.
+# ---------------------------------------------------------------------------
+
+# name -> (input shard dim, input shape, fn, result shard dim), shapes as
+# functions of the shard count.
+_UNIT_DIM_VIEW_CASES = {
+    "unsqueeze1_shard0": (
+        0,
+        lambda n: (4 * n, 128),
+        lambda x, y: x.unsqueeze(1) + y.unsqueeze(1),
+        0,
+    ),
+    "squeeze1_shard0": (
+        0,
+        lambda n: (4 * n, 1, 128),
+        lambda x, y: x.squeeze(1) + y.squeeze(1),
+        0,
+    ),
+    # The shard dim moves: Shard(1) of [4, 4n, 128] lands on dim 2.
+    "rank3_unsqueeze1_shard1": (
+        1,
+        lambda n: (4, 4 * n, 128),
+        lambda x, y: x.unsqueeze(1) + y.unsqueeze(1),
+        2,
+    ),
+    "rank3_unsqueeze2_shard0": (
+        0,
+        lambda n: (4 * n, 4, 128),
+        lambda x, y: x.unsqueeze(2) * y.unsqueeze(2),
+        0,
+    ),
+}
+
+
+@requires_emulation
+@pytest.mark.parametrize("case", list(_UNIT_DIM_VIEW_CASES))
+def test_compiled_op_over_unit_dim_views_of_sharded(launched, case):
+    """An in-graph unsqueeze/squeeze of a non-shard dim of sharded inputs
+    compiles to one non-unified kernel, bit-exact, with the result sharded
+    on the remapped dim."""
+    dim, shape_of, fn, out_dim = _UNIT_DIM_VIEW_CASES[case]
+    n = num_shards()
+    torch.manual_seed(15)
+    a_cpu = torch.randn(*shape_of(n), dtype=torch.float16)
+    b_cpu = torch.randn(*shape_of(n), dtype=torch.float16)
+    a, b = _sharded(a_cpu, dim, n), _sharded(b_cpu, dim, n)
+
+    c = torch.compile(fn, dynamic=False)(a, b)
+
+    _assert_one_non_unified_kernel(launched, n)
+    assert torch.spyre.is_sharded(c)
+    info = torch.spyre.sharding_info(c)
+    assert info.placement == Shard(out_dim) and info.num_shards == n
+    expected = fn(a_cpu.to("spyre"), b_cpu.to("spyre")).cpu()
+    assert c.shape == expected.shape
+    assert torch.equal(c.cpu(), expected)
+    # The inputs are only read.
+    assert torch.equal(a.cpu(), a_cpu.to("spyre").cpu())
+    assert torch.equal(b.cpu(), b_cpu.to("spyre").cpu())
+
+
+@requires_emulation
+def test_unit_dim_view_result_feeds_a_second_op(launched):
+    """The remapped result is a sharded intermediate like any other: a
+    second op over it (Shard(2)) and an unsqueezed input (Shard(1), landing
+    on op dim 2) agrees on one placement and stays one kernel."""
+    n = num_shards()
+    torch.manual_seed(16)
+    a_cpu = torch.randn(4, 4 * n, 128, dtype=torch.float16)
+    b_cpu = torch.randn(4, 4 * n, 128, dtype=torch.float16)
+    a, b = _sharded(a_cpu, 1, n), _sharded(b_cpu, 1, n)
+
+    def fn(x, y):
+        return (x.unsqueeze(1) + y.unsqueeze(1)) * y.unsqueeze(1)
+
+    c = torch.compile(fn, dynamic=False)(a, b)
+
+    assert len(launched) == 1, [d for d, _ in launched]
+    assert torch.spyre.sharding_info(c).placement == Shard(2)
+    assert torch.equal(c.cpu(), fn(a_cpu.to("spyre"), b_cpu.to("spyre")).cpu())
+
+
+@requires_emulation
+@expects_raise
+@pytest.mark.parametrize(
+    "fn",
+    [
+        lambda x, y: x.unsqueeze(0) + y.unsqueeze(0),
+        lambda x, y: x.unsqueeze(-1) + y.unsqueeze(-1),
+    ],
+    ids=["leading", "after_stick_dim"],
+)
+def test_unit_dim_view_that_changes_the_layout_fails_at_compile(fn):
+    """A leading size-1 dim, or one after the stick dim, changes the default
+    device layout's dim order: each shard would need a relayout. It fails
+    closed at compile with the reason."""
+    n = num_shards()
+    torch.manual_seed(19)
+    a_cpu = torch.randn(4 * n, 128, dtype=torch.float16)
+    b_cpu = torch.randn(4 * n, 128, dtype=torch.float16)
+    a, b = _sharded(a_cpu, 0, n), _sharded(b_cpu, 0, n)
+
+    with pytest.raises(RuntimeError, match="changes the device layout"):
+        torch.compile(fn, dynamic=False)(a, b)
+
+
+@requires_emulation
+@pytest.mark.parametrize(
+    "operand_shape,op_shape",
+    [
+        (lambda n: (4 * n, 1), lambda n: (4 * n, 128)),
+        (lambda n: (4 * n, 1, 64), lambda n: (4 * n, 4, 64)),
+    ],
+    ids=["col_vs_two_sticks", "rank3_mid"],
+)
+def test_compiled_add_with_broadcast_operand_first(launched, operand_shape, op_shape):
+    """The result's per-shard size is its own, not the first sharded
+    operand's. With the broadcast operand read first, its shards are smaller
+    than the result's (512 B against 1024 B and 2048 B at 8 shards); the
+    result used to get the operand's size, and the launch rejected the
+    mismatch ("... shards of 1024 bytes, but the kernel was compiled for ...
+    shards of 512 bytes")."""
+    n = num_shards()
+    torch.manual_seed(17)
+    a_cpu = torch.randn(*op_shape(n), dtype=torch.float16)
+    b_cpu = torch.randn(*operand_shape(n), dtype=torch.float16)
+    a, b = _sharded(a_cpu, 0, n), _sharded(b_cpu, 0, n)
+
+    c = torch.compile(lambda y, x: y + x, dynamic=False)(b, a)
+
+    _assert_one_non_unified_kernel(launched, n)
+    assert torch.equal(c.cpu(), (b_cpu.to("spyre") + a_cpu.to("spyre")).cpu())
+
+
+@requires_emulation
+@expects_raise
+def test_unit_dim_view_broadcast_along_a_missing_dim_fails_at_compile():
+    """An unsqueezed sharded operand that then broadcasts along the new dim
+    (extent > 1) is not a unit-dim view of the op's shape: it fails closed."""
+    n = num_shards()
+    torch.manual_seed(18)
+    a_cpu = torch.randn(4 * n, 128, dtype=torch.float16)
+    b_cpu = torch.randn(4 * n, 4, 128, dtype=torch.float16)
+    a, b = _sharded(a_cpu, 0, n), _sharded(b_cpu, 0, n)
+
+    with pytest.raises(RuntimeError, match="differ from it only by size-1 dims"):
+        torch.compile(lambda x, y: x.unsqueeze(1) + y, dynamic=False)(a, b)
+
+
 @requires_emulation
 def test_chained_compiled_adds(launched):
     """A compiled sharded output feeds a second compiled call.
@@ -1003,6 +1158,111 @@ def test_pointwise_read_admits_a_column_broadcast():
         ShardedPlacement(0, 8, 0),
         r,
     )
+
+
+@pytest.mark.parametrize(
+    "in_size,size,shard_dim,want",
+    [
+        ([32, 64], [32, 64], 0, 0),  # same rank: unchanged
+        ([32, 64], [32, 1, 64], 0, 0),  # unsqueeze(1)
+        ([32, 1, 64], [32, 64], 0, 0),  # squeeze(1)
+        ([4, 32, 64], [4, 1, 32, 64], 1, 2),  # unsqueeze(1), Shard(1) moves
+        ([4, 1, 32, 64], [4, 32, 64], 2, 1),  # squeeze(1), Shard(2) moves
+    ],
+)
+def test_pointwise_shard_dim_follows_unit_dims(in_size, size, shard_dim, want):
+    from torch_spyre._inductor.sharded_hbm import _pointwise_shard_dim
+
+    got = _pointwise_shard_dim("buf0", "y", in_size, size, shard_dim, torch.float16)
+    assert got == want
+
+
+@pytest.mark.parametrize(
+    "in_size,size,shard_dim,match",
+    [
+        # Broadcast along the new dim.
+        ([32, 64], [32, 4, 64], 0, "differ from it only by size-1 dims"),
+        # Lower rank, broadcast along dim 0.
+        ([64], [32, 64], 0, "differ from it only by size-1 dims"),
+        # Extents differ once unit dims go.
+        ([32, 1], [32, 64, 1], 0, "differ from it only by size-1 dims"),
+        # A leading size-1 dim reorders the default layout (rows of two or
+        # more sticks; a one-stick row keeps its byte order either way).
+        ([32, 128], [1, 32, 128], 0, "changes the device layout"),
+        ([1, 32, 128], [32, 128], 1, "changes the device layout"),
+        # So does one after the stick dim.
+        ([32, 64], [32, 64, 1], 0, "changes the device layout"),
+    ],
+    ids=[
+        "broadcast_new_dim",
+        "lower_rank",
+        "other_extent",
+        "unsqueeze0",
+        "squeeze0",
+        "unsqueeze_last",
+    ],
+)
+def test_pointwise_shard_dim_rejects_other_rank_changes(
+    in_size, size, shard_dim, match
+):
+    from torch_spyre._inductor.errors import Unsupported
+    from torch_spyre._inductor.sharded_hbm import _pointwise_shard_dim
+
+    with pytest.raises(Unsupported, match=match):
+        _pointwise_shard_dim("buf0", "y", in_size, size, shard_dim, torch.float16)
+
+
+def test_pointwise_read_admits_an_unsqueezed_operand():
+    """A [32, 64] Shard(0) operand of a [32, 1, 64] op (in-graph
+    unsqueeze(1)) is admitted on op dim 0: its index is its own plain walk
+    and its shard dim is the write's dim-0 symbol."""
+    from torch._inductor.dependencies import MemoryDep
+    from torch_spyre._inductor.sharded_hbm import (
+        ShardedPlacement,
+        _require_sharded_pointwise_read,
+    )
+
+    r, c = sympy.Symbol("r"), sympy.Symbol("c")
+    dep = MemoryDep("y", 64 * r + c, (r, c), (32, 64))
+    write = MemoryDep("out", 64 * r + c, (r, c), (32, 64))
+    # Does not raise.
+    _require_sharded_pointwise_read(
+        _fake_graph({"y": (32, 64)}),
+        "buf0",
+        dep,
+        write,
+        [32, 1, 64],
+        ShardedPlacement(0, 8, 0),
+        r,
+        0,
+    )
+
+
+def test_pointwise_read_rejects_an_operand_on_another_op_dim():
+    """Operands that land on different op dims fail closed by name."""
+    from torch._inductor.dependencies import MemoryDep
+    from torch_spyre._inductor.errors import Unsupported
+    from torch_spyre._inductor.sharded_hbm import (
+        ShardedPlacement,
+        _require_sharded_pointwise_read,
+    )
+
+    r, c = sympy.Symbol("r"), sympy.Symbol("c")
+    dep = MemoryDep("y", 64 * r + c, (r, c), (32, 64))
+    write = MemoryDep("out", 64 * r + c, (r, c), (32, 64))
+    with pytest.raises(
+        Unsupported, match="lands on op dim 0, but the op is sharded on 2"
+    ):
+        _require_sharded_pointwise_read(
+            _fake_graph({"y": (32, 64)}),
+            "buf0",
+            dep,
+            write,
+            [32, 1, 64],
+            ShardedPlacement(0, 8, 0),
+            r,
+            2,
+        )
 
 
 @pytest.mark.parametrize(
