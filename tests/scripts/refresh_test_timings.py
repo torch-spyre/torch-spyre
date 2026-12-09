@@ -19,8 +19,12 @@ filter_configs.py --timings packs short configs into shared CI jobs from this fi
 tests/oot_framework/utils/test_layout.py). It is generated, never hand-edited: run this on a
 schedule and review the data diff in a PR.
 
-Each config's time is the median, over the window, of its summed test-case durations per run, on
-first attempts. Keys are config paths relative to tests/configs/torch_spyre_tests/, the same as
+Each config's time is the median of its summed test-case durations per run, on first attempts, over
+its most recent --last-runs runs within the --days window. Counting runs rather than days lets a
+config that suddenly gets slower (or faster) move at the next refresh: configs run many times a day,
+so a 30-day median would take weeks to follow a step change.
+
+Keys are config paths relative to tests/configs/torch_spyre_tests/, the same as
 .github/runner_overrides.yaml. Every config with at least one run is written with its run count;
 the grouping trusts a median only from the policy's min_runs on, and runs a config with fewer (or
 with no entry at all, i.e. new) as its own job until then.
@@ -48,15 +52,23 @@ CONFIG_ROOT = Path("tests/configs/torch_spyre_tests")
 # cases are credited back to a config by their test file (the module in the JUnit classname), via
 # {file_owner}, built from the configs on disk. The grouping never buckets a config whose test file
 # another config also lists, so that lookup is unambiguous. A pod-level retry overwrites its report,
-# so first attempts and retries are not double-counted.
+# so first attempts and retries are not double-counted. Per config, only the {last_runs} most recent
+# runs (by their latest case) count.
 QUERY = """
-SELECT stem, round(quantile(0.5)(run_min), 3) AS p50_min, round(quantile(0.9)(run_min), 3) AS p90_min,
-       count() AS runs, round(quantile(0.5)(cases)) AS cases
+SELECT stem, round(arrayReduce('quantile(0.5)', mins), 3) AS p50_min,
+       round(arrayReduce('quantile(0.9)', mins), 3) AS p90_min,
+       length(mins) AS runs, round(arrayReduce('quantile(0.5)', ncases)) AS cases
 FROM (
+ SELECT stem,
+        arraySlice(arrayReverseSort(x -> x.1, groupArray((last_ts, run_min, cases))),
+                   1, {last_runs}) AS recent,
+        arrayMap(x -> x.2, recent) AS mins, arrayMap(x -> x.3, recent) AS ncases
+ FROM (
   SELECT if(startsWith(src, 'bucket_'),
             {file_owner}[extract(c.classname, '(?:^|\\\\.)(test_[A-Za-z0-9_]+?)(?:__oot_wrapper)?(?:\\\\.|$)')],
             src) AS stem,
-         r.run_id AS run_id, sum(r.duration_s) / 60 AS run_min, count() AS cases
+         r.run_id AS run_id, sum(r.duration_s) / 60 AS run_min, count() AS cases,
+         max(r.ts) AS last_ts
   FROM (SELECT *, replaceRegexpOne(props['source_file'], '\\\\.xml$', '') AS src
         FROM {db}.test_case_runs
         WHERE component = 'torch-spyre' AND ts > now() - INTERVAL {days} DAY
@@ -64,8 +76,9 @@ FROM (
   JOIN {db}.test_cases AS c ON c.test_case_id = r.test_case_id
   GROUP BY stem, run_id
   HAVING stem != ''
+ )
+ GROUP BY stem
 )
-GROUP BY stem
 FORMAT JSONEachRow
 """
 
@@ -119,7 +132,15 @@ def main(argv=None) -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument("--out", default=".github/test_timings.json")
-    ap.add_argument("--days", type=int, default=30)
+    ap.add_argument(
+        "--days", type=int, default=30, help="how far back to look for runs"
+    )
+    ap.add_argument(
+        "--last-runs",
+        type=int,
+        default=50,
+        help="median over each config's most recent N runs in the window",
+    )
     ap.add_argument("--db", default="spyre_v2")
     ap.add_argument(
         "--http-url", default="", help="ClickHouse HTTP endpoint (laptop use)"
@@ -127,7 +148,12 @@ def main(argv=None) -> int:
     ap.add_argument("--token-file", default="", help="file holding the HTTP password")
     args = ap.parse_args(argv)
 
-    sql = QUERY.format(db=args.db, days=args.days, file_owner=sql_map(file_owners()))
+    sql = QUERY.format(
+        db=args.db,
+        days=args.days,
+        last_runs=args.last_runs,
+        file_owner=sql_map(file_owners()),
+    )
     if args.http_url:
         token = Path(args.token_file).expanduser().read_text().strip()
         rows = query_http(args.http_url, token, sql)
@@ -150,7 +176,9 @@ def main(argv=None) -> int:
         "version": 1,
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "window_days": args.days,
-        "source": f"ClickHouse {args.db}.test_case_runs, median of per-run summed case minutes",
+        "last_runs": args.last_runs,
+        "source": f"ClickHouse {args.db}.test_case_runs, median of per-run summed case minutes "
+        f"over each config's last {args.last_runs} runs",
         "configs": configs,
     }
     Path(args.out).write_text(json.dumps(out, indent=1, sort_keys=False) + "\n")
