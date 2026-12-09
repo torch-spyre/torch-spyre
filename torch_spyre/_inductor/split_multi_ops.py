@@ -927,6 +927,15 @@ def split_multi_ops(graph: GraphLowering):
         # node-ness and current-graph membership.
         orig_node = origin_in_graph(op.origins, gl.graph)
         if orig_node is None:
+            # Left fused. That is fine for an op like clamp, whose scalar
+            # bounds stay in the body, but codegen may refuse other fused
+            # bodies. Spliced for_each_tile bodies, split before splicing by
+            # split_multi_ops_in_while_loop_bodies, come through here again.
+            logger.debug(
+                "split_multi_ops: '%s' not split, no origin in the current graph: [%s]",
+                op.get_name(),
+                ", ".join(op_name for op_name, *_ in compute_ops),
+            )
             continue
 
         intermediate_ops = compute_ops[:-1]
