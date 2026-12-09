@@ -1018,6 +1018,15 @@ torch.library.register_kernel("aten::floor_divide_.Tensor", ["spyre"])(
     _make_inplace_kernel(aten.floor_divide.default)
 )
 
+# ``masked_scatter`` reaches eager through its Spyre decomposition (see
+# ``spyre_masked_scatter``), not ``COMPILED_OPS``, so ``register_inplace_kernels``
+# does not pick up its in-place sibling. Without this, ``masked_scatter_`` has
+# no Spyre kernel at all and fails at ATen lookup, even for the row-broadcast
+# masks the functional op supports (issue #4437).
+torch.library.register_kernel("aten::masked_scatter_", ["spyre"])(
+    _make_inplace_kernel(aten.masked_scatter.default)
+)
+
 
 # cumsum's decomposition covers only aten.cumsum.default; out= and in-place
 # (cumsum_ reaches cumsum.out) run it and copy_ the result, like
@@ -1452,8 +1461,11 @@ def spyre__to_copy(
         and not pin_memory
         and memory_format in (None, torch.preserve_format)
         and self.numel() != 0
-        # Same guard as ``spyre_to``: while tracing, the conversion must stay a
-        # graph op that Inductor lowers, not a nested compiled call.
+        # Like the guard in ``spyre_to``: while tracing, the conversion must stay
+        # a graph op that Inductor lowers, not a nested compiled call. It needs no
+        # FunctionalTensor check: this PrivateUse1 kernel only sees real Spyre
+        # tensors, since a FunctionalTensor unwraps and fake mode handles the op
+        # first.
         and not torch.compiler.is_compiling()
         and not isinstance(self, torch._subclasses.FakeTensor)
         and not torch._is_functional_tensor(self)
