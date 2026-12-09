@@ -71,10 +71,16 @@ READ_WRITES_MISSES = "read_writes.misses"
 # the normal state rather than a finding. Read this against a baseline record of
 # the same workload; a change in the relationship is what means something.
 READ_WRITES_EXTRACTIONS = "read_writes.extractions"
-# Coordinate construction, the second analysis tier. Nothing memoizes these, so
-# the count is the work.
+# Coordinate construction, the second analysis tier: every call of
+# pass_utils.device_coordinates / host_coordinates, so the count is the work.
+# The cost-feature extractor asks for device coordinates through a per-op memo
+# (cost_features._read_device_coordinates), which reaches device_coordinates only
+# on a miss; every other caller calls it directly.
 DEVICE_COORDINATES = "device_coordinates"
 HOST_COORDINATES = "host_coordinates"
+# Asks to that memo, hits and misses alike. Its misses are among the
+# DEVICE_COORDINATES constructions; the direct callers are not counted here.
+DEVICE_COORDINATES_REQUESTS = "device_coordinates.requests"
 # Nanoseconds spent inside ComputedBuffer.get_read_writes. The call count alone
 # cannot size the waste: extraction cost varies with body complexity, so a pass
 # doing 200 extractions per op is not necessarily dominated by them. Measured at
@@ -209,6 +215,7 @@ def counted_region() -> Iterator[dict[str, int]]:
 __all__ = [
     "COUNTERS",
     "DEVICE_COORDINATES",
+    "DEVICE_COORDINATES_REQUESTS",
     "HOST_COORDINATES",
     "PassCounters",
     "READ_WRITES_EXTRACTIONS",

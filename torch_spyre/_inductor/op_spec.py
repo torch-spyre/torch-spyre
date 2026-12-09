@@ -426,12 +426,6 @@ class OpSpec:
     tiled_symbol_trip_counts: dict[Symbol, int] = dataclasses.field(
         default_factory=dict
     )
-    # Maps PyTorch symbol name (e.g. 's97') -> (max, granularity) bounds.
-    # create_op_spec no longer populates it (it refuses mark_dynamic(max=...)
-    # sizes outside for_each_tile), so it is empty in every compile.
-    symbolic_dim_bounds: dict[str, tuple[int, int]] = dataclasses.field(
-        default_factory=dict
-    )
     # Full logical output ranges of the write/reduction node (NCHW for pools),
     # including unit dims.  Distinct from the squeezed, permuted iteration_space:
     # pool codegen derives which dim roles survived (and the channel count) from
@@ -590,8 +584,11 @@ def spyre_constant_tensor(const_val, device, dtype=torch.float16):
     (value, device, dtype). In-place mutation would corrupt all callers.
 
     Inductor enforces immutability via:
-      - SpyreConstantFallback.should_allocate() == False
+      - SpyreConstantFallback's buffer in V.graph.never_reuse_buffers, so no
+        later buffer or kernel output takes its storage
       - SpyreConstantFallback.get_mutation_names() == []
+      - SpyreConstantFallback.should_allocate() == False, so Inductor never
+        allocates a buffer of its own for the cached tensor
 
     Any pass that modifies this contract MUST update this function.
 
@@ -700,9 +697,11 @@ def spyre_arange_tensor(length, device, dtype=torch.float16, column=False):
 
     WARNING: returns a view of a buffer shared across every forward pass, which
     MUST NEVER be mutated in place.  Inductor upholds this via
-    ``SpyreArangeFallback.should_allocate() == False`` and its empty
-    ``get_mutation_names()``; any pass that changes that contract must update
-    this function.
+    ``SpyreArangeFallback``'s buffer in ``V.graph.never_reuse_buffers``, so no
+    later buffer or kernel output takes its storage, its empty
+    ``get_mutation_names()``, and ``should_allocate() == False``, so Inductor
+    never allocates a buffer of its own for it; any pass that changes that
+    contract must update this function.
 
     The slice is taken here rather than left to the caller because
     ``SpyreArangeFallback`` declares its device layout from the requested
@@ -811,10 +810,6 @@ def format_op_spec_list(specs: list, indent: int = 0) -> str:
                 )
             if item.tiled_symbols:
                 lines.append(f"{prefix}  tiled_symbols={item.tiled_symbols}")
-            if item.symbolic_dim_bounds:
-                lines.append(
-                    f"{prefix}  symbolic_dim_bounds={item.symbolic_dim_bounds}"
-                )
         elif isinstance(item, UnimplementedOp):
             lines.append(f"{prefix}UnimplementedOp(op={item.op!r})")
         elif isinstance(item, _LoopClose):

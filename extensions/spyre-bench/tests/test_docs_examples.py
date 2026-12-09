@@ -191,6 +191,10 @@ def docs_of(path):
     return [d for d in yaml.safe_load_all(Path(path).read_text()) if d]
 
 
+def project_of(catalog):
+    return next(d for d in docs_of(Path(catalog) / "project.yaml") if d["kind"] == "Project")
+
+
 class RealCatalogs(unittest.TestCase):
     def test_validate_and_plan_the_nightly_and_weekly_selections(self):
         for name, plans in REAL.items():
@@ -232,7 +236,7 @@ class RealCatalogs(unittest.TestCase):
         self.assertEqual(cat.errors, [])
         for c in cat.cases:
             ing = cat.ingest_inputs(c)
-            self.assertEqual((ing["profile"], tuple(ing["disc_keys"])), ("perf-kernel", engine.INGEST_DISC_KEYS))
+            self.assertEqual((ing["profile"], tuple(ing["disc_keys"])), ("kernel", engine.INGEST_DISC_KEYS))
             self.assertEqual(ing["disc"]["input_shapes"], c["workload"]["flags"].get("input_shapes", ""))
 
     def test_shared_definitions_match_their_producers(self):
@@ -256,11 +260,21 @@ class RealCatalogs(unittest.TestCase):
             self.assertEqual((ours / f).read_text(), (theirs / f).read_text(), f)
 
     def same_real_perf_suite_models(self, ours, theirs):
-        for f in sorted((ours / "hf-models").glob("*.yaml")):
-            mine, orig = docs_of(f)[0], docs_of(theirs / "hf-models" / f.name)[0]
-            self.assertEqual(mine["spec"], orig["spec"], f.name)
-            self.assertEqual(mine["metadata"]["name"], orig["metadata"]["name"], f.name)
-        self.assertEqual(docs_of(ours / "systems.yaml"), docs_of(theirs / "systems.yaml"))
+        # The example is a public subset: it declares fewer models and fewer Systems than the
+        # producer, so each thing it does declare must match, and absences are not drift.
+        mine, orig = project_of(ours)["spec"], project_of(theirs)["spec"]
+        for key in ("adopts",):
+            ours_by = {a["bundle"]: a for a in mine.get(key, [])}
+            theirs_by = {a["bundle"]: a for a in orig.get(key, [])}
+            for bundle, adopt in ours_by.items():
+                self.assertIn(bundle, theirs_by, bundle)
+                self.assertEqual(adopt.get("defaults"), theirs_by[bundle].get("defaults"), bundle)
+                rows = {r["name"]: r for r in (theirs_by[bundle].get("slots") or {}).get("models", [])}
+                for row in (adopt.get("slots") or {}).get("models", []):
+                    self.assertEqual(row, rows.get(row["name"]), row["name"])
+        systems = {d["metadata"]["name"]: d for d in docs_of(theirs / "systems.yaml")}
+        for d in docs_of(ours / "systems.yaml"):
+            self.assertEqual(d, systems.get(d["metadata"]["name"]), d["metadata"]["name"])
 
     def same_real_vllm_bench(self, ours, theirs):
         shared = {}
