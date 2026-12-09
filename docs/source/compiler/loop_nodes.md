@@ -393,9 +393,12 @@ one state of the graph: build it once per pass and ask it everything, and build 
 one after an edit. Building one per query, inside a loop over candidates, turns a
 linear walk into a quadratic one. Where a stale program would give a wrong answer
 silently, `program.check_current(graph, where="<site>")` raises a `RuntimeError`
-naming the site when the graph's leaf ops are no longer the ones the program was
-built from; it runs only while the loop checks are on (`TORCH_SPYRE_CHECK_LOOPS`,
-or under pytest) and costs nothing otherwise.
+naming the site when the graph's leaf ops, or the loops they run in, are no longer
+the ones the program was built from (an op re-wrapped in a new node, or moved into
+or out of a body, is caught; a trip count changed in place on the same node is not,
+and nor is adding or removing an empty `LoopNode`, which is harmless since it has no
+ops and no span); it runs only while the loop checks are on
+(`TORCH_SPYRE_CHECK_LOOPS`, or under pytest) and costs nothing otherwise.
 
 | Method | Answer |
 |---|---|
