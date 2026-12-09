@@ -2125,9 +2125,16 @@ def lower_arange(length, dtype, device, column=False, owned=False):
     op_overload = getattr(
         torch.ops.spyre.arange, V.graph.current_node.target._overloadname
     )
+    # An integer ramp is the float32 one converted: its values are exact
+    # integers, so the conversion needs no trunc, and it makes a fresh buffer.
+    integer = dtype in (torch.int32, torch.int64)
     coord = ir.TensorBox.create(
-        SpyreArangeFallback(op_overload, length, dtype, device, column)
+        SpyreArangeFallback(
+            op_overload, length, torch.float32 if integer else dtype, device, column
+        )
     )
+    if integer:
+        return to_dtype(coord, dtype, skip_trunc=True)
     # The copy is made here rather than in the decomposition because an FX-level
     # copy (``clone``, ``+ 0``) is removed by Inductor's no-op passes, which
     # would hand the caller the shared cached buffer.
@@ -2252,6 +2259,18 @@ def lower_cat(inputs, dim=0):
         )
         lowering.mutate_to(sliced_output, input_tensor)
         offset += input_tensor.get_size()[dim]
+
+    # Workaround pending #6263: patch_env cannot recover the env entry for this
+    # buffer (it is not in name_to_users), so the lookup in split_multi_ops fails
+    # with "No FX node for bufN" when a fused body loads the cat result directly.
+    # Register a dummy node here instead. Remove when #6263 is resolved.
+    fx_graph = V.graph.graph
+    first_compute_node = next(n for n in fx_graph.nodes if n.op != "placeholder")
+    with fx_graph.inserting_before(first_compute_node):
+        fx_node = fx_graph.create_node("call_function", torch.ops.aten.cat.default, ())
+    with V.fake_mode:
+        fx_node.meta["val"] = ir.ir_node_to_tensor(output)
+    V.graph.env[fx_node] = output
 
     return output
 
