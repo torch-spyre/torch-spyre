@@ -1491,6 +1491,26 @@ def test_ea_dl16_to_fp32_stick_dim_slice_d2h(columns):
     assert torch.equal(got, x_dl16[:, start:end].to(torch.float32))
 
 
+@pytest.mark.parametrize("stride", [136, 160], ids=["s136", "s160"])
+def test_ea_dl16_to_fp32_stick_dim_slice_d2h_gapped_host(stride):
+    """D2H of an odd-stick column slice into a host view with gaps between rows.
+
+    y[:, 8:40] copies 32 columns (1 fp32 stick, odd), so the copy runs the
+    pair-boundary staging path for a device slice, and the boundary dcsi
+    writes the host view with its own row stride. The gap columns keep
+    their sentinel, so a copy that writes past the valid width fails here.
+    """
+    x_dl16 = (torch.arange(4 * 128) % 251).to(torch.float16).reshape(4, 128)
+    y_fp32 = _convert_one_row_per_core(x_dl16, torch.float32)
+    assert_ea(y_fp32, ElementArrangement.DL16_TO_FP32)
+
+    base = torch.full((4, stride), -1.0, dtype=torch.float32)
+    base[:, :32].copy_(y_fp32[:, 8:40])
+    expected = base.clone()
+    expected[:, :32] = x_dl16[:, 8:40].to(torch.float32)
+    assert torch.equal(base, expected)
+
+
 @expects_raise
 @pytest.mark.parametrize(
     "columns",
@@ -2049,11 +2069,13 @@ def test_ea_d2h_gapped_host_rows_odd_stick_count_high_rank(shape):
 # do not model each other, and on hardware the combination is broken in
 # every direction (H2D fails inside the data conversion with an
 # output-extent DtException, D2H silently writes wrong values). A slice
-# confined to the stick dim (a column slice, see
-# test_ea_dl16_to_fp32_stick_dim_slice_d2h) is allowed. The constructions
-# below cover the ways a tensor is sliced outside the stick dim in
-# practice: a row slice, a pair-aligned flat slice and a mid-pair flat
-# slice; see torch-spyre/torch-spyre#7081.
+# confined to the stick dim (a column slice) is allowed: its inside_pair0
+# case in test_ea_dl16_to_fp32_stick_dim_slice_d2h copies 32 columns (1
+# stick, odd), so it runs the staging path, and
+# test_ea_dl16_to_fp32_stick_dim_slice_d2h_gapped_host covers it with a
+# gapped host. The constructions below cover the ways a tensor is sliced
+# outside the stick dim in practice: a row slice, a pair-aligned flat
+# slice and a mid-pair flat slice; see torch-spyre/torch-spyre#7081.
 _SLICED_ODD_STICK_CONSTRUCTIONS = (
     "row_slice",
     "flat_pair_aligned",
