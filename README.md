@@ -72,6 +72,17 @@ Controlling logging:
 
 For more debugging techniques, check out the [debugging guide](https://torch-spyre.readthedocs.io/en/latest/user_guide/debugging/index.html).
 
+## Releases
+
+Torch-Spyre follows [semantic versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
+Releases are published as [GitHub Releases](https://github.com/torch-spyre/torch-spyre/releases).
+
+**PyTorch Compatibility:**
+
+| Torch-Spyre | PyTorch   | Python |
+|-------------|-----------|--------|
+| v0.5.x      | ~= 2.13.0 | ≥ 3.11 |
+
 ## Description
 
 This implementation of a PyTorch backend for IBM Spyre device is based on the self-contained example of a PyTorch out-of-tree backend leveraging the "PrivateUse1" backend from core. For that project, you can visit this [link](https://github.com/pytorch/pytorch/tree/v2.9.1/test/cpp_extensions/open_registration_extension).
