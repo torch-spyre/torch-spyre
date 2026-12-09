@@ -28,6 +28,8 @@ from torch._inductor.ir import GraphPartitionSignature
 from torch._inductor.virtualized import V
 from torch._inductor.sizevars import SizeVarAllocator
 
+from . import config as spyre_config
+from .device_agnostic import HEADER_LINE, device_expr
 from .errors import Unsupported
 from .ir import FixedTiledLayout
 from .reserved_dims_contract import output_reserved_dims
@@ -107,7 +109,7 @@ class _SpyreWrapperCodegenMixin(PythonWrapperCodegen):
             f"{codegen_stride_tuple}, "
             f"{layout.dtype}, "
             f"{layout.device_layout!r}, "
-            f"device=torch.device('{layout.device}')"
+            f"device={device_expr(layout.device)}"
         )
 
         # Cross-kernel contract: a graph output that feeds another compiled
@@ -122,18 +124,18 @@ class _SpyreWrapperCodegenMixin(PythonWrapperCodegen):
     def generate_const_tensor_fallback(self, node):
         value = node.constant_args[0]
         dtype = node.layout.dtype
-        device = node.layout.device
+        device = device_expr(node.layout.device, quote='"')
         self.writeline(
-            f'{node.get_name()} = spyre_constant_tensor({value}, torch.device("{device}"), {dtype})'
+            f"{node.get_name()} = spyre_constant_tensor({value}, {device}, {dtype})"
         )
 
     def generate_arange_tensor_fallback(self, node):
         length, column = node.constant_args
         dtype = node.layout.dtype
-        device = node.layout.device
+        device = device_expr(node.layout.device, quote='"')
         self.writeline(
             f"{node.get_name()} = spyre_arange_tensor({length}, "
-            f'torch.device("{device}"), {dtype}, column={column})'
+            f"{device}, {dtype}, column={column})"
         )
 
     def _generate_extern_kernel_alloc_helper(self, extern_kernel, args):
@@ -262,6 +264,8 @@ class SpyrePythonWrapperCodegen(_SpyreWrapperCodegenMixin, PythonWrapperCodegen)
         )
         self.header.writeline("del async_compile")
         self.header.writeline("async_compile = SpyreAsyncCompile()")
+        if spyre_config.device_agnostic_cache:
+            self.header.writeline(HEADER_LINE)
 
 
 class SpyreSubgraphPythonWrapperCodegen(

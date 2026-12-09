@@ -608,6 +608,14 @@ lx_collective_output_staging: bool = (
     os.environ.get("SPYRE_LX_COLLECTIVE_OUTPUT_STAGING", "1") == "1"
 )
 
+# Let processes on different Spyre cards (one per tensor-parallel rank) share their
+# compiles through one cache directory: a graph whose tensors are all on the current
+# device is keyed without the device index, and its generated code allocates on the
+# device the loading process has current. Graphs on another device are compiled as
+# without it. In the FX graph cache key, so the two settings never share an entry.
+# See device_agnostic.py. Off by default; set SPYRE_DEVICE_AGNOSTIC_CACHE=1 to opt in.
+device_agnostic_cache: bool = os.environ.get("SPYRE_DEVICE_AGNOSTIC_CACHE", "0") == "1"
+
 # Settings left out of the Inductor FX graph cache key. This module is the Spyre
 # backend's ``device_custom_config``, so ``save_config_portable`` puts every
 # other setting's value in the key. A setting belongs here when it describes the
