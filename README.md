@@ -1,5 +1,10 @@
 # Torch Spyre Device Enablement
 
+<!-- CI badge: add once a public CI workflow URL is confirmed with the team -->
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](./LICENSE.txt)
+[![Release](https://img.shields.io/github/v/release/torch-spyre/torch-spyre)](https://github.com/torch-spyre/torch-spyre/releases)
+[![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue)](https://www.python.org/)
+
 This project contains the PyTorch layer C++ and Python code for supporting the [IBM Spyre device](./docs/source/architecture/spyre_accelerator.md) as a new device, named `spyre`, in PyTorch.
 
 ## Why Torch-Spyre?
