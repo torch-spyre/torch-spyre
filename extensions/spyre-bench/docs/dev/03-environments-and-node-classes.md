@@ -255,8 +255,8 @@ dropped and noted in the Result. `qualified` must be a JSON boolean, not the str
 
 `python -m spyre_bench.hostprobe` reads the host it runs on and prints a probe file with `fingerprint` and
 `placement_props`: CPU model, sockets, cores per socket, threads per core, NUMA nodes, kernel, governor, base clock, the
-cgroup CPU limit and, for the PCI devices named with `--pci ADDR` or `--pci-id VENDOR:DEVICE`, their NUMA node and link.
-A field it cannot read is left out, never guessed, and it exits 0 whatever it finds. Add `node`, `qualified` and `clean`
+cgroup CPU limit and, for the PCI devices named with `--pci ADDR` or `--pci-id VENDOR:DEVICE` (hex, `abcd:1234`), their NUMA node and link.
+A field it cannot read is left out, never guessed, and a host it cannot read yields an empty file, not an error. The engine stores `placement_props` on placements only in a release that has that key; before it the key is ignored. The cgroup limit is read from a pure v1 or v2 layout; a hybrid mount reports none. Add `node`, `qualified` and `clean`
 before passing the file as `--env-file`. The link generation and width in the fingerprint are the maximum the link
 supports, so a power state that retrains the link does not change `env_id`; the current values stay in
 `placement_props`.

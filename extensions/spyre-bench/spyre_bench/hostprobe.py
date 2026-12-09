@@ -16,7 +16,8 @@
 and link.
 
 Linux only (/proc, /sys). Every field is read on its own: one that cannot be read (missing file, odd format, another OS)
-is left out, never guessed, and `collect` never raises. No device is opened.
+is left out, never guessed, and `collect` never raises. No device is opened. The cgroup limit is read from a pure v2 or
+pure v1 layout; a hybrid mount whose process sits in a v2 group reports none.
 
 The output is a probe file fragment: `fingerprint` holds registered `env.fp.*` keys and `placement_props` the facts that
 are not identity. PCI link generation and width enter the fingerprint from the MAXIMUM the link supports, so a power
@@ -34,7 +35,7 @@ from spyre_bench import placement, throttling
 
 PCI_ADDR = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 PCI_ID = re.compile(r"[0-9a-f]{4}:[0-9a-f]{4}")
-LINK_SPEED = re.compile(r"([0-9]+(?:\.[0-9]+)?) GT/s")
+LINK_SPEED = re.compile(r"([0-9]{1,3}(?:\.[0-9]{1,3})?) GT/s")
 PCIE_GEN = {2.5: 1, 5.0: 2, 8.0: 3, 16.0: 4, 32.0: 5, 64.0: 6}
 MAX_LINK_WIDTH = 32
 
@@ -117,11 +118,11 @@ def _quota(sys_root, proc):
 
 
 def _discover(sys_root, pci_ids):
-    wanted = {i.lower() for i in pci_ids}
+    wanted = {i.lower() for i in pci_ids if PCI_ID.fullmatch(i.lower())}
     found = []
     for dev in sorted((Path(sys_root) / "bus/pci/devices").glob("*")):
         vendor, device = _read(dev / "vendor"), _read(dev / "device")
-        if vendor and device and f"{vendor[2:]}:{device[2:]}".lower() in wanted:
+        if vendor and device and f"{vendor.removeprefix('0x')}:{device.removeprefix('0x')}".lower() in wanted:
             found.append(dev.name)
     return found
 

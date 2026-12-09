@@ -75,7 +75,7 @@ def make_host(label, packages=2, cores=2, threads=2, online=None, nodes=None, cg
     return sys_, proc
 
 
-def make_pci(sys_, addr, numa="1", cur=("16.0 GT/s PCIe", "8"), top=("32.0 GT/s PCIe", "16"), ids=("0x1014", "0x06a7")):
+def make_pci(sys_, addr, numa="1", cur=("16.0 GT/s PCIe", "8"), top=("32.0 GT/s PCIe", "16"), ids=("0xabcd", "0x1234")):
     d = sys_ / "bus/pci/devices" / addr
     put(d / "vendor", ids[0] + "\n")
     put(d / "device", ids[1] + "\n")
@@ -342,12 +342,26 @@ class DeviceTests(unittest.TestCase):
     def test_devices_found_by_vendor_and_device_id(self):
         sys_, proc = make_host("dev-id")
         make_pci(sys_, DEV_A)
-        make_pci(sys_, DEV_B, ids=("0x1014", "0x06a7"))
-        make_pci(sys_, "0000:00:01.0", ids=("0x8086", "0x1234"))
-        put(sys_ / "bus/pci/devices/0000:00:02.0/vendor", "0x1014\n")  # no device file
-        out = hostprobe.collect(sys_, proc, pci_ids=["1014:06A7"])
+        make_pci(sys_, DEV_B, ids=("0xabcd", "0x1234"))
+        make_pci(sys_, "0000:00:01.0", ids=("0x5678", "0x1234"))
+        put(sys_ / "bus/pci/devices/0000:00:02.0/vendor", "0xabcd\n")  # no device file
+        out = hostprobe.collect(sys_, proc, pci_ids=["abcd:1234"])
         self.assertEqual(out["placement_props"]["dev.pci"], f"{DEV_A},{DEV_B}")
-        self.assertEqual(hostprobe.collect(sys_, proc, pci_ids=["1014:ffff"])["placement_props"].get("dev.pci"), None)
+        self.assertEqual(hostprobe.collect(sys_, proc, pci_ids=["abcd:ffff"])["placement_props"].get("dev.pci"), None)
+
+    def test_a_malformed_id_matches_nothing(self):
+        sys_, proc = make_host("dev-badid")
+        make_pci(sys_, DEV_A)
+        for bad in ("abcd", "abcd:12", "xyz:1234", ""):
+            self.assertNotIn("dev.pci", hostprobe.collect(sys_, proc, pci_ids=[bad])["placement_props"])
+
+    def test_emitted_keys_are_registered(self):
+        sys_, proc = make_host("registered")
+        make_pci(sys_, DEV_A)
+        keys = set(hostprobe.collect(sys_, proc, pci=[DEV_A])["fingerprint"])
+        text = (Path(hostprobe.__file__).parent / "core/pack.yaml").read_text()
+        for k in keys:
+            self.assertIn(f"key: {k},", text)
 
     def test_no_devices_asked_means_no_device_fields(self):
         sys_, proc = make_host("dev-none")
@@ -358,7 +372,7 @@ class DeviceTests(unittest.TestCase):
 
 class NeverRaisesTests(unittest.TestCase):
     def test_a_missing_root_yields_empty_parts(self):
-        out = hostprobe.collect(TMP / "nowhere/sys", TMP / "nowhere/proc", pci=[DEV_A], pci_ids=["1014:06a7"])
+        out = hostprobe.collect(TMP / "nowhere/sys", TMP / "nowhere/proc", pci=[DEV_A], pci_ids=["abcd:1234"])
         self.assertEqual(out, {"fingerprint": {}, "placement_props": {}})
 
     def test_unreadable_binary_and_directory_sources_are_absent(self):
