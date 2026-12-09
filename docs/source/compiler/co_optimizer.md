@@ -251,10 +251,20 @@ two kinds of symbol, one pair per buffer: `sym_is_lx` (1 if the buffer ends up L
 it spills to HBM) and `sym_core_divs` (which division was chosen). Simulated annealing, choosing
 coarse tilings, adds a third, `sym_tile_counts`: one tile count per axis the buffer's op may
 tile (see [b) LX placement, work division, and coarse
-tiling](#b-lx-placement-work-division-and-coarse-tiling)). `predict_ops`'s real model
-has many more terms (turnaround, replicated-read pricing, access-pattern bandwidth overrides,
-and per-bundle dedup for a graph-boundary input a fused kernel's clone-in loads only once — see
-its docstring); simplified down to the shape that matters for co-optimization:
+tiling](#b-lx-placement-work-division-and-coarse-tiling)). An output axis a candidate may tile with
+a count that does not divide it also carries `sym_paddings`: how far past the device extent the op
+then runs along that dim, `count * ceil(extent / count)` less the device extent, since its last tile
+runs into padding (#741). The symbol is the excess rather than the padded extent because it stays
+below the count, which keeps CP-SAT's products over it within the solver's integer bound. The cost
+model scales the op's output traffic by `1 + padding / device extent`, and its compute by the same
+factor for a pointwise op only; matmuls are never offered such a count, since their MACs are not
+scaled yet. The copy of an escaping buffer out to HBM is priced at the padded size too
+(`CoreDivisionBuffer.padded_size`). CP-SAT's tiling ladder, which drops a graph output's write-out
+as unavoidable, charges the padding on that write as a cut term, so both solvers price it.
+`predict_ops`'s real model has many more terms (turnaround,
+replicated-read pricing, access-pattern bandwidth overrides, and per-bundle dedup for a
+graph-boundary input a fused kernel's clone-in loads only once — see its docstring); simplified down
+to the shape that matters for co-optimization:
 
 ```python
 # Build: walk the graph once, symbols only, nothing bound yet.
@@ -318,6 +328,14 @@ into the memory-only fallback for the whole graph; see the warning under [The
 objective](sa_co_optimization.md#the-objective) for the paths that still read it.
 :::
 
+The allocator adds one term to `cost_expr` that is not a latency: the idle-core tie-break (`CoOptimizingAllocator._idle_core_tiebreak`).
+Most of the model does not depend on an op's core count, so plans that differ only in how many cores an op uses are priced equally, and without the term the solver returns any of them, 1 core as readily as 32 (issues `#6330` and `#6753`).
+The term charges `CostParams.idle_core_tiebreak_ns` (1/32 ns) for every core an op leaves idle, at most 1 ns per op on 32 cores, so it orders ties toward more cores and cannot outweigh a difference the model does price.
+It is never part of `predict_ops` or the `SPYRE_DUMP_COST` report, and the `SPYRE_DUMP_COST_EXPR_FILE` record lists it apart from the bundles as `core_tiebreak`.
+CP-SAT resolves it exactly when it proves its plan optimal.
+Simulated annealing scores the same term, but its coldest temperature is still far above it, so the cool alone leaves a tied op on whatever core count the walk passed through.
+Its final greedy descent (`SaCoOptimizingSolver._quench`) takes every single-op step that lowers the score, which settles each tie that one op's own division can break.
+
 ## What gets co-optimized today
 
 **Controlling it**: `config.co_optimizing_lx_planning` and `config.layout_solver` gate both
@@ -354,7 +372,7 @@ full size can fit one tile at a time. The analogy to work division is direct: wo
 splits in *space* (across cores, at the same time); coarse tiling splits in *time* (across
 loop iterations, on the same core). The underlying loop-IR mechanism — how a tiled run is
 represented and survives scheduling and codegen — is implemented and documented in
-[Coarse-Tiling Loop IR for the Spyre Backend](coarse_tiling_loops.md); that document also
+[Counted Loops in the Spyre Compiler](loop_nodes.md); that document also
 points to the design RFC. What's described here is specifically the *solver's* ability to
 choose a coarse tiling as part of the joint search, which is a separate, newer effort.
 
@@ -402,6 +420,11 @@ the tiled graph's ops, and the placement stands.
   committed, keeping the anneal's placement. A tiling the apply refuses raises rather than
   falling back, since `OpSplitSpace.admits` is meant to offer only tilings the apply can build.
   See [The apply round](sa_co_optimization.md#the-apply-round) for the mechanics.
+
+- **Span-overflow tilings (CP-SAT)**: `scratchpad_planning` runs the span-overflow planner
+  before the solve. Each op it tiles is offered a menu of the tilings the solve can take, for now the
+  planner's alone, and the solve picks one with the split. `cost_expr` prices a one-tiling menu with its concrete tile counts.
+  See [Span-overflow tiling in the solve](scratchpad_planning.md#span-overflow-tiling-in-the-solve).
 
 `scratchpad_planning.md`'s "Current limitations"/"Future work" coarse-tiling items now point
 here for current status, rather than carrying their own stale claim.
@@ -669,5 +692,5 @@ Open items from drafting this page that are worth resolving before calling it do
   objective, and test fixtures in full detail
 - [Simulated Annealing Layout Planner](simulated_annealing_layout.md) — the placement-only
   annealer, a different class from the joint SA co-optimizer
-- [Coarse-Tiling Loop IR for the Spyre Backend](coarse_tiling_loops.md) — how a tiled run is
+- [Counted Loops in the Spyre Compiler](loop_nodes.md) — how a tiled run is
   represented and survives scheduling and codegen, independent of who chooses the tiling

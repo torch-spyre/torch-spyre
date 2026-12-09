@@ -15,6 +15,7 @@
 # Owner(s): ["module: cpp"]
 
 import functools
+import math
 import os
 import warnings
 from contextlib import contextmanager
@@ -64,14 +65,6 @@ _SCALAR_ADD_XFAIL_UINT8_TO_DTYPE = pytest.mark.xfail(
 )
 
 
-# A float16-format bool's float32 or integer result is staggered on device.
-_EAGER_BOOL_READBACK_XFAIL = pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="a staggered result is read back without restoring its order (#4393)",
-)
-
-
 def _expect_raise(match):
     """Decorator: the test passes only if it raises with a message matching ``match``."""
 
@@ -84,6 +77,16 @@ def _expect_raise(match):
         return wrapper
 
     return decorator
+
+
+def _queue_matmuls():
+    """Queue enough device work that the next DMA runs well after its call returns."""
+    a = torch.randn(2048, 2048, dtype=torch.float16).to("spyre")
+    matmul = torch.compile(lambda x: x @ x, dynamic=False)
+    matmul(a)
+    torch.accelerator.synchronize()
+    for _ in range(40):
+        matmul(a)
 
 
 # TODO: ISSUE: https://github.com/torch-spyre/torch-spyre/issues/1474 (DataFormats.SEN143_FP8)
@@ -133,6 +136,418 @@ class TestSpyre(TestCase):
 
         a_cpu = a.cpu()
         self.assertTrue(a_cpu.eq(3.5).all())
+
+    @parametrize(
+        "view",
+        [
+            subtest(lambda t: t[8:16], name="rows_middle"),
+            subtest(lambda t: t[:8], name="rows_leading"),
+            subtest(lambda t: t[56:], name="rows_trailing"),
+            subtest(lambda t: t[3], name="one_row"),
+            subtest(lambda t: t[:, 32:], name="cols_trailing"),
+            subtest(lambda t: t[:, :32], name="cols_leading"),
+            subtest(lambda t: t[::2], name="strided"),
+            # Not a tracked view: no base to compare with, so the layout's
+            # element count is what catches it.
+            subtest(lambda t: t[8:16].detach(), name="detached_rows_middle"),
+            subtest(lambda t: t[:8].detach(), name="detached_rows_leading"),
+            # A tracked view of an untracked partial tensor: its base is the
+            # detached slice, so the base itself must be checked too.
+            subtest(lambda t: t[8:16].detach().view(-1), name="detached_rows_flat"),
+            subtest(lambda t: t[8:16].detach()[:], name="detached_rows_full_slice"),
+            subtest(lambda t: t[8:16].detach().t(), name="detached_rows_transposed"),
+            # Broadcast: the base's offset and element count, but only row 0.
+            subtest(lambda t: t[:1].expand(64, 64), name="broadcast_row"),
+        ],
+    )
+    @parametrize("op", [subtest("fill", name="fill"), subtest("zero", name="zero")])
+    def test_fill_partial_view_rejected(self, view, op):
+        # The device fill writes whole sticks of the storage, so a fill of a
+        # partial or broadcast view would overwrite elements outside it. It
+        # must raise and leave the tensor untouched.
+        expected = torch.arange(64 * 64, dtype=torch.float32).reshape(64, 64)
+        d = expected.to("spyre")
+        with self.assertRaisesRegex(
+            RuntimeError, "view of a Spyre tensor is not supported yet"
+        ):
+            if op == "fill":
+                view(d).fill_(3.0)
+            else:
+                view(d).zero_()
+        self.assertTrue(torch.equal(d.cpu(), expected))
+
+    @parametrize(
+        "mode",
+        [
+            subtest(torch.no_grad, name="no_grad"),
+            subtest(torch.inference_mode, name="inference_mode"),
+        ],
+    )
+    def test_fill_views_without_autograd(self, mode):
+        # Under no_grad, views are still tracked (the base check applies); under
+        # inference_mode they are not (the layout check applies). Either way a
+        # partial view must be rejected and a whole-tensor view must fill.
+        expected = torch.arange(64 * 64, dtype=torch.float32).reshape(64, 64)
+        with mode():
+            d = expected.to("spyre")
+            for view in (lambda t: t[8:16], lambda t: t[8:16].detach().view(-1)):
+                with self.assertRaisesRegex(
+                    RuntimeError, "partial view of a Spyre tensor"
+                ):
+                    view(d).fill_(3.0)
+            self.assertTrue(torch.equal(d.cpu(), expected))
+            d.view(-1).fill_(3.0)
+            self.assertTrue(torch.equal(d.cpu(), torch.full((64, 64), 3.0)))
+            d.t().zero_()
+            self.assertTrue(torch.equal(d.cpu(), torch.zeros(64, 64)))
+
+    @parametrize("op", [subtest("fill", name="fill"), subtest("zero", name="zero")])
+    def test_fill_dtype_view_rejected(self, op):
+        # view(dtype) shares the storage but not the device layout, so it has
+        # no layout to check the fill against. It must raise (not crash) and
+        # leave the tensor unchanged.
+        expected = (torch.arange(64 * 64) % 1024).reshape(64, 64).to(torch.float16)
+        d = expected.to("spyre")
+        v = d.view(torch.uint8)
+        with self.assertRaisesRegex(RuntimeError, "without a device layout"):
+            if op == "fill":
+                v.fill_(0)
+            else:
+                v.zero_()
+        self.assertTrue(torch.equal(d.cpu(), expected))
+
+    @parametrize(
+        "dtype",
+        [
+            subtest(torch.float16, name="fp16"),
+            subtest(torch.float8_e4m3fn, name="fp8"),
+        ],
+    )
+    def test_zero_dtype_view_of_kv_layout_page_rejected(self, dtype):
+        # spyre-inference zeroed KV-cache pages (a layout with valid_elements)
+        # through p.view(torch.uint8).zero_(), which segfaulted in the fill
+        # guard. It must raise, and zero_() of the page itself must work.
+        from torch_spyre._C import (
+            SpyreTensorLayout,
+            get_device_dtype,
+            get_elem_in_stick,
+        )
+
+        num_blocks, kv_heads, block_size, head_size = 2, 2, 64, 128
+        eps = get_elem_in_stick(dtype)
+        num_pages = num_blocks * kv_heads
+        layout = SpyreTensorLayout(
+            device_size=[num_pages, block_size, (head_size + eps - 1) // eps, eps],
+            stride_map=[block_size * head_size, head_size, eps, 1],
+            device_dtype=get_device_dtype(dtype),
+            valid_elements={(0,): num_pages, (1,): block_size, (2, 3): head_size},
+        )
+        p = torch.empty(
+            (num_blocks, kv_heads, block_size, head_size),
+            dtype=dtype,
+            device=torch.device("spyre"),
+            device_layout=layout,
+        )
+        with self.assertRaisesRegex(RuntimeError, "without a device layout"):
+            p.view(torch.uint8).zero_()
+        p.zero_()
+        self.assertTrue((p.cpu().view(torch.uint8) == 0).all())
+
+    @parametrize("direction", [subtest("d2h", name="d2h"), subtest("h2d", name="h2d")])
+    def test_copy_dtype_view_rejected(self, direction):
+        # view(dtype) shares the storage but not the device layout, so a copy
+        # has no layout to read. It must raise (not crash) and leave the tensor
+        # unchanged.
+        expected = (torch.arange(64 * 64) % 1024).reshape(64, 64).to(torch.float16)
+        d = expected.to("spyre")
+        v = d.view(torch.uint8)
+        with self.assertRaisesRegex(RuntimeError, "without a device layout"):
+            if direction == "d2h":
+                v.cpu()
+            else:
+                v.copy_(torch.zeros(v.shape, dtype=torch.uint8))
+        self.assertTrue(torch.equal(d.cpu(), expected))
+
+    @parametrize(
+        "view",
+        [
+            subtest(lambda v: v[2:10], name="slice"),
+            subtest(lambda v: v[::2], name="strided_slice"),
+            subtest(lambda v: v[3], name="select"),
+            subtest(lambda v: v.t(), name="t"),
+            subtest(lambda v: v.transpose(0, 1), name="transpose"),
+            subtest(lambda v: v.view(-1), name="view"),
+            subtest(lambda v: v.unsqueeze(0), name="unsqueeze"),
+            subtest(lambda v: v.expand(2, 64, 128), name="expand"),
+            subtest(lambda v: v.as_strided((8, 8), (128, 1)), name="as_strided"),
+        ],
+    )
+    def test_view_of_dtype_view_rejected(self, view):
+        # A view of a dtype view has no layout to start from (#6751). It used
+        # to segfault (slices, expand) or raise std::bad_array_new_length.
+        expected = (torch.arange(64 * 64) % 1024).reshape(64, 64).to(torch.float16)
+        d = expected.to("spyre")
+        with self.assertRaisesRegex(
+            RuntimeError, "a view of a Spyre tensor without a device layout"
+        ):
+            view(d.view(torch.uint8))
+        self.assertTrue(torch.equal(d.cpu(), expected))
+
+    @parametrize(
+        "size", [subtest((32, 128), name="shrink"), subtest((128, 128), name="grow")]
+    )
+    def test_resize_of_dtype_view_rejected(self, size):
+        expected = (torch.arange(64 * 64) % 1024).reshape(64, 64).to(torch.float16)
+        d = expected.to("spyre")
+        with self.assertRaisesRegex(
+            RuntimeError, "resize_ of a Spyre tensor without a device layout"
+        ):
+            d.view(torch.uint8).resize_(*size)
+        self.assertTrue(torch.equal(d.cpu(), expected))
+
+    @parametrize(
+        "target",
+        [subtest("tensor", name="tensor"), subtest("parameter", name="parameter")],
+    )
+    def test_data_assignment_of_dtype_view_rejected(self, target):
+        # t.data = v copies v's layout in SpyreTensorImpl::shallow_copy_from;
+        # a dtype view has none (a Parameter target segfaulted).
+        expected = (torch.arange(64 * 64) % 1024).reshape(64, 64).to(torch.float16)
+        d = expected.to("spyre")
+        t = torch.zeros(64, 128, dtype=torch.uint8).to("spyre")
+        if target == "parameter":
+            t = torch.nn.Parameter(t, requires_grad=False)
+        with self.assertRaisesRegex(
+            RuntimeError, "a .data assignment of a Spyre tensor without a device layout"
+        ):
+            t.data = d.view(torch.uint8)
+        self.assertTrue(torch.equal(d.cpu(), expected))
+        self.assertTrue((t.cpu() == 0).all())
+
+    def test_layout_query_of_dtype_view_rejected(self):
+        from torch_spyre._C import get_spyre_tensor_layout
+
+        d = torch.zeros(64, 64, dtype=torch.float16).to("spyre")
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "get_spyre_tensor_layout of a Spyre tensor without a device layout",
+        ):
+            get_spyre_tensor_layout(d.view(torch.uint8))
+        get_spyre_tensor_layout(d)  # the original tensor still has one
+
+    @parametrize(
+        "dtype",
+        [
+            subtest(torch.float16, name="fp16"),
+            subtest(torch.float8_e4m3fn, name="fp8"),
+        ],
+    )
+    def test_copy_dtype_view_of_kv_layout_page_rejected(self, dtype):
+        # Copying a uint8 view of a KV-cache page (a layout with
+        # valid_elements) segfaulted in spyre_copy_from. It must raise, and
+        # the page itself must still copy to the CPU.
+        from torch_spyre._C import (
+            SpyreTensorLayout,
+            get_device_dtype,
+            get_elem_in_stick,
+        )
+
+        num_blocks, kv_heads, block_size, head_size = 2, 2, 64, 128
+        eps = get_elem_in_stick(dtype)
+        num_pages = num_blocks * kv_heads
+        layout = SpyreTensorLayout(
+            device_size=[num_pages, block_size, (head_size + eps - 1) // eps, eps],
+            stride_map=[block_size * head_size, head_size, eps, 1],
+            device_dtype=get_device_dtype(dtype),
+            valid_elements={(0,): num_pages, (1,): block_size, (2, 3): head_size},
+        )
+        p = torch.empty(
+            (num_blocks, kv_heads, block_size, head_size),
+            dtype=dtype,
+            device=torch.device("spyre"),
+            device_layout=layout,
+        )
+        p.zero_()
+        with self.assertRaisesRegex(RuntimeError, "without a device layout"):
+            p.view(torch.uint8).cpu()
+        self.assertTrue((p.cpu().view(torch.uint8) == 0).all())
+
+    @parametrize(
+        "view",
+        [
+            subtest(lambda t: t, name="base"),
+            subtest(lambda t: t[0:64], name="full_slice"),
+            subtest(lambda t: t.view(-1), name="flat"),
+            subtest(lambda t: t.t(), name="transposed"),
+            subtest(lambda t: t.unsqueeze(0), name="unsqueezed"),
+            # A detached whole tensor is not a view, but its views are: the
+            # root check must accept them.
+            subtest(lambda t: t.detach().view(-1), name="detached_flat"),
+            subtest(lambda t: t.detach().t(), name="detached_transposed"),
+        ],
+    )
+    def test_fill_whole_tensor_view(self, view):
+        d = torch.zeros(64, 64).to("spyre")
+        view(d).fill_(3.0)
+        self.assertTrue(d.cpu().eq(3.0).all())
+        view(d).zero_()
+        self.assertTrue(d.cpu().eq(0.0).all())
+
+    @parametrize(
+        "shape, dtype",
+        [
+            subtest(((64, 50), torch.float32), name="padded_fp32"),
+            subtest(((3, 7), torch.float16), name="padded_fp16"),
+            subtest(((), torch.float32), name="scalar"),
+        ],
+    )
+    def test_fill_whole_tensor_padded_layouts(self, shape, dtype):
+        d = torch.zeros(shape, dtype=dtype).to("spyre")
+        d.fill_(3.0)
+        self.assertTrue(d.cpu().eq(3.0).all())
+
+    @parametrize(
+        "shape",
+        [
+            subtest((64, 64), name="aligned"),
+            subtest((3, 7), name="padded"),
+            subtest((2, 4, 16, 128), name="kv_page_shape"),
+        ],
+    )
+    def test_zero_float8(self, shape):
+        # The device fill has no fp8 value->pattern conversion; zero_ must still
+        # work (all-zero bytes) and must zero every element of a nonzero tensor.
+        ones = torch.ones(shape).to(torch.float8_e4m3fn)
+        d = ones.to("spyre")
+        d.zero_()
+        out = d.cpu()
+        self.assertEqual(out.dtype, torch.float8_e4m3fn)
+        self.assertTrue(
+            torch.equal(out.view(torch.uint8), torch.zeros(shape).to(torch.uint8))
+        )
+
+    @staticmethod
+    def _head_major_kv_layout(
+        num_rows, block_size, head_size, dtype, valid_elements=None
+    ):
+        # The layout spyre-inference uses for its paged KV cache
+        # (head_major_kv_layout): the folded (block, kv_head) row stays whole at
+        # device dim 0, and head_size is split into sticks.
+        from torch_spyre._C import (
+            SpyreTensorLayout,
+            get_device_dtype,
+            get_elem_in_stick,
+        )
+
+        eps = get_elem_in_stick(dtype)
+        sticks = (head_size + eps - 1) // eps
+        return SpyreTensorLayout(
+            device_size=[num_rows, block_size, sticks, eps],
+            stride_map=[block_size * head_size, head_size, eps, 1],
+            device_dtype=get_device_dtype(dtype),
+            valid_elements=valid_elements or {},
+        )
+
+    @parametrize(
+        "dtype",
+        [
+            subtest(torch.float16, name="fp16"),
+            subtest(torch.float8_e4m3fn, name="fp8"),
+        ],
+    )
+    @parametrize(
+        "head_size", [subtest(64, name="head64"), subtest(128, name="head128")]
+    )
+    @parametrize(
+        "with_valid_elements",
+        [subtest(False, name="unknown_valid"), subtest(True, name="valid_elements")],
+    )
+    def test_zero_kv_cache_device_layout(self, dtype, head_size, with_valid_elements):
+        # spyre-inference allocates its KV cache pages with
+        # torch.empty(..., device_layout=...) and zeroes them with zero_(). The
+        # cache is then read back whole, so every element must be zero.
+        num_blocks, kv_heads, block_size = 3, 2, 16
+        shape = (num_blocks, kv_heads, block_size, head_size)
+        rows = num_blocks * kv_heads
+        # Per device dim group, the unpadded extent: rows, block, and head_size
+        # across the (stick, element-in-stick) pair, which pads head_size up to
+        # whole sticks. The fill guard compares the product with numel().
+        valid = (
+            {(0,): rows, (1,): block_size, (2, 3): head_size}
+            if with_valid_elements
+            else None
+        )
+        layout = self._head_major_kv_layout(rows, block_size, head_size, dtype, valid)
+
+        # Allocation path used by allocate_pages: uninitialised, then zeroed.
+        page = torch.empty(
+            shape, dtype=dtype, device=torch.device("spyre"), device_layout=layout
+        )
+        self.assertIs(page.zero_(), page)
+        out = page.cpu()
+        self.assertEqual(out.shape, shape)
+        self.assertTrue(out.float().eq(0).all())
+
+        # Same layout, starting from nonzero data so the fill is observable
+        # (an empty tensor may already read as zero).
+        host = torch.ones(shape).to(dtype)
+        page = host.to("spyre", device_layout=layout)
+        self.assertTrue(page.cpu().float().eq(1).all())
+        page.zero_()
+        self.assertTrue(page.cpu().float().eq(0).all())
+
+    def test_zero_kv_cache_valid_elements_partial_rejected(self):
+        # Complement of the above: with valid_elements set, zero_ of a page
+        # slice of the cache is still a partial view and must be rejected.
+        shape = (3, 2, 16, 128)
+        layout = self._head_major_kv_layout(
+            6, 16, 128, torch.float8_e4m3fn, {(0,): 6, (1,): 16, (2, 3): 128}
+        )
+        page = (
+            torch.ones(shape).to(torch.float8_e4m3fn).to("spyre", device_layout=layout)
+        )
+        with self.assertRaisesRegex(
+            RuntimeError, "view of a Spyre tensor is not supported yet"
+        ):
+            page[1].zero_()
+        self.assertTrue(page.cpu().float().eq(1).all())
+
+    def test_fill_float8_nonzero_rejected(self):
+        # Only zero is supported (no fp8 fill pattern); it must fail cleanly and
+        # leave the tensor untouched.
+        d = torch.ones(64, 64).to(torch.float8_e4m3fn).to("spyre")
+        with self.assertRaisesRegex(RuntimeError, "only supported with the value 0"):
+            d.fill_(1.0)
+        self.assertTrue(d.cpu().float().eq(1.0).all())
+
+    @parametrize(
+        "view",
+        [
+            subtest(lambda t: t, name="base"),
+            subtest(lambda t: t[0:70], name="full_slice"),
+            subtest(lambda t: t.t(), name="transposed"),
+        ],
+    )
+    @parametrize("op", [subtest("fill", name="fill"), subtest("zero", name="zero")])
+    def test_fill_whole_reserved_tensor(self, view, op):
+        # A max-reserved tensor's storage is sized for 630 rows; filling its
+        # current 70 rows is a whole-tensor fill and must work.
+        reserve = {0: {"min": 70, "max": 630, "granularity": 70}}
+        d = torch.ones(70, 64).to("spyre", dynamic=reserve)
+        if op == "fill":
+            view(d).fill_(3.0)
+            self.assertTrue(d.cpu().eq(3.0).all())
+        else:
+            view(d).zero_()
+            self.assertTrue(d.cpu().eq(0.0).all())
+
+    def test_fill_partial_view_of_reserved_tensor_rejected(self):
+        reserve = {0: {"min": 70, "max": 630, "granularity": 70}}
+        expected = torch.arange(70 * 64, dtype=torch.float32).reshape(70, 64)
+        d = expected.to("spyre", dynamic=reserve)
+        with self.assertRaisesRegex(RuntimeError, "partial view of a Spyre tensor"):
+            d[10:20].fill_(3.0)
+        self.assertTrue(torch.equal(d.cpu(), expected))
 
     @parametrize(
         "factory",
@@ -381,6 +796,159 @@ class TestSpyre(TestCase):
         del src
         torch.accelerator.synchronize()
         torch.testing.assert_close(dev.cpu(), expected, rtol=0, atol=0)
+
+    @parametrize(
+        "dtype",
+        [
+            subtest(torch.int8, name="int8"),
+            subtest(torch.float32, name="fp32"),
+            subtest(torch.float16, name="fp16"),
+        ],
+    )
+    @parametrize("entry", ["copy", "to", "to_layout", "to_dynamic"])
+    def test_non_blocking_pageable_h2d_source_reusable(self, dtype, entry):
+        # As on CUDA, a pageable source may be overwritten as soon as a
+        # non-blocking H2D returns. Queued matmuls hold the DMA back, so a DMA
+        # that read the source late would see the overwrite. Every layout here
+        # is dense, so int8 and fp32 take the DCI-less path, the one that reads
+        # the source late; fp16 takes the conversion path.
+        from torch_spyre._C import (
+            SpyreTensorLayout,
+            get_device_dtype,
+            get_elem_in_stick,
+        )
+
+        eps = get_elem_in_stick(dtype)
+        # A 2-D default layout is tiled and keeps the conversion, so the
+        # reservation, which needs a 2-D host shape, gets rows outermost.
+        shape = (64, eps) if entry == "to_dynamic" else (64 * eps,)
+        src = ((torch.arange(64 * eps) % 31) + 1).to(dtype).reshape(shape)
+        expected = src.clone()
+        _queue_matmuls()
+        if entry == "copy":
+            dev = torch.empty(shape, dtype=dtype, device="spyre")
+            dev.copy_(src, non_blocking=True)
+        elif entry == "to":
+            dev = src.to("spyre", non_blocking=True)
+        elif entry == "to_layout":
+            layout = SpyreTensorLayout(list(shape), dtype)
+            dev = src.to("spyre", non_blocking=True, device_layout=layout)
+        else:
+            rows_outermost = SpyreTensorLayout(
+                device_size=[64, 1, eps],
+                stride_map=[eps, eps, 1],
+                device_dtype=get_device_dtype(dtype),
+                valid_elements={(0,): 64, (1, 2): eps},
+            )
+            dev = src.to(
+                "spyre",
+                non_blocking=True,
+                device_layout=rows_outermost,
+                dynamic={0: {"min": 8, "max": 64, "granularity": 8}},
+            )
+        src.fill_(-1)
+        torch.accelerator.synchronize()
+        torch.testing.assert_close(dev.cpu(), expected, rtol=0, atol=0)
+
+    @parametrize(
+        "dtype",
+        [
+            subtest(torch.int8, name="int8"),
+            subtest(torch.float32, name="fp32"),
+            subtest(torch.float16, name="fp16"),
+        ],
+    )
+    def test_non_blocking_pinned_h2d_source(self, dtype):
+        # A pinned source is not staged: the DMA, held back by queued matmuls,
+        # reads it after the call returns. int8 and fp32 take the raw pinned
+        # DMA, fp16 the conversion path.
+        src = ((torch.arange(8192) % 31) + 1).to(dtype).pin_memory()
+        dev = torch.empty(8192, dtype=dtype, device="spyre")
+        _queue_matmuls()
+        dev.copy_(src, non_blocking=True)
+        torch.accelerator.synchronize()
+        torch.testing.assert_close(dev.cpu(), src, rtol=0, atol=0)
+
+    def test_h2d_to_with_device_layout_accepts_copy(self):
+        # torch's .to() parser, which reads non_blocking here, rejects copy.
+        from torch_spyre._C import SpyreTensorLayout
+
+        src = torch.ones(64, 128, dtype=torch.float16)
+        layout = SpyreTensorLayout([64, 128], torch.float16)
+        dev = src.to("spyre", device_layout=layout, copy=True)
+        torch.testing.assert_close(dev.cpu(), src, rtol=0, atol=0)
+
+    def test_d2d_to_with_device_layout_compares_valid_elements(self):
+        # .to(device_layout=) on a device tensor returns it unchanged only when
+        # the requested layout is its own, valid_elements included (#5905). A
+        # layout with the same geometry but other valid extents gets a copy
+        # that carries the requested layout.
+        from torch_spyre._C import SpyreTensorLayout
+
+        src = torch.arange(64 * 128, dtype=torch.float16).reshape(64, 128)
+        dev = src.to("spyre")
+        own = dev.device_tensor_layout()
+        self.assertIs(dev.to("spyre", device_layout=own), dev)
+
+        unknown = SpyreTensorLayout(
+            list(own.device_size),
+            list(own.stride_map),
+            own.device_dtype,
+            {},
+            own.element_arrangement,
+        )
+        self.assertNotEqual(own.valid_elements, {})
+        self.assertTrue(unknown.equals_ignoring_valid_elements(own))
+
+        moved = dev.to("spyre", device_layout=unknown)
+        self.assertIsNot(moved, dev)
+        self.assertEqual(moved.device_tensor_layout(), unknown)
+        # Against dev, not src: the device fp16 format rounds some of these
+        # integers on the way in.
+        torch.testing.assert_close(moved.cpu(), dev.cpu(), rtol=0, atol=0)
+
+    @parametrize("form", ["keyword", "positional"])
+    @parametrize("entry", ["to_layout", "to_dynamic"])
+    def test_non_blocking_forwarded_by_spyre_to(self, form, entry):
+        # .to(device_layout=) and .to(dynamic=) copy through copy_tensor; it
+        # must get the caller's non_blocking flag in either spelling.
+        from unittest import mock
+
+        import torch_spyre._C as spyre_c
+
+        src = torch.ones(64, 128, dtype=torch.float16)
+        extra = (
+            {"device_layout": spyre_c.SpyreTensorLayout([64, 128], torch.float16)}
+            if entry == "to_layout"
+            else {"dynamic": {0: {"min": 8, "max": 64, "granularity": 8}}}
+        )
+        for non_blocking in (False, True):
+            args = (
+                ("spyre", torch.float16, non_blocking)
+                if form == "positional"
+                else ("spyre",)
+            )
+            kwargs = {} if form == "positional" else {"non_blocking": non_blocking}
+            with mock.patch.object(
+                spyre_c, "copy_tensor", wraps=spyre_c.copy_tensor
+            ) as copy:
+                dev = src.to(*args, **kwargs, **extra)
+                torch.accelerator.synchronize()
+            self.assertEqual(copy.call_args.kwargs["non_blocking"], non_blocking)
+            torch.testing.assert_close(dev.cpu(), src, rtol=0, atol=0)
+
+    @parametrize("non_blocking", [False, True])
+    def test_empty_source_to_with_device_layout(self, non_blocking):
+        # copy_tensor, which .to(device_layout=) calls directly, used to crash
+        # on a zero-size source instead of copying nothing.
+        from torch_spyre._C import SpyreTensorLayout
+
+        src = torch.empty(0, 64, dtype=torch.float16)
+        layout = SpyreTensorLayout([0, 64], torch.float16)
+        dev = src.to("spyre", device_layout=layout, non_blocking=non_blocking)
+        torch.accelerator.synchronize()
+        self.assertEqual(dev.shape, src.shape)
+        self.assertEqual(dev.cpu().shape, src.shape)
 
     @parametrize(
         "dtype",
@@ -744,7 +1312,6 @@ class TestSpyre(TestCase):
             subtest(
                 dtype,
                 name=str(dtype).removeprefix("torch."),
-                decorators=[_EAGER_BOOL_READBACK_XFAIL],
             )
             for dtype in (torch.float32, torch.int32, torch.int64)
         ],
@@ -1071,6 +1638,17 @@ class TestSpyre(TestCase):
             torch.tensor([data[1]] * 4, dtype=torch.float16),
         )
 
+    def test_eager_expand_broadcast_reduction(self):
+        """Eager dispatch compiles a standalone kernel over the already-
+        materialised expand() output, a distinct trigger from the compiled
+        path's fused expand+sum kernel, so it needs its own check."""
+        x_cpu = torch.randint(-3, 4, (70,), dtype=torch.int32).to(torch.float16)
+        x = x_cpu.to("spyre")
+        actual = x.expand(2, 32, 70).sum(dim=-1).cpu().float()
+        expected = x_cpu.float().expand(2, 32, 70).sum(dim=-1)
+        self.assertEqual(actual.shape, expected.shape)
+        self.assertTrue(torch.equal(actual, expected))
+
     def test_d2h_copy_of_strided_slice(self):
         """D2H of a strided slice (e.g. t[::2]) must produce the slice's
         logical values, not over-DMA the parent's full allocation."""
@@ -1108,6 +1686,101 @@ class TestSpyre(TestCase):
                 dtype=torch.float16,
             ),
         )
+
+    @parametrize(
+        "dev_rows, host_rows",
+        [
+            # A whole device tensor: the !dev_sliced branch of generate_dci.
+            subtest((slice(None), slice(None)), name="whole_device"),
+            # A sliced device source: the dev_sliced branch of the same path.
+            subtest((slice(1, 3), slice(1, 3)), name="sliced_device"),
+        ],
+    )
+    def test_d2h_copy_into_gapped_host_view(self, dev_rows, host_rows):
+        """D2H into a host view whose row stride is not a multiple of the
+        view's width must write each row at its own host offset: the D2H
+        mirror of the H2D gapped-view tests. A DMA that describes the
+        destination with the device allocation's packed strides writes rows
+        back-to-back and spills device data into the gap columns."""
+        # Row stride 192 is not a multiple of width 128; both are
+        # stick-aligned. Integers below 251 differ between rows and are
+        # exact in fp16.
+        ref = (torch.arange(4 * 128) % 251).to(torch.float16).reshape(4, 128)
+        dev = ref.to("spyre")[dev_rows]
+
+        host_base = torch.zeros(4, 192, dtype=torch.float16)
+        host_base[host_rows, :128].copy_(dev)
+
+        expected = torch.zeros(4, 192, dtype=torch.float16)
+        expected[host_rows, :128] = ref[dev_rows]
+        torch.testing.assert_close(host_base, expected, rtol=0, atol=0)
+        # Gap invariant, checked separately so a failure names the packed-
+        # stride spill: the gap columns must stay zero.
+        gap_nonzero = int(host_base[:, 128:].ne(0).sum())
+        self.assertEqual(gap_nonzero, 0, "device data spilled into the gap columns")
+
+    @parametrize(
+        "alloc_shape, host_kind",
+        [
+            # A whole-allocation transposed device source (dev = alloc.t()
+            # covers its whole allocation, so dev_sliced is false) copied
+            # into a host view whose strides differ from the device view's.
+            #
+            # alloc [128, 4]: the allocation's width (4) is below one stick
+            # (64 fp16 elements), so the device layout pads the stick
+            # dimension; dev = alloc.t() is [4, 128] with strides [1, 4].
+            subtest(((128, 4), "contiguous"), name="padded_stick_contiguous_host"),
+            # A transposed device source copied into a gapped host
+            # destination, host_base[:, :128] of a [4, 192] base.
+            subtest(((128, 4), "gapped"), name="padded_stick_gapped_host"),
+            # A column-major host destination: host_base[:, :4].t() of a
+            # [128, 128] base, strides [1, 128].
+            subtest(((128, 4), "transposed"), name="padded_stick_transposed_host"),
+            # alloc [4, 128]: stick-multiple width; dev = alloc.t() is
+            # [128, 4] with strides [1, 128].
+            subtest(((4, 128), "contiguous"), name="stick_multiple_contiguous_host"),
+        ],
+    )
+    def test_d2h_copy_of_transposed_source_into_host_view(self, alloc_shape, host_kind):
+        """D2H of a whole-allocation transposed device view into a host view
+        whose strides differ from the device view's. The DMA must address
+        the host view with its own strides: describing the destination as
+        the dense device allocation writes the allocation's order into the
+        host view's geometry. Integers
+        below 251 differ between rows and are exact in fp16."""
+        alloc_rows, alloc_cols = alloc_shape
+        ref = (torch.arange(alloc_rows * alloc_cols) % 251).to(torch.float16)
+        ref = ref.reshape(alloc_rows, alloc_cols)
+        dev = ref.to("spyre").t()
+        dev_rows, dev_cols = dev.shape
+
+        if host_kind == "gapped":
+            # Row stride dev_cols + 64 is not a multiple of the width.
+            host_base = torch.zeros(dev_rows, dev_cols + 64, dtype=torch.float16)
+            host_view = host_base[:, :dev_cols]
+            gap = host_base[:, dev_cols:]
+        elif host_kind == "transposed":
+            # Column-major destination: host_base[:, :dev_rows].t().
+            host_base = torch.zeros(dev_cols, dev_cols, dtype=torch.float16)
+            host_view = host_base[:, :dev_rows].t()
+            gap = host_base[:, dev_rows:]
+        else:  # contiguous: the whole base is the destination.
+            host_base = torch.zeros(dev_rows, dev_cols, dtype=torch.float16)
+            host_view = host_base
+            gap = None
+        host_view.copy_(dev)
+
+        expected = torch.zeros_like(host_base)
+        if host_kind == "transposed":
+            expected[:, :dev_rows].t().copy_(ref.t())
+        else:
+            expected[:, :dev_cols].copy_(ref.t())
+        torch.testing.assert_close(host_base, expected, rtol=0, atol=0)
+        if gap is not None:
+            # Gap invariant, checked separately so a failure names the
+            # packed-stride spill: the gap columns must stay zero.
+            gap_nonzero = int(gap.ne(0).sum())
+            self.assertEqual(gap_nonzero, 0, "device data spilled into the gap columns")
 
     def test_scalar_tensor(self):
         """Test to ensure we have scalar tensor on Spyre"""
@@ -1359,6 +2032,26 @@ class TestSpyre(TestCase):
                         restored.cpu(), expected, atol=atol, rtol=rtol
                     )
 
+    def test_unservable_view_in_compiled_fallback_uses_host_copy(self):
+        """Inside a compiled fallback the unservable view is copied through the
+        host and warns, instead of compiling a rebuild (no nested torch.compile)."""
+        from torch_spyre.ops.eager import (
+            _materialize_unservable_view,
+            _run_compiled_fallback,
+        )
+        from torch_spyre.ops.fallbacks import FallbackWarning
+
+        base_cpu = torch.arange(8 * 65, dtype=torch.float16).reshape(8, 65)
+        base = base_cpu.to("spyre")
+        view = base.reshape(-1)  # [8, 65] flattened splits a stick: unservable
+        expected = base_cpu.reshape(-1)
+
+        with self.assertWarnsRegex(FallbackWarning, "unaligned view"):
+            copied = _run_compiled_fallback(_materialize_unservable_view, view)
+
+        self.assertEqual(copied.device.type, "spyre")
+        torch.testing.assert_close(copied.cpu(), expected)
+
     def test_unsupported_d2d_dtype_conversion_falls_back(self):
         """Unsupported native D2D pairs retain the CPU fallback behavior."""
         from torch_spyre._C import ElementArrangement, get_spyre_tensor_layout
@@ -1493,6 +2186,214 @@ class TestSpyre(TestCase):
         self.assertEqual(x.cpu()[3, 3, 3], y, atol=1e-3, rtol=1e-3)
 
     @parametrize(
+        "base_sizes, index",
+        [
+            # Issue 6326: q of a fused [N, 8192 + 1024 + 1024] qkv tensor.
+            subtest(([8, 10240], (slice(None), slice(0, 8192))), name="qkv_q"),
+            subtest(([8, 10240], (slice(None), slice(8192, 9216))), name="qkv_k"),
+            subtest(([8, 10240], (slice(None), slice(1024, 9216))), name="offset"),
+            subtest(([8, 160], (slice(None), slice(0, 100))), name="substick"),
+            subtest(([2, 35, 128], (slice(None), slice(0, 3))), name="middle_dim"),
+            subtest(([4, 3, 200], (Ellipsis, slice(0, 128))), name="rank3"),
+        ],
+    )
+    def test_h2d_strided_slice_non_multiple_row(self, base_sizes, index):
+        """H2D of a host slice whose row stride is not a whole multiple of
+        the slice width must read each row at its own host offset."""
+        numel = math.prod(base_sizes)
+        # Integers below 251 differ between rows and are exact in fp16.
+        base = (torch.arange(numel) % 251).to(torch.float16).reshape(base_sizes)
+        view = base[index]
+        self.assertFalse(view.is_contiguous())
+
+        torch.testing.assert_close(view.to("spyre").cpu(), view, rtol=0, atol=0)
+
+    @parametrize(
+        "dst_sizes, dst_index, src_fn",
+        [
+            # Host rows with gaps (stride 10240) into device rows 2..5.
+            subtest(
+                ([8, 8192], (slice(2, 6),), lambda b: b(8, 10240)[:4, 0:8192]),
+                name="gapped_rows",
+            ),
+            subtest(
+                (
+                    [8, 8192],
+                    (slice(None), slice(0, 4096)),
+                    lambda b: b(8, 10240)[:, :4096],
+                ),
+                name="gapped_cols",
+            ),
+            # Packed sources into column slices: correct before this fix too.
+            # Column slices start and end on a stick boundary (multiples of 64).
+            subtest(
+                ([8, 8192], (slice(None), slice(128, 4224)), lambda b: b(8, 4096)),
+                name="packed_cols",
+            ),
+            subtest(
+                ([4, 64, 8192], (Ellipsis, slice(128, 8064)), lambda b: b(4, 64, 7936)),
+                name="packed_cols_rank3",
+            ),
+            # Rank-3 host rows with gaps (stride 10240) into a column slice.
+            subtest(
+                (
+                    [4, 64, 8192],
+                    (Ellipsis, slice(128, 4224)),
+                    lambda b: b(4, 64, 10240)[..., :4096],
+                ),
+                name="gapped_cols_rank3",
+            ),
+            # Size-1 host dim whose stride differs from the row stride.
+            subtest(
+                (
+                    [2, 1, 8192],
+                    (Ellipsis, slice(1408, 5824)),
+                    lambda b: b(2, 3, 4480)[:, 1:2, 0:4416],
+                ),
+                name="size1_dim",
+            ),
+        ],
+    )
+    def test_h2d_strided_slice_into_device_slice(self, dst_sizes, dst_index, src_fn):
+        """H2D into a device slice must read each host row at its own offset."""
+
+        def make(*sizes):
+            # Integers below 251 differ between rows and are exact in fp16.
+            n = math.prod(sizes)
+            return (torch.arange(n) % 251).to(torch.float16).reshape(sizes)
+
+        src = src_fn(make)
+        dst = torch.zeros(dst_sizes, dtype=torch.float16, device="spyre")
+        dst[dst_index] = src
+
+        expected = torch.zeros(dst_sizes, dtype=torch.float16)
+        expected[dst_index] = src
+        torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
+
+    @staticmethod
+    def _flattened_source(shape, dtype):
+        # Whole numbers below 1024 are exact in fp16 and on the device, so a
+        # wrong value shows where it came from.
+        return (torch.arange(math.prod(shape)) % 1024).reshape(shape).to(dtype)
+
+    _FLATTENED_SLICES = [
+        subtest(((64, 64), torch.float16, 0, 128), name="64x64_fp16_0_128"),
+        subtest(((64, 64), torch.float16, 64, 192), name="64x64_fp16_64_192"),
+        subtest(((64, 64), torch.float16, 0, 256), name="64x64_fp16_0_256"),
+        subtest(((32, 128), torch.float16, 0, 256), name="32x128_fp16_0_256"),
+        subtest(((32, 128), torch.float16, 128, 512), name="32x128_fp16_128_512"),
+        subtest(((32, 64), torch.float32, 0, 128), name="32x64_fp32_0_128"),
+        subtest(((32, 64), torch.float32, 64, 320), name="32x64_fp32_64_320"),
+        subtest(((8, 192), torch.float16, 0, 384), name="8x192_fp16_0_384"),
+        subtest(((8, 192), torch.float16, 192, 768), name="8x192_fp16_192_768"),
+        subtest(((48, 64), torch.float16, 64, 320), name="48x64_fp16_64_320"),
+        subtest(((4, 8, 64), torch.float16, 64, 448), name="4x8x64_fp16_64_448"),
+    ]
+
+    @parametrize("case", _FLATTENED_SLICES)
+    def test_copy_of_flattened_slice_to_cpu(self, case):
+        # A slice of a flattened tensor longer than one row spans several rows
+        # of the allocation. The copy used to keep only one row's worth and
+        # leave the rest of the host buffer unwritten (#6900).
+        shape, dtype, start, stop = case
+        expected = self._flattened_source(shape, dtype)
+        d = expected.to("spyre")
+        self.assertTrue(
+            torch.equal(d.view(-1)[start:stop].cpu(), expected.view(-1)[start:stop])
+        )
+
+    @parametrize("case", _FLATTENED_SLICES)
+    def test_copy_into_flattened_slice(self, case):
+        shape, dtype, start, stop = case
+        base = self._flattened_source(shape, dtype)
+        d = base.to("spyre")
+        new = (base.view(-1)[start:stop] + 1).to(dtype)
+        d.view(-1)[start:stop].copy_(new)
+        expected = base.clone()
+        expected.view(-1)[start:stop] = new
+        self.assertTrue(torch.equal(d.cpu(), expected))  # the rest is unchanged
+
+    def test_copy_of_flattened_rows_to_cpu(self):
+        expected = self._flattened_source((64, 64), torch.float16)
+        d = expected.to("spyre")
+        self.assertTrue(
+            torch.equal(d[0:2].reshape(-1).cpu(), expected[0:2].reshape(-1))
+        )
+        self.assertTrue(torch.equal(d.view(-1).cpu(), expected.view(-1)))
+
+    def test_flattened_slice_not_at_a_row_boundary(self):
+        # [32:160] spans three rows of a [64, 64] tensor but starts mid-row:
+        # the copy to the CPU stages the allocation and is right; a copy into
+        # it cannot be written row by row, so it raises instead of writing
+        # wrong values.
+        base = self._flattened_source((64, 64), torch.float16)
+        d = base.to("spyre")
+        self.assertTrue(torch.equal(d.view(-1)[32:160].cpu(), base.view(-1)[32:160]))
+        with self.assertRaisesRegex(RuntimeError, "does not start at a row boundary"):
+            d.view(-1)[32:160].copy_(torch.zeros(128, dtype=torch.float16))
+        self.assertTrue(torch.equal(d.cpu(), base))
+
+    @parametrize(
+        "span",
+        [
+            subtest((0, 100), name="0_100"),
+            subtest((64, 164), name="64_164"),
+            subtest((0, 200), name="0_200"),
+        ],
+    )
+    def test_flattened_slice_not_whole_rows_rejected(self, span):
+        # A slice that starts at a row boundary but does not cover whole rows
+        # (100 elements over rows of 64) cannot be split into rows. It used to
+        # drop the partial row silently (36 of 100 wrong for [0:100]); now both
+        # directions raise and leave the tensor unchanged.
+        start, stop = span
+        base = self._flattened_source((64, 64), torch.float16)
+        d = base.to("spyre")
+        with self.assertRaisesRegex(RuntimeError, "spans several rows"):
+            d.view(-1)[start:stop].cpu()
+        with self.assertRaisesRegex(RuntimeError, "spans several rows"):
+            d.view(-1)[start:stop].copy_(torch.zeros(stop - start, dtype=torch.float16))
+        self.assertTrue(torch.equal(d.cpu(), base))
+
+    @parametrize("shape", [(5, 5), (64, 64), (4, 128)])
+    def test_copy_of_diagonal_to_cpu_rejected(self, shape):
+        # A diagonal is one dim whose stride (a row plus one) crosses rows at
+        # an offset, so it cannot be split into rows. Its copy to the CPU used
+        # to return wrong values silently; now it raises.
+        x = (torch.randint(-8, 8, shape) / 4).to(torch.float16)
+        with self.assertRaisesRegex(RuntimeError, "spans several rows"):
+            x.to("spyre").diagonal().cpu()
+
+    @parametrize("shape,offset", [((128, 64), 0), ((64, 64), 1), ((5, 5), 1)])
+    def test_copy_of_diagonal_to_cpu(self, shape, offset):
+        # Other diagonals are still copied correctly, as they were before.
+        x = (torch.randint(-8, 8, shape) / 4).to(torch.float16)
+        self.assertTrue(
+            torch.equal(x.to("spyre").diagonal(offset).cpu(), x.diagonal(offset))
+        )
+
+    @pytest.mark.xfail(
+        strict=False,
+        raises=AssertionError,
+        reason=(
+            "H2D writes into part of a stick are not supported yet (#3976). "
+            "Non-strict: what such a write leaves in the rest of the stick "
+            "depends on how the DeepTools/flex build stages the DMA, as for "
+            "test_h2d_copy_to_substick_sliced_destination."
+        ),
+    )
+    def test_copy_into_flattened_slice_inside_a_stick(self):
+        # [32:96] fits one row but starts mid-stick; the DMA writes whole
+        # sticks. The same limitation as test_h2d_copy_to_substick_sliced_destination.
+        base = self._flattened_source((64, 64), torch.float16)
+        d = base.to("spyre")
+        new = (base.view(-1)[32:96] + 1).to(torch.float16)
+        d.view(-1)[32:96].copy_(new)
+        expected = base.clone()
+        expected.view(-1)[32:96] = new
+        self.assertTrue(torch.equal(d.cpu(), expected))
+
+    @parametrize(
         "sizes",
         [
             [4, 8, 16, 60],
@@ -1501,9 +2402,10 @@ class TestSpyre(TestCase):
         ],
     )
     @pytest.mark.xfail(
-        strict=False,  # Allows XPASS for now, will be changed to True to enforce later
+        strict=True,
         raises=AssertionError,
-        reason="Sub-stick slices are not yet supported for DMA",
+        reason="#6943: an H2D write into a sub-stick slice lands at the start of the "
+        "stick and zeroes the rest of it",
     )
     def test_h2d_copy_to_substick_sliced_destination(self, sizes):
         """H2D sub-stick tensor slice"""

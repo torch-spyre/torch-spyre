@@ -232,16 +232,11 @@ def register_fallback_default(ops):
 
 register_fallback_default(
     [
-        aten.arange,
         aten.isin,
-        aten.tril,
-        aten.triu.out,
         aten.bitwise_xor.Tensor,
         aten.bitwise_xor.Tensor_out,
         aten.bitwise_or.Tensor,
         aten.bitwise_or.Tensor_out,
-        aten.argmax.default,
-        aten.argmin.default,
         aten.where.default,
     ]
 )
@@ -255,12 +250,12 @@ fallback_ops.append(aten.normal_.default)
 fallback_ops.append(getattr(aten.random_, "from"))
 
 
-@register_fallback(["spyre::triu_cpu"])
-def spyre__triu_cpu(input, diagonal=0, **kwargs):
+@register_fallback(["spyre::histc_cpu"])
+def spyre__histc_cpu(input, bins, min, max, **kwargs):
     """
-    CPU fallback for torch.triu on dtypes with no Spyre elementwise support.
+    CPU fallback for torch.histc on inputs spyre_histc keeps off the device.
     """
-    return torch.triu(input, diagonal)
+    return torch.ops.spyre.histc_cpu(input, bins, min, max)
 
 
 @register_fallback(["spyre::max_dim_int64_fallback"])

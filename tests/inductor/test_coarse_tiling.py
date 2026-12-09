@@ -18,14 +18,14 @@ Covers six areas, each in its own class group:
   1. LoopSpec data structure and codegen_kernel serialization (TestLoopSpec*,
      TestIterOpSpecs, TestCodegenOpSpecListRoundtrip)
   2. coarse_tile IR pass: range rewriting, attribute stamping, nested groups,
-     and consumer-redirect index rewriting (TestDivideRanges, TestCoarseTile,
+     and consumer-redirect index rewriting (TestDivideRanges,
+     TestUnevenTileArithmetic, TestCoarseTile,
      TestCoarseTileNested, TestRetileLoadIndexFromStrides,
      TestSqueezedRetileDims, TestIndexVarPrefix, TestConsumerOwnDimSymbol,
      TestRetileLoadIndexWithConsumer)
-  3. CountedLoopSchedulerNode, build_loop_scheduler_nodes,
+  3. CountedLoopSchedulerNode,
      _tiled_syms_for_sched_node_at_depth, and spyre_fuse_nodes loop fusion
-     (TestHelpers, TestBuildLoopSchedulerNodes, TestTiledSymsForSchedNode,
-      TestSpyreFuseNodesLoopFusion)
+     (TestTiledSymsForSchedNode, TestSpyreFuseNodesLoopFusion)
   4. generate_sdsc and compile_op_spec symbol/affine-stride paths
      (TestGenerateSdscTiledSymbols,
       TestCompileOpSpecTwoTiledSymbols, TestCompileOpSpecSymbolMapping)
@@ -57,6 +57,8 @@ from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
 from torch_spyre._C import DataFormats
+from torch_spyre._inductor import loop_queries as loop_queries_module
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import config
 from torch_spyre._inductor.codegen.bundle import generate_bundle
 from torch_spyre._inductor.codegen.compute_ops import SymbolKind
@@ -69,16 +71,18 @@ from torch_spyre._inductor.codegen.superdsc import (
 )
 from torch_spyre._inductor.core_mapping import derive_operation_mapping
 from torch_spyre._inductor.errors import Unsupported
-from torch_spyre._inductor.loop_info import CoarseTileInfo, copy_op_metadata
+from torch_spyre._inductor.loop_node import LoopMember
+from torch_spyre._inductor.pass_utils import copy_op_metadata
 from torch_spyre._inductor.pass_utils import coeff_through_floor
 from torch_spyre._inductor.propagate_hints import DimHint
+from torch_spyre._inductor.wsr.loop_tiling_common import UNDIVIDED_EXTENTS_ATTR
 from torch_spyre._inductor.wsr.coarse_tile import (
     _LOOPS_FREE_SYMS_KEY,
     _REDUCTION_FREE_SYMS_KEY,
     _RetiledBufferInfo,
-    _apply_plan,
-    _compute_fill_loop_info_planned,
+    _apply_work_div_symbol_remap,
     _consumer_own_dim_symbol,
+    _divide_reduction_ranges,
     _divide_ranges,
     _index_var_prefix,
     _loop_var_to_reduction_ranges_pos,
@@ -88,10 +92,12 @@ from torch_spyre._inductor.wsr.coarse_tile import (
     _retile_load_index,
     _should_patch_retiled_load_indexes,
     _squeezed_retile_dims,
-    _undivided_ranges,
-    coarse_tile_post_stickify,
-    plan_coarse_tile_groups,
     reduction_loop_vars,
+)
+
+from torch_spyre._inductor.wsr.loop_tiling_lowering import (
+    build_loop_tiling_plan,
+    tile_groups,
 )
 from torch_spyre._inductor.wsr.tile_prediction import (
     _rejection_reason,
@@ -115,12 +121,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 )
 from torch_spyre._inductor.op_spec import LoopSpec, OpSpec, TensorArg, UnimplementedOp
 from torch_spyre._inductor.fusion import spyre_fuse_nodes
-from torch_spyre._inductor.scheduler import (
-    CountedLoopSchedulerNode,
-    _loop_count,
-    _loop_group_id,
-    build_loop_scheduler_nodes,
-)
+from torch_spyre._inductor.scheduler import CountedLoopSchedulerNode
 from torch_spyre._inductor.spyre_kernel import (
     _codegen_op_spec_list,
     _iter_op_specs,
@@ -131,11 +132,13 @@ from torch_spyre._inductor.wsr.tile import (
     compute_tile_stride,
 )
 from utils_inductor import (
+    assert_layout_equal,
     expects_raise,
     ir_computed_buffer,
     ir_input_loader,
     patch_tiling_helper,
 )
+
 
 _FP16 = DataFormats.SEN169_FP16
 
@@ -234,7 +237,7 @@ def _make_op(data, name="op0"):
     op.layout = MagicMock()
     op.get_operation_name.return_value = name
     op.get_name.return_value = name
-    del op.loop_info
+    del op.loop_member
     return op
 
 
@@ -343,10 +346,10 @@ def _make_real_pointwise_op(
     ``hints`` follows the same (hint_id, dim_index) convention as
     ``_make_hinted_op``.  The caller must have an active graph handler
     (``V.set_graph_handler(...)``) around both this call and any later
-    ``op.get_read_writes()`` / ``plan_coarse_tile_groups(...)``+
-    ``_apply_plan(...)`` call on the returned op -- ``InputBuffer.
+    ``op.get_read_writes()`` / ``build_loop_tiling_plan(...)``+
+    ``lower_loop_tiling(...)`` call on the returned op -- ``InputBuffer.
     make_loader()`` reads ``V.graph.sizevars`` lazily, not just at
-    construction time.  ``_apply_plan`` itself additionally requires the op
+    construction time.  ``lower_loop_tiling`` itself additionally requires the op
     to have a real ``operation_name`` (normally assigned by
     ``GraphLowering.register_operation``) for its internal
     ``_validate_contiguous`` position lookup -- set directly below rather
@@ -354,7 +357,7 @@ def _make_real_pointwise_op(
     auto-generates its own ``op{N}``-style name instead of using the name
     we pass in).  Each input ``InputBuffer`` is also registered on
     ``V.graph.name_to_buffer`` for consistency with real IR, though neither
-    ``plan_coarse_tile_groups`` nor ``_apply_plan`` resolves buffers by name
+    ``build_loop_tiling_plan`` nor ``lower_loop_tiling`` resolves buffers by name
     (that only happens in the buffer-propagation pass, which these tests
     bypass by calling the plan/apply pair directly instead of the full
     ``coarse_tile()`` entry point -- see
@@ -404,8 +407,8 @@ def _make_real_reduction_op(
     index depends on BOTH output-dim d{i} symbols and reduction-dim d{i}
     symbols (numbered continuously after the output dims, per Inductor's own
     ``Loops.get_reads()`` convention) -- exercising the
-    ``n_output_dims``-offset path in ``plan_coarse_tile_groups``/
-    ``_apply_plan`` that the two ``Pointwise``-only tests above never touch
+    ``n_output_dims``-offset path in ``build_loop_tiling_plan``/
+    ``lower_loop_tiling`` that the two ``Pointwise``-only tests above never touch
     (both have zero reduction dims).
 
     ``hints`` follows the same (hint_id, dim_index) convention as
@@ -415,7 +418,7 @@ def _make_real_reduction_op(
 
     Unlike the non-reduction ``DimHint``s (matched against
     ``_test_out_coords`` via the patched ``op_out_coords``, so any synthetic
-    symbol works), ``plan_coarse_tile_groups``'s reduction-dim lookup
+    symbol works), ``build_loop_tiling_plan``'s reduction-dim lookup
     (``_loop_var_to_reduction_ranges_pos``) matches ``dim_hint.loop_var``
     directly against the *real* ``d{i}`` symbols found in the op's own
     ``get_read_writes()`` reduction dep -- it does not go through
@@ -428,12 +431,12 @@ def _make_real_reduction_op(
 
     Like ``_make_real_pointwise_op``, the caller must have an active graph
     handler around both this call and any later ``get_read_writes()`` /
-    ``plan_coarse_tile_groups(...)``+``_apply_plan(...)`` call on the
+    ``build_loop_tiling_plan(...)``+``lower_loop_tiling(...)`` call on the
     returned op, and this helper likewise registers the input and output
     buffers directly on ``V.graph.name_to_buffer`` (see
     ``_make_real_pointwise_op``'s docstring for why
     ``register_buffer``/``register_operation`` aren't used here, and why
-    neither ``plan_coarse_tile_groups`` nor ``_apply_plan`` -- unlike the
+    neither ``build_loop_tiling_plan`` nor ``lower_loop_tiling`` -- unlike the
     full ``coarse_tile()`` -- ever needs to resolve them by name).
     """
     from torch._inductor.ir import (
@@ -494,13 +497,23 @@ def _make_real_reduction_op(
     return buf
 
 
-def _make_non_computed_op(name="extern0"):
-    """Return a fake non-ComputedBuffer operation."""
-    from torch._inductor.ir import Operation
-
-    op = MagicMock(spec=Operation)
-    op.get_operation_name.return_value = name
-    return op
+def _divide_like_the_lowering(op, levels):
+    """Divide ``op`` the way the lowering does: the builder says which dim the level
+    tiles, and the same functions divide the output range or the reduction range. One
+    level only: the plan refuses a nest."""
+    (group,) = build_loop_tiling_plan([op], [([op], levels)]).groups
+    (planned,) = group.ops
+    if planned.tiled is None:
+        return
+    count = Integer(group.trip_count)
+    if planned.tiled.in_reduction:
+        remap = _divide_reduction_ranges(op, count, [planned.tiled.position])
+    else:
+        # build_loop_tiling_plan checked any uneven dim, as the lowering's does.
+        remap = _divide_ranges(
+            op, count, [planned.tiled.position], allow_uneven=True
+        ).symbol_remap
+    _apply_work_div_symbol_remap(op, remap)
 
 
 def _graph(operations):
@@ -527,7 +540,7 @@ def _make_scheduler():
 
 
 def _make_ir_op(loop_group_id=None, loop_count=None, name="op"):
-    """Return a fake ir.Operation optionally stamped with loop_info.
+    """Return a fake ir.Operation optionally stamped with loop_member.
 
     loop_count must be a list of trip counts (one per nesting level), matching
     the contract stamped by coarse_tile().  A bare Expr is accepted as a
@@ -537,13 +550,13 @@ def _make_ir_op(loop_group_id=None, loop_count=None, name="op"):
     op.name = name
     if loop_group_id is not None:
         counts = loop_count if isinstance(loop_count, list) else [loop_count]
-        op.loop_info = CoarseTileInfo(
+        op.loop_member = LoopMember(
             loop_group_id=loop_group_id,
             loop_count=counts,
             loop_tiled_dims=[],
         )
     else:
-        del op.loop_info
+        del op.loop_member
     return op
 
 
@@ -725,13 +738,13 @@ def _make_tiled_json(idx: int, sym_id: int) -> dict:
 
 
 # ===========================================================================
-# 0. CoarseTileInfo dataclass
+# 0. LoopMember dataclass
 # ===========================================================================
 
 
-class TestCoarseTileInfo(unittest.TestCase):
+class TestLoopInfo(unittest.TestCase):
     def test_fields(self):
-        info = CoarseTileInfo(
+        info = LoopMember(
             loop_group_id=(0,),
             loop_count=[Integer(4)],
             loop_tiled_dims=[[0]],
@@ -741,7 +754,7 @@ class TestCoarseTileInfo(unittest.TestCase):
         self.assertEqual(info.loop_tiled_dims, [[0]])
 
     def test_nested(self):
-        info = CoarseTileInfo(
+        info = LoopMember(
             loop_group_id=(0, 0),
             loop_count=[Integer(4), Integer(2)],
             loop_tiled_dims=[[0], [1]],
@@ -749,81 +762,6 @@ class TestCoarseTileInfo(unittest.TestCase):
         self.assertEqual(info.loop_group_id, (0, 0))
         self.assertEqual(info.loop_count, [Integer(4), Integer(2)])
         self.assertEqual(info.loop_tiled_dims, [[0], [1]])
-
-    def test_tile_advance_defaults(self):
-        info = CoarseTileInfo(
-            loop_group_id=(0,),
-            loop_count=[Integer(4)],
-            loop_tiled_dims=[[0]],
-        )
-        self.assertEqual(info.tiled_dims_per_read, [])
-        self.assertEqual(info.output_tiled_dims, [])
-
-    def test_tile_advance_explicit(self):
-        info = CoarseTileInfo(
-            loop_group_id=(0, 0),
-            loop_count=[Integer(2), Integer(4)],
-            loop_tiled_dims=[[0], [1]],
-            tiled_dims_per_read=[[[(0, Integer(512))], [(1, Integer(1024))]]],
-            output_tiled_dims=[[(0, Integer(512))], [(1, Integer(1024))]],
-        )
-        self.assertEqual(
-            info.tiled_dims_per_read,
-            [[[(0, Integer(512))], [(1, Integer(1024))]]],
-        )
-        self.assertEqual(
-            info.output_tiled_dims,
-            [[(0, Integer(512))], [(1, Integer(1024))]],
-        )
-
-
-class TestComputeFillLoopInfoPlannedTopology(unittest.TestCase):
-    """_compute_fill_loop_info_planned classifies output/reduction topologies.
-
-    Levels are ordered outermost-first. A level is "output" if
-    loop_tiled_dims[i] is non-empty, "reduction" if
-    loop_tiled_reduction_dims[i] is non-empty. Flat and nested topologies
-    are supported (see the function's docstring); any topology where an
-    output level is interleaved with the reduction levels -- straddling a
-    single reduction level from both sides, or sandwiched between two
-    separate reduction levels -- must raise Unsupported.
-    """
-
-    def _info(self, loop_tiled_dims, loop_tiled_reduction_dims):
-        n = len(loop_tiled_dims)
-        return CoarseTileInfo(
-            loop_group_id=tuple([0] * n),
-            loop_count=[Integer(4)] * n,
-            loop_tiled_dims=loop_tiled_dims,
-            loop_tiled_reduction_dims=loop_tiled_reduction_dims,
-        )
-
-    def test_flat_reduction_outer_output_inner(self):
-        # softmax(dim=0) tiled A/4, B/4: A-reduction outer, B-output inner.
-        info = self._info([[], [0]], [[0], []])
-        self.assertIsNone(_compute_fill_loop_info_planned(info))
-
-    def test_nested_output_outer_reduction_inner(self):
-        # mm outer M, inner K.
-        info = self._info([[0], []], [[], [0]])
-        result = _compute_fill_loop_info_planned(info)
-        self.assertIsNotNone(result)
-        self.assertEqual(result.loop_tiled_dims, [[0]])
-
-    def test_output_straddling_single_reduction_level_unsupported(self):
-        # output, reduction, output: output on both sides of one reduction
-        # level.
-        info = self._info([[0], [], [1]], [[], [0], []])
-        with self.assertRaises(Unsupported):
-            _compute_fill_loop_info_planned(info)
-
-    def test_output_sandwiched_between_two_reduction_levels_unsupported(self):
-        # reduction, output, reduction: no single reduction level has
-        # output on both sides of it, but the output level is still
-        # interleaved with the reduction as a whole.
-        info = self._info([[], [0], []], [[0], [], [1]])
-        with self.assertRaises(Unsupported):
-            _compute_fill_loop_info_planned(info)
 
 
 class TestConfigFlags(unittest.TestCase):
@@ -1349,7 +1287,12 @@ class TestRetileLoadIndexWithConsumer(unittest.TestCase):
         )
         q1 = sympy.Symbol("q1")
         consumer = _make_consumer_with_ranges([4, 256])
-        consumer.loop_info = object()
+        consumer.loop_member = LoopMember(
+            loop_group_id=(0,),
+            loop_count=[2],
+            loop_tiled_dims=[[]],
+            loop_tiled_reduction_dims=[[]],
+        )
 
         result = _retile_load_index("buf", q1, info, consumer)
 
@@ -1509,8 +1452,11 @@ class TestRetileLoadIndexWithConsumer(unittest.TestCase):
             new_size=(Integer(1), Integer(32), Integer(64), Integer(128)),
         )
         consumer = _make_consumer_with_ranges([1, 8, 4, 32, 128])
-        consumer.loop_info = SimpleNamespace(
-            loop_count=[2], loop_tiled_dims=[[3]], loop_tiled_reduction_dims=[[]]
+        consumer.loop_member = SimpleNamespace(
+            loop_group_id=(0,),
+            loop_count=[2],
+            loop_tiled_dims=[[3]],
+            loop_tiled_reduction_dims=[[]],
         )
         kv, group, seq, column = map(sympy_index_symbol, ("d0", "d1", "d2", "d3"))
         full_scale = 32768 * kv + 8192 * group + 128 * seq + column
@@ -1701,7 +1647,7 @@ class TestPatchConsumersReadsThroughFullBuffer(unittest.TestCase):
 
 
 class TestPatchConsumersLoopInfo(unittest.TestCase):
-    """``_patch_consumers`` redirecting a tiled buffer's ``loop_info`` readers.
+    """``_patch_consumers`` redirecting a tiled buffer's ``loop_member`` readers.
 
     The tile [1024, 128] (stride [128, 1]) of a [1024, 256] buffer (stride
     [256, 1]) is redirected to the full buffer.
@@ -1723,8 +1669,7 @@ class TestPatchConsumersLoopInfo(unittest.TestCase):
         self._graph_ctx.__exit__(None, None, None)
 
     def _redirected_index(self, consumer, old_name: str) -> sympy.Expr:
-        consumer.loop_info = SimpleNamespace(
-            tiled_dims_per_read=[],
+        consumer.loop_member = SimpleNamespace(
             loop_count=[],
             loop_tiled_dims=[],
             loop_tiled_reduction_dims=[],
@@ -2042,11 +1987,15 @@ class TestDivideRanges(unittest.TestCase):
         self.assertEqual(data.ranges[0], Integer(16))
 
     def test_pointwise_non_dividing_count_raises(self):
-        # _undivided_ranges multiplies the count back in, so it is exact only
-        # while this refusal holds.
+        # Uneven tiling is opt-in (allow_uneven): only a caller that checked
+        # every buffer holds the last tile's padding may ask for it.
         data = _make_pointwise([Integer(100)])
         op = _make_op(data)
-        with self.assertRaisesRegex(Unsupported, "not divisible"):
+        with self.assertRaisesRegex(
+            Unsupported,
+            "range 100 is not divisible by loop_count 3, and this tiling of it "
+            "must divide evenly",
+        ):
             _divide_ranges(op, Integer(3), tiled_dims=[0])
         self.assertEqual(data.ranges[0], Integer(100))
 
@@ -2680,6 +2629,322 @@ class TestDivideRanges(unittest.TestCase):
                 )
                 self.assertEqual(result, expected)
 
+    # Padded layouts (#6824).
+
+    @staticmethod
+    def _padded(stl, padded):
+        """``stl`` with device dims ``padded`` (``{device dim: extent}``)
+        padded, keeping its valid_elements."""
+        from torch_spyre._C import SpyreTensorLayout
+
+        device_size = list(stl.device_size)
+        for dim, extent in padded.items():
+            assert device_size[dim] < extent, (device_size, padded)
+            device_size[dim] = extent
+        return SpyreTensorLayout(
+            device_size, stl.stride_map, stl.device_dtype, stl.valid_elements
+        )
+
+    def _divide_padded(self, host_size, padded, tiled_dim, count):
+        """Divide host dim ``tiled_dim`` of a buffer with ``padded`` device
+        dims by ``count``; return the identity map and the tile's layout."""
+        from torch_spyre._inductor.wsr.loop_tiling_common import _non_stick_host_dims
+
+        op, layout = self._make_ftl_op(host_size, list(range(len(host_size))))
+        layout.device_layout = self._padded(layout.device_layout, padded)
+        known = _non_stick_host_dims(op, layout.device_layout)
+        _divide_ranges(op, Integer(count), tiled_dims=[tiled_dim])
+        return known, layout.device_layout
+
+    def test_divide_ranges_shrinks_a_padded_dim(self):
+        """The issue's case: 60 rows padded to 64, tiled 4 ways. The tile is
+        15 rows on the device too; its padding was past the last tile."""
+        from torch_spyre._C import SpyreTensorLayout
+
+        known, tile = self._divide_padded([60, 64], {1: 64}, tiled_dim=0, count=4)
+        self.assertEqual(known, {1: 0})
+        expected = SpyreTensorLayout(
+            [1, 15, 64], [64, 64, 1], _FP16, {(0, 2): 64, (1,): 15}
+        )
+        assert_layout_equal(self, tile, expected)
+
+    def test_divide_ranges_keeps_an_untiled_dims_padding(self):
+        """d1's 60 padded to 64 stays padded when d0 is tiled."""
+        from torch_spyre._C import SpyreTensorLayout
+
+        known, tile = self._divide_padded([4, 60, 128], {0: 64}, tiled_dim=0, count=4)
+        self.assertEqual(known, {0: 1, 2: 0})
+        expected = SpyreTensorLayout(
+            [64, 2, 1, 64],
+            [128, 64, 0, 1],
+            _FP16,
+            {(0,): 60, (1, 3): 128, (2,): 1},
+        )
+        assert_layout_equal(self, tile, expected)
+
+    def test_divide_ranges_padded_dim_the_size_of_another(self):
+        """d1 padded to 64 has d0's size, so two device dims of extent 64
+        could each be d0. Coordinate identity names both."""
+        from torch_spyre._C import SpyreTensorLayout
+
+        known, tile = self._divide_padded([64, 60, 128], {0: 64}, tiled_dim=0, count=4)
+        self.assertEqual(known, {0: 1, 2: 0})
+        expected = SpyreTensorLayout(
+            [64, 2, 16, 64],
+            [128, 64, 7680, 1],
+            _FP16,
+            {(0,): 60, (1, 3): 128, (2,): 16},
+        )
+        assert_layout_equal(self, tile, expected)
+
+    def test_resize_device_layout_matches_a_padded_dim_by_count(self):
+        """Without coordinate identity, a padded dim is matched by its valid
+        count, not its device extent. A map that does not fit the layout (here
+        naming the inner stick) is ignored the same way."""
+        from torch_spyre._C import SpyreTensorLayout
+        from torch_spyre._inductor.wsr.coarse_tile import _resize_device_layout
+
+        stl = self._padded(SpyreTensorLayout([60, 64], torch.float16), {1: 64})
+        expected = SpyreTensorLayout(
+            [1, 15, 64], [64, 64, 1], _FP16, {(0, 2): 64, (1,): 15}
+        )
+        for known in (None, {2: 0}):
+            with self.subTest(known=known):
+                tile = _resize_device_layout(
+                    stl, [60, 64], [15, 64], non_stick_host_dims=known
+                )
+                assert_layout_equal(self, tile, expected)
+
+    def test_resize_device_layout_padded_sticks(self):
+        """A stick dim padded past ceil(host / 64) sticks keeps its padding
+        when another dim shrinks, and loses it when the stick dim does."""
+        from torch_spyre._C import SpyreTensorLayout
+        from torch_spyre._inductor.wsr.coarse_tile import _resize_device_layout
+
+        size = [4, 60, 256]
+        base = SpyreTensorLayout(size, torch.float16)
+        self.assertEqual(list(base.device_size), [60, 4, 4, 64])
+        stl = self._padded(base, {1: 5})
+        # (name, tile host size, the tile's device layout)
+        cases = (
+            (
+                "other dim",
+                [1, 60, 256],
+                SpyreTensorLayout(
+                    [60, 5, 1, 64],
+                    [256, 64, 0, 1],
+                    _FP16,
+                    {(0,): 60, (1, 3): 256, (2,): 1},
+                ),
+            ),
+            (
+                "stick dim",
+                [4, 60, 128],
+                SpyreTensorLayout(
+                    [60, 2, 4, 64],
+                    [128, 64, 7680, 1],
+                    _FP16,
+                    {(0,): 60, (1, 3): 128, (2,): 4},
+                ),
+            ),
+        )
+        for name, tile_size, expected in cases:
+            with self.subTest(name):
+                tile_stride = [
+                    int(s)
+                    for s in compute_tile_stride(size, [15360, 256, 1], tile_size)
+                ]
+                tile = _resize_device_layout(
+                    stl,
+                    size,
+                    tile_size,
+                    old_host_stride=[15360, 256, 1],
+                    new_host_stride=tile_stride,
+                )
+                assert_layout_equal(self, tile, expected)
+
+    # Uneven tiling (#741 stage 2).
+
+    def _divide_unevenly(self, host_size, padded, tiled_dim, count):
+        """Divide host dim ``tiled_dim`` of a buffer with ``padded`` device dims
+        into ``count`` tiles that do not divide it; return the op and its
+        layout."""
+        op, layout = self._make_ftl_op(host_size, list(range(len(host_size))))
+        layout.device_layout = self._padded(layout.device_layout, padded)
+        _divide_ranges(op, Integer(count), tiled_dims=[tiled_dim], allow_uneven=True)
+        return op, layout
+
+    def test_divide_ranges_rounds_an_uneven_tile_up(self):
+        """7 rows padded to 8, in 2 tiles: each tile is 4 rows, all valid, and
+        the last one runs into the padding. The op records the 7 rows it was
+        divided from, which ``tile * count`` no longer gives."""
+        from torch_spyre._C import SpyreTensorLayout
+
+        op, layout = self._divide_unevenly([7, 64], {1: 8}, tiled_dim=0, count=2)
+        self.assertEqual(list(op.data.ranges), [4, 64])
+        self.assertEqual([int(s) for s in layout.stride], [64, 1])
+        expected = SpyreTensorLayout(
+            [1, 4, 64], [64, 64, 1], _FP16, {(0, 2): 64, (1,): 4}
+        )
+        assert_layout_equal(self, layout.device_layout, expected)
+        self.assertEqual(getattr(op, UNDIVIDED_EXTENTS_ATTR), {0: 7})
+
+    def test_divide_ranges_uneven_middle_dim(self):
+        """[4, 7, 128] with d1 padded to 8, in 2 tiles of 4 rows. The tile is a
+        buffer of its own, dense in the tensor's dim order: [4, 4, 128] has
+        strides [512, 128, 1], which scaling [896, 128, 1] by tile counts
+        cannot give."""
+        from torch_spyre._C import SpyreTensorLayout
+
+        op, layout = self._divide_unevenly([4, 7, 128], {0: 8}, tiled_dim=1, count=2)
+        self.assertEqual(list(op.data.ranges), [4, 4, 128])
+        self.assertEqual([int(s) for s in layout.stride], [512, 128, 1])
+        expected = SpyreTensorLayout(
+            [4, 2, 4, 64],
+            [128, 64, 512, 1],
+            _FP16,
+            {(0,): 4, (1, 3): 128, (2,): 4},
+        )
+        assert_layout_equal(self, layout.device_layout, expected)
+
+    def test_divide_ranges_uneven_keeps_an_untiled_dims_padding(self):
+        """d0's 5 (padded to 6) in 2 tiles of 3; d1's 60 padded to 64 is not
+        tiled and stays padded."""
+        from torch_spyre._C import SpyreTensorLayout
+
+        _, layout = self._divide_unevenly(
+            [5, 60, 128], {0: 64, 2: 6}, tiled_dim=0, count=2
+        )
+        expected = SpyreTensorLayout(
+            [64, 2, 3, 64],
+            [128, 64, 7680, 1],
+            _FP16,
+            {(0,): 60, (1, 3): 128, (2,): 3},
+        )
+        assert_layout_equal(self, layout.device_layout, expected)
+
+    def test_undivided_ranges_reads_the_recorded_extent(self):
+        """In a loop of 2 trips, a 4-row tile was 8 rows if the tiling was
+        even, but the 7 recorded if it was not."""
+        from torch_spyre._inductor.loop_node import LoopMember
+        from torch_spyre._inductor.wsr.loop_tiling_common import _undivided_ranges
+
+        for padded, host_rows, expected_rows in (({}, 8, 8), ({1: 8}, 7, 7)):
+            with self.subTest(host_rows=host_rows):
+                op, _ = self._make_ftl_op([host_rows, 64], [0, 1])
+                if padded:
+                    op.layout.device_layout = self._padded(
+                        op.layout.device_layout, padded
+                    )
+                _divide_ranges(op, Integer(2), tiled_dims=[0], allow_uneven=True)
+                op.loop_member = LoopMember(
+                    loop_group_id=(0,),
+                    loop_count=[Integer(2)],
+                    loop_tiled_dims=[[0]],
+                    loop_tiled_reduction_dims=[[]],
+                    strict_loop_vars=True,
+                )
+                ranges, _ = _undivided_ranges(op)
+                self.assertEqual(list(ranges), [expected_rows, 64])
+
+    def test_undivided_ranges_restores_a_tiled_reduction_dim(self):
+        """A reduction dim tiled 4 ways, outside an output dim tiled 2 ways:
+        each is multiplied back by its own level's count, with or without an
+        uneven output dim recorded on the op."""
+        from torch_spyre._inductor.loop_node import LoopMember
+        from torch_spyre._inductor.wsr.loop_tiling_common import _undivided_ranges
+
+        for recorded, expected_rows in (({}, 8), ({0: 7}, 7)):
+            with self.subTest(recorded=recorded):
+                op = _make_op(_make_reduction([Integer(4)], [Integer(8)]))
+                if recorded:
+                    setattr(op, UNDIVIDED_EXTENTS_ATTR, recorded)
+                op.loop_member = LoopMember(
+                    loop_group_id=(0, 0),
+                    loop_count=[Integer(4), Integer(2)],
+                    loop_tiled_dims=[[], [0]],
+                    loop_tiled_reduction_dims=[[0], []],
+                    strict_loop_vars=True,
+                )
+                ranges, reduction_ranges = _undivided_ranges(op)
+                self.assertEqual(list(ranges), [expected_rows])
+                self.assertEqual(list(reduction_ranges), [32])
+
+    def test_padded_full_device_layout_grows_to_whole_tiles(self):
+        """7 rows in 2 tiles of 4: the full buffer holds 8 rows, 7 valid. A
+        layout already padded to 8 is returned as is."""
+        from torch_spyre._C import SpyreTensorLayout
+        from torch_spyre._inductor.wsr.coarse_tile import padded_full_device_layout
+
+        op, layout = self._make_ftl_op([7, 64], [0, 1])
+        full = padded_full_device_layout(op, layout.device_layout, 0, 2)
+        expected = SpyreTensorLayout(
+            [1, 8, 64], [64, 64, 1], _FP16, {(0, 2): 64, (1,): 7}
+        )
+        assert_layout_equal(self, full, expected)
+        self.assertIs(padded_full_device_layout(op, full, 0, 2), full)
+
+    def test_padded_full_device_layout_refuses_the_stick_dim(self):
+        """192 columns in 5 tiles: the range is the stick dim, which it cannot
+        pad. It raises the reason ``uneven_tiling_reason`` gives, not an
+        assertion."""
+        from torch_spyre._inductor.wsr.coarse_tile import (
+            padded_full_device_layout,
+            uneven_tiling_reason,
+        )
+
+        op, layout = self._make_ftl_op([8, 192], [0, 1])
+        reason = uneven_tiling_reason(op, 1, 5, set())
+        self.assertIn("is not one non-stick device dim of its output", reason)
+        with self.assertRaises(Unsupported) as raised:
+            padded_full_device_layout(op, layout.device_layout, 1, 5)
+        self.assertIn(reason, str(raised.exception))
+
+
+class TestUnevenTileArithmetic(unittest.TestCase):
+    """The tile extent and tile strides of an uneven coarse tiling (#741)."""
+
+    def test_tile_extent_rounds_up(self):
+        from torch_spyre._inductor.wsr.loop_tiling_common import (
+            is_uneven_tiling,
+            tile_extent,
+        )
+
+        for extent, count, tile, uneven in (
+            (8, 2, 4, False),
+            (7, 2, 4, True),
+            (61, 4, 16, True),
+            (13, 3, 5, True),
+        ):
+            with self.subTest(extent=extent, count=count):
+                self.assertEqual(tile_extent(Integer(extent), Integer(count)), tile)
+                self.assertEqual(
+                    is_uneven_tiling(Integer(extent), Integer(count)), uneven
+                )
+        n, k = Symbol("N", positive=True), Symbol("K", positive=True)
+        self.assertEqual(simplify(tile_extent(n, k) - n / k), 0)
+        self.assertFalse(is_uneven_tiling(n, k))
+
+    def test_compute_uneven_tile_stride_is_dense_in_the_tensors_order(self):
+        from torch_spyre._inductor.wsr.tile import compute_uneven_tile_stride
+
+        cases = (
+            # (name, size, stride, tile size, tile stride)
+            ("rows", [7, 64], [64, 1], [4, 64], [64, 1]),
+            ("middle dim", [4, 7, 128], [896, 128, 1], [4, 4, 128], [512, 128, 1]),
+            ("transposed", [7, 64], [1, 7], [4, 64], [1, 4]),
+            ("unit dim", [1, 7, 64], [448, 64, 1], [1, 4, 64], [0, 64, 1]),
+        )
+        for name, size, stride, tile_size, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(
+                    [
+                        int(s)
+                        for s in compute_uneven_tile_stride(size, stride, tile_size)
+                    ],
+                    expected,
+                )
+
 
 def _mock_op_out_coords(op):
     """Return pre-built coords stored on op by _make_hinted_op, or empty list."""
@@ -2701,192 +2966,6 @@ class TestCoarseTile(unittest.TestCase):
 
     def tearDown(self):
         self._patch.stop()
-
-    def test_empty_groups_list_is_noop(self):
-        data = _make_pointwise([Integer(32)])
-        op = _make_op(data, "op0")
-        original = list(data.ranges)
-        coarse_tile_post_stickify(_graph([op]), [])
-        self.assertFalse(hasattr(op, "loop_info") and op.loop_info != MagicMock())
-        self.assertEqual(data.ranges, original)
-
-    def test_non_computed_buffer_skipped(self):
-        op_extern = _make_non_computed_op("extern0")
-        data = _make_pointwise([Integer(16)])
-        op_computed = _make_hinted_op(data, "op0", hints=((0, 0),))
-        coarse_tile_post_stickify(
-            _graph([op_extern, op_computed]),
-            [([op_extern, op_computed], [(0, Integer(2))])],
-        )
-        self.assertEqual(op_computed.loop_info.loop_group_id, (0,))
-        self.assertEqual(data.ranges[0], Integer(8))
-
-    def test_symbolic_count(self):
-        k = Symbol("K", positive=True)
-        n = Symbol("N", positive=True)
-        data = _make_pointwise([n])
-        op = _make_hinted_op(data, "op0", hints=((0, 0),))
-        coarse_tile_post_stickify(_graph([op]), [([op], [(0, k)])])
-        self.assertEqual(op.loop_info.loop_count, [k])
-        self.assertEqual(simplify(data.ranges[0] - n / k), 0)
-
-    def test_non_contiguous_group_raises(self):
-        d0 = _make_pointwise([Integer(32)])
-        d1 = _make_pointwise([Integer(32)])
-        d2 = _make_pointwise([Integer(32)])
-        op0 = _make_hinted_op(d0, "op0", hints=((0, 0),))
-        op1 = _make_hinted_op(d1, "op1", hints=((0, 0),))
-        op2 = _make_hinted_op(d2, "op2", hints=((0, 0),))
-        with self.assertRaises(RuntimeError):
-            coarse_tile_post_stickify(
-                _graph([op0, op1, op2]), [([op0, op2], [(0, Integer(4))])]
-            )
-
-    def test_op_not_in_operations_raises(self):
-        data = _make_pointwise([Integer(32)])
-        op_known = _make_hinted_op(data, "op0", hints=((0, 0),))
-        op_unknown = _make_hinted_op(
-            _make_pointwise([Integer(8)]), "unknown", hints=((0, 0),)
-        )
-        with self.assertRaises(RuntimeError):
-            coarse_tile_post_stickify(
-                _graph([op_known]), [([op_unknown], [(0, Integer(2))])]
-            )
-
-    def test_refuses_to_overwrite_existing_loop_info(self):
-        """An op that already carries loop_info -- a for_each_tile loop, say --
-        is not re-tiled: coarse_tile raises rather than replace the record."""
-        gm = fx.symbolic_trace(lambda: None)
-        with V.set_graph_handler(GraphLowering(gm)):
-            tiled_op, _, operations = _make_full_buffer_read_fixture()
-            before = tiled_op.loop_info
-            self.assertIsNotNone(before)
-
-            groups = [([tiled_op], [(0, Integer(8))])]
-            with self.assertRaises(Unsupported) as ctx:
-                coarse_tile_post_stickify(_graph(operations), groups)
-            self.assertIn("would overwrite the existing loop_info", str(ctx.exception))
-            self.assertIs(tiled_op.loop_info, before)
-
-    def test_post_stickify_leaves_full_buffer_read_direct(self):
-        """coarse_tile_post_stickify never stages a read copy-in -- a
-        full-buffer boundary read stays a direct read of the full buffer,
-        not redirected to a copy."""
-        from torch._inductor.ir import ComputedBuffer
-
-        gm = fx.symbolic_trace(lambda: None)
-        graph_ctx = V.set_graph_handler(GraphLowering(gm))
-        graph_ctx.__enter__()
-        try:
-            tiled_op, full_deps, operations = _make_full_buffer_read_fixture()
-            self.assertEqual(len(full_deps), 1)
-            full_buf_name = full_deps[0].name
-            # The fixture pre-stamps loop_info for the read-copy tests; here
-            # coarse_tile does the stamping, and refuses to overwrite a stamp.
-            tiled_op.loop_info = None
-
-            groups = [([tiled_op], [(0, Integer(8))])]
-            coarse_tile_post_stickify(_graph(operations), groups)
-
-            # No new copy op was inserted: still exactly the original two ops.
-            self.assertEqual(len(operations), 2)
-            loaded_names = []
-
-            class _Recorder:
-                def load(self, name, index):
-                    loaded_names.append(name)
-                    return 0.0
-
-            final_op = next(
-                o
-                for o in operations
-                if isinstance(o, ComputedBuffer) and o.get_name() == "tiled_op0"
-            )
-            with V.set_ops_handler(_Recorder()):
-                final_op.data.inner_fn([sympy.Integer(0) for _ in final_op.data.ranges])
-            self.assertIn(full_buf_name, loaded_names)
-        finally:
-            graph_ctx.__exit__(None, None, None)
-
-    def test_post_stickify_loop_extends_crossing_lifetime(self):
-        """A value born before an automatically-tiled counted loop and read
-        inside it must stay live through the loop (issue #4035).
-
-        Same clobber the ``persistent``/``later`` repro in
-        test_perm_layout_solver.py guards at the solver level, but here the
-        ``lifetime_end_override`` is *computed* by
-        ``counted_loop_lifetime_end_overrides`` for a loop built by the
-        automatic span-overflow entry point, ``coarse_tile_post_stickify``
-        -- not hand-passed, and not hint-driven.  The liveness gap comes
-        from the graph holding one textual copy of the loop body regardless
-        of how the loop was constructed, so overrides must cover this path
-        exactly as they cover explicit ``spyre_hint`` loops.
-        """
-        from collections import namedtuple
-
-        from torch_spyre._inductor.scratchpad.utils import (
-            counted_loop_lifetime_overrides,
-            counted_loop_lifetime_end_overrides,
-        )
-        from torch_spyre._inductor.loop_info import LoopCarryRecord
-
-        _dep = namedtuple("_dep", ["name"])
-
-        def _stub_read_writes(op, reads, writes):
-            op.get_read_writes.return_value = SimpleNamespace(
-                reads={_dep(name) for name in reads},
-                writes={_dep(name) for name in writes},
-            )
-
-        # Op 0 is born outside the loop; ops 1-3 form one counted loop.
-        # ``reader_x`` reads across the loop boundary; ``reader_i`` reads a
-        # value born inside the same loop.
-        crossing = _make_op(_make_pointwise([Integer(16)]), "crossing")
-        _stub_read_writes(crossing, reads=["arg0"], writes=["crossing"])
-        body_writer = _make_hinted_op(_make_pointwise([Integer(16)]), "body_writer")
-        _stub_read_writes(body_writer, reads=["arg1"], writes=["internal"])
-        reader_x = _make_hinted_op(_make_pointwise([Integer(16)]), "reader_x")
-        _stub_read_writes(reader_x, reads=["crossing"], writes=["reader_x_out"])
-        carry_update = _make_hinted_op(_make_pointwise([Integer(16)]), "carry_update")
-        _stub_read_writes(carry_update, reads=["carry"], writes=["carry_update"])
-        carry_update._loop_carry_record = LoopCarryRecord("carry", "carry_update")
-        reader_i = _make_hinted_op(_make_pointwise([Integer(16)]), "reader_i")
-        _stub_read_writes(reader_i, reads=["internal"], writes=["reader_i_out"])
-
-        operations = [crossing, body_writer, reader_x, carry_update, reader_i]
-        coarse_tile_post_stickify(
-            _graph(operations),
-            [([body_writer, reader_x, carry_update, reader_i], [(0, Integer(4))])],
-        )
-
-        # The loop body stays ops 1..4: nothing was inserted, the op outside
-        # the group was not stamped, and the group ops carry the loop id.
-        self.assertEqual(len(operations), 5)
-        self.assertFalse(hasattr(crossing, "loop_info"))
-        self.assertEqual(reader_i.loop_info.loop_group_id, (0,))
-
-        overrides = counted_loop_lifetime_end_overrides(
-            SimpleNamespace(
-                operations=operations,
-                graph_input_names=["arg0", "arg1", "carry"],
-            )
-        )
-
-        # Values born before the loop and read inside it -- the computed
-        # buffer ``crossing`` and the graph input ``arg1`` -- live through
-        # the loop's textual end (exclusive index 5).  ``internal`` is born
-        # and consumed inside the loop: no extension.  ``arg0`` is only read
-        # outside the loop: no extension. Only the compiler-tagged carry starts
-        # at the loop boundary; ordinary crossing values keep their first read.
-        self.assertEqual(overrides, {"crossing": 5, "arg1": 5, "carry": 5})
-        starts, ends = counted_loop_lifetime_overrides(
-            SimpleNamespace(
-                operations=operations,
-                graph_input_names=["arg0", "arg1", "carry"],
-            )
-        )
-        self.assertEqual(starts, {"carry": 1})
-        self.assertEqual(ends, {"crossing": 5, "arg1": 5, "carry": 5})
 
     def test_counted_loop_protects_start_of_value_read_after_the_loop(self):
         """A crossing value read after the loop still needs its start widened.
@@ -2925,7 +3004,7 @@ class TestCoarseTile(unittest.TestCase):
             op.get_operation_name = lambda n=name: n
             op.get_name = lambda n=name: n
             if loop is not None:
-                op.loop_info = SimpleNamespace(loop_group_id=loop)
+                op.loop_member = SimpleNamespace(loop_group_id=loop)
             return op
 
         # Loop is indices 1..4. ``local`` lives [1, 3); ``v`` is first read at 3,
@@ -2972,7 +3051,7 @@ class TestCoarseTile(unittest.TestCase):
         """A loop-body constant hoisted to the graph head is not in the loop.
 
         ``dedup_and_promote_constants`` moves every ``SpyreConstantFallback`` to
-        the front of ``graph.operations`` but leaves its ``loop_info``. The
+        the front of ``graph.operations`` but leaves its ``loop_member``. The
         scheduler only groups SchedulerNodes into counted loops, so the extern
         kernel runs once before the loop. Counting it as a loop member would
         start the loop at index 0 and widen the start of every value born before
@@ -2997,7 +3076,8 @@ class TestCoarseTile(unittest.TestCase):
                 return self.name == other.name
 
         class _HoistedConstant(ExternKernel):
-            pass
+            def get_device(self):  # a Spyre extern: runs once, outside the loop
+                return torch.device("spyre")
 
         def _op(name, reads, writes, loop=None, cls=None):
             rw = SimpleNamespace(
@@ -3006,11 +3086,11 @@ class TestCoarseTile(unittest.TestCase):
             op = SimpleNamespace() if cls is None else cls.__new__(cls)
             op.get_read_writes = lambda rw=rw: rw
             if loop is not None:
-                op.loop_info = SimpleNamespace(loop_group_id=loop)
+                op.loop_member = SimpleNamespace(loop_group_id=loop)
             return op
 
         # The loop is really indices 3..4; ``const`` at 0 still carries its
-        # loop-body ``loop_info``. ``child`` is born before the loop, in place
+        # loop-body ``loop_member``. ``child`` is born before the loop, in place
         # over ``parent``, and is read inside the loop.
         operations = [
             _op("const", [], ["const"], loop=(0,), cls=_HoistedConstant),
@@ -3040,69 +3120,6 @@ class TestCoarseTileNested(unittest.TestCase):
     def tearDown(self):
         self._patch.stop()
 
-    def test_nested_spec_stamps_list_attributes(self):
-        data = _make_pointwise([Integer(256), Integer(128)])
-        op = _make_hinted_op(data, "op0", hints=((1, 0), (2, 1)))
-        coarse_tile_post_stickify(
-            _graph([op]), [([op], [(1, Integer(4)), (2, Integer(2))])]
-        )
-        self.assertEqual(op.loop_info.loop_group_id, (0, 0))
-        self.assertEqual(op.loop_info.loop_count, [Integer(4), Integer(2)])
-        self.assertEqual(op.loop_info.loop_tiled_dims, [[0], [1]])
-
-    def test_nested_spec_divides_ranges_both_levels(self):
-        data = _make_pointwise([Integer(256), Integer(128)])
-        op = _make_hinted_op(data, "op0", hints=((1, 0), (2, 1)))
-        coarse_tile_post_stickify(
-            _graph([op]), [([op], [(1, Integer(4)), (2, Integer(2))])]
-        )
-        self.assertEqual(data.ranges[0], Integer(64))
-        self.assertEqual(data.ranges[1], Integer(64))
-
-    def test_nested_spec_outer_only_divides_outer_dim(self):
-        data = _make_pointwise([Integer(32), Integer(64), Integer(16)])
-        op = _make_hinted_op(data, "op0", hints=((1, 0), (2, 1)))
-        coarse_tile_post_stickify(
-            _graph([op]), [([op], [(1, Integer(4)), (2, Integer(8))])]
-        )
-        self.assertEqual(data.ranges[0], Integer(8))
-        self.assertEqual(data.ranges[1], Integer(8))
-        self.assertEqual(data.ranges[2], Integer(16))
-
-    def test_single_and_nested_groups_coexist(self):
-        """Group 0: single-level spec tiling dim 0.  Group 1: two-level nested spec."""
-        d0 = _make_pointwise([Integer(64), Integer(32)])
-        d1 = _make_pointwise([Integer(128), Integer(64)])
-        op0 = _make_hinted_op(d0, "op0", hints=((1, 0),))
-        op1 = _make_hinted_op(d1, "op1", hints=((2, 0), (3, 1)))
-        coarse_tile_post_stickify(
-            _graph([op0, op1]),
-            [
-                ([op0], [(1, Integer(4))]),
-                ([op1], [(2, Integer(4)), (3, Integer(2))]),
-            ],
-        )
-        self.assertEqual(op0.loop_info.loop_group_id, (0,))
-        self.assertEqual(op0.loop_info.loop_count, [Integer(4)])
-        self.assertEqual(op0.loop_info.loop_tiled_dims, [[0]])
-        self.assertEqual(d0.ranges[0], Integer(16))
-        self.assertEqual(d0.ranges[1], Integer(32))
-        self.assertEqual(op1.loop_info.loop_group_id, (1, 0))
-        self.assertEqual(op1.loop_info.loop_count, [Integer(4), Integer(2)])
-        self.assertEqual(op1.loop_info.loop_tiled_dims, [[0], [1]])
-        self.assertEqual(d1.ranges[0], Integer(32))
-        self.assertEqual(d1.ranges[1], Integer(32))
-
-    def test_nested_same_dim_different_counts(self):
-        data = _make_pointwise([Integer(256)])
-        op = _make_hinted_op(data, "op0", hints=((1, 0), (2, 0)))
-        coarse_tile_post_stickify(
-            _graph([op]), [([op], [(1, Integer(4)), (2, Integer(2))])]
-        )
-        self.assertEqual(data.ranges[0], Integer(32))
-        self.assertEqual(op.loop_info.loop_count, [Integer(4), Integer(2)])
-        self.assertEqual(op.loop_info.loop_tiled_dims, [[0], [0]])
-
     def test_planned_tile_extents_per_level_same_dim_two_levels(self):
         from torch_spyre._inductor.wsr.coarse_tile import (
             _planned_tile_extents_per_level,
@@ -3122,556 +3139,32 @@ class TestCoarseTileNested(unittest.TestCase):
         # Inner level (count 2): extent = final_extent(32).
         self.assertEqual(per_level[1], {0: Integer(32)})
 
-    def test_planned_tile_extents_per_level_non_dividing_count_raises(self):
+    def test_planned_tile_extents_per_level_non_dividing_count_rounds_up(self):
+        # #741 stage 2: 100 in 3 tiles of 34, the last running into padding.
         from torch_spyre._inductor.wsr.coarse_tile import (
             _planned_tile_extents_per_level,
         )
 
         data = _make_pointwise([Integer(100)])
         op = _make_hinted_op(data, "op0", hints=((1, 0),))
-        with self.assertRaisesRegex(Unsupported, "not divisible"):
-            _planned_tile_extents_per_level(op, [[0]], [[]], [(1, Integer(3))])
-
-    def test_undivided_ranges_restores_the_ranges_before_tiling(self):
-        data = _make_pointwise([Integer(256), Integer(128), Integer(16)])
-        op = _make_hinted_op(data, "op0", hints=((1, 0), (2, 0), (3, 1)))
-        coarse_tile_post_stickify(
-            _graph([op]),
-            [([op], [(1, Integer(4)), (2, Integer(2)), (3, Integer(8))])],
-        )
-        self.assertEqual(list(data.ranges), [Integer(32), Integer(16), Integer(16)])
         self.assertEqual(
-            _undivided_ranges(op), ((Integer(256), Integer(128), Integer(16)), ())
+            _planned_tile_extents_per_level(op, [[0]], [[]], [(1, Integer(3))]),
+            [{0: Integer(34)}],
         )
 
-    def test_coarse_tile_plans_before_any_transformation(self):
-        """coarse_tile() must fully plan every group before transforming any.
-
-        Reuses the same two-group fixture shape as
-        test_single_and_nested_groups_coexist (group 0: single-level spec
-        tiling dim 0; group 1: two-level nested spec) -- a coarse smoke test
-        confirming the end-to-end call still stamps loop_info onto every op
-        as before.  The ordering guarantee itself (plan-all-then-transform-
-        all) is implicitly covered by plan_coarse_tile_groups's own
-        zero-mutation test plus this test's confirmation that stamping still
-        happens by the time coarse_tile() returns.
-        """
-        from torch._inductor.ir import ComputedBuffer
-
-        d0 = _make_pointwise([Integer(64), Integer(32)])
-        d1 = _make_pointwise([Integer(128), Integer(64)])
-        op0 = _make_hinted_op(d0, "op0", hints=((1, 0),))
-        op1 = _make_hinted_op(d1, "op1", hints=((2, 0), (3, 1)))
-        groups = [
-            ([op0], [(1, Integer(4))]),
-            ([op1], [(2, Integer(4)), (3, Integer(2))]),
-        ]
-        coarse_tile_post_stickify(_graph([op0, op1]), groups)
-        for group_ops, _ in groups:
-            for op in group_ops:
-                if isinstance(op, ComputedBuffer):
-                    self.assertIsNotNone(getattr(op, "loop_info", None))
-
-
-class TestCoarseTileTiledDimsPerRead(unittest.TestCase):
-    """Real-IR tests for CoarseTileInfo.tiled_dims_per_read /
-    output_tiled_dims, using the small example from
-    docs/source/compiler/coarse_tiling_loops.md (1024x4096, outer K=2 over
-    dim 0, inner M=4 over dim 1).
-
-    plan_coarse_tile_groups's/_apply_plan's new code calls
-    op.get_read_writes() on real IR (Task 3), which internally calls
-    InputBuffer.make_loader() -> checks V.graph.sizevars -- this requires an
-    active graph handler at the time plan_coarse_tile_groups/_apply_plan
-    run, not just while the op is built.  setUp/tearDown keep one open for
-    the whole test body; a fresh GraphLowering (distinct from the one
-    _make_real_pointwise_op/_make_real_reduction_op build their op under,
-    internally, to construct the IR) is sufficient -- get_read_writes() has
-    no dependency on graph-handler identity, only on one being active.
-
-    These tests call plan_coarse_tile_groups + _apply_plan directly rather
-    than the full coarse_tile() entry point.  coarse_tile() unconditionally
-    also runs the reduction-machinery pass (_insert_all_reduction_ops) after
-    stamping every group, which for a Reduction op with an actually-tiled
-    reduction dim drives _propagate_tiled_reduction_op -> _allocate_full_buffer
-    -> graph_lowering.run_node() on a synthesized spyre.empty FX node -- real
-    FX-dispatch/lowering machinery this lightweight harness does not
-    provide (confirmed live: raises LoweringException /
-    "'NullHandler' object does not support the context manager protocol").
-    _apply_plan is the layer that actually populates tiled_dims_per_read /
-    output_tiled_dims (see Task 2/3), so calling plan_coarse_tile_groups +
-    _apply_plan directly exercises exactly what the declarative tiling pass
-    needs without pulling in buffer propagation, which it does not touch.
-    """
-
-    def setUp(self):
-        self._patch = patch_tiling_helper(
-            "op_out_coords",
-            side_effect=_mock_op_out_coords,
+    @expects_raise
+    def test_planned_tile_extents_per_level_non_dividing_reduction_raises(self):
+        # A reduction dim still tiles evenly only: its padding would be summed.
+        from torch_spyre._inductor.wsr.coarse_tile import (
+            _planned_tile_extents_per_level,
         )
-        self._patch.start()
-        gm = fx.symbolic_trace(lambda: None)
-        self._graph_ctx = V.set_graph_handler(GraphLowering(gm))
-        self._graph_ctx.__enter__()
 
-    def tearDown(self):
-        self._graph_ctx.__exit__(None, None, None)
-        self._patch.stop()
-
-    def test_small_example_output_and_input_advance(self):
-        # a + b -> buf0.  a, b are [1024, 4096], row-major (stride [4096, 1]).
-        op = _make_real_pointwise_op(
-            ranges=[Integer(1024), Integer(4096)],
-            input_shapes_strides=[
-                ([1024, 4096], [4096, 1]),
-                ([1024, 4096], [4096, 1]),
-            ],
-            name="buf0",
-            hints=((1, 0), (2, 1)),
-        )
-        levels = [(1, Integer(2)), (2, Integer(4))]
-        plan = plan_coarse_tile_groups([op], [([op], levels)])
-        _apply_plan([op], (0, 0), levels, {op.get_operation_name(): 0}, plan)
-        # Output: dim 0 tiled at level 0 (K=2 outer, extent 512 = 1024/2);
-        # dim 1 tiled at level 1 (M=4 inner, extent 1024 = 4096/4). Neither
-        # dim is tiled at more than one level here, so each level's list has
-        # exactly the one dim it tiles.
-        self.assertEqual(
-            op.loop_info.output_tiled_dims, [[(0, Integer(512))], [(1, Integer(1024))]]
-        )
-        # Inputs: a and b are never divided (buf0's own division doesn't
-        # touch them), so both reads have the same tiled-dims decision as
-        # the output would have had pre-division (same dims, same extents
-        # -- the decision is about which dims/levels, not about a
-        # particular tensor's stride, which is applied later at
-        # spyre_kernel.py substitution time).
-        self.assertEqual(len(op.loop_info.tiled_dims_per_read), 2)
-        for tiled_dims in op.loop_info.tiled_dims_per_read:
-            self.assertEqual(tiled_dims, [[(0, Integer(512))], [(1, Integer(1024))]])
-
-    def test_broadcast_input_has_zero_advance(self):
-        # a (tiled input) + b (broadcast scalar-row input, stride [0, 1]).
-        op = _make_real_pointwise_op(
-            ranges=[Integer(1024), Integer(4096)],
-            input_shapes_strides=[
-                ([1024, 4096], [4096, 1]),
-                ([1024, 4096], [0, 1]),
-            ],
-            name="buf0",
-            hints=((1, 0), (2, 1)),
-        )
-        levels = [(1, Integer(2)), (2, Integer(4))]
-        plan = plan_coarse_tile_groups([op], [([op], levels)])
-        _apply_plan([op], (0, 0), levels, {op.get_operation_name(): 0}, plan)
-        broadcast_tiled_dims = op.loop_info.tiled_dims_per_read[1]
-        # Broadcast along dim 0 (stride 0): b's index never depends on d0,
-        # so dim 0 is filtered out of every level's list for this dep;
-        # only dim 1 (M=4, extent 1024, tiled at level 1) survives.
-        self.assertEqual(broadcast_tiled_dims, [[], [(1, Integer(1024))]])
-
-    def test_unit_tile_step_is_stamped_when_no_read_copy_runs(self):
-        """Post-stickify tiling inserts no read copies, so a dim tiled down to
-        extent 1 leaves its step on the op's own read.
-
-        Dividing squeezes that dim's ``d{i}`` symbol out of the read index and
-        renumbers the rest, so an entry left in ``tiled_dims_per_read`` would
-        name whichever dim inherited the number. The step travels as a
-        ``(host_stride, extent)`` pair instead, with the stride the read's own
-        index had for the dim before the divide.
-        """
-        d0, d1, d2 = (sympy_index_symbol(f"d{i}") for i in range(3))
-        for ranges, in_stride, hints, levels, index, tiled, squeezed in (
-            # The outer dim: d1 and d2 renumber to d0 and d1.
-            (
-                [7, 3, 128],
-                [384, 128, 1],
-                ((1, 0),),
-                [(1, 7)],
-                128 * d0 + d1,
-                [[]],
-                [[(384, 1)]],
-            ),
-            # A middle dim.
-            (
-                [7, 3, 128],
-                [384, 128, 1],
-                ((1, 1),),
-                [(1, 3)],
-                384 * d0 + d1,
-                [[]],
-                [[(128, 1)]],
-            ),
-            # Two dims, one level each.
-            (
-                [7, 3, 128],
-                [384, 128, 1],
-                ((1, 0), (2, 1)),
-                [(1, 7), (2, 3)],
-                d0,
-                [[], []],
-                [[(384, 1)], [(128, 1)]],
-            ),
-            # One dim over two levels: the outer level steps two unit tiles.
-            (
-                [8, 3, 128],
-                [384, 128, 1],
-                ((1, 0), (2, 0)),
-                [(1, 4), (2, 2)],
-                128 * d0 + d1,
-                [[], []],
-                [[(384, 2)], [(384, 1)]],
-            ),
-            # A read that is not row-major: the stride is the read's own.
-            (
-                [7, 3, 128],
-                [128, 896, 1],
-                ((1, 0),),
-                [(1, 7)],
-                896 * d0 + d1,
-                [[]],
-                [[(128, 1)]],
-            ),
-            # Not a unit tile: the dim keeps its symbol and its entry.
-            (
-                [14, 3, 128],
-                [384, 128, 1],
-                ((1, 0),),
-                [(1, 7)],
-                384 * d0 + 128 * d1 + d2,
-                [[(0, 2)]],
-                None,
-            ),
+        data = _make_reduction([Integer(8)], [Integer(100)])
+        op = _make_hinted_op(data, "op0", hints=((1, 0),))
+        with self.assertRaisesRegex(
+            Unsupported, "reduction dimensions must be evenly divisible"
         ):
-            with self.subTest(ranges=ranges, in_stride=in_stride, levels=levels):
-                op = _make_real_pointwise_op(
-                    ranges=[Integer(r) for r in ranges],
-                    input_shapes_strides=[(ranges, in_stride)],
-                    name="buf0",
-                    hints=hints,
-                )
-                levels = [(hint_id, Integer(count)) for hint_id, count in levels]
-                coarse_tile_post_stickify(_graph([op]), [([op], levels)])
-                (read,) = op.get_read_writes().reads
-                self.assertEqual(read.index, index)
-                self.assertEqual(op.loop_info.tiled_dims_per_read, [tiled])
-                self.assertEqual(
-                    op.loop_info.squeezed_advance_per_read,
-                    [] if squeezed is None else [squeezed],
-                )
-
-    def test_reduction_dim_advance_is_offset_by_output_dims(self):
-        # out[d0] = sum_{d1} in[d0, d1].  in is [8, 16], row-major
-        # (stride [16, 1]).  Output dim 0 (K=2 outer) is a real output dim;
-        # reduction dim 1 (R=4) is a reduction dim, numbered continuously
-        # after output dims per Inductor's own d{i} convention -- so inside
-        # in.index it appears as d1 (n_output_dims=1 + reduction pos 0),
-        # not d0.  hints: hint_id 1 tiles output dim 0 (K=2); hint_id 2
-        # tiles reduction dim 0 (numbered 1 == len(ranges) + 0), R=4.
-        op = _make_real_reduction_op(
-            ranges=[Integer(8)],
-            reduction_ranges=[Integer(16)],
-            input_shape_stride=([8, 16], [16, 1]),
-            name="buf0",
-            hints=((1, 0), (2, 1)),
-        )
-        levels = [(1, Integer(2)), (2, Integer(4))]
-        plan = plan_coarse_tile_groups([op], [([op], levels)])
-        _apply_plan([op], (0, 0), levels, {op.get_operation_name(): 0}, plan)
-        # Input's read index is 16*d0 + d1: d0 (output dim 0, extent 4 --
-        # 8 rows / K=2 outer steps) tiled at level 0; d1 (reduction dim,
-        # numbered n_output_dims(1) + 0 = 1, extent 4 -- the R=4 tile step
-        # itself) tiled at level 1.
-        self.assertEqual(len(op.loop_info.tiled_dims_per_read), 1)
-        self.assertEqual(
-            op.loop_info.tiled_dims_per_read[0],
-            [[(0, Integer(4))], [(1, Integer(4))]],
-        )
-
-    def test_subset_of_dims_tiled_on_3d_tensor(self):
-        # a is [8, 16, 32], row-major (stride [512, 32, 1]).  Only dims 0
-        # and 2 are tiled (levels use hint_id 1 -> dim 0, hint_id 2 ->
-        # dim 2); dim 1 is genuinely present in the index but never tiled
-        # at any level -- it must not appear in any level's list at all.
-        op = _make_real_pointwise_op(
-            ranges=[Integer(8), Integer(16), Integer(32)],
-            input_shapes_strides=[
-                ([8, 16, 32], [512, 32, 1]),
-            ],
-            name="buf0",
-            hints=((1, 0), (2, 2)),
-        )
-        levels = [(1, Integer(2)), (2, Integer(4))]
-        plan = plan_coarse_tile_groups([op], [([op], levels)])
-        _apply_plan([op], (0, 0), levels, {op.get_operation_name(): 0}, plan)
-        # Level 0 (hint 1, count=2) tiles dim 0, extent 4 (8 rows / 2 steps);
-        # level 1 (hint 2, count=4) tiles dim 2, extent 8 (32 cols / 4
-        # steps). Dim 1 (untiled) never appears -- not even as a
-        # zero-extent entry, since it is filtered out entirely.
-        expected = [[(0, Integer(4))], [(2, Integer(8))]]
-        self.assertEqual(len(op.loop_info.tiled_dims_per_read), 1)
-        self.assertEqual(op.loop_info.tiled_dims_per_read[0], expected)
-        self.assertEqual(op.loop_info.output_tiled_dims, expected)
-
-    def test_transposed_input_advance_uses_its_own_stride_order(self):
-        # a is row-major [1024, 4096] (stride [4096, 1]); b is the
-        # *transposed* layout of the same logical shape -- stride
-        # [1, 1024] instead of [4096, 1] -- while both share the same
-        # op-level ranges=[1024, 4096] and the same tiled dims (K=2 over
-        # dim 0, M=4 over dim 1). The tiled-dims DECISION (which dims, at
-        # which level, what extent) is identical for both inputs -- it is
-        # purely about op.data.ranges, not either input's stride. Each
-        # input's stride only matters once spyre_kernel.py substitutes this
-        # decision into that input's own (possibly transposed) index
-        # expression -- that substitution is exercised in Task 5's tests,
-        # not here.
-        op = _make_real_pointwise_op(
-            ranges=[Integer(1024), Integer(4096)],
-            input_shapes_strides=[
-                ([1024, 4096], [4096, 1]),
-                ([1024, 4096], [1, 1024]),
-            ],
-            name="buf0",
-            hints=((1, 0), (2, 1)),
-        )
-        levels = [(1, Integer(2)), (2, Integer(4))]
-        plan = plan_coarse_tile_groups([op], [([op], levels)])
-        _apply_plan([op], (0, 0), levels, {op.get_operation_name(): 0}, plan)
-        expected = [[(0, Integer(512))], [(1, Integer(1024))]]
-        self.assertEqual(len(op.loop_info.tiled_dims_per_read), 2)
-        self.assertEqual(op.loop_info.tiled_dims_per_read[0], expected)
-        self.assertEqual(op.loop_info.tiled_dims_per_read[1], expected)
-
-    def test_plan_coarse_tile_groups_zero_mutation(self):
-        """Planning must not mutate op.data.ranges, layout, or set loop_info.
-
-        Reuses the same simple single-level (well, two-level, per the small
-        example) tiled-group fixture as
-        test_small_example_output_and_input_advance above -- there is no
-        shared "_make_simple_tiled_group" helper in this class; the
-        plan_coarse_tile_groups/_apply_plan tests above all build their op
-        inline via _make_real_pointwise_op, so this test copies that same
-        construction.
-        """
-        from torch._inductor.ir import ComputedBuffer
-
-        op = _make_real_pointwise_op(
-            ranges=[Integer(1024), Integer(4096)],
-            input_shapes_strides=[
-                ([1024, 4096], [4096, 1]),
-                ([1024, 4096], [4096, 1]),
-            ],
-            name="buf0",
-            hints=((1, 0), (2, 1)),
-        )
-        group_ops = [op]
-        levels = [(1, Integer(2)), (2, Integer(4))]
-
-        pre_ranges = [
-            tuple(o.data.ranges) for o in group_ops if isinstance(o, ComputedBuffer)
-        ]
-        pre_loop_info = [getattr(o, "loop_info", None) for o in group_ops]
-
-        plan = plan_coarse_tile_groups(group_ops, [(group_ops, levels)])
-
-        post_ranges = [
-            tuple(o.data.ranges) for o in group_ops if isinstance(o, ComputedBuffer)
-        ]
-        post_loop_info = [getattr(o, "loop_info", None) for o in group_ops]
-        self.assertEqual(pre_ranges, post_ranges)
-        self.assertEqual(pre_loop_info, post_loop_info)
-        # plan is keyed by id(op), not op itself: ir.Operation/ComputedBuffer
-        # are (eq=True, unsafe_hash=False) dataclasses, so Python sets their
-        # __hash__ to None and they cannot be used as dict keys directly.
-        self.assertTrue(
-            all(id(o) in plan for o in group_ops if isinstance(o, ComputedBuffer))
-        )
-
-    def test_plan_raises_unsupported_when_reduction_tiling_disabled(self):
-        """Planning raises Unsupported for reduction-dim tiling when disabled.
-
-        Single-level group, hint_id 1 tiles reduction dim 0 (dim_index 1 ==
-        len(ranges) + 0), matching TestValidateReductionTiling's
-        pure-reduction-tile shape -- the same fixture
-        test_reduction_dim_advance_is_offset_by_output_dims uses for a
-        plan_coarse_tile_groups/_apply_plan-level check, but exercised
-        through plan_coarse_tile_groups alone instead.
-        """
-        op = _make_real_reduction_op(
-            ranges=[Integer(128)],
-            reduction_ranges=[Integer(256)],
-            input_shape_stride=([128, 256], [256, 1]),
-            name="buf0",
-            hints=((1, 1),),
-        )
-        group_ops = [op]
-        levels = [(1, Integer(4))]
-
-        with config.patch({"enable_reduction_tiling": False}):
-            with self.assertRaisesRegex(
-                Unsupported, "disabled via enable_reduction_tiling"
-            ):
-                plan_coarse_tile_groups(group_ops, [(group_ops, levels)])
-
-
-# ===========================================================================
-# 3. CountedLoopSchedulerNode and build_loop_scheduler_nodes
-# ===========================================================================
-
-
-class TestHelpers(unittest.TestCase):
-    def test_loop_group_id_present(self):
-        sched = _make_scheduler()
-        op = _make_ir_op(loop_group_id=(0,), loop_count=Integer(4))
-        snode = _make_snode(sched, op)
-        self.assertEqual(_loop_group_id(snode), (0,))
-
-    def test_loop_group_id_absent(self):
-        sched = _make_scheduler()
-        op = _make_ir_op()
-        snode = _make_snode(sched, op)
-        self.assertIsNone(_loop_group_id(snode))
-
-    def test_loop_count(self):
-        sched = _make_scheduler()
-        op = _make_ir_op(loop_group_id=(0,), loop_count=Integer(8))
-        snode = _make_snode(sched, op)
-        self.assertEqual(_loop_count(snode, depth=0), Integer(8))
-
-    def test_loop_count_symbolic(self):
-        sched = _make_scheduler()
-        s = Symbol("s0")
-        op = _make_ir_op(loop_group_id=(0,), loop_count=s)
-        snode = _make_snode(sched, op)
-        self.assertEqual(_loop_count(snode, depth=0), s)
-
-
-class TestBuildLoopSchedulerNodes(unittest.TestCase):
-    def _run(self, nodes):
-        created = []
-
-        def fake_create(snodes, loop_count):
-            node = MagicMock(spec=CountedLoopSchedulerNode)
-            node.snodes = snodes
-            node.loop_count = loop_count
-            node.get_nodes.return_value = snodes
-            node.get_name.return_value = "_".join(n.get_name() for n in snodes)
-            node.scheduler = snodes[0].scheduler
-            created.append(node)
-            return node
-
-        with patch.object(
-            CountedLoopSchedulerNode, "create", staticmethod(fake_create)
-        ):
-            result = build_loop_scheduler_nodes(nodes)
-        return result, created
-
-    def test_passthrough_no_loop_group(self):
-        sched = _make_scheduler()
-        nodes = [
-            _make_snode(sched, _make_ir_op(), "a"),
-            _make_snode(sched, _make_ir_op(), "b"),
-        ]
-        result, created = self._run(nodes)
-        self.assertEqual(result, nodes)
-        self.assertEqual(created, [])
-
-    def test_single_group_two_nodes(self):
-        sched = _make_scheduler()
-        n1 = _make_snode(sched, _make_ir_op((0,), Integer(4)), "a")
-        n2 = _make_snode(sched, _make_ir_op((0,), Integer(4)), "b")
-        result, created = self._run([n1, n2])
-        self.assertEqual(len(result), 1)
-        self.assertEqual(len(created), 1)
-        self.assertEqual(created[0].loop_count, Integer(4))
-        self.assertIn(n1, created[0].snodes)
-        self.assertIn(n2, created[0].snodes)
-
-    def test_non_group_nodes_pass_through_around_group(self):
-        sched = _make_scheduler()
-        before = _make_snode(sched, _make_ir_op(), "before")
-        g1 = _make_snode(sched, _make_ir_op((0,), Integer(2)), "g1")
-        g2 = _make_snode(sched, _make_ir_op((0,), Integer(2)), "g2")
-        after = _make_snode(sched, _make_ir_op(), "after")
-        result, created = self._run([before, g1, g2, after])
-        self.assertEqual(len(result), 3)
-        self.assertIs(result[0], before)
-        self.assertIsInstance(result[1], MagicMock)
-        self.assertIs(result[2], after)
-        self.assertEqual(created[0].loop_count, Integer(2))
-
-    def test_dependency_of_later_group_member_precedes_whole_group(self):
-        """A preheader copy inserted before a later consumer stays outside.
-
-        Coarse tiling may place a loop-invariant copy between two flat loop
-        members when only the later member reads it. Scheduler regrouping must
-        move that dependency before the counted-loop unit, not split the unit.
-        """
-        sched = _make_scheduler()
-        first = _make_snode(sched, _make_ir_op((0,), Integer(4)), "first")
-        copy = _make_snode(sched, _make_ir_op(), "copy")
-        consumer = _make_snode(sched, _make_ir_op((0,), Integer(4)), "consumer")
-
-        for node, name in ((first, "first"), (copy, "copy"), (consumer, "consumer")):
-            node.get_buffer_names.return_value = {name}
-        consumer.unmet_dependencies = OrderedSet(
-            [inductor_deps.MemoryDep("copy", Integer(0), (), ())]
-        )
-
-        result, created = self._run([first, copy, consumer])
-
-        self.assertEqual(result, [copy, created[0]])
-        self.assertEqual(created[0].snodes, [first, consumer])
-
-    def test_two_separate_groups(self):
-        sched = _make_scheduler()
-        g0a = _make_snode(sched, _make_ir_op((0,), Integer(4)), "g0a")
-        g0b = _make_snode(sched, _make_ir_op((0,), Integer(4)), "g0b")
-        g1a = _make_snode(sched, _make_ir_op((1,), Integer(8)), "g1a")
-        g1b = _make_snode(sched, _make_ir_op((1,), Integer(8)), "g1b")
-        result, created = self._run([g0a, g0b, g1a, g1b])
-        self.assertEqual(len(result), 2)
-        self.assertEqual(len(created), 2)
-        self.assertEqual(created[0].loop_count, Integer(4))
-        self.assertEqual(created[1].loop_count, Integer(8))
-
-    def test_nested_group(self):
-        sched = _make_scheduler()
-        outer = _make_snode(sched, _make_ir_op((0,), Integer(4)), "outer")
-        inner1 = _make_snode(
-            sched, _make_ir_op((0, 0), [Integer(4), Integer(2)]), "inner1"
-        )
-        inner2 = _make_snode(
-            sched, _make_ir_op((0, 0), [Integer(4), Integer(2)]), "inner2"
-        )
-        result, created = self._run([outer, inner1, inner2])
-        self.assertEqual(len(result), 1)
-        outer_loop = result[0]
-        self.assertEqual(len(outer_loop.snodes), 2)
-        inner_loop = outer_loop.snodes[1]
-        self.assertEqual(inner_loop.loop_count, Integer(2))
-        self.assertIn(inner1, inner_loop.snodes)
-        self.assertIn(inner2, inner_loop.snodes)
-
-    def test_inconsistent_loop_count_raises(self):
-        sched = _make_scheduler()
-        n1 = _make_snode(sched, _make_ir_op((0,), Integer(4)), "a")
-        n2 = _make_snode(sched, _make_ir_op((0,), Integer(8)), "b")
-        with self.assertRaises(AssertionError):
-            self._run([n1, n2])
-
-    def test_empty_list(self):
-        result, created = self._run([])
-        self.assertEqual(result, [])
-        self.assertEqual(created, [])
-
-    def test_symbolic_loop_count(self):
-        sched = _make_scheduler()
-        s = Symbol("K")
-        n1 = _make_snode(sched, _make_ir_op((0,), s), "a")
-        n2 = _make_snode(sched, _make_ir_op((0,), s), "b")
-        result, created = self._run([n1, n2])
-        self.assertEqual(len(result), 1)
-        self.assertEqual(created[0].loop_count, s)
+            _planned_tile_extents_per_level(op, [[]], [[0]], [(1, Integer(3))])
 
 
 # ===========================================================================
@@ -4343,208 +3836,6 @@ class TestCompileOpSpecSymbolMapping(unittest.TestCase):
             "Expected backGapCore_['out'] present in the emitted SDSC JSON "
             "-- its absence means sdsc_dim_advance was silently left empty "
             f"by a floor-wrapped coefficient extraction bug; got {sdsc_json}.",
-        )
-
-    def test_minted_symbol_tiled_on_symbolic_split_dim_raises_unsupported(self):
-        """A tensor tiled (via a minted symbol) on the same dim that's
-        symbolically split across cores must still raise Unsupported --
-        this combination was already rejected for real symbols; the
-        minted-symbol path must not silently bypass the same guard.
-
-        No existing test exercises this Unsupported raise for the
-        real-symbol path either (searched for tiled_on_split_dim /
-        _symbolic_split_info / "symbolic dim" + "tiled" across
-        test_coarse_tiling.py and test_codegen.py; only _symbolic_split_info
-        itself, not its caller's Unsupported branch, is covered) -- this
-        task's job is the minted-symbol path, not backfilling that gap.
-        """
-        mb = Symbol("mb")
-        minted = Symbol("_tile_adv_add_lvl0")
-        # mb is a symbolic dim, split across 8 cores, and this tensor uses it
-        # (scale > 0) -- this alone would make _symbolic_split_info fire.
-        tensor = SDSCArgs(
-            layout="A",
-            dim_order=[mb],
-            data_format=_FP16,
-            scales={mb: 1},
-            strides={mb: 256},
-            offsets={mb: 0},
-            max_dim_sizes={mb: -1},
-            allocation={"hbm": 0x1000},
-            start_address=0,
-            backGap={},
-            arg_index=0,
-            # The minted symbol contributes a nonzero term to this tensor's
-            # own device_tile_advance_expr -- Site 3's minted-symbol test
-            # must detect that this tensor is ALSO tiled on mb (the same dim
-            # that's symbolically split) purely from this coefficient, since
-            # str(minted) can never equal "mb".
-            device_tile_advance_expr=256 * minted,
-        )
-        sdsc_spec = SDSCSpec(
-            opfunc="add",
-            execution_unit="sfp",
-            data_format=_FP16,
-            num_inputs=1,
-            iteration_space={mb: 1024},
-            num_cores=8,
-            work_slices={mb: 8},
-            core_id_to_work_slice={mb: Integer(0)},
-            padding={},
-            layouts={
-                "A": {"dim_order": [mb], "stick_dim_order": [mb], "stick_size": [64]}
-            },
-            args=[tensor],
-            constants={},
-            coordinate_masking={},
-            symbolic_dims={"mb": ("s0", 64, 1024)},
-        )
-        symbols: list[int] = []
-        with self.assertRaises(Unsupported):
-            generate_sdsc(
-                0,
-                sdsc_spec,
-                symbols,
-                symbol_id_offset=0,
-                tiled_symbols=[[minted]],
-            )
-
-    def test_tiled_on_split_dim_detects_floor_wrapped_minted_symbol(self):
-        """tiled_on_split_dim's tensor_advances_at_some_level check must
-        detect a minted symbol's advance even when device_tile_advance_expr
-        wraps it in floor() -- plain .coeff() returns 0 for that shape,
-        which would let this Unsupported guard silently fail to fire.
-
-        Adapted from test_minted_symbol_tiled_on_symbolic_split_dim_raises_
-        Unsupported immediately above: same fixture shape (a tensor tiled
-        via a minted symbol on the same dim that's symbolically split
-        across cores), with the sole difference that
-        device_tile_advance_expr wraps the minted symbol's term in
-        floor(), exactly as views.tiling_expr_to_device_expr emits it for
-        a real stick-layout tensor. Goes through generate_sdsc directly
-        (not compile_op_spec/OpSpec) because tiled_on_split_dim's guard --
-        and the SDSCSpec.symbolic_dims/_symbolic_split_info machinery it
-        depends on -- lives in generate_sdsc; that is also the path the
-        sibling raises-Unsupported test above exercises.
-        """
-        mb = Symbol("mb")
-        minted = Symbol("_tile_adv_add_lvl0")
-        tensor = SDSCArgs(
-            layout="A",
-            dim_order=[mb],
-            data_format=_FP16,
-            scales={mb: 1},
-            strides={mb: 256},
-            offsets={mb: 0},
-            max_dim_sizes={mb: -1},
-            allocation={"hbm": 0x1000},
-            start_address=0,
-            backGap={},
-            arg_index=0,
-            # Same combined coefficient as the plain-Mul sibling fixture
-            # (256 on the minted symbol), but wrapped in floor() -- the
-            # shape views.tiling_expr_to_device_expr actually emits.
-            # Plain sympy .coeff() returns 0 for this shape, which would
-            # make tensor_advances_at_some_level (and therefore
-            # tiled_on_split_dim) silently False here.
-            device_tile_advance_expr=sympy.floor(256 * minted),
-        )
-        sdsc_spec = SDSCSpec(
-            opfunc="add",
-            execution_unit="sfp",
-            data_format=_FP16,
-            num_inputs=1,
-            iteration_space={mb: 1024},
-            num_cores=8,
-            work_slices={mb: 8},
-            core_id_to_work_slice={mb: Integer(0)},
-            padding={},
-            layouts={
-                "A": {"dim_order": [mb], "stick_dim_order": [mb], "stick_size": [64]}
-            },
-            args=[tensor],
-            constants={},
-            coordinate_masking={},
-            symbolic_dims={"mb": ("s0", 64, 1024)},
-        )
-        symbols: list[int] = []
-        with self.assertRaises(Unsupported):
-            generate_sdsc(
-                0,
-                sdsc_spec,
-                symbols,
-                symbol_id_offset=0,
-                tiled_symbols=[[minted]],
-            )
-
-    def test_minted_symbol_tiled_on_different_dim_does_not_raise_unsupported(self):
-        """A tensor tiled (via a minted symbol) on one dim, and merely also
-        *active* (but untiled) on a different dim that happens to be the
-        symbolically-split one, must NOT raise Unsupported.
-
-        Regression test for fix-loop round 1: the original minted-symbol
-        check flagged tiled_on_split_dim=True whenever sym_dim_name was
-        *any* active dim of a tensor that advanced at all, regardless of
-        which dim actually drove that advance -- because a minted symbol's
-        combined coefficient (spyre_kernel._general_tile_advance sums every
-        host dim tiled at a level into one coefficient before this tensor's
-        device_tile_advance_expr is built) carries no per-dimension
-        provenance to check against. Here the tensor is split on `mb` but
-        tiled only on `kj` (a different, unrelated dim that also happens to
-        be active) -- mb itself never advances, so this combination is
-        supported and must not raise.
-        """
-        mb = Symbol("mb")
-        kj = Symbol("kj")
-        minted = Symbol("_tile_adv_add_lvl0")
-        tensor = SDSCArgs(
-            layout="A",
-            dim_order=[mb, kj],
-            data_format=_FP16,
-            scales={mb: 1, kj: 1},
-            strides={mb: 256, kj: 999},
-            offsets={mb: 0, kj: 0},
-            max_dim_sizes={mb: -1, kj: -1},
-            allocation={"hbm": 0x1000},
-            start_address=0,
-            backGap={},
-            arg_index=0,
-            # Tiled only via kj: the combined coefficient on the minted
-            # symbol is nonzero (the tensor genuinely advances at this
-            # level), but mb contributes nothing to it.
-            device_tile_advance_expr=512 * minted,
-        )
-        sdsc_spec = SDSCSpec(
-            opfunc="add",
-            execution_unit="sfp",
-            data_format=_FP16,
-            num_inputs=1,
-            iteration_space={mb: 1024, kj: 128},
-            num_cores=8,
-            work_slices={mb: 8, kj: 1},
-            core_id_to_work_slice={mb: Integer(0), kj: Integer(0)},
-            padding={},
-            layouts={
-                "A": {
-                    "dim_order": [mb, kj],
-                    "stick_dim_order": [kj],
-                    "stick_size": [64],
-                }
-            },
-            args=[tensor],
-            constants={},
-            coordinate_masking={},
-            symbolic_dims={"mb": ("s0", 64, 1024)},
-        )
-        symbols: list[int] = []
-        # Must not raise: mb (the split dim) is active but not the dim this
-        # tensor is actually tiled on.
-        generate_sdsc(
-            0,
-            sdsc_spec,
-            symbols,
-            symbol_id_offset=0,
-            tiled_symbols=[[minted]],
         )
 
 
@@ -5437,7 +4728,7 @@ def _make_tiled_op(name, ranges, loop_group_id, loop_count, loop_tiled_dims):
     op.layout = layout
     op.get_operation_name.return_value = name
     op.get_name.return_value = name
-    op.loop_info = CoarseTileInfo(
+    op.loop_member = LoopMember(
         loop_group_id=loop_group_id,
         loop_count=list(loop_count),
         loop_tiled_dims=[list(d) for d in loop_tiled_dims],
@@ -5459,7 +4750,7 @@ def _make_consumer_op(name, reads_buf):
     op.data = data
     op.get_operation_name.return_value = name
     op.get_name.return_value = name
-    del op.loop_info
+    del op.loop_member
     op.get_read_writes.return_value = _make_rw_with_reads(reads_buf)
     op.origins = OrderedSet()
     return op
@@ -5475,7 +4766,7 @@ def _make_inside_consumer_op(name, reads_buf, loop_group_id):
 
     op = MagicMock(spec=ComputedBuffer)
     op.data = data
-    # Ordinary (non-mutation) layout, so _plan_tiling_propagation's
+    # Ordinary (non-mutation) layout, so lower_loop_tiling's
     # isinstance(op.layout, MutationLayoutSHOULDREMOVE) check on this op
     # resolves to False instead of raising AttributeError -- layout is an
     # instance attribute ComputedBuffer sets in __init__, not a class
@@ -5483,7 +4774,7 @@ def _make_inside_consumer_op(name, reads_buf, loop_group_id):
     op.layout = MagicMock(spec=FixedLayout)
     op.get_operation_name.return_value = name
     op.get_name.return_value = name
-    op.loop_info = CoarseTileInfo(
+    op.loop_member = LoopMember(
         loop_group_id=loop_group_id,
         loop_count=[Integer(4)],
         loop_tiled_dims=[[0]],
@@ -5498,7 +4789,7 @@ class TestCoarseTileBufferPropagation(unittest.TestCase):
 
     def setUp(self):
         # Only test_case2_condition_now_produces_copy_op below needs a real
-        # graph handler (it drives _propagate_tiled_op end to end with real
+        # graph handler (it drives lower_loop_tiling end to end with real
         # IR, which calls V.graph.qualify_name/run_node); the helper-level
         # tests above it use mocks and never touch V.graph, so this setup is
         # a no-op for them.
@@ -5580,256 +4871,9 @@ class TestCoarseTileBufferPropagation(unittest.TestCase):
         self.assertEqual(consumers, [other_group])
 
 
-class TestPlanTilingPropagation(unittest.TestCase):
-    """Cross-check: _plan_tiling_propagation's kind decision must match what
-    _propagate_tiled_op / _propagate_tiled_reduction_op actually do today.
-
-    This is the load-bearing regression net for front-loaded planning: it
-    validates the planning decision against current (still transformation-
-    driving) behavior, before transformation ever consumes the
-    new field. Built with the same mock-based fixtures
-    (_make_tiled_op/_make_consumer_op/_make_inside_consumer_op/
-    _make_tiled_reduction_op) TestCoarseTileBufferPropagation already uses
-    for its plain _find_outside_consumers checks --
-    _plan_tiling_propagation's own helpers are direct planning-time analogs
-    of those same functions.
-    """
-
-    def _plan_for(self, op, group_ops=None):
-        from torch_spyre._inductor.wsr.coarse_tile import _plan_tiling_propagation
-
-        group_ops = group_ops if group_ops is not None else [op]
-        info = op.loop_info
-        plan = {id(op): info}
-        levels = [(0, c) for c in info.loop_count]
-        with patch(
-            "torch_spyre._inductor.wsr.coarse_tile._graph_output_names",
-            return_value=set(),
-        ):
-            _plan_tiling_propagation(group_ops, [(group_ops, levels)], plan)
-        return info.propagation
-
-    def test_loop_invariant_matches_no_tiled_dims(self):
-        """All loop_tiled_dims empty -> loop_internal, matching
-        _propagate_tiled_op's `all(not dims ...)` fast-path return."""
-        op = _make_tiled_op("op0", [Integer(16)], (0,), [Integer(4)], [[]])
-        propagation = self._plan_for(op)
-        self.assertEqual(propagation.kind, "loop_internal")
-
-    def test_no_outside_consumers_matches_loop_internal(self):
-        """Tiled with no outside consumers/graph output -> loop_internal,
-        matching _propagate_tiled_op zeroing output_tiled_dims and
-        returning without a copy op."""
-        op = _make_tiled_op("op0", [Integer(16)], (0,), [Integer(4)], [[0]])
-        propagation = self._plan_for(op)
-        self.assertEqual(propagation.kind, "loop_internal")
-        self.assertEqual(propagation.outside_consumer_names, ())
-        self.assertFalse(propagation.is_graph_output)
-
-    def test_outside_consumer_matches_copy_out(self):
-        """Tiled with an outside consumer -> copy_out, matching
-        _propagate_tiled_op's _allocate_full_buffer/_insert_copy_op path.
-
-        Planning runs before _apply_plan divides op.data.ranges, so the
-        fixture's ranges are already the full (pre-division) size here --
-        full_ranges is expected to come back unchanged."""
-        tiled = _make_tiled_op("op0", [Integer(64)], (0,), [Integer(4)], [[0]])
-        consumer = _make_consumer_op("out0", "op0")
-        propagation = self._plan_for(tiled, group_ops=[tiled, consumer])
-        self.assertEqual(propagation.kind, "copy_out")
-        self.assertEqual(propagation.outside_consumer_names, ("out0",))
-        self.assertEqual(propagation.full_ranges, [Integer(64)])
-
-    def test_inside_consumer_only_matches_loop_internal(self):
-        """An inside-loop-group consumer alone doesn't force copy_out --
-        matches _propagate_tiled_op's outside_consumers check, which
-        _find_outside_consumers already excludes same-outer-group readers
-        from."""
-        tiled = _make_tiled_op("op0", [Integer(16)], (0,), [Integer(4)], [[0]])
-        inside = _make_inside_consumer_op("op1", "op0", (0,))
-        propagation = self._plan_for(tiled, group_ops=[tiled, inside])
-        self.assertEqual(propagation.kind, "loop_internal")
-
-    def test_graph_output_matches_copy_out(self):
-        """A graph-output buffer -> copy_out even with no other consumers,
-        matching _propagate_tiled_op's is_graph_output branch."""
-        from torch_spyre._inductor.wsr.coarse_tile import _plan_tiling_propagation
-
-        op = _make_tiled_op("op0", [Integer(16)], (0,), [Integer(4)], [[0]])
-        info = op.loop_info
-        plan = {id(op): info}
-        levels = [(0, Integer(4))]
-        with patch(
-            "torch_spyre._inductor.wsr.coarse_tile._graph_output_names",
-            return_value={"op0"},
-        ):
-            _plan_tiling_propagation([op], [([op], levels)], plan)
-        propagation = info.propagation
-        self.assertEqual(propagation.kind, "copy_out")
-        self.assertTrue(propagation.is_graph_output)
-
-    def test_tiled_reduction_matches_reduction_kind(self):
-        """A Reduction op tiling a reduction dim -> kind="reduction", with
-        the same identity/nesting decisions _propagate_tiled_reduction_op
-        computes."""
-        op = _make_tiled_reduction_op(
-            "red0",
-            ranges=[Integer(128)],
-            reduction_ranges=[Integer(256)],
-            reduction_type="sum",
-            loop_group_id=(0,),
-            loop_count=[Integer(4)],
-            loop_tiled_dims=[[]],
-        )
-        op.loop_info.loop_tiled_reduction_dims = [[0]]
-        propagation = self._plan_for(op)
-        self.assertEqual(propagation.kind, "reduction")
-        self.assertIsNotNone(propagation.reduction)
-        self.assertEqual(propagation.reduction.reduction_type, "sum")
-        self.assertEqual(propagation.reduction.identity, 0)
-        self.assertFalse(propagation.reduction.is_nested)
-        self.assertIsNone(propagation.reduction.outer_fill_loop_info)
-
-    def test_nested_tiled_reduction_matches_is_nested(self):
-        """Nested output+reduction tiling -> reduction plan with
-        is_nested=True and a trimmed outer_fill_loop_info, matching
-        _compute_fill_loop_info_planned's non-None nested case."""
-        op = _make_tiled_reduction_op(
-            "red0",
-            ranges=[Integer(64)],
-            reduction_ranges=[Integer(256)],
-            reduction_type="max",
-            loop_group_id=(0, 0),
-            loop_count=[Integer(2), Integer(4)],
-            loop_tiled_dims=[[0], []],
-        )
-        op.loop_info.loop_tiled_reduction_dims = [[], [0]]
-        propagation = self._plan_for(op)
-        self.assertEqual(propagation.kind, "reduction")
-        self.assertTrue(propagation.reduction.is_nested)
-        self.assertEqual(propagation.reduction.identity, float("-inf"))
-        outer_info = propagation.reduction.outer_fill_loop_info
-        self.assertIsNotNone(outer_info)
-        self.assertEqual(outer_info.loop_group_id, (0,))
-        self.assertEqual(outer_info.loop_count, [Integer(2)])
-        self.assertEqual(outer_info.loop_tiled_dims, [[0]])
-
-    def test_reader_before_producer_still_zeroes_fixed_read(self):
-        """Reader-before-producer ordering in group_ops must not matter.
-
-        producer (op0) is tiled with no outside consumers -> loop_internal,
-        i.e. "fixed": its own write never advances. reader (op1) is inside
-        the same loop group and reads op0; op1's tiled_dims_per_read entry
-        for op0 is planted here exactly as plan_coarse_tile_groups would
-        have left it *before* op0's fixed status was known (non-empty,
-        mirroring the stale entry _zero_reads_of_fixed_buffers used to
-        correct after the fact at transformation time). op1 is placed
-        BEFORE op0 in group_ops -- the ordering
-        _zero_reads_of_fixed_buffers existed to work around, since
-        source-order visitation would see op1 before op0 is known to be
-        fixed. _plan_tiling_propagation must still zero op1's entry for
-        op0, because it computes every op's kind up front before its own
-        fixed-buffer zeroing pass runs -- there is no visitation-order
-        hazard left to trigger.
-        """
-        from torch_spyre._inductor.wsr.coarse_tile import _plan_tiling_propagation
-
-        producer = _make_tiled_op("op0", [Integer(16)], (0,), [Integer(4)], [[0]])
-        reader = _make_inside_consumer_op("op1", "op0", (0,))
-        # Simulate plan_coarse_tile_groups's pre-zeroing output: op1 read op0
-        # while op0's own tiled dims were still extent-4-tiled at level 0.
-        reader.loop_info.tiled_dims_per_read = [[[(0, Integer(4))]]]
-        group_ops = [reader, producer]
-        plan = {id(reader): reader.loop_info, id(producer): producer.loop_info}
-        levels = [(0, Integer(4))]
-        # reader is in `plan`, so _plan_tiling_propagation's main loop
-        # processes it too, which resolves its "op0" read via
-        # V.graph.get_buffer -- give it a minimal graph mock rather than a
-        # real GraphLowering, since these are MagicMock IR objects, not
-        # objects a real graph handler has ever registered.
-        mock_graph = MagicMock()
-        mock_graph.get_buffer.return_value = producer
-        with (
-            patch(
-                "torch_spyre._inductor.wsr.coarse_tile._graph_output_names",
-                return_value=set(),
-            ),
-            V.set_graph_handler(mock_graph),
-        ):
-            _plan_tiling_propagation(group_ops, [(group_ops, levels)], plan)
-
-        self.assertEqual(producer.loop_info.propagation.kind, "loop_internal")
-        self.assertEqual(reader.loop_info.tiled_dims_per_read, [[]])
-
-
-def _make_full_buffer_read_fixture():
-    """Build a real tiled Pointwise op that reads a full-size SpyreEmptyFallback.
-
-    Mirrors ``_make_real_pointwise_op`` (real IR, not mocks) but the input is
-    a genuine ``SpyreEmptyFallback`` buffer (constructed directly, bypassing
-    FX-node lowering) rather than a plain ``InputBuffer`` -- this is what
-    the tiled-op-reads-full-buffer shape.  The op's own
-    ranges are smaller than the full buffer's shape (8 rows out of 64),
-    modeling the tile-vs-full-buffer mismatch.
-
-    Caller must have an active graph handler (``V.set_graph_handler(...)``)
-    around this call, matching every other real-IR helper in this file.
-    Returns ``(tiled_op, full_deps, operations)`` ready to pass straight into
-    ``_insert_all_read_copy_ops``.
-    """
-    from torch._inductor.ir import (
-        ComputedBuffer,
-        FixedLayout,
-        Pointwise,
-        StorageBox,
-        TensorBox,
-    )
-
-    from torch_spyre._inductor.ir import SpyreEmptyFallback
-
-    device = torch.device("cpu")
-    dtype = torch.float32
-
-    full_buf = SpyreEmptyFallback(
-        torch.ops.spyre.empty.default, [64, 128], device, dtype
-    )
-    full_buf.layout = FixedLayout(device, dtype, [64, 128], [128, 1])
-    full_box = TensorBox(StorageBox(full_buf))
-
-    def inner_fn(index):
-        return full_box.make_loader()(index)
-
-    pw = Pointwise.create(
-        device=device,
-        dtype=dtype,
-        inner_fn=inner_fn,
-        ranges=[Integer(8), Integer(128)],
-    )
-    pw_data = pw.data.data  # TensorBox -> StorageBox -> Pointwise
-    tiled_op = ComputedBuffer(
-        name="tiled_op0",
-        layout=FixedLayout(device, dtype, [Integer(8), Integer(128)], None),
-        data=pw_data,
-    )
-    tiled_op.operation_name = "tiled_op0"
-    tiled_op.origins = OrderedSet()
-    tiled_op.loop_info = CoarseTileInfo(
-        loop_group_id=(0,), loop_count=[Integer(8)], loop_tiled_dims=[[0]]
-    )
-    V.graph.name_to_buffer["tiled_op0"] = tiled_op
-
-    operations = [full_buf, tiled_op]
-    full_deps = [
-        dep
-        for dep in tiled_op.get_read_writes().reads
-        if dep.name == full_buf.get_name()
-    ]
-    return tiled_op, full_deps, operations
-
-
 class TestReadCopyElisionProof(unittest.TestCase):
     def test_record_is_frozen(self):
-        from torch_spyre._inductor.loop_info import ReadCopyElisionRecord
+        from torch_spyre._inductor.read_copy_elision import ReadCopyElisionRecord
 
         record = ReadCopyElisionRecord(
             consumer_name="op0",
@@ -5844,7 +4888,7 @@ class TestReadCopyElisionProof(unittest.TestCase):
     def test_graph_output_copy_is_not_elided(self):
         from torch._inductor.ir import ComputedBuffer
 
-        from torch_spyre._inductor.loop_info import ReadCopyElisionRecord
+        from torch_spyre._inductor.read_copy_elision import ReadCopyElisionRecord
         from torch_spyre._inductor.read_copy_elision import elide_proven_read_copies
 
         copy_op = MagicMock(spec=ComputedBuffer)
@@ -5875,7 +4919,7 @@ class TestReadCopyElisionProof(unittest.TestCase):
         from torch._inductor.dependencies import StarDep
         from torch._inductor.ir import ComputedBuffer
 
-        from torch_spyre._inductor.loop_info import ReadCopyElisionRecord
+        from torch_spyre._inductor.read_copy_elision import ReadCopyElisionRecord
         from torch_spyre._inductor.read_copy_elision import elide_proven_read_copies
 
         copy_op = MagicMock(spec=ComputedBuffer)
@@ -5919,81 +4963,89 @@ class TestReadCopyElisionProof(unittest.TestCase):
 
         self.assertEqual(_affine_bounds(dep), (0, 4095))
 
+    @staticmethod
+    def _looped_read(index, trips, *, var_names=(), size=()):
+        """A stub op in a one-level loop (variable ``u0``) and its read of ``weight``
+        at ``index``: what ``_loop_advance_bound`` reads the step from."""
+        from torch._inductor.dependencies import MemoryDep
+
+        u0 = sympy.Symbol("u0", integer=True, nonnegative=True)
+        dep = MemoryDep(name="weight", index=index(u0), var_names=var_names, size=size)
+        info = LoopMember(loop_group_id=(0,), loop_count=[trips], loop_tiled_dims=[[]])
+        op = SimpleNamespace(
+            loop_member=info,
+            dim_hints=[
+                DimHint(
+                    dim_names=[],
+                    split_count=1,
+                    loop_var=u0,
+                    is_reduction=False,
+                    loop_var_range=trips,
+                )
+            ],
+            get_read_writes=lambda: SimpleNamespace(
+                reads=OrderedSet([dep]), writes=OrderedSet()
+            ),
+        )
+        return op, dep, info
+
     def test_loop_bound_covers_every_expert_step(self):
-        from torch._inductor.dependencies import MemoryDep
         from torch_spyre._inductor.read_copy_elision import _loop_advance_bound
 
-        op = SimpleNamespace(
-            data=SimpleNamespace(ranges=[Integer(1)], reduction_ranges=[])
-        )
-        dep = MemoryDep(name="weight", index=Integer(0), var_names=(), size=())
-        info = CoarseTileInfo(
-            loop_group_id=(0,),
-            loop_count=[Integer(3)],
-            loop_tiled_dims=[[0]],
-            tiled_dims_per_read=[[[]]],
-            squeezed_advance_per_read=[[[(Integer(4096), Integer(1))]]],
-        )
+        op, dep, info = self._looped_read(lambda u: 4096 * u, Integer(3))
 
-        self.assertEqual(_loop_advance_bound(op, dep, info, 0), (0, 8192))
+        self.assertEqual(_loop_advance_bound(op, dep), (0, 8192))
 
-    def test_unsqueezed_loop_step_uses_dependency_stride(self):
-        from torch._inductor.dependencies import MemoryDep
+    def test_loop_bound_takes_the_declared_maximum_for_a_symbolic_count(self):
+        # A for_each_tile over a dim declared {min 8, max 64, granularity 8}
+        # walks FloorDiv(s0, 8) trips. The proof bounds the advance at the
+        # declared maximum, 64 // 8 = 8 trips, the conservative count: the
+        # reach at any admissible size is inside it (#6433).
+        from torch_spyre._inductor.pass_utils import declared_dims
         from torch_spyre._inductor.read_copy_elision import _loop_advance_bound
 
+        s0 = sympy.Symbol("s0", integer=True, positive=True)
+        op, dep, info = self._looped_read(lambda u: 4096 * u, sympy.floor(s0 / 8))
+
+        with declared_dims({"s0": (8, 64, 8)}):
+            self.assertEqual(_loop_advance_bound(op, dep), (0, 4096 * (8 - 1)))
+
+    def test_loop_bound_declines_a_symbolic_count_without_a_declaration(self):
+        # The same count with no declaration has no finite bound, so the proof
+        # declines as it did for every symbolic count before #6433.
+        from torch._inductor.virtualized import V
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+        from torch_spyre._inductor.pass_utils import declared_dims
+        from torch_spyre._inductor.read_copy_elision import _loop_advance_bound
+
+        shape_env = ShapeEnv()
+        # A symbol the ShapeEnv knows but nothing bounds: an unbacked size.
+        s1 = shape_env.create_unbacked_symint().node.expr
+        op, dep, info = self._looped_read(lambda u: 4096 * u, sympy.floor(s1 / 8))
+        graph = SimpleNamespace(sizevars=SimpleNamespace(shape_env=shape_env))
+
+        with declared_dims({}), V.set_graph_handler(graph):
+            self.assertIsNone(_loop_advance_bound(op, dep))
+
+    def test_loop_step_is_the_loop_variables_coefficient_in_the_index(self):
         d0, d1 = sympy.symbols("d0 d1", integer=True)
-        op = SimpleNamespace(
-            data=SimpleNamespace(
-                ranges=[Integer(64), Integer(128)], reduction_ranges=[]
-            )
-        )
-        dep = MemoryDep(
-            name="weight",
-            index=128 * d0 + d1,
+        from torch_spyre._inductor.read_copy_elision import _loop_advance_bound
+
+        op, dep, info = self._looped_read(
+            lambda u: 128 * d0 + d1 + 8192 * u,
+            Integer(3),
             var_names=(d0, d1),
             size=(Integer(64), Integer(128)),
         )
-        info = CoarseTileInfo(
-            loop_group_id=(0,),
-            loop_count=[Integer(3)],
-            loop_tiled_dims=[[0]],
-            tiled_dims_per_read=[[[(0, Integer(64))]]],
-        )
 
-        self.assertEqual(_loop_advance_bound(op, dep, info, 0), (0, 16384))
+        self.assertEqual(_loop_advance_bound(op, dep), (0, 16384))
 
-    def test_loop_bound_maps_output_and_reduction_dims_around_squeezed_dim(self):
-        from torch._inductor.dependencies import MemoryDep
+    def test_a_read_that_does_not_move_with_the_loop_has_no_bound(self):
         from torch_spyre._inductor.read_copy_elision import _loop_advance_bound
 
-        d0, d1, d2 = sympy.symbols("d0 d1 d2", integer=True)
-        op = SimpleNamespace(
-            data=SimpleNamespace(
-                ranges=[Integer(64), Integer(1)],
-                reduction_ranges=[Integer(32), Integer(16)],
-            )
-        )
-        dep = MemoryDep(
-            name="weight",
-            index=512 * d0 + 16 * d1 + d2,
-            var_names=(d0, d1, d2),
-            size=(Integer(64), Integer(32), Integer(16)),
-        )
-        info = CoarseTileInfo(
-            loop_group_id=(0,),
-            loop_count=[Integer(2)],
-            loop_tiled_dims=[[0, 2]],
-            tiled_dims_per_read=[
-                [
-                    [
-                        (0, Integer(8)),
-                        (2, Integer(4)),
-                    ]
-                ]
-            ],
-        )
+        op, dep, info = self._looped_read(lambda u: Integer(0), Integer(3))
 
-        self.assertEqual(_loop_advance_bound(op, dep, info, 0), (0, 4160))
+        self.assertIsNone(_loop_advance_bound(op, dep))
 
     def test_direct_read_storage_encoding_must_match(self):
         from torch_spyre._C import ElementArrangement
@@ -6079,200 +5131,69 @@ class TestReadCopyElisionProof(unittest.TestCase):
         )
 
 
-class TestPointSpliceAdvance(unittest.TestCase):
-    """_point_splice_advance_for_dep: the per-trip step of a point read.
+def _make_full_buffer_read_fixture():
+    """Build a real tiled Pointwise op that reads a full-size SpyreEmptyFallback.
 
-    Paged attention's in-body page gather reads one int32 page index per trip
-    (`index = 32*u0`, no iteration var), so its advance cannot be attributed
-    to a tiled dim and travels in squeezed_advance_per_read instead. The
-    coefficient recorded here is what SpyreKernel builds the
-    device_tile_advance_expr from, so dropping it re-reads the same page every
-    trip -- which compiles and returns a plausible-looking wrong answer.
+    Mirrors ``_make_real_pointwise_op`` (real IR, not mocks) but the input is
+    a genuine ``SpyreEmptyFallback`` buffer (constructed directly, bypassing
+    FX-node lowering) rather than a plain ``InputBuffer`` -- this is what
+    the tiled-op-reads-full-buffer shape.  The op's own
+    ranges are smaller than the full buffer's shape (8 rows out of 64),
+    modeling the tile-vs-full-buffer mismatch.
+
+    Caller must have an active graph handler (``V.set_graph_handler(...)``)
+    around this call, matching every other real-IR helper in this file.
+    Returns ``(tiled_op, full_deps, operations)`` ready to pass straight into
+    ``_insert_all_read_copy_ops``.
     """
+    from torch._inductor.ir import (
+        ComputedBuffer,
+        FixedLayout,
+        Pointwise,
+        StorageBox,
+        TensorBox,
+    )
 
-    @staticmethod
-    def _dep(index, var_names=(), size=()):
-        return inductor_deps.MemoryDep(
-            name="block_table", index=index, var_names=var_names, size=size
-        )
+    from torch_spyre._inductor.ir import SpyreEmptyFallback
 
-    def test_point_read_advance_is_the_loop_var_coefficient(self):
-        from torch_spyre._inductor.wsr.coarse_tile import _point_splice_advance_for_dep
+    device = torch.device("cpu")
+    dtype = torch.float32
 
-        u0 = sympy.Symbol("u0", integer=True)
-        advance = _point_splice_advance_for_dep(
-            self._dep(32 * u0), [(7, Integer(4))], {7: u0}
-        )
+    full_buf = SpyreEmptyFallback(
+        torch.ops.spyre.empty.default, [64, 128], device, dtype
+    )
+    full_buf.layout = FixedLayout(device, dtype, [64, 128], [128, 1])
+    full_box = TensorBox(StorageBox(full_buf))
 
-        self.assertEqual(advance, [[(Integer(32), Integer(1))]])
+    def inner_fn(index):
+        return full_box.make_loader()(index)
 
-    def test_point_read_not_moving_with_the_loop_gets_no_advance(self):
-        from torch_spyre._inductor.wsr.coarse_tile import _point_splice_advance_for_dep
+    pw = Pointwise.create(
+        device=device,
+        dtype=dtype,
+        inner_fn=inner_fn,
+        ranges=[Integer(8), Integer(128)],
+    )
+    pw_data = pw.data.data  # TensorBox -> StorageBox -> Pointwise
+    tiled_op = ComputedBuffer(
+        name="tiled_op0",
+        layout=FixedLayout(device, dtype, [Integer(8), Integer(128)], None),
+        data=pw_data,
+    )
+    tiled_op.operation_name = "tiled_op0"
+    tiled_op.origins = OrderedSet()
+    tiled_op.loop_member = LoopMember(
+        loop_group_id=(0,), loop_count=[Integer(8)], loop_tiled_dims=[[0]]
+    )
+    V.graph.name_to_buffer["tiled_op0"] = tiled_op
 
-        u0 = sympy.Symbol("u0", integer=True)
-        advance = _point_splice_advance_for_dep(
-            self._dep(Integer(0)), [(7, Integer(4))], {7: u0}
-        )
-
-        self.assertEqual(advance, [[]])
-
-    def test_dimensioned_read_is_left_to_the_tiled_dim_machinery(self):
-        """A read that has an iteration var is deliberately not covered.
-
-        Its advance belongs to a tiled dim; if that cannot be resolved the
-        plan must still be refused (UNRESOLVED_SPLICE_ADVANCE) rather than
-        silently given a dimensionless step.
-        """
-        from torch_spyre._inductor.wsr.coarse_tile import _point_splice_advance_for_dep
-
-        u0 = sympy.Symbol("u0", integer=True)
-        d0 = sympy_index_symbol("d0")
-        advance = _point_splice_advance_for_dep(
-            self._dep(32 * u0 + d0, var_names=(d0,), size=(Integer(32),)),
-            [(7, Integer(4))],
-            {7: u0},
-        )
-
-        self.assertEqual(advance, [[]])
-
-    def test_non_affine_point_read_is_rejected(self):
-        from torch_spyre._inductor.wsr.coarse_tile import _point_splice_advance_for_dep
-
-        u0 = sympy.Symbol("u0", integer=True)
-        with self.assertRaisesRegex(Unsupported, "not affine"):
-            _point_splice_advance_for_dep(self._dep(u0**2), [(7, Integer(4))], {7: u0})
-
-    def test_symbolic_stride_point_read_is_rejected(self):
-        from torch_spyre._inductor.wsr.coarse_tile import _point_splice_advance_for_dep
-
-        u0 = sympy.Symbol("u0", integer=True)
-        stride = sympy.Symbol("stride", integer=True)
-        with self.assertRaisesRegex(Unsupported, "constant stride"):
-            _point_splice_advance_for_dep(
-                self._dep(stride * u0), [(7, Integer(4))], {7: u0}
-            )
-
-    def test_rebase_handler_matches_exact_index(self):
-        from torch_spyre._inductor.wsr.coarse_tile import _PointReadRebaseHandler
-
-        u0 = sympy.Symbol("u0", integer=True)
-
-        class Recorder:
-            def __init__(self):
-                self.loads = []
-
-            def load(self, name, index):
-                self.loads.append((name, index))
-                return sympy.S.Zero
-
-        recorder = Recorder()
-        handler = _PointReadRebaseHandler(
-            recorder, {("block_table", 32 * u0): sympy.S.Zero}
-        )
-        handler.load("block_table", 32 * u0)
-        handler.load("block_table", 32 * u0 + 1)
-        handler.load("other", 32 * u0)
-
-        self.assertEqual(
-            recorder.loads,
-            [
-                ("block_table", sympy.S.Zero),
-                ("block_table", 32 * u0 + 1),
-                ("other", 32 * u0),
-            ],
-        )
-
-    def test_restickify_metadata_resolves_exact_dependency(self):
-        from torch_spyre._inductor.insert_restickify import (
-            _restickify_dep_index,
-            RestickifyArgInfo,
-        )
-        from torch_spyre._C import SpyreTensorLayout
-        from torch_spyre._inductor.ir import FixedTiledLayout
-
-        dummy_layout = FixedTiledLayout(
-            torch.device("cpu"),
-            torch.float16,
-            [Integer(1)],
-            [Integer(1)],
-            SpyreTensorLayout([1], torch.float16),
-        )
-
-        u0 = sympy.Symbol("u0", integer=True)
-        deps = [self._dep(32 * u0), self._dep(32 * u0 + 1)]
-
-        self.assertEqual(
-            _restickify_dep_index(
-                deps,
-                RestickifyArgInfo(
-                    arg_name="block_table",
-                    dep_index=32 * u0 + 1,
-                    occurrence=0,
-                    target_layout=dummy_layout,
-                ),
-            ),
-            1,
-        )
-
-    def test_legacy_restickify_metadata_rejects_ambiguous_name(self):
-        from torch_spyre._inductor.insert_restickify import (
-            _restickify_dep_index,
-            RestickifyArgInfo,
-        )
-        from torch_spyre._C import SpyreTensorLayout
-        from torch_spyre._inductor.ir import FixedTiledLayout
-
-        dummy_layout = FixedTiledLayout(
-            torch.device("cpu"),
-            torch.float16,
-            [Integer(1)],
-            [Integer(1)],
-            SpyreTensorLayout([1], torch.float16),
-        )
-
-        u0 = sympy.Symbol("u0", integer=True)
-        deps = [self._dep(32 * u0), self._dep(32 * u0 + 1)]
-
-        with self.assertRaisesRegex(AssertionError, "matches multiple reads"):
-            _restickify_dep_index(
-                deps,
-                RestickifyArgInfo(
-                    arg_name="block_table",
-                    dep_index=None,
-                    occurrence=0,
-                    target_layout=dummy_layout,
-                ),
-            )
-
-    def test_restickify_metadata_rejects_missing_exact_dependency(self):
-        from torch_spyre._inductor.insert_restickify import (
-            _restickify_dep_index,
-            RestickifyArgInfo,
-        )
-        from torch_spyre._C import SpyreTensorLayout
-        from torch_spyre._inductor.ir import FixedTiledLayout
-
-        dummy_layout = FixedTiledLayout(
-            torch.device("cpu"),
-            torch.float16,
-            [Integer(1)],
-            [Integer(1)],
-            SpyreTensorLayout([1], torch.float16),
-        )
-
-        u0 = sympy.Symbol("u0", integer=True)
-        deps = [self._dep(32 * u0)]
-
-        with self.assertRaisesRegex(AssertionError, "no matching"):
-            _restickify_dep_index(
-                deps,
-                RestickifyArgInfo(
-                    arg_name="block_table",
-                    dep_index=32 * u0 + 1,
-                    occurrence=0,
-                    target_layout=dummy_layout,
-                ),
-            )
+    operations = [full_buf, tiled_op]
+    full_deps = [
+        dep
+        for dep in tiled_op.get_read_writes().reads
+        if dep.name == full_buf.get_name()
+    ]
+    return tiled_op, full_deps, operations
 
 
 class TestIsReadAdvancingAnywhere(unittest.TestCase):
@@ -6300,80 +5221,59 @@ class TestIsReadAdvancingAnywhere(unittest.TestCase):
     def tearDown(self):
         self._graph_ctx.__exit__(None, None, None)
 
-    def test_advancing_copy_in_read_detected(self):
-        from torch_spyre._inductor.scratchpad.utils import (
-            _get_buffer_user_deps,
-            _is_read_advancing_anywhere,
-        )
+    def _reader_with_index(self, index):
+        """The fixture's tiled op, listing loop variable ``u0`` for its one level, with
+        its read of the full buffer indexed by ``index``.
+
+        Returns ``(full buffer name, user deps)``. The op is real IR; only its
+        dependencies are replaced, so the index can carry (or lack) ``u0``.
+        """
+        from torch._inductor.dependencies import MemoryDep
+
+        from torch_spyre._inductor.scratchpad.utils import _get_buffer_user_deps
 
         tiled_op, full_deps, operations = _make_full_buffer_read_fixture()
-        self.assertEqual(len(full_deps), 1)
-        full_buf = V.graph.get_buffer(full_deps[0].name)
-        # full_buf itself has no loop_info -- its write is fixed (it is
-        # never produced inside a coarse-tile loop). tiled_op reads it via
-        # an advancing copy-in: dim 0 divided across tiled_op's own outer
-        # loop (matches the fixture's loop_count=[8] over dim 0).
-        tiled_op.loop_info.tiled_dims_per_read = [[[(0, Integer(8))]]]
+        name = full_deps[0].name
+        d0, d1 = sympy_index_symbol("d0"), sympy_index_symbol("d1")
+        u0 = sympy.Symbol("u0", integer=True, nonnegative=True)
+        tiled_op.dim_hints = [
+            DimHint(
+                dim_names=[],
+                split_count=1,
+                loop_var=u0,
+                is_reduction=False,
+                loop_var_range=Integer(8),
+            )
+        ]
+        dep = MemoryDep(name, index(u0, d0, d1), (d0, d1), (8, 128))
+        tiled_op.get_read_writes = lambda: SimpleNamespace(
+            reads=OrderedSet([dep]), writes=OrderedSet()
+        )
+        return name, _get_buffer_user_deps(SimpleNamespace(operations=operations))
 
-        fake_graph = SimpleNamespace(operations=operations)
-        buf_user_deps = _get_buffer_user_deps(fake_graph)
-        self.assertTrue(_is_read_advancing_anywhere(full_buf.get_name(), buf_user_deps))
+    def test_advancing_copy_in_read_detected(self):
+        """The reader's copy-in moves with its loop: ``u0`` is in the index."""
+        from torch_spyre._inductor.scratchpad.utils import _is_read_advancing_anywhere
+
+        name, buf_user_deps = self._reader_with_index(
+            lambda u0, d0, d1: 128 * d0 + d1 + 8 * u0
+        )
+        self.assertTrue(_is_read_advancing_anywhere(name, buf_user_deps))
 
     def test_fixed_copy_in_read_not_detected(self):
-        """Same shape, but the reader's copy-in is fixed (not advancing):
-        the dep has no tiled levels at all (empty outer list)."""
-        from torch_spyre._inductor.scratchpad.utils import (
-            _get_buffer_user_deps,
-            _is_read_advancing_anywhere,
-        )
+        """Same shape, but the reader's copy-in is fixed: the loop variable is not in
+        its index, so the read is re-entered at the same address every trip."""
+        from torch_spyre._inductor.scratchpad.utils import _is_read_advancing_anywhere
 
-        tiled_op, full_deps, operations = _make_full_buffer_read_fixture()
-        full_buf = V.graph.get_buffer(full_deps[0].name)
-        tiled_op.loop_info.tiled_dims_per_read = [[]]
-
-        fake_graph = SimpleNamespace(operations=operations)
-        buf_user_deps = _get_buffer_user_deps(fake_graph)
-        self.assertFalse(
-            _is_read_advancing_anywhere(full_buf.get_name(), buf_user_deps)
-        )
-
-    def test_fixed_copy_in_read_with_empty_levels_not_detected(self):
-        """Fixed can also show up as a non-empty outer list whose every
-        per-level entry is itself empty -- e.g. tiled_op has one loop level
-        that does not divide any dim this dep's index depends on.
-        _general_tile_advance's own per-level loop (`if not
-        dim_extent_pairs: continue`) never contributes a term for such a
-        level, so this must be treated as fixed too, not merely "has some
-        levels" (regression coverage: an earlier version of this check used
-        a shallow `if tiled_dims_per_read[dep_idx]:` truthiness test, which
-        wrongly treated [[]] as advancing since the outer list is
-        non-empty)."""
-        from torch_spyre._inductor.scratchpad.utils import (
-            _get_buffer_user_deps,
-            _is_read_advancing_anywhere,
-        )
-
-        tiled_op, full_deps, operations = _make_full_buffer_read_fixture()
-        full_buf = V.graph.get_buffer(full_deps[0].name)
-        tiled_op.loop_info.tiled_dims_per_read = [[[]]]
-
-        fake_graph = SimpleNamespace(operations=operations)
-        buf_user_deps = _get_buffer_user_deps(fake_graph)
-        self.assertFalse(
-            _is_read_advancing_anywhere(full_buf.get_name(), buf_user_deps)
-        )
+        name, buf_user_deps = self._reader_with_index(lambda u0, d0, d1: 128 * d0 + d1)
+        self.assertFalse(_is_read_advancing_anywhere(name, buf_user_deps))
 
     def test_unrelated_buffer_not_detected(self):
-        from torch_spyre._inductor.scratchpad.utils import (
-            _get_buffer_user_deps,
-            _is_read_advancing_anywhere,
+        from torch_spyre._inductor.scratchpad.utils import _is_read_advancing_anywhere
+
+        _, buf_user_deps = self._reader_with_index(
+            lambda u0, d0, d1: 128 * d0 + d1 + 8 * u0
         )
-
-        tiled_op, full_deps, operations = _make_full_buffer_read_fixture()
-        tiled_op.loop_info.tiled_dims_per_read = [[[(0, Integer(8))]]]
-
-        fake_graph = SimpleNamespace(operations=operations)
-        buf_user_deps = _get_buffer_user_deps(fake_graph)
         self.assertFalse(_is_read_advancing_anywhere("no_such_buffer", buf_user_deps))
 
 
@@ -6481,7 +5381,7 @@ def _make_tiled_reduction_op(
     in wsr/coarse_tile.py). Also stamps one reduction DimHint per reduction
     dim at hint_id=0, matching TestPlanTilingPropagation._plan_for's levels
     (which pair every level with literal hint_id 0), so
-    _group_reduction_tiled_levels_in_group/_plan_tiling_propagation's
+    _group_reduction_tiled_levels_in_group/lower_loop_tiling's
     has_tiled_reduction check (added by a462da6d) can recognize the tiled
     reduction dim instead of seeing an empty dim_hints list.
     """
@@ -6510,7 +5410,7 @@ def _make_tiled_reduction_op(
     op.get_layout.return_value = layout
     op.get_operation_name.return_value = name
     op.get_name.return_value = name
-    op.loop_info = CoarseTileInfo(
+    op.loop_member = LoopMember(
         loop_group_id=loop_group_id,
         loop_count=list(loop_count),
         loop_tiled_dims=[list(d) for d in loop_tiled_dims],
@@ -6584,9 +5484,9 @@ class TestCoarseTileReductionPropagation(unittest.TestCase):
             loop_count=[Integer(2), Integer(4)],
             loop_tiled_dims=[[0], []],
         )
-        op.loop_info.loop_tiled_reduction_dims = [[], [0]]
+        op.loop_member.loop_tiled_reduction_dims = [[], [0]]
         _validate_planned_reduction_tiling(
-            op, op.loop_info.loop_tiled_dims, op.loop_info.loop_tiled_reduction_dims
+            op, op.loop_member.loop_tiled_dims, op.loop_member.loop_tiled_reduction_dims
         )  # must not raise
 
     def test_reduction_output_dim_tiled_ok(self):
@@ -6606,15 +5506,15 @@ class TestCoarseTileReductionPropagation(unittest.TestCase):
         )
         # output-dim-only tiling should not raise
         _validate_planned_reduction_tiling(
-            op, op.loop_info.loop_tiled_dims, op.loop_info.loop_tiled_reduction_dims
+            op, op.loop_member.loop_tiled_dims, op.loop_member.loop_tiled_reduction_dims
         )
 
 
 class TestValidatePlannedReductionTiling(unittest.TestCase):
     """Tests for _validate_planned_reduction_tiling: raising on unsupported
-    cases, passing on supported ones. Called from plan_coarse_tile_groups
+    cases, passing on supported ones. Called from build_loop_tiling_plan
     (planning time) with the op's own per-level tiled-dims lists, before any
-    loop_info is stamped."""
+    loop_member is stamped."""
 
     def _make_op(self, loop_tiled_dims, loop_tiled_reduction_dims):
         from torch._inductor.ir import ComputedBuffer, Reduction
@@ -6626,7 +5526,7 @@ class TestValidatePlannedReductionTiling(unittest.TestCase):
         op = MagicMock(spec=ComputedBuffer)
         op.data = data
         op.get_name.return_value = "test_op"
-        op.loop_info = CoarseTileInfo(
+        op.loop_member = LoopMember(
             loop_group_id=(0,),
             loop_count=[Integer(4)],
             loop_tiled_dims=loop_tiled_dims,
@@ -7428,13 +6328,13 @@ class TestSymbolKind(unittest.TestCase):
         self.assertNotIn("input_arg_extract", op1_operand)
 
 
-class TestCoarseTileInfoReductionField(unittest.TestCase):
-    """CoarseTileInfo carries loop_tiled_reduction_dims parallel to loop_tiled_dims."""
+class TestLoopInfoReductionField(unittest.TestCase):
+    """LoopMember carries loop_tiled_reduction_dims parallel to loop_tiled_dims."""
 
     def test_field_present_and_defaults_to_empty(self):
-        from torch_spyre._inductor.loop_info import CoarseTileInfo
+        from torch_spyre._inductor.loop_node import LoopMember
 
-        info = CoarseTileInfo(
+        info = LoopMember(
             loop_group_id=(0,),
             loop_count=[Integer(4)],
             loop_tiled_dims=[[0]],
@@ -7442,9 +6342,9 @@ class TestCoarseTileInfoReductionField(unittest.TestCase):
         self.assertEqual(info.loop_tiled_reduction_dims, [])
 
     def test_field_can_be_set(self):
-        from torch_spyre._inductor.loop_info import CoarseTileInfo
+        from torch_spyre._inductor.loop_node import LoopMember
 
-        info = CoarseTileInfo(
+        info = LoopMember(
             loop_group_id=(0,),
             loop_count=[Integer(4)],
             loop_tiled_dims=[[]],
@@ -7454,9 +6354,9 @@ class TestCoarseTileInfoReductionField(unittest.TestCase):
 
     def test_nested_parallel_shape(self):
         """For a two-level nest, both fields have two sub-lists."""
-        from torch_spyre._inductor.loop_info import CoarseTileInfo
+        from torch_spyre._inductor.loop_node import LoopMember
 
-        info = CoarseTileInfo(
+        info = LoopMember(
             loop_group_id=(0, 0),
             loop_count=[Integer(2), Integer(4)],
             loop_tiled_dims=[[0], []],
@@ -7775,7 +6675,7 @@ class TestReductionIdentityValues(unittest.TestCase):
 
 
 class TestCopyOpMetadataAttrCoverage(unittest.TestCase):
-    """Unit test for loop_info.py's _SPYRE_METADATA_ATTRS coverage."""
+    """Unit test for pass_utils' _SPYRE_METADATA_ATTRS coverage."""
 
     def test_copy_op_metadata_no_longer_carries_old_attr_name(self):
         src = SimpleNamespace()
@@ -7785,7 +6685,7 @@ class TestCopyOpMetadataAttrCoverage(unittest.TestCase):
         self.assertFalse(hasattr(dst, "_coarse_tile_dim_advance"))
 
     def test_copy_op_metadata_invalidates_read_copy_elision_record(self):
-        from torch_spyre._inductor.loop_info import ReadCopyElisionRecord
+        from torch_spyre._inductor.read_copy_elision import ReadCopyElisionRecord
 
         src = SimpleNamespace()
         src._read_copy_elision_record = ReadCopyElisionRecord(
@@ -7799,6 +6699,17 @@ class TestCopyOpMetadataAttrCoverage(unittest.TestCase):
         copy_op_metadata(src, dst)
 
         self.assertFalse(hasattr(dst, "_read_copy_elision_record"))
+
+    def test_copy_op_metadata_keeps_undivided_extents(self):
+        """A rebuild of an unevenly tiled op keeps the extents it was divided
+        from; without them ``_undivided_ranges`` takes the rounded-up tile."""
+        src = SimpleNamespace()
+        setattr(src, UNDIVIDED_EXTENTS_ATTR, {0: 7})
+        dst = SimpleNamespace()
+
+        copy_op_metadata(src, dst)
+
+        self.assertEqual(getattr(dst, UNDIVIDED_EXTENTS_ATTR), {0: 7})
 
 
 class TestCoeffThroughFloor(unittest.TestCase):
@@ -7960,8 +6871,9 @@ class TestPredictFrame(unittest.TestCase):
     def tearDown(self):
         self._graph_ctx.__exit__(None, None, None)
 
-    def _apply_and_compare(self, shape, tiling, levels, host_stride=None):
-        op = _ftl_pointwise(shape, host_stride=host_stride)
+    def _apply_and_compare(self, shape, tiling, levels, host_stride=None, op=None):
+        if op is None:
+            op = _ftl_pointwise(shape, host_stride=host_stride)
 
         # the predictor must not mutate the op.
         ranges_before = list(op.data.ranges)
@@ -7980,24 +6892,12 @@ class TestPredictFrame(unittest.TestCase):
 
         # mutate the IR and check that the mutation matches the predicted values
         op.dim_hints = tile_spec_to_dim_hints(op, tiling, list(range(len(tiling.axes))))
-        coarse_tile_post_stickify(_graph([op]), [([op], levels)])
+        _divide_like_the_lowering(op, levels)
 
         self.assertEqual(pred_ranges, [int(r) for r in op.data.ranges])
         self.assertEqual(pred_devsize, list(op.layout.device_layout.device_size))
         self.assertEqual(pred_stride, [int(s) for s in op.layout.stride])
         self.assertEqual(pred_stridemap, list(op.layout.device_layout.stride_map))
-
-    def test_offset_is_kept(self):
-        """The tile's layout keeps the output layout's own offset, as the
-        applier does: it resizes that layout in place."""
-        tiling = TileSpec((TileAxis(0, 4),))
-        op = _ftl_pointwise((512, 256, 128))
-        op.layout.offset = Integer(4096)
-        frame = predict_frame(op, tiling)
-        self.assertEqual(frame.layout.offset, 4096)
-        op.dim_hints = tile_spec_to_dim_hints(op, tiling, [0])
-        coarse_tile_post_stickify(_graph([op]), [([op], [(0, Integer(4))])])
-        self.assertEqual(op.layout.offset, frame.layout.offset)
 
     def test_a_symbolic_dim_refuses_a_tiling_on_a_static_dim(self):
         """A dim left symbolic by a recompile for a second shape leaves the op
@@ -8046,12 +6946,98 @@ class TestPredictFrame(unittest.TestCase):
             (512, 256, 128), TileSpec((TileAxis(0, 4),)), [(0, Integer(4))]
         )
 
-    def test_nested_output_axes(self):
-        self._apply_and_compare(
-            (512, 256, 128),
-            TileSpec((TileAxis(0, 4), TileAxis(1, 2))),
-            [(0, Integer(4)), (1, Integer(2))],
+    @staticmethod
+    def _reading_rows(shape, held, name):
+        """A pointwise op over ``shape`` whose one input holds ``held`` rows
+        on the device, so dim 0 may be tiled into padding up to ``held``."""
+        from torch._inductor.ir import FlexibleLayout
+        from torch_spyre._C import SpyreTensorLayout
+        from torch_spyre._inductor.ir import FixedTiledLayout
+
+        dtype = torch.float16
+        size = [int(s) for s in shape]
+        stride = [int(s) for s in FlexibleLayout.contiguous_strides(size)]
+        held_size = [held, *size[1:]]
+        dims = list(range(len(size)))
+        return _real_pointwise_core(
+            name,
+            size,
+            [
+                FixedTiledLayout(
+                    "spyre:0",
+                    dtype,
+                    held_size,
+                    stride,
+                    SpyreTensorLayout(held_size, stride, dtype, dims),
+                )
+            ],
+            FixedTiledLayout(
+                "spyre:0",
+                dtype,
+                size,
+                stride,
+                SpyreTensorLayout(size, stride, dtype, dims),
+            ),
+            device=torch.device("spyre:0"),
+            dtype=dtype,
         )
+
+    def test_an_uneven_output_axis(self):
+        """3 tiles of 4 over 10 rows (#741 stage 2): the frame is one tile of
+        4 rows, as the lowering divides it, over a source holding 12."""
+        tiling = TileSpec((TileAxis(0, 3),))
+        op = self._reading_rows((10, 64), held=12, name="uneven")
+        self.assertEqual([int(r) for r in predict_frame(op, tiling).ranges], [4, 64])
+        self._apply_and_compare(None, tiling, [(0, Integer(3))], op=op)
+
+    def test_the_allocator_sizes_an_uneven_tile_and_its_padding(self):
+        """What the solve prices an uneven tiling by: its footprint is the
+        predicted tile of 4 rows, not 10 / 3 of them, and it runs the op over
+        12 rows of a device extent of 10."""
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _uneven_padded_extents,
+            _uneven_tile_sizes,
+        )
+        from torch_spyre._inductor.scratchpad.plan_solver import (
+            CoreDivision,
+            CoreDivisionBuffer,
+        )
+
+        op = self._reading_rows((10, 64), held=12, name="sized")
+        even, uneven = (TileSpec((TileAxis(0, count),)) for count in (2, 3))
+        buffer = CoreDivisionBuffer(
+            "sized",
+            10 * 64 * 2,
+            [0, 1],
+            core_divisions=[
+                CoreDivision(),
+                CoreDivision(tiling=even),
+                CoreDivision(tiling=uneven),
+            ],
+        )
+        buffer.tile_sizes = _uneven_tile_sizes(op, buffer)
+        self.assertEqual(buffer.tile_sizes, {uneven: 4 * 64 * 2})
+        self.assertEqual([buffer.per_core_size(i) for i in range(3)], [1280, 640, 512])
+        buffer.padded_extents = _uneven_padded_extents(op, buffer)
+        self.assertEqual(buffer.padded_extents, {0: (10, 10)})
+        self.assertEqual(
+            [buffer.padded_extent(0, cd.tiling) for cd in buffer.core_divisions],
+            [10, 10, 12],
+        )
+        self.assertEqual(
+            [buffer.padding(0, cd.tiling) for cd in buffer.core_divisions], [0, 0, 2]
+        )
+        self.assertEqual(
+            [buffer.padded_size(cd.tiling) for cd in buffer.core_divisions],
+            [1280, 1280, 1536],
+        )
+
+    def test_an_uneven_output_axis_over_an_unpadded_source_is_refused(self):
+        tiling = TileSpec((TileAxis(0, 3),))
+        op = self._reading_rows((10, 64), held=10, name="unpadded")
+        self.assertIsNone(predict_frame(op, tiling))
+        self.assertIn("arrive padded", _rejection_reason(op, tiling))
+        self.assertIsNotNone(predict_frame(op, TileSpec((TileAxis(0, 2),))))
 
     def test_non_outermost_axis(self):
         self._apply_and_compare(
@@ -8105,22 +7091,6 @@ class TestPredictFrame(unittest.TestCase):
             (512, 256, 128), TileSpec((TileAxis(1, 256),)), [(0, Integer(256))]
         )
 
-    def test_unit_extent_level_followed_by_another_level(self):
-        """A dim tiled to extent 1 by a *non-final* level.
-
-        With a stick host dim of exactly one stick (64 elems at fp16), the
-        tile-count dim has size 1 too. ``_resize_device_layout`` used to match
-        it to host dim 0 by size once level 1 put that at extent 1, collapsing
-        its stride to ``0`` at level 2, which a one-shot full->tile resize
-        never did; hence ``_predict_output_layout`` resizes once per level,
-        as ``_divide_ranges`` does.
-        """
-        self._apply_and_compare(
-            (2, 512, 64),
-            TileSpec((TileAxis(0, 2), TileAxis(1, 2))),
-            [(0, Integer(2)), (1, Integer(2))],
-        )
-
 
 class TestPredictFrameReduction(unittest.TestCase):
     """``predict_frame`` == what the applier does, for *reduction* axes.
@@ -8132,9 +7102,9 @@ class TestPredictFrameReduction(unittest.TestCase):
     ``reduction_ranges``, and only the applier says which entry, so only a test
     that pairs the two can catch the frames drifting apart.
 
-    Applies via ``plan_coarse_tile_groups`` + ``_apply_plan`` rather than
-    ``coarse_tile_post_stickify``: the full entry point also runs
-    ``_insert_all_reduction_ops``, whose accumulator construction lowers a real
+    Applies via ``build_loop_tiling_plan`` + ``lower_loop_tiling`` rather than
+    ``tile_groups``: the full entry point also runs
+    ``_lower_reduction``, whose accumulator construction lowers a real
     ``spyre.empty`` FX node that this harness cannot provide (see
     ``TestApplyPlanTiledDims``' docstring). That is the right scope anyway --
     ``predict_frame`` predicts the *frame*, and deliberately does not predict
@@ -8185,8 +7155,7 @@ class TestPredictFrameReduction(unittest.TestCase):
 
         op.dim_hints = tile_spec_to_dim_hints(op, tiling, [hint_id])
         levels = [(hint_id, Integer(tiling.axes[0].count))]
-        plan = plan_coarse_tile_groups([op], [([op], levels)])
-        _apply_plan([op], (0,), levels, {op.get_operation_name(): 0}, plan)
+        _divide_like_the_lowering(op, levels)
 
         # the applier must actually have tiled something
         self.assertNotEqual(
@@ -8351,6 +7320,15 @@ class TestValidateTiling(unittest.TestCase):
         spec = TileSpec((TileAxis(0, 2, is_reduction=True),))
         self.assertIsNone(predict_frame(op, spec))
 
+    def test_an_uneven_reduction_count_is_refused(self):
+        # Only an output range may run into padding (#741 stage 2): the
+        # padding of a reduced input would be summed into the result.
+        op = self._reduction_op([8], [10], [8, 10], [10, 1], "val_red_uneven")
+        spec = TileSpec((TileAxis(0, 2, is_reduction=True),))
+        self.assertIsNotNone(predict_frame(op, spec))  # non-vacuity
+        spec = TileSpec((TileAxis(0, 3, is_reduction=True),))
+        self.assertIsNone(predict_frame(op, spec))
+
     def test_reduction_host_dim_out_of_bounds_rejected(self):
         op = self._reduction_op([8], [16], [8, 16], [16, 1], "val_red_oob")
         spec = TileSpec((TileAxis(1, 2, is_reduction=True),))  # only 1 red var
@@ -8510,17 +7488,15 @@ class TestValidateTiling(unittest.TestCase):
         )
         self.assertIsNone(predict_frame(op, spec))
 
-    def test_indivisible_extent_returns_none(self):
-        """Coarse tiling emits equal-sized tiles, so an extent that is not a
-        multiple of its count has no per-tile frame.
-
-        Divisibility is the one rejection ``_rejection_reason`` does not screen
-        -- it is detected at each division site instead, so that the gate need
-        not restate the level-by-level layout walk. Those sites must drop the
-        candidate the same way the gate does, by value.
-        """
+    def test_indivisible_extent_over_an_unpadded_source_returns_none(self):
+        """Coarse tiling emits equal-sized tiles, so a count that does not
+        divide its extent runs the last tile into padding (#741 stage 2). Its
+        input holds only the extent, so the gate refuses it with
+        ``uneven_tiling_reason``'s reason, as the lowering would."""
         op = _ftl_pointwise((300, 256), name="val_indivisible")
-        self.assertIsNone(_rejection_reason(op, TileSpec((TileAxis(0, 8),))))
+        self.assertIn(
+            "arrive padded", _rejection_reason(op, TileSpec((TileAxis(0, 8),)))
+        )
         self.assertIsNone(predict_frame(op, TileSpec((TileAxis(0, 8),))))
         # ... and the divisible neighbour on the same op still predicts.
         frame = predict_frame(op, TileSpec((TileAxis(0, 4),)))
@@ -9004,57 +7980,6 @@ class TestTileSpecLoweringReduction(unittest.TestCase):
             [1, 2],
         )
 
-    def test_unit_reduction_dim_tiles_the_named_dim(self):
-        """``host_dim`` counts the squeezed reduction dims, so on ``[1, 8, 16]``
-        host_dim 0 names the 8 and host_dim 1 the 16. The applier must divide
-        that dim's ``reduction_ranges`` entry, not the entry at the squeezed
-        position."""
-        for host_dim, count, expected in ((0, 2, [1, 4, 16]), (1, 4, [1, 8, 4])):
-            with self.subTest(host_dim=host_dim):
-                op = self._unit_dim_op(f"buf_unit{host_dim}")
-                loop_var = reduction_loop_vars(op)[host_dim]
-                spec = TileSpec((TileAxis(host_dim, count, is_reduction=True),))
-                op.dim_hints = tile_spec_to_dim_hints(op, spec, [1])
-                levels = [(1, Integer(count))]
-                plan = plan_coarse_tile_groups([op], [([op], levels)])
-                _apply_plan([op], (0,), levels, {op.get_operation_name(): 0}, plan)
-                self.assertEqual([int(r) for r in op.data.reduction_ranges], expected)
-                # ... and the loop the hint named is the one that shrank.
-                (read,) = op.get_read_writes().reads
-                self.assertEqual(int(read.ranges[loop_var]), expected[host_dim + 1])
-
-    def test_trailing_broadcast_reduction_dim_tiles_the_named_dim(self):
-        """A reduction dim no read walks (an expanded operand: stride 0) is the
-        last one, so Inductor drops its loop variable from every read dep and
-        ``reduction_loop_vars`` comes back shorter than the non-size-1 dims.
-        What is left is a prefix of them, so the k-th loop variable still
-        belongs to the k-th non-size-1 dim and the hint must tile it, not be
-        dropped."""
-        for reduction_ranges, in_shape_stride, pos, expected in (
-            ([8, 16], ([8, 8, 16], [8, 1, 0]), 0, [4, 16]),
-            ([1, 8, 16], ([8, 1, 8, 16], [8, 8, 1, 0]), 1, [1, 4, 16]),
-        ):
-            with self.subTest(reduction_ranges=reduction_ranges):
-                op = _make_real_reduction_op(
-                    ranges=[Integer(8)],
-                    reduction_ranges=[Integer(r) for r in reduction_ranges],
-                    input_shape_stride=in_shape_stride,
-                    name=f"buf_bcast{len(reduction_ranges)}",
-                    hints=((1, 1),),
-                )
-                # Not vacuous: only the 8 has a loop variable.
-                (loop_var,) = reduction_loop_vars(op)
-                self.assertEqual(_loop_var_to_reduction_ranges_pos(op, loop_var), pos)
-                spec = TileSpec((TileAxis(0, 2, is_reduction=True),))
-                op.dim_hints = tile_spec_to_dim_hints(op, spec, [1])
-                levels = [(1, Integer(2))]
-                plan = plan_coarse_tile_groups([op], [([op], levels)])
-                _apply_plan([op], (0,), levels, {op.get_operation_name(): 0}, plan)
-                self.assertEqual(op.loop_info.loop_tiled_reduction_dims, [[pos]])
-                self.assertEqual([int(r) for r in op.data.reduction_ranges], expected)
-                (read,) = op.get_read_writes().reads
-                self.assertEqual(int(read.ranges[loop_var]), 4)
-
     def test_loop_vars_that_do_not_pair_raise(self):
         """Loop variables that do not pair one-to-one with the non-size-1
         reduction dims (a leaked broadcast symbol, say) leave the applier no
@@ -9396,7 +8321,7 @@ class TestPlannedFullBufferLayout(unittest.TestCase):
         # The live graph's own list: _allocate_full_buffer lowers into it.
         operations = V.graph.operations
         operations.extend([op, reader])
-        coarse_tile_post_stickify(V.graph, [([op], levels)])
+        tile_groups(V.graph, [([op], levels)])
         return operations
 
     def _assert_full_buffers_keep(self, operations, op, size, device_layout):
@@ -9424,52 +8349,6 @@ class TestPlannedFullBufferLayout(unittest.TestCase):
                     list(device_layout.stride_map),
                 )
 
-    def test_copy_out_full_buffer(self):
-        # Two dims tiled all the way down: the tile is [1, 1, 128].
-        op = _make_real_tiled_op("pw_full", [3, 5, 128])
-        original = op.layout.device_layout
-        operations = self._tile(op, (TileAxis(0, 3), TileAxis(1, 5)))
-        self.assertEqual(op.loop_info.propagation.kind, "copy_out")
-        self.assertEqual([int(s) for s in op.layout.size], [1, 1, 128])
-        self._assert_full_buffers_keep(operations, op, [3, 5, 128], original)
-
-    def _assert_reduction_accumulator_keeps_layout(self, axes):
-        # The stick dim tiled down to one stick, beside a reduction-range
-        # level: the tile's tile-count device dim has extent 1, like dim 0's
-        # would if it were 1.
-        op = _make_real_tiled_op("red_full", [6, 256], [8])
-        original = op.layout.device_layout
-        operations = self._tile(op, axes)
-        self.assertEqual(op.loop_info.propagation.kind, "reduction")
-        self.assertEqual([int(s) for s in op.layout.size], [6, 64])
-        self._assert_full_buffers_keep(operations, op, [6, 256], original)
-
-    def test_reduction_full_accumulator_under_an_outer_output_level(self):
-        # A copy fills the full accumulator once per outer tile.
-        self._assert_reduction_accumulator_keeps_layout(
-            (TileAxis(1, 4), TileAxis(0, 2, is_reduction=True))
-        )
-
-    def test_reduction_full_accumulator_over_an_inner_output_level(self):
-        # The combine op writes the full accumulator directly.
-        self._assert_reduction_accumulator_keeps_layout(
-            (TileAxis(0, 2, is_reduction=True), TileAxis(1, 4))
-        )
-
-    def test_combine_op_does_not_inherit_the_tiled_ops_unit_steps(self):
-        # A reduction range tiled all the way down leaves its step on the
-        # tiled op's read. The combine op reads the per-tile partial and the
-        # accumulator instead, and neither advances by that step.
-        op = _make_real_tiled_op("red_unit", [14, 128], [16])
-        operations = self._tile(
-            op, (TileAxis(0, 7), TileAxis(0, 16, is_reduction=True))
-        )
-        self.assertTrue(any(any(r) for r in op.loop_info.squeezed_advance_per_read))
-        (combine,) = [
-            o for o in operations if o.get_name().startswith("coarse_tile_combine_")
-        ]
-        self.assertEqual(combine.loop_info.squeezed_advance_per_read, [])
-
     def test_full_buffer_without_a_planned_layout_raises(self):
         # Post-stickify, the full buffer's layout is not grown back from the
         # tile's: with no layout given, the allocation raises before it lowers
@@ -9491,7 +8370,7 @@ class TestPlannedFullBufferLayout(unittest.TestCase):
                 [Integer(s) for s in size],
                 tuple(Integer(s) for s in FlexibleLayout.contiguous_strides(size)),
                 operations,
-                0,
+                op,
             )
         self.assertEqual((len(operations), len(V.graph.graph.nodes)), before)
 
@@ -9630,20 +8509,16 @@ class TestDerivedBases(unittest.TestCase):
     def test_group_idx_offset_avoids_existing_loop_group_ids(self):
         op = _make_op(_make_pointwise([Integer(64)]), "op0")
         self.assertEqual(_derive_group_idx_offset(_graph([op])), 0)
-        op.loop_info = CoarseTileInfo(
+        op.loop_member = LoopMember(
             loop_group_id=(3,), loop_count=[Integer(2)], loop_tiled_dims=[[0]]
         )
         self.assertEqual(_derive_group_idx_offset(_graph([op])), 4)
 
 
 class TestApplyTilingsEquivalence(unittest.TestCase):
-    """``apply_tilings`` reduces to the hint path.
-
-    Both paths call the same coarse_tile_post_stickify(); the pass just builds
-    its (groups, group_idx_offset, dim_hints) inputs from a TileSpec instead of
-    pre-stamped hints. Feeding structurally identical inputs to the identical function
-    yields identical output, which is asserted end-to-end here on the stamped
-    loop_info and the divided ranges.
+    """``apply_tilings`` builds the groups, hint ids and dim hints from a TileSpec
+    and hands them to ``tile_groups``; these tests pin what it leaves on the ops
+    (hint ids, group ids, divided ranges, ``symbols_on_tile``) and what it refuses.
     """
 
     def setUp(self):
@@ -9673,67 +8548,20 @@ class TestApplyTilingsEquivalence(unittest.TestCase):
         op.dim_hints = []
         return op
 
-    def _loop_fields(self, op):
-        li = op.loop_info
-        return (
-            tuple(li.loop_group_id),
-            list(li.loop_count),
-            [list(x) for x in li.loop_tiled_dims],
-        )
-
-    def test_single_level_matches_direct_call(self):
-        # Reference: hint path, hint_id 0, group 0.
-        ref = _make_hinted_op(_make_pointwise([Integer(256)]), "op0", hints=((0, 0),))
-        coarse_tile_post_stickify(_graph([ref]), [([ref], [(0, Integer(4))])])
-        ref_fields = self._loop_fields(ref)
-        ref_range = ref.data.ranges[0]
-
-        # apply_tilings: same tiling expressed as a TileSpec.
-        got = self._bare([256], "op0")
-        apply_tilings({"op0": TileSpec((TileAxis(0, 4),))}, _graph([got]))
-        self.assertEqual(self._loop_fields(got), ref_fields)
-        self.assertEqual(got.data.ranges[0], ref_range)
-        # And the win is visible: dim 0 divided by 4.
-        self.assertEqual(got.data.ranges[0], Integer(64))
-        # The tile still iterates dim 0, so its one symbol is the one it had.
-        c0 = sympy.Symbol("c0")
-        self.assertEqual(got.symbols_on_tile, {c0: c0})
-
-    @expects_raise
-    def test_nested_two_level_is_refused_by_apply_tilings(self):
-        """The transform still takes a two-level group (the direct call below, and
-        the other direct tests); ``apply_tilings`` refuses one, because the
-        lowering builds one standalone loop per group (#6088).
-        ``test_single_level_matches_direct_call`` covers the equivalence.
-
-        TODO(#6088): when nested loops are supported, restore the comparison with
-        the direct call: equal ``loop_info`` and ranges `[64, 64]`."""
-        ref = _make_hinted_op(
-            _make_pointwise([Integer(256), Integer(128)]), "op0", hints=((0, 0), (1, 1))
-        )
-        coarse_tile_post_stickify(
-            _graph([ref]), [([ref], [(0, Integer(4)), (1, Integer(2))])]
-        )
-        self.assertEqual(list(ref.data.ranges), [Integer(64), Integer(64)])
-
-        got = self._bare([256, 128], "op0")
-        with self.assertRaisesRegex(
-            Unsupported, r"allocator coarse tiling: nested loop tiling.*#6088"
-        ):
-            apply_tilings(
-                {"op0": TileSpec((TileAxis(0, 4), TileAxis(1, 2)))}, _graph([got])
-            )
-
     def test_two_equal_spec_runs_become_two_groups_with_distinct_hint_ids(self):
         spec = TileSpec((TileAxis(0, 4),))
         ops = [self._bare([256], n) for n in ("op0", "op1", "op2")]
         g = _graph(ops)
         apply_tilings({"op0": spec, "op2": spec}, g)
-        hint_ids = [[h.hint_id for h in op.dim_hints] for op in (ops[0], ops[2])]
+        # The tiling hints; the lowering also lists the loop variable as a hint.
+        hint_ids = [
+            [h.hint_id for h in op.dim_hints if h.loop_var_range is None]
+            for op in (ops[0], ops[2])
+        ]
         self.assertEqual(hint_ids, [[0], [1]])
         self.assertNotEqual(
-            tuple(ops[0].loop_info.loop_group_id),
-            tuple(ops[2].loop_info.loop_group_id),
+            tuple(ops[0].loop_member.loop_group_id),
+            tuple(ops[2].loop_member.loop_group_id),
         )
         # op1 was never in a group, so it is untiled and unhinted.
         self.assertEqual(getattr(ops[1], "dim_hints", []), [])
@@ -9768,9 +8596,44 @@ class TestApplyTilingsEquivalence(unittest.TestCase):
         apply_tilings({}, g)
         self.assertEqual(len(g.operations), 2)
         for op in ops:
-            self.assertFalse(
-                hasattr(op, "loop_info") and isinstance(op.loop_info, CoarseTileInfo)
+            self.assertFalse(hasattr(op, "loop_member"))
+            self.assertEqual(op.data.ranges[0], Integer(64))
+
+    def test_a_single_level_spec_divides_the_range_and_keeps_its_symbol(self):
+        got = self._bare([256], "op0")
+        apply_tilings({"op0": TileSpec((TileAxis(0, 4),))}, _graph([got]))
+        self.assertEqual(got.data.ranges[0], Integer(64))
+        self.assertEqual(tuple(got.loop_member.loop_group_id), (0,))
+        self.assertEqual(list(got.loop_member.loop_count), [Integer(4)])
+        # The tile still iterates dim 0, so its one symbol is the one it had.
+        c0 = sympy.Symbol("c0")
+        self.assertEqual(got.symbols_on_tile, {c0: c0})
+
+    @expects_raise
+    def test_a_nest_is_refused_by_apply_tilings(self):
+        """The lowering builds one standalone loop per group (#6088).
+
+        TODO(#6088): when nested loops are supported this becomes a positive test:
+        ranges ``[64, 64]`` and two loop levels."""
+        got = self._bare([256, 128], "op0")
+        with self.assertRaisesRegex(
+            Unsupported, r"allocator coarse tiling: nested loop tiling.*#6088"
+        ):
+            apply_tilings(
+                {"op0": TileSpec((TileAxis(0, 4), TileAxis(1, 2)))}, _graph([got])
             )
+
+    @expects_raise
+    def test_a_group_that_is_not_contiguous_is_refused(self):
+        """A gap in the operation list means a dependency crosses the group; the
+        lowering says so before it divides anything."""
+        ops = [
+            _make_hinted_op(_make_pointwise([Integer(32)]), f"op{i}", hints=((0, 0),))
+            for i in range(3)
+        ]
+        with self.assertRaisesRegex(RuntimeError, "not contiguous"):
+            tile_groups(_graph(ops), [([ops[0], ops[2]], [(0, Integer(4))])])
+        self.assertEqual([op.data.ranges[0] for op in ops], [Integer(32)] * 3)
 
 
 class TestApplyTilingsRegionRefusal(unittest.TestCase):
@@ -9813,9 +8676,9 @@ class TestApplyTilingsRegionRefusal(unittest.TestCase):
 
     def _stamped(self, name):
         """An op stamped the way ``_stamp_direct_loop_info`` stamps a loop body
-        op: ``loop_info`` plus a DimHint carrying the trip count."""
+        op: ``loop_member`` plus a DimHint carrying the trip count."""
         op = self._bare(name)
-        op.loop_info = CoarseTileInfo(
+        op.loop_member = LoopMember(
             loop_group_id=(0,), loop_count=[Integer(2)], loop_tiled_dims=[[0]]
         )
         op.dim_hints = [
@@ -9831,7 +8694,7 @@ class TestApplyTilingsRegionRefusal(unittest.TestCase):
 
     def _state(self, ops):
         return [
-            (list(op.dim_hints), getattr(op, "loop_info", None), list(op.data.ranges))
+            (list(op.dim_hints), getattr(op, "loop_member", None), list(op.data.ranges))
             for op in ops
         ]
 
@@ -9845,7 +8708,7 @@ class TestApplyTilingsRegionRefusal(unittest.TestCase):
         self.assertEqual(self._state(ops), before)
 
     def test_refuses_unstamped_op_inside_the_loop(self):
-        """op1 has no ``loop_info``; only its position puts it in the loop."""
+        """op1 has no ``loop_member``; only its position puts it in the loop."""
         ops = [self._stamped("op0"), self._bare("op1"), self._stamped("op2")]
         before = self._state(ops)
         with self.assertRaisesRegex(
@@ -9858,8 +8721,8 @@ class TestApplyTilingsRegionRefusal(unittest.TestCase):
         ops = [self._stamped("op0"), self._bare("op1")]
         loop_before = self._state(ops[:1])
         apply_tilings({"op1": self._SPEC}, _graph(ops))
-        self.assertIsInstance(ops[1].loop_info, CoarseTileInfo)
-        self.assertEqual(ops[1].loop_info.loop_count, [Integer(4)])
+        self.assertTrue(ops[1].loop_member.strict_loop_vars)
+        self.assertEqual(ops[1].loop_member.loop_count, [Integer(4)])
         self.assertEqual(ops[1].data.ranges[0], Integer(64))
         self.assertEqual(self._state(ops[:1]), loop_before)
 
@@ -9969,6 +8832,10 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         with (
             patch.object(utils_module, "op_read_writes", side_effect=read_writes),
             patch.object(allocator_module, "op_read_writes", side_effect=read_writes),
+            # The program reads each op's accesses through its own import.
+            patch.object(
+                loop_queries_module, "op_read_writes", side_effect=read_writes
+            ),
             patch.object(
                 allocator_module, "clone_at_graph_boundaries", return_value=False
             ),
@@ -9992,10 +8859,15 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             patch.object(allocator, "_cd_parent_matches", return_value={}),
             patch.object(allocator, "_cd_parent_relayouts", return_value={}),
         ):
-            in_place = allocator._determine_in_place_division_invariant(graph)
+            in_place = allocator._determine_in_place_division_invariant(
+                graph, program=LoopProgram(graph.operations, input_names=())
+            )
             self.assertEqual(in_place["reader"], ["carry"])
             built = allocator._build_cd_bound_buffers(
-                graph, in_place, allocator_module._DivisionMap(divisions, set())
+                graph,
+                in_place,
+                allocator_module._DivisionMap(divisions, set()),
+                program=LoopProgram(graph.operations, input_names=()),
             )
 
         # Before the fix this raises: carry.end_time=4 != reader.start_time+1=3.
@@ -10004,6 +8876,72 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         self.assertEqual(buffers["carry"].end_time, len(ops))
         self.assertEqual(buffers["reader"].in_place_parents, [])
         self.assertEqual(buffers["tail"].in_place_parents, ["reader"])
+
+    def test_in_place_division_invariant_rejects_a_stale_program(self):
+        """The site checks its program: an op inserted after the program was
+        built raises, naming the site, instead of pricing the old graph."""
+        from torch_spyre._inductor.scratchpad import allocator as allocator_module
+        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+            CpSatLayoutSolver,
+        )
+
+        ops = [_LoopOp("a"), _LoopOp("b")]
+        graph = SimpleNamespace(operations=ops, graph_input_names=[])
+        program = LoopProgram(graph.operations, input_names=())
+        ops.insert(1, _LoopOp("x"))
+        allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=4096)
+        with (
+            patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
+            patch.object(allocator_module, "mem_usage_by_buf", return_value={}),
+            patch.object(allocator, "_op_inputs_good_for_lx_inplace", return_value=[]),
+            self.assertRaisesRegex(
+                RuntimeError, "_determine_in_place_division_invariant.*stale"
+            ),
+        ):
+            allocator._determine_in_place_division_invariant(graph, program=program)
+
+    def test_generate_buffers_rejects_a_stale_program(self):
+        """The placement path's site checks its program before reading uses."""
+        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
+            FirstFitLayoutSolver,
+        )
+
+        ops = [_LoopOp("a"), _LoopOp("b")]
+        graph = SimpleNamespace(operations=ops, graph_input_names=[])
+        program = LoopProgram(graph.operations, input_names=())
+        ops.insert(1, _LoopOp("x"))
+        allocator = ScratchpadAllocator(FirstFitLayoutSolver, size=4096)
+        with (
+            patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
+            self.assertRaisesRegex(RuntimeError, "_generate_buffers.*stale"),
+        ):
+            allocator._generate_buffers(graph, program=program)
+
+    def test_build_cd_bound_buffers_rejects_a_stale_program(self):
+        """The co-opt path's per-plan site checks its program before reading
+        uses."""
+        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
+            CpSatLayoutSolver,
+        )
+
+        ops = [_LoopOp("a"), _LoopOp("b")]
+        graph = SimpleNamespace(operations=ops, graph_input_names=[])
+        program = LoopProgram(graph.operations, input_names=())
+        ops[0], ops[1] = ops[1], ops[0]
+        allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=4096)
+        with (
+            patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
+            self.assertRaisesRegex(RuntimeError, "_build_cd_bound_buffers.*stale"),
+        ):
+            allocator._build_cd_bound_buffers(
+                graph,
+                None,
+                SimpleNamespace(divisions={}),
+                program=program,
+            )
 
     def test_missing_drain_anchor_raises_instead_of_falling_back(self):
         """After LX is committed there is no late decline."""
@@ -10015,7 +8953,6 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         plan = DrainPlan(
             storage_name="buf2",
             update_name="buf2_update",
-            loop_group=(0,),
             anchor_op=_SentinelOp("no_longer_present"),
             loop_origin=_SentinelOp("while_loop_hop"),
         )
@@ -10029,7 +8966,6 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         return DrainPlan(
             storage_name="buf2",
             update_name="buf2_update",
-            loop_group=(0,),
             anchor_op=_SentinelOp("loop_last_member"),
             loop_origin=_SentinelOp("while_loop_hop"),
         )
@@ -10050,7 +8986,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         graph.get_buffer.return_value = storage_op
         buffer = SimpleNamespace(name="buf2", address=address, lx_view=object())
         clone = SimpleNamespace(
-            loop_info=object(),
+            loop_member=object(),
             _loop_carry_record=object(),
         )
         if with_plan:
@@ -10093,7 +9029,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         )
         # The real clearing helper ran; the clone loses exactly the
         # loop/carry metadata.
-        self.assertFalse(hasattr(result.clone, "loop_info"))
+        self.assertFalse(hasattr(result.clone, "loop_member"))
         self.assertFalse(hasattr(result.clone, "_loop_carry_record"))
         result.editor.change_graph_output.assert_called_once_with(
             result.storage_op, result.clone
@@ -10107,7 +9043,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             result.storage_op, [result.update_op], input=False
         )
         # The ordinary clone path is not touched by the drain-only clearing.
-        self.assertTrue(hasattr(result.clone, "loop_info"))
+        self.assertTrue(hasattr(result.clone, "loop_member"))
         self.assertTrue(hasattr(result.clone, "_loop_carry_record"))
 
     def test_push_emits_no_copy_when_solver_chose_hbm(self):
@@ -10116,7 +9052,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
         result.editor.change_graph_output.assert_not_called()
         # Nothing touched the clone: the HBM fallback emits no copy and no
         # metadata rewrite.
-        self.assertTrue(hasattr(result.clone, "loop_info"))
+        self.assertTrue(hasattr(result.clone, "loop_member"))
         self.assertTrue(hasattr(result.clone, "_loop_carry_record"))
 
     def test_second_output_clone_in_same_push_keeps_the_drain_anchor(self):
@@ -10159,7 +9095,7 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
             buffer,
         ]
         clone = SimpleNamespace(
-            loop_info=object(),
+            loop_member=object(),
             _loop_carry_record=object(),
         )
         with (
@@ -10432,8 +9368,25 @@ class TestDrainedCollective(unittest.TestCase):
 class TestCollectiveStageCurrentUses(unittest.TestCase):
     """Post-solve staging uses current accesses, not saved operation positions."""
 
-    def _run_stage(self, extra_reader=False, *, placed=(), span=64, real_gaps=False):
+    def _run_stage(
+        self,
+        extra_reader=False,
+        *,
+        placed=(),
+        span=64,
+        real_gaps=False,
+        in_loop=None,
+        extern_after=False,
+    ):
+        """``in_loop`` is ``"producer"`` or ``"consumer"``: that op sits in a
+        LoopNode body in the program the staging builds after the solve.
+        ``extern_after`` puts an extern kernel after the collective and a
+        repointable reader of the result after that, and runs the real extern
+        check."""
         from contextlib import nullcontext
+
+        from torch_spyre._inductor.loop_node import LoopNode
+        from torch_spyre._inductor.loop_queries import LoopProgram
 
         from torch._inductor.ir import ComputedBuffer
 
@@ -10470,6 +9423,14 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         operations = [inserted, producer, collective]
         if extra_reader:
             operations.insert(2, access("reader", reads=("result",)))
+        if extern_after:
+            from torch._inductor.ir import ExternKernel
+
+            extern = MagicMock(spec=ExternKernel)
+            extern.get_name.return_value = "extern"
+            extern.origins = ()
+            extern.get_read_writes.return_value = access("extern").get_read_writes()
+            operations += [extern, access("late_reader", reads=("result",))]
         graph = SimpleNamespace(
             operations=operations,
             graph_input_names=[],
@@ -10477,6 +9438,15 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             get_buffer=lambda name: producer,
             graph=object(),
         )
+        # The flat list the liveness reads stays as it is; the program the staging
+        # builds from the graph sees the chosen op inside a loop body.
+        looped = {"producer": producer, "consumer": collective}.get(in_loop)
+        entries = [
+            LoopNode("loop0", [op], induction=None, trip_count=2)
+            if op is looped
+            else op
+            for op in operations
+        ]
         buffer = LifetimeBoundBuffer("result", 64, [0, 1])
         allocator = CoOptimizingAllocator.__new__(CoOptimizingAllocator)
         allocator.size = 1024
@@ -10491,8 +9461,12 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             patch.object(
                 allocator_module, "_is_matmul_op", side_effect=lambda op: op is producer
             ),
-            patch.object(allocator_module, "_access_group_path", return_value=()),
             patch.object(allocator_module, "_is_tiled_advancing", return_value=False),
+            patch.object(
+                allocator_module,
+                "LoopProgram",
+                side_effect=lambda g: LoopProgram(entries, input_names=()),
+            ),
             patch.object(
                 allocator_module.GraphEditor,
                 "collective_operand_name",
@@ -10500,8 +9474,21 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
             ),
             patch.object(allocator_module, "origin_in_graph", return_value=object()),
             patch.object(
-                allocator_module, "_extern_kernel_in_live_range", return_value=False
+                allocator_module,
+                "_extern_kernel_in_live_range",
+                **(
+                    {"wraps": allocator_module._extern_kernel_in_live_range}
+                    if extern_after
+                    else {"return_value": False}
+                ),
             ) as external,
+            patch.object(
+                allocator_module.GraphEditor,
+                "is_repointable_access",
+                return_value=True,
+            )
+            if extern_after
+            else nullcontext(),
             patch.object(
                 allocator_module,
                 "_collective_stage_storage_is_private",
@@ -10542,9 +9529,7 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         held = LifetimeBoundBuffer("held", 128, [0], address=64)
         with (
             allocator_module.config.patch(lx_collective_output_staging=False),
-            patch.object(
-                allocator_module, "calculate_liveness", return_value={}
-            ) as live,
+            patch.object(allocator_module, "liveness", return_value={}) as live,
             patch.object(allocator_module, "FirstFitLayoutSolver") as gaps,
             patch.object(
                 allocator_module, "clone_at_graph_boundaries", return_value=True
@@ -10574,9 +9559,44 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
         allocator, buffer, graph, collective, external, gap, views = self._run_stage()
         self.assertEqual(allocator._collective_output_stages, {"result": (collective,)})
         self.assertEqual(buffer.address, 0)
-        external.assert_called_once_with(graph, [1, 2], excluded_op=collective)
+        external.assert_called_once_with(graph, (1, 2), excluded_op=collective)
         gap.assert_called_once_with(graph, "result", [1, 2])
         views.assert_called_once()
+
+    def test_collective_check_keeps_the_producer_to_collective_range(self):
+        """The LX value lives only from the producer to the collective: an
+        extern kernel after the collective, before a later reader that moves to
+        the HBM drain, does not block staging."""
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _extern_kernel_in_live_range,
+        )
+
+        allocator, buffer, graph, collective, external, *_ = self._run_stage(
+            extern_after=True
+        )
+        self.assertEqual(allocator._collective_output_stages["result"][0], collective)
+        self.assertEqual(buffer.address, 0)
+        external.assert_called_once_with(graph, (1, 2), excluded_op=collective)
+        # The buffer's whole range, to the late reader, reaches the extern kernel.
+        self.assertTrue(
+            _extern_kernel_in_live_range(graph, (1, 4), excluded_op=collective)
+        )
+
+    def test_an_op_inside_a_loop_body_is_not_staged(self):
+        # The loop-free twin is staged, so the declines below can fail.
+        allocator, buffer, _, collective, *_ = self._run_stage()
+        self.assertEqual(allocator._collective_output_stages, {"result": (collective,)})
+        self.assertEqual(buffer.address, 0)
+        for in_loop in ("producer", "consumer"):
+            with self.subTest(in_loop=in_loop):
+                allocator, buffer, _, _, external, gap, views = self._run_stage(
+                    in_loop=in_loop
+                )
+                self.assertEqual(allocator._collective_output_stages, {})
+                self.assertIsNone(buffer.address)
+                external.assert_not_called()
+                gap.assert_not_called()
+                views.assert_not_called()
 
     def test_new_current_reader_prevents_stage(self):
         allocator, buffer, _, _, external, gap, views = self._run_stage(
@@ -10796,7 +9816,10 @@ class _LoopOp:
         self.name = name
         self.operation_name = name
         if path is not None:
-            self.loop_info = SimpleNamespace(loop_group_id=path)
+            # loop_count lets LoopProgram read each level's trip count.
+            self.loop_member = SimpleNamespace(
+                loop_group_id=path, loop_count=[2] * len(path)
+            )
         self._mutates = list(mutates)
 
     def get_name(self):
@@ -10820,10 +9843,13 @@ def _extern_op(name, path=None):
         def get_mutation_names(self):
             return []
 
+        def get_device(self):  # a Spyre extern: runs once, outside the loop
+            return torch.device("spyre")
+
     op = _Extern()
     object.__setattr__(op, "name", name)
     if path is not None:
-        object.__setattr__(op, "loop_info", SimpleNamespace(loop_group_id=path))
+        object.__setattr__(op, "loop_member", SimpleNamespace(loop_group_id=path))
     return op
 
 
@@ -10831,7 +9857,7 @@ class TestHoistedInputClone(unittest.TestCase):
     """An LX clone of a graph input read inside a counted loop runs once, before it.
 
     The clone copies the whole input, so re-running it every trip rewrites the
-    same LX bytes; ``counted_loop_lifetime_overrides`` already reserves the
+    same LX bytes; ``loop_lifetime_overrides`` already reserves the
     input's address from the loop's entry.  These tests pin the entry choice,
     the decline cases and the push call shape.
     """
@@ -10840,10 +9866,8 @@ class TestHoistedInputClone(unittest.TestCase):
         return SimpleNamespace(operations=list(ops))
 
     def test_entry_is_the_outermost_loop_start(self):
-        from torch_spyre._inductor.scratchpad.utils import (
-            counted_loop_entry,
-            counted_loop_group_path,
-        )
+        from torch_spyre._inductor.loop_facts import counted_loop_path
+        from torch_spyre._inductor.scratchpad.utils import counted_loop_entry
 
         pre = _LoopOp("pre")
         first = _LoopOp("first", (0,))
@@ -10851,44 +9875,26 @@ class TestHoistedInputClone(unittest.TestCase):
         later = _LoopOp("later", (0,))
         other_loop = _LoopOp("other", (1,))
         ops = [pre, first, inner, later, other_loop]
-        self.assertEqual(counted_loop_group_path(inner), (0, 1))
+        self.assertEqual(counted_loop_path(inner), (0, 1))
         self.assertIs(counted_loop_entry(ops, inner), first)
         self.assertIs(counted_loop_entry(ops, later), first)
         self.assertIs(counted_loop_entry(ops, other_loop), other_loop)
         self.assertIsNone(counted_loop_entry(ops, pre))
 
     def test_extern_kernel_with_loop_info_is_not_a_member(self):
-        # Same rule as counted_loop_lifetime_overrides / scheduler._loop_group_id.
-        from torch_spyre._inductor.scratchpad.utils import (
-            counted_loop_entry,
-            counted_loop_group_path,
-        )
+        # Same rule as loop_lifetime_overrides: an extern kernel runs once.
+        from torch_spyre._inductor.loop_facts import counted_loop_path
+        from torch_spyre._inductor.scratchpad.utils import counted_loop_entry
 
         hoisted_const = _extern_op("const", (0,))
         member = _LoopOp("member", (0,))
-        self.assertEqual(counted_loop_group_path(hoisted_const), ())
+        self.assertEqual(counted_loop_path(hoisted_const), ())
         self.assertIs(counted_loop_entry([hoisted_const, member], member), member)
-
-    def test_the_allocator_path_matches_the_scratchpad_path(self):
-        # Both are now one call to loop_facts.counted_loop_path, so they cannot
-        # drift apart. What this pins is the DEFAULT they share: an extern kernel
-        # that keeps its loop_info (a hoisted constant) is not in the loop.
-        # Nothing else pins _access_group_path (the one other test patches it out).
-        from torch_spyre._inductor.scratchpad.allocator import _access_group_path
-        from torch_spyre._inductor.scratchpad.utils import counted_loop_group_path
-
-        for op, want in (
-            (_LoopOp("plain"), ()),
-            (_LoopOp("outer", (0,)), (0,)),
-            (_LoopOp("inner", (0, 1)), (0, 1)),
-            (_extern_op("hoisted_const", (0,)), ()),
-        ):
-            with self.subTest(op=op.get_name()):
-                self.assertEqual(_access_group_path(op), want)
-                self.assertEqual(counted_loop_group_path(op), want)
 
     def test_entry_is_the_loop_start_the_lifetime_overrides_reserve_from(self):
         """The hoist position and the reserved interval are the same index."""
+        from torch_spyre._inductor import loop_queries as loop_queries_module
+        from torch_spyre._inductor.loop_queries import LoopProgram
         from torch_spyre._inductor.scratchpad import utils as utils_module
         from torch_spyre._inductor.scratchpad.utils import counted_loop_entry
 
@@ -10907,13 +9913,187 @@ class TestHoistedInputClone(unittest.TestCase):
             "tail": SimpleNamespace(reads=[], writes=[SimpleNamespace(name="tail")]),
         }
         graph = SimpleNamespace(operations=ops, graph_input_names=["x"])
-        with patch.object(
-            utils_module, "op_read_writes", side_effect=lambda op: rw[op.name]
+        with (
+            patch.object(
+                utils_module, "op_read_writes", side_effect=lambda op: rw[op.name]
+            ),
+            patch.object(
+                loop_queries_module,
+                "op_read_writes",
+                side_effect=lambda op: rw[op.name],
+            ),
         ):
-            starts, ends = utils_module.counted_loop_lifetime_overrides(graph)
+            starts, ends = utils_module.loop_lifetime_overrides(LoopProgram(graph))
         entry = counted_loop_entry(ops, reader)
         self.assertEqual(starts["x"], ops.index(entry))
         self.assertEqual(ends["x"], len(ops))
+
+    def test_loop_entry_is_the_first_op_of_the_outermost_loop(self):
+        from torch_spyre._inductor.scratchpad.utils import loop_entry
+
+        pre = _LoopOp("pre")
+        head = _LoopOp("head", (0,))
+        inner = _LoopOp("inner", (0, 1))
+        later = _LoopOp("later", (0,))
+        other = _LoopOp("other", (1,))
+        program = LoopProgram(self._graph([pre, head, inner, later, other]))
+        self.assertIs(loop_entry(program, inner), head)
+        self.assertIs(loop_entry(program, later), head)
+        self.assertIs(loop_entry(program, other), other)
+        self.assertIsNone(loop_entry(program, pre))
+
+    def test_hoist_allowed_when_a_non_member_op_follows_the_last_reader(self):
+        """In a built loop body, an op after the last reader keeps the hoist.
+
+        ``clone`` has no ``loop_member`` but runs in the body, after ``reader``,
+        so ``reader`` is not the loop's last op: the end override widens x
+        through the loop and the reverse-parent edge cannot take its slot.
+        """
+        from torch_spyre._inductor.loop_node import LoopNode, OpsView
+        from torch_spyre._inductor.scratchpad import utils as utils_module
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _hoisted_input_clone_entry,
+        )
+
+        pre = _LoopOp("pre")
+        head = _LoopOp("head")
+        reader = _LoopOp("reader")
+        clone = _LoopOp("clone")
+        loop = LoopNode("loop", [head, reader, clone], induction=None, trip_count=4)
+        rw = {
+            "pre": SimpleNamespace(reads=[], writes=[SimpleNamespace(name="pre")]),
+            "head": SimpleNamespace(reads=[], writes=[SimpleNamespace(name="head")]),
+            "reader": SimpleNamespace(
+                reads=[SimpleNamespace(name="x")],
+                writes=[SimpleNamespace(name="reader")],
+            ),
+            "clone": SimpleNamespace(reads=[], writes=[SimpleNamespace(name="clone")]),
+        }
+        graph = SimpleNamespace(
+            operations=OpsView([pre, loop]), graph_input_names=["x"]
+        )
+        with (
+            patch.object(
+                utils_module, "op_read_writes", side_effect=lambda op: rw[op.name]
+            ),
+            patch.object(
+                loop_queries_module,
+                "op_read_writes",
+                side_effect=lambda op: rw[op.name],
+            ),
+        ):
+            program = LoopProgram(graph)
+            self.assertIs(
+                _hoisted_input_clone_entry(graph, "x", [reader], program=program),
+                head,
+            )
+            self.assertIn("x", utils_module.loop_lifetime_overrides(program)[1])
+
+    def test_no_hoist_when_the_reader_ended_the_loop_before_push(self):
+        """The last-reader rule asks the program from before push (``before_push``).
+
+        Before push ``reader`` is the body's last op, so no end override widens
+        x and the reverse-parent edge may give x's slot to ``reader``. An earlier
+        push edit then puts an output clone after ``reader`` in the body (an
+        output clone with no drain plan follows its last writer). The program
+        built after that edit no longer sees ``reader`` end the loop; the hoist
+        must still be declined, or the next trip reads the overwritten bytes.
+        """
+        from torch_spyre._inductor.loop_node import LoopNode, OpsView, insert_after
+        from torch_spyre._inductor.scratchpad import utils as utils_module
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _hoisted_input_clone_entry,
+        )
+
+        pre = _LoopOp("pre")
+        head = _LoopOp("head")
+        reader = _LoopOp("reader")
+        clone = _LoopOp("clone")
+        loop = LoopNode("loop", [head, reader], induction=None, trip_count=4)
+        rw = {
+            "pre": SimpleNamespace(reads=[], writes=[SimpleNamespace(name="pre")]),
+            "head": SimpleNamespace(reads=[], writes=[SimpleNamespace(name="head")]),
+            "reader": SimpleNamespace(
+                reads=[SimpleNamespace(name="x")],
+                writes=[SimpleNamespace(name="reader")],
+            ),
+            "clone": SimpleNamespace(
+                reads=[SimpleNamespace(name="reader")],
+                writes=[SimpleNamespace(name="clone")],
+            ),
+        }
+        graph = SimpleNamespace(
+            operations=OpsView([pre, loop]), graph_input_names=["x"]
+        )
+        with (
+            patch.object(
+                utils_module, "op_read_writes", side_effect=lambda op: rw[op.name]
+            ),
+            patch.object(
+                loop_queries_module,
+                "op_read_writes",
+                side_effect=lambda op: rw[op.name],
+            ),
+        ):
+            before_push = LoopProgram(graph)
+            self.assertNotIn("x", utils_module.loop_lifetime_overrides(before_push)[1])
+            insert_after(graph.operations, reader, clone)
+            self.assertEqual(loop.body, [head, reader, clone])
+            program = LoopProgram(graph)
+            # The program after the edit alone would hoist.
+            self.assertIs(
+                _hoisted_input_clone_entry(graph, "x", [reader], program=program),
+                head,
+            )
+            self.assertIsNone(
+                _hoisted_input_clone_entry(
+                    graph, "x", [reader], program=program, before_push=before_push
+                )
+            )
+
+    def test_no_hoist_when_an_extern_kernel_is_the_first_op_of_the_body(self):
+        """An off-Spyre extern kernel first in a built body is the loop entry.
+
+        The clone would be live across it from the entry to the consumer, so the
+        extern-kernel gate declines the hoist.
+        """
+        from torch_spyre._inductor.loop_facts import runs_once_outside_loops
+        from torch_spyre._inductor.loop_node import LoopNode, OpsView
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _hoisted_input_clone_entry,
+        )
+        from torch_spyre._inductor.scratchpad.utils import loop_entry
+
+        extern = _extern_op("fallback")
+        # Off Spyre: rule 7 keeps a Spyre extern kernel out of a loop body.
+        object.__setattr__(extern, "get_device", lambda: torch.device("cpu"))
+        self.assertFalse(runs_once_outside_loops(extern))
+        consumer = _LoopOp("bmm")
+        tail = _LoopOp("add")
+        loop = LoopNode("loop", [extern, consumer, tail], induction=None, trip_count=4)
+        graph = SimpleNamespace(operations=OpsView([_LoopOp("pre"), loop]))
+        program = LoopProgram(graph)
+        self.assertIs(loop_entry(program, consumer), extern)
+        self.assertIsNone(
+            _hoisted_input_clone_entry(graph, "x", [consumer], program=program)
+        )
+
+    def test_hoist_check_raises_on_a_program_from_before_an_edit(self):
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _hoisted_input_clone_entry,
+        )
+
+        head = _LoopOp("head", (0,))
+        consumer = _LoopOp("bmm", (0,))
+        tail = _LoopOp("add", (0,))
+        graph = self._graph([_LoopOp("pre"), head, consumer, tail])
+        program = LoopProgram(graph)
+        graph.operations.insert(1, _LoopOp("inserted"))
+        with (
+            patch.dict(os.environ, {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
+            self.assertRaisesRegex(RuntimeError, r"_hoisted_input_clone_entry.*stale"),
+        ):
+            _hoisted_input_clone_entry(graph, "x", [consumer], program=program)
 
     def test_hoist_entry_for_an_in_loop_first_consumer(self):
         from torch_spyre._inductor.scratchpad.allocator import (
@@ -10925,7 +10105,12 @@ class TestHoistedInputClone(unittest.TestCase):
         consumer = _LoopOp("bmm", (0,))
         tail = _LoopOp("add", (0,))  # loop ends with an op that does not read x
         graph = self._graph([pre, head, consumer, tail])
-        self.assertIs(_hoisted_input_clone_entry(graph, "x", [consumer]), head)
+        self.assertIs(
+            _hoisted_input_clone_entry(
+                graph, "x", [consumer], program=LoopProgram(graph)
+            ),
+            head,
+        )
 
     def test_no_hoist_when_the_first_consumer_is_outside_any_loop(self):
         from torch_spyre._inductor.scratchpad.allocator import (
@@ -10935,8 +10120,11 @@ class TestHoistedInputClone(unittest.TestCase):
         consumer = _LoopOp("add")
         in_loop = _LoopOp("bmm", (0,))
         graph = self._graph([consumer, in_loop])
-        self.assertIsNone(_hoisted_input_clone_entry(graph, "x", [consumer, in_loop]))
-        self.assertIsNone(_hoisted_input_clone_entry(graph, "x", []))
+        program = LoopProgram(graph)
+        self.assertIsNone(
+            _hoisted_input_clone_entry(graph, "x", [consumer, in_loop], program=program)
+        )
+        self.assertIsNone(_hoisted_input_clone_entry(graph, "x", [], program=program))
 
     def test_no_hoist_when_any_op_mutates_the_input(self):
         from torch_spyre._inductor.scratchpad.allocator import (
@@ -10946,7 +10134,11 @@ class TestHoistedInputClone(unittest.TestCase):
         consumer = _LoopOp("bmm", (0,))
         writer = _LoopOp("copy_", (0,), mutates=["x"])
         graph = self._graph([consumer, writer, _LoopOp("add", (0,))])
-        self.assertIsNone(_hoisted_input_clone_entry(graph, "x", [consumer, writer]))
+        self.assertIsNone(
+            _hoisted_input_clone_entry(
+                graph, "x", [consumer, writer], program=LoopProgram(graph)
+            )
+        )
 
     def test_no_hoist_across_an_extern_kernel_before_the_first_use(self):
         from torch_spyre._inductor.scratchpad.allocator import (
@@ -10957,7 +10149,11 @@ class TestHoistedInputClone(unittest.TestCase):
         extern = _extern_op("fallback")
         consumer = _LoopOp("bmm", (0,))
         graph = self._graph([head, extern, consumer, _LoopOp("add", (0,))])
-        self.assertIsNone(_hoisted_input_clone_entry(graph, "x", [consumer]))
+        self.assertIsNone(
+            _hoisted_input_clone_entry(
+                graph, "x", [consumer], program=LoopProgram(graph)
+            )
+        )
 
     def test_no_hoist_across_multi_output_fallback_after_the_last_use(self):
         from torch._inductor.ir import FallbackKernel
@@ -10973,6 +10169,9 @@ class TestHoistedInputClone(unittest.TestCase):
             def get_mutation_names(self):
                 return []
 
+            def get_device(self):  # a Spyre extern: runs once, outside the loop
+                return torch.device("spyre")
+
         head = _LoopOp("head", (0,))
         reader = _LoopOp("reader", (0,))
         fallback = _Fallback()
@@ -10983,8 +10182,11 @@ class TestHoistedInputClone(unittest.TestCase):
         tail.get_mutation_names.return_value = []
         ops = [head, reader, fallback, tail]
         with config.patch({"enable_lx_context_switching": True}):
+            graph = self._graph(ops)
             self.assertIsNone(
-                _hoisted_input_clone_entry(self._graph(ops), "x", [reader])
+                _hoisted_input_clone_entry(
+                    graph, "x", [reader], program=LoopProgram(graph)
+                )
             )
             result = self._run_input_push(ops, [reader])
         result.editor.push_allocation_with_clone.assert_called_once_with(
@@ -10994,7 +10196,7 @@ class TestHoistedInputClone(unittest.TestCase):
             lx_view=result.lx_view,
             lower_before=None,
         )
-        for attr in ("loop_info", "_loop_carry_record"):
+        for attr in ("loop_member", "_loop_carry_record"):
             self.assertTrue(hasattr(result.clone, attr), attr)
         result.set_alloc.assert_called_once_with(result.clone, 0x4000, result.lx_view)
 
@@ -11013,7 +10215,7 @@ class TestHoistedInputClone(unittest.TestCase):
         lx_view = object()
         buffer = SimpleNamespace(name="x", address=0x4000, lx_view=lx_view)
         clone = SimpleNamespace(
-            loop_info=object(),
+            loop_member=object(),
             _loop_carry_record=object(),
         )
         with (
@@ -11035,6 +10237,85 @@ class TestHoistedInputClone(unittest.TestCase):
             set_alloc=set_alloc,
         )
 
+    def _push_two_inputs(self, path):
+        """Push two LX-resident inputs, ``x`` and ``y``, read by ops on loop
+        ``path`` (``None``: no loop), with the loop checks on. The mocked editor
+        does not edit the graph, so this records the call shape only: each hoist
+        decision with the program it got, every ``LoopProgram`` push built, and
+        the editor."""
+        from torch_spyre._inductor.scratchpad import allocator as allocator_module
+        from torch_spyre._inductor.scratchpad.allocator import ScratchpadAllocator
+        from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
+
+        allocator = ScratchpadAllocator(GreedyLayoutSolver, 2**20)
+        head = _LoopOp("head", path)
+        rx = _LoopOp("rx", path)
+        ry = _LoopOp("ry", path)
+        tail = _LoopOp("tail", path)
+        graph = MagicMock()
+        graph.operations = [head, rx, ry, tail]
+        graph.get_output_names.return_value = []
+        graph.graph_input_names = ["x", "y"]
+        graph.get_buffer.side_effect = lambda name: _SentinelOp(name)
+        buffers = [
+            SimpleNamespace(name=n, address=a, lx_view=object())
+            for n, a in (("x", 0x4000), ("y", 0x8000), ("tmp", 0xC000))
+        ]
+        users = {"x": [rx], "y": [ry], "tmp": [tail]}
+        built = []
+        seen = []
+        real_program = allocator_module.LoopProgram
+        real_entry = allocator_module._hoisted_input_clone_entry
+
+        def counting_program(g):
+            program = real_program(g)
+            built.append(program)
+            return program
+
+        def recording_entry(g, name, us, *, program, before_push):
+            seen.append((name, program, before_push, len(built)))
+            return real_entry(g, name, us, program=program, before_push=before_push)
+
+        with (
+            patch.dict("os.environ", {"TORCH_SPYRE_CHECK_LOOPS": "1"}),
+            patch.object(allocator_module, "get_buffer_users", return_value=users),
+            patch.object(allocator_module, "GraphEditor") as graph_editor_cls,
+            patch.object(allocator_module, "materialize_lx_relayouts"),
+            patch.object(allocator_module, "LoopProgram", counting_program),
+            patch.object(
+                allocator_module, "_hoisted_input_clone_entry", recording_entry
+            ),
+            patch.object(allocator, "_set_one_allocation"),
+        ):
+            editor = graph_editor_cls.return_value
+            editor.push_allocation_with_clone.return_value = SimpleNamespace()
+            allocator._push_allocation(graph, buffers, [])
+        return seen, built, editor
+
+    def test_push_builds_a_program_per_input_clone(self):
+        """Each input clone is decided on a program built after the previous edit
+        (the mocked editor does not edit the graph: this pins the call shape), and
+        none is built for a buffer that is not an input."""
+        seen, built, editor = self._push_two_inputs((0,))
+        self.assertEqual([name for name, *_ in seen], ["x", "y"])
+        # One program of the graph before push, then one per input, built just
+        # before its own clone decision.
+        self.assertEqual([count for *_, count in seen], [2, 3])
+        self.assertIsNot(seen[0][1], seen[1][1])
+        self.assertEqual([before for _, _, before, _ in seen], [built[0], built[0]])
+        self.assertEqual(len(built), 3)
+        self.assertEqual(editor.push_allocation_with_clone.call_count, 2)
+
+    def test_push_builds_one_program_for_a_graph_with_no_loop(self):
+        """Push never adds a loop, so once the first program shows the graph has
+        none, no later input clone needs a program or a hoist decision."""
+        seen, built, editor = self._push_two_inputs(None)
+        self.assertEqual(seen, [])
+        self.assertEqual(len(built), 1)
+        self.assertEqual(editor.push_allocation_with_clone.call_count, 2)
+        for call in editor.push_allocation_with_clone.call_args_list:
+            self.assertIsNone(call.kwargs["lower_before"])
+
     def test_push_hoists_an_in_loop_input_clone_and_clears_membership(self):
         head = _LoopOp("head", (0,))
         consumer = _LoopOp("bmm", (0,))
@@ -11049,7 +10330,7 @@ class TestHoistedInputClone(unittest.TestCase):
             lx_view=result.lx_view,
             lower_before=head,
         )
-        self.assertFalse(hasattr(result.clone, "loop_info"))
+        self.assertFalse(hasattr(result.clone, "loop_member"))
         self.assertFalse(hasattr(result.clone, "_loop_carry_record"))
         result.set_alloc.assert_called_once_with(result.clone, 0x4000, result.lx_view)
 
@@ -11064,7 +10345,7 @@ class TestHoistedInputClone(unittest.TestCase):
             lower_before=None,
         )
         # No hoist, no metadata change: the clone keeps whatever it copied.
-        self.assertTrue(hasattr(result.clone, "loop_info"))
+        self.assertTrue(hasattr(result.clone, "loop_member"))
 
     def test_no_hoist_when_the_last_reader_can_take_the_slot_in_place(self):
         """A hoisted clone's LX slot is never handed off in place.
@@ -11079,6 +10360,8 @@ class TestHoistedInputClone(unittest.TestCase):
         """
         from collections import namedtuple
 
+        from torch_spyre._inductor import loop_queries as loop_queries_module
+        from torch_spyre._inductor.loop_queries import LoopProgram
         from torch_spyre._inductor.scratchpad import utils as utils_module
         from torch_spyre._inductor.scratchpad.allocator import (
             ScratchpadAllocator,
@@ -11113,11 +10396,22 @@ class TestHoistedInputClone(unittest.TestCase):
                     ),
                 }
                 graph = SimpleNamespace(operations=ops, graph_input_names=["x"])
-                with patch.object(
-                    utils_module, "op_read_writes", side_effect=lambda op: rw[op.name]
+                with (
+                    patch.object(
+                        utils_module,
+                        "op_read_writes",
+                        side_effect=lambda op: rw[op.name],
+                    ),
+                    patch.object(
+                        loop_queries_module,
+                        "op_read_writes",
+                        side_effect=lambda op: rw[op.name],
+                    ),
                 ):
                     lifetimes = utils_module.calculate_liveness(graph)
-                    starts, ends = utils_module.counted_loop_lifetime_overrides(graph)
+                    starts, ends = utils_module.loop_lifetime_overrides(
+                        LoopProgram(graph)
+                    )
                 last_reader = ops[lifetimes["x"][-1]]
                 edge = ScratchpadAllocator._inplace_edge_ok(
                     child_pointwise_inputs=["x"],
@@ -11132,7 +10426,9 @@ class TestHoistedInputClone(unittest.TestCase):
                     parent_size_per_core=2048,
                 )
                 users = [gate, tail] if tail_reads_x else [gate]
-                entry = _hoisted_input_clone_entry(graph, "x", users)
+                entry = _hoisted_input_clone_entry(
+                    graph, "x", users, program=LoopProgram(graph)
+                )
                 self.assertEqual(edge, tail_reads_x)
                 if tail_reads_x:
                     self.assertNotIn("x", ends)
@@ -11165,6 +10461,197 @@ class TestHoistedInputClone(unittest.TestCase):
                 lower_anchor=head,
                 lower_before=head,
             )
+
+
+class _RegionOp(_LoopOp):
+    """A ``_LoopOp`` that ``_is_spliced`` can read: ``spliced`` gives it the
+    ``DimHint`` ``_stamp_direct_loop_info`` appends to every op of a level."""
+
+    def __init__(self, name, path=None, *, spliced=False):
+        super().__init__(name, path)
+        self.dim_hints = (
+            [
+                DimHint(
+                    dim_names=[],
+                    split_count=1,
+                    loop_var=Symbol("u0"),
+                    is_reduction=False,
+                    loop_var_range=4,
+                )
+            ]
+            if spliced
+            else []
+        )
+
+    def get_operation_name(self):
+        return self.name
+
+
+class TestPrescribedRegions(unittest.TestCase):
+    """A ``for_each_tile`` region is the span of its outermost loop.
+
+    Spliced ops seed the regions; each region covers its loop's whole span in the
+    program, so an op of the loop body that no level stamped is held with it even
+    at the body's edges.
+    """
+
+    def test_region_is_the_outermost_loop_span(self):
+        from torch_spyre._inductor.loop_node import (
+            LoopNode,
+            OpsView,
+            _set_chain,
+            record_member,
+        )
+        from torch_spyre._inductor.scratchpad.coarse_tiling import (
+            prescribed_regions,
+        )
+
+        head = _RegionOp("unstamped_head")
+        a = _RegionOp("spliced_a", spliced=True)
+        b = _RegionOp("spliced_b", spliced=True)
+        tail = _RegionOp("unstamped_tail")
+        loop = LoopNode(
+            "loop", [head, a, b, tail], induction=None, trip_count=4, group_id=7
+        )
+        loop.facts_recorded = True
+        _set_chain(loop, ())
+        for op in (a, b):
+            record_member(op, [((), ())])
+        ops = OpsView([_RegionOp("pre"), loop, _RegionOp("post")])
+        (region,) = prescribed_regions(LoopProgram(ops))
+        self.assertEqual(region.loop_group_id, 7)
+        self.assertEqual((region.start, region.stop), (1, 5))
+        self.assertEqual(
+            region.names,
+            frozenset({"unstamped_head", "spliced_a", "spliced_b", "unstamped_tail"}),
+        )
+        self.assertEqual(region.unstamped, ("unstamped_head", "unstamped_tail"))
+
+    def test_region_of_nested_loops_is_the_outer_span(self):
+        """A seed in an inner node gives the region of its outermost node, over
+        the outer body's whole span."""
+        from torch_spyre._inductor.loop_node import (
+            LoopNode,
+            OpsView,
+            _set_chain,
+            record_member,
+        )
+        from torch_spyre._inductor.scratchpad.coarse_tiling import (
+            prescribed_regions,
+        )
+
+        seed = _RegionOp("spliced_inner", spliced=True)
+        inner = LoopNode("inner", [seed], induction=None, trip_count=2, group_id=0)
+        before = _RegionOp("outer_before")
+        after = _RegionOp("outer_after")
+        outer = LoopNode(
+            "outer", [before, inner, after], induction=None, trip_count=4, group_id=7
+        )
+        outer.facts_recorded = inner.facts_recorded = True
+        _set_chain(outer, ())
+        record_member(seed, [((), ()), ((), ())])
+        ops = OpsView([_RegionOp("pre"), outer, _RegionOp("post")])
+        regions = prescribed_regions(LoopProgram(ops))
+        self.assertEqual(len(regions), 1, regions)
+        (region,) = regions
+        self.assertEqual(region.loop_group_id, 7)
+        self.assertEqual((region.start, region.stop), (1, 4))
+        self.assertEqual(
+            region.names, frozenset({"outer_before", "spliced_inner", "outer_after"})
+        )
+        self.assertEqual(region.unstamped, ("outer_before", "outer_after"))
+
+    def test_an_extern_outside_its_node_does_not_stretch_the_region(self):
+        """A Spyre extern kernel the node build moved out of its loop keeps its
+        ``loop_member`` and splice ``DimHint``, but runs once, before the loop: it
+        seeds no region, and neither it nor the op between it and the node is
+        held with the loop's region."""
+        from torch_spyre._inductor.loop_facts import (
+            counted_loop_path,
+            runs_once_outside_loops,
+        )
+        from torch_spyre._inductor.loop_node import (
+            LoopNode,
+            OpsView,
+            _set_chain,
+            record_member,
+        )
+        from torch_spyre._inductor.scratchpad.coarse_tiling import (
+            _is_spliced,
+            prescribed_regions,
+        )
+
+        extern = _extern_op("extern", (0,))
+        object.__setattr__(extern, "operation_name", "extern")
+        object.__setattr__(extern.loop_member, "loop_count", [4])
+        object.__setattr__(extern, "dim_hints", _RegionOp("x", spliced=True).dim_hints)
+        object.__setattr__(extern, "get_operation_name", lambda: "extern")
+        self.assertTrue(runs_once_outside_loops(extern))
+        self.assertTrue(_is_spliced(extern))
+        self.assertEqual(counted_loop_path(extern, include_extern=True), (0,))
+        plain = _RegionOp("plain")
+        a = _RegionOp("spliced_a", spliced=True)
+        b = _RegionOp("spliced_b", spliced=True)
+        loop = LoopNode("loop", [a, b], induction=None, trip_count=4, group_id=0)
+        loop.facts_recorded = True
+        _set_chain(loop, ())
+        for op in (a, b):
+            record_member(op, [((), ())])
+        program = LoopProgram(OpsView([extern, plain, loop]))
+        self.assertEqual(program.loops_of(extern), ())
+        regions = prescribed_regions(program)
+        self.assertEqual(len(regions), 1, regions)
+        (region,) = regions
+        self.assertEqual(region.loop_group_id, 0)
+        self.assertEqual((region.start, region.stop - 1), program.span(loop))
+        self.assertEqual((region.start, region.stop), (2, 4))
+        self.assertEqual(region.names, frozenset({"spliced_a", "spliced_b"}))
+        self.assertNotIn("extern", region.names)
+        self.assertNotIn("plain", region.names)
+
+    def test_region_of_a_pending_loop(self):
+        from torch_spyre._inductor.scratchpad.coarse_tiling import (
+            prescribed_regions,
+        )
+
+        ops = [
+            _RegionOp("pre"),
+            _RegionOp("spliced_a", (3, 0), spliced=True),
+            _RegionOp("unstamped"),
+            _RegionOp("spliced_b", (3,), spliced=True),
+            _RegionOp("post"),
+        ]
+        (region,) = prescribed_regions(LoopProgram(ops))
+        self.assertEqual(region.loop_group_id, 3)
+        self.assertEqual((region.start, region.stop), (1, 4))
+        self.assertEqual(
+            region.names, frozenset({"spliced_a", "unstamped", "spliced_b"})
+        )
+        self.assertEqual(region.unstamped, ("unstamped",))
+
+    def test_regions_are_in_operation_order(self):
+        from torch_spyre._inductor.scratchpad.coarse_tiling import (
+            prescribed_regions,
+        )
+
+        ops = [
+            _RegionOp("first", (5,), spliced=True),
+            _RegionOp("second", (2,), spliced=True),
+        ]
+        regions = prescribed_regions(LoopProgram(ops))
+        self.assertEqual([r.loop_group_id for r in regions], [5, 2])
+        self.assertEqual([(r.start, r.stop) for r in regions], [(0, 1), (1, 2)])
+
+    def test_no_region_for_a_coarse_tile_loop(self):
+        """A coarse-tile loop's ops are looped but carry no ``loop_var_range``."""
+        from torch_spyre._inductor.loop_facts import is_looped
+        from torch_spyre._inductor.scratchpad.coarse_tiling import (
+            prescribed_regions,
+        )
+
+        ops = [_RegionOp("op0", (0,)), _RegionOp("op1", (0,))]
+        self.assertTrue(all(is_looped(op) for op in ops))
+        self.assertEqual(prescribed_regions(LoopProgram(ops)), [])
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@
 
 # Helper methods to handle views
 
-from dataclasses import dataclass, astuple
+from dataclasses import dataclass
 import functools
 import math
 import sympy
@@ -156,10 +156,10 @@ def convert_modular_indexing(expr: sympy.Expr) -> sympy.Expr:
     if isinstance(expr, ModularIndexing):
         base, divisor, modulus = expr.args
         if divisor == 1:
-            # ModularIndexing(a, 1, c) = a % c
+            # ModularIndexing(a, 1, c) is the same as a mod c
             return sympy.Mod(base, modulus)
         else:
-            # ModularIndexing(a, b, c) = (a // b) % c
+            # ModularIndexing(a, b, c) is the same as floor(a / b) mod c
             return sympy.Mod(FloorDiv(base, divisor), modulus)
     elif isinstance(expr, (sympy.Add, sympy.Mul)):
         new_args = [convert_modular_indexing(arg) for arg in expr.args]
@@ -280,6 +280,56 @@ def _constant_offset_digits(
     if remaining != 0:
         return None
     return digits
+
+
+def _has_misaligned_step(index, vars, var_ranges, size, stride) -> bool:
+    """Whether a linear ``index`` has a variable whose step is not a multiple of
+    the largest stride not exceeding it.
+
+    ``96 * a + b`` over strides ``[64, 128, 1]`` is such an index: ``96 * a``
+    lands on the 64 stride with a remainder of 32 for odd ``a``.
+    """
+    if index.atoms(sympy.Mod, sympy.floor, FloorDiv, ModularIndexing):
+        return False
+    for var in vars:
+        if var not in var_ranges:
+            continue
+        term = index.xreplace(dict.fromkeys(vars - {var}, 0))
+        step = sympy.sympify(term.xreplace({var: 1}))
+        if term != var * step or not (step.is_Integer and step > 0):
+            continue
+        range_val = _concretize_for_cmp(var_ranges[var])
+        if range_val <= 1:
+            continue
+        primary = max(
+            (
+                _concretize_for_cmp(stride[d])
+                for d in range(len(size))
+                if size[d] > 1 and 0 < _concretize_for_cmp(stride[d]) <= int(step)
+            ),
+            default=0,
+        )
+        if primary and int(step) % primary:
+            return True
+    return False
+
+
+def _minimal_wrap_chain(strides: list) -> list:
+    """Reduce strides (descending) to the wrap chain used by the coordinate modulo.
+
+    ``Mod(Mod(x, a), b) == Mod(x, b)`` when ``b`` divides ``a``, so a stride that a
+    later, smaller one divides adds nothing and is dropped.  This is done here
+    instead of relying on sympy, which folds the chain wrongly (it turns
+    ``Mod(64*Mod(d0, 12), 256)`` into ``64*Mod(Mod(d0, 12)**2, 4)``).  Shared by
+    the per-variable and the whole-index coordinate paths.
+    """
+    wraps: list = []
+    for s in strides:
+        if wraps and wraps[-1] % s == 0:
+            wraps[-1] = s
+        else:
+            wraps.append(s)
+    return wraps
 
 
 def compute_coordinates(
@@ -415,14 +465,7 @@ def _compute_coordinates_uncached(
     if repeat_info_out is not None:
         repeat_info_out.update(repeat_info)
 
-    # find stride immediately strictly larger that dim stride
     n = len(size)
-    next_stride: list[int | float] = [math.inf] * n
-    for i in range(n):
-        for j in range(n):
-            # n^2 is ok since n is small
-            if next_stride[i] > stride[j] and stride[j] > stride[i] and size[j] > 1:
-                next_stride[i] = stride[j]
     # compute coordinate expressions
     coordinates = [sympy.S.Zero] * n
 
@@ -454,36 +497,52 @@ def _compute_coordinates_uncached(
                 f"be expressed as a device coordinate"
             )
 
+        def _wrap_and_project(target_stride):
+            # Wrap by every larger stride the variable's range crosses, from the
+            # largest down, then project onto ``target_stride``.  Wrapping by the
+            # next larger stride alone is exact only when the strides divide each
+            # other; for [8, 65] (strides 64, 65, 1) the stick coordinate must
+            # also be wrapped by the row stride 65: Mod(Mod(c0, 65), 64).
+            enclosing = sorted(
+                {
+                    _concretize_for_cmp(stride[j])
+                    for j in range(n)
+                    if size[j] > 1
+                    and _concretize_for_cmp(stride[j]) > target_stride
+                    and _concretize_for_cmp(stride[j]) < concrete_limit
+                },
+                reverse=True,
+            )
+            # Mod(Mod(x, a), b) == Mod(x, b) when b divides a, so a stride that a
+            # later one divides adds nothing.  Dropping it keeps the chain minimal
+            # and does not rely on sympy folding it: sympy turns
+            # Mod(64*Mod(d0, 12), 256) into 64*Mod(Mod(d0, 12)**2, 4), which is
+            # wrong.
+            term = var * step
+            for s in _minimal_wrap_chain(enclosing):
+                term = term % s
+            return term // target_stride
+
         # find primary dim with largest stride less than or equal to step
         primary_stride = 0
         primary_dim = -1
         for dim in range(n):
             if size[dim] == 1:
                 continue  # ignore dim with size 1
-            st = stride[dim]
+            st = _concretize_for_cmp(stride[dim])
             if st <= concrete_step and st > primary_stride:
                 # found candidate primary dim
                 primary_stride = st
                 primary_dim = dim
             elif st > concrete_step and st < concrete_limit:
                 # var range intersects dim, add term
-                if next_stride[dim] < concrete_limit:
-                    # var range overflows dim
-                    coordinates[dim] += var * step % next_stride[dim] // st
-                else:
-                    coordinates[dim] += var * step // st
+                coordinates[dim] += _wrap_and_project(st)
         # add term for primary dim
         if primary_stride > 0:
-            if next_stride[primary_dim] < concrete_limit:
-                coordinates[primary_dim] += (
-                    # var range overflows primary dim
-                    var * step % next_stride[primary_dim] // primary_stride
-                )
-            else:
-                coordinates[primary_dim] += var * step // primary_stride
+            coordinates[primary_dim] += _wrap_and_project(primary_stride)
 
-    vars = index.free_symbols
-    offset = index.xreplace(dict.fromkeys(vars, 0))
+    free_vars = index.free_symbols
+    offset = index.xreplace(dict.fromkeys(free_vars, 0))
     offset_digits: list[tuple[int, sympy.Expr]] = []
     if offset > 0:
         index = index - offset
@@ -527,7 +586,41 @@ def _compute_coordinates_uncached(
                 spans.append((int(other_step), int(other_step) * int(rng)))
         return spans
 
-    for var in vars:
+    if not repeat_info and _has_misaligned_step(
+        index, free_vars, var_ranges, size, stride
+    ):
+        # A step that is not a whole number of the stride it lands on leaves a
+        # remainder that carries into the smaller dims, and the carry depends on
+        # the other variables too, so the coordinates cannot be built one
+        # variable at a time.  Decompose the whole index position instead.
+        limit = sum(
+            _concretize_for_cmp(
+                index.xreplace({v: 1, **dict.fromkeys(free_vars - {v}, 0)})
+            )
+            * (_concretize_for_cmp(var_ranges[v]) - 1)
+            for v in free_vars
+            if v in var_ranges
+        )
+        for dim in range(n):
+            st = _concretize_for_cmp(stride[dim])
+            if size[dim] == 1 or st <= 0 or st > limit:
+                continue
+            term = index
+            for enclosing in _minimal_wrap_chain(
+                sorted(
+                    {
+                        _concretize_for_cmp(stride[j])
+                        for j in range(n)
+                        if size[j] > 1 and st < _concretize_for_cmp(stride[j]) <= limit
+                    },
+                    reverse=True,
+                )
+            ):
+                term = term % enclosing
+            coordinates[dim] += term // st
+        return coordinates
+
+    for var in free_vars:
         # Skip symbols that are not loop variables (e.g. size symbols
         # injected by dynamic shapes that appear in the index expression
         # but are not iteration variables).
@@ -568,7 +661,7 @@ def _compute_coordinates_uncached(
             continue
 
         # isolate current var
-        term = index.xreplace(dict.fromkeys(vars - {var}, 0))
+        term = index.xreplace(dict.fromkeys(free_vars - {var}, 0))
 
         mods_with_var = [m for m in term.atoms(sympy.Mod) if m.has(var)]
         if len(mods_with_var) > 1:
@@ -641,8 +734,8 @@ def _is_range_subset(expr: sympy.Expr, coord: sympy.Expr, v: sympy.Symbol) -> bo
     """
     if expr.free_symbols == {v} and coord.free_symbols == {v}:
         # Strip constant offsets if both have them
-        expr_offset = expr.subs(v, 0)
-        coord_offset = coord.subs(v, 0)
+        expr_offset = expr.xreplace({v: 0})
+        coord_offset = coord.xreplace({v: 0})
         if expr_offset != coord_offset:
             return False
         expr = expr - expr_offset
@@ -723,7 +816,7 @@ class Term:
         divisor = sympy.S.One
         modulus = var_range
         if body == var:
-            pass
+            pass  # plain variable: keep divisor 1 and modulus var_range
         elif isinstance(body, FloorDiv) and body.args[0] == var:
             divisor = body.args[1]
         elif body.func == sympy.Mod:
@@ -779,10 +872,10 @@ def normalize_coordinates(
     for dim_idx, (coordinate, dim_size) in enumerate(zip(coordinates, size)):
         # sympy uses floor to encode integer divisions, remove
         expr = coordinate.replace(sympy.floor, lambda x: x)
-        vars = expr.free_symbols
-        offset = expr.xreplace(dict.fromkeys(vars, sympy.S.Zero))
+        free_vars = expr.free_symbols
+        offset = expr.xreplace(dict.fromkeys(free_vars, sympy.S.Zero))
 
-        if len(vars) == 0:
+        if len(free_vars) == 0:
             if dim_size > 1 and dim_idx != len(size) - 1:
                 # A non-stick dimension with no variables but size > 1 indicates an elided
                 # dimension with offset/gap. Create a new variable to restore this dimension.
@@ -791,13 +884,19 @@ def normalize_coordinates(
                 num = den = mod = sympy.S.One
                 terms.append(Term(num, den, var, mod, dim_size, offset))
             else:
-                assert offset == 0
-                terms.append(Term(None, None, None, None, dim_size))
+                # A constant coordinate on the last (stick) dim is valid: the offset
+                # is the HBM base address baked into the device coordinate by the
+                # layout engine.  Keep it in the Term so downstream code can use it
+                # as a constant address contribution.  Any other size-1 dim must
+                # have a zero offset: such a term is dropped when fusing, so a
+                # nonzero offset would be silently lost.
+                assert dim_idx == len(size) - 1 or offset == 0
+                terms.append(Term(None, None, None, None, dim_size, offset))
             continue
         # If any free symbols are not loop vars, check if they're indirect symbols
         # with known sizes (from indirect_sizes). If so, treat them like loop vars.
-        if not vars.issubset(var_ranges.keys()):
-            unknown_vars = vars - var_ranges.keys()
+        if not free_vars.issubset(var_ranges.keys()):
+            unknown_vars = free_vars - var_ranges.keys()
             if not (
                 indirect_sizes is not None
                 and unknown_vars.issubset(indirect_sizes.keys())
@@ -807,7 +906,7 @@ def normalize_coordinates(
                 terms.append(Term(None, None, None, None, dim_size, offset=coordinate))
                 continue
         dim_terms = []  # terms for current dimension
-        for var in vars:
+        for var in free_vars:
             # Resolve the range for this variable: loop var from var_ranges, or indirect from indirect_sizes
             if var in var_ranges:
                 var_range = var_ranges[var]
@@ -819,7 +918,7 @@ def normalize_coordinates(
                 )
 
             # extract term for each var
-            term = expr.xreplace(dict.fromkeys(vars - {var}, 0)) - offset
+            term = expr.xreplace(dict.fromkeys(free_vars - {var}, 0)) - offset
             dim_terms.append(Term.from_coordinate(term, var, var_range, dim_size))
         # sort dim_terms in increasing (num, mod) order so that z + offset
         # vars (num=1, mod=1) always sort before real iteration vars (num=1, mod=N)
@@ -1170,18 +1269,18 @@ def align_tensors_pure(
     splits: dict[sympy.Symbol, sympy.Expr] = {var: set() for var in all_vars}
 
     for i, terms in enumerate(all_terms):
-        for num, den, var, mod, dim_size, offset in [astuple(term) for term in terms]:
-            if var is not None:
-                if den != stick_size[i] or var != stick_dim[i]:
+        for term in terms:
+            if term.var is not None:
+                if term.den != stick_size[i] or term.var != stick_dim[i]:
                     # add den to splits unless stick dim and stick size
-                    splits[var].add(den)
+                    splits[term.var].add(term.den)
                 if (
-                    mod != stick_size[i]
-                    or var != stick_dim[i]
-                    or var in repeat_info.keys()
+                    term.mod != stick_size[i]
+                    or term.var != stick_dim[i]
+                    or term.var in repeat_info.keys()
                 ):
                     # add mod to splits unless stick dim and stick size
-                    splits[var].add(mod)
+                    splits[term.var].add(term.mod)
 
     # Insert restored size-1 dimensions with offset/gap to the other tensors
     for var in new_vars:
@@ -1286,9 +1385,13 @@ def align_tensors_pure(
     for j, terms in enumerate(all_terms):
         size = []
         coordinates = []
-        for num, den, var, mod, dim_size, offset in [
-            astuple(term) for term in terms[:-1]
-        ]:
+        for term in terms[:-1]:
+            num = term.num
+            den = term.den
+            var = term.var
+            mod = term.mod
+            dim_size = term.dim_size
+            offset = term.offset
             # for each term except last one (stick dim)
             if var is None:
                 # offset holds either 0 (broadcast/scalar dim) or an IndirectAccess
@@ -1320,16 +1423,21 @@ def align_tensors_pure(
             if var == stick_dim[j] and den == stick_size[j] and den not in splits[var]:
                 # outer stick dim
                 size[-1] //= den
-                (offset, term) = coordinates[-1].as_coeff_Add()
-                coordinates[-1] = term // den + offset
+                (offset, rest) = coordinates[-1].as_coeff_Add()
+                coordinates[-1] = rest // den + offset
             # normalize_coordinates realizes any stride (num > 1) on a
             # non-stick dim as an explicit gap term, so nothing is left here.
             assert num == 1, f"unexpected stride {num} on non-stick term for {var}"
         # add stick dim
-        num, den, var, mod, dim_size, offset = astuple(terms[-1])
-        size.append(dim_size)
+        stick_term = terms[-1]
+        size.append(stick_term.dim_size)
         coordinates.append(
-            (var % dim_size if var is not None else sympy.S.Zero) + offset
+            (
+                stick_term.var % stick_term.dim_size
+                if stick_term.var is not None
+                else sympy.S.Zero
+            )
+            + stick_term.offset
         )
         new_tensors.append({"size": size, "coordinates": coordinates})
 
@@ -1360,13 +1468,13 @@ def align_tensors_pure(
 
     # ensure stick dim var occurs twice if it occurs once using a dim of size 1
     for t in new_tensors:
-        vars = t["coordinates"][-1].free_symbols
-        if len(vars) == 1:
-            stick_dim_var = next(iter(vars))
+        free_vars = t["coordinates"][-1].free_symbols
+        if len(free_vars) == 1:
+            stick_dim_var = next(iter(free_vars))
             found = False
             for i in range(len(t["coordinates"]) - 1):
-                vars = t["coordinates"][i].free_symbols
-                if stick_dim_var in vars:
+                free_vars = t["coordinates"][i].free_symbols
+                if stick_dim_var in free_vars:
                     found = True
                     continue
             if not found:
@@ -1378,12 +1486,10 @@ def align_tensors_pure(
     # Restore original symbolic expressions wherever the algorithm left the
     # concretized value unchanged (i.e. no splits were applied to that dim).
     # Only restore when the symbol carries a finite bound (e.g. the user
-    # passed mark_dynamic(max=...)) -- downstream passes (work_division,
-    # SDSC codegen) need a bound to size buffers/loops. Auto-dynamic symbols
-    # (Dynamo promoting an int on retrace, with no finite max) have no such
-    # bound, so fall back to the concretized size-hint instead of
-    # propagating an unbounded symbol. See work_division.py's symbol_meta
-    # for the same distinction.
+    # passed mark_dynamic(max=...)) -- downstream passes need a bound to size
+    # buffers/loops. Auto-dynamic symbols (Dynamo promoting an int on retrace,
+    # with no finite max) have no such bound, so fall back to the concretized
+    # size-hint instead of propagating an unbounded symbol.
     for var, restored_expr in inputs.restored_ranges.items():
         if var not in new_var_ranges or new_var_ranges[var] != var_ranges[var]:
             continue
@@ -1437,12 +1543,12 @@ def tiling_expr_to_device_expr(
 
     out = sympy.S.Zero
     n = len(stride_map)
-    vars = index.free_symbols
+    free_vars = index.free_symbols
     terms = index.args if isinstance(index, sympy.Add) else (index,)
-    for var in vars:
+    for var in free_vars:
         # step must be var's own coefficient, not index's value at var=1 --
         # those only coincide when index has zero constant term. `index` can
-        # legitimately carry one here: _general_tile_advance builds it from
+        # legitimately carry one here: _index_tile_advance builds it from
         # dep.index, which bakes in literal offsets from Python-level slicing
         # (e.g. key[..., start:end, :] for KV-block >= 1 contributes a
         # constant +start*row_stride term alongside the tiled-dim symbol).
