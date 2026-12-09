@@ -544,10 +544,10 @@ def _check_mixed_matmul_output_rank(name: str, out_rank: int) -> None:
     message; this gate is the explicit boundary for any path that
     presents a higher-rank output anyway.
     """
-    if out_rank > 4:
+    if not 2 <= out_rank <= 4:
         raise Unsupported(
             f"{name}: non-unified matmuls with an unsharded operand are "
-            "validated for 2-D through 4-D outputs only; higher ranks are "
+            "validated for 2-D through 4-D outputs only; other ranks are "
             f"untested and unsupported (got rank {out_rank})"
         )
 

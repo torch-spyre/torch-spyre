@@ -978,7 +978,7 @@ def test_column_sharded_linear_weight_fails_at_the_shard_dim_remap():
     x = x_cpu.to("spyre")
     w = _sharded(w_cpu, 0, n)
 
-    with pytest.raises(RuntimeError, match="expected 0"):
+    with pytest.raises(RuntimeError, match="puts shard dim 0 at 1, expected 0"):
         torch.compile(lambda a, b: F.linear(a, b), dynamic=False)(x, w)
 
 
