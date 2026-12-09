@@ -278,7 +278,10 @@ jobs:
           # The derived id when the identity job produced one, else the image the caller named.
           export BENCH_SUBJECT_ID="${ARTIFACT_RECORD%%|*}"
           [ -n "${BENCH_SUBJECT_ID}" ] || export BENCH_SUBJECT_ID="${PREBAKED_IMAGE}"
-          make bench-plan BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1
+          # BENCH_MK as well as BENCH, because the venv is not on PATH here: BENCH is the engine the
+          # target calls, BENCH_MK is how mk/bench.mk finds the fragment that defines the target.
+          make bench-plan BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
+            BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench"
 
       # Card topology is refreshed exactly as the perf job does; the engine runs from its own venv, the
       # benchmark runner comes from the image's shared venv on PATH.
@@ -315,6 +318,7 @@ jobs:
           # shellcheck disable=SC1091
           source "${PREBAKED_VENV_PATH}/bin/activate"
           make bench-run BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
+            BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" \
             BENCH_PLAN="${BENCH_PLAN_FILE}" BENCH_INGEST=0
 
       # `repeats_failed` names no cause: the exit code and the command's own stderr sit in the run tree, which
@@ -474,7 +478,9 @@ jobs:
           # The ingest threads --run-id verbatim (RunId.for_args), so the engine run id is the stored one; the
           # target fails loudly when no row exists under it.
           BENCH_RUN_ID: ${{ inputs.run_id || steps.collect.outputs.stored_run_id || steps.collect.outputs.run_id }}
-        run: make bench-verdict BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1
+        run: |
+          make bench-verdict BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
+            BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench"
 
       # Counts and stage outcomes only: no measured values reach the public log or summary.
       - name: Summary
