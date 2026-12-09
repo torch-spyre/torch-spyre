@@ -71,7 +71,6 @@ _VALID_INIT_STRATEGIES = {
     "zeros",
     "ones",
     "randint",
-    "randperm",
     "arange",
     "xavier",
     "eye",
