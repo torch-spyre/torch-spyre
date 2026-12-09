@@ -3028,7 +3028,6 @@ class TestCoarseTile(unittest.TestCase):
         # the start widens, to the loop's entry.
         self.assertEqual(lifetimes["v"], (1, 6))
         self.assertEqual(lifetimes["local"], (1, 3))
-        starts, ends = {"v": 1}, {}
 
         def interval(name, uses):
             buffer = LifetimeBoundBuffer(
@@ -3037,8 +3036,7 @@ class TestCoarseTile(unittest.TestCase):
                 uses=uses,
                 first_use_is_read=True,
                 in_place_parents=[],
-                lifetime_start_override=starts.get(name),
-                lifetime_end_override=ends.get(name),
+                lifetime=lifetimes[name],
             )
             return buffer.start_time, buffer.end_time
 

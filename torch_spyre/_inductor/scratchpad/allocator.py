@@ -236,6 +236,32 @@ _LX_TRACKER_CAPACITY_BYTES = (
 _LX_ALLOCATION_GRANULARITY_BYTES = 128
 
 
+def _with_widening(
+    uses: Sequence[int], start: Optional[int], end: Optional[int]
+) -> tuple[int, int]:
+    """The lifetime ``(start, exclusive end)`` of a buffer with ``uses``, widened
+    to ``start`` and ``end`` where they lie outside the uses' span; ``None`` is
+    no widening.  The inverse of :func:`_widening`."""
+    lo, hi = uses[0], uses[-1] + 1
+    return (
+        lo if start is None else min(lo, start),
+        hi if end is None else max(hi, end),
+    )
+
+
+def _widening(buffer: LifetimeBoundBuffer) -> tuple[Optional[int], Optional[int]]:
+    """How far ``buffer.lifetime`` reaches past its uses: the start when it is
+    below ``uses[0]`` and the end when it is above ``uses[-1] + 1``, each
+    ``None`` otherwise.  The inverse of :func:`_with_widening`."""
+    if buffer.lifetime is None:
+        return None, None
+    start, end = buffer.lifetime
+    return (
+        start if start < buffer.uses[0] else None,
+        end if end > buffer.uses[-1] + 1 else None,
+    )
+
+
 def _handoff_child_start(
     name: str,
     lifetimes: dict[str, list[int]],
@@ -1845,8 +1871,11 @@ class ScratchpadAllocator:
                     # in ``_build_cd_bound_buffers``).
                     in_place_parents=list(in_place.get(output_name, [])),
                     residency_reason=reasons.get(output_name),
-                    lifetime_start_override=lifetime_start_overrides.get(output_name),
-                    lifetime_end_override=lifetime_end_overrides.get(output_name),
+                    lifetime=_with_widening(
+                        uses,
+                        lifetime_start_overrides.get(output_name),
+                        lifetime_end_overrides.get(output_name),
+                    ),
                     lx_view=lx_views.get(output_name),
                 )
             )
@@ -1882,8 +1911,11 @@ class ScratchpadAllocator:
                     first_use_is_read=True,
                     in_place_parents=[],
                     residency_reason=reason,
-                    lifetime_start_override=lifetime_start_overrides.get(input_name),
-                    lifetime_end_override=lifetime_end_overrides.get(input_name),
+                    lifetime=_with_widening(
+                        uses,
+                        lifetime_start_overrides.get(input_name),
+                        lifetime_end_overrides.get(input_name),
+                    ),
                     lx_view=lx_views.get(input_name),
                 )
             )
@@ -2163,12 +2195,17 @@ class ScratchpadAllocator:
             ]
         if not entries:
             return
+        # A use ``u`` becomes ``2u + 1`` and a widened bound ``b`` becomes ``2b``;
+        # an unwidened bound follows the doubled uses, so take the widening
+        # before doubling and rebuild the lifetime from the doubled uses.
+        widenings: dict[str, tuple[Optional[int], Optional[int]]] = {}
         for buffer in buffers:
+            start, end = _widening(buffer)
+            start = None if start is None else 2 * start
+            end = None if end is None else 2 * end
+            widenings[buffer.name] = (start, end)
             buffer.uses = [2 * use + 1 for use in buffer.uses]
-            if buffer.lifetime_start_override is not None:
-                buffer.lifetime_start_override *= 2
-            if buffer.lifetime_end_override is not None:
-                buffer.lifetime_end_override *= 2
+            buffer.lifetime = _with_widening(buffer.uses, start, end)
 
         # Adjacent half-ticks rely on DSCs within a bundle executing serially;
         # otherwise the allocator's lifetime reuse is unsound beyond relayout too.
@@ -2180,8 +2217,7 @@ class ScratchpadAllocator:
 
         for source_entries in entries_by_source.values():
             source = source_entries[0][0]
-            original_start = source.lifetime_start_override
-            original_end = source.lifetime_end_override
+            original_start, original_end = widenings[source.name]
             transfer_ticks = []
             for _, plan, original_ticks in source_entries:
                 consumer_ticks = [2 * tick + 1 for tick in original_ticks]
@@ -2205,8 +2241,11 @@ class ScratchpadAllocator:
                         _LX_ALLOCATION_GRANULARITY_BYTES,
                     ),
                     [transfer_tick, *consumer_ticks],
-                    lifetime_start_override=original_start,
-                    lifetime_end_override=destination_end,
+                    lifetime=_with_widening(
+                        [transfer_tick, *consumer_ticks],
+                        original_start,
+                        destination_end,
+                    ),
                     lx_view=plan.destination_view,
                 )
                 buffers.insert(buffers.index(source), destination)
@@ -2217,8 +2256,13 @@ class ScratchpadAllocator:
             # last transfer still needs the original source through the loop.
             remaining_reads = source.uses[0 if source.first_use_is_read else 1 :]
             if not any(use > max(transfer_ticks) for use in remaining_reads):
-                source.lifetime_start_override = None
-                source.lifetime_end_override = None
+                source.lifetime = None
+            else:
+                # The uses changed (consumer reads moved to the destinations, a
+                # transfer read added), so rebuild the lifetime from them.
+                source.lifetime = _with_widening(
+                    source.uses, original_start, original_end
+                )
 
     def _allocated_lx_relayout_sources(
         self, allocation: Sequence[LifetimeBoundBuffer]
@@ -4956,10 +5000,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                         parents=[],
                         cd_parent_matches={},
                         residency_reason=None,
-                        lifetime_start_override=lifetime_start_overrides.get(
-                            input_name
+                        lifetime=_with_widening(
+                            lifetimes[input_name],
+                            lifetime_start_overrides.get(input_name),
+                            lifetime_end_overrides.get(input_name),
                         ),
-                        lifetime_end_override=lifetime_end_overrides.get(input_name),
                         boundary=BufferType.Input,
                     )
                 )
@@ -5171,8 +5216,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 )
                 if output_name in tileable
                 else None,
-                lifetime_start_override=lifetime_start_overrides.get(output_name),
-                lifetime_end_override=lifetime_end_overrides.get(output_name),
+                lifetime=_with_widening(
+                    uses,
+                    lifetime_start_overrides.get(output_name),
+                    lifetime_end_overrides.get(output_name),
+                ),
                 op_position=position_by_name.get(output_name),
                 boundary=BufferType.Output
                 if output_name in graph_output_names
