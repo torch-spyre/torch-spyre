@@ -2294,16 +2294,20 @@ void copy_kv_page_raw(const at::Tensor& cache, size_t block_id,
 
   const flex::Range range = derive_kv_page_range(cache, block_id);
 
-  // Owns params so they are destroyed even if the launch throws.
-  std::unique_ptr<flex::TransferParams, decltype(&flex::destroyTransferParams)>
-      params(flex::createTransferParams(&pool, slot_id, composite_address,
-                                        to_device, range),
-             &flex::destroyTransferParams);
-  if (to_device) {
-    stream.launchH2D(params.get());
-  } else {
-    stream.launchD2H(params.get());
+  auto* params = flex::createTransferParams(&pool, slot_id, composite_address,
+                                            to_device, range);
+  try {
+    if (to_device) {
+      stream.launchH2D(params);
+    } else {
+      stream.launchD2H(params);
+    }
   }
+  catch (...) {
+    flex::destroyTransferParams(params);
+    throw;
+  }
+  flex::destroyTransferParams(params);
 
   // Always wait: nothing keeps the pool mapped while a DMA is in flight, so
   // returning early would let the caller detach or destroy it mid-copy.
