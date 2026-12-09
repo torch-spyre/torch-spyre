@@ -644,10 +644,12 @@ PYBIND11_MODULE(_C, m) {
                 throw py::value_error(
                     "Invalid SpyreTensorLayout pickle v3: wrong tuple size");
               }
-              return spyre::SpyreTensorLayout(
-                  t[1].cast<std::vector<int64_t>>(),
-                  t[2].cast<std::vector<int64_t>>(), t[3].cast<DataFormats>(),
-                  {}, t[4].cast<spyre::ElementArrangement>());
+              // v3 carries no valid_elements, and a layout's valid extents are
+              // always known. Re-pickle the layout to load it.
+              throw py::value_error(
+                  "Invalid SpyreTensorLayout pickle v3: it has no "
+                  "valid_elements; "
+                  "pickle the layout again to load it");
             } else if (version == 4 || version == 5) {
               // Version 4: (version, device_size, stride_map, device_dtype,
               // element_arrangement, valid_elements); stride_map may contain

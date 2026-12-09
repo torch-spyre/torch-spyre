@@ -1385,19 +1385,6 @@ class TestAdjustItSpaceForPadding(unittest.TestCase):
         )
         self.assertEqual(result[self.rows], 7)
 
-    def test_unknown_valid_elements_keeps_rows(self):
-        # If valid_elements is empty, we cannot distinguish the case of
-        # test_live_slice_output_keeps_rows from the case of
-        # test_padded_input_and_output_grow_rows, so we should not grow.
-        out_dep = _with_padded_dim(
-            _tensor_dep("out", (7, 64), (self.rows, self.cols)), self.rows, 8, {}
-        )
-        in_dep = self._dep("x", 8)
-        result = adjust_it_space_for_padding(
-            self.op_no_loop, self.it_space, [in_dep], out_dep
-        )
-        self.assertEqual(result[self.rows], 7)
-
 
 class TestPadIterationSpaceIndirect(unittest.TestCase):
     """``_pad_iteration_space`` never pads an op with indirect access: iterating

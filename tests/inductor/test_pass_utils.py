@@ -646,17 +646,17 @@ def test_restickify_valid_elements_single_stick_fallback():
     assert result == tgt.valid_elements
 
 
-def test_restickify_valid_elements_same_dim_returns_empty():
-    """When old and new stick outer dims coincide, return an empty map."""
+def test_restickify_valid_elements_same_dim_keeps_stick_group():
+    """When old and new stick outer dims coincide, only the stick count changes."""
     stl = _stl([4, 8, 64], [512, 64, 1], {(0,): 4, (1, 2): 8})
     result = restickify_valid_elements(
         stl,
         old_sd_outer_dim=1,
         old_sd_host_size=8,
         new_sd_outer_dim=1,
-        new_sd_host_size=8,
+        new_sd_host_size=6,
     )
-    assert result == {}
+    assert result == {(0,): 4, (1, 2): 6}
 
 
 def test_restickify_valid_elements_oracle_transpose():
