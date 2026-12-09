@@ -56,10 +56,13 @@ allocation. Sharded tensors are the smallest faithful implementation of that mod
   for the weight-storage caveat). The
   gate admits the output's last dim for 2-D, 3-D batched, and 4-D
   operands (measured: plain `x` `[B, T, d]` with `W` `[B, d, out]`
-  `Shard(2)`, and the 4-D equivalent, both bit-exact); higher ranks
-  fail closed at a different, earlier check (`_reduced_input_dims`,
-  which runs on each read before the output-dim gate) with a less
-  specific message.
+  `Shard(2)`, and the 4-D equivalent, both bit-exact); higher ranks are
+  untested and unsupported, and fail closed earlier, at the per-read
+  check (`_reduced_input_dims`: Inductor flattens a higher-rank matmul's
+  batch dims into a 3-D bmm, so the sharded operand is read through a
+  merged-batch reshape that is not a plain walk). The output-rank gate
+  (`_check_mixed_matmul_output_rank` in `sharded_hbm.py`) names the
+  2-D-through-4-D boundary explicitly, as defense in depth behind it.
   A 3-D `x` against a 2-D sharded `W` (an activation read through a
   leading batch dim) or a transposed weight (`F.linear`'s `[out, in]`
   `Shard(0)` read through `.t()`) is rejected at the shard-dim remap

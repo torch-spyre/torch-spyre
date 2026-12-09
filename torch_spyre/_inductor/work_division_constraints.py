@@ -1029,9 +1029,13 @@ def plain_reduction_k_split_domains(
     """Apply backend constraints on plain reduction K-splits.
 
     Multi-axis plain reductions: pin all reduction vars to split=1. The
-    backend supports at most one split reduction dimension per op, but
+    backend supports at most one split reduction dimension per op, and
     combining partial results across cores for arbitrary plain reduction
-    types is not validated, so the frontend blocks all of them.
+    types is not validated on the ordinary (non-sharded) path, so the
+    frontend blocks them there. The shard-ring path is the validated
+    exception (#6984): a cross-shard ring reduction combines partials
+    across cores with every other reduction axis reduced shard-locally
+    first (see the shard_ring_reduction branch below).
 
     Single-axis plain reductions: unconstrained — all types may K-split.
 
