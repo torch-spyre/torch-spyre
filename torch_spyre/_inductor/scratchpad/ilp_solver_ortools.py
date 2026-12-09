@@ -101,6 +101,8 @@ below are written once against whichever wrapper ``_wrap`` chose.
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import cache
@@ -169,6 +171,42 @@ _BufT = TypeVar("_BufT", bound=LifetimeBoundBuffer)
 
 # A lifetime bound: fixed by op order, or chosen by the solve.
 _Bound = Union[int, "cp_model.IntVar"]
+
+
+def _solve_until_stall(
+    solver: "cp_model.CpSolver", model: "cp_model.CpModel", stall_seconds: float
+) -> tuple[int, bool]:
+    """``solver.Solve(model)``, stopped once ``stall_seconds`` pass without a better
+    solution. Returns the status and whether that stop ended the search; until the
+    first solution only the solver's own limits apply.
+    """
+    last_solution: list[float] = []
+    finished = threading.Event()
+    stop_requested = threading.Event()
+
+    class _OnSolution(cp_model.CpSolverSolutionCallback):
+        def on_solution_callback(self) -> None:
+            # CP-SAT reports only improving solutions to the callback.
+            last_solution[:] = [time.monotonic()]
+
+    def watch() -> None:
+        while True:
+            idle = time.monotonic() - last_solution[0] if last_solution else None
+            if idle is not None and idle >= stall_seconds:
+                stop_requested.set()
+                solver.StopSearch()  # a no-op once Solve has returned
+                return
+            if finished.wait(stall_seconds if idle is None else stall_seconds - idle):
+                return
+
+    watchdog = threading.Thread(target=watch, name="cpsat-stall-watchdog", daemon=True)
+    watchdog.start()
+    try:
+        status = solver.Solve(model, _OnSolution())
+    finally:
+        finished.set()
+        watchdog.join()
+    return status, stop_requested.is_set() and status == cp_model.FEASIBLE
 
 
 @dataclass
@@ -1441,15 +1479,22 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             constraints=len(model.proto.constraints),
             objective=objective,
         ) as event:
-            status = solver.Solve(model)
+            stall_limit = config.cpsat_stall_limit_seconds
+            if stall_limit > 0:
+                status, stalled = _solve_until_stall(solver, model, stall_limit)
+            else:
+                status, stalled = solver.Solve(model), False
         event.meta["status"] = solver.StatusName(status)
         event.meta["solver_wall_s"] = round(solver.WallTime(), 3)
+        event.meta["stopped_on_stall"] = stalled
         self.last_solve_stats = {
             "status": solver.StatusName(status),
             "solve_s": round(solver.WallTime(), 3),
             "variables": len(model.proto.variables),
             "constraints": len(model.proto.constraints),
             "limit_s": solver.parameters.max_time_in_seconds or None,
+            "stall_limit_s": stall_limit or None,
+            "stopped_on_stall": stalled,
             "objective_used": objective,
         }
         return status

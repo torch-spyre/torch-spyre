@@ -731,6 +731,12 @@ Environment Variables
      - Wall-clock budget for one CP-SAT solve (default ``60``; ``0``
        disables the limit). Applies separately to each optimization phase.
        A timeout may return a feasible plan without proving optimality.
+   * - ``CPSAT_STALL_LIMIT_SECONDS``
+     - Stop a CP-SAT solve once this many seconds pass without a better
+       plan, before ``CPSAT_TIME_LIMIT_SECONDS`` (default ``0``, off). The
+       clock starts at the first plan, so a solve without one still runs to
+       the time limit. The plan returned is the best found, not proven
+       optimal.
    * - ``HBM_POOL_PLANNING``
      - Enable HBM-pool planning for intermediates not in LX
        (default ``1``)
