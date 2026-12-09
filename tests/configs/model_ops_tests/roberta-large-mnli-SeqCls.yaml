@@ -297,9 +297,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 514
+                            numel: 512
                   description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L105 in forward,
                     code: buffered_token_type_ids = torch.gather(buffered_token_type_ids, dim=1, index=position_ids)'
                   tags:
@@ -332,9 +333,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 50265
+                            numel: 512
                       - tensor:
                           shape: [50265, 1024]
                           stride: [1024, 1]
@@ -413,9 +415,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 514
+                            numel: 512
                       - tensor:
                           shape: [514, 1024]
                           stride: [1024, 1]
@@ -672,17 +675,19 @@ test_suite_config:
                             storage_offset: 0
                             dtype: torch.int64
                             device: cuda:0
-                            init: randint
+                            init: randperm
                             init_args:
                               high: 1
+                              numel: 1
                           - shape: [1, 1, 1, 512]
                             stride: [512, 512, 512, 1]
                             storage_offset: 0
                             dtype: torch.int64
                             device: cuda:0
-                            init: randint
+                            init: randperm
                             init_args:
                               high: 512
+                              numel: 512
                   description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L174 in inner_mask, code: return
                     padding_mask[batch_idx, kv_idx]'
                   tags:

@@ -38,9 +38,10 @@ cases:
           storage_offset: 0
           dtype: torch.int64
           device: cuda:0
-          init: randint
+          init: randperm
           init_args:
             high: 30522
+            numel: 13
       - tensor:
           shape: [30522, 768]
           stride: [768, 1]
@@ -118,9 +119,10 @@ cases:
           storage_offset: 0
           dtype: torch.int64
           device: cuda:0
-          init: randint
+          init: randperm
           init_args:
             high: 512
+            numel: 13
       - tensor:
           shape: [512, 768]
           stride: [768, 1]
@@ -357,17 +359,19 @@ cases:
             storage_offset: 0
             dtype: torch.int64
             device: cuda:0
-            init: randint
+            init: randperm
             init_args:
               high: 1
+              numel: 1
           - shape: [1, 1, 1, 13]
             stride: [13, 13, 13, 1]
             storage_offset: 0
             dtype: torch.int64
             device: cuda:0
-            init: randint
+            init: randperm
             init_args:
               high: 13
+              numel: 13
     description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/masking_utils.py#L173 in inner_mask, code: return padding_mask[batch_idx,
       kv_idx]'
     marks: constant
