@@ -208,10 +208,12 @@ def counted_loop_path(
     """The counted-loop group path ``op`` runs in, outermost first; ``()`` if none.
 
     An op that :func:`runs_once_outside_loops` (a Spyre extern kernel that does
-    work) yields ``()`` unless ``include_extern`` is set: node build moves it out
-    of its loop and deletes its ``loop_member``, so before the build ``include_extern``
-    reads the lowering's record. An extern kernel on another device sits in its
-    loop like any op.  A malformed id yields ``()`` rather than raising.
+    work) yields ``()`` unless ``include_extern`` is set: node build places it
+    outside its loop and deletes its ``loop_member`` (also when it already sat
+    before the loop's first member or after its last), so before the build
+    ``include_extern`` reads the lowering's record. An extern kernel on another
+    device sits in its loop like any op.  A malformed id yields ``()`` rather
+    than raising.
     """
     if not include_extern and runs_once_outside_loops(op):
         return ()
