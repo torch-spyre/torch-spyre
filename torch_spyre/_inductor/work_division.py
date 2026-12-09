@@ -3089,6 +3089,15 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
     if not config.ignore_work_division_hints and has_work_div_hint(op):
         # User hints take ownership of the split decision; do not override them.
         return False
+    if getattr(op, "shard_pinned_splits", None):
+        # A shard plan (sharded_hbm.plan_sharded_hbm) owns the split decision
+        # like a user hint: its pin must reach the codegen guard
+        # (verify_non_unified_split) unchanged. Re-pricing the matmul here
+        # re-divides it on the cost model's own axes instead (measured: a
+        # column-parallel pin of {out: 8} came back as {mb: 2, out: 4} and
+        # the guard rejected the result), so leave a pinned op to
+        # work_distribution's shard-plan branch, which commits the pin.
+        return False
 
     rw = op_read_writes(op)
     args = get_mem_deps_from_rw(rw)

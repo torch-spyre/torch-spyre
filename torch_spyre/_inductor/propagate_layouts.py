@@ -86,6 +86,7 @@ from .constants import (
 )
 from .ir import (
     FixedTiledLayout,
+    AllToAllKernel,
     BroadcastKernel,
     SpyreCollectiveKernel,
     SpyreConstantFallback,
@@ -1194,16 +1195,30 @@ def _default_pointwise_layout(
         ]
         if out_stl is not None
     ]
-    if output_stls:
-        return output_stls
-    return _candidate_output_stls(
-        out_coords,
-        output_dep,
-        c_size,
-        c_stride,
-        stick_expr,
-        out_dtype_for_layout,
-    )
+    if not output_stls:
+        output_stls = _candidate_output_stls(
+            out_coords,
+            output_dep,
+            c_size,
+            c_stride,
+            stick_expr,
+            out_dtype_for_layout,
+        )
+    # A pointwise op keeps each element where it was, so its output holds the
+    # input's staggered arrangement even when the access is not an identity (e.g.
+    # a narrow). Left STANDARD, insert_ea_shuffle sees nothing to reorder and a
+    # consumer mixes this staggered data with operands it has restored. Note that
+    # readback is still wrong for a narrow of the stick dim at an offset that
+    # isn't pair-aligned, or for an access whose output stick dim differs from
+    # the input's (#5556)
+    if stl.element_arrangement in STAGGERED_EAS and same_device_size(
+        in_dtype_for_layout, out_dtype_for_layout
+    ):
+        output_stls = [
+            _with_input_ea(out_stl, output_dep, stl.element_arrangement)
+            for out_stl in output_stls
+        ]
+    return output_stls
 
 
 def _origin_target(data: Pointwise | Reduction):
@@ -4200,11 +4215,21 @@ def propagate_spyre_tensor_layouts(
             # their inputs keep their layouts.  Out-of-place collectives own
             # their output buffer.
             if isinstance(op.layout, NoneLayout):
-                pass  # in-place: inputs keep their layouts (see above)
-            elif isinstance(op, BroadcastKernel):
-                # Same shape as the input; broadcast_run allocates it alike.
+                pass
+            elif isinstance(op, BroadcastKernel) or (
+                isinstance(op, AllToAllKernel)
+                and list(op.get_size()) == list(op.inputs[0].get_size())
+            ):
+                # Same shape as the input; the run op allocates it alike.
                 input_buf = V.graph.get_buffer(op.inputs[0].get_name())
                 op.layouts = list(input_buf.layouts)
+                op.restick_cost_fn = AnyInNode.from_args()
+            elif isinstance(op, AllToAllKernel):
+                # Uneven splits change dim 0, so the input's layouts do not fit.
+                # alltoall_run allocates the default layout for the output's
+                # shape; AllToAllKernel codegen checks that its dim-0 rows have
+                # the same contiguous device extent as the input's.
+                op.layouts = [generic_layout(op)]
                 op.restick_cost_fn = AnyInNode.from_args()
             elif isinstance(op, SpyreCollectiveKernel):
                 op.layouts = [generic_layout(op)]
