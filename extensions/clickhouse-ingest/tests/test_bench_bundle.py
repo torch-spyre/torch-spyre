@@ -797,7 +797,7 @@ def test_a_placement_update_adds_props_keeps_the_old_ones_and_is_idempotent(
         "class-a",
     )
     assert (two["placement.source"], two["run.trust"]) == ("ci_update", "ci")
-    assert "run.bundle_sha256" not in two and "run.content_sha256" not in two
+    assert two["bundle_sha256"] != "" and "run.content_sha256" not in two
 
 
 @pytest.mark.parametrize("props,problem", [

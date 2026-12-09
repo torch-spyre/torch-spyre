@@ -364,7 +364,7 @@ results/bench/
 - **Probe file.** `--env-file` = `{"fingerprint": {"env.fp.x": "v"}, "observations": {}, "node": "n", "qualified": true,
   "clean": {"exclusive": "observed"}, "placement_props": {"cpu.sockets": "2"}}`; `qualified` must be a JSON boolean, and
   `placement_props` maps names starting `node.`, `dev.`, `cpu.` or `run.` to strings (stored on every repeat's placement,
-  never part of its id). Keys outside the registry are dropped and
+  never part of its id). Fingerprint keys outside the registry are dropped and
   noted in `result_notes`. Without a file, and for what the file leaves out, the facts are unknown and lower validity
   (no qualification, no placement, unknown cleanliness), never raise it. A path that cannot be read, or is not a
   well-typed JSON object, is exit 2.
