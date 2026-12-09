@@ -87,8 +87,8 @@ _WEIGHTED_NO_LAYOUT = rejection(
 )
 _TOPK_K_PER_CORE = rejection(
     4716,
-    "topk(k=16): no divisor within 1 cores gives k_per_core <= 4.",
-    r"no divisor within 1 cores gives k_per_core",
+    "topk(k=16): no chunk size in [16, 128] splits across 1 cores.",
+    r"no chunk size in \[16, 128\] splits across 1 cores",
 )
 _INDEX_PUT_IMPL_EAGER = rejection(
     692,

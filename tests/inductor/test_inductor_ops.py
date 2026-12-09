@@ -1354,6 +1354,89 @@ def _build_fp32_proxy_cpu_refs(
     return kwargs
 
 
+def _sort_ties(shape, mod, dtype):
+    # Repeats a few small integers so every row has ties (exercising stability)
+    # and fp16 holds every value exactly.
+    return (torch.arange(math.prod(shape)) * 7 % mod).reshape(shape).to(dtype)
+
+
+def _sort_inf_input(dim, dtype=torch.float16):
+    # One inf near the front of every line along the sort dim (67 is
+    # unsplittable): +inf in half the lines, -inf in the rest.
+    shape = (67, 16) if dim == 0 else (16, 67)
+    x = (torch.arange(67 * 16) * 7 % 5).reshape(shape).to(dtype)
+    lines = x.movedim(dim, -1)
+    lines[:8, 0] = float("inf")
+    lines[8:, 5] = float("-inf")
+    return x
+
+
+# torch.sort cases as (make_input(dtype), dim, descending). Each runs in fp16 and
+# fp32 (names suffixed _fp16 / _fp32): see _SORT_DTYPES and test_sort_cpu.
+_SORT_DTYPES = ((torch.float16, "fp16"), (torch.float32, "fp32"))
+_SORT_CASES = {
+    # Random columns, so each column's indices differ and a permuted readback
+    # is caught.
+    "2d_dim0_asc": (
+        lambda dt: unique_randn_along_dim((8, 64), dim=0, dtype=dt),
+        0,
+        False,
+    ),
+    "2d_ties_dim0": (lambda dt: _sort_ties((128, 64), 7, dt), 0, False),
+    "3d_ties_dim1": (lambda dt: _sort_ties((2, 16, 64), 3, dt), 1, False),
+    "2d_size1_dim0": (
+        lambda dt: unique_randn_along_dim((1, 64), dim=1, dtype=dt),
+        0,
+        False,
+    ),
+    "1d_ties": (lambda dt: _sort_ties((64,), 4, dt), 0, False),
+    # n=35 cannot be split across cores, so spyre_topk pads it with -inf.
+    "1d_unsplittable": (
+        lambda dt: unique_randn_along_dim((35,), dim=0, dtype=dt),
+        0,
+        False,
+    ),
+    # Sort along the stick dim, width not a whole number of sticks.
+    "2d_ties_last_dim_w60": (lambda dt: _sort_ties((16, 60), 5, dt), 1, False),
+    "2d_ties_dim1_desc": (lambda dt: _sort_ties((8, 64), 5, dt), 1, True),
+    # Sort-dim size topk can't split across cores: padded to the next size
+    # that can (127 -> 128).
+    "2d_ties_unsplittable_n127_last_dim": (
+        lambda dt: _sort_ties((16, 127), 5, dt),
+        1,
+        False,
+    ),
+    # Sort dims over TOPK_MAX_K (128): spyre_topk peels them in chunks of 128.
+    # 165 leaves 37, padded to 40 so the last chunk splits across cores.
+    "2d_ties_peeling_n165_dim0_desc": (
+        lambda dt: _sort_ties((165, 32), 11, dt),
+        0,
+        True,
+    ),
+    "stick_dim_peeling": (lambda dt: _sort_ties((16, 192), 11, dt), 1, False),
+    # The pad for an unsplittable sort dim is -inf in topk's key space and sits
+    # at the back, so it loses every tie with a real +-inf element. The indices
+    # show it: a pad winning a tie would put an index past the end.
+    "unsplittable_with_inf_dim0": (lambda dt: _sort_inf_input(0, dt), 0, False),
+    "unsplittable_with_inf_dim1": (lambda dt: _sort_inf_input(1, dt), 1, False),
+}
+
+# fp16 topk and sort indices come out tagged DL16_TO_FP32 (they
+# are cast through fp32), and when that index tensor is small enough to be
+# allocated a single stick along its stick dim, the D2H copy rejects it (#6685,
+# fix pending in #6848).
+# The values are correct. Any tiny fp16 -> fp32 result returned to the host
+# does the same, so this is not topk specific
+_TOPK_INDEX_D2H_REASON = (
+    "fp16 topk and sort indices come out tagged DL16_TO_FP32 (they are cast "
+    "through fp32), and when that index tensor is small enough to be allocated a "
+    "single stick along its stick dim, the D2H copy rejects it (#6685, fix "
+    "pending in #6848). The "
+    "values are correct. Any tiny fp16 -> fp32 result returned to the host does "
+    "the same, so this is not topk specific"
+)
+
+
 # keep_by_index / mask_by_index cases, as (shape, k, dim, fill value). Each runs
 # in fp16 (plain names) and fp32 (names suffixed _fp32) - see _masking_ops_params.
 _MASKING_OPS_CASES = {
@@ -2437,6 +2520,63 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     128,
                     0,
                 ),
+                # Along the stick dim, k over TOPK_MAX_K: masking works here.
+                "2d_k192_dim_1_peeling": (
+                    unique_randn_along_dim((16, 256), dim=1),
+                    192,
+                    1,
+                ),
+                # k=35's divisors are 1, 5, 7, 35: none give k // d <= 4 with
+                # d <= SENCORES (32), so spyre_topk runs k=36 and keeps 35. With
+                # the dim also 35, the input is back-padded with -inf first.
+                "2d_k35_n35_dim_0_padded": (
+                    unique_randn_along_dim((35, 64), dim=0),
+                    35,
+                    0,
+                ),
+                "2d_k35_n256_dim_0_narrowed": (
+                    unique_randn_along_dim((256, 64), dim=0),
+                    35,
+                    0,
+                ),
+                # k over TOPK_MAX_K (128): spyre_topk peels in chunks of 128
+                # (256 is two full chunks).
+                "2d_k256_dim_0_peeling_fp32": (
+                    unique_randn_along_dim((320, 32), dim=0, dtype=torch.float32),
+                    256,
+                    0,
+                ),
+                # k=165 peels as 128 + 37, and 37 is padded to 40 so the last
+                # chunk splits across cores. fp16, along the non-stick dim.
+                "2d_k165_dim_0_peeling_padded_fp16": (
+                    unique_randn_along_dim((256, 64), dim=0),
+                    165,
+                    0,
+                ),
+                # 1-D inputs: spyre_topk views them as (1, n) so back-padding and
+                # peeled masking have an outer dim to carry the stick.
+                "1d_k4": (unique_randn_along_dim((256,), dim=0), 4, 0),
+                "1d_k35_n35_padded": (unique_randn_along_dim((35,), dim=0), 35, 0),
+                "1d_k192_peeling": (unique_randn_along_dim((320,), dim=0), 192, 0),
+                "1d_k165_peeling_padded_fp32": (
+                    unique_randn_along_dim((256,), dim=0, dtype=torch.float32),
+                    165,
+                    0,
+                ),
+                # largest=False runs topk on the negated input.
+                "2d_k4_dim0_smallest": (
+                    unique_randn_along_dim((64, 256), dim=0),
+                    4,
+                    0,
+                    False,
+                ),
+                # Smallest, peeled as 128 + 37 (padded to 40) and narrowed back.
+                "2d_k165_dim_0_peeling_padded_smallest_fp32": (
+                    unique_randn_along_dim((256, 64), dim=0, dtype=torch.float32),
+                    165,
+                    0,
+                    False,
+                ),
                 "2d_k8_dim1_fp16": (
                     unique_randn_along_dim((128, 64), dim=1),
                     8,
@@ -2444,6 +2584,11 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ),
                 "2d_k32_dim1_fp16": (
                     unique_randn_along_dim((128, 64), dim=1),
+                    32,
+                    1,
+                ),
+                "2d_k32_dim1_bf16": (
+                    unique_randn_along_dim((128, 64), dim=1, dtype=torch.bfloat16),
                     32,
                     1,
                 ),
@@ -2478,6 +2623,12 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "2d_batch1_k4_dim1_gt64": (
                     unique_randn_along_dim((1, 128), dim=1),
                     4,
+                    1,
+                ),
+                # A single candidate: index 0, not the value.
+                "3d_k1_size1_dim1": (
+                    unique_randn_along_dim((8, 1, 256), dim=1),
+                    1,
                     1,
                 ),
                 "3d_batch1x1_k4_dim2_lt64": (
@@ -2821,25 +2972,99 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 },
             },
         },
-        ("test_topk_indices", "test_topk_indices_cpu"): {
+        ("test_sort", "test_sort_cpu"): {
             "param_sets": {
-                "2d_k4_dim0": (unique_randn_along_dim((64, 256), dim=0), 4, 0),
-                "2d_batch1_k4_dim1_lt64": (
-                    unique_randn_along_dim((1, 32), dim=1),
-                    4,
-                    1,
+                **{
+                    f"{name}_{suffix}": (make(dtype), dim, descending)
+                    for dtype, suffix in _SORT_DTYPES
+                    for name, (make, dim, descending) in _SORT_CASES.items()
+                },
+                # Sort-dim sizes 999 (unsplittable remainder) and 1024 (the fp16
+                # limit, FP16_TOPK_MAX_DIM). 1-D and sort along the stick dim are
+                # fp32 only: a 1-D fp16 sort of 1024 exceeds the per-core span.
+                **{
+                    f"2d_dim0_n{n}_{suffix}": (
+                        _sort_ties((n, 32), 11, dtype),
+                        0,
+                        False,
+                    )
+                    for n in (999, 1024)
+                    for dtype, suffix in _SORT_DTYPES
+                },
+                **{
+                    f"{ndim}d_n{n}_fp32": (
+                        _sort_ties((n,) if ndim == 1 else (32, n), 11, torch.float32),
+                        ndim - 1,
+                        False,
+                    )
+                    for n in (999, 1024)
+                    for ndim in (1, 2)
+                },
+                # Two sticks of columns at the largest size.
+                "2d_dim0_n1024_c64_fp32": (
+                    _sort_ties((1024, 64), 11, torch.float32),
+                    0,
+                    False,
                 ),
-                # Degenerate (1, N) case with N > 64: unlike the lt64 variant
-                # above, this needs an actual restickify (multi-stick input ->
-                # synthetic-stick output), so it exercises index correctness
-                # through EdgeCostMap's forbidden-stick size-1 target.
-                "2d_batch1_k4_dim1_gt64": (
-                    unique_randn_along_dim((1, 128), dim=1),
-                    4,
-                    1,
+                # topkvalue/topkindex only bind fp16/fp32, so the decomposition
+                # sorts integers as fp32 and casts the values back; the indices
+                # come from the fp32 sort, so they are exact.
+                "int64_negative_dim0": (
+                    ((torch.arange(64 * 8) * 7 % 11) - 5).reshape(64, 8),
+                    0,
+                    False,
                 ),
-                # A single candidate: index 0, not the value.
-                "3d_k1_size1_dim1": (cached_randn((8, 1, 256)), 1, 1),
+                "int32_dim0_desc": (_sort_ties((64, 8), 11, torch.int32), 0, True),
+                # n=192 peels as 128 + 64.
+                "int64_peeling_n192_dim0": (
+                    _sort_ties((192, 32), 11, torch.int64),
+                    0,
+                    False,
+                ),
+                # bf16 at its largest sort dim (BF16_TOPK_MAX_DIM), peeled as 2 x 128.
+                "bf16_n256_c64_dim0": (
+                    unique_randn_along_dim((256, 64), dim=0, dtype=torch.bfloat16),
+                    0,
+                    False,
+                ),
+                # n=129 peels as 128 + 1. The last chunk reaches the real -inf and
+                # re-takes an element already taken, so the index is duplicated.
+                "2d_dim0_n129_peeled_neginf_desc_fp32": (
+                    unique_randn_along_dim(
+                        (129, 32), dim=0, dtype=torch.float32
+                    ).index_fill(0, torch.tensor([5]), float("-inf")),
+                    0,
+                    True,
+                ),
+                # n=257 peels as 128 + 128 + 1. Ascending, the NaN ranks last and
+                # a masked element takes its place: +inf with a duplicated index.
+                "2d_dim0_n257_peeled_nan_asc_fp32": (
+                    unique_randn_along_dim(
+                        (257, 32), dim=0, dtype=torch.float32
+                    ).index_fill(0, torch.tensor([5]), float("nan")),
+                    0,
+                    False,
+                ),
+            },
+            "expect_fail": {
+                "2d_dim0_n999_fp16": _TOPK_INDEX_D2H_REASON,
+                "2d_dim0_n1024_fp16": _TOPK_INDEX_D2H_REASON,
+                "2d_ties_dim1_desc_fp16": _TOPK_INDEX_D2H_REASON,
+                "2d_ties_last_dim_w60_fp16": _TOPK_INDEX_D2H_REASON,
+                "2d_ties_peeling_n165_dim0_desc_fp16": _TOPK_INDEX_D2H_REASON,
+                "2d_ties_unsplittable_n127_last_dim_fp16": _TOPK_INDEX_D2H_REASON,
+                "unsplittable_with_inf_dim0_fp16": _TOPK_INDEX_D2H_REASON,
+                "unsplittable_with_inf_dim1_fp16": _TOPK_INDEX_D2H_REASON,
+                "2d_dim0_n129_peeled_neginf_desc_fp32": (
+                    "peeled sort masks taken elements to -inf, so the last chunk "
+                    "re-takes one when it reaches a real -inf: its index is "
+                    "duplicated and the real one's lost (#7012)"
+                ),
+                "2d_dim0_n257_peeled_nan_asc_fp32": (
+                    "ascending peeled sort: the NaN ranks last and a masked element "
+                    "takes its place, so the last value is +inf with a duplicated "
+                    "index (#7012)"
+                ),
             },
         },
         # (x, bins, min, max). The MoE router case is int32 expert ids with min=0,
@@ -11399,6 +11624,29 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             kwargs["cpu_compile_result"] = ref
         return utils_inductor.compare_with_cpu(*args, **kwargs)
 
+    def compare_values_and_indices(self, fn, x, ref=None):
+        """Compare a ``(values, int64 indices)`` function with CPU.
+
+        This allows tighter tolerance for indices while allowing floating point
+        precision errors for values. fp16 values round through DLFloat16, so
+        they need the default tolerance; the indices are integers and must match
+        exactly, which the default tolerance would not enforce.
+
+        ``ref`` is the reference ``(values, indices)``. Its values may be fp64,
+        which is cast to the device dtype only for the comparison, so that a
+        subclass can run more ops on it first.
+        """
+        ref_values, ref_indices = fn(x) if ref is None else ref
+        # Eager and compiled: the eager kernel compiles the same decomposition.
+        for compile in (True, False):
+            values, indices = _compile_and_run(
+                fn, [x], utils_inductor.DEVICE, compile=compile
+            )
+            torch.testing.assert_close(
+                values, ref_values.to(values.dtype), atol=0.1, rtol=0.1, equal_nan=True
+            )
+            torch.testing.assert_close(indices, ref_indices, atol=0, rtol=0)
+
     def compare(self, *args, **kwargs):
         return utils_inductor.compare(*args, **kwargs)
 
@@ -12417,25 +12665,14 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                         f"{exc_info.type.__name__}: {exc_info.value!r}"
                     )
 
-    def test_topk_cpu(self, x, k: int, dim: int):
-        # torch.topk returns (values, indices); only compare values since
-        # index tie-breaking can differ between backends.
-        # aten::topk is not registered for Spyre eager dispatch.
-        self.compare_with_cpu(
-            lambda x: torch.topk(x, k, dim=dim)[0], x, run_eager=False
-        )
-
-    def test_topk_indices_cpu(self, x, k: int, dim: int):
-        # Companion to test_topk_cpu: also checks indices. Restricted to a
-        # couple of param_sets using unique_randn_along_dim, which avoids
-        # tied values, so there's a single unambiguous correct index to
-        # compare against (unlike the general case, where tie-breaking can
-        # legitimately differ between backends).
+    def test_topk_cpu(self, x, k: int, dim: int, largest: bool = True):
+        # Values and indices both. The inputs are unique along dim, so there is
+        # a single correct index (tie-breaking can differ between backends).
         def fn(x):
-            values, indices = torch.topk(x, k, dim=dim)
+            values, indices = torch.topk(x, k, dim=dim, largest=largest)
             return values, indices.to(torch.int64)
 
-        self.compare_with_cpu(fn, x, run_eager=False)
+        self.compare_values_and_indices(fn, x)
 
     def test_histc_cpu(self, x, bins: int, min: float, max: float):
         # CPU histc has no integer kernel, so the reference counts the fp32 copy
@@ -12578,30 +12815,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             out.cpu(), torch.histc(x, bins=8, min=0, max=1), rtol=0, atol=0
         )
 
-    @expects_raise
-    def test_topk_largest_false_rejected(self):
-        # largest=False cannot be served by the topkvalue/topkindex reduction
-        # (it always returns the largest elements), so compile must raise.
-        x = unique_randn_along_dim((64, 256), dim=0)
-        with pytest.raises(Exception, match="Unsupported"):
-            _compile_and_run(
-                lambda x: torch.topk(x, 4, dim=0, largest=False)[0],
-                [x],
-                "spyre",
-            )
-
-    @expects_raise
-    def test_topk_unsplittable_k_rejected(self):
-        # k=35's divisors are 1, 5, 7, 35: none give k // d <= 4 with
-        # d <= SENCORES (32), so no valid multi-core split exists.
-        x = unique_randn_along_dim((64, 35), dim=-1)
-        with pytest.raises(Exception, match="Unsupported"):
-            _compile_and_run(
-                lambda x: torch.topk(x, 35, dim=-1)[0],
-                [x],
-                "spyre",
-            )
-
     def test_topk_sparse_input(self):
         # amax over the stick dim produces a sparse output (constant 0 in the
         # rightmost device coord). topk.ddl does not accept sparse inputs
@@ -12623,6 +12836,55 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             x,
             run_eager=False,
         )
+
+    def test_sort_cpu(self, x, dim: int, descending: bool):
+        # A sort only permutes its input, so values and indices are compared
+        # exactly (the default tolerance would let integer indices through off by
+        # ~10%). The decomposition is always stable, so the indices must match
+        # CPU's stable sort, ties included.
+        def fn(x):
+            return torch.sort(x, dim=dim, descending=descending, stable=True)
+
+        if x.dtype != torch.float16:
+            self.compare_with_cpu(fn, x, atol=0, rtol=0)
+            return
+        # fp16 values go through DLFloat16, so they get a tolerance (the indices
+        # are still exact). Host infinities are finite +/-2^32 on device. The sort
+        # preserves them, but the additional LX arithmetic may overflow to NINF.
+        ref_input = x.to(torch.float64)
+        ref_input = torch.where(
+            torch.isinf(ref_input),
+            ref_input.sign() * DLFLOAT16_INF_SENTINEL,
+            ref_input,
+        )
+        ref_values, ref_indices = fn(ref_input)
+        ref_values = _dlfloat16_saturating_ref(ref_values)
+        self.compare_values_and_indices(fn, x, (ref_values, ref_indices))
+
+    @expects_raise
+    def test_sort_index_range_rejected(self):
+        # topkindex yields indices in the input dtype, which holds integers
+        # exactly only up to FP16_TOPK_MAX_DIM (1024) for fp16 and
+        # BF16_TOPK_MAX_DIM (256) for bf16, so a longer sort dim must be rejected.
+        for dtype, max_dim in ((torch.float16, 1024), (torch.bfloat16, 256)):
+            x = torch.randn(max_dim + 1, 8).to(dtype)
+            with pytest.raises(Exception, match="the indices are held in"):
+                _compile_and_run(lambda x: torch.sort(x, dim=0), [x], "spyre")
+
+    @expects_raise
+    def test_topk_sort_peel_gate_rejected(self):
+        # Peeling unrolls one topk per 128 elements into the graph, so compile time
+        # grows with k. Past 8192 (64 chunks) topk and sort are refused instead of
+        # compiling for a very long time. TODO(#6261): positive once the peel is a
+        # for_each_tile loop and the gate is lifted.
+        x = torch.randn(8193, 8)
+        for fn in (
+            lambda x: torch.topk(x, 8193, dim=0),
+            lambda x: torch.topk(x, 8193, dim=0, largest=False),
+            lambda x: torch.sort(x, dim=0),
+        ):
+            with pytest.raises(Exception, match="limited to 8192"):
+                _compile_and_run(fn, [x], "spyre")
 
     def test_masking_ops_cpu(self, op, x, k: int, dim: int, fill_value: float):
         _, indices = torch.topk(x, k, dim=dim, largest=True)
