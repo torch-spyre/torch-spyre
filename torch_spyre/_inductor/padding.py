@@ -1485,6 +1485,15 @@ def _pad_restickify_input(op: Operation, graph: GraphLowering) -> None:
         padded_dim_size = _restickify_input_required_extent(
             coord, in_dep.ranges, out_stick_sym, dtype
         )
+        # A device axis may flatten several host dimensions even when each host
+        # coordinate has one symbol. Validate that physical read too: padding a
+        # tail after all batches does not create a stick window for each batch.
+        device_coord = device_coordinates(in_layout.device_layout, in_dep, op=op)[
+            device_dim
+        ]
+        _restickify_input_required_extent(
+            device_coord, in_dep.ranges, out_stick_sym, dtype
+        )
         if padded_dim_size <= dim_size:
             return
 

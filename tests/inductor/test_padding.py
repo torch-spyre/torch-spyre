@@ -31,6 +31,7 @@ import sympy
 import torch
 import torch.fx as fx
 from torch._inductor import config as t_inductor_config
+from torch._inductor.exc import InductorError
 from torch._inductor.ir import (
     ComputedBuffer,
     FixedLayout,
@@ -66,6 +67,7 @@ from torch_spyre._inductor.scratchpad import allocator
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad import utils as scratchpad_utils
 from utils_inductor import (
+    expects_raise,
     try_reinterpret_host_shape,
     total_core_split,
     cached_randn,
@@ -76,6 +78,23 @@ Ts = TypeVarTuple("Ts")
 
 
 class TestRestickifyInputLoop(unittest.TestCase):
+    @expects_raise
+    def test_padded_input_clone_rejects_flattened_unaligned_sequence(self) -> None:
+        """Flattened batch/sequence needs a re-base copy for each stick window."""
+        score = (torch.arange(4 * 8 * 8 * 64).reshape(32, 8, 64) % 13).to(
+            torch.float16
+        ) / 64
+        # This view keeps batch and sequence flattened in one physical axis.
+        source = score.to("spyre").reshape(4, 8, 8, 64).permute(0, 2, 1, 3)
+
+        query = torch.zeros((4, 8, 1, 64), dtype=torch.float16).to("spyre")
+
+        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4760
+        with self.assertRaisesRegex(
+            InductorError, "new-stick extent 8 .* requires a re-base copy"
+        ):
+            torch.nn.functional.scaled_dot_product_attention(query, source, source)
+
     def test_padded_input_clone_in_dynamic_gather_loop(self) -> None:
         def selected_columns(score, ids, count):
             def body(carry, tiles):
