@@ -38,7 +38,6 @@ def _input():
 
 
 def _compile(agnostic: bool) -> dict:
-    """Compile ``_fn`` in this process, on its current card."""
     torch._dynamo.reset()
     counters.clear()
     x = _input()
@@ -60,8 +59,7 @@ def _wrappers() -> list[str]:
     return [s for f in files if "def call(" in (s := open(f).read())]
 
 
-# Another card needs another process: a process runs on one card, and a tensor's
-# device index follows the process's current device.
+# A tensor's device follows the process's current card, so another card needs another process.
 _OTHER_CARD = textwrap.dedent(
     """
     import json, sys
