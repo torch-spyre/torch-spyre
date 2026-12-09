@@ -101,7 +101,7 @@ unreachable: no `ICR_*` credentials) an unrecorded image is found by a tag endin
 (`s390x-dev-<id12>`) held by one record, else derived from its digest; an image named only by
 any other tag then fails. The output's `registry` says which happened.
 
-In `results` a tag it cannot file (an unknown `--tag-family`) is dropped with a warning; the
+In `results` a tag it cannot file is dropped with a warning; the
 other tags and the verdicts are recorded regardless. `--strict` makes `results` exit 1 when a
 v2 write failed, when a named artifact's verdicts were not all recorded, or when a tag fell back to
 `misc`. `--schema` defaults to `v2` (`INGEST_SCHEMA` overrides); `v1` and `both` are an explicit opt-in.
@@ -153,6 +153,9 @@ fails at load, as does a file with no `misc` family. A `--tag` whose prefix name
 is given no `--tag-family` is filed under `misc`, with a warning naming the tag -- never under
 `release`, which takes only `release-*` tags. `misc` is never matched by prefix or dated; pass the
 real family (`pr`, `main`, `nightly`, ...) instead, or `--tag-family misc` to mean it.
+A `--tag-family` (or a `--tag`'s family) that `tag_families.yaml` does not list is not refused: it
+is stored as given, so a new family is created by its first tag. It has no registry tag or dated
+fallback, so name its tags in full; add it to the file only to get those or prefix matching.
 A family's `spellings` are other prefixes a registry uses for it: `cicd-tech-preview-vN` is stored
 as `ci-cd-tech-preview-vN`, with the raw spelling in the tag prop `registry_tag`, so one tech
 preview is one tag.
