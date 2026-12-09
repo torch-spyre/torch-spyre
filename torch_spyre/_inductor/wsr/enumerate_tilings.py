@@ -43,15 +43,23 @@ so the squeezed positions no longer line up with ``reduction_ranges``. The
 resolver itself accepts a reduction axis on such an op, so this limits what is
 offered, not what lowers.
 
-The strategy is **exact divisors**: a split count is
-admissible only if it divides its dim's extent exactly, because coarse tiling
-emits equal-sized loop tiles. This is not a new rule -- it is exactly what
-:func:`_split_candidates_for_host_dim` already computes for the span-overflow
-path -- so this module *reuses* those predicates rather than restating them.
-Two consequences of the strategy are visible to users and neither is a
-bug: a prime extent is effectively untileable (its only divisors are 1 and
-itself, and the self-split is a unit tile), and padding a dim to a composite
-extent is the lever that opens divisors.
+The strategy is **exact divisors, then uneven counts into padding**.
+Coarse tiling emits equal-sized loop tiles, so an exact divisor of a dim's
+extent always qualifies (given the stick, resize and count checks); that is
+exactly what :func:`_split_candidates_for_host_dim` already computes for the
+span-overflow path, so this module *reuses* those predicates rather than
+restating them. A count that does not divide an output dim's extent N
+qualifies too (#741 stage 2): each tile is ``t = ceil(N / count)`` and the last
+runs into padding, which every read advancing along the dim must already hold
+(:func:`_uneven_split_counts`). The span-overflow path stays exact.
+
+Only the smallest count for each tile extent is offered (``(count - 1) * t <
+N``): a larger count with the same tile adds a trip of nothing but padding,
+and more padding never helps. Exact divisors keep their place in the per-dim
+cap; uneven counts fill what is left. In practice an uneven count is offered
+only where the input arrives padded -- padding a dim is still the lever that
+opens counts, now any count its padding covers rather than only divisors of
+the padded extent.
 
 Reductions are enumerated here too, but **single-level only**: never nested with
 an output axis and never two reduction dims at once. Those shapes are the ones
@@ -83,8 +91,10 @@ import math
 from collections.abc import Iterable, Sequence
 
 from torch._inductor.ir import ComputedBuffer, Operation, Reduction
+from torch._inductor.virtualized import NullHandler, V
 
 from .. import config
+from ..constants import MATMUL_REDUCTION_OPS
 from ..loop_facts import is_looped
 from ..errors import Unsupported
 from ..ir import FixedTiledLayout
@@ -96,15 +106,18 @@ from ..scratchpad.coarse_tiling import (
     try_resolve_tile_axis_loop_vars,
 )
 from ..scratchpad.plan_solver import TileAxis, TileSpec
-from .coarse_tile import _stick_host_dim, reduction_loop_vars
+from .coarse_tile import _stick_host_dim, reduction_loop_vars, uneven_tiling_reason
+from .loop_tiling_common import tile_extent
 from .span_overflow_hint_analysis import (
     _MAX_AUTO_TILE_SPLIT_COUNT,
     _MAX_SPLITS_PER_DIM,
     _input_read_deps,
+    _input_stick_alignment_error,
     _layout_has_static_span_metadata,
     _post_tile_stick_alignment_error,
     _split_candidates_for_host_dim,
 )
+from .tile_prediction import predict_frame
 
 logger = get_inductor_logger("wsr.enumerate_tilings")
 
@@ -124,26 +137,97 @@ def _output_stick_host_dim(op: ComputedBuffer) -> int | None:
     return _stick_host_dim(op, layout.device_layout)
 
 
+def _uneven_split_counts(
+    op: ComputedBuffer, host_dim: int
+) -> tuple[list[int], str | None]:
+    """Counts (> 1) that do not divide output ``host_dim``'s extent but may
+    tile it into padding, ascending, and why the first one refused was, or
+    ``None`` (#741 stage 2).
+
+    A matmul has none yet (see below). A count qualifies when it is the
+    smallest for its tile extent (module docstring), stays within
+    ``_MAX_AUTO_TILE_SPLIT_COUNT``, cuts no input stick, and predicts
+    (:func:`~.tile_prediction.predict_frame`): that resolves the axis and
+    resizes the output's device layout as the lowering would, and asks
+    ``uneven_tiling_reason`` with no tile exempt, so every read advancing along
+    the dim must already hold the padding. The option then lowers whatever
+    loop group the solve puts the op in, and prediction cannot refuse a count
+    enumeration offered.
+    """
+    if getattr(op.data, "reduction_type", None) in MATMUL_REDUCTION_OPS:
+        # The cost model prices a matmul from its output's device size and does
+        # not yet scale its MACs by the padding an uneven tile computes, so it
+        # would choose such a tiling blind to that work (#741 stage 3).
+        return [], "a matmul is not tiled unevenly yet"
+    try:
+        extent = int(op.data.ranges[host_dim])
+    except (TypeError, ValueError):
+        return [], None
+    # Every tile here is longer than 1, as _split_candidates_for_host_dim
+    # requires of a Reduction op: a tile of 1 needs a count of at least the
+    # extent, and the only one in range, the extent itself, divides it.
+    candidates = []
+    for count in range(2, min(extent, _MAX_AUTO_TILE_SPLIT_COUNT) + 1):
+        if extent % count == 0:
+            continue
+        tile = int(tile_extent(extent, count))
+        if (count - 1) * tile >= extent:
+            continue  # the last trip would be padding only
+        candidates.append((count, tile))
+    if not candidates:
+        return [], None
+    if isinstance(V.graph, NullHandler):
+        # uneven_tiling_reason looks each read's source up in the graph.
+        return [], "no graph to look up the buffers the op reads"
+    # uneven_tiling_reason depends on the count only through the extent the
+    # last tile reaches, count * tile: what refuses the count reaching least
+    # far refuses them all, so one call settles an op that cannot tile
+    # unevenly at all (an unpadded input), the common case.
+    least, _ = min(candidates, key=lambda c: c[0] * c[1])
+    reason = uneven_tiling_reason(op, host_dim, least, set())
+    if reason is not None:
+        return [], f"uneven count {least}: {reason}"
+    counts: list[int] = []
+    refused: str | None = None
+    for count, tile in candidates:
+        reason = _input_stick_alignment_error(op, host_dim, count)
+        if reason is None and (
+            predict_frame(op, TileSpec((TileAxis(host_dim=host_dim, count=count),)))
+            is None
+        ):
+            reason = f"{count} tiles of {tile} do not predict (logged at debug)"
+        if reason is None:
+            counts.append(count)
+        elif refused is None:
+            refused = f"uneven count {count}: {reason}"
+    return counts, refused
+
+
 def _output_split_counts(
     op: ComputedBuffer, host_dim: int
 ) -> tuple[list[int], str | None]:
-    """Legal split counts (> 1) for output ``host_dim``, exact divisors only,
-    and why there are none when there are none.
+    """Legal split counts (> 1) for output ``host_dim`` -- exact divisors, then
+    uneven counts into padding -- and why there are none when there are none.
 
-    Delegates to ``_split_candidates_for_host_dim`` -- which already composes
-    exact divisibility, ``_MAX_AUTO_TILE_SPLIT_COUNT``, the Reduction unit-extent
-    rejection, both stick-alignment checks and the resize check -- and drops the
-    trivial ``1``.
+    The exact divisors come from ``_split_candidates_for_host_dim``, which
+    already composes exact divisibility, ``_MAX_AUTO_TILE_SPLIT_COUNT``, the
+    Reduction unit-extent rejection, both stick-alignment checks and the resize
+    check; the trivial ``1`` is dropped. Uneven counts
+    (:func:`_uneven_split_counts`) fill the ``_MAX_SPLITS_PER_DIM`` slots the
+    divisors leave, smallest first. Ascending.
     """
     try:
         candidates = _split_candidates_for_host_dim(op, host_dim)
     except Unsupported as exc:
         return [], str(exc)
-    counts = [s for s in candidates if s > 1]
+    exact = [s for s in candidates if s > 1]
+    uneven, uneven_refused = _uneven_split_counts(op, host_dim)
+    counts = sorted(exact + uneven[: max(0, _MAX_SPLITS_PER_DIM - len(exact))])
     if not counts:
         return (
             [],
-            "no exact divisor passes the stick-alignment, resize and count checks",
+            "no exact divisor passes the stick-alignment, resize and count checks"
+            + (f"; {uneven_refused}" if uneven_refused else ""),
         )
     return counts, None
 
@@ -156,7 +240,7 @@ def _unit_tile_breaks_a_reader(
     refuses for a reader outside the tiling group. Which readers end up outside
     is not known yet, so any reader counts."""
     ranges = tuple(op.data.ranges)
-    if int(ranges[host_dim]) // count != 1:
+    if tile_extent(int(ranges[host_dim]), count) != 1:
         return False
     for reader in readers:
         reader_ranges = tuple(reader.data.ranges)
@@ -504,8 +588,10 @@ def enumerate_tile_options(
     """Return the coarse tilings ``op`` could legally take, untiled first.
 
     The set always contains the empty (untiled) :class:`TileSpec` and
-    every single- or nested-output tiling over exact divisors of non-stick
-    output dims (up to ``max_dims`` dims tiled at once), plus every single-level
+    every single- or nested-output tiling over the legal counts of non-stick
+    output dims -- exact divisors, and uneven counts where the last tile may
+    run into padding (module docstring) -- up to ``max_dims`` dims tiled at
+    once, plus every single-level
     reduction tiling when ``op`` is a Reduction with no size-1 reduction dim and
     ``enable_reduction_tiling`` is set. It never emits a nested output+reduction
     spec or a multi-reduction spec. Deterministic; the solver prices and
