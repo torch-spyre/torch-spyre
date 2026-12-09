@@ -239,10 +239,15 @@ struct EaPairBoundary {
  * the real host buffer (pre-expand source for H2D, post-slice destination
  * for D2H). It covers every host dim: the host side is walked with the host
  * view's own strides, which may be gapped, outer-gapped, transposed or
- * strided, and the staging side with the dense padded strides. Any host
- * view of the right shape therefore transfers correctly; the stick host dim
- * is copied at its valid width and the pad region of each staging row is
- * left to the caller's zero fill.
+ * strided, and the staging side with the dense padded strides. Any
+ * non-overlapping host view of the right shape with non-negative strides
+ * therefore transfers correctly. Outside that envelope the copy is not
+ * correct and not always rejected: a negative-stride view maps to no
+ * device dimension in get_dim_map and is silently ignored, PyTorch itself
+ * refuses D2H into an expanded (stride-0) view, and overlapping
+ * as_strided views are undefined. The stick host dim is copied at its
+ * valid width and the pad region of each staging row is left to the
+ * caller's zero fill.
  *
  * @param host_sizes: dimension sizes of the host view (PyTorch order),
  *                   borrowed (c10::IntArrayRef)
@@ -466,13 +471,25 @@ auto identity_dim_ea(const std::vector<int>& tiles,
  *                     covers the pair-aligned (padded) width of the stick host
  *                     dim and the caller splices ea_boundary.boundary_dcsi
  *                     around it.
+ * @param dev_slice_cuts_outer_dim: true when the device tensor is a
+ *                    slice whose cut is not confined to the stick dim: it
+ *                    cuts a row or an outer dimension (the dev_sliced pass
+ *                    in generate_dci has already rewritten stl.stride_map
+ *                    to the slice's own host units, and the pair-boundary
+ *                    staging walk below does not model that rewrite for
+ *                    the dims it cuts). Such slices are rejected when a
+ *                    boundary is needed. A slice confined to the stick dim
+ *                    (a column slice) is allowed: its stride map keeps the
+ *                    outer dims' host units, and its stick-pair alignment
+ *                    is checked separately in generate_dci.
  * @return description of data conversion
  */
 auto get_device_stride_infos(
     c10::IntArrayRef sizes, c10::IntArrayRef strides, int64_t cpu_offset,
     int64_t device_offset, SpyreTensorLayout stl, bool host2device,
     std::vector<perdim_element_arrangement>& dimwise_ea,
-    EaPairBoundary& ea_boundary) -> std::vector<DataConversionStrideInfo> {
+    EaPairBoundary& ea_boundary, bool dev_slice_cuts_outer_dim)
+    -> std::vector<DataConversionStrideInfo> {
   const std::vector<std::vector<int>> tile_map =
       get_tile_map(sizes, strides, stl.device_size, stl.stride_map);
 
@@ -597,6 +614,27 @@ auto get_device_stride_infos(
                dimwise_ea[stick_host_dim], host2device, ea_boundary);
 
     if (ea_boundary.needed) {
+      // A slice of the device tensor that cuts a row or an outer dimension
+      // reaches this staging path with a stride map already rewritten to
+      // the slice's own host units (the dev_sliced pass in generate_dci),
+      // which the staging walk below does not model. On hardware that
+      // combination is broken in both directions: H2D fails inside the
+      // data conversion with an output-extent DtException (also before
+      // this fix), and D2H silently produces wrong values. A slice
+      // confined to the stick dim (a column slice such as y[:, 8:40])
+      // keeps the outer dims' host units and copies correctly, so it is
+      // allowed; its stick-pair alignment is checked in generate_dci.
+      // Reject the rest before any device work; see
+      // torch-spyre/torch-spyre#7081.
+      TORCH_CHECK(
+          !dev_slice_cuts_outer_dim,
+          "Copying between a host tensor and a slice of a device tensor "
+          "that cuts a row or an outer dimension (not only the stick dim) "
+          "with element arrangement ",
+          elementArrangementToString(stl.element_arrangement),
+          " and an odd stick count is not supported yet "
+          "(torch-spyre/torch-spyre#7081); copy the whole tensor instead "
+          "and take the slice on the host side");
       ea_boundary.stick_host_dim = stick_host_dim;
       walk_sizes[stick_host_dim] = ea_boundary.padded_width;
 
@@ -999,6 +1037,13 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
   // dev_tensor is a slice.
   const bool dev_sliced =
       c10::multiply_integers(dma_sizes) > dev_tensor->numel();
+  // Whether the slice is confined to the stick dim: every DMA dim other
+  // than the innermost (stride 1) one is covered in full. A column slice
+  // (y[:, a:b]) is; a row slice, a flat slice or an outer-dim slice is
+  // not. Filled in below for a slice; stays true for a whole tensor, so
+  // dev_sliced && !only_stick_dim_sliced names exactly the slices the
+  // pair-boundary staging path rejects.
+  bool only_stick_dim_sliced = true;
   if (dev_sliced) {
     // In these cases we first update the dma_sizes and dma_strides to reflect
     // the cpu_tensor sizes and strides.
@@ -1117,6 +1162,15 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
     cpu_sizes = std::move(adjusted_cpu_sizes);
     cpu_strides = std::move(adjusted_cpu_strides);
 
+    // Whether the slice cuts a dim other than the stick dim (see the
+    // declaration of only_stick_dim_sliced above). adjusted_dev_sizes is
+    // still in DMA order here, so it compares directly against dma_sizes.
+    for (int i = 0; i < dma_rank; i++) {
+      if (dma_strides[i] != 1 && adjusted_dev_sizes[i] != dma_sizes[i]) {
+        only_stick_dim_sliced = false;
+      }
+    }
+
     // Slices of an EA-shuffled tensor. dimwise_ea describes the whole device
     // tensor, not the slice: for a slice, flex packs the sticks the copy
     // touches into a compact staging buffer and rebases the DCSIs onto it, but
@@ -1138,13 +1192,9 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
       // DL16_TO_FP32 staggers across a pair of sticks, so a D2H copy of a
       // slice of the stick dim must touch whole pairs, or the packed buffer
       // pairs the wrong sticks and the copy returns wrong values.
-      bool only_stick_dim_sliced = true;
       int stick_dma_dim = -1;
       for (int i = 0; i < dma_rank; i++) {
         if (dma_strides[i] == 1 && dma_sizes[i] > 1) stick_dma_dim = i;
-        if (dma_strides[i] != 1 && adjusted_dev_sizes[i] != dma_sizes[i]) {
-          only_stick_dim_sliced = false;
-        }
       }
       if (!host2device &&
           stl.element_arrangement == ElementArrangement::DL16_TO_FP32 &&
@@ -1450,9 +1500,9 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
     // EA shuffle: dimwise_ea is filled only for copies of staggered layouts.
     std::vector<perdim_element_arrangement> dimwise_ea;
     EaPairBoundary ea_boundary;
-    dci.dcsi_ = get_device_stride_infos(cpu_sizes, cpu_strides, cpu_offset,
-                                        device_offset, stl, host2device,
-                                        dimwise_ea, ea_boundary);
+    dci.dcsi_ = get_device_stride_infos(
+        cpu_sizes, cpu_strides, cpu_offset, device_offset, stl, host2device,
+        dimwise_ea, ea_boundary, dev_sliced && !only_stick_dim_sliced);
     // A D2H copy of a slice can build dimwise_ea entries whose device offsets
     // reach past the coordinate space they describe (a host dim of the slice
     // that no longer maps to its device dim, e.g. y[1] of a 3D tensor). The
