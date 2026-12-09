@@ -1094,7 +1094,7 @@ def _rewire_accumulator_output(
     from torch._inductor import ir
 
     from torch_spyre._inductor.pass_utils import (
-        _repoint_mutation_targets,
+        _repoint_direct_references,
         identity_load,
         redirect_computed_buffer_reads,
     )
@@ -1204,7 +1204,7 @@ def _rewire_accumulator_output(
         producer._loop_carry_record = record
         if while_out_name is not None:
             _repoint_refs_to_buffer(graph, while_out_name, producer)
-            _repoint_mutation_targets(graph.operations, while_out, producer)
+            _repoint_direct_references(graph.operations, while_out, producer)
         return body_ops
 
     mutation_layout = ir.MutationLayoutSHOULDREMOVE(target)
@@ -1233,7 +1233,7 @@ def _rewire_accumulator_output(
         _repoint_refs_to_buffer(graph, while_out_name, target)
         # A copy-back into the loop result targets the MultiOutput by object; left
         # on the dropped node, DCE removes it and the collective feeding it.
-        _repoint_mutation_targets(graph.operations, while_out, target)
+        _repoint_direct_references(graph.operations, while_out, target)
     return body_ops
 
 
