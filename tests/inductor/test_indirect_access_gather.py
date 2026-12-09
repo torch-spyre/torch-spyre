@@ -346,16 +346,44 @@ class _GatherScenarios:
             lambda x, i: torch.index_select(x, 0, i), x, i, expect=GATHER_OP_SPEC
         )
 
-    def test_index_select_by_row_of_2d_index(self):
-        """index_select by one row of a [P, Q] index (M-RoPE's T/H/W positions).
+    def _index_select_by_row(self, row, Q, computed=False):
+        """index_select by one row of a [3, Q] index (M-RoPE's T/H/W positions).
 
-        Q=64 fills two int64 index sticks, and the default layout puts the row
-        dim between them, so the index is relaid out with its rows outermost.
+        Past one int64 index stick (Q > 32) the default layout puts the row dim
+        between the index sticks, so the index is laid out with its rows
+        outermost: a graph input by a relayout copy, a computed index by a
+        relabel. The computed index is i + 1, as inductor folds i + 0 away.
         """
-        x, i = self._xi(P=3, two_d=True, dtype=torch.int64, M=4096, N=64, Q=64)
-        self._stage_and_e2e(
-            lambda x, i: torch.index_select(x, 0, i[1]), x, i, expect=GATHER_OP_SPEC
-        )
+        M = 4096
+        x = self.to_spyre(torch.rand(M, 64, dtype=torch.float16))
+        # Below M - 1, so that i + 1 is still a row of x.
+        i = torch.randint(0, M - 1, (3, Q), dtype=torch.int64).to("spyre")
+        self.name_dims(x, {"M": M, "N": 64})
+        self.name_dims(i, {"P": 3, "Q": Q})
+
+        def kernel(x, i):
+            return torch.index_select(x, 0, (i + 1)[row] if computed else i[row])
+
+        self._stage_and_e2e(kernel, x, i, expect=GATHER_OP_SPEC)
+
+    def test_index_select_by_row_of_2d_index(self):
+        self._index_select_by_row(1, Q=64)
+
+    def test_index_select_by_first_row_of_2d_index(self):
+        self._index_select_by_row(0, Q=64)
+
+    def test_index_select_by_last_row_of_2d_index(self):
+        self._index_select_by_row(2, Q=64)
+
+    def test_index_select_by_row_of_2d_index_non_stick_aligned(self):
+        self._index_select_by_row(1, Q=40)
+
+    def test_index_select_by_row_of_computed_2d_index(self):
+        self._index_select_by_row(1, Q=64, computed=True)
+
+    def test_index_select_by_row_of_2d_index_48_entries(self):
+        """Q=48 faulted the card on an older main while 40 and 56 passed."""
+        self._index_select_by_row(1, Q=48)
 
     @pytest.mark.skip(
         reason=(
