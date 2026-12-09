@@ -1612,6 +1612,12 @@ spyre_decompositions_to_exclude = [
     # ``lowering.max_pool2d_with_indices`` for the cases maxpoolfwd cannot
     # express (k==1 windows), so dropping the decomp loses no coverage.
     torch.ops.aten.max_pool2d_with_indices,
+    # aten.take flattens multi-dimensional inputs. If decomposed at AOT time
+    # to reshape(-1)[index], Inductor inlines the view and produces 2-D coordinates
+    # (FloorDiv / Mod) with indirect indices, which cannot be re-tiled for gather.
+    # Dropping the upstream decomp lets aten.take reach Spyre's lower_take,
+    # which explicitly clones and realizes a 1-D intermediate buffer.
+    torch.ops.aten.take,
 ]
 
 OpOrOps = Union[torch._ops.OperatorBase, Sequence[torch._ops.OperatorBase]]
