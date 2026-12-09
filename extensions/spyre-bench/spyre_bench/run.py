@@ -84,6 +84,7 @@ INGEST_DEFAULTS = {
 THREADS_RUN_ID = ("perf-kernel",)
 ACCEPTED = ("ingested", "duplicate", "would-ingest")  # report statuses that mean the rows are (or already were) in
 MIB = 1 << 20
+PLACEMENT_PROP_PREFIXES = ("node.", "dev.", "cpu.", "run.")  # as the ingest accepts them in run_placements.props
 DEFAULT_LOG_BYTES = 16 * MIB
 DEFAULT_METRICS_BYTES = 8 * MIB
 DEFAULT_RAW_WARN_BYTES = 1024 * MIB
@@ -664,6 +665,8 @@ def build_case_result(cat, rec, outcome, ctx):
     fingerprint = {k: str(v) for k, v in (envf.get("fingerprint") or {}).items() if k in keys}
     node = envf.get("node") or os.environ.get("NODE_NAME") or ""
     placement_ = {"nodes": [node] if node else []}
+    if envf.get("placement_props"):
+        placement_["props"] = envf["placement_props"]
     clean = envf.get("clean") if isinstance(envf.get("clean"), dict) else {}
     reps = [
         {
@@ -1217,12 +1220,28 @@ def load_env_file(path):
         doc = json.loads(Path(path).read_text())
     except (OSError, ValueError) as e:
         raise UsageError(f"--env-file {path}: {e}") from None
-    shapes = {"fingerprint": dict, "observations": dict, "clean": dict, "node": str, "qualified": bool}
+    shapes = {
+        "fingerprint": dict,
+        "observations": dict,
+        "clean": dict,
+        "node": str,
+        "qualified": bool,
+        "placement_props": dict,
+    }
     if not isinstance(doc, dict):
         raise UsageError(f"--env-file {path}: expected a JSON object")
     for key, kind in shapes.items():
         if key in doc and not isinstance(doc[key], kind):
             raise UsageError(f"--env-file {path}: {key} must be {kind.__name__}")
+    bad = [
+        k
+        for k, v in (doc.get("placement_props") or {}).items()
+        if not (k.startswith(PLACEMENT_PROP_PREFIXES) and isinstance(v, str))
+    ]
+    if bad:
+        raise UsageError(
+            f"--env-file {path}: placement_props maps names starting with {PLACEMENT_PROP_PREFIXES} to strings: {bad}"
+        )
     return doc
 
 
