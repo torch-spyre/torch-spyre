@@ -536,18 +536,19 @@ def _check_mixed_matmul_output_rank(name: str, out_rank: int) -> None:
     """Gate the output rank of a mixed matmul (an unsharded operand).
 
     2-D through 4-D are the validated, tested range (see the parametrized
-    tests in test_sharded_bmm.py); higher ranks are untested and
-    unsupported, and fail closed here with a message that names the rank
-    boundary. In practice Inductor flattens a higher-rank matmul's batch
-    dims into a 3-D bmm before the planner, so the per-read dim analysis
-    (``_reduced_input_dims``) rejects those first, with a less specific
+    tests in test_sharded_bmm.py); any other rank — below 2 or above 4 —
+    is untested and unsupported, and fails closed here with a message
+    that names the rank boundary. In practice Inductor flattens a
+    higher-rank matmul's batch dims into a 3-D bmm before the planner,
+    so the per-read dim analysis (``_reduced_input_dims``) rejects
+    those first, with a less specific
     message; this gate is the explicit boundary for any path that
     presents a higher-rank output anyway.
     """
-    if out_rank > 4:
+    if not 2 <= out_rank <= 4:
         raise Unsupported(
             f"{name}: non-unified matmuls with an unsharded operand are "
-            "validated for 2-D through 4-D outputs only; higher ranks are "
+            "validated for 2-D through 4-D outputs only; other ranks are "
             f"untested and unsupported (got rank {out_rank})"
         )
 

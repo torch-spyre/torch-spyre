@@ -921,10 +921,17 @@ def test_mixed_matmul_output_dim_gate_messages():
         Unsupported, match="first dim.*last dim.*only.*shards output dim 1"
     ):
         _check_mixed_matmul_output_dim("buf0", 1, 3)
-    # Rank 5+ fails closed at the rank gate (for (0, 5) the position
-    # check alone would pass: 0 is a valid first/last dim).
+    # Ranks outside 2 through 4 fail closed at the rank gate (for (0, 5)
+    # and (0, 1) the position check alone would pass: 0 is a valid
+    # first/last dim). The rank-1 case is 2-D @ 1-D (W @ v), not 1-D @
+    # 2-D — and it is already rejected earlier, with "non-unified
+    # reductions over the stick dim": a rank-1 output would shard its
+    # only dim, which is the stick dim. The gate still enforces the
+    # documented 2-D-through-4-D bound on both sides.
     with pytest.raises(Unsupported, match="2-D through 4-D outputs only.*got rank 5"):
         _check_mixed_matmul_output_dim("buf0", 0, 5)
+    with pytest.raises(Unsupported, match="2-D through 4-D outputs only.*got rank 1"):
+        _check_mixed_matmul_output_dim("buf0", 0, 1)
 
 
 @requires_emulation
@@ -978,7 +985,7 @@ def test_column_sharded_linear_weight_fails_at_the_shard_dim_remap():
     x = x_cpu.to("spyre")
     w = _sharded(w_cpu, 0, n)
 
-    with pytest.raises(RuntimeError, match="expected 0"):
+    with pytest.raises(RuntimeError, match="puts shard dim 0 at 1, expected 0"):
         torch.compile(lambda a, b: F.linear(a, b), dynamic=False)(x, w)
 
 
