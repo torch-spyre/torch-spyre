@@ -122,7 +122,7 @@ from torch_spyre._inductor.scratchpad.utils import (
     _get_buffer_user_deps,
     _would_produce_lx_back_gap,
     OP_OUTPUT_NOT_GOOD_FOR_LX_REUSE,
-    counted_loop_entry,
+    loop_entry,
     loop_lifetime_overrides,
     is_loop_carry_storage as _is_loop_carry_storage,
 )
@@ -150,7 +150,6 @@ from torch_spyre._inductor.constants import (
 from torch_spyre._inductor import config, timing_recorder
 from torch_spyre._inductor.logging_utils import get_inductor_logger, warn_once
 from torch_spyre._inductor.loop_facts import (
-    counted_loop_path,
     enclosing_loops,
     is_looped,
 )
@@ -181,6 +180,9 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
 )
 from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.op_spec import TensorWorkDivision
+from torch_spyre._inductor.wsr.coarse_tile import _uneven_output_dim
+from torch_spyre._inductor.wsr.loop_tiling_common import is_uneven_tiling
+from torch_spyre._inductor.wsr.tile_prediction import predict_frame
 
 _COST_PARAMS = CostParams(
     # we need a expression of both compute, mem_t
@@ -727,7 +729,12 @@ def _read_after_mutation(graph: GraphLowering, name: str, uses: list[int]) -> bo
 
 
 def _hoisted_input_clone_entry(
-    graph: GraphLowering, name: str, users: Sequence[Operation]
+    graph: GraphLowering,
+    name: str,
+    users: Sequence[Operation],
+    *,
+    program: LoopProgram,
+    before_push: Optional[LoopProgram] = None,
 ) -> Optional[Operation]:
     """Where an LX clone of graph input ``name`` may run once, before its loop.
 
@@ -741,51 +748,70 @@ def _hoisted_input_clone_entry(
     no address, no lifetime and no capacity -- only how often the HBM read
     happens.
 
-    Returns the loop's entry operation, or ``None`` (clone stays where it is
-    today) when the first consumer is not a counted-loop member, when any
+    ``program`` is the loop program of ``graph`` as it is now (built after the
+    last push edit); where the clone goes (the loop, its entry and end) is its
+    answer.  ``before_push`` is the program of the graph before push edited it
+    (``program`` when omitted, a graph push has not edited): the last-reader
+    rule below is a question about the lifetimes reserved before push, so it
+    asks ``before_push``.  An earlier push edit can put an op after the last
+    reader in the body (an output clone follows its last writer), and the
+    program after that edit would no longer see the reader end the loop.  A
+    stale ``program`` raises ``RuntimeError`` while the loop checks are on.
+
+    Returns the loop's entry operation (:func:`loop_entry`), or ``None`` (clone
+    stays where it is today) when the first consumer runs in no loop, when any
     operation mutates the input (a per-trip clone would then observe the
     writes), or when an opaque extern kernel runs between the loop entry and
     the first consumer (the clone's LX bytes would be live across it, which
     the residency gate only checked from the first use on), or when the
-    input's last reader is its outermost loop's last member: no lifetime end
-    override widens the clone then, so the reverse-parent in-place edge
+    input's last reader is the last operation of its outermost loop's span in
+    ``before_push`` (whether or not that loop's operations carry
+    ``loop_member``), or is an op ``before_push`` does not hold: no lifetime
+    end override widens the clone then, so the reverse-parent in-place edge
     (``_handoff_parent_end``) may hand its slot to that reader, and the next
     trip would read the overwritten bytes that a per-trip clone re-copies.
     A multi-output fallback anywhere in the outer loop's span also prevents
     hoisting: it can run before the loop and overwrite the clone's LX bytes,
     and context switching does not bracket it.
     """
+    program.check_current(graph, where="_hoisted_input_clone_entry")
     if not users:
         return None
-    entry = counted_loop_entry(graph.operations, users[0])
-    if entry is None:
+    outer = program.outermost(users[0])
+    if outer is None:
         return None
-    for op in graph.operations:
+    entry = loop_entry(program, users[0])
+    assert entry is not None  # users[0] runs in ``outer``
+    for op in program.ops():
         try:
             if name in op.get_mutation_names():
                 return None
         except NotImplementedError:
             return None
-    start = graph.operations.index(entry)
-    first_use = graph.operations.index(users[0])
-    # A deliberate position-derived sub-range, loop entry to first consumer: this
-    # runs on a graph that push is editing (moving it is A3d's).
+    span = program.span(outer)
+    assert span is not None  # users[0] runs in ``outer``
+    start, end = span
+    first_use = program.slot(users[0])
+    # A deliberate sub-range, loop entry to first consumer, in slots of the
+    # program built after the last push edit: the clone is live from the entry,
+    # and the residency gate checked only from the first use on.
     if _extern_kernel_in_live_range(graph, (start, first_use)):
         return None
-    outer = counted_loop_path(entry)[:1]
-    end = max(
-        i for i, op in enumerate(graph.operations) if counted_loop_path(op)[:1] == outer
-    )
-    # A deliberate position-derived sub-range, loop entry to the outer loop's
-    # last member, on the graph push is editing (as above).
+    # A deliberate sub-range, loop entry to the outer loop's last op, in slots
+    # of the program built after the last push edit (as above).
     if _multi_output_extern_kernel_in_live_range(graph, (start, end)):
         return None
-    last_outer = counted_loop_path(users[-1])[:1]
-    if last_outer and not any(
-        counted_loop_path(op)[:1] == last_outer
-        for op in graph.operations[graph.operations.index(users[-1]) + 1 :]
-    ):
+    before = program if before_push is None else before_push
+    try:
+        last_outer = before.outermost(users[-1])
+        last_slot = before.slot(users[-1])
+    except KeyError:
         return None
+    if last_outer is not None:
+        last_span = before.span(last_outer)
+        assert last_span is not None  # users[-1] runs in ``last_outer``
+        if last_span[1] == last_slot:
+            return None
     return entry
 
 
@@ -2296,6 +2322,20 @@ class ScratchpadAllocator:
         drain_plans = self._validated_drain_plans
         op_by_name = {op.name: op for op in graph.operations} if drain_plans else {}
         buffers_by_name = {buf.name: buf for buf in buffers} if drain_plans else {}
+        # The graph before push edits it, built only when an input clone may be
+        # hoisted. The hoist's last-reader rule asks it: an earlier clone in this
+        # loop can put an op after that reader in a body (an output clone follows
+        # its last writer), which the program built after the edit would see.
+        # Push inserts clones and rewires their readers; it never adds a loop, so
+        # a graph with no loop here has none later and no clone can be hoisted.
+        before_push: Optional[LoopProgram] = None
+        if any(
+            b.address is not None and b.name in inputs and buffer_users[b.name]
+            for b in buffers
+        ):
+            before_push = LoopProgram(graph)
+            if not any(before_push.loops_of(op) for op in before_push.ops()):
+                before_push = None
 
         for b in buffers:
             if b.address is None or b.name.startswith("__spyre_lx_relayout__:"):
@@ -2305,9 +2345,18 @@ class ScratchpadAllocator:
             if b.name in inputs:
                 # A loop-invariant input clone runs once, before the counted
                 # loop its consumers run in, instead of on every trip.
-                hoist_before = _hoisted_input_clone_entry(
-                    graph, b.name, buffer_users[b.name]
-                )
+                # A fresh program per clone: the previous clone's push edited
+                # the graph.
+                hoist_before = None
+                users = buffer_users[b.name]
+                if users and before_push is not None:
+                    hoist_before = _hoisted_input_clone_entry(
+                        graph,
+                        b.name,
+                        users,
+                        program=LoopProgram(graph),
+                        before_push=before_push,
+                    )
                 new_buffer = graph_editor.push_allocation_with_clone(
                     buf,
                     buffer_users[b.name],
@@ -3138,10 +3187,27 @@ def _spec_within_read_distance(
     agree on what "fits". Fails open: any evaluation error (e.g. a post-tile
     layout that cannot be reconstructed for this candidate) keeps the spec
     rather than dropping a possibly-valid tiling.
+
+    The validator divides exactly, so a spec whose count does not divide an
+    output range (#741 stage 2) is judged by the untiled op instead. That is
+    sound: each tile runs the op's indices over an extent of ``ceil(N /
+    count)``, at most the untiled op's ``N``, through the same strides, so
+    none of its reads spans further than the untiled op's (a tile's offset,
+    the last one's into padding included, moves where a read starts, not how
+    far it reaches), and it writes a smaller buffer of its own, so no span
+    grows. An uneven count is therefore never offered to relieve a span, only
+    to shrink a working set.
     """
     from torch_spyre._inductor.wsr.span_overflow_hint_analysis import (
         _remaining_span_candidates_after_tile,
     )
+
+    if any(
+        not axis.is_reduction
+        and is_uneven_tiling(op.data.ranges[axis.host_dim], axis.count)
+        for axis in spec.axes
+    ):
+        return _spec_within_read_distance(op, TileSpec(), max_cores)
 
     split_by_host_dim = {
         axis.host_dim: axis.count for axis in spec.axes if not axis.is_reduction
@@ -3292,6 +3358,73 @@ def commit_divisions(
         deferred.discard(op.name)
 
 
+def _uneven_tile_sizes(
+    op: ComputedBuffer, buffer: CoreDivisionBuffer
+) -> dict[TileSpec, int]:
+    """``CoreDivisionBuffer.tile_sizes`` for ``op``'s output: the device bytes
+    of one tile under each tiling the solve may choose -- one on the menu, or
+    one the SA co-optimizer may generate from the division space -- whose count
+    does not divide the output range it tiles (#741 stage 2). Each tile is
+    ``ceil(extent / count)`` long, which ``size / count`` would understate;
+    the bytes are read off the tile layout ``predict_frame`` predicts, the one
+    the apply builds, so ``check_priced_footprints`` agrees with them.
+    """
+    sizes: dict[TileSpec, int] = {}
+    for tiling in _solvable_tilings(buffer):
+        if not any(
+            not axis.is_reduction
+            and is_uneven_tiling(op.data.ranges[axis.host_dim], axis.count)
+            for axis in tiling.axes
+        ):
+            continue
+        frame = predict_frame(op, tiling)
+        if frame is not None:
+            sizes[tiling] = get_device_size_in_bytes(frame.layout.device_layout)
+    return sizes
+
+
+def _solvable_tilings(buffer: CoreDivisionBuffer) -> list[TileSpec]:
+    """Every tiling the solve may choose for ``buffer``: one on its menu, or
+    one the SA co-optimizer may generate from its division space (every spec
+    the space admits, nested ones included)."""
+    tilings = dict.fromkeys(cd.tiling for cd in buffer.core_divisions)
+    space = buffer.division_space
+    if space is not None and space.tiling is not None:
+        tilings.update(dict.fromkeys(space.tiling.enumerate()))
+    return list(tilings)
+
+
+def _uneven_padded_extents(
+    op: ComputedBuffer, buffer: CoreDivisionBuffer
+) -> dict[int, tuple[int, int]]:
+    """``CoreDivisionBuffer.padded_extents`` for ``op``'s output: for each
+    output range a tiling the solve may choose divides unevenly (#741 stage 2),
+    the range's extent and the device extent of the dim it tiles. That dim is
+    the one ``padded_full_device_layout`` grows (``_uneven_output_dim``); a
+    range with none cannot be tiled unevenly, so it is left out."""
+    dims = dict.fromkeys(
+        axis.host_dim
+        for tiling in _solvable_tilings(buffer)
+        for axis in tiling.axes
+        if not axis.is_reduction
+        and is_uneven_tiling(op.data.ranges[axis.host_dim], axis.count)
+    )
+    layout = op.get_layout()
+    device_layout = getattr(layout, "device_layout", None)
+    if device_layout is None:
+        return {}
+    extents: dict[int, tuple[int, int]] = {}
+    for dim in dims:
+        device_dim, _ = _uneven_output_dim(op, dim, device_layout)
+        if device_dim is None:
+            continue
+        extents[dim] = (
+            int(op.data.ranges[dim]),
+            int(device_layout.device_size[device_dim]),
+        )
+    return extents
+
+
 def check_priced_footprints(
     graph: GraphLowering, allocation: Sequence[CoreDivisionBuffer]
 ) -> None:
@@ -3299,8 +3432,9 @@ def check_priced_footprints(
     placed at, or this raises.
 
     The solve divides the buffer's *total* size by
-    ``output_partition * output_tile_count``; the apply divides the op's
-    ranges per dim and rebuilds the device layout through
+    ``output_partition * output_tile_count`` -- or, for an uneven tiling, the
+    predicted tile by ``output_partition`` (``tile_sizes``); the apply divides
+    the op's ranges per dim and rebuilds the device layout through
     ``_resize_device_layout``. Those agree only if resizing divides the
     device byte size exactly -- plausible, since ``build_tiling_space`` never
     tiles the stick dim, but per-dim device padding could re-round. An
@@ -3335,12 +3469,21 @@ def check_priced_footprints(
                 priced,
             )
         elif applied > priced:
+            if tiling in buffer.tile_sizes:
+                how = (
+                    f"a predicted tile of {buffer.tile_sizes[tiling]} bytes "
+                    f"over {partition} cores"
+                )
+            else:
+                how = (
+                    f"{buffer.size} bytes over {partition} cores x "
+                    f"{tiling.output_tile_count} tiles"
+                )
             raise Unsupported(
                 f"{buffer.name}: placed at a per-core footprint of {priced} "
-                f"bytes under tiling {tiling.label} ({buffer.size} bytes over "
-                f"{partition} cores x {tiling.output_tile_count} tiles), but "
-                f"the applied graph gives {applied}; its LX address is spaced "
-                "for a footprint the graph does not have"
+                f"bytes under tiling {tiling.label} ({how}), but the applied "
+                f"graph gives {applied}; its LX address is spaced for a "
+                "footprint the graph does not have"
             )
 
 
@@ -3490,6 +3633,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         in_place = self._determine_in_place_division_invariant(graph, program=program)
         division_map = self._division_map(
             graph,
+            program=program,
             allow_deferred_read_candidates=True,
             span_overflow_menus=span_overflow_menus,
         )
@@ -3866,7 +4010,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         An op with a span-overflow ``menu`` is priced tiled whatever
         ``auto_coarse_tiling`` says: with its concrete tile counts when the menu
         holds one tiling, so the expression keeps no tile-count symbol, and by
-        the same symbolic counts when it holds several.
+        the same symbolic counts when it holds several. An output axis a
+        candidate may tile unevenly also carries its padded extent over the
+        device extent, ``1 + padding / device`` over the padding symbol
+        (``sym_paddings``): the extra output the last tile computes and
+        writes (#741 stage 2).
 
         ``program`` is the graph's; ``stands_in_for`` is the graph's op when
         ``op`` is a pricing view's stand-in for it (see ``extract_op_features``).
@@ -3885,6 +4033,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         )
         ws = _work_slices(op, division)
         sym_tiling: dict = {}
+        sym_padding: dict = {}
         if menu is not None and len(menu) == 1:
             (only,) = menu
             loop_vars, reason = try_resolve_tile_axis_loop_vars(op, only)
@@ -3892,6 +4041,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 raise Unsupported(reason)
             for var, axis in zip(loop_vars, only.axes):
                 sym_tiling[var] = sym_tiling.get(var, 1) * axis.count
+                if not axis.is_reduction and axis.host_dim in buffer.padded_extents:
+                    _, device = buffer.padded_extents[axis.host_dim]
+                    padded = buffer.padded_extent(axis.host_dim, only)
+                    sym_padding[var] = sympy.Rational(padded, device)
         elif menu is not None or config.auto_coarse_tiling:
             for (host_dim, is_reduction), symbol in buffer.sym_tile_counts.items():
                 spec = TileSpec((TileAxis(host_dim, 1, is_reduction),))
@@ -3900,6 +4053,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     raise Unsupported(reason)
                 (var,) = loop_vars
                 sym_tiling[var] = sym_tiling.get(var, 1) * symbol
+                padding = buffer.sym_paddings.get(host_dim)
+                if not is_reduction and padding is not None:
+                    _, device = buffer.padded_extents[host_dim]
+                    sym_padding[var] = 1 + padding / device
         return extract_op_features(
             op,
             ws,
@@ -3907,6 +4064,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             stands_in_for=stands_in_for,
             is_lx=is_lx,
             sym_tiling=sym_tiling or None,
+            sym_padding=sym_padding or None,
             candidate_work_slices=[
                 _work_slices(op, candidate) for candidate in buffer.core_divisions
             ],
@@ -4179,6 +4337,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         self,
         graph: GraphLowering,
         *,
+        program: LoopProgram,
         allow_deferred_read_candidates: bool = False,
         span_overflow_menus: Mapping[str, tuple[TileSpec, ...]] | None = None,
     ) -> "_DivisionMap":
@@ -4202,6 +4361,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         An op in ``span_overflow_menus`` gets divisions of its menu's tilings
         only; any other candidate for it raises ``SolveError``.
 
+        ``program`` is ``graph``'s; the for_each_tile regions are read from it.
+
         Whatever the path, every candidate returned is within the ``sencores`` budget
         -- asserted here because nothing downstream re-checks it (issue #4387).
         """
@@ -4218,10 +4379,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 prescribed_regions,
             )
 
+            program.check_current(graph, where="_division_map")
             self._prescribed_ops = frozenset(
-                name
-                for region in prescribed_regions(graph.operations)
-                for name in region.names
+                name for region in prescribed_regions(program) for name in region.names
             )
             for reader in graph.operations:
                 for name in {dep.name for dep in reader.get_read_writes().reads}:
@@ -5026,6 +5186,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 buffer.division_space = self._division_space(
                     op, readers_by_name.get(output_name, ())
                 )
+            if isinstance(op, ComputedBuffer):
+                buffer.tile_sizes = _uneven_tile_sizes(op, buffer)
+                buffer.padded_extents = _uneven_padded_extents(op, buffer)
             if self._solver_chooses_tilings and isinstance(op, ComputedBuffer):
                 buffer.tile_reads = self._tile_reads(graph, op, op_by_name)
             buffers.append(buffer)

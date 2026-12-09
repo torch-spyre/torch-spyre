@@ -29,7 +29,8 @@ allocation. Sharded tensors are the smallest faithful implementation of that mod
   as a sharded kernel (`add` is the one the test suite pins), and so does a
   pointwise op whose sharded operands share one placement while one of them
   broadcasts to the op's shape along a non-shard dim (a `[T, 1]` `Shard(0)`
-  column operand, or a `[1, 64·n]` `Shard(1)` row operand); a chain of
+  column operand, or a `[1, 64·n]` `Shard(1)` row operand), or that reads an
+  in-graph `unsqueeze`/`squeeze` of an interior non-shard dim; a chain of
   them compiles as one graph, and chaining also works across compiled
   calls. Everything else that would touch sharded storage is rejected at
   compile time with a message saying why.
@@ -78,9 +79,18 @@ everything outside it fails at compile time with a specific message:
 * Every sharded operand must share one placement and either have the op's
   exact shape or broadcast to it along non-shard dims only, with the shard
   dim's extent matching the op's — each core's shard then broadcasts
-  locally. No views, slices, reshapes or reindexing (most views
-  of sharded storage are additionally rejected at construction; box views
-  are allowed there but only for copies to the CPU; see
+  locally. The one view admitted is an `unsqueeze` or `squeeze` of an
+  *interior* non-shard dim built inside the compiled function, such as
+  `x.unsqueeze(1)` of a `[T, 128]` `Shard(0)` input: the operand then differs
+  from the op's shape only by that size-1 dim, its default device layout
+  addresses the same bytes, and the result is sharded on the op dim the
+  input's shard dim lands on (`Shard(1)` of `[4, 8·n, 128]` becomes
+  `Shard(2)` of `[4, 1, 8·n, 128]`). A leading size-1 dim (`unsqueeze(0)`)
+  or one after the stick dim changes the default layout's order, so each
+  shard would need a relayout; it is rejected. Other views, slices, reshapes
+  and reindexing are rejected, and so are views built in eager mode and
+  passed in (most views of sharded storage are rejected at construction;
+  box views are allowed there but only for copies to the CPU; see
   [Runtime](#runtime-storage-and-addressing-c)). A broadcast along the
   shard dim itself (an operand of extent 1 there would have to sit on every
   core) is not a `Shard` operand: tag it `Replicate()` —
