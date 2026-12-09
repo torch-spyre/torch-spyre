@@ -272,6 +272,61 @@ class TestFinalCheck:
             check_final_operation_order([b, a], "Pipeline")
 
 
+class TestStaleBufferReferences:
+    def test_while_loop_carries_are_checked(self, graph):
+        """A nested WhileLoop reads its carries; each stale one is reported
+        once, though ``inputs`` repeats it, and the repoint clears it. A stale
+        ``inputs`` entry is still reported when the carries are current. The
+        loop has no name, and is still reported."""
+        from torch._inductor.ir import WhileLoop
+
+        from torch_spyre._inductor.pass_utils import _repoint_direct_references
+        from torch_spyre._inductor.passes import stale_buffer_references
+
+        x = _input("x")
+        old_a, old_b = _pointwise("a", x), _pointwise("b", x)
+        new_a, new_b = _pointwise("a", x), _pointwise("b", x)  # the graph's now
+        loop = WhileLoop.__new__(WhileLoop)
+        loop.carried_inputs = [TensorBox(StorageBox(old_a))]
+        loop.additional_inputs = [old_b]
+        # As WhileLoop.__init__ builds it: the carries again.
+        loop.inputs = [*loop.carried_inputs, *loop.additional_inputs]
+        graph.operations[:] = [new_a, new_b, loop]
+
+        assert stale_buffer_references(graph) == [
+            "WhileLoop carried_inputs is an old copy of a",
+            "WhileLoop additional_inputs is an old copy of b",
+        ]
+        _repoint_direct_references(graph.operations, old_a, new_a)
+        _repoint_direct_references(graph.operations, old_b, new_b)
+        assert stale_buffer_references(graph) == []
+
+        # A pass that updates the carry lists but not ``inputs``.
+        loop.inputs = [old_a]
+        assert stale_buffer_references(graph) == ["WhileLoop input is an old copy of a"]
+
+    def test_inputs_inside_a_nested_list_are_checked(self, graph):
+        """``InputsKernel.inputs`` may hold a list of inputs; a stale buffer in
+        it is reported, and the repoint clears it."""
+        from torch._inductor.ir import ExternKernel
+
+        from torch_spyre._inductor.pass_utils import _repoint_direct_references
+        from torch_spyre._inductor.passes import stale_buffer_references
+
+        x = _input("x")
+        old = _pointwise("a", x)
+        new = _pointwise("a", x)
+        kernel = ExternKernel.__new__(ExternKernel)
+        kernel.inputs = [[x, TensorBox(StorageBox(old))]]
+        graph.operations[:] = [new, kernel]
+
+        assert stale_buffer_references(graph) == [
+            "ExternKernel input is an old copy of a"
+        ]
+        _repoint_direct_references(graph.operations, old, new)
+        assert stale_buffer_references(graph) == []
+
+
 class TestNotCounted:
     """The check's read-set extractions are not the work the pass counters
     describe, so they must not move test_frontend_work_bounds.py's bounds."""

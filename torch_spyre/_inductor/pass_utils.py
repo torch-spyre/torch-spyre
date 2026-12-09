@@ -3916,15 +3916,15 @@ def copy_fx_custom_meta(src: "torch.fx.Node", dst: "torch.fx.Node") -> None:
         dst.meta["custom"] = src.meta["custom"]
 
 
-def _repoint_mutation_targets(
+def _repoint_direct_references(
     operations: list[Operation], old_buf: Buffer, new_buf: Buffer
 ) -> None:
     """Repoint any direct object reference to ``old_buf`` still held elsewhere.
 
     Reconstructing a ``ComputedBuffer`` (see ``replace_computed_buffer_body``,
     ``redirect_computed_buffer_reads``) swaps the new object into ``operations``
-    and ``V.graph.name_to_buffer``, but two kinds of ops elsewhere in the graph
-    may hold a *direct* object reference to the old buffer that is never
+    and ``V.graph.name_to_buffer``, but three kinds of ops elsewhere in the
+    graph may hold a *direct* object reference to the old buffer that is never
     re-resolved by name afterwards (unlike ordinary reads, which always go
     through ``V.graph.get_buffer(name)``):
 
@@ -3943,11 +3943,28 @@ def _repoint_mutation_targets(
       OUTER while_loop's own splice -- so the inner loop's carry can go
       stale one splice before it is itself spliced, producing the same
       "stuck at FixedLayout" crash as the mutation-target case above.
+    - An extern kernel's ``.inputs`` -- set once, when the kernel is lowered.
+      An entry may itself be a list of inputs, which is searched too.
+      A collective and its wait (``AllReduceKernel``, ``WaitKernel``) read
+      their operand through ``inputs[0]``. Left unpatched they keep the old
+      object, which never gets a device layout; LX output staging then copies
+      its HBM drain from the new buffer and rejects it as not
+      addressing-equivalent to the operand (spyre-inference#1942, where
+      ``insert_bmm_padding`` rebuilt a matmul whose K is not stick-aligned).
 
-    ``target``/a carry entry may be the bare buffer, or wrapped in one or
-    more ``MutableBox``/``BaseView`` layers (``TensorBox(StorageBox(buf))``,
-    ``ReinterpretView``, ...) -- both wrapper families expose the next layer
-    as ``.data``, so a single attribute name covers both.
+    ``target``, a carry entry or an extern kernel input may be the bare
+    buffer, or wrapped in one or more ``MutableBox``/``BaseView`` layers
+    (``TensorBox(StorageBox(buf))``, ``ReinterpretView``, ...) -- both wrapper
+    families expose the next layer as ``.data``, so a single attribute name
+    reads both. Views are frozen dataclasses, so the link is written with
+    ``object.__setattr__``.
+
+    Only object references are repointed: names recorded elsewhere
+    (``mutation_names``, ``alias_names``) are left alone. That is complete when
+    ``new_buf`` replaces ``old_buf`` under the same name, as the rebuild helpers
+    do. A caller that swaps in a buffer under another name must rename those
+    itself (``while_loop_bridge._repoint_refs_to_buffer`` does, for top-level
+    ops).
     """
     from torch._inductor import ir
 
@@ -3960,11 +3977,29 @@ def _repoint_mutation_targets(
         while hasattr(holder, "data"):
             inner = holder.data
             if inner is old_buf:
-                holder.data = new_buf
+                # A view (``ReinterpretView(data=buf)``) is frozen.
+                object.__setattr__(holder, "data", new_buf)
                 return
             holder = inner
 
-    for candidate in operations:
+    def _swap_input(inp):
+        """``inp`` with ``old_buf`` replaced: a bare slot is swapped, a list of
+        inputs (``InputsKernel.inputs`` may nest one) is rebuilt, and a wrapper
+        chain has its link fixed in place."""
+        if inp is old_buf:
+            return new_buf
+        if isinstance(inp, (list, tuple)):
+            items = [_swap_input(item) for item in inp]
+            if all(a is b for a, b in zip(items, inp)):
+                return inp
+            return type(inp)(items)
+        _repoint_reference_chain(inp)
+        return inp
+
+    # all_ops descends into LoopNode bodies: a body can hold a mutation op, or
+    # an extern kernel Spyre does not run itself (a no-op, or one on another
+    # device), that references the old buffer.
+    for candidate in all_ops(operations):
         layout = getattr(candidate, "layout", None)
         if isinstance(layout, MutationLayoutSHOULDREMOVE):
             target = layout.target
@@ -3983,6 +4018,11 @@ def _repoint_mutation_targets(
                         nested_inputs[i] = new_buf
                     else:
                         _repoint_reference_chain(inp)
+
+        if isinstance(candidate, ir.InputsKernel) and candidate.inputs:
+            swapped = [_swap_input(inp) for inp in candidate.inputs]
+            if any(a is not b for a, b in zip(swapped, candidate.inputs)):
+                candidate.inputs = swapped
 
 
 def replace_computed_buffer_body(
@@ -4007,10 +4047,10 @@ def replace_computed_buffer_body(
     ``IRNode._current_origins``.  Layout propagation dispatches on those body
     origins, not the containing buffer's origins.  The ``get_default_sizes_body``
     cache is cleared on the new buffer so stale size results from the old body
-    are not reused.  Also repoints any ``MutationLayoutSHOULDREMOVE.target`` or
-    nested ``ir.WhileLoop.carried_inputs``/``.additional_inputs`` elsewhere in
-    ``operations`` that referenced the old object (see
-    ``_repoint_mutation_targets``).
+    are not reused.  Also repoints any ``MutationLayoutSHOULDREMOVE.target``,
+    nested ``ir.WhileLoop.carried_inputs``/``.additional_inputs`` or extern
+    kernel ``.inputs`` elsewhere in ``operations`` that referenced the old
+    object (see ``_repoint_direct_references``).
 
     Returns the replacement ComputedBuffer.
     """
@@ -4041,7 +4081,7 @@ def replace_computed_buffer_body(
 
     replace_op(operations, op, new_buf)
     _register_replacement(op, new_buf)
-    _repoint_mutation_targets(operations, op, new_buf)
+    _repoint_direct_references(operations, op, new_buf)
     return new_buf
 
 
@@ -4124,10 +4164,10 @@ def redirect_computed_buffer_reads(
     ``ComputedBuffer`` so the instance-keyed ``get_default_sizes_body`` cache is
     cleanly invalidated (the reconstruct is the reason both this helper and
     ``replace_computed_buffer_body`` rebuild rather than mutate in place). Also
-    repoints any ``MutationLayoutSHOULDREMOVE.target`` or nested
-    ``ir.WhileLoop.carried_inputs``/``.additional_inputs`` elsewhere in
-    ``operations`` that referenced the old object (see
-    ``_repoint_mutation_targets``).
+    repoints any ``MutationLayoutSHOULDREMOVE.target``, nested
+    ``ir.WhileLoop.carried_inputs``/``.additional_inputs`` or extern kernel
+    ``.inputs`` elsewhere in ``operations`` that referenced the old object (see
+    ``_repoint_direct_references``).
 
     Returns the replacement ComputedBuffer.
     """
@@ -4169,7 +4209,7 @@ def redirect_computed_buffer_reads(
 
     replace_op(operations, op, new_buf)
     _register_replacement(op, new_buf)
-    _repoint_mutation_targets(operations, op, new_buf)
+    _repoint_direct_references(operations, op, new_buf)
 
     # Invalidate the sizes/body cache so it is recomputed on next access with
     # the patched inner_fn.

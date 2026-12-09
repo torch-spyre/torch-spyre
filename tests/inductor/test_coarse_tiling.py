@@ -9287,13 +9287,61 @@ class TestDrainedCollective(unittest.TestCase):
         all_reduce = self._collective(operand)
         editor = GraphEditor.__new__(GraphEditor)
         editor.lowering = SimpleNamespace(
-            name_to_users=defaultdict(list), mutated_buffers=set()
+            name_to_users=defaultdict(list),
+            mutated_buffers=set(),
+            name_to_buffer={"carry": carry},
         )
-        with self.assertRaisesRegex(ValueError, "not addressing-equivalent"):
+        with self.assertRaises(ValueError) as caught:
             editor.replace_post_loop_accesses(
                 (all_reduce,), "carry", self._buffer("drain", size=(16, 64))
             )
+        self.assertEqual(
+            str(caught.exception),
+            "drain is not addressing-equivalent to carry, the operand of "
+            "all_reduce: size operand=[8, 64] replacement=[16, 64]",
+        )
         self.assertIs(all_reduce.inputs[0], operand)
+
+    def test_rewrite_rejection_names_an_operand_the_graph_no_longer_holds(self):
+        """spyre-inference#1942: a pass rebuilt the operand's buffer without
+        repointing the collective, so the collective holds an old copy. The
+        rejection says so, since that, not the drain, is the bug. An operand the
+        graph holds no buffer for (a graph input) is not called an old copy."""
+        from collections import defaultdict
+
+        from torch._inductor.ir import StorageBox, TensorBox
+
+        from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
+
+        stale = self._buffer("carry")
+        stale.get_layout.return_value.device_layout = None
+        all_reduce = self._collective(TensorBox(StorageBox(stale)))
+        editor = GraphEditor.__new__(GraphEditor)
+        editor.lowering = SimpleNamespace(
+            name_to_users=defaultdict(list),
+            mutated_buffers=set(),
+            name_to_buffer={"carry": self._buffer("carry")},
+        )
+        with self.assertRaises(ValueError) as caught:
+            editor.replace_post_loop_accesses(
+                (all_reduce,), "carry", self._buffer("drain")
+            )
+        self.assertEqual(
+            str(caught.exception),
+            "drain is not addressing-equivalent to carry, the operand of "
+            "all_reduce: device_layout operand=None replacement=device_layout. "
+            "The operand is not the buffer the graph holds as carry; most likely a "
+            "pass replaced carry without repointing all_reduce. To find which, "
+            "rerun with SPYRE_VALIDATE_EVERY_PASS=1, which names the pass that "
+            "left the old copy",
+        )
+
+        editor.lowering.name_to_buffer = {}
+        with self.assertRaises(ValueError) as caught:
+            editor.replace_post_loop_accesses(
+                (all_reduce,), "carry", self._buffer("drain")
+            )
+        self.assertNotIn("not the buffer the graph holds", str(caught.exception))
 
     def test_output_stage_rejects_overwrite_hidden_from_liveness(self):
         """A no-read mutation names its own write, not its storage target."""
@@ -9807,6 +9855,155 @@ class TestCollectiveStageCurrentUses(unittest.TestCase):
                 origin_in_graph(collective.origins, gm.graph).args[0], drain.origin_node
             )
             gm.graph.lint()
+
+    def test_rebuilding_a_collective_operand_repoints_the_collective(self):
+        """spyre-inference#1942: ``insert_bmm_padding`` rebuilds a matmul whose K
+        is not stick-aligned as a new object. The all_reduce and the wait that
+        read it must follow the rebuild, whether they hold it bare (as lowered)
+        or inside a ``TensorBox``; otherwise they keep the pre-rebuild object,
+        which never gets a device layout."""
+        from torch._inductor.ir import Buffer, StorageBox, TensorBox
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        from torch_spyre._inductor.ir import AllReduceKernel, WaitKernel
+        from torch_spyre._inductor.lowering import enable_spyre_lowerings
+        from torch_spyre._inductor.pass_utils import replace_computed_buffer_body
+        from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
+
+        c10d = torch.ops._c10d_functional
+
+        def fn(x, weight):
+            reduced = c10d.all_reduce_.default(x @ weight, "sum", "test_rebuild")
+            return c10d.wait_tensor.default(reduced) * 2.0
+
+        def operand(kernel):
+            node = kernel.inputs[0]
+            while not isinstance(node, Buffer):
+                node = node.data
+            return node
+
+        args = (
+            torch.empty(8, 16, dtype=torch.float16),
+            torch.empty(16, 64, dtype=torch.float16),
+        )
+        for holding in ("bare", "TensorBox"):
+            gm = make_fx(fn, tracing_mode="fake")(*args)
+            inputs = [n.meta["val"] for n in gm.graph.nodes if n.op == "placeholder"]
+            fake_mode = inputs[0].fake_mode
+            graph = GraphLowering(
+                gm, example_inputs=inputs, shape_env=fake_mode.shape_env
+            )
+            with (
+                V.set_graph_handler(graph),
+                V.set_fake_mode(fake_mode),
+                enable_spyre_lowerings(),
+            ):
+                graph.run(*inputs)
+                kernels = [
+                    op
+                    for op in graph.operations
+                    if isinstance(op, (AllReduceKernel, WaitKernel))
+                ]
+                self.assertEqual(len(kernels), 2)
+                (collective,) = [
+                    op for op in kernels if isinstance(op, AllReduceKernel)
+                ]
+                name = GraphEditor.collective_operand_name(collective)
+                source = graph.get_buffer(name)
+                for kernel in kernels:
+                    self.assertIs(operand(kernel), source)
+                    if holding == "bare":
+                        # The lowering hands the kernels the buffer itself.
+                        self.assertIs(kernel.inputs[0], source)
+                    else:
+                        kernel.inputs[0] = TensorBox(StorageBox(source))
+                rebuilt = replace_computed_buffer_body(
+                    source, source.data, graph.operations, pass_name="test"
+                )
+                self.assertIsNot(rebuilt, source)
+                self.assertIs(graph.get_buffer(name), rebuilt)
+                for kernel in kernels:
+                    with self.subTest(kernel=type(kernel).__name__, holding=holding):
+                        self.assertIs(operand(kernel), rebuilt)
+                        if holding == "bare":
+                            self.assertIs(kernel.inputs[0], rebuilt)
+                        elif holding == "TensorBox":
+                            self.assertIsInstance(kernel.inputs[0], TensorBox)
+
+    def test_validation_names_a_kernel_left_on_a_replaced_buffer(self):
+        """The opt-in check after every pass reports an extern kernel still holding
+        a buffer the graph replaced (spyre-inference#1942), and nothing for a
+        freshly lowered graph or a rebuild that repoints its readers."""
+        import copy
+
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        from torch_spyre._inductor.ir import AllReduceKernel
+        from torch_spyre._inductor.lowering import enable_spyre_lowerings
+        from torch_spyre._inductor.pass_utils import replace_computed_buffer_body
+        from torch_spyre._inductor.passes import (
+            InvalidGraphError,
+            check_buffer_references,
+            stale_buffer_references,
+        )
+        from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
+
+        c10d = torch.ops._c10d_functional
+
+        def fn(x, weight):
+            reduced = c10d.all_reduce_.default(x @ weight, "sum", "test_check")
+            return c10d.wait_tensor.default(reduced) * 2.0
+
+        def lowered():
+            args = (
+                torch.empty(8, 16, dtype=torch.float16),
+                torch.empty(16, 64, dtype=torch.float16),
+            )
+            gm = make_fx(fn, tracing_mode="fake")(*args)
+            inputs = [n.meta["val"] for n in gm.graph.nodes if n.op == "placeholder"]
+            fake_mode = inputs[0].fake_mode
+            graph = GraphLowering(
+                gm, example_inputs=inputs, shape_env=fake_mode.shape_env
+            )
+            return graph, inputs, fake_mode
+
+        for repoint in (False, True):
+            graph, inputs, fake_mode = lowered()
+            with (
+                V.set_graph_handler(graph),
+                V.set_fake_mode(fake_mode),
+                enable_spyre_lowerings(),
+            ):
+                graph.run(*inputs)
+                self.assertEqual(stale_buffer_references(graph), [])
+                (collective,) = [
+                    op for op in graph.operations if isinstance(op, AllReduceKernel)
+                ]
+                name = GraphEditor.collective_operand_name(collective)
+                source = graph.get_buffer(name)
+                if repoint:
+                    replace_computed_buffer_body(
+                        source, source.data, graph.operations, pass_name="test"
+                    )
+                    self.assertEqual(stale_buffer_references(graph), [])
+                    continue
+                # A rebuild that forgets the kernels, as before the #1942 fix.
+                rebuilt = copy.copy(source)
+                graph.name_to_buffer[name] = rebuilt
+                position = next(
+                    i for i, op in enumerate(graph.operations) if op is source
+                )
+                graph.operations[position] = rebuilt
+                problems = stale_buffer_references(graph)
+                self.assertEqual(len(problems), 2, problems)
+                self.assertTrue(
+                    all(f"input is an old copy of {name}" in p for p in problems),
+                    problems,
+                )
+                with self.assertRaisesRegex(
+                    InvalidGraphError, "after pre-scheduling pass padding"
+                ):
+                    check_buffer_references(graph, "padding")
 
 
 class _LoopOp:
