@@ -115,9 +115,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 30522
+                            numel: 9216
                       - tensor:
                           shape: [30522, 384]
                           stride: [384, 1]
@@ -194,9 +195,10 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 512
+                            numel: 3
                       - tensor:
                           shape: [512, 384]
                           stride: [384, 1]
@@ -473,17 +475,19 @@ test_suite_config:
                             storage_offset: 0
                             dtype: torch.int64
                             device: cuda:0
-                            init: randint
+                            init: randperm
                             init_args:
                               high: 3072
+                              numel: 3072
                           - shape: [1, 1, 1, 3]
                             stride: [3, 3, 3, 1]
                             storage_offset: 0
                             dtype: torch.int64
                             device: cuda:0
-                            init: randint
+                            init: randperm
                             init_args:
                               high: 3
+                              numel: 3
                   description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L174 in inner_mask, code: return
                     padding_mask[batch_idx, kv_idx]'
                   tags:
