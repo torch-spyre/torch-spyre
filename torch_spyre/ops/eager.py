@@ -1251,12 +1251,21 @@ def spyre__index_tensor(self, indices):
     return torch.index_select(self, 0, index)
 
 
-@torch.library.register_kernel("aten::take", ["spyre"])  # type:ignore
-def spyre__take(self: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
-    """``torch.take`` eager kernel for Spyre."""
+def _take(self: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    """Functional ``take`` shared by the ``take`` and ``take.out`` kernels.
+
+    ``register_kernel`` used as a decorator returns ``None``, so the kernels
+    cannot call each other.
+    """
     if index.numel() == 0:
         return torch.empty(index.shape, dtype=self.dtype, device=self.device)
     return _static_compile(torch.take)(self, index)
+
+
+@torch.library.register_kernel("aten::take", ["spyre"])  # type:ignore
+def spyre__take(self: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    """``torch.take`` eager kernel for Spyre."""
+    return _take(self, index)
 
 
 @torch.library.register_kernel("aten::take.out", ["spyre"])  # type:ignore
@@ -1264,8 +1273,7 @@ def spyre__take_out(
     self: torch.Tensor, index: torch.Tensor, *, out: torch.Tensor
 ) -> torch.Tensor:
     """``torch.take.out`` eager kernel for Spyre."""
-    res = spyre__take(self, index)
-    return _copy_into_out(res, out)
+    return _copy_into_out(_take(self, index), out)
 
 
 @torch.library.register_kernel("aten::_local_scalar_dense", "spyre")

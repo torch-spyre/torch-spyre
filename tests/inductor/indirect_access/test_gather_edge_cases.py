@@ -923,7 +923,7 @@ class TestGatherBoundaryNumericsAndAPIForms:
         )
 
     def test_take_2d_source_1d_index(self, execution_mode):
-        """torch.take on 2-D source with 1-D index (#3732)."""
+        """torch.take on 2-D source with 1-D index (#4307)."""
         inp = (torch.arange(256, dtype=torch.float16) / 7.0 - 1.5).reshape(4, 64)
         idx = torch.tensor([0, 64, 128, 255], dtype=torch.int64)
         compare_mode(
@@ -936,7 +936,7 @@ class TestGatherBoundaryNumericsAndAPIForms:
         )
 
     def test_take_3d_source_flat_index(self, execution_mode):
-        """torch.take on 3-D source with flat 1-D index (#3732)."""
+        """torch.take on 3-D source with flat 1-D index (#4307)."""
         x = cached_randn((2, 4, 32), differentiation="take_3d_01", dtype=torch.float16)
         idx = torch.tensor([0, 31, 32, 64, 128, 255], dtype=torch.int64)
         compare_mode(
@@ -949,7 +949,7 @@ class TestGatherBoundaryNumericsAndAPIForms:
         )
 
     def test_take_2d_source_2d_index(self, execution_mode):
-        """torch.take on 2-D source with 2-D index (#3732)."""
+        """torch.take on 2-D source with 2-D index (#4307)."""
         inp = (torch.arange(256, dtype=torch.float16) / 7.0 - 1.5).reshape(4, 64)
         idx = torch.tensor([[0, 64], [128, 255]], dtype=torch.int64)
         compare_mode(
@@ -960,6 +960,52 @@ class TestGatherBoundaryNumericsAndAPIForms:
             atol=0,
             rtol=0,
         )
+
+    def test_take_0d_source(self, execution_mode):
+        """torch.take on a 0-d source; every index is 0 and the result follows index (#4307)."""
+        inp = torch.tensor(3.0, dtype=torch.float16)
+        idx = torch.tensor([0, 0], dtype=torch.int64)
+        compare_mode(
+            execution_mode,
+            lambda x, i: torch.take(x, i),
+            inp,
+            idx,
+            atol=0,
+            rtol=0,
+        )
+
+    @pytest.mark.skip(
+        reason="Negative int64 indices reach the hardware gather un-normalized "
+        "(see test_negative_index_int64). torch.take wraps them as CPU does. "
+        "TODO: make this a positive test once #4731 is fixed."
+    )
+    def test_take_negative_index(self, execution_mode):
+        """torch.take with negative flat indices; PyTorch wraps them (#4731)."""
+        inp = (torch.arange(256, dtype=torch.float16) / 7.0 - 1.5).reshape(4, 64)
+        idx = torch.tensor([-1, -2, 0, 5], dtype=torch.int64)
+        compare_mode(
+            execution_mode,
+            lambda x, i: torch.take(x, i),
+            inp,
+            idx,
+            atol=0,
+            rtol=0,
+        )
+
+    def test_take_out_param(self, execution_mode):
+        """torch.take(x, idx, out=buf) on a 2-D source (#4307).
+
+        Eager runs the aten::take.out kernel. Compiled sees the out= overload
+        functionalized into aten.take before lowering.
+        """
+        inp = (torch.arange(256, dtype=torch.float16) / 7.0 - 1.5).reshape(4, 64)
+        idx = torch.tensor([0, 64, 128, 255], dtype=torch.int64)
+
+        def fn(x, i):
+            out = torch.empty(i.shape, dtype=x.dtype, device=x.device)
+            return torch.take(x, i, out=out)
+
+        compare_mode(execution_mode, fn, inp, idx, atol=0, rtol=0)
 
     def test_masked_select_float32(self, execution_mode):
         """masked_select on float32 tensor; gathers elements where alternating mask is True."""

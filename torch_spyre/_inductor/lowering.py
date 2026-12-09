@@ -1945,18 +1945,17 @@ def lower_slice_scatter(self, src, dim=0, start=None, end=None, step=1):
 
 @register_spyre_lowering(torch.ops.aten.take.default, type_promotion_kind=None)
 def lower_take(x, index):
-    """Lower ``aten.take`` to 1D gather, materializing 1D storage for ND inputs."""
-    if len(x.get_size()) > 1:
+    """Lower ``aten.take`` to 1D gather, materializing 1D storage for non-1D inputs.
+
+    Works around #3732 (``propagate_layouts`` dim-order projection bug).
+    TODO(#3732): once fixed, the flattening copy (which copies the whole source
+    on every call, however few elements ``index`` picks) can be dropped.
+    """
+    if len(x.get_size()) != 1:
         x_flat = lowering.clone(lowering.view(x, [-1]))
         x_flat.realize()
         return lowering.index(x_flat, [index])
     return lowering.index(x, [index])
-
-
-@register_spyre_lowering(torch.ops.aten.take.out, type_promotion_kind=None)
-def lower_take_out(x, index, out):
-    res = lower_take(x, index)
-    return lowering.copy_(out, res)
 
 
 @register_spyre_lowering(torch.ops.spyre.copy)
