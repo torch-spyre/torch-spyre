@@ -160,7 +160,7 @@ class ArgRecord:
     stride_map: list
     device_dtype_name: str
     element_arrangement_name: str
-    valid_elements: dict = dataclasses.field(default_factory=dict)
+    valid_elements: dict
     values: object = None
     after: object = None
 

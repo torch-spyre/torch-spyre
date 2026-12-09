@@ -184,6 +184,9 @@ def _arg_record(dtype=torch.float16):
         stride_map=[64, 256, 1],
         device_dtype_name="SEN169_FP16",
         element_arrangement_name="STANDARD",
+        # A layout's valid extents are never empty: 256 columns over dims (0, 2),
+        # 128 rows on dim 1.
+        valid_elements={(0, 2): 256, (1,): 128},
     )
 
 
