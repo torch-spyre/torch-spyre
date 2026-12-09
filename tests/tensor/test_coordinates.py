@@ -1465,6 +1465,7 @@ class TestNormalizeCoordinatesFusion(TestCase):
         addr = self._addr(terms)
         for val in (0, 1, 63, 64, 127, 128, 1023):
             self.assertEqual(int(addr.subs({k: val})), 512 + val)
+
     def test_constant_stick_coordinate_keeps_hbm_base_offset(self):
         """A constant coordinate on the stick dim is an HBM base address, not an error.
 
