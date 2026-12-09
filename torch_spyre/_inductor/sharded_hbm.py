@@ -590,18 +590,23 @@ def _plan_cross_shard_reduction(
     then passes each core's partial over the ring, and the chain's end core
     writes the result, which is an ordinary (unsharded) tensor. Nothing is
     recorded for the output in the shard plan.
+
+    Other reduced dims are fine as long as they stay local: the backend
+    combines partials across cores for at most one split reduced dim, and
+    ``plain_reduction_k_split_domains`` pins every reduction var except the
+    pinned shard dim to split 1, so each core reduces them inside its own
+    shard before the ring combine. That covers multi-dim reductions that
+    include the shard dim (``x.sum((0, 1))`` on ``Shard(1)``) and full
+    reductions (``x.sum()``), whose reduced set includes the stick dim --
+    the output is unsharded, so no shard's device layout changes (unlike a
+    shard-local reduction over the stick dim). The shard dim itself must not
+    be the stick dim.
     """
     s = placement.shard_dim
     # mean is admitted: the ring templates divide once by the global reduced
     # extent (measured: the result matches CPU within fp16 rounding, closer
     # than the unsharded device mean). Shards are equal, so this is the
     # global mean.
-    if reduced != [s]:
-        raise Unsupported(
-            f"{name}: cross-shard reductions must reduce the shard dim only "
-            f"(DeepTools splits at most one reduced dim across cores); "
-            f"reduced dims {reduced}"
-        )
     if s == len(in_size) - 1:
         raise Unsupported(
             f"{name}: cross-shard reductions over the stick dim are not supported"

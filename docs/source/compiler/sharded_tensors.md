@@ -132,6 +132,19 @@ everything outside it fails at compile time with a specific message:
   `ReplicatedPlacement(copies=1)`. Only the one-copy read path exists, so a
   replica with any other copy count fails closed instead of compiling as a
   unified operand.
+* **Reductions of one sharded operand are admitted** (`sum`, `mean`,
+  `amax`/`amin`). Reducing only non-shard dims is *shard-local*: each core
+  reduces its own shard and the result stays sharded. Reducing the shard
+  dim is *cross-shard*: the shard dim is split across cores on the shard
+  boundaries and the backend combines the per-core partials, so the result
+  is an ordinary unsharded tensor. Other reduced dims may accompany the
+  shard dim — including a full reduction — they reduce locally inside each
+  core (only the shard dim is split). `mean` divides once by the global
+  reduced-element count — the whole tensor's element count for a full
+  reduction. Limits: the shard dim itself must not be the stick dim,
+  and a shard-local reduction over the stick dim is rejected (it would
+  change each shard's device layout); a reduction reading more than the
+  one sharded operand is the matmul family only.
 * Each shard must be a whole device dim of whole sticks: the shard keeps
   the global device layout's dim structure, the shard boundary falls on
   whole sticks for a last-dim shard (a stick cannot be split between
@@ -458,13 +471,13 @@ The Inductor side is led by
 whose `plan_sharded_hbm` admits a graph for sharded compilation or raises
 `Unsupported`. Its checks, in order:
 
-1. Pointwise ops and the matmul family of shard-local reductions (the
-   shapes in the Scope bullet above, planned by
-   `_plan_shard_local_reduction`) are admitted; pointwise ones run over
-   sharded operands of the op's shape
-   or broadcast to it along non-shard dims (the op-kind check is
-   generic — not limited to `add`); mixed dtypes, dynamic shapes, and
-   views of sharded inputs are rejected with specific messages. Each
+1. Pointwise ops, and the reduction shapes in the Scope bullets above
+   (single-sharded-operand reductions and the matmul family, planned by
+   `_plan_shard_local_reduction`), are admitted; pointwise ops run over
+   sharded operands of the op's shape or broadcast to it along non-shard
+   dims (the op-kind check is generic — not limited to `add`); mixed
+   dtypes, dynamic shapes, and views of sharded inputs are rejected with
+   specific messages. Each
    sharded read must be the plain contiguous walk of its own shape with
    the write's own iteration symbols (`_require_sharded_pointwise_read`):
    a flipped, permuted or relaid read can send a core outside its shard,
