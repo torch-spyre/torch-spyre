@@ -46,6 +46,7 @@ from .constants import (
     CONV_OPS,
     DEPTHWISE_CONV_REDUCTION_OPS,
     IDENTITY_OP,
+    K_FAST_REDUCTION_OPS,
     MATMUL_REDUCTION_OPS,
     POOL_OPS,
     RESTICKIFY_OP,
@@ -62,6 +63,7 @@ from .core_mapping import (
     finalize_tensor_work_divisions,
     matmul_reduction_dim,
     remap_work_division,
+    split_reduction_dim,
     work_division_from_view,
 )
 from .errors import Unsupported
@@ -2823,13 +2825,21 @@ def _finalize_core_mapping(
 ) -> None:
     """Assign physical cores from an OpSpec's final aligned dimensions."""
 
-    contiguous_dim = (
-        next(reversed(op_spec.iteration_space))
-        if op_spec.iteration_space
-        and op_spec.op in MATMUL_REDUCTION_OPS
-        and _spyre_config.core_id_k_fast_emission
-        else None
-    )
+    contiguous_dim = None
+    plain = _spyre_config.k_fast_plain_reductions and op_spec.op in K_FAST_REDUCTION_OPS
+    if op_spec.iteration_space:
+        if op_spec.op in MATMUL_REDUCTION_OPS:
+            contiguous_dim = next(reversed(op_spec.iteration_space))
+        elif plain:
+            # The planner's rule (pass_utils._k_fast_dim), so the two maps agree.
+            output = next(arg for arg in op_spec.args if not arg.is_input)
+            indexed = {
+                symbol
+                for coordinate in output.device_coordinates
+                for symbol in sympy.sympify(coordinate).free_symbols
+            }
+            splits = {dim: split for dim, (_, split) in op_spec.iteration_space.items()}
+            contiguous_dim = split_reduction_dim(splits, indexed)
     op_spec.core_id_to_work_slice = derive_operation_mapping(
         op_spec.iteration_space,
         [arg.work_division for arg in op_spec.args] if use_tensor_constraints else (),

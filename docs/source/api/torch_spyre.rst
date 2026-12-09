@@ -746,10 +746,10 @@ Environment Variables
        and ``0``/``false``/``no``; invalid values raise an error. The resolved
        boolean is part of the kernel cache key. See
        :doc:`/compiler/working_set_reduction` for Python configuration.
-   * - ``SPYRE_CORE_ID_K_FAST_EMISSION``
-     - Permute physical core IDs at SDSC emission so K-collaborator cores
-       sit on adjacent ring positions, reducing PSUM chain hops (default
-       ``1``)
+   * - ``SPYRE_K_FAST_PLAIN_REDUCTIONS``
+     - Give split plain reductions (sum, mean, max, min, prod, exx2, absmax and
+       quantscalepertokenfp8) the K-fast core order of split-K matmuls, so the
+       cores that share one output slice get adjacent core IDs (default ``1``)
    * - ``BUNDLE_SYMBOLIC_ARGS``
      - Emit LPDDR5 tensor addresses as runtime symbols rather than baked
        integers (default ``1``)
