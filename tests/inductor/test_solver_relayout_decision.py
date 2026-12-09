@@ -49,6 +49,7 @@ import sympy
 pytest.importorskip("ortools")
 
 import torch_spyre._inductor.scratchpad.allocator as allocator_module
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import config
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.pass_utils import PerCoreView
@@ -116,11 +117,13 @@ def test_relayout_consumer_costs_prices_the_lx_source_only(monkeypatch):
     ]
     consumer_divs = ["div0", "div1"]  # opaque: _work_slices is mocked below
     seen = []
+    programs = [LoopProgram([consumer_op], input_names=())]
 
     def fake_work_slices(op, division):
         return {"division": division}
 
-    def fake_extract(op, work_slices, *, is_lx, candidate_work_slices=None):
+    def fake_extract(op, work_slices, *, program, is_lx, candidate_work_slices=None):
+        assert program is programs[0]
         seen.append((op, work_slices, dict(is_lx), candidate_work_slices))
         return work_slices
 
@@ -140,7 +143,11 @@ def test_relayout_consumer_costs_prices_the_lx_source_only(monkeypatch):
     )
 
     costs = CoOptimizingAllocator._relayout_consumer_costs(
-        consumer_op, consumer_divs, "P", candidates
+        consumer_op,
+        consumer_divs,
+        "P",
+        candidates,
+        program=programs[0],
     )
 
     assert costs == {0: 10.0, 1: 20.0}
@@ -1536,6 +1543,8 @@ def _score_oracle(s, expr, resident: set[int]) -> int:
             bindings[sym] = division.splits.get(key, 1)
         for key, sym in b.sym_tile_counts.items():
             bindings[sym] = division.tiling.count_for(key)
+        for dim, sym in b.sym_paddings.items():
+            bindings[sym] = b.padding(dim, division.tiling)
     return utils.to_fixed_us(max(0.0, float(expr.xreplace(bindings))) / 1000.0)
 
 

@@ -17,6 +17,7 @@ import itertools
 import math
 from contextlib import contextmanager
 from contextvars import ContextVar
+import dataclasses
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -79,6 +80,7 @@ from .core_mapping import (
 from .constants import (
     ELIDED_COPY_BACK_ATTR,
     INDEX_MASKING_OPS,
+    INDIRECT_RELAYOUT_ATTR,
     MATMUL_REDUCTION_OPS,
     REDUCTIONS_NON_STICK_DIM_ONLY,
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
@@ -86,7 +88,7 @@ from .constants import (
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger, warn_once
-from .loop_facts import counted_loop_path, enclosing_loops, is_looped
+from .loop_facts import enclosing_loops, is_looped, shared_loop_depth
 from .loop_node import LoopNode, all_ops, record_member, replace_op
 from .pass_counters import (
     COUNTERS,
@@ -118,6 +120,9 @@ _SPYRE_METADATA_ATTRS = (
     # One immutable record shared by a for_each_tile carry's persistent
     # storage and its in-loop update operation.
     "_loop_carry_record",
+    # A nested result handoff, eligible for elision after all splices resolve
+    # the output proxies. Must survive the splice's consumer rewrites.
+    "_nested_carry_forward",
     # Ground-truth tiled-dim tag stamped by lower_tile_dim_marker
     # (lowering.py) on a for_each_tile tile read; consumed and erased by
     # _consume_tile_dim_markers (for_each_tile_lowering.py). Must survive
@@ -135,10 +140,18 @@ _SPYRE_METADATA_ATTRS = (
     # work_division_constraints.JOINT_TILING_AND_DIVISION_ATTR, spelled out
     # since that module imports this one (through pass_utils).
     "_work_division_chosen_with_tiling",
+    # loop_tiling_common.UNDIVIDED_EXTENTS_ATTR, spelled out since that module
+    # imports this one. Set by _divide_ranges on an op it tiled unevenly; read
+    # by _undivided_ranges, which without it would take tile * count, the
+    # rounded-up extent, for the range. A rebuild of a tiled op must keep it.
+    "_coarse_tile_undivided_extents",
     # Marks an element-arrangement shuffle copy inserted by insert_ea_shuffle;
     # passes find them by this tag, and must still see it after any
     # rebuild of the buffer (e.g. when its input is redirected).
     "ea_shuffle",
+    # Marks the relayout copy that feeds a gather; span-overflow planning finds
+    # the copy by this tag, so a rebuild of it must keep the tag.
+    INDIRECT_RELAYOUT_ATTR,
 )
 
 
@@ -1645,6 +1658,10 @@ def _build_indirect_load_subs(
         return {}, None
     indirect_index_buf_map, indirect_index_size_map = _find_indirect_index_bufs(op)
     dep_by_name = {d.name: d for d in reads}
+    # A loop var is folded into the index without being a ``ranges`` key, so it
+    # looks exactly like an indirect symbol. Exclude it the same way
+    # ``_build_indirect_store_subs`` does for the write side.
+    loop_vars = set(loop_var_ranges_from_dim_hints(op))
     subs = {}
     sizes = {}
     for d in reads:
@@ -1655,7 +1672,9 @@ def _build_indirect_load_subs(
             continue
         indirect_index_dep = dep_by_name[indirect_index_buf]
         size = indirect_index_size_map.get(d.name)
-        indirect_syms = [s for s in d.index.free_symbols if s not in d.ranges]
+        indirect_syms = [
+            s for s in d.index.free_symbols if s not in d.ranges and s not in loop_vars
+        ]
         if len(indirect_syms) > 1:
             raise Unsupported(f"multiple indirect symbols in {d.name}: {indirect_syms}")
         for sym in indirect_syms:
@@ -2079,11 +2098,11 @@ def device_coordinates(
         the stick expression.
     """
     if COUNTERS.enabled:
-        # Defined as constructions, not asks: a reader treats the count as the
-        # work because nothing memoizes this today. #4245 adds a shared memo, and
-        # whichever of the two lands second must bump this only on the miss path
-        # and count asks under a separate ``device_coordinates.requests`` -- a
-        # single counter spanning both stops measuring either.
+        # Defined as constructions, not asks, so the count is the work. The
+        # cost-feature memo (``cost_features._read_device_coordinates``) calls
+        # this only on a miss and counts its asks under a separate
+        # ``device_coordinates.requests`` -- a single counter spanning both
+        # stops measuring either.
         COUNTERS.bump(DEVICE_COORDINATES)
     index = per_trip_index(op, dep.index) if op is not None else dep.index
     coords = alignment_coordinates(stl, index, dep.ranges, indirect_sizes)
@@ -2225,7 +2244,10 @@ def _shared_indirect_coords(op: "ComputedBuffer") -> list[list[Expr]]:
         for d in op_read_writes(op).reads:
             if isinstance(d, MemoryDep) and d.is_indirect():
                 layout = _fixed_read_layout(V.graph.get_buffer(d.name))
-                coords = device_coordinates(layout.device_layout, d, ind_sizes)
+                # Which dims may be split is a per-trip question, so pass ``op``
+                # and read the base index: a tiled table's loop term is an
+                # advance between trips, not a coordinate of its own.
+                coords = device_coordinates(layout.device_layout, d, ind_sizes, op=op)
                 coords_lists.append([c.xreplace(subs) for c in coords])
 
     # Scatter destination: the write, with its runtime-chosen row marked the same
@@ -2941,7 +2963,17 @@ def compute_restickify_target_layout(
     arg: "PropArg",
     label: str = "",
 ) -> "SpyreTensorLayout | None":
-    """Compute the target STL that results from moving stl's stick to target_stick_expr.
+    """Compute the target STL that results from moving stl's stick to the loop
+    variable of target_stick_expr.
+
+    Only the target's variable is used, not which part of it the target names:
+    the new stick holds that variable's innermost values.  When the variable is
+    held by one device dim, that dim moves to the stick.  When it is spread over
+    several, only its innermost dim (smallest host stride) moves, sized by that
+    dim alone, and the others keep their part; if that dim is not a whole number
+    of sticks, the result is None.  So for ``k = 128*h + d`` held as
+    ``floor(k/128)`` and ``Mod(k, 128)``, a target of ``floor(k/128)`` still puts
+    ``Mod(k, 64)`` (from ``d``) on the stick.
 
     A target_stick_expr of 0 is the stick of a size-1 dim, which has no host dim
     to match; it is handled by compute_size1_restickify_layout.  Any other
@@ -3005,7 +3037,21 @@ def compute_restickify_target_layout(
     candidates = [j for j in range(len(idc) - 1) if new_var in idc[j].free_symbols]
     if not candidates:
         return None
-    new_sd_outer_dim = candidates[0]
+    if len(candidates) > 1:
+        # The new stick variable spans several outer dims.  Move only the dim
+        # with the smallest host stride (its lowest digits) to the stick, sized
+        # by that dim alone; its other dims keep their part of the variable.
+        new_sd_outer_dim = min(candidates, key=lambda j: stl.stride_map[j])
+        new_sd_host_size = stl.device_size[new_sd_outer_dim]
+        new_sd_host_stride = stl.stride_map[new_sd_outer_dim]
+        # The stick holds only that dim's part of the variable, so its coordinate
+        # is Mod(var, size).  Only a size that is a multiple of stick_size gives
+        # Mod(var, stick_size); any other size (for example 16) gives a stick
+        # coordinate that is not Mod(var, stick_size), even padded.
+        if new_sd_host_size % stick_size != 0:
+            return None
+    else:
+        new_sd_outer_dim = candidates[0]
     # Swapping one device axis cannot preserve another host dimension folded
     # into it (for example page * block_size + token in a paged cache).
     old_sd_free = idc[old_sd_outer_dim].free_symbols - ({old_var} if old_var else set())
@@ -4049,11 +4095,20 @@ class NameSwapHandler(WrapperHandler):
     AGENTS.md "Compiler Pass Conventions" and issue #2797).
     """
 
-    def __init__(self, inner, name_map: dict[str, str]):
+    def __init__(
+        self,
+        inner,
+        name_map: dict[str, str],
+        index_shift: dict[str, sympy.Expr] | None = None,
+    ):
         super().__init__(inner)
         self._name_map = name_map
+        self._index_shift = index_shift or {}
 
     def load(self, name, index):
+        shift = self._index_shift.get(name)
+        if shift is not None:
+            index = index - shift
         return super().load(self._name_map.get(name, name), index)
 
 
@@ -4064,8 +4119,11 @@ def redirect_computed_buffer_reads(
     *,
     pass_name: str,
     reason: str | None = None,
+    index_shift: dict[str, sympy.Expr] | None = None,
 ) -> ComputedBuffer:
     """Redirect ``op``'s reads through ``name_map`` and reconstruct the buffer.
+
+    ``index_shift`` subtracts a constant from the loads of a renamed buffer.
 
     Wraps ``op.data.inner_fn`` with ``NameSwapHandler`` so every ``load`` of a
     remapped buffer resolves to its replacement, then reconstructs the frozen
@@ -4083,7 +4141,7 @@ def redirect_computed_buffer_reads(
     orig_inner = op.data.inner_fn
 
     def new_inner_fn(*args, _map=name_map, _orig_inner=orig_inner):
-        with V.set_ops_handler(NameSwapHandler(V.ops, _map)):
+        with V.set_ops_handler(NameSwapHandler(V.ops, _map, index_shift)):
             return _orig_inner(*args)
 
     object.__setattr__(op.data, "inner_fn", new_inner_fn)
@@ -5113,6 +5171,11 @@ def tile_ownership_view(
     covers only part of a dim looks like one that covers all of it. A caller
     must rule such reads out (``buffer_not_read_in_full``) before trusting a
     match.
+
+    A count need not divide its symbol's extent (#741): every tile is then
+    ``ceil(extent / count)`` long and the last one runs into padding, so the
+    view is taken over the extent rounded up to whole tiles
+    (:func:`_round_up_uneven_tiles`).
     """
     if prep is None:
         return None
@@ -5121,6 +5184,9 @@ def tile_ownership_view(
     if len(set(tile_syms)) != len(tile_syms) or not set(tile_syms) <= set(iter_symbols):
         return None
     counts = dict(tile_splits)
+    prep = _round_up_uneven_tiles(prep, counts)
+    if prep is None:
+        return None
     tiles = math.prod(counts.values())
     # core_to_slice_mapping varies its first dim fastest; the innermost level
     # must, so the levels go in reversed.
@@ -5141,6 +5207,56 @@ def tile_ownership_view(
         # the same ownership as no tiling at all, whatever the tile count.
         return PerCoreView(work_slice_dims=(), core_to_slot=(), num_cores=1)
     return view
+
+
+def bare_device_dim(coords: Sequence[Expr], symbol: sympy.Symbol) -> int | None:
+    """The one device dim whose coordinate is ``symbol`` itself, or None.
+
+    None as well when ``symbol`` also appears in another coordinate, or when
+    that dim is the in-stick one (the last).
+    """
+    carrying = [j for j, coord in enumerate(coords) if symbol in coord.free_symbols]
+    if len(carrying) != 1 or carrying[0] == len(coords) - 1:
+        return None
+    return carrying[0] if coords[carrying[0]] == symbol else None
+
+
+def _round_up_uneven_tiles(
+    prep: _ViewPrep, counts: Mapping[sympy.Symbol, int]
+) -> Optional[_ViewPrep]:
+    """``prep`` with every extent its count does not divide rounded up to whole
+    tiles, or None where that cannot be done.
+
+    Tiles of ``ceil(extent / count)`` cover the rounded-up extent exactly, and
+    the dim that ``symbol`` alone indexes is taken to be that long, as a padded
+    buffer or a tile-sized scratch would be. Producer and consumer of a buffer
+    round it the same way, so a view compares their partitions as it does an
+    even tiling's. Where the symbol indexes no such dim, the last tile has no
+    padding to run into, and the view is not representable. Symbolic extents
+    are left alone: a symbolic count divides them by construction.
+    """
+    iter_space = dict(prep.iter_space)
+    device_size = list(prep.device_size)
+    for sym, count in counts.items():
+        entry = iter_space[sym]
+        extent = entry[0] if isinstance(entry, tuple) else entry
+        if not sympy.sympify(extent).is_number or int(extent) % count == 0:
+            continue
+        dim = bare_device_dim(prep.dep_device_coordinates, sym)
+        if dim is None:
+            return None
+        padded = -(-int(extent) // count) * count
+        iter_space[sym] = (padded, *entry[1:]) if isinstance(entry, tuple) else padded
+        device_size[dim] = padded
+    if iter_space == prep.iter_space:
+        return prep
+    return dataclasses.replace(
+        prep,
+        iter_space=iter_space,
+        device_size=device_size,
+        view_cache={},
+        ownership_proofs={},
+    )
 
 
 def _view_placement(prep: _ViewPrep, host_stride: int) -> Optional[tuple[int, int]]:
@@ -5587,22 +5703,6 @@ def moved_loop_term(
             "copy"
         )
     return term if term != 0 else None
-
-
-def shared_loop_depth(a: Operation, b: Operation) -> int:
-    """How many outermost counted loops ``a`` and ``b`` share.
-
-    The length of the common prefix of their counted-loop paths. An extern kernel
-    runs once, outside its loop, so its path is empty and it shares none.
-    """
-    depth = 0
-    for level_a, level_b in zip(
-        counted_loop_path(a), counted_loop_path(b), strict=False
-    ):
-        if level_a != level_b:
-            break
-        depth += 1
-    return depth
 
 
 def join_consumer_loops(

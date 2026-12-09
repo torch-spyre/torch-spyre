@@ -23,6 +23,7 @@ import torch
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.virtualized import V
 from torch_spyre._C import DataFormats, SpyreTensorLayout
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import cost_model as cm
 from torch_spyre._inductor import cost_features as dcm
 
@@ -67,54 +68,95 @@ def test_source_run_matches_measured_dma_burst(sb, sx, expected):
 
 
 @pytest.mark.parametrize("stick_planes", [False, True])
-def test_a_feature_memo_changes_no_device_run(stick_planes):
-    """Inside :func:`dcm.feature_memo` the division-independent axes are reused;
-    every run must still be what an unscoped call returns."""
+def test_a_memoized_device_run_matches_an_uncached_one(monkeypatch, stick_planes):
+    """The division-independent axes are memoized; every run, the first and
+    the repeated ones, must still be what an uncached derivation returns."""
     access = (
         [N, B, sympy.floor(X / 64), sympy.Mod(X, 64)],
         [33280, 8, 2, 64],
         {B: 8, X: 128, N: 1024},
     )
     divisions = [{B: sb, X: sx, N: 1} for sb in (1, 2, 4, 8) for sx in (1, 2)]
-    plain = [
-        dcm._contiguous_device_run(*access, d, stick_planes=stick_planes)
-        for d in divisions
-    ]
-    with dcm.feature_memo():
-        scoped = [
+
+    def runs():
+        return [
             dcm._contiguous_device_run(*access, d, stick_planes=stick_planes)
             for d in divisions
         ]
-    assert scoped == plain
+
+    dcm._device_run_axes.cache_clear()
+    memoized = runs() + runs()
+    monkeypatch.setattr(dcm, "_device_run_axes", dcm._device_run_axes.__wrapped__)
+    assert memoized == runs() + runs()
 
 
-def test_a_feature_memo_derives_an_access_once_and_only_inside(monkeypatch):
-    """The axes of one access are derived once per scope however many
-    divisions ask, a nested scope shares the outer one, and outside any scope
-    nothing is kept."""
+def test_an_access_is_derived_once_however_many_divisions_ask():
+    dcm._device_run_axes.cache_clear()
+    run_bytes(8, 1)
+    run_bytes(4, 2)
+    run_bytes(2, 1)
+    info = dcm._device_run_axes.cache_info()
+    assert (info.misses, info.hits) == (1, 2)
+
+
+def test_device_coordinates_are_memoized_on_the_op(monkeypatch):
+    """A read's device coordinates are derived once per op, and again whenever
+    what they depend on changes on the same op: the read buffer's device layout, or a loop variable
+    that loop lowering declares on the op."""
     calls = []
-    real = dcm._device_run_axes
 
-    def counted(*args):
-        calls.append(args)
-        return real(*args)
+    def counted(src, read, indirect_sizes, *, op):
+        calls.append((src, read))
+        return [sympy.Integer(len(calls))]
 
-    monkeypatch.setattr(dcm, "_device_run_axes", counted)
-    with dcm.feature_memo():
-        run_bytes(8, 1)
-        run_bytes(4, 2)
-        with dcm.feature_memo():
-            run_bytes(2, 1)
+    monkeypatch.setattr(dcm, "device_coordinates", counted)
+    op = SimpleNamespace(dim_hints=[])
+    layout = SpyreTensorLayout([8, 128], torch.float16)
+    first = dcm._read_device_coordinates(layout, "read", op)
+    first.append("edited")  # a caller's edit must not reach the memo
+    assert dcm._read_device_coordinates(layout, "read", op) == [1]
+    same = SpyreTensorLayout([8, 128], torch.float16)
+    assert dcm._read_device_coordinates(same, "read", op) == [1]
     assert len(calls) == 1
-    run_bytes(8, 1)
-    run_bytes(8, 1)
-    assert len(calls) == 3
+
+    other = SpyreTensorLayout([16, 128], torch.float16)
+    assert dcm._read_device_coordinates(other, "read", op) == [2]
+    u0 = sympy.Symbol("u0", integer=True)
+    op.dim_hints = [SimpleNamespace(loop_var=u0, loop_var_range=4)]
+    assert dcm._read_device_coordinates(layout, "read", op) == [3]
+    assert dcm._read_device_coordinates(layout, "read", SimpleNamespace()) == [4]
+    assert len(calls) == 4
 
 
-def test_reads_follow_the_shared_memo_outside_a_feature_memo(monkeypatch):
+def test_memoized_device_coordinates_match_a_fresh_derivation():
+    """The memo key must hold every input ``device_coordinates`` reads; if it
+    missed one, a hit would return a stale answer. Check each hit, and each
+    change the key exists for, against the real, uncached function."""
+    d0, d1 = sympy.symbols("d0 d1", integer=True, nonnegative=True)
+    u0 = sympy.Symbol("u0", integer=True)
+    read = MemoryDep("buf0", 128 * d0 + d1 + 1024 * u0, (d0, d1), (8, 128))
+    layout = SpyreTensorLayout([32, 128], torch.float16)
+    restickified = SpyreTensorLayout([32, 128], [128, 1], torch.float16, [1, 0])
+    op = SimpleNamespace(dim_hints=[])
+
+    def check(src):
+        cached = dcm._read_device_coordinates(src, read, op)
+        assert cached == dcm.device_coordinates(src, read, None, op=op)
+        return cached
+
+    first = check(layout)
+    assert check(layout) == first  # a hit
+    # What loop lowering does: declare the splice trip counter on the op.
+    op.dim_hints = [SimpleNamespace(loop_var=u0, loop_var_range=4)]
+    check(layout)
+    # What a stick pass does: replace the read buffer's device layout.
+    assert check(restickified) != first
+    assert check(layout) == first
+
+
+def test_reads_follow_the_shared_memo(monkeypatch):
     """Feature extraction reads an op's dependencies through ``op_read_writes``
-    with or without a :func:`dcm.feature_memo` scope, the post-pass report
-    included. An in-place edit of an op's reads therefore reaches it only once
+    for every caller, the post-pass report included. An in-place edit of an op's reads therefore reaches it only once
     the edit calls ``invalidate_op_read_writes``, as the memo's contract says."""
     from torch_spyre._inductor.pass_utils import invalidate_op_read_writes
 
@@ -707,11 +749,12 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
     assert len(ordinary) > 1
     # No hand-built menu: go through the same candidate, clone and relayout
     # construction as the real joint solve.
-    buffers = allocator._prepare_buffers(graph)
+    program = LoopProgram(graph.operations, input_names=())
+    buffers = allocator._prepare_buffers(graph, program=program)
     actual = next(buf for buf in buffers if buf.name == consumer.name)
     assert actual.core_divisions == ordinary
     solver = CpSatLayoutSolver(buffers, allocator.size)
-    result = allocator._solve(solver, graph)
+    result = allocator._solve(solver, graph, program=program)
     selected = next(buf for buf in result if buf.name == consumer.name)
     chosen = selected.core_divisions[selected.chosen_division]
     direct = allocator._pricing_operations(graph, buffers)[0]
@@ -725,6 +768,49 @@ def test_real_allocator_keeps_proven_priced_direct_read_candidates(
     assert consumer.data is original_body
     assert consumer.iteration_space_ownership is original_ownership
     assert graph.operations == [stage, consumer]
+
+
+def test_a_projected_direct_read_is_priced_with_its_consumer_s_executions(
+    staged_transport_graph, monkeypatch
+):
+    """The pricing view swaps a stand-in for the consumer
+    (``project_transport_read_copies``). The program holds only the consumer, so
+    both allocator sites that price the stand-in (the direct-read gate and the
+    objective) ask the program about the consumer: 32 trips, not a ``KeyError``."""
+    from torch_spyre._inductor import config, cost_features
+    from torch_spyre._inductor.pass_utils import (
+        commit_iteration_space_ownership,
+        iteration_space_from_op,
+    )
+    from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+
+    graph, stage, consumer = staged_transport_graph
+    b, x, n = iteration_space_from_op(consumer)
+    commit_iteration_space_ownership(consumer, {b: 8, x: 2, n: 1})
+    program = LoopProgram(graph.operations, input_names=())
+    assert program.executions_estimate(consumer) == 32
+    priced = []
+    real = cost_features.extract_op_features
+
+    def spy(op, *args, **kwargs):
+        features = real(op, *args, **kwargs)
+        if op.get_name() == consumer.get_name():
+            priced.append((op is consumer, kwargs.get("stands_in_for"), features))
+        return features
+
+    monkeypatch.setattr(cost_features, "extract_op_features", spy)
+    allocator = CoOptimizingAllocator(CpSatLayoutSolver, size=2**20)
+    with config.patch({"_cpsat_warn_on_cost_expr": False}):
+        buffers = allocator._prepare_buffers(graph, program=program)
+        allocator._solve(
+            CpSatLayoutSolver(buffers, allocator.size), graph, program=program
+        )
+    stand_ins = [entry for entry in priced if not entry[0]]
+    assert stand_ins, "no projected direct read was priced"
+    for _is_consumer, stands_in_for, features in stand_ins:
+        assert stands_in_for is consumer
+        assert features.loop_trip == 32
 
 
 @pytest.mark.parametrize(
@@ -818,8 +904,8 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
 
             build = allocator._build_cd_bound_buffers
 
-            def with_allocation_choice(*args):
-                buffers = build(*args)
+            def with_allocation_choice(*args, **kwargs):
+                buffers = build(*args, **kwargs)
                 # Inject only the allocation-dependent choice, not divisions or
                 # the proof. Preparation must use the same context as pricing.
                 if failure == "source_clone":
@@ -841,8 +927,12 @@ def test_real_allocator_pins_unproved_or_unpriced_direct_reads(
             )
         if failure == "core_budget":
             with pytest.raises(AssertionError, match="fixed direct-read division over"):
-                allocator._prepare_buffers(graph)
+                allocator._prepare_buffers(
+                    graph, program=LoopProgram(graph.operations, input_names=())
+                )
             return
-        buffers = allocator._prepare_buffers(graph)
+        buffers = allocator._prepare_buffers(
+            graph, program=LoopProgram(graph.operations, input_names=())
+        )
         actual = next(buf for buf in buffers if buf.name == consumer.name)
         assert actual.core_divisions == [am._fixed_core_division(consumer)]
