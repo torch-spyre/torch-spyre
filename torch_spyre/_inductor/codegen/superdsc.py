@@ -360,9 +360,14 @@ def _get_matmul_coordinate_mask(
       K zeroes those lanes. K is rounded up by ``_extend_matmul_k_to_padded``,
       which reports the padding it added.
 
-    The backend masks one dim at a time, so when both qualify only N is
-    masked and K's activation padding is left as it is. No symbolic dim reaches
-    here: a declared size runs as an explicit loop over concrete tiles.
+    The backend masks one dim at a time, so when both qualify only K is
+    masked. Garbage in K's padding reaches every valid output element, while
+    garbage in N's padding reaches only the output's padding columns. Those
+    columns are then left as the kernel's padding made them, not zeroed: a
+    consumer that contracts or reduces over them masks them itself (a chained
+    matmul K-masks them, a reduction masks its reduced stick dim). A symbolic
+    dim is never masked (the iteration space holds its maximum, so a mask
+    computed from it would not match the runtime extent).
     """
     if len(inputs) < 2:
         return {}
@@ -380,9 +385,10 @@ def _get_matmul_coordinate_mask(
         )
     }
     if len(mask) > 1:
-        # The backend masks one dim at a time: keep N, whose padding lanes
-        # are uninitialized in both the kernel and the accumulated output.
-        mask = {dim: m for dim, m in mask.items() if dim in arg.scales}
+        # The backend masks one dim at a time: keep K, whose padding lanes
+        # would corrupt valid outputs. N's padding lanes only reach the
+        # output's padding columns.
+        mask = {dim: m for dim, m in mask.items() if dim not in arg.scales}
     return mask if len(mask) == 1 else {}
 
 
