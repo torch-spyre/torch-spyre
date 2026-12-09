@@ -1980,6 +1980,34 @@ def symmetric_self_add_tile_fn(X: torch.Tensor, tile_size: int) -> torch.Tensor:
     return out
 
 
+def mixed_consumed_and_retained_tile_fn(
+    X: torch.Tensor, tile_size: int
+) -> torch.Tensor:
+    """Map mode: one op reads the SAME marker from two load sites that
+    classify differently -- ``tile - tile[:1]`` retains the tiled axis on
+    the plain read but consumes it on the ``[:1]`` row-broadcast read.
+
+    Unlike gram_tile_fn/symmetric_self_add_tile_fn above (issue #6479,
+    where BOTH load sites of the one marker stay tiled), this fixture pins
+    the related but distinct classification bug _consume_tile_dim_markers
+    used to have for a MIXED op: ``_inline_marker_into_consumer`` returned
+    one ``consumed`` flag for the whole op (``all(...)`` over every
+    captured load-site coordinate), so a single non-constant coordinate
+    anywhere on the op made every one of its newly-inlined reads enter
+    marker_map -- including the ``[:1]`` read, whose own coordinate IS a
+    constant and should have been omitted (see
+    test_consumed_marker_axis_does_not_resolve_tiled_position's
+    consumed_row_fn for the single-load-site version of that same gap).
+    """
+
+    def body(_, ops):
+        (x_tile,) = ops
+        return None, x_tile - x_tile[:1]
+
+    _, out = for_each_tile(body, (X,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return out
+
+
 def fill_add_tiled_fn(X: torch.Tensor, tile_size: int) -> torch.Tensor:
     """x + full(0.5), with the fill built INSIDE the loop body.
 
