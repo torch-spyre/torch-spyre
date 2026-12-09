@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import dataclasses
+import enum
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
@@ -129,6 +130,168 @@ def validate_sharded_receipt(
             raise ValueError(f"shard {entry.shard_ordinal} is not device addressable")
     if receipt.total_bytes < shard_device_bytes * num_shards:
         raise ValueError("placement receipt total must cover the requested bytes")
+
+
+class ReplicaLocality(enum.Enum):
+    """Where the copies of a ``Replicate()`` tensor live.
+
+    ``UNIFIED`` is one copy that every core reads. ``HBM_GROUP`` is one copy
+    per memory domain, and ``CORE`` one copy per core; together they are the
+    localized replicas.
+    """
+
+    UNIFIED = "unified"
+    HBM_GROUP = "hbm_group"
+    CORE = "core"
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ReplicaPlacementEntry:
+    """One whole-tensor copy's generation-neutral placement record.
+
+    ``physical`` carries backend-specific placement fields opaquely, as in
+    ``ShardPlacementEntry``. It is inspection-only and is never part of the
+    replica's semantic identity.
+    """
+
+    replica_ordinal: int
+    byte_length: int
+    is_device_addressable: bool
+    physical: Mapping[str, int]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ReplicatedReceipt:
+    """Generation-neutral placement receipt for one ``Replicate()`` allocation.
+
+    ``core_to_replica[c]`` is the copy that core ``c`` reads. It is ``None``
+    for a ``UNIFIED`` replica: every core, whatever the core count, reads
+    copy 0. The map is part of the placement's semantic identity (kernels are
+    compiled for it); ``physical`` entry fields are not.
+    """
+
+    locality: ReplicaLocality
+    num_copies: int
+    copy_device_bytes: int
+    total_bytes: int
+    core_to_replica: tuple[int, ...] | None
+    entries: tuple[ReplicaPlacementEntry, ...]
+
+    @property
+    def localized(self) -> bool:
+        """Whether each core reads a copy of its own core or memory domain."""
+
+        return self.locality is not ReplicaLocality.UNIFIED
+
+    def entry(self, replica_ordinal: int) -> ReplicaPlacementEntry:
+        """Return the entry for this replica ordinal (not vector position)."""
+
+        for candidate in self.entries:
+            if candidate.replica_ordinal == replica_ordinal:
+                return candidate
+        raise KeyError(replica_ordinal)
+
+    def replica_for_core(self, core_id: int) -> ReplicaPlacementEntry:
+        """Return the copy that core ``core_id`` reads."""
+
+        if self.core_to_replica is None:
+            return self.entry(0)
+        return self.entry(self.core_to_replica[core_id])
+
+
+PlacementReceipt = ShardedReceipt | ReplicatedReceipt
+
+
+def expected_core_to_replica(
+    locality: ReplicaLocality, num_cores: int, num_domains: int
+) -> tuple[int, ...] | None:
+    """The core -> copy map the current backend binds for ``locality``.
+
+    ``CORE`` is the identity. ``HBM_GROUP`` reads copy ``c % num_domains``:
+    shard ``c`` is allocated in domain ``c % num_domains``, so core ``c``
+    reads the copy in the same domain as its own shard. A non-identity
+    binding policy (#5829) would be a different map here.
+    """
+
+    if locality is ReplicaLocality.UNIFIED:
+        return None
+    if locality is ReplicaLocality.CORE:
+        return tuple(range(num_cores))
+    return tuple(c % num_domains for c in range(num_cores))
+
+
+def validate_replicated_receipt(
+    receipt: ReplicatedReceipt, num_cores: int | None, num_domains: int
+) -> None:
+    """Check the neutral placement invariants of a replica receipt.
+
+    One entry per copy with ordinals 0..K-1, equal device-addressable copies,
+    a total that covers them, and the copy count and core map that the
+    locality implies. ``num_cores`` is the core count a localized replica was
+    allocated for; it is ``None`` (and ignored) for a ``UNIFIED`` replica.
+    """
+
+    if type(receipt.locality) is not ReplicaLocality:
+        raise TypeError("replica locality must be a ReplicaLocality")
+    count = _require_exact_int("num_copies", receipt.num_copies)
+    num_domains = _require_exact_int("num_domains", num_domains)
+    if num_domains <= 0:
+        raise ValueError("num_domains must be positive")
+    if count <= 0:
+        raise ValueError("replica receipt must describe at least one copy")
+    if len(receipt.entries) != count:
+        raise ValueError("replica receipt must contain one entry per copy")
+    if {entry.replica_ordinal for entry in receipt.entries} != set(range(count)):
+        raise ValueError("replica receipt copy ordinals must be exactly 0..K-1")
+    for entry in receipt.entries:
+        if entry.byte_length <= 0:
+            raise ValueError("replica receipt copy byte_length must be positive")
+        if entry.byte_length < receipt.copy_device_bytes:
+            raise ValueError("replica receipt copies must each hold one copy")
+        if not entry.is_device_addressable:
+            raise ValueError(f"copy {entry.replica_ordinal} is not device addressable")
+    if receipt.total_bytes < receipt.copy_device_bytes * count:
+        raise ValueError("replica receipt total must cover every copy")
+    if not receipt.localized:
+        if count != 1 or receipt.core_to_replica is not None:
+            raise ValueError("a unified replica is one copy that every core reads")
+        return
+    num_cores = _require_exact_int("num_cores", num_cores)
+    if num_cores not in SUPPORTED_SHARD_COUNTS:
+        raise ValueError("a localized replica is read by 8 or 16 cores")
+    expected_count = (
+        num_cores if receipt.locality is ReplicaLocality.CORE else num_domains
+    )
+    if count != expected_count:
+        raise ValueError(
+            f"a {receipt.locality.value} replica over {num_cores} cores and "
+            f"{num_domains} memory domains has {expected_count} copies, "
+            f"not {count}"
+        )
+    expected_map = expected_core_to_replica(receipt.locality, num_cores, num_domains)
+    assert expected_map is not None
+    if receipt.core_to_replica != expected_map:
+        raise ValueError(
+            f"a {receipt.locality.value} replica binds core c to copy "
+            f"{'c' if receipt.locality is ReplicaLocality.CORE else 'c % domains'}"
+            f"; got {receipt.core_to_replica}"
+        )
+    if set(expected_map) != set(range(count)):
+        raise ValueError("every copy of a localized replica must have a reader")
+
+
+def _require_replica_locality(value: object) -> ReplicaLocality:
+    """Accept a ``ReplicaLocality`` or its string value."""
+
+    if type(value) is ReplicaLocality:
+        return value
+    if type(value) is str:
+        try:
+            return ReplicaLocality(value)
+        except ValueError:
+            pass
+    choices = ", ".join(repr(m.value) for m in ReplicaLocality)
+    raise ValueError(f"locality must be one of {choices}; got {value!r}")
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

@@ -172,6 +172,46 @@ def test_replicate_validates_the_source_before_runtime(no_runtime, source, messa
     assert no_runtime == []
 
 
+@pytest.mark.parametrize("locality", ["hbm_group", "core", None, "unified"])
+def test_replicate_locality_reaches_the_runtime(no_runtime, locality):
+    with pytest.raises(_NativeCalled):
+        to_sharded(_source((3, 5)), Replicate(), locality=locality)
+    assert no_runtime == ["init"]
+
+
+def test_replicate_locality_accepts_the_enum(no_runtime):
+    from torch_spyre.sharding import ReplicaLocality
+
+    with pytest.raises(_NativeCalled):
+        to_sharded(_source(), Replicate(), locality=ReplicaLocality.CORE)
+
+
+@expects_raise
+@pytest.mark.parametrize("locality", ["per_rack", "CORE", 1, True])
+def test_replicate_locality_must_be_known(no_runtime, locality):
+    with pytest.raises(ValueError, match="locality must be one of"):
+        to_sharded(_source(), Replicate(), locality=locality)
+    assert no_runtime == []
+
+
+@expects_raise
+def test_shard_takes_no_locality(no_runtime):
+    with pytest.raises(ValueError, match="locality applies to Replicate"):
+        to_sharded(_source((16,)), Shard(0), locality="core")
+    assert no_runtime == []
+
+
+@expects_raise
+@pytest.mark.parametrize("locality", ["hbm_group", "core"])
+def test_localized_replica_needs_a_supported_core_count(
+    no_runtime, active_cores, locality
+):
+    active_cores["cores"] = 32
+    with pytest.raises(ValueError, match="must number 8 or 16, but SENCORES=32"):
+        to_sharded(_source(), Replicate(), locality=locality)
+    assert no_runtime == []
+
+
 def test_spec_object_is_not_the_public_placement(no_runtime):
     # Construct a fully valid spec first: SpyreShardingSpec(Shard(0)) alone
     # raises a dataclass TypeError whose message names the class (which
@@ -541,9 +581,34 @@ def test_device_replicate_is_one_tagged_unified_copy(shape):
     assert _C._spyre_is_replicated(result)
     assert torch.spyre.is_replicated(result)
     assert not torch.spyre.is_sharded(result)
-    with pytest.raises(TypeError, match="is_replicated"):
+    with pytest.raises(TypeError, match="replication_info"):
         torch.spyre.sharding_info(result)
     assert torch.equal(result.cpu(), _expected_round_trip(source))
+
+
+@_requires_spyre
+@pytest.mark.parametrize("shape", [(64,), (3, 5)])
+def test_device_replicate_receipt_is_one_unified_copy(shape):
+    from torch_spyre.sharding import ReplicaLocality
+
+    result = torch.spyre.to_sharded(_source(shape, torch.float16), Replicate())
+
+    info = torch.spyre.replication_info(result)
+
+    assert info.placement == Replicate()
+    assert info.locality is ReplicaLocality.UNIFIED
+    assert info.num_copies == 1
+    assert info.receipt.core_to_replica is None
+    assert info.receipt.entry(0).byte_length >= info.copy_device_bytes > 0
+
+
+@_requires_spyre
+def test_device_replication_info_rejects_other_tensors_and_views():
+    with pytest.raises(TypeError, match="Replicate"):
+        torch.spyre.replication_info(_source((16,)).to("spyre"))
+    replicated = torch.spyre.to_sharded(_source((16, 64)), Replicate())
+    with pytest.raises(NotImplementedError, match="views"):
+        torch.spyre.replication_info(replicated[4:8])
 
 
 @_requires_spyre
@@ -592,8 +657,169 @@ def test_device_replicated_signature_differs_from_plain_and_sharded():
 
     keys = [_sharding_key(t) for t in (replicated, plain, sharded)]
 
-    assert keys[0] == ("replicate", 1)
+    assert keys[0] == ("replicate", "unified", 1, None)
     assert keys[1] is None
     assert len({repr(key) for key in keys}) == 3
     # Address-free: a second allocation has the same signature.
     assert _sharding_key(torch.spyre.to_sharded(source, Replicate())) == keys[0]
+
+
+# ---------------------------------------------------------------------------
+# Localized replicas (#7011): one whole-tensor copy per HBM group or per core.
+# ---------------------------------------------------------------------------
+
+
+def _expected_copies(locality: str, cores: int, domains: int) -> int:
+    return cores if locality == "core" else domains
+
+
+def _copies_on_host(replicated: torch.Tensor) -> list[torch.Tensor]:
+    from torch_spyre import _C
+
+    info = torch.spyre.replication_info(replicated)
+    return [_C._spyre_replica_view(replicated, k).cpu() for k in range(info.num_copies)]
+
+
+@_requires_spyre
+@pytest.mark.parametrize("num_shards", [8, 16])
+@pytest.mark.parametrize("locality", ["hbm_group", "core"])
+def test_device_localized_replica_writes_every_copy(active_cores, locality, num_shards):
+    from torch_spyre import _C
+    from torch_spyre.sharding import ReplicaLocality, expected_core_to_replica
+
+    active_cores["cores"] = num_shards
+    source = _source((4, 64), torch.float16)
+
+    result = torch.spyre.to_sharded(source, Replicate(), locality=locality)
+    domains = _C.num_memory_domains()
+    info = torch.spyre.replication_info(result)
+
+    assert type(result) is torch.Tensor
+    assert torch.spyre.is_replicated(result)
+    assert not torch.spyre.is_sharded(result)
+    assert info.locality is ReplicaLocality(locality)
+    assert info.num_copies == _expected_copies(locality, num_shards, domains)
+    assert info.receipt.core_to_replica == expected_core_to_replica(
+        info.locality, num_shards, domains
+    )
+    expected = _expected_round_trip(source)
+    # Reads go through copy 0; every copy holds the whole tensor.
+    assert torch.equal(result.cpu(), expected)
+    for copy in _copies_on_host(result):
+        assert torch.equal(copy, expected)
+
+
+@_requires_spyre
+@pytest.mark.parametrize("locality", ["hbm_group", "core"])
+def test_device_replica_copies_bind_their_domains(active_cores, locality):
+    """Copy k is bound to domain k % N, the domain of shard k, so core c reads
+    a copy in the domain of its own shard."""
+    from torch_spyre import _C
+
+    n = 8
+    active_cores["cores"] = n
+    result = torch.spyre.to_sharded(
+        _source((2, 64), torch.float16), Replicate(), locality=locality
+    )
+    domains = _C.num_memory_domains()
+    receipt = torch.spyre.replication_info(result).receipt
+
+    assert [e.physical["physical_domain_id"] for e in receipt.entries] == [
+        k % domains for k in range(receipt.num_copies)
+    ]
+    for c in range(n):
+        assert receipt.replica_for_core(c).physical["physical_domain_id"] == (
+            c % domains
+        )
+
+
+@_requires_spyre
+@pytest.mark.parametrize("locality", ["hbm_group", "core"])
+def test_device_fill_and_host_copy_write_every_copy(active_cores, locality):
+    active_cores["cores"] = 8
+    source = _source((4, 64), torch.float16)
+    result = torch.spyre.to_sharded(source, Replicate(), locality=locality)
+
+    result.fill_(3.0)
+    for copy in _copies_on_host(result):
+        assert torch.equal(copy, torch.full((4, 64), 3.0, dtype=torch.float16))
+
+    replacement = _source((4, 64), torch.float16).flip(0).contiguous()
+    result.copy_(replacement)
+    for copy in _copies_on_host(result):
+        assert torch.equal(copy, _expected_round_trip(replacement))
+
+
+@_requires_spyre
+@expects_raise
+@pytest.mark.parametrize("locality", ["hbm_group", "core"])
+def test_device_partial_writes_into_a_localized_replica_fail_closed(
+    active_cores, locality
+):
+    active_cores["cores"] = 8
+    result = torch.spyre.to_sharded(
+        _source((16, 64), torch.float16), Replicate(), locality=locality
+    )
+    before = result.cpu()
+
+    with pytest.raises(RuntimeError, match="only support copies into the whole"):
+        result[4:8].copy_(torch.zeros(4, 64, dtype=torch.float16))
+    # A Spyre-to-Spyre copy_ is a compiled in-place write, so the planner
+    # rejects it before the eager copy path could.
+    with pytest.raises(RuntimeError, match="in-place writes into a .*Replicate"):
+        result.copy_(_source((16, 64), torch.float16).to("spyre"))
+    with pytest.raises(RuntimeError, match="only support whole-tensor fills"):
+        result[4:8].fill_(1.0)
+    with pytest.raises(RuntimeError, match="resize_ is not supported"):
+        result.resize_(32, 64)
+    with pytest.raises(RuntimeError, match="set_ is not supported"):
+        result.set_(torch.empty(16, 64, dtype=torch.float16).to("spyre"))
+    # The explicit-offset overload is the one Spyre registers (the bare
+    # set_(storage) overload is not implemented for the backend).
+    plain = torch.empty(16, 64, dtype=torch.float16).to("spyre")
+    with pytest.raises(RuntimeError, match="set_ is not supported"):
+        plain.set_(result.untyped_storage(), 0, (16, 64))
+    for copy in _copies_on_host(result):
+        assert torch.equal(copy, before)
+
+
+@_requires_spyre
+@expects_raise
+def test_device_mark_replicated_rejects_a_localized_replica(active_cores):
+    from torch_spyre import _C
+
+    active_cores["cores"] = 8
+    result = torch.spyre.to_sharded(_source((2, 64)), Replicate(), locality="core")
+    with pytest.raises(RuntimeError, match="unified"):
+        _C._spyre_mark_replicated(result)
+
+
+@_requires_spyre
+def test_device_replica_signatures_differ_by_copy_topology(active_cores):
+    from torch_spyre import _C
+    from torch_spyre._monkey_patch import _sharding_key
+
+    active_cores["cores"] = 8
+    source = _source((16, 64), torch.float16)
+    tensors = {
+        "unified": torch.spyre.to_sharded(source, Replicate()),
+        "hbm_group": torch.spyre.to_sharded(source, Replicate(), locality="hbm_group"),
+        "core": torch.spyre.to_sharded(source, Replicate(), locality="core"),
+        "plain": source.to("spyre"),
+        "sharded": torch.spyre.to_sharded(source, Shard(0)),
+    }
+    keys = {name: _sharding_key(t) for name, t in tensors.items()}
+    domains = _C.num_memory_domains()
+
+    assert keys["core"] == ("replicate", "core", 8, tuple(range(8)))
+    assert keys["hbm_group"] == (
+        "replicate",
+        "hbm_group",
+        domains,
+        tuple(c % domains for c in range(8)),
+    )
+    # Even on a one-domain backend, a per-group replica keeps its own key.
+    assert len({repr(key) for key in keys.values()}) == 5
+    # Address-free: a second allocation has the same signature.
+    again = torch.spyre.to_sharded(source, Replicate(), locality="core")
+    assert _sharding_key(again) == keys["core"]
