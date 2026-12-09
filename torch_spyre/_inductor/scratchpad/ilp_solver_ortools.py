@@ -302,6 +302,10 @@ class _LifetimeBufferWithCpVars(Generic[_BufT]):
         # Fixed footprint -- no division to pick, so a constant stands in for
         # the joint solver's eff_size var.
         self.eff_size: object = b.size
+        # Bytes a copy of the full buffer moves to HBM, a constant here; the
+        # joint subclass makes it follow the division when an uneven tiling
+        # pads the buffer (``CoreDivisionBuffer.padded_size``).
+        self.copy_size: object = b.size
         # Nothing to parallelise without candidate divisions; ``_run`` skips
         # the parallelism step when no buffer offers a core-usage term.
         self.cores = None
@@ -474,6 +478,11 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
             self.cp_tile_counts_raw = {
                 key: [v] for key, v in self.cp_tile_counts.items()
             }
+            self.cp_paddings = {
+                dim: b.padding(dim, only.tiling) for dim in b.sym_paddings
+            }
+            self.cp_paddings_raw = {dim: [v] for dim, v in self.cp_paddings.items()}
+            self.copy_size = b.padded_size(only.tiling)
             true, false = m.new_constant(1), m.new_constant(0)
             self.division_is = lambda i: true if i == 0 else false
             return
@@ -508,6 +517,33 @@ class _CoreDivisionBufferWithCpVars(_LifetimeBufferWithCpVars[CoreDivisionBuffer
 
         self.cp_tile_counts = cp_tile_counts
         self.cp_tile_counts_raw = cp_tile_counts_raw
+
+        # How far an uneven tiling runs the op past the device extent, tied to
+        # the division index the same way. The padding, not the padded extent:
+        # it stays below the tile count, so the printer's products over it stay
+        # within CP-SAT's bound (``CoreDivisionBuffer.padding``).
+        cp_paddings: dict = {}
+        cp_paddings_raw: dict = {}
+        for dim, symbol in b.sym_paddings.items():
+            raw = [b.padding(dim, cd.tiling) for cd in b.core_divisions]
+            cp_var = m.new_int_var(min(raw), max(raw), symbol.name)
+            m.add_element(self.division, raw, cp_var)
+            cp_paddings[dim] = cp_var
+            cp_paddings_raw[dim] = raw
+
+        self.cp_paddings = cp_paddings
+        self.cp_paddings_raw = cp_paddings_raw
+
+        # The full buffer's bytes under each division: an uneven tiling pads it,
+        # and a copy of it out to HBM moves the padding too (_cut_traffic_terms).
+        sizes = [b.padded_size(cd.tiling) for cd in b.core_divisions]
+        if min(sizes) == max(sizes):
+            self.copy_size = sizes[0]
+        else:
+            self.copy_size = m.new_int_var(
+                min(sizes), max(sizes), f"copy_size_{b.name}"
+            )
+            m.add_element(self.division, sizes, self.copy_size)
 
         # tie per-core footprint (output split only) and total core usage to the
         # chosen division index
@@ -863,6 +899,9 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             for key, symbol in t.buffer.sym_tile_counts.items():
                 sym_map[symbol.name] = t.cp_tile_counts[key]
                 buffer_map[symbol.name] = (t, t.cp_tile_counts_raw[key])
+            for dim, symbol in t.buffer.sym_paddings.items():
+                sym_map[symbol.name] = t.cp_paddings[dim]
+                buffer_map[symbol.name] = (t, t.cp_paddings_raw[dim])
 
         try:
             cp_cost = cost_expr_to_cpsat(model, sym_map, buffer_map, cost_expr)
@@ -1290,7 +1329,29 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         whether or not the tile resides; and a spilled tile is also written to
         HBM and read back by the copy. Without these terms a resident cut tile
         would look free and the residency stage would cut everywhere.
+
+        An uneven tiling pads the full buffer (#741), so the tile's write and
+        the copy op's read and write move ``copy_size``, the buffer's padded
+        size under the chosen division (``CoreDivisionBuffer.padded_size``).
+        ``spill_cost`` charges the copy's write of a spilled cut at ``size``,
+        and drops a graph output's write-out, so the padding on that write is
+        added here. A graph output's write-out is the copy's write, so this
+        matches SA, whose objective charges that write at the padded size
+        through the extractor's ``out_pad``. A consumer outside the nest reads
+        only its own extent of the padded buffer: ``size``.
         """
+
+        def bytes_if(size: Any, lit: Any, name: str) -> Any:
+            """``size`` bytes when ``lit`` holds, else none: the product of a
+            division-dependent size and a literal, which CP-SAT cannot write
+            as a linear term."""
+            if isinstance(size, int):
+                return size * lit
+            moved = model.new_int_var(0, max(size.proto.domain), name)
+            model.add(moved == size).only_enforce_if(lit)
+            model.add(moved == 0).only_enforce_if(lit.negated())
+            return moved
+
         terms: list[cp_model.LinearExprT] = []
         for name, sb in tensors.items():
             cut = sb.cut
@@ -1309,14 +1370,31 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             )
             # Spilled: the tile's own write and the copy's read of it. The
             # copy's write is in ``spill_cost`` already, as the buffer's write.
-            terms.append(2 * b.size * (cut - resident_cut))
+            copied = sb.copy_size
+            resident_cut_bytes = bytes_if(
+                copied, resident_cut, f"resident_cut_bytes_{name}"
+            )
+            cut_bytes = bytes_if(copied, cut, f"cut_bytes_{name}")
+            spilled_cut_bytes = cut_bytes - resident_cut_bytes
+            terms.append(2 * spilled_cut_bytes)
+            if not (isinstance(copied, int) and copied == b.size):
+                # The padding on the copy's write that spill_cost leaves out:
+                # for a spilled intermediate, whose write it charges at
+                # ``size``; and for a graph output, resident or not, whose
+                # write-out it drops as unavoidable, which only the unpadded
+                # part is.
+                if is_intermediate:
+                    terms.append(spilled_cut_bytes - b.size * (cut - resident_cut))
+                else:
+                    terms.append(cut_bytes - b.size * cut)
             # Resident: the copy's write, unless it is the graph output's own
             # write-out, and the reads of every consumer the model does not
             # carry (an extern kernel, say), which can only be outside the nest.
+            if is_intermediate:
+                terms.append(resident_cut_bytes)
             unmodelled = max(0, b.read_count - len(kids))
-            copy_out = (1 if is_intermediate else 0) + unmodelled
-            if copy_out:
-                terms.append(copy_out * b.size * resident_cut)
+            if unmodelled:
+                terms.append(unmodelled * b.size * resident_cut)
             for kid in kids:
                 outside = model.new_bool_var(f"reads_full_{name}_{kid}")
                 via_full = sb.via_full[kid]

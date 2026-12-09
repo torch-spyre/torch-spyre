@@ -367,12 +367,11 @@ class GraphEditor:
           anchor, so it goes right after the outermost loop entry of the anchor
           (the anchor itself when it is not in a loop);
         * a hoisted input clone (``lower_before``) runs once, before the loop its
-          consumers run in, so it goes right before that outermost entry, when
-          ``lower_before`` is the entry's first op. If ops that are not counted
-          loop members (extern kernels keep their ``loop_member``) come first in the
-          loop, ``lower_before`` is not the first op and the clone goes right before
-          it, in the body, as before: the allocator's live-range gate only looked
-          from ``lower_before`` on;
+          consumers run in. The allocator passes the loop's first op
+          (``scratchpad.utils.loop_entry``), so the clone goes right before that
+          outermost entry, outside the loop. When ``lower_before`` is not the
+          entry's first op, the clone goes right before it, in the body; no caller
+          does that today, and the branch is kept as a defensive fallback;
         * an output clone with no drain plan copies the buffer's final value and
           takes the writer's loop membership (``copy_op_metadata``), so it goes
           right after its last writer, in that writer's list (a member stays a

@@ -205,3 +205,70 @@ def test_nested_launch_does_not_clobber_residual(layers):
     launch = False
 
     torch.testing.assert_close(with_launch, without, atol=0, rtol=0)
+
+
+def test_loop_invariant_extern_kernel_in_a_for_each_tile_body():
+    """An extern kernel in a ``for_each_tile`` body that reads only a
+    loop-invariant value, between a body value's write and its read (#6217).
+
+    The extern kernel runs once, before the loop, so the body value is never
+    live across it. Before #6704 it stayed in the body; LX context switching
+    bracketed it there and the loop scheduler failed with ``KeyError``. The
+    opaque op launches a nested compiled program, so a body value left
+    resident in LX across it would be clobbered and the two runs would differ.
+    """
+    from torch_spyre._inductor import config
+    from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
+
+    launch = False
+    calls = 0
+
+    inner = torch.compile(lambda t: t * 2.0 + 1.0, dynamic=False)
+    inner_arg = torch.ones(INNER_N, INNER_N, dtype=DTYPE, device=DEVICE)
+    inner(inner_arg)  # compile + warm before the outer program ever runs
+
+    @torch.library.custom_op("test_lx_clobber::opaque_invariant", mutates_args=())
+    def opaque(x: torch.Tensor) -> torch.Tensor:
+        nonlocal calls
+        calls += 1
+        if launch:
+            inner(inner_arg)  # discarded; only the nested launch is under test
+        return x.clone()
+
+    @opaque.register_fake
+    def _(x):
+        return torch.empty_like(x)
+
+    tile = 32
+
+    def model(x, w):
+        def body(carry, ops):
+            (xt,) = ops
+            r = xt * 1.5 + 0.25  # written before the opaque op, read after it
+            o = torch.ops.test_lx_clobber.opaque_invariant(w)  # reads only w
+            return carry, r + o[:tile]
+
+        _, out = for_each_tile(body, (x,), dims=(0,), tile_size=tile, out_dim=0)
+        return out
+
+    torch.manual_seed(0)
+    x = torch.randn(N, N, dtype=DTYPE).to(DEVICE)
+    w = torch.randn(N, N, dtype=DTYPE).to(DEVICE)
+
+    with config.patch(lx_planning=True):
+        compiled = torch.compile(model, backend="inductor", fullgraph=True)
+        compiled(x, w)  # compile; tracing uses the fake, not the op's body
+        calls = 0
+        without = compiled(x, w).to("cpu").float()
+        # Once, before the loop, not once per tile (N // tile trips).
+        assert calls == 1, f"opaque op ran {calls} times in one run"
+        launch = True
+        with_launch = compiled(x, w).to("cpu").float()
+        launch = False
+
+    torch.testing.assert_close(with_launch, without, atol=0, rtol=0)
+    xc, wc = x.to("cpu").float(), w.to("cpu").float()
+    expected = xc * 1.5 + 0.25 + wc[:tile].repeat(N // tile, 1)
+    # Three fp16 roundings (mul, add, add) of values below 16 in magnitude, each
+    # at most half an fp16 ulp there (2**-8): at most about 0.012 in total.
+    torch.testing.assert_close(without, expected, atol=1.6e-2, rtol=0)

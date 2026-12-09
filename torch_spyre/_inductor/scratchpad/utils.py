@@ -173,16 +173,36 @@ def counted_loop_entry(
 ) -> Optional[Operation]:
     """First operation of the outermost counted loop that ``op`` runs in.
 
-    ``None`` when ``op`` is not a counted-loop member.  "First" is the same
-    textual position :func:`loop_lifetime_overrides` uses as that loop's
-    start, so a value placed immediately before the returned operation is
-    inside the interval those overrides already reserve for a value born
-    outside the loop and read inside it.
+    ``None`` when ``op`` is not a counted-loop member.  "First" is the first
+    operation stamped with that loop's path; it sees only ``loop_member``
+    stamps, not the body of a built ``LoopNode``.  :func:`loop_entry` is its
+    execution-model replacement, and the one that agrees with the loop start
+    :func:`loop_lifetime_overrides` reserves from.
     """
     outer = counted_loop_path(op)[:1]
     if not outer:
         return None
     return next((o for o in operations if counted_loop_path(o)[:1] == outer), None)
+
+
+def loop_entry(program: LoopProgram, op: Operation) -> Optional[Operation]:
+    """First operation of the outermost loop ``op`` runs in, per ``program``.
+
+    The execution-model replacement for :func:`counted_loop_entry`: the loop
+    is ``program.outermost(op)`` (a built ``LoopNode`` or a pending loop) and
+    its first operation is the first slot of ``program.span``, which is the
+    start :func:`loop_lifetime_overrides` uses, so a value placed immediately
+    before the returned operation is inside the interval those overrides
+    reserve for a value born outside the loop and read inside it.  ``None``
+    when ``op`` runs in no loop.  Call ``program.check_current(graph, ...)``
+    first where the graph may have changed since the program was built.
+    """
+    outer = program.outermost(op)
+    if outer is None:
+        return None
+    span = program.span(outer)
+    assert span is not None  # op runs in it, so the loop has a slot
+    return program.ops()[span[0]]
 
 
 def counted_loop_lifetime_overrides(

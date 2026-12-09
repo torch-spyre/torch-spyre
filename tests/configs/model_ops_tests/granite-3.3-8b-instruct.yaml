@@ -1100,7 +1100,7 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 2048
                       - tensor:
@@ -2212,7 +2212,7 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 2048
                       - tensor:
@@ -2245,7 +2245,7 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.int64
                           device: cuda:0
-                          init: randint
+                          init: randperm
                           init_args:
                             high: 2048
                       - tensor:

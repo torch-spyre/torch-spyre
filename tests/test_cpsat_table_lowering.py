@@ -23,6 +23,7 @@ is computed in floating point and rounded once, where it enters CP-SAT: it is he
 the expression's value, not to the bits of another evaluator.
 """
 
+import functools
 import itertools
 import math
 import sys
@@ -46,6 +47,8 @@ from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
     CombineIndex,
     CompactIndex,
     AbstractRealization,
+    ExtremeIndex,
+    ExtremeRealization,
     Index,
     InputIndex,
     SumRealization,
@@ -181,7 +184,10 @@ def _printed(
 def _rounding_bound(plan: AbstractRealization) -> float:
     """Half a unit per rounding: each list's and each sum's constant's. A switch
     scales its rest's bound by each value, and a fraction p / q adds under one unit
-    for the floor plus |w| / (2q), and a gate's values 0 and 1 give its rest's."""
+    for the floor plus |w| / (2q), and a gate's values 0 and 1 give its rest's. A Min or
+    Max kept linear has its widest operand's."""
+    if isinstance(plan, ExtremeRealization):
+        return max(_rounding_bound(operand) for operand in plan.operands)
     if isinstance(plan, SumRealization):
         return 0.5 + sum(_rounding_bound(term) for term in plan.terms)
     if isinstance(plan, SwitchRealization):
@@ -212,8 +218,8 @@ def test_the_printer_prints_operands_first_and_a_shared_subexpression_once(monke
     case.add_input("a", a=[1.0, 2.0, 4.0])
     case.add_input("b", b=[1.0, 3.0])
     a, b = case.symbol("a"), case.symbol("b")
-    shared = sympy.Min(a, b)
-    expr = sympy.exp(shared) + sympy.log(shared)
+    shared = sympy.Abs(a - b)  # a Min would be read by rung, with no evaluation
+    expr = sympy.exp(shared) + sympy.log(shared + 1)
     before = sympy.srepr(expr)
     calls = _count_evaluations(monkeypatch)
     printer = Recording(case.inputs)
@@ -422,13 +428,13 @@ def test_print_touches_no_model_and_a_refusal_comes_from_print():
     case.add_input("b", b=[1.0, 3.0])
     a, b = case.symbol("a"), case.symbol("b")
     size = len(case.model.proto.constraints), len(case.model.proto.variables)
-    root = TableLowering(case.inputs, cap=CAP).print(sympy.Min(a, b))
+    root = TableLowering(case.inputs, cap=CAP).print(sympy.Abs(a - b))
     assert isinstance(root, TableRealization) and root.index.size == 6
     assert (len(case.model.proto.constraints), len(case.model.proto.variables)) == size
     root.cp_expr(case.model)  # only the build adds to the model
     size = len(case.model.proto.constraints), len(case.model.proto.variables)
     with pytest.raises(TableLoweringError, match="past the cap of 4"):
-        TableLowering(case.inputs, cap=4).print(sympy.Min(a, b))
+        TableLowering(case.inputs, cap=4).print(sympy.Abs(a - b))
     assert (len(case.model.proto.constraints), len(case.model.proto.variables)) == size
 
 
@@ -497,9 +503,11 @@ def test_every_table_is_made_within_the_printers_cap(monkeypatch):
     asked: list[int] = []
     original = lowering._tabulated
 
-    def tabulated(expr: sympy.Basic, parts: Any, cap: int) -> TableRealization:
+    def tabulated(
+        expr: sympy.Basic, parts: Any, cap: int, made: Any = ()
+    ) -> TableRealization:
         asked.append(cap)
-        return original(expr, parts, cap)
+        return original(expr, parts, cap, made)
 
     monkeypatch.setattr(lowering, "_tabulated", tabulated)
     TableLowering(case.inputs, cap=7).print(a**0.5 * b + sympy.log(a))
@@ -679,7 +687,7 @@ def test_a_node_is_evaluated_once_its_operands_before_it(monkeypatch):
     case.add_input("b", b=[1.0, 3.0])
     a, b = case.symbol("a"), case.symbol("b")
     calls = _count_evaluations(monkeypatch)
-    shared = sympy.Min(a, b)
+    shared = sympy.Piecewise((a, a > b), (b, True))  # a Max would be read by rung
     expr = sympy.Max(sympy.exp(shared), sympy.log(shared))
     printer = Recording(case.inputs)
     root = printer.print(expr)
@@ -1119,8 +1127,8 @@ def test_a_product_of_three_operands_is_a_switch_inside_a_switch():
 def test_a_factor_over_two_buffers_is_ranked_on_their_combined_position():
     case = Case()
     a, b, c = _abc(case)
-    plan = case.assert_exact(sympy.Min(a, b) * c**1.5)
-    assert type(plan) is SwitchRealization and plan.values == (1.0, 2.0, 3.0, 4.0)
+    plan = case.assert_exact(sympy.floor((a + b) / 4) * c**1.5)
+    assert type(plan) is SwitchRealization and plan.values == (0.0, 1.0, 2.0, 3.0)
     assert isinstance(plan.index, CompactIndex) and plan.index.parent.size == 12
 
 
@@ -1655,13 +1663,14 @@ def test_terms_gated_by_one_literal_are_one_gate_over_one_list():
 
 
 def test_the_rest_of_a_gate_reads_no_literal():
-    """x * Max(x*a, b) is x * Max(a, b): one table over a and b."""
+    """x * Max(x*a, b) is x * Max(a, b): by rung over a and b, whose values are their
+    own rungs, so its ladder is affine on its rung and needs no table."""
     case, expr = _with(
         lambda s: s["x"] * sympy.Max(s["x"] * s["a"], s["b"]), x=(0, 2), a=5, b=3
     )
     plan = case.assert_exact(expr)
     assert _kept(plan) is not None and type(plan.rest) is TableRealization
-    assert plan.rest.index.size == 15 and _tables(case.model) == [15]
+    assert isinstance(plan.rest.index, ExtremeIndex) and _tables(case.model) == []
     assert not _reads(case.model, "x")
 
 
@@ -1680,7 +1689,9 @@ def test_a_gate_over_a_constant_is_a_list_on_its_literal_with_no_table():
     "factor",
     [
         lambda s: sympy.Piecewise((s["a"] ** 0.5, s["x"] > 0), (0, True)),
-        lambda s: sympy.Max(s["x"] * s["a"], 0),
+        # a**2, not a: Max(x*a, 0) is kept linear (rule 3), its operand a gate over
+        # a's affine list with no entries, so it reads x only as that gate's literal
+        lambda s: sympy.Max(s["x"] * s["a"] ** 2, 0),
         lambda s: sympy.Piecewise((0, (s["x"] < 1) & (s["a"] < 2)), (1, True)),
     ],
     ids=["piecewise", "max", "one_zero"],
@@ -1886,14 +1897,14 @@ def test_a_product_read_under_a_power_is_exact_as_its_pair():
 
 
 def test_parts_on_one_position_share_a_rank_and_a_pair_past_the_cap_is_refused():
-    """u and v, one buffer's, take three distinct rows of five, which the Max pairs
-    with b's two values: 6 entries, where ranking u and v apart would pair 2 * 3 * 2,
-    some of no assignment. At a cap of 5 the pair is refused."""
+    """u and v, one buffer's, take three distinct rows of five, which the Piecewise
+    pairs with b > 3's two values: 6 entries, where ranking u and v apart would pair
+    2 * 3 * 2, some of no assignment. At a cap of 5 the pair is refused."""
     case = Case()
     pa = case.add_input("a", u=[1.0, 1.0, 2.0, 2.0, 1.0], v=[3.0, 3.0, 4.0, 5.0, 3.0])
     pb = case.add_input("b", b=[2.0, 6.0, 6.0, 2.0])
     u, v, b = (case.symbol(name) for name in "uvb")
-    expr = sympy.Max(u, v, b)
+    expr = sympy.Piecewise((u, b > 3), (v, True))
     plan = case.assert_exact(expr)
     assert type(plan) is TableRealization and isinstance(plan.index, CombineIndex)
     assert {plan.index.left, plan.index.right} == {
@@ -1977,6 +1988,243 @@ def test_a_pair_over_a_shared_input_is_taken_where_its_list_is_finite(offset, ta
     assert sorted(_tables(case.model)) == tables
 
 
+# ------------------------------------------------------------------------- rungs
+
+
+def _step_graph_max(d: int | None = None) -> tuple[Case, sympy.Basic]:
+    """The Max of "The process, step by step", at its own menus, times d**1.5 for a
+    buffer whose split takes 1 to d."""
+    case = Case()
+    case.add_input("a", split_a=[1.0, 2.0, 4.0])
+    case.add_input("b", split_b=[1.0, 3.0])
+    case.add_input("c", split_c=[1.0, 2.0, 2.0, 4.0])
+    a, b, c = (case.symbol(f"split_{name}") for name in "abc")
+    expr = sympy.Max(a / 2, b**0.5, c**0.25)
+    if d is None:
+        return case, expr
+    case.add_input("d", split_d=[float(v) for v in range(1, d + 1)])
+    return case, expr * case.symbol("split_d") ** 1.5
+
+
+def test_a_max_over_three_buffers_is_exact_by_rung():
+    """Each operand lands on the rung of its value clamped at 1, the largest operand
+    minimum, so split_a / 2 at 0.5 counts as 1: a ladder of 5 and rung lookups of 3, 2
+    and 4, 14 entries, where one table over the three buffers holds 24. Max(a, b) of
+    two buffers ties its one table at 12 and takes it, which reads no lookup."""
+    case = Case()
+    a, b, _ = _abc(case)
+    tie = case.assert_exact(sympy.Max(a, b))
+    assert type(tie) is TableRealization and isinstance(tie.index, CombineIndex)
+    case, expr = _step_graph_max()
+    plan = case.assert_exact(expr)
+    assert type(plan) is TableRealization and isinstance(plan.index, ExtremeIndex)
+    assert list(plan.values) == pytest.approx([1, 2**0.25, 2**0.5, 3**0.5, 2])
+    rungs = sorted(list(rung.remap) for rung in plan.index.rungs)
+    assert rungs == [[0, 0, 4], [0, 1, 1, 2], [0, 3]]
+    assert plan.entries() == 14 and sorted(_tables(case.model)) == [2, 3, 4, 5]
+
+
+def test_a_ladder_is_clamped_at_its_bound():
+    """A Max is never below its largest operand minimum and a Min never above its
+    smallest operand maximum, so the ladder drops what lies past that bound: 1 and 2
+    for the Max, 5 and 6 for the Min, where a constant moves it. An operand at the
+    bound everywhere has no rung: Max(a, b - 10) is a, on a's position, and
+    Max(a, b, 7) is 7."""
+    case = Case()
+    pa = case.add_input("a", a=[1.0, 3.0, 5.0])
+    case.add_input("b", b=[2.0, 4.0, 6.0])
+    a, b = case.symbol("a"), case.symbol("b")
+    printer = TableLowering(case.inputs, cap=CAP)
+
+    def ladder(*operands: Any, is_min: bool) -> list[float]:
+        parts = [printer.table(sympy.sympify(o)) for o in operands]
+        return list(lowering._by_rung(parts, is_min).values)
+
+    assert ladder(a, b, 3, is_min=False) == [3, 4, 5, 6]
+    assert ladder(a, b, 4, is_min=True) == [1, 2, 3, 4]
+    assert printer.table(sympy.Max(a, b - 10)).index == pa
+    constant = printer.table(sympy.Max(a, b, 7))
+    assert constant.index == UnitIndex() and list(constant.values) == [7]
+
+
+def test_the_min_of_rungs_is_the_rung_of_the_min():
+    """At every assignment of three buffers with seeded random lists, repeats and
+    ties among them, the ladder at the min or max of the rungs is the Min or Max of
+    the lists."""
+    rng = np.random.default_rng(0)
+    model = cp_model.CpModel()
+    for is_min, _ in itertools.product((True, False), range(20)):
+        parts = []
+        for size in rng.integers(1, 6, size=3):
+            var = model.new_int_var(0, int(size) - 1, "division")
+            values = rng.integers(0, 6, size=size).astype(float)
+            parts.append(TableRealization(values=values, index=InputIndex(var, size)))
+        positions = [part.index for part in parts]
+        grid = lowering._grid(positions)
+        count = math.prod(position.size for position in positions)
+        table = lowering._by_rung(parts, is_min)
+        read = np.broadcast_to(table.values[table.index.on_grid(grid)], (count,))
+        pick = np.minimum if is_min else np.maximum
+        expected = functools.reduce(pick, (p.values[grid[p.index]] for p in parts))
+        assert list(read) == list(expected)
+
+
+def test_a_product_of_maxes_wider_than_the_cap_switches_on_one_of_them():
+    """At a cap of 19 neither Max fits one table over the three buffers, 24 entries,
+    and their pair is 20, but each is a table by rung: the product is a switch on the
+    Max with fewer values, over the other."""
+    case, first = _step_graph_max()
+    a, b, c = (case.symbol(f"split_{name}") for name in "abc")
+    plan = case.assert_exact(first * sympy.Max(a, b, c), cap=19)
+    assert type(plan) is SwitchRealization and isinstance(plan.index, ExtremeIndex)
+    assert len(plan.values) == 4
+
+
+def test_a_chain_of_switches_reads_each_tables_bounds_a_few_times(monkeypatch):
+    """A product of six factors of 12 values each is five switches deep. Each switch
+    reads its rest's bounds once, where a read per value of the factor made the build
+    exponential in the depth: 12^5 reads."""
+    case, expr = _with(
+        lambda s: sympy.Mul(*(s[n] ** (1 + i / 7) for i, n in enumerate("abcdef"))),
+        **{name: 12 for name in "abcdef"},
+    )
+    reads = []
+    bounds = TableRealization.bounds
+    monkeypatch.setattr(
+        TableRealization, "bounds", lambda self: reads.append(self) or bounds(self)
+    )
+    root, _ = case.lower(expr)
+    assert type(root) is SwitchRealization and len(reads) <= 3 * 5
+
+
+def test_a_max_read_by_a_switch_or_under_a_log_is_its_ladder_on_its_rung():
+    """Its 5 values are the switch's factor, where d's 6 are more, and a log of it is
+    a list on its rung: no table crosses the three buffers."""
+    case, expr = _step_graph_max(d=6)
+    plan = case.assert_exact(expr)
+    assert type(plan) is SwitchRealization and isinstance(plan.index, ExtremeIndex)
+    assert len(plan.values) == 5
+    case, expr = _step_graph_max()
+    plan = case.assert_exact(sympy.log(expr))
+    assert type(plan) is TableRealization and isinstance(plan.index, ExtremeIndex)
+
+
+# ------------------------------------------------------- a Min or Max kept linear
+
+
+def _literal_sums(count: int) -> tuple[Case, sympy.Basic, sympy.Basic]:
+    """Two sums of count 0/1 literals each with distinct coefficients, so neither
+    has a table under a cap of 2^count / 2."""
+    case, s = _with(lambda s: s, **{f"x{j}": (0, 2) for j in range(count)})
+    first = 40 - sum((3 + j) * s[f"x{j}"] for j in range(count))
+    second = 30 - sum((2 + 2 * j) * s[f"x{j}"] for j in range(count))
+    return case, first, second
+
+
+def test_a_min_of_two_sums_of_literals_stays_linear_and_is_exact():
+    """No table over its inputs, 32 entries past a cap of 16: a lin_min of the two
+    sums, each behind a variable of its own, and every literal's term affine. Its
+    bounds are the least of its operands' lows and of their highs."""
+    case, first, second = _literal_sums(5)
+    plan = case.assert_exact(sympy.Min(first, second), cap=16)
+    assert type(plan) is ExtremeRealization and plan.is_min
+    lows, highs = zip(*(operand.bounds() for operand in plan.operands))
+    assert plan.bounds() == (min(lows), min(highs))
+    assert _tables(case.model) == []
+    assert [len(_named(case.model, n)) for n in ("min", "term")] == [1, 2]
+
+
+def test_a_quotient_times_a_sum_too_wide_for_a_table_is_a_switch_over_the_sum():
+    """98 * k * S / a, S a sum of five residency literals with no table under a cap
+    of 16: a switch on 98*k/a, one table divided once with no table of 1/a, over S."""
+    case, first, _ = _literal_sums(5)
+    case.integer("k", 1, 2)
+    case.add_input("a", a=[7.0, 49.0])
+    k, a = case.symbol("k"), case.symbol("a")
+    expr = 98 * k * first / a
+    printer = Recording(case.inputs, cap=16)
+    plan = printer.print(expr)
+    assert type(plan) is SwitchRealization and type(plan.rest) is SumRealization
+    assert 1 / a not in printer.printed
+    case.assert_exact(expr, cap=16)
+
+
+@pytest.mark.parametrize(
+    "quotient",
+    [lambda k, s, t: k * s / t, lambda k, s, t: 98 * s / t],
+    ids=["symbol", "constant"],
+)
+def test_a_quotient_by_a_sum_too_wide_for_a_table_is_one_table_refused(quotient):
+    """S / T, T a sum of five residency literals with no table under a cap of 16: no
+    switch divides by T, so the product is one table, refused past the cap."""
+    case, first, second = _literal_sums(5)
+    case.integer("k", 1, 2)
+    expr = quotient(case.symbol("k"), first, second)
+    with pytest.raises(TableLoweringError, match="past the cap of 16"):
+        case.lower(expr, cap=16)
+
+
+def test_a_coefficient_on_a_linear_min_is_applied_to_its_operands():
+    """A negative one turns the Min into a Max, a fractional one is within its widest
+    operand's bound."""
+    for coefficient, is_min in ((-2, False), (0.37, True)):
+        case, first, second = _literal_sums(5)
+        plan = case.assert_exact(coefficient * sympy.Min(first, second), cap=16)
+        assert type(plan) is ExtremeRealization and plan.is_min is is_min
+
+
+def test_a_factor_of_any_sign_times_a_linear_min_is_a_switch_over_it():
+    case, first, second = _literal_sums(4)
+    case.add_input("k", k=[-1.5, 0.0, 2.0])
+    plan = case.assert_exact(case.symbol("k") * sympy.Min(first, second), cap=8)
+    assert type(plan) is SwitchRealization and type(plan.rest) is ExtremeRealization
+
+
+def test_a_max_keeps_its_table_unless_the_linear_one_needs_under_half_its_entries():
+    """Max(a**0.5, b**2) of two lists, 4 + 4 entries kept linear, keeps its table by
+    rung of 11; Max(a, b**2) stays linear, 4 entries, as a's list is affine and adds
+    no table; Max(a + b**2, c**3 + d) of two sums, 16 entries linear, would be a table
+    by rung of 56, and stays linear (LINEAR_MARGIN). Under a log it is read as that
+    table by rung."""
+    case, s = _with(lambda s: s, a=4, b=4, c=4, d=4)
+    lists = case.assert_exact(sympy.Max(s["a"] ** 0.5, s["b"] ** 2))
+    assert type(lists) is TableRealization and lists.entries() == 11
+    case, s = _with(lambda s: s, a=4, b=4, c=4, d=4)
+    affine = case.assert_exact(sympy.Max(s["a"], s["b"] ** 2))
+    assert type(affine) is ExtremeRealization and affine.entries() == 4
+    case, s = _with(lambda s: s, a=4, b=4, c=4, d=4)
+    sums = case.assert_exact(sympy.Max(s["a"] + s["b"] ** 2, s["c"] ** 3 + s["d"]))
+    assert type(sums) is ExtremeRealization and not sums.is_min
+    case, s = _with(lambda s: s, a=4, b=4, c=4, d=4)
+    expr = sympy.log(sympy.Max(s["a"] + s["b"] ** 2, s["c"] ** 3 + s["d"]))
+    read = case.assert_exact(expr)
+    assert type(read) is TableRealization and isinstance(read.index, ExtremeIndex)
+
+
+@pytest.mark.parametrize(
+    "read, lowers",
+    [
+        (lambda m: m + 1, True),
+        (lambda m: 3 * m, True),
+        (lambda m: m * sympy.Symbol("k", integer=True), True),
+        (lambda m: sympy.Min(m, 30), True),
+        (lambda m: m**0.5, False),
+        (lambda m: sympy.log(m), False),
+        (lambda m: 1 / m, False),
+    ],
+    ids=["sum", "constant", "product", "min", "power", "log", "division"],
+)
+def test_a_max_too_wide_to_index_stays_linear_only_under_a_linear_reader(read, lowers):
+    case, first, second = _literal_sums(5)
+    case.integer("k", 1, 2)
+    expr = read(sympy.Max(first, second))
+    if lowers:
+        case.assert_exact(expr, cap=16)
+    else:
+        with pytest.raises(TableLoweringError, match="past the cap of 16"):
+            case.lower(expr, cap=16)
+
+
 # ------------------------------------------ synthetic examples of later optimizations
 
 
@@ -2002,10 +2250,8 @@ def _refused(reason):
 # its cap, which no stage before that one can lower and that stage's optimization can.
 # Each is refused today, for the reason its mark gives; the stage that lowers it drops
 # its mark, so the marks show what each stage adds. Stage 3's caching and Stage 4's
-# numpy steps change no lowering, so they have none, and the fold's example comes with
-# Stage 10, since whether it fits where the switch and Stage 9's rungs do not depends
-# on the fold's own counts. The first example lowers today, so the check below runs end
-# to end on every stage.
+# numpy steps change no lowering, so they have none. The first example lowers today, so
+# the check below runs end to end on every stage.
 EXAMPLES = [
     pytest.param(
         lambda: _with(
@@ -2071,12 +2317,6 @@ EXAMPLES = [
         ),
         CAP,
         id="rung",
-        marks=_refused(
-            "a Max is one table over its operands' inputs or their ranks: three "
-            "buffers whose values are all distinct need 8640 entries either way, past "
-            "the cap of 8192, and a Max read from the order of its operands' values is "
-            "not built"
-        ),
     ),
     pytest.param(
         lambda: _with(
@@ -2088,11 +2328,6 @@ EXAMPLES = [
         ),
         CAP,
         id="lin_min",
-        marks=_refused(
-            "a Min of two sums of 15 and 14 residency literals has no table: the "
-            "smaller sum's is 16384 entries, over its literals or their ranks, past "
-            "the cap of 8192, and a Min kept as a linear constraint is not built"
-        ),
     ),
 ]
 

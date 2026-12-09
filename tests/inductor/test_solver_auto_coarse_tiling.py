@@ -1501,6 +1501,17 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         self._assert_close(device, cpu)
 
 
+def _counts_on_dim(menu, host_dim):
+    """The single-level output counts ``menu`` offers on ``host_dim``."""
+    return sorted(
+        spec.axes[0].count
+        for spec in menu
+        if spec.depth == 1
+        and not spec.axes[0].is_reduction
+        and spec.axes[0].host_dim == host_dim
+    )
+
+
 @unittest.skipUnless(_HAS_ORTOOLS, "the cpsat solver needs ortools")
 class PaddedBufferTilingTests(unittest.TestCase):
     """Coarse tiling a buffer whose device layout is padded on a dim (#6824).
@@ -1523,11 +1534,12 @@ class PaddedBufferTilingTests(unittest.TestCase):
         torch.compiler.reset()
         self.addCleanup(torch.compiler.reset)
 
-    def _run_tiled(self, shape, padded, spec=_D0_BY_4, fn=None):
+    def _run_tiled(self, shape, padded, spec=_D0_BY_4, fn=None, tiling_patch=None):
         """Compile ``fn`` (``2 * x`` by default) with every op tiled ``spec`` on
         an input of ``shape`` whose device dims ``padded`` (``{device dim:
         extent}``) are padded; check it against CPU exactly and return the
-        tiling and the input and output device layouts."""
+        tiling and the input and output device layouts. ``tiling_patch``
+        replaces the patch that forces ``spec`` past the solve."""
         if fn is None:
             # Rounding through bf16 makes the values, and their doubles, exact
             # in dl16, Spyre's on-device format.
@@ -1566,7 +1578,7 @@ class PaddedBufferTilingTests(unittest.TestCase):
                 allow_all_ops_in_lx_planning=True,
             ),
             patch.object(ts_passes, "CustomPreSchedulingPasses", CollectTilingPasses),
-            patch(_CHOSEN_TILINGS, chosen),
+            patch(_CHOSEN_TILINGS, chosen) if tiling_patch is None else tiling_patch,
         ):
             out = torch.compile(fn, dynamic=False)(x)
 
@@ -1630,6 +1642,55 @@ class PaddedBufferTilingTests(unittest.TestCase):
         self._assert_tiled_keeping_padding(
             (4, 7, 128), {0: 8}, _D1_BY_2, lambda t: (t + 1) * 2
         )
+
+    def test_the_solve_places_an_uneven_tiling_it_chooses(self):
+        # 10 rows padded to 12, offered 3 tiles of 4 alone. The row sums get
+        # a fresh layout of 10 rows, so a tile of 4 is more than a third of
+        # it: the solve must place it at the tile's size (tile_sizes), or the
+        # apply's footprint check refuses the plan.
+        spec = TileSpec((TileAxis(host_dim=0, count=3),))
+
+        def offered(alloc, op, max_cores):
+            return [spec]
+
+        tiling, _, _ = self._run_tiled(
+            (10, 64),
+            {1: 12},
+            spec,
+            lambda t: t.sum(dim=1, keepdim=True) * 2,
+            tiling_patch=patch.object(
+                CoOptimizingAllocator, "_tiling_candidates", offered
+            ),
+        )
+        nests = list(_nests(tiling).values())
+        self.assertEqual(len(nests), 1, _describe(tiling))
+        self.assertIsNone(_nest_mismatch(nests[0], (3,)), _describe(tiling))
+
+    def test_the_menu_offers_uneven_counts_over_a_padded_input(self):
+        # 10 rows padded to 12: 3 tiles of 4 and 4 of 3 both reach 12, so the
+        # menu offers them beside the divisors; over the unpadded input it
+        # offers the divisors alone.
+        real = CoOptimizingAllocator._tiling_candidates
+        menus: dict[str, list] = {}
+
+        def recording(alloc, op, max_cores):
+            menu = real(alloc, op, max_cores)
+            menus[op.get_name()] = menu
+            return menu
+
+        for padded, expected in (({1: 12}, [2, 3, 4, 5, 10]), ({}, [2, 5, 10])):
+            with self.subTest(padded=padded):
+                menus.clear()
+                torch.compiler.reset()
+                self._run_tiled(
+                    (10, 64),
+                    padded,
+                    tiling_patch=patch.object(
+                        CoOptimizingAllocator, "_tiling_candidates", recording
+                    ),
+                )
+                (menu,) = menus.values()
+                self.assertEqual(_counts_on_dim(menu, 0), expected)
 
     def _assert_row_sum_tiled_into_a_padded_output(self, fn):
         # 7 rows padded to 8, in 2 tiles of 4. The row sum's output gets a

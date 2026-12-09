@@ -33,6 +33,7 @@ from unittest.mock import patch
 import pytest
 
 from oot_framework.oot_test_config_models import OpsNamedItem
+from oot_framework.oot_test_config_models import InputTensorSpec
 from oot_framework.oot_test_utilities import (
     _extract_op_name_from_method,
     _filter_entries_by_platform,
@@ -287,3 +288,50 @@ class TestCaseExpectation:
         assert annotated.sample_inputs_func.model_dump(
             **dump
         ) == plain.sample_inputs_func.model_dump(**dump)
+
+
+# ---------------------------------------------------------------------------
+# InputTensorSpec with init: "randperm" validation
+# ---------------------------------------------------------------------------
+
+
+class TestRandpermInitValidation:
+    def test_missing_high_raises(self):
+        """init: randperm requires init_args.high."""
+        with pytest.raises(ValueError, match="init_args.high is required"):
+            InputTensorSpec(shape=[5], dtype="int64", init="randperm")
+
+    def test_non_int_bounds_raises(self):
+        """init: randperm requires integer bounds."""
+        with pytest.raises(ValueError, match="randperm requires integer bounds"):
+            InputTensorSpec(
+                shape=[5], dtype="int64", init="randperm", init_args={"high": 5.5}
+            )
+
+    def test_low_gte_high_raises(self):
+        """init: randperm requires low < high."""
+        with pytest.raises(ValueError, match="randperm requires low < high"):
+            InputTensorSpec(
+                shape=[5],
+                dtype="int64",
+                init="randperm",
+                init_args={"low": 10, "high": 5},
+            )
+
+    def test_numel_gt_range_raises(self):
+        """init: randperm requires numel <= high - low."""
+        with pytest.raises(ValueError, match="randperm requires needed elements"):
+            InputTensorSpec(
+                shape=[10], dtype="int64", init="randperm", init_args={"high": 5}
+            )
+
+    def test_strided_backing_size_gt_range_raises(self):
+        """init: randperm requires strided needed elements <= high - low."""
+        with pytest.raises(ValueError, match="randperm requires needed elements"):
+            InputTensorSpec(
+                shape=[4],
+                stride=[2],
+                dtype="int64",
+                init="randperm",
+                init_args={"high": 5},
+            )
