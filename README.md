@@ -2,6 +2,17 @@
 
 This project contains the PyTorch layer C++ and Python code for supporting the [IBM Spyre device](./docs/source/architecture/spyre_accelerator.md) as a new device, named `spyre`, in PyTorch.
 
+## Why Torch-Spyre?
+
+The [IBM Spyre Accelerator](./docs/source/architecture/spyre_accelerator.md) is a
+purpose-built AI inference accelerator available on IBM Z, LinuxONE, and Power
+systems. Each card delivers **300+ TOPS at 75W** using 32 AI cores and up to 128 GB
+of LPDDR5 memory.
+
+**Torch-Spyre** registers Spyre as a first-class PyTorch device (`"spyre"`), so
+standard PyTorch models run on Spyre hardware without model code changes — the same
+`torch.compile` workflow you use for CUDA or CPU targets Spyre instead.
+
 ## Documentation
 
 Full documentation: <https://torch-spyre.readthedocs.io/>
