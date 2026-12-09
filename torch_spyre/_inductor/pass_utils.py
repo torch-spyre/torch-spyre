@@ -76,11 +76,13 @@ from .core_mapping import (
     PerCoreView as PerCoreView,
     core_to_slice_mapping,
     decompose_fused_split_view,
+    split_reduction_dim,
 )
 from .constants import (
     ELIDED_COPY_BACK_ATTR,
     INDEX_MASKING_OPS,
     INDIRECT_RELAYOUT_ATTR,
+    K_FAST_REDUCTION_OPS,
     MATMUL_REDUCTION_OPS,
     REDUCTIONS_NON_STICK_DIM_ONLY,
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
@@ -2638,16 +2640,8 @@ def make_iteration_space_ownership(
     iter_space = iteration_space_from_op(op)
     work_slices = {sym: int(splits.get(sym, 1)) for sym in iter_space}
     dim_splits = tuple(work_slices.values())
-    contiguous_dim = (
-        len(dim_splits) - 1
-        if (
-            isinstance(op, ComputedBuffer)
-            and isinstance(op.data, Reduction)
-            and op.data.reduction_type in MATMUL_REDUCTION_OPS
-            and config.core_id_k_fast_emission
-        )
-        else None
-    )
+    reduced = _k_fast_dim(op, work_slices)
+    contiguous_dim = None if reduced is None else tuple(iter_space).index(reduced)
     # Keep the selected mapping with its splits through LX planning. Physical
     # views preserve this core order after the legacy scheduler transport keeps
     # only the operation's split counts.
@@ -4599,6 +4593,28 @@ def _is_matmul_op(op: Operation) -> bool:
     )
 
 
+def _is_k_fast_op(op: Operation) -> bool:
+    if not isinstance(op, ComputedBuffer) or not isinstance(op.data, Reduction):
+        return False
+    reduction = op.data.reduction_type
+    return reduction in MATMUL_REDUCTION_OPS or (
+        config.k_fast_plain_reductions and reduction in K_FAST_REDUCTION_OPS
+    )
+
+
+def _k_fast_dim(
+    op: Operation, splits: dict[sympy.Symbol, int]
+) -> Optional[sympy.Symbol]:
+    """The loop whose slices K-fast puts on adjacent cores, if ``op`` has one.
+
+    Codegen (``spyre_kernel._finalize_core_mapping``) uses the same rule.
+    """
+    if not _is_k_fast_op(op):
+        return None
+    write = next(iter(op_read_writes(op).writes))
+    return split_reduction_dim(splits, write.index.free_symbols)
+
+
 def is_topk(op: Operation) -> bool:
     """Return True iff ``op`` is a ``ComputedBuffer`` computing a topk reduction."""
     return (
@@ -4672,7 +4688,7 @@ class _ViewPrep:
     num_stick_dim: Optional[int]
     num_stick: int
     num_stick_stride: int
-    is_matmul: bool
+    k_fast: bool
     # Finished views of this ``(op, dep, buf_name)``, keyed by candidate (see
     # ``_per_core_view_from_prep``). Every prep gets its own dict.
     view_cache: dict = field(default_factory=dict, compare=False, repr=False)
@@ -4758,7 +4774,7 @@ def _prepare_per_core_view(
         num_stick_dim=num_stick_dim,
         num_stick=num_stick,
         num_stick_stride=num_stick_stride,
-        is_matmul=_is_matmul_op(op),
+        k_fast=_is_k_fast_op(op),
     )
 
 
@@ -4774,7 +4790,7 @@ def _per_core_view_from_prep(
     Views from candidate splits are memoized on ``prep``: the same producer and
     consumer candidates are viewed once per residency edge they take part in.
     The result depends only on ``prep``, the splits, whether any reduction axis
-    is split, and the three config flags read below, and it is immutable.
+    is split, and the two config flags read below, and it is immutable.
     """
     has_partial_reduction = any(n > 1 for n in (reduction_splits or {}).values())
     if ownership is not None or prep is None:
@@ -4786,7 +4802,6 @@ def _per_core_view_from_prep(
         has_partial_reduction,
         config.lx_planner_relayout,
         config.lx_extended_ownership,
-        config.core_id_k_fast_emission,
     )
     result = prep.view_cache.get(key)
     if result is None:
@@ -4863,11 +4878,15 @@ def _per_core_view_from_prep_uncached(
             return core_to_slot
         iter_symbols = tuple(iter_space)
         dim_splits = tuple(int(per_sym[sym]) for sym in iter_symbols)
-        contiguous_dim = (
-            len(dim_splits) - 1
-            if prep.is_matmul and config.core_id_k_fast_emission
+        # _k_fast_dim's rule, read off the prep.
+        reduced = (
+            split_reduction_dim(
+                dict(zip(iter_symbols, dim_splits)), prep.write_index.free_symbols
+            )
+            if prep.k_fast
             else None
         )
+        contiguous_dim = None if reduced is None else iter_symbols.index(reduced)
         if ownership is not None:
             if set(ownership.work_slices) != set(iter_symbols) or set(
                 ownership.core_id_to_work_slice
