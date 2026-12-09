@@ -44,6 +44,7 @@ from torch_spyre._inductor.pass_utils import (
     concretize_expr,
     op_read_writes,
     device_coordinates,
+    read_writes_generation,
 )
 from torch._inductor.ir import MutationLayoutSHOULDREMOVE, ComputedBuffer
 from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
@@ -376,6 +377,77 @@ def storage_has_single_writer(
     exemption. Inspect mutation/alias declarations as well as liveness
     dependencies.
     """
+    return _single_writer_indexed(graph, producer, transferred_mutations)
+
+
+# (id(graph) -> (op-list identity key, index, raisers, graph)); one graph at a
+# time, so an old graph is never pinned.
+_writer_index_cache: dict = {}
+
+
+def _writer_index(graph: GraphLowering):
+    """name -> [(op, strong)] for every op that mutates or aliases
+    (``strong``) or writes ``name``, plus the ops whose declarations raise. Built in one pass
+    over ``graph.operations`` and reused while that op list is unchanged (same
+    ops, same order): the scan it replaces walked every op on every call, and
+    scratchpad planning calls it per candidate (9k times on a 40-layer model)."""
+    ops = graph.operations
+    # Same ops in the same order, and no op's reads/writes changed in place
+    # since (invalidate_op_read_writes bumps the generation).
+    key = (read_writes_generation(), tuple(map(id, ops)))
+    hit = _writer_index_cache.get(id(graph))
+    if hit is not None and hit[0] == key:
+        return hit[1], hit[2]
+    index: dict[str, list] = {}
+    raisers = []
+    for op in ops:
+        try:
+            strong = set(op.get_mutation_names()) | set(
+                op.get_inputs_that_alias_output()
+            )
+        except NotImplementedError:
+            raisers.append((op, True))  # the scan returns False at this op
+            continue
+        for n in strong:
+            index.setdefault(n, []).append((op, True))
+        try:
+            writes = {dep.name for dep in op_read_writes(op).writes}
+        except NotImplementedError:
+            # The scan only reads an op's writes when it is not the producer
+            # (and the name is not already in its mutations/aliases).
+            raisers.append((op, False))
+            continue
+        for n in writes - strong:
+            index.setdefault(n, []).append((op, False))
+    _writer_index_cache.clear()
+    _writer_index_cache[id(graph)] = (key, index, raisers, graph)
+    return index, raisers
+
+
+def _single_writer_indexed(graph, producer, transferred_mutations) -> bool:
+    index, raisers = _writer_index(graph)
+    moved = {id(m) for m in transferred_mutations}
+    name = producer.get_name()
+    for op, always in raisers:
+        if id(op) in moved:
+            continue
+        if always or op is not producer:
+            return False
+    for op, strong in index.get(name, ()):
+        if id(op) in moved:
+            continue
+        if strong or op is not producer:
+            return False
+    return True
+
+
+def _storage_has_single_writer_scan(
+    graph: GraphLowering,
+    producer: Operation,
+    transferred_mutations: Sequence[Operation] = (),
+) -> bool:
+    """The full-graph scan ``_single_writer_indexed`` replaces; the reference
+    its tests compare against."""
     name = producer.get_name()
     for op in graph.operations:
         if any(op is moved for moved in transferred_mutations):

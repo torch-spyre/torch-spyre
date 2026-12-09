@@ -482,6 +482,18 @@ def invalidate_op_read_writes(op: Operation) -> None:
     split change needs no invalidation.
     """
     op.__dict__.pop("_ts_cached_read_writes", None)
+    global _read_writes_generation
+    _read_writes_generation += 1
+
+
+# Bumped by every invalidate_op_read_writes: indexes built over many ops'
+# reads/writes (scratchpad.utils' writer index) rebuild when it moves.
+_read_writes_generation = 0
+
+
+def read_writes_generation() -> int:
+    """How many in-place read/write invalidations have happened so far."""
+    return _read_writes_generation
 
 
 def concretize_expr(expr: Union[Expr, int]) -> int:

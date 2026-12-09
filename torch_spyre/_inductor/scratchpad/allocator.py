@@ -3571,6 +3571,16 @@ class _DivisionMap(NamedTuple):
     enumerated: set[str]
 
 
+def _sum_cost_terms(terms, start=0):
+    """``start + terms[0] + terms[1] + ...`` as one ``sympy.Add``.
+
+    Adding to a growing sympy sum one term at a time re-flattens and re-sorts
+    the whole sum on every ``+``: quadratic in the term count, and on a
+    40-layer model the single largest cost of scratchpad planning.
+    ``Add(*terms)`` flattens once and builds the same expression."""
+    return sympy.Add(sympy.sympify(start), *terms)
+
+
 @_time_hooks
 class CoOptimizingAllocator(ScratchpadAllocator):
     def __init__(
@@ -3864,7 +3874,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             bundle_terms = predict_bundles(
                 pricing_ops, op_features, params=_COST_PARAMS
             )
-            cost_expr = sympy.sympify(sum(term for _, term in bundle_terms))
+            cost_expr = _sum_cost_terms([term for _, term in bundle_terms])
         except (ValueError, RuntimeError, TypeError) as e:
             logger.warning(
                 "cost objective unavailable (%s: %s); the solver falls back to its "
@@ -3891,11 +3901,14 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # solver then runs its fallback objective, under which every copy is
         # pinned out.
         if cost_expr is not None:
-            for copy in sorted(
-                (b for b in solver.buffers if isinstance(b, RelayoutCopyBuffer)),
-                key=lambda b: b.name,
-            ):
-                cost_expr = cost_expr + copy.cost_term()
+            copy_terms = [
+                copy.cost_term()
+                for copy in sorted(
+                    (b for b in solver.buffers if isinstance(b, RelayoutCopyBuffer)),
+                    key=lambda b: b.name,
+                )
+            ]
+            cost_expr = _sum_cost_terms(copy_terms, start=cost_expr)
             # Last, the tie-break: plans the terms above price equally are
             # ranked by how many cores their ops use.
             core_tiebreak = self._idle_core_tiebreak(
