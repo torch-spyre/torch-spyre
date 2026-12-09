@@ -2981,9 +2981,7 @@ class TestCoarseTile(unittest.TestCase):
         from types import SimpleNamespace
 
         from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
-        from torch_spyre._inductor.scratchpad.utils import (
-            counted_loop_lifetime_overrides,
-        )
+        from torch_spyre._inductor.scratchpad import utils as utils_module
 
         class _Dep:
             def __init__(self, name):
@@ -3003,8 +3001,11 @@ class TestCoarseTile(unittest.TestCase):
             op.get_read_writes = lambda rw=rw: rw
             op.get_operation_name = lambda n=name: n
             op.get_name = lambda n=name: n
+            op.get_mutation_names = list
             if loop is not None:
-                op.loop_member = SimpleNamespace(loop_group_id=loop)
+                op.loop_member = SimpleNamespace(
+                    loop_group_id=loop, loop_count=[2] * len(loop)
+                )
             return op
 
         # Loop is indices 1..4. ``local`` lives [1, 3); ``v`` is first read at 3,
@@ -3018,14 +3019,16 @@ class TestCoarseTile(unittest.TestCase):
             _op("filler", ["sink"], ["r3"], loop=(0,)),
             _op("post", ["v"], ["r4"]),
         ]
-        starts, ends = counted_loop_lifetime_overrides(
-            SimpleNamespace(
-                operations=operations,
-                graph_input_names=["arg0", "arg1", "v", "sink"],
-            )
+        graph = SimpleNamespace(
+            operations=operations,
+            graph_input_names=["arg0", "arg1", "v", "sink"],
         )
-        self.assertEqual(starts.get("v"), 1)
-        self.assertNotIn("v", ends)
+        lifetimes = utils_module.buffer_lifetimes(LoopProgram(graph))
+        # v: first read at 3 in the loop (1..4), again at 5 after it, so only
+        # the start widens, to the loop's entry.
+        self.assertEqual(lifetimes["v"], (1, 6))
+        self.assertEqual(lifetimes["local"], (1, 3))
+        starts, ends = {"v": 1}, {}
 
         def interval(name, uses):
             buffer = LifetimeBoundBuffer(
@@ -3061,9 +3064,7 @@ class TestCoarseTile(unittest.TestCase):
 
         from torch._inductor.ir import ExternKernel
 
-        from torch_spyre._inductor.scratchpad.utils import (
-            counted_loop_lifetime_overrides,
-        )
+        from torch_spyre._inductor.scratchpad import utils as utils_module
 
         class _Dep:
             def __init__(self, name):
@@ -3079,14 +3080,23 @@ class TestCoarseTile(unittest.TestCase):
             def get_device(self):  # a Spyre extern: runs once, outside the loop
                 return torch.device("spyre")
 
+            def get_mutation_names(self):
+                return []
+
         def _op(name, reads, writes, loop=None, cls=None):
             rw = SimpleNamespace(
                 reads={_Dep(n) for n in reads}, writes={_Dep(n) for n in writes}
             )
-            op = SimpleNamespace() if cls is None else cls.__new__(cls)
+            if cls is None:
+                op = SimpleNamespace(get_name=lambda: name, get_mutation_names=list)
+            else:
+                op = cls.__new__(cls)
+                object.__setattr__(op, "name", name)
             op.get_read_writes = lambda rw=rw: rw
             if loop is not None:
-                op.loop_member = SimpleNamespace(loop_group_id=loop)
+                op.loop_member = SimpleNamespace(
+                    loop_group_id=loop, loop_count=[2] * len(loop)
+                )
             return op
 
         # The loop is really indices 3..4; ``const`` at 0 still carries its
@@ -3099,12 +3109,12 @@ class TestCoarseTile(unittest.TestCase):
             _op("body", ["child", "const"], ["body"], loop=(0,)),
             _op("tail", ["body"], ["tail"], loop=(0,)),
         ]
-        starts, ends = counted_loop_lifetime_overrides(
-            SimpleNamespace(operations=operations, graph_input_names=["arg0"])
-        )
-        self.assertEqual(starts, {})
-        # The constant is born outside the loop and read on every iteration.
-        self.assertEqual(ends, {"child": 5, "const": 5})
+        graph = SimpleNamespace(operations=operations, graph_input_names=["arg0"])
+        lifetimes = utils_module.buffer_lifetimes(LoopProgram(graph))
+        # The constant is born outside the loop and read on every iteration, so
+        # it lives to the loop's end; child likewise. No start is widened.
+        self.assertEqual(lifetimes["child"], (2, 5))
+        self.assertEqual(lifetimes["const"], (0, 5))
 
 
 class TestCoarseTileNested(unittest.TestCase):
@@ -9313,7 +9323,7 @@ class TestDrainedCollective(unittest.TestCase):
         from torch_spyre._inductor.scratchpad.allocator import (
             _collective_stage_storage_is_private,
         )
-        from torch_spyre._inductor.scratchpad.utils import calculate_liveness
+        from legacy_loop_lifetimes import calculate_liveness
 
         # create_inplace runs the op's Meta impl under the graph's fake mode,
         # and process_kernel reads the FX node being lowered (newer torch
@@ -9865,38 +9875,11 @@ class TestHoistedInputClone(unittest.TestCase):
     def _graph(self, ops):
         return SimpleNamespace(operations=list(ops))
 
-    def test_entry_is_the_outermost_loop_start(self):
-        from torch_spyre._inductor.loop_facts import counted_loop_path
-        from torch_spyre._inductor.scratchpad.utils import counted_loop_entry
-
-        pre = _LoopOp("pre")
-        first = _LoopOp("first", (0,))
-        inner = _LoopOp("inner", (0, 1))
-        later = _LoopOp("later", (0,))
-        other_loop = _LoopOp("other", (1,))
-        ops = [pre, first, inner, later, other_loop]
-        self.assertEqual(counted_loop_path(inner), (0, 1))
-        self.assertIs(counted_loop_entry(ops, inner), first)
-        self.assertIs(counted_loop_entry(ops, later), first)
-        self.assertIs(counted_loop_entry(ops, other_loop), other_loop)
-        self.assertIsNone(counted_loop_entry(ops, pre))
-
-    def test_extern_kernel_with_loop_info_is_not_a_member(self):
-        # Same rule as loop_lifetime_overrides: an extern kernel runs once.
-        from torch_spyre._inductor.loop_facts import counted_loop_path
-        from torch_spyre._inductor.scratchpad.utils import counted_loop_entry
-
-        hoisted_const = _extern_op("const", (0,))
-        member = _LoopOp("member", (0,))
-        self.assertEqual(counted_loop_path(hoisted_const), ())
-        self.assertIs(counted_loop_entry([hoisted_const, member], member), member)
-
     def test_entry_is_the_loop_start_the_lifetime_overrides_reserve_from(self):
         """The hoist position and the reserved interval are the same index."""
         from torch_spyre._inductor import loop_queries as loop_queries_module
         from torch_spyre._inductor.loop_queries import LoopProgram
         from torch_spyre._inductor.scratchpad import utils as utils_module
-        from torch_spyre._inductor.scratchpad.utils import counted_loop_entry
 
         x_dep = SimpleNamespace(name="x")
         pre = _LoopOp("pre")
@@ -9924,7 +9907,7 @@ class TestHoistedInputClone(unittest.TestCase):
             ),
         ):
             starts, ends = utils_module.loop_lifetime_overrides(LoopProgram(graph))
-        entry = counted_loop_entry(ops, reader)
+        entry = utils_module.loop_entry(LoopProgram(graph), reader)
         self.assertEqual(starts["x"], ops.index(entry))
         self.assertEqual(ends["x"], len(ops))
 
@@ -10360,6 +10343,8 @@ class TestHoistedInputClone(unittest.TestCase):
         """
         from collections import namedtuple
 
+        import legacy_loop_lifetimes as legacy_module
+        from legacy_loop_lifetimes import calculate_liveness
         from torch_spyre._inductor import loop_queries as loop_queries_module
         from torch_spyre._inductor.loop_queries import LoopProgram
         from torch_spyre._inductor.scratchpad import utils as utils_module
@@ -10403,12 +10388,17 @@ class TestHoistedInputClone(unittest.TestCase):
                         side_effect=lambda op: rw[op.name],
                     ),
                     patch.object(
+                        legacy_module,
+                        "op_read_writes",
+                        side_effect=lambda op: rw[op.name],
+                    ),
+                    patch.object(
                         loop_queries_module,
                         "op_read_writes",
                         side_effect=lambda op: rw[op.name],
                     ),
                 ):
-                    lifetimes = utils_module.calculate_liveness(graph)
+                    lifetimes = calculate_liveness(graph)
                     starts, ends = utils_module.loop_lifetime_overrides(
                         LoopProgram(graph)
                     )

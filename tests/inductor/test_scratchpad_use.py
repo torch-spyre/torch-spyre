@@ -44,7 +44,8 @@ from torch_spyre._inductor import config as ts_inductor_config
 from torch_spyre._inductor.pass_utils import op_read_writes
 from torch_spyre._inductor.patches import enable_spyre_context
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
-from torch_spyre._inductor.scratchpad.utils import calculate_liveness
+
+from legacy_loop_lifetimes import calculate_liveness
 
 try:
     from ortools.sat.python import cp_model  # noqa: F401
@@ -1489,6 +1490,9 @@ class TestIntermediateReadTwice(BaseTestScratchpadUsage):
 
 class TestLivenessIndicesAreDistinct(BaseTestScratchpadUsage):
     """``calculate_liveness`` records one distinct op index per accessing op.
+
+    ``calculate_liveness`` is now the test oracle's (``legacy_loop_lifetimes``);
+    ``scratchpad.utils.liveness`` is its program-based replacement.
 
     ``rw.reads | rw.writes`` is a set of *dependencies*, not of names, so an op
     touching one buffer through two index expressions contributes two deps naming

@@ -820,10 +820,8 @@ def test_check_current_does_not_walk_when_checks_are_off(monkeypatch):
 
 
 def test_scratchpad_liveness_of_a_program_equals_calculate_liveness():
-    from torch_spyre._inductor.scratchpad.utils import (
-        calculate_liveness,
-        liveness,
-    )
+    from legacy_loop_lifetimes import calculate_liveness
+    from torch_spyre._inductor.scratchpad.utils import liveness
 
     x = _Op("x", writes=["x"], reads=["in0"])
     many = _Op("many", writes=["m"], reads=["c0", "c1", "c2", "c3", "c4"])
@@ -845,12 +843,11 @@ def test_scratchpad_liveness_of_a_program_equals_calculate_liveness():
 
 
 def _both_overrides(ops, inputs=()):
-    """``loop_lifetime_overrides`` of the program and the legacy
-    ``counted_loop_lifetime_overrides`` of the flat graph, for ``ops``."""
-    from torch_spyre._inductor.scratchpad.utils import (
-        counted_loop_lifetime_overrides,
-        loop_lifetime_overrides,
-    )
+    """``loop_lifetime_overrides`` of the program and the oracle's
+    ``counted_loop_lifetime_overrides`` (``legacy_loop_lifetimes``) of the flat
+    graph, for ``ops``."""
+    from legacy_loop_lifetimes import counted_loop_lifetime_overrides
+    from torch_spyre._inductor.scratchpad.utils import loop_lifetime_overrides
 
     graph = SimpleNamespace(operations=ops, graph_input_names=list(inputs))
     flat = SimpleNamespace(operations=OpsView(ops), graph_input_names=list(inputs))
@@ -885,48 +882,48 @@ def _program_ops(specs, built, path=()):
     return out
 
 
+_LOOP_CASES = [
+    # An input read in a loop: alive from the loop's entry to its end.
+    (
+        [("pre", {}), [("k0", {}), ("r", {"reads": ["in0"]}), ("k1", {})]],
+        ["in0"],
+        ({"in0": 1}, {"in0": 4}),
+    ),
+    # A value born before the loop and read inside it.
+    (
+        [("v", {}), [("k0", {}), ("r", {"reads": ["v"]}), ("k1", {})]],
+        [],
+        ({}, {"v": 4}),
+    ),
+    # A value read inside the loop and after it: only the start moves.
+    (
+        [
+            ("pre", {}),
+            [("k0", {}), ("r", {"reads": ["in0"]}), ("k1", {})],
+            ("z", {"reads": ["in0"]}),
+        ],
+        ["in0"],
+        ({"in0": 1}, {}),
+    ),
+    # Born in the outer loop, read in the inner one: the inner loop decides.
+    (
+        [
+            ("pre", {}),
+            [
+                ("v", {}),
+                [("k0", {}), ("r", {"reads": ["v"]}), ("k1", {})],
+                ("z", {}),
+            ],
+        ],
+        [],
+        ({}, {"v": 5}),
+    ),
+]
+_LOOP_CASE_IDS = ["input", "born-before", "read-after", "nested"]
+
+
 @pytest.mark.parametrize("built", [False, True], ids=["stamped", "node"])
-@pytest.mark.parametrize(
-    "specs, inputs, want",
-    [
-        # An input read in a loop: alive from the loop's entry to its end.
-        (
-            [("pre", {}), [("k0", {}), ("r", {"reads": ["in0"]}), ("k1", {})]],
-            ["in0"],
-            ({"in0": 1}, {"in0": 4}),
-        ),
-        # A value born before the loop and read inside it.
-        (
-            [("v", {}), [("k0", {}), ("r", {"reads": ["v"]}), ("k1", {})]],
-            [],
-            ({}, {"v": 4}),
-        ),
-        # A value read inside the loop and after it: only the start moves.
-        (
-            [
-                ("pre", {}),
-                [("k0", {}), ("r", {"reads": ["in0"]}), ("k1", {})],
-                ("z", {"reads": ["in0"]}),
-            ],
-            ["in0"],
-            ({"in0": 1}, {}),
-        ),
-        # Born in the outer loop, read in the inner one: the inner loop decides.
-        (
-            [
-                ("pre", {}),
-                [
-                    ("v", {}),
-                    [("k0", {}), ("r", {"reads": ["v"]}), ("k1", {})],
-                    ("z", {}),
-                ],
-            ],
-            [],
-            ({}, {"v": 5}),
-        ),
-    ],
-    ids=["input", "born-before", "read-after", "nested"],
-)
+@pytest.mark.parametrize("specs, inputs, want", _LOOP_CASES, ids=_LOOP_CASE_IDS)
 def test_loop_lifetime_overrides_equal_the_legacy_overrides_on_the_read_rule(
     specs, inputs, want, built
 ):
@@ -957,3 +954,54 @@ def test_loop_lifetime_overrides_widen_an_advancing_write_over_its_loop():
     got, legacy = _both_overrides(ops)
     assert got == ({}, {"w": 3})
     assert legacy == ({}, {})
+
+
+def _both_lifetimes(ops, inputs=()):
+    """``buffer_lifetimes`` of the program and the oracle's ``legacy_lifetimes`` of
+    the flat graph, for ``ops``."""
+    from legacy_loop_lifetimes import legacy_lifetimes
+    from torch_spyre._inductor.scratchpad.utils import buffer_lifetimes
+
+    graph = SimpleNamespace(operations=ops, graph_input_names=list(inputs))
+    flat = SimpleNamespace(operations=OpsView(ops), graph_input_names=list(inputs))
+    return buffer_lifetimes(LoopProgram(graph)), legacy_lifetimes(flat)
+
+
+@pytest.mark.parametrize("built", [False, True], ids=["stamped", "node"])
+@pytest.mark.parametrize(
+    "specs, inputs", [c[:2] for c in _LOOP_CASES], ids=_LOOP_CASE_IDS
+)
+def test_buffer_lifetimes_equal_the_legacy_lifetimes_on_the_read_rule(
+    specs, inputs, built
+):
+    got, legacy = _both_lifetimes(_program_ops(specs, built), inputs)
+    assert got == legacy
+    # The oracle lists graph inputs first (as `liveness` does); the program's
+    # order is first access, so compare the key sets here.
+    assert sorted(got) == sorted(legacy)
+
+
+def test_buffer_lifetimes_skip_a_storage_reached_only_in_place():
+    # As in the overrides test: mid is live over the loop, but no op names it.
+    init = _Op("target", writes=["target"])
+    k = _stamped("k")
+    w = _stamped("alias", writes=["alias"], advance={0: 64})
+    w.layout = _mutation(_storage("mid", _mutation(_storage("target"))))
+    ops = [init, k, w, _Op("z")]
+    got, _ = _both_lifetimes(ops)
+    assert LoopProgram(ops, input_names=()).live_interval("mid") == (1, 2)
+    assert "mid" not in got
+    assert got["alias"] == (1, 3)  # live from the loop's entry
+    assert got["target"] == (0, 3)  # the storage some op names is widened
+
+
+def test_buffer_lifetimes_widen_an_advancing_write_over_its_loop():
+    # The one expected difference from the oracle: each trip writes the next tile
+    # of w, so w stays live to the loop span's end, plus 1 (exclusive).
+    ops = [_Op("pre"), _stamped("w", writes=["w"], advance={0: 64}), _stamped("k")]
+    got, legacy = _both_lifetimes(ops)
+    assert legacy["w"] == (1, 2)
+    assert got["w"] == (1, 3)
+    assert {n: v for n, v in got.items() if n != "w"} == {
+        n: v for n, v in legacy.items() if n != "w"
+    }
