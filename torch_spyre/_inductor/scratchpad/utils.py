@@ -15,7 +15,8 @@
 
 import math
 from collections.abc import Collection, Mapping, Sequence
-from typing import Optional
+from sympy import Expr, Symbol
+from typing import Any, Optional
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
@@ -27,12 +28,16 @@ from torch.utils._sympy.value_ranges import ValueRanges, bound_sympy
 
 
 from torch_spyre._C import get_device_size_in_bytes
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.loop_facts import (
     counted_loop_path,
+    is_looped,
     output_advances_anywhere,
     read_advances_anywhere,
 )
+from torch_spyre._inductor.loop_node import LoopCarryRecord
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import (
     PerCoreView,
     _per_core_view_on_buf,
@@ -42,6 +47,14 @@ from torch_spyre._inductor.pass_utils import (
 )
 from torch._inductor.ir import MutationLayoutSHOULDREMOVE, ComputedBuffer
 from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
+
+
+def is_loop_carry_storage(op: Any) -> bool:
+    """True only for storage explicitly created as a counted-loop carry."""
+
+    record = getattr(op, "_loop_carry_record", None)
+    return isinstance(record, LoopCarryRecord) and record.storage_name == op.get_name()
+
 
 # Op outputs NOT eligible for LX-pinning; every other op is eligible by
 # default. `convolution` is aten's direct-conv op name; it is listed because a
@@ -109,15 +122,50 @@ def calculate_liveness(graph: GraphLowering) -> dict[str, list[int]]:
     return liveness
 
 
-def counted_loop_group_path(op: Operation) -> tuple[int, ...]:
-    """The counted-loop group path ``op`` runs in, outermost first; ``()`` if none.
+def liveness(program: LoopProgram) -> dict[str, list[int]]:
+    """:func:`calculate_liveness` of the program's graph, from the program.
 
-    Mirrors scheduler._loop_group_id: only SchedulerNodes join a counted loop.
-    An extern kernel keeps its loop_info (e.g. a loop-body constant that
-    dedup_and_promote_constants hoisted to the graph head) but runs once,
-    outside the loop.
-    """
-    return counted_loop_path(op)
+    The same dict: every graph input first, seeded with ``[]``, then each buffer
+    some op accesses, in order of first access, mapped to its sorted distinct
+    slots.  ``program`` must be built from the graph, or with ``input_names=``
+    (it needs the graph's input names).  Call
+    ``program.check_current(graph, where=...)`` first where the graph may have
+    been edited since the program was built."""
+    uses: dict[str, list[int]] = {name: [] for name in program.input_names()}
+    for name in program.accessed_buffers():
+        uses[name] = program.uses(name)
+    return uses
+
+
+def loop_lifetime_overrides(
+    program: LoopProgram,
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Lifetime bounds past a buffer's flat uses, from ``program``'s loops.
+
+    For each buffer some op accesses, ``live_interval`` widens its uses' range
+    where a loop needs it: a value born outside a loop and read inside it stays
+    alive through that loop (the back edge), a carry through its own loop, and a
+    write that advances through the loop it advances in.  Returns
+    ``(starts, ends)``: ``starts[name]`` is the interval's first slot where it is
+    before the first use, and ``ends[name]`` one past its last slot (exclusive,
+    like :func:`counted_loop_lifetime_overrides`) where it is after the last use.
+    A buffer with no uses (a storage reached only through an in-place write) is
+    skipped: it has no flat lifetime to extend.  Keys follow
+    ``program.accessed_buffers()``.  Call ``program.check_current(graph, ...)``
+    first where the graph may have changed since the program was built."""
+    starts: dict[str, int] = {}
+    ends: dict[str, int] = {}
+    for name in program.accessed_buffers():
+        uses = program.uses(name)
+        interval = program.live_interval(name)
+        if not uses or interval is None:
+            continue
+        lo, hi = interval
+        if lo < uses[0]:
+            starts[name] = lo
+        if hi > uses[-1]:
+            ends[name] = hi + 1
+    return starts, ends
 
 
 def counted_loop_entry(
@@ -125,18 +173,36 @@ def counted_loop_entry(
 ) -> Optional[Operation]:
     """First operation of the outermost counted loop that ``op`` runs in.
 
-    ``None`` when ``op`` is not a counted-loop member.  "First" is the same
-    textual position :func:`counted_loop_lifetime_overrides` uses as that loop's
-    start, so a value placed immediately before the returned operation is
-    inside the interval those overrides already reserve for a value born
-    outside the loop and read inside it.
+    ``None`` when ``op`` is not a counted-loop member.  "First" is the first
+    operation stamped with that loop's path; it sees only ``loop_member``
+    stamps, not the body of a built ``LoopNode``.  :func:`loop_entry` is its
+    execution-model replacement, and the one that agrees with the loop start
+    :func:`loop_lifetime_overrides` reserves from.
     """
-    outer = counted_loop_group_path(op)[:1]
+    outer = counted_loop_path(op)[:1]
     if not outer:
         return None
-    return next(
-        (o for o in operations if counted_loop_group_path(o)[:1] == outer), None
-    )
+    return next((o for o in operations if counted_loop_path(o)[:1] == outer), None)
+
+
+def loop_entry(program: LoopProgram, op: Operation) -> Optional[Operation]:
+    """First operation of the outermost loop ``op`` runs in, per ``program``.
+
+    The execution-model replacement for :func:`counted_loop_entry`: the loop
+    is ``program.outermost(op)`` (a built ``LoopNode`` or a pending loop) and
+    its first operation is the first slot of ``program.span``, which is the
+    start :func:`loop_lifetime_overrides` uses, so a value placed immediately
+    before the returned operation is inside the interval those overrides
+    reserve for a value born outside the loop and read inside it.  ``None``
+    when ``op`` runs in no loop.  Call ``program.check_current(graph, ...)``
+    first where the graph may have changed since the program was built.
+    """
+    outer = program.outermost(op)
+    if outer is None:
+        return None
+    span = program.span(outer)
+    assert span is not None  # op runs in it, so the loop has a slot
+    return program.ops()[span[0]]
 
 
 def counted_loop_lifetime_overrides(
@@ -150,12 +216,12 @@ def counted_loop_lifetime_overrides(
     A value born outside a loop and read inside it must stay alive through that
     loop, including the backedge from its last textual read to its first read in
     the next iteration. Model it as live for the loop's full textual interval.
-    This records that storage fact without adding fake reads to
-    :func:`calculate_liveness`, while unrelated loop-local temporaries retain
+    This records that storage fact without adding fake reads to the flat uses
+    (:func:`liveness`), while unrelated loop-local temporaries retain
     their ordinary per-iteration lifetimes.
     """
 
-    group_path = counted_loop_group_path
+    group_path = counted_loop_path
 
     loop_start: dict[tuple[int, ...], int] = {}
     loop_end: dict[tuple[int, ...], int] = {}
@@ -390,32 +456,24 @@ def _is_tiled_advancing(op: Operation) -> bool:
     JSON (see ``compute_ops.py``'s ``is_tiled_lx`` check), so a buffer that
     advances per loop iteration has no way to express its address change if
     pinned to LX. This derives the same answer ``is_tiled_lx`` derives, but
-    earlier (at IR/allocation time) and directly from ``loop_info``, letting
-    the allocator exclude such buffers from LX candidacy up front instead of
-    crashing at codegen time.
+    earlier (at IR/allocation time) and directly from the write's index,
+    letting the allocator exclude such buffers from LX candidacy up front
+    instead of crashing at codegen time.
 
-    Note this checks ``output_tiled_dims`` -- whether *this op's own write*
-    advances -- not ``loop_tiled_dims``, which only says the op is tiled at
+    Note this asks whether *this op's own write* advances (its index has a
+    nonzero coefficient on a loop variable), not whether the op is tiled at
     all. A loop-internal buffer (e.g. drained by a copy op every iteration)
     can be tiled yet have its own write pinned at a fixed address; such a
-    buffer is LX-eligible.
-
-    Also checks ``squeezed_advance_output``: a dim tiled down to per-tile
-    extent 1 (e.g. a coarse-tiled batch dim with one tile per iteration) is
-    squeezed out of the write's own index entirely, so it never appears in
-    ``output_tiled_dims`` even though the write's device address genuinely
-    advances every iteration (see ``loop_info.py``'s
-    ``squeezed_advance_output`` docstring). Missing this let a
-    mutation_write_back accumulator (e.g. flash attention's running max/
-    denominator carry) reside in LX, where the advance later crashed --
-    or, if the crash path were ever bypassed, silently pinned every
-    iteration to the same address.
+    buffer is LX-eligible. A dim tiled down to per-tile extent 1 is squeezed out
+    of the write's own dims but still moves the address, and the index shows it:
+    missing it once let a mutation_write_back accumulator (e.g. flash attention's
+    running max/denominator carry) reside in LX, where the advance later crashed.
     """
     layout = getattr(op, "layout", None)
     if not isinstance(layout, FixedTiledLayout):
         return False
-    # The record test (False without a loop_info) lives in loop_facts; the
-    # layout gate above is an LX question and stays here.
+    # The loop fact (False for an op in no loop) lives in loop_facts; the layout
+    # gate above is an LX question and stays here.
     return output_advances_anywhere(op)
 
 
@@ -429,33 +487,23 @@ def _is_read_advancing_anywhere(
     op *reads* ``name`` via a reference that advances across that reader's
     own coarse-tile loop (e.g. a full HBM buffer with a fixed write, copied
     into a nested tile every outer iteration). ``SpyreKernel.
-    _general_tile_advance`` derives a read reference's
-    ``device_tile_advance_expr`` from the *consuming* op's own
-    ``loop_info.tiled_dims_per_read``, not from the producer's
-    ``output_tiled_dims`` -- so a reader can advance even when the
+    _index_tile_advance`` derives a read reference's
+    ``device_tile_advance_expr`` from the *consuming* op's own index, not
+    from the producer's write -- so a reader can advance even when the
     producer's own write is fixed. ``compute_ops.py``'s ``is_tiled_lx``
     check applies to every ``TensorArg`` (read and write) at codegen time,
     so missing this at allocation time defers the same
     ``NotImplementedError`` to codegen instead of routing the buffer to
     HBM up front.
 
-    Mirrors ``_general_tile_advance``'s own positional dep-index matching:
-    for each reader op, ``name``'s occurrences among that op's
-    ``MemoryDep`` reads are matched in order to
-    ``loop_info.tiled_dims_per_read`` by position.
+    For each reader op, each of ``name``'s ``MemoryDep`` reads is asked
+    whether its index moves with one of the op's loop variables.
     """
     for reader_op, dep in buf_user_deps.get(name, []):
-        if getattr(reader_op, "loop_info", None) is None:
+        if not is_looped(reader_op):
             continue
-        # read_advances_anywhere answers from the record at dep's position
-        # among the reader's MemoryDep reads, and is False when dep is not
-        # one of them (it is name's write on this op), when dep lies past
-        # the end of tiled_dims_per_read, and when every level of its tiled
-        # and squeezed entries is empty (e.g. [[], []]: _general_tile_advance
-        # contributes no term for an empty level).  The squeezed entry
-        # covers a dim tiled down to per-tile extent 1, which is squeezed out
-        # of the read's own index and so never appears in tiled_dims_per_read
-        # (see loop_info.py's squeezed_advance_per_read docstring).
+        # read_advances_anywhere is False when dep is not one of the reader's
+        # MemoryDep reads (it is name's write on this op).
         read_deps = [
             d for d in op_read_writes(reader_op).reads if isinstance(d, MemoryDep)
         ]
@@ -752,6 +800,19 @@ def get_op_pointwise_inputs(op: Operation) -> list[str]:
     ]
 
 
+def _padded_it_space(op: Operation) -> dict[Symbol, Expr]:
+    """``op``'s padded iteration extents, or ``{}`` (keep ``dep.ranges``) for
+    an op that is not divided by work division."""
+    from torch_spyre._inductor.work_division import padded_iteration_space
+
+    if not isinstance(op, ComputedBuffer):
+        return {}
+    try:
+        return padded_iteration_space(op)
+    except Unsupported:
+        return {}
+
+
 def _would_produce_lx_back_gap(
     graph: GraphLowering,
     buf_name: str,
@@ -764,6 +825,9 @@ def _would_produce_lx_back_gap(
     Generic LX gaps remain unsupported. The allocator may admit only a
     certified prefix-slice gather whose unsplit-K consumer uses a uniform
     outer tail gap, with a guaranteed disjoint full-buffer copy.
+
+    The coverage is measured over the padded extents that codegen actually
+    iterates over, so a padded dim that is fully iterated has no gap.
     """
     from .lx_relayout import local_lx_subrange_geometry
 
@@ -773,6 +837,7 @@ def _would_produce_lx_back_gap(
 
     for use_idx in uses:
         op = graph.operations[use_idx]
+        padded = _padded_it_space(op)
         rw = op_read_writes(op)
         for dep in rw.reads | rw.writes:
             if dep.name != buf_name:
@@ -788,13 +853,16 @@ def _would_produce_lx_back_gap(
                 coords = device_coordinates(stl, dep, None)
             except Exception:
                 continue
+            ranges: dict[Symbol, Expr] = {
+                sym: padded.get(sym, extent) for sym, extent in dep.ranges.items()
+            }
             for d, coord_expr in enumerate(coords[:-1]):
                 syms = coord_expr.free_symbols
                 if not syms:
                     if device_size[d] > 1:
                         return True
                     continue
-                if any(sym not in dep.ranges for sym in syms):
+                if any(sym not in ranges for sym in syms):
                     continue
                 # A device coordinate may be walked by several iteration symbols
                 # (``2*d0 + floor(d2/64)``), so the covered extent is the
@@ -805,10 +873,7 @@ def _would_produce_lx_back_gap(
                     int(
                         bound_sympy(
                             coord_expr,
-                            {
-                                sym: ValueRanges(0, int(dep.ranges[sym]) - 1)
-                                for sym in syms
-                            },
+                            {sym: ValueRanges(0, int(ranges[sym]) - 1) for sym in syms},
                         ).upper
                     )
                     + 1
@@ -826,7 +891,7 @@ def _would_produce_lx_back_gap(
                 )
 
                 if overlapping_coordinate_extents(
-                    coord_expr, {sym: int(dep.ranges[sym]) for sym in syms}
+                    coord_expr, {sym: int(ranges[sym]) for sym in syms}
                 ):
                     return True
     return False

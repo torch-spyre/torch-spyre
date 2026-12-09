@@ -49,6 +49,29 @@ def compute_tile_stride(size, stride, tile_size):
     return tile_stride
 
 
+def compute_uneven_tile_stride(size, stride, tile_size):
+    """
+    Tile strides for a tile at least one of whose sizes does not divide the
+    tensor's (an uneven coarse tiling, #741).
+
+    The tensor's strides cannot be scaled by tile counts then, so the tile is
+    laid out densely in the tensor's dimension order (increasing stride). It is
+    a buffer of its own -- the loop's tile -- so any dense order is a valid
+    layout for it; keeping the tensor's order keeps the device layout's
+    stick dim where it was. Irregular dimensions get stride zero, as in
+    ``compute_tile_stride``.
+    """
+    dims = [d for d, (s, t) in enumerate(zip(size, stride)) if s != 1 and t != 0]
+    dims.sort(key=lambda i: stride[i])
+    tile_stride = [sympy.S.Zero] * len(tile_size)
+    running = sympy.S.One
+    for d in dims:
+        if tile_size[d] > 1:
+            tile_stride[d] = running
+            running *= tile_size[d]
+    return tile_stride
+
+
 def compute_tile_offset(offset, paired_strides):
     """
     Convert tensor offset to tile offset.
@@ -76,12 +99,12 @@ def decompose_index_for_tiling(index, var_ranges):
     symbols. Tiling of indexes with ModularIndexing is not supported. Tiling of
     indexes with negative coefficients is not supported.
     """
-    vars = set(var_ranges.keys())
+    var_set = set(var_ranges.keys())
     vars_found = set()
     offset = sympy.S.Zero
     atoms = []
     for term in index.as_ordered_terms():
-        term_vars = list(set(term.free_symbols) & vars)
+        term_vars = list(set(term.free_symbols) & var_set)
         if len(term_vars) == 0:
             offset += term
             continue
@@ -142,7 +165,9 @@ def compute_tile_index(index, var_ranges, size, stride, tile_stride):
     dims = [d for d, (s, t) in enumerate(zip(size, stride)) if s != 1 and t != 0]
     stride = [stride[d] for d in dims]
     tile_stride = [tile_stride[d] for d in dims]
-    paired_strides = list(reversed(sorted(zip(stride, tile_stride))))
+    # Not sorted(reverse=True): that compares in a different order, and comparing
+    # symbolic strides can raise, so the two forms can fail on different inputs.
+    paired_strides = list(reversed(sorted(zip(stride, tile_stride))))  # NOSONAR
     tile_index = compute_tile_offset(offset, paired_strides)
     # handle iteration variables
     for atom in atoms:

@@ -1,0 +1,12 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/torch-spyre/torch-spyre/main/extensions/spyre-bench/spyre_bench/core/schemas/resources.schema.json
+# What is under test for the models suite: the Spyre op library reached through the adapters, at the
+# repository's default precision. The model is not part of the System -- it varies per case and comes
+# from tests/model_lists/perf.yaml, through the bundle's model slot.
+#
+# The name is `op-library` because that is the name the model-layer bundle's Benchmark refers to; a
+# bundle names its System rather than spelling it out, so each adopter says for itself which library,
+# precision and harness are under test. `system.name` is a recorded property, never part of an id.
+apiVersion: bench/v1alpha1
+kind: System
+metadata: {name: op-library, description: "torch-spyre op library through the hf-adapters harness, fp16"}
+spec: {type: kernel/op-library, backend: spyre, library: torch-spyre, precision: fp16, harness: kernel-bench}

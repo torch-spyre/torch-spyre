@@ -12,12 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""IR-level unit tests for insert_bmm_padding.
+"""Tests for padding: insert_bmm_padding at the IR level, and compiled ops on
+padded device layouts.
 
-Tests hook into CustomPreSchedulingPasses after insert_bmm_padding runs to inspect
-the operations list directly, without requiring end-to-end compilation to succeed.
+The IR-level classes hook into CustomPreSchedulingPasses after
+insert_bmm_padding runs and inspect the operations list directly, without
+requiring end-to-end compilation to succeed. The remaining classes compile and
+run on the device and compare against CPU.
 """
 
+import dataclasses
 import math
 import unittest
 from unittest.mock import patch
@@ -31,19 +35,23 @@ from torch._inductor.ir import (
     ComputedBuffer,
     FixedLayout,
     InputBuffer,
+    MutationLayoutSHOULDREMOVE,
     Operation,
     Reduction,
 )
 from torch._inductor.graph import GraphLowering
+from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
 )
 
-from torch_spyre._C import get_elem_in_stick
+
+from torch_spyre._C import get_elem_in_stick, SpyreTensorLayout
 from torch_spyre._inductor import config as ts_inductor_config
 from torch_spyre._inductor import passes
+from torch_spyre._inductor.codegen import superdsc
 from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
 from torch_spyre._inductor.constants import BATCH_MATMUL_OP
 from torch_spyre._inductor.ir import FixedTiledLayout, SpyreConstantFallback
@@ -55,8 +63,13 @@ from torch_spyre._inductor.padding import (
     _restickify_input_required_extent,
 )
 from torch_spyre._inductor.scratchpad import allocator
+from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad import utils as scratchpad_utils
-from utils_inductor import try_reinterpret_host_shape
+from utils_inductor import (
+    try_reinterpret_host_shape,
+    total_core_split,
+    cached_randn,
+)
 
 
 Ts = TypeVarTuple("Ts")
@@ -968,57 +981,17 @@ class TestInsertPaddingIR(unittest.TestCase):
     def test_padded_read_step_shared_by_two_dims_is_rejected(self) -> None:
         """A per-trip step that two non-trivial dims of y could own is an error.
 
-        The stamped step is a stride of y's layout; when two dims of size above one
-        share it, there is no telling which one the loop walks, and re-striding the
+        The step is a stride of y's layout; when two dims of size above one share
+        it, there is no telling which one the loop walks, and re-striding the
         wrong one would read the wrong place after the first trip.  It must raise
         rather than leave the unpadded step in place (#5573).
         """
-        from torch._inductor.ir import FixedLayout
-
         from torch_spyre._inductor.errors import Unsupported
-        from torch_spyre._inductor.padding import (
-            _refresh_loop_advance_for_padded_read,
-        )
-
-        class _Buf:
-            def __init__(self, name, size, stride):
-                self._name = name
-                self._layout = FixedLayout(
-                    torch.device("cpu"), torch.float16, size, stride
-                )
-
-            def get_name(self):
-                return self._name
-
-            def get_layout(self):
-                return self._layout
+        from torch_spyre._inductor.padding import restride_loop_step
 
         # Two dims of size 2 and 3 share stride 4 (an overlapping view).
-        y = _Buf("y", [2, 3, 5], [4, 4, 1])
-        padded = _Buf("y_padded", [2, 3, 8], [24, 8, 1])
-
-        from torch_spyre._inductor.loop_info import CoarseTileInfo
-
-        info = CoarseTileInfo(
-            loop_group_id=(0,),
-            loop_count=[2],
-            loop_tiled_dims=[[]],
-            squeezed_advance_per_read=[[[(4, 1)]]],
-        )
-
-        class _Op:
-            loop_info = info
-
-            def get_read_writes(self):
-                from torch._inductor.dependencies import MemoryDep
-                import sympy
-
-                x = sympy.Symbol("d0")
-                dep = MemoryDep("y_padded", x, (x,), (6,))
-                return type("RW", (), {"reads": [dep]})()
-
         with self.assertRaisesRegex(Unsupported, "cannot tell which dim"):
-            _refresh_loop_advance_for_padded_read(_Op(), y, padded)
+            restride_loop_step(4, [2, 3, 5], [4, 4, 1], [24, 8, 1], "y")
 
     def test_transposed_y_unaligned_k_pads_then_restickifies(self) -> None:
         """``x @ w.t()`` with unaligned K -- the ``nn.Linear`` weight pattern.
@@ -1077,6 +1050,99 @@ class TestInsertPaddingIR(unittest.TestCase):
         )
 
         torch.testing.assert_close(fn(x_cpu, w_cpu), result.cpu(), atol=0.5, rtol=0.05)
+
+    def _assert_pads_y_operand(
+        self, ops: list[Operation], k: int, padded_size: list[int]
+    ) -> None:
+        """One matmul over K, reading one padded copy of y at ``padded_size``."""
+        matmuls = self._matmul_ops(ops)
+        self.assertEqual(len(matmuls), 1, "Expected exactly one matmul op")
+        mm = matmuls[0]
+        reduction = mm.data
+        assert isinstance(reduction, Reduction)
+        self.assertEqual(int(reduction.reduction_ranges[0]), k)
+        padded = self._padded_buf_ops(self._ops_before(ops, mm))
+        self.assertEqual(len(padded), 1, "expected exactly one padded buffer")
+        self.assertEqual(
+            [int(s) for s in padded[0].get_size()],
+            padded_size,
+            "y is padded along its K in the operand's own shape",
+        )
+        self.assertIn(
+            padded[0].get_name(),
+            self.captured_read_names[mm.get_name()],
+            "the matmul must read the padded copy of y",
+        )
+
+    def test_y_view_folding_k_into_one_buffer_dim_pads_the_operand(self) -> None:
+        """y is ``b.view(B, G, N)`` of a ``[B, G * N]`` buffer, with K = G unaligned.
+
+        The view puts K inside one host dim of the buffer (coordinate ``n + N * k``),
+        so that dim is not K and cannot be padded to K_padded in place: it would be
+        "padded" from G * N down to K_padded.  The pass pads a copy of the operand
+        as the matmul reads it, ``[B, K_padded, N]``.
+        """
+        dtype = torch.float16
+        stick_size = get_elem_in_stick(dtype)
+        B, H, G, N = 4, 16, 2, 128
+        assert G % stick_size != 0
+
+        e_cpu = torch.zeros(H, G, dtype=dtype)
+        e_cpu[torch.arange(H), torch.arange(H) // (H // G)] = 1
+        b_cpu = torch.randn(B, G * N, dtype=dtype)
+
+        def fn(e, b):
+            return torch.matmul(e, torch.nn.functional.silu(b).view(B, G, N))
+
+        ops, result = self.compile_and_run(fn, (e_cpu.to("spyre"), b_cpu.to("spyre")))
+        self._assert_pads_y_operand(ops, G, [B, stick_size, N])
+        # The one-hot e copies one fp16 SiLU value into each output element.
+        expected = fn(e_cpu.float(), b_cpu.float())
+        torch.testing.assert_close(result.cpu().float(), expected, atol=1e-2, rtol=1e-2)
+
+    def test_y_view_of_a_slice_folding_k_pads_the_operand(self) -> None:
+        """As above, with y a slice of a wider buffer: the ``B`` part of an in_proj's
+        ``[x | B | C]`` output.  K's coordinate also carries the slice offset
+        (``n + N * k + INNER``).
+        """
+        dtype = torch.float16
+        stick_size = get_elem_in_stick(dtype)
+        B, H, G, N, INNER = 4, 16, 2, 128, 1024
+        e_cpu = torch.zeros(H, G, dtype=dtype)
+        e_cpu[torch.arange(H), torch.arange(H) // (H // G)] = 1
+        xbc_cpu = torch.randn(B, INNER + 2 * G * N, dtype=dtype)
+
+        def fn(e, xbc):
+            _, b, _ = torch.nn.functional.silu(xbc).split([INNER, G * N, G * N], -1)
+            return torch.matmul(e, b.view(B, G, N))
+
+        ops, result = self.compile_and_run(fn, (e_cpu.to("spyre"), xbc_cpu.to("spyre")))
+        self._assert_pads_y_operand(ops, G, [B, stick_size, N])
+        expected = fn(e_cpu.float(), xbc_cpu.float())
+        torch.testing.assert_close(result.cpu().float(), expected, atol=1e-2, rtol=1e-2)
+
+    def test_y_slice_along_k_pads_only_the_slice(self) -> None:
+        """``x @ w[:K]`` reads K rows of a weight with more than K_padded rows.
+
+        K's coordinate is K's own, but its host dim holds R > K_padded rows, so
+        padding that dim to K_padded would shrink it.  The pass pads a copy of the
+        ``[K, N]`` slice instead.
+        """
+        dtype = torch.float16
+        stick_size = get_elem_in_stick(dtype)
+        M, K, R, N = 55, 67, 200, 128
+        k_padded = K + stick_size - K % stick_size
+        assert K % stick_size != 0 and R > k_padded
+
+        x_cpu = torch.randn(M, K, dtype=dtype)
+        w_cpu = torch.randn(R, N, dtype=dtype)
+
+        def fn(x, w):
+            return x @ w[:K]
+
+        ops, result = self.compile_and_run(fn, (x_cpu.to("spyre"), w_cpu.to("spyre")))
+        self._assert_pads_y_operand(ops, K, [k_padded, N])
+        torch.testing.assert_close(fn(x_cpu, w_cpu), result.cpu(), atol=0.1, rtol=0.1)
 
     def test_linear_unaligned_in_features(self) -> None:
         """``F.linear`` (bias included) compiles and is correct for unaligned
@@ -1474,6 +1540,471 @@ class TestMatmulPaddingNaN(unittest.TestCase):
         result = compiled(a_spyre, b_spyre)
         expected = fn(a_cpu, b_cpu)
         self._assert_matches_cpu_and_has_no_nan(result, expected)
+
+
+# (activation shape, kernel shape) for each layout batchmatmul is lowered from.
+# N (the kernel's last dim) is never a multiple of the stick (64 elements at
+# fp16, 32 at fp32), so the kernel and the output carry padding columns.
+MATMUL_NAN_PAD_CASES = {
+    "2d": ((64, 128), (128, 100)),
+    "decode_m1": ((1, 256), (256, 438)),  # 7 sticks of N, split over cores
+    "n_below_stick": ((33, 64), (64, 10)),
+    "k_unaligned": ((64, 100), (100, 130)),  # K padded by copies, N masked
+    "3d": ((3, 64, 128), (3, 128, 100)),
+    "3d_shared_weight": ((3, 64, 128), (128, 100)),
+    "4d": ((2, 3, 64, 128), (2, 3, 128, 100)),
+    "4d_shared_weight": ((2, 3, 64, 128), (128, 100)),
+    "broadcast_activation_batch": ((1, 64, 128), (4, 128, 100)),
+    "broadcast_weight_batch": ((4, 64, 128), (1, 128, 100)),
+    "broadcast_heads": ((2, 1, 64, 128), (2, 3, 128, 100)),
+}
+
+MATMUL_NAN_PAD_CORES = [1, 4, 32]
+
+MATMUL_NAN_PAD_DTYPES = [torch.float16]
+
+# Reading back the padding of an M=1 output fails in the copy to the host (out
+# of bounds for its storage), so a padding check cannot see the decode case;
+# test_chained_matmul covers it through the visible values instead.
+# TODO: read back the M=1 padding and drop this exclusion.
+MATMUL_NAN_PAD_READBACK_CASES = [
+    case for case, (a_shape, _) in MATMUL_NAN_PAD_CASES.items() if a_shape[-2] != 1
+]
+
+
+def _stick_padded(n: int, dtype: torch.dtype) -> int:
+    elems = get_elem_in_stick(dtype)
+    return math.ceil(n / elems) * elems
+
+
+def _nan_padded_kernel(
+    shape: tuple[int, ...], dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A spyre kernel of ``shape`` whose padding columns hold NaN.
+
+    The tensor is built on the host at the stick-padded width with NaN past the
+    logical N, copied to the device and reinterpreted at ``shape``, so the NaN
+    sits in the device padding. Returns the device tensor and its CPU values.
+    """
+    *lead, k, n = shape
+    full = torch.randn(*lead, k, _stick_padded(n, dtype), dtype=dtype)
+    full[..., n:] = float("nan")
+    device = try_reinterpret_host_shape(full.to("spyre"), [*lead, k, n])
+    return device, full[..., :n].clone()
+
+
+@instantiate_parametrized_tests
+class TestMatmulCoordinateMaskingNaN(unittest.TestCase):
+    """A matmul masks its kernel's padding columns, so NaN there stays out.
+
+    The kernel's padding columns only reach the output's padding columns, so a
+    lone matmul shows correct values with or without the mask. Without it the
+    output padding is NaN, though, and a consumer that reads it, such as a
+    matmul taking the output as its activation (N becomes its K), returns NaN.
+    Each test fails without the mask in ``_get_matmul_coordinate_mask``.
+    """
+
+    def setUp(self) -> None:
+        # Every parametrization compiles the same code object, and Dynamo's
+        # guards do not cover the Spyre config: without a reset, a run with
+        # other sencores/lx_planning would reuse the first run's kernels.
+        torch._dynamo.reset()
+
+    def _assert_close_to_cpu(self, result: torch.Tensor, expected: torch.Tensor):
+        result_cpu = result.cpu()
+        self.assertFalse(
+            result_cpu.isnan().any().item(), "compiled Spyre output contains NaN"
+        )
+        # fp16 accumulation on the device against an fp32 reference: the
+        # error stays below 0.5% of the output's magnitude on these shapes, so
+        # 1% bounds it without hiding a wrong column.
+        scale = expected.abs().max().item()
+        torch.testing.assert_close(
+            result_cpu.float(), expected, rtol=1e-2, atol=1e-2 * scale
+        )
+
+    def _assert_padding_is_zero(self, result: torch.Tensor):
+        *lead, n = result.shape
+        full = try_reinterpret_host_shape(
+            result, [*lead, _stick_padded(n, result.dtype)]
+        ).cpu()
+        padding = full[..., n:]
+        self.assertTrue(
+            (padding == 0).all().item(),
+            f"output padding is not 0 (masked to 0): {padding.unique()}",
+        )
+
+    @parametrize("dtype", MATMUL_NAN_PAD_DTYPES)
+    @parametrize("cores", MATMUL_NAN_PAD_CORES)
+    @parametrize("kernel", ["graph_input", "computed_hbm", "computed_lx"])
+    @parametrize("case", MATMUL_NAN_PAD_READBACK_CASES)
+    def test_padded_kernel_columns(self, case, kernel, cores, dtype) -> None:
+        a_shape, w_shape = MATMUL_NAN_PAD_CASES[case]
+        torch.manual_seed(0)
+        a_cpu = torch.randn(a_shape, dtype=dtype)
+        w_spyre, w_cpu = _nan_padded_kernel(w_shape, dtype)
+
+        if kernel == "graph_input":
+
+            def fn(x, w):
+                return x @ w
+
+        else:
+            # The kernel and the output are intermediates, which LX planning
+            # places in LX; the pointwise ops carry the padding through as is.
+            def fn(x, w):
+                return (x @ (w * 2)) * 0.5
+
+        placements: list[dict[str, str]] = []
+        real_parse_op_spec = superdsc.parse_op_spec
+
+        def record_placements(*args, **kwargs):
+            spec, mapping = real_parse_op_spec(*args, **kwargs)
+            if spec.opfunc == BATCH_MATMUL_OP:
+                placements.append(
+                    {
+                        role: next(iter(arg.allocation))
+                        for role, arg in zip(("kernel", "output"), spec.args[1:])
+                    }
+                )
+            return spec, mapping
+
+        with (
+            ts_inductor_config.patch(
+                {"sencores": cores, "lx_planning": kernel == "computed_lx"}
+            ),
+            # A compile served from the FX graph cache skips codegen, so the
+            # placements would not be recorded.
+            t_inductor_config.patch(force_disable_caches=True),
+            patch.object(superdsc, "parse_op_spec", side_effect=record_placements),
+        ):
+            result = torch.compile(fn, fullgraph=True, dynamic=False)(
+                a_cpu.to("spyre"), w_spyre
+            )
+
+        self.assertTrue(placements, "no batchmatmul was compiled")
+        if kernel == "computed_lx":
+            self.assertTrue(
+                any("lx" in p.values() for p in placements),
+                f"no matmul kernel or output was placed in LX: {placements}",
+            )
+        else:
+            self.assertTrue(
+                all("lx" not in p.values() for p in placements),
+                f"a matmul kernel or output was placed in LX: {placements}",
+            )
+        self._assert_close_to_cpu(result, fn(a_cpu.float(), w_cpu.float()))
+        self._assert_padding_is_zero(result)
+
+    @parametrize("dtype", MATMUL_NAN_PAD_DTYPES)
+    @parametrize("cores", MATMUL_NAN_PAD_CORES)
+    @parametrize("memory", ["hbm", "lx"])
+    @parametrize("case", list(MATMUL_NAN_PAD_CASES))
+    def test_chained_matmul(self, case, memory, cores, dtype) -> None:
+        """``(x @ w) @ y``: the first output's padding becomes the second K."""
+        a_shape, w_shape = MATMUL_NAN_PAD_CASES[case]
+        torch.manual_seed(0)
+        a_cpu = torch.randn(a_shape, dtype=dtype)
+        w_spyre, w_cpu = _nan_padded_kernel(w_shape, dtype)
+        y_cpu = torch.randn(w_shape[-1], 64, dtype=dtype)
+
+        def fn(x, w, y):
+            return (x @ w) @ y
+
+        with ts_inductor_config.patch(
+            {"sencores": cores, "lx_planning": memory == "lx"}
+        ):
+            result = torch.compile(fn, fullgraph=True, dynamic=False)(
+                a_cpu.to("spyre"), w_spyre, y_cpu.to("spyre")
+            )
+        self._assert_close_to_cpu(
+            result, fn(a_cpu.float(), w_cpu.float(), y_cpu.float())
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class _BufferRecord:
+    """One ``ComputedBuffer``'s layout as pre-scheduling left it.
+
+    The fields are copies, not the layout itself. Kernel preparation can later
+    demote a buffer out of LX by clearing its layout's allocation in place, and
+    the record has to keep what LX planning chose.
+
+    Attributes:
+        is_output: Whether the buffer is a graph output.
+        device_size: The buffer's device size.
+        allocation: The buffer's allocation as LX planning left it, e.g.
+            ``{"lx": 0}``; empty for HBM.
+        layout: The live layout, not a copy. Kernel preparation demotes a buffer
+            by clearing this layout's allocation in place, so after the compile
+            :attr:`final_allocation` shows where the buffer ended up.
+    """
+
+    is_output: bool
+    device_size: list[int]
+    allocation: dict[str, int]
+    layout: FixedTiledLayout = dataclasses.field(compare=False, repr=False)
+
+    @property
+    def final_allocation(self) -> dict[str, int]:
+        """The buffer's allocation after the compile, demotions included."""
+        return dict(self.layout.allocation)
+
+
+class _RecordLayouts(CustomPreSchedulingPasses):
+    """Pre-scheduling passes that record every ``ComputedBuffer``'s layout.
+
+    Patch this class over ``passes.CustomPreSchedulingPasses``. After the
+    built-in passes, including LX planning, it stores a :class:`_BufferRecord`
+    per ``ComputedBuffer``, keyed by buffer name. Constants
+    (``SpyreConstantFallback``) are not recorded.
+
+    Records collect on the class across compiles until :meth:`drain` is called,
+    so call it before the compile as well as after.
+    """
+
+    _seen: dict[str, _BufferRecord] = {}
+
+    @classmethod
+    def drain(cls) -> dict[str, _BufferRecord]:
+        """Return the records made since the last drain, and clear them."""
+        seen = cls._seen
+        cls._seen = {}
+        return seen
+
+    def __call__(self, graph):
+        super().__call__(graph)
+        outputs = set(graph.get_output_names())
+        for op in graph.operations:
+            if not isinstance(op, ComputedBuffer):  # skip the constants
+                continue
+            layout = op.get_layout()
+            if isinstance(layout, MutationLayoutSHOULDREMOVE):
+                layout = layout.real_layout()
+            type(self)._seen[op.name] = _BufferRecord(
+                is_output=op.name in outputs,
+                device_size=list(layout.device_layout.device_size),
+                allocation=dict(layout.allocation),
+                layout=layout,
+            )
+
+
+@t_inductor_config.patch("force_disable_caches", True)
+@instantiate_parametrized_tests
+class TestPaddedInputCoreDivision(unittest.TestCase):
+    """Core division of compiled ops on a graph input with a padded device layout.
+
+    The input's row dim is padded on the device only: the host shape is
+    unchanged and ``valid_elements`` records the real row count. The padded
+    extent divides evenly across the cores where the host extent does not, so
+    work division should split the padded extent (#741).
+    """
+
+    @staticmethod
+    def _compile_and_run(
+        x: torch.Tensor, f: Callable[[torch.Tensor], torch.Tensor] = lambda t: 2 * t
+    ) -> tuple[torch.Tensor, list[str]]:
+        """Compile ``f`` (default: ``lambda t: 2 * t``) and run it on ``x``;
+        return the output and the generated source.
+
+        ``run_and_get_code`` resets Dynamo first, so every call compiles afresh.
+        """
+        return run_and_get_code(torch.compile(f, dynamic=False), x)
+
+    @staticmethod
+    def _padded_rows_input(
+        rows: int, padded_rows: int, x_cpu: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
+        """Return a CPU tensor, its device copy with the row dim padded to
+        ``padded_rows``, and the padded ``device_size``.
+
+        ``x_cpu``, if given, must be ``(rows, 64)`` and exact in dl16, Spyre's
+        on-device format. Otherwise, it is generated and rounded through bf16,
+        which dl16 represents exactly.
+        """
+        if x_cpu is None:
+            x_cpu = cached_randn((rows, 64)).bfloat16().half()
+
+        base = SpyreTensorLayout([rows, 64], torch.float16)
+        ds = list(base.device_size)
+        ds[1] = padded_rows  # device dims are [sticks, rows, 64]
+        stl = SpyreTensorLayout(
+            ds, base.stride_map, base.device_dtype, base.valid_elements
+        )
+        x_spyre = x_cpu.to(device="spyre", device_layout=stl)
+
+        return x_cpu, x_spyre, ds
+
+    @parametrize("rows,padded_rows", [(7, 8), (13, 16)])
+    def test_pointwise_output_keeps_valid_elements(self, rows, padded_rows) -> None:
+        """The compiled output inherits the padded layout, including the real
+        row count in ``valid_elements``, not just the padded ``device_size``."""
+        x_cpu, x_spyre, ds = self._padded_rows_input(rows, padded_rows)
+        out, _ = self._compile_and_run(x_spyre)
+
+        torch.testing.assert_close(out.cpu(), x_cpu * 2, atol=0.0, rtol=0.0)
+        self.assertEqual(
+            out.device_tensor_layout().valid_elements,
+            {(0, 2): 64, (1,): rows},
+        )
+
+    @parametrize("rows,padded_rows,sencores", [(61, 64, 4), (251, 256, 8)])
+    def test_pointwise_intermediates_land_in_lx(
+        self, rows, padded_rows, sencores
+    ) -> None:
+        """A padded intermediate between two pointwise ops is allocated in LX.
+
+        ``2 * t + 1`` on a row-padded input compiles to two ops. The
+        intermediate ``2 * t`` inherits the input's padded ``device_size``,
+        and both ops split the padded rows evenly across the cores. Each core
+        then covers its whole share of the buffer, with no ``backGap``, so LX
+        planning should place the intermediate in LX like an unpadded one.
+        Kernel preparation demotes an LX buffer it cannot address back to HBM
+        and only logs it, so the test also checks that nothing is demoted.
+
+        The input values are multiples of 1/4 with at most 8 significant bits,
+        and so are ``2 * t`` and ``2 * t + 1``. Every value is exact in dl16,
+        so the comparison with CPU uses ``atol=rtol=0``.
+        """
+        _RecordLayouts.drain()
+        # The test expects exactly one intermediate. Boundary clones can add an
+        # aten.clone ComputedBuffer at a graph input or output, so turn them off.
+        with (
+            patch.object(passes, "CustomPreSchedulingPasses", _RecordLayouts),
+            patch.object(allocator, "clone_at_graph_boundaries", lambda: False),
+            patch.object(scratchpad_utils, "clone_at_graph_boundaries", lambda: False),
+            ts_inductor_config.patch(sencores=sencores, lx_planning=True),
+        ):
+            gen = torch.Generator().manual_seed(0)
+            k = torch.randint(-120, 121, (rows, 64), generator=gen)
+            x_cpu = (k / 4).half()
+            x_cpu, x_spyre, ds = self._padded_rows_input(rows, padded_rows, x_cpu)
+
+            def f(t):
+                return 2 * t + 1
+
+            with self.assertNoLogs(lx_relayout.logger.name, "INFO"):
+                out, _ = self._compile_and_run(x_spyre, f)
+            torch.testing.assert_close(out.cpu(), 2 * x_cpu + 1, atol=0.0, rtol=0.0)
+
+        non_outputs = [r for r in _RecordLayouts.drain().values() if not r.is_output]
+        self.assertEqual(
+            len(non_outputs), 1, "expected one intermediate buffer for 2*t"
+        )
+        intermediate = non_outputs[0]
+        self.assertEqual(intermediate.device_size, ds)
+        self.assertIn("lx", intermediate.allocation)  # LX planning chose LX...
+        self.assertIn("lx", intermediate.final_allocation)  # ... and it stayed there
+
+    @parametrize(
+        "rows,padded_rows,sencores,in_lx", [(61, 64, 4, False), (64, 64, 4, True)]
+    )
+    def test_row_reduction_reader_keeps_padded_intermediate_out_of_lx(
+        self, rows, padded_rows, sencores, in_lx
+    ) -> None:
+        """A padded intermediate is in LX only if every reader iterates the padding.
+
+        ``y = 2 * t`` is read by ``y + 1``, which iterates the padded rows, and
+        by ``y.amax(0)``, which reduces over them. The reduction's row var is
+        not a coordinate of its output, so it is not grown and the reduction
+        reads only the real rows. That leaves a ``backGap`` in ``y``, which
+        keeps it out of LX. On an unpadded input the same graph puts ``y`` in
+        LX, which shows that the reduction itself does not keep it out.
+
+        The inputs are those of ``test_pointwise_intermediates_land_in_lx``, and
+        ``amax`` is exact, so the comparison with CPU uses ``atol=rtol=0``.
+        """
+        _RecordLayouts.drain()
+        with (
+            patch.object(passes, "CustomPreSchedulingPasses", _RecordLayouts),
+            patch.object(allocator, "clone_at_graph_boundaries", lambda: False),
+            patch.object(scratchpad_utils, "clone_at_graph_boundaries", lambda: False),
+            ts_inductor_config.patch(sencores=sencores, lx_planning=True),
+        ):
+            gen = torch.Generator().manual_seed(0)
+            k = torch.randint(-120, 121, (rows, 64), generator=gen)
+            x_cpu = (k / 4).half()
+            x_cpu, x_spyre, ds = self._padded_rows_input(rows, padded_rows, x_cpu)
+
+            def f(t):
+                y = 2 * t
+                return y + 1, y.amax(0)
+
+            with self.assertNoLogs(lx_relayout.logger.name, "INFO"):
+                out, _ = self._compile_and_run(x_spyre, f)
+
+            out_y1, out_max = out
+            out_y1_cpu, out_max_cpu = f(x_cpu)
+            torch.testing.assert_close(out_y1.cpu(), out_y1_cpu, atol=0.0, rtol=0.0)
+            torch.testing.assert_close(out_max.cpu(), out_max_cpu, atol=0.0, rtol=0.0)
+
+        non_outputs = [r for r in _RecordLayouts.drain().values() if not r.is_output]
+        self.assertEqual(len(non_outputs), 1, "expected one intermediate buffer")
+        intermediate = non_outputs[0]
+        self.assertEqual(intermediate.device_size, ds)
+        self.assertEqual("lx" in intermediate.allocation, in_lx, "LX planning")
+        self.assertEqual(
+            "lx" in intermediate.final_allocation, in_lx, "after the compile"
+        )
+
+    @parametrize("rows,padded_rows,sencores", [(61, 64, 4), (251, 256, 8)])
+    def test_padded_input_read_twice_is_cloned_into_lx(
+        self, rows, padded_rows, sencores
+    ) -> None:
+        """A row-padded graph input read twice is cloned into LX.
+
+        In ``2 * t + t``, both ops read ``t``, so LX planning clones the input
+        into LX. The clone's ownership has to be built over the padded rows,
+        which the consumers split across the cores; over the true rows the split
+        does not divide and the compile fails (#6673 review). Boundary clones
+        stay on, unlike in ``test_pointwise_intermediates_land_in_lx``.
+
+        Both non-output buffers, the input clone and ``2 * t``, should be in LX.
+        The input values are multiples of 1/4 that stay exact in dl16 through
+        ``3 * t``, so the comparison with CPU uses ``atol=rtol=0``.
+        """
+        gen = torch.Generator().manual_seed(0)
+        x_cpu = (torch.randint(-120, 121, (rows, 64), generator=gen) / 4).half()
+        x_cpu, x_spyre, ds = self._padded_rows_input(rows, padded_rows, x_cpu)
+
+        _RecordLayouts.drain()
+        with (
+            patch.object(passes, "CustomPreSchedulingPasses", _RecordLayouts),
+            ts_inductor_config.patch(sencores=sencores, lx_planning=True),
+        ):
+            out, _ = self._compile_and_run(x_spyre, lambda t: 2 * t + t)
+        torch.testing.assert_close(out.cpu(), 3 * x_cpu, atol=0.0, rtol=0.0)
+
+        non_outputs = [r for r in _RecordLayouts.drain().values() if not r.is_output]
+        self.assertEqual(
+            len(non_outputs),
+            2,
+            f"expected the input clone and 2*t as intermediates, but found "
+            f"{non_outputs}",
+        )
+        for record in non_outputs:
+            self.assertEqual(record.device_size, ds)
+            self.assertIn("lx", record.allocation)
+            self.assertIn("lx", record.final_allocation)
+
+    @parametrize("rows,padded_rows,sencores", [(61, 64, 4), (251, 256, 8)])
+    def test_pointwise_splits_padded_rows(self, rows, padded_rows, sencores) -> None:
+        """A pointwise op on a row-padded input splits the padded rows across
+        all cores.
+
+        ``rows`` is prime with no divisor in 2..``sencores``, so the host extent
+        cannot split; ``padded_rows`` is a multiple of ``sencores``. One stick of
+        columns leaves the row dim as the only dim that can split, so the total
+        split must equal ``sencores``.
+        """
+        with ts_inductor_config.patch("sencores", sencores):
+            x_cpu, x_spyre, ds = self._padded_rows_input(rows, padded_rows)
+            out, source_codes = self._compile_and_run(x_spyre)
+
+            # Multiplying by two is exact in fp16.
+            torch.testing.assert_close(out.cpu(), x_cpu * 2, atol=0.0, rtol=0.0)
+            self.assertEqual(out.device_tensor_layout().device_size, ds)
+            self.assertEqual(total_core_split(source_codes[0]), sencores)
 
 
 if __name__ == "__main__":

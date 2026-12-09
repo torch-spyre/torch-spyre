@@ -66,6 +66,16 @@ The `torch_spyre.*` namespace is only for the `TORCH_LOGS` environment variable.
 |---|---|
 | `SENCORES=<1..32>` | Number of Spyre cores to target (default 32) |
 
+## Declared-range checks
+
+Report when a size range declared with `tensor.to("spyre", dynamic=...)` is not
+served by one compiled program. An unknown value falls back to `warn`.
+
+| Variable | Effect |
+|---|---|
+| `TORCH_SPYRE_NARROWING_CHECK` | After each compile, report guards that reject some declared sizes. `warn` (default), `error` (stop the compile), `off` |
+| `TORCH_SPYRE_RECOMPILE_CHECK` | Report a recompile while a declared input has a declared size. `warn` (default), `error` (stop the recompile), `all` (every recompile of user code), `off` |
+
 ## Compile-time timing
 
 Measures how long the compiler frontend takes, per pass pipeline and per
@@ -103,6 +113,7 @@ The `stage:` regions are:
 | `stage:CustomPreSchedulingPasses:finalize_work_division` | Work-division ownership handoff to the scheduler |
 | `stage:CustomPreSchedulingPasses:log_before` / `:log_after` | The IR dumps, only when INFO logging is on |
 | `validate:CustomPreSchedulingPasses:<pass>` | The operation-order check after one pass, only with `SPYRE_VALIDATE_EVERY_PASS=1` |
+| `stage:CoOptimizingAllocator:span_overflow_tilings` | Under CP-SAT with span-overflow tiling on: the span-overflow planner and the menus it gives the solve, before the allocator reads the graph (`meta` counts the ops with a menu and the groups left to the solve or kept from it) |
 | `stage:GraphLowering:update_scheduler` | Upstream scheduler construction |
 | `stage:SpyreAsyncCompile:generate_bundle` / `:generate_ktir` | Backend-input generation, per kernel |
 | `stage:SpyreAsyncCompile:kernel_provenance` | Kernel provenance descriptor, per kernel |
@@ -240,6 +251,49 @@ at once (a multi-threaded server such as vLLM, say), each pass's counts include
 the other compile's work, and a negative delta means another compile reset the
 store mid-pass. Profile with a single compiling thread to get per-compile
 figures.
+
+## Kernel cost sidecar
+
+`TORCH_SPYRE_KERNEL_COST_DIR=dir` appends one JSON line per compiled kernel to
+`dir/kernel_cost.<pid>.jsonl`, joining the kernel's `provenance_key` -- the key
+the device trace carries -- to the analytical cost model's prediction for it.
+Off by default, at the cost of one attribute read per kernel.
+
+Each line carries `kernel`, `aten_ops`, and under `cost`: `predicted_us`,
+`hbm_read_bytes`, `hbm_write_bytes`, `lx_bytes`, `macs`, `cores`, the `groups`
+it was priced from, `ops`/`buffers` (how many of the kernel's buffers got
+priced, out of how many it has) and `floor_inputs` (`bw_peak_gbps`,
+`mac_peak_per_core_ns`, `fill_ns` -- the roofline constants).
+
+These are **model outputs, not measurements**: they say what the cost model
+predicted, which is the point of comparing them against a measured trace.
+
+Join on `provenance_key`, not `kernel`: kernel names repeat across the graphs
+of one process, and the key is what the device trace carries.
+
+Each kernel is priced from the ops it actually holds, summed by buffer name,
+not from the whole cost group those ops were grouped into. A cost group is the
+kernel the backend was *predicted* to fuse; the backend can split one across
+several real kernels, and crediting each of them the whole group would count
+the same microseconds and bytes more than once.
+
+`reason` says what happened:
+
+| `reason` | Meaning |
+|---|---|
+| `ok` | Every buffer in the kernel was priced |
+| `partial` | Some were not -- `ops` of `buffers`; the rest were unmodellable |
+| `no_report` | No cost model report for this graph: a replay from the FX graph cache |
+| `no_buffers` | The kernel's OpSpecs carry no IR provenance to join on |
+| `unmatched` | A report exists, but none of its priced ops is this kernel's |
+| `unattributed` | Its group was priced but the per-op breakdown could not be built |
+
+`cost` is `null` for every reason but `ok` and `partial`, never a fabricated
+zero.
+
+Setting the directory runs the cost model pass quietly; `SPYRE_DUMP_COST` still
+controls whether the report is printed. The setting is kept out of the FX graph
+cache key, so turning it on does not invalidate cached kernels.
 
 ## FFDC (First Failure Data Capture)
 

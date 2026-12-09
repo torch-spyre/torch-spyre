@@ -18,6 +18,7 @@ import os
 
 from .cost_model import explain
 from .loop_node import all_ops
+from .loop_queries import LoopProgram
 from .cost_features import (
     _int as _int,
     _prod_ints as _prod_ints,
@@ -34,7 +35,6 @@ from .cost_features import (
     _tiled_symbols_per_level as _tiled_symbols_per_level,
     _dep_index as _dep_index,
     _level_loop_vars as _level_loop_vars,
-    _stamped_advances as _stamped_advances,
     _loop_var_advances as _loop_var_advances,
     _loop_factor_for_index as _loop_factor_for_index,
     _tiled_flag as _tiled_flag,
@@ -126,14 +126,19 @@ def dump_cost_model(operations: list) -> None:
 
     Treats the whole op list as one bundle (matching full fusion, e.g. softmax);
     for single-op example programs this is just that op. A LoopNode's body ops
-    are dumped in program order, as the flat list was.
+    are dumped in program order, as the flat list was; the loop trips come from a
+    program built from the tree.
     """
     if not cost_dump_enabled():
         return
     from .dump_common import banner, emit
 
     try:
-        feats = extract_features(list(all_ops(operations)))
+        feats = extract_features(
+            # Loop queries only, so no input names: a buffer query would raise.
+            list(all_ops(operations)),
+            program=LoopProgram(operations),
+        )
         _record_last_io(feats)
         bar = banner("Cost model features + prediction (after pre-scheduling)")
         emit(f"{bar}\n{explain(feats)}\n")

@@ -73,6 +73,7 @@ struct ReservedDimInfo {
   int64_t min;
   int64_t max;
   int64_t granularity;
+  bool operator==(const ReservedDimInfo&) const = default;
 };
 
 inline std::string elementArrangementToString(ElementArrangement ea) {
@@ -148,43 +149,15 @@ class SpyreTensorLayout {
   }
 
   /**
-   * Construct a SpyreTensorLayout with the specified device_size and
-   * stride_map. This constructor is intended for use only by the compiler
-   * or the expert programmer. It enables complete control over the
-   * device memory layout, but callers are responsible for ensuring
-   * that all device layout invariants are satisfied.
-   *
-   * When valid_elements is omitted, it defaults to {}, meaning the valid
+   * Construct a SpyreTensorLayout with the specified device_size, stride_map,
+   * and valid_elements. This constructor is intended for use only by the
+   * compiler or the expert programmer. It enables complete control over the
+   * device memory layout, but callers are responsible for ensuring that all
+   * device layout invariants are satisfied. valid_elements is required so
+   * callers supply accurate padding information; pass {} when the valid
    * extents are unknown. No consumer uses valid_elements for layout decisions
    * yet, but one that does must not treat {} as "every device element is
    * valid".
-   *
-   * @deprecated Use the overload that takes valid_elements as a required
-   * parameter (before element_arrangement) to ensure accurate padding
-   * information is always provided.
-   */
-  [[deprecated(
-      "Pass valid_elements explicitly using the "
-      "SpyreTensorLayout(device_size, stride_map, device_dtype, valid_elements"
-      "[, element_arrangement]) overload.")]]
-  SpyreTensorLayout(
-      std::vector<int64_t> device_size, std::vector<int64_t> stride_map,
-      DataFormats device_dtype,
-      ElementArrangement element_arrangement = ElementArrangement::STANDARD,
-      std::map<std::vector<int64_t>, int64_t> valid_elements = {})
-      : device_size(device_size),
-        stride_map(stride_map),
-        device_dtype(device_dtype),
-        element_arrangement(element_arrangement),
-        valid_elements(std::move(valid_elements)) {
-    normalize_stride_map();
-    validate_shape();
-  }
-
-  /**
-   * Construct a SpyreTensorLayout with the specified device_size, stride_map,
-   * and valid_elements. Unlike the overload above, valid_elements is required
-   * here, so callers must supply accurate padding information.
    */
   SpyreTensorLayout(
       std::vector<int64_t> device_size, std::vector<int64_t> stride_map,
@@ -323,9 +296,23 @@ class SpyreTensorLayout {
     return spyre::elems_per_stick(this->device_dtype);
   }
 
+  /**
+   * Full equality, valid_elements included, matching std::hash below. An
+   * unknown map ({}) does not equal a populated one: unknown extents are not
+   * known to match.
+   */
   bool operator==(const SpyreTensorLayout& other) const {
-    // Include valid_elements (and update std::hash) after deprecated
-    // constructor call sites have migrated to the valid_elements overload.
+    return equals_ignoring_valid_elements(other) &&
+           this->valid_elements == other.valid_elements;
+  }
+
+  /**
+   * Equality of device geometry alone: device_size, stride_map, device_dtype
+   * and element_arrangement, but not valid_elements. Use it where the
+   * question is where the elements are, not which of them are meaningful
+   * (for example, whether a view can reuse its parent's DMA description).
+   */
+  bool equals_ignoring_valid_elements(const SpyreTensorLayout& other) const {
     return this->device_size == other.device_size &&
            this->stride_map == other.stride_map &&
            this->device_dtype == other.device_dtype &&
@@ -409,6 +396,17 @@ uint64_t get_device_size_in_bytes(const SpyreTensorLayout& stl);
 uint64_t get_device_size_in_bytes(const std::vector<int64_t>& device_size,
                                   const DataFormats& device_dtype);
 SpyreTensorLayout get_spyre_tensor_layout(const at::Tensor& tensor);
+
+// The SpyreTensorImpl behind a Spyre tensor, or an error for a tensor without
+// one. A view(dtype) of a Spyre tensor (t.view(torch.uint8)) shares the
+// storage but not the device layout: it is not a tracked view and its
+// TensorImpl is a plain TensorImpl, so a static_cast would read past it.
+// `op` names the operation ("a copy", "a view", "fill_/zero_") and `advice`
+// ends the message with what to do instead.
+SpyreTensorImpl* spyre_impl_or_reject(c10::TensorImpl* impl, const char* op,
+                                      const char* advice);
+SpyreTensorImpl* spyre_impl_or_reject(const at::TensorBase& tensor,
+                                      const char* op, const char* advice);
 void set_spyre_tensor_layout(const at::Tensor& tensor,
                              const SpyreTensorLayout& stl);
 std::vector<int64_t> get_spyre_tensor_sizes(const at::Tensor& tensor);
@@ -446,6 +444,12 @@ struct hash<spyre::SpyreTensorLayout> {
         seed, std::hash<size_t>{}(static_cast<size_t>(layout.device_dtype)));
     seed = c10::hash_combine(
         seed, std::hash<int>{}(static_cast<int>(layout.element_arrangement)));
+    for (const auto& [dims, count] : layout.valid_elements) {
+      seed = c10::hash_combine(seed, std::hash<size_t>{}(dims.size()));
+      for (int64_t d : dims)
+        seed = c10::hash_combine(seed, std::hash<int64_t>{}(d));
+      seed = c10::hash_combine(seed, std::hash<int64_t>{}(count));
+    }
     return seed;
   }
 };
