@@ -104,6 +104,15 @@ AIUPTI activity-tracing support is built directly into `torch_spyre`'s
 native extension (gated by the `USE_SPYRE_PROFILER` build flag, on by
 default); no separate wheel install is required.
 
+## Maintainers
+
+Torch-Spyre is maintained by the [Torch-Spyre Core Team](https://github.com/torch-spyre).
+See [CODEOWNERS](./CODEOWNERS) for the full list of area owners.
+
+## License
+
+Torch-Spyre is licensed under the [Apache License 2.0](./LICENSE.txt).
+
 ## Contributing
 
 Contributions are welcome! See [CONTRIBUTING.md](./CONTRIBUTING.md) for guidelines on
