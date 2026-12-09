@@ -5993,6 +5993,17 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             },
         },
         (
+            "test_full_int32",
+            "test_full_int32_cpu",
+        ): {
+            "param_sets": {
+                "value_1": (([64, 128]), -65472),
+                "value_2": (([64, 128]), -65504),
+                "tuple": (((64, 64)), 1024),
+                "size": (torch.Size([64, 128]), 1024),
+            },
+        },
+        (
             "test_dropout_functional",
             "test_dropout_functional",
         ): {
@@ -14289,6 +14300,13 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             cpu_compile=False,
             dlfloat16_reference=torch.full(*args, dtype=torch.float64),
         )
+
+    @pytest.mark.filterwarnings("ignore::torch_spyre.ops.fallbacks.FallbackWarning")
+    def test_full_int32_cpu(self, *args):
+        def fn(device=None):
+            return torch.full(*args, dtype=torch.int32, device=device)
+
+        self.compare_with_cpu(fn, needs_device=True, cpu_compile=False)
 
     def test_full_bfloat16_cpu(self):
         """Compiled BF16 ``full`` stays in native Spyre lowering."""
