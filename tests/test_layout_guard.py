@@ -34,6 +34,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from torch_spyre._C import (
     SpyreTensorLayout,
+    _spyre_empty_replicated,
     _spyre_empty_sharded,
     _spyre_layout_guard,
     _spyre_mark_replicated,
@@ -212,10 +213,33 @@ def _candidates():
         "sharded_dim_1": _spyre_empty_sharded(SHARDED_SHAPE, torch.float16, 1, 8),
         "replicated": _replicated(host),
         "replicated_twin": _replicated(host),
+        "replicated_hbm_group": _spyre_empty_replicated(
+            list(SHAPE), torch.float16, "hbm_group", 8
+        ),
+        "replicated_hbm_group_twin": _spyre_empty_replicated(
+            list(SHAPE), torch.float16, "hbm_group", 8
+        ),
+        "replicated_core_8": _spyre_empty_replicated(
+            list(SHAPE), torch.float16, "core", 8
+        ),
+        "replicated_core_8_twin": _spyre_empty_replicated(
+            list(SHAPE), torch.float16, "core", 8
+        ),
+        "replicated_core_16": _spyre_empty_replicated(
+            list(SHAPE), torch.float16, "core", 16
+        ),
     }
 
 
-_EXPECTED = ["contiguous", "offset_64", "reserved", "sharded_8", "replicated"]
+_EXPECTED = [
+    "contiguous",
+    "offset_64",
+    "reserved",
+    "sharded_8",
+    "replicated",
+    "replicated_hbm_group",
+    "replicated_core_8",
+]
 
 
 @pytest.mark.parametrize("expected", _EXPECTED)

@@ -36,9 +36,15 @@ from itertools import pairwise
 
 from torch_spyre._runtime import ensure_runtime_initialized
 from torch_spyre.sharding import (
+    ReplicaLocality,
+    ReplicaPlacementEntry,
+    ReplicatedReceipt,
     ShardedReceipt,
     ShardPlacementEntry,
     _require_exact_int,
+    _require_int_list,
+    _require_replica_locality,
+    validate_replicated_receipt,
     validate_sharded_receipt,
 )
 
@@ -73,6 +79,77 @@ def _ensure_spyre_runtime_initialized() -> None:
     # Kept as a module-level name because callers (and their tests) patch it;
     # the actual work lives in the shared helper used by the allocation paths.
     ensure_runtime_initialized()
+
+
+def _native_chunk_placement(
+    native: Mapping[str, object],
+    where: str,
+    label: str,
+    expected_bytes: int,
+    size_error: str,
+    extents_by_segment: dict[int, list[tuple[int, int]]],
+) -> tuple[Mapping[str, int], int, bool]:
+    """Validate one native single-chunk placement record.
+
+    Returns the read-only physical mapping, the chunk size and its
+    addressability, and records the chunk's extent in ``extents_by_segment``
+    for ``_require_disjoint_segments``. Shared by the shard and the replica
+    receipts: both are tables of plain single-chunk allocations.
+    """
+
+    def integer(name: str) -> int:
+        return _require_exact_int(name, _field(native, name, where))
+
+    physical_domain_id = integer("physical_domain_id")
+    region_id = integer("region_id")
+    segment_id = integer("segment_id")
+    segment_offset_bytes = integer("segment_offset_bytes")
+    size_bytes = integer("size_bytes")
+    is_device_addressable = _require_exact_bool(
+        "is_device_addressable", _field(native, "is_device_addressable", where)
+    )
+    if not is_device_addressable:
+        raise ValueError(f"{label} is not device addressable")
+    if segment_id not in DISPATCHABLE_TENSOR_SEGMENTS:
+        raise ValueError(f"{label} is not in a dispatchable Tensor segment")
+    if size_bytes <= 0 or size_bytes != expected_bytes:
+        raise ValueError(size_error)
+    if size_bytes % DEVICE_ALIGNMENT_BYTES:
+        raise ValueError(f"{label} size is not device aligned")
+    if segment_offset_bytes < 0:
+        raise ValueError(f"{label} has a negative segment offset")
+    if segment_offset_bytes % DEVICE_ALIGNMENT_BYTES:
+        raise ValueError(f"{label} offset is not device aligned")
+    # The physical segment assignment is the Flex allocator's choice: with
+    # plain per-chunk allocations, chunks co-locate across the dispatchable
+    # segments however the free list dictates (e.g. 2,2,1,1,1,1 for eight
+    # shards). Only disjointness within a segment is required, checked by
+    # _require_disjoint_segments.
+    extents_by_segment.setdefault(segment_id, []).append(
+        (segment_offset_bytes, segment_offset_bytes + size_bytes)
+    )
+    # Read-only view: the receipt is documented as immutable.
+    physical = types.MappingProxyType(
+        {
+            "physical_domain_id": physical_domain_id,
+            "region_id": region_id,
+            "segment_id": segment_id,
+            "segment_offset_bytes": segment_offset_bytes,
+        }
+    )
+    return physical, size_bytes, is_device_addressable
+
+
+def _require_disjoint_segments(
+    extents_by_segment: dict[int, list[tuple[int, int]]], what: str
+) -> None:
+    """Fail unless no two chunks overlap within one physical segment."""
+
+    for extents in extents_by_segment.values():
+        extents.sort()
+        for (_, prev_end), (start, _) in pairwise(extents):
+            if start < prev_end:
+                raise ValueError(f"{what} overlap within a physical segment")
 
 
 def sharded_receipt_from_native(
@@ -116,44 +193,21 @@ def sharded_receipt_from_native(
         where = f"segment-emulated chunk at position {position}"
         if not isinstance(native, Mapping):
             raise TypeError(f"{where} must be a mapping")
-
-        def integer(name: str) -> int:
-            return _require_exact_int(name, _field(native, name, where))
-
-        logical_chunk_id = integer("logical_chunk_id")
-        logical_core_id = integer("logical_core_id")
-        physical_domain_id = integer("physical_domain_id")
-        region_id = integer("region_id")
-        segment_id = integer("segment_id")
-        segment_offset_bytes = integer("segment_offset_bytes")
-        size_bytes = integer("size_bytes")
-        is_device_addressable = _require_exact_bool(
-            "is_device_addressable", _field(native, "is_device_addressable", where)
+        logical_chunk_id = _require_exact_int(
+            "logical_chunk_id", _field(native, "logical_chunk_id", where)
         )
-
+        logical_core_id = _require_exact_int(
+            "logical_core_id", _field(native, "logical_core_id", where)
+        )
         if logical_core_id != logical_chunk_id:
             raise ValueError("logical core ID must equal logical chunk ID")
-        if not is_device_addressable:
-            raise ValueError(f"chunk {logical_chunk_id} is not device addressable")
-        if segment_id not in DISPATCHABLE_TENSOR_SEGMENTS:
-            raise ValueError(
-                f"chunk {logical_chunk_id} is not in a dispatchable Tensor segment"
-            )
-        if size_bytes <= 0 or size_bytes != shard_device_bytes:
-            raise ValueError("segment-emulated chunks must be equal-sized")
-        if size_bytes % DEVICE_ALIGNMENT_BYTES:
-            raise ValueError(f"chunk {logical_chunk_id} size is not device aligned")
-        if segment_offset_bytes < 0:
-            raise ValueError(f"chunk {logical_chunk_id} has a negative segment offset")
-        if segment_offset_bytes % DEVICE_ALIGNMENT_BYTES:
-            raise ValueError(f"chunk {logical_chunk_id} offset is not device aligned")
-        # The physical segment assignment is the Flex allocator's choice: with
-        # plain per-shard allocations, shards co-locate across the dispatchable
-        # segments however the free list dictates (e.g. 2,2,1,1,1,1 for eight
-        # shards). Only disjointness within a segment is required, checked
-        # below via the extent map.
-        extents_by_segment.setdefault(segment_id, []).append(
-            (segment_offset_bytes, segment_offset_bytes + size_bytes)
+        physical, size_bytes, is_device_addressable = _native_chunk_placement(
+            native,
+            where,
+            f"chunk {logical_chunk_id}",
+            shard_device_bytes,
+            "segment-emulated chunks must be equal-sized",
+            extents_by_segment,
         )
         entries.append(
             ShardPlacementEntry(
@@ -161,23 +215,10 @@ def sharded_receipt_from_native(
                 core_id=logical_core_id,
                 byte_length=size_bytes,
                 is_device_addressable=is_device_addressable,
-                # Read-only view: the receipt is documented as immutable.
-                physical=types.MappingProxyType(
-                    {
-                        "physical_domain_id": physical_domain_id,
-                        "region_id": region_id,
-                        "segment_id": segment_id,
-                        "segment_offset_bytes": segment_offset_bytes,
-                    }
-                ),
+                physical=physical,
             )
         )
-
-    for extents in extents_by_segment.values():
-        extents.sort()
-        for (_, prev_end), (start, _) in pairwise(extents):
-            if start < prev_end:
-                raise ValueError("chunks overlap within a physical segment")
+    _require_disjoint_segments(extents_by_segment, "chunks")
 
     if total_bytes != shard_device_bytes * count:
         raise ValueError("total_bytes must equal the sum of chunk sizes")
@@ -189,4 +230,113 @@ def sharded_receipt_from_native(
         entries=tuple(entries),
     )
     validate_sharded_receipt(neutral, num_shards, shard_device_bytes)
+    return neutral
+
+
+def replicated_receipt_from_native(
+    native: Mapping[str, object], num_domains: int
+) -> ReplicatedReceipt:
+    """Validate the native replica record and build the neutral receipt.
+
+    ``native`` is ``_C._spyre_replication_info(tensor)``. A unified replica
+    is one ordinary allocation (possibly several chunks; only its total is
+    checked). A localized replica is a table of plain single-chunk copies,
+    validated like shard chunks, and copy *g* of an ``HBM_GROUP`` replica
+    must sit in memory domain *g*. Fails closed on any malformed or
+    inconsistent record.
+    """
+
+    if not isinstance(native, Mapping):
+        raise TypeError("native replica record must be a mapping")
+    where = "native replica record"
+    locality = _require_replica_locality(_field(native, "locality", where))
+    num_copies = _require_exact_int("num_copies", _field(native, "num_copies", where))
+    copy_device_bytes = _require_exact_int(
+        "copy_device_bytes", _field(native, "copy_device_bytes", where)
+    )
+    total_bytes = _require_exact_int(
+        "total_bytes", _field(native, "total_bytes", where)
+    )
+    native_map = _field(native, "core_to_replica", where)
+    copies = _field(native, "copies", where)
+    if not isinstance(copies, Sequence) or isinstance(copies, str):
+        raise TypeError("native replica copies must be a concrete sequence")
+    if len(copies) != num_copies:
+        raise ValueError("replica record must contain one record per copy")
+
+    entries = []
+    if locality is ReplicaLocality.UNIFIED:
+        core_to_replica = None
+        if native_map:
+            raise ValueError("a unified replica records no core map")
+        for position, record in enumerate(copies):
+            copy_where = f"replica copy at position {position}"
+            if not isinstance(record, Mapping):
+                raise TypeError(f"{copy_where} must be a mapping")
+            size_bytes = _require_exact_int(
+                "size_bytes", _field(record, "size_bytes", copy_where)
+            )
+            entries.append(
+                ReplicaPlacementEntry(
+                    replica_ordinal=_require_exact_int(
+                        "replica_ordinal",
+                        _field(record, "replica_ordinal", copy_where),
+                    ),
+                    byte_length=size_bytes,
+                    is_device_addressable=_require_exact_bool(
+                        "is_device_addressable",
+                        _field(record, "is_device_addressable", copy_where),
+                    ),
+                    # One ordinary allocation: Flex may place it as several
+                    # chunks, so there is no single segment to report.
+                    physical=types.MappingProxyType({}),
+                )
+            )
+        num_cores = None
+    else:
+        core_to_replica = tuple(_require_int_list("core_to_replica", native_map))
+        num_cores = len(core_to_replica)
+        extents_by_segment: dict[int, list[tuple[int, int]]] = {}
+        for position, record in enumerate(copies):
+            copy_where = f"replica copy at position {position}"
+            if not isinstance(record, Mapping):
+                raise TypeError(f"{copy_where} must be a mapping")
+            ordinal = _require_exact_int(
+                "replica_ordinal", _field(record, "replica_ordinal", copy_where)
+            )
+            physical, size_bytes, is_device_addressable = _native_chunk_placement(
+                record,
+                copy_where,
+                f"copy {ordinal}",
+                copy_device_bytes,
+                "replica copies must be equal-sized",
+                extents_by_segment,
+            )
+            if (
+                locality is ReplicaLocality.HBM_GROUP
+                and physical["physical_domain_id"] != ordinal
+            ):
+                raise ValueError(
+                    f"copy {ordinal} of a per-HBM-group replica is in memory "
+                    f"domain {physical['physical_domain_id']}, not {ordinal}"
+                )
+            entries.append(
+                ReplicaPlacementEntry(
+                    replica_ordinal=ordinal,
+                    byte_length=size_bytes,
+                    is_device_addressable=is_device_addressable,
+                    physical=physical,
+                )
+            )
+        _require_disjoint_segments(extents_by_segment, "replica copies")
+
+    neutral = ReplicatedReceipt(
+        locality=locality,
+        num_copies=num_copies,
+        copy_device_bytes=copy_device_bytes,
+        total_bytes=total_bytes,
+        core_to_replica=core_to_replica,
+        entries=tuple(entries),
+    )
+    validate_replicated_receipt(neutral, num_cores, num_domains)
     return neutral

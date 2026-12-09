@@ -339,6 +339,13 @@ class TensorArg:
             storage read as a box (an in-graph slice on non-shard dims; see
             ``sharded_hbm.shard_box_offset_bytes``); 0 otherwise. The same on
             every core: each chunk holds its shard in one layout.
+        replica_copy_bytes: Device bytes of one copy when the tensor is a
+            per-core or per-HBM-group ``Replicate()`` tensor (core c reads the
+            whole operand from its own copy, through its own start address,
+            ``nonUnifiedAllocInHBM_``); 0 otherwise. Checked against the real
+            tensor at launch.
+        replica_core_map: For such a tensor, the copy each core reads
+            (``core_to_replica``, one entry per core); None otherwise.
     """
 
     is_input: bool
@@ -358,6 +365,8 @@ class TensorArg:
     non_unified_shard_bytes: int = 0
     non_unified_shard_dim: Symbol | None = None
     non_unified_offset_bytes: int = 0
+    replica_copy_bytes: int = 0
+    replica_core_map: tuple[int, ...] | None = None
     stride_map: list[int] | None = None
 
 
