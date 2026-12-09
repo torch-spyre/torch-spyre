@@ -843,6 +843,21 @@ def for_each_tile(
     if not torch.compiler.is_dynamo_compiling():
         fake_mode = torch._guards.detect_fake_mode(operands)
         if fake_mode is not None:
+            if fake_mode.shape_env is None:
+                # fake_impls.local_scalar_dense raises DataDependentOutputException
+                # when `fake_mode.shape_env is None`, regardless of
+                # fake_mode.allow_scalar_outputs below -- there is no ShapeEnv to
+                # hand back an unbacked SymInt from loop_idx.item(). Surface a
+                # clear error here instead of letting that exception leak out of
+                # Inductor's scan-to-while-loop pass (#6544).
+                raise Unsupported(
+                    "for_each_tile was traced outside Dynamo capture with no "
+                    "active ShapeEnv (fake_mode.shape_env is None), so Inductor's "
+                    "scan-to-while_loop decomposition cannot call .item() on its "
+                    "loop index. This happens when for_each_tile is introduced by "
+                    "an AOT decomposition whose FakeTensorMode was built without "
+                    "symbolic shape tracing."
+                )
             fake_mode.allow_scalar_outputs = True
     specs, num_tiles = _normalize_in_specs(operands, dims, tile_size)
     if not isinstance(reverse, bool):

@@ -1221,6 +1221,39 @@ def softmax_row_tiled_reference(X: torch.Tensor) -> torch.Tensor:
     return torch.softmax(X, dim=-1)
 
 
+def layer_norm_row_tiled_fn(
+    X: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, tile_size: int
+) -> torch.Tensor:
+    """Map mode: row-tile dim 0, layer_norm the (whole, untiled) last dim per
+    tile, with weight/bias carried into the body as untiled operands.
+
+    Regression fixture for #6612: ``spyre_layer_norm`` decomposes into
+    ``exx2`` -> ``layernormscale`` -> ``layernormnorm``, and ``layernormnorm``
+    legitimately mixes an ``EXX2``-arranged mean/norm_mean operand with the
+    ``STANDARD`` weight/bias -- a pattern ``validate_ops`` only recognizes as
+    legitimate when it can correctly name the producing op from the buffer's
+    FX origins. Inside a spliced for_each_tile/while_loop body that lookup
+    used to pick the enclosing ``while_loop`` HOP node instead, so this case
+    used to fail to compile even though the plain (non-tiled) layer_norm
+    always worked.
+    """
+
+    def body(_, ops):
+        x_tile, w, b = ops
+        return None, F.layer_norm(x_tile, (x_tile.shape[-1],), w, b, eps=1e-12)
+
+    _, out = for_each_tile(
+        body, (X, weight, bias), dims=(0, None, None), tile_size=tile_size, out_dim=0
+    )
+    return out
+
+
+def layer_norm_row_tiled_reference(
+    X: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    return F.layer_norm(X, (X.shape[-1],), weight, bias, eps=1e-12)
+
+
 def reshape_sum_tiled_fn(
     X: torch.Tensor, tile_size: int, group: int, dim: int = 0
 ) -> torch.Tensor:
