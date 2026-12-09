@@ -662,7 +662,8 @@ def build_case_result(cat, rec, outcome, ctx):
     envf = ctx["env_file"]
     keys = cat.reg.fingerprint_keys()
     fingerprint = {k: str(v) for k, v in (envf.get("fingerprint") or {}).items() if k in keys}
-    node = envf.get("node") or os.environ.get("NODE_NAME") or ""
+    # ARC runner pods expose only GHA_RUNNER_POD_NODE_NAME; GHA_RUNNER_POD_NAME is the pod, not the node.
+    node = envf.get("node") or os.environ.get("GHA_RUNNER_POD_NODE_NAME") or os.environ.get("NODE_NAME") or ""
     placement_ = {"nodes": [node] if node else []}
     clean = envf.get("clean") if isinstance(envf.get("clean"), dict) else {}
     reps = [

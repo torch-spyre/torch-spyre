@@ -364,7 +364,8 @@ results/bench/
 - **Probe file.** `--env-file` = `{"fingerprint": {"env.fp.x": "v"}, "observations": {}, "node": "n", "qualified": true,
   "clean": {"exclusive": "observed"}}`; `qualified` must be a JSON boolean. Keys outside the registry are dropped and
   noted in `result_notes`. Without a file, and for what the file leaves out, the facts are unknown and lower validity
-  (no qualification, no placement, unknown cleanliness), never raise it. A path that cannot be read, or is not a
+  (no qualification, no placement, unknown cleanliness), never raise it. The node falls back to
+  `GHA_RUNNER_POD_NODE_NAME`, then `NODE_NAME`. A path that cannot be read, or is not a
   well-typed JSON object, is exit 2.
 - **Pinning.** When the Environment requests `host.cpu_pinning`, the process tree is sampled while it runs and the worst
   sample is recorded as `run.exec.*` on the repeat.
