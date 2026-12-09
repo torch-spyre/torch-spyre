@@ -2061,6 +2061,13 @@ _SLICED_ODD_STICK_CONSTRUCTIONS = (
 )
 
 
+# Host row strides: 68 is a packed host (the rejection does not depend on
+# host strides, and packed hosts were broken before it was added), 136 and
+# 160 are gapped.
+_SLICED_ODD_STICK_HOST_STRIDES = [68, 136, 160]
+_STRIDE_IDS = [f"s{s}" for s in _SLICED_ODD_STICK_HOST_STRIDES]
+
+
 def _sliced_odd_stick_device(construction):
     """A [4, 68] DL16_TO_FP32 device tensor sliced out of a [8, 68] one."""
     big = _convert_one_row_per_core(
@@ -2075,16 +2082,17 @@ def _sliced_odd_stick_device(construction):
     return big.view(-1)[32:304].view(4, 68)
 
 
+# TODO(#7081): positive once sliced odd-stick copies are supported.
 @expects_raise
 @pytest.mark.parametrize("construction", _SLICED_ODD_STICK_CONSTRUCTIONS)
-@pytest.mark.parametrize("stride", [136, 160], ids=["s136", "s160"])
+@pytest.mark.parametrize("stride", _SLICED_ODD_STICK_HOST_STRIDES, ids=_STRIDE_IDS)
 def test_ea_h2d_gapped_host_rows_into_sliced_odd_stick_device_raises(
     construction, stride
 ):
-    """H2D of a gapped host view into a sliced odd-stick device tensor raises.
+    """H2D of a host view into a sliced odd-stick device tensor raises.
 
     The rejection happens before any device work, so the Spyre stream
-    stays healthy. Positive once torch-spyre/torch-spyre#7081 lands.
+    stays healthy.
     """
     base = (torch.arange(4 * stride) % 251).to(torch.float32).reshape(4, stride)
     src = base[:, :68]
@@ -2093,16 +2101,17 @@ def test_ea_h2d_gapped_host_rows_into_sliced_odd_stick_device_raises(
         dev.copy_(src)
 
 
+# TODO(#7081): positive once sliced odd-stick copies are supported.
 @expects_raise
 @pytest.mark.parametrize("construction", _SLICED_ODD_STICK_CONSTRUCTIONS)
-@pytest.mark.parametrize("stride", [136, 160], ids=["s136", "s160"])
+@pytest.mark.parametrize("stride", _SLICED_ODD_STICK_HOST_STRIDES, ids=_STRIDE_IDS)
 def test_ea_d2h_sliced_odd_stick_device_into_gapped_host_rows_raises(
     construction, stride
 ):
-    """D2H of a sliced odd-stick device tensor into a gapped host view raises.
+    """D2H of a sliced odd-stick device tensor into a host view raises.
 
     The mirror of the H2D case: without the check this copy silently
-    writes wrong values. Positive once torch-spyre/torch-spyre#7081 lands.
+    writes wrong values.
     """
     dev = _sliced_odd_stick_device(construction)
     base = torch.full((4, stride), -1.0, dtype=torch.float32)
