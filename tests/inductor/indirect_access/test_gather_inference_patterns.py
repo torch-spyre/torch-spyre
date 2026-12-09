@@ -80,6 +80,11 @@ _WEIGHTED_NO_LAYOUT = rejection(
     "compile gather followed by a broadcast multiply by a size-1-last-dim tensor: Multi-arg pointwise has no supported output layout.",
     r"Multi-arg pointwise \(buf\d+\): no supported output layout found",
 )
+_TOPK_K_PER_CORE = rejection(
+    4716,
+    "topk(k=16): no chunk size in [16, 128] splits across 1 cores.",
+    r"no chunk size in \[16, 128\] splits across 1 cores",
+)
 _INDEX_PUT_IMPL_EAGER = rejection(
     692,
     "aten::_index_put_impl_ is not registered on Spyre.",
@@ -547,13 +552,13 @@ class TestGatherInferencePatternsEagerCompile:
         """Speculative decode: topk draft candidates → gather their token embeddings."""
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/5856
         # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4716
-        # (k=16 at 1 core: 'no divisor within 1 cores gives k_per_core' shows
-        # once the cast no longer stops topk, #5856)
+        # (compiled at 1 core reports the k=16 chunking rejection (#4716), not
+        # #5856: the cast no longer stops topk, but that check fires first)
         _xfail_existing(
             execution_mode,
             patch_sencores=patch_sencores,
             eager=_TOPK_CAST_STICK_INCOMPATIBLE,
-            compiled_1=_TOPK_CAST_STICK_INCOMPATIBLE,
+            compiled_1=_TOPK_K_PER_CORE,
             compiled_32=_TOPK_CAST_STICK_INCOMPATIBLE,
         )
         embed = cached_randn((512, 128), differentiation="topk04", dtype=torch.float16)
