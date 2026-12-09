@@ -732,6 +732,18 @@ class TestImplicitPromotion(unittest.TestCase):
 
         self.compare_with_cpu(fn, x, run_eager=False)
 
+    def test_sum_unaligned_fp32_to_fp16_tail_run_sizes(self):
+        """sum of fp32 -> fp16 casts with tail-run sizes (60, 63, 68): FP32_TO_DL16."""
+        for n in (60, 63, 68):
+            x = utils_inductor.cached_randint(
+                (n,), differentiation=f"fp32dl16_1d_{n}", low=1, high=5, dtype=torch.float32
+            )
+
+            def fn(t):
+                return torch.sum(t.to(torch.float16))
+
+            self.compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=False)
+
     def test_sum_bf16_dtype_fp32(self):
         """torch.sum(bf16, dtype=fp32) — same issue as fp16 variant."""
         x = cached_randn((4, 64), dtype=torch.bfloat16, differentiation="spe03bf16_sum")
@@ -778,13 +790,9 @@ class TestImplicitPromotion(unittest.TestCase):
 
         self.compare_with_cpu(fn, x, run_eager=False)
 
-    # The transposed (4, 64) fp32 result has a stick dim of 4, narrower than one
-    # 64-element stick pair, so the DL16_TO_FP32 layout is rejected ("requires
-    # whole stick pairs").
-    @_rejected("requires whole stick pairs", None)
     def test_implicit_tensor_add_non_contiguous_fp16_fp32(self):
-        """non-contiguous fp16 + fp32: the transposed fp32 output has a stick dim
-        (4) narrower than a whole stick pair so this is rejected."""
+        """non-contiguous fp16 + fp32: the transposed fp32 operand has a stick dim
+        (4) narrower than a whole stick pair."""
         x = cached_randn((64, 4), differentiation="ncim02_fp16")
         y = cached_randn((64, 4), dtype=torch.float32, differentiation="ncim02_fp32")
 

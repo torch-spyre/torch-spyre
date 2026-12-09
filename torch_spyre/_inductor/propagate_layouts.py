@@ -2680,29 +2680,40 @@ _STAGGER_GROUP = 4
 def _prune_unaligned_staggered_inputs(
     op: Operation, arg: "PropArg", output_dep: MemoryDep
 ) -> list[SpyreTensorLayout]:
-    """Remove staggered STL candidates where the reduction is over the stick
-    and the stick dimension's padding is not one tail run (see below).
+    """Remove staggered STL candidates where reduction over the stick dimension
+    would read internal padding lanes (issue #4014).
 
     Returns the removed candidates. ``arg.layouts`` is this reduction's own copy
     of its producer's candidates, so removing from it does not constrain the
     producer; the caller forbids the returned layouts in the layout search.
 
-    Issue #4014: for a staggered (``DL16_TO_FP32`` or ``FP32_TO_DL16``) input,
-    when a reduction variable lives on the stick dimension and that dimension's
-    size is not a multiple of 64 (the stagger unit), the backend's coordinate
-    masking emits a single tail-interval which covers the wrong lanes and
-    silently returns an incorrect result.
+    Issue #4014: Staggered arrangements interleave 4-element runs within 64-element blocks:
+      - ``DL16_TO_FP32`` (DL16 -> FP32 conversion):
+          Input: elements 0..63 on stick 0 (1 DL16 stick of 64 elements).
+          Output: elements 0..3 on stick 0, 4..7 on stick 1, 8..11 on stick 0,
+                  12..15 on stick 1, ... (2 FP32 sticks of 32 elements).
+      - ``FP32_TO_DL16`` (FP32 -> DL16 conversion):
+          Input: elements 0..31 on stick 0, 32..63 on stick 1 (2 FP32 sticks).
+          Output: elements 0..3, 32..35, 4..7, 36..39, ... on stick 0
+                  (1 DL16 stick of 64 elements).
 
-    The tail interval is correct when the last stagger unit holds at most
-    one group of four live elements (``n % 64 <= 4``) or lacks at most one group
-    of four (``n % 64 >= 60``): the padding lanes are then one run at the end of
-    the dimension, as in a standard arrangement. Both arrangements have this
-    property (checked against the permutations in #4014 and on device, e.g.
-    N=60, 63, 68 are correct and N=59, 69, 100 are not), so those sizes are kept.
+    When reducing over the stick dimension, the backend applies a single tail-interval
+    coordinate mask at the end of the allocation to exclude padding:
+      - Safe: ``n % 64 <= 4`` or ``n % 64 >= 60``
+        (i.e. ``min(r, 64 - r) <= 4`` where ``r = n % 64``).
+        All padding elements are placed contiguously at the very end of the physical
+        allocation, so the backend's single tail mask correctly excludes them
+        (checked against the permutations in #4014 and on device: e.g.
+        N=60, 63, 68 are correct and N=59, 69, 100 are not), so those sizes are kept.
+      - Unsafe: ``5 <= n % 64 <= 59``.
+        The 4-element interleaving places padding lanes internally before valid lanes
+        (for example, missing elements in the second half leave padding holes while the
+        first half still has valid elements). A single tail mask cannot mask internal
+        holes without corrupting valid data.
 
     Every reduced variable is considered: a reduction can have several (a full
     ``sum()`` of a 2-D tensor reduces both dims), and the guard fires when any
-    of them is carried by the stick.  When the reduction is over non-stick
+    of them is carried by the stick. When the reduction is over non-stick
     dimensions only, the stagger does not affect coordinate masking and the
     candidate is safe.
 
