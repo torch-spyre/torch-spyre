@@ -331,6 +331,7 @@ class CustomPostPasses(_SpyreGraphPassPipeline):
                 strided_stick_slice_to_index_select,
                 # A view starting inside a stick (x[..., 65:]), written into a cat
                 # on another dim, needs its offset removed first; clone it (#5216).
+                # Temporary until the planner removes the offset itself (#7079).
                 clone_in_stick_views_into_cat,
                 mm_to_bmm_pass.apply,
                 bmm_unflatten_pass.apply,

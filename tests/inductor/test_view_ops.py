@@ -2703,6 +2703,48 @@ class TestUnalignedChunkIntoCatCompiled:
         atol, rtol = _get_tolerances(dtype)
         torch.testing.assert_close(out.cpu().float(), ref, atol=atol, rtol=rtol)
 
+    @expects_raise
+    def test_chunk_whose_rows_skip_is_rejected(self, dtype):
+        """A compiled chunk whose rows skip, ``(t * 1.0)[::2, 65:]`` ([4, 65],
+        stride [260, 1], offset 65, no ``_base``), stacked with its double.  Its
+        strides step over 260-wide rows, but its device layout has no such stride,
+        so layout propagation keeps its own size and its clone would read the wrong
+        elements; it is left uncloned and raises as on ``main``.
+        TODO(#7079): compiles once the planner removes an in-stick offset on
+        an edge into a fixed layout."""
+        x = cached_randn(
+            (8, 130), dtype=dtype, differentiation=f"chunk_rows_skip_{dtype}"
+        )
+        torch.compiler.reset()
+        chunk = torch.compile(lambda t: (t * 1.0)[::2, 65:], dynamic=False)(
+            x.to("spyre")
+        )
+        assert chunk.stride() == (260, 1) and chunk.storage_offset() == 65
+        torch.compiler.reset()
+        with pytest.raises(
+            InductorError, match="no mechanism to resolve stick incompatibility"
+        ):
+            torch.compile(lambda u: torch.stack([u, u * 2.0]), dynamic=False)(chunk)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+class TestSize1RestickifyOfALaterStick:
+    """``[8, 130][:, 97:].unsqueeze(-1)`` reads 33 elements of each row's second
+    stick through a size-1 restickify (``compute_size1_restickify_layout``), whose
+    stick group's outer coordinate is the constant 1 (``_zero_outer_dim_for_stick``).
+    """
+
+    def test_add_size1_dim(self, dtype):
+        x = cached_randn((8, 130), dtype=dtype, differentiation=f"size1_add_x_{dtype}")
+        z = cached_randn(
+            (8, 33, 1), dtype=dtype, differentiation=f"size1_add_z_{dtype}"
+        )
+        _compare_modes("compiled", lambda t, u: t[:, 97:].unsqueeze(-1) + u, x, z)
+
+    def test_mul_size1_dim(self, dtype):
+        x = cached_randn((8, 130), dtype=dtype, differentiation=f"size1_mul_x_{dtype}")
+        _compare_modes("compiled", lambda t: t[:, 97:].unsqueeze(-1) * 2.0, x)
+
 
 class TestCloneInStickViewsIntoCat:
     """Host-only checks of ``clone_in_stick_views_into_cat`` (#5216): which views
@@ -2776,6 +2818,32 @@ class TestCloneInStickViewsIntoCat:
         assert not self._rewrite(
             lambda a, b: torch.stack([a, b]), self._randn(4, 32, 70), chunk
         )
+
+    def test_graph_input_whose_layout_keeps_its_own_size_is_not_cloned(self):
+        # Rows skip: [4, 65], stride [260, 1], offset 65.  The strides alone look
+        # like a sub-region of 260-wide rows, but the input's device layout (that
+        # of its [8, 130] storage) has no stride of 260, so layout propagation lays
+        # it out with its own size; a clone would read the wrong elements.  The
+        # pass checks the same real input and layout, and leaves it alone.
+        from torch._inductor.virtualized import V
+        from torch.spyre import SpyreTensorLayout
+
+        chunk = self._randn(8, 130)[::2, 65:]
+        real = chunk.detach()
+        real.device_tensor_layout = lambda: SpyreTensorLayout([8, 130], torch.float16)
+        with V.set_real_inputs([real]):
+            assert not self._rewrite(lambda t: torch.stack([t, t * 2.0]), chunk)
+
+    def test_graph_input_laid_out_as_its_rows_is_cloned(self):
+        # The same check passes a chunk whose layout steps by its 130-wide rows.
+        from torch._inductor.virtualized import V
+        from torch.spyre import SpyreTensorLayout
+
+        chunk = self._randn(8, 130)[:, 65:]
+        real = chunk.detach()
+        real.device_tensor_layout = lambda: SpyreTensorLayout([8, 130], torch.float16)
+        with V.set_real_inputs([real]):
+            assert len(self._rewrite(lambda t: torch.stack([t, t * 2.0]), chunk)) == 1
 
     def test_slice_of_a_graph_input_is_cloned(self):
         # The same offset taken in this graph, from an input at offset 0, is cloned.

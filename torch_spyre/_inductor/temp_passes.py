@@ -18,6 +18,7 @@ import operator
 from math import prod
 
 import torch
+from torch._inductor.virtualized import V
 from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
 from torch._inductor.pattern_matcher import (
     Arg,
@@ -502,13 +503,13 @@ def _in_stick_offset(node: torch.fx.Node) -> int | None:
         not isinstance(root_val, torch.Tensor)
         or (
             root_val.storage_offset() != 0
-            and _implied_base_size(root_val, None) is None
+            and _propagated_base_size(root, root_val) is None
         )
     ):
         # A graph input that is itself at an offset is laid out as the rows its
         # strides step over (_implied_base_size, #6772), and its clone reads the
-        # right elements.  One whose strides describe no such rows is left
-        # alone: how its clone would read it is not known.
+        # right elements.  One that layout propagation will not lay out that way
+        # is left alone: how its clone would read it is not known.
         return None
     sizes, strides = list(val.shape), list(val.stride())
     offset = val.storage_offset()
@@ -522,6 +523,35 @@ def _in_stick_offset(node: torch.fx.Node) -> int | None:
     if rows:
         offset %= min(rows)
     return offset % get_elem_in_stick(val.dtype) or None
+
+
+def _propagated_base_size(
+    placeholder: torch.fx.Node, val: torch.Tensor
+) -> list[int] | None:
+    """``_implied_base_size`` of a graph input, as layout propagation computes it.
+
+    Propagation checks the real input's device layout too: an input whose strides
+    step over wider rows (``[4, 65]``, stride ``[260, 1]``, a chunk whose rows
+    skip) keeps its own size when its device layout has no stride of that row.
+    The strides alone would take it for a sub-region of ``[4, 260]`` rows, and a
+    clone would then read the wrong elements.  So the same real input and layout
+    are used here, matched to the placeholder by position as propagation does.
+    ``None`` when the input cannot be matched.  Outside a compile (a host-only
+    check of the pass) there is no real input, and only the strides are checked.
+    """
+    try:
+        real_inputs = V.get_real_inputs()
+    except RuntimeError:
+        real_inputs = None
+    if not isinstance(real_inputs, (list, tuple)):
+        return _implied_base_size(val, None)
+    placeholders = [n for n in placeholder.graph.nodes if n.op == "placeholder"]
+    if len(placeholders) != len(real_inputs):
+        return None
+    real = real_inputs[placeholders.index(placeholder)]
+    if not isinstance(real, torch.Tensor):
+        return None
+    return _implied_base_size(real, real.device_tensor_layout())
 
 
 _VIEW_OPS = (
@@ -578,7 +608,8 @@ def clone_in_stick_views_into_cat(graph: torch.fx.Graph) -> None:
     copy.  A chunk one element wide is left alone (#6435).
 
     Temporary: this pays two restickifies of the view.  Drop it once the planner
-    can remove an in-stick offset on an edge whose output layout is fixed.
+    can remove an in-stick offset on an edge whose output layout is fixed, which
+    is tracked in #7079.
     """
     path_users: dict[torch.fx.Node, list[torch.fx.Node]] = {}
     for node in graph.nodes:
