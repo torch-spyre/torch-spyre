@@ -952,24 +952,22 @@ class TestUnsupportedGates(unittest.TestCase):
                 with self.assertRaisesRegex(Unsupported, "without a source dtype"):
                     SpyreOpFuncs.to_dtype(object(), torch.float16, **kwargs)
 
-    @_rejected(r"aten::sort\.values_stable", "#4500")
     def test_compiled_conversion_of_multi_output_op_does_not_crash(self):
         """A dtype conversion of a multi-output op's result compiles (#5831).
 
         argsort lowers through aten.sort, whose FX node carries a (values,
         indices) tuple as meta["val"]. split_multi_ops called .to() on it and
-        crashed with "'tuple' object has no attribute 'to'". With the fix the
-        graph compiles, and the run stops at aten.sort, which has no Spyre
-        kernel yet (#4500).
+        crashed with "'tuple' object has no attribute 'to'". The graph now
+        compiles and the result is compared with the CPU.
 
-        TODO(#4500): once aten.sort is supported, drop @_rejected so the
-        compiled result is compared with the CPU.
+        The input is unique along the sorted dim and its values are well apart,
+        so neither a tie nor two nearly equal fp16 values can reorder the
+        indices.
 
         Caches are off: a cached graph would skip split_multi_ops and hide the
         bug.
         """
-        torch.manual_seed(0)
-        x = torch.randn(64, 64, dtype=torch.float16)
+        x = utils_inductor.unique_randn_along_dim((64, 64), dim=1)
 
         def fn(a):
             return torch.argsort(a, dim=1).to(torch.float16)
