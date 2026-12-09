@@ -4363,7 +4363,9 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             ),
             patch.object(allocator, "_enumerate_core_divisions") as enumerate_divs,
         ):
-            divisions = allocator._division_map(graph).divisions
+            divisions = allocator._division_map(
+                graph, program=LoopProgram(graph)
+            ).divisions
 
         self.assertEqual(divisions[op.name], [fixed])
         enumerate_divs.assert_not_called()
@@ -4464,7 +4466,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 side_effect=lambda _op, splits: splits == safe,
             ) as is_legal,
         ):
-            division_map = allocator._division_map(graph)
+            division_map = allocator._division_map(graph, program=LoopProgram(graph))
             divisions = division_map.divisions[op.name]
 
         self.assertEqual(divisions, [CoreDivision(splits={m: 8})])
@@ -4568,7 +4570,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 return_value=True,
             ),
         ):
-            division_map = allocator._division_map(graph)
+            division_map = allocator._division_map(graph, program=LoopProgram(graph))
 
         self.assertEqual(
             division_map.divisions[op.name],
@@ -4676,7 +4678,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 AssertionError, r"over_budget_out: .*over the 32-core budget"
             ),
         ):
-            allocator._division_map(graph)
+            allocator._division_map(graph, program=LoopProgram(graph))
 
     def test_a_tiling_the_applied_graph_outgrew_is_refused(self):
         """A tiled buffer's applied footprint must fit the one it was placed at."""
@@ -5208,8 +5210,9 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
                 side_effect=lambda op, *_: aligned if op.name == "mul" else None,
             ) as align,
         ):
+            graph = MagicMock(operations=list(ops.values()))
             division_map = self.allocator._division_map(
-                MagicMock(operations=list(ops.values()))
+                graph, program=LoopProgram(graph)
             )
         self.assertEqual(
             division_map.divisions,
