@@ -18,7 +18,8 @@ Padding lets a dim of awkward extent (61 rows, 7 sticks) split evenly across
 the cores (core division) or into equal sequential tiles (coarse tiling). Each
 test is one case of #7064 and names it by ID (CD core division, CT coarse
 tiling, X tiled on one dim and split on another, B both on one dim). Cases that
-already have a test elsewhere are not repeated here; #7064 names those tests.
+already have a test elsewhere are not repeated here: ``CASE_INDEX`` maps every
+case to its tests, in this file or another.
 
 Variants of a case:
 
@@ -45,6 +46,7 @@ exact in fp16 and dl16, so outputs are compared with CPU with
 """
 
 import dataclasses
+import importlib
 import math
 import os
 import sys
@@ -92,6 +94,97 @@ _CPSAT = pytest.param(
 _SA = "simulated_annealing"
 # The environment overlay of #7064: both co-optimizing solvers.
 _SOLVERS = [_CPSAT, _SA]
+
+_P = "test_padding.py::TestPaddedInputCoreDivision::"
+_T = "test_solver_auto_coarse_tiling.py::PaddedBufferTilingTests::"
+_M = "test_padding_matrix.py::"
+
+# Every case of #7064, with the tests that cover it: pytest node ids under
+# tests/inductor, without parameters. ``test_case_index`` checks that each
+# names a test that exists.
+CASE_INDEX: dict[str, tuple[str, ...]] = {
+    # Core division: padding from the core split.
+    "CD1": (_P + "test_pointwise_splits_padded_rows", _M + "TestCD1PointwiseOverlay"),
+    "CD2": (
+        _P + "test_pointwise_intermediates_land_in_lx",
+        _M + "TestCD2ChainOverlay",
+    ),
+    "CD3": (_P + "test_pointwise_output_keeps_valid_elements",),
+    "CD4": (_P + "test_padded_input_read_twice_is_cloned_into_lx",),
+    "CD5": (_M + "TestCoreDivisionCases::test_cd5_sum_over_the_stick_dim",),
+    "CD6": (_P + "test_row_reduction_reader_keeps_padded_intermediate_out_of_lx",),
+    "CD7": (_M + "TestCoreDivisionCases::test_cd7_matmul_padded_on_m",),
+    "CD8": (_M + "TestCoreDivisionCases::test_cd8_matmul_padded_on_n",),
+    "CD9": (_M + "TestCoreDivisionCases::test_cd9_matmul_padded_on_k",),
+    "CD10": (
+        _M + "TestCoreDivisionCases::test_cd10_pointwise_padded_past_the_next_stick",
+    ),
+    "CD11": (_M + "TestCoreDivisionCases::test_cd11_transpose_of_a_padded_input",),
+    "CD12": (_M + "TestCoreDivisionCases::test_cd12_too_small_to_split",),
+    "CD13": (_M + "TestCoreDivisionCases::test_cd13_no_growth_into_live_rows",),
+    "CD14": (_M + "TestCoreDivisionCases::test_cd14_gather_is_not_grown",),
+    "CD15": (_M + "TestCoreDivisionCases::test_cd15_columns_divide",),
+    "CD16": (_M + "TestCoreDivisionCases::test_cd16_without_lx_planning",),
+    # Coarse tiling: padding from the tile count.
+    "CT1": (_T + "test_tiles_the_padded_dim",),
+    "CT2": (_T + "test_tiles_beside_padded_sticks",),
+    "CT3": (_T + "test_tiles_a_padded_dim_unevenly",),
+    "CT4": (_T + "test_tiles_a_chain_unevenly", _M + "TestCT4ChainOverlay"),
+    "CT5": (_T + "test_tiles_a_padded_middle_dim_unevenly",),
+    "CT6": (_T + "test_tiles_a_row_sum_unevenly_into_a_padded_output",),
+    "CT7": (_T + "test_tiles_a_row_sum_chain_unevenly",),
+    "CT8": (_M + "TestCT8ChainOnCoresOverlay",),
+    "CT9": (_T + "test_uneven_tiling_of_an_unpadded_input_is_refused",),
+    "CT10": (_T + "test_uneven_tiling_of_the_stick_dim_is_refused",),
+    "CT11": (_T + "test_uneven_tiling_of_an_in_place_update_is_refused",),
+    "CT12": (_T + "test_uneven_tiling_of_a_gather_is_refused",),
+    "CT13": (
+        _M + "TestCoarseTilingCases::test_ct13_uneven_reduction_tiling_is_refused",
+        _M + "TestCoarseTilingCases::test_ct13_control_even_reduction_tiling",
+    ),
+    # Tiled on one dim, split on another.
+    "X1": (
+        _M + "TestTiledBesideASplit::test_x1_padded_dim_beside_the_tiled_one",
+        _T + "test_tiles_beside_a_padded_dim",
+        _T + "test_tiles_beside_a_padded_dim_the_size_of_another",
+    ),
+    "X2": (
+        _M + "TestTiledBesideASplit::test_x2_manual",
+        _M + "TestTiledBesideASplit::test_x2_auto_is_refused",
+        _M + "TestTiledBesideASplit::test_x2_control",
+    ),
+    "X3": (
+        _M + "TestTiledBesideASplit::test_x3_both_dims_padded",
+        _M + "TestTiledBesideASplit::test_x3_untiled",
+    ),
+    # Tiled and split on one dim.
+    "B1": (_M + "TestB1TileNotRoundedToTheSplitOverlay",),
+    "B2": (
+        _T + "test_tiles_unevenly_under_a_core_split_that_does_not_divide_the_tile",
+    ),
+    "B3": (_M + "TestBothOnOneDim::test_b3_tile_that_the_split_divides",),
+}
+
+
+def test_case_index():
+    """Every node id in ``CASE_INDEX`` names a test class or method that
+    exists, so a rename cannot leave the index pointing nowhere.
+
+    ``instantiate_parametrized_tests`` replaces a parametrized method with one
+    per parameter set (``test_x`` becomes ``test_x_rows_61_...``); any of those
+    counts as ``test_x``.
+    """
+    for case, node_ids in CASE_INDEX.items():
+        for node_id in node_ids:
+            file, *path = node_id.split("::")
+            obj = importlib.import_module(file.removesuffix(".py"))
+            for name in path:
+                found = hasattr(obj, name) or any(
+                    attr.startswith(f"{name}_") for attr in dir(obj)
+                )
+                assert found, f"{case}: {node_id} does not exist"
+                obj = getattr(obj, name, None)
+
 
 _NO_SOLVER_PADS = (
     "TODO(#741) stages 6-7: the solvers do not choose padding yet, so the "
