@@ -34,6 +34,7 @@ from .pass_utils import (
     drop_moved_term,
     invalidate_op_read_writes,
     patch_env,
+    tensorbox_name_or_none,
     place_copy_in_consumer_loops,
 )
 from torch._inductor.dependencies import MemoryDep, index_vars_squeeze
@@ -268,7 +269,7 @@ def _create_restickify_node(
             for fx_node, tb in graph_lowering.env.items()
             if isinstance(fx_node, torch.fx.Node)
             and isinstance(tb, TensorBox)
-            and tb.get_name() == arg_name
+            and tensorbox_name_or_none(tb) == arg_name
         ),
         None,
     )
