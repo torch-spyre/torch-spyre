@@ -2252,7 +2252,6 @@ def _default_split(
             batch_first,
             reduction_dims,
             committed_splits,
-            symbol_meta,
             allowed_splits,
         )
         if math.prod(alt_splits.values()) >= math.prod(splits.values()):
