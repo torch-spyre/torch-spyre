@@ -79,7 +79,7 @@ test_suite_config:
       tests:
         - names:
             - TestSpyreModelOps::test_model_ops_db
-          mode: xfail
+          mode: mandatory_success
           tags:
             - model__clip-ViT-B-32
           edits:

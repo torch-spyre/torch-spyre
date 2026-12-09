@@ -1,5 +1,6 @@
 test_suite_config:
-  labels: [trunk]
+  labels:
+    - trunk
   global:
     supported_dtypes:
       - name: float16
@@ -17,8 +18,15 @@ test_suite_config:
       - name: bfloat16
         precision:
           atol: 0.005
+          # rtol 0.008 (> 2^-7 = 0.0078125, the max relative size of one bf16 step):
+          # device results, computed via DLFloat16, can differ from the CPU reference
+          # by one bf16 step.
+          rtol: 0.008
+      - name: int8
+        precision:
+          atol: 0.005
           rtol: 0.005
-      - name: half
+      - name: int16
         precision:
           atol: 0.005
           rtol: 0.005
@@ -30,7 +38,39 @@ test_suite_config:
         precision:
           atol: 0.005
           rtol: 0.005
+      - name: uint8
+        precision:
+          atol: 0.005
+          rtol: 0.005
+      - name: uint16
+        precision:
+          atol: 0.005
+          rtol: 0.005
+      - name: uint32
+        precision:
+          atol: 0.005
+          rtol: 0.005
+      - name: uint64
+        precision:
+          atol: 0.005
+          rtol: 0.005
+      - name: complex32
+        precision:
+          atol: 0.005
+          rtol: 0.005
+      - name: complex64
+        precision:
+          atol: 0.005
+          rtol: 0.005
+      - name: complex128
+        precision:
+          atol: 0.005
+          rtol: 0.005
       - name: bool
+        precision:
+          atol: 0.005
+          rtol: 0.005
+      - name: half
         precision:
           atol: 0.005
           rtol: 0.005
@@ -42,7 +82,7 @@ test_suite_config:
       tests:
         - names:
             - TestSpyreModelOps::test_model_ops_db
-          mode: xfail
+          mode: mandatory_success
           tags:
             - model__granite-embedding-278m-multilingual
           edits:
@@ -52,16 +92,16 @@ test_suite_config:
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13]
-                          stride: [13, 1]
+                          shape: [1, 512]
+                          stride: [512, 1]
                           storage_offset: 0
                           dtype: torch.int64
-                          device: cuda
+                          device: cuda:0
                           init: randint
                           init_args:
                             high: 1000
                       - value: 1
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L153
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L152
                     in create_position_ids_from_input_ids, code: mask = input_ids.ne(padding_idx).int()'
                   tags:
                     - constant
@@ -70,12 +110,12 @@ test_suite_config:
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13]
-                          stride: [13, 1]
+                          shape: [1, 512]
+                          stride: [512, 1]
                           storage_offset: 0
                           dtype: torch.bool
-                          device: cuda
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L153
+                          device: cuda:0
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L152
                     in create_position_ids_from_input_ids, code: mask = input_ids.ne(padding_idx).int()'
                   tags:
                     - torch.int.1
@@ -83,63 +123,60 @@ test_suite_config:
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13]
-                          stride: [13, 1]
+                          shape: [1, 512]
+                          stride: [512, 1]
                           storage_offset: 0
                           dtype: torch.int32
-                          device: cuda
+                          device: cuda:0
                           init: randint
                           init_args:
                             high: 1000
                     kwargs:
                       dim: 1
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L154
-                    in create_position_ids_from_input_ids, code: incremental_indices = (torch.cumsum(mask, dim=1).type_as(mask) + past_key_values_length)
-                    * mask'
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L153
+                    in create_position_ids_from_input_ids, code: incremental_indices = (torch.cumsum(mask, dim=1).type_as(mask) + cache_length) * mask'
                   tags:
                     - torch.cumsum.1
                 - name: torch.type_as
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13]
-                          stride: [13, 1]
+                          shape: [1, 512]
+                          stride: [512, 1]
                           storage_offset: 0
                           dtype: torch.int64
-                          device: cuda
+                          device: cuda:0
                           init: randint
                           init_args:
                             high: 1000
                       - tensor:
-                          shape: [1, 13]
-                          stride: [13, 1]
+                          shape: [1, 512]
+                          stride: [512, 1]
                           storage_offset: 0
                           dtype: torch.int32
-                          device: cuda
+                          device: cuda:0
                           init: randint
                           init_args:
                             high: 1000
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L154
-                    in create_position_ids_from_input_ids, code: incremental_indices = (torch.cumsum(mask, dim=1).type_as(mask) + past_key_values_length)
-                    * mask'
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L153
+                    in create_position_ids_from_input_ids, code: incremental_indices = (torch.cumsum(mask, dim=1).type_as(mask) + cache_length) * mask'
                   tags:
                     - torch.type_as.1
                 - name: torch.add
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13]
-                          stride: [13, 1]
+                          shape: [1, 512]
+                          stride: [512, 1]
                           storage_offset: 0
                           dtype: torch.int32
-                          device: cuda
+                          device: cuda:0
                           init: randint
                           init_args:
                             high: 1000
                       - value: 0
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L154
-                    in create_position_ids_from_input_ids, code: incremental_indices = (torch.cumsum(mask, dim=1).type_as(mask) + past_key_values_length)
-                    * mask'
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L153
+                    in create_position_ids_from_input_ids, code: incremental_indices = (torch.cumsum(mask, dim=1).type_as(mask) + cache_length) * mask'
                   tags:
                     - constant
                     - torch.add.1
@@ -147,41 +184,40 @@ test_suite_config:
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13]
-                          stride: [13, 1]
+                          shape: [1, 512]
+                          stride: [512, 1]
                           storage_offset: 0
                           dtype: torch.int32
-                          device: cuda
+                          device: cuda:0
                           init: randint
                           init_args:
                             high: 1000
                       - tensor:
-                          shape: [1, 13]
-                          stride: [13, 1]
+                          shape: [1, 512]
+                          stride: [512, 1]
                           storage_offset: 0
                           dtype: torch.int32
-                          device: cuda
+                          device: cuda:0
                           init: randint
                           init_args:
                             high: 1000
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L154
-                    in create_position_ids_from_input_ids, code: incremental_indices = (torch.cumsum(mask, dim=1).type_as(mask) + past_key_values_length)
-                    * mask'
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L153
+                    in create_position_ids_from_input_ids, code: incremental_indices = (torch.cumsum(mask, dim=1).type_as(mask) + cache_length) * mask'
                   tags:
                     - torch.mul.1
                 - name: torch.long
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13]
-                          stride: [13, 1]
+                          shape: [1, 512]
+                          stride: [512, 1]
                           storage_offset: 0
                           dtype: torch.int32
-                          device: cuda
+                          device: cuda:0
                           init: randint
                           init_args:
                             high: 1000
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L155
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L154
                     in create_position_ids_from_input_ids, code: return incremental_indices.long() + padding_idx'
                   tags:
                     - torch.long.1
@@ -189,21 +225,38 @@ test_suite_config:
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13]
-                          stride: [13, 1]
+                          shape: [1, 512]
+                          stride: [512, 1]
                           storage_offset: 0
                           dtype: torch.int64
-                          device: cuda
+                          device: cuda:0
                           init: randint
                           init_args:
                             high: 1000
                       - value: 1
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L155
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L154
                     in create_position_ids_from_input_ids, code: return incremental_indices.long() + padding_idx'
                   tags:
                     - constant
                     - torch.add.2
-
+                - name: torch.to
+                  sample_inputs_func:
+                    args:
+                      - tensor:
+                          shape: [1, 514]
+                          stride: [514, 1]
+                          storage_offset: 0
+                          dtype: torch.int64
+                          device: cuda:0
+                          init: randint
+                          init_args:
+                            high: 1000
+                      - value: cuda:0
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L104
+                    in forward, code: buffered_token_type_ids = self.token_type_ids.to(position_ids.device).expand(position_ids.shape[0], -1)'
+                  tags:
+                    - constant
+                    - torch.to.1
                 - name: torch.Tensor.expand
                   sample_inputs_func:
                     args:
@@ -212,13 +265,13 @@ test_suite_config:
                           stride: [514, 1]
                           storage_offset: 0
                           dtype: torch.int64
-                          device: cuda
+                          device: cuda:0
                           init: randint
                           init_args:
                             high: 1000
                       - value: 1
                       - value: -1
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L105
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L104
                     in forward, code: buffered_token_type_ids = self.token_type_ids.to(position_ids.device).expand(position_ids.shape[0], -1)'
                   tags:
                     - constant
@@ -231,7 +284,7 @@ test_suite_config:
                           stride: [514, 1]
                           storage_offset: 0
                           dtype: torch.int64
-                          device: cuda
+                          device: cuda:0
                           init: randint
                           init_args:
                             high: 1000
@@ -239,15 +292,15 @@ test_suite_config:
                       dim: 1
                       index:
                         tensor:
-                          shape: [1, 13]
-                          stride: [13, 1]
+                          shape: [1, 512]
+                          stride: [512, 1]
                           storage_offset: 0
                           dtype: torch.int64
-                          device: cuda
+                          device: cuda:0
                           init: randint
                           init_args:
                             high: 514
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L106
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L105
                     in forward, code: buffered_token_type_ids = torch.gather(buffered_token_type_ids, dim=1, index=position_ids)'
                   tags:
                     - torch.gather.1
@@ -255,17 +308,17 @@ test_suite_config:
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13]
-                          stride: [13, 1]
+                          shape: [1, 512]
+                          stride: [512, 1]
                           storage_offset: 0
                           dtype: torch.int64
-                          device: cuda
+                          device: cuda:0
                           init: randint
                           init_args:
                             high: 1000
                       - value: 1
-                      - value: 13
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L107
+                      - value: 512
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L106
                     in forward, code: token_type_ids = buffered_token_type_ids.expand(batch_size, seq_length)'
                   tags:
                     - constant
@@ -274,41 +327,41 @@ test_suite_config:
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13]
-                          stride: [13, 1]
+                          shape: [1, 512]
+                          stride: [512, 1]
                           storage_offset: 0
                           dtype: torch.int64
-                          device: cuda
+                          device: cuda:0
                           init: randint
                           init_args:
-                            high: 1000
+                            high: 250002
                       - tensor:
                           shape: [250002, 768]
                           stride: [768, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
+                          device_options: indirect_access
                       - value: 1
                       - value: null
                       - value: 2.0
                       - value: false
                       - value: false
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L112
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L111
                     in forward, code: inputs_embeds = self.word_embeddings(input_ids)'
                   tags:
-                    - bf16operation
                     - constant
                     - torch.nn.functional.embedding.1
                 - name: torch.nn.functional.embedding
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13]
-                          stride: [13, 1]
+                          shape: [1, 512]
+                          stride: [512, 1]
                           storage_offset: 0
                           dtype: torch.int64
-                          device: cuda
+                          device: cuda:0
                           init: randint
                           init_args:
                             high: 1
@@ -316,51 +369,50 @@ test_suite_config:
                           shape: [1, 768]
                           stride: [768, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
+                          device_options: indirect_access
                       - value: null
                       - value: null
                       - value: 2.0
                       - value: false
                       - value: false
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L113
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L112
                     in forward, code: token_type_embeddings = self.token_type_embeddings(token_type_ids)'
                   tags:
-                    - bf16operation
                     - constant
                     - torch.nn.functional.embedding.2
                 - name: torch.add
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13, 768]
-                          stride: [9984, 768, 1]
+                          shape: [1, 512, 768]
+                          stride: [393216, 768, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
                       - tensor:
-                          shape: [1, 13, 768]
-                          stride: [9984, 768, 1]
+                          shape: [1, 512, 768]
+                          stride: [393216, 768, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L114
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L113
                     in forward, code: embeddings = inputs_embeds + token_type_embeddings'
                   tags:
-                    - bf16operation
                     - torch.add.3
                 - name: torch.nn.functional.embedding
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13]
-                          stride: [13, 1]
+                          shape: [1, 512]
+                          stride: [512, 1]
                           storage_offset: 0
                           dtype: torch.int64
-                          device: cuda
+                          device: cuda:0
                           init: randint
                           init_args:
                             high: 514
@@ -368,80 +420,95 @@ test_suite_config:
                           shape: [514, 768]
                           stride: [768, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
+                          device_options: indirect_access
                       - value: 1
                       - value: null
                       - value: 2.0
                       - value: false
                       - value: false
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L116
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L115
                     in forward, code: position_embeddings = self.position_embeddings(position_ids)'
                   tags:
-                    - bf16operation
                     - constant
                     - torch.nn.functional.embedding.3
                 - name: torch.nn.functional.layer_norm
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13, 768]
-                          stride: [9984, 768, 1]
+                          shape: [1, 512, 768]
+                          stride: [393216, 768, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
                       - value: (768,)
                       - tensor:
                           shape: [768]
                           stride: [1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
                       - tensor:
                           shape: [768]
                           stride: [1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
                       - value: 1.0e-05
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L119
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L118
                     in forward, code: embeddings = self.LayerNorm(embeddings)'
                   tags:
-                    - bf16operation
                     - constant
                     - torch.nn.functional.layer_norm.1
                 - name: torch.nn.functional.dropout
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13, 768]
-                          stride: [9984, 768, 1]
+                          shape: [1, 512, 768]
+                          stride: [393216, 768, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
-                    kwargs:
-                      p: 0.1
-                      training: false
-                      inplace: false
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L120
+                      - value: 0.1
+                      - value: false
+                      - value: false
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L119
                     in forward, code: embeddings = self.dropout(embeddings)'
                   tags:
-                    - bf16operation
                     - constant
                     - torch.nn.functional.dropout.1
-
+                - name: torch.to
+                  sample_inputs_func:
+                    args:
+                      - tensor:
+                          shape: [1, 512]
+                          stride: [512, 1]
+                          storage_offset: 0
+                          dtype: torch.int64
+                          device: cuda:0
+                          init: randint
+                          init_args:
+                            high: 1000
+                    kwargs:
+                      device: cuda:0
+                      dtype: torch.bool
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L834 in _preprocess_mask_arguments,
+                    code: attention_mask = attention_mask.to(device=inputs_embeds.device, dtype=torch.bool)'
+                  tags:
+                    - torch.to.2
                 - name: torch.arange
                   sample_inputs_func:
                     args:
                       - value: 1
                     kwargs:
-                      device: cuda
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L507 in sdpa_mask, code: batch_arange
+                      device: cuda:0
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L527 in sdpa_mask, code: batch_arange
                     = torch.arange(batch_size, device=device)'
                   tags:
                     - constant
@@ -450,16 +517,16 @@ test_suite_config:
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [13]
+                          shape: [512]
                           stride: [1]
                           storage_offset: 0
                           dtype: torch.int64
-                          device: cuda
+                          device: cuda:0
                           init: randint
                           init_args:
                             high: 1000
                       - value: 0
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L509 in sdpa_mask, code: q_arange
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L529 in sdpa_mask, code: q_arange
                     = torch.arange(q_length, device=device) + q_offset'
                   tags:
                     - constant
@@ -472,12 +539,12 @@ test_suite_config:
                           stride: [1]
                           storage_offset: 0
                           dtype: torch.int64
-                          device: cuda
+                          device: cuda:0
                           init: randint
                           init_args:
                             high: 1000
                       - py: (slice(None, None, None), None, None, None)
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L364 in _non_vmap_expansion_sdpa,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L387 in _non_vmap_expansion_sdpa,
                     code: batch_indices = batch_indices[:, None, None, None]'
                   tags:
                     - constant
@@ -486,36 +553,54 @@ test_suite_config:
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [13]
+                          shape: [512]
                           stride: [1]
                           storage_offset: 0
                           dtype: torch.int64
-                          device: cuda
+                          device: cuda:0
                           init: randint
                           init_args:
                             high: 1000
                       - py: (None, None, slice(None, None, None), None)
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L366 in _non_vmap_expansion_sdpa,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L389 in _non_vmap_expansion_sdpa,
                     code: q_indices = q_indices[None, None, :, None]'
                   tags:
                     - constant
                     - torch.getitem.2
+                - name: torch.getitem
+                  sample_inputs_func:
+                    args:
+                      - tensor:
+                          shape: [512]
+                          stride: [1]
+                          storage_offset: 0
+                          dtype: torch.int64
+                          device: cuda:0
+                          init: randint
+                          init_args:
+                            high: 1000
+                      - py: (None, None, None, slice(None, None, None))
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L390 in _non_vmap_expansion_sdpa,
+                    code: kv_indices = kv_indices[None, None, None, :]'
+                  tags:
+                    - constant
+                    - torch.getitem.3
                 - name: torch.new_ones
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 1, 13, 1]
-                          stride: [13, 13, 1, 1]
+                          shape: [1, 1, 512, 1]
+                          stride: [512, 512, 1, 1]
                           storage_offset: 0
                           dtype: torch.int64
-                          device: cuda
+                          device: cuda:0
                           init: randint
                           init_args:
                             high: 1000
                       - value: ()
                     kwargs:
                       dtype: torch.bool
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L54 in and_mask, code: result
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L51 in and_mask, code: result
                     = q_idx.new_ones((), dtype=torch.bool)'
                   tags:
                     - constant
@@ -524,16 +609,16 @@ test_suite_config:
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 1, 13, 1]
-                          stride: [13, 13, 1, 1]
+                          shape: [1, 1, 512, 1]
+                          stride: [512, 512, 1, 1]
                           storage_offset: 0
                           dtype: torch.int64
-                          device: cuda
+                          device: cuda:0
                           init: randint
                           init_args:
                             high: 1000
                       - value: 0
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L89 in bidirectional_mask_function,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L86 in bidirectional_mask_function,
                     code: return q_idx >= 0'
                   tags:
                     - constant
@@ -542,17 +627,17 @@ test_suite_config:
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 1, 13, 1]
-                          stride: [13, 13, 1, 1]
+                          shape: [1, 1, 512, 1]
+                          stride: [512, 512, 1, 1]
                           storage_offset: 0
                           dtype: torch.bool
-                          device: cuda
-                      - value: cuda
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L56 in and_mask, code: result
+                          device: cuda:0
+                      - value: cuda:0
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L53 in and_mask, code: result
                     = result & mask(batch_idx, head_idx, q_idx, kv_idx).to(result.device)'
                   tags:
                     - constant
-                    - torch.to.1
+                    - torch.to.3
                 - name: torch.bitwise_and
                   sample_inputs_func:
                     args:
@@ -561,14 +646,14 @@ test_suite_config:
                           stride: []
                           storage_offset: 0
                           dtype: torch.bool
-                          device: cuda
+                          device: cuda:0
                       - tensor:
-                          shape: [1, 1, 13, 1]
-                          stride: [13, 13, 1, 1]
+                          shape: [1, 1, 512, 1]
+                          stride: [512, 512, 1, 1]
                           storage_offset: 0
                           dtype: torch.bool
-                          device: cuda
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L56 in and_mask, code: result
+                          device: cuda:0
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L53 in and_mask, code: result
                     = result & mask(batch_idx, head_idx, q_idx, kv_idx).to(result.device)'
                   tags:
                     - torch.bitwise_and.1
@@ -576,64 +661,64 @@ test_suite_config:
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13]
-                          stride: [13, 1]
+                          shape: [1, 512]
+                          stride: [512, 1]
                           storage_offset: 0
                           dtype: torch.bool
-                          device: cuda
+                          device: cuda:0
                       - tensor_list:
                           - shape: [1, 1, 1, 1]
                             stride: [1, 1, 1, 1]
                             storage_offset: 0
                             dtype: torch.int64
-                            device: cuda
+                            device: cuda:0
                             init: randint
                             init_args:
                               high: 1
-                          - shape: [1, 1, 1, 13]
-                            stride: [13, 13, 13, 1]
+                          - shape: [1, 1, 1, 512]
+                            stride: [512, 512, 512, 1]
                             storage_offset: 0
                             dtype: torch.int64
-                            device: cuda
+                            device: cuda:0
                             init: randint
                             init_args:
-                              high: 13
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L177 in inner_mask, code: return
+                              high: 512
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L174 in inner_mask, code: return
                     padding_mask[batch_idx, kv_idx]'
                   tags:
                     - constant
-                    - torch.getitem.3
+                    - torch.getitem.4
                 - name: torch.to
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 1, 1, 13]
-                          stride: [13, 13, 13, 1]
+                          shape: [1, 1, 1, 512]
+                          stride: [512, 512, 512, 1]
                           storage_offset: 0
                           dtype: torch.bool
-                          device: cuda
-                      - value: cuda
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L56 in and_mask, code: result
+                          device: cuda:0
+                      - value: cuda:0
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L53 in and_mask, code: result
                     = result & mask(batch_idx, head_idx, q_idx, kv_idx).to(result.device)'
                   tags:
                     - constant
-                    - torch.to.2
+                    - torch.to.4
                 - name: torch.bitwise_and
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 1, 13, 1]
-                          stride: [13, 13, 1, 1]
+                          shape: [1, 1, 512, 1]
+                          stride: [512, 512, 1, 1]
                           storage_offset: 0
                           dtype: torch.bool
-                          device: cuda
+                          device: cuda:0
                       - tensor:
-                          shape: [1, 1, 1, 13]
-                          stride: [13, 13, 13, 1]
+                          shape: [1, 1, 1, 512]
+                          stride: [512, 512, 512, 1]
                           storage_offset: 0
                           dtype: torch.bool
-                          device: cuda
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L56 in and_mask, code: result
+                          device: cuda:0
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L53 in and_mask, code: result
                     = result & mask(batch_idx, head_idx, q_idx, kv_idx).to(result.device)'
                   tags:
                     - torch.bitwise_and.2
@@ -641,16 +726,16 @@ test_suite_config:
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 1, 13, 13]
-                          stride: [169, 169, 13, 1]
+                          shape: [1, 1, 512, 512]
+                          stride: [262144, 262144, 512, 1]
                           storage_offset: 0
                           dtype: torch.bool
-                          device: cuda
+                          device: cuda:0
                       - value: 1
                       - value: -1
-                      - value: 13
-                      - value: 13
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L518 in sdpa_mask, code: attention_mask
+                      - value: 512
+                      - value: 512
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L538 in sdpa_mask, code: attention_mask
                     = attention_mask.expand(batch_size, -1, q_length, kv_length)'
                   tags:
                     - constant
@@ -659,290 +744,291 @@ test_suite_config:
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13, 768]
-                          stride: [9984, 768, 1]
+                          shape: [1, 512, 768]
+                          stride: [393216, 768, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: xavier
                       - tensor:
                           shape: [768, 768]
                           stride: [768, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: xavier
+                          device_options: dim_order_swapped
                       - tensor:
                           shape: [768]
                           stride: [1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L222
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L222
                     in forward, code: query_layer = self.query(hidden_states).view(*hidden_shape).transpose(1, 2)'
                   tags:
-                    - bf16operation
                     - torch.nn.functional.linear.1
                 - name: torch.Tensor.view
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13, 768]
-                          stride: [9984, 768, 1]
+                          shape: [1, 512, 768]
+                          stride: [393216, 768, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
                       - value: 1
-                      - value: 13
+                      - value: 512
                       - value: -1
                       - value: 64
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L222
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L222
                     in forward, code: query_layer = self.query(hidden_states).view(*hidden_shape).transpose(1, 2)'
                   tags:
-                    - bf16operation
                     - constant
                     - torch.Tensor.view.1
                 - name: torch.transpose
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13, 12, 64]
-                          stride: [9984, 768, 64, 1]
+                          shape: [1, 512, 12, 64]
+                          stride: [393216, 768, 64, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
                       - value: 1
                       - value: 2
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L222
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L222
                     in forward, code: query_layer = self.query(hidden_states).view(*hidden_shape).transpose(1, 2)'
                   tags:
-                    - bf16operation
                     - constant
                     - torch.transpose.1
                 - name: torch.nn.functional.scaled_dot_product_attention
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 12, 13, 64]
-                          stride: [9984, 64, 768, 1]
+                          shape: [1, 12, 512, 64]
+                          stride: [393216, 64, 768, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
-                          init: rand
+                          dtype: torch.float16
+                          device: cuda:0
+                          init: xavier
                       - tensor:
-                          shape: [1, 12, 13, 64]
-                          stride: [9984, 64, 768, 1]
+                          shape: [1, 12, 512, 64]
+                          stride: [393216, 64, 768, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
-                          init: rand
+                          dtype: torch.float16
+                          device: cuda:0
+                          init: xavier
                       - tensor:
-                          shape: [1, 12, 13, 64]
-                          stride: [9984, 64, 768, 1]
+                          shape: [1, 12, 512, 64]
+                          stride: [393216, 64, 768, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
-                          init: rand
-                      - tensor:
-                          shape: [1, 1, 13, 13]
-                          stride: [169, 169, 13, 1]
-                          storage_offset: 0
-                          dtype: torch.bool
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
+                          init: xavier
                     kwargs:
                       dropout_p: 0.0
                       scale: 0.125
                       is_causal: false
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L154 in sdpa_attention_forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/integrations/sdpa_attention.py#L183 in sdpa_attention_forward,
                     code: attn_output = torch.nn.functional.scaled_dot_product_attention('
                   tags:
-                    - bf16operation
                     - torch.nn.functional.scaled_dot_product_attention.1
+                - name: torch.reshape
+                  sample_inputs_func:
+                    args:
+                      - tensor:
+                          shape: [1, 12, 512, 64]
+                          stride: [393216, 64, 768, 1]
+                          storage_offset: 0
+                          dtype: torch.float16
+                          device: cuda:0
+                          init: rand
+                      - value: (1, -1, 512, 64)
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/integrations/sdpa_attention.py#L195 in sdpa_attention_forward,
+                    code: attn_output = attn_output.reshape(attn_output.shape[0], -1, q_length, value.shape[-1])'
+                  tags:
+                    - constant
+                    - torch.reshape.1
                 - name: torch.transpose
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 12, 13, 64]
-                          stride: [9984, 64, 768, 1]
+                          shape: [1, 12, 512, 64]
+                          stride: [393216, 64, 768, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
                       - value: 1
                       - value: 2
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/integrations/sdpa_attention.py#L196 in sdpa_attention_forward,
                     code: attn_output = attn_output.transpose(1, 2).contiguous()'
                   tags:
-                    - bf16operation
                     - constant
                     - torch.transpose.2
                 - name: torch.Tensor.contiguous
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13, 12, 64]
-                          stride: [9984, 768, 64, 1]
+                          shape: [1, 512, 12, 64]
+                          stride: [393216, 768, 64, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/integrations/sdpa_attention.py#L196 in sdpa_attention_forward,
                     code: attn_output = attn_output.transpose(1, 2).contiguous()'
                   tags:
-                    - bf16operation
                     - torch.Tensor.contiguous.1
                 - name: torch.reshape
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13, 12, 64]
-                          stride: [9984, 768, 64, 1]
+                          shape: [1, 512, 12, 64]
+                          stride: [393216, 768, 64, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
-                      - value: (1, 13, -1)
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L249
+                      - value: (1, 512, -1)
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L249
                     in forward, code: attn_output = attn_output.reshape(*input_shape, -1).contiguous()'
                   tags:
-                    - bf16operation
                     - constant
-                    - torch.reshape.1
+                    - torch.reshape.2
                 - name: torch.Tensor.contiguous
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13, 768]
-                          stride: [9984, 768, 1]
+                          shape: [1, 512, 768]
+                          stride: [393216, 768, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L249
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L249
                     in forward, code: attn_output = attn_output.reshape(*input_shape, -1).contiguous()'
                   tags:
-                    - bf16operation
                     - torch.Tensor.contiguous.2
                 - name: torch.nn.functional.linear
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13, 768]
-                          stride: [9984, 768, 1]
+                          shape: [1, 512, 768]
+                          stride: [393216, 768, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: xavier
                       - tensor:
                           shape: [3072, 768]
                           stride: [768, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: xavier
+                          device_options: dim_order_swapped
                       - tensor:
                           shape: [3072]
                           stride: [1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L382
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L382
                     in forward, code: hidden_states = self.dense(hidden_states)'
                   tags:
-                    - bf16operation
                     - torch.nn.functional.linear.2
                 - name: torch.nn.functional.gelu
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13, 3072]
-                          stride: [39936, 3072, 1]
+                          shape: [1, 512, 3072]
+                          stride: [1572864, 3072, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/activations.py#L89 in forward, code: return self.act(input)'
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/activations.py#L89 in forward, code: return self.act(input)'
                   tags:
-                    - bf16operation
                     - torch.nn.functional.gelu.1
                 - name: torch.nn.functional.linear
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13, 3072]
-                          stride: [39936, 3072, 1]
+                          shape: [1, 512, 3072]
+                          stride: [1572864, 3072, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: xavier
                       - tensor:
                           shape: [768, 3072]
                           stride: [3072, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: xavier
+                          device_options: dim_order_swapped
                       - tensor:
                           shape: [768]
                           stride: [1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L395
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L395
                     in forward, code: hidden_states = self.dense(hidden_states)'
                   tags:
-                    - bf16operation
                     - torch.nn.functional.linear.3
                 - name: torch.getitem
                   sample_inputs_func:
                     args:
                       - tensor:
-                          shape: [1, 13, 768]
-                          stride: [9984, 768, 1]
+                          shape: [1, 512, 768]
+                          stride: [393216, 768, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
                       - py: (slice(None, None, None), 0)
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L555
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L556
                     in forward, code: first_token_tensor = hidden_states[:, 0]'
                   tags:
-                    - bf16operation
                     - constant
-                    - torch.getitem.4
+                    - torch.getitem.5
                 - name: torch.nn.functional.linear
                   sample_inputs_func:
                     args:
                       - tensor:
                           shape: [1, 768]
-                          stride: [9984, 1]
+                          stride: [393216, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: xavier
                       - tensor:
                           shape: [768, 768]
                           stride: [768, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: xavier
+                          device_options: dim_order_swapped
                       - tensor:
                           shape: [768]
                           stride: [1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L556
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L557
                     in forward, code: pooled_output = self.dense(first_token_tensor)'
                   tags:
-                    - bf16operation
                     - torch.nn.functional.linear.4
                 - name: torch.tanh
                   sample_inputs_func:
@@ -951,11 +1037,10 @@ test_suite_config:
                           shape: [1, 768]
                           stride: [768, 1]
                           storage_offset: 0
-                          dtype: torch.bfloat16
-                          device: cuda
+                          dtype: torch.float16
+                          device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L557
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/xlm_roberta/modeling_xlm_roberta.py#L558
                     in forward, code: pooled_output = self.activation(pooled_output)'
                   tags:
-                    - bf16operation
                     - torch.tanh.1

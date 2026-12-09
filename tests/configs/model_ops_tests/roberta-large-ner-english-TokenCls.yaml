@@ -18,7 +18,10 @@ test_suite_config:
       - name: bfloat16
         precision:
           atol: 0.005
-          rtol: 0.005
+          # rtol 0.008 (> 2^-7 = 0.0078125, the max relative size of one bf16 step):
+          # device results, computed via DLFloat16, can differ from the CPU reference
+          # by one bf16 step.
+          rtol: 0.008
       - name: int8
         precision:
           atol: 0.005
@@ -79,7 +82,7 @@ test_suite_config:
       tests:
         - names:
             - TestSpyreModelOps::test_model_ops_db
-          mode: xfail
+          mode: mandatory_success
           tags:
             - model__roberta-large-ner-english
           edits:
@@ -98,7 +101,7 @@ test_suite_config:
                           init_args:
                             high: 1000
                       - value: 1
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L153 in create_position_ids_from_input_ids,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L152 in create_position_ids_from_input_ids,
                     code: mask = input_ids.ne(padding_idx).int()'
                   tags:
                     - constant
@@ -112,7 +115,7 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.bool
                           device: cuda:0
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L153 in create_position_ids_from_input_ids,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L152 in create_position_ids_from_input_ids,
                     code: mask = input_ids.ne(padding_idx).int()'
                   tags:
                     - torch.int.1
@@ -130,8 +133,8 @@ test_suite_config:
                             high: 1000
                     kwargs:
                       dim: 1
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L154 in create_position_ids_from_input_ids,
-                    code: incremental_indices = (torch.cumsum(mask, dim=1).type_as(mask) + past_key_values_length) * mask'
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L153 in create_position_ids_from_input_ids,
+                    code: incremental_indices = (torch.cumsum(mask, dim=1).type_as(mask) + cache_length) * mask'
                   tags:
                     - torch.cumsum.1
                 - name: torch.type_as
@@ -155,8 +158,8 @@ test_suite_config:
                           init: randint
                           init_args:
                             high: 1000
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L154 in create_position_ids_from_input_ids,
-                    code: incremental_indices = (torch.cumsum(mask, dim=1).type_as(mask) + past_key_values_length) * mask'
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L153 in create_position_ids_from_input_ids,
+                    code: incremental_indices = (torch.cumsum(mask, dim=1).type_as(mask) + cache_length) * mask'
                   tags:
                     - torch.type_as.1
                 - name: torch.add
@@ -172,8 +175,8 @@ test_suite_config:
                           init_args:
                             high: 1000
                       - value: 0
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L154 in create_position_ids_from_input_ids,
-                    code: incremental_indices = (torch.cumsum(mask, dim=1).type_as(mask) + past_key_values_length) * mask'
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L153 in create_position_ids_from_input_ids,
+                    code: incremental_indices = (torch.cumsum(mask, dim=1).type_as(mask) + cache_length) * mask'
                   tags:
                     - constant
                     - torch.add.1
@@ -198,8 +201,8 @@ test_suite_config:
                           init: randint
                           init_args:
                             high: 1000
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L154 in create_position_ids_from_input_ids,
-                    code: incremental_indices = (torch.cumsum(mask, dim=1).type_as(mask) + past_key_values_length) * mask'
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L153 in create_position_ids_from_input_ids,
+                    code: incremental_indices = (torch.cumsum(mask, dim=1).type_as(mask) + cache_length) * mask'
                   tags:
                     - torch.mul.1
                 - name: torch.long
@@ -214,7 +217,7 @@ test_suite_config:
                           init: randint
                           init_args:
                             high: 1000
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L155 in create_position_ids_from_input_ids,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L154 in create_position_ids_from_input_ids,
                     code: return incremental_indices.long() + padding_idx'
                   tags:
                     - torch.long.1
@@ -231,7 +234,7 @@ test_suite_config:
                           init_args:
                             high: 1000
                       - value: 1
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L155 in create_position_ids_from_input_ids,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L154 in create_position_ids_from_input_ids,
                     code: return incremental_indices.long() + padding_idx'
                   tags:
                     - constant
@@ -249,7 +252,7 @@ test_suite_config:
                           init_args:
                             high: 1000
                       - value: cuda:0
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L105 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L104 in forward,
                     code: buffered_token_type_ids = self.token_type_ids.to(position_ids.device).expand(position_ids.shape[0], -1)'
                   tags:
                     - constant
@@ -268,7 +271,7 @@ test_suite_config:
                             high: 1000
                       - value: 1
                       - value: -1
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L105 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L104 in forward,
                     code: buffered_token_type_ids = self.token_type_ids.to(position_ids.device).expand(position_ids.shape[0], -1)'
                   tags:
                     - constant
@@ -297,7 +300,7 @@ test_suite_config:
                           init: randint
                           init_args:
                             high: 514
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L106 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L105 in forward,
                     code: buffered_token_type_ids = torch.gather(buffered_token_type_ids, dim=1, index=position_ids)'
                   tags:
                     - torch.gather.1
@@ -315,7 +318,7 @@ test_suite_config:
                             high: 1000
                       - value: 1
                       - value: 512
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L107 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L106 in forward,
                     code: token_type_ids = buffered_token_type_ids.expand(batch_size, seq_length)'
                   tags:
                     - constant
@@ -339,12 +342,13 @@ test_suite_config:
                           dtype: torch.float16
                           device: cuda:0
                           init: rand
+                          device_options: indirect_access
                       - value: 1
                       - value: null
                       - value: 2.0
                       - value: false
                       - value: false
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L112 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L111 in forward,
                     code: inputs_embeds = self.word_embeddings(input_ids)'
                   tags:
                     - constant
@@ -368,12 +372,13 @@ test_suite_config:
                           dtype: torch.float16
                           device: cuda:0
                           init: rand
+                          device_options: indirect_access
                       - value: null
                       - value: null
                       - value: 2.0
                       - value: false
                       - value: false
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L113 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L112 in forward,
                     code: token_type_embeddings = self.token_type_embeddings(token_type_ids)'
                   tags:
                     - constant
@@ -395,7 +400,7 @@ test_suite_config:
                           dtype: torch.float16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L114 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L113 in forward,
                     code: embeddings = inputs_embeds + token_type_embeddings'
                   tags:
                     - torch.add.3
@@ -418,12 +423,13 @@ test_suite_config:
                           dtype: torch.float16
                           device: cuda:0
                           init: rand
+                          device_options: indirect_access
                       - value: 1
                       - value: null
                       - value: 2.0
                       - value: false
                       - value: false
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L116 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L115 in forward,
                     code: position_embeddings = self.position_embeddings(position_ids)'
                   tags:
                     - constant
@@ -454,7 +460,7 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - value: 1.0e-05
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L119 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L118 in forward,
                     code: embeddings = self.LayerNorm(embeddings)'
                   tags:
                     - constant
@@ -472,7 +478,7 @@ test_suite_config:
                       - value: 0.1
                       - value: false
                       - value: false
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L120 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L119 in forward,
                     code: embeddings = self.dropout(embeddings)'
                   tags:
                     - constant
@@ -492,7 +498,7 @@ test_suite_config:
                     kwargs:
                       device: cuda:0
                       dtype: torch.bool
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L824 in _preprocess_mask_arguments,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L834 in _preprocess_mask_arguments,
                     code: attention_mask = attention_mask.to(device=inputs_embeds.device, dtype=torch.bool)'
                   tags:
                     - torch.to.2
@@ -502,7 +508,7 @@ test_suite_config:
                       - value: 1
                     kwargs:
                       device: cuda:0
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L507 in sdpa_mask, code: batch_arange
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L527 in sdpa_mask, code: batch_arange
                     = torch.arange(batch_size, device=device)'
                   tags:
                     - constant
@@ -520,7 +526,7 @@ test_suite_config:
                           init_args:
                             high: 1000
                       - value: 0
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L509 in sdpa_mask, code: q_arange
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L529 in sdpa_mask, code: q_arange
                     = torch.arange(q_length, device=device) + q_offset'
                   tags:
                     - constant
@@ -538,7 +544,7 @@ test_suite_config:
                           init_args:
                             high: 1000
                       - py: (slice(None, None, None), None, None, None)
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L364 in _non_vmap_expansion_sdpa,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L387 in _non_vmap_expansion_sdpa,
                     code: batch_indices = batch_indices[:, None, None, None]'
                   tags:
                     - constant
@@ -556,11 +562,29 @@ test_suite_config:
                           init_args:
                             high: 1000
                       - py: (None, None, slice(None, None, None), None)
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L366 in _non_vmap_expansion_sdpa,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L389 in _non_vmap_expansion_sdpa,
                     code: q_indices = q_indices[None, None, :, None]'
                   tags:
                     - constant
                     - torch.getitem.2
+                - name: torch.getitem
+                  sample_inputs_func:
+                    args:
+                      - tensor:
+                          shape: [512]
+                          stride: [1]
+                          storage_offset: 0
+                          dtype: torch.int64
+                          device: cuda:0
+                          init: randint
+                          init_args:
+                            high: 1000
+                      - py: (None, None, None, slice(None, None, None))
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L390 in _non_vmap_expansion_sdpa,
+                    code: kv_indices = kv_indices[None, None, None, :]'
+                  tags:
+                    - constant
+                    - torch.getitem.3
                 - name: torch.new_ones
                   sample_inputs_func:
                     args:
@@ -576,7 +600,7 @@ test_suite_config:
                       - value: ()
                     kwargs:
                       dtype: torch.bool
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L54 in and_mask, code: result
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L51 in and_mask, code: result
                     = q_idx.new_ones((), dtype=torch.bool)'
                   tags:
                     - constant
@@ -594,7 +618,7 @@ test_suite_config:
                           init_args:
                             high: 1000
                       - value: 0
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L89 in bidirectional_mask_function,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L86 in bidirectional_mask_function,
                     code: return q_idx >= 0'
                   tags:
                     - constant
@@ -609,7 +633,7 @@ test_suite_config:
                           dtype: torch.bool
                           device: cuda:0
                       - value: cuda:0
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L56 in and_mask, code: result
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L53 in and_mask, code: result
                     = result & mask(batch_idx, head_idx, q_idx, kv_idx).to(result.device)'
                   tags:
                     - constant
@@ -629,7 +653,7 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.bool
                           device: cuda:0
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L56 in and_mask, code: result
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L53 in and_mask, code: result
                     = result & mask(batch_idx, head_idx, q_idx, kv_idx).to(result.device)'
                   tags:
                     - torch.bitwise_and.1
@@ -659,11 +683,11 @@ test_suite_config:
                             init: randint
                             init_args:
                               high: 512
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L177 in inner_mask, code: return
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L174 in inner_mask, code: return
                     padding_mask[batch_idx, kv_idx]'
                   tags:
                     - constant
-                    - torch.getitem.3
+                    - torch.getitem.4
                 - name: torch.to
                   sample_inputs_func:
                     args:
@@ -674,7 +698,7 @@ test_suite_config:
                           dtype: torch.bool
                           device: cuda:0
                       - value: cuda:0
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L56 in and_mask, code: result
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L53 in and_mask, code: result
                     = result & mask(batch_idx, head_idx, q_idx, kv_idx).to(result.device)'
                   tags:
                     - constant
@@ -694,7 +718,7 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.bool
                           device: cuda:0
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L56 in and_mask, code: result
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L53 in and_mask, code: result
                     = result & mask(batch_idx, head_idx, q_idx, kv_idx).to(result.device)'
                   tags:
                     - torch.bitwise_and.2
@@ -711,7 +735,7 @@ test_suite_config:
                       - value: -1
                       - value: 512
                       - value: 512
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L518 in sdpa_mask, code: attention_mask
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/masking_utils.py#L538 in sdpa_mask, code: attention_mask
                     = attention_mask.expand(batch_size, -1, q_length, kv_length)'
                   tags:
                     - constant
@@ -733,6 +757,7 @@ test_suite_config:
                           dtype: torch.float16
                           device: cuda:0
                           init: xavier
+                          device_options: dim_order_swapped
                       - tensor:
                           shape: [1024]
                           stride: [1]
@@ -740,7 +765,7 @@ test_suite_config:
                           dtype: torch.float16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L222 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L222 in forward,
                     code: query_layer = self.query(hidden_states).view(*hidden_shape).transpose(1, 2)'
                   tags:
                     - torch.nn.functional.linear.1
@@ -758,7 +783,7 @@ test_suite_config:
                       - value: 512
                       - value: -1
                       - value: 64
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L222 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L222 in forward,
                     code: query_layer = self.query(hidden_states).view(*hidden_shape).transpose(1, 2)'
                   tags:
                     - constant
@@ -775,7 +800,7 @@ test_suite_config:
                           init: rand
                       - value: 1
                       - value: 2
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L222 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L222 in forward,
                     code: query_layer = self.query(hidden_states).view(*hidden_shape).transpose(1, 2)'
                   tags:
                     - constant
@@ -789,36 +814,45 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.float16
                           device: cuda:0
-                          init: rand
+                          init: xavier
                       - tensor:
                           shape: [1, 16, 512, 64]
                           stride: [524288, 64, 1024, 1]
                           storage_offset: 0
                           dtype: torch.float16
                           device: cuda:0
-                          init: rand
+                          init: xavier
                       - tensor:
                           shape: [1, 16, 512, 64]
                           stride: [524288, 64, 1024, 1]
                           storage_offset: 0
                           dtype: torch.float16
                           device: cuda:0
-                          init: rand
+                          init: xavier
                     kwargs:
-                      attn_mask:
-                        tensor:
-                          shape: [1, 1, 512, 512]
-                          stride: [262144, 262144, 512, 1]
-                          storage_offset: 0
-                          dtype: torch.bool
-                          device: cuda:0
                       dropout_p: 0.0
                       scale: 0.125
                       is_causal: false
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L154 in sdpa_attention_forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/integrations/sdpa_attention.py#L183 in sdpa_attention_forward,
                     code: attn_output = torch.nn.functional.scaled_dot_product_attention('
                   tags:
                     - torch.nn.functional.scaled_dot_product_attention.1
+                - name: torch.reshape
+                  sample_inputs_func:
+                    args:
+                      - tensor:
+                          shape: [1, 16, 512, 64]
+                          stride: [524288, 64, 1024, 1]
+                          storage_offset: 0
+                          dtype: torch.float16
+                          device: cuda:0
+                          init: rand
+                      - value: (1, -1, 512, 64)
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/integrations/sdpa_attention.py#L195 in sdpa_attention_forward,
+                    code: attn_output = attn_output.reshape(attn_output.shape[0], -1, q_length, value.shape[-1])'
+                  tags:
+                    - constant
+                    - torch.reshape.1
                 - name: torch.transpose
                   sample_inputs_func:
                     args:
@@ -831,7 +865,7 @@ test_suite_config:
                           init: rand
                       - value: 1
                       - value: 2
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/integrations/sdpa_attention.py#L196 in sdpa_attention_forward,
                     code: attn_output = attn_output.transpose(1, 2).contiguous()'
                   tags:
                     - constant
@@ -846,7 +880,7 @@ test_suite_config:
                           dtype: torch.float16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/integrations/sdpa_attention.py#L196 in sdpa_attention_forward,
                     code: attn_output = attn_output.transpose(1, 2).contiguous()'
                   tags:
                     - torch.Tensor.contiguous.1
@@ -861,11 +895,11 @@ test_suite_config:
                           device: cuda:0
                           init: rand
                       - value: (1, 512, -1)
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L249 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L249 in forward,
                     code: attn_output = attn_output.reshape(*input_shape, -1).contiguous()'
                   tags:
                     - constant
-                    - torch.reshape.1
+                    - torch.reshape.2
                 - name: torch.Tensor.contiguous
                   sample_inputs_func:
                     args:
@@ -876,7 +910,7 @@ test_suite_config:
                           dtype: torch.float16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L249 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L249 in forward,
                     code: attn_output = attn_output.reshape(*input_shape, -1).contiguous()'
                   tags:
                     - torch.Tensor.contiguous.2
@@ -897,6 +931,7 @@ test_suite_config:
                           dtype: torch.float16
                           device: cuda:0
                           init: xavier
+                          device_options: dim_order_swapped
                       - tensor:
                           shape: [4096]
                           stride: [1]
@@ -904,7 +939,7 @@ test_suite_config:
                           dtype: torch.float16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L382 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L382 in forward,
                     code: hidden_states = self.dense(hidden_states)'
                   tags:
                     - torch.nn.functional.linear.2
@@ -918,7 +953,7 @@ test_suite_config:
                           dtype: torch.float16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/activations.py#L89 in forward, code: return self.act(input)'
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/activations.py#L89 in forward, code: return self.act(input)'
                   tags:
                     - torch.nn.functional.gelu.1
                 - name: torch.nn.functional.linear
@@ -938,6 +973,7 @@ test_suite_config:
                           dtype: torch.float16
                           device: cuda:0
                           init: xavier
+                          device_options: dim_order_swapped
                       - tensor:
                           shape: [1024]
                           stride: [1]
@@ -945,7 +981,7 @@ test_suite_config:
                           dtype: torch.float16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L395 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L395 in forward,
                     code: hidden_states = self.dense(hidden_states)'
                   tags:
                     - torch.nn.functional.linear.3
@@ -966,6 +1002,7 @@ test_suite_config:
                           dtype: torch.float16
                           device: cuda:0
                           init: xavier
+                          device_options: dim_order_swapped
                       - tensor:
                           shape: [5]
                           stride: [1]
@@ -973,7 +1010,7 @@ test_suite_config:
                           dtype: torch.float16
                           device: cuda:0
                           init: rand
-                  description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/roberta/modeling_roberta.py#L1140 in forward,
+                  description: 'https://github.com/huggingface/transformers/blob/v5.26.0/src/transformers/models/roberta/modeling_roberta.py#L1132 in forward,
                     code: logits = self.classifier(sequence_output)'
                   tags:
                     - torch.nn.functional.linear.4

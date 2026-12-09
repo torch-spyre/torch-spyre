@@ -4,6 +4,14 @@ defaults:
   seed: 123
   atol: 0.005
   rtol: 0.005
+dtypes:
+  - name: bfloat16
+    precision:
+      atol: 0.005
+      # rtol 0.008 (> 2^-7 = 0.0078125, the max relative size of one bf16 step):
+      # device results, computed via DLFloat16, can differ from the CPU reference
+      # by one bf16 step.
+      rtol: 0.008
 cases:
   - name: torch.getitem.1
     op: torch.getitem
@@ -18,7 +26,7 @@ cases:
           init_args:
             high: 1000
       - py: (slice(None, None, None), slice(0, 512, None))
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/bert/modeling_bert.py#L84 in forward, code: position_ids
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/bert/modeling_bert.py#L84 in forward, code: position_ids
       = self.position_ids[:, past_key_values_length : seq_length + past_key_values_length]'
     marks: constant
   - name: torch.nn.functional.embedding.1
@@ -40,12 +48,13 @@ cases:
           dtype: torch.float16
           device: cuda:0
           init: rand
+          device_options: indirect_access
       - value: 0
       - value: null
       - value: 2.0
       - value: false
       - value: false
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/bert/modeling_bert.py#L99 in forward, code: inputs_embeds
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/bert/modeling_bert.py#L99 in forward, code: inputs_embeds
       = self.word_embeddings(input_ids)'
     marks: constant
   - name: torch.nn.functional.embedding.2
@@ -67,12 +76,13 @@ cases:
           dtype: torch.float16
           device: cuda:0
           init: rand
+          device_options: indirect_access
       - value: null
       - value: null
       - value: 2.0
       - value: false
       - value: false
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/bert/modeling_bert.py#L100 in forward, code: token_type_embeddings
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/bert/modeling_bert.py#L100 in forward, code: token_type_embeddings
       = self.token_type_embeddings(token_type_ids)'
     marks: constant
   - name: torch.add.1
@@ -92,7 +102,7 @@ cases:
           dtype: torch.float16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/bert/modeling_bert.py#L101 in forward, code: embeddings
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/bert/modeling_bert.py#L101 in forward, code: embeddings
       = inputs_embeds + token_type_embeddings'
   - name: torch.nn.functional.embedding.3
     op: torch.nn.functional.embedding
@@ -113,12 +123,13 @@ cases:
           dtype: torch.float16
           device: cuda:0
           init: rand
+          device_options: indirect_access
       - value: null
       - value: null
       - value: 2.0
       - value: false
       - value: false
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/bert/modeling_bert.py#L103 in forward, code: position_embeddings
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/bert/modeling_bert.py#L103 in forward, code: position_embeddings
       = self.position_embeddings(position_ids)'
     marks: constant
   - name: torch.nn.functional.layer_norm.1
@@ -147,7 +158,7 @@ cases:
           device: cuda:0
           init: rand
       - value: 1.0e-12
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/bert/modeling_bert.py#L106 in forward, code: embeddings
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/bert/modeling_bert.py#L106 in forward, code: embeddings
       = self.LayerNorm(embeddings)'
     marks: constant
   - name: torch.nn.functional.dropout.1
@@ -163,7 +174,7 @@ cases:
       - value: 0.1
       - value: false
       - value: false
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/bert/modeling_bert.py#L107 in forward, code: embeddings
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/bert/modeling_bert.py#L107 in forward, code: embeddings
       = self.dropout(embeddings)'
     marks: constant
   - name: torch.to.1
@@ -178,7 +189,7 @@ cases:
           init: randint
           init_args:
             high: 1000
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L824 in _preprocess_mask_arguments, code: attention_mask
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/masking_utils.py#L846 in _preprocess_mask_arguments, code: attention_mask
       = attention_mask.to(device=inputs_embeds.device, dtype=torch.bool)'
     kwmap:
       device: cuda:0
@@ -187,7 +198,7 @@ cases:
     op: torch.arange
     inputs:
       - value: 1
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L507 in sdpa_mask, code: batch_arange = torch.arange(batch_size,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/masking_utils.py#L543 in sdpa_mask, code: batch_arange = torch.arange(batch_size,
       device=device)'
     marks: constant
     kwmap:
@@ -205,7 +216,7 @@ cases:
           init_args:
             high: 1000
       - value: 0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L509 in sdpa_mask, code: q_arange = torch.arange(q_length,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/masking_utils.py#L545 in sdpa_mask, code: q_arange = torch.arange(q_length,
       device=device) + q_offset'
     marks: constant
   - name: torch.getitem.2
@@ -221,7 +232,7 @@ cases:
           init_args:
             high: 1000
       - py: (slice(None, None, None), None, None, None)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L364 in _non_vmap_expansion_sdpa, code: batch_indices
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/masking_utils.py#L403 in _non_vmap_expansion_sdpa, code: batch_indices
       = batch_indices[:, None, None, None]'
     marks: constant
   - name: torch.getitem.3
@@ -237,8 +248,24 @@ cases:
           init_args:
             high: 1000
       - py: (None, None, slice(None, None, None), None)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L366 in _non_vmap_expansion_sdpa, code: q_indices
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/masking_utils.py#L405 in _non_vmap_expansion_sdpa, code: q_indices
       = q_indices[None, None, :, None]'
+    marks: constant
+  - name: torch.getitem.4
+    op: torch.getitem
+    inputs:
+      - tensor:
+          shape: [512]
+          stride: [1]
+          storage_offset: 0
+          dtype: torch.int64
+          device: cuda:0
+          init: randint
+          init_args:
+            high: 1000
+      - py: (None, None, None, slice(None, None, None))
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/masking_utils.py#L406 in _non_vmap_expansion_sdpa, code: kv_indices
+      = kv_indices[None, None, None, :]'
     marks: constant
   - name: torch.new_ones.1
     op: torch.new_ones
@@ -253,7 +280,7 @@ cases:
           init_args:
             high: 1000
       - value: ()
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L54 in and_mask, code: result = q_idx.new_ones((),
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/masking_utils.py#L50 in and_mask, code: result = q_idx.new_ones((),
       dtype=torch.bool)'
     marks: constant
     kwmap:
@@ -271,7 +298,7 @@ cases:
           init_args:
             high: 1000
       - value: 0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L89 in bidirectional_mask_function, code: return
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/masking_utils.py#L85 in bidirectional_mask_function, code: return
       q_idx >= 0'
     marks: constant
   - name: torch.to.2
@@ -284,7 +311,7 @@ cases:
           dtype: torch.bool
           device: cuda:0
       - value: cuda:0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L56 in and_mask, code: result = result & mask(batch_idx,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/masking_utils.py#L52 in and_mask, code: result = result & mask(batch_idx,
       head_idx, q_idx, kv_idx).to(result.device)'
     marks: constant
   - name: torch.bitwise_and.1
@@ -302,9 +329,9 @@ cases:
           storage_offset: 0
           dtype: torch.bool
           device: cuda:0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L56 in and_mask, code: result = result & mask(batch_idx,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/masking_utils.py#L52 in and_mask, code: result = result & mask(batch_idx,
       head_idx, q_idx, kv_idx).to(result.device)'
-  - name: torch.getitem.4
+  - name: torch.getitem.5
     op: torch.getitem
     inputs:
       - tensor:
@@ -330,7 +357,7 @@ cases:
             init: randint
             init_args:
               high: 512
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L177 in inner_mask, code: return padding_mask[batch_idx,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/masking_utils.py#L173 in inner_mask, code: return padding_mask[batch_idx,
       kv_idx]'
     marks: constant
   - name: torch.to.3
@@ -343,7 +370,7 @@ cases:
           dtype: torch.bool
           device: cuda:0
       - value: cuda:0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L56 in and_mask, code: result = result & mask(batch_idx,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/masking_utils.py#L52 in and_mask, code: result = result & mask(batch_idx,
       head_idx, q_idx, kv_idx).to(result.device)'
     marks: constant
   - name: torch.bitwise_and.2
@@ -361,7 +388,7 @@ cases:
           storage_offset: 0
           dtype: torch.bool
           device: cuda:0
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L56 in and_mask, code: result = result & mask(batch_idx,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/masking_utils.py#L52 in and_mask, code: result = result & mask(batch_idx,
       head_idx, q_idx, kv_idx).to(result.device)'
   - name: torch.Tensor.expand.1
     op: torch.Tensor.expand
@@ -376,7 +403,7 @@ cases:
       - value: -1
       - value: 512
       - value: 512
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/masking_utils.py#L518 in sdpa_mask, code: attention_mask = attention_mask.expand(batch_size,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/masking_utils.py#L554 in sdpa_mask, code: attention_mask = attention_mask.expand(batch_size,
       -1, q_length, kv_length)'
     marks: constant
   - name: torch.nn.functional.linear.1
@@ -396,6 +423,7 @@ cases:
           dtype: torch.float16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - tensor:
           shape: [768]
           stride: [1]
@@ -403,7 +431,7 @@ cases:
           dtype: torch.float16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/bert/modeling_bert.py#L175 in forward, code: query_layer
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/bert/modeling_bert.py#L175 in forward, code: query_layer
       = self.query(hidden_states).view(*hidden_shape).transpose(1, 2)'
   - name: torch.Tensor.view.1
     op: torch.Tensor.view
@@ -419,7 +447,7 @@ cases:
       - value: 512
       - value: -1
       - value: 64
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/bert/modeling_bert.py#L175 in forward, code: query_layer
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/bert/modeling_bert.py#L175 in forward, code: query_layer
       = self.query(hidden_states).view(*hidden_shape).transpose(1, 2)'
     marks: constant
   - name: torch.transpose.1
@@ -434,7 +462,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/bert/modeling_bert.py#L175 in forward, code: query_layer
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/bert/modeling_bert.py#L175 in forward, code: query_layer
       = self.query(hidden_states).view(*hidden_shape).transpose(1, 2)'
     marks: constant
   - name: torch.nn.functional.scaled_dot_product_attention.1
@@ -446,34 +474,41 @@ cases:
           storage_offset: 0
           dtype: torch.float16
           device: cuda:0
-          init: rand
+          init: xavier
       - tensor:
           shape: [1, 12, 512, 64]
           stride: [393216, 64, 768, 1]
           storage_offset: 0
           dtype: torch.float16
           device: cuda:0
-          init: rand
+          init: xavier
       - tensor:
           shape: [1, 12, 512, 64]
           stride: [393216, 64, 768, 1]
           storage_offset: 0
           dtype: torch.float16
           device: cuda:0
-          init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L154 in sdpa_attention_forward,
+          init: xavier
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L193 in sdpa_attention_forward,
       code: attn_output = torch.nn.functional.scaled_dot_product_attention('
     kwmap:
-      attn_mask:
-        tensor:
-          shape: [1, 1, 512, 512]
-          stride: [262144, 262144, 512, 1]
-          storage_offset: 0
-          dtype: torch.bool
-          device: cuda:0
       dropout_p: 0.0
       scale: 0.125
       is_causal: false
+  - name: torch.reshape.1
+    op: torch.reshape
+    inputs:
+      - tensor:
+          shape: [1, 12, 512, 64]
+          stride: [393216, 64, 768, 1]
+          storage_offset: 0
+          dtype: torch.float16
+          device: cuda:0
+          init: rand
+      - value: (1, -1, 512, 64)
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L205 in sdpa_attention_forward,
+      code: attn_output = attn_output.reshape(attn_output.shape[0], -1, q_length, value.shape[-1])'
+    marks: constant
   - name: torch.transpose.2
     op: torch.transpose
     inputs:
@@ -486,7 +521,7 @@ cases:
           init: rand
       - value: 1
       - value: 2
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L206 in sdpa_attention_forward,
       code: attn_output = attn_output.transpose(1, 2).contiguous()'
     marks: constant
   - name: torch.Tensor.contiguous.1
@@ -499,9 +534,9 @@ cases:
           dtype: torch.float16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/integrations/sdpa_attention.py#L164 in sdpa_attention_forward,
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/integrations/sdpa_attention.py#L206 in sdpa_attention_forward,
       code: attn_output = attn_output.transpose(1, 2).contiguous()'
-  - name: torch.reshape.1
+  - name: torch.reshape.2
     op: torch.reshape
     inputs:
       - tensor:
@@ -512,7 +547,7 @@ cases:
           device: cuda:0
           init: rand
       - value: (1, 512, -1)
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/bert/modeling_bert.py#L202 in forward, code: attn_output
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/bert/modeling_bert.py#L202 in forward, code: attn_output
       = attn_output.reshape(*input_shape, -1).contiguous()'
     marks: constant
   - name: torch.Tensor.contiguous.2
@@ -525,7 +560,7 @@ cases:
           dtype: torch.float16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/bert/modeling_bert.py#L202 in forward, code: attn_output
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/bert/modeling_bert.py#L202 in forward, code: attn_output
       = attn_output.reshape(*input_shape, -1).contiguous()'
   - name: torch.nn.functional.linear.2
     op: torch.nn.functional.linear
@@ -544,6 +579,7 @@ cases:
           dtype: torch.float16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - tensor:
           shape: [3072]
           stride: [1]
@@ -551,7 +587,7 @@ cases:
           dtype: torch.float16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/bert/modeling_bert.py#L335 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/bert/modeling_bert.py#L335 in forward, code: hidden_states
       = self.dense(hidden_states)'
   - name: torch.nn.functional.gelu.1
     op: torch.nn.functional.gelu
@@ -563,7 +599,7 @@ cases:
           dtype: torch.float16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/activations.py#L89 in forward, code: return self.act(input)'
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/activations.py#L89 in forward, code: return self.act(input)'
   - name: torch.nn.functional.linear.3
     op: torch.nn.functional.linear
     inputs:
@@ -581,6 +617,7 @@ cases:
           dtype: torch.float16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - tensor:
           shape: [768]
           stride: [1]
@@ -588,7 +625,7 @@ cases:
           dtype: torch.float16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/bert/modeling_bert.py#L348 in forward, code: hidden_states
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/bert/modeling_bert.py#L348 in forward, code: hidden_states
       = self.dense(hidden_states)'
   - name: torch.nn.functional.linear.4
     op: torch.nn.functional.linear
@@ -607,6 +644,7 @@ cases:
           dtype: torch.float16
           device: cuda:0
           init: xavier
+          device_options: dim_order_swapped
       - tensor:
           shape: [9]
           stride: [1]
@@ -614,5 +652,5 @@ cases:
           dtype: torch.float16
           device: cuda:0
           init: rand
-    description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/bert/modeling_bert.py#L1295 in forward, code: logits
+    description: 'https://github.com/huggingface/transformers/blob/v5.23.0/src/transformers/models/bert/modeling_bert.py#L1274 in forward, code: logits
       = self.classifier(sequence_output)'
