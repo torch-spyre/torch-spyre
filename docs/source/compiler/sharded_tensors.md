@@ -141,15 +141,23 @@ everything outside it fails at compile time with a specific message:
   | --- | --- |
   | `Shard(d)` with `Shard(d)` (same dim and shard count) | `Shard(d)` |
   | `Shard(d)` with `Replicate()`, a plain tensor, or a scalar | `Shard(d)` |
+  | `Shard(d)` with a per-core or per-HBM-group `Replicate()` read whole | `Shard(d)`; core *c* reads the whole operand from copy `core_to_replica[c]` |
   | `Replicate()` with `Replicate()`, a plain tensor, or a scalar | an ordinary unified tensor; no sharded kernel is involved |
   | `Shard(d1)` with `Shard(d2)` | rejected, naming both placements: it needs data movement between shards |
+  | `Shard(d)` with a localized replica whose core map has another core count | rejected: some core has no copy to read |
 
   `combine_placements` (`_inductor/sharded_hbm.py`) is the single place this
   table is implemented; a plain tensor or scalar is `None` there. The compiler
-  records a `Replicate()` tag from the real graph input as a
-  `ReplicatedPlacement(copies=1)`. Only the one-copy read path exists, so a
-  replica with any other copy count fails closed instead of compiling as a
-  unified operand.
+  builds a `ReplicatedPlacement` from the real graph input's placement
+  receipt (`replication_info`), not from a storage tag. A localized replica
+  is addressed like a shard (`nonUnifiedAllocInHBM_`): core *c* starts at the
+  first byte of its own copy, resolved at launch
+  (`SymbolicArgKind.kReplicaAddress`, checked against the copy count and
+  size the kernel was compiled for). So each core must read all of it: the
+  operand's index must not walk the shard dim (shard such an operand
+  instead), it must be a whole tensor, not a view, and it may only be an
+  input. In a kernel with no sharded operand it is an ordinary unified
+  tensor, read through copy 0.
 * **Reductions of one sharded operand are admitted** (`sum`, `mean`,
   `amax`/`amin`). Reducing only non-shard dims is *shard-local*: each core
   reduces its own shard and the result stays sharded. Reducing the shard
@@ -250,30 +258,50 @@ shape; its storage holds `num_shards` placement slots with shard *i*
 to core *i*.
 
 **`Replicate()`.** `to_sharded(x, Replicate())` returns one unified copy that
-every core reads, with a `Replicate()` tag on its storage. Replication is
-recorded as a tag rather than as per-core copies: the tensor keeps its
-ordinary layout and addressing, so no extra device memory is used and a
-kernel compiled for a plain unified operand is unchanged. The tag is part of
-the compile guards and cache key (address-free), so a replicated tensor never
-shares a compiled entry with a plain or sharded one. It takes no
-`num_shards` (that raises `ValueError`), needs no divisible dimension, and
-is not sharded: `is_sharded` is `False` and `sharding_info` raises
-`TypeError`. Use `torch.spyre.is_replicated(tensor)` to query the tag. There is
-exactly one copy; its compile signature is
-`("replicate", 1)`, where the second field is the copy count, so a later
-per-core replica (a different copy count) can never share a compiled entry with
-it.
+every core reads, with a `Replicate()` placement recorded on its storage. The
+tensor keeps its ordinary layout and addressing, so no extra device memory is
+used and a kernel compiled for a plain unified operand is unchanged. The
+placement is part of the compile guards and cache key (address-free), so a
+replicated tensor never shares a compiled entry with a plain or sharded one.
+It takes no `num_shards` (that raises `ValueError`), needs no divisible
+dimension, and is not sharded: `is_sharded` is `False` and `sharding_info`
+raises `TypeError`. Use `torch.spyre.is_replicated(tensor)` to query it and
+`torch.spyre.replication_info(tensor)` to read its placement receipt. Its
+compile signature is `("replicate", locality, copies, core_to_replica)`,
+`("replicate", "unified", 1, None)` here, so a replica with another copy
+topology can never share a compiled entry with it.
+
+**Localized replicas.** `to_sharded(x, Replicate(), locality=...)` keeps
+whole-tensor copies close to the cores that read them:
+
+| `locality` | Copies | Core *c* reads | Copy *k* lives in memory domain |
+| --- | --- | --- | --- |
+| `"unified"` (default) | 1 | copy 0, through ordinary unified addressing | wherever Flex places it |
+| `"hbm_group"` | one per memory domain (*D*) | copy `c % D` | `k` |
+| `"core"` | one per active core (`SENCORES`, 8 or 16) | copy `c` | `k % D` |
+
+Shard *c* is allocated in domain `c % D`, so with either localized layout core
+*c* reads a copy in the domain of its own shard. The copies cost *D* or
+`SENCORES` times the tensor's device bytes: use them for small operands read
+by every core (biases, scales, replicated weights). The receipt
+(`replication_info`) records the locality, the copy count and the core map,
+and all three are part of the compile signature, so the three layouts never
+share a compiled entry, even on a one-domain backend. In a sharded kernel
+each core reads its own copy (see the placement table above).
+
+Reads of a localized replica see copy 0, an ordinary unified tensor
+(`.cpu()` and eager reads are unchanged). Writes must reach every copy:
+`copy_` from the CPU and `fill_` of the whole tensor write all of them;
+anything else that would write one copy (a copy from the device or into a
+view, a fill of a view, `resize_`, `set_`, and in-place writes in a compiled
+graph) fails closed. `locality` with a `Shard` placement raises `ValueError`.
 
 The tag costs compiles today: the same bias used once as a plain tensor and
 once as `Replicate()` compiles twice, to a bit-identical kernel. That
 separation has no behavioral benefit now. It is kept deliberately, as
-forward-compatibility, so that per-core replicas (`copies != 1`) can never hit
-a cache entry compiled for the one-copy path. The tag marks the storage, not
+forward-compatibility, so that localized replicas can never hit a cache
+entry compiled for the one-copy path. The placement marks the storage, not
 the tensor, so it is only applied to a whole, contiguous base tensor.
-Per-HBM-group copies for locality are
-not provided: they need a receipt that can describe a whole-tensor replica per
-core, and are deferred until broadcasting (#5821) defines how a replica is
-read per core.
 
 The whole request is validated before the runtime is touched: the placement
 must be exactly `torch.distributed.tensor.Shard` or `Replicate` (or a
@@ -294,6 +322,22 @@ torch.spyre.is_replicated(tensor) -> bool
 Returns whether `tensor` carries the `Replicate()` tag from
 `to_sharded(x, Replicate())` — `False` for any other value, including
 non-Spyre tensors and sharded tensors; never raises.
+
+### `replication_info`
+
+```python
+torch.spyre.replication_info(tensor) -> ReplicatedTensorInfo
+```
+
+Returns the read-only `Replicate()` record of a replicated Spyre tensor: the
+`placement` (`Replicate()`), its `locality`, `num_copies`,
+`copy_device_bytes`, and `receipt`. The receipt (`ReplicatedReceipt` in
+`torch_spyre/sharding.py`) is the source of truth for the placement: its
+locality, copy count, and `core_to_replica` (which copy each core reads;
+`None` for one unified copy that every core reads). Each entry carries
+`(replica_ordinal, byte_length)` plus an opaque physical mapping for
+inspection. Raises `TypeError` for anything that is not a replicated Spyre
+tensor and `NotImplementedError` for a view of one.
 
 ### `is_sharded`
 

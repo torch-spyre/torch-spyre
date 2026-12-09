@@ -82,7 +82,11 @@ from .constants import BATCH_MATMUL_OP
 from .errors import Unsupported
 from .ir import SpyreConstantFallback
 from .pass_utils import op_read_writes
-from torch_spyre.sharding import _require_exact_int, _require_int_list
+from torch_spyre.sharding import (
+    ReplicaLocality,
+    _require_exact_int,
+    _require_int_list,
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -96,17 +100,31 @@ class ShardedPlacement:
 
 @dataclasses.dataclass(frozen=True)
 class ReplicatedPlacement:
-    """Address-free ``Replicate()`` tag of one buffer.
+    """Address-free ``Replicate()`` placement of one buffer, from its receipt.
 
-    ``copies`` is the number of device copies behind the tag. ``1`` is the
-    only value the planner admits today: one unified copy that every core
-    reads with ordinary unified addressing, so a replicated operand compiles
-    exactly as a plain one. A per-core replica (one whole-tensor copy per
-    core) is a different read path and is a different value here, so it
-    cannot be mistaken for the single-copy path.
+    ``UNIFIED`` (the default) is one unified copy that every core reads with
+    ordinary unified addressing, so a replicated operand compiles exactly as
+    a plain one. A localized replica (``HBM_GROUP``, ``CORE``) is
+    ``copies`` whole-tensor copies of ``copy_device_bytes`` each, and core
+    *c* reads copy ``core_to_replica[c]``: a different read path, so a
+    different value here, never mistaken for the one-copy path.
     """
 
+    locality: ReplicaLocality = ReplicaLocality.UNIFIED
     copies: int = 1
+    copy_device_bytes: int = 0
+    core_to_replica: tuple[int, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if not self.localized:
+            if self.copies != 1 or self.core_to_replica is not None:
+                raise ValueError("a unified replica is one copy with no core map")
+        elif self.core_to_replica is None or self.copy_device_bytes <= 0:
+            raise ValueError("a localized replica needs a core map and copy size")
+
+    @property
+    def localized(self) -> bool:
+        return self.locality is not ReplicaLocality.UNIFIED
 
 
 def placement_from_tensor(tensor: torch.Tensor) -> ShardedPlacement | None:
@@ -126,12 +144,23 @@ def placement_from_tensor(tensor: torch.Tensor) -> ShardedPlacement | None:
 
 
 def replica_from_tensor(tensor: torch.Tensor) -> ReplicatedPlacement | None:
-    """The ``Replicate()`` tag of a real Spyre tensor, or None if untagged."""
-    from torch_spyre import _C
+    """The ``Replicate()`` placement of a real Spyre tensor, or None.
 
-    if not _C._spyre_is_replicated(tensor):
+    Built from the validated placement receipt (``replication_info``), not
+    from the storage record directly: the receipt is the source of truth the
+    placement algebra consumes. Runs once per compile.
+    """
+    from torch_spyre._sharded_api import _replication_receipt, is_replicated
+
+    if not is_replicated(tensor):
         return None
-    return ReplicatedPlacement()
+    receipt = _replication_receipt(tensor)
+    return ReplicatedPlacement(
+        locality=receipt.locality,
+        copies=receipt.num_copies,
+        copy_device_bytes=receipt.copy_device_bytes if receipt.localized else 0,
+        core_to_replica=receipt.core_to_replica,
+    )
 
 
 def _graph_registry(graph: GraphLowering | None, attr: str) -> dict:
@@ -155,6 +184,12 @@ def graph_replicas(
     return _graph_registry(graph, "_spyre_replicated_placements")
 
 
+def localized_replica_of(name: str) -> ReplicatedPlacement | None:
+    """The per-core or per-HBM-group replica placement of ``name``, if any."""
+    replica = graph_replicas().get(name)
+    return replica if replica is not None and replica.localized else None
+
+
 def placement_of(name: str) -> ShardedPlacement | None:
     return graph_placements().get(name)
 
@@ -176,9 +211,11 @@ def combine_placements(
     ``Shard(d)`` with ``Replicate()``/plain      ``Shard(d)``
     no sharded operand                           ``None`` (an ordinary unified
                                                  op; no sharded kernel)
+    ``Shard(d)`` with a per-core or              ``Shard(d)``; each core reads
+    per-HBM-group replica                        the whole operand from its own
+                                                 copy (``core_to_replica``)
     ``Shard(d1)`` with ``Shard(d2)``             rejected: needs data movement
-    ``Shard(d)`` with a per-core replica         rejected: only the one-copy
-                                                 replica read path exists
+    a localized replica for another core count   rejected: no copy to read
     ===========================================  ==============================
     """
     sharded = [op for op in operands if isinstance(op, ShardedPlacement)]
@@ -200,10 +237,15 @@ def combine_placements(
             "data between placements is not supported"
         )
     for op in operands:
-        if isinstance(op, ReplicatedPlacement) and op.copies != 1:
+        if not isinstance(op, ReplicatedPlacement) or not op.localized:
+            continue
+        mapping = op.core_to_replica
+        assert mapping is not None  # localized implies a core-to-copy map
+        if len(mapping) != first.num_shards:
             raise Unsupported(
-                f"{name}: non-unified kernels read a Replicate() operand only "
-                f"as one unified copy; got {op.copies} copies"
+                f"{name}: a {op.locality.value} Replicate() operand maps "
+                f"{len(mapping)} cores to copies, but its sharded "
+                f"operands run on {first.num_shards} cores"
             )
     return first
 
@@ -361,7 +403,9 @@ def verify_mixed_args(sdsc_spec, shard_kernel_args) -> None:
       in any unified kernel, so only the output is constrained.
 
     A tensor kept in the bundle (HBM pool or LX) is unified storage, sharded
-    or not, and is not an ordinary argument here.
+    or not, and is not an ordinary argument here. A per-core or per-HBM-group
+    replica is not one either: each core reads it from its own copy, so it
+    may only be an input.
 
     This is only a backstop: any ordinary input is accepted when the output is
     sharded. The planner is the real gate; see ``_require_replica_source``,
@@ -372,6 +416,11 @@ def verify_mixed_args(sdsc_spec, shard_kernel_args) -> None:
     # ``num_inputs`` counts the output too, because it is also the
     # accumulator, so position is the reliable test.)
     output = len(sdsc_spec.args) - 1
+    if sdsc_spec.args[output].localized_replica:
+        raise Unsupported(
+            "non-unified kernels only read per-core and per-HBM-group "
+            "Replicate() tensors; one is the output here"
+        )
     plain = [
         i
         for i, t in enumerate(sdsc_spec.args)
@@ -435,6 +484,16 @@ def verify_non_unified_split(sdsc_spec, shard_kernel_args) -> None:
     # work slice is shard c's element set by construction -- the shard is the
     # tensor divided n ways on its shard dim, which the planner already
     # checked divides evenly.
+    for tensor in sdsc_spec.args:
+        # A localized replica starts every core at the beginning of its own
+        # copy, which is right only when no core's slice of it moves with the
+        # split: each core reads the whole operand.
+        if tensor.localized_replica and tensor.scales.get(dim, 0) > 0:
+            raise Unsupported(
+                f"non-unified kernel splits {dim}, which the per-core or "
+                f"per-HBM-group Replicate() arg {tensor.arg_index} indexes; "
+                "each core must read the whole replica"
+            )
     for tensor in shard_kernel_args:
         # Defence in depth: the arg must actually index
         # the split dim in the emitted SDSC, so a later tiling pass that
@@ -842,6 +901,7 @@ def _plan_shard_local_reduction(
     # was already checked (graph input or scalar constant,
     # _require_replica_source in plan_sharded_hbm).
     for dep in unsharded_reads:
+        _require_whole_localized_read(name, dep, shard_sym)
         if shard_sym in dep.index.free_symbols:
             raise Unsupported(
                 f"{name}: non-unified reductions read an unsharded operand "
@@ -948,6 +1008,7 @@ def _require_replica_read(
     dep: MemoryDep,
     write: MemoryDep,
     size: list[int],
+    shard_sym: sympy.Symbol,
 ) -> None:
     """The unsharded operand must be the op's shape, or broadcast to it.
 
@@ -965,7 +1026,12 @@ def _require_replica_read(
     read of a graph input does not get here: layout propagation turns it into
     a restickify buffer, which ``_require_replica_source`` rejects as computed
     in the graph (test_permuted_unsharded_operand_fails_at_compile).
+
+    A per-core or per-HBM-group replica is not addressed that way: each core
+    starts at its own copy, so it must read the whole operand (its index must
+    not walk the shard dim, ``_require_whole_localized_read``).
     """
+    _require_whole_localized_read(name, dep, shard_sym)
     buf = graph.get_buffer(dep.name)
     shape = [int(s) for s in buf.get_size()] if buf is not None else None
     if (
@@ -981,6 +1047,26 @@ def _require_replica_read(
             f"{name}: non-unified kernels read an unsharded operand ({dep.name}, "
             f"shape {shape}) only as the op's shape {size} or broadcast to it "
             "(no indirect reads)"
+        )
+
+
+def _require_whole_localized_read(
+    name: str, dep: MemoryDep, shard_sym: sympy.Symbol
+) -> None:
+    """A per-core or per-HBM-group replica is read whole by every core.
+
+    Core c's start address is copy ``core_to_replica[c]``'s first byte, not
+    core c's slice of the operand, so an index that walks the shard dim would
+    have every core read the first slice. Such an operand is sharded data in
+    all but name: shard it instead.
+    """
+    replica = localized_replica_of(dep.name)
+    if replica is not None and shard_sym in dep.index.free_symbols:
+        raise Unsupported(
+            f"{name}: non-unified kernels read a {replica.locality.value} "
+            f"Replicate() operand ({dep.name}) only whole; its index walks "
+            "the shard dim, so cores would need different slices of it "
+            "(shard it with Shard(d) instead)"
         )
 
 
@@ -1214,6 +1300,29 @@ def _require_sharded_pointwise_read(
     )
 
 
+def _reject_writes_into_localized_replicas(
+    graph: GraphLowering, replicas: dict[str, ReplicatedPlacement]
+) -> None:
+    """A per-core or per-HBM-group replica is read-only to compiled kernels.
+
+    A kernel writes one address, so an in-place write (``w.add_(1)``,
+    ``w.copy_(y)``) would update one copy and leave the others stale. Writes
+    that reach every copy are the eager ``copy_`` from the CPU and ``fill_``.
+    """
+    for op in graph.operations:
+        if not isinstance(op, ComputedBuffer):
+            continue
+        target = _mutation_target(op)
+        replica = replicas.get(target) if target is not None else None
+        if replica is not None and replica.localized:
+            raise Unsupported(
+                f"{op.get_name()}: in-place writes into a {replica.locality.value} "
+                f"Replicate() tensor ({target}) are not supported by compiled "
+                "kernels: every copy would have to be written (copy_ from the "
+                "CPU and fill_ write all of them)"
+            )
+
+
 def plan_sharded_hbm(graph: GraphLowering) -> None:
     """Pin the work split of ops on sharded operands to their shard plan.
 
@@ -1239,10 +1348,13 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
     ``work_distribution`` commits it instead of choosing one, and LX planning
     keeps it fixed.
     """
+    replicas = graph_replicas(graph)
+    # Before the early exit: a graph with no sharded operand can still write
+    # into a localized replica, and a unified kernel would write copy 0 only.
+    _reject_writes_into_localized_replicas(graph, replicas)
     placements = graph_placements(graph)
     if not placements:
         return
-    replicas = graph_replicas(graph)
     # Cross-shard reductions planned for the ring: they read sharded storage
     # but produce an ordinary (unsharded) result.
     ring_reductions: set[str] = set()
@@ -1449,7 +1561,7 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
             )
         _check_shard_layout(name, size, op.get_dtype(), out_placement)
         for dep in unsharded:
-            _require_replica_read(graph, name, dep, write, size)
+            _require_replica_read(graph, name, dep, write, size, sym)
         op.shard_pinned_splits = {sym: placement.num_shards}
         placements[name] = out_placement
     # Only pinned non-unified ops may read sharded storage. Any other

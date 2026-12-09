@@ -75,7 +75,7 @@ from .lx_read_contracts import (
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .padding import write_group_elems
-from .sharded_hbm import placement_of
+from .sharded_hbm import localized_replica_of, placement_of
 from .scratchpad.lx_relayout import (
     materialized_lx_relayout_for_destination,
 )
@@ -667,6 +667,38 @@ def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
     return placement.shard_device_bytes
 
 
+def _localized_replica(
+    name: str, layout: FixedTiledLayout
+) -> tuple[int, tuple[int, ...] | None]:
+    """Per-copy device bytes and core map of a localized replica, else (0, None).
+
+    Each copy holds the whole tensor in the default layout of its shape, and
+    every core reads all of it from the copy's start, so the committed layout
+    must address the same bytes as that default layout, and the copy must be
+    the size of the whole tensor (a view reads a part of it).
+    """
+    replica = localized_replica_of(name)
+    if replica is None:
+        return 0, None
+    from torch_spyre._C import SpyreTensorLayout, get_device_size_in_bytes
+
+    size = [int(s) for s in layout.size]
+    default = SpyreTensorLayout(size, layout.dtype)
+    if not _layout_addresses_same_bytes(layout.device_layout, default):
+        raise Unsupported(
+            f"{name}: non-unified kernels need {replica.locality.value} "
+            "Replicate() tensors whose device layout addresses the same bytes "
+            f"as the default layout of their shape; got {layout.device_layout}"
+        )
+    if get_device_size_in_bytes(default) != replica.copy_device_bytes:
+        raise Unsupported(
+            f"{name}: non-unified kernels read {replica.locality.value} "
+            "Replicate() tensors whole; this one is a view of "
+            f"{replica.copy_device_bytes}-byte copies"
+        )
+    return replica.copy_device_bytes, replica.core_to_replica
+
+
 # TODO(#7023): share one symbol finder with sharded_hbm._plain_pointwise_index
 # (and fold _reduced_input_dims in) when the matmul work shapes it.
 def _non_unified_shard_dim(
@@ -1128,6 +1160,14 @@ class SpyreKernel(Kernel[CSEVariable]):
                 it_space,
                 allow_extended=_spyre_config.lx_extended_ownership,
             )
+        # A localized replica gets per-copy addressing only in a non-unified
+        # kernel (an op the sharded planner pinned). Any other kernel reads
+        # it as one unified tensor, through copy 0.
+        replica_copy_bytes, replica_core_map = (
+            _localized_replica(name, tensor.layout)
+            if getattr(operation, "shard_pinned_splits", None)
+            else (0, None)
+        )
         tensor_arg = TensorArg(
             is_input,
             -1,
@@ -1145,6 +1185,8 @@ class SpyreKernel(Kernel[CSEVariable]):
             non_unified_shard_dim=_non_unified_shard_dim(
                 name, tensor.layout, it_space, tensor.index
             ),
+            replica_copy_bytes=replica_copy_bytes,
+            replica_core_map=replica_core_map,
             stride_map=list(stl.stride_map),
         )
         if is_partial_lx_read:
@@ -2287,6 +2329,14 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                                 buf.writeline(
                                     "non_unified_shard_dim="
                                     f"{sympy_str(arg.non_unified_shard_dim)},"
+                                )
+                            if arg.replica_copy_bytes:
+                                buf.writeline(
+                                    f"replica_copy_bytes={arg.replica_copy_bytes},"
+                                )
+                            if arg.replica_core_map is not None:
+                                buf.writeline(
+                                    f"replica_core_map={arg.replica_core_map!r},"
                                 )
                             if arg.device_tile_advance_expr is not None:
                                 buf.writeline(

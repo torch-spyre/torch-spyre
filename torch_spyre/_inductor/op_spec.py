@@ -334,6 +334,13 @@ class TensorArg:
             symbol captured at planning time can be renamed by scheduling);
             the SDSC layer maps it to the emitted dim label alongside every
             other symbol.
+        replica_copy_bytes: Device bytes of one copy when the tensor is a
+            per-core or per-HBM-group ``Replicate()`` tensor (core c reads the
+            whole operand from its own copy, through its own start address,
+            ``nonUnifiedAllocInHBM_``); 0 otherwise. Checked against the real
+            tensor at launch.
+        replica_core_map: For such a tensor, the copy each core reads
+            (``core_to_replica``, one entry per core); None otherwise.
     """
 
     is_input: bool
@@ -352,6 +359,8 @@ class TensorArg:
     replicated_scalar: bool = False
     non_unified_shard_bytes: int = 0
     non_unified_shard_dim: Symbol | None = None
+    replica_copy_bytes: int = 0
+    replica_core_map: tuple[int, ...] | None = None
     stride_map: list[int] | None = None
 
 

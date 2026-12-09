@@ -85,6 +85,8 @@ class SymbolKind:
     # Only meaningful for the shard_kernel variant.
     core_idx: int = -1
     split_count: int = 0
+    # Only meaningful for the replica_kernel variant: the copy core_idx reads.
+    replica_idx: int = -1
     # Only meaningful for the loop_dimension variant: which dim of which launch
     # tensor the runtime reads this symbol's value from.
     dim_index: int = -1
@@ -134,6 +136,33 @@ class SymbolKind:
         )
 
     @classmethod
+    def replica_kernel(
+        cls,
+        arg_index: int,
+        core_idx: int,
+        replica_idx: int,
+        num_copies: int,
+        copy_bytes: int,
+    ) -> "SymbolKind":
+        """Start address of the copy core ``core_idx`` reads of a localized replica.
+
+        A per-core or per-HBM-group ``Replicate()`` tensor keeps whole-tensor
+        copies in separate allocations. Each core reads the whole operand from
+        copy ``replica_idx`` (``core_to_replica[core_idx]``); the runtime
+        resolves this to that copy's start after checking the tensor has
+        ``num_copies`` (``split_count``) copies of ``copy_bytes`` (``offset``)
+        device bytes.
+        """
+        return cls(
+            kind="replica_kernel",
+            arg_index=arg_index,
+            core_idx=core_idx,
+            replica_idx=replica_idx,
+            split_count=num_copies,
+            offset=copy_bytes,
+        )
+
+    @classmethod
     def pool(cls) -> "SymbolKind":
         return cls(kind="pool")
 
@@ -175,6 +204,10 @@ class SymbolKind:
     @property
     def is_shard_kernel(self) -> bool:
         return self.kind == "shard_kernel"
+
+    @property
+    def is_replica_kernel(self) -> bool:
+        return self.kind == "replica_kernel"
 
     @property
     def is_pool(self) -> bool:
@@ -820,6 +853,9 @@ def generate_sdsc(
             key = ("kernel_slice", kind.arg_index, kind.offset)
         elif kind.is_shard_kernel:
             key = ("shard_kernel", kind.arg_index, kind.core_idx)
+        elif kind.is_replica_kernel:
+            # Cores that read the same copy share one symbol.
+            key = ("replica_kernel", kind.arg_index, kind.replica_idx)
         else:
             # kernel_derived: s is a large per-core HBM byte address,
             # distinct from pool offsets and sentinel values.
@@ -852,18 +888,19 @@ def generate_sdsc(
     # the symbols at that level that advance tensor i.  Empty list of dicts
     # (i.e. [{}] * n_levels or []) for non-tiled tensors.
     affine_strides: list[list[dict]] = []
-    non_unified_args = [t for t in sdsc_spec.args if t.non_unified]
-    if non_unified_args:
-        if len(non_unified_args) != len(sdsc_spec.args):
-            # A sharded pointwise output with ordinary (replicated) inputs, or
-            # a cross-shard (ring) reduction: sharded inputs and one ordinary
-            # output written by the chain's end core.
-            verify_mixed_args(sdsc_spec, non_unified_args)
-        verify_non_unified_split(sdsc_spec, non_unified_args)
+    sharded_args = [t for t in sdsc_spec.args if t.sharded]
+    if any(t.non_unified for t in sdsc_spec.args):
+        if len(sharded_args) != len(sdsc_spec.args):
+            # A sharded pointwise output with ordinary or localized-replica
+            # inputs, or a cross-shard (ring) reduction: sharded inputs and
+            # one ordinary output written by the chain's end core.
+            verify_mixed_args(sdsc_spec, sharded_args)
+        verify_non_unified_split(sdsc_spec, sharded_args)
     for tensor in sdsc_spec.args:
         if tensor.non_unified:
             # Sharded storage: core c owns chunk c, addressed from its own
-            # start (no base + per-core offset).
+            # start (no base + per-core offset). A localized replica: core c
+            # reads the whole operand from copy core_to_replica[c].
             if tensor.arg_index < 0 or any(
                 _tensor_tiled_by_symbol(tensor, s)
                 for level_syms in tiled_symbols
@@ -873,6 +910,28 @@ def generate_sdsc(
                     "non-unified kernels support untiled HBM kernel arguments "
                     f"only (arg {tensor.arg_index}, allocation {tensor.allocation})"
                 )
+            if tensor.localized_replica:
+                core_map = tensor.replica_core_map
+                if core_map is None or len(core_map) != sdsc_spec.num_cores:
+                    raise Unsupported(
+                        f"replicated arg {tensor.arg_index} maps "
+                        f"{0 if core_map is None else len(core_map)} cores to "
+                        f"copies; the kernel runs on {sdsc_spec.num_cores}"
+                    )
+                num_copies = max(core_map) + 1
+                for c in range(sdsc_spec.num_cores):
+                    offset_as_symbol(
+                        tensor.arg_index,
+                        SymbolKind.replica_kernel(
+                            arg_index=tensor.arg_index,
+                            core_idx=c,
+                            replica_idx=core_map[c],
+                            num_copies=num_copies,
+                            copy_bytes=tensor.replica_copy_bytes,
+                        ),
+                    )
+                affine_strides.append([{} for _ in tiled_symbols])
+                continue
             shard_bytes = tensor.non_unified_shard_bytes
             for c in range(sdsc_spec.num_cores):
                 offset_as_symbol(
@@ -1051,6 +1110,15 @@ def generate_sdsc(
     def _start_addr_data(tensor):
         # All per-core addresses were already registered by the per-tensor loop
         # above. Look them up using the same key scheme as offset_as_symbol.
+        if tensor.localized_replica:
+            return {
+                f"[{c}, 0, 0]": str(
+                    local_symbols[
+                        ("replica_kernel", tensor.arg_index, tensor.replica_core_map[c])
+                    ]
+                )
+                for c in range(sdsc_spec.num_cores)
+            }
         if tensor.non_unified:
             return {
                 f"[{c}, 0, 0]": str(

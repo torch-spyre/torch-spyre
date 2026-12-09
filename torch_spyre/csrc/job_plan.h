@@ -236,6 +236,11 @@ enum class SymbolicArgKind : int32_t {
   // both are checked at launch. Used by non-unified kernels, where each
   // core has its own start address.
   kShardAddress = 2,
+  // Device address of one copy of a per-core or per-HBM-group replica: the
+  // copy whose replica ordinal == dim_index (the copy the core reads). value
+  // is the expected per-copy device bytes and num_shards the expected copy
+  // count; both are checked at launch.
+  kReplicaAddress = 3,
 };
 
 /**
@@ -252,11 +257,14 @@ enum class SymbolicArgKind : int32_t {
  *   tensor_id  – index into LaunchContext::inputs_outputs.
  *   dim_index  – for kDimension: which dimension of that tensor.
  *                for kAddress:   unused (set to -1 by convention).
+ *                for kShardAddress: the shard (= core) index.
+ *                for kReplicaAddress: the copy index the core reads.
  *   value      – unused by kAddress and kDimension, left at -1 for them.
  *                kAddress resolves from tensor_id and kDimension reads the
  *                size at launch; see the note on SymbolicArgKind above for why
  *                a dimension's value cannot be carried here. kShardAddress
- *                carries the expected per-shard device bytes in it.
+ *                carries the expected per-shard device bytes in it, and
+ *                kReplicaAddress the expected per-copy device bytes.
  *
  */
 struct SymbolicArg {
@@ -264,7 +272,8 @@ struct SymbolicArg {
   int64_t tensor_id;
   int64_t dim_index = -1;
   int64_t value = -1;
-  // kShardAddress only: the shard count the kernel was compiled for.
+  // kShardAddress: the shard count the kernel was compiled for.
+  // kReplicaAddress: the copy count the kernel was compiled for.
   int64_t num_shards = -1;
   // kDimension only: the contract the bundle was built for, read off the
   // loop's SymbolKind by _symbolic_arg. granularity is the loop's tile size

@@ -14,9 +14,9 @@
 
 """How placements combine in a pointwise op (no device needed).
 
-``None`` is a plain unified tensor or a scalar. Only the single-copy
-``Replicate()`` read path exists, so a replica with any other copy count must
-fail closed instead of compiling as if it were one unified copy.
+``None`` is a plain unified tensor or a scalar. ``Replicate()`` placements
+come from the placement receipt (#7011): one unified copy, or a localized
+replica (one copy per HBM group or per core) with its core -> copy map.
 """
 
 from __future__ import annotations
@@ -31,11 +31,24 @@ from torch_spyre._inductor.sharded_hbm import (
     ShardedPlacement,
     combine_placements,
 )
+from torch_spyre.sharding import ReplicaLocality
 
 S0 = ShardedPlacement(shard_dim=0, num_shards=8, shard_device_bytes=4096)
 S1 = ShardedPlacement(shard_dim=1, num_shards=8, shard_device_bytes=4096)
 S0_16 = ShardedPlacement(shard_dim=0, num_shards=16, shard_device_bytes=2048)
 R = ReplicatedPlacement()
+R_CORE = ReplicatedPlacement(
+    locality=ReplicaLocality.CORE,
+    copies=8,
+    copy_device_bytes=4096,
+    core_to_replica=tuple(range(8)),
+)
+R_GROUP = ReplicatedPlacement(
+    locality=ReplicaLocality.HBM_GROUP,
+    copies=4,
+    copy_device_bytes=4096,
+    core_to_replica=tuple(c % 4 for c in range(8)),
+)
 
 
 def test_replica_defaults_to_one_unified_copy():
@@ -82,11 +95,45 @@ def test_different_shard_counts_fail_closed_naming_both():
     assert "8 shards" in str(error.value) and "16 shards" in str(error.value)
 
 
-def test_replica_with_other_copy_count_fails_closed():
-    with pytest.raises(Unsupported, match="only as one unified copy"):
-        combine_placements("buf", [S0, ReplicatedPlacement(copies=8)])
+@pytest.mark.parametrize("replica", [R_CORE, R_GROUP])
+@pytest.mark.parametrize("flip", [False, True])
+def test_shard_with_localized_replica_keeps_the_shard(replica, flip):
+    # Each core reads the whole operand from its own copy; the planner checks
+    # the read is whole (its index does not walk the shard dim).
+    operands = [replica, S0] if flip else [S0, replica]
+    assert combine_placements("buf", operands) == S0
 
 
-def test_per_core_replica_without_a_sharded_operand_is_not_a_sharded_op():
+@pytest.mark.parametrize("replica", [R_CORE, R_GROUP])
+def test_localized_replica_for_another_core_count_fails_closed(replica):
+    with pytest.raises(Unsupported, match="maps 8 cores to copies") as error:
+        combine_placements("buf", [S0_16, replica])
+    assert "16 cores" in str(error.value)
+
+
+@pytest.mark.parametrize("replica", [R_CORE, R_GROUP])
+def test_localized_replica_without_a_sharded_operand_is_not_a_sharded_op(replica):
     # Nothing sharded: no sharded kernel is planned, so nothing to reject here.
-    assert combine_placements("buf", [ReplicatedPlacement(copies=8)]) is None
+    assert combine_placements("buf", [replica]) is None
+
+
+def test_replica_placements_differ_by_topology():
+    assert len({R, R_CORE, R_GROUP}) == 3
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"copies": 8},
+        {"core_to_replica": (0,) * 8},
+        {"locality": ReplicaLocality.CORE, "copies": 8},
+        {
+            "locality": ReplicaLocality.CORE,
+            "copies": 8,
+            "core_to_replica": tuple(range(8)),
+        },
+    ],
+)
+def test_inconsistent_replica_placement_is_rejected(fields):
+    with pytest.raises(ValueError, match="replica"):
+        ReplicatedPlacement(**fields)

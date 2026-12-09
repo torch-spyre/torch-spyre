@@ -1011,7 +1011,8 @@ PYBIND11_MODULE(_C, m) {
   py::enum_<spyre::SymbolicArgKind>(m, "SymbolicArgKind")
       .value("kAddress", spyre::SymbolicArgKind::kAddress)
       .value("kDimension", spyre::SymbolicArgKind::kDimension)
-      .value("kShardAddress", spyre::SymbolicArgKind::kShardAddress);
+      .value("kShardAddress", spyre::SymbolicArgKind::kShardAddress)
+      .value("kReplicaAddress", spyre::SymbolicArgKind::kReplicaAddress);
 
   py::class_<spyre::SymbolicArg>(m, "SymbolicArg")
       .def(py::init([](spyre::SymbolicArgKind kind, int64_t tensor_id,
@@ -1133,7 +1134,8 @@ PYBIND11_MODULE(_C, m) {
         values.reserve(resolved.size());
         for (const auto& host_arg : resolved) {
           // A slot holds an address or a size (a kDimension slot, and a
-          // kShardAddress slot already resolved to a device address), so read
+          // kShardAddress or kReplicaAddress slot already resolved to a
+          // device address), so read
           // whichever alternative is there rather than naming one: naming the
           // other kind throws.
           if (const auto* size = std::get_if<int64_t>(&host_arg)) {
@@ -1228,6 +1230,110 @@ PYBIND11_MODULE(_C, m) {
         "Tag a unified Spyre tensor's storage with the Replicate() placement.");
   m.def("_spyre_is_replicated", &spyre::spyre_is_replicated, py::arg("tensor"),
         "Whether a tensor's storage carries the Replicate() placement.");
+  m.def(
+      "_spyre_replication_signature",
+      [](const at::Tensor& tensor) -> py::object {
+        // Called on every guard evaluation (_sharding_key), so it reads the
+        // record only: no Python dict, no region lookup.
+        const spyre::ReplicatedStorageInfo* info =
+            spyre::replication_of(tensor);
+        if (info == nullptr) return py::none();
+        py::object core_map = py::none();
+        if (!info->core_to_replica.empty()) {
+          core_map = py::tuple(py::cast(info->core_to_replica));
+        }
+        return py::make_tuple(spyre::replica_locality_name(info->locality),
+                              info->num_copies, core_map);
+      },
+      py::arg("tensor"),
+      "Address-free (locality, num_copies, core_to_replica) of a "
+      "Replicate() tensor, or None.");
+  m.def(
+      "_spyre_replication_info",
+      [](const at::Tensor& tensor) {
+        const spyre::ReplicatedStorageInfo* info =
+            spyre::replication_of(tensor);
+        TORCH_CHECK(info != nullptr, "expected a Replicate() Spyre tensor");
+        auto* ctx = static_cast<spyre::SharedOwnerCtx*>(
+            tensor.storage().data_ptr().get_context());
+        py::dict result;
+        result["locality"] = spyre::replica_locality_name(info->locality);
+        result["num_copies"] = info->num_copies;
+        result["copy_device_bytes"] = info->copy_device_bytes;
+        result["global_shape"] = info->global_shape;
+        result["core_to_replica"] = info->core_to_replica;
+        py::list copies;
+        if (ctx->replica_addrs.empty()) {
+          // A unified replica is one ordinary allocation, which Flex may
+          // place as several chunks: only its total is reported.
+          py::dict copy;
+          copy["replica_ordinal"] = 0;
+          copy["size_bytes"] =
+              static_cast<uint64_t>(ctx->composite_addr.total_size());
+          copy["is_device_addressable"] = true;
+          copies.append(copy);
+          result["total_bytes"] =
+              static_cast<uint64_t>(ctx->composite_addr.total_size());
+          result["copies"] = copies;
+          return result;
+        }
+        // A localized replica: the copy table is indexed by replica ordinal.
+        // Physical placement is read from the live region map, as for
+        // shards; is_device_addressable holds by construction (plain
+        // per-copy allocations).
+        const auto& regions = flex::RuntimeContext::getInstance()
+                                  ->getAllocator()
+                                  ->getIdToRegionMap();
+        uint64_t total_bytes = 0;
+        for (size_t k = 0; k < ctx->replica_addrs.size(); ++k) {
+          const flex::Chunk& chunk = ctx->replica_addrs[k].chunks()[0];
+          auto region_it = regions.find(chunk.addr.region_id);
+          TORCH_CHECK(region_it != regions.end(), "replica copy ", k,
+                      " references unknown region ", chunk.addr.region_id);
+          const flex::MemoryRegion* region = region_it->second;
+          py::dict copy;
+          copy["replica_ordinal"] = k;
+          copy["physical_domain_id"] = region->domainId();
+          copy["region_id"] = region->regionId();
+          copy["segment_id"] = region->hardwareId();
+          copy["segment_offset_bytes"] = chunk.addr.offset;
+          copy["size_bytes"] = static_cast<uint64_t>(chunk.size);
+          copy["is_device_addressable"] = true;
+          copies.append(copy);
+          total_bytes += static_cast<uint64_t>(chunk.size);
+        }
+        result["total_bytes"] = total_bytes;
+        result["copies"] = copies;
+        return result;
+      },
+      py::arg("tensor"),
+      "Address-free Replicate() record and per-copy placement receipt.");
+  m.def(
+      "_spyre_empty_replicated",
+      [](std::vector<int64_t> size, c10::ScalarType dtype,
+         const std::string& locality, int64_t num_cores,
+         std::optional<c10::Device> device) {
+        spyre::ReplicaLocality kind;
+        if (locality == "hbm_group") {
+          kind = spyre::ReplicaLocality::kHbmGroup;
+        } else if (locality == "core") {
+          kind = spyre::ReplicaLocality::kCore;
+        } else {
+          TORCH_CHECK(false,
+                      "_spyre_empty_replicated allocates 'hbm_group' or "
+                      "'core' replicas, got '",
+                      locality, "'");
+        }
+        return spyre::spyre_empty_replicated(size, dtype, kind, num_cores,
+                                             device);
+      },
+      py::arg("size"), py::arg("dtype"), py::arg("locality"),
+      py::arg("num_cores"), py::arg("device") = std::nullopt,
+      "Allocate an uninitialized per-core or per-HBM-group replica.");
+  m.def("_spyre_replica_view", &spyre::spyre_replica_view,
+        py::arg("replicated"), py::arg("replica_index"),
+        "Single-chunk view of one copy of a per-core or per-HBM-group "
+        "replica (for readback).");
   m.def(
       "_spyre_sharding_info",
       [](const at::Tensor& tensor) {
