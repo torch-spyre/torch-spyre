@@ -62,11 +62,21 @@ constraint model over :class:`CoreDivisionBuffer`s:
   reduce its core count. Op shape is not yet visible to the solver, so this is a
   proxy for balance rather than a full cost model.
 
-After the solve, ``_justify`` slides each in-place-merged placement unit down to
-the lowest free address, squeezing out float gaps the search leaves. It coarsens
-a merged unit to one rectangle over the union of its members' lifetimes, which is
-conservative enough that the squeeze can occasionally need more room than the
-solver's own answer; when it would not fit, the solver's offsets are kept.
+Neither objective ranks every plan: equal-core divisions, merges nothing needs
+and every address are free, and a multi-worker solve returns whichever tied plan
+a worker reaches first. So after a proven optimum ``_canonicalize`` holds the
+objective and minimizes a fixed one over the tied plans (most cores, most
+balanced division, then fixed pseudo-random weights on the decision variables),
+which gives the same graph the same plan on every compile.
+
+After the solve, ``_justify`` gives each in-place-merged placement unit the
+lowest free address. It takes the units in lifetime order, so the addresses
+follow from the plan alone; when that packing does not fit it takes them in the
+order the solver stacked them, which squeezes out the float gaps the search
+leaves. It coarsens a merged unit to one rectangle over the union of its
+members' lifetimes, which is conservative enough that the squeeze can
+occasionally need more room than the solver's own answer; when it would not
+fit, the solver's offsets are kept.
 
 **LX relayouts** ride on the same machinery. The allocator hands the solver one
 ``RelayoutCopyBuffer`` per relayout group (a source and one destination per-core
@@ -101,7 +111,9 @@ below are written once against whichever wrapper ``_wrap`` chose.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+import math
+import random
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import cache
 from typing import (
@@ -162,6 +174,16 @@ _CRASHING_SUBSOLVERS = (
     "variables_shaving_no_lp",
     "variables_shaving_max_lp",
 )
+
+# How far above the optimum a plan may sit and still count as tied with it
+# when the canonical stage holds a floating-point objective (see
+# ``CpSatLayoutSolver._lock_objective``), in the objective's unit. The priced
+# objective is in nanoseconds, so this is far below any priced difference.
+_TIE_SLACK = 1e-3
+
+# Largest magnitude the canonical objective and the objective lock may reach,
+# leaving CP-SAT's 64-bit linear arithmetic some headroom.
+_INT_BUDGET = 2**60
 
 # Buffer type the wrapper carries: the base placement wrapper holds any
 # LifetimeBoundBuffer; the joint subclass binds this to CoreDivisionBuffer.
@@ -941,6 +963,182 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
             }
             return None
 
+    @staticmethod
+    def _upper(term) -> int:
+        """Largest value ``term`` (a constant or a variable) can take."""
+        if isinstance(term, int):
+            return term
+        # list() first: indexing the proto field with -1 does not return its
+        # last entry.
+        return list(term.proto.domain)[-1]
+
+    @staticmethod
+    def _lock_objective(
+        model: "cp_model.CpModel", solver: "cp_model.CpSolver"
+    ) -> Optional[float]:
+        """Constrain ``model`` to the plans that tie with the one ``solver``
+        holds on the model's objective. Returns how far above that plan the
+        lock still lets a plan sit, in the objective's unit, or ``None`` when
+        the lock cannot be written, in which case the model is unchanged.
+
+        An integer objective is held exactly. A floating-point one (the priced
+        cost) cannot appear in a constraint, so it is held through an integer
+        copy scaled by a power of two: plans within ``_TIE_SLACK`` of the
+        optimum, plus the copy's rounding, pass. The integer objective CP-SAT
+        reports with its answer is no substitute: it can leave out terms the
+        presolve settled. A model with no objective has nothing to hold."""
+        proto = model.proto
+        values = solver.response_proto.solution
+        exact = proto.objective
+        if exact.vars:
+            held = sum(c * values[i] for i, c in zip(exact.vars, exact.coeffs))
+            model.add(
+                sum(
+                    c * model.get_int_var_from_proto_index(i)
+                    for i, c in zip(exact.vars, exact.coeffs)
+                )
+                <= held
+            )
+            return 0.0
+        floating = proto.floating_point_objective
+        sign = -1.0 if floating.maximize else 1.0
+        # A variable that cannot move adds the same to every plan.
+        terms = [
+            (i, sign * c, list(proto.variables[i].domain))
+            for i, c in zip(floating.vars, floating.coeffs)
+        ]
+        terms = [(i, c, d) for i, c, d in terms if c and d[0] != d[-1]]
+        if not terms:
+            return 0.0
+        bound = sum(abs(c) * max(abs(d[0]), abs(d[-1])) for _, c, d in terms)
+        if not math.isfinite(bound):
+            return None
+        scale = 2.0 ** math.floor(math.log2(_INT_BUDGET / bound))
+        scaled = [round(c * scale) for _, c, _ in terms]
+        # Between two plans of equal cost, rounding moves each term by at most
+        # its coefficient's error times the width of its variable's domain.
+        rounding = sum(
+            abs(c * scale - k) * (d[-1] - d[0]) for (_, c, d), k in zip(terms, scaled)
+        )
+        slack = math.ceil(_TIE_SLACK * scale + rounding)
+        held = sum(k * values[i] for (i, _, _), k in zip(terms, scaled))
+        model.add(
+            sum(
+                k * model.get_int_var_from_proto_index(i)
+                for (i, _, _), k in zip(terms, scaled)
+                if k
+            )
+            <= held + slack
+        )
+        return slack / scale
+
+    def _canonical_objective(self, tensors: dict[str, _LifetimeBufferWithCpVars]):
+        """The objective the canonical stage minimizes, or ``None`` when the
+        plan has no decision to rank. Lexicographic, in one expression:
+
+        1. most cores in use, as the fallback objective's parallelism stage;
+        2. the most balanced division, as its division-shape stage;
+        3. a fixed pseudo-random weight on every decision variable, so that
+           plans tied on both differ in this last term and the minimum is
+           unique in all but contrived cases (the isolation lemma: with
+           weights drawn from a range twice the number of variables, the
+           minimum-weight member of any family of sets is unique with
+           probability at least one half, and far more often in practice).
+
+        The weights come from a fixed seed and are handed out in buffer order,
+        so the same model always gets the same objective."""
+        cores = [sb.cores for sb in tensors.values() if sb.cores is not None]
+        shape = [sb.core_cost for sb in tensors.values() if sb.core_cost is not None]
+        decisions = [v for sb in tensors.values() for v in sb.decision_variables()]
+        if not decisions:
+            return None
+        cores_max = sum(self._upper(c) for c in cores)
+        shape_max = sum(self._upper(c) for c in shape)
+        reach = sum(max(1, self._upper(v)) for v in decisions)
+        # The three levels are stacked by weight, so the range the last one
+        # draws from shrinks when the first two leave it less room.
+        room = _INT_BUDGET // ((cores_max + 1) * (shape_max + 1))
+        span = min(2 * len(decisions), (room - 1) // reach)
+        rng = random.Random(0)
+        weights = [rng.randint(1, span) for _ in decisions] if span >= 1 else []
+        tie = sum(w * v for w, v in zip(weights, decisions))
+        tie_max = sum(w * max(1, self._upper(v)) for w, v in zip(weights, decisions))
+        shape_weight = tie_max + 1
+        cores_weight = shape_weight * (shape_max + 1)
+        if cores_weight * (cores_max + 1) > _INT_BUDGET:
+            return None
+        objective = tie + shape_weight * sum(shape) - cores_weight * sum(cores)
+        # A constant ranks nothing.
+        return None if isinstance(objective, int) else objective
+
+    def _canonicalize(
+        self,
+        model: "cp_model.CpModel",
+        solver: "cp_model.CpSolver",
+        tensors: dict[str, _LifetimeBufferWithCpVars],
+    ) -> "cp_model.CpSolver":
+        """Replace the proven optimum ``solver`` holds with the canonical one
+        among the plans that tie with it, and return the solver holding it.
+
+        Nothing ranks two plans of equal objective, and the worker that
+        finishes first decides which one a multi-worker solve returns, so the
+        same graph compiled twice could get different divisions, merges and
+        addresses (#6724). This stage holds the objective and minimizes
+        ``_canonical_objective`` over the tied plans, which has one minimum
+        whichever worker finds it.
+
+        The plan the first solve found is handed over as a hint, so this stage
+        starts from a feasible point. Proving its minimum takes several times
+        as long as the solve it follows once the model is large, so it has a
+        short budget of its own (``config.cpsat_canonical_time_limit_seconds``);
+        when that runs out it still returns a plan of the same cost, only not
+        a canonical one.
+        ``solver`` is returned unchanged when the stage is skipped or finds
+        nothing."""
+        objective = self._canonical_objective(tensors)
+        if objective is None:
+            return solver
+        values = solver.response_proto.solution
+        slack = self._lock_objective(model, solver)
+        if slack is None:
+            return solver
+        model.clear_hints()
+        hint = model.proto.solution_hint
+        hint.vars.extend(range(len(values)))
+        hint.values.extend(values)
+        model.minimize(objective)
+
+        stage = cp_model.CpSolver()
+        stage.parameters.copy_from(solver.parameters)
+        limit = config.cpsat_canonical_time_limit_seconds
+        if config.cpsat_time_limit_seconds > 0:
+            limit = min(limit, config.cpsat_time_limit_seconds)
+        stage.parameters.max_time_in_seconds = limit
+        with timing_recorder.stage(
+            "stage:Scratchpad:cpsat_canonical",
+            buffers=len(self.buffers),
+            variables=len(model.proto.variables),
+            constraints=len(model.proto.constraints),
+        ) as event:
+            status = stage.Solve(model)
+        event.meta["status"] = stage.StatusName(status)
+        event.meta["solver_wall_s"] = round(stage.WallTime(), 3)
+        self.last_solve_stats["canonical"] = {
+            "status": stage.StatusName(status),
+            "solve_s": round(stage.WallTime(), 3),
+            # How far above the optimum the stage's plan may sit.
+            "tie_slack": slack,
+        }
+        if status == cp_model.OPTIMAL:
+            return stage
+        logger.info(
+            "[CP-SAT layout solver] the canonical stage ended %s after %.2fs; "
+            "the plan is optimal but another compile may pick a different one",
+            stage.StatusName(status),
+            stage.WallTime(),
+        )
+        return stage if status == cp_model.FEASIBLE else solver
+
     def _add_tiling(
         self,
         model: "cp_model.CpModel",
@@ -1413,7 +1611,9 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         objective: bool = False,
     ) -> int:
         """Solve, and stash what it cost and returned for the cost-expression
-        dump. The one way this class solves.
+        dump. The one way this class solves for a plan's cost or rank; the
+        canonical stage that may follow (``_canonicalize``) changes neither and
+        records itself beside this entry.
 
         Recording is bound to solving rather than left to each call site:
         ``_run`` solves in its own occupancy passes when
@@ -1622,6 +1822,13 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                     model.minimize(sum(tile_terms))
                     status = _solve_stage("tile count")
 
+        # What the last priced or ranked solve reached; the canonical stage
+        # below swaps in an objective of its own.
+        final_value = solver.ObjectiveValue() if status is not None else 0.0
+        final_wall = solver.WallTime()
+        if status == cp_model.OPTIMAL and config.cpsat_canonical_plan:
+            solver = self._canonicalize(model, solver, tensors)
+
         final_tensors = self._extract(solver, tensors)
 
         if logger.isEnabledFor(logging.DEBUG):
@@ -1644,10 +1851,10 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 len(tensors),
                 len(tensors) - len(spilled),
                 final_objective,
-                round(solver.ObjectiveValue()),
+                round(final_value),
                 occupancy if occupancy is not None else "n/a",
                 solver.StatusName(status),
-                solver.WallTime() * 1e3,
+                final_wall * 1e3,
             )
             # Per-buffer drop cause: a pre-solve forced reason when we have one,
             # otherwise the solver chose to spill it (residency gave no benefit,
@@ -1977,7 +2184,25 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 )
                 for names in components.values()
             ]
-            offsets = self._justify(units, self._capacity_units)
+            # Stack in an order the plan alone decides, so two solves that
+            # agree on the plan agree on every address. When that does not fit,
+            # keep the order the solver stacked in: it packs whenever the
+            # solver's own offsets do, but differs from solve to solve.
+            offsets = self._justify(
+                units,
+                self._capacity_units,
+                lambda u: (u.start_time, u.end_time, min(u.members)),
+            )
+            if offsets is None:
+                logger.debug(
+                    "[CP-SAT layout solver] the canonical stacking order does "
+                    "not fit; keeping the solver's"
+                )
+                offsets = self._justify(
+                    units,
+                    self._capacity_units,
+                    lambda u: (u.original_offset, u.start_time),
+                )
 
         if offsets is None:
             offsets = {
@@ -2024,13 +2249,18 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
     @staticmethod
     def _justify(
-        units: list[_PlacementUnit], capacity: int
+        units: list[_PlacementUnit],
+        capacity: int,
+        order: Callable[[_PlacementUnit], Any],
     ) -> Optional[dict[str, int]]:
-        """Slide each placement unit down to the lowest free address. Processing
-        in current-base order and giving each the lowest non-conflicting slot
-        preserves the relative stacking, so it mostly squeezes out the float gaps
-        the search leaves. Returns a name -> address map, or ``None`` if the
-        result would not fit in ``capacity``.
+        """Give each placement unit the lowest free address, taking the units
+        in ``order``. Returns a name -> address map, or ``None`` if the result
+        would not fit in ``capacity``.
+
+        In current-base order this preserves the solver's relative stacking,
+        so it mostly squeezes out the float gaps the search leaves. In an order
+        that ignores the solver's offsets it is a first-fit packing that
+        depends on the plan alone.
 
         A merged unit is coarsened to one rectangle spanning the union of its
         members' lifetimes at their largest footprint, which is conservative: it
@@ -2042,11 +2272,9 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
         address outside the scratchpad."""
         placed: list[_PlacementUnit] = []
         offsets = {}
-        for u in sorted(units, key=lambda u: (u.original_offset, u.start_time)):
+        for u in sorted(units, key=order):
             # lowest base whose [base, base+footprint) clears every already-placed
-            # unit that overlaps this one in time. We don't need to worry about
-            # tied offsets because blocks cannot have the same offset and also
-            # overlap in time.
+            # unit that overlaps this one in time.
             obstacles = sorted(
                 (p.justified_offset, p.justified_offset + p.footprint)
                 for p in placed
