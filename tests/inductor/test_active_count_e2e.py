@@ -113,6 +113,43 @@ class TestActiveCountOnDevice(unittest.TestCase):
             with self.subTest(count=count):
                 self._check(_flat, [count], trips=16)
 
+    def test_upcast_origin_reads_changing_counts(self):
+        """A contiguous clone does not have to normalize the upcast arrangement."""
+        host_values = torch.tensor([1, 2, 4, 8], dtype=torch.float16)
+        host_values = host_values[:, None, None].expand(4, 32, 32).contiguous()
+        values = host_values.reshape(128, 32).to(DEVICE_NAME)
+        for clone in (False, True):
+            with self.subTest(clone=clone):
+
+                def fn(x, seed):
+                    count = seed.float()
+                    if clone:
+                        count = count.clone(memory_format=torch.contiguous_format)
+
+                    def body(carry, tiles):
+                        return carry + tiles[0], None
+
+                    return for_each_tile(
+                        body,
+                        (x,),
+                        dims=(0,),
+                        tile_size=32,
+                        init=torch.zeros_like(x[:32]),
+                        active_count=count.abs(),
+                    )[0]
+
+                compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+                graphs = None
+                for trips in (3, 1, 4):
+                    seed = torch.full((1, 32), trips, dtype=torch.float16)
+                    out = compiled(values, seed.to(DEVICE_NAME)).cpu()
+                    expected = host_values[:trips].sum(0)
+                    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+                    current = counters["stats"]["unique_graphs"]
+                    if graphs is not None:
+                        self.assertEqual(current, graphs)
+                    graphs = current
+
     def test_nested_loop_reads_one_count_per_outer_trip(self):
         self._check(_nested(32), [1, 4, 32], trips=32)
 
