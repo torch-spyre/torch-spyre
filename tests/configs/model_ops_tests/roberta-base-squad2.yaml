@@ -42,7 +42,7 @@ test_suite_config:
       tests:
         - names:
             - TestSpyreModelOps::test_model_ops_db
-          mode: xfail
+          mode: mandatory_success
           tags:
             - model__roberta-base-squad2
           edits:
@@ -652,6 +652,9 @@ test_suite_config:
                     - constant
                     - torch.Tensor.expand.3
                 - name: torch.nn.functional.linear
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: fp32 linear lowers to batchmatmul, which the Spyre backend rejects on IEEE_FP32 (#5779)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -719,6 +722,9 @@ test_suite_config:
                     - constant
                     - torch.transpose.1
                 - name: torch.nn.functional.scaled_dot_product_attention
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: fp32 attention lowers its matmuls to batchmatmul, which the Spyre backend rejects on IEEE_FP32 (#5779)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -823,6 +829,9 @@ test_suite_config:
                     - fp32operation
                     - torch.Tensor.contiguous.2
                 - name: torch.nn.functional.linear
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: fp32 linear lowers to batchmatmul, which the Spyre backend rejects on IEEE_FP32 (#5779)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -852,6 +861,9 @@ test_suite_config:
                     - fp32operation
                     - torch.nn.functional.linear.2
                 - name: torch.nn.functional.gelu
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: the Spyre backend has no gelufwd on IEEE_FP32 (#6783)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -866,6 +878,9 @@ test_suite_config:
                     - fp32operation
                     - torch.nn.functional.gelu.1
                 - name: torch.nn.functional.linear
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: fp32 linear lowers to batchmatmul, which the Spyre backend rejects on IEEE_FP32 (#5779)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -895,6 +910,9 @@ test_suite_config:
                     - fp32operation
                     - torch.nn.functional.linear.3
                 - name: torch.nn.functional.linear
+                  mode: xfail_strict
+                  raises: torch._inductor.exc.InductorError
+                  reason: fp32 linear lowers to batchmatmul, which the Spyre backend rejects on IEEE_FP32 (#5779)
                   sample_inputs_func:
                     args:
                       - tensor:
