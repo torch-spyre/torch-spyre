@@ -56,7 +56,7 @@ def _compile_one_kernel(tmp_path):
     compiler._provenance_attempt_count = 0
     compiler._provenance_failure_count = 0
 
-    # dbo-opt treats the artifact rather than the exit code as its success
+    # dbo treats the artifact rather than the exit code as its success
     # condition, and subprocess is stubbed here, so write what it would have
     # written. Patching os.path.exists instead would also mask the cache
     # lookups these tests assert on.
@@ -188,7 +188,7 @@ class TestBoundary:
             )
 
         subprocess_run.assert_called_once()
-        assert subprocess_run.call_args.args[0][0] == "dbo-opt"
+        assert subprocess_run.call_args.args[0][0] == "dbo"
         generate_bundle.assert_called_once()
         sdsc_runner.assert_called_once()
         assert not isinstance(runner, SpyreFrontendOnlyRunner)
