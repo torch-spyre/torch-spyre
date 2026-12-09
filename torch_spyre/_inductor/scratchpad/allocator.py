@@ -1661,8 +1661,8 @@ class ScratchpadAllocator:
         is built only on the placement path, since the joint path's slicing gate
         decides core division and ``_buffer_residency_reason`` skips that check
         when ``division_is_fixed`` is False.  The flat uses (``uses_by_buffer``)
-        feed the read-count, indirect-access and back-gap checks; each buffer's span for
-        the extern-kernel checks is ``program.live_interval(name)``.
+        feed the read-count, indirect-access and back-gap checks; each buffer's
+        span for the extern-kernel checks is ``program.live_interval(name)``.
         """
         op_by_name = {op.name: op for op in graph.operations}
         mutated_buffers = _mutation_target_names(graph)

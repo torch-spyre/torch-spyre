@@ -80,8 +80,9 @@ class LifetimeBoundBuffer:
     buffer written and read by the same op, i.e. with a single live tick, and
     would let such a buffer pass as an in-place parent.
 
-    ``start_time`` and ``end_time`` are convenience properties derived from
-    ``uses`` and widened by optional counted-loop lifetime overrides.
+    ``start_time`` and ``end_time`` are convenience properties: the bounds of
+    ``lifetime`` when it is set (the buffer's interval, which a loop can widen
+    past ``uses``), and otherwise the span of ``uses`` itself.
     """
 
     name: str

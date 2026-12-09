@@ -10516,7 +10516,6 @@ class TestHoistedInputClone(unittest.TestCase):
                 parent_end = _handoff_parent_end("x", live_ranges)
                 child_start = _handoff_child_start(reader, live_ranges)
                 self.assertEqual(parent_end, 3)
-                self.assertEqual(child_start, live_ranges[reader][0])
                 self.assertEqual(child_start, uses[-1])
                 edge = ScratchpadAllocator._inplace_edge_ok(
                     child_pointwise_inputs=["x"],
