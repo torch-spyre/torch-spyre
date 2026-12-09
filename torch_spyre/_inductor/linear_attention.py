@@ -54,10 +54,9 @@ Phase 1 scope (see ``check_linear_attention`` for what is rejected):
   and any normalization are the caller's job.
 * Equal query, key and value head counts (no grouped-query form) and equal
   query, key and value lengths.
-* There is no limit on the number of chunks here. The backend compiler unrolls
-  counted loops by default (``SPYRE_BACKEND_LOOP_UNROLL``). On 1p0, compile
-  time did not grow noticeably between 64 and 512 chunks (about 14-20 s either
-  way, with unrolling on or off).
+* There is no limit on the number of chunks here. The backend compiler decides
+  whether to unroll counted loops. On 1p0, compile time did not grow noticeably
+  between 64 and 512 chunks (about 14-20 s).
 """
 
 import math

@@ -16,7 +16,7 @@
 
 Dynamo, AOTAutograd and the joint-graph passes stay in this process, because they
 may run small ops on the device. The inner compile (lowering, LX planning, code
-generation, dbo-opt) is host work only, and it writes the FX graph cache and the
+generation, dbo) is host work only, and it writes the FX graph cache and the
 Spyre kernel cache.
 
 Inside ``fork_inner_compiles(n)``, each inner compile runs in a forked child, at
@@ -34,7 +34,7 @@ the first graph and submits every graph of that forward. The FX graph cache key
 holds each input's device layout and storage offset, so a placeholder must carry
 the layout the real output will have: the child reports its graph's output layouts
 through a pipe as soon as the pre-scheduling passes have fixed them, before LX
-planning (most of a compile's time) and the dbo-opt backend, and the stand-in waits
+planning (most of a compile's time) and the dbo backend, and the stand-in waits
 for that report before it allocates. A child that reports nothing (its compile hit
 the cache, or failed) gets default-layout zeros, and the graphs downstream of it
 compile again in the second run.
@@ -44,13 +44,13 @@ take shapes from them (an ``.item()``, a data-dependent mask): the parent would 
 trace other graphs than the real run does, which costs a recompile in the second run
 but no wrong answers. The first call of a stand-in blocks until its child has
 reported, so the parent's trace serializes on each child's frontend (Dynamo through
-the pre-scheduling passes); only LX planning and dbo-opt overlap, which is where most
+the pre-scheduling passes); only LX planning and dbo overlap, which is where most
 of a compile's time goes, so frontend-bound graphs gain little. The pipe's writer is
 our own forked child, so the specs it pickles and the layout repr the parent evaluates
 are trusted input.
 
 What a child may use: the compile itself (Python, the Inductor and Spyre lowering
-code, CP-SAT, and dbo-opt as a subprocess). What it may not use: the device. Every
+code, CP-SAT, and dbo as a subprocess). What it may not use: the device. Every
 Python entry point of the Spyre runtime (start, allocation, copies, fills, streams,
 synchronize, kernel preparation) raises in a child, and so does the eager copy op.
 The child runs on one thread with ``compile_threads = 1``, so it starts no worker
@@ -521,7 +521,7 @@ def _child_setup(workers: int = 1) -> None:
     import torch_spyre.ops.eager as spyre_eager
     from torch_spyre._inductor import config as spyre_config
 
-    os.setsid()  # own process group, so a kill also stops dbo-opt
+    os.setsid()  # own process group, so a kill also stops dbo
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     torch.set_num_threads(1)  # the parent's OpenMP pool does not survive fork()
     torch._inductor.config.compile_threads = 1  # the parent's worker pool is not ours

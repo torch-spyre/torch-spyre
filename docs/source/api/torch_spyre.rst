@@ -749,13 +749,6 @@ Environment Variables
        passed in as ``%pool_base_addr``, instead of the backend
        self-allocating via ``sdscbundle.device_mem_allocate``
        (default ``0``)
-   * - ``SPYRE_BACKEND_LOOP_UNROLL``
-     - Enable SDSC-bundle backend loop unrolling (default ``1``). Set ``0``
-       to preserve counted device loops; this requires autopilot. Set before
-       importing torch-spyre. Accepts case-insensitive ``1``/``true``/``yes``
-       and ``0``/``false``/``no``; invalid values raise an error. The resolved
-       boolean is part of the kernel cache key. See
-       :doc:`/compiler/working_set_reduction` for Python configuration.
    * - ``SPYRE_K_FAST_PLAIN_REDUCTIONS``
      - Give split plain reductions (sum, mean, max, min, prod, exx2, absmax and
        quantscalepertokenfp8) the K-fast core order of split-K matmuls, so the

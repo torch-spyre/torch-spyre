@@ -289,10 +289,9 @@ problem:
 - No gating or decay (so not GLA, RetNet, Mamba-2, or the delta-rule family).
 - The chunk loop is a `for_each_tile` loop with the state as its carry, so the
   traced graph does not grow with `ceil(L / chunk_size)` and the number of
-  chunks is not capped. The backend compiler unrolls counted loops by default
-  (`SPYRE_BACKEND_LOOP_UNROLL`). On 1p0, compile time did not grow noticeably
-  between 64 and 512 chunks (about 14-20 s either way, with unrolling on or
-  off).
+  chunks is not capped. The backend compiler decides whether to unroll counted
+  loops. On 1p0, compile time did not grow noticeably between 64 and 512 chunks
+  (about 14-20 s).
 - Precision: each chunk's matmuls accumulate in FP32, but the carried state is
   stored in the 16-bit device format between chunks, so its relative error
   grows slowly with the number of chunks. The IEEE fp16 overflow limit of 65504

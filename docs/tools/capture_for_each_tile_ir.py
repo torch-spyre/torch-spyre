@@ -55,8 +55,8 @@ DEVICE = torch.device("spyre")
 
 
 def _fake_backend_compiler(cmd, *args, **kwargs):
-    """Stand in for the real ``dbo-opt`` binary: this capture only needs
-    ``bundle.mlir`` (already on disk by the time dbo-opt would run), not a
+    """Stand in for the real ``dbo`` binary: this capture only needs
+    ``bundle.mlir`` (already on disk by the time dbo would run), not a
     working device binary. ``_run_backend_compiler`` treats the presence of
     ``spyreCodeDir/spyrecode.json`` -- not the mocked return code -- as its
     success signal (a real backend compiler can exit 0 without writing it,

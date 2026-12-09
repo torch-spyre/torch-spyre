@@ -234,12 +234,6 @@ class TestFingerprint(unittest.TestCase):
             self.assertEqual(base, kernel_key_fingerprint(0))
             changed = {
                 "pool_size": kernel_key_fingerprint(64),
-                "loop_unroll": kernel_key_fingerprint(
-                    0, backend_loop_unroll=not spyre_config.backend_loop_unroll
-                ),
-                "device": kernel_key_fingerprint(
-                    0, ktir_device_mlir="/other/device.mlir"
-                ),
             }
             for field, value in (
                 ("bundle_symbolic_args", not spyre_config.bundle_symbolic_args),
@@ -252,8 +246,6 @@ class TestFingerprint(unittest.TestCase):
                     "disable_conv2d_spatial_split",
                     not spyre_config.disable_conv2d_spatial_split,
                 ),
-                ("backend_loop_unroll", not spyre_config.backend_loop_unroll),
-                ("ktir_device_mlir", "/other/device.mlir"),
             ):
                 with spyre_config.patch({field: value}):
                     changed[field] = kernel_key_fingerprint(0)
@@ -539,7 +531,7 @@ class TestSdscPrecomputedKey(unittest.TestCase):
             ),
         ):
             got = async_compile_mod.SpyreAsyncCompile._kernel_cache_key(
-                MagicMock(), "k", [], 0, False, "", "pkey|fp"
+                MagicMock(), "k", [], 0, "pkey|fp"
             )
         self.assertIsNone(got)
 
@@ -636,8 +628,6 @@ class TestEmittedSdscCall(unittest.TestCase):
                                 kernel_name,
                                 specs,
                                 passed_pool,
-                                spyre_config.backend_loop_unroll,
-                                spyre_config.ktir_device_mlir,
                                 stored,
                             )
                         self.assertEqual(got, expected)
