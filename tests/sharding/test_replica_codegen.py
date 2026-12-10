@@ -203,3 +203,70 @@ def test_planner_rejects_a_localized_replica_read_by_shard(bias_is_localized):
 
 def test_planner_leaves_unified_operands_to_the_other_checks(bias_is_localized):
     sharded_hbm._require_whole_localized_read("buf0", _dep("w", 128 * MB + OUT), MB)
+
+
+def _replica_layout(shape):
+    """A fake FixedTiledLayout of ``shape`` with the default device layout."""
+    import torch
+
+    from torch_spyre._C import SpyreTensorLayout
+
+    default = SpyreTensorLayout(list(shape), torch.float16)
+    return types.SimpleNamespace(
+        size=list(shape), dtype=torch.float16, device_layout=default
+    )
+
+
+def _replica_of(shape, *, copy_bytes=None):
+    """``R_GROUP`` sized for a replica copy of ``shape`` (or ``copy_bytes``)."""
+    import torch
+
+    from torch_spyre._C import SpyreTensorLayout, get_device_size_in_bytes
+
+    whole = get_device_size_in_bytes(SpyreTensorLayout(list(shape), torch.float16))
+    return ReplicatedPlacement(
+        locality=R_GROUP.locality,
+        copies=R_GROUP.copies,
+        copy_device_bytes=whole if copy_bytes is None else copy_bytes,
+        core_to_replica=R_GROUP.core_to_replica,
+    )
+
+
+@pytest.fixture
+def spyre_kernel(monkeypatch):
+    """``spyre_kernel`` with ``localized_replica_of`` returning ``replica``."""
+    pytest.importorskip("torch_spyre._C")
+    from torch_spyre._inductor import spyre_kernel as module
+
+    def install(replica):
+        monkeypatch.setattr(module, "localized_replica_of", lambda name: replica)
+        return module
+
+    return install
+
+
+def test_whole_replica_read_is_admitted_by_the_layout_check(spyre_kernel):
+    replica = _replica_of((2, 64))
+    module = spyre_kernel(replica)
+
+    got = module._localized_replica("bias", _replica_layout((2, 64)))
+
+    assert got == (replica.copy_device_bytes, replica.core_to_replica)
+
+
+@expects_raise
+def test_a_view_of_a_localized_replica_fails_the_copy_size_check(spyre_kernel):
+    """The layout of a view matches its own default layout, so only the copy
+    size tells it apart from the whole tensor: pinned here directly because
+    the layout planner rejects a view first in an end-to-end compile."""
+    whole = _replica_of((64, 64))
+    module = spyre_kernel(whole)
+
+    with pytest.raises(Unsupported, match=r"read .* Replicate\(\) tensors whole"):
+        module._localized_replica("bias", _replica_layout((1, 64)))
+
+
+def test_a_name_that_is_not_a_localized_replica_is_left_alone(spyre_kernel):
+    module = spyre_kernel(None)
+
+    assert module._localized_replica("w", _replica_layout((2, 64))) == (0, None)

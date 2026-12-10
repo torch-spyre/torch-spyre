@@ -2757,11 +2757,27 @@ void copy_into_replicated(const at::Tensor& self, const at::Tensor& dst) {
               self.dtype(), " -> ", dst.dtype(), ")");
   const at::Tensor staging = self.contiguous();
   SpyreStream stream = getCurrentStream(dst.device());
-  for (int64_t k = 0; k < static_cast<int64_t>(info.num_copies); ++k) {
-    at::Tensor copy = spyre_replica_view(dst, k);
-    stream.copyAsync(staging, copy);
-    // staging must outlive the DMA; synchronize per copy.
+  // Enqueue every copy's DMA and synchronize once. Both the host staging and
+  // the copy views must outlive the DMAs: flex keeps the raw CompositeAddress
+  // pointer, which lives in the view's ShardViewCtx and is freed when the
+  // view tensor is destroyed (see the whole-tensor path of copy_sharded).
+  std::vector<at::Tensor> copies;
+  copies.reserve(info.num_copies);
+  try {
+    for (int64_t k = 0; k < static_cast<int64_t>(info.num_copies); ++k) {
+      copies.push_back(spyre_replica_view(dst, k));
+      stream.copyAsync(staging, copies.back());
+    }
     stream.synchronize();
+  }
+  catch (...) {
+    // Copies already enqueued still read the views and staging above.
+    try {
+      stream.synchronize();
+    }
+    catch (...) {
+    }
+    throw;
   }
 }
 

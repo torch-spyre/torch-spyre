@@ -649,17 +649,18 @@ def test_full_size_localized_operand_fails_at_compile(locality):
 @requires_emulation
 @pytest.mark.parametrize("locality", _LOCALITIES)
 def test_view_of_localized_replica_fails_at_compile(locality):
-    """Core c starts at its copy's first byte, which is only the whole tensor."""
+    """Core c starts at its copy's first byte, which is only the whole tensor.
+
+    The layout planner is what rejects a view today ("no supported output
+    layout"); it runs before the replica check in ``_localized_replica``, so
+    this test pins the planner's message, not that check's.
+    """
     n = num_shards()
     a = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
     bias = _replicated(torch.randn(2, 64, dtype=torch.float16), locality)
     add = torch.compile(lambda x, b: x + b, dynamic=False)
 
-    # A view fails closed at compile: either the layout planner finds no
-    # layout for the view, or the replica check names Replicate() tensors.
-    with pytest.raises(
-        Exception, match=r"Replicate\(\) tensors|no supported output layout"
-    ):
+    with pytest.raises(Exception, match="no supported output layout"):
         add(a, bias[1])
 
 
