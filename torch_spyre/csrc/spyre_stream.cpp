@@ -624,7 +624,6 @@ void initializeStreamPoolImpl(c10::DeviceIndex device_index) {
         "supported.");
     pool.stream_handle_map[sid] =
         runtime->createStream(flex::RuntimeStreamPriority::NORMAL,
-                              flex::RuntimeStreamMode::STRICT_ORDERING,
                               /*track_hazards=*/get_hazard_tracker_enabled());
     pool.host_compute_streams[device_index].push_back(sid);
   }
@@ -777,8 +776,7 @@ SpyreStream getStreamFromPool(c10::Device device, int priority) {
         priority < 0 ? flex::RuntimeStreamPriority::HIGH
                      : flex::RuntimeStreamPriority::NORMAL;
     flex::RuntimeStream* flex_handle = runtime->createStream(
-        streamPriority, flex::RuntimeStreamMode::STRICT_ORDERING,
-        /*track_hazards=*/get_hazard_tracker_enabled());
+        streamPriority, /*track_hazards=*/get_hazard_tracker_enabled());
     pool.stream_handle_map[stream_id] = flex_handle;
   }
 
