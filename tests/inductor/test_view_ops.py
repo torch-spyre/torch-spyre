@@ -35,6 +35,8 @@ Stick alignment reference:
   fp32         →  32 elements per stick  (128 B / 4 B)
 """
 
+import math
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -2712,3 +2714,162 @@ class TestSplitSize1:
             ),
             x,
         )
+
+
+@pytest.mark.parametrize(
+    ("shape", "dim", "start", "end"),
+    [
+        # Slices of the merged 320-wide dim that start or end inside a 40-wide
+        # row: copied into their own buffer before the slice.
+        pytest.param((2, 8, 40), 1, 64, None, id="start_in_row_and_stick"),
+        pytest.param((2, 8, 40), 1, 24, None, id="start_in_row"),
+        pytest.param((2, 8, 40), 1, 128, None, id="start_on_stick"),
+        pytest.param((2, 8, 40), 1, 0, 256, id="end_in_row"),
+        pytest.param((2, 8, 40), 1, 24, 300, id="both_in_row"),
+        # Slices on whole rows: read in place, with the row offset kept.
+        pytest.param((2, 8, 40), 1, 40, None, id="start_on_row"),
+        pytest.param((2, 8, 40), 1, 80, 200, id="whole_rows"),
+        # A row slice at a storage offset, which was right already.
+        pytest.param((4, 8, 40), 0, 2, None, id="rows"),
+        # Empty slices: left to upstream, which returns an empty view.
+        pytest.param((2, 8, 40), 1, 100, 50, id="inverted"),
+        pytest.param((2, 8, 40), 1, 64, 64, id="empty"),
+    ],
+)
+def test_reshape_then_slice_compiled_6795(shape, dim, start, end):
+    """A slice of a reshape that merges an unaligned dim reads what CPU reads."""
+    # Integers below 251 are exact in fp16, so the comparison is exact.
+    x = (torch.arange(math.prod(shape)) % 251).to(torch.float16).reshape(shape)
+    index = (slice(None),) * dim + (slice(start, end),)
+
+    def fn(t):
+        return t.reshape(shape[0], 320)[index] * 2
+
+    compare_with_cpu(fn, x, atol=0, rtol=0, run_compile=True, run_eager=False)
+
+
+@pytest.mark.parametrize("consumer", ["matmul", "sum_last", "sum_first"])
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        pytest.param(64, None, id="start_on_stick"),
+        pytest.param(24, 300, id="start_mid_stick"),
+        pytest.param(0, 256, id="end_in_row"),
+    ],
+)
+def test_reshape_then_slice_consumers_6795(start, end, consumer):
+    """Non-pointwise consumers of the sliced reshape read what CPU reads.
+
+    A matmul read the slice of the merged copy at a mid-stick offset and got
+    wrong values, so the slice is copied out on its own (#6795).
+    """
+    # Small integers keep the sums and the {0, 1} matmul exact in fp16.
+    x = torch.randint(-2, 3, (2, 8, 40)).to(torch.float16)
+    width = len(range(320)[start:end])
+    w = torch.randint(0, 2, (width, 64)).to(torch.float16)
+
+    def fn(t, w):
+        s = t.reshape(2, 320)[:, start:end]
+        if consumer == "matmul":
+            return s @ w
+        return s.sum(-1 if consumer == "sum_last" else 0)
+
+    compare_with_cpu(fn, x, w, atol=0, rtol=0, run_compile=True, run_eager=False)
+
+
+@pytest.mark.parametrize("consumer", ["mul", "matmul"])
+def test_reshape_then_slice_of_computed_tensor_6795(consumer):
+    """The same slice of a reshape of a tensor computed in the graph, not an input.
+
+    This is covered by the copy in the slice lowering, like a graph input: Inductor
+    realizes ``t + 1`` as its own buffer before the reshape, so the reshape is a
+    ``ReinterpretView`` of a realized buffer, which is what ``_padded_merge_row``
+    matches. The compiled code has the copy of the rows the slice touches
+    (``[2, 280]``) and of the slice (``[2, 256]``). The result must match CPU
+    (#6795).
+    """
+    x = torch.randint(-2, 3, (2, 8, 40)).to(torch.float16)
+    w = torch.randint(0, 2, (256, 64)).to(torch.float16)
+
+    def fn(t, w):
+        s = (t + 1).reshape(2, 320)[:, 64:]
+        return s @ w if consumer == "matmul" else s * 2
+
+    compare_with_cpu(fn, x, w, atol=0, rtol=0, run_compile=True, run_eager=False)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "split_mul",
+        "split_matmul",
+        "chunk_mul",
+        "unsafe_split_mul",
+        "unsafe_split_with_sizes_mul",
+    ],
+)
+def test_reshape_then_split_6795(case):
+    """split and chunk cut the same pieces as a slice, and must read them the same.
+
+    Upstream Inductor's split lowering bypasses the aten.slice lowering, so a
+    piece that starts inside a 40-wide row needs its own route (#6795).
+    unsafe_split and unsafe_split_with_sizes decompose to split and
+    split_with_sizes, so they take the same route.
+    """
+    x = torch.randint(-2, 3, (2, 8, 40)).to(torch.float16)
+    w = torch.randint(0, 2, (256, 64)).to(torch.float16)
+
+    def fn(t, w):
+        flat = t.reshape(2, 320)
+        if case == "chunk_mul":
+            return flat.chunk(5, dim=1)[1] * 2  # columns 64:128
+        if case == "unsafe_split_mul":
+            return flat.unsafe_split(64, 1)[1] * 2  # columns 64:128
+        if case == "unsafe_split_with_sizes_mul":
+            pieces = torch.ops.aten.unsafe_split_with_sizes(flat, [64, 256], 1)
+            return pieces[1] * 2
+        piece = flat.split([64, 256], dim=1)[1]
+        return piece @ w if case == "split_matmul" else piece * 2
+
+    compare_with_cpu(fn, x, w, atol=0, rtol=0, run_compile=True, run_eager=False)
+
+
+def test_slice_of_merged_non_stick_dims_6795():
+    """A merge of non-stick dims only (the stick, 64, is left alone) is never
+    padded, so a slice inside its rows reads in place (#6795)."""
+    x = torch.randint(-2, 3, (2, 8, 40, 64)).to(torch.float16)
+
+    def fn(t):
+        return t.reshape(2, 320, 64)[:, 24:, :] * 2
+
+    compare_with_cpu(fn, x, atol=0, rtol=0, run_compile=True, run_eager=False)
+
+
+@pytest.mark.parametrize(
+    ("shape", "view", "index"),
+    [
+        # The sliced 64-wide dim is the stick.
+        pytest.param((4, 64), (-1,), (slice(None), slice(8, 48)), id="flat"),
+        pytest.param(
+            (2, 4, 64), (2, 160), (slice(None),) * 2 + (slice(8, 48),), id="3d"
+        ),
+        # The sliced 64-wide dim is not the stick (the last dim is).
+        pytest.param(
+            (2, 4, 64, 3),
+            (2, 160, 3),
+            (slice(None),) * 2 + (slice(8, 48), slice(None)),
+            id="4d_non_stick",
+        ),
+    ],
+)
+def test_slice_then_reshape_is_unaffected_6795(shape, view, index):
+    """A slice *then* a reshape reads rows that start at an offset inside each
+    row (``64*floor(c/40) + Mod(c, 40) + 8``).  The #6795 checks reject only a
+    carry the read needs; this read needs none, so it must still compile and
+    match CPU."""
+    x = torch.randint(-2, 3, shape).to(torch.float16)
+
+    def fn(t):
+        return t[index].reshape(view) * 2
+
+    compare_with_cpu(fn, x, atol=0, rtol=0, run_compile=True, run_eager=False)
