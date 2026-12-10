@@ -4793,10 +4793,11 @@ class TestConsumeTileDimMarkers(unittest.TestCase):
         -- see that test's docstring for why the real matmul can't be
         unit-tested here). The plain read advances dim 0 (rows); the
         transposed read advances dim 1 (cols) instead. `.reads` is an
-        OrderedSet filled in load order, so the plain read is always
-        reached first: this pins position 0 as the deterministic answer,
-        so a future change to read order would show up here rather than
-        only in the slower e2e suite.
+        OrderedSet filled in load order, and for this fixture's body
+        (``tile + tile.T``) the plain read is the first load site, so
+        position 0 is the deterministic answer here -- this pins that, so
+        a future change to read order would show up here rather than only
+        in the slower e2e suite.
         """
         from torch._inductor import ir
         from torch._inductor.dependencies import MemoryDep

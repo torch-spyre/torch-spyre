@@ -2143,13 +2143,15 @@ def lookup_marker_dim(
             # transposed load, issue #6479) that resolves to a DIFFERENT
             # position than this one -- both are correct, since the loop
             # genuinely advances both of the op's own output coordinates.
-            # `.reads` is an OrderedSet filled in load order, so the plain
-            # (not transposed/sliced) read is always reached first here;
-            # returning on it is deterministic, not an arbitrary pick. The
-            # choice only affects the cost model's loop factors and the
-            # padding copy -- both reads carry every advance term that
-            # actually matters -- not kernel codegen (stage 7.4 part A: an
-            # access's advance comes from its own index, not this position).
+            # `.reads` is an OrderedSet filled in load order, so returning
+            # on the first one that resolves is deterministic by program
+            # order, not an arbitrary pick -- it is the plain read for
+            # `tile + tile.T`, but would be the transposed read for
+            # `tile.T + tile`. Either way the choice only affects the cost
+            # model's loop factors and the padding copy -- both reads carry
+            # every advance term that actually matters -- not kernel
+            # codegen (stage 7.4 part A: an access's advance comes from its
+            # own index, not this position).
             if candidates:
                 pos, is_reduction, _ = candidates[0]
                 return pos, is_reduction
