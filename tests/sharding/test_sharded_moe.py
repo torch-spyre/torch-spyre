@@ -473,6 +473,25 @@ def test_routing_matrix_mm_rejects_a_plain_operand():
 
 @requires_emulation
 @expects_raise
+def test_batch_sharded_bmm_rejects_a_plain_operand_walking_the_shard_dim():
+    """Fail closed: a PLAIN unified operand of a batch-sharded matmul whose
+    read index walks the shard dim keeps its rejection. The relaxation that
+    admits a walked shard dim is for Replicate()d operands only -- the one
+    unified copy a replica is has no per-core shard boundaries to misread;
+    a plain operand would need a different slice per core, which the
+    unified address model cannot express."""
+    n = num_shards()
+    experts_per_shard, t, d, f = 2, 64, 64, 128
+    e = experts_per_shard * n
+    x = _sharded(_sign((e, t, d)), 0, n)
+    w = _sign((e, d, f), seed=1).to("spyre")
+
+    with pytest.raises(RuntimeError, match="its index walks the shard dim"):
+        torch.compile(lambda a, b: torch.bmm(a, b), dynamic=False)(x, w)
+
+
+@requires_emulation
+@expects_raise
 def test_routing_matrix_mm_rejects_a_computed_operand():
     """Fail closed: the routing matrix must be a graph input or constant
     (the #6625 replica rule) -- a matrix computed in the graph has no

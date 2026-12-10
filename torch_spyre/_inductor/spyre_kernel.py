@@ -652,37 +652,40 @@ def _layout_addresses_same_bytes(stl, other) -> bool:
 def _committed_layout_addresses_default_bytes(
     layout: FixedTiledLayout, default
 ) -> bool:
-    """Whether ``layout`` places every element at the same device byte offset
-    as ``default``, the default layout of the same shape.
+    """Whether ``layout``'s committed device layout is a *permutation* of
+    ``default``, the default layout of the same shape.
 
-    The device layout's address function is the host layout's: a host index
-    maps to a device offset affine in the host indices, with the host strides
-    as coefficients. So the two layouts address the same bytes exactly when
+    Why that is the chunk-addressing contract: every kernel in the graph
+    addresses its tensors through the committed layout, so a writer and a
+    reader inside one graph agree by construction. What chunk addressing
+    additionally assumes is that each core's chunk holds the shard in the
+    default layout's bytes -- the chunk start and byte count are computed
+    in default-layout terms, and so is the host readback of a sharded
+    graph output. A permutation of the default's device dims keeps that:
+    an element's device offset is a sum of one term per dim (device index
+    times stride) whose value does not depend on the dims' positions, and
+    the valid-element groups, which pin host indices to device dims,
+    permute with them -- so every element sits at the same offset and the
+    total device bytes are unchanged. The ``nonstick_dim_order`` pass
+    produces exactly such permutations (the matmul perf reorder swaps a
+    non-stick dim into the stick slot).
 
-    - the dtype and element arrangement match, and
-    - the host strides are the default contiguous ones (a transpose or an
-      expand is not), and
-    - every valid-element group is a *natural* factorization of its host
-      dim: its member dims sorted by stride have each stride equal to the
-      group's coefficient times the product of the inner members' sizes, so
-      the group contributes ``host_index * coefficient`` with the
-      coefficient the host stride of that host dim, and the members' sizes
-      multiply out to at least the group's extent (a sub-stick dim uses only
-      the low slots of its stick).
+    Everything else fails closed. The host strides must be the default
+    contiguous ones (a transpose or an expand addresses different bytes
+    even when its device dims match the default's), and the committed
+    device dims must be a permutation of the default's -- the same
+    non-size-1 dims with the same size and stride each, and the same
+    valid-element groups through the permutation. A restickify that keeps
+    the host strides contiguous and the groups natural but merges or
+    splits device dims is NOT byte-equivalent in the way chunk addressing
+    needs (it can span more device bytes than the chunk holds, or place
+    sticks differently), and the host-side checks alone cannot catch it.
 
-    Permuting the device dims -- keeping every dim's size, stride and group
-    -- preserves all of that (an offset is a sum of one term per dim and
-    does not depend on the dims' positions), so it is admitted; the
-    ``nonstick_dim_order`` pass produces exactly such permutations (the
-    matmul perf reorder swaps a non-stick dim into the stick slot). A
-    relayout that moves elements (a restickify, a transpose, padding)
-    changes the host strides or breaks a group's naturalness, and is
-    rejected.
-
-    Comparing through the host strides rather than the device dims' order
-    is what makes two host dims of the same size harmless: which group
-    belongs to which host dim is pinned by the group's coefficient, not by
-    an extent match that a transpose could satisfy too.
+    A sharded graph output is not structurally exempt from a reorder (the
+    phase-2 perf reorder targets any computed buffer that a matmul reads,
+    excluding graph inputs only), so this predicate -- not "outputs are
+    never reordered" -- is what makes the default-layout readback of an
+    output sound.
     """
     stl = layout.device_layout
     if (
@@ -721,6 +724,50 @@ def _committed_layout_addresses_default_bytes(
         dim for dim in range(len(stl.device_size)) if stl.device_size[dim] != 1
     }:
         return False
+
+    # The non-size-1 device dims must be a permutation of the default's:
+    # a bijection by (size, stride). A restickify changes the sizes or the
+    # strides (it merges the stick-count dim into a wider stride-1 dim, or
+    # splits one), so it cannot get past this even with contiguous host
+    # strides and natural groups.
+    pool: dict[tuple[int, int], list[int]] = {}
+    for dim in range(len(default.device_size)):
+        if int(default.device_size[dim]) == 1:
+            continue
+        pool.setdefault(
+            (int(default.device_size[dim]), int(default.stride_map[dim])), []
+        ).append(dim)
+    perm: dict[int, int] = {}
+    for dim in range(len(stl.device_size)):
+        if int(stl.device_size[dim]) == 1:
+            continue
+        candidates = pool.get((int(stl.device_size[dim]), int(stl.stride_map[dim])))
+        if not candidates:
+            return False
+        perm[dim] = candidates.pop()
+    if any(pool.values()):
+        return False
+
+    # The valid-element groups must correspond through that permutation:
+    # each committed group's non-size-1 members are exactly one default
+    # group's non-size-1 members, with the same extent. Size-1 members may
+    # sit anywhere (a size-1 dim's index is always 0).
+    default_groups = {
+        tuple(sorted(dim for dim in group if int(default.device_size[dim]) != 1)): int(
+            extent
+        )
+        for group, extent in default.valid_elements.items()
+    }
+    for group, extent in stl.valid_elements.items():
+        image = tuple(
+            sorted(perm[dim] for dim in group if int(stl.device_size[dim]) != 1)
+        )
+        if not image:
+            if int(extent) != 1:
+                return False
+            continue
+        if default_groups.get(image) != int(extent):
+            return False
 
     seen: Counter[tuple[int, int]] = Counter()
     for group, extent in stl.valid_elements.items():
@@ -766,15 +813,21 @@ def _committed_layout_addresses_default_bytes(
 def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
     """Per-shard device bytes of a sharded kernel tensor, else 0.
 
-    The chunks hold shards in the default layout of the shard-local shape, so
-    the tensor's committed layout must address the same bytes as the default
-    global layout of its shape; a restickified or otherwise relaid tensor
-    cannot use chunk addressing. Byte equivalence, not layout equality: a
-    shard-local reduction with ``keepdim=True`` leaves a size-1 reduced dim in
-    the output, and the layout chosen for that output places the size-1 device
-    dim elsewhere than the default layout does (#6170) -- same bytes; and a
-    device-dim permutation from nonstick_dim_order's matmul perf reorder is
-    byte-preserving too.
+    The chunks hold shards in the default layout of the shard-local shape:
+    the chunk start and byte count are computed in default-layout terms,
+    and so is the host readback of a sharded graph output. The tensor's
+    committed layout must therefore be a permutation of the default layout
+    of its shape (``_committed_layout_addresses_default_bytes``): kernels
+    in the graph address the tensor through the committed layout, so
+    writers and readers agree, and a permutation keeps the chunks' bytes
+    and byte count. A restickified or otherwise relaid tensor -- one whose
+    device dims are not the default's, reordered -- cannot use chunk
+    addressing. Not layout equality, though: a shard-local reduction with
+    ``keepdim=True`` leaves a size-1 reduced dim in the output, and the
+    layout chosen for that output places the size-1 device dim elsewhere
+    than the default layout does (#6170) -- same bytes; and a device-dim
+    permutation from nonstick_dim_order's matmul perf reorder is admitted
+    for the same reason.
     """
     placement = placement_of(name)
     if placement is None:

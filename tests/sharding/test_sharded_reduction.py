@@ -746,11 +746,17 @@ def test_committed_layout_addresses_default_bytes():
     @requires_emulation).
 
     The predicate decides whether a tensor's committed layout may use chunk
-    addressing: its device layout must address the same bytes as the default
-    layout of the same shape. Byte equivalence, not layout equality -- a
-    size-1 device dim may move (#6170), and so may any device dim: a
-    permutation preserves every element's offset, which is what
-    nonstick_dim_order's matmul perf reorder produces.
+    addressing: it must be a permutation of the default layout of the same
+    shape -- the same non-size-1 device dims and valid-element groups,
+    reordered. Kernels in the graph address the tensor through the
+    committed layout (so writers and readers agree), and a permutation
+    keeps each chunk's bytes and byte count, which is what the chunk starts
+    and the host readback of a sharded output are computed from. A size-1
+    device dim may move (#6170), and so may any dim: that is what
+    nonstick_dim_order's matmul perf reorder produces. A restickify --
+    merged or split device dims -- is not a permutation and is rejected
+    even when its host strides stay contiguous (it can span more device
+    bytes than the chunk holds).
     """
     import sympy
 
@@ -800,6 +806,44 @@ def test_committed_layout_addresses_default_bytes():
     assert _committed_layout_addresses_default_bytes(
         tiled([16, 64, 256], [16384, 256, 1], permuted),
         SpyreTensorLayout([16, 64, 256], torch.float16),
+    )
+
+    # A restickify is not a permutation and must be rejected even with
+    # contiguous host strides and natural groups (review: the host-side
+    # checks alone admitted both of these). [64, 32] with the stick moved
+    # to dim 0: the device dims are [32, 1, 64] where the default's are
+    # [1, 64, 64] -- the 64-element host dim's group rides a 64-wide dim
+    # at stride 32 and the 32-element dim sits innermost at stride 1, so
+    # no dim of the default's multiset {(64, 32), (64, 1)} matches.
+    assert not _committed_layout_addresses_default_bytes(
+        tiled(
+            [64, 32],
+            [32, 1],
+            SpyreTensorLayout(
+                [32, 1, 64],
+                [1, 2048, 32],
+                dtype,
+                {(1, 2): 64, (0,): 32},
+            ),
+        ),
+        SpyreTensorLayout([64, 32], torch.float16),
+    )
+    # [32, 64] restickified the other way: the device dims [64, 1, 64]
+    # span offsets up to 63*64 = 4032 elements where the default
+    # ([1, 32, 64]) holds 2048 -- a stick-writing kernel would run past
+    # the chunk. Not a permutation of the default's {(32, 64), (64, 1)}.
+    assert not _committed_layout_addresses_default_bytes(
+        tiled(
+            [32, 64],
+            [64, 1],
+            SpyreTensorLayout(
+                [64, 1, 64],
+                [1, 4096, 64],
+                dtype,
+                {(1, 2): 32, (0,): 64},
+            ),
+        ),
+        SpyreTensorLayout([32, 64], torch.float16),
     )
 
     # Different non-size-1 strides (sizes drop to the same (32, 64)):

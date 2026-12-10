@@ -741,30 +741,36 @@ def test_row_parallel_mm_rejects_sub_stick_k():
 
 
 @requires_emulation
-def test_row_parallel_linear_with_stored_transposed_weight(launched):
+@expects_raise
+def test_row_parallel_linear_with_stored_transposed_weight_fails_closed():
     """F.linear(x, w) with w stored [N, K] (nn.Linear's convention) reads
     the weight through its in-graph transpose. The matched-contraction rule
     keys structurally, so the planner admits the pair -- both shard dims
     are the contraction dim and coincide numerically. The transpose
     materializes as a pointwise copy of the sharded weight whose committed
-    layout is a device-dim permutation of the copy's own default layout;
-    the chunk-addressing predicate compares through the host strides, so a
-    byte-preserving permutation is chunk-addressable and the nn.Linear form
-    works (the #7017 rejection lifted by the permutation admission).
-    Bit-exact against CPU: small integers keep every partial sum exact in
-    fp16/DL16 at 8 and 16 shards."""
+    layout is a byte-equivalent RE-FACTORIZATION of the default, not a
+    permutation of it: measured at 8 shards on [64, 512], the copy's
+    device dims are [1, 512, 64]@[32768, 1, 512] where the default's are
+    [8, 64, 64]@[64, 512, 1] -- the stick-count dim and the 64-wide inner
+    dim are merged into one 512-wide stride-1 dim. Same address function,
+    same span and footprint, but not the default's dims reordered, so the
+    chunk-addressing predicate (a permutation of the default, per the
+    #7121 review) rejects it and the nn.Linear form fails closed at that
+    gate.
+    TODO(#7017): either the predicate should admit any layout with the
+    default's address function and no larger a span (this copy qualifies:
+    it was bit-exact at 8 and 16 shards when the predicate compared
+    through the host strides alone), or the copy should be planned as a
+    true permutation. Until then, store the weight [K, N] and call
+    torch.mm -- transpose it on the host before to_sharded."""
     n = num_shards()
-    x_cpu = _small_ints((64, 64 * n))
-    w_cpu = _small_ints((64, 64 * n), seed=3)
-    x, w = _sharded(x_cpu, 1, n), _sharded(w_cpu, 1, n)
+    x = _sharded(_small_ints((64, 64 * n)), 1, n)
+    w = _sharded(_small_ints((64, 64 * n), seed=3), 1, n)
 
-    y = torch.compile(lambda a, b: torch.nn.functional.linear(a, b), dynamic=False)(
-        x, w
-    )
-
-    assert len(launched) == 1, launched
-    assert not torch.spyre.is_sharded(y)
-    assert torch.equal(y.cpu(), torch.nn.functional.linear(x_cpu, w_cpu))
+    with pytest.raises(RuntimeError, match="same bytes as the default layout"):
+        torch.compile(lambda a, b: torch.nn.functional.linear(a, b), dynamic=False)(
+            x, w
+        )
 
 
 @requires_emulation
@@ -998,9 +1004,10 @@ def test_mixed_bmm_middle_output_dim_fails():
 # device needed). The rule is structural -- every sharded read's shard dim
 # is its own contraction dim, walking one shared symbol -- so the shard
 # dims may differ numerically (the mm form) or coincide (the nn.Linear
-# form, whose e2e transpose copy the permutation admission made
-# chunk-addressable; see
-# test_row_parallel_linear_with_stored_transposed_weight).
+# form, whose e2e transpose copy is a byte-equivalent re-factorization,
+# not a permutation, of the default layout and so fails closed at the
+# layout gate; see
+# test_row_parallel_linear_with_stored_transposed_weight_fails_closed).
 # ---------------------------------------------------------------------------
 
 

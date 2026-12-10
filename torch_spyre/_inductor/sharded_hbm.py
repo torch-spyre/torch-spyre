@@ -368,16 +368,24 @@ def verify_mixed_args(sdsc_spec, shard_kernel_args) -> None:
     or not, and is not an ordinary argument here.
 
     This is only a backstop: any ordinary input is accepted when the output is
-    sharded, and a plain output with plain inputs is the ring shape the
-    planner admits only through ``shard_ring_reduction``. The planner is the
-    real gate; see ``_require_replica_source``, ``_require_replica_read`` and
+    sharded, and every plain-output shape the planner admits still reads
+    sharded storage or a sharded operand -- the ring reduction (gated by
+    ``shard_ring_reduction`` in ``_plan_cross_shard_reduction``) and the
+    row-parallel matmuls (``_plan_row_parallel_matmul``,
+    ``_plan_row_parallel_with_replica``), which deliberately do NOT set that
+    flag: it is only read by ``plain_reduction_k_split_domains``, which
+    returns early for structured (matmul) reductions, so it would be inert
+    there. A kernel with no sharded argument at all is not a shape any
+    planner path produces, and is rejected here. The planner is the real
+    gate; see ``_require_replica_source``, ``_require_replica_read`` and
     the reduction planner's unsharded-read checks.
     """
     # Ordinary inputs are addressing-safe in every admitted shape (one
     # unified copy, sliced per core by the work division), so with the
     # shapes above only "no sharded argument at all" is left to reject
-    # here -- which shape a plain output with plain inputs may take is the
-    # planner's to gate (``shard_ring_reduction``).
+    # here -- no planner path produces that shape (see the docstring), so
+    # the blanket rejection stays a safe backstop rather than being
+    # narrowed to permit, say, replica-only kernels.
     if not shard_kernel_args:
         raise Unsupported(
             "non-unified kernels need a sharded output, or sharded inputs and "
