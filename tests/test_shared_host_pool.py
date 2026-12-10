@@ -305,7 +305,7 @@ class TestSharedHostPool(TestCase):
         self.assertEqual(status, PoolStatus.Ok)
 
         # Freeing an attached pool's handle detaches it, so destroy succeeds
-        del pool
+        del pool, result
         gc.collect()
         self.assertEqual(destroy_pool(descriptor), PoolStatus.Ok)
 
