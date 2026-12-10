@@ -4027,9 +4027,7 @@ def bitwise_left_shift_by_constant(input: torch.Tensor, other) -> torch.Tensor:
         return NotImplemented
     amount, lane_bits = shift
     if not 0 <= amount < lane_bits:
-        # x ^ x rather than zeros_like: it needs no constant fill, which has no
-        # int16 host path.
-        return torch.bitwise_xor(input, input)
+        return torch.zeros_like(input)
     return torch.ops.spyre.shift_left(input, amount)
 
 
