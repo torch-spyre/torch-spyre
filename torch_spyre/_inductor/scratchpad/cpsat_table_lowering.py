@@ -35,7 +35,11 @@ values: its rest is the product with the literal at the other, so no table reads
 literal, and it is a switch on the literal whose values are 0 and 1. A relayout
 charge is gated by its literal too. Any other product that divides is one table,
 divided once. Any other product is a switch on one of its operands where that has
-fewer entries than its one table, so no table crosses that factor and the rest. Any
+fewer entries than its one table, so no table crosses that factor and the rest. A
+Piecewise with no table over its inputs is the sum of its arms, each a switch on
+whether it is the arm taken, so only its conditions are tabulated; an And or Or with
+no table over its inputs is by rung on false and true, the min or max of its
+operands' truth. Any
 other node is a table, and a parent that reads a sum or a switch as a list reads the
 node's table, which the printer makes from the node's operands' tables
 (TableLowering.table). A table is over the node's inputs, over its operands'
@@ -46,7 +50,8 @@ refused when none fits the cap. Its list is the node computed from its operands'
 tables as lambdify computes it (lambdify_value): a product and a power by their
 structure, any other class by the numpy core's function of it
 (``cost_expr_numpy.py``, which the CP-SAT printer evaluates its candidates with); a
-class the core has no function for is refused. Nothing imports the module yet.
+class the core has no function for is refused. The CP-SAT layout solver lowers its
+objective through ``lower_cost_with_tables`` under ``config.cpsat_table_lowering``.
 """
 
 from __future__ import annotations
@@ -57,11 +62,10 @@ from abc import ABC, abstractmethod
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import reduce
-from typing import Any, Self, TypeAlias, TypeGuard
+from typing import TYPE_CHECKING, Any, Self, TypeAlias, TypeGuard
 
 import numpy as np
 import sympy
-from ortools.sat.python import cp_model
 from sympy.core.function import AppliedUndef
 from sympy.logic.boolalg import Boolean
 from sympy.printing.printer import Printer
@@ -69,6 +73,14 @@ from sympy.printing.printer import Printer
 from torch_spyre._inductor.scratchpad.cost_expr_numpy import numpy_eval
 from torch_spyre._inductor.scratchpad.cpsat_expr_printer import memoize_method
 from torch_spyre._inductor.scratchpad.plan_solver import RelayoutCharge
+
+if TYPE_CHECKING:
+    from ortools.sat.python import cp_model
+else:
+    try:
+        from ortools.sat.python import cp_model
+    except ImportError:  # pragma: no cover - only where ortools is not installed
+        cp_model = None  # the solver never lowers then: CpSatLayoutSolver refuses
 
 # One cost unit is COST_SCALE objective units: a table entry is
 # rint(COST_SCALE * value).
@@ -84,7 +96,7 @@ MAX_PRODUCT = 2**60
 LINEAR_MARGIN = 2
 
 # What CP-SAT takes as a linear expression: a LinearExpr, an IntVar or an int.
-CpExpr: TypeAlias = cp_model.LinearExprT
+CpExpr: TypeAlias = "cp_model.LinearExprT"
 
 
 class TableLoweringError(Exception):
@@ -1071,6 +1083,62 @@ class TableLowering(Printer):
         if not is_lx.free_symbols:
             return None
         return self._gated(expr, [is_lx, expr.func(sympy.S.One, *others)])
+
+    def _print_Piecewise(self, expr: sympy.Piecewise) -> AbstractRealization | None:
+        """A Piecewise with no table over its inputs within the cap is the sum of its
+        arms, each kept where it is the arm taken (_where): where its condition holds
+        and no earlier arm's does. Only the conditions are tabulated, so no table
+        crosses an arm's value and the conditions, as a sum of residency literals
+        under a condition on a few of them needs. Declined where one table over its
+        inputs fits. Refused where no arm is taken at some assignment of the
+        conditions' inputs, which is NaN in its table too."""
+        if self._fits(expr):
+            return None
+        conditions = [condition for _, condition in expr.args]
+        if not np.all(self.table(sympy.Or(*conditions)).values):
+            raise TableLoweringError(expr, "a Piecewise with no arm taken")
+        arms = []
+        for i, (value, condition) in enumerate(expr.args):
+            earlier = (sympy.Not(c) for c in conditions[:i])
+            arm = self._where(sympy.And(condition, *earlier), value)
+            if arm is not None:
+                arms.append(arm)
+        return _sum(arms)
+
+    def _where(
+        self, condition: sympy.Basic, value: sympy.Basic
+    ) -> AbstractRealization | None:
+        """value where condition holds and 0 where it does not: a switch on
+        condition's table, ranked to false and true, over value. value itself where
+        condition always holds, None where it never does, and one list on the
+        condition's rank, with no switch, where value is a constant."""
+        table = self.table(condition)
+        holds = table.values.astype(float)
+        index, (ranked,) = _compact_to_unique_rows(table.index, [holds])
+        if len(ranked) == 1:
+            return self._print(value) if ranked[0] else None
+        index = self._ranks.setdefault(index, index)
+        kept = self._print(value)
+        if isinstance(kept, TableRealization) and kept.index == UnitIndex():
+            return TableRealization(values=ranked * kept.values[0], index=index)
+        return SwitchRealization(tuple(ranked.tolist()), index, kept)
+
+    def _print_And(self, expr: sympy.And) -> AbstractRealization | None:
+        return self._connective(expr, is_min=True)
+
+    def _print_Or(self, expr: sympy.Or) -> AbstractRealization | None:
+        return self._connective(expr, is_min=False)
+
+    def _connective(
+        self, expr: sympy.Basic, *, is_min: bool
+    ) -> AbstractRealization | None:
+        """An And (is_min) or Or with no table over its inputs within the cap, by rung
+        (_by_rung) on the ladder false, true: the min or max of its operands' truth,
+        so only its operands are tabulated. Declined where one table over its inputs
+        fits."""
+        if self._fits(expr):
+            return None
+        return _by_rung([self.table(operand) for operand in expr.args], is_min)
 
     def emptyPrinter(self, expr: sympy.Basic) -> None:
         """Any other node is declined. sympy's own returns str(expr)."""

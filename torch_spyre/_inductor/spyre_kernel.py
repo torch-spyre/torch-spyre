@@ -66,6 +66,7 @@ from .core_mapping import (
     split_reduction_dim,
     work_division_from_view,
 )
+from .device_agnostic import device_expr
 from .errors import Unsupported
 from .lx_read_contracts import (
     LocalReadEmission,
@@ -666,7 +667,7 @@ def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
     return placement.shard_device_bytes
 
 
-# TODO(#6175): share one symbol finder with sharded_hbm._plain_pointwise_index
+# TODO(#7023): share one symbol finder with sharded_hbm._plain_pointwise_index
 # (and fold _reduced_input_dims in) when the matmul work shapes it.
 def _non_unified_shard_dim(
     name: str,
@@ -1982,7 +1983,7 @@ class SpyreKernel(Kernel[CSEVariable]):
                 f"SpyreTensorLayout(device_size=[{self.pool_size}], "
                 f"stride_map=[1], device_dtype=DataFormats.SENINT8, "
                 f"valid_elements={{(0,): {self.pool_size}}}), "
-                f"device=torch.device('{device}'))"
+                f"device={device_expr(device)})"
             )
             call_args.append(pool_var_name)
 

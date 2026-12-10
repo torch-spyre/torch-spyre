@@ -64,6 +64,23 @@ from torch_spyre._inductor.pass_utils import origin_in_graph
 _REWRITABLE_COLLECTIVES = (AllReduceKernel,)
 
 
+def _layout_mismatches(old_layout: Any, new_layout: Any) -> list[str]:
+    """``field: operand=... replacement=...`` for each addressing field that
+    differs between an operand's layout and its replacement's."""
+    fields = {
+        "dtype": lambda layout: layout.dtype,
+        "size": lambda layout: list(layout.size),
+        "stride": lambda layout: list(layout.stride),
+        "offset": lambda layout: layout.offset,
+        "device_layout": lambda layout: getattr(layout, "device_layout", None),
+    }
+    return [
+        f"{field} operand={get(old_layout)} replacement={get(new_layout)}"
+        for field, get in fields.items()
+        if get(old_layout) != get(new_layout)
+    ]
+
+
 def unwrapped_buffer_name(node: Any) -> str | None:
     """The name of the buffer under ``node``'s wrappers, or None if unwrappable."""
     while not isinstance(node, Buffer):
@@ -242,6 +259,8 @@ class GraphEditor:
         # groups are name-sorted, so buf121 precedes buf59). A clone placed after
         # a consumer that reads it breaks the topological order the Scheduler
         # relies on.
+        # This is program order, used as a decision order and not as execution
+        # (AGENTS.md, "Loop questions").
         operations = self.lowering.operations
         first_user = min(buffer_users, key=operations.index) if buffer_users else None
         # Input buffers have no loop metadata, so input clones inherit it from
@@ -557,18 +576,22 @@ class GraphEditor:
         while not isinstance(node, Buffer):
             wrappers.append(type(node))
             node = node.data
-        old_layout, new_layout = node.get_layout(), new.get_layout()
-        if (
-            old_layout.dtype != new_layout.dtype
-            or list(old_layout.size) != list(new_layout.size)
-            or list(old_layout.stride) != list(new_layout.stride)
-            or old_layout.offset != new_layout.offset
-            or getattr(old_layout, "device_layout", None)
-            != getattr(new_layout, "device_layout", None)
-        ):
-            raise ValueError(
-                f"{new.get_name()} is not addressing-equivalent to {old_name}"
+        mismatches = _layout_mismatches(node.get_layout(), new.get_layout())
+        if mismatches:
+            message = (
+                f"{new.get_name()} is not addressing-equivalent to {old_name}, "
+                f"the operand of {op.get_name()}: {'; '.join(mismatches)}"
             )
+            current = self.lowering.name_to_buffer.get(old_name)
+            if current is not None and node is not current:
+                message += (
+                    f". The operand is not the buffer the graph holds as "
+                    f"{old_name}; most likely a pass replaced {old_name} "
+                    f"without repointing {op.get_name()}. To find which, rerun "
+                    "with SPYRE_VALIDATE_EVERY_PASS=1, which names the pass "
+                    "that left the old copy"
+                )
+            raise ValueError(message)
         replacement: IRNode = new
         for wrapper in reversed(wrappers):
             replacement = wrapper(replacement)
