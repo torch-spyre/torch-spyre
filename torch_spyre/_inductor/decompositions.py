@@ -4620,8 +4620,8 @@ def _im2col_taps(
     dil_h, dil_w = dilation
     pad_h, pad_w = padding
     stride_h, stride_w = stride
-    # A whole fp16/bf16 stick, and two fp32 sticks (im2col takes no 8-bit
-    # dtype). get_elem_in_stick cannot be traced here.
+    # A whole fp16/bf16 stick, and two fp32 sticks. get_elem_in_stick cannot
+    # be traced here.
     stick = STICK
     C_p = _round_up(C, stick)
     x = input
