@@ -136,7 +136,6 @@ class TestGetReservedDims(TestCase):
             "flatten": x_dev.view(-1),
             "reshape": x_dev.view(280, 2048),
             "slice": x_dev[1:],
-            "as_strided": x_dev.as_strided((280, 1024), (1024, 1)),
             "reinterpret_tensor": reinterpret_tensor(
                 x_dev, [559, 1024], list(x_dev.stride()), 1024
             ),
@@ -144,6 +143,14 @@ class TestGetReservedDims(TestCase):
         for name, v in changed.items():
             with self.subTest(view=name):
                 self.assertIsNone(get_reserved_dims(v))
+
+    def test_leading_rows_as_strided_keeps_the_reservation(self) -> None:
+        # as_strided over the leading rows keeps the reserved axis, its stride
+        # and the layout, so it is the same reservation as a resize to 280 rows
+        # would give; it is not a changed-axis view.
+        _, x_dev = declared_tensor()
+        v = x_dev.as_strided((280, 1024), (1024, 1))
+        self.assertEqual(get_reserved_dims(v), DECLARATION)
 
     def test_resize_on_changed_geometry_view_raises(self) -> None:
         # Views copy the map, so a changed-geometry view carries it but fails
