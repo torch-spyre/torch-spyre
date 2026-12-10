@@ -69,7 +69,8 @@ class TestSharedHostPool(TestCase):
         return descriptor
 
     def _attach(self, descriptor):
-        status, pool = attach_pool(descriptor)
+        result = attach_pool(descriptor)
+        status, pool = result.status, result.pool
         self.assertEqual(status, PoolStatus.Ok)
         self.addCleanup(detach_pool, pool)
         return pool
@@ -173,7 +174,8 @@ class TestSharedHostPool(TestCase):
         descriptor = self._create()
 
         # Attach without _attach(), since this test detaches by hand
-        status, pool = attach_pool(descriptor)
+        result = attach_pool(descriptor)
+        status, pool = result.status, result.pool
         self.assertEqual(status, PoolStatus.Ok)
         detach_pool(pool)
 
@@ -190,7 +192,8 @@ class TestSharedHostPool(TestCase):
         self._create()
 
         # The old descriptor can neither attach to nor destroy the new pool
-        status, pool = attach_pool(old)
+        result = attach_pool(old)
+        status, pool = result.status, result.pool
         self.assertEqual(status, PoolStatus.StaleGeneration)
         self.assertIsNone(pool)
         self.assertEqual(destroy_pool(old), PoolStatus.StaleGeneration)
@@ -199,7 +202,8 @@ class TestSharedHostPool(TestCase):
         descriptor = self._create()
 
         # Attach without _attach(), since this test detaches by hand
-        status, pool = attach_pool(descriptor)
+        result = attach_pool(descriptor)
+        status, pool = result.status, result.pool
         self.assertEqual(status, PoolStatus.Ok)
         detach_pool(pool)
 
@@ -255,7 +259,8 @@ class TestSharedHostPool(TestCase):
         self.assertEqual(destroy_pool(descriptor), PoolStatus.Ok)
 
         # A worker attaching after the pool is gone gets NotFound, not a pool
-        status, pool = attach_pool(descriptor)
+        result = attach_pool(descriptor)
+        status, pool = result.status, result.pool
         self.assertEqual(status, PoolStatus.NotFound)
         self.assertIsNone(pool)
 
@@ -270,7 +275,8 @@ class TestSharedHostPool(TestCase):
 
         status, _ = open_pool(self.pool_name)
         self.assertEqual(status, PoolStatus.ResourceError)
-        status, pool = attach_pool(descriptor)
+        result = attach_pool(descriptor)
+        status, pool = result.status, result.pool
         self.assertEqual(status, PoolStatus.ResourceError)
         self.assertIsNone(pool)
 
@@ -294,7 +300,8 @@ class TestSharedHostPool(TestCase):
 
     def test_garbage_collection_detaches(self):
         descriptor = self._create()
-        status, pool = attach_pool(descriptor)
+        result = attach_pool(descriptor)
+        status, pool = result.status, result.pool
         self.assertEqual(status, PoolStatus.Ok)
 
         # Freeing an attached pool's handle detaches it, so destroy succeeds
@@ -336,7 +343,8 @@ class TestSharedHostPool(TestCase):
         # A descriptor whose compatibility changed in transit can't attach
         received = PoolDescriptor.__new__(PoolDescriptor)
         received.__setstate__(state[:-1] + (b"other-model",))
-        status, pool = attach_pool(received)
+        result = attach_pool(received)
+        status, pool = result.status, result.pool
         self.assertEqual(status, PoolStatus.ConfigurationMismatch)
         self.assertIsNone(pool)
 
