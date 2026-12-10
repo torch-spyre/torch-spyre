@@ -925,7 +925,15 @@ def normalize_coordinates(
                 # variable range and only ``mod // den`` of it lands on this dim.
                 # Clamping to ``mod`` there inflated a 16-wide dim to 2048 and
                 # broke five coordinate fusion tests.
-                span = -(-int(last.mod) // int(last.den))
+                # A Mod digit's ``mod`` is its radix, which can exceed the
+                # variable's range (``Mod(c0, 16)`` over 13 positions); the term
+                # then carries only ``ceil(range / den)`` positions, so cap at
+                # the range or the clamp would over-declare the extent.
+                carried = int(last.mod)
+                var_range = var_ranges.get(last.var)
+                if var_range is not None:
+                    carried = min(carried, int(var_range))
+                span = -(-carried // int(last.den))
                 if int(residual) < span:
                     residual = sympy.Integer(span)
             except (TypeError, ValueError):

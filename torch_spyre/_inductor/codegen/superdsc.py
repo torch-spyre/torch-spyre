@@ -1201,8 +1201,15 @@ def _avgpool_sdsc_fields(
             input_coord_sizes[spatial] = in_size + 2 * p
             continue
         in_size = span
-        if isinstance(in_declared, int) and in_declared > span:
-            in_size = in_declared
+        # Coerce like the padded branch: the lowering stores x.get_size()
+        # entries (sympy Integers), so an int-only check depends on them being
+        # converted on the way here.  A symbolic extent falls back to the span.
+        try:
+            declared = int(in_declared) if in_declared is not None else None
+        except TypeError:
+            declared = None
+        if declared is not None and declared > span:
+            in_size = declared
         unneeded = in_size - span
         padding_sizes[spatial] = {
             "padFront_": p,

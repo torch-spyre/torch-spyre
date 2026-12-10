@@ -1437,6 +1437,14 @@ class TestNormalizeCoordinatesFusion(TestCase):
         terms = self._normalize({c0: 25, c3: 5}, [128], [5 * c0 + c3])
         self.assertEqual([int(t.dim_size) for t in terms], [25, 5])
 
+    def test_split_residual_clamp_capped_at_var_range(self):
+        """A Mod digit whose radix exceeds its variable's range carries only the
+        range: ``10*Mod(c0, 16) + c3`` with c0 over 13 positions needs 13 slots,
+        not 16 (which would declare 160 columns on a 128-wide axis)."""
+        c0, c3 = sympy.Symbol("c0"), sympy.Symbol("c3")
+        terms = self._normalize({c0: 13, c3: 5}, [128], [10 * sympy.Mod(c0, 16) + c3])
+        self.assertEqual([int(t.dim_size) for t in terms], [13, 10])
+
     def test_adjacent_fusion_unchanged(self):
         """No placeholder: the historical predicate is untouched."""
         k = sympy.Symbol("c1")

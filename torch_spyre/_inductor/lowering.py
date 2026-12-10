@@ -944,6 +944,10 @@ def _pool2d_pair(value, default=None):
 
 # Value the backend fills a padded max_pool2d's LX pad lanes with
 # (the ``padval`` constant; see lower_max_pool2d_with_indices).
+# FP16_MIN (-65504), not -inf, as for _get_mask_value("max"): -inf encodes as
+# NaN through this path and max(x, NaN) == NaN would poison the reduction.
+# Limit: a window whose real elements are all -inf returns -65504 on Spyre
+# where CPU returns -inf.
 _MAX_POOL_PAD_VALUE = FP16_MIN
 
 

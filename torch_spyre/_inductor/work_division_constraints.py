@@ -458,8 +458,13 @@ def padded_pool_spatial_blocked_vars(
 
     # The write's index vars follow the output dims [N, C, H_out, W_out] with
     # size-1 dims squeezed out, so pair the surviving dims with the vars in
-    # order to find H_out/W_out without guessing from sizes.
-    write = typing.cast(MemoryDep, next(iter(op_read_writes(ctx.op).writes)))
+    # order to find H_out/W_out without guessing from sizes.  Anything but a
+    # single MemoryDep write is left unconstrained, as a vars/sizes mismatch
+    # below is (the same check _pool_batch_var makes).
+    writes = list(op_read_writes(ctx.op).writes)
+    if len(writes) != 1 or not isinstance(writes[0], MemoryDep):
+        return ConstraintResult()
+    write = writes[0]
     out_sizes = [concretize_expr(s) for s in ctx.op.data.get_size()]
     surviving = [pos for pos, size in enumerate(out_sizes) if size > 1]
     write_vars = list(write.ranges)

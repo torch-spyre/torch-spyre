@@ -2686,6 +2686,17 @@ class TestPoolBatchFirstPlanner(unittest.TestCase):
         self.assertEqual(dims, [d["i"], d["j"], d["mb"]])
         self.assertEqual(splits, {d["i"]: 16, d["j"]: 2})
 
+    def test_unconcretizable_batch_is_unchanged(self):
+        with patch(
+            "torch_spyre._inductor.work_division.concretize_expr",
+            side_effect=TypeError("dynamic"),
+        ):
+            splits, dims, d = self._plan(
+                (8, 64, 16, 16), {"i": 16, "mb": 2}, ["i", "j", "mb"]
+            )
+        self.assertEqual(dims, [d["i"], d["j"], d["mb"]])
+        self.assertEqual(splits, {d["i"]: 16, d["mb"]: 2})
+
     def test_non_pool_is_unchanged(self):
         splits, dims, d = self._plan(
             (8, 64, 16, 16),

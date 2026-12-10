@@ -2301,12 +2301,16 @@ def _pool_batch_var(
     if not write_vars:
         return None
     first = write_vars[0]
-    n_batch = concretize_expr(data.ranges[0])
-    if (
-        first not in output_dims
-        or n_batch <= 1
-        or concretize_expr(it_space[first]) != n_batch
-    ):
+    if first not in output_dims:
+        return None
+    try:
+        # A dynamic batch may not concretize; keep the default split then (the
+        # removed wrong-batch guard handled the same call the same way).
+        n_batch = int(concretize_expr(data.ranges[0]))
+        first_size = int(concretize_expr(it_space[first]))
+    except (TypeError, ValueError):
+        return None
+    if n_batch <= 1 or first_size != n_batch:
         return None
     return first
 
