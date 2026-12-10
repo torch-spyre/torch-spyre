@@ -14,7 +14,6 @@
 
 
 import operator
-import os
 import logging
 import math
 import sys
@@ -1094,7 +1093,7 @@ def _lower_pool2d(
     if (
         (H_out == 1 or W_out == 1)
         and (n_batch is None or n_batch > 1)
-        and os.environ.get("TORCH_SPYRE_POOL_UNSAFE") != "1"
+        and not config.pool_unsafe
     ):
         raise Unsupported(
             f"pool with batch={n_batch if n_batch is not None else N} "
