@@ -2790,7 +2790,12 @@ def simplify_op_spec(
     if op_spec.op in MATMUL_REDUCTION_OPS:
         _restore_matmul_loop_order(op_spec)
     _finalize_tensor_work_divisions(op_spec)
-    is_relayout = is_lx_relayout_identity(op_spec.op, op_spec.args, op_spec.op_info)
+    is_relayout = is_lx_relayout_identity(
+        op_spec.op,
+        op_spec.args,
+        op_spec.op_info,
+        completed_producer_cores=op_spec.completed_producer_cores,
+    )
     if is_relayout:
         source, destination = (arg.work_division for arg in op_spec.args)
         assert source is not None and destination is not None

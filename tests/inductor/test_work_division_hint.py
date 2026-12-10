@@ -189,7 +189,12 @@ def _assert_lx_only_relayout_kernels(kernels):
         for kernel in kernels
         for spec in _iter_op_specs(kernel.op_specs)
         if spec.op == IDENTITY_OP
-        and is_lx_relayout_identity(spec.op, spec.args, spec.op_info)
+        and is_lx_relayout_identity(
+            spec.op,
+            spec.args,
+            spec.op_info,
+            completed_producer_cores=spec.completed_producer_cores,
+        )
     ]
     assert len(copies) == 1, f"expected one LX relayout, found {len(copies)}"
     return copies[0]
@@ -3044,11 +3049,7 @@ def test_split_sum_in_other_shapes_keeps_its_result_in_lx(case, k_fast):
 
 def test_split_softmax_reductions_give_the_same_result_with_and_without_the_copy():
     """Both reductions of a softmax over a split dimension (its max and its sum)
-    feed their consumers through the copy, and the result does not change.
-
-    The ordinary core order is pinned. In the K-fast order the pointwise
-    consumers take the reductions' ownership, so the two ownerships are equal and
-    no copy can be emitted (the result stays in HBM)."""
+    feed their consumers through the copy, and the result does not change."""
     k, n = 256, 256
     x = (torch.rand(k, n, generator=torch.Generator().manual_seed(0)) * 2 - 1).half()
     _declare_tensor_dim("K", k)
@@ -3060,21 +3061,379 @@ def test_split_softmax_reductions_give_the_same_result_with_and_without_the_copy
         with spyre_hint(work_div={"K": 2, "N": 4}):
             return torch.softmax(x, dim=0)
 
-    with_copy, specs = _compile_with_lx_copies(
-        fn, [device_x], cores=8, k_fast_plain_reductions=False
-    )
+    # Named input annotations are consumed by each compilation.
+    with_copy, specs = _compile_with_lx_copies(fn, [device_x], cores=8)
     assert len([spec for spec in specs if spec.completed_producer_cores]) == 2
+    _declare_tensor_dim("K", k)
+    _declare_tensor_dim("N", n)
+    _name_tensor_dims(device_x, ["K", "N"])
     without_copy, _ = _compile_with_lx_copies(
-        fn,
-        [device_x],
-        cores=8,
-        k_fast_plain_reductions=False,
-        lx_planner_relayout=False,
+        fn, [device_x], cores=8, lx_planner_relayout=False
     )
     assert torch.equal(with_copy, without_copy)
     torch.testing.assert_close(
         with_copy.float(), torch.softmax(x.float(), dim=0), rtol=0, atol=1e-3
     )
+
+
+@pytest.mark.parametrize(
+    "cores,k,n,split",
+    [
+        (8, 256, 256, {"K": 2, "N": 4}),
+        (8, 512, 128, {"K": 8}),
+        (24, 192, 512, {"K": 3, "N": 8}),
+        (32, 256, 512, {"K": 4, "N": 8}),
+    ],
+    ids=["8-cores", "8-cores-all-K", "24-cores", "32-cores"],
+)
+def test_split_reduction_result_reaches_a_consumer_with_the_same_ownership(
+    cores, k, n, split
+):
+    """In the K-fast core order a pointwise consumer of a split reduction takes the
+    reduction's own ownership: every core of a reduction group reads the slice
+    that only the finishing core holds. The two ownerships are equal, so the copy
+    is told apart by its source cores, not by the two ownerships.
+    """
+    generator = torch.Generator().manual_seed(1)
+    x = torch.randint(-2, 3, (k, n), generator=generator).half()
+    _declare_tensor_dim("K", k)
+    _declare_tensor_dim("N", n)
+    device_x = x.to("spyre")
+    _name_tensor_dims(device_x, ["K", "N"])
+
+    def fn(x):
+        with spyre_hint(work_div=split):
+            return x - x.amax(dim=0)
+
+    actual, specs = _compile_with_lx_copies(fn, [device_x], cores=cores)
+    torch.testing.assert_close(
+        actual, (x.float() - x.float().amax(dim=0)).half(), rtol=0, atol=0
+    )
+    (reduced,) = [spec for spec in specs if spec.op == "max"]
+    result = next(arg for arg in reduced.args if not arg.is_input)
+    assert set(result.allocation) == {"lx"}
+    (copy,) = [spec for spec in specs if spec.completed_producer_cores]
+    assert copy.completed_producer_cores == _last_reduction_position_cores(
+        reduced, result, cores
+    )
+    source, destination = (arg.work_division for arg in copy.args)
+    assert source.same_ownership(destination)
+    (consumer,) = [spec for spec in specs if spec.op == "sub"]
+    assert any(
+        arg.is_input and arg.allocation == copy.args[-1].allocation
+        for arg in consumer.args
+    )
+
+
+@pytest.mark.parametrize("solver", ["greedy", "cpsat", "simulated_annealing"])
+@pytest.mark.parametrize("producer", ["matmul", "sum"])
+def test_completed_result_feeds_a_matmul_with_the_same_ownership(solver, producer):
+    """A matmul's right operand is replicated across its output row cores."""
+    if solver == "cpsat":
+        pytest.importorskip("ortools")
+    generator = torch.Generator().manual_seed(17)
+    x_shape = (64, 128) if producer == "matmul" else (64, 128, 256)
+    x = torch.randint(-1, 2, x_shape, generator=generator).half()
+    w = torch.randint(-1, 2, (128, 256), generator=generator).half()
+    u = torch.randint(-1, 2, (64, 64), generator=generator).half()
+    names = ["M", "K"] if producer == "matmul" else ["M", "K", "N"]
+    args = [x.to("spyre"), w.to("spyre"), u.to("spyre")]
+    for value, dims in zip(args, (names, ["K", "N"], ["P", "M"])):
+        for name, extent in zip(dims, value.shape):
+            _declare_tensor_dim(name, extent)
+        _name_tensor_dims(value, dims)
+
+    def fn(x, w, u):
+        with spyre_hint(work_div={"K": 2, "N": 4}):
+            result = x @ w if producer == "matmul" else x.sum(dim=1)
+        with spyre_hint(work_div={"P": 2, "N": 4}):
+            return u @ result
+
+    actual, specs = _compile_with_lx_copies(
+        fn,
+        args,
+        cores=8,
+        layout_solver=solver,
+        co_optimizing_lx_planning=solver != "greedy",
+    )
+    result = x.float() @ w.float() if producer == "matmul" else x.float().sum(1)
+    torch.testing.assert_close(actual, (u.float() @ result).half(), rtol=0, atol=0)
+    (copy,) = [spec for spec in specs if spec.completed_producer_cores]
+    assert copy.completed_producer_cores == (1, 3, 5, 7)
+    assert copy.args[0].work_division.same_ownership(copy.args[-1].work_division)
+    (consumer,) = [
+        spec
+        for spec in specs
+        if spec.op == BATCH_MATMUL_OP
+        and any(arg.allocation == copy.args[-1].allocation for arg in spec.args)
+    ]
+    assert consumer.args[1].allocation == copy.args[-1].allocation
+
+
+@pytest.mark.parametrize("solver", ["greedy", "cpsat", "simulated_annealing"])
+@pytest.mark.parametrize("shared", [True, False])
+def test_completed_result_serves_two_pointwise_consumers(solver, shared):
+    """Consumers share one copy only when their destination ownerships agree."""
+    if solver == "cpsat":
+        pytest.importorskip("ortools")
+    generator = torch.Generator().manual_seed(17)
+    x, y = [
+        torch.randint(-1, 2, (256, 256), generator=generator).half() for _ in range(2)
+    ]
+    args = [x.to("spyre"), y.to("spyre")]
+    for value, names in zip(args, (["K", "N"], ["P", "N"])):
+        for name, extent in zip(names, value.shape):
+            _declare_tensor_dim(name, extent)
+        _name_tensor_dims(value, names)
+
+    def fn(x, y):
+        with spyre_hint(work_div={"K": 2, "N": 4}):
+            result = x.amax(dim=0)
+            first = x - result
+        with spyre_hint(work_div={"P": 2 if shared else 4, "N": 4 if shared else 2}):
+            second = y + result
+        return first, second
+
+    torch._inductor.codecache.FxGraphCache.clear()
+    with (
+        config.patch(
+            sencores=8,
+            lx_planning=True,
+            allow_all_ops_in_lx_planning=True,
+            layout_solver=solver,
+            co_optimizing_lx_planning=solver != "greedy",
+            lx_planner_relayout=True,
+            k_fast_plain_reductions=True,
+        ),
+        _emitted_kernels() as kernels,
+    ):
+        actual, _ = run_and_get_code(
+            torch.compile(fn, dynamic=False, fullgraph=True), *args
+        )
+    result = x.float().amax(0)
+    for value, expected in zip(actual, (x.float() - result, y.float() + result)):
+        torch.testing.assert_close(value.cpu(), expected.half(), rtol=0, atol=0)
+    specs = [spec for kernel in kernels for spec in _iter_op_specs(kernel.op_specs)]
+    copies = [spec for spec in specs if spec.completed_producer_cores]
+    assert len(copies) == (1 if shared else 2)
+    assert all(copy.completed_producer_cores == (1, 3, 5, 7) for copy in copies)
+    # A reader reads the latest copy before it: a later copy can reuse the
+    # address of an earlier LX buffer that has died.
+    live_copies: dict[tuple, int] = {}
+    read_copies = []
+    copy_count = 0
+    for spec in specs:
+        if spec.completed_producer_cores:
+            live_copies[tuple(spec.args[-1].allocation.items())] = copy_count
+            copy_count += 1
+        elif spec.op in ("sub", "add"):
+            (read_copy,) = {
+                live_copies[tuple(arg.allocation.items())]
+                for arg in spec.args
+                if arg.is_input and tuple(arg.allocation.items()) in live_copies
+            }
+            read_copies.append(read_copy)
+    assert len(read_copies) == 2
+    assert len(set(read_copies)) == (1 if shared else 2)
+
+
+@pytest.mark.parametrize("solver", ["greedy", "cpsat", "simulated_annealing"])
+def test_same_ownership_completed_max_copy_runs_inside_a_counted_loop(solver):
+    """Each loop iteration copies its fresh max result before the carry update."""
+    if solver == "cpsat":
+        pytest.importorskip("ortools")
+    generator = torch.Generator().manual_seed(17)
+    x = torch.randint(-1, 2, (4, 128, 256), generator=generator).half()
+    for name, extent in zip(["E", "K", "N"], x.shape):
+        _declare_tensor_dim(name, extent)
+    device_x = x.to("spyre")
+    _name_tensor_dims(device_x, ["E", "K", "N"])
+
+    def fn(x):
+        def body(acc, tiles):
+            (tile,) = tiles
+            return acc + tile - tile.amax(dim=1, keepdim=True), None
+
+        with spyre_hint(work_div={"K": 2, "N": 4}):
+            result, _ = for_each_tile(
+                body,
+                (x,),
+                dims=(0,),
+                tile_size=1,
+                init=torch.zeros(1, 128, 256, dtype=x.dtype, device=x.device),
+            )
+        return result
+
+    actual, specs = _compile_with_lx_copies(
+        fn,
+        [device_x],
+        cores=8,
+        layout_solver=solver,
+        co_optimizing_lx_planning=solver != "greedy",
+        lx_same_tile_group_relayout=True,
+    )
+    expected = sum(tile.float() - tile.float().amax(0, keepdim=True) for tile in x)[
+        None
+    ]
+    torch.testing.assert_close(actual, expected.half(), rtol=0, atol=0)
+    (copy,) = [spec for spec in specs if spec.completed_producer_cores]
+    assert copy.completed_producer_cores == (1, 3, 5, 7)
+    assert copy.args[0].work_division.same_ownership(copy.args[-1].work_division)
+
+
+@pytest.mark.parametrize("solver", ["greedy", "cpsat", "simulated_annealing"])
+def test_completed_matmul_result_feeds_another_matmul_inside_a_loop(solver):
+    """A copy from the split-K finishers feeds the next matmul each iteration."""
+    if solver == "cpsat":
+        pytest.importorskip("ortools")
+    generator = torch.Generator().manual_seed(17)
+    shapes = [(4, 64, 128), (4, 128, 256), (64, 64)]
+    host = [torch.randint(-1, 2, shape, generator=generator).half() for shape in shapes]
+    args = [value.to("spyre") for value in host]
+    for value, names in zip(args, (["E", "M", "K"], ["E", "K", "N"], ["P", "M"])):
+        for name, extent in zip(names, value.shape):
+            _declare_tensor_dim(name, extent)
+        _name_tensor_dims(value, names)
+
+    def fn(x, w, u):
+        def body(acc, tiles):
+            a, b = tiles
+            return acc + torch.matmul(u, torch.matmul(a, b)), None
+
+        with spyre_hint(work_div={"K": 2, "N": 4}):
+            result, _ = for_each_tile(
+                body,
+                (x, w),
+                dims=(0, 0),
+                tile_size=1,
+                init=torch.zeros(1, 64, 256, dtype=x.dtype, device=x.device),
+            )
+        return result
+
+    actual, specs = _compile_with_lx_copies(
+        fn,
+        args,
+        cores=8,
+        layout_solver=solver,
+        co_optimizing_lx_planning=solver != "greedy",
+        lx_same_tile_group_relayout=True,
+    )
+    expected = sum(
+        host[2].float() @ (host[0][e].float() @ host[1][e].float()) for e in range(4)
+    )[None]
+    torch.testing.assert_close(actual, expected.half(), rtol=0, atol=0)
+    (copy,) = [spec for spec in specs if spec.completed_producer_cores]
+    assert copy.completed_producer_cores == (1, 3, 5, 7)
+    assert any(
+        spec.op == BATCH_MATMUL_OP
+        and any(
+            arg.is_input and arg.allocation == copy.args[-1].allocation
+            for arg in spec.args
+        )
+        for spec in specs
+    )
+
+
+@pytest.mark.parametrize("solver", ["greedy", "cpsat", "simulated_annealing"])
+def test_chained_split_reductions_keep_both_results_in_lx(solver):
+    """A max and a sum over a split dimension feed their consumers through two
+    copies, whichever solver divides the work."""
+    if solver == "cpsat":
+        pytest.importorskip("ortools")
+    k = n = 256
+    generator = torch.Generator().manual_seed(3)
+    x = torch.randint(-2, 3, (k, n), generator=generator).half()
+    _declare_tensor_dim("K", k)
+    _declare_tensor_dim("N", n)
+    device_x = x.to("spyre")
+    _name_tensor_dims(device_x, ["K", "N"])
+
+    def chain(x):
+        shifted = x - x.amax(dim=0)
+        return shifted + shifted.sum(dim=0)
+
+    def fn(x):
+        with spyre_hint(work_div={"K": 2, "N": 4}):
+            return chain(x)
+
+    actual, specs = _compile_with_lx_copies(
+        fn,
+        [device_x],
+        cores=8,
+        layout_solver=solver,
+        co_optimizing_lx_planning=solver != "greedy",
+    )
+    torch.testing.assert_close(actual, chain(x.float()).half(), rtol=0, atol=0)
+    copies = [spec for spec in specs if spec.completed_producer_cores]
+    assert len(copies) == 2
+    for reduction in ("max", "sum"):
+        (reduced,) = [spec for spec in specs if spec.op == reduction]
+        result = next(arg for arg in reduced.args if not arg.is_input)
+        assert set(result.allocation) == {"lx"}
+        assert any(
+            copy.completed_producer_cores
+            == _last_reduction_position_cores(reduced, result, 8)
+            for copy in copies
+        )
+
+
+@pytest.mark.parametrize("solver", ["greedy", "cpsat", "simulated_annealing"])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_split_max_with_a_same_ownership_consumer_compiles_under_every_solver(
+    solver, enabled
+):
+    """The hinted K2/N4 split needs a copy when relayout is enabled.
+
+    Disabling the global switch keeps the result in HBM for every solver.
+    """
+    if solver == "cpsat":
+        pytest.importorskip("ortools")
+    k = n = 256
+    generator = torch.Generator().manual_seed(1)
+    x = torch.randint(-2, 3, (k, n), generator=generator).half()
+    _declare_tensor_dim("K", k)
+    _declare_tensor_dim("N", n)
+    device_x = x.to("spyre")
+    _name_tensor_dims(device_x, ["K", "N"])
+
+    def fn(x):
+        with spyre_hint(work_div={"K": 2, "N": 4}):
+            return x - x.amax(dim=0)
+
+    with _capture_backend_output_dirs() as directories:
+        actual, specs = _compile_with_lx_copies(
+            fn,
+            [device_x],
+            cores=8,
+            layout_solver=solver,
+            co_optimizing_lx_planning=solver != "greedy",
+            lx_planner_relayout=enabled,
+        )
+    torch.testing.assert_close(
+        actual, (x.float() - x.float().amax(dim=0)).half(), rtol=0, atol=0
+    )
+    copies = [spec for spec in specs if spec.completed_producer_cores]
+    assert len(copies) == int(enabled)
+    if enabled:
+        (copy,) = copies
+        assert copy.completed_producer_cores == (1, 3, 5, 7)
+        source, destination = (arg.work_division for arg in copy.args)
+        assert source.same_ownership(destination)
+    else:
+        (reduced,) = [spec for spec in specs if spec.op == "max"]
+        result = next(arg for arg in reduced.args if not arg.is_input)
+        assert "lx" not in result.allocation
+    executed_ops = []
+    for directory in dict.fromkeys(directories):
+        bundle = (directory / "bundle.mlir").read_text()
+        for filename in re.findall(r'sdsc_filename="([^"]+)"', bundle):
+            for root in json.loads((directory / filename).read_text()).values():
+                for dsc in root["dscs_"]:
+                    for body in dsc.values():
+                        executed_ops.extend(
+                            op["opFuncName"] for op in body["computeOp_"]
+                        )
+    assert executed_ops.count("shuffle") == int(enabled)
 
 
 @pytest.mark.parametrize("k_fast", [True, False])

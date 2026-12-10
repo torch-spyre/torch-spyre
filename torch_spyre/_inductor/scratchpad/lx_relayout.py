@@ -205,7 +205,11 @@ class RelayoutCandidate:
                 f"on {self.destination_num_cores} cores is incompatible with the "
                 f"source's {self.num_cores}"
             )
-        if self.source_view.same_partition(self.destination_view):
+        # A completed reduction can have equal views: only its finishing cores
+        # hold the source values, so the pair is a relayout, not a parent match.
+        if self.reduction is None and self.source_view.same_partition(
+            self.destination_view
+        ):
             raise ValueError(
                 f"relayout candidate {self.parent} -> {self.consumer} has equal "
                 "views; that pair belongs to cd_parent_matches"
@@ -751,6 +755,10 @@ def _unsupported_relayout_transition_reason(
     copy as an ordinary identity and silently omit the required cross-core
     movement. Dropping the optimization keeps consumers on the original,
     correctly addressed buffer.
+
+    This applies to ordinary relayouts only. A completed-reduction relayout
+    names its source cores explicitly (``completed_producer_cores``), so its two
+    ownerships may be equal.
     """
 
     if source_work_division.same_ownership(destination_work_division):
@@ -2035,8 +2043,12 @@ def collect_lx_relayout_plans(
                     raise RuntimeError(
                         "LX relayout destination lost its certified physical ownership"
                     )
-                if reason := _unsupported_relayout_transition_reason(
-                    source_work_division, destination_work_division
+                # A completed reduction is exempt: only its finishing cores hold
+                # the source values, so equal ownerships still move data.
+                if reduction is None and (
+                    reason := _unsupported_relayout_transition_reason(
+                        source_work_division, destination_work_division
+                    )
                 ):
                     rejection_reason = reason
                     break
@@ -2331,7 +2343,13 @@ def materialize_lx_relayouts(graph: GraphLowering, plans: list[LXRelayoutPlan]) 
     setattr(graph, _REGISTRY, copies)
     for plan in plans:
         source = cast(ComputedBuffer, graph.get_buffer(plan.source_name))
-        if plan.source_view.same_partition(plan.destination_view):
+        # A completed reduction moves data between different cores even when the
+        # source and destination spell the same ownership: only the finishing
+        # cores hold the source values. Its copy is told apart by
+        # ``completed_producer_cores``, not by the two partitions.
+        if not plan.completed_producer_cores and plan.source_view.same_partition(
+            plan.destination_view
+        ):
             raise RuntimeError("LX relayout plan has identical source and destination")
         source_layout = cast(FixedTiledLayout, source.layout)
         if (

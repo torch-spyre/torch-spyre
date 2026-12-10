@@ -5953,8 +5953,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         writers are recorded before any candidate is built. The per-pair gates
         (permutation compatibility, projectable ownership on both frames, the
         law's fitted split range) live in ``solver_relayout_pair_price``. Gated
-        on the solver's ``decides_lx_relayouts`` and on
-        ``config.lx_solver_relayout``.
+        on the solver's ``decides_lx_relayouts``, ``config.lx_planner_relayout``
+        and ``config.lx_solver_relayout``.
 
         ``cd_parent_matches`` (the caller's own ``_cd_parent_matches`` result)
         gives a coarse-tiled parent's cap-and-rank step the other parents'
@@ -5975,6 +5975,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         """
         if (
             not self._decides_lx_relayouts
+            or not config.lx_planner_relayout
             or not config.lx_solver_relayout
             or config.ktir_emitter
         ):
@@ -6180,9 +6181,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     # Distinct per-core views that collapse to one logical work
                     # division would codegen as a plain identity copy with the
                     # cross-core movement silently omitted (#3926); the solver
-                    # must never be offered such a pair.
+                    # must never be offered such a pair. A completed reduction
+                    # is exempt: its source cores are named explicitly.
                     if (
-                        _unsupported_relayout_transition_reason(
+                        reduction is None
+                        and _unsupported_relayout_transition_reason(
                             src_division, dst_division
                         )
                         is not None

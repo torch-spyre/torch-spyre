@@ -624,6 +624,16 @@ those cores as holders of the input. The existing backend derives the
 connections and byte ranges from the producer and consumer placements.
 There is no separate producer-consumer list stored or emitted by the frontend.
 
+The copy keeps the source and destination physical core domains separate from
+their slice counts. If several destination cores hold the same slice, the
+schedule frame repeats over the destination's physical core domain, not over
+the number of slices. Source-only scheduling cores do not add destination
+copies.
+
+Consumers with the same destination ownership share one copy. Different
+destination ownerships require separate copies. Each copy must satisfy the LX
+capacity and lifetime checks.
+
 Different dimensions can require different movements in one copy. For an
 8×8 tensor, a 2×4 producer partition holds 4×2 pieces; a 4×2 consumer partition
 needs 2×4 pieces. Each producer splits its rows between two consumers, and
@@ -636,6 +646,12 @@ Completed-result copies use the same intersections, subject to the limits below.
 - The core at the last position of each reduction group holds the finished
   value. Position, not core number, decides: the cores of a group need not be
   adjacent. The K-fast order is a placement preference, not a requirement.
+- The consumer can take the producer's own ownership. With the K-fast order, a
+  pointwise consumer that uses the same division reads the slice of its group
+  on every core of the group, but only the last core of the group holds it. The
+  copy is certified by its finished producer cores, so it is built even though
+  the two ownerships are equal. An ordinary copy with equal ownerships is still
+  rejected: nothing would move.
 - The producer is a matmul, or a `sum`, `max`, `min`, `prod`, `mean` or
   `absmax` (`any`, `all`) reduction. It can use fewer cores than the machine.
   Other reductions keep their result in HBM, including a reduction over the
