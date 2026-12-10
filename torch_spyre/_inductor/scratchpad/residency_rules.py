@@ -394,14 +394,20 @@ TRANSFER_CERTIFICATES = (
         "complete destination coverage and an integral core-count ratio; "
         "the committed plan retains the candidate's finishing cores",
         (
-            "test_work_division_hint.py::test_completed_reduction_finisher_is_the_last_position_not_the_last_core",
-            "test_work_division_hint.py::test_completed_reduction_serves_any_destination_that_divides_the_source",
-            "test_work_division_hint.py::test_completed_reduction_serves_uneven_fan_in_and_fan_out",
+            "test_work_division_hint.py::"
+            "test_completed_reduction_finisher_is_the_last_position_not_the_last_core",
+            "test_work_division_hint.py::"
+            "test_completed_reduction_serves_any_destination_that_divides_the_source",
+            "test_work_division_hint.py::"
+            "test_completed_reduction_serves_uneven_fan_in_and_fan_out",
         ),
         (
-            "test_work_division_hint.py::test_split_k_result_reaches_a_consumer_on_other_cores",
-            "test_work_division_hint.py::test_split_reduction_result_reaches_a_consumer_with_the_same_ownership",
-            "test_work_division_hint.py::test_completed_result_serves_two_pointwise_consumers",
+            "test_work_division_hint.py::"
+            "test_split_k_result_reaches_a_consumer_on_other_cores",
+            "test_work_division_hint.py::"
+            "test_split_reduction_result_reaches_a_consumer_with_the_same_ownership",
+            "test_work_division_hint.py::"
+            "test_completed_result_serves_two_pointwise_consumers",
         ),
     ),
     TransferCertificate(
