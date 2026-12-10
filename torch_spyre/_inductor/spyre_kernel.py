@@ -252,7 +252,7 @@ _LANE_BITS = {
 
 
 def _require_bitwise_operands(op: str, *operands: RValue) -> None:
-    """Refuse a bitwise op unless its operands are tensors of one 16- or 32-bit format.
+    """Refuse a bitwise op unless its operands are tensors of one lane width.
 
     A bitwise op only sees bits, so an int16 view of fp16 data works on DLFloat16
     bit patterns, which differ from the IEEE fp16 bits a host view would see. bool

@@ -3979,7 +3979,7 @@ def spyre_sin(input: torch.Tensor) -> torch.Tensor:
 
 @register_spyre_decompositions([torch.ops.aten.bitwise_not])
 def bitwise_not(input: torch.Tensor) -> torch.Tensor:
-    """``~x``: bool takes ``logical_not``, int32 and int16 their native op in the lowering."""
+    """``~x``: bool takes ``logical_not``; int32 and int16 lower to the native op."""
     if input.dtype is torch.bool:
         return torch.logical_not(input)
     return NotImplemented
@@ -3987,7 +3987,7 @@ def bitwise_not(input: torch.Tensor) -> torch.Tensor:
 
 @register_spyre_decompositions([torch.ops.aten.bitwise_and])
 def bitwise_and(input1: torch.Tensor, input2: torch.Tensor) -> torch.Tensor:
-    """``x & y``: bool takes ``logical_and``, int32 and int16 their native op in the lowering."""
+    """``x & y``: bool takes ``logical_and``; int32 and int16 lower to the native op."""
     if input1.dtype is torch.bool and input2.dtype is torch.bool:
         return torch.ops.aten.logical_and(input1, input2)
     return NotImplemented
