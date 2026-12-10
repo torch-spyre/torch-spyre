@@ -461,11 +461,11 @@ test_suite_config:
               include:
                 - name: float32
                 - name: int64
-        # bool: wrong values (Tensor-likes are not close, 1 / 1 elements); a 1-element bool
-        # clone() returns the wrong value too. https://github.com/torch-spyre/torch-spyre/issues/6043
+        # bool: torch.diff of a bool tensor is computed with logical_xor, which has no
+        # Spyre kernel. https://github.com/torch-spyre/torch-spyre/issues/7136
         - names:
-            - TestTorchDeviceType::test_diff  # issue 6043
-          mode: xfail  # xfail: AssertionError: Tensor-likes are not close
+            - TestTorchDeviceType::test_diff  # issue 7136
+          mode: xfail  # xfail: Could not run 'aten::logical_xor.out'
           edits:
             dtypes:
               include:
