@@ -28,8 +28,10 @@ was measured (card_rank, step, scope, metric, kernel) are the benchmark's identi
 card, step and kernel has its own trend. A card is never averaged into another.
 """
 
+import functools
 import hashlib
 import math
+import os
 import uuid
 import xml.etree.ElementTree as etree
 from datetime import UTC, datetime
@@ -78,6 +80,38 @@ def _tags(case) -> dict:
     return out
 
 
+@functools.lru_cache(maxsize=64)
+def _parsed(path: str, mtime_ns: int, size: int):
+    try:
+        return etree.parse(path).getroot()
+    except etree.ParseError:
+        return None
+
+
+def read_root(path):
+    """The root element of an XML file, or None when it is not well-formed.
+
+    A truncated file, or an unrelated .xml in the same directory, must not abort an ingest that
+    has other files to write: the caller skips it (results.main warns, and fails --strict).
+
+    Every helper below reads the same files, so a file is parsed once, not once per helper. The
+    cache key carries the file's mtime and size: a file that changes is read again. Callers
+    only read the tree.
+    """
+    stat = os.stat(path)
+    return _parsed(str(path), stat.st_mtime_ns, stat.st_size)
+
+
+def multi_aiu_files(paths) -> list:
+    """The files among `paths` that are Multi-AIU reports; unreadable files are not."""
+    out = []
+    for path in paths:
+        root = read_root(path)
+        if root is not None and is_multi_aiu_xml(root):
+            out.append(path)
+    return out
+
+
 def is_multi_aiu_xml(root) -> bool:
     """True for the four Multi-AIU report files, and not for a plain spyre-perf-suite report.xml.
 
@@ -93,17 +127,18 @@ def is_multi_aiu_xml(root) -> bool:
 
 
 def _utc(stamp: str) -> str:
-    """A testsuite `timestamp` (ISO-8601) as the 'YYYY-MM-DD HH:MM:SS' UTC the run props carry."""
+    """A testsuite `timestamp` (ISO-8601) as the 'YYYY-MM-DD HH:MM:SS' UTC the run props carry.
+
+    "" for a stamp with no offset: its zone is not known (the generator always writes one), so
+    the run is not dated by a guess. results._bench_entries does the same for the other reports.
+    """
     try:
         ts = datetime.fromisoformat(stamp)
     except ValueError:
         return ""
-    # A stamp with no offset is the generator's, which writes UTC.
-    return (
-        ts.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
-        if ts.tzinfo
-        else (ts.strftime("%Y-%m-%d %H:%M:%S"))
-    )
+    if ts.tzinfo is None:
+        return ""
+    return ts.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def run_key(paths, num_cards: int = 0, model: str = "") -> str:
@@ -124,8 +159,8 @@ def run_key(paths, num_cards: int = 0, model: str = "") -> str:
     """
     ranked, dated = set(), set()
     for path in paths:
-        root = etree.parse(str(path)).getroot()
-        if not is_multi_aiu_xml(root):
+        root = read_root(path)
+        if root is None or not is_multi_aiu_xml(root):
             continue
         for ts in root.findall("testsuite"):
             stamp = ts.get("timestamp", "")
@@ -164,8 +199,8 @@ def num_cards_of(paths) -> int:
     """
     total, ranks = 0, set()
     for path in paths:
-        root = etree.parse(str(path)).getroot()
-        if not is_multi_aiu_xml(root):
+        root = read_root(path)
+        if root is None or not is_multi_aiu_xml(root):
             continue
         for ts in root.findall("testsuite"):
             props = _properties(ts)
@@ -185,8 +220,8 @@ def model_of(paths) -> str:
     identity: granite's TTFT and gpt2's TTFT are two series, not one.
     """
     for path in paths:
-        root = etree.parse(str(path)).getroot()
-        if not is_multi_aiu_xml(root):
+        root = read_root(path)
+        if root is None or not is_multi_aiu_xml(root):
             continue
         for ts in root.findall("testsuite"):
             props = _properties(ts)
@@ -194,6 +229,56 @@ def model_of(paths) -> str:
                 if props.get(key, "").strip():
                     return props[key].strip()
     return ""
+
+
+def run_conflicts(paths) -> list:
+    """Why these Multi-AIU files cannot be ONE run; [] when nothing says they are several.
+
+    The ingest takes the files it is given as one run: one card count, one run key, one summary.
+    Several runs in a directory would be merged (the largest card count wins, and a second
+    report_rank_0.xml is dropped as "already ingested"), so what shows they are several is
+    refused instead of guessed at:
+
+    - files that declare different card counts (`total_cards` / `num_cards`);
+    - the same card's report of the same kind in two files;
+    - more than one summary file.
+
+    Two runs of the same size with each card in one file only cannot be told apart by their
+    content: the producer keeps one run per directory (or passes --run-id for each).
+    """
+    declared, seen, summaries, problems = {}, {}, [], []
+    for path in paths:
+        root = read_root(path)
+        if root is None or not is_multi_aiu_xml(root):
+            continue
+        name = Path(path).name
+        kind = root.get("name", "")
+        if kind == "spyre-multi-aiu-summary":
+            summaries.append(name)
+        for ts in root.findall("testsuite"):
+            props = _properties(ts)
+            for key in ("total_cards", "num_cards"):
+                if props.get(key, "").isdigit():
+                    declared.setdefault(int(props[key]), set()).add(name)
+            rank = props.get("card_rank", "")
+            if rank != "" and kind != "spyre-multi-aiu-summary":
+                seen.setdefault((kind, rank), set()).add(name)
+    if len(declared) > 1:
+        problems.append(
+            "the files declare different card counts: "
+            + "; ".join(
+                f"{n} in {', '.join(sorted(f))}" for n, f in sorted(declared.items())
+            )
+        )
+    for (kind, rank), files in sorted(seen.items()):
+        if len(files) > 1:
+            problems.append(
+                f"card {rank} has a {kind} report in more than one file: "
+                + ", ".join(sorted(files))
+            )
+    if len(summaries) > 1:
+        problems.append("more than one summary file: " + ", ".join(sorted(summaries)))
+    return problems
 
 
 def workload_props(workload, prefix="workload.") -> dict:
@@ -248,7 +333,9 @@ def parse(
     read from this file when not given, and left out when nobody names it. `workload` is the
     run's workload description (results --workload-json), kept as `workload.*` run props.
     """
-    root = etree.parse(str(path)).getroot()
+    root = read_root(path)
+    if root is None:
+        return []
     suite, backend = SUITES[root.get("name", "")]
     cards = num_cards or num_cards_of([path])
     model = model or model_of([path])

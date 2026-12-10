@@ -24,6 +24,8 @@ from spyre_clickhouse_ingest import multi_aiu, results, schema
 from spyre_clickhouse_ingest.identity import BenchmarkId
 
 RUN = "1a6080e8-d061-547f-ab63-1af99b18ad0c"
+# A Multi-AIU run must name its model; the helpers pass this one first, so a test's own --model wins.
+DEFAULT_MODEL = "org/test-model"
 
 
 def _case(name, ms, **tags):
@@ -331,7 +333,7 @@ def _ingest(monkeypatch, where, *extra):
     monkeypatch.setenv("CLICKHOUSE_DB_V2", "spyre_v2")
     monkeypatch.setattr(results, "get_client", lambda: ch)
     argv = ["--schema", "v2", "--strict", "--run-id", RUN, "--trigger-type", "perf",
-            "--arch", "x86_64", *extra]  # fmt: skip
+            "--arch", "x86_64", "--model", DEFAULT_MODEL, *extra]  # fmt: skip
     results.main(argv + ["--xml-dir" if where.is_dir() else "--xml-file", str(where)])
     return ch
 
@@ -649,7 +651,7 @@ def _ingest_into(monkeypatch, ch, where, *extra, strict=True):
     monkeypatch.setenv("CLICKHOUSE_HOST", "ch.invalid")
     monkeypatch.setenv("CLICKHOUSE_DB_V2", "spyre_v2")
     monkeypatch.setattr(results, "get_client", lambda: ch)
-    argv = ["--schema", "v2", "--run-id", RUN, "--trigger-type", "perf", "--arch", "x86_64", *extra]  # fmt: skip
+    argv = ["--schema", "v2", "--run-id", RUN, "--trigger-type", "perf", "--arch", "x86_64", "--model", DEFAULT_MODEL, *extra]  # fmt: skip
     if strict:
         argv.append("--strict")
     results.main(argv + ["--xml-dir", str(where)])
@@ -845,3 +847,285 @@ def test_a_workload_json_that_is_not_an_object_is_refused_before_anything_is_wri
         _ingest_into(monkeypatch, ch, tmp_path, "--workload-json", str(wl))
     assert "needs a JSON object" in str(err.value)
     assert ch.rows == {}
+
+
+# ── PR #6749 review (Ashok, 2026-12-07) ────────────────────────────────────────────────────────
+
+
+def _ingest_without_a_model(monkeypatch, ch, where, *extra, strict=True):
+    monkeypatch.setenv("CLICKHOUSE_HOST", "ch.invalid")
+    monkeypatch.setenv("CLICKHOUSE_DB_V2", "spyre_v2")
+    monkeypatch.setattr(results, "get_client", lambda: ch)
+    argv = ["--schema", "v2", "--run-id", RUN, "--trigger-type", "perf", "--arch", "x86_64", *extra]  # fmt: skip
+    if strict:
+        argv.append("--strict")
+    results.main(argv + ["--xml-dir", str(where)])
+
+
+# item 2: one unparseable XML must not abort the ingest
+
+
+def test_the_helpers_skip_a_file_that_is_not_well_formed(tmp_path, reports):
+    junk = _write(tmp_path, "junk.xml", "<testsuites><testsuite")
+    paths = [junk, *reports.values()]
+    assert multi_aiu.read_root(junk) is None
+    assert junk not in multi_aiu.multi_aiu_files(paths)
+    assert multi_aiu.num_cards_of(paths) == 4
+    assert multi_aiu.model_of(paths) == ""
+    assert multi_aiu.run_key(paths, 4, "m") == multi_aiu.run_key(
+        list(reports.values()), 4, "m"
+    )
+    assert multi_aiu.run_conflicts(paths) == []
+
+
+def test_a_truncated_xml_in_the_directory_loses_nothing_else(
+    monkeypatch, tmp_path, reports, capsys
+):
+    _write(tmp_path, "truncated.xml", _latency(1)[:80])
+    ch = RecordingClient()
+    with pytest.raises(SystemExit) as err:
+        _ingest_into(monkeypatch, ch, tmp_path)  # --strict
+    assert err.value.code == 1  # not a clean run...
+    cap = capsys.readouterr()
+    assert "truncated.xml is not well-formed XML" in cap.err
+    assert "not well-formed XML and were skipped: truncated.xml" in cap.out
+    assert len(ch.rows["benchmark_runs"]) == 7  # ...but every good file was written
+
+
+def test_a_truncated_xml_is_a_warning_when_strict_is_off(
+    monkeypatch, tmp_path, reports, capsys
+):
+    _write(tmp_path, "truncated.xml", "not xml at all")
+    ch = RecordingClient()
+    _ingest_into(monkeypatch, ch, tmp_path, strict=False)
+    assert len(ch.rows["benchmark_runs"]) == 7
+    assert "::warning title=ClickHouse::1 file(s) are not well-formed XML" in (
+        capsys.readouterr().out
+    )
+
+
+def test_a_directory_of_only_unreadable_xml_still_trips_the_perf_zero_guard(
+    monkeypatch, tmp_path
+):
+    _write(tmp_path, "truncated.xml", "<oops")
+    ch = RecordingClient()
+    with pytest.raises(SystemExit) as err:
+        _ingest_into(monkeypatch, ch, tmp_path, strict=False)
+    assert err.value.code == 1
+    assert ch.rows == {}
+
+
+# item 3: a Multi-AIU run with no model must not get ids without one
+
+
+def test_a_run_naming_no_model_is_refused_under_strict_and_nothing_is_written(
+    monkeypatch, tmp_path, reports, capsys
+):
+    ch = RecordingClient()
+    with pytest.raises(SystemExit) as err:
+        _ingest_without_a_model(monkeypatch, ch, tmp_path)
+    assert err.value.code == 2
+    assert "names no model" in capsys.readouterr().err
+    assert ch.rows == {}
+
+
+def test_a_run_naming_no_model_is_a_warning_when_strict_is_off(
+    monkeypatch, tmp_path, reports, capsys
+):
+    ch = RecordingClient()
+    _ingest_without_a_model(monkeypatch, ch, tmp_path, strict=False)
+    cap = capsys.readouterr()
+    assert "names no model" in cap.err
+    assert "::warning title=ClickHouse::multi-AIU run has no model" in cap.out
+    assert all("model" not in r["props"] for r in ch.rows["benchmark_runs"])
+
+
+def test_a_model_the_reports_declare_needs_no_flag(monkeypatch, tmp_path):
+    declared = RANK_PROPS.format(r=0) + '<property name="model" value="org/declared"/>'
+    _write(
+        tmp_path,
+        "report_rank_0.xml",
+        _latency(0).replace(RANK_PROPS.format(r=0), declared),
+    )
+    ch = RecordingClient()
+    _ingest_without_a_model(monkeypatch, ch, tmp_path)
+    assert {r["props"]["model"] for r in ch.rows["benchmark_runs"]} == {"org/declared"}
+
+
+# item 4: a failed case is 'failed' even when the device layers are also missing
+
+
+def test_the_leg_state_does_not_let_incomplete_hide_a_failure():
+    assert results._leg_state(2, 8, "why") == "failed"
+    assert results._leg_state(0, 8, "why") == "error"  # unchanged
+    assert results._leg_state(0, 0, "why") == "error"  # unchanged
+    assert results._leg_state(0, 8) == "passed"  # unchanged
+
+
+def test_a_failed_leg_still_says_what_was_incomplete():
+    acc = {
+        "failed": 2,
+        "total": 8,
+        "incomplete": "r.xml: no spans",
+        "first_failure": "x",
+    }
+    props = results._leg_failure("failed", acc, {})
+    assert props["failure_reason"] == "test_failure"
+    assert "2 of 8 failed" in props["failure_detail"]
+    assert "also incomplete: r.xml: no spans" in props["failure_detail"]
+
+
+def test_every_file_without_spans_is_named_not_only_the_last(monkeypatch, tmp_path):
+    for rank in (0, 1):
+        _write(tmp_path, f"report_rank_{rank}.xml", _layers(rank, 0, 0, 0))
+    (verdict,) = _ingest_with_artifact(monkeypatch, tmp_path)
+    detail = verdict["props"]["failure_detail"]
+    assert "report_rank_0.xml" in detail and "report_rank_1.xml" in detail
+
+
+# item 5: several runs in one directory are refused, not merged
+
+
+def test_a_directory_of_two_runs_with_other_card_counts_is_refused(
+    monkeypatch, tmp_path, reports, capsys
+):
+    other = _xml(
+        "spyre-multi-aiu-summary",
+        "multi_aiu_2card_summary",
+        [_case("multi_card_mean_ttft_torch_spyre_ms_rank_0", 900.0, card_rank=0)],
+        '<property name="total_cards" value="2"/>',
+    )
+    _write(tmp_path, "second_run_summary.xml", other)
+    ch = RecordingClient()
+    with pytest.raises(SystemExit) as err:
+        _ingest_into(monkeypatch, ch, tmp_path)
+    assert err.value.code == 2
+    msg = capsys.readouterr().err
+    assert "not one run" in msg and "different card counts" in msg
+    assert "4 in multi_aiu_summary.xml" in msg and "2 in second_run_summary.xml" in msg
+    assert ch.rows == {}  # refused before anything was written
+
+
+def test_the_same_card_reported_in_two_files_is_refused(
+    monkeypatch, tmp_path, reports, capsys
+):
+    # a second report_rank_0.xml (here from another directory's run) would be dropped as
+    # "already ingested" and its numbers lost
+    _write(tmp_path, "report_rank_0_again.xml", _latency(0))
+    ch = RecordingClient()
+    with pytest.raises(SystemExit) as err:
+        _ingest_into(monkeypatch, ch, tmp_path)
+    assert err.value.code == 2
+    assert "card 0 has a spyre-perf-suite report in more than one file" in (
+        capsys.readouterr().err
+    )
+    assert ch.rows == {}
+
+
+def test_two_summaries_are_two_runs(tmp_path, reports):
+    summary = reports["multi_aiu_summary.xml"].read_text()
+    _write(tmp_path, "multi_aiu_summary_2.xml", summary)
+    problems = multi_aiu.run_conflicts(
+        [*reports.values(), tmp_path / "multi_aiu_summary_2.xml"]
+    )
+    assert any("more than one summary file" in p for p in problems)
+
+
+def test_one_whole_run_is_not_a_conflict(reports):
+    assert multi_aiu.run_conflicts(list(reports.values())) == []
+
+
+def test_an_explicit_run_id_keeps_two_runs_of_one_size_apart(monkeypatch, tmp_path):
+    # The case the content check cannot see: two runs of the same size, one file per card. The
+    # producer's answer is one directory per run, each ingested under its own --run-id.
+    other_id = "2b7091f9-e172-5c8e-bc7d-2be29cc19e2d"
+    runs = {}
+    for label, run_id in (("a", RUN), ("b", other_id)):
+        where = tmp_path / label
+        where.mkdir()
+        for rank in (0, 1):
+            _write(where, f"report_rank_{rank}.xml", _latency(rank))
+        # the argparse default is the last --run-id given, so this one wins over _ingest's RUN
+        runs[label] = _ingest(monkeypatch, where, "--run-id", run_id)
+    ids = {
+        label: {r["run_id"] for r in ch.rows["benchmark_runs"]}
+        for label, ch in runs.items()
+    }
+    assert ids["a"] == {RUN} and ids["b"] == {other_id}
+
+
+def test_a_refusal_comes_before_any_connection(monkeypatch, tmp_path, reports):
+    _write(tmp_path, "report_rank_0_again.xml", _latency(0))
+
+    def no_connection():
+        raise AssertionError("connected before refusing")
+
+    monkeypatch.setenv("CLICKHOUSE_HOST", "ch.invalid")
+    monkeypatch.setattr(results, "get_client", no_connection)
+    with pytest.raises(SystemExit) as err:
+        results.main(["--schema", "v2", "--xml-dir", str(tmp_path), "--model", "m"])
+    assert err.value.code == 2
+
+
+# ── Ashok's smaller follow-ups ─────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "stamp, expected",
+    [
+        ("2026-11-10T11:12:59+00:00", "2026-11-10 11:12:59"),
+        ("2026-11-10T13:12:59+02:00", "2026-11-10 11:12:59"),
+        (
+            "2026-11-10T11:12:59",
+            "",
+        ),  # no offset: the zone is not known, so not dated by a guess
+        ("not a date", ""),
+        ("", ""),
+    ],
+)
+def test_a_timestamp_with_no_offset_is_not_given_a_run_utc(stamp, expected):
+    # results._bench_entries writes no run_utc for a naive stamp; this reader now agrees
+    assert multi_aiu._utc(stamp) == expected
+
+
+def test_a_run_whose_stamp_has_no_offset_has_no_run_utc(tmp_path):
+    naive = _write(
+        tmp_path,
+        "report_rank_0.xml",
+        _latency(0).replace("2026-11-10T11:12:59+00:00", "2026-11-10T11:12:59"),
+    )
+    entries = multi_aiu.parse(naive, 2, "m")
+    assert entries and all("run_utc" not in e["run_props"] for e in entries)
+
+
+def test_each_file_is_parsed_once_however_many_helpers_read_it(
+    monkeypatch, tmp_path, reports
+):
+    calls = []
+    real = multi_aiu.etree.parse
+    monkeypatch.setattr(
+        multi_aiu.etree,
+        "parse",
+        lambda p, *a, **k: calls.append(str(p)) or real(p, *a, **k),
+    )
+    multi_aiu._parsed.cache_clear()
+    paths = list(reports.values())
+    multi_aiu.multi_aiu_files(paths)
+    multi_aiu.run_conflicts(paths)
+    multi_aiu.num_cards_of(paths)
+    multi_aiu.model_of(paths)
+    multi_aiu.run_key(paths, 4, "m")
+    for p in paths:
+        multi_aiu.parse(p, 4, "m")
+    assert sorted(calls) == sorted(str(p) for p in paths)
+
+
+def test_a_file_that_changes_is_read_again(tmp_path):
+    path = _write(tmp_path, "report_rank_0.xml", _latency(0))
+    assert multi_aiu.read_root(path) is not None
+    path.write_text("<truncated")
+    assert multi_aiu.read_root(path) is None
+
+
+def test_parse_of_an_unreadable_file_is_empty_not_an_error(tmp_path):
+    assert multi_aiu.parse(_write(tmp_path, "junk.xml", "<oops")) == []

@@ -154,7 +154,12 @@ def _is_model_record(op_name: str, tags: dict) -> bool:
 # history, or any GRANITE_MODEL_PATH), so the variant is not recorded and is not guessed here.
 LEGACY_GRANITE_MODEL = "granite-8b-fms"
 # hf-adapters' granite op names carry the model: granite_<model>_bs1_pl512_prefill_only_full_model.
-_GRANITE_OP_MODEL_RE = re.compile(r"^granite_(?P<model>granite[^_]*)_bs\d")
+# The model is whatever sits between `granite_` and `_bs<N>`, and may itself contain underscores
+# (granite_granite-4.0_h-tiny_bs1_...). benchmarks/tools/run_kernel_case.py keeps a copy of this
+# pattern; tests/test_model_name_parity.py fails when the two disagree.
+_GRANITE_OP_MODEL_RE = re.compile(r"^granite_(?P<model>.+?)_bs\d")
+# The FMS run's op name has no model at all: granite_bs4_pl128_...
+_GRANITE_LEGACY_OP_RE = re.compile(r"^granite_bs\d")
 
 
 def _model_operation_name(op_name: str, tags: dict) -> str:
@@ -163,11 +168,17 @@ def _model_operation_name(op_name: str, tags: dict) -> str:
     Never the bare family "granite": two granite models (granite-3.3-2b-instruct and
     granite-4.0-1b-base in one weekly report) would share one name and so one benchmark id,
     and one model's numbers would hide the other's.
+
+    LEGACY_GRANITE_MODEL is only for the FMS run's `granite_bs<N>_...` names, which carry no
+    model. An op name that names a model gets that model; one that matches neither shape keeps
+    its own name, so it is its own series and is never merged into another model's.
     """
     if tags.get("model"):
         return tags["model"]
+    if _GRANITE_LEGACY_OP_RE.match(op_name):
+        return LEGACY_GRANITE_MODEL
     m = _GRANITE_OP_MODEL_RE.match(op_name)
-    return m["model"] if m else LEGACY_GRANITE_MODEL
+    return m["model"] if m else op_name
 
 
 def _model_shape(op_name: str, tags: dict):
@@ -1671,11 +1682,15 @@ def copy_reused_cases(client, db: str, run_id: str, component: str, covered) -> 
 def _leg_state(failed: int, total: int, incomplete: str = "") -> str:
     """artifact_results.state. 'error' for no cases: that suite did not run, it did not regress.
 
-    `incomplete` (why a perf leg's numbers are missing) is 'error' too: it measured, but not what
-    it set out to, so it must not read as a pass."""
-    if total <= 0 or incomplete:
+    A failed case is 'failed' whatever else is missing: `incomplete` (why a perf leg's numbers
+    are missing) must not turn a real failure into an infrastructure error. With nothing
+    failed it is 'error' too: the leg measured, but not what it set out to, so it must not
+    read as a pass."""
+    if total <= 0:
         return "error"
-    return "failed" if failed > 0 else "passed"
+    if failed > 0:
+        return "failed"
+    return "error" if incomplete else "passed"
 
 
 def _leg_failure(state: str, acc: dict, result_props: dict) -> dict:
@@ -1688,7 +1703,12 @@ def _leg_failure(state: str, acc: dict, result_props: dict) -> dict:
         return {
             "failure_reason": "test_failure",
             "failure_detail": f"{acc['failed']} of {acc['total']} failed"
-            + (f": {first}" if first else ""),
+            + (f": {first}" if first else "")
+            + (
+                f" (also incomplete: {acc['incomplete']})"
+                if acc.get("incomplete")
+                else ""
+            ),
             "failure_confidence": "1",
         }
     if state == "error" and acc.get("incomplete"):
@@ -1944,7 +1964,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--model",
         default="",
         help="Model a Multi-AIU run measured, for report XMLs that do not name it; a model "
-        "the XML declares wins. Part of each benchmark's identity.",
+        "the XML declares wins. Part of each benchmark's identity. Only Multi-AIU reports "
+        "read it; --strict refuses a Multi-AIU run that has no model.",
     )
     parser.add_argument(
         "--model-list-json",
@@ -2179,6 +2200,42 @@ def main(argv=None, assigned_trust=""):
         _exit_if_perf_zero(args.trigger_type, 0, expected=True)
         sys.exit(0)
 
+    # Multi-AIU input is checked before anything connects or writes. The files given are one
+    # run (one card count, one run key), so a directory that shows it holds several is refused
+    # rather than merged; and a run that names no model would be an anonymous series.
+    multi_aiu_xmls = multi_aiu.multi_aiu_files(xml_files)
+    multi_aiu_cards = multi_aiu_model = None
+    if multi_aiu_xmls:
+        conflicts = multi_aiu.run_conflicts(multi_aiu_xmls)
+        if conflicts:
+            for why in conflicts:
+                print(
+                    f"  [error] multi-AIU input is not one run: {why}", file=sys.stderr
+                )
+            print(
+                "  Ingest one run per directory (or per --xml-file set); nothing was written.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        multi_aiu_cards = multi_aiu.num_cards_of(multi_aiu_xmls)
+        multi_aiu_model = (
+            multi_aiu.model_of(multi_aiu_xmls) or (_opt(args, "model")).strip()
+        )
+        if not multi_aiu_model:
+            print(
+                "  [error] multi-AIU run names no model: the reports do not declare one and "
+                "--model is not given. The model is part of every benchmark's identity, so "
+                "rows written without it would be an anonymous series that a later "
+                "--model ingest of the same data cannot join.",
+                file=sys.stderr,
+            )
+            if args.strict:
+                sys.exit(2)
+            print(
+                "::warning title=ClickHouse::multi-AIU run has no model; strict is false, "
+                "so rows are written without one"
+            )
+
     print(
         f"Connecting to ClickHouse at "
         f"{os.environ['CLICKHOUSE_HOST']}:{os.environ.get('CLICKHOUSE_PORT', '443')} ..."
@@ -2258,11 +2315,10 @@ def main(argv=None, assigned_trust=""):
     # reports, a summary) and, with no CI coordinate, must stay one run. Derived from the
     # files' content on first need, so a retry of the same files is the same run.
     multi_aiu_local_id = None
-    multi_aiu_cards = (
-        None  # the run's card count, read from all its files on first need
-    )
-    multi_aiu_model = None  # the run's model, likewise
-    _flag_props = _run_level_props(args)  # run.purpose and the model list, fixed per ingest
+    unreadable_files: list = []  # not well-formed XML: skipped, and a --strict failure
+    _flag_props = _run_level_props(
+        args
+    )  # run.purpose and the model list, fixed per ingest
     # The run's workload description. Read before any file is written, so a bad
     # --workload-json fails the ingest up front and not part-way through.
     multi_aiu_workload = _workload_description(getattr(args, "workload_json", ""))
@@ -2270,8 +2326,21 @@ def main(argv=None, assigned_trust=""):
     for xml_path in xml_files:
         print(f"Processing: {xml_path.name}")
 
-        tree = etree.parse(str(xml_path))
-        root = tree.getroot()
+        # Read through multi_aiu.read_root so the multi-AIU helpers' pre-scan and this loop
+        # share one parse of each file.
+        root = multi_aiu.read_root(xml_path)
+        if root is None:
+            # One truncated or unrelated .xml must not lose the files that are fine. Counted
+            # as a benchmark XML: it may have been one, and a perf run whose only XML is
+            # unreadable has parsed nothing, which the perf-zero guard refuses.
+            print(
+                f"  [warn] {xml_path.name} is not well-formed XML — skipped",
+                file=sys.stderr,
+            )
+            unreadable_files.append(xml_path.name)
+            benchmark_xmls += 1
+            _purpose_skipped(args, "it is not well-formed XML")
+            continue
 
         # ── Dispatch: multi-AIU vs kernel breakdown vs benchmark vs test-result ──
         # Multi-AIU first: its classnames contain 'benchmark', so is_benchmark_xml() would
@@ -2281,13 +2350,9 @@ def main(argv=None, assigned_trust=""):
             # Counted at dispatch, like the kernel and benchmark XML: a file that parses to
             # nothing must still trip the perf-zero guard below.
             benchmark_xmls += 1
-            if multi_aiu_cards is None:
-                multi_aiu_cards = multi_aiu.num_cards_of(xml_files)
-            if multi_aiu_model is None:
-                multi_aiu_model = multi_aiu.model_of(xml_files) or args.model.strip()
             if multi_aiu_local_id is None:
                 multi_aiu_local_id = multi_aiu.run_key(
-                    xml_files, multi_aiu_cards, multi_aiu_model
+                    multi_aiu_xmls, multi_aiu_cards, multi_aiu_model
                 )
             entries = multi_aiu.parse(
                 xml_path, multi_aiu_cards, multi_aiu_model, multi_aiu_workload
@@ -2381,9 +2446,17 @@ def main(argv=None, assigned_trust=""):
             ):
                 # The generator printed 0 for flex_rt / aiu_rt / aiu_hw: the trace has no
                 # flexRoundTrip / aiuRoundtrip spans, so the layer split was not measured.
-                artifact_legs[(_v2_run_id, "perf")]["incomplete"] = (
-                    f"{xml_path.name}: flex_rt, aiu_rt and aiu_hw are all 0 -- the trace has no "
-                    "flexRoundTrip / aiuRoundtrip spans, so only the torch-spyre totals are measured"
+                # Every file's reason is kept (a run is many files), not just the last one's.
+                _leg = artifact_legs[(_v2_run_id, "perf")]
+                _leg["incomplete"] = "; ".join(
+                    filter(
+                        None,
+                        [
+                            _leg.get("incomplete", ""),
+                            f"{xml_path.name}: flex_rt, aiu_rt and aiu_hw are all 0 -- the trace has no "
+                            "flexRoundTrip / aiuRoundtrip spans, so only the torch-spyre totals are measured",
+                        ],
+                    )
                 )
                 print(
                     f"  [warn] {xml_path.name}: no device spans in the trace; "
@@ -2837,14 +2910,30 @@ def main(argv=None, assigned_trust=""):
             f"  [warn] v2 rows PARKED for {len(v2_parked_files)} file(s): "
             + ", ".join(v2_parked_files)
         )
+    if unreadable_files:
+        print(
+            f"  [warn] {len(unreadable_files)} file(s) are not well-formed XML and were skipped: "
+            + ", ".join(unreadable_files)
+        )
     if args.dry_run:
         print("  dry run -- nothing written; would write:\n" + client.report())
     if args.strict and v2_failed_files:
         print("  [error] v2: --strict, and a v2 write failed", file=sys.stderr)
         sys.exit(1)
+    if args.strict and unreadable_files:
+        print(
+            "  [error] --strict, and a file is not well-formed XML: "
+            + ", ".join(unreadable_files),
+            file=sys.stderr,
+        )
+        sys.exit(1)
     if not args.strict:
         for failed, what in (
             (v2_failed_files, f"v2 write failed for {len(v2_failed_files)} file(s)"),
+            (
+                unreadable_files,
+                f"{len(unreadable_files)} file(s) are not well-formed XML",
+            ),
             (not verdicts_recorded, "the artifact's verdicts were not all recorded"),
             (getattr(args, "misc_tags", None), "a tag fell back to misc"),
         ):
