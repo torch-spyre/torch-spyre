@@ -200,6 +200,23 @@ spec:
       - path: db2_results_2025.11.03_e2ee1b0_correct_order_truncated_32k.jsonl
         sha256: 9c0584930498e268b0af52adfc411c71d34a9065c16742381281ef578d911283
 ---
+# The RAG prompt set of the long-context serving use case: prompts only, with no
+# recorded output length, so a Benchmark naming it states the length itself.
+apiVersion: bench/v1alpha1
+kind: Asset
+metadata: {name: trace-rag-files}
+spec:
+  type: fileset
+  format: jsonl
+  version: "2026.12.07"
+  license: internal
+  visibility: internal
+  source: {store: spyre-datasets, path: spyre-inference/datasets/rag}
+  integrity:
+    files:
+      - path: RAG_16_prompts.jsonl
+        sha256: ef98b6f7565613d5f5e96b40c7bfeafffc8287453de6925ef3394c32af77eff4
+---
 # A multi-file dataset: the records and the images they reference arrive as one archive, so the
 # consumer needs the extraction directory as well as the jsonl. `consumer.env` names the variable
 # the server reads it from.
