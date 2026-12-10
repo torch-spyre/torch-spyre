@@ -1581,6 +1581,25 @@ def _masking_ops_params(dtype):
     }
 
 
+def _sparse_randn(shape, dtype=torch.float16, zero_col=None, dim=0):
+    """Random tensor with ~half zeros and values of both signs.
+
+    ``dim`` is the dim a count op reduces over. If ``zero_col`` is given, the
+    slice at that index along another axis (the last, or the first if ``dim`` is
+    the last) is all zero, so every reduction over ``dim`` there counts zero.
+    Built with ``torch.where`` so the cached inputs are never mutated.
+    """
+    values = cached_randn(shape, differentiation="sparse_values", dtype=dtype)
+    keep = cached_randn(shape, differentiation="sparse_mask", dtype=dtype) > 0
+    out = torch.where(keep, values, torch.zeros_like(values))
+    if zero_col is not None:
+        ndim = len(shape)
+        axis = 0 if dim % ndim == ndim - 1 else ndim - 1
+        out = out.clone()
+        out.select(axis, zero_col).zero_()
+    return out
+
+
 def _histc_counted_on_cpu(caught):
     """Whether the recorded warnings show histc's CPU fallback (spyre::histc_cpu)."""
     return any(
@@ -2596,6 +2615,53 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "k22_rows384_two_cores": (384, 22),
                 "k17_rows256_one_core": (256, 17),
                 "k22_rows602_padded_tiles": (602, 22),
+            },
+        },
+        ("test_count_non_zero_round_up", "test_count_non_zero_round_up_cpu"): {
+            "param_sets": {
+                "2d_dim0_roundup1": (_sparse_randn((64, 256)), 1, 0),
+                "2d_dim0_roundup4": (_sparse_randn((64, 256)), 4, 0),
+                "2d_dim0_roundup16_zero_col": (
+                    _sparse_randn((64, 256), zero_col=3, dim=0),
+                    16,
+                    0,
+                ),
+                "3d_dim1_roundup8": (_sparse_randn((6, 71, 128)), 8, 1),
+                "fp32_tq_by_e_dim0": (
+                    _sparse_randn((128, 32), dtype=torch.float32, zero_col=5, dim=0),
+                    4,
+                    0,
+                ),
+                "fp16_max_reduced_1023": (_sparse_randn((1023, 64)), 16, 0),
+                # The reduced dim is the stick dim: restickified, like prod.
+                "2d_dim1_stick_roundup4": (_sparse_randn((64, 256)), 4, -1),
+                "1x64_dim1_stick_roundup4": (_sparse_randn((1, 64)), 4, -1),
+                # Rank 1: the only dim is the stick dim.
+                "1d_dim0_roundup4": (_sparse_randn((256,)), 4, 0),
+            },
+        },
+        ("test_count_non_zero_div_ceil", "test_count_non_zero_div_ceil_cpu"): {
+            "param_sets": {
+                "2d_dim0_divisor1": (_sparse_randn((64, 256)), 1, 0),
+                "2d_dim0_divisor4": (_sparse_randn((64, 256)), 4, 0),
+                "2d_dim0_divisor16_zero_col": (
+                    _sparse_randn((64, 256), zero_col=3, dim=0),
+                    16,
+                    0,
+                ),
+                "3d_dim1_divisor8": (_sparse_randn((6, 71, 128)), 8, 1),
+                # score[Tq, E] -> nc[1, E]; a zero count gives 1.
+                "fp32_tq_by_e_dim0": (
+                    _sparse_randn((128, 32), dtype=torch.float32, zero_col=5, dim=0),
+                    4,
+                    0,
+                ),
+                "fp16_max_reduced_1023": (_sparse_randn((1023, 64)), 16, 0),
+                # The reduced dim is the stick dim: restickified, like prod.
+                "2d_dim1_stick_divisor4": (_sparse_randn((64, 256)), 4, -1),
+                "1x64_dim1_stick_divisor4": (_sparse_randn((1, 64)), 4, -1),
+                # Rank 1: the only dim is the stick dim.
+                "1d_dim0_divisor4": (_sparse_randn((256,)), 4, 0),
             },
         },
         ("test_topk", "test_topk_cpu"): {
@@ -13234,6 +13300,56 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                         f"{op_name}/{case_name}: "
                         f"{exc_info.type.__name__}: {exc_info.value!r}"
                     )
+
+    def test_count_non_zero_round_up_cpu(self, x, roundup: int, dim: int):
+        # Custom op with no aten counterpart, so there is no eager path.
+        self.compare_with_cpu(
+            lambda x: torch.ops.spyre.count_non_zero_round_up(x, roundup, dim),
+            x,
+            run_eager=False,
+            atol=0,
+            rtol=0,  # counts are integers; any per-core rounding bug must show
+        )
+
+    def test_count_non_zero_div_ceil_cpu(self, x, divisor: int, dim: int):
+        self.compare_with_cpu(
+            lambda x: torch.ops.spyre.count_non_zero_div_ceil(x, divisor, dim),
+            x,
+            run_eager=False,
+            atol=0,
+            rtol=0,  # counts are integers; any per-core rounding bug must show
+        )
+
+    @expects_raise
+    def test_count_non_zero_non_power_of_two_rejected(self):
+        x = _sparse_randn((64, 256))
+        with pytest.raises(RuntimeError, match="must be a power of two"):
+            _compile_and_run(
+                lambda x: torch.ops.spyre.count_non_zero_round_up(x, 3, 0),
+                [x],
+                "spyre",
+            )
+
+    @expects_raise
+    def test_count_non_zero_fp16_reduced_dim_too_long_rejected(self):
+        # fp16 can reduce at most 1023 elements (spec limit).
+        x = _sparse_randn((1024, 64))
+        with pytest.raises(RuntimeError, match="at most 1023 elements"):
+            _compile_and_run(
+                lambda x: torch.ops.spyre.count_non_zero_div_ceil(x, 4, 0),
+                [x],
+                "spyre",
+            )
+
+    @expects_raise
+    def test_count_non_zero_fp16_constant_too_large_rejected(self):
+        x = _sparse_randn((64, 256))
+        with pytest.raises(RuntimeError, match="exceeds 1024"):
+            _compile_and_run(
+                lambda x: torch.ops.spyre.count_non_zero_round_up(x, 2048, 0),
+                [x],
+                "spyre",
+            )
 
     def test_topk_cpu(self, x, k: int, dim: int, largest: bool = True):
         # Values and indices both. The inputs are unique along dim, so there is
