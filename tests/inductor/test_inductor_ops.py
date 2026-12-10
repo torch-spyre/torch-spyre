@@ -614,6 +614,14 @@ def _cached_randint(shape, dtype):
     return torch.randint(0, 512, shape, dtype=dtype, generator=gen)
 
 
+def _distinct_rows(rows, n, dtype):
+    # Every row holds 0..n-1 in its own random order: no ties, and exact in
+    # DL16 (which holds integers exactly up to 1024), so values and indices
+    # must both match the CPU.
+    g = torch.Generator().manual_seed(0)
+    return torch.stack([torch.randperm(n, generator=g) for _ in range(rows)]).to(dtype)
+
+
 @functools.lru_cache(maxsize=None)
 def _counts_4754():
     """The #4754 repro's counts input, verbatim: 128 experts, the first 8
@@ -12823,6 +12831,137 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         self.compare_with_cpu(
             lambda x: torch.topk(torch.amax(x, dim=-1), 4, dim=-1)[0],
             x,
+            run_eager=False,
+        )
+
+    def test_topk_reshaped_view_input(self):
+        # Issue #5850: A view/reshape feeding topk inside the compiled graph,
+        # 3D topk, 3D transposed topk, and single-row 2D topk must compile and
+        # produce correct values and indices.
+        x = unique_randn_along_dim((8, 768), dim=-1, dtype=torch.float16).view(
+            2, 4 * 768
+        )
+        self.compare_with_cpu(
+            lambda t: t.view(8, 768).topk(8, dim=-1)[0],
+            x,
+            run_eager=False,
+        )
+        self.compare_with_cpu(
+            lambda t: t.view(8, 768).contiguous().topk(8, dim=-1)[0],
+            x,
+            run_eager=False,
+        )
+
+        # 3D view feeding topk
+        x3d_view = unique_randn_along_dim(
+            (2, 4, 768), dim=-1, dtype=torch.float16
+        ).view(8, 768)
+        self.compare_with_cpu(
+            lambda t: t.view(2, 4, 768).topk(8, dim=-1)[0],
+            x3d_view,
+            run_eager=False,
+        )
+
+        # 3D topk(dim=-1) on [B, n, C]
+        x3d = unique_randn_along_dim((8, 4, 768), dim=-1, dtype=torch.float16)
+        self.compare_with_cpu(
+            lambda t: t.topk(8, dim=-1)[0],
+            x3d,
+            run_eager=False,
+        )
+
+        # 3D transposed topk(dim=1)
+        self.compare_with_cpu(
+            lambda t: t.transpose(1, 2).topk(8, dim=1)[0],
+            x3d,
+            run_eager=False,
+        )
+
+        # Single-row 2D input [1, 256] with k=3
+        x_single = unique_randn_along_dim((1, 256), dim=-1, dtype=torch.float16)
+        self.compare_with_cpu(
+            lambda t: t.topk(3, dim=-1)[0],
+            x_single,
+            run_eager=False,
+        )
+
+        # Check values and exact indices on float32 without ties
+        x32 = unique_randn_along_dim(
+            (8, 256), dim=-1, dtype=torch.float32, min_val=-50.0, max_val=50.0
+        ).view(2, 4 * 256)
+        self.compare_with_cpu(
+            lambda t: t.view(8, 256).topk(8, dim=-1)[0],
+            x32,
+            run_eager=False,
+        )
+        self.compare_with_cpu(
+            lambda t: t.view(8, 256).topk(8, dim=-1)[1].to(torch.int64),
+            x32,
+            run_eager=False,
+        )
+
+    def test_topk_view_exact_values_and_indices(self):
+        # #5850: topk over a view whose non-reduction dim is split across two host
+        # dims. Distinct rows, so a row that reads another row's data, or a wrong
+        # index, cannot pass. The synthetic-stick output makes the size-1 input
+        # restickify valid; a real-stick output with that input gives wrong rows.
+        for dtype in (torch.float16, torch.float32):
+            x = _distinct_rows(8, 768, dtype).reshape(2, 3072)
+            self.compare_with_cpu(
+                lambda t: t.view(8, 768).topk(8, dim=-1)[0], x, run_eager=False
+            )
+            self.compare_with_cpu(
+                lambda t: t.view(8, 768).topk(8, dim=-1)[1].to(torch.int64),
+                x,
+                run_eager=False,
+            )
+
+    def test_topk_view_not_materialized(self):
+        # #5850 / #6584: a view must not cost an extra full-tensor copy. Counts the
+        # Pointwise buffers after restickify insertion; a view input must add none
+        # beyond what the same data as a plain tensor needs.
+        import torch_spyre._inductor.passes as _passes
+        from torch._inductor.ir import ComputedBuffer, Pointwise as _Pointwise
+
+        def pointwise_count(fn, x):
+            counts = []
+            insert_restickify = _passes.insert_restickify
+
+            def capturing(graph):
+                insert_restickify(graph)
+                counts.append(
+                    sum(
+                        isinstance(op, ComputedBuffer)
+                        and isinstance(op.data, _Pointwise)
+                        for op in graph.operations
+                    )
+                )
+
+            with mock.patch.object(_passes, "insert_restickify", capturing):
+                torch.compile(fn, dynamic=False, fullgraph=True)(
+                    x.to(utils_inductor.DEVICE)
+                )
+            return counts[-1]
+
+        plain = _distinct_rows(8, 768, torch.float16)
+        plain_count = pointwise_count(lambda t: t.topk(8, dim=-1)[0], plain)
+        for src_shape, view_fn in (
+            ((2, 3072), lambda t: t.view(8, 768).topk(8, dim=-1)[0]),
+            ((8, 768), lambda t: t.view(2, 4, 768).topk(8, dim=-1)[0]),
+        ):
+            x = plain.reshape(src_shape)
+            self.assertLessEqual(pointwise_count(view_fn, x), plain_count)
+
+    def test_prod_over_split_view(self):
+        # #5850: the view that stops topk is fine for prod, whose output is already
+        # a synthetic stick, so the failure is specific to topk's output candidates.
+        # Row r holds r + 1 twos among ones, so the products 2, 4, ... 256 differ.
+        x = torch.ones(8, 768)
+        for r in range(8):
+            x[r, r * 37 : r * 37 + r + 1] = 2.0
+        self.compare_with_cpu(
+            lambda t: t.view(8, 768).prod(-1),
+            x.reshape(2, 3072).to(torch.float16),
             run_eager=False,
         )
 
