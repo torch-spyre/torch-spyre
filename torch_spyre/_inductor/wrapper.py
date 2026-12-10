@@ -17,6 +17,7 @@ import textwrap
 from typing import Optional
 
 import sympy
+import torch
 from torch._inductor.codegen.wrapper import (
     BufferLike,
     PythonWrapperCodegen,
@@ -29,7 +30,7 @@ from torch._inductor.virtualized import V
 from torch._inductor.sizevars import SizeVarAllocator
 
 from . import config as spyre_config
-from .device_agnostic import HEADER_LINE, device_expr
+from .device_agnostic import DEVICE_VAR, HEADER_LINE, device_expr
 from .errors import Unsupported
 from .ir import FixedTiledLayout
 from .reserved_dims_contract import output_reserved_dims
@@ -76,6 +77,12 @@ class _SpyreWrapperCodegenMixin(PythonWrapperCodegen):
     classes, so a subgraph keeps the stock ``write_header = pass`` and does not
     double-emit imports.
     """
+
+    def val_to_arg_str(self, s, type_=None):
+        # An aten fallback's device= argument would otherwise render as repr(device).
+        if isinstance(s, torch.device) and device_expr(s) == DEVICE_VAR:
+            return DEVICE_VAR
+        return super().val_to_arg_str(s, type_)
 
     def _patch_sizevars(self) -> None:
         # Spyre device layout is not fully visible to Inductor, so its loop

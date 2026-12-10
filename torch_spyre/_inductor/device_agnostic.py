@@ -13,15 +13,23 @@
 # limitations under the License.
 
 """Lets processes on different Spyre cards share FX graph cache entries
-(``config.device_agnostic_cache``)."""
+(``config.device_agnostic_cache``).
+
+Assumes one card per process, which the runtime enforces. torch's compile-on-one-rank
+leaves both the Spyre device emit sites and the FX graph cache key as they are.
+"""
 
 import functools
-import re
+import logging
 from typing import Any, Optional
 
+import regex as re
 import torch
+from torch._dynamo.utils import counters
 
 from . import config
+
+log = logging.getLogger(__name__)
 
 DEVICE_NAME = "spyre"
 
@@ -32,8 +40,11 @@ HEADER_LINE = (
 
 _GM_DEVICE = re.compile(rf"device\(type='{DEVICE_NAME}', index=\d+\)")
 _GM_DEVICE_STR = re.compile(rf"(['\"]){DEVICE_NAME}:\d+\1")
+# Both spellings of an indexed device: torch.device('spyre:0') and repr(torch.device).
+_NAMES_A_CARD = re.compile(rf"{DEVICE_NAME}:\d|type='{DEVICE_NAME}', index=\d")
 
 _installed = False
+_agnostic_keys: set[str] = set()
 
 
 def current_index() -> Optional[int]:
@@ -72,6 +83,15 @@ def device_expr(device: torch.device, quote: str = "'") -> str:
     return f"torch.device({quote}{device}{quote})"
 
 
+def names_a_card(source: str) -> bool:
+    # Comment lines hold the FX graph, whose tensor types name the compile-time card.
+    return any(
+        _NAMES_A_CARD.search(line)
+        for line in source.splitlines()
+        if not line.lstrip().startswith("#")
+    )
+
+
 def _reduce_graph_module(gm: torch.fx.GraphModule) -> Any:
     # The graph's generated code spells out device indices; pickle it with them set to 0.
     fn, (data, *rest) = gm.__reduce__()
@@ -90,6 +110,7 @@ def install() -> None:
 
     original = codecache.compiled_fx_graph_hash
 
+    # Follows torch 2.14's codecache.compiled_fx_graph_hash; recheck it on a torch upgrade.
     @functools.wraps(original)
     def compiled_fx_graph_hash(gm, example_inputs, fx_kwargs, inputs_to_check):
         if not config.device_agnostic_cache or not on_current_device(
@@ -107,6 +128,30 @@ def install() -> None:
         )
         if not has_user_triton:
             pickler.dispatch_table[gm.__class__] = _reduce_graph_module
-        return pickler.get_key(details), pickler.debug_lines(details)
+        key = pickler.get_key(details)
+        debug_lines = pickler.debug_lines(details)
+        log.debug(
+            "FX graph cache hash details for device-agnostic key %s:\n%s",
+            key,
+            "\n".join(debug_lines),
+        )
+        _agnostic_keys.add(key)
+        return key, debug_lines
 
     codecache.compiled_fx_graph_hash = compiled_fx_graph_hash
+
+    save_graph = codecache.FxGraphCache._save_graph
+
+    def _save_graph(key, compiled_graph, *args, **kwargs):
+        # Code that still names a card would run on that card in every process loading it.
+        if key in _agnostic_keys and names_a_card(
+            getattr(compiled_graph, "source_code", "")
+        ):
+            counters["inductor"]["spyre_device_agnostic_not_saved"] += 1
+            log.warning("Not caching FX graph %s: its code names a Spyre card", key)
+            # Without a key, AOTAutograd does not cache an entry pointing at it either.
+            compiled_graph._fx_graph_cache_key = None
+            return
+        save_graph(key, compiled_graph, *args, **kwargs)
+
+    codecache.FxGraphCache._save_graph = staticmethod(_save_graph)
