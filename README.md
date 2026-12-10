@@ -112,7 +112,9 @@ default); no separate wheel install is required.
 ## Maintainers
 
 Torch-Spyre is maintained by the [Torch-Spyre Core Team](https://github.com/torch-spyre).
-See [CODEOWNERS](./CODEOWNERS) for the full list of area owners.
+See [MAINTAINERS.md](./MAINTAINERS.md) for the current maintainer list and
+[CODEOWNERS](./CODEOWNERS) for area-specific ownership.
+The project's governance policy is documented in [GOVERNANCE.md](./GOVERNANCE.md).
 
 ## License
 
