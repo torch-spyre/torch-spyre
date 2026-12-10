@@ -6329,6 +6329,46 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ),
             },
         },
+        # bitwise_or is a CPU fallback except for two bool tensors, which run
+        # logical_or on the device (``_bitwise_or_on_device`` in fallbacks.py).
+        (
+            "test_bitwise_or_eager",
+            "test_eager_exact_binary_op_cpu",
+        ): {
+            "ops_dict": {
+                "functional": torch.bitwise_or,
+                "out": lambda a, b: torch.bitwise_or(a, b, out=torch.empty_like(a)),
+                "inplace": lambda a, b: torch.bitwise_and(a, a).bitwise_or_(b),
+            },
+            "param_sets": {
+                "bool_256": (
+                    cached_randn((256,), dtype=torch.float16) > 0,
+                    cached_randn((256,), differentiation="b", dtype=torch.float16) > 0,
+                ),
+                "bool_67x256": (
+                    cached_randn((67, 256), dtype=torch.float16) > 0,
+                    cached_randn((67, 256), differentiation="b", dtype=torch.float16)
+                    > 0,
+                ),
+            },
+        },
+        # The result of an fp32 comparison is a bool in IEEE_FP32 device format,
+        # which a host-to-device copy refuses, so in-place bitwise_or_ on it
+        # must not go through the CPU fallback.
+        (
+            "test_bitwise_or_eager_fp32_cmp",
+            "test_eager_exact_binary_op_cpu",
+        ): {
+            "ops_dict": {
+                "inplace": lambda x, y: (x > 0).bitwise_or_(y > 0),
+            },
+            "param_sets": {
+                "fp32_67x256": (
+                    cached_randn((67, 256), dtype=torch.float32),
+                    cached_randn((67, 256), differentiation="b", dtype=torch.float32),
+                ),
+            },
+        },
         # isclose has no Spyre kernel: it runs as aten C++ over eq, isnan,
         # bitwise_and_ and friends, so this is what assertEqual does when both
         # tensors are on the device. The second input is the first with a few
@@ -6342,13 +6382,20 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "isclose_equal_nan": lambda a, b: torch.isclose(a, b, equal_nan=True),
             },
             "param_sets": {
-                "fp16_67x256": (
-                    _isnan_input((67, 256), torch.float16),
+                f"{_dtype_name(dt)}_67x256": (
+                    _isnan_input((67, 256), dt),
                     torch.where(
                         torch.arange(67 * 256).reshape(67, 256) % 7 == 0,
-                        torch.tensor(5.0, dtype=torch.float16),
-                        _isnan_input((67, 256), torch.float16),
+                        torch.tensor(5.0, dtype=dt),
+                        _isnan_input((67, 256), dt),
                     ),
+                )
+                for dt in (torch.float16, torch.float32)
+            },
+            "expect_fail": {
+                "isclose_float32_67x256": (
+                    "fp32 NaN == NaN is True on the device, so isclose(nan, nan) "
+                    "without equal_nan is True where CPU gives False (#5190)"
                 ),
             },
         },

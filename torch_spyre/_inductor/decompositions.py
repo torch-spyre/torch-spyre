@@ -4020,14 +4020,41 @@ def bitwise_and(
                 torch.ops.aten.bitwise_not(input1), torch.ops.aten.bitwise_not(input2)
             )
         )
+    return _write_out(result, out, "bitwise_and")
+
+
+def _write_out(
+    result: torch.Tensor, out: Optional[torch.Tensor], op_name: str
+) -> torch.Tensor:
+    """Return ``result``, or copy it into ``out`` when one is given.
+
+    Used instead of ``out_wrapper``, whose ``torch._check`` breaks the graph so
+    that the copy runs as an eager device-to-device copy, which is wrong for
+    torch.bool. Here the copy stays in the compiled graph.
+    """
     if out is None:
         return result
     if out.shape != result.shape:
         raise Unsupported(
-            f"bitwise_and with out= of shape {tuple(out.shape)} for a result of "
+            f"{op_name} with out= of shape {tuple(out.shape)} for a result of "
             f"shape {tuple(result.shape)}"
         )
     return out.copy_(result)
+
+
+def _bool_bitwise_or(
+    input1: torch.Tensor,
+    input2: torch.Tensor,
+    *,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    return _write_out(torch.ops.aten.logical_or(input1, input2), out, "bitwise_or")
+
+
+# Eager bitwise_or of two bool tensors, run on the device. ``bitwise_or`` is
+# otherwise a CPU fallback (``torch_spyre/ops/fallbacks.py``), which reaches
+# here through its ``on_device`` hook.
+spyre_bool_bitwise_or = _OPWrapper(_bool_bitwise_or)
 
 
 # Spyre has no native scan op (#3388), so cumsum is decomposed by result dtype:

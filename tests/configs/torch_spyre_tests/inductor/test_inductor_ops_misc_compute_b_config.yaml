@@ -35,6 +35,7 @@ test_suite_config:
             # bitwise (fallback path)
             - TestOps::test_bitwise_and.*
             - TestOps::test_bitwise_not.*
+            - TestOps::test_bitwise_or.*
             # device-side isclose, which runs through eager bitwise_and_
             - TestOps::test_isclose_eager.*
             - TestOps::test_logical_int_mask.*

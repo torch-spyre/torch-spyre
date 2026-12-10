@@ -43,12 +43,18 @@ test_suite_config:
         # https://github.com/torch-spyre/torch-spyre/issues/6199
         - names:
             - TestIndexing::test_step  # issue 6199
-            - TestIndexing::test_variable_slicing  # issue 6199
-            - NumpyTests::test_empty_tuple_index  # issue 6199
             - NumpyTests::test_ellipsis_index  # issue 6199
             - NumpyTests::test_single_int_index  # issue 6199
             - NumpyTests::test_single_bool_index  # issue 6199
           mode: xfail  # xfail: Spyre backend does not support: abs on DataFormats.IEEE_INT32
+
+        # Their assertEqual compares two Spyre tensors, so isclose runs on the device.
+        # They failed there on eager bitwise_and_ (no out=) and then on in-place
+        # bitwise_or_ of an fp32-format bool (refused H2D copy); both now run on Spyre.
+        - names:
+            - TestIndexing::test_variable_slicing
+            - NumpyTests::test_empty_tuple_index
+          mode: mandatory_success
 
         # ---------------------------------------------------------------------------
         # torch.Tensor.__setitem__ with step slices and integer row assignment.
