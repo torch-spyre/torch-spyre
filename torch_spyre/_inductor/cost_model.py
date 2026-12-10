@@ -1841,11 +1841,11 @@ def _loop_reread_bytes(ops: list) -> float:
             rep = a.replicated_hbm_elems() * o.dtype_bytes
             if not (isinstance(rep, int) and rep == 0):
                 replicas[a.name] = (
-                    max(replicas[a.name], rep) if a.name in replicas else rep
+                    _lazy_max(replicas[a.name], rep) if a.name in replicas else rep
                 )
     for name, (b, repeats) in kept.items():
         if name in replicas:
-            repeats = min(repeats, max(0, b - replicas[name]))
+            repeats = _lazy_min(repeats, _lazy_max(0, b - replicas[name]))
         extra += repeats
     return extra
 
@@ -1853,20 +1853,24 @@ def _loop_reread_bytes(ops: list) -> float:
 def _larger_use(kept, new):
     """``(bytes, repeats)`` of the use ``_fused_hbm_bytes``'s ``max`` keeps. Equal
     uses keep the larger repeats, so op order does not matter; over solver symbols
-    the choice is a ``Piecewise`` on the same comparisons."""
+    the choice is a ``Piecewise`` on the same comparisons. Nothing here compares
+    symbolic values eagerly: undecided orders stay unevaluated ``Max``/``Piecewise``."""
     (b_kept, r_kept), (b_new, r_new) = kept, new
-    tie = (b_kept, max(r_kept, r_new))
     if isinstance(b_kept, sympy.Basic) or isinstance(b_new, sympy.Basic):
         if sympy.expand(b_new - b_kept) == 0:
-            return tie
+            return b_kept, _lazy_max(r_kept, r_new)
         larger = sympy.StrictGreaterThan(b_new, b_kept)
-        if larger not in (sympy.true, sympy.false):
-            return max(b_kept, b_new), sympy.Piecewise(
-                (r_new, larger), (tie[1], sympy.Eq(b_new, b_kept)), (r_kept, True)
-            )
-        return new if larger == sympy.true else kept
+        if larger == sympy.true:
+            return new
+        if larger == sympy.false and sympy.Eq(b_new, b_kept) == sympy.false:
+            return kept
+        return _lazy_max(b_kept, b_new), sympy.Piecewise(
+            (r_new, larger),
+            (_lazy_max(r_kept, r_new), sympy.Eq(b_new, b_kept)),
+            (r_kept, True),
+        )
     if b_new == b_kept:
-        return tie
+        return b_kept, _lazy_max(r_kept, r_new)
     return new if b_new > b_kept else kept
 
 
@@ -2431,6 +2435,16 @@ def _matmul_ns_bundled(ops: list, p: CostParams) -> float:
             )
             split_ns += split_us * 1000.0  # us -> ns
     return compute + split_ns
+
+
+def _lazy_max(a, b):
+    """``max`` counterpart of :func:`_lazy_min`: unevaluated ``sympy.Max`` over solver
+    symbols, so no comparison is attempted; plain ``max`` for numbers."""
+    if isinstance(a, sympy.Basic) or isinstance(b, sympy.Basic):
+        if getattr(a, "free_symbols", None) or getattr(b, "free_symbols", None):
+            return sympy.Max(a, b, evaluate=False)
+        return sympy.Max(a, b)
+    return max(a, b)
 
 
 def _lazy_min(r, w):
@@ -3152,9 +3166,13 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
     # inside `mem`). Measured: at cores=32 each extra iteration costs 0.90-1.24x a full
     # HBM pass over B at 150 GB/s (B = 2/4/8/16 MB -> 1.24/0.99/0.97/0.90), while the
     # marginal cost itself spans 5.8x -- so it scales with the operand, and is not a
-    # fixed per-iteration overhead. The bundle path moved exactly these bytes out of R;
-    # the per-op path moved each op's own repeats, so the repeats cost the same.
-    mem_t += p.loop_reread_scale * _loop_reread_bytes(ops) / p.mm_bw_read_gbps
+    # fixed per-iteration overhead. The bundle path moved exactly these bytes out of R.
+    # The per-op path moved each op's own repeats instead; that is the same set unless
+    # a graph input is shared by several ops, which that path also reads once per op.
+    # Skipped at scale 0 (the scratchpad allocator): nothing was moved, and nothing is
+    # evaluated.
+    if p.loop_reread_scale:
+        mem_t += p.loop_reread_scale * _loop_reread_bytes(ops) / p.mm_bw_read_gbps
 
     if p.use_bundled_cost_model:
         compute = _matmul_ns_bundled(ops, p)

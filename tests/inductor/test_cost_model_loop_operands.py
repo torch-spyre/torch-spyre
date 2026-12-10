@@ -645,6 +645,91 @@ def test_equal_uses_keep_the_repeats_in_either_order():
     assert _loop_reread_bytes(ops) == _loop_reread_bytes(ops[::-1]) == _repeat_bytes()
 
 
+def _shared_weight_with(lf1, lf2, lx1, lx2, rep2=1):
+    """The shared-weight bundle with each reader's weight loop count and residency
+    (and the second reader's replica split) set, symbolic or numeric."""
+    ops = _shared_weight_bundle({"loop_factor": lf2, "is_lx": lx2, "replication": rep2})
+    ops[0].args[2] = dataclasses.replace(ops[0].args[2], loop_factor=lf1, is_lx=lx1)
+    return ops
+
+
+def _numeric(v, sub):
+    return int(sympy.sympify(v).subs(sub)) if isinstance(v, sympy.Basic) else v
+
+
+def test_symbolic_repeats_match_the_numeric_construction():
+    """Independent loop counts, residencies and replica splits: building symbolically
+    and substituting gives the numeric construction's repeat bytes, and nothing
+    compares undecided symbolic values."""
+    import itertools
+
+    t1, t2 = sympy.symbols("t1 t2", positive=True, integer=True)
+    x, y = sympy.Symbol("x_lx"), sympy.Symbol("y_lx")
+    s = sympy.Symbol("split", positive=True, integer=True)
+    grid = {t1: (1, 2, 8), t2: (1, 2, 8), x: (0, 1), y: (0, 1), s: (1, 4)}
+    for case in (
+        (t1, t2, False, False, 1),
+        (8, 8, x, y, 1),
+        (t1, t2, x, y, 1),
+        (t1, 1, False, False, s),
+    ):
+        expr = sympy.sympify(_loop_reread_bytes(_shared_weight_with(*case)))
+        free = sorted(expr.free_symbols, key=str)
+        for vals in itertools.product(*(grid[v] for v in free)):
+            sub = dict(zip(free, vals))
+            numeric = _shared_weight_with(*(_numeric(v, sub) for v in case))
+            assert expr.subs(sub) == _loop_reread_bytes(numeric), (case, sub)
+
+
+def test_symbolic_predictions_match_the_numeric_construction():
+    """predict_ops itself, on the bundle and the per-op path, under report and planner
+    params: building with independent loop counts and residencies and then
+    substituting gives the numeric construction's prediction."""
+    import itertools
+
+    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+
+    t1, t2 = sympy.symbols("t1 t2", positive=True, integer=True)
+    x, y = sympy.Symbol("x_lx"), sympy.Symbol("y_lx")
+    grid = {t1: (1, 8), t2: (1, 8), x: (0, 1), y: (0, 1)}
+    params = (CostParams(overlap_gamma=0.0), CostParams(), _COST_PARAMS)
+    for case in ((t1, t2, False, False), (8, 8, x, y), (t1, 8, x, False)):
+        for extra in ([], [_bias_add()]):
+            exprs = [
+                sympy.sympify(predict_ops(_shared_weight_with(*case) + extra, q))
+                for q in params
+            ]
+            free = sorted(set().union(*(e.free_symbols for e in exprs)), key=str)
+            for vals in itertools.product(*(grid[v] for v in free)):
+                sub = dict(zip(free, vals))
+                ops = _shared_weight_with(*(_numeric(v, sub) for v in case)) + extra
+                for e, q in zip(exprs, params):
+                    assert float(e.subs(sub)) == pytest.approx(
+                        predict_ops(ops, q), rel=1e-9
+                    ), (case, sub, q.loop_reread_scale, q.overlap_gamma)
+
+
+def test_planner_params_do_not_evaluate_the_reread_term(monkeypatch):
+    """At loop_reread_scale == 0 nothing is moved out of R, so the fitted term is
+    skipped, not evaluated and multiplied by zero."""
+    from torch_spyre._inductor import cost_model
+    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+
+    for bundle in (
+        [_row_tiled_matmul(TRIPS)],
+        [_row_tiled_matmul(TRIPS), _bias_add()],
+        _shared_weight_bundle(None),
+    ):
+        expected = predict_ops(bundle, _COST_PARAMS)
+
+        def refuse(ops):
+            raise AssertionError("evaluated at scale 0")
+
+        with monkeypatch.context() as m:
+            m.setattr(cost_model, "_loop_reread_bytes", refuse)
+            assert predict_ops(bundle, _COST_PARAMS) == expected
+
+
 def test_a_shared_weight_follows_the_symbolic_max_r_keeps():
     """When the solver decides which reader's use is larger, ``_fused_hbm_bytes``
     keeps a ``sympy.Max``; the repeats follow the same choice."""
