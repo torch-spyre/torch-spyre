@@ -17,6 +17,7 @@ import itertools
 import math
 from contextlib import contextmanager
 from contextvars import ContextVar
+import dataclasses
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -75,11 +76,13 @@ from .core_mapping import (
     PerCoreView as PerCoreView,
     core_to_slice_mapping,
     decompose_fused_split_view,
+    split_reduction_dim,
 )
 from .constants import (
     ELIDED_COPY_BACK_ATTR,
     INDEX_MASKING_OPS,
     INDIRECT_RELAYOUT_ATTR,
+    K_FAST_REDUCTION_OPS,
     MATMUL_REDUCTION_OPS,
     REDUCTIONS_NON_STICK_DIM_ONLY,
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
@@ -139,6 +142,11 @@ _SPYRE_METADATA_ATTRS = (
     # work_division_constraints.JOINT_TILING_AND_DIVISION_ATTR, spelled out
     # since that module imports this one (through pass_utils).
     "_work_division_chosen_with_tiling",
+    # loop_tiling_common.UNDIVIDED_EXTENTS_ATTR, spelled out since that module
+    # imports this one. Set by _divide_ranges on an op it tiled unevenly; read
+    # by _undivided_ranges, which without it would take tile * count, the
+    # rounded-up extent, for the range. A rebuild of a tiled op must keep it.
+    "_coarse_tile_undivided_extents",
     # Marks an element-arrangement shuffle copy inserted by insert_ea_shuffle;
     # passes find them by this tag, and must still see it after any
     # rebuild of the buffer (e.g. when its input is redirected).
@@ -2092,11 +2100,11 @@ def device_coordinates(
         the stick expression.
     """
     if COUNTERS.enabled:
-        # Defined as constructions, not asks: a reader treats the count as the
-        # work because nothing memoizes this today. #4245 adds a shared memo, and
-        # whichever of the two lands second must bump this only on the miss path
-        # and count asks under a separate ``device_coordinates.requests`` -- a
-        # single counter spanning both stops measuring either.
+        # Defined as constructions, not asks, so the count is the work. The
+        # cost-feature memo (``cost_features._read_device_coordinates``) calls
+        # this only on a miss and counts its asks under a separate
+        # ``device_coordinates.requests`` -- a single counter spanning both
+        # stops measuring either.
         COUNTERS.bump(DEVICE_COORDINATES)
     index = per_trip_index(op, dep.index) if op is not None else dep.index
     coords = alignment_coordinates(stl, index, dep.ranges, indirect_sizes)
@@ -2632,16 +2640,8 @@ def make_iteration_space_ownership(
     iter_space = iteration_space_from_op(op)
     work_slices = {sym: int(splits.get(sym, 1)) for sym in iter_space}
     dim_splits = tuple(work_slices.values())
-    contiguous_dim = (
-        len(dim_splits) - 1
-        if (
-            isinstance(op, ComputedBuffer)
-            and isinstance(op.data, Reduction)
-            and op.data.reduction_type in MATMUL_REDUCTION_OPS
-            and config.core_id_k_fast_emission
-        )
-        else None
-    )
+    reduced = _k_fast_dim(op, work_slices)
+    contiguous_dim = None if reduced is None else tuple(iter_space).index(reduced)
     # Keep the selected mapping with its splits through LX planning. Physical
     # views preserve this core order after the legacy scheduler transport keeps
     # only the operation's split counts.
@@ -3916,15 +3916,15 @@ def copy_fx_custom_meta(src: "torch.fx.Node", dst: "torch.fx.Node") -> None:
         dst.meta["custom"] = src.meta["custom"]
 
 
-def _repoint_mutation_targets(
+def _repoint_direct_references(
     operations: list[Operation], old_buf: Buffer, new_buf: Buffer
 ) -> None:
     """Repoint any direct object reference to ``old_buf`` still held elsewhere.
 
     Reconstructing a ``ComputedBuffer`` (see ``replace_computed_buffer_body``,
     ``redirect_computed_buffer_reads``) swaps the new object into ``operations``
-    and ``V.graph.name_to_buffer``, but two kinds of ops elsewhere in the graph
-    may hold a *direct* object reference to the old buffer that is never
+    and ``V.graph.name_to_buffer``, but three kinds of ops elsewhere in the
+    graph may hold a *direct* object reference to the old buffer that is never
     re-resolved by name afterwards (unlike ordinary reads, which always go
     through ``V.graph.get_buffer(name)``):
 
@@ -3943,11 +3943,28 @@ def _repoint_mutation_targets(
       OUTER while_loop's own splice -- so the inner loop's carry can go
       stale one splice before it is itself spliced, producing the same
       "stuck at FixedLayout" crash as the mutation-target case above.
+    - An extern kernel's ``.inputs`` -- set once, when the kernel is lowered.
+      An entry may itself be a list of inputs, which is searched too.
+      A collective and its wait (``AllReduceKernel``, ``WaitKernel``) read
+      their operand through ``inputs[0]``. Left unpatched they keep the old
+      object, which never gets a device layout; LX output staging then copies
+      its HBM drain from the new buffer and rejects it as not
+      addressing-equivalent to the operand (spyre-inference#1942, where
+      ``insert_bmm_padding`` rebuilt a matmul whose K is not stick-aligned).
 
-    ``target``/a carry entry may be the bare buffer, or wrapped in one or
-    more ``MutableBox``/``BaseView`` layers (``TensorBox(StorageBox(buf))``,
-    ``ReinterpretView``, ...) -- both wrapper families expose the next layer
-    as ``.data``, so a single attribute name covers both.
+    ``target``, a carry entry or an extern kernel input may be the bare
+    buffer, or wrapped in one or more ``MutableBox``/``BaseView`` layers
+    (``TensorBox(StorageBox(buf))``, ``ReinterpretView``, ...) -- both wrapper
+    families expose the next layer as ``.data``, so a single attribute name
+    reads both. Views are frozen dataclasses, so the link is written with
+    ``object.__setattr__``.
+
+    Only object references are repointed: names recorded elsewhere
+    (``mutation_names``, ``alias_names``) are left alone. That is complete when
+    ``new_buf`` replaces ``old_buf`` under the same name, as the rebuild helpers
+    do. A caller that swaps in a buffer under another name must rename those
+    itself (``while_loop_bridge._repoint_refs_to_buffer`` does, for top-level
+    ops).
     """
     from torch._inductor import ir
 
@@ -3960,11 +3977,29 @@ def _repoint_mutation_targets(
         while hasattr(holder, "data"):
             inner = holder.data
             if inner is old_buf:
-                holder.data = new_buf
+                # A view (``ReinterpretView(data=buf)``) is frozen.
+                object.__setattr__(holder, "data", new_buf)
                 return
             holder = inner
 
-    for candidate in operations:
+    def _swap_input(inp):
+        """``inp`` with ``old_buf`` replaced: a bare slot is swapped, a list of
+        inputs (``InputsKernel.inputs`` may nest one) is rebuilt, and a wrapper
+        chain has its link fixed in place."""
+        if inp is old_buf:
+            return new_buf
+        if isinstance(inp, (list, tuple)):
+            items = [_swap_input(item) for item in inp]
+            if all(a is b for a, b in zip(items, inp)):
+                return inp
+            return type(inp)(items)
+        _repoint_reference_chain(inp)
+        return inp
+
+    # all_ops descends into LoopNode bodies: a body can hold a mutation op, or
+    # an extern kernel Spyre does not run itself (a no-op, or one on another
+    # device), that references the old buffer.
+    for candidate in all_ops(operations):
         layout = getattr(candidate, "layout", None)
         if isinstance(layout, MutationLayoutSHOULDREMOVE):
             target = layout.target
@@ -3983,6 +4018,11 @@ def _repoint_mutation_targets(
                         nested_inputs[i] = new_buf
                     else:
                         _repoint_reference_chain(inp)
+
+        if isinstance(candidate, ir.InputsKernel) and candidate.inputs:
+            swapped = [_swap_input(inp) for inp in candidate.inputs]
+            if any(a is not b for a, b in zip(swapped, candidate.inputs)):
+                candidate.inputs = swapped
 
 
 def replace_computed_buffer_body(
@@ -4007,10 +4047,10 @@ def replace_computed_buffer_body(
     ``IRNode._current_origins``.  Layout propagation dispatches on those body
     origins, not the containing buffer's origins.  The ``get_default_sizes_body``
     cache is cleared on the new buffer so stale size results from the old body
-    are not reused.  Also repoints any ``MutationLayoutSHOULDREMOVE.target`` or
-    nested ``ir.WhileLoop.carried_inputs``/``.additional_inputs`` elsewhere in
-    ``operations`` that referenced the old object (see
-    ``_repoint_mutation_targets``).
+    are not reused.  Also repoints any ``MutationLayoutSHOULDREMOVE.target``,
+    nested ``ir.WhileLoop.carried_inputs``/``.additional_inputs`` or extern
+    kernel ``.inputs`` elsewhere in ``operations`` that referenced the old
+    object (see ``_repoint_direct_references``).
 
     Returns the replacement ComputedBuffer.
     """
@@ -4041,7 +4081,7 @@ def replace_computed_buffer_body(
 
     replace_op(operations, op, new_buf)
     _register_replacement(op, new_buf)
-    _repoint_mutation_targets(operations, op, new_buf)
+    _repoint_direct_references(operations, op, new_buf)
     return new_buf
 
 
@@ -4124,10 +4164,10 @@ def redirect_computed_buffer_reads(
     ``ComputedBuffer`` so the instance-keyed ``get_default_sizes_body`` cache is
     cleanly invalidated (the reconstruct is the reason both this helper and
     ``replace_computed_buffer_body`` rebuild rather than mutate in place). Also
-    repoints any ``MutationLayoutSHOULDREMOVE.target`` or nested
-    ``ir.WhileLoop.carried_inputs``/``.additional_inputs`` elsewhere in
-    ``operations`` that referenced the old object (see
-    ``_repoint_mutation_targets``).
+    repoints any ``MutationLayoutSHOULDREMOVE.target``, nested
+    ``ir.WhileLoop.carried_inputs``/``.additional_inputs`` or extern kernel
+    ``.inputs`` elsewhere in ``operations`` that referenced the old object (see
+    ``_repoint_direct_references``).
 
     Returns the replacement ComputedBuffer.
     """
@@ -4169,7 +4209,7 @@ def redirect_computed_buffer_reads(
 
     replace_op(operations, op, new_buf)
     _register_replacement(op, new_buf)
-    _repoint_mutation_targets(operations, op, new_buf)
+    _repoint_direct_references(operations, op, new_buf)
 
     # Invalidate the sizes/body cache so it is recomputed on next access with
     # the patched inner_fn.
@@ -4593,6 +4633,28 @@ def _is_matmul_op(op: Operation) -> bool:
     )
 
 
+def _is_k_fast_op(op: Operation) -> bool:
+    if not isinstance(op, ComputedBuffer) or not isinstance(op.data, Reduction):
+        return False
+    reduction = op.data.reduction_type
+    return reduction in MATMUL_REDUCTION_OPS or (
+        config.k_fast_plain_reductions and reduction in K_FAST_REDUCTION_OPS
+    )
+
+
+def _k_fast_dim(
+    op: Operation, splits: dict[sympy.Symbol, int]
+) -> Optional[sympy.Symbol]:
+    """The loop whose slices K-fast puts on adjacent cores, if ``op`` has one.
+
+    Codegen (``spyre_kernel._finalize_core_mapping``) uses the same rule.
+    """
+    if not _is_k_fast_op(op):
+        return None
+    write = next(iter(op_read_writes(op).writes))
+    return split_reduction_dim(splits, write.index.free_symbols)
+
+
 def is_topk(op: Operation) -> bool:
     """Return True iff ``op`` is a ``ComputedBuffer`` computing a topk reduction."""
     return (
@@ -4666,7 +4728,7 @@ class _ViewPrep:
     num_stick_dim: Optional[int]
     num_stick: int
     num_stick_stride: int
-    is_matmul: bool
+    k_fast: bool
     # Finished views of this ``(op, dep, buf_name)``, keyed by candidate (see
     # ``_per_core_view_from_prep``). Every prep gets its own dict.
     view_cache: dict = field(default_factory=dict, compare=False, repr=False)
@@ -4752,7 +4814,7 @@ def _prepare_per_core_view(
         num_stick_dim=num_stick_dim,
         num_stick=num_stick,
         num_stick_stride=num_stick_stride,
-        is_matmul=_is_matmul_op(op),
+        k_fast=_is_k_fast_op(op),
     )
 
 
@@ -4768,7 +4830,7 @@ def _per_core_view_from_prep(
     Views from candidate splits are memoized on ``prep``: the same producer and
     consumer candidates are viewed once per residency edge they take part in.
     The result depends only on ``prep``, the splits, whether any reduction axis
-    is split, and the three config flags read below, and it is immutable.
+    is split, and the two config flags read below, and it is immutable.
     """
     has_partial_reduction = any(n > 1 for n in (reduction_splits or {}).values())
     if ownership is not None or prep is None:
@@ -4780,7 +4842,6 @@ def _per_core_view_from_prep(
         has_partial_reduction,
         config.lx_planner_relayout,
         config.lx_extended_ownership,
-        config.core_id_k_fast_emission,
     )
     result = prep.view_cache.get(key)
     if result is None:
@@ -4857,11 +4918,15 @@ def _per_core_view_from_prep_uncached(
             return core_to_slot
         iter_symbols = tuple(iter_space)
         dim_splits = tuple(int(per_sym[sym]) for sym in iter_symbols)
-        contiguous_dim = (
-            len(dim_splits) - 1
-            if prep.is_matmul and config.core_id_k_fast_emission
+        # _k_fast_dim's rule, read off the prep.
+        reduced = (
+            split_reduction_dim(
+                dict(zip(iter_symbols, dim_splits)), prep.write_index.free_symbols
+            )
+            if prep.k_fast
             else None
         )
+        contiguous_dim = None if reduced is None else iter_symbols.index(reduced)
         if ownership is not None:
             if set(ownership.work_slices) != set(iter_symbols) or set(
                 ownership.core_id_to_work_slice
@@ -5165,6 +5230,11 @@ def tile_ownership_view(
     covers only part of a dim looks like one that covers all of it. A caller
     must rule such reads out (``buffer_not_read_in_full``) before trusting a
     match.
+
+    A count need not divide its symbol's extent (#741): every tile is then
+    ``ceil(extent / count)`` long and the last one runs into padding, so the
+    view is taken over the extent rounded up to whole tiles
+    (:func:`_round_up_uneven_tiles`).
     """
     if prep is None:
         return None
@@ -5173,6 +5243,9 @@ def tile_ownership_view(
     if len(set(tile_syms)) != len(tile_syms) or not set(tile_syms) <= set(iter_symbols):
         return None
     counts = dict(tile_splits)
+    prep = _round_up_uneven_tiles(prep, counts)
+    if prep is None:
+        return None
     tiles = math.prod(counts.values())
     # core_to_slice_mapping varies its first dim fastest; the innermost level
     # must, so the levels go in reversed.
@@ -5193,6 +5266,56 @@ def tile_ownership_view(
         # the same ownership as no tiling at all, whatever the tile count.
         return PerCoreView(work_slice_dims=(), core_to_slot=(), num_cores=1)
     return view
+
+
+def bare_device_dim(coords: Sequence[Expr], symbol: sympy.Symbol) -> int | None:
+    """The one device dim whose coordinate is ``symbol`` itself, or None.
+
+    None as well when ``symbol`` also appears in another coordinate, or when
+    that dim is the in-stick one (the last).
+    """
+    carrying = [j for j, coord in enumerate(coords) if symbol in coord.free_symbols]
+    if len(carrying) != 1 or carrying[0] == len(coords) - 1:
+        return None
+    return carrying[0] if coords[carrying[0]] == symbol else None
+
+
+def _round_up_uneven_tiles(
+    prep: _ViewPrep, counts: Mapping[sympy.Symbol, int]
+) -> Optional[_ViewPrep]:
+    """``prep`` with every extent its count does not divide rounded up to whole
+    tiles, or None where that cannot be done.
+
+    Tiles of ``ceil(extent / count)`` cover the rounded-up extent exactly, and
+    the dim that ``symbol`` alone indexes is taken to be that long, as a padded
+    buffer or a tile-sized scratch would be. Producer and consumer of a buffer
+    round it the same way, so a view compares their partitions as it does an
+    even tiling's. Where the symbol indexes no such dim, the last tile has no
+    padding to run into, and the view is not representable. Symbolic extents
+    are left alone: a symbolic count divides them by construction.
+    """
+    iter_space = dict(prep.iter_space)
+    device_size = list(prep.device_size)
+    for sym, count in counts.items():
+        entry = iter_space[sym]
+        extent = entry[0] if isinstance(entry, tuple) else entry
+        if not sympy.sympify(extent).is_number or int(extent) % count == 0:
+            continue
+        dim = bare_device_dim(prep.dep_device_coordinates, sym)
+        if dim is None:
+            return None
+        padded = -(-int(extent) // count) * count
+        iter_space[sym] = (padded, *entry[1:]) if isinstance(entry, tuple) else padded
+        device_size[dim] = padded
+    if iter_space == prep.iter_space:
+        return prep
+    return dataclasses.replace(
+        prep,
+        iter_space=iter_space,
+        device_size=device_size,
+        view_cache={},
+        ownership_proofs={},
+    )
 
 
 def _view_placement(prep: _ViewPrep, host_stride: int) -> Optional[tuple[int, int]]:
