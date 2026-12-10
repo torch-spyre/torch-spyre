@@ -597,6 +597,8 @@ kernel preparation keeps it, the carry and its in-loop updates stay in LX.
 Existing core-domain, capacity, lifetime and whole-source fallback
 restrictions still apply; this does not change the work chooser's policy.
 
+(split-k-results-in-lx)=
+
 #### Split-K results in LX
 
 For `A[128,256] @ B[256,128]`, let eight producer cores use
