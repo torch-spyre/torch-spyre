@@ -123,12 +123,14 @@ class TestAllocatorSpillReasons(TestCase):
         barred = LifetimeBoundBuffer(
             "barred", 64, [0, 1], residency_reason="op not allowed"
         )
-        first = LifetimeBoundBuffer("first", 128, [0, 2])
+        first = LifetimeBoundBuffer("first", 128, [0, 1])
         return FirstFitLayoutSolver([barred, first, *extra], 128, 1).plan_layout()
 
     def test_placement_allocator(self):
-        # "late" is live while "first" fills the scratchpad.
-        allocation = self._solve(LifetimeBoundBuffer("late", 128, [1, 2]))
+        # "first" and "late" contend for the one 128-byte slot. "first" has
+        # the shorter lifetime, so first-fit's shortest-first order places it
+        # and "late" cannot fit.
+        allocation = self._solve(LifetimeBoundBuffer("late", 128, [0, 2]))
         graph = types.SimpleNamespace(operations=[])
         reasons = ScratchpadAllocator(FirstFitLayoutSolver, 128)._get_spill_reasons(
             graph, allocation
@@ -138,7 +140,7 @@ class TestAllocatorSpillReasons(TestCase):
         self.assertIn("no room on scratchpad", reasons["late"])
 
     def test_joint_allocator_reports_only_what_the_solver_said(self):
-        allocation = self._solve(LifetimeBoundBuffer("late", 128, [1, 2]))
+        allocation = self._solve(LifetimeBoundBuffer("late", 128, [0, 2]))
         graph = types.SimpleNamespace(operations=[])
         reasons = CoOptimizingAllocator(FirstFitLayoutSolver, 128)._get_spill_reasons(
             graph, allocation
