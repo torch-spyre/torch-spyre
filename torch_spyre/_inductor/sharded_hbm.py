@@ -46,9 +46,9 @@ Two op kinds are admitted:
   read's shard dim is its own contraction dim), so the two shard dims may
   differ numerically (x [M, K] Shard(1) with W [K, N] Shard(0)) or
   coincide (the nn.Linear form: the weight stored [N, K] Shard(1), read
-  through its transpose -- admitted by the planner, but it fails later
-  at the chunk-addressability gate because the in-graph transpose
-  permutes the weight's layout; #7017). The contraction symbol is pinned to
+  through its transpose -- admitted by the planner; the transpose's
+  restickify copy is chunk-addressable under the relaxed rule for
+  internal intermediates, #7017). The contraction symbol is pinned to
   ``num_shards``, so core c computes a partial result from its own slices
   and the backend combines the partials across cores, as for split-K of
   an ordinary matmul; the result is an ordinary unsharded tensor, like a

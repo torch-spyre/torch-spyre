@@ -956,6 +956,137 @@ def test_committed_layout_addresses_default_bytes():
     )
 
 
+def test_committed_layout_fits_default_chunks():
+    """Unit test of the relaxed chunk rule (#7017,
+    ``_committed_layout_fits_default_chunks``): a re-factorized committed
+    layout may use chunk addressing for an INTERNAL sharded intermediate
+    when every shard's host range still maps into its core's chunk. No
+    device needed, same as the strict predicate's unit test above.
+
+    The measured positive: at 8 shards the transpose copy of a [64, 512]
+    weight commits [1, 512, 64]@stride_map[32768, 1, 512] where the
+    default is [8, 64, 64]@[64, 512, 1]. The address function differs from
+    the default's (host dim 0 rides the 64-wide stride-1 dim, host dim 1
+    the 512 sticks), but host dim 1's single device dim advances 64
+    elements per index, so shard t's own contribution spans
+    [4096t, 4096t+4096) -- exactly chunk t -- and host dim 0 adds [0, 64).
+    """
+    import sympy
+
+    from torch_spyre._C import SpyreTensorLayout
+    from torch_spyre._inductor.ir import FixedTiledLayout
+    from torch_spyre._inductor.sharded_hbm import _shard_device_bytes
+    from torch_spyre._inductor.spyre_kernel import (
+        _committed_layout_fits_default_chunks,
+    )
+
+    def tiled(size, stride, stl):
+        return FixedTiledLayout(
+            torch.device("spyre"),
+            torch.float16,
+            [sympy.Integer(s) for s in size],
+            [sympy.Integer(s) for s in stride],
+            stl,
+        )
+
+    dtype = SpyreTensorLayout([64, 512], torch.float16).device_dtype
+
+    def fits(stl, size, shard_dim, num_shards):
+        # size is always a 2-D host shape here: contiguous [cols, 1] strides.
+        host_stride = [sympy.Integer(size[1]), sympy.Integer(1)]
+        return _committed_layout_fits_default_chunks(
+            tiled(size, host_stride, stl),
+            SpyreTensorLayout(size, torch.float16),
+            shard_dim,
+            num_shards,
+            _shard_device_bytes(size, torch.float16, shard_dim, num_shards),
+        )
+
+    # The #7017 transpose copy: admitted.
+    assert fits(
+        SpyreTensorLayout(
+            [1, 512, 64],
+            [32768, 1, 512],
+            dtype,
+            {(0, 2): 64, (1,): 512},
+        ),
+        [64, 512],
+        1,
+        8,
+    )
+
+    # The same layout sharded on dim 0 instead: host dim 0's group is the
+    # 64-wide stride-1 device dim, so shard t's base contribution is 8t
+    # elements -- the shard bases do not land at the chunk starts
+    # (chunk = 4096 elements of the [8, 512] local shape). Rejected by the
+    # lower-bound check.
+    assert not fits(
+        SpyreTensorLayout(
+            [1, 512, 64],
+            [32768, 1, 512],
+            dtype,
+            {(0, 2): 64, (1,): 512},
+        ),
+        [64, 512],
+        0,
+        8,
+    )
+
+    # A shard-crossing arrangement: same shape, host side fully natural
+    # (the same (extent, coefficient) multiset as the default), same
+    # footprint, but host dim 0's device dim advances 512 elements per
+    # row -- rows cross chunk boundaries (63*512 far beyond the 4096-
+    # element chunk). Rejected by the upper-bound check.
+    assert not fits(
+        SpyreTensorLayout(
+            [64, 8, 64],
+            [512, 64, 1],
+            dtype,
+            {(0,): 64, (1, 2): 512},
+        ),
+        [64, 512],
+        1,
+        8,
+    )
+
+    # A padded restickify (measured on the [32, 512] issue example): the
+    # committed device dims [8, 64, 64] hold the default [8, 32, 64]'s
+    # data with the row dim padded 32 -> 64. The valid elements address
+    # the same slots as the default, but the committed footprint (32768)
+    # is twice the default's (16384), so stick-granular writes would run
+    # past the chunk. Rejected by the footprint check (and by the
+    # upper-bound one).
+    assert not fits(
+        SpyreTensorLayout(
+            [8, 64, 64],
+            [64, 512, 1],
+            dtype,
+            {(0, 2): 512, (1,): 32},
+        ),
+        [32, 512],
+        1,
+        8,
+    )
+
+    # Host-side rejections are shared with the strict rule and covered by
+    # test_committed_layout_addresses_default_bytes; one representative
+    # here: an expanded host dim (stride 0) never reaches this rule's
+    # shard arithmetic.
+    expanded = SpyreTensorLayout(
+        [1, 512, 64],
+        [32768, 0, 512],
+        dtype,
+        {(0, 2): 64, (1,): 512},
+    )
+    assert not _committed_layout_fits_default_chunks(
+        tiled([64, 512], [512, 0], expanded),
+        SpyreTensorLayout([64, 512], torch.float16),
+        1,
+        8,
+        _shard_device_bytes([64, 512], torch.float16, 1, 8),
+    )
+
+
 @requires_emulation
 @expects_raise
 def test_fused_flatten_sum_on_sharded_fails_closed():
