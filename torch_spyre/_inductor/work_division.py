@@ -15,6 +15,7 @@
 
 import builtins
 import dataclasses
+import functools
 import itertools
 import sympy
 import logging
@@ -51,6 +52,7 @@ from .ir import (
 )
 from .logging_utils import get_inductor_logger
 from .op_spec import IndirectAccess
+from .padding import pad_iteration_space
 from .lx_read_contracts import (
     LocalReadGeometry,
     has_partial_read,
@@ -59,11 +61,8 @@ from .lx_read_contracts import (
 from .pass_utils import (
     PerCoreView,
     SchedNodeArg,
-    compute_granularity,
-    compute_max_size,
     concretize_expr,
     device_coordinates,
-    finite_upper_or_none,
     get_mem_deps_from_rw,
     input_layout_for_operation,
     invert_per_core_view,
@@ -120,79 +119,18 @@ class TensorDep:
         )
 
 
-# Per-symbol (max_size, granularity) bucket metadata for symbolic iteration vars.
-# Concrete iteration vars are absent from the dict — lookups default to the
-# concrete ``concretize_expr`` path via ``_effective_size`` / ``_valid_divisor_basis``.
-SymbolMeta = dict[Symbol, tuple[int, int]]
-
-
-def _collect_symbol_metadata(it_space: dict[Symbol, Expr]) -> SymbolMeta:
-    """Build ``{symbol: (max_size, granularity)}`` for opted-in symbolic dims.
-
-    An iteration var is "opted in" iff the user passed
-    ``mark_dynamic(max=...)`` -- that's exactly when ShapeEnv records a
-    finite upper bound. Auto-dynamic symbols (Dynamo promoting an int on
-    retrace when a Python loop varies it) have no finite max, so we skip
-    them here and let them fall through to the existing
-    ``concretize_expr`` + ``optimization_hint`` path.
-
-    Concrete dims (no free symbols) are also omitted, so callers can use
-    ``v in meta`` to detect both cases.
-
-    Deprecated. Serves the symbolic-SDSC route, which the explicit-loop route
-    supersedes. On the loop route this returns EMPTY, because there the body op's
-    iteration space is a static tile, so callers must treat empty as normal.
-    TODO(issue#5890): remove with the rest of the symbolic-SDSC route.
-    """
-    meta: SymbolMeta = {}
-    for sym, expr in it_space.items():
-        if not (hasattr(expr, "free_symbols") and expr.free_symbols):
-            continue
-        if finite_upper_or_none(expr) is None:
-            logger.debug(
-                f"[work_division/symbolic] skipping auto-dynamic symbol "
-                f"{sym}; use mark_dynamic(max=...) to enable symbolic planning"
-            )
-            continue
-        max_size = compute_max_size(expr)
-        granularity = compute_granularity(expr, max_size)
-        meta[sym] = (max_size, granularity)
-    if meta:
-        logger.info(
-            "[work_division/symbolic] collected symbol_meta: "
-            + ", ".join(f"{sym}=(max={ms}, gran={g})" for sym, (ms, g) in meta.items())
-        )
-    return meta
-
-
-def _effective_size(v: Symbol, it_space: dict[Symbol, Expr], meta: SymbolMeta) -> int:
-    """Return the canonical size of ``v`` for ranking and the span check.
-
-    For symbolic dims, this is ``max_size`` — the worst-case runtime footprint
-    that the compiled plan must remain legal against. For concrete dims, it
-    is the concretized integer range.
-    """
-    if v in meta:
-        return meta[v][0]
+def _effective_size(v: Symbol, it_space: dict[Symbol, Expr]) -> int:
+    """Return the concretized size of ``v`` for ranking and the span check."""
     return concretize_expr(it_space.get(v, 1))
 
 
-def _valid_divisor_basis(
-    v: Symbol, it_space: dict[Symbol, Expr], meta: SymbolMeta
-) -> int:
+def _valid_divisor_basis(v: Symbol, it_space: dict[Symbol, Expr]) -> int:
     """Return the integer whose divisors are valid split counts for ``v``.
 
-    For symbolic dims, this is ``granularity`` — the divisibility invariant
-    ``n | granularity`` ensures ``R / n`` stays integer for every admissible
-    runtime value ``R = granularity * k``. For concrete dims, it is just the
-    concretized size.
-
-    Absent dims (e.g. pool reduction dims ki/kj stripped from the
+    This is the concretized size. Absent dims (e.g. pool reduction dims ki/kj stripped from the
     work-division iteration space) return 1 — no valid split beyond 1,
     matching the hardware constraint that pool window dims are never split.
     """
-    if v in meta:
-        return meta[v][1]
     return concretize_expr(it_space.get(v, 1))
 
 
@@ -286,7 +224,6 @@ def _most_splittable_dim(
     splits: dict[Symbol, int],
     cores_used: int,
     max_cores: int,
-    symbol_meta: SymbolMeta,
     allowed_splits: dict[Symbol, frozenset[int]] | None = None,
     min_splits: dict[Symbol, int] | None = None,
 ) -> tuple[Symbol, int] | None:
@@ -295,7 +232,7 @@ def _most_splittable_dim(
     for d in dims:
         split = _largest_legal_split_from(
             d,
-            _valid_divisor_basis(d, iteration_space, symbol_meta),
+            _valid_divisor_basis(d, iteration_space),
             splits[d],
             cores_used,
             max_cores,
@@ -313,7 +250,6 @@ def multi_dim_iteration_space_split(
     output_dims: list[Symbol],
     reduction_dims: list[Symbol],
     min_splits: dict[Symbol, int] | None = None,
-    symbol_meta: SymbolMeta | None = None,
     allowed_splits: dict[Symbol, frozenset[int]] | None = None,
 ) -> dict[Symbol, int]:
     """Distribute max_cores across the iteration space.
@@ -324,10 +260,6 @@ def multi_dim_iteration_space_split(
       3. If this is a reduction op, pick the single most-splittable reduction dim
          for any remaining cores.
 
-    ``symbol_meta`` carries ``(max_size, granularity)`` for any symbolic dim.
-    A symbolic dimension uses ``granularity`` instead of its concretised size
-    so the chosen split divides every admissible runtime bucket evenly.
-
     ``mandatory_splits`` is a local merge of ``min_splits`` and the smallest
     legal factor for every domain that excludes one. Each selected factor
     reserves core budget before greedy distribution. A later factor may replace
@@ -336,7 +268,6 @@ def multi_dim_iteration_space_split(
 
     The product of all splits will be <= max_cores.
     """
-    symbol_meta = symbol_meta or {}
     is_reduction_included = bool(reduction_dims)
 
     splits = dict.fromkeys(iteration_space, 1)
@@ -380,12 +311,7 @@ def multi_dim_iteration_space_split(
     for v in output_dims:
         if cores_used >= max_cores:
             break
-        # Symbolic dims use granularity (divisibility invariant); concrete
-        # dims use the concretised size. _valid_divisor_basis picks per dim.
-        # TODO(issue#1372): remaining concrete sites use concretize_expr; once
-        #                   symbolic work division is end-to-end, this comment
-        #                   can be dropped.
-        basis = _valid_divisor_basis(v, iteration_space, symbol_meta)
+        basis = _valid_divisor_basis(v, iteration_space)
         best_split = _largest_legal_split_from(
             v,
             basis,
@@ -395,13 +321,6 @@ def multi_dim_iteration_space_split(
             allowed_splits,
             min_splits,
         )
-        if v in symbol_meta:
-            logger.info(
-                f"[work_division/symbolic] dim {v} (symbolic, max="
-                f"{symbol_meta[v][0]}, gran={symbol_meta[v][1]}): "
-                f"selected_split(basis={basis}, n_cores={max_cores // cores_used}) = "
-                f"{best_split}"
-            )
         if best_split > splits[v]:
             cores_used = cores_used // splits[v] * best_split
             splits[v] = best_split
@@ -416,7 +335,6 @@ def multi_dim_iteration_space_split(
             splits,
             cores_used,
             max_cores,
-            symbol_meta,
             allowed_splits,
             min_splits,
         )
@@ -441,7 +359,6 @@ def _qfp8wt_stick_coords(td: TensorDep) -> list[Expr]:
 def adjust_it_space_for_sticks(
     it_space: dict[Symbol, Expr],
     tensor_deps: list[TensorDep],
-    symbol_meta: SymbolMeta | None = None,
 ) -> tuple[dict[Symbol, Expr], dict[Symbol, int]]:
     """
     Return a copy of it_space with stick variables converted from elements to
@@ -468,7 +385,6 @@ def adjust_it_space_for_sticks(
 
     The original it_space is not mutated.
     """
-    symbol_meta = symbol_meta or {}
 
     # Pass 1: find the largest elems_per_stick per stick variable.
     adjusted_space = dict(it_space)
@@ -501,19 +417,6 @@ def adjust_it_space_for_sticks(
         stick_var = next(iter(stick_expr.free_symbols))
         if stick_var not in adjusted_space:
             continue
-        if stick_var in symbol_meta:
-            # Deprecated with _collect_symbol_metadata: reachable only when
-            # symbol_meta is non-empty, so never on the explicit-loop route.
-            # TODO(issue#5890): remove with the symbolic-SDSC route.
-            logger.info(
-                f"[work_division/symbolic] stick-dim guard raised: "
-                f"stick_var={stick_var} on tensor {td.dep.name} is symbolic"
-            )
-            raise Unsupported(
-                f"symbolic stick dim {stick_var} is not supported yet "
-                f"(tensor {td.dep.name}); symbolic dims must be non-stick "
-                f"(e.g. the leading batch dim)."
-            )
         stl = td.layout.device_layout
         elems_per_stick = stl.elems_per_stick()
         if stl.element_arrangement == ElementArrangement.DL16_TO_FP32:
@@ -535,6 +438,112 @@ def adjust_it_space_for_sticks(
     return adjusted_space, max_elems
 
 
+def adjust_it_space_for_padding(
+    op: Operation,
+    it_space: dict[Symbol, Expr],
+    input_tds: list[TensorDep],
+    output_td: TensorDep,
+) -> dict[Symbol, Expr]:
+    """:func:`pad_iteration_space` for an op's tensor deps."""
+    accesses = [
+        (td.device_coords, td.layout.device_layout.device_size)
+        for td in input_tds + [output_td]
+    ]
+    return pad_iteration_space(
+        op,
+        it_space,
+        output_td.device_coords,
+        dict(output_td.layout.device_layout.valid_elements),
+        accesses,
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class OpIterationSpace:
+    """An op's iteration space with its tensor deps, padded and stick-adjusted.
+
+    Attributes:
+        input_tds: The op's input tensor deps, one per read.
+        output_td: The op's output tensor dep.
+        it_space: Extent of each iteration var, in elements: the write ranges
+            plus any reduction ranges. A padded output dim has its padded
+            device extent (see :func:`adjust_it_space_for_padding`).
+        it_space_adjusted: ``it_space`` with each stick var counted in sticks
+            instead of elements (see :func:`adjust_it_space_for_sticks`).
+        stick_vars: Maps each stick var to its largest elements-per-stick
+            count across the tensor deps.
+    """
+
+    input_tds: list[TensorDep]
+    output_td: TensorDep
+    it_space: dict[Symbol, Expr]
+    it_space_adjusted: dict[Symbol, Expr]
+    stick_vars: dict[Symbol, int]
+
+    @property
+    def tensor_deps(self) -> list[TensorDep]:
+        return self.input_tds + [self.output_td]
+
+    @functools.cached_property
+    def coord_vars(self) -> set[Symbol]:
+        return {
+            v
+            for e in self.output_td.device_coords[:-1]
+            for v in e.free_symbols
+            if isinstance(v, Symbol)
+        }
+
+    @functools.cached_property
+    def reduction_vars(self) -> list[Symbol]:
+        return [v for v in self.it_space_adjusted if v not in self.coord_vars]
+
+
+def make_op_iteration_space(
+    op: ComputedBuffer,
+    args: list[SchedNodeArg],
+    it_space: dict[Symbol, Expr] | None = None,
+) -> OpIterationSpace:
+    """Build ``op``'s iteration space and tensor deps for work division.
+
+    The extents are padded first (see :func:`adjust_it_space_for_padding`), so
+    every later step sees the padded extents, and the stick-adjusted space is
+    derived from them.
+
+    Args:
+        op: The operation to divide.
+        args: ``op``'s memory dependencies, one per input.
+        it_space: (Optional) precomputed extents, such as a tiled frame's; used
+            as-is, without padding.
+    """
+    input_tds, output_td = collect_tensor_deps(op, args)
+    if it_space is None:
+        it_space = iteration_space_from_op(op)
+        # Unlike the stick adjustment below, nothing needs the unpadded extents.
+        it_space = adjust_it_space_for_padding(op, it_space, input_tds, output_td)
+
+    it_space_adjusted, stick_vars = adjust_it_space_for_sticks(
+        it_space, input_tds + [output_td]
+    )
+
+    return OpIterationSpace(
+        input_tds=input_tds,
+        output_td=output_td,
+        it_space=it_space,
+        it_space_adjusted=it_space_adjusted,
+        stick_vars=stick_vars,
+    )
+
+
+def padded_iteration_space(op: ComputedBuffer) -> dict[Symbol, Expr]:
+    """``op``'s iteration space, with each padded output dim grown to its padded
+    device extent, as work division and codegen see it."""
+    args = _apply_input_layout_overrides(op, get_mem_deps_from_rw(op_read_writes(op)))
+    input_tds, output_td = collect_tensor_deps(op, args)
+    return adjust_it_space_for_padding(
+        op, iteration_space_from_op(op), input_tds, output_td
+    )
+
+
 def _is_indirectly_accessed(td: TensorDep) -> bool:
     """Return whether td has a data-dependent indirect coordinate."""
     return any(coord.has(IndirectAccess) for coord in td.device_coords[:-1])
@@ -544,7 +553,6 @@ def get_per_core_span(
     td: TensorDep,
     splits: dict[Symbol, int],
     it_space_orig: dict[Symbol, Expr],
-    symbol_meta: SymbolMeta,
 ) -> int:
     """Compute per-core memory span in bytes for a tensor under the given splits.
 
@@ -563,10 +571,6 @@ def get_per_core_span(
     stick-adjusted copy, because device coordinate expressions are written in
     terms of element indices.
 
-    For symbolic dims, the per-dim range ``R`` is the ``max_size`` from
-    ``symbol_meta`` divided by the dim's split count — the worst-case runtime
-    footprint that any compiled plan must remain legal against.
-
     The intact operand of a size-1 restickify also sweeps its gap dim on every
     core (``TensorDep.sweep_dim``), so its span is at least that sweep.  A
     restickify walks the other operand's stick in whole sticks, so a dim that a
@@ -574,7 +578,7 @@ def get_per_core_span(
     device extent: a dim padded from 20 to 64 spans 64 slices, not 20.
     """
     return max(
-        _coordinate_span(td, splits, it_space_orig, symbol_meta),
+        _coordinate_span(td, splits, it_space_orig),
         _restickify_sweep_span(td),
     )
 
@@ -597,7 +601,6 @@ def _coordinate_span(
     td: TensorDep,
     splits: dict[Symbol, int],
     it_space_orig: dict[Symbol, Expr],
-    symbol_meta: SymbolMeta,
 ) -> int:
     """Per-core span of the dims ``td``'s coordinates index (see get_per_core_span)."""
     device_size = td.layout.device_layout.device_size
@@ -610,9 +613,8 @@ def _coordinate_span(
         for v in coord.free_symbols:
             term = coord.xreplace(dict.fromkeys(coord.free_symbols - {v}, Integer(0)))
             # Per-core span is a hardware-bound quantity that must be checked
-            # against MAX_SPAN_BYTES. For symbolic dims we use ``max_size``
-            # (the worst-case footprint, also the HBM allocation footprint).
-            R = _effective_size(v, it_space_orig, symbol_meta)
+            # against MAX_SPAN_BYTES.
+            R = _effective_size(v, it_space_orig)
             if v in td.whole_stick_vars and coord == v:
                 R = max(R, int(device_size[d]))
             R //= splits.get(v, 1)
@@ -630,13 +632,12 @@ def raise_if_per_core_overflow(
     it_space_orig: dict[Symbol, Expr],
     splits: dict[Symbol, int],
     op_name: str,
-    symbol_meta: SymbolMeta,
 ) -> None:
     """Raise Unsupported if any tensor's per-core memory span exceeds MAX_SPAN_BYTES."""
     for td in tensor_deps:
         if _is_indirectly_accessed(td):
             continue
-        per_core_span = get_per_core_span(td, splits, it_space_orig, symbol_meta)
+        per_core_span = get_per_core_span(td, splits, it_space_orig)
         if per_core_span > MAX_SPAN_BYTES:
             dl = td.layout.device_layout
             gap_note = (
@@ -654,13 +655,36 @@ def raise_if_per_core_overflow(
             )
 
 
+def fits_span_without_tiling(op: ComputedBuffer, max_cores: int) -> bool:
+    """Whether work division alone keeps every per-core span within the limit.
+
+    Runs the search ``work_distribution_pass`` runs and the check it then
+    applies, committing nothing.
+    """
+    try:
+        ctx = work_division_context_for_op(op, max_cores)
+        assert ctx is not None  # untiled contexts always exist
+        splits = must_split_vars(
+            ctx.tensor_deps,
+            ctx.it_space,
+            ctx.it_space_adjusted,
+            ctx.stick_vars,
+            max_cores,
+            allowed_splits=ctx.constraints.allowed_splits,
+            blocked=ctx.constraints.blocked,
+        )
+        raise_if_per_core_overflow(ctx.tensor_deps, ctx.it_space, splits, op.get_name())
+    except Unsupported:
+        return False
+    return True
+
+
 def must_split_vars(
     tensor_deps: list[TensorDep],
     it_space_orig: dict[Symbol, Expr],
     it_space_adjusted: dict[Symbol, Expr],
     stick_vars: dict[Symbol, int],
     max_cores: int,
-    symbol_meta: SymbolMeta,
     allowed_splits: dict[Symbol, frozenset[int]] | None = None,
     blocked: set[Symbol] | None = None,
 ) -> dict[Symbol, int]:
@@ -676,34 +700,22 @@ def must_split_vars(
     Gives up on a dimension when the committed splits still leave it evaluating
     to > 1, meaning inner dimensions cannot reduce the span further.
 
-    For symbolic dims, ``symbol_meta`` supplies ``(max_size, granularity)``.
-    The Cartesian search enumerates ``divisors(granularity)`` (not
-    ``divisors(max_size)``) so every chosen split divides every admissible
-    runtime bucket evenly. The span check itself uses ``max_size`` as the
-    worst-case footprint.
-
     Args:
         tensor_deps: List of tensor dependencies to check
         it_space_orig: Original iteration space (element-valued)
         it_space_adjusted: Adjusted iteration space (stick-valued for stick vars)
         stick_vars: Mapping of stick variables to elements per stick
         max_cores: Maximum number of cores available
-        symbol_meta: Per-symbol (max_size, granularity) for symbolic dims
         allowed_splits: Optional hard legal split factors per symbol
         blocked: Dimensions that must remain unsplit
 
     Returns a dict mapping Symbol -> number of slices.
     """
-    # TODO: use compute_max_size(...) / compute_granularity(...) from pass_utils.py
-    # for symbolic path. Refer to #2287 for details.
     accumulated_splits: dict[Symbol, int] = {}
     blocked = blocked or set()
 
     for td in tensor_deps:
-        if (
-            get_per_core_span(td, accumulated_splits, it_space_orig, symbol_meta)
-            <= MAX_SPAN_BYTES
-        ):
+        if get_per_core_span(td, accumulated_splits, it_space_orig) <= MAX_SPAN_BYTES:
             continue
 
         for coord in td.device_coords[:-1]:
@@ -711,11 +723,8 @@ def must_split_vars(
             # ``s0 > 1`` returns a sympy Relational whose truth value is
             # undefined.  Span filtering here is a structural decision that
             # needs a concrete answer.
-            # TODO(issue#1372): Symbolic work division will keep this symbolic.
             split_vars = [
-                v
-                for v in coord.free_symbols
-                if _effective_size(v, it_space_orig, symbol_meta) > 1
+                v for v in coord.free_symbols if _effective_size(v, it_space_orig) > 1
             ]
             if not split_vars:
                 continue
@@ -724,9 +733,7 @@ def must_split_vars(
                 if v in blocked:
                     return [1]
                 current_min = accumulated_splits.get(v, 1)
-                if v in symbol_meta:
-                    basis = symbol_meta[v][1]
-                elif v in stick_vars:
+                if v in stick_vars:
                     basis = concretize_expr(it_space_adjusted[v])
                 else:
                     basis = concretize_expr(it_space_orig[v])
@@ -742,7 +749,7 @@ def must_split_vars(
                 if not candidates:
                     raise Unsupported(
                         f"No valid split for variable {v} "
-                        f"(orig_size={_effective_size(v, it_space_orig, symbol_meta)}, "
+                        f"(orig_size={_effective_size(v, it_space_orig)}, "
                         f"min_required={accumulated_splits.get(v, 1)}) "
                         f"for tensor {td.dep.name}."
                     )
@@ -765,7 +772,7 @@ def must_split_vars(
                 if math.prod(trial.values()) > max_cores:
                     continue
 
-                span = get_per_core_span(td, trial, it_space_orig, symbol_meta)
+                span = get_per_core_span(td, trial, it_space_orig)
 
                 if span <= MAX_SPAN_BYTES:
                     if best_within is None or (math.prod(combo), -span) < (
@@ -797,14 +804,12 @@ def must_split_vars(
 
             # Still above the limit. If this coord still evaluates to > 1 under
             # the committed splits, inner dimensions cannot reduce the span further.
-            # Use _effective_size so symbolic dims substitute their max_size
-            # rather than a misleading optimization_hint.
             per_core_coord_size = (
                 max(
                     int(
                         coord.xreplace(
                             {
-                                v: _effective_size(v, it_space_orig, symbol_meta)
+                                v: _effective_size(v, it_space_orig)
                                 // accumulated_splits.get(v, 1)
                                 - 1
                                 for v in coord.free_symbols
@@ -831,7 +836,6 @@ def prioritize_indirect_scatter_dimensions(
     op: ComputedBuffer,
     output: TensorDep,
     it_space_adjusted: dict[Symbol, Expr],
-    symbol_meta: SymbolMeta | None = None,
 ) -> tuple[list[Symbol], list[Symbol]]:
     """Prioritize overwrite-scatter entry dims as output work.
 
@@ -839,9 +843,7 @@ def prioritize_indirect_scatter_dimensions(
     coordinates. They otherwise look like reductions and never split for this
     non-reduction op. This is priority policy, not a legality constraint.
     """
-    output_dims, reduction_dims = prioritize_dimensions(
-        output, it_space_adjusted, symbol_meta
-    )
+    output_dims, reduction_dims = prioritize_dimensions(output, it_space_adjusted)
     from .pass_utils import indirect_store_entry_syms
 
     entry_dims = indirect_store_entry_syms(op)
@@ -854,21 +856,16 @@ def prioritize_indirect_scatter_dimensions(
 def prioritize_dimensions(
     output: TensorDep,
     it_space_adjusted: dict[Symbol, Expr],
-    symbol_meta: SymbolMeta | None = None,
 ) -> tuple[list[Symbol], list[Symbol]]:
     """Partition iteration variables into output dims and reduction dims.
 
     Output dims are those whose symbols appear in the output tensor's device
     coordinate expressions (excluding the stick coordinate). Reduction dims are
-    the remainder. Both lists are sorted by decreasing size — for symbolic
-    dims the canonical size is ``max_size`` from ``symbol_meta``, preserving
-    the existing "largest-output-dim-first" policy under the extension that a
-    symbolic dim's size is its bucket upper bound.
+    the remainder. Both lists are sorted by decreasing size.
 
     Variables already committed as min_splits should be filtered out of
     it_space_adjusted before calling this function.
     """
-    symbol_meta = symbol_meta or {}
     coord_vars = {v for e in output.device_coords[:-1] for v in e.free_symbols}
 
     output_pairs: list[tuple[Symbol, Expr]] = []
@@ -876,10 +873,10 @@ def prioritize_dimensions(
     for s, e in it_space_adjusted.items():
         (output_pairs if s in coord_vars else reduction_pairs).append((s, e))
 
-    # Sort by decreasing size (concrete for static dims, max_size for symbolic).
+    # Sort by decreasing size.
     def _size_key(t: tuple[Symbol, Expr]) -> int:
         sym, _ = t
-        return _effective_size(sym, it_space_adjusted, symbol_meta)
+        return _effective_size(sym, it_space_adjusted)
 
     output_pairs.sort(key=_size_key, reverse=True)
     reduction_pairs.sort(key=_size_key, reverse=True)
@@ -991,7 +988,6 @@ class WorkDivisionContext:
     # The same ranges with stick vars counted in sticks -- the divisible axes.
     it_space_adjusted: dict[Symbol, Expr]
     stick_vars: dict[Symbol, int]
-    symbol_meta: SymbolMeta
     tensor_deps: list[TensorDep]
     # Dims absent from the output's device coordinates, i.e. reduction (K) dims.
     reduction_vars: list[Symbol]
@@ -1012,6 +1008,56 @@ class WorkDivisionContext:
         default_factory=dict, init=False, repr=False, compare=False
     )
 
+    @classmethod
+    def from_op_iteration_space(
+        cls,
+        op: ComputedBuffer,
+        oi_space: OpIterationSpace,
+        max_cores: int | None = None,
+    ) -> "WorkDivisionContext":
+        """The context for dividing ``op`` over ``oi_space``.
+
+        ``oi_space``'s extents are the ones divided, whether padded or a tiled
+        frame's. The op's constraints are collected against them with nothing
+        committed yet, and the span floors are computed in the same frame.
+
+        The scheduler transport's check is the exception: it judges a split
+        against ``op``'s own, untiled and unpadded extents, the frame the
+        transport decodes in (see ``representable_by_index_coeff``), so
+        ``transport_it_space`` is read off ``op``, not ``oi_space``. The
+        transport indexes are still chosen from ``oi_space``; the choice depends
+        only on the iteration symbols, not their extents.
+
+        Raises ``Unsupported`` where :func:`_compute_span_floors` does.
+        """
+        constraint_ctx = WorkDivConstraintContext.from_op_iteration_space(
+            op, oi_space, committed_splits={}
+        )
+        constraints = collect_work_division_constraints(constraint_ctx)
+        span_min_splits = (
+            _compute_span_floors(constraint_ctx, constraints)
+            if _has_span_floors(op)
+            else {}
+        )
+        indexes = work_division_transport_indexes(
+            op, op_read_writes(op), oi_space.it_space
+        )
+        write_index, read_index = indexes if indexes is not None else (None, None)
+        return cls(
+            op=op,
+            max_cores=max_cores,
+            it_space=oi_space.it_space,
+            it_space_adjusted=oi_space.it_space_adjusted,
+            stick_vars=oi_space.stick_vars,
+            tensor_deps=oi_space.tensor_deps,
+            reduction_vars=oi_space.reduction_vars,
+            constraints=constraints,
+            span_min_splits=span_min_splits,
+            write_index=write_index,
+            read_index=read_index,
+            transport_it_space=iteration_space_from_op(op),
+        )
+
     @property
     def axes(self) -> list[Symbol]:
         """The divisible axes, in the order a candidate split is keyed by."""
@@ -1027,9 +1073,7 @@ class WorkDivisionContext:
         exact domain excludes it.
         """
         if v not in self._factor_domains:
-            if v in self.symbol_meta:
-                basis = self.symbol_meta[v][1]  # granularity
-            elif v in self.stick_vars:
+            if v in self.stick_vars:
                 basis = concretize_expr(self.it_space_adjusted[v])  # stick count
             else:
                 basis = concretize_expr(self.it_space[v])  # element count
@@ -1109,8 +1153,7 @@ class WorkDivisionContext:
 
     def _spans_within_cap(self, splits: dict[Symbol, int]) -> bool:
         return all(
-            get_per_core_span(td, splits, self.it_space, self.symbol_meta)
-            <= MAX_SPAN_BYTES
+            get_per_core_span(td, splits, self.it_space) <= MAX_SPAN_BYTES
             for td in self.tensor_deps
         )
 
@@ -1159,64 +1202,17 @@ def work_division_context_for_op(
     a span relaxes them. Raises ``Unsupported`` where
     :func:`_compute_span_floors` does.
     """
-    transport_it_space = iteration_space_from_op(op)
-    it_space = transport_it_space
+    frame_it_space = None
     if tiling is not None and not tiling.is_untiled:
         from .wsr.tile_prediction import predict_frame
 
         frame = predict_frame(op, tiling)
         if frame is None:
             return None
-        it_space = frame.iter_space
-    rw = op_read_writes(op)
-    input_tds, output_td = collect_tensor_deps(
-        op,
-        _apply_input_layout_overrides(op, get_mem_deps_from_rw(rw)),
-    )
-    symbol_meta = _collect_symbol_metadata(it_space)
-    it_space_adjusted, stick_vars = adjust_it_space_for_sticks(
-        it_space, input_tds + [output_td], symbol_meta
-    )
-    coord_vars = {
-        v
-        for e in output_td.device_coords[:-1]
-        for v in e.free_symbols
-        if isinstance(v, Symbol)
-    }
-    reduction_vars = [v for v in it_space_adjusted if v not in coord_vars]
-    constraint_ctx = WorkDivConstraintContext(
-        op=op,
-        it_space=it_space,
-        it_space_adjusted=it_space_adjusted,
-        output_td=output_td,
-        input_tds=input_tds,
-        stick_vars=stick_vars,
-        reduction_vars=reduction_vars,
-        committed_splits={},
-    )
-    constraint_result = collect_work_division_constraints(constraint_ctx)
-    span_min_splits = (
-        _compute_span_floors(constraint_ctx, constraint_result, symbol_meta)
-        if _has_span_floors(op)
-        else {}
-    )
-    indexes = work_division_transport_indexes(op, rw, it_space)
-    write_index, read_index = indexes if indexes is not None else (None, None)
-    return WorkDivisionContext(
-        op=op,
-        max_cores=max_cores,
-        it_space=it_space,
-        it_space_adjusted=it_space_adjusted,
-        stick_vars=stick_vars,
-        symbol_meta=symbol_meta,
-        tensor_deps=input_tds + [output_td],
-        reduction_vars=reduction_vars,
-        constraints=constraint_result,
-        span_min_splits=span_min_splits,
-        write_index=write_index,
-        read_index=read_index,
-        transport_it_space=transport_it_space,
-    )
+        frame_it_space = frame.iter_space
+    args = _apply_input_layout_overrides(op, get_mem_deps_from_rw(op_read_writes(op)))
+    oi_space = make_op_iteration_space(op, args, frame_it_space)
+    return WorkDivisionContext.from_op_iteration_space(op, oi_space, max_cores)
 
 
 def enumerate_work_division_candidates(
@@ -2131,7 +2127,6 @@ def _commit_user_splits(op: ComputedBuffer, splits: dict[Symbol, int]) -> None:
 def _compute_span_floors(
     ctx: WorkDivConstraintContext,
     constraints: ConstraintResult,
-    symbol_meta: SymbolMeta,
 ) -> dict[Symbol, int]:
     """Hard minimum splits for MAX_SPAN_BYTES in the frame ``ctx`` describes.
 
@@ -2156,7 +2151,6 @@ def _compute_span_floors(
         ctx.it_space_adjusted,
         ctx.stick_vars,
         _validate_max_cores(),
-        symbol_meta,
         constraints.allowed_splits,
         constraints.blocked,
     )
@@ -2192,7 +2186,7 @@ def _compute_span_floors(
             f"span floors {ctx.op.get_name()}: cores={math.prod(min_splits.values())}, "
             f"iteration_space={ctx.it_space}, "
             f"it_space_adjusted={ctx.it_space_adjusted}, "
-            f"symbol_meta={symbol_meta}, min_splits={min_splits}"
+            f"min_splits={min_splits}"
         )
     return min_splits
 
@@ -2203,7 +2197,6 @@ def _default_split(
     output_td: TensorDep,
     committed_splits: dict[Symbol, int],
     max_cores: int,
-    symbol_meta: SymbolMeta,
     blocked: set[Symbol],
     allowed_splits: dict[Symbol, frozenset[int]],
 ) -> tuple[dict[Symbol, int], list[Symbol], list[Symbol]]:
@@ -2213,7 +2206,7 @@ def _default_split(
     caller logs. Shared by work_distribution_pass and cost_model_matmul_division.
     """
     output_dims, reduction_dims = prioritize_indirect_scatter_dimensions(
-        op, output_td, it_space_adjusted, symbol_meta
+        op, output_td, it_space_adjusted
     )
 
     # If the span floors already split a reduction dimension, grow only that
@@ -2242,7 +2235,6 @@ def _default_split(
         output_dims,
         reduction_dims,
         committed_splits,
-        symbol_meta,
         allowed_splits,
     )
     return splits, output_dims, reduction_dims
@@ -2257,32 +2249,10 @@ def work_distribution_pass(
 
     Starts from the op's span floors, then fills remaining cores by priority.
     """
-    it_space = iteration_space_from_op(op)
-    input_tds, output_td = collect_tensor_deps(op, args)
-    all_tds = input_tds + [output_td]
+    oi_space = make_op_iteration_space(op, args)
 
-    symbol_meta = _collect_symbol_metadata(it_space)
-
-    it_space_adjusted, stick_vars = adjust_it_space_for_sticks(
-        it_space, all_tds, symbol_meta
-    )
-
-    coord_vars = {
-        v
-        for e in output_td.device_coords[:-1]
-        for v in e.free_symbols
-        if isinstance(v, Symbol)
-    }
-    reduction_vars = [v for v in it_space_adjusted if v not in coord_vars]
-    constraint_ctx = WorkDivConstraintContext(
-        op=op,
-        it_space=it_space,
-        it_space_adjusted=it_space_adjusted,
-        output_td=output_td,
-        input_tds=input_tds,
-        stick_vars=stick_vars,
-        reduction_vars=reduction_vars,
-        committed_splits={},
+    constraint_ctx = WorkDivConstraintContext.from_op_iteration_space(
+        op, oi_space, committed_splits={}
     )
     constraint_result = collect_work_division_constraints(constraint_ctx)
     blocked = constraint_result.blocked
@@ -2290,9 +2260,7 @@ def work_distribution_pass(
     # Also checks the floors against the constraints.
     committed_splits = {
         s: v
-        for s, v in _compute_span_floors(
-            constraint_ctx, constraint_result, symbol_meta
-        ).items()
+        for s, v in _compute_span_floors(constraint_ctx, constraint_result).items()
         if v > 1
     }
 
@@ -2310,13 +2278,15 @@ def work_distribution_pass(
                 shard_splits,
             )
     if shard_splits or not config.ignore_work_division_hints:
-        user_splits = shard_splits or _resolve_work_div_hint(op, it_space_adjusted)
+        user_splits = shard_splits or _resolve_work_div_hint(
+            op, oi_space.it_space_adjusted
+        )
         if user_splits is not None:
             user_splits = _apply_user_hint(
                 op,
                 user_splits,
-                it_space_adjusted,
-                output_td,
+                oi_space.it_space_adjusted,
+                oi_space.output_td,
                 max_cores,
                 blocked,
                 allowed_splits,
@@ -2328,43 +2298,43 @@ def work_distribution_pass(
                 logger.debug(
                     f"work_distribution(user-hint) work_division {op.get_name()}: "
                     f"cores={math.prod(user_splits.values())}, "
-                    f"iteration_space={it_space}, it_space_adjusted={it_space_adjusted}, "
+                    f"iteration_space={oi_space.it_space}, "
+                    f"it_space_adjusted={oi_space.it_space_adjusted}, "
                     f"min_splits={committed_splits}, user_splits={user_splits}"
                 )
             raise_if_per_core_overflow(
-                all_tds, it_space, user_splits, op.get_name(), symbol_meta
+                oi_space.tensor_deps,
+                oi_space.it_space,
+                user_splits,
+                op.get_name(),
             )
             return
 
     splits, output_dims, reduction_dims = _default_split(
         op,
-        it_space_adjusted,
-        output_td,
+        oi_space.it_space_adjusted,
+        oi_space.output_td,
         committed_splits,
         max_cores,
-        symbol_meta,
         blocked,
         allowed_splits,
     )
 
     apply_splits(op, splits)
 
-    if symbol_meta and math.prod(splits.values()) > 1:
-        logger.info(
-            f"[work_division/symbolic] work_distribution {op.get_name()}: "
-            f"final splits={ {str(k): v for k, v in splits.items()} }, "
-            f"cores={math.prod(splits.values())}, "
-            f"priorities={[str(d) for d in output_dims + reduction_dims]}"
-        )
     if logger.isEnabledFor(logging.DEBUG) and math.prod(splits.values()) > 1:
         logger.debug(
             f"work_distribution work_division {op.get_name()}: cores={math.prod(splits.values())}, "
-            f"iteration_space={it_space}, it_space_adjusted={it_space_adjusted}, "
-            f"symbol_meta={symbol_meta}, "
+            f"iteration_space={oi_space.it_space}, it_space_adjusted={oi_space.it_space_adjusted}, "
             f"priorities={output_dims + reduction_dims}, min_splits={committed_splits}"
         )
 
-    raise_if_per_core_overflow(all_tds, it_space, splits, op.get_name(), symbol_meta)
+    raise_if_per_core_overflow(
+        oi_space.tensor_deps,
+        oi_space.it_space,
+        splits,
+        op.get_name(),
+    )
 
 
 def _minmax(sympy_fn, builtin_fn, args, kwargs):
@@ -2373,9 +2343,14 @@ def _minmax(sympy_fn, builtin_fn, args, kwargs):
     Accepts both the variadic (``max(a, b)``) and single-iterable
     (``max([a, b])``) forms. Dispatches to ``sympy_fn`` when any value is a
     sympy expression and no ``key`` is given (``sympy.Max`` has no ``key``);
-    otherwise defers to ``builtin_fn``, which also handles ``default``."""
+    otherwise defers to ``builtin_fn``, which also handles ``default``.
+
+    A single iterable is materialized once and that list is what both branches
+    see: a generator yields its items only once, so passing the original
+    argument on after scanning it would hand the builtin an empty iterable."""
     if len(args) == 1:
         values = list(args[0])
+        args = (values,)
     else:
         values = args
     if "key" not in kwargs and any(isinstance(a, sympy.Basic) for a in values):
@@ -3121,6 +3096,16 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
     if not config.ignore_work_division_hints and has_work_div_hint(op):
         # User hints take ownership of the split decision; do not override them.
         return False
+    if getattr(op, "shard_pinned_splits", None):
+        # A shard plan (sharded_hbm.plan_sharded_hbm) is a correctness
+        # constraint, not a preference: its pin must reach the codegen guard
+        # (verify_non_unified_split) unchanged, so leave a pinned op to
+        # work_distribution's shard-plan branch, which commits the pin.
+        # Re-pricing the matmul here re-divides it on the cost model's own
+        # axes instead (measured twice: a row-parallel mm with a two-stick
+        # output re-divided to {mb: 4, in: 2}, and a column-parallel pin of
+        # {out: 8} came back as {mb: 2, out: 4}; the guard rejected both).
+        return False
 
     rw = op_read_writes(op)
     args = get_mem_deps_from_rw(rw)
@@ -3128,25 +3113,9 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
     all_tds = input_tds + [output_td]
 
     it_space = iteration_space_from_op(op)
+    it_space = adjust_it_space_for_padding(op, it_space, input_tds, output_td)
 
-    symbol_meta = _collect_symbol_metadata(it_space)
-
-    # Phase 1 covers Pointwise (and incidentally non-matmul Reduction) only;
-    # symbolic batchmatmul needs symmetric changes inside the cost model
-    # (_matmul_split_cost concretises M, N, K) and is tracked as a follow-up.
-    # Raise loudly so users do not silently get a plan based on
-    # the warmup optimization_hint.
-    if symbol_meta:
-        raise Unsupported(
-            f"symbolic dim(s) {sorted(map(str, symbol_meta))} on batchmatmul "
-            f"op {op.get_name()} are not supported yet; symbolic work "
-            f"division currently covers pointwise (and non-matmul reduction) "
-            f"ops only."
-        )
-
-    it_space_adjusted, stick_vars = adjust_it_space_for_sticks(
-        it_space, all_tds, symbol_meta
-    )
+    it_space_adjusted, stick_vars = adjust_it_space_for_sticks(it_space, all_tds)
 
     # The floors come from the op's own context: unlike the tensor deps above,
     # they see the input layout overrides.
@@ -3179,7 +3148,6 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
         output_td,
         committed_splits,
         max_cores,
-        symbol_meta,
         blocked,
         allowed_splits,
     )
@@ -3199,7 +3167,7 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
         return False
 
     apply_splits(op, splits)
-    raise_if_per_core_overflow(all_tds, it_space, splits, op.get_name(), symbol_meta)
+    raise_if_per_core_overflow(all_tds, it_space, splits, op.get_name())
 
     if logger.isEnabledFor(logging.DEBUG):
         logger.debug(

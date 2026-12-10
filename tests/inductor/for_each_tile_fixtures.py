@@ -37,6 +37,59 @@ from torch_spyre._inductor.wsr import for_each_tile
 M, K, N = 256, 256, 64
 
 
+def nested_forwarded_carry_fn(values, counts, init, *, active=True):
+    """The outer carry is the result of an inner reduction seeded from it."""
+
+    def outer(acc, operands):
+        values, count = operands
+
+        def inner(partial, tiles):
+            return partial + tiles[0].squeeze(0), None
+
+        result, _ = for_each_tile(
+            inner,
+            (values.squeeze(0),),
+            dims=(0,),
+            tile_size=1,
+            init=acc,
+            active_count=count.squeeze(0).abs() if active else None,
+        )
+        return result, None
+
+    return for_each_tile(outer, (values, counts), dims=(0, 0), tile_size=1, init=init)[
+        0
+    ]
+
+
+def nested_forwarded_carry_old_value_fn(values, counts, init):
+    """A second outer carry reads the accumulator's value before the inner loop."""
+
+    def outer(carry, operands):
+        acc, history = carry
+        values, count = operands
+
+        def inner(partial, tiles):
+            return partial + tiles[0].squeeze(0), None
+
+        result, _ = for_each_tile(
+            inner,
+            (values.squeeze(0),),
+            dims=(0,),
+            tile_size=1,
+            init=acc,
+            active_count=count.squeeze(0).abs(),
+        )
+        return (result, history + acc), None
+
+    return for_each_tile(
+        outer,
+        (values, counts),
+        dims=(0, 0),
+        tile_size=1,
+        init=(init, torch.zeros_like(init)),
+    )[0]
+
+
 def matmul_inputs() -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
     torch.manual_seed(0)
     X = torch.randn(M, K)
@@ -1066,6 +1119,41 @@ def upcast_add_tiled_reference(A: torch.Tensor) -> torch.Tensor:
     return (A.float() + 1.0).half()
 
 
+def mixed_ea_add_tiled_fn(
+    A: torch.Tensor, B: torch.Tensor, tile_size: int, upcast_in_body: bool
+) -> torch.Tensor:
+    """Map mode: a staggered fp16 -> fp32 upcast added to a STANDARD fp32 operand.
+
+    The add mixes element arrangements, so ``insert_ea_shuffle`` shuffles the
+    staggered operand inside the loop body. With ``upcast_in_body`` the upcast is
+    a stage of the same loop; otherwise it runs once before the loop and the body
+    reads a tile of it.
+    """
+    if upcast_in_body:
+
+        def body(_, ops):
+            a_tile, b_tile = ops
+            return None, a_tile.float() + b_tile
+
+        _, out = for_each_tile(
+            body, (A, B), dims=(0, 0), tile_size=tile_size, out_dim=0
+        )
+    else:
+
+        def body(_, ops):
+            a_tile, b_tile = ops
+            return None, a_tile + b_tile
+
+        _, out = for_each_tile(
+            body, (A.float(), B), dims=(0, 0), tile_size=tile_size, out_dim=0
+        )
+    return out.half()
+
+
+def mixed_ea_add_tiled_reference(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+    return (A.float() + B).half()
+
+
 def abs_add_mul_tiled_fn(
     A: torch.Tensor, B: torch.Tensor, C: torch.Tensor, tile_size: int
 ) -> torch.Tensor:
@@ -1608,6 +1696,51 @@ def scatter_carry_old_value_fn(values, indices, output):
     )
 
 
+def cast_to_int32_tiled_fn(x, *, tile_size):
+    """A plain cast to ``int32`` on each tile.
+
+    The device has no truncation op, so a float -> int cast routes through
+    ``lower_trunc``, synthesized as ``floor(|x|) * clip(x, -1, 1)``. A
+    ``float16``/``bfloat16`` source additionally round-trips through
+    ``float32`` first (``to_dtype``'s ``float16_format`` branch), fusing a
+    second conversion around the same ``lower_trunc`` body.
+    """
+    from torch_spyre._inductor.wsr import for_each_tile
+
+    def body(_carry, tiles):
+        return None, tiles[0].to(torch.int32)
+
+    _, out = for_each_tile(body, (x,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return out
+
+
+def gather_by_body_index_tiled_fn(
+    entries: torch.Tensor, pool: torch.Tensor
+) -> torch.Tensor:
+    """Map mode, one token per trip: the body casts its index, then gathers with it.
+
+    ``entries`` is ``[T, K, 32]`` fp32 with entry ``k`` of token ``t`` in every lane
+    of its stick, as a gathered MoE builds them. The body reads the entry as the max
+    over the stick, casts it to int32 and gathers those ``K`` rows of ``pool``.
+    """
+
+    def body(_, ops):
+        e_tile, rows = ops
+        index = e_tile.amax(-1).to(torch.int32).reshape(-1)
+        return None, rows[index].unsqueeze(0)
+
+    _, out = for_each_tile(
+        body, (entries, pool), dims=(0, None), tile_size=1, out_dim=0
+    )
+    return out
+
+
+def gather_by_body_index_tiled_reference(
+    entries: torch.Tensor, pool: torch.Tensor
+) -> torch.Tensor:
+    return pool[entries[..., 0].to(torch.int64)]
+
+
 # ---------------------------------------------------------------------------
 # Graph-shape fixtures: for_each_tile bodies that interact with other passes
 # (restickify, views, broadcast, outside consumers, E-tiled matmul, carried
@@ -1704,7 +1837,7 @@ def embedding_restickify_table_fn(
     operand (dims=(None, 0)): the indirect-access layout the embedding op
     needs forces insert_restickify.py to materialize a full, untiled
     relayout copy of `table` inside the loop body. Building that copy calls
-    _transfer_loop_info's `elif hasattr(op, "loop_member")` branch, which deep-
+    the old _transfer_loop_info's `elif hasattr(op, "loop_member")` branch, which deep-
     copies the embedding consumer's LoopMember onto the copy buffer.
     Before the fix, the consumer's own `loop_tiled_dims` (its per-tile token
     axis) survived that copy onto the table buffer's unrelated row dim;
