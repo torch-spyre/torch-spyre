@@ -80,8 +80,9 @@ class LifetimeBoundBuffer:
     buffer written and read by the same op, i.e. with a single live tick, and
     would let such a buffer pass as an in-place parent.
 
-    ``start_time`` and ``end_time`` are convenience properties derived from
-    ``uses`` and widened by optional counted-loop lifetime overrides.
+    ``start_time`` and ``end_time`` are convenience properties: the bounds of
+    ``lifetime`` when it is set (the buffer's interval, which a loop can widen
+    past ``uses``), and otherwise the span of ``uses`` itself.
     """
 
     name: str
@@ -97,11 +98,12 @@ class LifetimeBoundBuffer:
     # ``residency_reason`` when the solve may tile the op: the solver keeps the
     # buffer out of LX unless it chooses a tiling for it.
     untiled_bar: Optional[str] = None
-    # Optional lifetime bounds for storage reused by a counted loop. Keep these
-    # separate from ``uses``: they change address overlap, but must not
+    # The buffer's lifetime as ``(first tick, exclusive end)``, which a counted
+    # loop can widen past ``uses`` (a value read inside a loop stays alive
+    # through it). ``None`` means the lifetime is the uses' own span. Keep it
+    # separate from ``uses``: it changes address overlap, but must not
     # manufacture reads or inflate residency/spill benefit.
-    lifetime_start_override: Optional[int] = None
-    lifetime_end_override: Optional[int] = None
+    lifetime: Optional[tuple[int, int]] = None
     # Buffers that must be placed atomically with this one. Despite the name,
     # this is one-to-many: only the group root carries the complete partner list.
     paired_with: list["LifetimeBoundBuffer"] = field(
@@ -131,16 +133,15 @@ class LifetimeBoundBuffer:
             f"buffer {self.name} has uses={self.uses}, which is not strictly "
             "increasing; uses carries one distinct index per accessing operation"
         )
-        if self.lifetime_start_override is not None and self.uses:
-            assert self.lifetime_start_override <= self.uses[0], (
-                f"buffer {self.name} has lifetime_start_override="
-                f"{self.lifetime_start_override} after nominal start {self.uses[0]}"
+        if self.lifetime is not None and self.uses:
+            start, end = self.lifetime
+            assert start <= self.uses[0], (
+                f"buffer {self.name} has lifetime={self.lifetime}, which starts "
+                f"after nominal start {self.uses[0]}"
             )
-        if self.lifetime_end_override is not None and self.uses:
-            assert self.lifetime_end_override >= self.uses[-1] + 1, (
-                f"buffer {self.name} has lifetime_end_override="
-                f"{self.lifetime_end_override} before nominal exclusive end "
-                f"{self.uses[-1] + 1}"
+            assert end >= self.uses[-1] + 1, (
+                f"buffer {self.name} has lifetime={self.lifetime}, which ends "
+                f"before nominal exclusive end {self.uses[-1] + 1}"
             )
 
     @property
@@ -160,14 +161,15 @@ class LifetimeBoundBuffer:
 
     @property
     def start_time(self) -> int:
-        nominal = self.uses[0]
-        override = self.lifetime_start_override
-        return min(nominal, override if override is not None else nominal)
+        if self.lifetime is not None:
+            return self.lifetime[0]
+        return self.uses[0]
 
     @property
     def end_time(self) -> int:
-        nominal = self.uses[-1] + 1
-        return max(nominal, self.lifetime_end_override or nominal)
+        if self.lifetime is not None:
+            return self.lifetime[1]
+        return self.uses[-1] + 1
 
     @property
     def min_footprint(self) -> int:
