@@ -322,6 +322,9 @@ K_FAST_REDUCTION_OPS = frozenset(
     {"sum", "mean", "max", "min", "prod", "exx2", ABSMAX_OP, QUANTSCALEPERTOKENFP8_OP}
 )
 
+# Ops that split k (work_division_constraints) and get the same order over it.
+K_FAST_TOPK_OPS = frozenset({*TOPK_OPS, *INDEX_MASKING_OPS})
+
 # Populate more valid labels from deeptools here if needed
 INPUT_DIM_LABELS = ["mb", "x", "y", "i", "j", "ki", "kj"]
 OUTPUT_DIM_LABELS = ["out"]

@@ -426,6 +426,10 @@ k_fast_plain_reductions: bool = (
 # splits its in-channel loop.
 k_fast_conv2d: bool = os.environ.get("SPYRE_K_FAST_CONV2D", "1") == "1"
 
+# The same order for topk and the index-masking ops (keep_by_index,
+# mask_by_index) when they split k.
+k_fast_topk: bool = os.environ.get("SPYRE_K_FAST_TOPK", "1") == "1"
+
 # When True (default), HBM tensor addresses are emitted as runtime symbols
 # with !sdscbundle.input_arg<index> parameters and input_arg_extract ops
 # in the bundle.mlir.

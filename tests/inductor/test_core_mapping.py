@@ -21,6 +21,7 @@ from unittest import mock
 
 import pytest
 import sympy
+from torch._inductor.dependencies import MemoryDep
 
 import torch_spyre._inductor.core_mapping as core_mapping_module
 import torch_spyre._inductor.kernel_provenance as kernel_provenance_module
@@ -34,6 +35,7 @@ from torch_spyre._inductor.constants import (
     BATCH_MATMUL_FP8_OP,
     BATCH_MATMUL_OP,
     CONV2D_FWD_OP,
+    KEEP_BY_INDEX_OP,
     K_FAST_REDUCTION_OPS,
 )
 from torch_spyre._inductor.core_mapping import (
@@ -129,7 +131,7 @@ _view_prep = partial(
     num_stick_dim=None,
     num_stick=0,
     num_stick_stride=0,
-    k_fast=False,
+    k_fast_indexed=None,
 )
 
 
@@ -736,7 +738,7 @@ def test_planner_and_sdsc_use_the_same_mapping(monkeypatch, op, dim_splits):
         device_size=[2, 4],
         stride_map=[1, 2],
         device_stride_to_dim={1: 0, 2: 1},
-        k_fast=pass_utils_module._is_k_fast_op(FakeComputedBuffer(op)),
+        k_fast_indexed=pass_utils_module._k_fast_indexed(FakeComputedBuffer(op)),
     )
     planner_view, partial, representable = pass_utils_module._per_core_view_from_prep(
         prep,
@@ -850,7 +852,7 @@ def test_split_reduction_gets_one_core_order_in_planner_and_codegen(
             device_size=[2, 4],
             stride_map=[1, 2],
             device_stride_to_dim={1: 0, 2: 1},
-            k_fast=pass_utils_module._is_k_fast_op(FakeComputedBuffer()),
+            k_fast_indexed=pass_utils_module._k_fast_indexed(FakeComputedBuffer()),
         )
         view = partial(pass_utils_module._per_core_view_from_prep, prep, splits)
         derived, partial_sums, representable = view({reduction: 8})
@@ -956,6 +958,70 @@ def test_split_conv_in_channel_gets_one_core_order_in_planner_and_codegen(
         assert codegen == [(c // 4, c % 4) for c in range(8)]
     else:
         assert codegen == [(c % 2, c // 2) for c in range(8)]
+
+
+@pytest.mark.parametrize("k_fast", [False, True])
+@pytest.mark.parametrize("op", ["topkvalue", KEEP_BY_INDEX_OP])
+def test_split_k_gets_one_core_order_in_planner_and_codegen(monkeypatch, op, k_fast):
+    """topk(k=8) of 256 rows of 1024, or keep_by_index of 8 indices on 64 rows.
+
+    Both split 4 ways on rows, and k 8 ways for topk or 2 for keep_by_index.
+    topk's output indexes k but no input does, and keep_by_index's output does
+    not index k. K-fast puts the k slices of each row slice on adjacent cores.
+    """
+
+    class FakeReduction:
+        reduction_type = op
+
+    class FakeComputedBuffer:
+        data = FakeReduction()
+
+    row, k, n = sympy.symbols("row k n")
+    tile, lane = sympy.floor(row / 64), sympy.Mod(row, 64)
+    fp16 = DataFormats.SEN169_FP16
+    if op == "topkvalue":
+        sizes = {row: 256, k: 8, n: 1024}
+        splits = {row: 4, k: 8, n: 1}
+        args = [
+            TensorArg(True, 0, fp16, [4, 1024, 64], [tile, n, lane], {}),
+            TensorArg(False, 1, fp16, [4, 8, 64], [tile, k, lane], {}),
+        ]
+        reads = [MemoryDep("x", 1024 * row + n, (row, n), (256, 1024))]
+        write = 8 * row + k
+    else:
+        sizes = {row: 64, n: 128, k: 8}
+        splits = {row: 4, n: 1, k: 2}
+        values = [sympy.floor(n / 64), row, sympy.Mod(n, 64)]
+        args = [
+            TensorArg(True, 0, fp16, [2, 64, 64], values, {}),
+            TensorArg(True, 1, fp16, [1, 64, 64], [0, row, k], {}),
+            TensorArg(False, 2, fp16, [2, 64, 64], values, {}),
+        ]
+        reads = [
+            MemoryDep("values", 128 * row + n, (row, n), (64, 128)),
+            MemoryDep("indices", 8 * row + k, (row, k), (64, 8)),
+        ]
+        write = 128 * row + n
+    space = {dim: (size, splits[dim]) for dim, size in sizes.items()}
+    op_spec = OpSpec(op, True, space, args, {})
+    monkeypatch.setattr(pass_utils_module, "Reduction", FakeReduction)
+    monkeypatch.setattr(pass_utils_module, "ComputedBuffer", FakeComputedBuffer)
+    monkeypatch.setattr(pass_utils_module, "iteration_space_from_op", lambda _: sizes)
+    read_writes = SimpleNamespace(writes=[SimpleNamespace(index=write)], reads=reads)
+    monkeypatch.setattr(pass_utils_module, "op_read_writes", lambda _: read_writes)
+    with pass_utils_module.config.patch(k_fast_topk=k_fast):
+        spyre_kernel_module._finalize_core_mapping(op_spec)
+        ownership = pass_utils_module.make_iteration_space_ownership(
+            FakeComputedBuffer(), splits
+        )
+    rows, ks = splits[row], splits[k]
+    codegen = _mapping_coordinates(op_spec.core_id_to_work_slice, (row, k), rows * ks)
+    planned = _mapping_coordinates(ownership.core_id_to_work_slice, (row, k), rows * ks)
+    assert planned == codegen
+    if k_fast:
+        assert codegen == [(c // ks, c % ks) for c in range(rows * ks)]
+    else:
+        assert codegen == [(c % rows, c // rows) for c in range(rows * ks)]
 
 
 def test_matmul_reduction_dim_is_found_by_identity():
@@ -1250,7 +1316,7 @@ def test_fused_split_view_checks_complete_owned_tuple(feature_owned):
         device_size=sizes,
         stride_map=[0, 0, 1, 1] if feature_owned else [0, 0],
         device_stride_to_dim={1: 2} if feature_owned else {},
-        k_fast=True,
+        k_fast_indexed=index.free_symbols,
         **kwargs,
     )
     ownership = TensorWorkDivision(splits, slots, num_cores=32)

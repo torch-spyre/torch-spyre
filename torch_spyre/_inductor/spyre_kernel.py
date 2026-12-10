@@ -54,6 +54,7 @@ from .constants import (
     TWO_INPUT_REDUCTION_OPS,
     SHUFFLE_OP,
     STAGGERED_EAS,
+    TOPK_OPS,
 )
 from . import config as _spyre_config
 from .core_mapping import (
@@ -2830,11 +2831,14 @@ def _finalize_core_mapping(
         if op_spec.op in MATMUL_REDUCTION_OPS:
             contiguous_dim = next(reversed(op_spec.iteration_space))
         elif is_k_fast_reduction(op_spec.op):
-            # The planner's rule (pass_utils._k_fast_dim), so the two maps agree.
-            output = next(arg for arg in op_spec.args if not arg.is_input)
+            # The planner's rule (pass_utils._k_fast_indexed): the inputs' loops
+            # for topk, the output's for the others, so the two maps agree.
+            topk = op_spec.op in TOPK_OPS
             indexed = {
                 symbol
-                for coordinate in output.device_coordinates
+                for arg in op_spec.args
+                if arg.is_input == topk
+                for coordinate in arg.device_coordinates
                 for symbol in sympy.sympify(coordinate).free_symbols
             }
             splits = {dim: split for dim, (_, split) in op_spec.iteration_space.items()}
