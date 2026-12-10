@@ -92,9 +92,7 @@ Model (per fused bundle / single-op kernel):
   per-core bytes over ``mm_replicated_read_gbps_per_core`` rather than at BW_PEAK.
   Residency removes all f loads; a resident graph input adds only its one clone-in load.
   Shared matmul inputs (``broadcast``) instead count one physical HBM load plus
-  delivery time based on how many cores consume it. This accounting applies to
-  both matmul models; the bundled model's large-output-tile reread term remains
-  separate and is not refitted here.
+  delivery time based on how many cores consume it.
 
 Byte counts use each arg's DEVICE layout (stick-padded ``device_size``), not the torch
 logical shape -- so a reduction's reduced input is naturally full-sized and stick
@@ -105,33 +103,17 @@ applied to a STANDALONE row-reduction (single op; a fused softmax stays on bw_pe
 input dedup is not broken; ``sumcol`` uses reduce_outer). (A cross-core ring-combine term
 for a split reduced axis was dropped as sub-noise -- provably <=~5ns on us kernels.)
 
-MATMUL (reduction_type batchmatmul) is priced by one of two independent
-implementations, switched on ``CostParams.use_bundled_cost_model``:
-
-- UPSTREAM (``use_bundled_cost_model=False``): the computation and partial-sum part of
-  ``work_division._matmul_execution_cost``, shared with the work-division planner.
-  Standalone split-ranking preferences are excluded: they are not operation times.
-  It is called with ``include_hbm=False``. Its own
-  HBM-traffic term is dropped because the bundle memory term below already charges the
-  operand/output bytes, and does so LX-aware; charging both double-counts memory.
-  ``predict_ops`` also charges shared-input delivery. CP-SAT uses this model: the
-  scratchpad allocator sets this flag, so it is the price that chooses plans. The axes
-  it is called with describe ONE pass over the output buffer; a loop that produces
-  that buffer several times is charged once per pass (``_matmul_passes``), the same
-  work count ``matmul_macs`` gives the bundled model.
-
-- BUNDLED (``use_bundled_cost_model=True``): the original device-calibrated model,
-  kept alongside the above rather than deleted. Adds a compute term that OVERLAPS the
-  HBM term: the engine streams operands while the array works, so the kernel takes the
-  LONGER of the two, not their sum: ``T = max(compute, HBM)``, with
-  ``compute = MACs / cores / (mac_peak * pt_eff)`` (MACs = M*N*K, mac_peak=1140
-  SUSTAINED). The matmul HBM uses a SINGLE rate = the copy peak (150) plus an operand
-  RE-READ "tile spill": ``(|A|+|B|)*f(area)`` at that rate, f a saturating log of the
-  per-core output-tile area (M/m)*(N/n) past the on-chip capacity ~64K elems). A
-  default-layout BMM (both rank-3 operands on the compiler-default device tile order)
-  runs the systolic array at a slower calibrated rate; see ``_matmul_mac_peak``. See
-  ``_matmul_ns_bundled`` and the individual ``CostParams`` fields (``mac_peak_per_core_ns``,
-  ``mm_spill_*``, ``mm_split_*``, ``mm_bw_*``, ``bmm_*``) for the fitted constants.
+MATMUL (reduction_type batchmatmul) compute is the computation and partial-sum part of
+``work_division._matmul_execution_cost``, shared with the work-division planner
+(``_matmul_ns_upstream``). Standalone split-ranking preferences are excluded: they are
+not operation times. It is called with ``include_hbm=False``. Its own HBM-traffic term
+is dropped because the bundle memory term below already charges the operand/output
+bytes, and does so LX-aware; charging both double-counts memory. ``predict_ops`` also
+charges shared-input delivery. The axes it is called with describe ONE pass over the
+output buffer; a loop that produces that buffer several times is charged once per pass
+(``_matmul_passes``), the same work count ``matmul_macs`` records. The compute term
+OVERLAPS the HBM term: the engine streams operands while the array works, so the
+kernel takes the LONGER of the two (see ``overlap_gamma``).
 
 COARSE-TILING (fused kernel, e.g. ``softmax_row_tiling``): a coarse-tiled op is ONE fused
 kernel with intermediates kept in LX -- NOT a sum of per-op kernels. Two things follow.
@@ -143,7 +125,7 @@ floor; at the floor softmax runs at ~100 GB/s = the balanced-copy rate, i.e. 1 r
 per-tile SIZE -- rpc = ROWS/(cores*tiles) rows of COLS -- and a small tile underfills the
 streaming pipeline. ``coarse_underfill_eff = min(cap, (rpc/r_full)**exp *
 (COLS/col_ref)**col_exp)`` (cap~1.08, r_full~7.9 at col_ref 2048, exp~0.50, col_exp~0.38),
-SEPARATE from the matmul ``pt_eff``. Re-fit 2026-08-11 on 48 tiled softmax rows at
+Re-fit 2026-08-11 on 48 tiled softmax rows at
 cores=32 spanning rpc 2..256 AND COLS 128..4096; the width term is that re-fit's finding
 and REPLACES the earlier rows-only reading, whose cross-COLS control (2048 vs 4096) sat
 entirely inside the plateau and so could not see a width dependence. It remains a
@@ -393,8 +375,8 @@ class OpFeatures:
     # derate.
     tile_rows_per_core: float = 0.0
     # MATMUL (reduction_type batchmatmul): adds an ADDITIVE compute term. matmul_macs =
-    # M*N*K (total multiply-accumulates); matmul_rows_per_core = M/m (per-core M tile,
-    # drives pt_eff). K-split k is carried in ``reduction_cores`` (-> the combine/PSUM
+    # M*N*K (total multiply-accumulates); matmul_rows_per_core = M/m (per-core M
+    # tile). K-split k is carried in ``reduction_cores`` (-> the combine/PSUM
     # term). All zero/False for non-matmul ops.
     is_matmul: bool = False
     matmul_macs: int = 0
@@ -580,25 +562,8 @@ class CostParams:
     # deliberately NOT modeled: the planner keeps K whole (WD_K=1), and forcing WD_K>1
     # made this term explode (+489%). (A per-iteration coarse-tiling loop overhead
     # c_loop*L was removed: it was calibrated on the dropped chain/ctsum reduction-dim
-    # sweeps and no current op exercises it.) Pipeline-fill (underfill) derate for
-    # OUTPUT-dim (pointwise) coarse-tiling: eff = min(1, (rows_per_core / (pass_rows *
-    # target_passes)) ** exponent). Same FORM as the matmul pt_eff (work_division.py);
-    # the 8-row pass is the shared hardware constant, target_passes differs by op
-    # structure. PROVISIONAL -- guessed from the chain K-sweep (flat to ~16 rows/core,
-    # cliff at 8; data hints exponent ~0.4). To be calibrated by the untiled-small-ROWS
-    # underfill-confirm runs. Only wired up for the BUNDLED matmul pt_eff
-    # (``use_bundled_cost_model``, see the module docstring) -- it was never used for
-    # anything else.
-    underfill_pass_rows: float = 8.0  # PT / stream pass granularity (matmul _PT_ROWS)
-    underfill_target_passes_pointwise: float = 2.0  # pointwise full-fill ~2 pass (=16)
-    # Falloff exponent. CALIBRATED 0.35 from the Section-B chain sweep (rc 16->2): eff
-    # rc8=0.72 rc4=0.63 rc2=0.50 (sqrt over-derated rc2 to 0.35). rc4/rc2 imply ~0.335;
-    # rc8 is slightly concave (~9% residual). rc1 is NOT underfill -- there the planner
-    # splits COLUMNS not rows, so row_split=1 -> full row tile (handled by the extractor
-    # keying tile_rows_per_core on the row-dim split, not total cores).
-    underfill_exponent: float = 0.35
-    # COARSE-TILING (fused pointwise / softmax) underfill -- SEPARATE from the matmul
-    # pt_eff above. RE-FIT 2026-08-11 as a TWO-variable surface on 48 tiled
+    # sweeps and no current op exercises it.)
+    # COARSE-TILING (fused pointwise / softmax) underfill. RE-FIT 2026-08-11 as a TWO-variable surface on 48 tiled
     # softmax_row_tiling rows at cores=32 (h = ROWS/(cores*T) = 2..256, COLS =
     # 128..4096), backing the derate out of the measurement with the LX-spill term also
     # disabled so the two are not entangled:
@@ -637,20 +602,6 @@ class CostParams:
     # too few to separate a base-rate offset from a tiling one. Weakly identified:
     # 1.06..1.11 span 0.1 pp of RMS.
     coarse_underfill_cap: float = 1.08
-    # MATMUL keeps the PRE-2026-08-11 rows-only curve, frozen. Every row behind the new
-    # surface is a softmax row; a coarse-tiled matmul was always priced by extrapolating
-    # the softmax fit onto it, and nothing in the re-sweep says the new shape transfers.
-    # The one piece of evidence available says it does not: swapping tiled matmul onto
-    # the new surface moves matmul_row from 38.3 to 41.7 % RMS (mean -36.4 -> -39.8),
-    # because the shallower height curve stops derating its short tiles. That is weak
-    # evidence -- matmul_row under-predicts by a third for reasons unrelated to this
-    # term -- but it points the wrong way, so the matmul branch does not move. Re-fit it
-    # when a coarse matmul tile-count sweep exists. See `coarse_underfill_eff_matmul`.
-    coarse_underfill_rfull_matmul: float = 13.0
-    coarse_underfill_exp_matmul: float = 0.68
-    coarse_underfill_cap_matmul: float = 0.95
-    #: Smallest per-core tile height the MATMUL curve was fitted at (see `_eff0` sibling).
-    coarse_underfill_h0_matmul: float = 2.0
     # LX-SPILL bandwidth derate. When a coarse-tiled kernel's per-core working set (its
     # live intermediate tiles, ~2 of them) overflows the practically available LX (~512
     # KB/core), those intermediates spill to HBM. The extractor ALREADY counts the
@@ -672,9 +623,9 @@ class CostParams:
     # (256 KB..512 KB spans 0.02 pp), so it is left where it was.
     lx_spill_cap_bytes: float = 524288.0  # ~512 KB/core practically available LX
     lx_spill_exp: float = 0.06
-    # Matmul-specific spill calibration (see _lx_spill_bw_derate). Defaults make the
-    # term fire only on the largest matmul tiles (it acts on 19 in-scope rows). BUNDLED
-    # matmul path only (see the module docstring).
+    # Matmul-specific spill calibration (see _lx_spill_bw_derate): used instead of the
+    # softmax pair above when the bundle holds a matmul. Defaults make the term fire
+    # only on the largest matmul tiles (it acts on 19 in-scope rows).
     # The cap is only weakly identified: 1 MB..infinity spans 0.44 pp of RMS.
     # 2 MB = the FULL per-core LX. softmax's practical limit is lower (512 KB) because a
     # fused reduction holds several live intermediates at once, whereas a coarse matmul
@@ -683,19 +634,11 @@ class CostParams:
     # the capacity threshold differs.
     mm_spill_ws_cap_bytes: float = 2097152.0
     mm_spill_ws_exp: float = 0.15
-    # Switch between the two matmul cost implementations (see the module docstring).
-    # True (default) -- matmul uses the original device-calibrated
-    # compute/HBM/spill/split-shape model below (``_matmul_ns_bundled``).
-    # False -- delegates matmul entirely to ``work_division._matmul_execution_cost``.
-    use_bundled_cost_model: bool = True
-    # MATMUL compute term. T_matmul = max(compute, HBM), where
-    # compute = MACs/cores/(mac_peak*pt_eff). mac_peak=1140 (sustained) fit on the
-    # compute-DOMINANT low-core runs (cores 4-8, compute 80-90% of the kernel; the old
-    # 1536 datasheet was ~33% optimistic). A single peak over-predicts cores=32 -- the
-    # RMS 1.7% across cores 4->32. pt_eff reuses the underfill derate (~1 for M/m>=64).
-    # BUNDLED matmul path only.
+    # Sustained matmul MAC rate per core (MAC/ns), fitted on compute-dominant low-core
+    # runs. ``predict_ops`` does not use it (matmul compute comes from
+    # ``work_division._matmul_execution_cost``); it is exported as a roofline floor
+    # input in the kernel cost sidecar (``kernel_cost.py``).
     mac_peak_per_core_ns: float = 1140.0  # MAC/ns/core (sustained; compute-isolate fit)
-    underfill_target_passes_matmul: float = 8.0  # matmul full-fill ~8 passes (=64 rows)
     # Scale on the loop-invariant re-read. 1.0 = a full HBM pass per iteration. Fitted
     # JOINTLY with the overlap shape because the two are confounded (r = -0.90 between
     # rho and the re-read share): an adversarial review showed 26/125 rows demanding an
@@ -747,52 +690,9 @@ class CostParams:
     relayout_span_gbps: float = 547.0  # per-core stride-limited walk rate
     relayout_split_min: int = 2  # measured governing split range, low end
     relayout_split_max: int = 32  # measured governing split range, high end
-    # Matmul operand RE-READ (tile spill): the per-core OUTPUT-accumulator tile has area
-    # (M/m)*(N/n); once it exceeds the on-chip capacity (~64K fp16 elems/core) it no
-    # longer stays resident, so the operands are re-streamed from HBM. The re-read
-    # magnitude is the operand bytes; the fraction grows with how far the tile
-    # overflows:
-    #   reread = (|A| + |B|) * f(area),  f(area) = min(cap, slope*log2(area/area0)).
-    # Fit on the decouple + re-read sweeps (area spill, K-split never used so psum ring
-    # = 0).
-    mm_spill_area0: float = (
-        65536.0  # per-core output-tile area (elems) below which no spill
-    )
-    mm_spill_slope: float = 0.45
-    mm_spill_cap: float = 1.50
-    # SPLIT-SHAPE re-read: the area spill above is symmetric in m<->n and so is
-    # blind to how the output is split. A forced-split sweep shows a large per-core tile
-    # that is ALSO split many ways costs extra the area term misses -- an INTERACTION of
-    # tile size and how far each output dimension is split. It is SIZE-GATED (bites
-    # only once the tile is ~2x the area-spill knee, so a small lopsided tile stays
-    # accurate) and TWO-SIDED: splitting the LONGER output dim into many cores is
-    # penalized sooner (knee 8, the planner's own _COHORT_LIMIT) and harder than
-    # splitting the SHORTER dim (knee 16, empirical). This asymmetry -- e.g. at M>>N,
-    # a 32x1 split (fan the long M) costs ~2x a 1x32 (fan the short N) at equal area
-    # -- is real (leave-one-shape-out RMS 337->249 vs the one-sided form) and a
-    # symmetric term cannot express it.
-    # split = cL*max(0,area-area0)*max(0,log2(fan_long/8)) +
-    # cS*max(0,area-area0)*max(0,log2(fan_short/16)) area = (M/m)*(N/n);  fan_long = m
-    # if M>=N else n;  fan_short = the other split count Zero for balanced splits (both
-    # fanouts small) and for small tiles. Fitted offline with `eval_model.py`.
-    mm_split_reread_us_per_elem: float = 2.62e-3  # cL: long-dim split coefficient
-    mm_split_short_us_per_elem: float = 2.88e-3  # cS: short-dim split coefficient
-    mm_split_area0: float = 131072.0  # per-core tile elems below which no split re-read
-    mm_split_long_knee: float = (
-        8.0  # long-dim cores before the re-read (planner _COHORT_LIMIT)
-    )
-    mm_split_short_knee: float = (
-        16.0  # short dim tolerated to a higher fanout (empirical)
-    )
-    # Matmul HBM: a SINGLE effective rate = the pointwise copy peak (150). The earlier
-    # two-rate fit (143 read / 156 write) is retired: 156 > 150 is unphysical (a write
-    # cannot beat the copy peak) and was a compute-free-fit artifact absorbing the
-    # overlap term. On the planner-realistic envelope a single 150 + turnaround +
-    # overlap scores better than the old two-rate (RMS ~5.8% with the area-spill term)
-    # -- equal-or-better AND physical. Read/write are not separately identifiable from
-    # these data.
+    # Matmul-family HBM read rate: the pointwise copy peak (150). Prices the
+    # loop-invariant operand re-read in ``predict_ops``.
     mm_bw_read_gbps: float = 150.0
-    mm_bw_write_gbps: float = 150.0
     # SEPARATE matmul reads (replication > 1, broadcast=False): every consumer
     # loads its own copy of the operand's slice, and it does so at a
     # PER-CORE ceiling, not at the shared HBM peak. Rows-per-core ladder (2026-09-10,
@@ -817,75 +717,6 @@ class CostParams:
     # 16-core projection on an older SDK ran about 15% faster than it predicts;
     # below 16 cores it is unmeasured. See ``_partitioned_operand_read_excess``.
     mm_partitioned_read_gbps_per_core: float = 150.0 / 32
-    # DEFAULT-LAYOUT BMM slow compute rate (cat 4). A batched matmul whose BOTH rank-3
-    # operands carry the COMPILER-DEFAULT [0,1,2] device tile order -- the batch dim B
-    # sits just inside the stick (device pos -2) -- runs the systolic array at a much
-    # SLOWER sustained rate than a plain 2D matmul: on clean reps=7 data (bmm_wd +
-    # bmm_layout both-default, cores=32, B>=4) the effective rate is a stable ~160
-    # MAC/ns/core (us/GMAC ~214, mac_peak 145-147 raw; 160 the overlap-corrected fit),
-    # vs 1140 for a 2D matmul. The [1,0,2] "fast" layout (B outermost) sustains
-    # ~460-490; the compiler emits the slow [0,1,2] for every real bmm, so the model
-    # must charge the slow rate. It is COMPUTE-bound (us/GMAC is shape-flat; the
-    # effective HBM BW only appears to vary because io_hbm/MACs varies), so the fix is a
-    # per-op mac_peak override, NOT a bandwidth change. Detector:
-    # ``_default_layout_bmm_batch`` (both batched operands default at dev pos -2). GATED
-    # to B >= ``bmm_default_min_batch``: at B=2 (batch << the 32-way M*N split) the slow
-    # penalty halves (us/GMAC ~108, rate ~290) -- a distinct small-batch corner left on
-    # the plain rate. Also GATED to cores >= ``bmm_default_min_cores``: the slow rate is
-    # a many-core contention effect (implied per-core peak 407@c1, 241@c2, 168@c4 ->
-    # ~160 only at c>=8; the clean fit is all cores=32), so low-core bmm keeps the plain
-    # peak. Gold-safe: never fires on plain 2D ``mmwd`` (0/343) or the 3d-2d projection
-    # bmm.
-    bmm_default_mac_peak_per_core_ns: float = 160.0
-    bmm_default_min_batch: int = 4
-    bmm_default_min_cores: int = 8
-    # LAYOUT IS NOT MODELLED, deliberately. A faster device tile order exists: with all
-    # three operands on [1,0,2] (batch outermost) a bmm runs up to 8.3x faster at
-    # byte-identical traffic, and the OUTPUT layout only pays off once both inputs are
-    # already batch-outer. It is reachable only behind an opt-in layout preference that
-    # the compiler does not enable by default, so nothing it emits today uses it.
-    # Pricing all four operand combinations cost three constants and an additive form
-    # for configurations that never ship; that was removed in favour of the single
-    # default-layout rate above. The measurement stands and is kept in the database; the
-    # non-default runs are excluded from scoring (`eval_model.in_scope`). A 3d-2d
-    # PROJECTION bmm (one rank-3 operand, one shared 2D operand) runs far faster than a
-    # full both-batched bmm. Two rates, keyed on batch size. MECHANISM: OPEN. The
-    # obvious story -- "the 2D operand loads once and is reused, so it escapes the
-    # per-batch re-gather" -- is WRONG, or at least already paid for: that operand is
-    # tagged `broadcast=True` with `loop_factor=1`, so the byte count ALREADY charges it
-    # once, and charging it again as a rate would double-book. Two further facts
-    # contradict a pure amortisation story: (a) all 43 measured rank-3 operands are in
-    # the SLOW default order, for which the layout-additivity term's own rate is 235
-    # MAC/ns/core -- 2.6x below what 3d2d actually sustains, so the two shipped
-    # mechanisms disagree about the same physical configuration; and (b) amortising a
-    # once-loaded operand should get BETTER with more batches, whereas the measured rate
-    # STEPS DOWN above B=4. These are empirical rates with the mechanism unresolved, and
-    # they are labelled as such deliberately. THE B STEP IS REAL, not a shape confound
-    # (an earlier flat-rate version of this term claimed otherwise and was refuted).
-    # Per-GMAC cost normalised to B=4, within shape and at an identical 4x8 split:
-    # 1024x1024x1024 -> 1.136/1.000/1.352/1.384 and 1024x2048x1024 ->
-    # 1.145/1.000/1.425/1.415 at B=2/4/8/16, i.e. three shapes carry more than one B and
-    # two are fully repeat-backed ladders. It is NOT capacity: the per-core working set
-    # at the step (768->1024 KB, 1024->1536 KB) stays under the 1638 KB LX budget, and
-    # two configs with IDENTICAL 1024 KB working sets run at 57.6 vs 80.1 us/GMAC.
-    # Leave-one-SHAPE-out (holding out a whole B ladder) prefers the step over a flat
-    # rate. Calibrated on repeat-backed PLAIN 3d2d only (n=19, B in {2,4,8,16});
-    # `bmm_3d2d_k_tiling` is EXCLUDED because its `matmul_macs` is per-tile (up to 16x
-    # under-counted), so it cannot calibrate a rate. Calibration RMS 16.5 -> 5.6 %, mean
-    # -2.2 -> -0.2 %. RESIDUAL, disclosed: the smallest shape `512x2048x512` at B=4
-    # still reads +10.4 % (it wants ~965, 1.6x the fitted rate) -- the small-shape
-    # corner is not priced by either rate. It is the ONE repeat-backed record anywhere
-    # in the database that this term makes worse (4.3 -> 10.4 %); the flat-rate version
-    # it replaces left it at +21.9 %. NO CORES GATE, unlike the sibling layout term, and
-    # deliberately: every measured 3d2d row is already cores >= 8 (44 at 32, two each at
-    # 8/16), so a gate is a no-op on current data, and below it the fallback would be
-    # the plain 1140 -- a rate the sibling's own low-core data shows is 2.5-7x too fast
-    # for a batched matmul. Extrapolating the measured 3d2d rate is the lesser error.
-    # The cores=8/16 rows are single-shot and remain the worst in the set (-68.8 ->
-    # -52.9 %, -66.5 -> -51.1 %); they are improved but not resolved.
-    bmm_3d2d_mac_peak_lo_ns: float = 705.0  # B <= bmm_3d2d_batch_knee
-    bmm_3d2d_mac_peak_hi_ns: float = 470.0  # B >  bmm_3d2d_batch_knee
-    bmm_3d2d_batch_knee: int = 4
 
     # Access-pattern effective HBM BW (GB/s) for non-matmul ops whose stick layout is
     # reorganized -- these fold turnaround into the single rate (measured io/kernel on
@@ -1085,32 +916,6 @@ class CostParams:
     cbc_v_br: float = 8.0
 
 
-def underfill_eff(
-    rows_per_core: float,
-    params: CostParams | None = None,
-    target_passes: float | None = None,
-) -> float:
-    """Pipeline-fill efficiency (<=1) for a per-core tile of ``rows_per_core`` rows.
-
-    The streaming / PT pipeline processes a core's tile in passes of
-    ``underfill_pass_rows`` (8) rows; a tile shorter than ``pass_rows * target_passes``
-    cannot amortise pipeline fill/drain, so effective throughput derates as
-    ``(rows / r_full) ** exponent``, capped at 1. ``target_passes`` defaults to the
-    pointwise value (coarse-tiling); pass ``underfill_target_passes_matmul`` for the
-    matmul compute term (same FORM, deeper pipeline). ``rows_per_core <= 0`` (unknown)
-    -> 1.0 (no derate). BUNDLED matmul path only (see the module docstring).
-    """
-    p = params or CostParams()
-    if rows_per_core <= 0:
-        return 1.0
-    tp = p.underfill_target_passes_pointwise if target_passes is None else target_passes
-    r_full = p.underfill_pass_rows * tp
-    if r_full <= 1.0:
-        # when r_full <= 1.0, rows_per_core / r_full >=1.0, resulting in 1.0
-        return 1.0
-    return min(1.0, (rows_per_core / r_full) ** p.underfill_exponent)
-
-
 def _op_cols(o) -> float:
     """The op's row WIDTH: the longest last logical dim over its operands. This is the
     length of one contiguous run in the device layout, so it is what sets how much a core
@@ -1145,8 +950,8 @@ def _select(flag, if_true, if_false):
     tiling, which may choose to leave every output axis untiled -- as a
     ``Piecewise`` then. Both engines lower it: CP-SAT as reified literals,
     ``lambdify`` directly. Both arms are evaluated eagerly, so the unused one
-    must be safe to compute (e.g. ``underfill_eff`` returns 1.0 for
-    ``rows <= 0``)."""
+    must be safe to compute (e.g. ``coarse_underfill_eff`` returns 1.0 for
+    ``rpc == 0``)."""
     if isinstance(flag, sympy.Basic) and flag not in (sympy.true, sympy.false):
         return sympy.Piecewise((if_true, flag), (if_false, True))
     return if_true if flag else if_false
@@ -1160,7 +965,7 @@ def coarse_underfill_eff(
 ) -> float:
     """Pipeline-fill efficiency for a COARSE-tiled (fused pointwise / softmax) kernel whose
     per-core tile is ``rpc`` rows tall (rpc = ROWS/(cores*tiles)) and ``cols`` wide.
-    DISTINCT from the matmul pt_eff (``underfill_eff``). ``rpc<=0`` (untiled) or
+    ``rpc<=0`` (untiled) or
     ``cols<=0`` (width unknown) -> 1.0 (no derate).
 
         eff = min(cap, (rpc/r_full)**exp * (cols/col_ref)**col_exp)
@@ -1172,11 +977,9 @@ def coarse_underfill_eff(
     each core streams per tile -- so ``r_full`` is now the full-fill height AT ``col_ref``,
     and a tensor half as wide needs ~1.7x the height. See CostParams for the fit.
 
-    SOFTMAX / fused-pointwise ONLY. A coarse-tiled MATMUL goes through
-    ``coarse_underfill_eff_matmul``, which is the pre-re-fit rows-only curve held frozen:
-    every row behind this surface is a softmax row, and the one check available says the
-    new shape does not transfer to matmul. Same split as the sibling
-    ``_lx_spill_bw_derate``, which already carries a separate cap/exponent pair for matmul.
+    Fitted on softmax rows only. ``predict_ops`` also applies it to a coarse-tiled
+    matmul bundle; no matmul measurement calibrates it there. The sibling
+    ``_lx_spill_bw_derate`` carries a separate cap/exponent pair for matmul.
     """
     p = params or CostParams()
     if _is_sym(cols):
@@ -1216,28 +1019,6 @@ def coarse_underfill_eff(
     )
 
 
-def coarse_underfill_eff_matmul(rpc: float, params: CostParams | None = None) -> float:
-    """Coarse-tiling underfill for a tiled MATMUL: ``min(0.95, (rpc/13)**0.68)``, anchored
-    at ``rpc = 2`` and continued below with ``gamma``. BUNDLED matmul path only (see the
-    module docstring).
-
-    This is the surface as it stood before the 2026-08-11 two-variable re-fit, kept for
-    matmul alone and deliberately FROZEN -- see ``coarse_underfill_rfull_matmul``. It is
-    an extrapolation from softmax either way (no matmul measurement calibrates it), but it
-    is the extrapolation the tiled-matmul accuracy figures were taken under, and the new
-    one scores worse there. ``rpc<=0`` (untiled/unknown) -> 1.0.
-    """
-    p = params or CostParams()
-    # rpc == 0 is the exact "untiled" sentinel, never a computed value.
-    if rpc == 0.0:  # NOSONAR
-        return 1.0
-    h0, ceil_ = p.coarse_underfill_h0_matmul, p.coarse_underfill_cap_matmul
-    r_full, exp = p.coarse_underfill_rfull_matmul, p.coarse_underfill_exp_matmul
-    return min(ceil_, (max(rpc, h0) / r_full) ** exp) * min(
-        1.0, (rpc / h0) ** p.coarse_underfill_gamma
-    )
-
-
 def _lx_spill_working_set(ops: list) -> float:
     """Per-core LX working set (bytes) of a coarse-tiled bundle: ~2 live intermediate tiles,
     each ``tile_rows_per_core * cols`` elements. 0.0 if nothing is output-tiled."""
@@ -1268,129 +1049,6 @@ def _lx_spill_bw_derate(ops: list, params: CostParams | None = None) -> float:
     if ws == 0:
         return 1.0
     return _cap**_exp / max(ws**_exp, _cap**_exp)
-
-
-def _bmm_layout_pair(o) -> tuple:
-    """Classify a batched matmul's two operands by device tile order. BUNDLED matmul path
-    only (see the module docstring).
-
-    Returns ``(B, a_is_default, b_is_default)`` for a batched matmul (two rank-3 operands,
-    B>=2), else ``(0, False, False)``. The compiler-default ``[0, 1, 2]`` order places the
-    batch dim just INSIDE the stick -- device position -2 (logical ``[B, X, Y]`` -> device
-    ``[X, Y/64, B, 64]``); the alternate ``[1, 0, 2]`` puts B outermost. Each operand is
-    classified INDEPENDENTLY because the two penalties are separate and unequal (cat 4).
-
-    Operand ORDER is load-bearing here (operand A's penalty is the larger one), and is safe:
-    the ``o.args`` input order matches the recorded ``layout_a``/``layout_b`` on 54/54 swept
-    rows. NEVER matches a plain 2D matmul (no rank-3 input) or a 3d-2d projection bmm (only
-    one rank-3 operand)."""
-    if not getattr(o, "is_matmul", False):
-        return (0, False, False)
-    batched = [
-        a
-        for a in o.args
-        if a.role == "input" and len(a.logical) == 3 and a.logical[0] >= 2
-    ]
-    if len(batched) < 2:
-        return (0, False, False)
-
-    def _is_default(a) -> bool:
-        # default [0,1,2] <=> batch dim B lands at device pos -2 (just before the stick)
-        return len(a.dims) >= 2 and a.dims[-2] == a.logical[0]
-
-    return (batched[0].logical[0], _is_default(batched[0]), _is_default(batched[1]))
-
-
-def _bmm_3d2d_batch(o) -> int:
-    """Batch size B iff this is a 3d-2d PROJECTION bmm (exactly ONE rank-3 operand), else 0.
-    BUNDLED matmul path only (see the module docstring).
-
-    A full bmm has TWO rank-3 inputs and is handled by `_bmm_layout_pair`; a plain 2D matmul
-    has none -- the two classifiers are mutually exclusive by construction and 0 of 2068 swept
-    records trip both. Fires on 48 records by leading op (62 bundles once every op in the
-    bundle is considered), all `bmm_wd_3d2d` or `bmm_3d2d_k_tiling`, and on NO other op:
-    0/573 plain 2D matmul, 0/175 full bmm, 0 rank-4 (flash)."""
-    if not getattr(o, "is_matmul", False):
-        return 0
-    batched = [
-        a
-        for a in o.args
-        if a.role == "input" and len(a.logical) == 3 and a.logical[0] >= 2
-    ]
-    return batched[0].logical[0] if len(batched) == 1 else 0
-
-
-def _default_layout_bmm_batch(o) -> int:
-    """Back-compat shim: batch size B iff BOTH operands are default-layout, else 0. BUNDLED
-    matmul path only (see the module docstring)."""
-    b, a_def, b_def = _bmm_layout_pair(o)
-    return b if (a_def and b_def) else 0
-
-
-def _matmul_mac_peak(o, params: "CostParams") -> float:
-    """Per-core sustained MAC/ns for a matmul op. BUNDLED matmul path only (see the module
-    docstring).
-
-    The device tile order of a batched matmul sets the sustained rate the systolic array
-    reaches, and the two operands' penalties are **additive in time to within ~2 %** -- measured
-    on 11 matched quads (same B/M/K/N/split, byte-identical, copy-free): the ratio
-    ``(A-slow + B-slow) / (both-slow + both-fast)`` is 0.983 (0.953-1.018 across rep
-    aggregations). It is *not* 1.0 within noise -- see the parameter comment for the residual
-    ~1.7 % super-additivity that this form knowingly drops. So the reciprocal rates add::
-
-        1/peak = 1/peak_fast + [A default]/peak_a_default + [B default]/peak_b_default
-
-    Three constants reproduce all four measured combos to a few percent (both-fast ~650,
-    A-default-only ~236, B-default-only ~287, both-default 161.5 MAC/ns/core), where a single
-    constant could only reproduce the both-default sum -- which is all production needs today,
-    since every emitted bmm is both-default; the other three rates price a layout *change*.
-    Gated to B >= ``bmm_default_min_batch``
-    and cores >= ``bmm_default_min_cores``: small-batch and low-core bmm are genuinely
-    different regimes (implied peak 407/241/168 at cores 1/2/4; B=2 runs ~2x faster) whose
-    data cannot yet support a rate. Everything else -- plain 2D matmul, 3d-2d projection,
-    gated-out bmm -- keeps the plain ``mac_peak_per_core_ns``, so the gold path is untouched."""
-    b3 = _bmm_3d2d_batch(o)
-    if b3:
-        # 3d-2d projection: empirical rate, stepping down above B=4. Mechanism open --
-        # see the parameter comment for the three facts that refute the obvious
-        # amortisation story.
-        return (
-            params.bmm_3d2d_mac_peak_lo_ns
-            if b3 <= params.bmm_3d2d_batch_knee
-            else params.bmm_3d2d_mac_peak_hi_ns
-        )
-    b, a_def, b_def = _bmm_layout_pair(o)
-    if isinstance(o.cores, sympy.Basic):
-        # TODO: make symbolic
-        return params.mac_peak_per_core_ns
-    if b < params.bmm_default_min_batch or o.cores < params.bmm_default_min_cores:
-        return params.mac_peak_per_core_ns
-    if a_def and b_def:
-        # The ONLY batched arrangement the compiler emits: the layout preference that
-        # would change it is opt-in and off by default, so both rank-3 operands carry
-        # the default [0,1,2] order. One measured rate covers it.
-        return params.bmm_default_mac_peak_per_core_ns
-    # A faster order exists -- up to 8.3x with all three operands batch-outer -- but it
-    # is reachable only behind an opt-in layout preference that no released build
-    # enables, so it is deliberately NOT modelled and those runs are out of scope.
-    # Modelling it cost three constants and an additive form for a configuration
-    # nothing emits.
-    return params.mac_peak_per_core_ns
-
-
-def mm_spill_frac(tile_area: float, params: CostParams | None = None) -> float:
-    """Operand RE-READ fraction for a matmul: once the per-core output-accumulator tile
-    of area ``(M/m)*(N/n)`` exceeds ``mm_spill_area0`` (the on-chip capacity) the operands
-    no longer stay resident and are re-streamed from HBM. Saturating log growth
-    ``min(cap, slope*log2(area/area0))``; 0 at/below area0. BUNDLED matmul path only (see
-    the module docstring)."""
-    p = params or CostParams()
-    if tile_area <= 0:
-        return 0.0
-    return min(
-        p.mm_spill_cap,
-        p.mm_spill_slope * log2(max(1.0, tile_area / p.mm_spill_area0)),
-    )
 
 
 def relayout_ns(o: "OpFeatures", params: "CostParams | None" = None) -> float:
@@ -2161,13 +1819,19 @@ def _matmul_axes_for_split_cost(o) -> tuple | None:
     and the cores actually used -- everything ``work_division._matmul_execution_cost``
     needs -- from one matmul :class:`OpFeatures` record.
 
-    Returns ``None`` when matmul_a_bytes and matmul_b_bytes are not given
+    Returns ``None`` when matmul_a_bytes and matmul_b_bytes are not given, or
+    when the per-core rows or columns are zero (an extraction that did not
+    resolve the output shape), so the caller raises one clear error instead of
+    dividing by zero.
     """
     m_split = max(1, o.matmul_m_split)
     n_split = max(1, o.matmul_n_split)
     k_split = max(1, o.reduction_cores)
     M = o.matmul_rows_per_core * m_split
     N = o.matmul_cols_per_core * n_split
+    # ``== 0`` is structural for a sympy expression, so only a literal zero matches.
+    if M == 0 or N == 0:
+        return None
     if o.matmul_a_bytes:
         K = o.matmul_a_bytes / (M * o.dtype_bytes)
     elif o.matmul_b_bytes:
@@ -2220,12 +1884,12 @@ def _matmul_passes(o, K):
 
 
 def _matmul_ns_upstream(ops: list, p: CostParams) -> float:
-    """Compute-side (ns) of a bundle containing a matmul, using the UPSTREAM
-    (``CostParams.use_bundled_cost_model=False``) matmul model.
+    """Compute-side (ns) of a bundle containing a matmul, from the work-division
+    planner's matmul model.
 
     HBM traffic is EXCLUDED (``include_hbm=False``) and left to ``predict_ops``' shared
-    memory term, exactly as for ``_matmul_ns_bundled`` -- the two terms count the same
-    operand/output bytes, so charging both double-counts memory (and the split-cost
+    memory term -- the two terms count the same operand/output bytes, so charging
+    both double-counts memory (and the split-cost
     version is blind to LX residency, which is what the co-optimizing planner steers).
     Standalone chooser preferences are also excluded: a preference for using more
     cores must not become an additive latency on every matmul in the graph.
@@ -2242,8 +1906,8 @@ def _matmul_ns_upstream(ops: list, p: CostParams) -> float:
         if axes is None:
             raise RuntimeError(
                 f"matmul op {o.name!r} has unresolvable axes (missing "
-                "matmul_a_bytes/matmul_b_bytes) -- the UPSTREAM matmul cost model "
-                "cannot price it"
+                "matmul_a_bytes/matmul_b_bytes, or zero rows/cols per core) -- the "
+                "matmul cost model cannot price it"
             )
         b_axis, m_axis, n_axis, k_axis, shared_weight = axes
         us = _matmul_execution_cost(
@@ -2310,54 +1974,6 @@ def _matmul_batch_split_ns(ops: list, p: CostParams):
             steps = min(b_steps, max(0.0, forgone))
         total += rate * trip * steps
     return total
-
-
-def _matmul_ns_bundled(ops: list, p: CostParams) -> float:
-    """Bundled matmul predicted device latency (ns)"" """
-    # MATMUL compute = MACs/cores derated by pt_eff (PT-array fill).
-    compute = 0.0
-    for o in ops:
-        if o.is_matmul:
-            # A coarse-tiled matmul appears to underfill the array MORE per tile than a
-            # standalone one, but the current data is too weak to fit -- so tiled
-            # matmuls take pt_eff=1; standalone matmuls use the array-fill derate.
-            pt_eff = underfill_eff(
-                o.matmul_rows_per_core, p, p.underfill_target_passes_matmul
-            )
-            # A DEFAULT-LAYOUT bmm (both operands on the slow [0,1,2] tile order,
-            # B>=gate) runs the array at the slow rate; every other matmul keeps the
-            # plain peak.
-            mac_peak = _matmul_mac_peak(o, p)
-            per_peak = o.matmul_macs / o.cores / mac_peak
-            compute += _select(o.tiles_output_dim, per_peak, per_peak / pt_eff)
-    # SPLIT-SHAPE re-read: a large per-core output tile that is ALSO split many ways
-    # re-reads operands beyond what the symmetric area spill counts. Two-sided:
-    # splitting the LONGER output dim (knee 8) is penalized sooner/harder than the
-    # SHORTER (knee 16). An INTERACTION of tile size and split; 0 for balanced splits
-    # and small tiles.
-    split_ns = 0.0
-    for o in ops:
-        if o.is_matmul:
-            m_dev = o.matmul_rows_per_core * o.matmul_m_split
-            n_dev = o.matmul_cols_per_core * o.matmul_n_split
-            if isinstance(m_dev, sympy.Basic) or isinstance(n_dev, sympy.Basic):
-                # TODO: make symbolic
-                continue
-            if m_dev >= n_dev:  # M is the longer output dim
-                long_fan, short_fan = o.matmul_m_split, o.matmul_n_split
-            else:
-                long_fan, short_fan = o.matmul_n_split, o.matmul_m_split
-            area_exc = max(
-                0.0, o.matmul_rows_per_core * o.matmul_cols_per_core - p.mm_split_area0
-            )
-            split_us = area_exc * (
-                p.mm_split_reread_us_per_elem
-                * max(0.0, log2(long_fan) - log2(p.mm_split_long_knee))
-                + p.mm_split_short_us_per_elem
-                * max(0.0, log2(short_fan) - log2(p.mm_split_short_knee))
-            )
-            split_ns += split_us * 1000.0  # us -> ns
-    return compute + split_ns
 
 
 def _lazy_min(r, w):
@@ -2911,11 +2527,9 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
     """Predicted device latency (ns) for a bundle of ops (one fused kernel).
 
     A matmul in the bundle adds a compute term from ``_matmul_ns_upstream`` (defers to
-    ``work_division._matmul_execution_cost``) or, when ``CostParams.use_bundled_cost_model``
-    is set, ``_matmul_ns_bundled`` (the original device-calibrated compute/spill/
-    split-shape model); see the module docstring. Either way the operand/output HBM
-    bytes are charged ONCE, by the memory term below -- neither matmul model carries an
-    HBM term of its own. Every bundle uses the device-calibrated bandwidth/turnaround/
+    ``work_division._matmul_execution_cost``); see the module docstring. The
+    operand/output HBM bytes are charged ONCE, by the memory term below -- the matmul
+    compute term carries no HBM term of its own. Every bundle uses the device-calibrated bandwidth/turnaround/
     underfill model below:
 
     ``T = fill + [(R+W)/BW_PEAK + alpha*min(R,W)] / eff_underfill`` where R/W are the
@@ -3019,8 +2633,6 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
     mem = mem + _store_core_excess_ns(ops, p)
     # Sharing slows delivery of these same reads; it does not add HBM bytes.
     # Apply the same subsequent bandwidth derates as the base and replica reads.
-    # Both matmul models use this input-delivery cost. The bundled model's
-    # separate output-tile reread estimate is unchanged, not recalibrated here.
     # A partitioned operand streamed by too few cores is likewise slower to deliver.
     mem = (
         mem
@@ -3048,9 +2660,8 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
     # OUTPUT-dim (pointwise) coarse-tiling underfill: a short per-core tile underfills
     # the streaming pipeline, derating the bandwidth term. The smallest tile in the
     # bundle governs (worst underfill). 1.0 (no derate) when nothing is output-tiled.
-    # (This is the non-matmul, softmax-calibrated surface; a matmul bundle reaches it
-    # too, and the matmul-calibrated curve `coarse_underfill_eff_matmul` is currently
-    # used only by the bundled explain path.)
+    # (This is the softmax-calibrated surface; a coarse-tiled matmul bundle reaches
+    # it too.)
     eff = 1.0
     for o in ops:
         eff = min(
@@ -3078,10 +2689,7 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
     # fixed per-iteration overhead. 0 until the extractor sets per-arg `loop_factor`.
     mem_t += p.loop_reread_scale * _loop_reread_bytes(ops) / p.mm_bw_read_gbps
 
-    if p.use_bundled_cost_model:
-        compute = _matmul_ns_bundled(ops, p)
-    else:
-        compute = _matmul_ns_upstream(ops, p)
+    compute = _matmul_ns_upstream(ops, p)
     if len(ops) > 1:
         # This is execution throughput, not another byte stream.  Keeping it on
         # the compute side preserves the ordinary roofline when overlap_gamma=1,
@@ -3150,113 +2758,6 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
 def predict_op(op: OpFeatures, params: CostParams | None = None) -> float:
     """Predicted device latency (ns) for a single op (as its own kernel)."""
     return predict_ops([op], params)
-
-
-def _explain_matmul_bundled(lines: list, ops: list, p: CostParams) -> str:
-    """BUNDLED (``CostParams.use_bundled_cost_model=True``) counterpart of the
-    matmul branch in :func:`explain` -- pairs with ``_matmul_ns_bundled``. ``lines``
-    already carries the per-op traffic breakdown; this appends the base/turnaround/
-    underfill/compute/split-shape breakdown and returns the joined string.
-    """
-    R, W = _fused_hbm_bytes(ops)  # external input counted once (fused kernel)
-    rep_bytes, rep_ns = _replicated_operand_reads(ops, p)
-    R = R - rep_bytes
-    base = R / p.mm_bw_read_gbps + W / p.mm_bw_write_gbps
-    turn = p.rw_turnaround_ns_per_byte * min(R, W)
-    # Underfill derate (output-dim tiling): smallest per-core tile governs.
-    eff, eff_rows = 1.0, None
-    for o in ops:
-        rpc = o.tile_rows_per_core
-        if o.tiles_output_dim:
-            e = coarse_underfill_eff_matmul(rpc, p)
-            if e < eff:
-                eff, eff_rows = e, rpc
-    # Matmul compute (additive): sum the per-op compute term for any matmul ops.
-    mm_us, mm_lines = 0.0, []
-    for o in ops:
-        if o.is_matmul:
-            pe = (
-                1.0
-                if o.tiles_output_dim
-                else underfill_eff(
-                    o.matmul_rows_per_core, p, p.underfill_target_passes_matmul
-                )
-            )
-            mac_peak = _matmul_mac_peak(o, p)
-            c_ns = o.matmul_macs / o.cores / (mac_peak * pe)
-            mm_us += c_ns / 1000
-            slow = (
-                " [default-layout bmm slow rate]"
-                if mac_peak != p.mac_peak_per_core_ns
-                else ""
-            )
-            mm_lines.append(
-                f"     compute = MACs/cores/(mac_peak*pt_eff) = {o.matmul_macs}/"
-                f"{o.cores}/({mac_peak:.0f}*{pe:.3f}) = {c_ns / 1000:.2f}"
-                f" us  (M/m={o.matmul_rows_per_core:.0f}, pt_eff={pe:.3f}){slow}"
-            )
-    t = predict_ops(ops, p)
-    parts = "(R+W)/BW_PEAK + a*min(R,W)"
-    if eff < 1.0:
-        parts = f"[{parts}] / eff_underfill"
-    if mm_us > 0:
-        parts = f"compute + {parts}"
-    if rep_bytes:
-        parts = (
-            f"{parts} + replicated_bytes/cores/{p.mm_replicated_read_gbps_per_core:g}"
-        )
-    lines.append(f"  -- prediction (turnaround, bundled matmul model): T = {parts} --")
-    lines.append(f"     R={R}B (read)   W={W}B (write)")
-    lines.extend(mm_lines)
-    blab = f"R/{p.mm_bw_read_gbps:.0f} + W/{p.mm_bw_write_gbps:.0f}"
-    lines.append(f"     base = {blab} = {base / 1000:.2f} us")
-    if rep_bytes:
-        lines.append(
-            f"     replicated operand reads = {rep_bytes} B / cores / "
-            f"{p.mm_replicated_read_gbps_per_core:g} GB/s per core = "
-            f"{rep_ns / 1000:.2f} us"
-        )
-    lines.append(
-        f"     turn = a*min(R,W) = {p.rw_turnaround_ns_per_byte}*{min(R, W)} "
-        f"= {turn / 1000:.2f} us"
-    )
-    if eff < 1.0:
-        shape = (
-            f"({eff_rows:.1f}/{p.coarse_underfill_rfull_matmul:g})"
-            f"**{p.coarse_underfill_exp_matmul}"
-        )
-        ceil_ = p.coarse_underfill_cap_matmul
-        lines.append(
-            f"     eff_underfill = min({ceil_}, {shape}) = {eff:.3f}  "
-            f"-> (base+turn)/eff = {(base + turn) / eff / 1000:.2f} us"
-        )
-    split_us = 0.0
-    for o in ops:
-        if getattr(o, "is_matmul", False):
-            m_dev = o.matmul_rows_per_core * o.matmul_m_split
-            n_dev = o.matmul_cols_per_core * o.matmul_n_split
-            lf, sf = (
-                (o.matmul_m_split, o.matmul_n_split)
-                if m_dev >= n_dev
-                else (o.matmul_n_split, o.matmul_m_split)
-            )
-            area_exc = max(
-                0.0, o.matmul_rows_per_core * o.matmul_cols_per_core - p.mm_split_area0
-            )
-            split_us += area_exc * (
-                p.mm_split_reread_us_per_elem
-                * max(0.0, log2(lf) - log2(p.mm_split_long_knee))
-                + p.mm_split_short_us_per_elem
-                * max(0.0, log2(sf) - log2(p.mm_split_short_knee))
-            )
-    if split_us > 0:
-        lines.append(
-            f"     split_reread = max(0,area-{p.mm_split_area0:.0f})*"
-            f"[cL*log2(fan_long/{p.mm_split_long_knee:.0f}) + "
-            f"cS*log2(fan_short/{p.mm_split_short_knee:.0f})] = {split_us:.2f} us"
-        )
-    lines.append(f"     => T_model = {t / 1000:.2f} us")
-    return "\n".join(lines)
 
 
 def group_features_by_bundle(
@@ -3426,9 +2927,7 @@ def explain(ops: list, params: CostParams | None = None) -> str:
             f"     decode weight delivery: +{decode_extra / 1000:.2f} us "
             "(shared-weight split rate, before compute overlap)"
         )
-    batch_split_extra = (
-        0.0 if p.use_bundled_cost_model else _matmul_batch_split_ns(ops, p)
-    )
+    batch_split_extra = _matmul_batch_split_ns(ops, p)
     if batch_split_extra:
         lines.append(
             f"     batched-matmul batch splits: +{float(batch_split_extra) / 1000:.2f} us "
@@ -3458,8 +2957,6 @@ def explain(ops: list, params: CostParams | None = None) -> str:
             f"     loop operand DMA requests: +{operand_requests / 1000:.2f} us "
             "(beyond the partitioned-read limit; after compute overlap)"
         )
-    if any(getattr(o, "is_matmul", False) for o in ops) and p.use_bundled_cost_model:
-        return _explain_matmul_bundled(lines, ops, p)
     if any(getattr(o, "is_matmul", False) for o in ops):
         # Matmul compute comes from work_division._matmul_execution_cost (HBM excluded --
         # see the module docstring), and the bundle memory term supplies the traffic.
@@ -3475,8 +2972,8 @@ def explain(ops: list, params: CostParams | None = None) -> str:
             if axes is None:
                 raise RuntimeError(
                     f"matmul op {o.name!r} has unresolvable axes (missing "
-                    "matmul_a_bytes/matmul_b_bytes) -- the UPSTREAM matmul cost model "
-                    "cannot price it"
+                    "matmul_a_bytes/matmul_b_bytes, or zero rows/cols per core) -- "
+                    "the matmul cost model cannot price it"
                 )
             (B, b), (M, m), (N, n), (K, k), shared_weight = axes
             us = _matmul_execution_cost(
