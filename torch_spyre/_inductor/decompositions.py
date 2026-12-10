@@ -4004,7 +4004,7 @@ def bitwise_not(input: torch.Tensor) -> torch.Tensor:
 # and eager ``bitwise_and_`` reaches Spyre through ``bitwise_and.Tensor_out``
 # with ``out=self``. ``out_wrapper`` is not used: its ``torch._check`` message
 # captures tensors, which breaks the graph, and the copy into ``out`` then runs
-# as an eager device-to-device copy, which is wrong for torch.bool.
+# as an eager device-to-device copy, which is wrong for torch.bool (#6043).
 @register_spyre_decompositions([torch.ops.aten.bitwise_and])
 def bitwise_and(
     input1: torch.Tensor,
@@ -4030,7 +4030,7 @@ def _write_out(
 
     Used instead of ``out_wrapper``, whose ``torch._check`` breaks the graph so
     that the copy runs as an eager device-to-device copy, which is wrong for
-    torch.bool. Here the copy stays in the compiled graph.
+    torch.bool (#6043). Here the copy stays in the compiled graph.
     """
     if out is None:
         return result

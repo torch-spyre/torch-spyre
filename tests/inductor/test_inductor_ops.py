@@ -6308,7 +6308,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         # Eager bitwise_and_ has no Spyre kernel of its own: PyTorch computes it
         # through the out= overload, so that overload must accept ``out``.
         # The in-place target is ``a & a`` rather than ``a.clone()``: an eager
-        # device-to-device copy of a torch.bool tensor is wrong today.
+        # device-to-device copy of a torch.bool tensor is wrong today (#6043).
         (
             "test_bitwise_and_eager",
             "test_eager_exact_binary_op_cpu",
@@ -6331,6 +6331,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         },
         # bitwise_or is a CPU fallback except for two bool tensors, which run
         # logical_or on the device (``_bitwise_or_on_device`` in fallbacks.py).
+        # The in-place target is ``a & a`` rather than ``a.clone()`` (#6043).
         (
             "test_bitwise_or_eager",
             "test_eager_exact_binary_op_cpu",
