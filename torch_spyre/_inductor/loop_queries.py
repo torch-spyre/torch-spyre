@@ -548,7 +548,9 @@ class LoopProgram:
         every trip does not widen. Every ``MemoryDep`` write of an op is judged; one
         whose variables cannot be paired with its loops widens to the outermost
         loop. An op whose ``loop_depth`` is not the number of loops it runs in
-        raises ``RuntimeError`` when the index is built.
+        raises ``RuntimeError`` when the index is built. An op for which the
+        program's ``exempt_from_depth_check`` is true is the exception to both: it
+        skips the depth check and its writes are not judged.
 
         The interval is per buffer name, with one exception. An in-place write
         (``MutationLayoutSHOULDREMOVE``) is named for its own op, but its tiles land

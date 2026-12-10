@@ -38,11 +38,15 @@ interval ends, by a body op or across the back edge, is therefore safe.
 
 The adapter adds four rules the engine does not have:
 
-1. A loop node's own reads (its trip-count buffer's ``StarDep``, and any other
-   read no child owns) are reads by its first leaf, inside the loop, so a value
-   born outside lives over the whole loop.
+1. Every read the loop node records (its trip-count buffer's ``StarDep``, its
+   other fake dependencies, and the children's reads from outside the loop) is
+   a read by its first leaf, inside the loop, so a value born outside lives over
+   the whole loop. A child's own reads are also kept at its slot (rule 3).
 2. An allocation-only op (``fusion._is_hoistable_node``) is exempt from the
-   engine's loop-depth check: the schedule may place it outside its loops.
+   engine's loop-depth check: the scheduler hoists such an op out of its loop
+   to the top level, where its chain still records the loop. It never happens
+   inside a pool bundle (nops are bundles of their own), but a program over the
+   whole schedule meets it (test_scheduled_queries_parity).
 3. Every read the scheduler records for a leaf (fake and weak dependencies
    included) is fed into the engine as an access of that leaf, in IR names.
 4. ``input_names`` is the graph's inputs plus every buffer read in ``nodes``
@@ -288,9 +292,16 @@ class ScheduledProgram:
 
     def storage_live_interval(self, name: str) -> tuple[int, int] | None:
         """``live_interval`` unioned over every name that shares ``name``'s
-        storage (``alloc_id_of``): what a pass placing memory must keep. The
-        group is closed over both relations: a rename-class member's aliases,
-        and an alias's rename class, belong to the same storage."""
+        storage (``alloc_id_of``). The group is closed over both relations: a
+        rename-class member's aliases, and an alias's rename class, belong to
+        the same storage.
+
+        It describes ``nodes`` only. A storage read after them (by a later
+        bundle, or as a graph output) is live past the last slot, and the
+        interval does not say so: a buffer written and never read in ``nodes``
+        answers ``(s, s)``. A caller placing memory must keep such a storage
+        alive itself; HBM-pool planning excludes it, since it pools only buffers
+        written and read within one bundle."""
         group: set[str] = set()
         pending = [name]
         while pending:

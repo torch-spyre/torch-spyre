@@ -30,12 +30,21 @@ candidate:
   share its allocation) must lie inside its ``storage_live_interval``, in slots: a
   leaf's ``read_writes`` at its slot, and a loop node's own reads over the loop's
   whole span. This check does not go through the engine, so a read the program
-  loses or files under the wrong name fails it. It is what A4b relies on: the
-  pool will free a block at the interval's end.
+  loses or files under the wrong name fails it;
+- every storage a loop reads again on its next trip must be live over the loop's
+  whole span: one the loop node itself reads (its count buffer, reads from
+  outside), one whose first access in the body is a read (born outside the loop),
+  and a carry of the loop that holds its update directly. Also judged from the
+  scheduler's records, so a widening the program drops fails it.
 
-It also checks the open question of the design's rule 2: no allocation-only op is
-scheduled inside a loop of a pool bundle, so the depth-check exemption is not
-needed there.
+Together these are what A4b relies on, since the pool will free a block at the
+interval's end. Not checked from the records: an advancing write read after its
+loop (which tile a write lands in is the engine's own judgment).
+
+It also checks that no allocation-only op is scheduled inside a loop of a pool
+bundle, and that a program over the whole schedule answers: where it holds an
+allocation the scheduler hoisted out of its loop, only because of the depth
+exemption.
 """
 
 import contextlib
@@ -46,7 +55,9 @@ from torch._inductor.scheduler import FusedSchedulerNode
 
 from torch_spyre._inductor import config
 from torch_spyre._inductor import hbm_pool_planning as hbm
+from torch_spyre._inductor import passes as ts_passes
 from torch_spyre._inductor.fusion import _is_hoistable_node
+from torch_spyre._inductor.loop_facts import is_looped, loop_depth
 from torch_spyre._inductor.scheduled_queries import ScheduledProgram
 from torch_spyre._inductor.scheduler import CountedLoopSchedulerNode
 
@@ -55,6 +66,43 @@ from test_loop_scheduler_review import _compile
 
 
 _RESULTS: dict[tuple[str, bool], list[dict]] = {}
+_WHOLE: dict[tuple[str, bool], dict] = {}
+
+
+class _NoExemption(ScheduledProgram):
+    def _exempt(self, op):
+        return False
+
+
+def _whole_schedule_record(nodes) -> dict:
+    """A program over the whole post-fusion list (every bundle), as a pass that
+    asks about the schedule as a whole would build it: whether it answers, the
+    allocation-only ops whose loop depth is not where the schedule put them (the
+    ones the depth exemption admits), and whether it answers without it."""
+    record: dict = {}
+    try:
+        program = ScheduledProgram(nodes)
+        names = program._program.accessed_buffers()
+        for name in names:
+            program.storage_live_interval(name)
+        record["misplaced_allocations"] = sorted(
+            leaf.get_name()
+            for leaf in program.ops()
+            if _is_hoistable_node(leaf)
+            and is_looped(leaf.node)
+            and loop_depth(leaf.node) != len(program.loops_of(leaf))
+        )
+    except Exception as e:  # noqa: BLE001 - recorded and asserted on below
+        record["error"] = f"{type(e).__name__}: {e}"
+        return record
+    try:
+        bare = _NoExemption(nodes)
+        for name in names:
+            bare.live_interval(name)
+        record["without_exemption"] = "answers"
+    except RuntimeError as e:
+        record["without_exemption"] = f"raises: {e}"
+    return record
 
 
 def _bundle_record(nodes, ranges, alloc_id_of) -> dict:
@@ -84,6 +132,7 @@ def _bundle_record(nodes, ranges, alloc_id_of) -> dict:
                 for t in accesses.get(n, ())
                 if iv is None or not iv[0] <= t <= iv[1]
             )
+        uncovered = _widening_misses(nodes, program, alloc_id_of)
         nops = [
             leaf.get_name()
             for leaf in program.ops()
@@ -91,7 +140,92 @@ def _bundle_record(nodes, ranges, alloc_id_of) -> dict:
         ]
     except Exception as e:  # noqa: BLE001 - recorded and asserted on below
         return {"error": f"{type(e).__name__}: {e}"}
-    return {"candidates": candidates, "nops_in_loops": nops, "steps": len(nodes)}
+    return {
+        "candidates": candidates,
+        "uncovered": uncovered,
+        "nops_in_loops": nops,
+        "steps": len(nodes),
+    }
+
+
+def _widening_misses(nodes, program, alloc_id_of) -> dict[str, tuple]:
+    """Storages a loop must keep alive over its whole span, but whose
+    ``storage_live_interval`` does not cover it. Judged from the scheduler's own
+    records, not the engine: a storage the loop node itself reads (its count
+    buffer, external reads), one whose first access in the body is a read (born
+    outside the loop, or carried round the back edge), and a carry the IR loop
+    declares, are read again on the next trip."""
+    slots = {id(leaf): program.slot(leaf) for leaf in program.ops()}
+    spans: dict[int, list[int]] = {}
+    for leaf in program.ops():
+        for loop in program.loops_of(leaf):
+            spans.setdefault(id(loop), []).append(slots[id(leaf)])
+
+    def storage(name):
+        alloc_id = alloc_id_of(name)
+        return ("alloc", alloc_id) if alloc_id is not None else ("name", name)
+
+    misses: dict[str, tuple] = {}
+    # By the IR op's (buffer) name: a carry's update_name names the buffer.
+    by_name = {leaf.node.get_name(): leaf for leaf in program.ops()}
+
+    def require(name, span, why):
+        iv = program.storage_live_interval(name)
+        lo, hi = min(span), max(span)
+        if iv is None or iv[0] > lo or iv[1] < hi:
+            misses[f"{name}@{lo}-{hi}"] = (why, iv)
+
+    def leaves(snode):
+        if isinstance(snode, (CountedLoopSchedulerNode, FusedSchedulerNode)):
+            children = (
+                snode.snodes
+                if isinstance(snode, CountedLoopSchedulerNode)
+                else snode.get_nodes()
+            )
+            for child in children:
+                yield from leaves(child)
+        else:
+            yield snode
+
+    def visit(snode):
+        if isinstance(snode, CountedLoopSchedulerNode):
+            span = spans.get(id(snode))
+            if span:
+                for dep in snode.read_writes.reads:
+                    require(dep.name, span, "loop-node read")
+                ir_loop = getattr(snode, "loop_node", None)
+                for carry in getattr(ir_loop, "carries", ()):
+                    # The loop whose body holds the update directly carries the
+                    # value round its back edge; an outer loop that also lists
+                    # the carry resets it every trip (see LoopProgram).
+                    update = by_name.get(carry.update_name)
+                    holder = (
+                        program.loops_of(update)[-1]
+                        if update is not None and program.loops_of(update)
+                        else snode
+                    )
+                    if holder is snode:
+                        require(carry.storage_name, span, "carry")
+                seen: set = set()
+                for leaf in leaves(snode):
+                    rw = leaf.read_writes
+                    read = {d.name for d in rw.reads}
+                    for name in dict.fromkeys(d.name for d in (*rw.reads, *rw.writes)):
+                        key = storage(name)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        if name in read:
+                            require(name, span, "first access is a read")
+            for child in snode.snodes:
+                visit(child)
+        elif isinstance(snode, FusedSchedulerNode):
+            for child in snode.get_nodes():
+                visit(child)
+
+    for snode in nodes:
+        visit(snode)
+    return misses
 
 
 def _scheduler_accesses(nodes, program) -> dict[str, set[int]]:
@@ -138,6 +272,13 @@ def _at_pool(case: str, lx: bool) -> list[dict]:
         records.append(_bundle_record(nodes, ranges, alloc_id_of))
         return ranges
 
+    post_fusion = ts_passes.CustomPostFusionPasses.__call__
+
+    def whole_schedule(self, nodes):
+        out = post_fusion(self, nodes)
+        _WHOLE[key] = _whole_schedule_record(out)
+        return out
+
     fn, make_args, extra_patch = _CASES[case]
 
     @contextlib.contextmanager
@@ -148,6 +289,11 @@ def _at_pool(case: str, lx: bool) -> list[dict]:
             )
             stack.enter_context(
                 mock.patch.object(hbm, "_compute_live_ranges", live_ranges)
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    ts_passes.CustomPostFusionPasses, "__call__", whole_schedule
+                )
             )
             if extra_patch is not None:
                 stack.enter_context(extra_patch())
@@ -195,6 +341,19 @@ def test_every_scheduler_access_inside_storage_interval(case, lx):
 
 
 @pytest.mark.parametrize("case, lx", _PARAMS)
+def test_loop_widening_covers_the_span(case, lx):
+    records = _at_pool(case, lx)
+    errors = [r["error"] for r in records if "error" in r]
+    assert not errors, errors
+    uncovered = {
+        f"bundle{i}:{k}": v
+        for i, r in enumerate(records)
+        for k, v in r["uncovered"].items()
+    }
+    assert not uncovered, f"{case} (lx={lx}): loop spans not covered: {uncovered}"
+
+
+@pytest.mark.parametrize("case, lx", _PARAMS)
 def test_no_allocation_only_op_inside_a_scheduled_loop(case, lx):
     found = {
         f"bundle{i}": r["nops_in_loops"]
@@ -202,3 +361,18 @@ def test_no_allocation_only_op_inside_a_scheduled_loop(case, lx):
         if r.get("nops_in_loops")
     }
     assert not found, found
+
+
+@pytest.mark.parametrize("case, lx", _PARAMS)
+def test_whole_schedule_answers(case, lx):
+    """A program over every bundle at once answers. Where it holds an allocation the
+    scheduler hoisted out of its loop (a top-level nop whose loop depth is not its
+    placement), it answers only because of the depth exemption: without it the
+    engine raises."""
+    _at_pool(case, lx)
+    record = _WHOLE[(case, lx)]
+    assert "error" not in record, record["error"]
+    if record["misplaced_allocations"]:
+        assert record["without_exemption"].startswith("raises"), record
+    else:
+        assert record["without_exemption"] == "answers", record
