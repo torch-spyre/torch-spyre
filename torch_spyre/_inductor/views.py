@@ -906,6 +906,9 @@ def normalize_coordinates(
         # whenever the axis does not divide evenly (``ceil(128/9) == 15`` against a
         # range of 14), re-introducing the spurious-backGap class of bug the
         # comment above warns about.
+        # Pairs with _pool_spatial_pitch_scale in codegen/superdsc.py: this
+        # clamp raises the split residual so the loop range fits; that function
+        # scales the strides spanning the (outer, window) pair.
         residual = dim_size // cum_size
         last = dim_terms[-1]
         # Only a dim that was actually SPLIT can have a floored residual.  With a

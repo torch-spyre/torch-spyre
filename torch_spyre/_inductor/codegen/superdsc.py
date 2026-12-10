@@ -491,7 +491,9 @@ def _pool_spatial_pitch_scale(
     row advance, because W's pitch is a factor in every stride above it.
 
     Returns an empty dict when there is nothing to scale, so non-pool ops and
-    exactly-tiling geometries are untouched.
+    exactly-tiling geometries are untouched.  Pairs with the residual clamp in
+    views.py normalize_coordinates: the clamp raises the SPLIT dim's residual
+    so the loop range fits; this scales the STRIDES that span the pair.
     """
     pool_params = (op_spec.op_info or {}).get("pool_params") or {}
     try:
@@ -1948,8 +1950,15 @@ def _create_sdsc_tensors(
                 pitch_scale = pool_pitch_scale.get(physical_axis)
                 if pitch_scale is not None:
                     num, den = pitch_scale
-                    if strides[dim] % den == 0:
-                        strides[dim] = strides[dim] // den * num
+                    # The stride contains the (outer, window) pair's product as a
+                    # factor by construction; a miss means a broken invariant, so
+                    # raise rather than silently keep a known-short stride.
+                    if strides[dim] % den != 0:
+                        raise ValueError(
+                            f"pool pitch scale {num}/{den} does not divide "
+                            f"stride {strides[dim]} of dim {dim}"
+                        )
+                    strides[dim] = strides[dim] // den * num
             # Injected stick dims don't exist in device_size; use stride=1.
             elif (
                 has_indirect_access

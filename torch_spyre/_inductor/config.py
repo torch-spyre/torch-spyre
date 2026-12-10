@@ -133,10 +133,9 @@ disable_conv2d_spatial_split: bool = (
 
 # Allow splitting a padded pool's padded output spatial dims across cores, as
 # long as each core keeps more outputs than the pad (the backend's own work
-# division applies the same limit).  Off by default: splitting both padded
-# spatial dims can fail in the backend compiler.  Padded spatial dims then
+# division applies the same limit).  Off by default: the backend cannot run
+# these splits correctly yet (torch-spyre#7087).  Padded spatial dims then
 # stay whole on each core.
-
 pool_padded_spatial_split: bool = (
     os.environ.get("SPYRE_POOL_PADDED_SPATIAL_SPLIT", "0") == "1"
 )

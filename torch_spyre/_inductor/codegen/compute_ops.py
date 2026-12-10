@@ -1309,8 +1309,9 @@ def generate_sdsc(
     # padFront_/padBack_ are post-absorption residuals, so add the unneeded parts
     # back.  The HBM input stays unpadded; the backend fills the LX pad lanes
     # from the padval constant (default 0) only when the input's lx memOrg_
-    # says isZeroPadded.
-    has_window_pad = any(
+    # says isZeroPadded.  POOLS ONLY: conv2d also sets emit_memorg_padding but
+    # its pad lanes are not filled on chip, so it must keep isZeroPadded=0.
+    has_window_pad = sdsc_spec.opfunc in POOL_OPS and any(
         int(ps.get("padFront_", 0)) + int(ps.get("unneededPadFront_", 0)) > 0
         or int(ps.get("padBack_", 0)) + int(ps.get("unneededPadBack_", 0)) > 0
         for ps in sdsc_spec.padding_sizes.values()

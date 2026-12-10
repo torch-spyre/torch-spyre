@@ -977,6 +977,18 @@ def _max_pool2d_indices_are_used() -> bool:
     return False
 
 
+def _check_pool_padding(op, kH, kW, pH, pW):
+    """Reject padding the SDSC window-padding path cannot represent: negative
+    pads, and pads over half the kernel (aten's own avg_pool2d check; the
+    absorption in codegen/superdsc.py assumes pad <= k // 2)."""
+    if pH < 0 or pW < 0:
+        raise Unsupported(f"{op} negative padding={(pH, pW)}")
+    if pH > kH // 2 or pW > kW // 2:
+        raise Unsupported(
+            f"{op} padding={(pH, pW)} too large for kernel {(kH, kW)}"
+        )
+
+
 def _lower_pool2d(
     op,
     x,
@@ -1139,13 +1151,7 @@ def lower_avg_pool2d(
     sH, sW = _pool2d_pair(stride, default=kernel_size)
     pH, pW = _pool2d_pair(padding if padding else 0)
 
-    if pH < 0 or pW < 0:
-        raise Unsupported(f"avg_pool2d negative padding={(pH, pW)}")
-    if pH > kH // 2 or pW > kW // 2:
-        # Matches aten's own check: pad must not exceed half the kernel.
-        raise Unsupported(
-            f"avg_pool2d padding={(pH, pW)} too large for kernel {(kH, kW)}"
-        )
+    _check_pool_padding("avg_pool2d", kH, kW, pH, pW)
     # Padding is filled on chip with the default padval 0 (see _lower_pool2d).
     # With count_include_pad the pad lanes count toward the divisor, so the
     # mean multiplier stays 1 / (kH * kW).
@@ -1219,13 +1225,7 @@ def lower_max_pool2d_with_indices(
     sH, sW = _pool2d_pair(stride, default=kernel_size)
     pH, pW = _pool2d_pair(padding if padding else 0)
 
-    if pH < 0 or pW < 0:
-        raise Unsupported(f"max_pool2d negative padding={(pH, pW)}")
-    if pH > kH // 2 or pW > kW // 2:
-        # Matches aten's own check: pad must not exceed half the kernel.
-        raise Unsupported(
-            f"max_pool2d padding={(pH, pW)} too large for kernel {(kH, kW)}"
-        )
+    _check_pool_padding("max_pool2d", kH, kW, pH, pW)
 
     if kH == 1 or kW == 1:
         # Degenerate k==1 window (see _lower_pool2d).  Delegate to the in-tree
