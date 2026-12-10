@@ -90,7 +90,8 @@ class TestSpyre(TestCase):
         # last-in first-out, so the detach below runs before this destroy.
         self.addCleanup(destroy_pool, descriptor)
 
-        status, pool = attach_pool(descriptor)
+        result = attach_pool(descriptor)
+        status, pool = result.status, result.pool
         self.assertEqual(status, PoolStatus.Ok)
         self.addCleanup(detach_pool, pool)
         return pool
