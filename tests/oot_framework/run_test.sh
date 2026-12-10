@@ -2162,9 +2162,14 @@ _run_xdist_fallback() {
 #      here. Clearing them before the probe (as this used to do) would let
 #      --parallel spread tests across cards the caller never authorized for
 #      this run.
-#   3. Falls back to 1 (serial) if neither source yields > 0. On failure, the
-#      probe's stderr is surfaced so import/runtime errors are diagnosable
-#      instead of silently downgrading to serial execution.
+#   3. Falls back to 1 (serial) if neither source yields > 0. The 1 is a
+#      parallelism lane count (run serially), not a claim a card exists. On
+#      failure, the probe's stderr is surfaced so import/runtime errors are
+#      diagnosable -- except AIU_UNDEFINED_PCIe_ADDRESS, the expected
+#      no-PCIe-device note on cardless runners (spyre_pf_x0), which is
+#      logged as a single info line and NOT echoed: the raw RAS line in a
+#      console gets recorded by the hw-diagnostics ingest as a device fault
+#      (issue spyre-frameworks 3244).
 #
 # ---------------------------------------------------------------------------
 _detect_spyre_card_count() {
@@ -2195,12 +2200,22 @@ except Exception as e:
     fi
 
     if [[ -s "$_probe_err" ]]; then
-        echo "[torch_oot_device_tests_run] WARNING: Spyre card-count probe failed -- falling back to 1 card. Error was:" >&2
-        sed 's/^/[torch_oot_device_tests_run]     /' "$_probe_err" >&2
+        if grep -q 'AIU_UNDEFINED_PCIe_ADDRESS' "$_probe_err"; then
+            # Expected on cardless runners (spyre_pf_x0): the RAS library
+            # reports a configuration-category note when no PCIe device
+            # exists. Not an error; do not echo it into the console, where
+            # the hw-diagnostics ingest would record it as a device fault.
+            echo "[torch_oot_device_tests_run] No Spyre device detected -- serial execution." >&2
+        else
+            echo "[torch_oot_device_tests_run] WARNING: Spyre card-count probe failed -- falling back to serial execution. Error was:" >&2
+            sed 's/^/[torch_oot_device_tests_run]     /' "$_probe_err" >&2
+        fi
     fi
     rm -f "$_probe_err"
 
-    # Fallback: single card serial
+    # Fallback: single serial lane (the count is a parallelism lane count,
+    # not a device claim; 1 means run everything serially on the default
+    # device).
     echo 1
 }
 
