@@ -25,8 +25,7 @@ permissions:
 jobs:
   refresh:
     # TEMP(#7084 test): main plus this throwaway branch, to prove the spyre-ci write path.
-    if: github.repository == 'torch-spyre/torch-spyre' && (github.ref == 'refs/heads/main' ||
-      github.ref == 'refs/heads/test/spyre-ci-token-dispatch')
+    if: github.repository == 'torch-spyre/torch-spyre' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/test/spyre-ci-token-dispatch')
     # The ingest pool: it is the one that reaches ClickHouse.
     runs-on:
       - x86_64
@@ -41,7 +40,9 @@ jobs:
         }}
       CLICKHOUSE_USER: ${{ secrets.CLICKHOUSE_V2_USER }}
       CLICKHOUSE_PASS: ${{ secrets.CLICKHOUSE_V2_PASSWORD }}
+      # A v2-only process: CLICKHOUSE_DB may name a v2 database only as CLICKHOUSE_DB_V2 too.
       CLICKHOUSE_DB: ${{ secrets.CLICKHOUSE_DB_V2 || 'spyre_v2' }}
+      CLICKHOUSE_DB_V2: ${{ secrets.CLICKHOUSE_DB_V2 || 'spyre_v2' }}
       CLICKHOUSE_V2_HOST: ${{ secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST }}
       CLICKHOUSE_V2_PORT: ${{ (secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_PORT) ||
         '' }}
