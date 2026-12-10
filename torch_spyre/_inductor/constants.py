@@ -317,6 +317,11 @@ SINGLE_INPUT_REDUCTION_OPS = frozenset(
     }
 )
 
+# Plain reductions that also get the K-fast core order of split-K matmuls.
+K_FAST_REDUCTION_OPS = frozenset(
+    {"sum", "mean", "max", "min", "prod", "exx2", ABSMAX_OP, QUANTSCALEPERTOKENFP8_OP}
+)
+
 # Populate more valid labels from deeptools here if needed
 INPUT_DIM_LABELS = ["mb", "x", "y", "i", "j", "ki", "kj"]
 OUTPUT_DIM_LABELS = ["out"]
