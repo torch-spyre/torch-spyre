@@ -2981,9 +2981,7 @@ class TestCoarseTile(unittest.TestCase):
         from types import SimpleNamespace
 
         from torch_spyre._inductor.scratchpad.plan_solver import LifetimeBoundBuffer
-        from torch_spyre._inductor.scratchpad.utils import (
-            counted_loop_lifetime_overrides,
-        )
+        from torch_spyre._inductor.scratchpad import utils as utils_module
 
         class _Dep:
             def __init__(self, name):
@@ -3003,8 +3001,11 @@ class TestCoarseTile(unittest.TestCase):
             op.get_read_writes = lambda rw=rw: rw
             op.get_operation_name = lambda n=name: n
             op.get_name = lambda n=name: n
+            op.get_mutation_names = list
             if loop is not None:
-                op.loop_member = SimpleNamespace(loop_group_id=loop)
+                op.loop_member = SimpleNamespace(
+                    loop_group_id=loop, loop_count=[2] * len(loop)
+                )
             return op
 
         # Loop is indices 1..4. ``local`` lives [1, 3); ``v`` is first read at 3,
@@ -3018,30 +3019,33 @@ class TestCoarseTile(unittest.TestCase):
             _op("filler", ["sink"], ["r3"], loop=(0,)),
             _op("post", ["v"], ["r4"]),
         ]
-        starts, ends = counted_loop_lifetime_overrides(
-            SimpleNamespace(
-                operations=operations,
-                graph_input_names=["arg0", "arg1", "v", "sink"],
-            )
+        graph = SimpleNamespace(
+            operations=operations,
+            graph_input_names=["arg0", "arg1", "v", "sink"],
         )
-        self.assertEqual(starts.get("v"), 1)
-        self.assertNotIn("v", ends)
+        lifetimes = utils_module.buffer_lifetimes(LoopProgram(graph))
+        # v: first read at 3 in the loop (1..4), again at 5 after it, so only
+        # the start widens, to the loop's entry.
+        self.assertEqual(lifetimes["v"], (1, 6))
+        self.assertEqual(lifetimes["local"], (1, 3))
 
-        def interval(name, uses):
+        def interval(name, uses, lifetime=None):
             buffer = LifetimeBoundBuffer(
                 name=name,
                 size=64,
                 uses=uses,
                 first_use_is_read=True,
                 in_place_parents=[],
-                lifetime_start_override=starts.get(name),
-                lifetime_end_override=ends.get(name),
+                lifetime=lifetime,
             )
             return buffer.start_time, buffer.end_time
 
-        v_start, v_end = interval("v", [3, 5])
+        # v carries its widened lifetime; local, whose lifetime is its uses'
+        # own span, carries none and takes its times from its uses.
+        v_start, v_end = interval("v", [3, 5], lifetime=(1, 6))
         local_start, local_end = interval("local", [1, 2])
         self.assertEqual((v_start, v_end), (1, 6))
+        self.assertEqual((local_start, local_end), (1, 3))
         self.assertTrue(
             v_start < local_end and local_start < v_end,
             "the crossing value must overlap the loop-local it could be aliased with",
@@ -3061,9 +3065,7 @@ class TestCoarseTile(unittest.TestCase):
 
         from torch._inductor.ir import ExternKernel
 
-        from torch_spyre._inductor.scratchpad.utils import (
-            counted_loop_lifetime_overrides,
-        )
+        from torch_spyre._inductor.scratchpad import utils as utils_module
 
         class _Dep:
             def __init__(self, name):
@@ -3079,14 +3081,23 @@ class TestCoarseTile(unittest.TestCase):
             def get_device(self):  # a Spyre extern: runs once, outside the loop
                 return torch.device("spyre")
 
+            def get_mutation_names(self):
+                return []
+
         def _op(name, reads, writes, loop=None, cls=None):
             rw = SimpleNamespace(
                 reads={_Dep(n) for n in reads}, writes={_Dep(n) for n in writes}
             )
-            op = SimpleNamespace() if cls is None else cls.__new__(cls)
+            if cls is None:
+                op = SimpleNamespace(get_name=lambda: name, get_mutation_names=list)
+            else:
+                op = cls.__new__(cls)
+                object.__setattr__(op, "name", name)
             op.get_read_writes = lambda rw=rw: rw
             if loop is not None:
-                op.loop_member = SimpleNamespace(loop_group_id=loop)
+                op.loop_member = SimpleNamespace(
+                    loop_group_id=loop, loop_count=[2] * len(loop)
+                )
             return op
 
         # The loop is really indices 3..4; ``const`` at 0 still carries its
@@ -3099,12 +3110,12 @@ class TestCoarseTile(unittest.TestCase):
             _op("body", ["child", "const"], ["body"], loop=(0,)),
             _op("tail", ["body"], ["tail"], loop=(0,)),
         ]
-        starts, ends = counted_loop_lifetime_overrides(
-            SimpleNamespace(operations=operations, graph_input_names=["arg0"])
-        )
-        self.assertEqual(starts, {})
-        # The constant is born outside the loop and read on every iteration.
-        self.assertEqual(ends, {"child": 5, "const": 5})
+        graph = SimpleNamespace(operations=operations, graph_input_names=["arg0"])
+        lifetimes = utils_module.buffer_lifetimes(LoopProgram(graph))
+        # The constant is born outside the loop and read on every iteration, so
+        # it lives to the loop's end; child likewise. No start is widened.
+        self.assertEqual(lifetimes["child"], (2, 5))
+        self.assertEqual(lifetimes["const"], (0, 5))
 
 
 class TestCoarseTileNested(unittest.TestCase):
@@ -8754,29 +8765,48 @@ class TestDrainPlanPushAndLifetime(unittest.TestCase):
 
     def test_drain_lifetime_extension_reaches_graph_exit(self):
         from torch_spyre._inductor.scratchpad.allocator import (
-            _drain_lifetime_end_overrides,
+            _extend_drained_lifetimes,
         )
 
         plan = SimpleNamespace(storage_name="buf2", collective=None)
-        overrides = {"buf2": 3, "other": 9}
-        _drain_lifetime_end_overrides(overrides, {"buf2": plan}, 7)
-        self.assertEqual(overrides, {"buf2": 7, "other": 9})
-        # max(): a later shorter measurement never shrinks a longer end.
-        _drain_lifetime_end_overrides(overrides, {"buf2": plan}, 5)
-        self.assertEqual(overrides["buf2"], 7)
+        live_ranges = {"buf2": (1, 3), "other": (2, 9)}
+        _extend_drained_lifetimes(live_ranges, {"buf2": plan}, 7)
+        self.assertEqual(live_ranges, {"buf2": (1, 7), "other": (2, 9)})
+
+    def test_drain_lifetime_extension_keeps_an_end_past_the_graph_exit(self):
+        """max(): an end already past ``graph_end`` is kept, not shortened."""
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _extend_drained_lifetimes,
+        )
+
+        plan = SimpleNamespace(storage_name="buf2", collective=None)
+        live_ranges = {"buf2": (1, 7)}
+        _extend_drained_lifetimes(live_ranges, {"buf2": plan}, 5)
+        self.assertEqual(live_ranges, {"buf2": (1, 7)})
+
+    def test_drain_lifetime_extension_skips_a_name_with_no_range(self):
+        """A drained storage with no uses has no range and no buffer to extend."""
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _extend_drained_lifetimes,
+        )
+
+        plan = SimpleNamespace(storage_name="buf2", collective=None)
+        live_ranges = {"other": (2, 4)}
+        _extend_drained_lifetimes(live_ranges, {"buf2": plan}, 7)
+        self.assertEqual(live_ranges, {"other": (2, 4)})
 
     def test_collective_drain_keeps_the_storage_lifetime(self):
         """The collective reads the storage after the drain, so the storage's
         own lifetime already covers the drain; extending it to the graph exit
         would hold every layer's carry in LX until the last layer."""
         from torch_spyre._inductor.scratchpad.allocator import (
-            _drain_lifetime_end_overrides,
+            _extend_drained_lifetimes,
         )
 
         plan = SimpleNamespace(storage_name="buf2", collective=_SentinelOp("ar"))
-        overrides = {"buf2": 3}
-        _drain_lifetime_end_overrides(overrides, {"buf2": plan}, 7)
-        self.assertEqual(overrides, {"buf2": 3})
+        live_ranges = {"buf2": (1, 3)}
+        _extend_drained_lifetimes(live_ranges, {"buf2": plan}, 7)
+        self.assertEqual(live_ranges, {"buf2": (1, 3)})
 
     def test_drain_lifetime_extension_rejects_stale_in_place_handoff(self):
         """A post-loop reader cannot reuse a carry kept live for its drain."""
@@ -9361,7 +9391,7 @@ class TestDrainedCollective(unittest.TestCase):
         from torch_spyre._inductor.scratchpad.allocator import (
             _collective_stage_storage_is_private,
         )
-        from torch_spyre._inductor.scratchpad.utils import calculate_liveness
+        from legacy_loop_lifetimes import calculate_liveness
 
         # create_inplace runs the op's Meta impl under the graph's fake mode,
         # and process_kernel reads the FX node being lowered (newer torch
@@ -10054,46 +10084,19 @@ class TestHoistedInputClone(unittest.TestCase):
     """An LX clone of a graph input read inside a counted loop runs once, before it.
 
     The clone copies the whole input, so re-running it every trip rewrites the
-    same LX bytes; ``loop_lifetime_overrides`` already reserves the
-    input's address from the loop's entry.  These tests pin the entry choice,
+    same LX bytes; the input's lifetime (``buffer_lifetimes``) already reserves
+    its address from the loop's entry.  These tests pin the entry choice,
     the decline cases and the push call shape.
     """
 
     def _graph(self, ops):
         return SimpleNamespace(operations=list(ops))
 
-    def test_entry_is_the_outermost_loop_start(self):
-        from torch_spyre._inductor.loop_facts import counted_loop_path
-        from torch_spyre._inductor.scratchpad.utils import counted_loop_entry
-
-        pre = _LoopOp("pre")
-        first = _LoopOp("first", (0,))
-        inner = _LoopOp("inner", (0, 1))
-        later = _LoopOp("later", (0,))
-        other_loop = _LoopOp("other", (1,))
-        ops = [pre, first, inner, later, other_loop]
-        self.assertEqual(counted_loop_path(inner), (0, 1))
-        self.assertIs(counted_loop_entry(ops, inner), first)
-        self.assertIs(counted_loop_entry(ops, later), first)
-        self.assertIs(counted_loop_entry(ops, other_loop), other_loop)
-        self.assertIsNone(counted_loop_entry(ops, pre))
-
-    def test_extern_kernel_with_loop_info_is_not_a_member(self):
-        # Same rule as loop_lifetime_overrides: an extern kernel runs once.
-        from torch_spyre._inductor.loop_facts import counted_loop_path
-        from torch_spyre._inductor.scratchpad.utils import counted_loop_entry
-
-        hoisted_const = _extern_op("const", (0,))
-        member = _LoopOp("member", (0,))
-        self.assertEqual(counted_loop_path(hoisted_const), ())
-        self.assertIs(counted_loop_entry([hoisted_const, member], member), member)
-
-    def test_entry_is_the_loop_start_the_lifetime_overrides_reserve_from(self):
+    def test_entry_is_the_loop_start_the_lifetime_reserves_from(self):
         """The hoist position and the reserved interval are the same index."""
         from torch_spyre._inductor import loop_queries as loop_queries_module
         from torch_spyre._inductor.loop_queries import LoopProgram
         from torch_spyre._inductor.scratchpad import utils as utils_module
-        from torch_spyre._inductor.scratchpad.utils import counted_loop_entry
 
         x_dep = SimpleNamespace(name="x")
         pre = _LoopOp("pre")
@@ -10120,10 +10123,9 @@ class TestHoistedInputClone(unittest.TestCase):
                 side_effect=lambda op: rw[op.name],
             ),
         ):
-            starts, ends = utils_module.loop_lifetime_overrides(LoopProgram(graph))
-        entry = counted_loop_entry(ops, reader)
-        self.assertEqual(starts["x"], ops.index(entry))
-        self.assertEqual(ends["x"], len(ops))
+            live_ranges = utils_module.buffer_lifetimes(LoopProgram(graph))
+        entry = utils_module.loop_entry(LoopProgram(graph), reader)
+        self.assertEqual(live_ranges["x"], (ops.index(entry), len(ops)))
 
     def test_loop_entry_is_the_first_op_of_the_outermost_loop(self):
         from torch_spyre._inductor.scratchpad.utils import loop_entry
@@ -10143,8 +10145,8 @@ class TestHoistedInputClone(unittest.TestCase):
         """In a built loop body, an op after the last reader keeps the hoist.
 
         ``clone`` has no ``loop_member`` but runs in the body, after ``reader``,
-        so ``reader`` is not the loop's last op: the end override widens x
-        through the loop and the reverse-parent edge cannot take its slot.
+        so ``reader`` is not the loop's last op: x's lifetime reaches past its
+        last read to the loop's end and the reverse-parent edge cannot take its slot.
         """
         from torch_spyre._inductor.loop_node import LoopNode, OpsView
         from torch_spyre._inductor.scratchpad import utils as utils_module
@@ -10184,15 +10186,17 @@ class TestHoistedInputClone(unittest.TestCase):
                 _hoisted_input_clone_entry(graph, "x", [reader], program=program),
                 head,
             )
-            self.assertIn("x", utils_module.loop_lifetime_overrides(program)[1])
+            uses = program.uses("x")
+            live_ranges = utils_module.buffer_lifetimes(program)
+            self.assertGreater(live_ranges["x"][1], uses[-1] + 1)
 
     def test_no_hoist_when_the_reader_ended_the_loop_before_push(self):
         """The last-reader rule asks the program from before push (``before_push``).
 
-        Before push ``reader`` is the body's last op, so no end override widens
-        x and the reverse-parent edge may give x's slot to ``reader``. An earlier
-        push edit then puts an output clone after ``reader`` in the body (an
-        output clone with no drain plan follows its last writer). The program
+        Before push ``reader`` is the body's last op, so x's lifetime ends at its
+        last read and the reverse-parent edge may give x's slot to ``reader``. An
+        earlier push edit then puts an output clone after ``reader`` in the body
+        (an output clone with no drain plan follows its last writer). The program
         built after that edit no longer sees ``reader`` end the loop; the hoist
         must still be declined, or the next trip reads the overwritten bytes.
         """
@@ -10233,7 +10237,9 @@ class TestHoistedInputClone(unittest.TestCase):
             ),
         ):
             before_push = LoopProgram(graph)
-            self.assertNotIn("x", utils_module.loop_lifetime_overrides(before_push)[1])
+            uses = before_push.uses("x")
+            live_ranges = utils_module.buffer_lifetimes(before_push)
+            self.assertEqual(live_ranges["x"][1], uses[-1] + 1)
             insert_after(graph.operations, reader, clone)
             self.assertEqual(loop.body, [head, reader, clone])
             program = LoopProgram(graph)
@@ -10547,8 +10553,8 @@ class TestHoistedInputClone(unittest.TestCase):
     def test_no_hoist_when_the_last_reader_can_take_the_slot_in_place(self):
         """A hoisted clone's LX slot is never handed off in place.
 
-        When x's last reader is the loop's last member, no end override widens
-        x's lifetime, so the reverse-parent edge (#3212) is legal: that reader
+        When x's last reader is the loop's last member, x's lifetime ends at
+        that read, so the reverse-parent edge (#3212) is legal: that reader
         may write its output over x on trip 1 and trip 2 would read the
         overwritten bytes.  A per-trip clone re-copies x after it; a hoisted one
         would not, so the hoist declines.  The MoE shape (the loop ends with
@@ -10605,20 +10611,17 @@ class TestHoistedInputClone(unittest.TestCase):
                         side_effect=lambda op: rw[op.name],
                     ),
                 ):
-                    lifetimes = utils_module.calculate_liveness(graph)
-                    starts, ends = utils_module.loop_lifetime_overrides(
-                        LoopProgram(graph)
-                    )
-                last_reader = ops[lifetimes["x"][-1]]
+                    program = LoopProgram(graph)
+                    uses = program.uses("x")
+                    live_ranges = utils_module.buffer_lifetimes(program)
+                last_reader = ops[uses[-1]]
                 edge = ScratchpadAllocator._inplace_edge_ok(
                     child_pointwise_inputs=["x"],
                     parent_name="x",
                     child_device_layout=layout,
                     parent_device_layout=layout,
-                    child_start=_handoff_child_start(
-                        last_reader.name, lifetimes, starts
-                    ),
-                    parent_end=_handoff_parent_end("x", lifetimes, ends),
+                    child_start=_handoff_child_start(last_reader.name, live_ranges),
+                    parent_end=_handoff_parent_end("x", live_ranges),
                     child_size_per_core=2048,
                     parent_size_per_core=2048,
                 )
@@ -10628,7 +10631,7 @@ class TestHoistedInputClone(unittest.TestCase):
                 )
                 self.assertEqual(edge, tail_reads_x)
                 if tail_reads_x:
-                    self.assertNotIn("x", ends)
+                    self.assertEqual(live_ranges["x"][1], uses[-1] + 1)
                     self.assertIsNone(entry)
                     pushed = self._run_input_push(ops, users)
                     self.assertIsNone(
@@ -10637,11 +10640,93 @@ class TestHoistedInputClone(unittest.TestCase):
                         ]
                     )
                 else:
-                    self.assertEqual(ends["x"], len(ops))
+                    self.assertEqual(live_ranges["x"][1], len(ops))
                     self.assertIs(entry, head)
                 # Invariant: whenever the clone is hoisted, its slot cannot be
                 # handed to the last reader in place.
                 self.assertFalse(entry is not None and edge)
+
+    def test_reverse_parent_edge_uses_the_input_s_live_range(self):
+        """The handoff ticks are the interval's first and inclusive last tick.
+
+        Both shapes read x inside a loop over ``head``..``tail`` (slots 1..3), so
+        x's range is ``(1, 4)`` and its handoff end is 3.  When ``tail`` (slot 3)
+        reads x, it is x's last reader and is born at 3: the edge is legal.
+        When only ``gate`` (slot 2) reads x, x's range reaches past that read,
+        so ``gate``, born at 2, gets no edge.
+        """
+        from collections import namedtuple
+
+        from torch_spyre._inductor import loop_queries as loop_queries_module
+        from torch_spyre._inductor.loop_queries import LoopProgram
+        from torch_spyre._inductor.scratchpad import utils as utils_module
+        from torch_spyre._inductor.scratchpad.allocator import (
+            ScratchpadAllocator,
+            _handoff_child_start,
+            _handoff_parent_end,
+        )
+
+        dep = namedtuple("dep", ["name"])
+
+        def ns(*names):
+            return {dep(n) for n in names}
+
+        layout = object()
+        for shape, tail_reads_x, reader, want_edge in (
+            ("x read by the loop's last op", True, "tail", True),
+            ("x's range reaches past its last read", False, "gate", False),
+        ):
+            with self.subTest(shape):
+                ops = [
+                    _LoopOp("pre"),
+                    _LoopOp("head", (0,)),
+                    _LoopOp("gate", (0,)),
+                    _LoopOp("tail", (0,)),
+                ]
+                rw = {
+                    "pre": SimpleNamespace(reads=ns(), writes=ns("pre")),
+                    "head": SimpleNamespace(reads=ns(), writes=ns("head")),
+                    "gate": SimpleNamespace(reads=ns("x"), writes=ns("gate")),
+                    "tail": SimpleNamespace(
+                        reads=ns("x", "gate") if tail_reads_x else ns("acc", "gate"),
+                        writes=ns("tail"),
+                    ),
+                }
+                graph = SimpleNamespace(operations=ops, graph_input_names=["x"])
+                with (
+                    patch.object(
+                        utils_module,
+                        "op_read_writes",
+                        side_effect=lambda op: rw[op.name],
+                    ),
+                    patch.object(
+                        loop_queries_module,
+                        "op_read_writes",
+                        side_effect=lambda op: rw[op.name],
+                    ),
+                ):
+                    program = LoopProgram(graph)
+                    uses = program.uses("x")
+                    live_ranges = utils_module.buffer_lifetimes(program)
+                self.assertEqual(ops[uses[-1]].name, reader)
+                self.assertEqual(live_ranges["x"], (1, 4))
+                parent_end = _handoff_parent_end("x", live_ranges)
+                child_start = _handoff_child_start(reader, live_ranges)
+                self.assertEqual(parent_end, 3)
+                self.assertEqual(child_start, uses[-1])
+                edge = ScratchpadAllocator._inplace_edge_ok(
+                    child_pointwise_inputs=["x"],
+                    parent_name="x",
+                    child_device_layout=layout,
+                    parent_device_layout=layout,
+                    child_start=child_start,
+                    parent_end=parent_end,
+                    child_size_per_core=2048,
+                    parent_size_per_core=2048,
+                )
+                self.assertEqual(edge, want_edge)
+                # The range reaches past the last read exactly when no edge.
+                self.assertEqual(live_ranges["x"][1] > uses[-1] + 1, not want_edge)
 
     def test_graph_editor_rejects_two_positions(self):
         """A clone is either a post-loop drain or a hoisted input clone."""

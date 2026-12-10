@@ -498,7 +498,7 @@ class TestDrainLifetimeBoundary(TestCase):
     def test_extended_end_excludes_the_loop_end_boundary_sharer(self):
         # Storage fill at tick 0, tagged update read/write at tick 5
         # (loop_end = 5, so N = 7 with the post-loop drain op's slot).
-        storage = LifetimeBoundBuffer("carry", 100, [0, 5], lifetime_end_override=7)
+        storage = LifetimeBoundBuffer("carry", 100, [0, 5], lifetime=(0, 7))
         self.assertEqual(storage.end_time, 7)
         sharer = LifetimeBoundBuffer("sharer", 100, [6])
         self.assertTrue(
@@ -513,15 +513,28 @@ class TestDrainLifetimeBoundary(TestCase):
         sharer = LifetimeBoundBuffer("sharer", 100, [6])
         self.assertFalse(storage.overlaps_in_time(sharer))
 
-    def test_override_extending_beyond_nominal_end_is_kept(self):
-        storage = LifetimeBoundBuffer("carry", 100, [0, 9], lifetime_end_override=12)
+    def test_lifetime_extending_beyond_nominal_end_is_kept(self):
+        storage = LifetimeBoundBuffer("carry", 100, [0, 9], lifetime=(0, 12))
         self.assertEqual(storage.end_time, 12)
 
-    def test_override_below_nominal_end_is_rejected(self):
-        # The extension helper takes a max(), so it can never build this; the
-        # constructor is the backstop for any other caller.
+    def test_lifetime_starting_before_first_use_is_kept(self):
+        storage = LifetimeBoundBuffer("carry", 100, [3, 9], lifetime=(1, 10))
+        self.assertEqual((storage.start_time, storage.end_time), (1, 10))
+
+    def test_no_lifetime_takes_its_times_from_uses(self):
+        storage = LifetimeBoundBuffer("plain", 100, [2, 4, 9])
+        self.assertIsNone(storage.lifetime)
+        self.assertEqual((storage.start_time, storage.end_time), (2, 10))
+
+    def test_lifetime_ending_before_nominal_end_is_rejected(self):
+        # A lifetime from the program covers every use, so it can never be this
+        # narrow; the constructor is the backstop for any other caller.
         with self.assertRaises(AssertionError):
-            LifetimeBoundBuffer("bad", 100, [0, 9], lifetime_end_override=9)
+            LifetimeBoundBuffer("bad", 100, [0, 9], lifetime=(0, 9))
+
+    def test_lifetime_starting_after_first_use_is_rejected(self):
+        with self.assertRaises(AssertionError):
+            LifetimeBoundBuffer("bad", 100, [2, 9], lifetime=(3, 10))
 
 
 def _two_gap_buffers():

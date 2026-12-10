@@ -1203,6 +1203,8 @@ def _tile_planner_groups(
         if counted_loop_path(op, include_extern=True)
     ]
     group_idx_offset = max(used_ids, default=-1) + 1
+    # Program order, used as a decision order and not as execution: it only sorts
+    # the groups (AGENTS.md, "Loop questions").
     op_order = {id(op): idx for idx, op in enumerate(graph.operations)}
     groups.sort(key=lambda group: op_order.get(id(group[0][0]), len(op_order)))
     validate_coarse_tile_groups(groups)
