@@ -745,18 +745,18 @@ def test_committed_layout_addresses_default_bytes():
     no device, so CI runs it -- every positive keepdim test is
     @requires_emulation).
 
-    The predicate decides whether a tensor's committed layout may use chunk
-    addressing: it must be a permutation of the default layout of the same
-    shape -- the same non-size-1 device dims and valid-element groups,
-    reordered. Kernels in the graph address the tensor through the
-    committed layout (so writers and readers agree), and a permutation
-    keeps each chunk's bytes and byte count, which is what the chunk starts
-    and the host readback of a sharded output are computed from. A size-1
-    device dim may move (#6170), and so may any dim: that is what
-    nonstick_dim_order's matmul perf reorder produces. A restickify --
-    merged or split device dims -- is not a permutation and is rejected
-    even when its host strides stay contiguous (it can span more device
-    bytes than the chunk holds).
+    The predicate decides whether an INTERNAL intermediate's committed
+    layout may use chunk addressing: it must be a permutation of the
+    default layout of the same shape -- the same non-size-1 device dims
+    and valid-element groups, reordered. Kernels in the graph address the
+    tensor through the committed layout (so writers and readers agree),
+    and a permutation keeps each chunk's byte count. A size-1 device dim
+    may move (#6170), and so may any dim: that is what nonstick_dim_order's
+    matmul perf reorder produces. A restickify -- merged or split device
+    dims -- is not a permutation and is rejected even when its host strides
+    stay contiguous. This predicate does not govern a sharded tensor that
+    leaves the graph: a graph output, input or mutation alias must carry
+    the default layout itself (test_non_unified_shard_bytes_boundary).
     """
     import sympy
 
@@ -794,9 +794,9 @@ def test_committed_layout_addresses_default_bytes():
 
     # A device-dim permutation of [16, 64, 256] (the matmul perf reorder's
     # swap of the T dim into the stick slot of the F dim): every dim keeps
-    # its size, stride and group, so every offset is unchanged. Two host
-    # dims share the size 64 here (T and d of the expert shape) -- the
-    # predicate must not need extents to tell the groups apart.
+    # its size, stride and group, so each chunk's byte count is kept. Two
+    # host dims share the size 64 here (T and d of the expert shape) --
+    # the predicate must not need extents to tell the groups apart.
     permuted = SpyreTensorLayout(
         [16, 4, 64, 64],
         [16384, 64, 256, 1],
@@ -828,10 +828,11 @@ def test_committed_layout_addresses_default_bytes():
         ),
         SpyreTensorLayout([64, 32], torch.float16),
     )
-    # [32, 64] restickified the other way: the device dims [64, 1, 64]
-    # span offsets up to 63*64 = 4032 elements where the default
-    # ([1, 32, 64]) holds 2048 -- a stick-writing kernel would run past
-    # the chunk. Not a permutation of the default's {(32, 64), (64, 1)}.
+    # [32, 64] restickified the other way: its device size (64*1*64 = 4096
+    # elements, 8192 bytes at fp16) is twice the default's ([1, 32, 64] =
+    # 2048 elements, the 4096-byte chunk), so a kernel touching its
+    # invalid slots runs past the chunk. Not a permutation of the
+    # default's {(32, 64), (64, 1)}.
     assert not _committed_layout_addresses_default_bytes(
         tiled(
             [32, 64],
@@ -954,6 +955,73 @@ def test_committed_layout_addresses_default_bytes():
         ),
         SpyreTensorLayout([512, 32], torch.float16),
     )
+
+
+def test_non_unified_shard_bytes_boundary():
+    """The chunk-addressing gate's boundary split (the #7121 review's
+    final blocker): the same permuted committed layout is ADMITTED on an
+    internal intermediate (every reader is a kernel in this graph, and
+    kernels address the buffer through the committed layout) and REJECTED
+    on a buffer that leaves the graph -- the wrapper allocates a sharded
+    output with _spyre_empty_sharded and the per-shard readback copies
+    through the default layout of the shard-local shape, so an output, a
+    graph input or a mutation alias must carry the default layout itself,
+    up to size-1 dims. A reorder on a sharded output could not be forced
+    e2e (the phase-2 perf reorder never picked one), so the boundary is
+    pinned here at the gate.
+    """
+    import sympy
+    from types import SimpleNamespace
+
+    from torch._inductor.virtualized import V
+    from torch_spyre._C import SpyreTensorLayout
+    from torch_spyre._inductor.errors import Unsupported
+    from torch_spyre._inductor.ir import FixedTiledLayout
+    from torch_spyre._inductor.sharded_hbm import ShardedPlacement
+    from torch_spyre._inductor.spyre_kernel import _non_unified_shard_bytes
+
+    def tiled(size, stride, stl):
+        return FixedTiledLayout(
+            torch.device("spyre"),
+            torch.float16,
+            [sympy.Integer(s) for s in size],
+            [sympy.Integer(s) for s in stride],
+            stl,
+        )
+
+    default_stl = SpyreTensorLayout([16, 64, 256], torch.float16)
+    dtype = default_stl.device_dtype
+    # The matmul perf reorder's permutation of [16, 64, 256]: same dims,
+    # sizes, strides and groups as the default, reordered.
+    permuted = tiled(
+        [16, 64, 256],
+        [16384, 256, 1],
+        SpyreTensorLayout(
+            [16, 4, 64, 64],
+            [16384, 64, 256, 1],
+            dtype,
+            {(0,): 16, (1, 3): 256, (2,): 64},
+        ),
+    )
+    laid_out_default = tiled([16, 64, 256], [16384, 256, 1], default_stl)
+    placement = ShardedPlacement(shard_dim=0, num_shards=8, shard_device_bytes=65536)
+    graph = SimpleNamespace(
+        get_output_names=lambda: {"buf_out"},
+        graph_inputs={"arg0"},
+        scheduler=SimpleNamespace(mutation_real_name={"buf_mut": "arg0"}),
+    )
+    with V.set_graph_handler(graph):
+        graph._spyre_sharded_placements = {
+            name: placement for name in ("buf_mid", "buf_out", "buf_mut", "arg0")
+        }
+        # Internal intermediate: the permutation is admitted.
+        assert _non_unified_shard_bytes("buf_mid", permuted) == 65536
+        # Leaving the graph (output, mutation alias, graph input): the
+        # same layout fails closed, while the default layout passes.
+        for name in ("buf_out", "buf_mut", "arg0"):
+            with pytest.raises(Unsupported, match="leaves the graph"):
+                _non_unified_shard_bytes(name, permuted)
+            assert _non_unified_shard_bytes(name, laid_out_default) == 65536
 
 
 @requires_emulation
