@@ -41,6 +41,9 @@ jobs:
       CLICKHOUSE_USER: ${{ secrets.CLICKHOUSE_V2_USER }}
       CLICKHOUSE_PASS: ${{ secrets.CLICKHOUSE_V2_PASSWORD }}
       CLICKHOUSE_DB: ${{ secrets.CLICKHOUSE_DB_V2 || 'spyre_v2' }}
+      # Same database: when CLICKHOUSE_DB names a v2 database, the client refuses to connect unless
+      # CLICKHOUSE_DB_V2 names it too.
+      CLICKHOUSE_DB_V2: ${{ secrets.CLICKHOUSE_DB_V2 || 'spyre_v2' }}
       CLICKHOUSE_V2_HOST: ${{ secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST }}
       CLICKHOUSE_V2_PORT: ${{ (secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_PORT) ||
         '' }}
