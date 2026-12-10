@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections import Counter
 from dataclasses import dataclass, field
 import itertools
 import math
+from collections import Counter
 from typing import Any, Callable, Self, Sequence, Tuple, Union
 from abc import ABC
 
@@ -676,9 +676,10 @@ def _default_host_side(layout: FixedTiledLayout, default):
         # A symbolic size or stride cannot be proven byte-equivalent.
         return None
 
-    # The host dims the device layout must reproduce: (extent, host stride)
-    # of every non-size-1 dim, from the default contiguous strides. A size-1
-    # host dim's index is always 0, so its stride is irrelevant.
+    # The host strides must be the default contiguous ones: a transpose or
+    # an expand is not admitted even when its device dims are a bijection
+    # of the default's. A size-1 host dim's index is always 0, so its
+    # stride is irrelevant.
     inner = 1
     expected: Counter[tuple[int, int]] = Counter()
     for dim in reversed(range(len(size))):
@@ -818,20 +819,20 @@ def _committed_layout_addresses_default_bytes(
     """Whether ``layout``'s committed device layout is a *permutation* of
     ``default``, the default layout of the same shape.
 
-    Why that is the chunk-addressing contract: every kernel in the graph
-    addresses its tensors through the committed layout, so a writer and a
-    reader inside one graph agree by construction. What chunk addressing
-    additionally assumes is that each core's chunk holds the shard in the
-    default layout's bytes -- the chunk start and byte count are computed
-    in default-layout terms, and so is the host readback of a sharded
-    graph output. A permutation of the default's device dims keeps that:
-    an element's device offset is a sum of one term per dim (device index
-    times stride) whose value does not depend on the dims' positions, and
-    the valid-element groups, which pin host indices to device dims,
-    permute with them -- so every element sits at the same offset and the
-    total device bytes are unchanged. The ``nonstick_dim_order`` pass
-    produces exactly such permutations (the matmul perf reorder swaps a
-    non-stick dim into the stick slot).
+    What this admits, and why: every kernel in the graph addresses its
+    tensors through the committed layout, so a writer and a reader inside
+    one graph agree by construction, and a permutation of the default's
+    device dims and valid-element groups keeps each chunk's byte count
+    (the same dims with the same sizes and strides). The
+    ``nonstick_dim_order`` pass produces exactly such permutations (the
+    matmul perf reorder swaps a non-stick dim into the stick slot). This
+    predicate does NOT claim a permutation preserves each element's
+    device offset -- whether it does depends on the hardware addressing
+    convention (stride_map walks vs row-major over device_size), which
+    torch-spyre alone does not settle -- and it does not by itself make
+    the host readback of a sharded graph output sound: that is the
+    boundary guard in ``_non_unified_shard_bytes``, which requires a
+    buffer that leaves the graph to carry the default layout itself.
 
     Everything else fails closed here. The host strides must be the default
     contiguous ones (a transpose or an expand addresses different bytes
@@ -843,12 +844,6 @@ def _committed_layout_addresses_default_bytes(
     splits device dims is NOT byte-equivalent in the way chunk addressing
     needs (it can span more device bytes than the chunk holds, or place
     sticks differently), and the host-side checks alone cannot catch it.
-
-    A sharded graph output is not structurally exempt from a reorder (the
-    phase-2 perf reorder targets any computed buffer that a matmul reads,
-    excluding graph inputs only), so this predicate -- not "outputs are
-    never reordered" -- is what makes the default-layout readback of an
-    output sound.
 
     ``_committed_layout_fits_default_chunks`` below is the relaxed rule for
     one exception: an internal intermediate whose re-factorized committed
@@ -898,12 +893,13 @@ def _committed_layout_fits_default_chunks(
     the placement inside its core's chunk (#7017). Only reached for buffers
     where every reader is a kernel in this graph (``_is_internal_computed_buffer``).
 
-    The strict rule above requires byte-for-byte the default's arrangement
-    because a graph *output* is read back through the default layout of its
-    shard-local shape. An *internal* intermediate has no such reader: every
-    writer and every reader addresses it through the committed layout, so
-    what chunk addressing needs there is weaker -- each core's chunk must
-    hold exactly its shard's bytes, in whatever arrangement the committed
+    A buffer that leaves the graph must carry the default layout itself
+    (the boundary rule in ``_non_unified_shard_bytes``), because a graph
+    *output* is read back through the default layout of its shard-local
+    shape. An *internal* intermediate has no such reader: every writer
+    and every reader addresses it through the committed layout, so what
+    chunk addressing needs there is weaker -- each core's chunk must hold
+    exactly its shard's bytes, in whatever arrangement the committed
     layout says. Concretely the committed address function (host index ->
     device element offset, a sum of one independent mixed-radix term per
     host dim, built from ``stride_map`` groups and the contiguous device
@@ -1049,28 +1045,39 @@ def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
 
     The chunks hold shards in the default layout of the shard-local shape:
     the chunk start and byte count are computed in default-layout terms,
-    and so is the host readback of a sharded graph output. The tensor's
-    committed layout must therefore be a permutation of the default layout
-    of its shape (``_committed_layout_addresses_default_bytes``): kernels
-    in the graph address the tensor through the committed layout, so
-    writers and readers agree, and a permutation keeps the chunks' bytes
-    and byte count. A restickified or otherwise relaid tensor -- one whose
-    device dims are not the default's, reordered -- cannot use chunk
-    addressing. Not layout equality, though: a shard-local reduction with
+    and so is the host readback of a sharded graph output. Whether a
+    committed layout other than the default may use chunk addressing
+    depends on who reads the buffer:
+
+    - a buffer that LEAVES the graph -- an output, a graph input, or a
+      mutation alias (``_is_internal_computed_buffer`` is False) -- must
+      carry the default layout itself, up to size-1 device dims
+      (``_layout_addresses_same_bytes``): the host-side readers see the
+      default layout's bytes and nothing else. This is the order-
+      sensitive rule main used at this gate before #7121.
+    - an internal intermediate -- every reader is a kernel in this graph,
+      and kernels address the buffer through the committed layout, so
+      writers and readers agree by construction -- may instead commit a
+      PERMUTATION of the default: same device dims, sizes, strides and
+      groups, reordered, so each chunk's byte count is kept
+      (``_committed_layout_addresses_default_bytes``). The
+      ``nonstick_dim_order`` matmul perf reorder produces exactly those.
+
+    A restickified or otherwise relaid tensor -- device dims that are not
+    the default's, reordered -- cannot use chunk addressing under either
+    rule. Not layout equality, though: a shard-local reduction with
     ``keepdim=True`` leaves a size-1 reduced dim in the output, and the
     layout chosen for that output places the size-1 device dim elsewhere
-    than the default layout does (#6170) -- same bytes; and a device-dim
-    permutation from nonstick_dim_order's matmul perf reorder is admitted
-    for the same reason.
+    than the default layout does (#6170) -- same bytes under both rules.
 
-    One exception (#7017): an *internal* intermediate -- not a graph input,
-    output or mutation alias, so no reader outside this graph's kernels --
-    may commit a re-factorized layout that still keeps every shard inside
-    its core's chunk (``_committed_layout_fits_default_chunks``). The
-    in-graph transpose copy of ``F.linear``'s stored-transposed [N, K]
-    weight needs exactly that: the copy's committed layout arranges each
-    chunk transposed, which the matmul's B loader reads consistently, but
-    is not a permutation of the default's dims.
+    One further exception, on the internal side only (#7017): an internal
+    intermediate may commit a re-factorized layout that is not a
+    permutation but still keeps every shard inside its core's chunk
+    (``_committed_layout_fits_default_chunks``). The in-graph transpose
+    copy of ``F.linear``'s stored-transposed [N, K] weight needs exactly
+    that: the copy's committed layout arranges each chunk transposed,
+    which the matmul's B loader reads consistently, but is not a
+    permutation of the default's dims.
     """
     placement = placement_of(name)
     if placement is None:
@@ -1079,21 +1086,28 @@ def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
 
     size = [int(s) for s in layout.size]
     default = SpyreTensorLayout(size, layout.dtype)
-    if not _committed_layout_addresses_default_bytes(layout, default) and not (
-        _is_internal_computed_buffer(name)
-        and _committed_layout_fits_default_chunks(
-            layout,
-            default,
-            placement.shard_dim,
-            placement.num_shards,
-            placement.shard_device_bytes,
-        )
-    ):
+    if _is_internal_computed_buffer(name):
+        if not _committed_layout_addresses_default_bytes(layout, default) and not (
+            _committed_layout_fits_default_chunks(
+                layout,
+                default,
+                placement.shard_dim,
+                placement.num_shards,
+                placement.shard_device_bytes,
+            )
+        ):
+            raise Unsupported(
+                f"{name}: non-unified kernels need sharded tensors whose device "
+                f"layout addresses the same bytes as the default layout of their "
+                f"shape (or, for an internal intermediate, keeps every shard "
+                f"inside its core's chunk); got {layout.device_layout}"
+            )
+    elif not _layout_addresses_same_bytes(layout.device_layout, default):
         raise Unsupported(
-            f"{name}: non-unified kernels need sharded tensors whose device "
-            f"layout addresses the same bytes as the default layout of their "
-            f"shape (or, for an internal intermediate, keeps every shard "
-            f"inside its core's chunk); got {layout.device_layout}"
+            f"{name}: a sharded tensor that leaves the graph (a graph output, "
+            f"a graph input, or a mutation alias) is read back through the "
+            f"default layout of its shard-local shape, so its committed "
+            f"layout must be that default layout; got {layout.device_layout}"
         )
     return placement.shard_device_bytes
 
