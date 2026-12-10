@@ -1837,6 +1837,20 @@ def spyre_signbit(input: torch.Tensor) -> torch.Tensor:
     return torch.lt(input, 0)
 
 
+@register_spyre_decompositions([torch.ops.aten.isnan.default])
+def spyre_isnan(input: torch.Tensor) -> torch.Tensor:
+    """isnan for float16 and float32 inputs.
+
+    float16 uses ``not (x == x)``, which is True only for NaN. float32 uses
+    ``x == nan``, which on the device matches a NaN input.
+    """
+    if input.dtype == torch.float16:
+        return torch.logical_not(torch.eq(input, input))
+    if input.dtype == torch.float32:
+        return torch.eq(input, float("nan"))
+    raise Unsupported(f"isnan of {input.dtype}")
+
+
 ###############################################################################
 ##                    Spyre decompositions for aten ops                      ##
 ###############################################################################
@@ -3986,16 +4000,34 @@ def bitwise_not(input: torch.Tensor) -> torch.Tensor:
         return torch.ops.aten.bitwise_xor(input, neg_one)
 
 
+# Registered for the whole packet, so the out= overloads route here as well,
+# and eager ``bitwise_and_`` reaches Spyre through ``bitwise_and.Tensor_out``
+# with ``out=self``. ``out_wrapper`` is not used: its ``torch._check`` message
+# captures tensors, which breaks the graph, and the copy into ``out`` then runs
+# as an eager device-to-device copy, which is wrong for torch.bool.
 @register_spyre_decompositions([torch.ops.aten.bitwise_and])
-def bitwise_and(input1: torch.Tensor, input2: torch.Tensor) -> torch.Tensor:
+def bitwise_and(
+    input1: torch.Tensor,
+    input2: torch.Tensor,
+    *,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
     if input1.dtype is torch.bool and input2.dtype is torch.bool:
-        return torch.ops.aten.logical_and(input1, input2)
+        result = torch.ops.aten.logical_and(input1, input2)
     else:
-        return torch.ops.aten.bitwise_not(
+        result = torch.ops.aten.bitwise_not(
             torch.ops.aten.bitwise_or(
                 torch.ops.aten.bitwise_not(input1), torch.ops.aten.bitwise_not(input2)
             )
         )
+    if out is None:
+        return result
+    if out.shape != result.shape:
+        raise Unsupported(
+            f"bitwise_and with out= of shape {tuple(out.shape)} for a result of "
+            f"shape {tuple(result.shape)}"
+        )
+    return out.copy_(result)
 
 
 # Spyre has no native scan op (#3388), so cumsum is decomposed by result dtype:
