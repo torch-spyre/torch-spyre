@@ -17,11 +17,16 @@
 Each case declares dim 0 with ``x.to("spyre", dynamic={0: {...}})``, compiles
 a ``for_each_tile`` loop once, runs it at seven row counts and compares every
 result with a CPU reference. The graph must compile once, with no CPU fallback.
+A second test runs the loop with one input tile removed and requires the result
+to differ from the reference of the complete input.
 """
 
 import functools
 import hashlib
 import math
+import os
+import subprocess
+import sys
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -46,7 +51,9 @@ MIN_FLOOR = 8  # minimum reserved dim size
 MAX_ROWS = 32000
 MAX_BUCKETS = 32  # max <= 32 * granularity
 
-# Planted extrema (10+i, etc.) are exact in DL16; allow a small device rounding margin.
+# Tolerance for results that are exact in DL16: the planted extrema (10 + i, ...)
+# and the 0 / 1 results of any / all.  Used as atol for the selection ops and as
+# atol and rtol for any / all.
 TIGHT = 1e-4
 # Spyre computes in DL16 (1 sign, 6 exponent, 9 mantissa bits; eps = 2^-9 ≈ 0.002)
 # regardless of host dtype.
@@ -202,6 +209,9 @@ REF = {
 # Ops a map-mode body calls directly; the rest go through the fold machinery.
 DIRECT = {"sum", "mean", "amax", "amin", "cumsum"}
 HEAVY = {"prod", "norm2", "vnorm2", "cumsum"}
+# Ops that return an input element: no accumulation, so the only device error is
+# the DL16 rounding of that element.
+SELECTION_OPS = {"amax", "amin", "maxv", "minv", "topk2"}
 # Accumulating ops where rounding error grows with the number of tiles folded.
 ACCUMULATING = {"sum", "mean", "prod", "norm2", "vnorm2"}
 
@@ -247,7 +257,6 @@ class Case:
     lo: int = 0
     hi: int = 0
     salt: int = 0  # bump only to resolve a range collision (_derive_range)
-    input_scale: float = 1.0  # multiply base element values in make_inputs
 
     @property
     def canon(self):
@@ -278,8 +287,12 @@ class Case:
         return init_shape(shape) if init_shape else shape
 
     def atol(self, rows: int) -> float:
-        """Absolute tolerance against fp32 reference at ``rows`` rows."""
-        if self.op in ("any", "all", "amax", "amin", "maxv", "minv", "topk2"):
+        """Absolute tolerance against the fp32 reference at ``rows`` rows.
+
+        TIGHT for any, all and the selection ops, a fixed 0.15 for prod, and
+        1e-2 * sqrt(tiles) for the other ops.
+        """
+        if self.op in ("any", "all") or self.op in SELECTION_OPS:
             return TIGHT
         if self.op == "prod":
             return 0.15
@@ -287,17 +300,27 @@ class Case:
         return 1e-2 * math.sqrt(tiles)
 
     def rtol(self, rows: int) -> float:
-        """Relative tolerance against fp32 reference at ``rows`` rows.
+        """Relative tolerance against the fp32 reference at ``rows`` rows.
 
         Spyre computes in DL16 (1 sign, 6 exponent, 9 mantissa bits; eps = 2^-9 ≈ 0.002)
-        regardless of host dtype. For accumulating ops, rounding error grows with
-        the square root of the number of folded tiles.
+        regardless of host dtype. TIGHT for any and all, DL16_EPS for the
+        selection ops, a fixed 0.15 for prod. For the other ops the bound grows
+        with the square root of the number of folded tiles.
         """
-        if self.op in ("any", "all", "amax", "amin", "maxv", "minv", "topk2"):
+        if self.op in ("any", "all"):
             return TIGHT
+        if self.op in SELECTION_OPS:
+            # The result is one input element, so it differs from the reference
+            # by at most one DL16 step.  Cases that do not reduce dim 0 return
+            # random input values as well as the planted extrema.
+            return DL16_EPS
         if self.op == "prod":
             return 0.15
         tiles = rows / self.tile if self.tile else 1.0
+        if self.op in ("norm2", "vnorm2"):
+            # No 1e-2 floor and no factor 2: dropping one of T tiles moves the
+            # norm by about 1 / (2 T), which a looser bound would accept.
+            return DL16_EPS * math.sqrt(tiles)
         return 1e-2 + 2.0 * DL16_EPS * math.sqrt(tiles)
 
 
@@ -339,7 +362,7 @@ def _build_specs():
             specs.append(spec)
 
     # A1: reduction over dim 0 of an (n, 6) tensor, one case per op.
-    # norm1 is dropped (abs + sum); norm2 keeps the sqrt-after-fold step.
+    # norm2 takes the square root after the fold.
     for op in (
         "sum",
         "mean",
@@ -368,15 +391,7 @@ def _build_specs():
         ("mean", (0, 2)),
         ("amax", (0, 1)),
     ):
-        kw: dict = {}
-        if op == "sum" and dims == (0, 1, 2):
-            # a3_sum_r3_d0_1_2_fp16: at the largest runtime size (6080 rows, 24
-            # cols) the fp32 reference sum reaches ~78 k (background + tile-0
-            # boost + last-tile boosts), which exceeds fp16's maximum of 65 504.
-            # Scale all inputs down proportionally so the sum fits at every
-            # runtime size, while the case still fails for the #6778 reason.
-            kw["input_scale"] = 0.8
-        add(_spec("a3", op, 3, dims, suffix=(4, 6), **kw))
+        add(_spec("a3", op, 3, dims, suffix=(4, 6)))
 
     # A5: sum of a * b, two dynamic inputs sharing the batch symbol.
     add(_spec("a5", "sum", 2, 0, suffix=(6,), n_dyn=2, prep=_mul))
@@ -421,7 +436,6 @@ def _build_specs():
         ("amax", 6, (0, 5)),
         ("amax", 6, (2, 3)),
         ("amax", 6, (0, 1, 2, 3, 4, 5)),
-        # Wrong values: #6778 (see _ISSUE_6778_CASES).
         ("sum", 5, (0, 1)),
         ("sum", 6, (0, 1, 3, 5)),
     ):
@@ -535,6 +549,13 @@ def make_inputs(case: Case, rows: int):
     shape = (rows,) + case.suffix
     sorted_sizes = sorted(runtime_sizes(case.lo, case.hi, case.tile))
     cols = case.suffix[-1] if case.suffix else 1
+    # Per-tile gain 4, -2, 4, -2, ...: the sum and mean inputs below add it to
+    # every tile, so each tile contributes a share of the total above the
+    # tolerance.  The alternating signs keep the total small.
+    tile_idx = torch.arange(rows) // case.tile
+    gain = (1.0 + 3.0 * (1 - 2 * (tile_idx % 2))).reshape(
+        (-1,) + (1,) * len(case.suffix)
+    )
 
     if case.fill is not None:
         x = torch.full(shape, case.fill, dtype=case.dtype)
@@ -555,10 +576,13 @@ def make_inputs(case: Case, rows: int):
             x[r - 1] = 10.0 + 2.0 * i + 1.0
         x = x.to(case.dtype)
     elif case.op == "prod":
+        # The first row of each tile is 2 or 1/2, alternating by tile; every
+        # other element is 1 + 0.001 * randn.
         base = cached_randn(shape, differentiation=case.name, dtype=FP32, scale=0.001)
         x = 1.0 + base
-        for i, r in enumerate(sorted_sizes):
-            x[r - 1] = 1.45 + 0.02 * i
+        x[:: case.tile] = (2.0 ** (1 - 2 * (tile_idx[:: case.tile] % 2))).reshape(
+            (-1,) + (1,) * len(case.suffix)
+        )
         x = x.to(case.dtype)
     elif case.op == "any":
         x = torch.full(shape, 0.0, dtype=case.dtype)
@@ -586,66 +610,27 @@ def make_inputs(case: Case, rows: int):
         base = cached_randn(shape, differentiation=case.name, dtype=FP32, scale=0.05)
         x = (torch.abs(base) + 0.05).to(case.dtype)
     elif case.op == "mean":
-        base = (
-            cached_randn(shape, differentiation=case.name, dtype=FP32, scale=0.1) + 2.0
-        )
-        # Stamp a large offset on the first tile and on the last tile of each
-        # runtime size so that dropping either end is detectable at every size.
-        # The first tile gets +200; the last tile for sorted_size i gets
-        # +(220 + 2·i·√T) so each size has a unique last-tile signature while
-        # all boosted tiles remain above the overall mean.  The gap of 20 between
-        # the first-tile offset and the base last-tile offset prevents the two
-        # from coinciding at the minimum runtime size (T = 2).
-        base[: case.tile] += 200.0
-        for i, r in enumerate(sorted_sizes):
-            tiles = r / case.tile if case.tile else 1.0
-            base[r - case.tile : r] += 220.0 + 2.0 * float(i) * math.sqrt(tiles)
-        x = base.to(case.dtype)
+        base = cached_randn(shape, differentiation=case.name, dtype=FP32, scale=0.1)
+        # Mean of about 20 * gain: large against atol, and different in every
+        # tile.
+        x = (base + 20.0 * gain).to(case.dtype)
     elif case.op in ("norm2", "vnorm2"):
-        base = (
-            cached_randn(shape, differentiation=case.name, dtype=FP32, scale=0.1) + 0.3
-        )
-        # Stamp a large offset on the first tile so that its squared-norm
-        # contribution dominates the last-tile offsets and the first tile is
-        # detectable when dropped.  The value 0.7 brings tile-0 elements to
-        # ≈ 1.0, well above the background of 0.3.
-        base[: case.tile] += 0.7
-        # Per-runtime-size offset on the last tile (original scheme).
-        for i, r in enumerate(sorted_sizes):
-            base[r - case.tile : r] += 0.5 + 0.1 * i
-        x = base.to(case.dtype)
+        # The same mean of 1 in every tile, so each tile adds an equal share to
+        # the sum of squares.
+        base = cached_randn(shape, differentiation=case.name, dtype=FP32, scale=0.1)
+        x = (base + 1.0).to(case.dtype)
     else:  # sum and others
-        scale = case.input_scale
-        base = (
-            cached_randn(
-                shape, differentiation=case.name, dtype=FP32, scale=0.1 * scale
-            )
-            + 0.2 * scale
-        )
-        # Stamp a large offset on the first tile so that dropping it changes the
-        # sum detectably at every runtime size, not only the last.  The value is
-        # intentionally larger than the per-row background (0.2) so that tile 0's
-        # contribution exceeds the relative-tolerance noise floor even at large T.
-        base[: case.tile] += 1.0 * scale
-        # Per-runtime-size offset on the last tile.  Scaled by ``input_scale``
-        # so that all offsets shrink together when a case lowers its scale to
-        # stay below the fp16 maximum sum (e.g. a3_sum_r3_d0_1_2_fp16).
-        for i, r in enumerate(sorted_sizes):
-            base[r - case.tile : r] += (0.5 + 0.1 * i) * scale
-        x = base.to(case.dtype)
+        base = cached_randn(shape, differentiation=case.name, dtype=FP32, scale=0.1)
+        x = (base + 0.2 * gain).to(case.dtype)
 
     dyn = [x]
     if case.n_dyn == 2:
+        # Mean of 0.2 in every tile, so the sign of a * b follows the tile gain
+        # of a.
         base_b = (
             cached_randn(shape, differentiation=case.name + "_b", dtype=FP32, scale=0.1)
             + 0.2
         )
-        # Mirror the first input's design: large tile-0 boost + per-runtime-size
-        # last-tile offset.  The product a·b then has a large first-tile
-        # contribution that is detectable when that tile is dropped.
-        base_b[: case.tile] += 1.0
-        for i, r in enumerate(sorted_sizes):
-            base_b[r - case.tile : r] += 0.5 + 0.1 * i
         dyn.append(base_b.to(case.dtype))
     static = case.statics(case.dtype) if case.statics else []
     return dyn, static
@@ -847,11 +832,6 @@ def _loop_structure_xfail(issue: int):
 
 
 # Cases that fail while the issue is open, one strict xfail per issue.
-_ISSUE_6778_XFAIL = _mismatch_xfail(6778)
-_ISSUE_6778_CASES = {
-    "a3_sum_r3_d0_1_2_fp16",
-}
-
 _ISSUE_6497_XFAIL = _mismatch_xfail(6497)
 _ISSUE_6497_CASES = {
     "b2_sum_r6_d0_1_2_3_4_5_fp32",
@@ -860,6 +840,7 @@ _ISSUE_6497_CASES = {
 _ISSUE_6487_XFAIL = _loop_structure_xfail(6487)
 _ISSUE_6487_CASES = {
     "a8_mean_r2_d0_bf16",
+    "d1_prod_r4_d1_3_kd_false_fp32",
 }
 
 _ISSUE_6898_XFAIL = _mismatch_xfail(6898)
@@ -888,7 +869,6 @@ def _dynamic_batch_params():
             marks=[
                 mark
                 for names, mark in (
-                    (_ISSUE_6778_CASES, _ISSUE_6778_XFAIL),
                     (_ISSUE_6497_CASES, _ISSUE_6497_XFAIL),
                     (_ISSUE_6487_CASES, _ISSUE_6487_XFAIL),
                     (_ISSUE_6898_CASES, _ISSUE_6898_XFAIL),
@@ -903,7 +883,42 @@ def _dynamic_batch_params():
 
 @pytest.mark.parametrize("case", _dynamic_batch_params())
 def test_dynamic_batch_one_compile_matches_cpu(case: Case):
-    """Compile once over a declared dim 0 and match the CPU at seven sizes."""
+    """Compile once over a declared dim 0 and match the CPU at seven sizes.
+
+    The run must raise no FallbackWarning and produce one Dynamo graph.
+    """
+    # #6487: d1_prod_r4_d1_3_kd_false_fp32 only triggers LoopStructureError under
+    # specific dictionary/set iteration order produced by PYTHONHASHSEED=1.
+    # Re-run in a subprocess with PYTHONHASHSEED=1 to ensure the failure reproduces
+    # deterministically for strict xfail.
+    if (
+        case.name == "d1_prod_r4_d1_3_kd_false_fp32"
+        and os.environ.get("PYTHONHASHSEED") != "1"
+    ):
+        env = os.environ.copy()
+        env["PYTHONHASHSEED"] = "1"
+        test_id = f"{__file__}::test_dynamic_batch_one_compile_matches_cpu[{case.name}]"
+        proc = subprocess.run(
+            [sys.executable, "-m", "pytest", test_id, "--runxfail", "-v"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if (
+            "LoopStructureCompileError" in proc.stdout
+            or "LoopStructureError" in proc.stdout
+            or "LoopStructureCompileError" in proc.stderr
+            or "LoopStructureError" in proc.stderr
+        ):
+            raise LoopStructureCompileError(
+                f"Subprocess under PYTHONHASHSEED=1 failed with LoopStructureError:\n{proc.stdout}"
+            )
+        if proc.returncode != 0:
+            pytest.fail(
+                f"Subprocess under PYTHONHASHSEED=1 failed with unexpected error:\n{proc.stdout}\n{proc.stderr}"
+            )
+        return
+
     _assert_declared_range_is_valid(case)
     counters.clear()
     dyn_cpu, static_cpu = make_inputs(case, case.hi)
@@ -995,102 +1010,81 @@ def test_no_two_cases_share_a_range():
         seen[rng], seen_sizes[sizes] = c.name, c.name
 
 
-def test_dropped_tile_fails_tolerance():
-    """A wrong answer with one tile dropped must fail the case tolerance.
+def _remove_input_tile(tensors, target_tile: int, tile_size: int):
+    """Remove one tile from every dynamic input tensor."""
+    start = target_tile * tile_size
+    stop = start + tile_size
+    return [torch.cat((t[:start], t[stop:]), dim=0) for t in tensors]
 
-    For accumulating ops (sum, mean, norm2, vnorm2) the check is extended to
-    also drop the **first** tile, not only the last.  This catches off-by-one
-    bugs at the loop start (e.g. a loop that skips its first trip) that the
-    original last-only check cannot see.
 
-    Per-tile input boosts: tile 0 of every input tensor gets a large fixed
-    offset (see ``make_inputs``) so that its contribution to the fold exceeds
-    the relative-tolerance noise floor.  The first-tile check is therefore
-    gated on ``interior_detectable``:
+# Cases whose device run is an expected failure while their issue is open: a
+# dropped-tile check on them would only re-test the known bug.
+_XFAIL_CASES = _ISSUE_6497_CASES | _ISSUE_6487_CASES | _ISSUE_6898_CASES
 
-    - sum / mean: ``rtol·T < 1`` (linear accumulation).
-    - norm2/vnorm2: ``rtol·T < 0.5`` (quadratic accumulation raises the bar).
 
-    Middle tile: the same per-runtime-size last-tile boosts that make each
-    endpoint distinguishable also inflate ``ref_full``.  An unmodified
-    interior tile contributes only the flat background (~0.2 per element);
-    its fractional share of the total (1/T_boosted) drops below ``rtol``, so
-    dropping it stays inside the tolerance band.  Planting a unique signal in
-    every interior tile would inflate ``ref_full`` further, compounding the
-    problem.  Middle tiles are therefore not checked; this docstring records
-    why.
+def _dropped_tile_params():
+    return [
+        pytest.param(c, id=c.name)
+        for c in CASES
+        if c.op in ACCUMULATING and 0 in c.canon and c.name not in _XFAIL_CASES
+    ]
 
-    Extrema ops (amax/amin/maxv/minv/topk2): any tile not holding the planted
-    extreme value looks identical to a correct computation when dropped.  Only
-    the last tile is checked for those ops.
 
-    prod: with inputs near 1 every tile's product is ≈1; a single missing
-    tile is below the tolerance.  Only the last (planted outlier) tile is
-    checked.
+@pytest.mark.parametrize("case", _dropped_tile_params())
+def test_dropped_tile_is_detected_on_spyre(case: Case):
+    """A result computed without one tile fails the case's tolerance on Spyre.
+
+    For each runtime size above the minimum, the compiled loop runs on the card
+    with the first, a middle or the last tile removed from the input.  Its
+    result is compared with the CPU reference of the complete input, and the
+    comparison must fail.  The minimum size is skipped because removing a tile
+    from it leaves the declared range.
+
+    The tile is removed from the input; no trip inside the compiled loop is
+    skipped.  Only cases with an accumulating op that reduces dim 0 are run,
+    without the cases that are strict xfails.
     """
-    # Ops where only the tile containing the planted extreme/sentinel value is
-    # detectable when dropped.  Interior tiles (including the first) look
-    # identical to a correct computation.
-    _EXTREMA_AND_PROD = {"amax", "amin", "maxv", "minv", "topk2", "prod", "any", "all"}
+    counters.clear()
+    dyn_cpu, static_cpu = make_inputs(case, case.hi)
+    spec = {"min": case.lo, "max": case.hi, "granularity": case.tile}
+    static = [t.to(DEVICE_NAME) for t in static_cpu]
+    compiled = torch.compile(build_traced(case), backend="inductor", fullgraph=True)
+    reference = build_reference(case)
 
-    for case in CASES:
-        dyn_cpu, static_cpu = make_inputs(case, case.hi)
-        ref_fn = build_reference(case)
-        for rows in runtime_sizes(case.lo, case.hi, case.tile):
-            cpu_args = [t[:rows] for t in dyn_cpu] + list(static_cpu)
-            ref_full = ref_fn(*cpu_args)
-            atol, rtol = case.atol(rows), case.rtol(rows)
-
-            if 0 not in case.canon or case.op == "cumsum":
-                # Map-mode / cumsum: zero out the last output tile and check.
-                ref_dropped = ref_full.clone()
-                ref_dropped[rows - case.tile : rows] = 0.0
-                assert not torch.allclose(
-                    ref_dropped, ref_full, atol=atol, rtol=rtol
-                ), (
-                    f"{case.name} at rows={rows} accepted a dropped tile "
-                    f"(atol={atol}, rtol={rtol})"
+    for rows in runtime_sizes(case.lo, case.hi, case.tile):
+        if rows == case.lo:
+            continue
+        n_tiles = rows // case.tile
+        full = [t[:rows] for t in dyn_cpu]
+        expected = reference(*full, *static_cpu)
+        for target_tile in sorted({0, n_tiles // 2, n_tiles - 1}):
+            short = _remove_input_tile(full, target_tile, case.tile)
+            short_rows = rows - case.tile
+            # Declare the tensor with ``hi`` rows, then resize it to the
+            # shortened row count.
+            dyn = []
+            for t in short:
+                pad = torch.zeros((case.hi - short_rows, *t.shape[1:]), dtype=t.dtype)
+                on_device = torch.cat((t, pad), dim=0).to(
+                    DEVICE_NAME, dynamic={0: spec}
                 )
-                continue
+                on_device.resize_((short_rows, *t.shape[1:]))
+                dyn.append(on_device)
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", FallbackWarning)  # no CPU fallback
+                out = _to_cpu_f32(compiled(*dyn, *static))
+            assert out.shape == expected.shape
+            assert not torch.allclose(
+                out, expected, atol=case.atol(rows), rtol=case.rtol(rows)
+            ), (
+                f"{case.name} at rows={rows} did not detect dropped tile "
+                f"{target_tile} of {n_tiles} "
+                f"(atol={case.atol(rows):.4g}, rtol={case.rtol(rows):.4g})"
+            )
 
-            n_tiles = rows // case.tile
-
-            # At large tile counts, relative tolerance swamps the per-tile
-            # signal; interior tiles cannot be reliably detected there.
-            # For sum and mean the threshold is rtol·T < 1 (linear in T).
-            # For norm2/vnorm2 the quadratic accumulation raises the bar to
-            # rtol·T < 0.5.
-            if case.op in ("norm2", "vnorm2"):
-                interior_detectable = rtol * n_tiles < 0.5
-            else:
-                interior_detectable = rtol * n_tiles < 1.0
-
-            # Drop positions: last tile always, first tile when detectable.
-            drop_positions = [n_tiles - 1]  # last tile (always)
-            if (
-                case.op not in _EXTREMA_AND_PROD
-                and interior_detectable
-                and n_tiles >= 2
-            ):
-                drop_positions.append(0)  # first tile
-
-            for drop_j in drop_positions:
-                # Build the input that skips tile drop_j by concatenating the
-                # slices before and after it.
-                kept_before = [t[: drop_j * case.tile] for t in dyn_cpu]
-                kept_after = [t[(drop_j + 1) * case.tile : rows] for t in dyn_cpu]
-                truncated = [
-                    torch.cat([b, a], dim=0) for b, a in zip(kept_before, kept_after)
-                ]
-                dropped_args = truncated + list(static_cpu)
-                ref_dropped = ref_fn(*dropped_args)
-                assert not torch.allclose(
-                    ref_dropped, ref_full, atol=atol, rtol=rtol
-                ), (
-                    f"{case.name} at rows={rows} accepted a dropped tile "
-                    f"(tile {drop_j} of {n_tiles}, "
-                    f"atol={atol:.4g}, rtol={rtol:.4g})"
-                )
+    assert counters["stats"]["unique_graphs"] == 1, (
+        f"{case.name}: a runtime size caused a recompile"
+    )
 
 
 def test_ranges_depend_only_on_the_case():

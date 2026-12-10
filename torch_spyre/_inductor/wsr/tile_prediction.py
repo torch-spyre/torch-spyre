@@ -92,12 +92,15 @@ from .coarse_tile import (
     _loop_var_to_reduction_ranges_pos,
     _rescale_index,
     _stick_host_dim,
+    uneven_tiling_reason,
 )
-from .tile import compute_tile_stride
+from .loop_tiling_common import _non_stick_host_dims, is_uneven_tiling, tile_extent
+from .tile import compute_tile_stride, compute_uneven_tile_stride
 from ..errors import Unsupported
 
 
 logger = get_inductor_logger("wsr.tile_prediction")
+_DROP_TILING_MSG = "dropping tiling %s on %s: %s"
 
 
 @dataclass
@@ -134,9 +137,11 @@ def _try_exact_div(value, count: int):
     """Divide an extent by a tile count, or ``None`` if it does not divide.
 
     Coarse tiling emits equal-sized tiles, so a concrete extent that is not a
-    multiple of the count has no per-tile frame to predict. That is a candidate
-    to drop, not an error, so it is reported by value like every other
-    rejection in this module -- see :func:`predict_frame`.
+    multiple of the count has no exact per-tile frame. Where the last tile may
+    run into padding (an output axis ``_uneven_rejection`` admits) the caller
+    rounds up instead (:func:`_tile_div`); elsewhere that is a candidate to
+    drop, not an error, so it is reported by value like every other rejection
+    in this module -- see :func:`predict_frame`.
 
     A symbolic extent divides by construction: there is no residue to test
     without a hint, and the applier (``_divide_ranges``) likewise takes the
@@ -150,12 +155,23 @@ def _try_exact_div(value, count: int):
     return sympy.sympify(value) / count
 
 
-def _try_div_extents(extents, counts_by_pos: dict[int, int]) -> list | None:
+def _tile_div(value, count: int, uneven: bool):
+    """The per-tile extent of ``value`` in ``count`` tiles: rounded up where
+    ``uneven`` admits a last tile that runs into padding (#741 stage 2), else
+    :func:`_try_exact_div`."""
+    if uneven and is_uneven_tiling(value, count):
+        return tile_extent(value, count)
+    return _try_exact_div(value, count)
+
+
+def _try_div_extents(
+    extents, counts_by_pos: dict[int, int], uneven: bool = False
+) -> list | None:
     """``extents`` with each named position divided, or ``None`` if any position
-    does not divide exactly."""
+    does not divide exactly and ``uneven`` does not admit rounding it up."""
     divided = list(extents)
     for pos, count in counts_by_pos.items():
-        quotient = _try_exact_div(divided[pos], count)
+        quotient = _tile_div(divided[pos], count, uneven)
         if quotient is None:
             return None
         divided[pos] = quotient
@@ -202,10 +218,14 @@ def _predict_output_layout(
     cur_size = [int(s) for s in layout.size]
     cur_stride = [int(s) for s in layout.stride]
     cur_dev = layout.device_layout
+    # Resizing changes no dim's identity, so one lookup serves every axis.
+    non_stick_host_dims = _non_stick_host_dims(op, cur_dev)
     for axis in tiling.axes:
         if axis.is_reduction:
             continue
-        extent = _try_exact_div(cur_size[axis.host_dim], axis.count)
+        # _rejection_reason has admitted an uneven output axis (_uneven_rejection).
+        uneven = is_uneven_tiling(cur_size[axis.host_dim], axis.count)
+        extent = _tile_div(cur_size[axis.host_dim], axis.count, uneven=True)
         if extent is None:
             logger.debug(
                 "dropping tiling %s on %s: output size does not divide evenly",
@@ -215,12 +235,13 @@ def _predict_output_layout(
             return None
         new_size = list(cur_size)
         new_size[axis.host_dim] = int(extent)
+        # The strides _divide_ranges gives the tile: an uneven tile is laid
+        # out densely, since the tensor's strides cannot be scaled to it.
+        tile_stride = compute_uneven_tile_stride if uneven else compute_tile_stride
         try:
-            new_stride = [
-                int(s) for s in compute_tile_stride(cur_size, cur_stride, new_size)
-            ]
+            new_stride = [int(s) for s in tile_stride(cur_size, cur_stride, new_size)]
         except Unsupported as exc:
-            logger.debug("dropping tiling %s on %s: %s", tiling, op.get_name(), exc)
+            logger.debug(_DROP_TILING_MSG, tiling, op.get_name(), exc)
             return None
         try:
             cur_dev = _resize_device_layout(
@@ -230,9 +251,10 @@ def _predict_output_layout(
                 stick_host_dim=_stick_host_dim(op, cur_dev),
                 old_host_stride=cur_stride,
                 new_host_stride=new_stride,
+                non_stick_host_dims=non_stick_host_dims,
             )
         except RuntimeError as exc:
-            logger.debug("dropping tiling %s on %s: %s", tiling, op.get_name(), exc)
+            logger.debug(_DROP_TILING_MSG, tiling, op.get_name(), exc)
             return None
         cur_size, cur_stride = new_size, new_stride
     return FixedTiledLayout(
@@ -241,16 +263,22 @@ def _predict_output_layout(
 
 
 def _predict_iter_space(op: ComputedBuffer, tiling: TileSpec) -> dict | None:
-    """The op's iteration space with each tiled symbol's extent divided down."""
+    """The op's iteration space with each tiled symbol's extent divided down;
+    an output symbol's rounded up where the count does not divide it (behind
+    ``_rejection_reason``, which has admitted that), a reduction symbol's
+    only exactly."""
     loop_vars, _ = try_resolve_tile_axis_loop_vars(op, tiling)
     if loop_vars is None:  # unreachable behind _rejection_reason
         return None
     counts: dict[sympy.Symbol, int] = {}
+    output_syms: set[sympy.Symbol] = set()
     for axis, sym in zip(tiling.axes, loop_vars):
         counts[sym] = counts.get(sym, 1) * axis.count
+        if not axis.is_reduction:
+            output_syms.add(sym)
     iter_space = dict(iteration_space_from_op(op))
     for sym, count in counts.items():
-        extent = _try_exact_div(iter_space[sym], count)
+        extent = _tile_div(iter_space[sym], count, uneven=sym in output_syms)
         if extent is None:
             return None
         iter_space[sym] = extent
@@ -274,6 +302,29 @@ def _output_layout_rejection(op: ComputedBuffer, tiling: TileSpec) -> str | None
     return None
 
 
+def _uneven_rejection(op: ComputedBuffer, tiling: TileSpec) -> str | None:
+    """Why an output axis of ``tiling`` that does not divide its range may not
+    run its last tile into padding on ``op``, or ``None`` (#741 stage 2).
+
+    Asks the lowering's own gate, ``uneven_tiling_reason``, with no tile of
+    the loop exempt from the read check: which producers share the loop is the
+    solve's choice, not known here, so every read that advances along the dim
+    must already hold the padding. A spec admitted this way lowers whatever
+    group the solve puts the op in. A reduction axis that does not divide is
+    refused by its division instead.
+    """
+    for axis in tiling.axes:
+        if axis.is_reduction:
+            continue
+        extent = op.data.ranges[axis.host_dim]
+        if not is_uneven_tiling(extent, axis.count):
+            continue
+        reason = uneven_tiling_reason(op, axis.host_dim, axis.count, set())
+        if reason is not None:
+            return reason
+    return None
+
+
 def _rejection_reason(op: ComputedBuffer, tiling: TileSpec) -> str | None:
     """
     Why ``tiling`` cannot be predicted onto ``op``, or ``None`` if it can.
@@ -285,7 +336,7 @@ def _rejection_reason(op: ComputedBuffer, tiling: TileSpec) -> str | None:
         return reason
     # Last, so a spec rejected for both reasons reports the axis reason lowering
     # would report rather than a prediction-only one.
-    return _output_layout_rejection(op, tiling)
+    return _output_layout_rejection(op, tiling) or _uneven_rejection(op, tiling)
 
 
 def predict_frame(op: ComputedBuffer, tiling: TileSpec) -> PredictedFrame | None:
@@ -298,14 +349,23 @@ def predict_frame(op: ComputedBuffer, tiling: TileSpec) -> PredictedFrame | None
     ``op.data.reduction_ranges`` only, since the op's own output buffer is the
     accumulator and keeps its full output extent.
 
+    An output axis whose count does not divide its range predicts the tile
+    ``_divide_ranges`` builds with ``allow_uneven``: ``ceil(extent / count)``
+    long, laid out densely (``compute_uneven_tile_stride``), the last one
+    running into padding (#741 stage 2). Only where ``uneven_tiling_reason``
+    admits it with no tile of the loop exempt (:func:`_uneven_rejection`), so
+    that the lowering admits it whatever loop group the op lands in.
+
     Returns ``None`` for a tiling that cannot be predicted onto ``op``: one
     :func:`try_resolve_tile_axis_loop_vars` could not resolve (so one
     ``tile_spec_to_dim_hints`` could not lower either), one whose output layout
-    is not predictable even though lowering would accept it, and one whose
-    extents do not divide evenly. Rejection is by return value, not by
-    exception, because callers *enumerate* candidates: a spec that cannot be
-    predicted is one to drop from the menu, not a compilation failure. The
-    reason is logged at debug rather than discarded.
+    is not predictable even though lowering would accept it, one whose
+    reduction extents do not divide evenly, and one whose output extents do
+    not divide evenly where the last tile may not run into padding. Rejection
+    is by return value, not by exception, because callers *enumerate*
+    candidates: a spec that cannot be predicted is one to drop from the menu,
+    not a compilation failure. The reason is logged at debug rather than
+    discarded.
 
     ``None`` is also what ``_prepare_per_core_view`` returns for a buffer no
     candidate can be viewed through, so a caller pricing candidates already has
@@ -318,11 +378,12 @@ def predict_frame(op: ComputedBuffer, tiling: TileSpec) -> PredictedFrame | None
     """
     reason = _rejection_reason(op, tiling)
     if reason is not None:
-        logger.debug("dropping tiling %s on %s: %s", tiling, op.get_name(), reason)
+        logger.debug(_DROP_TILING_MSG, tiling, op.get_name(), reason)
         return None
 
     output_counts, reduction_counts = _output_and_reduction_counts(op, tiling)
-    ranges = _try_div_extents(op.data.ranges, output_counts)
+    # An output range that does not divide was admitted by _uneven_rejection.
+    ranges = _try_div_extents(op.data.ranges, output_counts, uneven=True)
     reduction_ranges = _try_div_extents(
         getattr(op.data, "reduction_ranges", []), reduction_counts
     )

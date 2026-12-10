@@ -745,6 +745,8 @@ jobs:
           # checkout (default 'torch-spyre') + its local '.venv'.
           torch_spyre_dir: ${{ inputs.prebaked_image && env.PREBAKED_TORCH_SPYRE_DIR || 'torch-spyre' }}
           venv_path: ${{ inputs.prebaked_image && env.PREBAKED_VENV_PATH || '.venv' }}
+          # Prebaked: a suite the image predates is skipped, not failed.
+          skip_missing_config: ${{ inputs.prebaked_image }}
           extra_test_flags: ${{ matrix.suite.extra_test_flags || inputs.extra_test_flags }}
           junit_xml_path: ${{ env.REPORT_PATH }}
           report_name: ${{ env.REPORT_NAME }}
@@ -907,6 +909,11 @@ jobs:
 
       - name: Run perf benchmark (make tests TEST_TYPE=perf)
         id: run-perf
+        env:
+          # What the cost model predicted for each kernel the suite compiles, beside the report it measures.
+          # BENCH_SUITE_FROM copies this directory into the bench suite dir (run_kernel_case.py), so the mirror
+          # path below can fold and ingest it. Costs one attribute read per compiled kernel.
+          TORCH_SPYRE_KERNEL_COST_DIR: ${{ env.RESULTS_DIR }}/kernel_cost
         run: |
           # Prebaked: run FROM the baked source dir + its SHARED venv at
           # $HOME/.venv; normal: the checkout ('torch-spyre') + local '.venv'.
@@ -1082,6 +1089,51 @@ jobs:
           clickhouse-v2-pass: ${{ secrets.CLICKHOUSE_V2_PASSWORD }}
           clickhouse-db-v2: ${{ secrets.CLICKHOUSE_DB_V2 }}
 
+      # The cost model's predictions for the kernels the suite compiled, as a benchmarks-dir kind (record_type
+      # kernel_cost) rather than part of the perf report: a prediction is a model output, not a measurement.
+      # On the mirror path because that is where the venv holding spyre-clickhouse-ingest exists; a perf job with
+      # bench_mode off still writes the sidecars, it just does not record them.
+      - name: Fold the per-kernel cost sidecars
+        id: kernel-cost
+        if: ${{ !cancelled() && steps.bench-mirror.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          make bench-kernel-cost BENCH_INGEST=0 \
+            BENCH_KERNEL_COST_DIR="${RESULTS_DIR}/kernel_cost" \
+            BENCH_KERNEL_COST_OUT="${GITHUB_WORKSPACE}/bench-results/kernel-cost" \
+            BENCH_KERNEL_COST_PY="${GITHUB_WORKSPACE}/.bench-venv/bin/python"
+          if [ -f "${GITHUB_WORKSPACE}/bench-results/kernel-cost/kernel_cost.json" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::no per-kernel cost records (the suite compiled none, or BENCH_KERNEL_COST=0)"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ingest the per-kernel cost model into ClickHouse
+        if: ${{ !cancelled() && env.CLICKHOUSE_INGEST_HOST != '' && steps.kernel-cost.outputs.ready == 'true' }}
+        continue-on-error: true
+        uses: ./.github/actions/ingest-xml-to-clickhouse
+        with:
+          benchmarks-dir: ${{ github.workspace }}/bench-results/kernel-cost
+          workflow: ${{ github.workflow }}
+          branch: ${{ inputs.ref || github.event.pull_request.head.sha || github.ref_name }}
+          sha: ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
+          gha-run-id: ${{ github.run_id }}
+          component: ${{ inputs.component || 'torch-spyre' }}
+          run-id: ${{ inputs.run_id }}
+          triggered-at: ''
+          pr-number: ''
+          trigger-type: perf
+          platform: x86_64
+          artifact-id: ${{ needs.artifact_identity.outputs.record }}
+          torch-spyre-dir: ${{ github.workspace }}
+          clickhouse-v2-host: ${{ secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST }}
+          clickhouse-v2-port: ${{ (secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_PORT)
+            || '' }}
+          clickhouse-v2-user: ${{ secrets.CLICKHOUSE_V2_USER }}
+          clickhouse-v2-pass: ${{ secrets.CLICKHOUSE_V2_PASSWORD }}
+          clickhouse-db-v2: ${{ secrets.CLICKHOUSE_DB_V2 }}
+
       # Four honesty lines. Echo only — never upload report.xml (public
       # artifacts would leak benchmark numbers).
       - name: Perf ingest banners
@@ -1205,6 +1257,24 @@ jobs:
           # config are all under 'Qwen 2.5 7B Spyre'. Dropping it would fork the series.
           - name: Qwen 2.5 7B
             config: Qwen2.5-7B-Instruct.yaml
+          - name: all MiniLM L6 v2
+            config: all-MiniLM-L6-v2-Embed.yaml
+          - name: all mpnet base v2
+            config: all-mpnet-base-v2-Embed.yaml
+          - name: BERT base NER
+            config: bert-base-NER-TokenCls.yaml
+          - name: DistilBERT base uncased finetuned SST-2
+            config: distilbert-base-uncased-finetuned-sst-2-english-SeqCls.yaml
+          - name: RoBERTa large MNLI
+            config: roberta-large-mnli-SeqCls.yaml
+          - name: RoBERTa large NER English
+            config: roberta-large-ner-english-TokenCls.yaml
+          - name: Granite Multilingual Slate 153m Distrilled
+            config: granite-multilingual-slate-153m-distilled-NER.yaml
+          - name: Granite Multilingual Slate 270m
+            config: granite-multilingual-slate-270m-NER.yaml
+          - name: CLIP ViT Base Patch32
+            config: clip-ViT-B-32-MMEmbed.yaml
     steps:
       # Same reasoning as the perf job: the action DEFINITIONS must be in the
       # workspace even in prebaked mode, so .github is always checked out fresh.
@@ -1366,6 +1436,8 @@ jobs:
             config: distributed_tests/test_kv_offload.yaml
           - name: Test Multi-Spyre SharedHostPool
             config: distributed_tests/test_shared_host_pool.yaml
+          - name: Test Multi-Spyre AllToAll Compiled
+            config: distributed_tests/test_alltoall_compiled.yaml
           - name: Test Multi-Spyre Profiler Coll Metadata
             config: distributed_tests/test_profiler_coll_metadata.yaml
           - name: Test Multi-Spyre Allreduce Coalesced
@@ -1443,6 +1515,8 @@ jobs:
           config: tests/configs/${{ matrix.suite.config }}
           torch_spyre_dir: ${{ inputs.prebaked_image && env.PREBAKED_TORCH_SPYRE_DIR || 'torch-spyre' }}
           venv_path: ${{ inputs.prebaked_image && env.PREBAKED_VENV_PATH || '.venv' }}
+          # Prebaked: a suite the image predates is skipped, not failed.
+          skip_missing_config: ${{ inputs.prebaked_image }}
           extra_test_flags: ${{ inputs.extra_test_flags_multi_spyre }}
           parallel: 'false'
           junit_xml_path: ${{ env.REPORT_PATH }}
@@ -1741,6 +1815,8 @@ jobs:
           config: ${{ matrix.suite.config_paths }}
           torch_spyre_dir: ${{ inputs.prebaked_image && env.PREBAKED_TORCH_SPYRE_DIR || 'torch-spyre' }}
           venv_path: ${{ inputs.prebaked_image && env.PREBAKED_VENV_PATH || '.venv' }}
+          # Prebaked: a suite the image predates is skipped, not failed.
+          skip_missing_config: ${{ inputs.prebaked_image }}
           extra_test_flags: ${{ matrix.suite.extra_test_flags }}
           # 'false' for the distributed suites, which drive torchrun themselves.
           parallel: ${{ matrix.suite.parallel }}
@@ -1867,6 +1943,8 @@ jobs:
           config: ${{ matrix.suite.config_paths }}
           torch_spyre_dir: ${{ inputs.prebaked_image && env.PREBAKED_TORCH_SPYRE_DIR || 'torch-spyre' }}
           venv_path: ${{ inputs.prebaked_image && env.PREBAKED_VENV_PATH || '.venv' }}
+          # Prebaked: a suite the image predates is skipped, not failed.
+          skip_missing_config: ${{ inputs.prebaked_image }}
           extra_test_flags: ${{ matrix.suite.extra_test_flags }}
           parallel: ${{ matrix.suite.parallel }}
           junit_xml_path: ${{ env.REPORT_PATH }}
