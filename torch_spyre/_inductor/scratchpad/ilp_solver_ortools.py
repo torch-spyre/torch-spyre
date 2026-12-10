@@ -686,7 +686,8 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
 
     @classmethod
     def linear_cost_only(cls) -> bool:
-        return True
+        """The CP-SAT printer's limit, not the table lowering's."""
+        return not config.cpsat_table_lowering
 
     def __init__(
         self,
@@ -904,7 +905,17 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 buffer_map[symbol.name] = (t, t.cp_paddings_raw[dim])
 
         try:
-            cp_cost = cost_expr_to_cpsat(model, sym_map, buffer_map, cost_expr)
+            if config.cpsat_table_lowering:
+                from torch_spyre._inductor.scratchpad.cpsat_table_lowering import (
+                    lower_cost_with_tables,
+                )
+
+                # A TableLoweringError is none of the types caught below.
+                cp_cost = lower_cost_with_tables(
+                    model, sym_map, buffer_map, cost_expr, cap=config.cpsat_table_cap
+                )
+            else:
+                cp_cost = cost_expr_to_cpsat(model, sym_map, buffer_map, cost_expr)
             if not isinstance(cp_cost, (int, float)):
                 # if the cost is non-constant, we minimize it
                 # if the cost is constant, we use any solution
@@ -1262,7 +1273,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
           the tile alive, along with the copy op when the buffer is cut.
         - An untiled buffer read by a tiled op is read again on every iteration
           of that op's nest, so it stays alive until the nest ends
-          (``loop_lifetime_overrides`` of the applied graph's program). An input
+          (``buffer_lifetimes`` of the applied graph's program). An input
           clone read by a tiled op may also be hoisted to the nest's entry, so
           its ``start`` reaches back to that op's ``nest_start``.
 

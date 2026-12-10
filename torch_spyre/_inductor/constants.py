@@ -44,7 +44,11 @@ MATMUL_REDUCTION_OPS = frozenset({BATCH_MATMUL_OP, BATCH_MATMUL_FP8_OP})
 # Reduction ops that cannot reduce along the stick dimension.
 # Native prod reduction is not currently available in the backend.
 # See backend issue #4409.
-REDUCTIONS_NON_STICK_DIM_ONLY = {"prod"}
+REDUCTIONS_NON_STICK_DIM_ONLY = {
+    "prod",
+    "count_non_zero_round_up",
+    "count_non_zero_div_ceil",
+}
 
 # Type casting operators from deeptools
 DL16TOFP32_OP = "dl16tofp32"
@@ -197,6 +201,8 @@ SPYRE_FP32_OPS = [
     "keepbyindex",
     "maskbyindex",
     "log",
+    "count_non_zero_round_up",
+    "count_non_zero_div_ceil",
 ]
 
 # Native integer op names.  SpyreOpFuncs.add/mul emit these names directly when
@@ -263,6 +269,17 @@ SCAN_OPS = frozenset({NON_ZERO_POS_TO_IDX_OP})
 NON_ZERO_POS_TO_IDX_MAX_LEN = 1024
 NON_ZERO_POS_TO_IDX_MAX_LEN_FP32 = 2**24
 
+# count_non_zero_{round_up,div_ceil}: count the non-zeros along the reduction
+# dim, then round the count up to a multiple of `roundup` or divide it by
+# `divisor` and round up. The output keeps the reduced dim with size 1.
+COUNT_NON_ZERO_ROUND_UP_OP = "count_non_zero_round_up"
+COUNT_NON_ZERO_DIV_CEIL_OP = "count_non_zero_div_ceil"
+COUNT_NON_ZERO_OPS = frozenset({COUNT_NON_ZERO_ROUND_UP_OP, COUNT_NON_ZERO_DIV_CEIL_OP})
+# In fp16 at most this many elements can be reduced (the count must stay exact),
+# and `roundup` / `divisor` can be at most FP16_COUNT_NON_ZERO_MAX_CONSTANT.
+FP16_COUNT_NON_ZERO_MAX_REDUCED = 1023
+FP16_COUNT_NON_ZERO_MAX_CONSTANT = 1024
+
 LAYOUT_LABELS = ["OUTPUT", "KERNEL", "INPUT", "KERNEL_IDX"]
 MATMUL_LAYOUT_LABELS = ["INPUT", "KERNEL", "OUTPUT", "KERNEL_IDX"]
 CONV2D_LAYOUT_LABELS = ["OUTPUT", "INPUT", "KERNEL", "KERNEL_IDX"]
@@ -321,9 +338,15 @@ SINGLE_INPUT_REDUCTION_OPS = frozenset(
         "exx2",
         *TOPK_OPS,
         *POOL_OPS,
+        *COUNT_NON_ZERO_OPS,
         ABSMAX_OP,
         QUANTSCALEPERTOKENFP8_OP,
     }
+)
+
+# Plain reductions that also get the K-fast core order of split-K matmuls.
+K_FAST_REDUCTION_OPS = frozenset(
+    {"sum", "mean", "max", "min", "prod", "exx2", ABSMAX_OP, QUANTSCALEPERTOKENFP8_OP}
 )
 
 # Populate more valid labels from deeptools here if needed

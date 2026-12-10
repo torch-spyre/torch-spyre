@@ -221,6 +221,24 @@ def non_zero_pos_to_idx(
     pass
 
 
+def _count_non_zero_out_size(x: torch.Tensor, dim: int) -> list[int]:
+    # The reduced dim is kept with size 1 (keepdim), like the SDSC output.
+    out_size = list(x.size())
+    out_size[dim % len(out_size)] = 1
+    return out_size
+
+
+@torch.library.custom_op(
+    "spyre::count_non_zero_round_up", mutates_args=(), device_types="spyre"
+)
+def count_non_zero_round_up(x: torch.Tensor, roundup: int, dim: int) -> torch.Tensor:  # type: ignore[empty-body]
+    """Count non-zeros along ``dim``, round the count up to a multiple of ``roundup``.
+
+    A count of 0 gives ``roundup``. The output keeps ``dim`` with size 1.
+    """
+    pass
+
+
 @non_zero_pos_to_idx.register_fake
 def _(x: torch.Tensor, dim: int, padval: torch.types.Number) -> torch.Tensor:
     # A scan keeps the shape of its input along every dim, including ``dim``.
@@ -241,6 +259,44 @@ def non_zero_pos_to_idx_cpu(
     nz = x != 0
     counter = torch.cumsum(nz.to(torch.int64), dim=dim) - 1
     return torch.where(nz, counter.to(x.dtype), torch.full_like(x, padval))
+
+
+@count_non_zero_round_up.register_fake
+def _(x: torch.Tensor, roundup: int, dim: int) -> torch.Tensor:
+    return x.new_empty(_count_non_zero_out_size(x, dim))
+
+
+@torch.library.register_kernel("spyre::count_non_zero_round_up", ["cpu"])
+def count_non_zero_round_up_cpu(
+    x: torch.Tensor, roundup: int, dim: int
+) -> torch.Tensor:
+    count = (x != 0).sum(dim=dim, keepdim=True, dtype=torch.int64)
+    count = torch.clamp(count, min=1)  # a count of 0 gives one multiple
+    return (((count + roundup - 1) // roundup) * roundup).to(x.dtype)
+
+
+@torch.library.custom_op(
+    "spyre::count_non_zero_div_ceil", mutates_args=(), device_types="spyre"
+)
+def count_non_zero_div_ceil(x: torch.Tensor, divisor: int, dim: int) -> torch.Tensor:  # type: ignore[empty-body]
+    """Count non-zeros along ``dim``, divide the count by ``divisor``, round up.
+
+    A count of 0 gives 1. The output keeps ``dim`` with size 1.
+    """
+    pass
+
+
+@count_non_zero_div_ceil.register_fake
+def _(x: torch.Tensor, divisor: int, dim: int) -> torch.Tensor:
+    return x.new_empty(_count_non_zero_out_size(x, dim))
+
+
+@torch.library.register_kernel("spyre::count_non_zero_div_ceil", ["cpu"])
+def count_non_zero_div_ceil_cpu(
+    x: torch.Tensor, divisor: int, dim: int
+) -> torch.Tensor:
+    count = (x != 0).sum(dim=dim, keepdim=True, dtype=torch.int64)
+    return torch.clamp((count + divisor - 1) // divisor, min=1).to(x.dtype)
 
 
 @torch.library.custom_op("spyre::histc_count", mutates_args=(), device_types="spyre")

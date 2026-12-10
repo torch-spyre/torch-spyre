@@ -5,6 +5,7 @@ This directory contains unit tests for `torch.distributed` operations against th
 ## Test Files
 
 * `spyreccl_backend.py` : Tests for the SpyreCCL backend availability and device mapping.
+* `test_rank_env.py` : Tests that loading the backend does not read the rank variables (`RANK`, `WORLD_SIZE`, `LOCAL_RANK`, `LOCAL_WORLD_SIZE`)
 * `test_barrier.py` : Tests for `torch.distributed.barrier()` operation
 * `test_broadcast.py` : Tests for `torch.distributed.broadcast()` operation
 
