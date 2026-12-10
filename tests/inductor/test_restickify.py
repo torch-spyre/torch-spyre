@@ -2686,22 +2686,26 @@ def test_broadcast_copy_device_layout(dtype):
 
 
 def test_broadcast_new_stick_plan():
-    """The broadcast clone compiles and matches eager; the restickify is
-    checked by the output, not by the plan."""
+    """The broadcast clone compiles and matches eager.
+
+    TODO: assert the lowering, not just the value.  The plan's target layouts
+    describe the restickified INPUT, whose broadcast stick has stride_map[-1] == 0
+    in both the old split and the single restickify, so that cannot tell them
+    apart.  Once the plan and op list are known on a Spyre build, assert one
+    restickify and no full-output identity clone or padding restickify.
+    """
     T, K = 64, 8
     x = _arange(T)
 
     def fn(x):
         return x.unsqueeze(1).expand(T, K).clone()
 
-    spyre, _plan = _compile_and_run_plan_capture(fn, x)
+    spyre = _compile_and_run(fn, (x,), DEVICE)
     assert torch.equal(spyre.cpu(), fn(x))
 
 
-# multi-dim inputs broadcast into a new last (stick) dim: the size-1 restickify
-# goes through the multi-dim branches of
-# compute_size1_restickify_layout (old stick var on an outer device dim for an
-# unaligned M, a size-1 outer device dim for an aligned M).
+# multi-dim inputs broadcast into a new last (stick) dim: the clone is a single
+# restickify that reads the input with scale -1 on the new stick dim.
 BROADCAST_NEW_STICK_ND = [
     (torch.float16, (8, 64), 8),
     (torch.float16, (8, 67), 8),
@@ -2735,14 +2739,25 @@ def test_broadcast_new_stick_clone_bool():
 
 def test_broadcast_new_stick_clone_sliced_input():
     """Compiled, sliced graph input: the broadcast clone reads from the slice
-    offset, with no padding clone inserted."""
+    offset (x[32:96] differs from x[:64], so a wrong base shows in the values),
+    and no padding clone is inserted for the graph input."""
+    import torch_spyre._inductor.padding as _padding
+
     x = _arange(128, dtype=torch.int32)
+    clones = []
+    orig = _padding._clone_input_for_padding
+
+    def capturing(*args, **kwargs):
+        clones.append(args)
+        return orig(*args, **kwargs)
 
     def fn(v):
         return v.unsqueeze(1).expand(64, 8).clone()
 
-    spyre = _compile_and_run(fn, (x.to(DEVICE)[32:96],), DEVICE)
+    with patch.object(_padding, "_clone_input_for_padding", capturing):
+        spyre = _compile_and_run(fn, (x.to(DEVICE)[32:96],), DEVICE)
     assert torch.equal(spyre.cpu(), fn(x[32:96]))
+    assert not clones, f"padding clone inserted for a broadcast clone: {clones}"
 
 
 @expects_raise
