@@ -116,7 +116,7 @@ class FirstFitLayoutSolver(MemoryPlanSolver):
         return False
 
     @classmethod
-    def linear_cost_only(cls) -> bool:
+    def ranks_auto_tilings_by_cost(cls) -> bool:
         return False
 
     def _all_minus(

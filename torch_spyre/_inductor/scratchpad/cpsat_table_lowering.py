@@ -48,20 +48,20 @@ ladder at the min or max of its operands' positions on it. It takes the way with
 fewest entries (rule 3), the next where that one's list is not finite, and is
 refused when none fits the cap. Its list is the node computed from its operands'
 tables as lambdify computes it (lambdify_value): a product and a power by their
-structure, any other class by the numpy core's function of it
-(``cost_expr_numpy.py``, which the CP-SAT printer evaluates its candidates with); a
-class the core has no function for is refused. The CP-SAT layout solver lowers its
-objective through ``lower_cost_with_tables`` under ``config.cpsat_table_lowering``.
+structure, any other class by the numpy core's function of it (numpy_eval); a class
+the core has no function for is refused. The CP-SAT layout solver lowers its cost
+objective through ``lower_cost_with_tables``.
 """
 
 from __future__ import annotations
 
 import math
+import operator
 import sys
 from abc import ABC, abstractmethod
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
-from functools import reduce
+from functools import cache, reduce
 from typing import TYPE_CHECKING, Any, Self, TypeAlias, TypeGuard
 
 import numpy as np
@@ -70,8 +70,6 @@ from sympy.core.function import AppliedUndef
 from sympy.logic.boolalg import Boolean
 from sympy.printing.printer import Printer
 
-from torch_spyre._inductor.scratchpad.cost_expr_numpy import numpy_eval
-from torch_spyre._inductor.scratchpad.cpsat_expr_printer import memoize_method
 from torch_spyre._inductor.scratchpad.plan_solver import RelayoutCharge
 
 if TYPE_CHECKING:
@@ -105,12 +103,33 @@ class TableLoweringError(Exception):
 
     It subclasses none of RuntimeError, TypeError and ValueError, so an ``except``
     around the objective that catches those cannot turn it into a different solve.
+    The CP-SAT solver catches it by name, and only where
+    ``config.cpsat_table_lowering_fallback`` asks for its ladder objective instead.
     """
 
     def __init__(self, node: sympy.Basic | None, reason: str) -> None:
         super().__init__(reason if node is None else f"{reason}: {node}")
         self.node = node
         self.reason = reason
+
+
+class memoize_method:
+    """Descriptor that memoizes a method separately for each instance.
+
+    The cache lives in the instance ``__dict__``, so it is freed with the
+    instance and never shared between instances.
+    """
+
+    def __init__(self, func):
+        self.func = func
+
+    def __get__(self, instance, owner):
+        if instance is None:
+            return self
+        bound_cache = cache(self.func.__get__(instance, owner))
+        # Shadow the descriptor so later lookups hit the cached method directly.
+        instance.__dict__[self.func.__name__] = bound_cache
+        return bound_cache
 
 
 # --------------------------------------------------------------------------- values
@@ -669,7 +688,10 @@ def _tabulated(
         raise TableLoweringError(
             None,
             f"one table over its inputs would hold {over_inputs} entries, past the cap "
-            f"of {cap}" + "".join(f", and one from its parts {size}" for size in own),
+            f"of {cap}"
+            + "".join(f", and one from its parts {size}" for size in own)
+            + " (raise the cap with CPSAT_TABLE_CAP, or set "
+            "CPSAT_TABLE_LOWERING_FALLBACK=1 to solve by the ladder objective)",
         )
     return table
 
@@ -740,6 +762,88 @@ def _by_rung(parts: Sequence[TableRealization], is_min: bool) -> TableRealizatio
             values=ladder, index=ExtremeIndex(tuple(rungs), is_min, len(ladder))
         )
     return TableRealization(values=ladder, index=rungs[0] if rungs else UnitIndex())
+
+
+# ------------------------------------------------------------------ the numpy core
+# A node's value from its operands' values (numpy_eval): a number, a truth value, or
+# a numpy array of them, one entry per position, every function working entry by
+# entry and a number standing for itself at every entry.
+
+
+def _pairwise(binary: Callable[[Any, Any], Any]) -> Callable[..., Any]:
+    """An n-ary function from a binary numpy one, applied pairwise from the left."""
+    return lambda *values: reduce(binary, values)
+
+
+def _floats(function: Callable[..., Any]) -> Callable[..., Any]:
+    """function over its operands as floats. numpy's log, exp and rint have no loop for
+    an object column, which an implemented function's values are."""
+    return lambda *values: function(*(np.asarray(v, dtype=float) for v in values))
+
+
+def _piecewise(*parts: Any) -> Any:
+    """A Piecewise from its arms' values and conditions, value then condition, in
+    order: each entry takes the first arm whose condition holds, and NaN where none
+    does. An arm that holds everywhere, as a default arm's ``True`` does, is taken as
+    it is."""
+    values, conditions = parts[0::2], parts[1::2]
+    result = values[-1]
+    if not np.all(conditions[-1]):
+        result = np.where(conditions[-1], result, np.nan)
+    for value, condition in zip(reversed(values[:-1]), reversed(conditions[:-1])):
+        result = np.where(condition, value, result)
+    return result
+
+
+def _relayout_charge(is_lx: Any, division: Any, *prices: Any) -> Any:
+    """``RelayoutCharge(is_lx, division, *prices)``: is_lx times the price at the
+    division, 0 at a division past the prices, the division rounded to the nearest
+    integer as the class's own ``_imp_`` rounds it."""
+    index = _floats(np.rint)(division)
+    priced = [index == i for i in range(len(prices))]
+    return is_lx * (np.select(priced, prices, default=0.0) if priced else 0.0)
+
+
+# Add and the relationals are Python's own: a numpy array takes them entry by entry.
+# log and exp are numpy's over floats, so their operands are made floats first. A Mul
+# and a Pow are lambdify_value's, by their nodes.
+NUMPY_FUNC_MAP: dict[type, Callable[..., Any]] = {
+    sympy.Add: lambda *values: sum(values),
+    sympy.Abs: np.abs,
+    sympy.Min: _pairwise(np.minimum),
+    sympy.Max: _pairwise(np.maximum),
+    sympy.floor: np.floor,
+    sympy.ceiling: np.ceil,
+    sympy.log: _floats(np.log),
+    sympy.exp: _floats(np.exp),
+    sympy.Eq: operator.eq,
+    sympy.Ne: operator.ne,
+    sympy.Lt: operator.lt,
+    sympy.Le: operator.le,
+    sympy.Gt: operator.gt,
+    sympy.Ge: operator.ge,
+    sympy.And: _pairwise(np.logical_and),
+    sympy.Or: _pairwise(np.logical_or),
+    sympy.Not: np.logical_not,
+    sympy.ITE: np.where,
+    sympy.Piecewise: _piecewise,
+    sympy.KroneckerDelta: np.equal,
+    RelayoutCharge: _relayout_charge,
+}
+
+
+def numpy_eval(expr: sympy.Basic, values: Sequence[Any]) -> Any:
+    """expr's value from values, the values of operands(expr) in order. Its function
+    is that of its class, or of the nearest class along its MRO that has one, or else
+    an implemented function's ``_imp_``, which takes scalars, at each entry. Raises
+    NotImplementedError, naming the class, when it has neither."""
+    for cls in type(expr).__mro__:
+        if cls in NUMPY_FUNC_MAP:
+            return NUMPY_FUNC_MAP[cls](*values)
+    imp = getattr(expr, "_imp_", None)
+    if imp is not None:
+        return np.vectorize(imp, otypes=[object])(*values)
+    raise NotImplementedError(f"no numpy function for {type(expr).__name__}: {expr}")
 
 
 # ---------------------------------------------------------------------- the printer
@@ -1286,7 +1390,8 @@ def _intervals(var: cp_model.IntVar) -> list[tuple[int, int]]:
 def inputs_from_maps(
     sym_map: Mapping[str, Any], buffer_map: Mapping[str, Any], *, cap: int
 ) -> dict[str, tuple[cp_model.IntVar, list[float]]]:
-    """Each symbol of the CP-SAT printer's two maps, by name, as its variable and its
+    """Each symbol of the CP-SAT solver's two maps
+    (``CpSatLayoutSolver._minimize_cost_expr``), by name, as its variable and its
     values: a buffer's symbol its value at each of its buffer's divisions
     (buffer_map), and any other integer variable its domain's values, a domain past
     cap no input."""
@@ -1312,12 +1417,13 @@ def lower_cost_with_tables(
     cap: int,
 ) -> CpExpr:
     """cost_expr as a CP-SAT objective in model, in COST_SCALE units, an int where it
-    is constant. sym_map and buffer_map are the CP-SAT printer's: a number in sym_map
-    is its symbol's value, and a relayout charge on a division with no input, a
-    source this solve does not divide, and an implemented function of a symbol with
-    no input, are 0, as the printer prices them. On any
-    failure the model is as it was, a copy swapped back, and TableLoweringError is
-    raised, from the original exception where that was of another type."""
+    is constant. sym_map and buffer_map are the CP-SAT solver's
+    (``CpSatLayoutSolver._minimize_cost_expr``): a number in sym_map is its symbol's
+    value, and a relayout charge on a division with no input, a source this solve
+    does not divide, and an implemented function of a symbol with no input, are 0.
+    On any failure the model is as it was, a copy swapped back, and
+    TableLoweringError is raised, from the original exception where that was of
+    another type."""
     copy = model.clone()
     try:
         by_name = inputs_from_maps(sym_map, buffer_map, cap=cap)
