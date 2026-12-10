@@ -984,9 +984,7 @@ def _check_pool_padding(op, kH, kW, pH, pW):
     if pH < 0 or pW < 0:
         raise Unsupported(f"{op} negative padding={(pH, pW)}")
     if pH > kH // 2 or pW > kW // 2:
-        raise Unsupported(
-            f"{op} padding={(pH, pW)} too large for kernel {(kH, kW)}"
-        )
+        raise Unsupported(f"{op} padding={(pH, pW)} too large for kernel {(kH, kW)}")
 
 
 def _lower_pool2d(
