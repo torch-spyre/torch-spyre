@@ -1027,6 +1027,10 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                 value_of[sym] = lambda chosen, resident, idx=idx, key=key: chosen[
                     idx
                 ].tiling.count_for(key)
+            for dim, sym in buf.sym_paddings.items():
+                value_of[sym] = lambda chosen, resident, idx=idx, dim=dim, buf=buf: (
+                    buf.padding(dim, chosen[idx].tiling)
+                )
         charges, cost_expr = self._split_relayout_charges(cost_expr)
         try:
             free = sorted(cost_expr.free_symbols, key=str)
@@ -1504,7 +1508,9 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
 
     def _per_core_size(self, idx: int, config: DivisionConfig) -> int:
         """Per-core footprint of buffer ``idx`` under ``config``:
-        ``ceil_div(total_size, output_partition * output_tile_count)``, as
+        ``ceil_div(total_size, output_partition * output_tile_count)``, or the
+        predicted tile over ``output_partition`` for an uneven tiling
+        (``CoreDivisionBuffer.tile_sizes``), as
         :meth:`CoreDivisionBuffer.per_core_size` computes for a menu position.
         It is computed from ``config`` because a generated config has no
         position (``menu_index`` is ``None``).
@@ -1524,8 +1530,13 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         ``mem_usage`` ``-1`` sentinel; what stops an unsized buffer from looking
         *placeable* at zero footprint is
         :meth:`_assert_unsized_buffers_are_pinned`."""
+        buf = self._bufs[idx]
+        tiling = config.division.tiling
+        if tiling in buf.tile_sizes:
+            # An uneven tile is ceil(extent / count) long (#741 stage 2).
+            return max(0, ceil_div(buf.tile_sizes[tiling], config.output_partition))
         divisor = config.output_partition * config.output_tile_count
-        return max(0, ceil_div(self._bufs[idx].size, divisor))
+        return max(0, ceil_div(buf.size, divisor))
 
     def _eligible(self, idx: int) -> bool:
         """Whether buffer ``idx`` may be LX-resident under the current ``W``
@@ -1810,8 +1821,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                         p for p in b.in_place_parents if p in self._name_to_idx
                     ],
                     residency_reason=b.residency_reason,
-                    lifetime_start_override=b.lifetime_start_override,
-                    lifetime_end_override=b.lifetime_end_override,
+                    lifetime=b.lifetime,
                 )
             )
         return out
@@ -1914,7 +1924,9 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         tile count.
 
         Per escaping buffer of ``size`` bytes, with ``r`` consumers outside its
-        run, the difference between the applied graph and the extracted one is:
+        run, the difference between the applied graph and the extracted one is
+        as follows, where the copy op's two terms are of the padded size instead
+        under an uneven tiling (``CoreDivisionBuffer.padded_size``, #741):
 
         * the copy op's read of the per-tile scratch, ``size`` when that scratch
           is in HBM and free when it is resident;
@@ -1972,8 +1984,12 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                 # scratch and allocates no full buffer at all.
                 continue
             size = max(0, buf.size)
-            copy_read = 0 if idx in resident else size
-            copy_write = copy_read if is_graph_output else size
+            # An uneven tiling pads the full buffer, and the copy op moves the
+            # padding with each tile; an outside consumer reads only its own
+            # extent of the padded buffer.
+            copied = max(0, buf.padded_size(self.chosen[idx].tiling))
+            copy_read = 0 if idx in resident else copied
+            copy_write = copy_read if is_graph_output else copied
             outside_reads = size * outside if idx in resident else 0
             yield (lo, hi), copy_read + copy_write + outside_reads
 
@@ -2607,21 +2623,25 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             options = self._sources[idx].neighbours(self.chosen[idx])
             if not options:
                 return
-            config = self._rng.choice(options)
-            # Two arms, two scopes. A step in the division lattice is this op's
-            # alone; a step in the tiling lattice moves a *boundary*, re-speccing
-            # a stretch that reaches one end of the op's run rather than the op
-            # alone (see ``_retile_boundary`` for where it stops short).
-            if config.tiling == self.chosen[idx].tiling:
-                seams = self._atomic_flip(idx, config, buy_seams=True)
-            else:
-                seams = self._retile_boundary(idx, config)
-            self._settle(seams)
+            self._flip_to(idx, self._rng.choice(options))
         elif name == "recolor":
             self._recolor()
         elif name == "relayout":
             self._relayout()
         # "none": no applicable move; no-op.
+
+    def _flip_to(self, idx: int, config: DivisionConfig) -> None:
+        """Move buffer ``idx`` to ``config``, a division one step from its own
+        (:meth:`_DivisionSource.neighbours`), and settle the seams that buys."""
+        # Two arms, two scopes. A step in the division lattice is this op's
+        # alone; a step in the tiling lattice moves a *boundary*, re-speccing
+        # a stretch that reaches one end of the op's run rather than the op
+        # alone (see ``_retile_boundary`` for where it stops short).
+        if config.tiling == self.chosen[idx].tiling:
+            seams = self._atomic_flip(idx, config, buy_seams=True)
+        else:
+            seams = self._retile_boundary(idx, config)
+        self._settle(seams)
 
     # -- annealing loop ------------------------------------------------------
 
@@ -2760,11 +2780,58 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         self._adopt(snap)  # this step's snapshot dies here
         return cur
 
+    def _quench(self, budget: int) -> int:
+        """Greedy descent from the live state: take any single flip that lowers
+        the score, until none does or ``budget`` flips have been tried. Returns
+        the score it stops at.
+
+        The cool ends at ``t0 / _COOLING_SPAN``, and ``t0`` is the size of a
+        typical move, tens of microseconds on a graph with a residency worth
+        winning. Differences far below that final temperature are never
+        resolved by the cool: it accepts them in either direction with near
+        equal odds, so the best state seen holds them at whatever values the
+        walk happened to pass through. The allocator's idle-core tie-break,
+        under a nanosecond per op, is the standing case (issue #6330): without
+        this pass an op whose core count the model does not price is left on
+        any number of cores.
+
+        A flip is the only move tried. It is the one-step move of the division
+        lattice, and every division of an op is a chain of them away, so a tie
+        that one op's own flips can break is broken; a gain that needs two ops
+        to move together is left to the cool, as before. Each accepted flip
+        strictly lowers an integer score, so the pass terminates.
+        """
+        cur = self._score()
+        tried = 0
+        improved = True
+        while improved and tried < budget:
+            improved = False
+            for idx in self._flippable_ops:
+                # Re-read the neighbours after every accepted flip: they are
+                # the neighbours of the division the op holds now.
+                moved = True
+                while moved and tried < budget:
+                    moved = False
+                    for config in self._sources[idx].neighbours(self.chosen[idx]):
+                        if tried >= budget:
+                            break
+                        tried += 1
+                        snap = self._snapshot()
+                        self._flip_to(idx, config)
+                        new = self._score()
+                        if new < cur:
+                            cur = new
+                            moved = improved = True
+                            break
+                        self._adopt(snap)
+        return cur
+
     def _anneal(self) -> int:
         """One geometric cool over the clamped step budget, at fixed proposal
-        weights, from the state :meth:`_begin_restart` set up; the best state
-        seen ends up in ``_best_score`` / ``_best_snap``. Returns the number of
-        steps run."""
+        weights, from the state :meth:`_begin_restart` set up, then a greedy
+        descent from the best state seen (:meth:`_quench`); where that stops
+        ends up in ``_best_score`` / ``_best_snap``. Returns the number of
+        steps the cool ran."""
         steps = self._steps
         cur = self._best_score
         run = 0
@@ -2782,6 +2849,12 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                 frac = step / (steps - 1) if steps > 1 else 1.0
                 cur = self._step(move, t0 * (t_end / t0) ** frac, cur)
                 run += 1
+
+        # The live state is wherever the cool ended; the descent starts from the
+        # best state seen, and where it stops is this restart's result.
+        self._adopt(self._best_snap)
+        self._best_score = self._quench(steps)
+        self._best_snap = self._snapshot()
         return run
 
     # -- write-back ----------------------------------------------------------

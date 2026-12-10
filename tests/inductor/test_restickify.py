@@ -1615,6 +1615,89 @@ def test_restickify_edge_cost_is_the_larger_side(graph, grows, sparse_ratio):
             assert big == sparse_ratio * small, (in_bytes, tgt_bytes)
 
 
+def test_size1_restickify_target_is_only_paired_with_a_synthetic_output():
+    """A size-1 restickify target is feasible only for a synthetic-stick output.
+
+    ``view(8, 768).topk`` can only reach the size-1 target, via the synthetic
+    output candidate (#5850). The guard is consulted for it and accepts the
+    pairing; were it to reject, the edge would be infeasible and the compile
+    would fail, rather than run a size-1 input into a real-stick output, which
+    returns wrong data.
+    """
+    from torch_spyre._inductor import optimize_restickify as opt
+
+    def fn(x):
+        return x.view(8, 768).topk(8, dim=-1)
+
+    x = torch.randn(2, 3072, dtype=torch.float16)
+    guard = opt.EdgeCostMap._size1_target_pairs_with_synthetic_output
+    verdicts = []
+
+    def recording(self, in_stl, tgt, target_stl):
+        verdicts.append(guard(self, in_stl, tgt, target_stl))
+        return verdicts[-1]
+
+    with patch.object(
+        opt.EdgeCostMap, "_size1_target_pairs_with_synthetic_output", recording
+    ):
+        _compile_and_run(fn, [x], DEVICE)
+    assert verdicts and all(verdicts), verdicts
+
+    with patch.object(
+        opt.EdgeCostMap,
+        "_size1_target_pairs_with_synthetic_output",
+        lambda self, in_stl, tgt, target_stl: False,
+    ):
+        with pytest.raises(InductorError, match="no mechanism to resolve stick"):
+            _compile_and_run(fn, [x], DEVICE)
+
+
+def test_size1_restickify_target_is_infeasible_from_a_staggered_input():
+    """A size-1 target built from a staggered input is infeasible, per input layout.
+
+    The size-1 restickify target is built STANDARD, so from a DL16_TO_FP32 input
+    (an fp16 -> fp32 cast on device) it would drop the stagger and read wrong
+    data (#5856). One candidate set can hold a STANDARD and a staggered input
+    that share the synthetic output, so the guard must tell them apart: the same
+    size-1 target and output are feasible from the STANDARD input and not from
+    the staggered one.
+    """
+    from torch_spyre._C import ElementArrangement
+    from torch_spyre._inductor import optimize_restickify as opt
+
+    guard = opt.EdgeCostMap._size1_target_pairs_with_synthetic_output
+    consulted = []
+
+    def recording(self, in_stl, tgt, target_stl):
+        verdict = guard(self, in_stl, tgt, target_stl)
+        consulted.append((self, in_stl, tgt, target_stl, verdict))
+        return verdict
+
+    def fn(x):
+        return torch.topk(x.float(), 16)
+
+    x = torch.randn(512, dtype=torch.float16)
+    with patch.object(
+        opt.EdgeCostMap, "_size1_target_pairs_with_synthetic_output", recording
+    ):
+        with pytest.raises(InductorError, match="no mechanism to resolve stick"):
+            _compile_and_run(fn, [x], DEVICE)
+
+    staggered = [
+        c for c in consulted if c[1].element_arrangement.name == "DL16_TO_FP32"
+    ]
+    assert staggered, "the guard was not consulted for the staggered input"
+    assert not any(c[4] for c in staggered), [c[4] for c in staggered]
+
+    # The same size-1 target and synthetic output, from a STANDARD input of the
+    # same shape, are feasible.
+    edge_map, staggered_stl, tgt, target_stl, _ = staggered[0]
+    standard_stl = SpyreTensorLayout([512], torch.float16)
+    assert standard_stl.element_arrangement == ElementArrangement.STANDARD
+    assert guard(edge_map, standard_stl, tgt, target_stl)
+    assert not guard(edge_map, staggered_stl, tgt, target_stl)
+
+
 def _stale_read_writes_memos(run, prefill_before=()):
     """Run ``run()`` and, after every pre-scheduling pass, compare each memoized
     op_read_writes entry with a fresh extraction. Returns ``(checked, stale)``:
@@ -2602,6 +2685,89 @@ def test_repeat_interleave_1d(dtype):
     _strict(lambda x: x.repeat_interleave(8), x)
 
 
+# Eager goes through spyre::copy_from_d2d instead of a clone.
+@pytest.mark.parametrize(
+    "dtype", [torch.int32, torch.float16], ids=lambda d: str(d).split(".")[-1]
+)
+@pytest.mark.parametrize(
+    "fn",
+    [
+        lambda x: x.repeat_interleave(8),
+        lambda x: x.unsqueeze(1).expand(64, 8).contiguous(),
+    ],
+    ids=["repeat_interleave", "expand_contiguous"],
+)
+def test_broadcast_new_stick_copy_eager(dtype, fn):
+    x = _arange(64, dtype=dtype)
+    compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=True, run_compile=False)
+
+
+def _copy_into(src, *shape):
+    dst = torch.empty(shape, dtype=src.dtype, device=src.device)
+    return dst.copy_(src)
+
+
+def _stick_slice(x):
+    s = 64 if x.dtype in (torch.float16, torch.bfloat16) else 32  # one stick in
+    return x[s : s + 64]
+
+
+def _copy_into_slice(src):
+    dst = torch.empty(128, 8, dtype=src.dtype, device=src.device)
+    return dst[64:].copy_(src)
+
+
+# Broadcast copies: unexpanded copy_ sources and expanded views.
+BROADCAST_COPY = {
+    "copy_new_stick": lambda x: _copy_into(x[:64].unsqueeze(1), 64, 8),
+    "copy_fewer_dims": lambda x: _copy_into(x[:8], 64, 8),
+    "expand_dim0": lambda x: x[:8].expand(64, 8).contiguous(),
+    "copy_multi_dim": lambda x: _copy_into(x[:64].view(64, 1, 1), 64, 4, 8),
+    "expand_multi_dim": lambda x: x[:64].view(64, 1, 1).expand(64, 4, 8).contiguous(),
+    "copy_stick_slice": lambda x: _copy_into(_stick_slice(x).unsqueeze(1), 64, 8),
+    "expand_stick_slice": lambda x: (
+        _stick_slice(x).unsqueeze(1).expand(64, 8).contiguous()
+    ),
+    "copy_into_slice": lambda x: _copy_into_slice(x[:64].unsqueeze(1)),
+    "copy_scalar": lambda x: _copy_into(x[0], 64, 8),
+    "expand_scalar": lambda x: x[0].expand(64, 8).contiguous(),
+}
+
+BROADCAST_COPY_DTYPES = [torch.int32, torch.int64, torch.float16, torch.bfloat16]
+
+
+@pytest.mark.parametrize(
+    "dtype", BROADCAST_COPY_DTYPES, ids=lambda d: str(d).split(".")[-1]
+)
+@pytest.mark.parametrize("fn", BROADCAST_COPY.values(), ids=BROADCAST_COPY.keys())
+def test_broadcast_copy_eager(dtype, fn):
+    x = _arange(128, dtype=dtype)
+    compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=True, run_compile=False)
+
+
+# An offset that's not a whole stick is rejected before the broadcast.
+@expects_raise
+@pytest.mark.parametrize(
+    "dtype", [torch.int32, torch.float16], ids=lambda d: str(d).split(".")[-1]
+)
+def test_broadcast_copy_unaligned_slice_rejected(dtype):
+    x = _arange(128, dtype=dtype).to(DEVICE)
+    with pytest.raises(InductorError, match="stick-aligned storage_offset"):
+        _copy_into(x[1:65].unsqueeze(1), 64, 8)
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.int32, torch.float16], ids=lambda d: str(d).split(".")[-1]
+)
+def test_broadcast_copy_device_layout(dtype):
+    x = _arange(64, dtype=dtype)
+    layout = SpyreTensorLayout([64, 8], dtype)
+    expanded = x.to(DEVICE).unsqueeze(1).expand(64, 8)
+    out = expanded.to(DEVICE, device_layout=layout, copy=True)
+    assert out.is_contiguous()
+    assert torch.equal(out.cpu(), x.unsqueeze(1).expand(64, 8))
+
+
 def test_broadcast_new_stick_plan():
     """The broadcast clone takes the size-1 split, not a zero-cost restickify.
 
@@ -2660,6 +2826,28 @@ def test_broadcast_new_stick_clone_bool():
     T, K = 64, 8
     x = _arange(T, dtype=torch.int32) % 3 == 0
     _strict(lambda x: x.unsqueeze(1).expand(T, K).clone(), x)
+
+
+def test_broadcast_new_stick_clone_sliced_input():
+    """Compiled, sliced graph input: the padding clone starts at 0, so the
+    consumer's reads shift back by the slice offset (one int32 stick)."""
+    import torch_spyre._inductor.padding as _padding
+
+    x = _arange(128, dtype=torch.int32)
+    shifts = []
+    orig = _padding.redirect_computed_buffer_reads
+
+    def capturing(*args, index_shift=None, **kwargs):
+        shifts.append(index_shift)
+        return orig(*args, index_shift=index_shift, **kwargs)
+
+    def fn(v):
+        return v.unsqueeze(1).expand(64, 8).clone()
+
+    with patch.object(_padding, "redirect_computed_buffer_reads", capturing):
+        spyre = _compile_and_run(fn, (x.to(DEVICE)[32:96],), DEVICE)
+    assert torch.equal(spyre.cpu(), fn(x[32:96]))
+    assert any(s and list(s.values()) == [32] for s in shifts), shifts
 
 
 @expects_raise
@@ -3691,7 +3879,7 @@ def _make_extern(gid, counts):
 
 
 def test_an_extern_source_shares_no_loop_with_its_consumer():
-    from torch_spyre._inductor.pass_utils import shared_loop_depth
+    from torch_spyre._inductor.loop_facts import shared_loop_depth
 
     consumer = _LoopStub((0,), [4])
     extern = _make_extern((0,), [4])
@@ -3699,7 +3887,7 @@ def test_an_extern_source_shares_no_loop_with_its_consumer():
 
 
 def test_a_kernel_source_shares_its_common_loop_prefix():
-    from torch_spyre._inductor.pass_utils import shared_loop_depth
+    from torch_spyre._inductor.loop_facts import shared_loop_depth
 
     assert shared_loop_depth(_LoopStub((0, 1), [2, 3]), _LoopStub((0, 2), [2, 3])) == 1
     assert shared_loop_depth(_LoopStub((0,), [4]), _LoopStub((0,), [4])) == 1

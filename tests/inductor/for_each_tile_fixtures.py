@@ -1696,6 +1696,108 @@ def scatter_carry_old_value_fn(values, indices, output):
     )
 
 
+def cast_to_int32_tiled_fn(x, *, tile_size):
+    """A plain cast to ``int32`` on each tile.
+
+    The device has no truncation op, so a float -> int cast routes through
+    ``lower_trunc``, synthesized as ``floor(|x|) * clip(x, -1, 1)``. A
+    ``float16``/``bfloat16`` source additionally round-trips through
+    ``float32`` first (``to_dtype``'s ``float16_format`` branch), fusing a
+    second conversion around the same ``lower_trunc`` body.
+    """
+    from torch_spyre._inductor.wsr import for_each_tile
+
+    def body(_carry, tiles):
+        return None, tiles[0].to(torch.int32)
+
+    _, out = for_each_tile(body, (x,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return out
+
+
+def gather_by_body_index_tiled_fn(
+    entries: torch.Tensor, pool: torch.Tensor
+) -> torch.Tensor:
+    """Map mode, one token per trip: the body casts its index, then gathers with it.
+
+    ``entries`` is ``[T, K, 32]`` fp32 with entry ``k`` of token ``t`` in every lane
+    of its stick, as a gathered MoE builds them. The body reads the entry as the max
+    over the stick, casts it to int32 and gathers those ``K`` rows of ``pool``.
+    """
+
+    def body(_, ops):
+        e_tile, rows = ops
+        index = e_tile.amax(-1).to(torch.int32).reshape(-1)
+        return None, rows[index].unsqueeze(0)
+
+    _, out = for_each_tile(
+        body, (entries, pool), dims=(0, None), tile_size=1, out_dim=0
+    )
+    return out
+
+
+def gather_by_body_index_tiled_reference(
+    entries: torch.Tensor, pool: torch.Tensor
+) -> torch.Tensor:
+    return pool[entries[..., 0].to(torch.int64)]
+
+
+def gather_by_body_packed_index_tiled_fn(
+    rows: torch.Tensor, pool: torch.Tensor
+) -> torch.Tensor:
+    """Map mode, one token per trip: the body casts a packed row, then gathers.
+
+    ``rows`` is ``[T, K]`` fp32, so a trip's ``K`` entries land side by side in
+    one stick -- unlike ``gather_by_body_index_tiled_fn``'s ``amax`` over a
+    ``[T, K, 32]`` operand, whose reduction already spaces each entry its own
+    stick apart before the cast. The cast here keeps the packed layout, so the
+    gather reads ``K`` entries sharing a stick: the case
+    ``_spread_small_gather_index`` has to relayout before the entry dim can
+    split.
+    """
+
+    def body(_, ops):
+        (r,) = ops
+        index = r.reshape(-1).to(torch.int32)
+        return None, pool[index].unsqueeze(0)
+
+    _, out = for_each_tile(body, (rows,), dims=(0,), tile_size=1, out_dim=0)
+    return out
+
+
+def gather_by_body_packed_index_tiled_reference(
+    rows: torch.Tensor, pool: torch.Tensor
+) -> torch.Tensor:
+    return pool[rows.to(torch.int64)]
+
+
+def gather_by_loop_invariant_index_tiled_fn(
+    x: torch.Tensor, pool: torch.Tensor, idx: torch.Tensor
+) -> torch.Tensor:
+    """Map mode: each trip adds a tile of ``x`` to the same rows of ``pool``,
+    gathered through ``idx``, which is loop-invariant -- not computed inside the
+    loop and not sliced per trip. ``_spread_small_gather_index`` must leave this
+    index alone (its ``shared_loop_depth`` with the gather is 0, not the gather's
+    loop depth), rather than try to spread it: the restickify-padding clone in
+    front of the copy does not join the loop today, independent of that check
+    (issue #7036), and a wrong spread decision here hits that gap.
+    """
+
+    def body(_, ops):
+        x_tile, p, i = ops
+        return None, x_tile + p[i].unsqueeze(0)
+
+    _, out = for_each_tile(
+        body, (x, pool, idx), dims=(0, None, None), tile_size=1, out_dim=0
+    )
+    return out
+
+
+def gather_by_loop_invariant_index_tiled_reference(
+    x: torch.Tensor, pool: torch.Tensor, idx: torch.Tensor
+) -> torch.Tensor:
+    return x + pool[idx].unsqueeze(0)
+
+
 # ---------------------------------------------------------------------------
 # Graph-shape fixtures: for_each_tile bodies that interact with other passes
 # (restickify, views, broadcast, outside consumers, E-tiled matmul, carried

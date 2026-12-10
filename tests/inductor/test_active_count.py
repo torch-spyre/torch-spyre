@@ -25,6 +25,7 @@ import dataclasses
 import unittest
 from types import SimpleNamespace
 
+import pytest
 import sympy
 import torch
 from torch._inductor.utils import IndentedBuffer
@@ -45,8 +46,9 @@ from torch_spyre._inductor.scheduler import (
     resolve_count_sources,
 )
 from torch_spyre._inductor.spyre_kernel import SpyreKernel, _codegen_op_spec_list
-from torch_spyre._inductor.wsr.for_each_tile import for_each_tile
+from torch_spyre._inductor.wsr.for_each_tile import Gather, for_each_tile
 from torch_spyre._inductor.wsr.for_each_tile_lowering import _take_active_counts
+from utils_inductor import expects_raise
 
 
 U0, U1 = sympy.Symbol("u0", integer=True), sympy.Symbol("u1", integer=True)
@@ -144,6 +146,13 @@ class TestTheSpelling(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reverse=True"):
             self._call(torch.ones(1, 32), reverse=True)
 
+    @expects_raise
+    def test_out_with_an_int_out_dim_is_refused(self):
+        """On CPU the trips past the count would write rows of ``out`` that Spyre
+        leaves alone; a Gather index can send them to a sink row instead."""
+        with pytest.raises(ValueError, match="use out_dim=Gather with a sink row"):
+            self._call(torch.ones(1, 32), out=torch.zeros(8, 4))
+
     def test_eager_runs_every_trip(self):
         """Off the device the loop is the static one: all 4 tiles, whatever
         the count says, so trips past the count must be harmless there."""
@@ -189,6 +198,38 @@ class TestTheKeywordReachesTheGraph(unittest.TestCase):
         x, cnt = torch.randn(8, 4), torch.full((1, 32), 1.0)
         out = torch.compile(_doubled, fullgraph=True)(x, cnt)
         torch.testing.assert_close(out, x * 2)
+
+    def test_out_gets_only_its_destinations(self):
+        """The count is lifted after the ``out`` leaves, so the write must not
+        take it for one more destination."""
+        x, cnt = torch.randn(8, 4), torch.full((1, 32), 2.0)
+        index = torch.tensor([[7, 0], [3, 9], [1, 5], [8, 2]])
+        expected = torch.full((10, 4), 3.0)
+        expected[index.reshape(-1)] = x * 2
+
+        def fn(x, cnt, pool):
+            def body(_, tiles):
+                return None, tiles[0] * 2
+
+            return for_each_tile(
+                body,
+                (x,),
+                dims=(0,),
+                tile_size=2,
+                out_dim=Gather(0, index),
+                out=pool,
+                active_count=cnt,
+            )[1]
+
+        torch._dynamo.reset()
+        for name, run in (
+            ("eager", fn),
+            ("compiled", torch.compile(fn, fullgraph=True)),
+        ):
+            with self.subTest(name), torch.no_grad():
+                pool = torch.full((10, 4), 3.0)
+                run(x, cnt, pool)
+                torch.testing.assert_close(pool, expected)
 
 
 class TestTheMarker(unittest.TestCase):
@@ -362,6 +403,80 @@ class TestTheResolver(unittest.TestCase):
         with V.set_graph_handler(graph):
             _resolve_count_source(loop, source, tuple(enclosing))
         return loop.count_from_buffer
+
+    def _origin_layout(self, pool=4096):
+        stl = SpyreTensorLayout(
+            [2, 1, 1, 32],
+            [0, 32, 0, 1],
+            DataFormats.IEEE_FP32,
+            {(0,): 1, (1, 3): 32, (2,): 1},
+            ElementArrangement.DL16_TO_FP32,
+        )
+        layout = FixedTiledLayout(
+            torch.device("cpu"), torch.float32, [1, 32], [32, 1], stl
+        )
+        if pool is not None:
+            layout.allocation["hbm_pool"] = pool
+        return layout
+
+    def test_a_padded_upcast_origin_uses_the_pool_base(self):
+        """DL16_TO_FP32 preserves logical lane zero at physical lane zero."""
+        for pool in (0, 256, 33024):
+            with self.subTest(pool=pool):
+                self.assertEqual(
+                    self._resolve(0, layout=self._origin_layout(pool=pool)),
+                    CountSource(pool_offset=pool, max_value=4),
+                )
+
+    def test_a_padded_upcast_non_origin_read_is_refused(self):
+        """Logical lane four is at byte 128, not the naive byte 16."""
+        for index, enclosing in ((4, ()), (32 * U0, (U0,)), (0, (U0,))):
+            with self.subTest(index=index, enclosing=enclosing):
+                with self.assertRaisesRegex(Unsupported, "origin scalar"):
+                    self._resolve(
+                        index, enclosing=enclosing, layout=self._origin_layout()
+                    )
+
+    def test_a_padded_upcast_view_is_refused(self):
+        for attr, value in (
+            ("offset", sympy.Integer(1)),
+            ("size", [2, 32]),
+            ("stride", [64, 1]),
+        ):
+            with self.subTest(attr=attr):
+                layout = self._origin_layout()
+                setattr(layout, attr, value)
+                with self.assertRaisesRegex(Unsupported, "origin scalar"):
+                    self._resolve(0, layout=layout)
+
+    def test_a_padded_upcast_different_physical_layout_is_refused(self):
+        """The arrangement name alone does not establish the count address."""
+        for size, strides, valid in (
+            ([2, 1, 1, 32], [0, 0, 0, 1], {(0,): 1, (1, 3): 32, (2,): 1}),
+            ([4, 1, 1, 32], [0, 32, 0, 1], {(0,): 1, (1, 3): 32, (2,): 1}),
+            ([2, 1, 1, 32], [0, 32, 0, 1], {}),
+        ):
+            with self.subTest(size=size, strides=strides, valid=valid):
+                layout = self._origin_layout()
+                layout.device_layout = SpyreTensorLayout(
+                    size,
+                    strides,
+                    DataFormats.IEEE_FP32,
+                    valid,
+                    ElementArrangement.DL16_TO_FP32,
+                )
+                with self.assertRaisesRegex(Unsupported, "origin scalar"):
+                    self._resolve(0, layout=layout)
+
+    def test_a_padded_upcast_keeps_the_pool_dtype_and_bound_checks(self):
+        with self.assertRaisesRegex(Unsupported, "not in this bundle's pool"):
+            self._resolve(0, layout=self._origin_layout(pool=None))
+        layout = self._origin_layout()
+        layout.dtype = torch.float16
+        with self.assertRaisesRegex(Unsupported, "the device reads IEEE_FP32"):
+            self._resolve(0, layout=layout)
+        with self.assertRaisesRegex(Unsupported, "active_count max"):
+            self._resolve(0, layout=self._origin_layout(), max_value=3)
 
     def test_a_per_trip_copy_is_a_fixed_address(self):
         """Prefill as lowered today: each expert trip copies its row to a

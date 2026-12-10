@@ -86,6 +86,7 @@ from .constants import (
 )
 from .ir import (
     FixedTiledLayout,
+    AllToAllKernel,
     BroadcastKernel,
     SpyreCollectiveKernel,
     SpyreConstantFallback,
@@ -1095,6 +1096,7 @@ def _default_pointwise_layout(
     output_dep: MemoryDep,
     aten_op,
     op: "Operation | None" = None,
+    retile: bool = False,
 ) -> list[SpyreTensorLayout]:
     """Output STL candidates for the default single-arg pointwise case.
 
@@ -1136,7 +1138,7 @@ def _default_pointwise_layout(
             f"layout propagation for a single-arg op with no origins and a "
             f"non-identity access (in_layout={in_layout}, output={output})"
         )
-    if is_identity_access:
+    if is_identity_access and not retile:
         return [
             SpyreTensorLayout(
                 stl.device_size,
@@ -1193,16 +1195,30 @@ def _default_pointwise_layout(
         ]
         if out_stl is not None
     ]
-    if output_stls:
-        return output_stls
-    return _candidate_output_stls(
-        out_coords,
-        output_dep,
-        c_size,
-        c_stride,
-        stick_expr,
-        out_dtype_for_layout,
-    )
+    if not output_stls:
+        output_stls = _candidate_output_stls(
+            out_coords,
+            output_dep,
+            c_size,
+            c_stride,
+            stick_expr,
+            out_dtype_for_layout,
+        )
+    # A pointwise op keeps each element where it was, so its output holds the
+    # input's staggered arrangement even when the access is not an identity (e.g.
+    # a narrow). Left STANDARD, insert_ea_shuffle sees nothing to reorder and a
+    # consumer mixes this staggered data with operands it has restored. Note that
+    # readback is still wrong for a narrow of the stick dim at an offset that
+    # isn't pair-aligned, or for an access whose output stick dim differs from
+    # the input's (#5556)
+    if stl.element_arrangement in STAGGERED_EAS and same_device_size(
+        in_dtype_for_layout, out_dtype_for_layout
+    ):
+        output_stls = [
+            _with_input_ea(out_stl, output_dep, stl.element_arrangement)
+            for out_stl in output_stls
+        ]
+    return output_stls
 
 
 def _origin_target(data: Pointwise | Reduction):
@@ -1266,19 +1282,34 @@ def _single_arg_op_layout(
             # fp16 -> fp8 weight quantization with 2D-stick layout [2, 64].
             return [_qfp8wt_stl(output, in_layout)]
 
+    if (
+        aten_op == spyreop.copy.default
+        and stl.element_arrangement == ElementArrangement.STANDARD
+    ):
+        # TODO(#6880, #6738): drop with the copies that work around them.
+        # spyre.copy gives its output a buffer of its own: a STANDARD input is
+        # laid out from its stick expression, as a read through a view is, so the
+        # stick stays on its dim but a device layout that splits a host dim (an
+        # input that is a view merging dims) is not carried over. Where that finds
+        # no layout, the copy keeps its input's. A staggered input always keeps
+        # its layout, as the stick-expression layout is tagged STANDARD (#6686).
+        retiled = _default_pointwise_layout(
+            stl, dep, in_layout, output, output_dep, aten_op, op, retile=True
+        )
+        if retiled:
+            return retiled
     return _default_pointwise_layout(
         stl, dep, in_layout, output, output_dep, aten_op, op
     )
 
 
-def _clone_absent_stick_input_target(
+def _broadcast_new_stick_input_target(
     arg: PropArg,
-    stick_expr: sympy.Expr,
     out_stl: SpyreTensorLayout,
     output_dep: MemoryDep,
 ) -> SpyreTensorLayout | None:
-    """Return the size-1-stick input STL for a clone that broadcasts into a new
-    stick, or None when the clone does not need split.
+    """Return the size-1-stick input STL for a clone or copy that broadcasts into
+    a new stick, or None when it does not need the split.
 
     The split is required when the output stick symbol is absent from every
     device coordinate of the input and the input stick is symbolic: RESTICKIFY_OP
@@ -1287,12 +1318,9 @@ def _clone_absent_stick_input_target(
     mirrors ``is_restickify_coords``: both sides are device coordinates, which
     ``device_coordinates`` sets over the op's iteration.
 
-    Returns None, keeping ``AnyInNode``, when any candidate input
-    layout already has a constant stick (the clone is an identity broadcast
-    fill from it) or no candidate has a size-1 restickify target.
+    Returns None when a candidate already has a constant stick, or none has a
+    size-1 restickify target.
     """
-    if not stick_expr.free_symbols:
-        return None
     out_coords = try_device_coordinates(out_stl, output_dep, None)
     if out_coords is None:
         return None
@@ -1373,8 +1401,8 @@ def _clone_layout(
     )
 
     if is_stick_expr_offset_free(stick_expr, stick_size):
-        required_in_stl = _clone_absent_stick_input_target(
-            args[0], stick_expr, out_stl, output_dep
+        required_in_stl = _broadcast_new_stick_input_target(
+            args[0], out_stl, output_dep
         )
         if required_in_stl is not None:
             # Case 1b: move the input stick onto a size-1 dim (target stick 0).
@@ -2748,9 +2776,24 @@ def _topk_layouts(
         if reduction_var in x_stick_expr.free_symbols:
             for c in surviving_coords:
                 out_stick_dims.add(matching_dim(out_coords, c))
-            if not surviving_coords:
-                # Every other dim has host size 1 (e.g. (1, N) with dim=1),
-                # so the output falls back to a synthetic stick.
+            # Also offer the synthetic stick (one element per stick). It is the
+            # only output a size-1 input restickify is valid for, and the only
+            # one reachable when the surviving dim is split across host dims, as
+            # for a view [2, 3072] -> (8, 768), where moving the stick onto it
+            # is infeasible (#5850). Where a dense restickify exists it is
+            # cheaper and the beam search keeps choosing it.
+            # TODO(#7067): the size-1 path pads the data 64x, so for a split view
+            # it is slower than a dense restickify would be, e.g. (64,3072) ->
+            # (256,768) takes about 2.1 ms against 0.29 ms with a copy.
+            # Only for a STANDARD input (or when no dim survives, as before):
+            # the size-1 restickify target is built STANDARD, so on a staggered
+            # input (DL16_TO_FP32, e.g. an fp16 -> fp32 cast on device) it would
+            # drop the stagger and read wrong data (#5856). That edge stays
+            # infeasible, as it was before this candidate.
+            if (
+                not surviving_coords
+                or stl.element_arrangement == ElementArrangement.STANDARD
+            ):
                 out_stick_dims.add(None)
         else:
             out_stick_dims.add(matching_dim(out_coords, x_stick_expr))
@@ -2761,7 +2804,9 @@ def _topk_layouts(
     c_size = [concretize_expr(s) for s in output.size]
     c_stride = [concretize_expr(s) for s in output.stride]
     results: list[SpyreTensorLayout] = []
-    for out_stick_dim in out_stick_dims:
+    # Deterministic order (the synthetic stick last) so beam-search ties do not
+    # depend on the set's iteration order.
+    for out_stick_dim in sorted(out_stick_dims, key=lambda d: (d is None, d or 0)):
         if out_stick_dim is None:
             out_dim_order = list(range(len(output.size))) + [-1]
         else:
@@ -4138,9 +4183,20 @@ def propagate_spyre_tensor_layouts(
                     target_stl = qfp8wt_stl
 
                 op.layouts = [target_stl]
-                op.restick_cost_fn = AllSameNode.from_args(
-                    args, [target_stl], output_dep, op
-                )
+                split_stl = None
+                if alt_stl is None and len(args) == 1:
+                    split_stl = _broadcast_new_stick_input_target(
+                        args[0], target_stl, output_dep
+                    )
+                if split_stl is not None:
+                    # Broadcast into the target's stick: same split as a clone.
+                    op.restick_cost_fn = FixedInOutNode.from_args(
+                        args, target_stl, [split_stl], op, output_dep
+                    )
+                else:
+                    op.restick_cost_fn = AllSameNode.from_args(
+                        args, [target_stl], output_dep, op
+                    )
                 continue
             op.decide_layout()
             rw = op_read_writes(op)
@@ -4176,11 +4232,21 @@ def propagate_spyre_tensor_layouts(
             # their inputs keep their layouts.  Out-of-place collectives own
             # their output buffer.
             if isinstance(op.layout, NoneLayout):
-                pass  # in-place: inputs keep their layouts (see above)
-            elif isinstance(op, BroadcastKernel):
-                # Same shape as the input; broadcast_run allocates it alike.
+                pass
+            elif isinstance(op, BroadcastKernel) or (
+                isinstance(op, AllToAllKernel)
+                and list(op.get_size()) == list(op.inputs[0].get_size())
+            ):
+                # Same shape as the input; the run op allocates it alike.
                 input_buf = V.graph.get_buffer(op.inputs[0].get_name())
                 op.layouts = list(input_buf.layouts)
+                op.restick_cost_fn = AnyInNode.from_args()
+            elif isinstance(op, AllToAllKernel):
+                # Uneven splits change dim 0, so the input's layouts do not fit.
+                # alltoall_run allocates the default layout for the output's
+                # shape; AllToAllKernel codegen checks that its dim-0 rows have
+                # the same contiguous device extent as the input's.
+                op.layouts = [generic_layout(op)]
                 op.restick_cost_fn = AnyInNode.from_args()
             elif isinstance(op, SpyreCollectiveKernel):
                 op.layouts = [generic_layout(op)]

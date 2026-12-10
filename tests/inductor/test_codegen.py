@@ -15,7 +15,6 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import regex as re
 import sympy
 import torch
 from torch._inductor.exc import InductorError
@@ -46,28 +45,8 @@ from torch_spyre._inductor.codegen.superdsc import (
 )
 from torch_spyre._inductor.core_mapping import derive_operation_mapping
 from torch_spyre._inductor.op_spec import OpSpec, TensorArg
-from utils_inductor import mock_backend_compiler
+from utils_inductor import mock_backend_compiler, total_core_split
 from torch_spyre._inductor.spyre_kernel import simplify_op_spec
-
-
-def _total_core_split(source: str) -> int:
-    """Return the product of split factors in the emitted ``iteration_space``.
-
-    Co-optimization spreads the work division across several ``c`` dims rather
-    than loading all cores onto ``c0``, so the total core usage is the product
-    of the per-dim split factors (e.g. ``c0:(256, 2), c1:(128, 4), c2:(512, 4)``
-    uses ``2 * 4 * 4 == 32`` cores).
-    """
-    match = re.search(r"iteration_space=\{([^}]*)\}", source)
-    assert match, "no iteration_space found in emitted source"
-    factors = [
-        int(f) for f in re.findall(r"sympify\('\d+'\),\s*(\d+)\)", match.group(1))
-    ]
-    assert factors, f"no split factors found in {match.group(1)!r}"
-    product = 1
-    for f in factors:
-        product *= f
-    return product
 
 
 class TestSpyreConfig(InductorTestCase):
@@ -86,7 +65,7 @@ class TestSpyreConfig(InductorTestCase):
         FileCheck().check("sdsc_fused_abs").run(source_codes[0])
         # Co-optimization spreads the split across dims; the product of the
         # per-dim split factors must add up to the configured core count.
-        self.assertEqual(_total_core_split(source_codes[0]), config.sencores)
+        self.assertEqual(total_core_split(source_codes[0]), config.sencores)
 
     @config.patch({"sencores": 64})
     def test_config_too_many_sencores(self):
@@ -111,7 +90,7 @@ class TestSpyreConfig(InductorTestCase):
         FileCheck().check("sdsc_fused_abs").run(source_codes[0])
         # Co-optimization spreads the split across dims; the product of the
         # per-dim split factors must add up to the configured core count.
-        self.assertEqual(_total_core_split(source_codes[0]), config.sencores)
+        self.assertEqual(total_core_split(source_codes[0]), config.sencores)
 
     def test_inplace_op_run_call_deduplicates_args(self):
         """An inplace op (x *= 2) must not pass the same tensor twice to .run().
@@ -910,9 +889,9 @@ class TestMatmulReuseDims(InductorTestCase):
 class TestMatmulCoordinateMask(InductorTestCase):
     """A matmul masks the pure-padding lanes of one padded dim with 0.
 
-    The masked dim is N (iterated by the output and the kernel but not the
-    activation) or, failing that, K (iterated by both inputs but not the
-    output). The mask covers the lanes past the dim's logical extent.
+    The masked dim is K (iterated by both inputs but not the output) or,
+    failing that, N (iterated by the output and the kernel but not the
+    activation). The mask covers the lanes past the dim's logical extent.
     """
 
     def _compiled_matmul_specs(self, fn, *inputs) -> list:
@@ -935,9 +914,9 @@ class TestMatmulCoordinateMask(InductorTestCase):
         self.assertTrue(specs, "no batchmatmul SDSC generated")
         return specs
 
-    def _assert_masks_columns(self, spec, n: int, padded_n: int):
+    def _assert_masks(self, spec, name: str, n: int, padded_n: int):
         (dim,) = spec.coordinate_masking
-        self.assertEqual(str(dim), "out")
+        self.assertEqual(str(dim), name)
         self.assertEqual(spec.iteration_space[dim], padded_n)
         self.assertEqual(spec.coordinate_masking[dim], [[n, padded_n - n]])
         constants = list(spec.constants)
@@ -948,14 +927,15 @@ class TestMatmulCoordinateMask(InductorTestCase):
         x = torch.randn(64, 128, dtype=torch.float16)
         w = torch.randn(128, 100, dtype=torch.float16)
         for spec in self._compiled_matmul_specs(lambda a, b: a @ b, x, w):
-            self._assert_masks_columns(spec, 100, 128)
+            self._assert_masks(spec, "out", 100, 128)
 
-    def test_batched_unaligned_n_and_k_masks_only_n(self):
-        # The backend masks one dim at a time; N wins over K.
+    def test_batched_unaligned_n_and_k_masks_only_k(self):
+        # The backend masks one dim at a time; K wins over N, since K padding
+        # reaches valid outputs and N padding only the output's padding.
         x = torch.randn(3, 64, 100, dtype=torch.float16)
-        w = torch.randn(3, 100, 100, dtype=torch.float16)
+        w = torch.randn(3, 100, 90, dtype=torch.float16)
         for spec in self._compiled_matmul_specs(lambda a, b: a @ b, x, w):
-            self._assert_masks_columns(spec, 100, 128)
+            self._assert_masks(spec, "in", 100, 128)
 
     def test_unaligned_k_is_masked(self):
         # The activation's K padding lanes hold whatever its producer left

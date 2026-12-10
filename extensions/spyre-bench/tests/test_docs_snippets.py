@@ -18,6 +18,7 @@ A fenced block of language yaml, json, python or bash must carry `validated` in 
 
   python       exec        run the block in the doc's workspace; it must exit 0
   yaml/python  file=P      the block equals examples/P (leading comment lines ignored)
+               bundle=P    the block equals spyre_bench/suites/P, a shipped benchmark bundle
                packbase=N as=R cat=C
                            copy examples/packs/N, write the block at R, validate catalog examples/C with that pack
                in=P        the block occurs verbatim in examples/P
@@ -47,6 +48,7 @@ from pathlib import Path
 
 EXT = Path(__file__).resolve().parent.parent
 X = EXT / "examples"
+SUITES = EXT / "spyre_bench" / "suites"
 DOCS = EXT / "docs"
 DEV = DOCS / "dev"
 MUST_VALIDATE = {"yaml", "yml", "json", "python", "bash"}
@@ -211,6 +213,11 @@ class DocsSnippets(unittest.TestCase):
             p = subprocess.run([sys.executable, "-c", b.text], capture_output=True, text=True, cwd=ws.dir, env=ENV)
             return None if p.returncode == 0 else f"exited {p.returncode}: {(p.stdout + p.stderr).strip()[:400]}"
         if b.lang in ("yaml", "yml", "python"):
+            if "bundle" in a:
+                f = SUITES / a["bundle"]
+                if not f.is_file():
+                    return f"{f.relative_to(EXT)} does not exist"
+                return None if uncomment(b.text) == uncomment(f.read_text()) else "differs from " + a["bundle"]
             if "file" in a or "in" in a:
                 f = X / (a.get("file") or a["in"])
                 if not f.is_file():
