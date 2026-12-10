@@ -54,7 +54,7 @@ from .insert_restickify import (
 )
 from .ir import FixedTiledLayout
 from .logging_utils import get_inductor_logger
-from .loop_facts import is_looped
+from .loop_facts import is_looped, loop_depth, read_advances_anywhere, shared_loop_depth
 from .op_spec import IndirectAccess
 from .pass_utils import (
     AlignmentAccess,
@@ -484,6 +484,27 @@ def _spread_index_layout(
     return _fixed_tiled(layout, spread)
 
 
+def _index_made_each_trip(index_buf, op: ComputedBuffer, dep: MemoryDep) -> bool:
+    """Whether a looped gather's index is computed in every loop of the gather and
+    read where it is written, so its copy joins the loop as a tiled member
+    (``place_copy_in_consumer_loops``), which is what it has to do since the index
+    changes every trip.
+
+    Excludes a loop-invariant index (computed outside a loop the gather is in, or
+    not at all) and a per-trip slice of a larger index table: for either, the copy
+    would run once per trip on a value that is the same, or addressed, every time,
+    and joining it as a tiled member miscounts that. (A loop-invariant index's own
+    restickify-padding clone also does not join the loop today, independent of this
+    check: issue #7036.) The advancing-read exclusion is what keeps
+    ``TestForEachTileSubStickAdvanceE2E.test_substick_indirect_advance_is_refused``
+    refused with its documented ``UnalignedStickSplit`` failure instead of an
+    internal loop-structure error: without it, that test fails.
+    """
+    return shared_loop_depth(index_buf, op) == loop_depth(op) and not (
+        read_advances_anywhere(op, dep)
+    )
+
+
 def _spread_small_gather_index(
     graph: GraphLowering, op: ComputedBuffer
 ) -> ComputedBuffer:
@@ -499,16 +520,20 @@ def _spread_small_gather_index(
     cost of moving the index's few sticks.
 
     Applied only where the per-entry split uses more cores than the packed one
-    (``_spread_index_layout``), and to a gather outside a counted loop: a copy in
-    front of a looped gather would have to join its loop. Every index of the gather
-    whose entries share sticks is spread, or none is: one left packed would still
-    cap the entry dim.
+    (``_spread_index_layout``). Every index of the gather whose entries share
+    sticks is spread, or none is: one left packed would still cap the entry dim.
+
+    Works the same inside a counted loop when the loop body computes the index
+    itself (a per-token MoE step packing routing ids into a stick, say): the copy
+    joins the gather's loop as a tiled member (``place_copy_in_consumer_loops``,
+    through ``_insert_relayout_copy``'s ``insert_restickify_on_node_inputs``) and
+    runs once per trip, since the index changes every trip (``_index_made_each_trip``).
+    Left alone: a loop-invariant index, and a per-trip slice of a larger index
+    table (left to the companion issue, #7036).
     """
     from . import config
 
-    if is_looped(op):
-        return op
-
+    looped = is_looped(op)
     index_names = {
         e.args[0].name for e in indirect_access_subs_from_op(op).values() if e.args
     }
@@ -516,7 +541,8 @@ def _spread_small_gather_index(
     for dep in op_read_writes(op).reads:
         if not isinstance(dep, MemoryDep) or dep.name not in index_names:
             continue
-        layout = _fixed_read_layout(graph.get_buffer(dep.name))
+        index_buf = graph.get_buffer(dep.name)
+        layout = _fixed_read_layout(index_buf)
         if not isinstance(layout, FixedTiledLayout):
             return op
         # The entry's position in its stick: one free symbol while entries share
@@ -524,6 +550,8 @@ def _spread_small_gather_index(
         stick_expr = device_coordinates(layout.device_layout, dep, None, op=op)[-1]
         if len(stick_expr.free_symbols) != 1:
             continue
+        if looped and not _index_made_each_trip(index_buf, op, dep):
+            return op
         spread = _spread_index_layout(layout, config.sencores)
         if spread is None:
             return op

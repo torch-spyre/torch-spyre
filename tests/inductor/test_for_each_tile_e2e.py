@@ -115,6 +115,10 @@ from for_each_tile_fixtures import (
     fill_add_tiled_fn,
     gather_by_body_index_tiled_fn,
     gather_by_body_index_tiled_reference,
+    gather_by_body_packed_index_tiled_fn,
+    gather_by_body_packed_index_tiled_reference,
+    gather_by_loop_invariant_index_tiled_fn,
+    gather_by_loop_invariant_index_tiled_reference,
     matmul_x_yt_nested_fn,
     matmul_x_yt_tile_m_fn,
     matmul_x_yt_tile_n_fn,
@@ -522,6 +526,82 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         torch.testing.assert_close(
             out.cpu(),
             gather_by_body_index_tiled_reference(entries, pool),
+            atol=0,
+            rtol=0,
+        )
+
+    def test_gather_by_body_packed_index_tiled_splits_across_cores(self):
+        """A packed per-trip index (`K=8` entries sharing a stick, unlike
+        `test_gather_by_body_index_tiled`'s `amax`-derived one, which already
+        lands one entry per stick without this pass's help) is short enough for
+        `_spread_small_gather_index` to spread it one entry per stick, so the
+        gather's entry dim splits across cores inside the loop body instead of
+        running on one core every trip.
+        """
+        from torch._inductor.utils import run_and_get_code
+        from torch_spyre._inductor import config
+
+        tokens, k, experts = 4, 8, 16
+        rows = torch.randint(
+            0, experts, (tokens, k), generator=torch.Generator().manual_seed(0)
+        ).float()
+        pool = (torch.arange(experts * STICK_COLS) % 257 / 64).to(torch.float16)
+        pool = pool.reshape(experts, STICK_COLS)
+
+        compiled = torch.compile(
+            gather_by_body_packed_index_tiled_fn,
+            backend="inductor",
+            fullgraph=True,
+            dynamic=False,
+        )
+        dev_rows, dev_pool = rows.to(DEVICE_NAME), pool.to(DEVICE_NAME)
+        out, code = run_and_get_code(compiled, dev_rows, dev_pool)
+
+        torch.testing.assert_close(
+            out.cpu(),
+            gather_by_body_packed_index_tiled_reference(rows, pool),
+            atol=0,
+            rtol=0,
+        )
+
+        if config.sencores > 1:
+            expected_split = max(d for d in range(1, config.sencores + 1) if k % d == 0)
+            self.assertIn(
+                f"sympify('c0'): (sympify('{k}'), {expected_split})",
+                code[0],
+                f"the per-trip {k}-entry gather index must split by "
+                f"{expected_split} at {config.sencores} cores: it should be "
+                "spread one entry per stick inside the loop body, not left on "
+                "one core",
+            )
+
+    def test_gather_by_loop_invariant_index_tiled(self):
+        """A loop-invariant gather index inside `for_each_tile` -- not computed
+        inside the loop and not sliced per trip -- must keep compiling and stay
+        correct. `_spread_small_gather_index` must leave it alone rather than try
+        to spread it, or the restickify-padding clone in front of the copy fails
+        to join the loop (issue #7037).
+        """
+        tokens, k, experts = 4, 8, 16
+        idx = torch.randint(
+            0, experts, (k,), generator=torch.Generator().manual_seed(0)
+        ).int()
+        pool = (torch.arange(experts * STICK_COLS) % 257 / 64).to(torch.float16)
+        pool = pool.reshape(experts, STICK_COLS)
+        x = (torch.arange(tokens * k * STICK_COLS) % 101 / 64).to(torch.float16)
+        x = x.reshape(tokens, k, STICK_COLS)
+
+        compiled = torch.compile(
+            gather_by_loop_invariant_index_tiled_fn,
+            backend="inductor",
+            fullgraph=True,
+            dynamic=False,
+        )
+        out = compiled(x.to(DEVICE_NAME), pool.to(DEVICE_NAME), idx.to(DEVICE_NAME))
+
+        torch.testing.assert_close(
+            out.cpu(),
+            gather_by_loop_invariant_index_tiled_reference(x, pool, idx),
             atol=0,
             rtol=0,
         )
