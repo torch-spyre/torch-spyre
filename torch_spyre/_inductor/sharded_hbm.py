@@ -723,7 +723,9 @@ def _plan_row_parallel_with_replica(
     s: int,
 ) -> bool:
     """Admit a row-parallel matmul whose other operand is a Replicate()d
-    graph input; False when the shape is not that one (the caller rejects).
+    graph input. Returns False for a shape this rule does not cover (the
+    caller then rejects it with its own message); the inner checks below
+    raise directly for the shapes documented as failing closed.
 
     The MoE combine/dispatch formulation: a 0/1 routing matrix ``A``
     (Replicate()d, host-built) against an activation sharded on the
@@ -778,7 +780,9 @@ def _plan_row_parallel_with_replica(
         f"{name} (operand {read.name})", in_size, op.get_dtype(), placement
     )
     op.shard_pinned_splits = {contraction_sym: placement.num_shards}
-    op.shard_ring_reduction = True
+    # No shard_ring_reduction flag, as in _plan_row_parallel_matmul:
+    # plain_reduction_k_split_domains returns early for structured
+    # (batchmatmul) reductions, so the flag would be inert here.
     return True
 
 

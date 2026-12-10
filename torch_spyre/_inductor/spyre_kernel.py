@@ -591,7 +591,67 @@ def _tile_advance_expr_from_dep(
     return dep.index.xreplace(subs)
 
 
-def _layout_addresses_same_bytes(layout: FixedTiledLayout, default) -> bool:
+def _layout_addresses_same_bytes(stl, other) -> bool:
+    """Whether the two *device* layouts place every element at the same device
+    byte offset, comparing their device dims positionally.
+
+    This is the order-sensitive comparison ``_pointwise_shard_dim``
+    (sharded_hbm.py) uses to admit a size-1 dim view of a sharded operand:
+    the default layouts of the operand's shape and the op's shape must match
+    dim for dim once size-1 dims are dropped, so a leading size-1 dim or one
+    after the stick dim -- which reorders the device dims -- fails closed
+    (#7048). It is deliberately NOT the predicate for a committed layout
+    against the default of the same shape: that one must admit device-dim
+    permutations (``nonstick_dim_order``), and is
+    ``_committed_layout_addresses_default_bytes`` below.
+
+    A device dim of size 1 is never advanced (its index is always 0),
+    so it contributes nothing to any element's offset whatever its stride, and
+    two layouts that differ only in where their size-1 device dims sit (or
+    what stride they carry) address the same bytes. Every other part -- the
+    sizes, strides, valid-element groups, dtype and element arrangement of
+    the remaining dims -- must match exactly.
+    """
+
+    def canonical(layout):
+        sizes, strides = [], []
+        remap = {}
+        for dim, (size, stride) in enumerate(
+            zip(layout.device_size, layout.stride_map)
+        ):
+            if size == 1:
+                continue
+            remap[dim] = len(sizes)
+            sizes.append(size)
+            strides.append(stride)
+        # Keep the group's non-size-1 members, not drop the whole group when
+        # one member is size 1: a stick host dim maps to two device dims (the
+        # stick count and the 64-wide inner dim), and for a stick dim of <= 64
+        # elements the stick count is size 1 -- dropping the whole group would
+        # skip comparing that stick dim's extent, which is exactly the shape
+        # class this predicate guards. Keys cannot collide after this: each
+        # device dim belongs to exactly one host dim, so two groups cannot
+        # produce the same key. A group made only of size-1 dims is a host dim
+        # of size 1 (extent 1); dropping it is safe.
+        valid = {
+            key: extent
+            for group, extent in layout.valid_elements.items()
+            if (key := tuple(remap[dim] for dim in group if dim in remap))
+        }
+        return (
+            tuple(sizes),
+            tuple(strides),
+            valid,
+            layout.device_dtype,
+            layout.element_arrangement,
+        )
+
+    return canonical(stl) == canonical(other)
+
+
+def _committed_layout_addresses_default_bytes(
+    layout: FixedTiledLayout, default
+) -> bool:
     """Whether ``layout`` places every element at the same device byte offset
     as ``default``, the default layout of the same shape.
 
@@ -722,7 +782,9 @@ def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
     from torch_spyre._C import SpyreTensorLayout
 
     size = [int(s) for s in layout.size]
-    if not _layout_addresses_same_bytes(layout, SpyreTensorLayout(size, layout.dtype)):
+    if not _committed_layout_addresses_default_bytes(
+        layout, SpyreTensorLayout(size, layout.dtype)
+    ):
         raise Unsupported(
             f"{name}: non-unified kernels need sharded tensors whose device "
             f"layout addresses the same bytes as the default layout of their "
