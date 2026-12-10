@@ -185,7 +185,9 @@ how often an op runs, which loops two ops share, or when a buffer is live from
 positions in it. Ask `LoopProgram` in `torch_spyre/_inductor/loop_queries.py`
 (`executions`, `shared_loops`, `span`, `uses`, `live_interval`), built from the
 graph once per pass (and again after an edit), not once per query. Ask
-`loop_facts` for what a loop tiles and how an access advances.
+`loop_facts` for what a loop tiles and how an access advances. A pass after fusion,
+on scheduler nodes, asks `ScheduledProgram` in
+`torch_spyre/_inductor/scheduled_queries.py`, which answers from the same engine.
 
 ## Skills
 
