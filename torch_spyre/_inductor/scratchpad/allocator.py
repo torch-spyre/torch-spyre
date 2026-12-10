@@ -279,6 +279,18 @@ def _handoff_parent_end(name: str, live_ranges: Mapping[str, tuple[int, int]]) -
     return live_ranges[name][1] - 1
 
 
+def _lx_span(buffer: Any) -> Optional[int]:
+    """Bytes ``buffer`` holds at its LX address: its chosen division's per-core
+    footprint for a :class:`CoreDivisionBuffer` (whose ``size`` is the total),
+    else ``size``; ``None`` when no division was chosen.  The span
+    ``_stage_collective_outputs`` reserves for a placed buffer."""
+    if isinstance(buffer, CoreDivisionBuffer):
+        if buffer.chosen_division is None:
+            return None
+        return buffer.per_core_size(buffer.chosen_division)
+    return buffer.size
+
+
 def _in_place_handoff_children(
     buffers: Iterable[Any], parents: Collection[str]
 ) -> dict[str, str]:
@@ -292,23 +304,54 @@ def _in_place_handoff_children(
     address, lists the parent in ``in_place_parents`` (a buffer without that
     attribute lists none), and has the same address as that parent.
 
+    The input-clone hoist is only as safe as that premise, so it is checked
+    here rather than trusted: a declared child at another address whose bytes
+    overlap its parent's raises ``RuntimeError``, as do two children at one
+    input's address (an input has at most one declared child, the op of its
+    last read).  A new or changed solver that broke the premise would
+    otherwise make a hoisted clone read overwritten bytes on trip 2.
+
     Push passes the graph inputs as ``parents``: only an input clone can be
-    hoisted, and an input has at most one declared child (the op of its last
-    read), so two children at one input's address is an internal error.
+    hoisted.  ``buffers`` are the objects the solve placed, so the names match
+    the graph's and the addresses are the solve's.  Between the solve and push
+    an address only becomes ``None`` (a rejected relayout group,
+    ``_clear_lx_relayout_groups``; never an input, whose child then writes
+    HBM) or is newly assigned in bytes disjoint from every placed buffer
+    (``_stage_collective_outputs``); nothing renames a buffer or edits
+    ``in_place_parents`` after ``_prepare_buffers``.
     """
-    address_of = {b.name: b.address for b in buffers if b.address is not None}
+    by_name = {b.name: b for b in buffers if b.address is not None}
     children: dict[str, str] = {}
     for child in buffers:
         if child.address is None:
             continue
-        for parent in getattr(child, "in_place_parents", ()):
-            if parent not in parents or address_of.get(parent) != child.address:
+        for parent_name in getattr(child, "in_place_parents", ()):
+            parent = by_name.get(parent_name)
+            if parent_name not in parents or parent is None:
                 continue
-            assert parent not in children, (
-                f"in-place parent {parent} has two children at its address: "
-                f"{children[parent]} and {child.name}"
-            )
-            children[parent] = child.name
+            if parent.address != child.address:
+                parent_span, child_span = _lx_span(parent), _lx_span(child)
+                if (
+                    parent_span is not None
+                    and child_span is not None
+                    and child.address < parent.address + parent_span
+                    and parent.address < child.address + child_span
+                ):
+                    raise RuntimeError(
+                        f"in-place child {child.name} at "
+                        f"[{child.address:#x}, +{child_span:#x}) partly overlaps "
+                        f"its parent {parent_name} at "
+                        f"[{parent.address:#x}, +{parent_span:#x}): a solve "
+                        "either merges a declared pair at one address or keeps "
+                        "it in disjoint bytes"
+                    )
+                continue
+            if parent_name in children:
+                raise RuntimeError(
+                    f"in-place parent {parent_name} has two children at its "
+                    f"address: {children[parent_name]} and {child.name}"
+                )
+            children[parent_name] = child.name
     return children
 
 
@@ -823,8 +866,12 @@ def _hoisted_input_clone_entry(
     writes), or when an opaque extern kernel runs between the loop entry and
     the first consumer (the clone's LX bytes would be live across it, which
     the residency gate only checked from the first use on), or when
-    ``handoff_child`` runs in a loop of ``program`` or is not in it (a
-    post-solve edit replaced its op, so where it runs is unknown).
+    ``handoff_child`` runs in any loop of ``program``, or is not in it (a
+    post-solve edit replaced its op, so where it runs is unknown).  Any loop,
+    conservatively: a merged child in a later loop than the clone's would not
+    make the hoist itself unsafe, since no clone re-copies the input in that
+    loop whether or not it is hoisted; the check does not tell the loops
+    apart.
     A multi-output fallback anywhere in the outer loop's span also prevents
     hoisting: it can run before the loop and overwrite the clone's LX bytes,
     and context switching does not bracket it.

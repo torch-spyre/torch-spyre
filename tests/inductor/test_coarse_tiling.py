@@ -10330,7 +10330,7 @@ class TestHoistedInputClone(unittest.TestCase):
         )
 
         def buf(name, address, parents=None):
-            b = SimpleNamespace(name=name, address=address)
+            b = SimpleNamespace(name=name, address=address, size=0x1000)
             if parents is not None:
                 b.in_place_parents = list(parents)
             return b
@@ -10367,8 +10367,56 @@ class TestHoistedInputClone(unittest.TestCase):
             SimpleNamespace(name="a", address=0x4000, in_place_parents=["x"]),
             SimpleNamespace(name="b", address=0x4000, in_place_parents=["x"]),
         ]
-        with self.assertRaisesRegex(AssertionError, "x"):
+        with self.assertRaisesRegex(RuntimeError, "x"):
             _in_place_handoff_children(buffers, {"x"})
+
+    def test_handoff_children_rejects_a_child_partly_over_its_parent(self):
+        """The hoist trusts that a declared child is either merged (same
+        address) or in disjoint bytes; a solve that broke that would make a
+        hoisted clone read overwritten bytes on trip 2, so it fails loudly."""
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _in_place_handoff_children,
+        )
+
+        x = SimpleNamespace(name="x", address=0x4000, size=0x1000, in_place_parents=[])
+
+        def child(address):
+            return SimpleNamespace(
+                name="reader", address=address, size=0x1000, in_place_parents=["x"]
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "x.*reader|reader.*x"):
+            _in_place_handoff_children([x, child(0x4800)], {"x"})
+        with self.assertRaisesRegex(RuntimeError, "x.*reader|reader.*x"):
+            _in_place_handoff_children([x, child(0x3800)], {"x"})
+        # Touching, not overlapping: disjoint bytes, no merge.
+        self.assertEqual(_in_place_handoff_children([x, child(0x5000)], {"x"}), {})
+        self.assertEqual(_in_place_handoff_children([x, child(0x3000)], {"x"}), {})
+
+    def test_handoff_children_sizes_a_division_buffer_by_its_chosen_division(self):
+        """A ``CoreDivisionBuffer``'s ``size`` is its total footprint; the bytes
+        it holds per core are ``per_core_size(chosen_division)``."""
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _in_place_handoff_children,
+        )
+
+        x = SimpleNamespace(name="x", address=0x4000, size=0x1000, in_place_parents=[])
+        reader = CoreDivisionBuffer(
+            name="reader",
+            size=0x4000,
+            uses=[3],
+            in_place_parents=["x"],
+            core_divisions=[CoreDivision(splits={0: 16})],
+            address=0x5000,
+        )
+        reader.chosen_division = 0
+        self.assertEqual(reader.per_core_size(0), 0x400)
+        # Its total size (0x4000) would overlap x's bytes; its per-core
+        # footprint does not.
+        self.assertEqual(_in_place_handoff_children([x, reader], {"x"}), {})
+        reader.address = 0x4C00
+        with self.assertRaisesRegex(RuntimeError, "reader"):
+            _in_place_handoff_children([x, reader], {"x"})
 
     def test_no_hoist_when_an_extern_kernel_is_the_first_op_of_the_body(self):
         """An off-Spyre extern kernel first in a built body is the loop entry.
@@ -10532,7 +10580,7 @@ class TestHoistedInputClone(unittest.TestCase):
         source = _SentinelOp("x")
         graph.get_buffer.return_value = source
         lx_view = object()
-        buffer = SimpleNamespace(name="x", address=0x4000, lx_view=lx_view)
+        buffer = SimpleNamespace(name="x", address=0x4000, size=0x1000, lx_view=lx_view)
         clone = SimpleNamespace(
             loop_member=object(),
             _loop_carry_record=object(),
@@ -10663,6 +10711,7 @@ class TestHoistedInputClone(unittest.TestCase):
         child = SimpleNamespace(
             name="reader",
             address=reader_address,
+            size=0x1000,
             lx_view=None,
             in_place_parents=["x"],
         )
