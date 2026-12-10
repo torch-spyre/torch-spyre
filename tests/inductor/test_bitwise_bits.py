@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Bitwise ops and shifts on the bits of float32 and float16 data, through views.
+"""Bitwise ops and shifts on int16 tensors and on the bits of float32 and float16 data.
 
-float32 is IEEE on the device too, so its results match the CPU bit for bit. float16
-is held as DLFloat16, whose bits differ from IEEE fp16: those results are checked
-against the device's own bits of the input, read through the same views.
+float32 is IEEE on the device too, so its results match the CPU bit for bit, as do
+int16 tensors. float16 is held as DLFloat16, whose bits differ from IEEE fp16: those
+results are checked against the device's own bits of the input, read through the
+same views.
 """
 
 import pytest
@@ -143,6 +144,47 @@ class TestBitwiseOnInt16Words:
         z = torch.zeros_like(x)
         fn = lambda t, zz: (t.view(I16) >> amount).view(I32) + zz  # noqa: E731
         assert torch.equal(_run(fn, x, z), fn(x, z))
+
+
+def _int16(seed):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randint(-(2**15), 2**15, SHAPE, generator=g, dtype=I16)
+
+
+class TestInt16Tensors:
+    """int16 tensors copied to and from the device, against the CPU."""
+
+    def test_round_trip_keeps_every_value(self):
+        x = torch.arange(-(2**15), 2**15, dtype=torch.int32).to(I16).reshape(256, 256)
+        assert torch.equal(x.to(DEVICE).cpu(), x)
+
+    @pytest.mark.parametrize(
+        "name, fn, nargs",
+        [
+            ("and", lambda a, b: a & b, 2),
+            ("or", lambda a, b: a | b, 2),
+            ("xor", lambda a, b: a ^ b, 2),
+            ("not", lambda a: ~a, 1),
+            ("mask", lambda a: a & 0x7FFF, 1),
+            ("lshift", lambda a: a << 5, 1),
+            ("rshift", lambda a: a >> 11, 1),
+        ],
+    )
+    def test_matches_cpu(self, name, fn, nargs):
+        xs = [_int16(20 + s) for s in range(nargs)]
+        assert torch.equal(_run(fn, *xs), fn(*xs))
+
+    @pytest.mark.parametrize("value", [5, -1, -(2**15)])
+    def test_full(self, value):
+        def fn(x):
+            return torch.full(SHAPE, value, dtype=I16, device=x.device)
+
+        got = _run(fn, torch.zeros(SHAPE, dtype=I16))
+        assert torch.equal(got, torch.full(SHAPE, value, dtype=I16))
+
+    def test_full_eager(self):
+        got = torch.full(SHAPE, -2, dtype=I16, device=DEVICE).cpu()
+        assert torch.equal(got, torch.full(SHAPE, -2, dtype=I16))
 
 
 class TestUnsoundViewsRaise:
