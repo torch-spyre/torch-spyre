@@ -21,6 +21,7 @@ import json
 import pytest
 import sympy
 
+from torch_spyre._inductor import config
 from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.dump_common import emit_json_line
 from torch_spyre._inductor.pass_utils import PerCoreView
@@ -113,6 +114,27 @@ def test_solved_bindings_bind_the_chosen_tiling_per_axis():
     assert b[tiles[0, False]] == 4 and b[tiles[1, False]] == 1, "d1 is split, not tiled"
     rec = cost_expr_record(10 * tiles[0, False] + tiles[1, False], [], [t])
     assert rec["objective_ns"] == 41.0
+
+
+def test_solved_bindings_bind_the_padding_of_the_chosen_tiling():
+    # An uneven count runs the op past the device extent (#741 stage 2): 3
+    # tiles of 4 over a range of 10 make 12, 2 past it, which the replay binds,
+    # and the footprint is the predicted tile, not size / count.
+    tiling = TileSpec((TileAxis(host_dim=0, count=3),))
+    t = CoreDivisionBuffer(
+        "T",
+        640,
+        [0, 1],
+        core_divisions=[CoreDivision(), CoreDivision(splits={1: 2}, tiling=tiling)],
+    )
+    t.padded_extents = {0: (10, 10)}
+    t.tile_sizes = {tiling: 256}
+    (padding,) = t.sym_paddings.values()
+    t.address = 0
+    for division, excess, per_core in ((0, 0, 640), (1, 2, 128)):
+        t.chosen_division = division
+        assert solved_bindings([t])[padding] == excess
+        assert t.per_core_size(division) == per_core
 
 
 def test_record_evaluates_every_term_under_the_solved_plan():
@@ -328,3 +350,110 @@ def test_a_parent_the_gate_refused_outright_is_still_listed():
         "divisions"
     ]
     assert divs["C"]["matches"] == {"P": []}
+
+
+# ------------------------------------------------- the idle-core tie-break term
+
+
+def _tied_buffer(name="T"):
+    """A buffer no residency can help, with divisions of 1, 2, 4 and 4 cores."""
+    return CoreDivisionBuffer(
+        name,
+        64,
+        [0, 1],
+        core_divisions=[
+            CoreDivision(),
+            CoreDivision(splits={1: 2}),
+            CoreDivision(splits={1: 4}),
+            CoreDivision(splits={0: 2, 1: 2}),
+        ],
+        residency_reason="no consumer reads it from LX",
+    )
+
+
+def test_the_tiebreak_charges_each_idle_core(monkeypatch):
+    monkeypatch.setattr(config, "sencores", 32)
+    p, c = _buffers()
+    per_core = CostParams().idle_core_tiebreak_ns
+    term = CoOptimizingAllocator._idle_core_tiebreak([p, c])
+    p.address, p.chosen_division = 0, 1
+    c.address, c.chosen_division = 16, 0
+    rec = cost_expr_record(term, [], [p, c], CostParams(), core_tiebreak=term)
+    # Both ops run on 4 of the 32 cores.
+    assert rec["core_tiebreak"]["value_ns"] == pytest.approx(2 * 28 * per_core)
+    assert rec["objective_ns"] == rec["core_tiebreak"]["value_ns"]
+    assert term.free_symbols == set(p.sym_core_divs.values()) | set(
+        c.sym_core_divs.values()
+    )
+
+
+def test_the_tiebreak_stays_below_a_nanosecond_per_op(monkeypatch):
+    monkeypatch.setattr(config, "sencores", 32)
+    buffer = _tied_buffer()
+    term = CoOptimizingAllocator._idle_core_tiebreak([buffer])
+    worst = term.xreplace({sym: 1 for sym in term.free_symbols})
+    assert 0 < float(worst) < 1.0
+
+
+def test_no_tiebreak_term_without_a_rate(monkeypatch):
+    from torch_spyre._inductor.scratchpad import allocator
+
+    monkeypatch.setattr(
+        allocator, "_COST_PARAMS", CostParams(idle_core_tiebreak_ns=0.0)
+    )
+    assert CoOptimizingAllocator._idle_core_tiebreak([_tied_buffer()]) == 0
+
+
+def test_a_record_without_a_tiebreak_says_so():
+    p, c = _buffers()
+    p.address, p.chosen_division = 0, 1
+    c.address, c.chosen_division = 16, 0
+    rec = cost_expr_record(sympy.Integer(0), [], [p, c], CostParams())
+    assert rec["core_tiebreak"] is None
+    assert rec["tile_tiebreak"] is None
+
+
+def _tiled_buffer():
+    """A buffer offered 2 or 8 tiles on dim 0, as a span-overflow menu is."""
+    return CoreDivisionBuffer(
+        "tiled",
+        64,
+        [0, 1],
+        core_divisions=[
+            CoreDivision(tiling=TileSpec((TileAxis(host_dim=0, count=count),)))
+            for count in (2, 8)
+        ],
+        residency_reason="no consumer reads it from LX",
+    )
+
+
+def test_the_tile_tiebreak_charges_each_extra_trip():
+    buffer = _tiled_buffer()
+    per_trip = CostParams().extra_tile_tiebreak_ns
+    term = CoOptimizingAllocator._extra_tile_tiebreak([buffer])
+    (count,) = buffer.sym_tile_counts.values()
+    assert term.free_symbols == {count}
+    assert float(term.xreplace({count: 8})) == pytest.approx(7 * per_trip)
+    # Under a nanosecond per op at the most trips a tiling level offers (64),
+    # and one idle core still outweighs one trip.
+    assert 0 < float(term.xreplace({count: 64})) < 1.0
+    assert CostParams().idle_core_tiebreak_ns > per_trip
+
+
+def test_no_tile_tiebreak_term_without_a_rate(monkeypatch):
+    from torch_spyre._inductor.scratchpad import allocator
+
+    monkeypatch.setattr(
+        allocator, "_COST_PARAMS", CostParams(extra_tile_tiebreak_ns=0.0)
+    )
+    assert CoOptimizingAllocator._extra_tile_tiebreak([_tiled_buffer()]) == 0
+
+
+def test_the_record_lists_the_tile_tiebreak_apart():
+    buffer = _tiled_buffer()
+    buffer.address, buffer.chosen_division = 0, 1
+    term = CoOptimizingAllocator._extra_tile_tiebreak([buffer])
+    rec = cost_expr_record(term, [], [buffer], CostParams(), tile_tiebreak=term)
+    per_trip = CostParams().extra_tile_tiebreak_ns
+    assert rec["tile_tiebreak"]["value_ns"] == pytest.approx(7 * per_trip)
+    assert rec["objective_ns"] == rec["tile_tiebreak"]["value_ns"]

@@ -20,17 +20,27 @@ import pytest
 import sympy
 import torch
 from torch._inductor.dependencies import MemoryDep, ReadWrites
-from torch._inductor.ir import ExternKernel
+from torch._inductor.ir import (
+    Buffer,
+    ExternKernel,
+    FixedLayout,
+    MutationLayoutSHOULDREMOVE,
+)
 from torch.utils._ordered_set import OrderedSet
 
 from torch_spyre._inductor.loop_node import (
+    collapse,
     LoopCarryRecord,
     LoopMember,
     LoopNode,
     OpsView,
 )
 from torch_spyre._inductor.loop_queries import LoopProgram
+from torch_spyre._inductor.propagate_hints import DimHint
 from torch_spyre._inductor.pass_utils import trip_count_estimate
+
+
+_U = [sympy.Symbol(f"u{i}", integer=True, nonnegative=True) for i in range(3)]
 
 
 def _dep(name):
@@ -42,7 +52,24 @@ def _dep(name):
 class _Op:
     """A stub op: a name, reads/writes and an optional ``loop_member``."""
 
-    def __init__(self, name, gid=None, counts=None, reads=(), writes=None):
+    def __init__(
+        self,
+        name,
+        gid=None,
+        counts=None,
+        reads=(),
+        writes=None,
+        advance=None,
+        index=None,
+        hints=None,
+        strict=False,
+        device="cpu",
+    ):
+        """``advance`` is the loop variable of each level that the write index
+        moves with (``{level: step}``); the op then lists a ``DimHint`` per level.
+        ``index`` replaces the write index, ``hints`` keeps only that many hints
+        (a variable/depth mismatch), ``strict`` marks the loop-tiling lowering."""
+        self._device = device
         self._name = name
         if gid is not None:
             self.loop_member = LoopMember(
@@ -50,9 +77,26 @@ class _Op:
                 loop_count=list(counts),
                 loop_tiled_dims=[[] for _ in gid],
                 loop_tiled_reduction_dims=[[] for _ in gid],
+                strict_loop_vars=strict,
             )
         self._reads = [_dep(r) for r in reads]
         self._writes = [_dep(w) for w in (writes if writes is not None else [name])]
+        if gid is not None:
+            self.dim_hints = [
+                DimHint(
+                    dim_names=[f"d{i}"],
+                    split_count=1,
+                    loop_var=_U[i],
+                    is_reduction=False,
+                    loop_var_range=n,
+                )
+                for i, n in enumerate(counts)
+            ][:hints]
+            if advance:
+                index = sum((_U[i] * step for i, step in advance.items()), start=0)
+            if index is not None:
+                first = self._writes[0]
+                self._writes[0] = MemoryDep(first.name, index, (), ())
 
     def get_name(self):
         return self._name
@@ -61,7 +105,7 @@ class _Op:
         return self._name
 
     def get_device(self):
-        return torch.device("cpu")
+        return torch.device(self._device)
 
     def get_outputs(self):
         return [self]
@@ -78,14 +122,18 @@ class _Op:
 class _Extern(ExternKernel):
     """A stub extern kernel (not an allocation)."""
 
-    def __init__(self, name):  # noqa: D107 - the dataclass init is not wanted
+    def __init__(self, name, device=None):  # noqa: D107 - dataclass init unwanted
         self._name = name
+        self._device = device
 
     def get_name(self):
         return self._name
 
     def get_operation_name(self):
         return self._name
+
+    def get_device(self):
+        return self._device  # None (unknown) counts as Spyre
 
     def get_read_writes(self):
         return ReadWrites(OrderedSet(), OrderedSet([_dep(self._name)]), OrderedSet())
@@ -104,6 +152,21 @@ class _Alloc(_Extern):
 
     def is_no_op(self):
         return True
+
+
+def _mutation(target):
+    """A ``MutationLayoutSHOULDREMOVE`` onto ``target`` (a ``Buffer``), built
+    without the ``V.graph`` its constructor marks the mutation on."""
+    layout = MutationLayoutSHOULDREMOVE.__new__(MutationLayoutSHOULDREMOVE)
+    layout.target = target
+    return layout
+
+
+def _storage(name, layout=None):
+    """A buffer an in-place write can target; ``layout`` makes it an alias too."""
+    if layout is None:
+        layout = FixedLayout(torch.device("cpu"), torch.float16, [4])
+    return Buffer(name=name, layout=layout)
 
 
 def _node(name, body, trip=4, induction=None, carries=()):
@@ -141,11 +204,25 @@ def test_an_allocation_and_a_non_member_in_a_body_run_every_trip():
     assert p.executions(alloc) == 4 and p.executions(clone) == 4
 
 
-def test_an_extern_in_a_body_runs_once_before_its_outermost_loop():
-    pre, ext = _Op("pre"), _Extern("ext")
-    p = LoopProgram([pre, _node("n0", [_Op("k0"), _node("n1", [ext], trip=2)], trip=4)])
-    assert p.loops_of(ext) == () and p.executions(ext) == 1
-    assert p.time(ext) == p.span(p.outermost(_Op_in(p, "k0")))[0] == 1
+def test_a_cpu_extern_in_a_body_runs_every_trip():
+    # Spyre's rule does not cover an extern kernel on another device: it stays where
+    # it is placed and runs like any body op.
+    pre, ext = _Op("pre"), _Extern("ext", device=torch.device("cpu"))
+    n1 = _node("n1", [ext], trip=2)
+    p = LoopProgram([pre, _node("n0", [_Op("k0"), n1], trip=4)], input_names=())
+    assert [lp.node.get_name() for lp in p.loops_of(ext)] == ["n0", "n1"]
+    assert p.executions(ext) == 8 and not hasattr(p, "time")
+
+
+@pytest.mark.parametrize("device", [torch.device("spyre"), None])
+def test_a_spyre_or_unknown_device_extern_in_a_body_raises(device):
+    # Node build keeps a Spyre extern kernel out of bodies; one in a body means a
+    # pass bypassed the loop_node helpers. An unknown device counts as Spyre.
+    ext = _Extern("ext", device=device)
+    n1 = _node("n1", [ext], trip=2)
+    tree = [_Op("pre"), _node("n0", [_Op("k0"), n1], trip=4)]
+    with pytest.raises(RuntimeError, match=r"extern kernel ext in the body of n1:"):
+        LoopProgram(tree, input_names=())
 
 
 def test_shared_loops_and_same_iteration():
@@ -165,7 +242,7 @@ def test_a_pending_loop_is_answered_from_the_lowerings_record():
     assert p.span(loop) == (1, 2) and p.executions(x) == 5
 
 
-# Review Focus 1-3
+# Spans, symbolic counts and unknown ops.
 def test_an_empty_node_has_no_span():
     n = _node("n0", [])
     p = LoopProgram([_Op("a"), n])
@@ -184,8 +261,8 @@ def test_an_op_not_in_the_program_raises_with_its_name():
         LoopProgram([_Op("a")]).slot(_Op("ghost"))
 
 
-# Task 1 review follow-ups
-def test_a_top_level_extern_with_a_pending_member_runs_once_outside_loops():
+# Pending loops: a top-level op carrying a lowering's record.
+def test_a_pending_spyre_extern_runs_once_outside_loops():
     ext = _Extern("ext")
     ext.loop_member = LoopMember(
         loop_group_id=(0,),
@@ -392,15 +469,490 @@ def test_a_buffer_query_without_input_names_raises_but_loop_queries_work():
         p.input_names()
 
 
-def test_placement_and_execution_differ_only_for_an_extern_in_a_body():
-    k, ext = _Op("k"), _Extern("ext")
+def test_placement_and_execution_agree_for_a_built_body():
+    k, ext = _Op("k"), _Extern("ext", device=torch.device("cpu"))
     n = _node("n0", [k, ext], trip=4)
     p = LoopProgram([n], input_names=())
-    assert p.placement(k) == p.loops_of(k) == (p.loop_for(n),)
-    assert p.placement(ext) == (p.loop_for(n),) and p.loops_of(ext) == ()
+    assert p.placement(ext) == p.loops_of(ext) == (p.loop_for(n),)
 
 
 def test_executions_is_a_sympy_integer_with_no_loops():
     p = LoopProgram([_Op("a")])
     assert isinstance(p.executions(_Op_in(p, "a")), sympy.Integer)
     assert p.executions(_Op_in(p, "a")) == 1
+
+
+# A buffer written tile by tile lives over the loop whose trips advance the write.
+def test_a_buffer_written_tile_by_tile_lives_over_its_loop():
+    # Loop x4 [ k0, k1, w -> OUT[tile u0] ]; r reads OUT after the loop.
+    k0, k1 = _Op("k0", gid=(0,), counts=[4]), _Op("k1", gid=(0,), counts=[4])
+    w = _Op("w", gid=(0,), counts=[4], writes=["OUT"], advance={0: 64})
+    r = _Op("r", reads=["OUT"])
+    p = LoopProgram([k0, k1, w, r], input_names=())
+    assert p.span(p.loops_of(w)[0]) == (0, 2)
+    assert p.live_interval("OUT") == (0, 3)  # the narrower rule gave (2, 3)
+
+
+def test_a_whole_buffer_overwrite_each_trip_still_does_not_widen():
+    k0, k1 = _Op("k0", gid=(0,), counts=[4]), _Op("k1", gid=(0,), counts=[4])
+    w = _Op("w", gid=(0,), counts=[4], writes=["OUT"])  # index has no u0
+    r = _Op("r", reads=["OUT"])
+    p = LoopProgram([k0, k1, w, r], input_names=())
+    assert p.live_interval("OUT") == (2, 3)
+
+
+def test_an_inner_level_advance_widens_to_the_inner_loop_only():
+    a = _Op("a", gid=(0,), counts=[2])
+    k = _Op("k", gid=(0, 1), counts=[2, 3])
+    w = _Op("w", gid=(0, 1), counts=[2, 3], writes=["OUT"], advance={1: 64})
+    z = _Op("z", gid=(0,), counts=[2])
+    p = LoopProgram([a, k, w, z, _Op("r", reads=["OUT"])], input_names=())
+    inner = p.loops_of(w)[1]
+    assert p.span(inner) == (1, 2)
+    assert p.live_interval("OUT") == (1, 4)
+    assert p.span(p.loops_of(w)[0]) == (0, 3)  # the outer loop is wider
+
+
+def test_the_outermost_advancing_level_decides():
+    a = _Op("a", gid=(0,), counts=[2])
+    w = _Op("w", gid=(0, 1), counts=[2, 3], writes=["OUT"], advance={0: 128, 1: 64})
+    p = LoopProgram([_Op("pre"), a, w, _Op("r", reads=["OUT"])], input_names=())
+    assert p.live_interval("OUT") == (1, 3)
+
+
+def test_one_advancing_writer_decides_the_widening():
+    k = _Op("k", gid=(0,), counts=[4])
+    w1 = _Op("w1", gid=(0,), counts=[4], writes=["OUT"])  # whole-buffer overwrite
+    w2 = _Op("w2", gid=(0,), counts=[4], writes=["OUT"], advance={0: 64})
+    r = _Op("r", reads=["OUT"])
+    p = LoopProgram([k, w1, w2, r], input_names=())
+    assert p.live_interval("OUT") == (0, 3)
+    # Only a write that advances widens: B's index has no loop variable.
+    k2 = _Op("k", gid=(0,), counts=[4])
+    w3 = _Op("w3", gid=(0,), counts=[4], writes=["A", "B"], advance={0: 64})
+    q = LoopProgram([k2, w3, _Op("r", reads=["A", "B"])], input_names=())
+    assert q.live_interval("A") == (0, 2) and q.live_interval("B") == (1, 2)
+
+
+# A write that cannot be read as an affine step still depends on the loop.
+def test_a_non_affine_write_widens_and_does_not_raise():
+    k = _Op("k", gid=(0,), counts=[4])
+    # 64 * floor(u0 / 2): output_advance refuses this index.
+    w = _Op(
+        "w",
+        gid=(0,),
+        counts=[4],
+        writes=["OUT"],
+        index=64 * sympy.floor(_U[0] / 2),
+    )
+    other = _Op("o", writes=["other"])
+    p = LoopProgram([other, k, w, _Op("r", reads=["OUT"])], input_names=())
+    assert p.live_interval("OUT") == (1, 3)
+    # One bad op does not make a query on an unrelated buffer raise.
+    assert p.live_interval("other") == (0, 0)
+    assert p.uses("other") == [0] and p.runtime_reads("other") == 0
+
+
+def test_a_variable_and_depth_mismatch_widens_to_the_outermost_loop():
+    a = _Op("a", gid=(0,), counts=[2])
+    w = _Op(
+        "w",
+        gid=(0, 1),
+        counts=[2, 3],
+        writes=["OUT"],
+        advance={1: 64},
+        hints=1,  # one loop variable listed for two levels
+    )
+    p = LoopProgram([_Op("pre"), a, w, _Op("r", reads=["OUT"])], input_names=())
+    assert p.live_interval("OUT") == (1, 3)
+    assert p.live_interval("pre") == (0, 0)
+
+
+def test_a_strict_op_that_lists_no_variable_widens_to_the_outermost_loop():
+    k = _Op("k", gid=(0,), counts=[4])
+    w = _Op("w", gid=(0,), counts=[4], writes=["OUT"], hints=0, strict=True)
+    p = LoopProgram([k, w, _Op("r", reads=["OUT"])], input_names=())
+    assert p.live_interval("OUT") == (0, 2)
+    # A loop that is not strict, with no variable listed, does not advance.
+    w2 = _Op("w", gid=(0,), counts=[4], writes=["OUT"], hints=0)
+    q = LoopProgram(
+        [_Op("k", gid=(0,), counts=[4]), w2, _Op("r", reads=["OUT"])], input_names=()
+    )
+    assert q.live_interval("OUT") == (1, 2)
+
+
+# An advancing in-place write widens its alias and the storage it lands in.
+def test_an_advancing_in_place_write_widens_its_alias_and_the_target():
+    # Loop x4 [ k, alias -> target[tile u0] ]; nothing reads target after the loop,
+    # as on a real compile, so its own uses end at its birth.
+    init = _Op("target", writes=["target"])
+    k = _Op("k", gid=(0,), counts=[4])
+    # The alias op's write dep is its own name; its layout lands it in "target".
+    w = _Op("alias", gid=(0,), counts=[4], writes=["alias"], advance={0: 64})
+    w.layout = _mutation(_storage("target"))
+    p = LoopProgram([init, k, w], input_names=())
+    assert p.span(p.loops_of(w)[0]) == (1, 2)
+    assert p.live_interval("alias") == (1, 2)
+    assert p.live_interval("target") == (0, 2)  # its own uses give (0, 0)
+    assert p.uses("target") == [0]  # widening adds span, not uses
+
+
+def test_an_advancing_write_through_a_chain_of_aliases_widens_every_name():
+    # alias -> mid -> target: mid is itself an in-place write into target.
+    init = _Op("target", writes=["target"])
+    k = _Op("k", gid=(0,), counts=[4])
+    w = _Op("alias", gid=(0,), counts=[4], writes=["alias"], advance={0: 64})
+    w.layout = _mutation(_storage("mid", _mutation(_storage("target"))))
+    p = LoopProgram([init, k, w, _Op("z")], input_names=())
+    assert p.live_interval("target") == (0, 2)
+    # No op names mid, yet the write lands in it every trip.
+    assert p.live_interval("mid") == (1, 2) and p.uses("mid") == []
+    # A graph input that no op names is live over the loop that writes it.
+    w2 = _Op("alias", gid=(0,), counts=[4], writes=["alias"], advance={0: 64})
+    w2.layout = _mutation(_storage("arg"))
+    q = LoopProgram(
+        [_Op("pre"), _Op("k", gid=(0,), counts=[4]), w2], input_names=["arg"]
+    )
+    assert q.live_interval("arg") == (1, 2)
+
+
+def test_a_non_advancing_in_place_write_does_not_widen_the_target():
+    init = _Op("target", writes=["target"])
+    k = _Op("k", gid=(0,), counts=[4])
+    w = _Op("alias", gid=(0,), counts=[4], writes=["alias"])  # index has no u0
+    w.layout = _mutation(_storage("target"))
+    p = LoopProgram([init, k, w], input_names=())
+    assert p.live_interval("target") == (0, 0)
+    assert p.live_interval("alias") == (2, 2)
+    # Nor does an advancing write whose first write is not the op's own buffer.
+    w2 = _Op("alias", gid=(0,), counts=[4], writes=["other"], advance={0: 64})
+    w2.layout = _mutation(_storage("target"))
+    init2 = _Op("target", writes=["target"])
+    q = LoopProgram([init2, _Op("k", gid=(0,), counts=[4]), w2], input_names=())
+    assert q.live_interval("target") == (0, 0) and q.live_interval("other") == (1, 2)
+
+
+# A built node: facts recorded and the chain set, not a pending loop.
+def test_an_advancing_write_in_a_built_node_widens():
+    k = _Op("k", gid=(0,), counts=[4])
+    w = _Op("w", gid=(0,), counts=[4], writes=["OUT"], advance={0: 64})
+    r = _Op("r", reads=["OUT"])
+    graph = SimpleNamespace(operations=[_Op("pre"), k, w, r], graph_input_names=[])
+    collapse(graph, inductions={0: _U[0]})
+    assert isinstance(graph.operations[1], LoopNode)
+    assert w._loop_chain and w._loop_chain[0].facts_recorded
+    p = LoopProgram(graph)
+    assert p.live_interval("OUT") == (1, 3)
+    # The same loop with a whole-buffer overwrite does not widen.
+    k2 = _Op("k", gid=(0,), counts=[4])
+    w2 = _Op("w", gid=(0,), counts=[4], writes=["OUT"])
+    g2 = SimpleNamespace(
+        operations=[_Op("pre"), k2, w2, _Op("r", reads=["OUT"])], graph_input_names=[]
+    )
+    collapse(g2, inductions={0: _U[0]})
+    assert LoopProgram(g2).live_interval("OUT") == (2, 3)
+
+
+# A pending extern on another device stays in its loops; on Spyre it is hoisted.
+def test_a_pending_cpu_extern_is_in_its_loops_and_runs_every_trip():
+    def pending(device):
+        ext = _Extern("ext", device=device)
+        ext.loop_member = LoopMember(
+            loop_group_id=(0,),
+            loop_count=[5],
+            loop_tiled_dims=[[]],
+            loop_tiled_reduction_dims=[[]],
+        )
+        k = _Op("k", gid=(0,), counts=[5])
+        return ext, LoopProgram([_Op("a"), k, ext], input_names=())
+
+    ext, p = pending(torch.device("cpu"))
+    (loop,) = p.loops_of(ext)
+    assert loop.node is None and loop.path == (0,)
+    assert p.span(loop) == (1, 2) and p.executions(ext) == 5
+    # The same extern on Spyre runs once outside the loop.
+    spyre_ext, q = pending(torch.device("spyre"))
+    assert q.loops_of(spyre_ext) == () and q.executions(spyre_ext) == 1
+
+
+# A carry and an advancing write on one buffer, in different loops: the union.
+def test_a_carry_and_an_advancing_write_take_the_union():
+    # Loop A x4 [ ka, upd(acc), kb ]  then  Loop B x4 [ kc, w -> acc[tile u0], kd ].
+    upd = _Op("upd", gid=(0,), counts=[4], reads=["acc"], writes=["acc"])
+    w = _Op("w", gid=(1,), counts=[4], writes=["acc"], advance={0: 64})
+    ops = [
+        _Op("pre"),
+        _Op("ka", gid=(0,), counts=[4]),
+        upd,
+        _Op("kb", gid=(0,), counts=[4]),
+        _Op("kc", gid=(1,), counts=[4]),
+        w,
+        _Op("kd", gid=(1,), counts=[4]),
+    ]
+    graph = SimpleNamespace(operations=ops, graph_input_names=[])
+    collapse(graph, inductions={0: _U[0], 1: _U[0]})
+    loop_a, loop_b = graph.operations[1], graph.operations[2]
+    loop_a.carries = (LoopCarryRecord(storage_name="acc", update_name="upd"),)
+    p = LoopProgram(graph)
+    assert p.span(p.loop_for(loop_a)) == (1, 3)
+    assert p.span(p.loop_for(loop_b)) == (4, 6)
+    assert p.uses("acc") == [2, 5]
+    # The carry adds the start of loop A, the advance the end of loop B.
+    assert p.live_interval("acc") == (1, 6)
+
+
+# Every MemoryDep write of an op is judged, not only the first.
+def test_a_later_write_that_advances_widens_its_buffer():
+    k = _Op("k", gid=(0,), counts=[4])
+    w = _Op("w", gid=(0,), counts=[4], writes=["A", "B"])
+    w._writes[1] = MemoryDep("B", _U[0] * 64, (), ())  # only the second advances
+    p = LoopProgram([k, w, _Op("r", reads=["A", "B"])], input_names=())
+    assert p.live_interval("A") == (1, 2)
+    assert p.live_interval("B") == (0, 2)
+    # A later write that is the op's own in-place write widens its storage too.
+    init = _Op("target", writes=["target"])
+    a = _Op("alias", gid=(0,), counts=[4], writes=["other", "alias"])
+    a._writes[1] = MemoryDep("alias", _U[0] * 64, (), ())
+    a.layout = _mutation(_storage("target"))
+    q = LoopProgram([init, _Op("k", gid=(0,), counts=[4]), a], input_names=())
+    assert q.live_interval("alias") == (1, 2) and q.live_interval("target") == (0, 2)
+    assert q.live_interval("other") == (2, 2)
+
+
+# Membership and placement must agree on an op's depth.
+def test_a_member_whose_loop_depth_is_not_its_placement_raises():
+    # Two levels recorded, one node around it: which loop a variable names is
+    # unknown, and pipeline-built nodes never get here (loop checker rule 6).
+    w = _Op("w", gid=(0, 1), counts=[2, 3], writes=["OUT"], advance={1: 64})
+    p = LoopProgram([_Op("pre"), _node("n0", [_Op("k"), w], trip=2)], input_names=())
+    with pytest.raises(RuntimeError, match=r"w: 2 loop level\(s\).* 1 loop"):
+        p.live_interval("OUT")
+
+
+def test_check_current_passes_on_an_unchanged_graph(monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    tree = [_Op("a"), _node("n0", [_Op("b")]), _Op("c")]
+    graph = SimpleNamespace(operations=tree)
+    p = LoopProgram(graph)
+    p.check_current(graph, where="site")
+    p.check_current(tree, where="site")
+    p.check_current(OpsView(tree), where="site")
+
+
+@pytest.mark.parametrize("edit", ["insert", "swap", "body_insert", "remove"])
+def test_check_current_raises_after_the_graph_changed(edit, monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    a, b, c = _Op("a"), _Op("b"), _Op("c")
+    node = _node("n0", [b])
+    tree = [a, node, c]
+    graph = SimpleNamespace(operations=tree)
+    p = LoopProgram(graph)
+    if edit == "insert":
+        tree.insert(1, _Op("x"))
+    elif edit == "swap":
+        tree[0], tree[2] = tree[2], tree[0]
+    elif edit == "body_insert":
+        node.body.append(_Op("y"))
+    else:
+        tree.remove(c)
+    with pytest.raises(RuntimeError, match=r"my_site.*stale"):
+        p.check_current(graph, where="my_site")
+
+
+def test_check_current_raises_after_ops_are_rewrapped(monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    a, b, c = _Op("a"), _Op("b"), _Op("c")
+    tree = [a, b, c]
+    graph = SimpleNamespace(operations=tree)
+    p = LoopProgram(graph)
+    tree[1] = _node("n0", [b])  # the same leaf order, a new loop around b
+    with pytest.raises(RuntimeError, match=r"my_site.*stale"):
+        p.check_current(graph, where="my_site")
+
+
+def test_check_current_raises_after_an_op_moves_out_of_a_body(monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    a, b, c = _Op("a"), _Op("b"), _Op("c")
+    node = _node("n0", [a, b])
+    tree = [node, c]
+    p = LoopProgram(tree)
+    node.body.remove(b)
+    tree.insert(1, b)  # [n0[a], b, c]: the same leaf order
+    with pytest.raises(RuntimeError, match=r"my_site.*stale"):
+        p.check_current(tree, where="my_site")
+
+
+def test_check_current_raises_stale_when_the_walk_itself_fails(monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    node = _node("n0", [_Op("a")])
+    tree = [node]
+    p = LoopProgram(tree)
+    node.body.append(_Extern("ext"))  # a Spyre extern in a body: the walk raises
+    with pytest.raises(
+        RuntimeError, match=r"my_site.*stale, or the graph can no longer be walked"
+    ) as info:
+        p.check_current(tree, where="my_site")
+    assert "extern kernel ext" in str(info.value.__cause__)
+
+
+def test_check_current_passes_for_pending_loops(monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    a = _Op("a", gid=(0, 1), counts=[2, 3])
+    b = _Op("b", gid=(0,), counts=[2])
+    tree = [a, b, _Op("c")]
+    p = LoopProgram(tree)
+    assert p.loops_of(a)[0].node is None  # pending, identified by path
+    p.check_current(tree, where="site")
+
+
+def test_check_current_does_not_walk_when_checks_are_off(monkeypatch):
+    tree = [_Op("a")]
+    p = LoopProgram(tree)
+    tree.append(_Op("b"))
+
+    def boom(*_):
+        raise AssertionError("walked")
+
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "0")
+    # The on path walks a fresh program; patch that walk so a walk here fails.
+    monkeypatch.setattr(LoopProgram, "_walk", boom)
+    p.check_current(tree, where="site")
+
+
+def test_scratchpad_liveness_of_a_program_equals_calculate_liveness():
+    from legacy_loop_lifetimes import calculate_liveness
+    from torch_spyre._inductor.scratchpad.utils import liveness
+
+    x = _Op("x", writes=["x"], reads=["in0"])
+    many = _Op("many", writes=["m"], reads=["c0", "c1", "c2", "c3", "c4"])
+    alloc = _Alloc("t")
+    w = _Op("w", writes=["t"], reads=["x"])
+    r = _Op("r", reads=["t", "x", "x@512"], writes=["y"])
+    ops = [x, many, _node("n0", [alloc, w, r], trip=4), _Op("z", reads=["y"])]
+    # in1 is a graph input no op names.
+    graph = SimpleNamespace(operations=ops, graph_input_names=["in0", "in1"])
+    flat = SimpleNamespace(operations=OpsView(ops), graph_input_names=["in0", "in1"])
+    got = liveness(LoopProgram(graph))
+    want = calculate_liveness(flat)
+    assert got == want
+    assert list(got) == list(want)  # the key order, whatever PYTHONHASHSEED is
+    assert got["in1"] == [] and got["t"] == [2, 3, 4]
+    assert list(got)[:2] == ["in0", "in1"]  # inputs first, as today
+    accessed = LoopProgram(graph).accessed_buffers()
+    assert "in1" not in accessed and set(accessed) == set(want) - {"in1"}
+
+
+def _stamped(name, gid=(0,), counts=(4,), **kw):
+    return _Op(name, gid=gid, counts=list(counts), **kw)
+
+
+def _program_ops(specs, built, path=()):
+    """Ops from ``specs``: ``(name, kw)`` is an op, ``[...]`` a loop around its
+    specs (trip 4, then 3 when nested), whose ops carry a stamped
+    ``loop_member``. ``built`` then collapses the loops into ``LoopNode``s."""
+    trips = (4, 3)
+    out = []
+    for spec in specs:
+        if isinstance(spec, list):
+            out.extend(_program_ops(spec, False, path + (len(path),)))
+        elif not path:
+            out.append(_Op(spec[0], **spec[1]))
+        else:
+            counts = trips[: len(path)]
+            out.append(_stamped(spec[0], gid=path, counts=counts, **spec[1]))
+    if built:
+        graph = SimpleNamespace(operations=out)
+        collapse(graph, inductions={0: _U[0], 1: _U[1]})
+        assert any(isinstance(op, LoopNode) for op in out)
+    return out
+
+
+_LOOP_CASES = [
+    # An input read in a loop: alive from the loop's entry to its end.
+    (
+        [("pre", {}), [("k0", {}), ("r", {"reads": ["in0"]}), ("k1", {})]],
+        ["in0"],
+        {"in0": (1, 4)},
+    ),
+    # A value born before the loop and read inside it.
+    (
+        [("v", {}), [("k0", {}), ("r", {"reads": ["v"]}), ("k1", {})]],
+        [],
+        {"v": (0, 4)},
+    ),
+    # A value read inside the loop and after it: only the start moves.
+    (
+        [
+            ("pre", {}),
+            [("k0", {}), ("r", {"reads": ["in0"]}), ("k1", {})],
+            ("z", {"reads": ["in0"]}),
+        ],
+        ["in0"],
+        {"in0": (1, 5)},
+    ),
+    # Born in the outer loop, read in the inner one: the inner loop decides.
+    (
+        [
+            ("pre", {}),
+            [
+                ("v", {}),
+                [("k0", {}), ("r", {"reads": ["v"]}), ("k1", {})],
+                ("z", {}),
+            ],
+        ],
+        [],
+        {"v": (1, 5)},
+    ),
+]
+_LOOP_CASE_IDS = ["input", "born-before", "read-after", "nested"]
+
+
+def _both_lifetimes(ops, inputs=()):
+    """``buffer_lifetimes`` of the program and the oracle's ``legacy_lifetimes`` of
+    the flat graph, for ``ops``."""
+    from legacy_loop_lifetimes import legacy_lifetimes
+    from torch_spyre._inductor.scratchpad.utils import buffer_lifetimes
+
+    graph = SimpleNamespace(operations=ops, graph_input_names=list(inputs))
+    flat = SimpleNamespace(operations=OpsView(ops), graph_input_names=list(inputs))
+    return buffer_lifetimes(LoopProgram(graph)), legacy_lifetimes(flat)
+
+
+@pytest.mark.parametrize("built", [False, True], ids=["stamped", "node"])
+@pytest.mark.parametrize("specs, inputs, want", _LOOP_CASES, ids=_LOOP_CASE_IDS)
+def test_buffer_lifetimes_equal_the_legacy_lifetimes_on_the_read_rule(
+    specs, inputs, want, built
+):
+    got, legacy = _both_lifetimes(_program_ops(specs, built), inputs)
+    assert got == legacy
+    # The widened buffers, as (start, exclusive end).
+    assert {name: got[name] for name in want} == want
+    # The oracle lists graph inputs first (as `liveness` does); the program's
+    # order is first access, so compare the key sets here.
+    assert sorted(got) == sorted(legacy)
+
+
+def test_buffer_lifetimes_skip_a_storage_reached_only_in_place():
+    # alias -> mid -> target: mid is live over the loop, but no op names it.
+    init = _Op("target", writes=["target"])
+    k = _stamped("k")
+    w = _stamped("alias", writes=["alias"], advance={0: 64})
+    w.layout = _mutation(_storage("mid", _mutation(_storage("target"))))
+    ops = [init, k, w, _Op("z")]
+    got, _ = _both_lifetimes(ops)
+    assert LoopProgram(ops, input_names=()).live_interval("mid") == (1, 2)
+    assert "mid" not in got
+    assert got["alias"] == (1, 3)  # live from the loop's entry
+    assert got["target"] == (0, 3)  # the storage some op names is widened
+
+
+def test_buffer_lifetimes_widen_an_advancing_write_over_its_loop():
+    # The one expected difference from the oracle: each trip writes the next tile
+    # of w, so w stays live to the loop span's end, plus 1 (exclusive).
+    ops = [_Op("pre"), _stamped("w", writes=["w"], advance={0: 64}), _stamped("k")]
+    got, legacy = _both_lifetimes(ops)
+    assert legacy["w"] == (1, 2)
+    assert got["w"] == (1, 3)
+    assert {n: v for n, v in got.items() if n != "w"} == {
+        n: v for n, v in legacy.items() if n != "w"
+    }

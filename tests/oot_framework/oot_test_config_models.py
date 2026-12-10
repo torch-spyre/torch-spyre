@@ -6,6 +6,8 @@ Pydantic models for the OOT PyTorch test framework YAML config.
 Used by oot_test_parsing.py to validate and parse the YAML config.
 """
 
+import builtins
+import importlib
 import logging
 import math
 import os
@@ -21,6 +23,7 @@ from .oot_test_constants import (
     DTYPE_STR_MAP,
     MODE_MANDATORY_SUCCESS,
     MODE_XFAIL,
+    MODE_XFAIL_STRICT,
     _VALID_DTYPE_STRINGS,
     _VALID_INIT_STRATEGIES,
     _VALID_TEST_MODES,
@@ -148,6 +151,34 @@ class InputTensorSpec(BaseModel):
     def validate_cross_fields(self) -> "InputTensorSpec":
         if self.init == "randint" and self.init_args.high is None:
             raise ValueError("init_args.high is required when init: randint")
+        if self.init == "randperm":
+            if self.init_args.high is None:
+                raise ValueError("init_args.high is required when init: randperm")
+            if not isinstance(self.init_args.low, int) or not isinstance(
+                self.init_args.high, int
+            ):
+                raise ValueError(
+                    f"randperm requires integer bounds, got low={self.init_args.low!r} high={self.init_args.high!r}"
+                )
+            if self.init_args.low >= self.init_args.high:
+                raise ValueError(
+                    f"randperm requires low < high, got low={self.init_args.low} high={self.init_args.high}"
+                )
+            if self.stride is not None:
+                needed = (
+                    self.storage_offset
+                    + sum((s - 1) * st for s, st in zip(self.shape, self.stride))
+                    + 1
+                    if self.shape
+                    else 1
+                )
+            else:
+                needed = self.storage_offset + math.prod(self.shape)
+            available = self.init_args.high - self.init_args.low
+            if needed > available:
+                raise ValueError(
+                    f"randperm requires needed elements ({needed}) <= high - low ({available})"
+                )
         if self.init == "cumsum_offsets" and self.init_args.total is None:
             raise ValueError("init_args.total is required when init: cumsum_offsets")
         if self.init == "full" and self.init_args.fill_value is None:
@@ -410,6 +441,8 @@ class InputTensorSpec(BaseModel):
                 t = make_tensor(
                     *shape, dtype=dtype, device="cpu", low=ia.low, high=ia.high
                 )
+            elif init == "randperm":
+                t = self._randperm_values(ia, math.prod(shape), dtype).reshape(shape)
             else:
                 raise ValueError(f"Unknown init strategy: {init!r}")
 
@@ -445,6 +478,8 @@ class InputTensorSpec(BaseModel):
                             needed, dtype=dtype, device="cpu", low=ia.low, high=ia.high
                         )
                     )
+                elif init == "randperm":
+                    backing.copy_(self._randperm_values(ia, needed, dtype))
             t = torch.as_strided(backing, shape, stride, offset)  # view created after
 
         return t
@@ -475,6 +510,8 @@ class InputTensorSpec(BaseModel):
                 t = torch.ones(shape, dtype=dtype)
             elif init == "randint":
                 t = torch.randint(ia.low, ia.high, shape, dtype=dtype)
+            elif init == "randperm":
+                t = self._randperm_values(ia, math.prod(shape), dtype).reshape(shape)
             elif init == "cumsum_offsets":
                 assert ia.total is not None  # enforced by validate_cross_fields
                 total = ia.total
@@ -510,8 +547,18 @@ class InputTensorSpec(BaseModel):
                     backing.copy_(torch.randn(needed, dtype=dtype))
                 elif init == "randint":
                     backing.copy_(torch.randint(ia.low, ia.high, [needed], dtype=dtype))
+                elif init == "randperm":
+                    backing.copy_(self._randperm_values(ia, needed, dtype))
 
         return t
+
+    @staticmethod
+    def _randperm_values(ia: InputInitArgs, n: int, dtype: torch.dtype) -> torch.Tensor:
+        """Distinct integer values in [low, high) of length n."""
+        assert ia.high is not None
+        low = int(ia.low)
+        high = int(ia.high)
+        return (torch.randperm(high - low)[:n] + low).to(dtype)
 
     def _load_from_file(self) -> torch.Tensor:
         """Load a tensor from disk (.pt, .npy, .safetensors)."""
@@ -1425,12 +1472,76 @@ class ModulesNamedItem(BaseModel):
 
 
 class OpsNamedItem(BaseModel):
-    """A named item in an include list in an op"""
+    """A named item in an include list in an op.
+
+    One item is one test case (one op with one set of inputs), so `mode` is where
+    a known failure is declared, next to the inputs that fail. It overrides the
+    mode of the TestEntry the item sits in; None inherits it. An xfail must say
+    why: `reason` describes the failure as it reads today and cites an open
+    issue, and `raises` names the exception it must fail with, so any other
+    failure is a real failure.
+    """
 
     name: str
     description: Optional[str] = None
     tags: List[str] = []  # optional per-op tags
+    mode: Optional[str] = None
+    reason: Optional[str] = None
+    raises: Optional[str] = None
     sample_inputs_func: InputsEdits = InputsEdits()
+
+    @field_validator("mode")
+    @classmethod
+    def validate_mode(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and v not in _VALID_TEST_MODES:
+            raise ValueError(
+                f"Invalid mode {v!r}. Valid values: {sorted(_VALID_TEST_MODES)}"
+            )
+        return v
+
+    @field_validator("raises")
+    @classmethod
+    def validate_raises(cls, v: Optional[str]) -> Optional[str]:
+        # Only the shape is checked here; resolved_raises() does the import.
+        if v is not None and not all(p.isidentifier() for p in v.split(".")):
+            raise ValueError(
+                f"Invalid raises {v!r}, expected an exception name such as "
+                f"'RuntimeError' or 'torch._inductor.exc.InductorError'"
+            )
+        return v
+
+    @model_validator(mode="after")
+    def validate_expectation(self) -> "OpsNamedItem":
+        if self.mode is None and (self.reason is not None or self.raises is not None):
+            raise ValueError(
+                f"op {self.name!r}: reason/raises only apply to a case that sets "
+                f"mode; add mode (e.g. xfail_strict) or drop them"
+            )
+        if self.mode in (MODE_XFAIL, MODE_XFAIL_STRICT) and not self.reason:
+            raise ValueError(
+                f"op {self.name!r}: mode {self.mode!r} needs a reason saying what "
+                f"fails today and citing an open issue"
+            )
+        return self
+
+    def resolved_raises(self) -> Optional[type]:
+        """Resolve `raises` to the exception class the case must fail with."""
+        if self.raises is None:
+            return None
+        module, _, attr = self.raises.rpartition(".")
+        try:
+            namespace: Any = importlib.import_module(module) if module else builtins
+            exc = getattr(namespace, attr)
+        except (ImportError, AttributeError) as e:
+            raise ValueError(
+                f"op {self.name!r}: raises {self.raises!r} does not name an "
+                f"importable exception: {type(e).__name__}: {e}"
+            ) from e
+        if not (isinstance(exc, type) and issubclass(exc, BaseException)):
+            raise ValueError(
+                f"op {self.name!r}: raises {self.raises!r} is not an exception type"
+            )
+        return exc
 
     def build_sample_input(
         self,
