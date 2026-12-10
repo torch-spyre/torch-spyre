@@ -1308,15 +1308,16 @@ def _broadcast_new_stick_input_target(
     out_stl: SpyreTensorLayout,
     output_dep: MemoryDep,
 ) -> SpyreTensorLayout | None:
-    """Return the size-1-stick input STL for a clone or copy that broadcasts into
-    a new stick, or None when it does not need the split.
+    """Return the size-1-stick input STL for a copy that broadcasts into a new
+    stick, or None when it does not need the split.
 
-    The split is required when the output stick symbol is absent from every
-    device coordinate of the input and the input stick is symbolic: RESTICKIFY_OP
-    cannot move the input stick off and fill the new one in one copy, and
-    padding has no input dim to pad (``_pad_restickify_input``).  The test
-    mirrors ``is_restickify_coords``: both sides are device coordinates, which
-    ``device_coordinates`` sets over the op's iteration.
+    Only the copy path uses this now. Clones no longer split: a single
+    restickify writes the broadcast stick directly, and the split's extra
+    full-output identity and padding passes were the cost being removed.
+    The split is still required here when the output stick symbol is absent
+    from every device coordinate of the input and the input stick is symbolic.
+    The test mirrors ``is_restickify_coords``: both sides are device coordinates,
+    which ``device_coordinates`` sets over the op's iteration.
 
     Returns None when a candidate already has a constant stick, or none has a
     size-1 restickify target.
@@ -1363,12 +1364,10 @@ def _clone_layout(
       - No restickify insertion needed
       - Clone op becomes identity if input is already row-major, otherwise becomes restickify
 
-    Case 1b: Output stick is a broadcast dim the input does not index
-      (e.g., ``x.unsqueeze(1).expand(T, K).clone()``)
-      - RESTICKIFY_OP cannot both move the input stick off and fill the new
-        stick in one copy, and padding has no input dim to pad
-      - hence, restickify the input onto a size-1 stick before the clone
-      - clone op then becomes an identity broadcast fill upto interleaved value.
+    A broadcast dim that the input does not index becoming the output stick
+      (e.g., ``x.unsqueeze(1).expand(T, K).clone()``) also takes Case 1: the
+      clone becomes a single restickify that reads the input with scale -1 on
+      the new stick dim. Padding skips it, as no input dim carries the stick.
 
     Case 2: Input has unsupported stick expression (due to offset)
       - Insert restickify before clone to swap stick with non-stick dimension
@@ -1401,15 +1400,6 @@ def _clone_layout(
     )
 
     if is_stick_expr_offset_free(stick_expr, stick_size):
-        required_in_stl = _broadcast_new_stick_input_target(
-            args[0], out_stl, output_dep
-        )
-        if required_in_stl is not None:
-            # Case 1b: move the input stick onto a size-1 dim (target stick 0).
-            op.restick_cost_fn = FixedInOutNode.from_args(
-                args, out_stl, [required_in_stl], op, output_dep
-            )
-            return [out_stl]
         # Case 1: No restickify insertion needed.
         # Use AnyInNode to produce the fixed output layout.
         op.restick_cost_fn = AnyInNode.from_args()

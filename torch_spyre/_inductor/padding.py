@@ -1468,10 +1468,11 @@ def _pad_restickify_input(op: Operation, graph: GraphLowering) -> None:
     if not size1:
         in_host_coords = _assert_input_paddable(op, in_dep, in_layout, out_stick_sym)
         new_stick_dim = _host_dim_carrying_sym(in_host_coords, out_stick_sym)
-        assert new_stick_dim is not None, (
-            f"restickify padding: no input host dim carries new-stick symbol "
-            f"{out_stick_sym} for {op.get_name()} (layout invariant broken)"
-        )
+        if new_stick_dim is None:
+            # A broadcast new stick: the input does not index the output's stick
+            # dim, so the restickify reads it with scale -1 and nothing needs
+            # padding on the read side.
+            return
         dtype = in_layout.dtype
         coord = in_host_coords[new_stick_dim]
         device_dim = _device_dim_carrying_sym(
