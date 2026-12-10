@@ -4534,8 +4534,9 @@ def _materialize(x: torch.Tensor, dim: int, rows: Optional[int] = None) -> torch
     """Force a copy of ``x`` by padding ``dim`` and slicing the pad back off.
 
     A clone of a contiguous view is dropped, so it cannot put a real buffer
-    between two reads (see ``_conv2d_im2col_matmul``).  ``dim`` must not be
-    the stick dim.
+    between two reads (see ``_conv2d_im2col_matmul``).  Meant for a ``dim``
+    that is not expected to carry the stick in this copy; if it does, the
+    slice back may be rejected.
 
     By default ``dim`` is padded to the next whole stick, for an output whose
     ``dim`` may later become the stick: ``insert_restickify_padding`` cannot
@@ -4561,17 +4562,17 @@ def _im2col_tiled(
     """im2col for windows that tile the input exactly, in two copies.
 
     Kernel equals stride with no padding or dilation (a ViT-style patchify, and
-    the Mistral patch merger), so no element is shared, padded or dropped, and
-    H and W stay off the stick throughout.  An input that is already
-    channel-last on the device (the patch merger's) is read in place; for any
-    other, layout propagation restickifies it so C carries the stick
+    the Mistral patch merger), so no element is shared, padded or dropped.
+    Built so that C can carry the stick and H and W stay off it: an input
+    that is channel-last on the device (the patch merger's) can be read in
+    place, and any other is expected to be restickified by layout propagation
     (``_clone_layout``).
 
     Returns (N, C*K_h*K_w, L) over a buffer whose column dim is (C, K_h*K_w).
     """
     x = input.permute(0, 2, 3, 1)  # (N, H, W, C)
     windows = x.reshape(N, H_out, K_h, W_out, K_w, C).permute(0, 1, 3, 2, 4, 5)
-    # Copy 1 gathers the windows with C on the stick.
+    # Copy 1 gathers the windows; C is meant to carry the stick.
     windows = windows.reshape(N, H_out * W_out, K_h * K_w, C)
     # Copy 2 moves L onto the stick, the columns already in aten's
     # ``c*K_h*K_w + a*K_w + b`` order.
@@ -4596,8 +4597,8 @@ def _im2col_taps(
     A tap can be read as a plain view only along a dim that is not the stick,
     so:
 
-    1. Copy the input channel-last, so C carries the stick and H and W are
-       outer dims, and pad H and W to whole strides.
+    1. Copy the input channel-last, so that C can carry the stick and H and W
+       are outer dims, and pad H and W to whole strides.
     2. View H as (Hq, stride_h) and W as (Wq, stride_w): tap ``(a, b)`` is the
        slice ``[qa:qa+H_out, ra, qb:qb+W_out, rb]`` with
        ``q, r = divmod(dil*tap, stride)`` (the tap gather of
@@ -4619,17 +4620,17 @@ def _im2col_taps(
     dil_h, dil_w = dilation
     pad_h, pad_w = padding
     stride_h, stride_w = stride
-    # A whole fp16/bf16 stick, and two fp32 sticks. get_elem_in_stick cannot
-    # be traced here.
+    # A whole fp16/bf16 stick, and two fp32 sticks (im2col takes no 8-bit
+    # dtype). get_elem_in_stick cannot be traced here.
     stick = STICK
     C_p = _round_up(C, stick)
     x = input
     if C_p != C:
         x = torch.constant_pad_nd(x, (0, 0, 0, 0, 0, C_p - C))
 
-    # Start from a real channel-last buffer (C on the stick). The input may be
-    # a view that splits a merged dim, or have W on the stick; the taps below
-    # must read a plain buffer.
+    # Start from a real channel-last buffer (C meant for the stick). The input
+    # may be a view that splits a merged dim, or have W on the stick; the taps
+    # below must read a plain buffer.
     x = _materialize(x.permute(0, 2, 3, 1), dim=1, rows=1)  # (N, H, W, C_p)
 
     # Padded extents: whole strides covering the input and every tap.
@@ -4642,7 +4643,7 @@ def _im2col_taps(
             x, (0, 0, pad_w, pad_w_total - pad_w, pad_h, pad_h_total - pad_h)
         )
 
-    # With C on the stick, H and W are outer dims, so each tap is a plain view.
+    # With C meant for the stick, H and W are outer dims and each tap a plain view.
     xv = x.view(N, Hq, stride_h, Wq, stride_w, C_p)
     if dil_h * (K_h - 1) < stride_h and dil_w * (K_w - 1) < stride_w:
         # No tap reaches into the next stride group (windows do not overlap),
@@ -4690,6 +4691,11 @@ def spyre_im2col(
     within the stick (the check behind #2346).  Windows that tile the input
     exactly take ``_im2col_tiled``; any other kernel, stride, padding or
     dilation takes ``_im2col_taps``.
+
+    Device layouts are chosen later, by layout propagation.  Where the helpers
+    say a dim carries the stick, that is the layout they are built for; another
+    costs a restickify or raises ``Unsupported``.  Only the #6738 guard below
+    protects values.
 
     Every shape is handled here: Inductor keeps a fallback for
     ``aten.im2col``, so a decomposition cannot decline with ``NotImplemented``
@@ -4755,15 +4761,16 @@ def spyre_im2col(
         and K_h > 1
         and K_w > 1
         and W_out > 1
-        # C carries the stick, so it needs more than one channel.
+        # C is meant to carry the stick, so it needs more than one channel.
         and C > 1
         # The input is read in place: a whole buffer in NCHW or channel-last
         # order, not a slice or an expand.
         and input.storage_offset() == 0
         and (input.is_contiguous() or input.permute(0, 2, 3, 1).is_contiguous())
-        # Restickifying an input channel-last pads W to whole sticks, and a
-        # window view is only right when the window divides the padded W
-        # (#6738). A divisor of the stick always does.
+        # TODO(#6738): drop these two when it is fixed. A window view of a dim
+        # padded to whole sticks reads wrong rows unless the window divides a
+        # stick.
+        and STICK % K_h == 0
         and STICK % K_w == 0
     )
     if tiled:
@@ -4772,8 +4779,9 @@ def spyre_im2col(
         out = _im2col_taps(
             input, N, C, H, W, H_out, W_out, kernel_size, dilation, padding, stride
         )
-    # A consumer that restickifies this output (a transpose into a matmul)
-    # needs a plain buffer whose column dim is one dim.
+    # One more copy on every call: the columns are two buffer dims, (C, K_h*K_w),
+    # and a consumer that restickifies them (the patch merger's transpose into
+    # a matmul) fails to compile.
     out = _materialize(out, dim=1)
     return out if batched else out.squeeze(0)
 

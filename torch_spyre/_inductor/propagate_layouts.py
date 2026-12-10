@@ -1422,6 +1422,13 @@ def _clone_layout(
         op.restick_cost_fn = AnyInNode.from_args()
         return [out_stl]
 
+    if relocated_in_stl is not None:
+        # Not expected: dense_relocation_serves_read refuses a read at an
+        # offset. Case 2 would plan from a layout the input does not have.
+        raise Unsupported(
+            f"clone of a relocated input with stick expression {stick_expr!r}"
+        )
+
     # Case 2: Find alternative dimension to swap with the current stick dimension.
     # TODO: FixedInOutNode only supports a single required STL, so we select
     # a layout where restickify is feasible to avoid optimizer rejection.

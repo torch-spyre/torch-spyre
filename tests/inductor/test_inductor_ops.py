@@ -17127,6 +17127,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         }
         taps = {
             "window of 3": ((1, 64, 12, 12), (3, 3)),
+            "window height of 3": ((1, 64, 12, 8), (3, 2)),
             "one channel": ((1, 1, 8, 8), (2, 2)),
             "one tap per row": ((1, 64, 8, 4), (2, 1)),
             "one tap per column": ((1, 64, 4, 8), (1, 2)),
@@ -17189,6 +17190,37 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             atol=0,
             rtol=0,
         )
+
+    def test_im2col_view_cutting_the_stick(self):
+        """F.unfold of an in-graph view whose rows cross the input's sticks (W = 6
+        is the stick dim; each 12-wide row spans two). Tiled, then the tap path.
+        Compiled only; the next test covers eager."""
+        x = cached_randn((1, 64, 8, 6), dtype=torch.bfloat16)
+        for kernel in ((2, 2), (2, 3)):
+            with self.subTest(kernel=kernel):
+                self.compare_with_cpu(
+                    lambda a, k=kernel: F.unfold(a.view(1, 64, 4, 12), k, stride=k),
+                    x,
+                    atol=0,
+                    rtol=0,
+                    run_eager=False,
+                )
+
+    @expects_raise
+    def test_im2col_eager_view_cutting_the_stick(self):
+        """The same view made eagerly cannot be read by a compiled copy yet;
+        ``view.permute(0, 2, 3, 1).contiguous()`` raises the same error.
+
+        TODO(#5872): when it can, make this the eager run of the test above.
+        """
+        x = cached_randn((1, 64, 8, 6), dtype=torch.bfloat16)
+        view = x.to(utils_inductor.DEVICE).view(1, 64, 4, 12)
+        for kernel in ((2, 2), (2, 3)):
+            with (
+                self.subTest(kernel=kernel),
+                pytest.raises(InductorError, match="Unexpected stick expression"),
+            ):
+                F.unfold(view, kernel, stride=kernel)
 
     def test_im2col_columns_into_matmul(self):
         """unfold -> transpose -> matmul with a column count that is not a whole
