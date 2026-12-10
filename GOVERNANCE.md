@@ -2,17 +2,15 @@
 
 This document provides the governance policy for Torch-Spyre. Maintainers agree to
 this policy and to abide by all project policies, including the
-[Code of Conduct](./CODE_OF_CONDUCT.md), by adding their name to
-[MAINTAINERS.md](./MAINTAINERS.md).
+[Code of Conduct](./CODE_OF_CONDUCT.md).
 
 ## 1. Roles
 
 **1.1. Maintainers.** Maintainers are responsible for organizing activities around
 developing, maintaining, and updating the project. Maintainers are also responsible
 for determining consensus. The project may add or remove Maintainers with the approval
-of the current Maintainers. The current list of Maintainers is in
-[MAINTAINERS.md](./MAINTAINERS.md). Area-specific ownership is documented in
-[CODEOWNERS](./CODEOWNERS).
+of the current Maintainers. The current list of Maintainers and area-specific
+ownership is documented in [CODEOWNERS](./CODEOWNERS).
 
 **1.2. Contributors.** Contributors are those that have made contributions to the
 project.
