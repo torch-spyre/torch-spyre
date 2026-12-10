@@ -1003,6 +1003,15 @@ class CostParams:
     # cores, far below any difference the model does price. Never part of
     # ``predict_ops``; 0 disables it.
     idle_core_tiebreak_ns: float = 1.0 / 32
+    # NOT a latency either: the solver's tie-break among tilings the model prices
+    # equally. The model is flat in the tile count where every input follows the
+    # tiled dim (2 and 64 tiles move the same bytes), so the solver would land on
+    # any count. The co-optimizing allocator adds this many ns to its objective
+    # for every trip past the first of each tiled axis of an op on a span-overflow
+    # menu, so the tie goes to the fewest tiles: under 1 ns per op at 64 tiles,
+    # and one idle core still outweighs one trip. Never part of ``predict_ops``;
+    # 0 disables it.
+    extra_tile_tiebreak_ns: float = 1.0 / 64
     # Initial rate for contiguous indirect row stores, in GB/s per writing core.
     # Fitted to FP16 cache writes (256/512 rows, 128 values per row). This captures
     # the large 1-to-many-core gain, not the smaller measured 4-vs-16 ranking.

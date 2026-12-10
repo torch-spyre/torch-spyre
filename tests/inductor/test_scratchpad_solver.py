@@ -1975,6 +1975,130 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             cd_parent_matches={parent: [(0, 0)]},
         )
 
+    # The cost objective with tilings on the menus: the span-overflow menus,
+    # which never hold untiled. Residency is barred, so it cannot decide.
+    _BARRED = "keep residency out of the choice"
+
+    def test_tied_tilings_go_to_the_fewest_tiles(self):
+        # The price is flat between the two-core tilings d0:8 and d0:4, so the
+        # allocator's extra-tile term orders the tie: d0:4. Not d0:2, which has
+        # fewer tiles but costs twice as much. The same term with its sign
+        # flipped takes d0:8, so the term decides, not the search order. At 8 MB
+        # a cut copy costs tens of thousands of ns, and the term still decides.
+        x = sympy.Symbol("x")
+        d2, d4, d8 = (TileSpec((TileAxis(host_dim=0, count=c),)) for c in (2, 4, 8))
+        cases = [
+            (size, alignment, sign, chosen)
+            for size, alignment in ((128, 1), (8 * 1024 * 1024, 128))
+            for sign, chosen in ((1, 1), (-1, 0))
+        ]
+        for size, alignment, sign, chosen in cases:
+            with self.subTest(size=size, sign=sign):
+                buf = CoreDivisionBuffer(
+                    "out",
+                    size,
+                    [0, 1],
+                    core_divisions=[
+                        CoreDivision(splits={x: 2}, tiling=d8),
+                        CoreDivision(splits={x: 2}, tiling=d4),
+                        CoreDivision(splits={x: 1}, tiling=d2),
+                    ],
+                    residency_reason=self._BARRED,
+                )
+                solver = self.solver_class([buf], size=1 << 20, alignment=alignment)
+                (result,) = solver.plan_layout_and_core_divisions(
+                    sympy.Integer(1000) / buf.sym_cores
+                    + sign * CoOptimizingAllocator._extra_tile_tiebreak([buf])
+                )
+
+                self.assertEqual(result.chosen_division, chosen)
+                self.assertTrue(solver.last_solve_stats["objective_used"])
+
+    def test_a_priced_difference_outweighs_the_tile_tiebreak(self):
+        # d0:2 costs 1 ns more than d0:4. The term only orders ties, so d0:4.
+        d2, d4 = (TileSpec((TileAxis(host_dim=0, count=c),)) for c in (2, 4))
+        buf = CoreDivisionBuffer(
+            "out",
+            128,
+            [0, 1],
+            core_divisions=[CoreDivision(tiling=d2), CoreDivision(tiling=d4)],
+            residency_reason=self._BARRED,
+        )
+        tiles = buf.sym_tile_counts[(0, False)]
+        solver = self.solver_class([buf], size=1 << 20, alignment=1)
+        (result,) = solver.plan_layout_and_core_divisions(
+            (4 - tiles) / 2 + CoOptimizingAllocator._extra_tile_tiebreak([buf])
+        )
+
+        self.assertEqual(result.chosen_division, 1)
+
+    def test_a_tiling_choice_under_the_cost_keeps_a_consumer_in_its_nest(self):
+        # a can only be tiled d0:4. Its consumer c may share a's nest (d0:4), or
+        # take its own (d0:2), which cuts a: a copy drains a into a full buffer
+        # for c. The expression prefers d0:2 by half what that copy costs, and
+        # does not see the copy. With the copy's traffic added, c takes d0:4.
+        d2, d4 = (TileSpec((TileAxis(host_dim=0, count=c),)) for c in (2, 4))
+        a = CoreDivisionBuffer(
+            "a",
+            128,
+            [0, 1],
+            core_divisions=[CoreDivision(tiling=d4)],
+            residency_reason=self._BARRED,
+        )
+        c = CoreDivisionBuffer(
+            "c",
+            128,
+            [1, 2],
+            core_divisions=[CoreDivision(tiling=d2), CoreDivision(tiling=d4)],
+            parents=["a"],
+            cd_parent_matches={"a": [(0, 0), (0, 1)]},
+            residency_reason=self._BARRED,
+        )
+        solver = self.solver_class([a, c], size=1 << 20, alignment=1)
+        # A spilled cut tile is written to HBM and read back by its copy.
+        copy_ns = 2 * 128 * solver._ns_per_unit()
+        cost = 10 + sympy.Float(copy_ns / 4) * c.sym_tile_counts[(0, False)]
+        result = {buf.name: buf for buf in solver.plan_layout_and_core_divisions(cost)}
+
+        self.assertEqual(result["c"].chosen_division, 1)
+        # Only c is cut then: nothing reads it, so its tile is copied out.
+        self.assertEqual(
+            solver.off_expression_ns(), {"cut copies": pytest.approx(copy_ns)}
+        )
+
+    def test_with_no_choice_of_tiling_only_its_cut_is_added(self):
+        # A menu of one tiling (the planner's alone) is still cut, so the copy's
+        # traffic is in the objective, and reported. An untiled graph adds
+        # nothing, as before span-overflow menus.
+        x = sympy.Symbol("x")
+        for count, copied in ((4, 2 * 128), (None, 0)):
+            with self.subTest(count=count):
+                tiling = TileSpec(
+                    () if count is None else (TileAxis(host_dim=0, count=count),)
+                )
+                buf = CoreDivisionBuffer(
+                    "out",
+                    128,
+                    [0, 1],
+                    core_divisions=[
+                        CoreDivision(splits={x: 2}, tiling=tiling),
+                        CoreDivision(splits={x: 1}, tiling=tiling),
+                    ],
+                    residency_reason=self._BARRED,
+                )
+                solver = self.solver_class([buf], size=1 << 20, alignment=1)
+                (result,) = solver.plan_layout_and_core_divisions(
+                    sympy.Integer(1000) / buf.sym_cores
+                )
+
+                self.assertEqual(result.chosen_division, 0)
+                expected = (
+                    {"cut copies": pytest.approx(copied * solver._ns_per_unit())}
+                    if copied
+                    else {}
+                )
+                self.assertEqual(solver.off_expression_ns(), expected)
+
     def test_a_cut_tile_resides_though_its_reader_is_outside_the_nest(self):
         # p can only be tiled and its reader c only untiled, so c reads p's
         # copied-out full buffer from HBM and asks nothing of the tile. The
