@@ -1360,11 +1360,12 @@ def spyre__copy_from(self, dst, non_blocking=False):
             # The d2d kernel cannot read from an offset inside a stick (e.g.
             # ``x[1]`` of a 1-D tensor, issue #4329), but the D2H DMA honors
             # any source offset. Stage the view through the host: straight
-            # into ``dst`` when it is a plain contiguous buffer at its storage
-            # base (the H2D DMA writes host order and ignores strides and
-            # offset, so anything else would land silently wrong), otherwise
-            # via a fresh offset-0 device copy so the kernel path below handles
-            # ``dst``'s own offset and strides exactly as for an aligned source.
+            # into ``dst`` when it is a plain contiguous buffer of the same
+            # shape at its storage base (the H2D DMA writes host order and
+            # ignores strides, offset and broadcasting, so anything else would
+            # land silently wrong or be refused), otherwise via a fresh offset-0
+            # device copy so the kernel path below handles ``dst``'s own offset,
+            # strides and broadcast exactly as for an aligned source.
             #
             # Warned like RetileWarning: the copy is correct but costs two DMAs
             # instead of a kernel, and a deployment should be able to tell when
@@ -1381,7 +1382,11 @@ def spyre__copy_from(self, dst, non_blocking=False):
                 stacklevel=2,
             )
             cpu_tmp = self.to("cpu")
-            if dst.storage_offset() == 0 and dst.is_contiguous():
+            if (
+                dst.storage_offset() == 0
+                and dst.is_contiguous()
+                and dst.shape == self.shape
+            ):
                 copy_tensor(cpu_tmp, dst, non_blocking)
             else:
                 torch.ops.spyre.copy_from_d2d(
