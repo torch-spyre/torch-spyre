@@ -122,3 +122,6 @@ Torch-Spyre is licensed under the [Apache License 2.0](./LICENSE.txt).
 
 Contributions are welcome! See [CONTRIBUTING.md](./CONTRIBUTING.md) for guidelines on
 how to get involved, submit changes, and run the development workflow.
+
+Please note that this project follows a [Code of Conduct](./CODE_OF_CONDUCT.md).
+By participating you are expected to uphold its terms.
