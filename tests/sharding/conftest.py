@@ -29,10 +29,17 @@ from pathlib import Path
 
 import pytest
 
-from device_env import device_available, mode_usable, promote_vf_mode_to_emulation
+from device_env import (
+    device_available,
+    mode_usable,
+    num_shards,
+    promote_vf_mode_to_emulation,
+    session_promoted,
+)
 from device_suite import (
     DEVICE_MODES,
     device_coverage_verdict,
+    promoted_uncovered_cases,
     session_is_sharding_only,
 )
 
@@ -46,6 +53,11 @@ _device_collected: set[str] = set()
 _device_executed: set[str] = set()
 _suite_collected: set[str] = set()
 _suite_executed: set[str] = set()
+# Wrapper cases that reached their body (a call-phase report, any outcome):
+# in a promoted session these are the second shard shape's only chance to
+# run, so the guard must be able to tell "ran and skipped in its body" from
+# "never ran" (a skipif skip produces no call-phase report).
+_suite_called: set[str] = set()
 
 
 def pytest_configure(config):
@@ -73,6 +85,17 @@ def pytest_collection_modifyitems(items):
             _device_collected.add(item.nodeid)
         if "sharding_device_suite" in item.keywords:
             _suite_collected.add(item.nodeid)
+    if session_promoted():
+        # A promoted session runs the device tests in-process at the
+        # ambient shape and covers the other shapes and modes through the
+        # wrappers' subprocess children. Those children must open the VFIO
+        # device, which this process excludes from the moment its first
+        # in-process device test opens the runtime — so every wrapper (a
+        # stable sort keeps the rest of the order) runs before any device
+        # test does.
+        items[:] = sorted(
+            items, key=lambda item: "sharding_device_suite" not in item.keywords
+        )
 
 
 def pytest_deselected(items):
@@ -92,6 +115,12 @@ def pytest_runtest_logreport(report):
             _device_executed.add(report.nodeid)
         if report.nodeid in _suite_collected:
             _suite_executed.add(report.nodeid)
+            _suite_called.add(report.nodeid)
+    elif report.when == "call" and report.nodeid in _suite_collected:
+        # A body skip (unusable mode, or the ambient shape this session
+        # runs in-process): the case still ran, which is what the
+        # promoted-session check below cares about.
+        _suite_called.add(report.nodeid)
 
 
 def _vf_capable() -> bool:
@@ -139,6 +168,22 @@ def pytest_sessionfinish(session, exitstatus):
         runtime_open=runtime_open,
         collect_only=session.config.option.collectonly,
     )
+    if session_promoted() and not session.config.option.collectonly:
+        # The promotion ran the device tests in-process at one shape only;
+        # the wrappers owe a child run for every other shape and mode. A
+        # case that never reached its body means the second shape silently
+        # disappeared from a plain VF run (issue #6498) — fail the run.
+        uncovered = promoted_uncovered_cases(
+            _suite_collected, _suite_called, num_shards()
+        )
+        if uncovered:
+            verdict = "fail"
+            message = (
+                f"promoted session ran {num_shards()} shards in-process but "
+                f"never ran the wrapper case(s) {', '.join(uncovered)} for "
+                f"the other shapes/modes — fix the wrapper gating instead "
+                f"of skipping"
+            )
     if verdict == "pass":
         return
     terminalreporter = session.config.pluginmanager.get_plugin("terminalreporter")

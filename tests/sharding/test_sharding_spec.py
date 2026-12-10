@@ -332,6 +332,82 @@ def test_vf_mode_is_promoted_to_emulation_before_the_runtime_loads(monkeypatch):
         assert os.environ["FLEX_DEVICE"] == "VF"
 
 
+def test_promotion_flag_tracks_the_vf_rewrite(monkeypatch):
+    """session_promoted() is what lets the wrapper tell a promoted session
+    (VF rewritten by the conftest: in-process tests at one shape, children
+    owed for the others) from a process the user launched directly in an
+    emulation shape (tests run in-process, no children owed)."""
+    import device_env
+    from device_env import promote_vf_mode_to_emulation, session_promoted
+    from torch_spyre._inductor import config as spyre_config
+
+    if not hasattr(torch, "spyre"):
+        pytest.skip(
+            "TORCH_DEVICE_BACKEND_AUTOLOAD=0: torch.spyre is not registered, "
+            "so the runtime-open interplay this test pins cannot exist"
+        )
+    monkeypatch.setattr(torch.spyre, "is_initialized", lambda: False)
+    # The flag is process-global and the conftest may legitimately have set
+    # it (a promoted session); pin only what the calls below do to it, and
+    # restore the ambient value so this test cannot leak a promotion into
+    # the rest of the process.
+    monkeypatch.setattr(device_env, "_promoted_to_emulation", False)
+
+    # promote() rewrites torch_spyre._inductor.config.sencores directly
+    # when that module is already imported; patch() restores it on exit
+    # (see test_vf_mode_is_promoted_to_emulation_before_the_runtime_loads).
+    with spyre_config.patch(sencores=spyre_config.sencores):
+        monkeypatch.setenv("FLEX_DEVICE", "EMUL1p5")
+        monkeypatch.setenv("SENCORES", "8")
+        assert promote_vf_mode_to_emulation() is False
+        assert session_promoted() is False
+
+        monkeypatch.setenv("FLEX_DEVICE", "VF")
+        assert promote_vf_mode_to_emulation() is True
+        assert session_promoted() is True
+
+        # Sticky: a later non-VF no-op does not un-promote the session.
+        monkeypatch.setenv("FLEX_DEVICE", "PF")
+        assert promote_vf_mode_to_emulation() is False
+        assert session_promoted() is True
+
+
+def test_promoted_uncovered_cases_flags_the_missing_shapes():
+    """The promoted-session half of the coverage guard (issue #6498).
+
+    A promoted session runs its device tests in-process at the ambient
+    shape only, so every other collected wrapper case must reach its body
+    (a call-phase report, any outcome — the unusable-mode skip and the
+    ambient-shape skip are body skips). Pure function of the guard's
+    registries, so it is tested here instead of on a VF host.
+    """
+    from device_suite import promoted_uncovered_cases
+
+    add = "tests/sharding/test_sharded_add.py::test_device_suite_in_emulation_shape"
+    all_cases = {
+        f"{add}[EMUL1p5-8]",
+        f"{add}[EMUL1p5-16]",
+        f"{add}[EMUL1p5-small-dma-8]",
+        f"{add}[EMUL1p5-small-dma-16]",
+    }
+
+    # Nothing collected: nothing owed.
+    assert promoted_uncovered_cases(set(), set(), 8) == []
+
+    # Every non-ambient case ran (in any outcome); the ambient case may or
+    # may not have — it is owed nothing.
+    called = all_cases - {f"{add}[EMUL1p5-16]"}
+    assert promoted_uncovered_cases(all_cases, called, 8) == [f"{add}[EMUL1p5-16]"]
+
+    # A body skip counts as ran (mode unusable, ambient skip): only the
+    # case that never reached its body is uncovered.
+    assert promoted_uncovered_cases(all_cases, all_cases, 8) == []
+
+    # A 16-shard ambient session owes the 8-shard cases instead.
+    called = all_cases - {f"{add}[EMUL1p5-8]"}
+    assert promoted_uncovered_cases(all_cases, called, 16) == [f"{add}[EMUL1p5-8]"]
+
+
 def test_session_is_sharding_only():
     """The scoping gate for the VF -> emulation promotion (see conftest).
 
