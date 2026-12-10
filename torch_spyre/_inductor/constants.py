@@ -202,6 +202,7 @@ SPYRE_FP32_OPS = [
     "log",
     "count_non_zero_round_up",
     "count_non_zero_div_ceil",
+    "log1p",
 ]
 
 # Native integer op names.  SpyreOpFuncs.add/mul emit these names directly when
