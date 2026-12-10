@@ -3261,6 +3261,13 @@ def _scan_mutation_layout_inputs(
                 consumer_counts[read.name] += 1
         if not isinstance(op.layout, MutationLayoutSHOULDREMOVE):
             continue
+        # A zero-element writer (a scatter into an empty tensor, say) writes
+        # nothing and is scheduled as a NopKernelSchedulerNode, which emits no
+        # kernel, as upstream Inductor does. It has no sticks to place, so it is
+        # left out of the groups: the stick expression of an empty target is
+        # meaningless and _find_alt_target_stl would fail on it (#4929).
+        if op.is_no_op():
+            continue
         # A sliced mutate_to target collapses to a ReinterpretView.
         target = op.layout.target
         while isinstance(target, ReinterpretView):
@@ -3289,7 +3296,6 @@ def _scan_mutation_layout_inputs(
         # compiles.
         # TODO: a missing feature (#4929); lower a write into an empty tensor to
         # a no-op instead.
-        zero_sized = any(_concrete_int(s) == 0 for s in target_layout.size)
         # A sliced target's own layout describes the slice, not the allocation,
         # so synthesizing an STL from it would under-count its sticks.
         target_stl = _target_device_layout(group[0].layout.target, name)
@@ -3307,26 +3313,17 @@ def _scan_mutation_layout_inputs(
             first_read = next(iter(rw.reads), None)
             in_args = _get_prop_args([first_read], strict=False)
             in_arg = in_args[0] if in_args else None
-            try:
-                alt_stl = _find_alt_target_stl(
-                    target_layout,
-                    target_stl,
-                    output_dep,
-                    in_arg,
-                    # A graph input's storage is caller-owned and sized for its
-                    # current layout; a sparse alt (stick_size times larger) would
-                    # overflow it in the copy-back.  An internal target is
-                    # allocated in the alt layout, so it can take one.
-                    allow_sparse_stick=not is_graph_input,
-                )
-            except Unsupported as e:
-                if zero_sized:
-                    raise Unsupported(
-                        f"zero-sized tensor {name} (size={list(target_layout.size)})"
-                        f" as the target of a mutation such as "
-                        f"index_copy_/index_put_"
-                    ) from e
-                raise
+            alt_stl = _find_alt_target_stl(
+                target_layout,
+                target_stl,
+                output_dep,
+                in_arg,
+                # A graph input's storage is caller-owned and sized for its
+                # current layout; a sparse alt (stick_size times larger) would
+                # overflow it in the copy-back.  An internal target is
+                # allocated in the alt layout, so it can take one.
+                allow_sparse_stick=not is_graph_input,
+            )
             if alt_stl is None:
                 continue
             if not is_graph_input:

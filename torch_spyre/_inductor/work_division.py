@@ -1252,6 +1252,10 @@ def work_division_splits_are_legal(
     Unlike :meth:`WorkDivisionContext.is_legal`, this checks neither a core
     budget nor per-core spans.
     """
+    # A zero-element op emits no kernel (``_iter_computed_buffers`` skips it as
+    # well), so there is no work to divide and nothing to constrain (#4929).
+    if op.is_no_op():
+        return True
     layout = op.get_layout()
     if isinstance(layout, MutationLayoutSHOULDREMOVE):
         layout = layout.real_layout()
