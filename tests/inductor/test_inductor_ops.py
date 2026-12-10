@@ -10802,6 +10802,15 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 # (13*10 = 130 covers 128), exercising the residual clamp in
                 # views.py and the pitch scale in codegen/superdsc.py.
                 "k5s10": lambda x: F.avg_pool2d(x, kernel_size=5, stride=10),
+                # batch>1 with only ONE size-1 spatial output: the removed guard
+                # fired on H_out == 1 or W_out == 1, so cover each alone (with
+                # 2x64x8x8: k8x2s8x2 gives 1x4, k2x8s2x8 gives 4x1).
+                "k8x2s8x2": lambda x: F.avg_pool2d(
+                    x, kernel_size=(8, 2), stride=(8, 2)
+                ),
+                "k2x8s2x8": lambda x: F.avg_pool2d(
+                    x, kernel_size=(2, 8), stride=(2, 8)
+                ),
             },
             "param_sets": {
                 "1x3x8x8": (cached_randn((1, 3, 8, 8)),),
@@ -10820,6 +10829,8 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "k2s2p1_1x3x8x8": "padded H axis reads past the input",
                 "k2s2p1_1x3x24x24": "padded H axis reads past the input",
                 "k2s2p1_2x3x8x8": "padded H axis reads past the input",
+                "k2s2p1_2x64x8x8": "padded H axis reads past the input",
+                "k2s2p1_1x64x128x128": "padded H axis reads past the input",
             },
         },
         # max_pool2d lowers to a native maxpoolfwd SDSC (lower_max_pool2d_with_indices).
@@ -10846,6 +10857,15 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 # (13*10 = 130 covers 128), exercising the residual clamp in
                 # views.py and the pitch scale in codegen/superdsc.py.
                 "k5s10": lambda x: F.max_pool2d(x, kernel_size=5, stride=10),
+                # batch>1 with only ONE size-1 spatial output: the removed guard
+                # fired on H_out == 1 or W_out == 1, so cover each alone (with
+                # 2x64x8x8: k8x2s8x2 gives 1x4, k2x8s2x8 gives 4x1).
+                "k8x2s8x2": lambda x: F.max_pool2d(
+                    x, kernel_size=(8, 2), stride=(8, 2)
+                ),
+                "k2x8s2x8": lambda x: F.max_pool2d(
+                    x, kernel_size=(2, 8), stride=(2, 8)
+                ),
             },
             "param_sets": {
                 "1x3x8x8": (cached_randn((1, 3, 8, 8)),),
@@ -10869,6 +10889,8 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "k2s2p1_1x3x24x24": "padded H axis reads past the input",
                 "k2s2p1_2x3x8x8": "padded H axis reads past the input",
                 "k2s2p1_1x64x8x8": "padded H axis reads past the input",
+                "k2s2p1_2x64x8x8": "padded H axis reads past the input",
+                "k2s2p1_1x64x128x128": "padded H axis reads past the input",
             },
         },
         ("test_repeat", "test_repeat_cpu"): {
