@@ -3848,7 +3848,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             # Hand the solver no cost expression at all and let its
             # lexicographic ladder rank residency, cuts, parallelism and
             # division shape instead. Off this path the expression is unchanged
-            # and still the objective.
+            # and still the objective, also for span-overflow menus of several
+            # tilings (``_extra_tile_tiebreak`` orders their ties).
             logger.debug(
                 "cost objective skipped: auto_coarse_tiling makes tile size and "
                 "cut count decision axes the cost model cannot score"
@@ -3920,7 +3921,12 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             core_tiebreak = self._idle_core_tiebreak(
                 [bufmap[name] for name in feature_names]
             )
-            cost_expr = cost_expr + core_tiebreak
+            # Then the tilings of the span-overflow menus: among plans priced
+            # equally, an op takes the fewest tiles.
+            tile_tiebreak = self._extra_tile_tiebreak(
+                [bufmap[name] for name in sorted(menus) if name in bufmap]
+            )
+            cost_expr = cost_expr + core_tiebreak + tile_tiebreak
         result = solver.plan_layout_and_core_divisions(cost_expr)
         if any(buffer.lx_relayout_plans for buffer in result):
             raise AssertionError("CoOptimizingAllocator does not support LX relayout")
@@ -3974,6 +3980,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     solver.score_ns(),
                     context=context,
                     core_tiebreak=core_tiebreak,
+                    tile_tiebreak=tile_tiebreak,
                 ),
             )
         return result
@@ -3997,6 +4004,32 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 per_core * (config.sencores - buf.sym_cores)
                 for buf in buffers
                 if isinstance(buf, CoreDivisionBuffer)
+            )
+        )
+
+    @staticmethod
+    def _extra_tile_tiebreak(buffers: Sequence[LifetimeBoundBuffer]):
+        """``CostParams.extra_tile_tiebreak_ns`` for every trip past the first of
+        each tiled axis of ``buffers``' ops, over the tile-count symbols the cost
+        model prices.
+
+        The cost model is flat in the tile count where every input follows the
+        tiled dim, so tilings that differ only in their count tie, and the
+        solver could return any of them. This term is too small to outweigh a
+        difference the model does price, or the idle-core term, so it only orders
+        those ties, toward fewer tiles. It is for the span-overflow menus, which
+        never offer untiled: under ``auto_coarse_tiling`` it would also favour
+        leaving an op untiled. A buffer with no tiling to choose contributes a
+        constant, or nothing."""
+        per_trip = _COST_PARAMS.extra_tile_tiebreak_ns
+        if per_trip <= 0:
+            return sympy.Integer(0)
+        return sympy.sympify(
+            sum(
+                per_trip * (count - 1)
+                for buf in buffers
+                if isinstance(buf, CoreDivisionBuffer)
+                for count in buf.sym_tile_counts.values()
             )
         )
 
