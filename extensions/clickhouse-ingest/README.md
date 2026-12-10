@@ -210,11 +210,28 @@ any rank's trace or process, in card count or in model are two runs. The derived
 the files it is given: a retry that is given a subset of the files is a different run, so pass a
 run coordinate whenever a run's files can be ingested in more than one invocation.
 
+The files given are one run, and input that shows otherwise is refused, not merged:
+
+- Files that declare different card counts (`total_cards` / `num_cards`), one card's report of the
+  same kind in two files, or more than one summary file exit 2 with the reason, before anything
+  is written. Two runs of the same size with one file per card cannot be told apart by their
+  content, so keep one run per directory, or pass `--run-id` for each.
+- A file that is not well-formed XML is skipped with a warning, and the other files are still
+  written; `--strict` then exits 1.
+- The run's model is the one the reports declare, else `--model`. A run with neither exits 2 under
+  `--strict`, before anything is written, and otherwise warns and writes rows with no model: those
+  rows get different ids from a later ingest of the same data that does name one.
+- A perf leg whose device layers are all 0 records an `incomplete` reason for every such file. It
+  makes the leg `error` only when no case failed; a failed case keeps the leg `failed`.
+
 ## The model is part of a benchmark's identity (history break)
 
 A model record is named for the model it measured: its `model` tag, else the model in a
-`granite_<model>_bs..` op name, else `granite-8b-fms` for a report that names none. The bare family
-`granite` is no longer written, because it put every granite model of a report into one series.
+`granite_<model>_bs..` op name (everything between `granite_` and `_bs<N>`, underscores included),
+else `granite-8b-fms` for the FMS run's `granite_bs<N>_..` names, which carry no model. An op name
+that matches none of these keeps its own name, so it is its own series and is never filed under
+another model. The bare family `granite` is no longer written, because it put every granite model
+of a report into one series.
 
 **A benchmark id derives from that name, so every id written under the bare `granite` name stops
 receiving points, and the same measurement starts a new series under a new id.** Nothing migrates
