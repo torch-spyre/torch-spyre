@@ -1086,7 +1086,6 @@ def normalize_coordinates(
             fused_term.offset = fused_term.offset * inner_extent + term.offset
             fused_term.num = term.num
             fused_term.den = term.den
-            fused_term.offset = fused_term.offset * term.dim_size + term.offset
             fused_term.dim_size *= term.dim_size
         else:
             if fused_term.dim_size > 1 or fused_term.var is not None:
