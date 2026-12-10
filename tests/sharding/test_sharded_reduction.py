@@ -746,7 +746,7 @@ def test_cross_shard_reduction_with_unequal_local_strides(launched):
     assert torch.equal(y.cpu(), src.sum(1))
 
 
-def test_layout_addresses_same_bytes():
+def test_committed_layout_addresses_default_bytes():
     """Unit test of the chunk-addressing layout predicate (review: it needs
     no device, so CI runs it -- every positive keepdim test is
     @requires_emulation).
@@ -762,7 +762,9 @@ def test_layout_addresses_same_bytes():
 
     from torch_spyre._C import SpyreTensorLayout
     from torch_spyre._inductor.ir import FixedTiledLayout
-    from torch_spyre._inductor.spyre_kernel import _layout_addresses_same_bytes
+    from torch_spyre._inductor.spyre_kernel import (
+        _committed_layout_addresses_default_bytes,
+    )
 
     def tiled(size, stride, stl):
         return FixedTiledLayout(
@@ -786,7 +788,7 @@ def test_layout_addresses_same_bytes():
         dtype,
         {(0,): 1, (2,): 32, (1, 3): 64},
     )
-    assert _layout_addresses_same_bytes(
+    assert _committed_layout_addresses_default_bytes(
         tiled([1, 32, 64], [2048, 64, 1], moved), default
     )
 
@@ -801,14 +803,14 @@ def test_layout_addresses_same_bytes():
         dtype,
         {(0,): 16, (1, 3): 256, (2,): 64},
     )
-    assert _layout_addresses_same_bytes(
+    assert _committed_layout_addresses_default_bytes(
         tiled([16, 64, 256], [16384, 256, 1], permuted),
         SpyreTensorLayout([16, 64, 256], torch.float16),
     )
 
     # Different non-size-1 strides (sizes drop to the same (32, 64)):
     # not the same bytes.
-    assert not _layout_addresses_same_bytes(
+    assert not _committed_layout_addresses_default_bytes(
         tiled(
             [1, 32, 64],
             [4096, 128, 1],
@@ -823,7 +825,7 @@ def test_layout_addresses_same_bytes():
     )
     # A transposed host layout: same dims and groups, different bytes per
     # element.
-    assert not _layout_addresses_same_bytes(
+    assert not _committed_layout_addresses_default_bytes(
         tiled(
             [64, 64],
             [1, 64],
@@ -832,7 +834,7 @@ def test_layout_addresses_same_bytes():
         SpyreTensorLayout([64, 64], torch.float16),
     )
     # A device dim no group covers: not the same bytes.
-    assert not _layout_addresses_same_bytes(
+    assert not _committed_layout_addresses_default_bytes(
         tiled(
             [1, 32, 64],
             [2048, 64, 1],
@@ -846,7 +848,7 @@ def test_layout_addresses_same_bytes():
         default,
     )
     # Different dtype: not the same bytes.
-    assert not _layout_addresses_same_bytes(
+    assert not _committed_layout_addresses_default_bytes(
         tiled(
             [1, 32, 64], [2048, 64, 1], SpyreTensorLayout([1, 32, 64], torch.float16)
         ),
@@ -855,7 +857,7 @@ def test_layout_addresses_same_bytes():
     # Different element arrangement: not the same bytes.
     from torch_spyre._C import ElementArrangement
 
-    assert not _layout_addresses_same_bytes(
+    assert not _committed_layout_addresses_default_bytes(
         tiled(
             [1, 32, 64],
             [2048, 64, 1],
@@ -870,7 +872,7 @@ def test_layout_addresses_same_bytes():
     # Two layouts differing only in that extent are NOT the same bytes. (On
     # the pre-fix canonicalization both groups were dropped and these
     # compared equal.)
-    assert not _layout_addresses_same_bytes(
+    assert not _committed_layout_addresses_default_bytes(
         tiled(
             [1, 32, 64],
             [2048, 64, 1],
@@ -885,7 +887,7 @@ def test_layout_addresses_same_bytes():
     )
     # A padded layout whose row stride carries the padding (each 32-row
     # step advances 80 slots, not 64): not the same bytes.
-    assert not _layout_addresses_same_bytes(
+    assert not _committed_layout_addresses_default_bytes(
         tiled(
             [1, 32, 64],
             [2048, 64, 1],
@@ -901,7 +903,7 @@ def test_layout_addresses_same_bytes():
     # A sub-stick group (32 valid elements in a 64-wide stick, the
     # narrow-output shape) addresses the same bytes: only the low slots
     # are used, at the same offsets the default layout gives them.
-    assert _layout_addresses_same_bytes(
+    assert _committed_layout_addresses_default_bytes(
         tiled(
             [512, 32],
             [32, 1],
