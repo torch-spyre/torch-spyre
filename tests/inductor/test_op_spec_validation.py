@@ -136,6 +136,32 @@ class TestValidateOpSpecsHappyPath(unittest.TestCase):
 
         validate_op_specs([op], stage="test")
 
+    @config.patch({"sencores": 4})
+    def test_ordinary_lx_relayout_without_completed_reduction_metadata(self):
+        op = _make_valid_op_spec("identity")
+        op.args = [op.args[0], op.args[-1]]
+        _mark_as_lx_relayout(op)
+
+        validate_op_specs([op], stage="test")
+
+    @config.patch({"sencores": 4})
+    def test_completed_reduction_route_with_equal_ownership(self):
+        for producers, positions in (
+            ((3, 1), (0, 1, 0, 1)),
+            ((2, 0), (1, 0, 1, 0)),
+        ):
+            with self.subTest(producers=producers, positions=positions):
+                op = _make_valid_op_spec("identity")
+                op.args = [op.args[0], op.args[-1]]
+                _mark_as_lx_relayout(op)
+                op.args[-1].work_division = dataclasses.replace(
+                    op.args[0].work_division
+                )
+                op.completed_producer_cores = producers
+                op.completed_reduction_positions = positions
+
+                validate_op_specs([op], stage="test")
+
     def test_empty_list(self):
         validate_op_specs([], stage="test")
 
@@ -264,6 +290,87 @@ class TestValidateOpSpecsErrors(unittest.TestCase):
             validate_op_specs([op], stage="test")
 
         self.assertIn("the last core of each group", str(ctx.exception))
+
+    @config.patch({"sencores": 4})
+    def test_completed_reduction_positions_require_producers(self):
+        for equal_ownership in (False, True):
+            with self.subTest(equal_ownership=equal_ownership):
+                op = _make_valid_op_spec("identity")
+                op.args = [op.args[0], op.args[-1]]
+                _mark_as_lx_relayout(op)
+                if equal_ownership:
+                    op.args[-1].work_division = dataclasses.replace(
+                        op.args[0].work_division
+                    )
+                op.completed_reduction_positions = (0, 1, 0, 1)
+
+                with self.assertRaises(OpSpecValidationError) as ctx:
+                    validate_op_specs([op], stage="test")
+
+                self.assertIn("the last core of each group", str(ctx.exception))
+
+    @config.patch({"sencores": 4})
+    def test_completed_reduction_bool_producer_is_not_a_core_id(self):
+        op = _make_valid_op_spec("identity")
+        op.args = [op.args[0], op.args[-1]]
+        _mark_as_lx_relayout(op)
+        op.completed_producer_cores = (True, 3)
+        op.completed_reduction_positions = (0, 1, 0, 1)
+
+        with self.assertRaises(OpSpecValidationError) as ctx:
+            validate_op_specs([op], stage="test")
+
+        self.assertIn("must name configured cores", str(ctx.exception))
+
+    @config.patch({"sencores": 4})
+    def test_completed_reduction_producers_require_a_sequence(self):
+        for producers in (None, 1, "13"):
+            with self.subTest(producers=producers):
+                op = _make_valid_op_spec("identity")
+                op.args = [op.args[0], op.args[-1]]
+                _mark_as_lx_relayout(op)
+                op.completed_producer_cores = producers
+                op.completed_reduction_positions = (0, 1, 0, 1)
+
+                with self.assertRaises(OpSpecValidationError) as ctx:
+                    validate_op_specs([op], stage="test")
+
+                self.assertIn("must name configured cores", str(ctx.exception))
+
+    @config.patch({"sencores": 4})
+    def test_completed_reduction_positions_require_a_sequence(self):
+        for positions in (None, 1, "0101", {0: 0, 1: 1, 2: 0, 3: 1}):
+            with self.subTest(positions=positions):
+                op = _make_valid_op_spec("identity")
+                op.args = [op.args[0], op.args[-1]]
+                _mark_as_lx_relayout(op)
+                op.completed_producer_cores = (1, 3)
+                op.completed_reduction_positions = positions
+
+                with self.assertRaises(OpSpecValidationError) as ctx:
+                    validate_op_specs([op], stage="test")
+
+                self.assertIn("one reduction position", str(ctx.exception))
+
+    @config.patch({"sencores": 4})
+    def test_completed_reduction_positions_require_integers(self):
+        for positions in (
+            (False, True, False, True),
+            (0.0, 1.0, 0.0, 1.0),
+            (0, "1", 0, 1),
+            (0, None, 0, 1),
+        ):
+            with self.subTest(positions=positions):
+                op = _make_valid_op_spec("identity")
+                op.args = [op.args[0], op.args[-1]]
+                _mark_as_lx_relayout(op)
+                op.completed_producer_cores = (1, 3)
+                op.completed_reduction_positions = positions
+
+                with self.assertRaises(OpSpecValidationError) as ctx:
+                    validate_op_specs([op], stage="test")
+
+                self.assertIn("positions must be integers", str(ctx.exception))
 
     def test_unexpected_type_in_list(self):
         with self.assertRaises(OpSpecValidationError) as ctx:
