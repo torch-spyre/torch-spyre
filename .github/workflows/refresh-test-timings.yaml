@@ -24,8 +24,9 @@ permissions:
 
 jobs:
   refresh:
-    # On main only: the bot PR is based on the checked-out commit.
-    if: github.repository == 'torch-spyre/torch-spyre' && github.ref == 'refs/heads/main'
+    # TEMP(#7084 test): main plus this throwaway branch, to prove the spyre-ci write path.
+    if: github.repository == 'torch-spyre/torch-spyre' && (github.ref == 'refs/heads/main' ||
+      github.ref == 'refs/heads/test/spyre-ci-token-dispatch')
     # The ingest pool: it is the one that reaches ClickHouse.
     runs-on:
       - x86_64
@@ -33,7 +34,7 @@ jobs:
       - image_ingest
     timeout-minutes: 20
     env:
-      BRANCH: bot/refresh-test-timings
+      BRANCH: bot/timings-token-test   # TEMP(#7084 test): not the real bot branch
       # The client library's single-connection names, carrying the scoped v2 login.
       CLICKHOUSE_HOST: ${{ secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST }}
       CLICKHOUSE_PORT: ${{ (secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_PORT) || ''
@@ -95,8 +96,10 @@ jobs:
           python3 - "${RUNNER_TEMP}/old.json" .github/test_timings.json <<'PYEOF' >> "$GITHUB_OUTPUT"
           import json, sys
           old, new = (json.load(open(p))["configs"] for p in sys.argv[1:])
-          print(f"changed={'true' if old != new else 'false'}")
+          print(f"data_changed={'true' if old != new else 'false'}")
           PYEOF
+          # TEMP(#7084 test): force the write path to run even if the data is unchanged.
+          echo "changed=true" >> "$GITHUB_OUTPUT"
 
       - name: Open or update the PR
         if: steps.diff.outputs.changed == 'true'
@@ -144,12 +147,14 @@ jobs:
               -f sha="${COMMIT_SHA}" >/dev/null
           fi
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          BODY="Weekly regeneration of \`.github/test_timings.json\` by \`tests/scripts/refresh_test_timings.py\` (run ${RUN_URL}).
+          BODY="**Throwaway run testing #7084 (spyre-ci token write path). Do not merge; close me.**
+
+          Weekly regeneration of \`.github/test_timings.json\` by \`tests/scripts/refresh_test_timings.py\` (run ${RUN_URL}).
 
           ${SUMMARY}"
           if gh pr view "${BRANCH}" --json state --jq .state 2>/dev/null | grep -q OPEN; then
             gh pr edit "${BRANCH}" --body "${BODY}"
           else
             gh pr create --head "${BRANCH}" --base main \
-              --title "ci(tests): refresh test timings" --body "${BODY}"
+              --title "[DO NOT MERGE] test: spyre-ci token write path (#7084)" --body "${BODY}"
           fi
