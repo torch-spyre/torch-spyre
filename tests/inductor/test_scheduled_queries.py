@@ -182,6 +182,19 @@ def test_alias_group_unions_storage():
     assert p.storage_live_interval("b") == p.live_interval("b")
 
 
+def test_storage_closes_over_renames_and_aliases():
+    # buf5 renames buf3 (one class); buf5 shares an allocation with c, buf3
+    # does not. Every name of the storage answers the same, from any side.
+    l1, l2 = _leaf(_Op("buf3")), _leaf(_Op("buf5"))
+    r = _leaf(_Op("r", reads=["buf3"]), renames={"buf3": "buf5"})
+    c, d = _leaf(_Op("c")), _leaf(_Op("d", reads=["c"]))
+    shared = {"buf5": 1, "c": 1}
+    p = _program([l1, l2, r, c, d], alloc_id_of=shared.get)
+    assert p.storage_live_interval("buf3") == (0, 4)
+    assert p.storage_live_interval("buf5") == (0, 4)
+    assert p.storage_live_interval("c") == (0, 4)
+
+
 def test_written_never_read_has_an_interval():
     p = _program([_leaf(_Op(n)) for n in ("p", "l1", "l2", "out")])
     assert p.live_interval("out") == (3, 3)

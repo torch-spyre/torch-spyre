@@ -288,11 +288,20 @@ class ScheduledProgram:
 
     def storage_live_interval(self, name: str) -> tuple[int, int] | None:
         """``live_interval`` unioned over every name that shares ``name``'s
-        storage (``alloc_id_of``): what a pass placing memory must keep."""
-        alloc_id = self._alloc_id_of(name)
-        group = set(self._class(name))
-        if alloc_id is not None:
-            group.update(self._storage_groups().get(alloc_id, ()))
+        storage (``alloc_id_of``): what a pass placing memory must keep. The
+        group is closed over both relations: a rename-class member's aliases,
+        and an alias's rename class, belong to the same storage."""
+        group: set[str] = set()
+        pending = [name]
+        while pending:
+            n = pending.pop()
+            if n in group:
+                continue
+            group.add(n)
+            pending.extend(self._class(n))
+            alloc_id = self._alloc_id_of(n)
+            if alloc_id is not None:
+                pending.extend(self._storage_groups().get(alloc_id, ()))
         return _union(self.live_interval(n) for n in sorted(group))
 
     def _storage_groups(self) -> dict[int, list[str]]:
