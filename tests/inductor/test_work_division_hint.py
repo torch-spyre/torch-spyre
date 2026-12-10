@@ -43,6 +43,7 @@ from torch._inductor.ir import NoneLayout
 from torch._inductor.utils import run_and_get_code, InputType
 
 from torch_spyre._inductor import config, spyre_hint
+from torch_spyre._inductor.loop_queries import LoopProgram
 import torch_spyre._inductor.core_mapping as core_mapping_module
 import torch_spyre._inductor.scratchpad.lx_relayout as lx_relayout_module
 import torch_spyre._inductor.scheduler as scheduler_module
@@ -888,7 +889,11 @@ def test_plan_reuse_keeps_materialization_guard_and_retry_recollects():
         ),
         pytest.raises(RuntimeError, match="unmaterialized graph"),
     ):
-        allocator._prepare_buffers(graph, lx_relayout_plans=[])
+        allocator._prepare_buffers(
+            graph,
+            program=LoopProgram(graph.operations, input_names=()),
+            lx_relayout_plans=[],
+        )
     with (
         mock_patch.object(
             allocator, "plan_allocation", side_effect=allocator_module.SolveError
@@ -930,6 +935,7 @@ def test_fixed_plan_handoff_keeps_feature_gates(mode):
     )
     allocator = ScratchpadAllocator(solver, 256)
     graph = _allocation_graph()
+    program = LoopProgram(graph.operations, input_names=())
     with (
         config.patch(
             {"lx_planner_relayout": mode != "off", "ktir_emitter": mode == "ktir"}
@@ -938,16 +944,21 @@ def test_fixed_plan_handoff_keeps_feature_gates(mode):
         mock_patch.object(allocator, "_generate_buffers", return_value=[]) as generate,
         mock_patch.object(allocator, "_append_lx_relayout_destinations"),
     ):
-        allocator._prepare_buffers(graph, lx_relayout_plans=[_relayout_plan()])
+        allocator._prepare_buffers(
+            graph, program=program, lx_relayout_plans=[_relayout_plan()]
+        )
     collect.assert_not_called()
     assert generate.call_args.kwargs == (
-        {} if mode == "unsupported_solver" else {"lx_relayout_plans": []}
+        {"program": program}
+        if mode == "unsupported_solver"
+        else {"lx_relayout_plans": [], "program": program}
     )
 
 
 def test_joint_allocation_does_not_consume_fixed_plan_handoff():
     allocator = allocator_module.CoOptimizingAllocator(GreedyLayoutSolver, 256)
     graph = _allocation_graph()
+    program = LoopProgram(graph.operations, input_names=())
     division_map = allocator_module._DivisionMap({}, set())
     with (
         mock_patch.object(
@@ -959,9 +970,11 @@ def test_joint_allocation_does_not_consume_fixed_plan_handoff():
         ) as build,
         mock_patch.object(allocator_module, "collect_lx_relayout_plans") as collect,
     ):
-        allocator._prepare_buffers(graph, lx_relayout_plans=[_relayout_plan()])
+        allocator._prepare_buffers(
+            graph, program=program, lx_relayout_plans=[_relayout_plan()]
+        )
     collect.assert_not_called()
-    build.assert_called_once_with(graph, {}, division_map)
+    build.assert_called_once_with(graph, {}, division_map, program=program)
 
 
 @pytest.mark.parametrize(
@@ -1448,14 +1461,11 @@ def test_equal_ownership_needs_no_relayout_device(same_division):
 
 
 @config.patch({"sencores": 8})
-@pytest.mark.parametrize("k_fast", [True, False], ids=["k_fast", "ordinary"])
-def test_physical_core_mapping_policy_reaches_codegen_device(k_fast):
-    """#3268: the K-fast-vs-ordinary core mapping policy, proven end to end.
-    A hinted matmul and a hinted pointwise op are compiled in one graph. Under
-    core_id_k_fast_emission the matmul's adjacent cores (0 and 1) differ on K
-    while the pointwise op's differ on B, its first split dim in iteration
-    order. With the flag off the matmul follows iteration order too (B), so
-    the flag is what moves K to the fastest-varying position.
+def test_physical_core_mapping_policy_reaches_codegen_device():
+    """#3268: the K-fast core mapping policy, proven end to end.
+    A hinted matmul and a hinted pointwise op are compiled in one graph. The
+    matmul's adjacent cores (0 and 1) differ on K while the pointwise op's
+    differ on B, its first split dim in iteration order.
 
     K is 128 (two fp16 sticks) because work division counts the stick dim in
     sticks: K=64 is one stick, which cannot be split two ways and is correctly
@@ -1482,10 +1492,7 @@ def test_physical_core_mapping_policy_reaches_codegen_device(k_fast):
         return matmul, pointwise
 
     torch._inductor.codecache.FxGraphCache.clear()
-    with (
-        config.patch(core_id_k_fast_emission=k_fast),
-        _emitted_kernels() as kernels,
-    ):
+    with _emitted_kernels() as kernels:
         matmul_out, pointwise_out = torch.compile(fn, dynamic=False)(device_a, device_b)
     _pnd.reset()
     torch.testing.assert_close(
@@ -1514,9 +1521,7 @@ def test_physical_core_mapping_policy_reaches_codegen_device(k_fast):
 
     assert size_splits(matmul_specs[0]) == [(8, 4), (32, 1), (32, 1), (128, 2)]
     assert size_splits(pointwise_specs[0]) == [(8, 4), (32, 2), (128, 1)]
-    assert sizes_differing_on_cores_0_and_1(matmul_specs[0]) == (
-        [128] if k_fast else [8]
-    )
+    assert sizes_differing_on_cores_0_and_1(matmul_specs[0]) == [128]
     assert sizes_differing_on_cores_0_and_1(pointwise_specs[0]) == [8]
 
 
@@ -2466,7 +2471,7 @@ def test_unhinted_moe_down_route_preserves_the_chosen_split(enabled):
     )
     torch._inductor.codecache.FxGraphCache.clear()
     with (
-        config.patch(lx_planner_relayout=enabled, core_id_k_fast_emission=True),
+        config.patch(lx_planner_relayout=enabled),
         _emitted_kernels() as kernels,
         _capture_backend_output_dirs() as directories,
         _captured_completed_reduction_routes() as route_calls,
@@ -2592,7 +2597,9 @@ def test_lx_relayout_allocation_is_atomic_in_one_greedy_solve(caplog):
 
     solver = allocator._build_solver(buffers)
     with caplog.at_level(logging.DEBUG, logger="spyre.inductor.scratchpad.allocator"):
-        allocation = allocator._solve(solver, graph)
+        allocation = allocator._solve(
+            solver, graph, program=LoopProgram(graph.operations, input_names=())
+        )
         allocator._finalize_lx_relayout_allocation(allocation, graph)
 
     by_name = {buffer.name: buffer for buffer in allocation}
@@ -2641,7 +2648,11 @@ def test_relayout_footprint_uses_device_storage_not_host_strides(host_strides):
 
 def _assert_live_buffers_do_not_share_addresses(graph, buffers, limit):
     allocator = ScratchpadAllocator(GreedyLayoutSolver, limit)
-    allocation = allocator._solve(allocator._build_solver(buffers), graph)
+    allocation = allocator._solve(
+        allocator._build_solver(buffers),
+        graph,
+        program=LoopProgram(graph.operations, input_names=()),
+    )
     assert all(buffer.address is not None for buffer in allocation)
     for index, left in enumerate(allocation):
         for right in allocation[index + 1 :]:
@@ -2870,7 +2881,6 @@ def test_for_each_tile_carried_sum_after_relayout_producer():
         # co-optimization select_allocator drops relayout for solvers that do
         # not decide it, so enabled=True would count zero copies.
         "co_optimizing_lx_planning": False,
-        "core_id_k_fast_emission": True,
     }
 )
 @pytest.mark.parametrize(
@@ -2948,7 +2958,8 @@ def test_completed_reduction_relayout_device(
         root
         for root in roots
         if "shuffle" in root["dscs_"][0]
-        and set(root["coreIdToDsc_"]) == {str(c) for c in range(k - 1, 32, k)}
+        and set(next(iter(root["dscs_"][0].values()))["coreIdsUsed_"])
+        == set(range(k - 1, 32, k))
     ]
     assert len(copies) == int(enabled)
     if enabled:
@@ -3066,7 +3077,13 @@ def test_completed_reduction_can_copy_to_its_sixteen_consumers():
                 replace(spec, completed_producer_cores=invalid), "test"
             )
     root, allocations = _compile_spec(spec)
-    assert root["coreFoldProp_"]["factor_"] == 32
+    # The core fold spans every core on the system, not only the active ones.
+    assert {
+        attr["factor_"]
+        for allocation in allocations
+        for attr in allocation["startAddressCoreCorelet_"]["dim_prop_attr"]
+        if attr["label_"] == "core"
+    } == {32}
     assert "prodConsList" not in root
     source_map, destination_map = [
         allocation["coordinates_"]["coreIdToWkSlice_"] for allocation in allocations

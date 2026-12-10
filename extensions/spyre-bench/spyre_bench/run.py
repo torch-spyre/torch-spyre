@@ -50,6 +50,7 @@ from spyre_bench import (
     planfile,
     quality,
     store as stores,
+    throttling,
 )
 from spyre_bench.cliutil import UsageError
 
@@ -218,6 +219,8 @@ def command_env(rec, vals, quiet, pass_env=(), pass_prefixes=()):
         "BENCH_REPEATS": str(vals["repeats"]),
         "BENCH_CACHE": vals["cache"],
         "BENCH_PROFILE_LEVEL": vals["profile_level"],
+        # Profiler bookkeeping makes GC pauses dominate a measured window.
+        "BENCH_GC_FREEZE": "1" if vals["profile_level"] != "off" else "0",
         "BENCH_RAW_DIR": vals["raw_dir"],
         "BENCH_RAW_REPEAT_DIR": vals["raw_repeat_dir"],
         "BENCH_REPEAT_DIR": vals["repeat_dir"],
@@ -347,6 +350,8 @@ def execute_command(
     truncated=None,
     markers=None,
     sys_root="/sys",
+    proc_root="/proc",
+    throttle=None,
 ):
     """(returncode | None, reason, pinning props | None). Logs are capped; the group is killed on timeout or interrupt.
 
@@ -355,6 +360,9 @@ def execute_command(
 
     `truncated`, when given, receives "stdout" / "stderr" for each capped log. A log that could not be written turns a
     zero exit into reason `log_write_failed:<errno>`; output a detached process writes after the command exits is dropped.
+
+    `throttle`, when given, receives the cgroup CPU bandwidth samples taken either side of the command as
+    [before, after]; either may be None when the cgroup is not observable (see throttling.sample).
     """
     samples = []
     try:
@@ -372,6 +380,8 @@ def execute_command(
     pumps = [Capture(proc.stdout, out_path, max_log), Capture(proc.stderr, err_path, max_log)]
     for pump in pumps:
         pump.start()
+    # Counters are cumulative, so the case is the difference across this pair.
+    before = throttling.sample(proc.pid, proc_root, sys_root) if throttle is not None else None
     started = placement.starttime(proc.pid) if pin else None
     deadline = time.monotonic() + timeout_s
     result = None
@@ -394,6 +404,8 @@ def execute_command(
         kill_group(proc)  # an interrupt or SIGTERM to spyre-bench must not leave the benchmark on the device
         raise
     finally:
+        if throttle is not None:
+            throttle[:] = [before, throttling.resample(before)]
         reap_group(proc)
         finish_pumps(proc, pumps)
     if truncated is not None:
@@ -446,6 +458,47 @@ def read_sidecar(repeat_dir, max_bytes=DEFAULT_METRICS_BYTES):
     props = {str(k): str(v) for k, v in (doc.get("props") or {}).items()} if isinstance(doc.get("props"), dict) else {}
     warm = doc.get("warmup_discarded")
     return samples, props, warm if isinstance(warm, int) and warm >= 0 else 0, notes
+
+
+def declared_cpu(rec, ctx):
+    """The Environment's requested host CPU count for the case, or None.
+
+    Declarative in the catalog and honoured by the placer, so it is what an
+    observed quota is held against.
+    """
+    env = rec.get("environment")
+    cat = ctx.get("catalog")
+    if not env or cat is None:
+        return None
+    spec = cat.effective("Environment", env) or {}
+    cpu = ((spec.get("host") or {}).get("resources") or {}).get("cpu")
+    return cpu if isinstance(cpu, int) and cpu > 0 else None
+
+
+def bandwidth_notes(rec, bw, ctx):
+    """Warnings about the CPU bandwidth a case actually got; never fatal.
+
+    A quota below what the Environment declares, or an affinity mask wider than
+    the quota, skews every wall-clock number: the stack sizes thread pools from
+    the mask and the kernel then freezes it periodically. The run proceeds and
+    the number lands flagged, so the evidence survives.
+    """
+    quota = bw.get("run.exec.cpu_quota_cores")
+    if quota is None:
+        return []
+    out = []
+    declared = declared_cpu(rec, ctx)
+    if declared is not None and float(quota) < declared:
+        out.append(f"cgroup CPU quota is {quota} cores but the Environment declares {declared}")
+    if bw.get("run.exec.cpu_oversubscribed") == "true":
+        out.append(f"affinity mask is wider than the {quota}-core quota, so threads will oversubscribe it")
+    if bw.get("run.clean.throttled") == "true":
+        pct = bw.get("run.clean.throttled_pct")
+        periods = bw.get("run.clean.throttle_periods")
+        out.append(f"the cgroup was CPU-throttled in {periods} periods ({pct}% of the case)")
+    for note in out:
+        print(f"warning: case {rec['name']}: {note}", file=sys.stderr)
+    return out
 
 
 def run_case(rec, ctx, popen):
@@ -508,7 +561,7 @@ def run_case(rec, ctx, popen):
             raise UsageError(str(e)) from None
         argv = pinned.wrap(argv, rdir, uses_wrapper)
         started = now()
-        capped = []
+        capped, bandwidth = [], []
         rc, reason, pinning = execute_command(
             argv,
             command_env(rec, vals, ctx["quiet"], ctx["pass_env"], ctx["pass_prefixes"]),
@@ -523,9 +576,15 @@ def run_case(rec, ctx, popen):
             truncated=capped,
             markers=pinned.markers(rdir),
             sys_root=ctx["sys_root"],
+            proc_root=ctx["proc_root"],
+            throttle=bandwidth,
         )
         pinning = pinned.recorded(pinning)
         ended = now()
+        window_s = (ended - started).total_seconds()
+        bw = throttling.props(*(bandwidth or [None, None])[:2], window_s)
+        if repeat == schedule[0][0]:
+            outcome["_notes"] += bandwidth_notes(rec, bw, ctx)
         samples, props, warm, notes = read_sidecar(rdir, ctx["max_metrics"])
         sidecar_seen = sidecar_seen or (rdir / "metrics.json").is_file()
         notes += [f"{name} log truncated at {ctx['max_log']} bytes" for name in capped]
@@ -544,8 +603,9 @@ def run_case(rec, ctx, popen):
             "reason": reason,
             "started_at": cliutil.utc_stamp(started),
             "ended_at": cliutil.utc_stamp(ended),
-            "duration_s": round((ended - started).total_seconds(), 3),
+            "duration_s": round(window_s, 3),
             **({"pinning": pinning} if pinning else {}),
+            **({"bandwidth": bw} if bw else {}),
             **({"notes": notes} if notes else {}),
         }
         planfile.write_file(out, rdir / "status.json", planfile.dump(info))
@@ -555,7 +615,13 @@ def run_case(rec, ctx, popen):
                 "run.repeat": repeat,
                 "status": status,
                 "samples": samples if status == "ok" else {},
-                "props": {**props, "run.cache": cache, **(pinning or {})},
+                "props": {
+                    **props,
+                    "run.cache": cache,
+                    "run.profile_level": vals["profile_level"],
+                    **(pinning or {}),
+                    **bw,
+                },
                 "warmup_discarded": warm,
             }
         )
@@ -633,6 +699,8 @@ def build_case_result(cat, rec, outcome, ctx):
             "cv_pct": cv_pct(outcome["_repeats"]),
             "warmup_discarded": min([r["warmup_discarded"] for r in warm_ok or ok] or [0]),
             "placement": bool(placement_["nodes"]),
+            # The requirement comes from the policy row; facts carry the observation only.
+            **throttling.validity_facts("any", [r["props"] for r in ok]),
         }
         state, reasons = engine.validity_of(policy, purpose, facts)
         validity = (state, reasons, purpose, "internal")
@@ -980,12 +1048,14 @@ def execute(a, st=None, popen=subprocess.Popen):
         "timeout": timeout,
         "env_file": envf,
         "sys_root": cliutil.pick(a.sys_root, "BENCH_SYS_ROOT", "/sys"),
+        "proc_root": cliutil.pick(a.proc_root, "BENCH_PROC_ROOT", "/proc"),
         "quiet": cliutil.flag_on(a.quiet, "BENCH_QUIET"),
         "ingest_cmd": cliutil.pick(a.ingest_cmd, "BENCH_INGEST_CMD"),
         "ingest_timeout": ingest_timeout,
     }
     # A catalog is used only when one is named: ./benchmarks of whatever directory we happen to be in is not.
-    cat = cliutil.open_catalog(a.catalog, a.central, a.pack, required=False, implicit=False)
+    cat = cliutil.open_catalog(a.catalog, a.central, a.pack, required=False, implicit=False, suites=a.suite_dir)
+    ctx["catalog"] = cat  # bandwidth_notes holds the observed quota against host.resources.cpu
     if cat is not None:
         check_catalog(cat, selected)
     if want_ingest and not a.dry_run:
@@ -1315,6 +1385,7 @@ def parser():
         "--max-raw-bytes", help="raw output size that triggers a warning (BENCH_MAX_RAW_BYTES, default 1 GiB)"
     )
     ap.add_argument("--sys-root", help=argparse.SUPPRESS)  # test hook: a described host topology instead of /sys
+    ap.add_argument("--proc-root", help=argparse.SUPPRESS)  # test hook: a described process tree instead of /proc
     ap.add_argument("--dry-run", action="store_true", help="print the commands; create and run nothing")
     ap.add_argument("--json", action="store_true", help="print run.json (or the dry-run commands)")
     return ap

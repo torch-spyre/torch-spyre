@@ -66,6 +66,7 @@ from torch_spyre._inductor import passes as ts_passes
 from torch_spyre._inductor.constants import RESTICKIFY_OP
 from torch_spyre._inductor.loop_facts import counted_loop_path
 from torch_spyre._inductor.loop_node import all_ops
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
 from torch_spyre._inductor.wsr.for_each_tile import Gather, for_each_tile
 import torch_spyre._inductor.wsr.propagate_named_dims as _pnd
@@ -97,6 +98,8 @@ from for_each_tile_fixtures import (
     abs_add_mul_tiled_reference,
     abs_tiled_fn,
     abs_tiled_reference,
+    mixed_ea_add_tiled_fn,
+    mixed_ea_add_tiled_reference,
     upcast_add_tiled_fn,
     upcast_add_tiled_reference,
     add_tiled_fn,
@@ -106,9 +109,12 @@ from for_each_tile_fixtures import (
     batched_online_softmax_fn,
     carried_expert_sum_fn,
     carried_reduction_fn,
+    cast_to_int32_tiled_fn,
     embedding_restickify_inputs,
     embedding_restickify_table_fn,
     fill_add_tiled_fn,
+    gather_by_body_index_tiled_fn,
+    gather_by_body_index_tiled_reference,
     matmul_x_yt_nested_fn,
     matmul_x_yt_tile_m_fn,
     matmul_x_yt_tile_n_fn,
@@ -457,6 +463,69 @@ class TestForEachTileE2E(_DynamoResetTestCase):
                 )
                 torch.testing.assert_close(inputs[2].cpu(), initial, atol=0, rtol=0)
 
+    def test_cast_to_int32_in_tile_body_matches_eager(self):
+        """`cast_to_int32_tiled_fn` matches a CPU `.to(torch.int32)` reference
+        for every floating source dtype, inside a `for_each_tile` body.
+        `float16`/`bfloat16` additionally round-trip through an extra
+        `float32` conversion fused around the same `lower_trunc` body
+        (`to_dtype`'s `float16_format` branch), so this exercises more than
+        just the plain `float32` case. `self.subTest` reports each dtype's
+        failure independently rather than stopping at the first.
+
+        Input values are quarter-integers (`k / 4` for integer `k`), which
+        `float16` holds exactly, so the comparison is exact (`atol=rtol=0`)
+        without `float16`'s own device round-trip precision loss
+        confounding the result. Includes both positive and negative values
+        so the check exercises `trunc`-toward-zero semantics, not just
+        rounding.
+        """
+        torch.manual_seed(6410)
+        rows, cols, tile_size = 128, 64, 64
+
+        for src_dtype in (torch.float32, torch.float16, torch.bfloat16):
+            with self.subTest(src_dtype=src_dtype):
+                x = (torch.randint(-1000, 1000, (rows, cols)) / 4).to(src_dtype)
+                expected = x.to(torch.int32)
+
+                torch._dynamo.reset()
+                compiled = torch.compile(
+                    cast_to_int32_tiled_fn, fullgraph=True, dynamic=False
+                )
+                with torch.inference_mode():
+                    actual = compiled(x.to(DEVICE_NAME), tile_size=tile_size)
+
+                torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+
+    def test_gather_by_body_index_tiled(self):
+        """A gathered MoE's per-token step: the body casts its index and gathers.
+
+        Repeated entries within a token are fine for a gather, which only reads.
+        Multiples of 1/64 up to 4 survive the device's format (DL16) exactly, so
+        every row must come back bit for bit, and no two rows hold the same
+        values.
+        """
+        tokens, k, experts = 4, 8, 16
+        picked = torch.randint(
+            0, experts, (tokens, k), generator=torch.Generator().manual_seed(0)
+        )
+        entries = picked.float()[..., None].expand(tokens, k, 32).contiguous()
+        pool = (torch.arange(experts * STICK_COLS) % 257 / 64).to(torch.float16)
+        pool = pool.reshape(experts, STICK_COLS)
+        compiled = torch.compile(
+            gather_by_body_index_tiled_fn,
+            backend="inductor",
+            fullgraph=True,
+            dynamic=False,
+        )
+        out = compiled(entries.to(DEVICE_NAME), pool.to(DEVICE_NAME))
+
+        torch.testing.assert_close(
+            out.cpu(),
+            gather_by_body_index_tiled_reference(entries, pool),
+            atol=0,
+            rtol=0,
+        )
+
     def test_computed_where_condition_in_broadcast_tile(self):
         from torch_spyre.ops.fallbacks import FallbackWarning
 
@@ -552,7 +621,7 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         own read's index, resolved by name and index. The input is passed twice
         because one tile read twice in a body is a separate gap (#6479).
         """
-        from torch_spyre._inductor import insert_restickify as restickify
+        from torch_spyre._inductor import pass_utils
 
         X = cached_xavier((M, K))
         ref = dl16_round(X.float()) @ dl16_round(X.float()).T
@@ -577,7 +646,7 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         with (
             torch._inductor.config.patch(force_disable_caches=True),
             patch.object(
-                restickify, "_moved_loop_term", wraps=restickify._moved_loop_term
+                pass_utils, "moved_loop_term", wraps=pass_utils.moved_loop_term
             ) as moved_loop_term,
         ):
             compiled = torch.compile(self_split_k, backend="inductor", fullgraph=True)
@@ -917,6 +986,31 @@ class TestForEachTilePointwiseE2E(_DynamoResetTestCase):
 
     def test_upcast_add_in_body_downcast_after_loop(self):
         self._check_upcast_add_tiled(downcast_in_body=False)
+
+    def _check_mixed_ea_add_tiled(self, upcast_in_body):
+        """A mixed-EA add in a loop body: the shuffle joins the consumer's loop.
+
+        Multiples of 1/64 below 5 are exact in fp16 and fp32, so a staggered
+        stick read as standard cannot hide inside a tolerance.
+        """
+        A = (torch.arange(STICK_ROWS * STICK_COLS) % 257 / 64).to(torch.float16)
+        A = A.reshape(STICK_ROWS, STICK_COLS)
+        B = (torch.arange(STICK_ROWS * STICK_COLS) % 131 / 64).float()
+        B = B.reshape(STICK_ROWS, STICK_COLS)
+        compiled = torch.compile(
+            mixed_ea_add_tiled_fn, backend="inductor", fullgraph=True, dynamic=False
+        )
+        out = compiled(A.to(DEVICE_NAME), B.to(DEVICE_NAME), 64, upcast_in_body)
+
+        torch.testing.assert_close(
+            out.cpu(), mixed_ea_add_tiled_reference(A, B), atol=0, rtol=0
+        )
+
+    def test_mixed_ea_add_tiled_upcast_in_body(self):
+        self._check_mixed_ea_add_tiled(upcast_in_body=True)
+
+    def test_mixed_ea_add_tiled_upcast_before_loop(self):
+        self._check_mixed_ea_add_tiled(upcast_in_body=False)
 
     def test_abs_add_mul_tiled_small(self):
         A = cached_randn((ROWS, COLS))
@@ -1351,17 +1445,18 @@ class _CollectRegions(CustomPreSchedulingPasses):
         # The leaf ops in program order: graph.operations now keeps its
         # LoopNodes after the pipeline (they reach the scheduler as nodes),
         # and its leaf ops are exactly the flat list the pipeline used to
-        # leave.  The passes that call prescribed_regions run inside the pass
-        # loop, where they see this flat view (OpsView).
+        # leave.  The program is built from the tree (graph.operations), as
+        # the passes that call prescribed_regions build it; its slots are
+        # positions in the flat list, which the slicing assertions index.
         cls.operations = list(all_ops(graph.operations))
-        cls.regions = prescribed_regions(cls.operations)
+        cls.regions = prescribed_regions(LoopProgram(graph.operations))
 
 
 class TestPrescribedRegionsE2E(_DynamoResetTestCase):
     """``prescribed_regions`` on real spliced graphs.
 
-    A region is every op between the first and last op one outermost
-    ``for_each_tile`` loop stamped.  These tests compile the loop and read the
+    A region is the span of one outermost ``for_each_tile`` loop: every op its
+    node's body holds, stamped or not.  These tests compile the loop and read the
     regions off the graph at the end of the pre-scheduling pipeline.
     """
 
@@ -1744,7 +1839,7 @@ class TestForEachTileGraphShapesE2E(_DynamoResetTestCase):
         to build a full, untiled relayout copy of `table` inside the loop
         body -- a copy whose per-core span (403 MB) only clears the 256 MB
         hardware limit if the work-division planner is free to split its row
-        dim across cores. Before the fix, _transfer_loop_info left the
+        dim across cores. Before the fix, place_copy_in_consumer_loops left the
         embedding consumer's own loop_tiled_dims on that copy's deep-copied
         LoopMember, which coarse_tile_local_dim_split_domains misread as
         "the copy's row dim is loop-tiled" and pinned its core split to 1,
@@ -1766,7 +1861,7 @@ class TestForEachTileGraphShapesE2E(_DynamoResetTestCase):
         shared ``_check`` helper: ``_check``'s ``ops=`` check looks for a
         literal ``op='ReStickifyOpHBM'`` in the generated SDSC source, which
         is how restickify shows up for the *other* tests in this class (a
-        per-trip relayout handled by ``_transfer_loop_info``'s first
+        per-trip relayout handled by ``place_copy_in_consumer_loops``'s first
         branch). The copy this test exercises is the *loop-invariant*
         full-table case handled by that function's ``elif hasattr(op,
         "loop_member")`` branch -- the one the fix touches -- which SDSC
@@ -2484,6 +2579,46 @@ class TestASymbolicTripCountRunsAtEverySize(_DynamoResetTestCase):
         self.assertEqual(counters["stats"]["unique_graphs"], 1)
 
 
+def _length_tiled_sum_and_mean_fn(x: torch.Tensor):
+    """Sum over a varying length, then divide by the length after the loop."""
+    from torch_spyre._inductor.wsr import for_each_tile
+
+    rows = x.shape[0]
+    torch._check(rows >= 128)
+    torch._check(rows <= 512)
+    torch._check(rows % 64 == 0)
+
+    def body(acc, tiles):
+        (tile,) = tiles
+        return acc + tile.sum(dim=0, keepdim=True), None
+
+    acc, _ = for_each_tile(
+        body, (x,), dims=(0,), tile_size=64, init=x.new_zeros((1, x.shape[1]))
+    )
+    return acc, acc / rows
+
+
+class TestDivideByADeclaredLength(_DynamoResetTestCase):
+    """A declared size read as a value (``acc / rows``) is refused at compile."""
+
+    SPEC = {"min": 128, "max": 512, "granularity": 64}
+
+    @expects_raise
+    def test_size_used_as_a_value_is_refused(self):
+        # TODO: when a declared size can be read as a value, this becomes a
+        # positive test: one graph, and ``mean == acc / rows`` at every size.
+        from torch._inductor.exc import InductorError
+
+        x = torch.randn(512, 64, dtype=torch.float16)
+        y = x.to(DEVICE_NAME, dynamic={0: self.SPEC})
+        y.resize_((256, 64))
+        compiled = torch.compile(_length_tiled_sum_and_mean_fn, fullgraph=True)
+        with self.assertRaisesRegex(
+            InductorError, "declared dynamic size used as a value"
+        ):
+            compiled(y)
+
+
 # #6496: shapes for a loop whose first reduction is over rows of Q and whose
 # body also has ops of other sizes (the K page), with Q built before the loop.
 FS_E, FS_KV, FS_QG, FS_D, FS_N, FS_PAGES = 4, 2, 4, 128, 128, 2
@@ -2682,6 +2817,205 @@ class TestForEachTileCallerOwnedOutputE2E(_DynamoResetTestCase):
                 out=dest,
             )
 
+    @staticmethod
+    def _split_fn(out_dim, read_after=False):
+        """Tile ``i`` of ``x @ y`` along ``out_dim`` is written into ``dest``."""
+
+        def fn(x, y, dest):
+            def body(_, ops):
+                a, b = ops
+                return None, a @ b
+
+            dims = (0, None) if out_dim == 0 else (None, 1)
+            for_each_tile(
+                body, (x, y), dims=dims, tile_size=64, out_dim=out_dim, out=dest
+            )
+            return dest * 2 if read_after else None
+
+        return fn
+
+    @staticmethod
+    def _split_operands():
+        x = cached_xavier((128, 256))
+        y = cached_xavier((256, 128), differentiation=1)
+        ref = dl16_round(x.float()) @ dl16_round(y.float())
+        return x.to(DEVICE_NAME), y.to(DEVICE_NAME), ref
+
+    def _run_recording(self, fn, *args):
+        """``_run``, recording where the loop's ops sit (``_record_loop_membership``)."""
+        result: dict = {}
+        with (
+            # A cache hit would skip the pipeline the recorder inspects.
+            torch._inductor.config.patch(force_disable_caches=True),
+            patch.object(
+                ts_passes, "CustomPreSchedulingPasses", _record_loop_membership(result)
+            ),
+        ):
+            out = self._run(fn, *args)
+        return out, result
+
+    def test_out_dim_int_writes_each_tile_in_place(self):
+        """``out_dim=int`` writes tile ``i`` into the caller's tensor at the loop variable.
+
+        The write position is the step counter, which starts at 0 and steps by 1 like
+        the loop variable. The loop body holds only the matmul and the write, with no
+        copy of the destination, along dim 0 and along dim 1 (where ``out=None`` folds
+        the stacked tiles with a copy).
+        """
+        x, y, ref = self._split_operands()
+        for out_dim in (0, 1):
+            with self.subTest(out_dim=out_dim):
+                dest = torch.zeros(128, 128, dtype=torch.float16).to(DEVICE_NAME)
+                _, result = self._run_recording(self._split_fn(out_dim), x, y, dest)
+                self.assertEqual(result["top_level"], [])
+                self.assertEqual(len(result["in_body"]), 2, result["in_body"])
+                torch.testing.assert_close(
+                    dest.cpu().float(), ref, atol=1e-2, rtol=1e-2
+                )
+
+    def test_out_dim_int_into_an_indirect_access_destination(self):
+        """The indirect-access layout (rows outermost) is written in place as well.
+
+        A read of the destination later in the same graph sees every tile.
+        """
+        from torch_spyre.model_utils import _dma_to_spyre_indirect_access
+
+        x, y, ref = self._split_operands()
+        initial = torch.full((128, 128), 3.0, dtype=torch.float16)
+        dest = _dma_to_spyre_indirect_access(initial)
+        doubled, result = self._run_recording(
+            self._split_fn(0, read_after=True), x, y, dest
+        )
+        self.assertEqual(result["top_level"], [])
+        self.assertEqual(len(result["in_body"]), 2, result["in_body"])
+        torch.testing.assert_close(dest.cpu().float(), ref, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(doubled.cpu().float(), ref * 2, atol=2e-2, rtol=1e-2)
+
+    def test_out_dim_int_with_a_declared_trip_count(self):
+        """One graph writes the tiles at every declared size, one trip included.
+
+        ``dest`` is a static scratch sized for the largest ``x``, passed whole, whose
+        rows past the tiles keep their value, or a tensor declared like ``x``, passed
+        as ``dest.narrow(0, 0, x.shape[0])`` so the splice can prove the tiles fit. A
+        second loop reads the rows back.
+        """
+        from torch._dynamo.utils import counters
+
+        spec = {"min": 64, "max": 512, "granularity": 64}
+        x_cpu = cached_xavier((512, 128))
+        w_cpu = cached_xavier((128, 128), differentiation=1)
+        ref = dl16_round(x_cpu.float()) @ dl16_round(w_cpu.float())
+        w = w_cpu.to(DEVICE_NAME)
+
+        def fn(x, w, dest, declared):
+            def body(_, ops):
+                a, b = ops
+                return None, a @ b
+
+            if declared:
+                dest = dest.narrow(0, 0, x.shape[0])
+            for_each_tile(
+                body, (x, w), dims=(0, None), tile_size=64, out_dim=0, out=dest
+            )
+            _, doubled = for_each_tile(
+                lambda _, t: (None, t[0] * 2),
+                (dest.narrow(0, 0, x.shape[0]),),
+                dims=0,
+                tile_size=64,
+                out_dim=0,
+            )
+            return doubled
+
+        for declared in (False, True):
+            with self.subTest(declared_destination=declared):
+                torch._dynamo.reset()
+                counters.clear()
+                x = x_cpu.to(DEVICE_NAME, dynamic={0: spec})
+                compiled = torch.compile(fn, fullgraph=True)
+                with torch.inference_mode(), config.patch(backend_loop_unroll=False):
+                    for rows in (128, 64, 512, 192):
+                        x.resize_((rows, 128))
+                        initial = torch.full((512, 128), 3.0, dtype=torch.float16)
+                        expected = initial.float()
+                        expected[:rows] = ref[:rows]
+                        if declared:
+                            dest = initial.to(DEVICE_NAME, dynamic={0: spec})
+                            dest.resize_((rows, 128))
+                            expected = expected[:rows]
+                        else:
+                            dest = initial.to(DEVICE_NAME)
+                        doubled = compiled(x, w, dest, declared)
+                        torch.testing.assert_close(
+                            dest.cpu().float(),
+                            expected,
+                            atol=1e-2,
+                            rtol=1e-2,
+                            msg=f"at {rows} rows",
+                        )
+                        torch.testing.assert_close(
+                            doubled.cpu().float(),
+                            ref[:rows] * 2,
+                            atol=2e-2,
+                            rtol=1e-2,
+                            msg=f"read back at {rows} rows",
+                        )
+                self.assertEqual(counters["stats"]["unique_graphs"], 1)
+
+    def test_out_dim_1_with_a_declared_trip_count(self):
+        """A loop over a declared dim writes its tiles along dim 1 of ``dest``.
+
+        A stacked output refuses that (#6832); ``out=`` writes each tile in place.
+        ``w`` is ``[N, K]`` with ``N`` declared, as a linear layer stores it, and the
+        columns of ``dest`` past ``N`` keep their value.
+        """
+        from torch._dynamo.utils import counters
+
+        spec = {"min": 64, "max": 512, "granularity": 64}
+        x_cpu = cached_xavier((128, 128))
+        w_cpu = cached_xavier((512, 128), differentiation=1)
+        ref = dl16_round(x_cpu.float()) @ dl16_round(w_cpu.float()).T
+        x = x_cpu.to(DEVICE_NAME)
+
+        def fn(x, w, dest):
+            def body(_, ops):
+                a, b = ops
+                return None, a @ b.T
+
+            for_each_tile(
+                body, (x, w), dims=(None, 0), tile_size=64, out_dim=1, out=dest
+            )
+            _, doubled = for_each_tile(
+                lambda _, t: (None, t[0] * 2), (dest,), dims=0, tile_size=64, out_dim=0
+            )
+            return doubled
+
+        counters.clear()
+        w = w_cpu.to(DEVICE_NAME, dynamic={0: spec})
+        compiled = torch.compile(fn, fullgraph=True)
+        with torch.inference_mode(), config.patch(backend_loop_unroll=False):
+            for rows in (128, 64, 512, 192):
+                w.resize_((rows, 128))
+                initial = torch.full((128, 512), 3.0, dtype=torch.float16)
+                expected = initial.float()
+                expected[:, :rows] = ref[:, :rows]
+                dest = initial.to(DEVICE_NAME)
+                doubled = compiled(x, w, dest)
+                torch.testing.assert_close(
+                    dest.cpu().float(),
+                    expected,
+                    atol=1e-2,
+                    rtol=1e-2,
+                    msg=f"at {rows} rows",
+                )
+                torch.testing.assert_close(
+                    doubled.cpu().float(),
+                    expected * 2,
+                    atol=2e-2,
+                    rtol=1e-2,
+                    msg=f"read back at {rows} rows",
+                )
+        self.assertEqual(counters["stats"]["unique_graphs"], 1)
+
     def test_gather_rows_into_caller_pool(self):
         """KV-cache-style write into a pool uploaded with the default layout.
 
@@ -2784,6 +3118,55 @@ class TestForEachTileCallerOwnedOutputE2E(_DynamoResetTestCase):
                     msg=f"at {trips} trips",
                 )
         self.assertEqual(counters["stats"]["unique_graphs"], 1)
+
+
+class TestForEachTileZeroTilesE2E(_DynamoResetTestCase):
+    """A walk of zero tiles on the card: no loop runs, so the carry is init exactly.
+
+    The device loop runs its first trip before it tests its count (a device-read
+    ``active_count`` of 0 still runs one), so only a count that is zero at compile
+    time can skip the loop, and for_each_tile then emits none.
+    """
+
+    def test_static_zero_rows_return_init(self):
+        def fn(x, init):
+            (acc,), _ = for_each_tile(
+                lambda carry, tiles: ((carry[0] + tiles[0],), None),
+                (x,),
+                dims=0,
+                tile_size=1,
+                init=(init,),
+            )
+            return acc
+
+        init = torch.full((1, 64), 100.0, dtype=torch.float16)
+        x = torch.ones(0, 64, dtype=torch.float16).to(DEVICE_NAME)
+        init_dev = init.to(DEVICE_NAME)
+        got = torch.compile(fn, dynamic=False, fullgraph=True)(x, init_dev)
+        torch.testing.assert_close(got.cpu(), init, atol=0, rtol=0)
+        self.assertNotEqual(
+            got.untyped_storage().data_ptr(),
+            init_dev.untyped_storage().data_ptr(),
+            "the compiled carry aliases init",
+        )
+
+    def test_empty_gather_index_returns_init(self):
+        def fn(pool, idx, init):
+            (acc,), _ = for_each_tile(
+                lambda carry, tiles: ((carry[0] + tiles[0],), None),
+                (pool,),
+                dims=Gather(0, idx),
+                tile_size=1,
+                init=(init,),
+            )
+            return acc
+
+        pool = torch.ones(8, 64, dtype=torch.float16).to(DEVICE_NAME)
+        idx = torch.zeros(0, dtype=torch.int32).to(DEVICE_NAME)
+        init = torch.full((1, 64), 5.0, dtype=torch.float16)
+        compiled = torch.compile(fn, dynamic=False, fullgraph=True)
+        got = compiled(pool, idx, init.to(DEVICE_NAME))
+        torch.testing.assert_close(got.cpu(), init, atol=0, rtol=0)
 
 
 if __name__ == "__main__":
