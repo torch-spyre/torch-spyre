@@ -101,6 +101,9 @@ _EXPECTED_LOOP_SPEC_SCHEMA = {
     "count_symbol_bounds": "dict[str, tuple[int, int]]",
     "count_symbol_sources": "dict[str, tuple[int, int]]",
     "count_from_buffer": "CountSource | None",
+    # Compile time only: always None in a finished kernel (codegen refuses
+    # one that is not), so it never enters the bundle key.
+    "pending_count_source": "tuple | None",
 }
 
 
