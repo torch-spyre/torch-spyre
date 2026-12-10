@@ -605,3 +605,17 @@ def test_the_entry_age_probe_reads_the_cache(monkeypatch, tmp_path):
     (tmp_path / "k" / "entry").write_text("")
     assert pp._fx_cache_written_before("k", time.time() + 1)
     assert not pp._fx_cache_written_before("k", time.time() - 60)
+
+
+def test_an_in_flight_temp_file_is_not_a_cache_entry(monkeypatch, tmp_path):
+    from torch._inductor.codecache import FxGraphCache
+
+    monkeypatch.setattr(
+        FxGraphCache, "_get_tmp_dir_for_key", lambda key: str(tmp_path / key)
+    )
+    (tmp_path / "k").mkdir()
+    (tmp_path / "k" / ".123.456.tmp").write_text("")
+    assert not pp._fx_cache_has("k")
+    assert not pp._fx_cache_written_before("k", time.time() + 1)
+    (tmp_path / "k" / "entry").write_text("")
+    assert pp._fx_cache_has("k")

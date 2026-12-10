@@ -751,14 +751,19 @@ def _fx_cache_holds(*args: Any, **kwargs: Any) -> bool:
     return _fx_cache_has(_fx_cache_key(*args, **kwargs))
 
 
+def _fx_cache_entries(key: str) -> list[os.DirEntry]:
+    from torch._inductor.codecache import FxGraphCache
+
+    # Skips another process's in-flight write_atomic temp file, as FxGraphCache does.
+    with os.scandir(FxGraphCache._get_tmp_dir_for_key(key)) as entries:
+        return [entry for entry in entries if not entry.name.startswith(".")]
+
+
 def _fx_cache_written_before(key: Optional[str], when: float) -> bool:
     if key is None:
         return False
     try:
-        from torch._inductor.codecache import FxGraphCache
-
-        with os.scandir(FxGraphCache._get_tmp_dir_for_key(key)) as entries:
-            mtimes = [entry.stat().st_mtime for entry in entries]
+        mtimes = [entry.stat().st_mtime for entry in _fx_cache_entries(key)]
         return bool(mtimes) and max(mtimes) < when
     except Exception:
         return False
@@ -768,10 +773,7 @@ def _fx_cache_has(key: Optional[str]) -> bool:
     if key is None:
         return False
     try:
-        from torch._inductor.codecache import FxGraphCache
-
-        key_dir = FxGraphCache._get_tmp_dir_for_key(key)
-        return os.path.isdir(key_dir) and any(True for _ in os.scandir(key_dir))
+        return bool(_fx_cache_entries(key))
     except Exception:
         return False
 
