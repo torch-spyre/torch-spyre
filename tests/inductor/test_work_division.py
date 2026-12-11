@@ -235,6 +235,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             graph=_residency_graph(op),
             name="buf",
             uses=[0, 1],
+            span=(0, 1),
             op=op,
             mutated_buffers={"buf"},
             graph_output_names={"buf"},
@@ -293,6 +294,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                 graph=_residency_graph(op),
                 name="buf",
                 uses=[0, 1],
+                span=(0, 1),
                 op=op,
                 mutated_buffers=set(),
                 graph_output_names=set(),
@@ -360,6 +362,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                     "graph": _residency_graph(op),
                     "name": "buf",
                     "uses": [0, 1],
+                    "span": (0, 1),
                     "op": op,
                     "mutated_buffers": set(),
                     "graph_output_names": set(),
@@ -480,6 +483,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             "graph": graph,
             "name": "carry",
             "uses": [0, 1],
+            "span": (0, 1),
             "mutated_buffers": {"carry"},
             "graph_output_names": set(),
             "reinterpret_output_names": set(),
@@ -540,6 +544,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             "graph": graph,
             "name": "carry",
             "uses": [0, 1],
+            "span": (0, 1),
             "mutated_buffers": {"carry"},
             "graph_output_names": {"carry"},
             "reinterpret_output_names": set(),
@@ -611,6 +616,7 @@ class TestRestickifyBarrierDeferredOnJointPath(unittest.TestCase):
             "graph": _residency_graph(self.op),
             "name": "buf",
             "uses": [0, 1],
+            "span": (0, 1),
             "op": self.op,
             "mutated_buffers": set(),
             "graph_output_names": set(),
@@ -702,7 +708,12 @@ class TestEmptyLxEligibility(unittest.TestCase):
             allocator_module, "clone_at_graph_boundaries", return_value=True
         ):
             reason = allocator._input_residency_reason(
-                graph, "value", [0, 1], mutated_buffers=set(), division_is_fixed=False
+                graph,
+                "value",
+                [0, 1],
+                span=(0, 1),
+                mutated_buffers=set(),
+                division_is_fixed=False,
             )
         self.assertEqual(reason, "empty tensor")
         with patch.object(allocator, "_op_output_good_for_lx_reuse", return_value=True):
@@ -711,6 +722,7 @@ class TestEmptyLxEligibility(unittest.TestCase):
                 "value",
                 [0, 1],
                 SimpleNamespace(layout=empty),
+                span=(0, 1),
                 mutated_buffers=set(),
                 graph_output_names=set(),
                 reinterpret_output_names=set(),
@@ -746,6 +758,7 @@ class TestMutatedInputLxEligibility(unittest.TestCase):
                             nonempty,
                             "value",
                             [0, 1],
+                            span=(0, 1),
                             mutated_buffers={"value"},
                             division_is_fixed=division_is_fixed,
                         ),
@@ -757,6 +770,7 @@ class TestMutatedInputLxEligibility(unittest.TestCase):
                     empty,
                     "value",
                     [0, 1],
+                    span=(0, 1),
                     mutated_buffers={"other"},
                     division_is_fixed=False,
                 ),
@@ -4349,7 +4363,9 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             ),
             patch.object(allocator, "_enumerate_core_divisions") as enumerate_divs,
         ):
-            divisions = allocator._division_map(graph).divisions
+            divisions = allocator._division_map(
+                graph, program=LoopProgram(graph)
+            ).divisions
 
         self.assertEqual(divisions[op.name], [fixed])
         enumerate_divs.assert_not_called()
@@ -4450,7 +4466,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 side_effect=lambda _op, splits: splits == safe,
             ) as is_legal,
         ):
-            division_map = allocator._division_map(graph)
+            division_map = allocator._division_map(graph, program=LoopProgram(graph))
             divisions = division_map.divisions[op.name]
 
         self.assertEqual(divisions, [CoreDivision(splits={m: 8})])
@@ -4554,7 +4570,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 return_value=True,
             ),
         ):
-            division_map = allocator._division_map(graph)
+            division_map = allocator._division_map(graph, program=LoopProgram(graph))
 
         self.assertEqual(
             division_map.divisions[op.name],
@@ -4662,7 +4678,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 AssertionError, r"over_budget_out: .*over the 32-core budget"
             ),
         ):
-            allocator._division_map(graph)
+            allocator._division_map(graph, program=LoopProgram(graph))
 
     def test_a_tiling_the_applied_graph_outgrew_is_refused(self):
         """A tiled buffer's applied footprint must fit the one it was placed at."""
@@ -5194,8 +5210,9 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
                 side_effect=lambda op, *_: aligned if op.name == "mul" else None,
             ) as align,
         ):
+            graph = MagicMock(operations=list(ops.values()))
             division_map = self.allocator._division_map(
-                MagicMock(operations=list(ops.values()))
+                graph, program=LoopProgram(graph)
             )
         self.assertEqual(
             division_map.divisions,
