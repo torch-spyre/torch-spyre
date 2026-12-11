@@ -36,7 +36,6 @@ from torch_spyre._C import SpyreTensorLayout, get_device_size_in_bytes
 from .constants import (
     RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT,
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
-    STAGGERED_EAS,
 )
 from .pass_utils import (
     compute_restickify_needed,
@@ -115,17 +114,15 @@ class EdgeCostMap:
         construction from introducing it: such an edge is infeasible, not
         trusted.
 
-        A size-1 target is built STANDARD, so from a staggered ``in_stl``
-        (DL16_TO_FP32, e.g. an fp16 -> fp32 cast on device) it would drop the
-        stagger and read wrong data (#5856). Such an edge is infeasible too. The
-        check is per ``in_stl`` because one candidate set can mix STANDARD and
-        staggered inputs while sharing the synthetic output.
+        A size-1 target is built STANDARD. A restickify moves each element as if
+        its stick were in STANDARD order, so a staggered ``in_stl`` (DL16_TO_FP32,
+        e.g. an fp16 -> fp32 cast on device) is shuffled back to STANDARD first
+        (``_mark_mismatched_ea``, ``restickify_requires_STANDARD``). The stagger
+        is not dropped, so a staggered input is feasible here too (#5856).
         """
         tgt_stick = device_coordinates(tgt, self.dep, None)[-1]
         if tgt_stick.free_symbols:
             return True
-        if in_stl.element_arrangement in STAGGERED_EAS:
-            return False
         out_stick = device_coordinates(target_stl, self._target_dep, None)[-1]
         return not out_stick.free_symbols
 

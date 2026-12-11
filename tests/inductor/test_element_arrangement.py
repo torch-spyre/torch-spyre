@@ -984,16 +984,21 @@ def test_staggered_write_with_orderless_reads(program):
     assert torch.equal(restored.cpu(), round_trip(a, b, idx))
 
 
-@expects_raise
-def test_pad_of_staggered_with_odd_fp32_sticks_raises():
-    """A DL16_TO_FP32 stick dim of 3 fp32 sticks has no room for its last pair."""
+def test_pad_of_staggered_with_odd_fp32_sticks():
+    """A DL16_TO_FP32 stick dim of 3 fp32 sticks has no room for its last pair.
+
+    The pad's writes cannot keep the stagger, so its output stays STANDARD and the
+    staggered source is shuffled back first.
+    """
     a = _small_int_fp16((4, 96), 7)
 
     def fn(a):
         return torch.nn.functional.pad(a.float(), (0, 0, 0, 4))
 
-    with pytest.raises(InductorError, match="not whole units"):
-        torch.compile(fn)(a.to(DEVICE_NAME))
+    torch._dynamo.reset()
+    result = torch.compile(fn)(a.to(DEVICE_NAME))
+    assert_ea(result, ElementArrangement.STANDARD)
+    assert torch.equal(result.cpu(), fn(a))
 
 
 @expects_raise
@@ -1009,17 +1014,21 @@ def test_cat_of_staggered_and_standard_raises():
         torch.compile(fn)(a.to(DEVICE_NAME), c.to(DEVICE_NAME))
 
 
-@expects_raise
-def test_pad_of_staggered_inside_stick_pair_raises():
-    """A pad that splits DL16_TO_FP32 stick pairs cannot keep the stagger."""
+def test_pad_of_staggered_inside_stick_pair():
+    """A pad that splits DL16_TO_FP32 stick pairs cannot keep the stagger.
+
+    The output stays STANDARD and the staggered source is shuffled back first.
+    """
     a = _small_int_fp16((4, 64), 7)
 
     def fn(a):
         # Width 128 leaves room for whole pairs; both fills and the copy split one.
         return torch.nn.functional.pad(a.float(), (32, 32))
 
-    with pytest.raises(InductorError, match="not whole units"):
-        torch.compile(fn)(a.to(DEVICE_NAME))
+    torch._dynamo.reset()
+    result = torch.compile(fn)(a.to(DEVICE_NAME))
+    assert_ea(result, ElementArrangement.STANDARD)
+    assert torch.equal(result.cpu(), fn(a))
 
 
 @pytest.mark.parametrize("tokens", [1, 64])
@@ -1180,16 +1189,6 @@ def _build_ea_dci_tests():
 EA_D2H_TEST_PARAMS = _build_ea_dci_tests()
 
 
-def _whole_stick_pairs_rejected(expected_ea, shape):
-    # fp16 -> fp32 restores whole fp32 stick pairs. A stick dim of at most one fp32
-    # stick (32 elements) only gets a single fp32 stick, so half of each pair has
-    # nowhere to go. Wider dims are padded to a whole pair by #5048.
-    # Note: shape[-1] is safe for 0-dim shapes () because expected_ea is forced
-    # to STANDARD in those cases, so the expected_ea == DL16_TO_FP32 check
-    # short-circuits and will not reach shape[-1].
-    return expected_ea == ElementArrangement.DL16_TO_FP32 and shape[-1] <= 32
-
-
 def _convert_one_row_per_core(x, dst_dtype):
     """Convert on device with one M row per core.
 
@@ -1227,15 +1226,204 @@ def test_ea_restore_d2h(src_dtype, dst_dtype, expected_ea, shape):
     y = _convert_one_row_per_core(x, dst_dtype)
     assert_ea(y, expected_ea)
 
-    if _whole_stick_pairs_rejected(expected_ea, shape):
-        with pytest.raises(RuntimeError, match="requires whole stick pairs"):
-            y.cpu()
-        return
-
     got = y.cpu()
     assert got.dtype == ref.dtype
     assert got.shape == ref.shape
     assert torch.equal(got, ref)
+
+
+@pytest.mark.parametrize("rows", [8, 64])
+def test_int_conversion_with_one_element_per_stick_is_standard(rows):
+    """An int result whose sticks hold one element each is STANDARD.
+
+    The first column of a float16 tensor, converted to int32 through float32,
+    has one element per stick, which every arrangement leaves in place, so the
+    conversion tags it STANDARD rather than staggered, and it reads back.
+    """
+    x = _small_int_fp16((rows, 256), 7, base=1)
+
+    def fn(a):
+        return a[:, :1].to(torch.int32)
+
+    torch._dynamo.reset()
+    y = torch.compile(fn, dynamic=False)(x.to(DEVICE_NAME))
+    assert_ea(y, ElementArrangement.STANDARD)
+    assert torch.equal(y.cpu(), fn(x))
+
+
+# Slices of a float32 result whose stick dim fits one fp32 stick, so its pair is
+# completed by padding: (base shape, slice).
+_PADDED_PAIR_SLICES = {
+    "leading_rows": ((4, 16), lambda y: y[:2]),
+    "trailing_rows": ((4, 32), lambda y: y[1:]),
+    "middle_dim": ((2, 3, 16), lambda y: y[:, :2]),
+    "select": ((4, 16), lambda y: y[0]),
+}
+_VIEW_OF_PADDED_PAIR = "view of a DL16_TO_FP32 tensor"
+
+
+def _padded_pair_float32(x):
+    torch._dynamo.reset()
+    y = torch.compile(lambda a: a.float(), dynamic=False)(x.to(DEVICE_NAME))
+    assert_ea(y, ElementArrangement.DL16_TO_FP32)
+    return y
+
+
+def _padded_pair_source(shape, src_dtype):
+    return _small_int_fp16(shape, 7, base=1).to(src_dtype)
+
+
+# TODO(#6705): read these slices back once the EA shuffle is described for a view.
+@expects_raise
+@pytest.mark.parametrize("src_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_SLICES))
+def test_d2h_view_of_padded_pair_raises(view, src_dtype):
+    """A D2H copy of a slice of a padded-pair tensor is refused."""
+    shape, take_view = _PADDED_PAIR_SLICES[view]
+    y = _padded_pair_float32(_padded_pair_source(shape, src_dtype))
+    with pytest.raises(RuntimeError, match=_VIEW_OF_PADDED_PAIR):
+        take_view(y).cpu()
+
+
+@pytest.mark.parametrize("src_dtype", [torch.float16, torch.bfloat16])
+def test_d2h_expanded_view_of_padded_pair(src_dtype):
+    """A D2H copy of an expanded padded-pair tensor reads back.
+
+    The copy of a view with a stride-0 dim moves the whole allocation and
+    expands it on the host, so the pair is read from a whole tensor.
+    """
+    x = _padded_pair_source((4, 16), src_dtype)
+    y = _padded_pair_float32(x)
+    got = y.unsqueeze(0).expand(2, 4, 16).cpu()
+    assert torch.equal(got, x.float().unsqueeze(0).expand(2, 4, 16))
+
+
+# Views of a whole padded-pair tensor that still cover its whole allocation:
+# (base shape, view).
+_PADDED_PAIR_WHOLE_VIEWS = {
+    "transpose": ((4, 16), lambda y: y.t()),
+    "permute": ((2, 3, 16), lambda y: y.permute(1, 0, 2)),
+    "flatten": ((4, 16), lambda y: y.view(-1)),
+    "unsqueeze": ((4, 16), lambda y: y.unsqueeze(0)),
+}
+
+
+@pytest.mark.parametrize("src_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_WHOLE_VIEWS))
+def test_d2h_whole_view_of_padded_pair(view, src_dtype):
+    """A D2H copy of a view covering a whole padded-pair tensor reads back."""
+    shape, take_view = _PADDED_PAIR_WHOLE_VIEWS[view]
+    x = _padded_pair_source(shape, src_dtype)
+    y = _padded_pair_float32(x)
+    assert torch.equal(take_view(y).cpu(), take_view(x.float()))
+
+
+# Views of a whole padded-pair tensor that keep its stick dim on its own host dim.
+_PADDED_PAIR_WHOLE_H2D_VIEWS = {
+    k: _PADDED_PAIR_WHOLE_VIEWS[k] for k in ("transpose", "permute", "unsqueeze")
+}
+
+
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_WHOLE_H2D_VIEWS))
+def test_h2d_whole_view_of_padded_pair(view):
+    """A H2D copy into a view covering a whole padded-pair tensor writes it."""
+    shape, take_view = _PADDED_PAIR_WHOLE_H2D_VIEWS[view]
+    y = _padded_pair_float32(_padded_pair_source(shape, torch.float16))
+    new = _small_int_fp16(shape, 251, base=11).float()
+    take_view(y).copy_(take_view(new))
+    assert torch.equal(y.cpu(), new)
+
+
+# Views of a padded-pair tensor that merge its stick dim with another host dim:
+# (base shape, view).
+_PADDED_PAIR_MERGED_VIEWS = {
+    "flatten_4x16": ((4, 16), lambda y: y.view(-1)),
+    "two_rows_4x16": ((4, 16), lambda y: y.view(2, 32)),
+    "flatten_128x32": ((128, 32), lambda y: y.view(-1)),
+}
+
+
+# TODO(#7094): write into these views once the EA shuffle can follow the merged
+# dims.
+@expects_raise
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_MERGED_VIEWS))
+def test_h2d_into_merged_view_of_padded_pair_raises(view):
+    """A H2D copy into a view that merges the stick dim of a padded pair is refused.
+
+    The merged host dim also tiles the row dim, which would read as the stick
+    count and pair rows with each other instead of each row with its pad stick.
+    """
+    shape, take_view = _PADDED_PAIR_MERGED_VIEWS[view]
+    dst = take_view(_padded_pair_float32(_padded_pair_source(shape, torch.float16)))
+    with pytest.raises(RuntimeError, match="merges its stick dim"):
+        dst.copy_(torch.ones(dst.shape, dtype=torch.float32))
+
+
+@pytest.mark.parametrize("rows", [1, 128])
+def test_padded_pair_written_then_consumed(rows):
+    """A padded-pair tensor reads back, takes new values H2D, and a compiled op
+    reads those values, so an H2D order the D2H restore undoes cannot pass.
+
+    The shapes are the selected-expert and count tensors of a MoE router.
+    """
+    torch.manual_seed(rows)
+    x = torch.randn(rows, 32, dtype=torch.float16)
+    y = _convert_one_row_per_core(x, torch.float32)
+    layout = get_spyre_tensor_layout(y)
+    assert layout.element_arrangement == EA.DL16_TO_FP32
+    assert layout.device_size[0] == 2 and layout.stride_map[0] == 0
+    assert layout.valid_elements[(0,)] == 1
+    # The device holds the float16 input in DLFloat16, one rounding step from it.
+    torch.testing.assert_close(y.cpu(), x.float(), atol=5e-3, rtol=5e-3)
+    replacement = torch.randn(rows, 32)
+    y.copy_(replacement)
+    torch.testing.assert_close(y.cpu(), replacement, atol=0, rtol=0)
+    torch.compiler.reset()
+    out = torch.compile(lambda t: t * 2 + 1, dynamic=False)(y)
+    # The op runs in float32, within a rounding step of the host's result.
+    torch.testing.assert_close(out.cpu(), replacement * 2 + 1, atol=1e-6, rtol=1e-6)
+
+
+# TODO(#6648, #6932): copy these once the staging walk follows the padded width.
+@expects_raise
+@pytest.mark.parametrize("direction", ["d2h", "h2d"])
+@pytest.mark.parametrize("width,row_stride", [(16, 32), (16, 48), (32, 64)])
+def test_padded_pair_with_gapped_host_view_raises(width, row_stride, direction):
+    """A copy between a padded-pair tensor and a host view with row gaps is refused."""
+    y = _padded_pair_float32(_padded_pair_source((4, width), torch.float16))
+    host = torch.zeros(4, row_stride, dtype=torch.float32)[:, :width]
+    with pytest.raises(RuntimeError, match=_VIEW_OF_PADDED_PAIR):
+        if direction == "d2h":
+            host.copy_(y)
+        else:
+            y.copy_(host)
+
+
+@expects_raise
+@pytest.mark.parametrize("width", [16, 64])
+def test_h2d_source_expanded_along_stick_raises(width):
+    """A H2D copy from a source expanded along the stick dim is refused.
+
+    No host dim is tiled into the stick, so the staggered arrangement cannot be
+    restored; the copy must not fall back to a STANDARD walk.
+    """
+    # TODO(#6543): copy a stride-0 source into a staggered tensor.
+    y = _padded_pair_float32(_padded_pair_source((4, width), torch.float16))
+    col = torch.arange(4.0).unsqueeze(1)
+    with pytest.raises(RuntimeError, match="Unable to determine the stick dimension"):
+        y.copy_(col.expand(4, width))
+
+
+# TODO(#6705): write into these views once the EA shuffle is described for a view.
+@expects_raise
+@pytest.mark.parametrize("src_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("view", list(_PADDED_PAIR_SLICES))
+def test_h2d_into_view_of_padded_pair_raises(view, src_dtype):
+    """A H2D copy into a slice of a padded-pair tensor is refused."""
+    shape, take_view = _PADDED_PAIR_SLICES[view]
+    dst = take_view(_padded_pair_float32(_padded_pair_source(shape, src_dtype)))
+    with pytest.raises(RuntimeError, match=_VIEW_OF_PADDED_PAIR):
+        dst.copy_(torch.ones(dst.shape, dtype=torch.float32))
 
 
 EA_H2D_TEST_PARAMS = EA_D2H_TEST_PARAMS
@@ -1276,13 +1464,6 @@ def test_ea_restore_h2d(src_dtype, dst_dtype, expected_ea, shape):
     # Create staggered tensor on device
     y = _convert_one_row_per_core(x, dst_dtype)
     assert_ea(y, expected_ea)
-
-    if _whole_stick_pairs_rejected(expected_ea, shape):
-        # ea_restore now runs for H2D too and applies the same whole-stick-pair
-        # check as D2H, so the copy_ itself is rejected.
-        with pytest.raises(RuntimeError, match="requires whole stick pairs"):
-            y.copy_(new)
-        return
 
     # H2D `copy_` of new (STANDARD host data) into the staggered y.
     # The EA tag is unchanged, copy_ writes only the data.
@@ -1788,12 +1969,6 @@ class TestEAShuffle:
                 reset_dynamo=True,
             )
 
-    @pytest.mark.xfail(
-        raises=InductorError,
-        strict=True,
-        reason="6676: EA shuffle for sliced operands is not yet supported",
-        match="no mechanism to resolve stick incompatibility",
-    )
     @_FP16
     def test_ea_shuffle_of_sliced_operand(self, fp16):
         """A staggered operand sliced out of a larger buffer and shuffled."""
@@ -1803,7 +1978,8 @@ class TestEAShuffle:
 
         x = torch.randn(4, 128, dtype=torch.float32).to(DEVICE_NAME)
         y = torch.randn(4, 128, dtype=fp16).to(DEVICE_NAME)
-        _run(fn, x, y, reset_dynamo=True)
+        result = _run(fn, x, y, reset_dynamo=True)
+        assert_val(fn, (x, y), result)
 
 
 class TestEAValidateOps:

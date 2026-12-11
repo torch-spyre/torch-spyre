@@ -1762,6 +1762,40 @@ def _pad_upcast_output(
     )
 
 
+def _pad_single_stick_shuffle_input(op: ComputedBuffer, graph: GraphLowering) -> None:
+    """Grow the one-stick input of a copy into ``DL16_TO_FP32`` to a stick pair.
+
+    A copy into ``DL16_TO_FP32`` (the shuffle ``insert_ea_shuffle`` inserts) writes
+    a whole FP32 stick pair, so it reads as many input elements as the pair holds.
+    An input of one stick has neither a gap dim nor a num-sticks dim for
+    ``_adjust_for_staggered_ea`` to bind the stick index to, as its output has
+    after ``_pad_upcast_output``; so it is padded to a pair the same way.  An input
+    of several sticks has a num-sticks dim and is left as it is.
+    """
+    if not isinstance(op.data, Pointwise):
+        return
+    reads = [r for r in op.get_read_writes().reads if hasattr(r, "name")]
+    if len(reads) != 1:
+        return
+    in_dep = reads[0]
+    in_buf = graph.get_buffer(in_dep.name)
+    if in_buf is None:
+        return
+    in_layout = in_buf.get_layout()
+    if not isinstance(in_layout, FixedTiledLayout):
+        return
+    in_stl = in_layout.device_layout
+    if in_stl.element_arrangement == ElementArrangement.DL16_TO_FP32:
+        return
+    num_sticks_dim = _num_sticks_dim(in_layout, in_dep)
+    if num_sticks_dim is None or in_stl.device_size[num_sticks_dim] != 1:
+        return
+    out_layout = op.get_layout()
+    if not isinstance(out_layout, FixedTiledLayout):
+        return
+    _pad_downcast_input(op, out_layout, in_dep, in_buf, in_layout, graph)
+
+
 def insert_staggered_ea_padding(graph: GraphLowering) -> None:
     """Pad the buffers that typecasts and staggered ops access to whole write groups.
 
@@ -1802,6 +1836,7 @@ def insert_staggered_ea_padding(graph: GraphLowering) -> None:
         # FP32 stick pair holds one FP16 stick's elements.
         if out_stl.element_arrangement == ElementArrangement.DL16_TO_FP32:
             _pad_upcast_output(op, out_layout, fp16_eps)
+            _pad_single_stick_shuffle_input(op, graph)
             continue
 
         # Single-input ops: typecasts and copies out of DL16_TO_FP32.
