@@ -41,6 +41,9 @@ jobs:
       CLICKHOUSE_USER: ${{ secrets.CLICKHOUSE_V2_USER }}
       CLICKHOUSE_PASS: ${{ secrets.CLICKHOUSE_V2_PASSWORD }}
       CLICKHOUSE_DB: ${{ secrets.CLICKHOUSE_DB_V2 || 'spyre_v2' }}
+      # Same database: when CLICKHOUSE_DB names a v2 database, the client refuses to connect unless
+      # CLICKHOUSE_DB_V2 names it too.
+      CLICKHOUSE_DB_V2: ${{ secrets.CLICKHOUSE_DB_V2 || 'spyre_v2' }}
       CLICKHOUSE_V2_HOST: ${{ secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST }}
       CLICKHOUSE_V2_PORT: ${{ (secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_PORT) ||
         '' }}
@@ -56,8 +59,8 @@ jobs:
       - uses: actions/create-github-app-token@f8d387b68d61c58ab83c6c016672934102569859 # v3.0.0
         id: app-token
         with:
-          app-id: ${{ vars.SPYRE_BOT_APP_ID }}
-          private-key: ${{ secrets.SPYRE_BOT_PRIVATE_KEY }}
+          app-id: ${{ vars.SPYRE_CI_APP_ID }}
+          private-key: ${{ secrets.SPYRE_CI_PRIVATE_KEY }}
 
       # The script walks tests/configs/torch_spyre_tests/ to key the timings, so it needs those
       # configs as well as the ingest library.
@@ -134,7 +137,7 @@ jobs:
             -f 'tree[][type]=blob' -f "tree[][sha]=${BLOB_SHA}" --jq .sha)"
           COMMIT_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/commits" -f tree="${TREE_SHA}" \
             -f 'parents[]='"${BASE_SHA}" \
-            -f message="$(printf 'ci(tests): refresh test_timings.json from ClickHouse\n\nSigned-off-by: spyre-bot[bot] <spyre-bot[bot]@users.noreply.github.com>')" \
+            -f message="$(printf 'ci(tests): refresh test_timings.json from ClickHouse\n\nSigned-off-by: spyre-ci[bot] <265771840+spyre-ci[bot]@users.noreply.github.com>')" \
             --jq .sha)"
           if gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${BRANCH}" >/dev/null 2>&1; then
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/heads/${BRANCH}" \
