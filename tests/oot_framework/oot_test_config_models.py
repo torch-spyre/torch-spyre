@@ -359,7 +359,16 @@ class InputTensorSpec(BaseModel):
         )
 
         roundtrip = spyre_tensor.cpu()
-        assert torch.equal(roundtrip, cpu_tensor), (
+        if cpu_tensor.is_floating_point():
+            # Spyre stores fp16 as SEN169_FP16, which drops low mantissa bits on
+            # H2D, so a bit-exact compare fails for random data (at most 1 ulp
+            # off). A misplaced element differs by far more than this.
+            roundtrip_ok = torch.allclose(
+                roundtrip.float(), cpu_tensor.float(), atol=1e-3, rtol=1e-2
+            )
+        else:
+            roundtrip_ok = torch.equal(roundtrip, cpu_tensor)
+        assert roundtrip_ok, (
             f"Data mismatch after applying device_layout for tensor shape={shape}:\n"
             f"  device_size: {device_size}\n"
             f"  stride_map:  {stride_map}\n"
