@@ -90,6 +90,7 @@ _EXPECTED_TENSOR_ARG_SCHEMA = {
     "non_unified_shard_bytes": "int",
     "non_unified_shard_dim": "Symbol | None",
     "non_unified_offset_bytes": "int",
+    "non_unified_local_size": "list[int] | None",
     "stride_map": "list[int] | None",
 }
 _EXPECTED_TENSOR_WORK_DIVISION_SCHEMA = {
@@ -383,6 +384,11 @@ def _canonical_tensor_arg(arg: TensorArg) -> object:
     # different offsets are different kernels.
     if arg.non_unified_offset_bytes:
         result["non_unified_offset_bytes"] = arg.non_unified_offset_bytes
+    # Same rule again: sharded kernels only (#7159 subcore groups read it to
+    # place each core's within-shard slice), so ordinary tensors keep their
+    # exact pre-field key.
+    if arg.non_unified_local_size is not None:
+        result["non_unified_local_size"] = arg.non_unified_local_size
     # stride_map is left out: it only guides binding the coordinates, so its
     # effect is already in device_coordinates.
     return result

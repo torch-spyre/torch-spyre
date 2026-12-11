@@ -115,6 +115,11 @@ class SDSCArgs:
     # Device bytes from each core's chunk start to its read, for a box read of
     # sharded storage (TensorArg.non_unified_offset_bytes); 0 otherwise.
     non_unified_offset_bytes: int = 0
+    # Host shape of one shard (positional, aligned with dim_order) when this
+    # arg is sharded storage; None otherwise. Read by the codegen to compute
+    # a subcore group's (#7159) within-shard slice offset in the chunk's
+    # default local layout.
+    non_unified_local_size: list[int] | None = None
 
     @property
     def bundle_local(self) -> bool:
@@ -2370,6 +2375,7 @@ def _create_sdsc_tensors(
                 if arg.non_unified_shard_dim is not None
                 else None
             ),
+            non_unified_local_size=arg.non_unified_local_size,
         )
         if arg.work_division is not None:
             sdsc_arg.work_division = arg.work_division.remap_symbols(symbol_mapping)

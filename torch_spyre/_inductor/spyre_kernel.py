@@ -1219,6 +1219,24 @@ def _non_unified_shard_dim(
     return matches[0]
 
 
+def _non_unified_local_size(name: str, layout: FixedTiledLayout) -> list[int] | None:
+    """Host shape of one shard of ``name``, else None.
+
+    The chunks of sharded storage hold each shard in the default layout of
+    this shape (``_check_shard_layout`` guarantees the shard is a whole
+    device-dim cut of whole sticks), so a subcore group's (#7159)
+    within-shard slice offset is computed against it at codegen.
+    """
+
+    placement = placement_of(name)
+    if placement is None:
+        return None
+    size = [int(s) for s in layout.size]
+    local = list(size)
+    local[placement.shard_dim] //= placement.num_shards
+    return local
+
+
 def _matching_read_deps(
     read_deps: "list[MemoryDep]", name: str, mutation_real_name: "dict[str, str]"
 ) -> "list[tuple[int, MemoryDep]]":
@@ -1670,6 +1688,7 @@ class SpyreKernel(Kernel[CSEVariable]):
             non_unified_offset_bytes=_non_unified_offset_bytes(
                 name, tensor.layout, tensor.index
             ),
+            non_unified_local_size=_non_unified_local_size(name, tensor.layout),
             stride_map=list(stl.stride_map),
         )
         if is_partial_lx_read:
@@ -2854,6 +2873,11 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                                 buf.writeline(
                                     "non_unified_shard_dim="
                                     f"{sympy_str(arg.non_unified_shard_dim)},"
+                                )
+                            if arg.non_unified_local_size is not None:
+                                buf.writeline(
+                                    "non_unified_local_size="
+                                    f"{arg.non_unified_local_size},"
                                 )
                             if arg.device_tile_advance_expr is not None:
                                 buf.writeline(
