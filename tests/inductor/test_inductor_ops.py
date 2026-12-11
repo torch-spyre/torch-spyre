@@ -6257,6 +6257,24 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             },
         },
         (
+            "test_full_int32",
+            "test_full_int32_cpu",
+        ): {
+            "param_sets": {
+                "neg_fp16_limit": (([64, 128]), -65472),
+                "tuple_shape": (((64, 64)), 1024),
+                "size_object": (torch.Size([64, 128]), 1024),
+                # Not exact in fp16/DL16: would expose rounding on the cached
+                # scalar or the broadcast kernel.
+                "odd_past_2048": (([64, 128]), 8191),
+                "router_pad_token": (([64, 128]), 8193),
+                "past_2_24": (([64, 128]), 16777217),
+                "int32_max": (([64, 128]), 2**31 - 1),
+                "int32_min": (([64, 128]), -(2**31)),
+                "negative_odd": (([64, 128]), -8193),
+            },
+        },
+        (
             "test_dropout_functional",
             "test_dropout_functional",
         ): {
@@ -15235,6 +15253,34 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             needs_device=True,
             cpu_compile=False,
             dlfloat16_reference=torch.full(*args, dtype=torch.float64),
+        )
+
+    def test_full_int32_cpu(self, size, value):
+        """Compiled int32 ``full`` runs natively and is bit-exact for every value."""
+
+        def fn():
+            return torch.full(
+                size, value, dtype=torch.int32, device=utils_inductor.DEVICE
+            )
+
+        with fresh_inductor_cache():
+            actual, source_codes = run_and_get_code(torch.compile(fn, dynamic=False))
+        self.assertEqual(actual.dtype, torch.int32)
+        # Exact: any rounding (fp16, DL16, float32) must fail.
+        torch.testing.assert_close(
+            actual.cpu(),
+            torch.full(size, value, dtype=torch.int32),
+            atol=0,
+            rtol=0,
+        )
+        generated = "\n".join(source_codes)
+        self.assertIn("spyre_constant_tensor(", generated)
+        self.assertIn("async_compile.sdsc(", generated)
+        self.assertFalse(
+            any(
+                " = torch.ops.aten.full.default(" in line
+                for line in generated.splitlines()
+            )
         )
 
     def test_full_bfloat16_cpu(self):
