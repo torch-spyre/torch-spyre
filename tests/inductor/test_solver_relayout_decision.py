@@ -38,6 +38,7 @@ residency for P is possible only through the relayout copy.
 """
 
 import logging
+import os
 import random
 from dataclasses import replace
 from types import SimpleNamespace
@@ -416,6 +417,7 @@ def _inductor_cache_key_config():
 _KEPT_OUT_OF_THE_CACHE_KEY = {
     "num_cpus": lambda value: (value or 1) + 2,
     "backend_compile_timeout_seconds": lambda value: value + 1,
+    "sa_coopt_parallel": lambda value: not value,
     "timing": lambda value: not value,
     "timing_out": lambda value: value + ".other",
     "dump_cost_expr_file": lambda value: value + ".other",
@@ -451,6 +453,7 @@ def test_each_cache_key_ignore_prefix_matches_only_known_settings():
     assert matched == {
         "num_cpus": ["num_cpus"],
         "backend_compile_timeout_seconds": ["backend_compile_timeout_seconds"],
+        "sa_coopt_parallel": ["sa_coopt_parallel"],
         "timing": ["timing", "timing_out"],
         "dump_cost_expr_file": ["dump_cost_expr_file"],
         "kernel_cost_dir": ["kernel_cost_dir"],
@@ -1054,6 +1057,38 @@ def test_annealer_snapshot_carries_the_copies_switched_on():
     solver._adopt(snap)
     assert solver._relayout_on == set()
     _assert_eligible_count(solver)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="parallel restarts need os.fork")
+def test_annealer_parallel_restarts_carry_the_copies_switched_on():
+    """A winner with relayouts on, sent back from a forked restart, writes
+    back what the same restarts write back in sequence: the copies switched
+    on and the tracked eligibility cross the pipe with the rest of the state.
+    The chain fires both links (see test_a_chain_of_relayouts_fires_both_links)."""
+
+    def solve(parallel):
+        buffers = _chain(1000.0)
+        solver = SaCoOptimizingSolver(buffers, 64, alignment=1)
+        with config.patch(sa_coopt_restarts=4, sa_coopt_parallel=parallel, num_cpus=2):
+            out = solver.plan_layout_and_core_divisions(
+                _objective(buffers, {"M": 20000.0})
+            )
+        view = [
+            (b.name, b.chosen_division, b.address, b.spill_reason, b.chosen_relayouts)
+            for b in out
+        ]
+        stats = dict(solver.last_solve_stats)
+        workers = (stats.pop("workers"), stats.pop("failed_workers"))
+        del stats["wall_s"]
+        return solver, view, stats, workers
+
+    _, want, want_stats, want_workers = solve(False)
+    solver, got, got_stats, got_workers = solve(True)
+    assert want_workers == (1, 0)
+    assert got_workers == (2, 0), "the restarts did not run in two children"
+    assert got == want
+    assert got_stats == want_stats
+    assert len(solver._relayout_on) == 2, "the winner should fire both links"
 
 
 def test_annealer_offers_no_relayout_under_the_fallback_objective():
