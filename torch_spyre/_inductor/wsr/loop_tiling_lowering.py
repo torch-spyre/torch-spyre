@@ -102,6 +102,24 @@ logger = logging.getLogger(__name__)
 # until those tests are rewritten together (stage 9).
 
 
+def _register_synthetic_buffer(name: str, buf: ComputedBuffer) -> None:
+    """Register a coarse-tile synthetic buffer on the graph.
+
+    Keeps ``name_to_op`` and the issued-name set consistent with
+    ``operations`` for buffers whose name the caller chooses
+    (``coarse_tile_copy_*``, ``coarse_tile_combine_*``, etc.), mirroring the
+    bookkeeping of ``register_operation_after_graph_edit``, which never sees
+    these buffers. The ``name_to_op`` entry is what #4265's graph invariant
+    validator will check for, and it lets ``_register_replacement`` repoint
+    the buffer when it is rebuilt.
+    """
+    V.graph.name_to_buffer[name] = buf
+    V.graph.name_to_op[name] = buf
+    issued = getattr(V.graph, "_spyre_issued_op_names", None)
+    if issued is not None:
+        issued.add(name)
+
+
 @dataclass(frozen=True)
 class TiledDim:
     """The dim of an op the loop tiles: a position in its output ranges, or in its
@@ -724,7 +742,7 @@ def _insert_copy_out(
     copy_buf.origins = tiled_op.origins
     copy_buf.operation_name = copy_name
     copy_buf.loop_member = _loop_info(group, tiled)  # type: ignore[attr-defined]
-    V.graph.name_to_buffer[copy_name] = copy_buf
+    _register_synthetic_buffer(copy_name, copy_buf)
     insert_after(operations, tiled_op, copy_buf)
     return copy_buf
 
@@ -783,7 +801,7 @@ def _insert_fill(
     # would drop it. The attribute keeps its legacy name because ``patches.py`` reads
     # it (the scheduler's dead-node check); it is live code, not a leftover.
     fill_buf._coarse_tile_force_live = True  # type: ignore[attr-defined]
-    V.graph.name_to_buffer[fill_name] = fill_buf
+    _register_synthetic_buffer(fill_name, fill_buf)
     # The scalar was appended to the operations when it was created: move it to
     # just after the accumulator, then the fill after it.
     move_after(operations, accum, scalar_op)
@@ -822,7 +840,7 @@ def _lower_reduction(
     )
     combine = _make_combine_buffer(op, accum)
     combine.loop_member = _loop_info(group, fact.tiled)  # type: ignore[attr-defined]
-    V.graph.name_to_buffer[combine.get_name()] = combine
+    _register_synthetic_buffer(combine.get_name(), combine)
     insert_after(operations, op, combine)
 
     # insert_restickify.finalize_layouts reads this to give the accumulator the
