@@ -102,6 +102,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     TileAxis,
     TileSpec,
 )
+from torch_spyre._inductor.scratchpad.sog.graph import Axis, WorkSplit
 from torch_spyre._inductor.scratchpad.utils import (
     is_empty_tiled_layout,
 )
@@ -121,6 +122,8 @@ from torch_spyre._inductor.work_division import (
     adjust_it_space_for_padding,
     adjust_it_space_for_sticks,
     apply_splits,
+    op_axes,
+    op_work_split,
     defer_work_division,
     deferred_work_division,
     enumerate_work_division_candidates,
@@ -1566,13 +1569,13 @@ class TestMatMulCostModelUsesPadding(unittest.TestCase):
             stack.enter_context(
                 patch(
                     "torch_spyre._inductor.work_division.apply_splits",
-                    side_effect=lambda o, s: committed.update(s),
+                    side_effect=lambda o, s: committed.update(s.by_symbol()),
                 )
             )
             took = _cost_model_divide_op(op, cores)
 
         self.assertTrue(took, "the cost model should re-split this matmul")
-        self.assertEqual(padded_rows % committed[m], 0, f"split {committed}")
+        self.assertEqual(padded_rows % committed.get(m, 1), 0, f"split {committed}")
         self.assertEqual(math.prod(committed.values()), cores, f"split {committed}")
 
 
@@ -2917,7 +2920,7 @@ class TestApplySplitsRepresentabilityGate(unittest.TestCase):
             Unsupported,
             "cannot be represented by the scheduler's coefficient-keyed transport",
         ):
-            apply_splits(op, {i0: 2, i1: 4})
+            apply_splits(op, op_work_split(op, {i0: 2, i1: 4}))
         self.assertFalse(hasattr(op, "iteration_space_ownership"))
 
     def test_split_axis_colliding_with_an_unsplit_axis_is_rejected(self):
@@ -2931,7 +2934,7 @@ class TestApplySplitsRepresentabilityGate(unittest.TestCase):
             Unsupported,
             "cannot be represented by the scheduler's coefficient-keyed transport",
         ):
-            apply_splits(op, {i0: 4, i1: 1, i2: 1})
+            apply_splits(op, op_work_split(op, {i0: 4, i1: 1, i2: 1}))
         self.assertFalse(hasattr(op, "iteration_space_ownership"))
 
     def test_split_colliding_only_with_a_size1_axis_still_commits(self):
@@ -2940,7 +2943,7 @@ class TestApplySplitsRepresentabilityGate(unittest.TestCase):
         coefficient is not a real hazard and this split must still commit."""
         i0, i1, i2 = _isym("i0"), _isym("i1"), _isym("i2")
         op = self._Op(8 * i0 + 8 * i1 + i2, (i0, i1, i2), (8, 1, 64))
-        apply_splits(op, {i0: 4, i1: 1, i2: 1})
+        apply_splits(op, op_work_split(op, {i0: 4, i1: 1, i2: 1}))
         self.assertEqual(
             op.iteration_space_ownership.work_slices, {i0: 4, i1: 1, i2: 1}
         )
@@ -2948,8 +2951,55 @@ class TestApplySplitsRepresentabilityGate(unittest.TestCase):
     def test_representable_split_still_commits(self):
         i0, i1 = _isym("i0"), _isym("i1")
         op = self._Op(64 * i0 + i1, (i0, i1), (8, 64))
-        apply_splits(op, {i0: 4, i1: 1})
+        apply_splits(op, op_work_split(op, {i0: 4, i1: 1}))
         self.assertEqual(op.iteration_space_ownership.work_slices, {i0: 4, i1: 1})
+
+
+class TestOpWorkSplit(unittest.TestCase):
+    """The split the work-division pass commits is a WorkSplit over the op's axes."""
+
+    class _Reduction:
+        """A reduction stand-in: the write ranges over i0, the read over i0 and r0."""
+
+        def __init__(self):
+            i0, r0 = _isym("i0"), _isym("r0")
+            self.data = MagicMock(spec=Reduction)
+            write = MemoryDep("op_under_test", 64 * i0, (i0,), (8,))
+            read = MemoryDep("input", 64 * i0 + r0, (i0, r0), (8, 64))
+            self._rw = type("ReadWrites", (), {"writes": [write], "reads": [read]})()
+
+        def get_name(self):
+            return "op_under_test"
+
+        def get_read_writes(self):
+            return self._rw
+
+    def test_a_reduction_axis_is_one_its_write_does_not_range_over(self):
+        i0, r0 = _isym("i0"), _isym("r0")
+        self.assertEqual(
+            op_axes(self._Reduction()),
+            (Axis(i0, sympy.Integer(8)), Axis(r0, sympy.Integer(64), reduction=True)),
+        )
+
+    def test_the_split_keeps_the_factors_above_one_in_axis_order(self):
+        i0, r0, other = _isym("i0"), _isym("r0"), _isym("other")
+        op = self._Reduction()
+        split = op_work_split(op, {r0: 4, i0: 2, other: 2})
+        self.assertEqual(
+            split.factors,
+            (
+                (Axis(i0, sympy.Integer(8)), 2),
+                (Axis(r0, sympy.Integer(64), reduction=True), 4),
+            ),
+        )
+        self.assertEqual(split.by_symbol(), {i0: 2, r0: 4})
+        self.assertEqual(op_work_split(op, {i0: 1}), WorkSplit())
+
+    def test_the_committed_ownership_reads_the_split(self):
+        i0, r0 = _isym("i0"), _isym("r0")
+        op = self._Reduction()
+        apply_splits(op, op_work_split(op, {i0: 2, r0: 4}))
+        self.assertEqual(op.iteration_space_ownership.work_slices, {i0: 2, r0: 4})
 
 
 class TestQfp8wtConstraints(unittest.TestCase):
