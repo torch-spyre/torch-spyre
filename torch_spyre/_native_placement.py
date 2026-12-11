@@ -320,6 +320,16 @@ def replicated_receipt_from_native(
                     f"copy {ordinal} of a per-HBM-group replica is in memory "
                     f"domain {physical['physical_domain_id']}, not {ordinal}"
                 )
+            # Core c's copy sits in the domain of its own shard, c % D.
+            if (
+                locality is ReplicaLocality.CORE
+                and physical["physical_domain_id"] != ordinal % num_domains
+            ):
+                raise ValueError(
+                    f"copy {ordinal} of a per-core replica is in memory "
+                    f"domain {physical['physical_domain_id']}, not "
+                    f"{ordinal % num_domains}"
+                )
             entries.append(
                 ReplicaPlacementEntry(
                     replica_ordinal=ordinal,

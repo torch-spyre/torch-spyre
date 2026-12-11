@@ -29,6 +29,7 @@ from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.sharded_hbm import (
     ReplicatedPlacement,
     ShardedPlacement,
+    _reject_writes_into_localized_replicas,
     combine_placements,
 )
 from torch_spyre.sharding import ReplicaLocality
@@ -137,3 +138,61 @@ def test_replica_placements_differ_by_topology():
 def test_inconsistent_replica_placement_is_rejected(fields):
     with pytest.raises(ValueError, match="replica"):
         ReplicatedPlacement(**fields)
+
+
+class _FakeOp:
+    """An operation that is not a ComputedBuffer, as an extern or fallback
+    kernel is: its writes show only through ``get_mutation_names()``."""
+
+    def __init__(self, name, mutation_names=()):
+        self._name = name
+        self._mutation_names = list(mutation_names)
+
+    def get_name(self):
+        return self._name
+
+    def get_mutation_names(self):
+        return self._mutation_names
+
+
+class _FakeLoop:
+    """A LoopNode has no ``get_mutation_names``; it lists its body's targets."""
+
+    def __init__(self, name, targets):
+        self._name = name
+        self._targets = list(targets)
+
+    def get_name(self):
+        return self._name
+
+    def mutation_targets(self):
+        return self._targets
+
+
+class _FakeGraph:
+    def __init__(self, operations):
+        self.operations = operations
+
+
+@pytest.mark.parametrize("replica", [R_CORE, R_GROUP])
+def test_extern_kernel_writing_a_localized_replica_fails_closed(replica):
+    graph = _FakeGraph([_FakeOp("op0", mutation_names=["buf0"])])
+
+    with pytest.raises(Unsupported, match="in-place writes into a .*Replicate"):
+        _reject_writes_into_localized_replicas(graph, {"buf0": replica})
+
+
+@pytest.mark.parametrize("replica", [R_CORE, R_GROUP])
+def test_loop_body_writing_a_localized_replica_fails_closed(replica):
+    graph = _FakeGraph([_FakeLoop("op0", ["buf0"])])
+
+    with pytest.raises(Unsupported, match="in-place writes into a .*Replicate"):
+        _reject_writes_into_localized_replicas(graph, {"buf0": replica})
+
+
+def test_writes_into_other_buffers_and_unified_replicas_are_not_rejected():
+    graph = _FakeGraph(
+        [_FakeOp("op0", mutation_names=["buf1"]), _FakeOp("op1", ["buf2"])]
+    )
+
+    _reject_writes_into_localized_replicas(graph, {"buf0": R_CORE, "buf2": R})

@@ -92,9 +92,7 @@ def _check_copies(replica: torch.Tensor, cpu: torch.Tensor, locality: str) -> in
     if locality == "unified":
         copies = [replica.cpu()]
     else:
-        copies = [
-            _C._spyre_replica_view(replica, k).cpu() for k in range(info.num_copies)
-        ]
+        copies = [_C._spyre_replica_to_cpu(replica, k) for k in range(info.num_copies)]
     if len(copies) != info.num_copies:
         _fail(f"{locality}: read {len(copies)} copies, receipt says {info.num_copies}")
     for k, copy in enumerate(copies):

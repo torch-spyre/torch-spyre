@@ -24,7 +24,7 @@ __all__: list[str] = [
     "_spyre_is_replicated",
     "_spyre_is_sharded",
     "_spyre_mark_replicated",
-    "_spyre_replica_view",
+    "_spyre_replica_to_cpu",
     "_spyre_replication_info",
     "_spyre_replication_signature",
     "_spyre_sharding_info",
@@ -102,7 +102,7 @@ def _spyre_empty_replicated(
     num_cores: int,
     device: torch.device | None = None,
 ) -> torch.Tensor: ...
-def _spyre_replica_view(
+def _spyre_replica_to_cpu(
     replicated: torch.Tensor, replica_index: int
 ) -> torch.Tensor: ...
 def _spyre_replication_signature(
