@@ -223,18 +223,60 @@ struct EaPairBoundary {
   int64_t valid_width = 0;
   int64_t padded_width = 0;
   int stick_host_dim = -1;  // index into the (PyTorch ordered) host sizes
+  // Stride of every host dim (PyTorch order) inside the padded staging
+  // buffer: dense row-major over the host sizes with the stick dim widened
+  // to padded_width, except that a broadcast (stride-0) host dim keeps
+  // stride 0. The boundary dcsi walks the staging side with these, and the
+  // caller uses them for the main dcsi_'s walk over the staging buffer.
+  std::vector<int64_t> staging_strides;
   DataConversionStrideInfo boundary_dcsi;
 };
 
-auto make_width_boundary_dcsi(int64_t outer_count, int64_t padded_width,
-                              int64_t valid_width, bool padded_is_src)
-    -> DataConversionStrideInfo {
+/**
+ * Builds the boundary dcsi of an EaPairBoundary: the one dcsi that touches
+ * the real host buffer (pre-expand source for H2D, post-slice destination
+ * for D2H). It covers every host dim: the host side is walked with the host
+ * view's own strides, which may be gapped, outer-gapped, transposed or
+ * strided, and the staging side with the dense padded strides. Any
+ * non-overlapping host view of the right shape with non-negative strides
+ * therefore transfers correctly. Outside that envelope the copy is not
+ * correct and not always rejected: a negative-stride view maps to no
+ * device dimension in get_dim_map and is silently ignored, PyTorch itself
+ * refuses D2H into an expanded (stride-0) view, and overlapping
+ * as_strided views are undefined. The stick host dim is copied at its
+ * valid width and the pad region of each staging row is left to the
+ * caller's zero fill.
+ *
+ * @param host_sizes: dimension sizes of the host view (PyTorch order),
+ *                   borrowed (c10::IntArrayRef)
+ * @param host_strides: the host view's own strides (PyTorch order), borrowed
+ * @param staging_strides: dense padded strides of the staging buffer
+ * @param stick_host_dim: index of the stick dim into the host dims
+ * @param valid_width: real (unpadded) width of the stick host dim
+ * @param padded_is_src: true when the staging buffer is the source (D2H
+ *                      post-slice), false when it is the destination (H2D
+ *                      pre-expand)
+ */
+auto make_width_boundary_dcsi(c10::IntArrayRef host_sizes,
+                              c10::IntArrayRef host_strides,
+                              const std::vector<int64_t>& staging_strides,
+                              int stick_host_dim, int64_t valid_width,
+                              bool padded_is_src) -> DataConversionStrideInfo {
   DataConversionStrideInfo dcsi;
-  dcsi.size_ = {valid_width, outer_count};  // innermost first
+  const size_t rank = host_sizes.size();
+  // DCI dims are innermost first; host dims are outermost first.
+  dcsi.size_.resize(rank);
+  dcsi.stride_src_.resize(rank);
+  dcsi.stride_dst_.resize(rank);
+  for (size_t i = 0; i < rank; i++) {
+    const size_t h = rank - 1 - i;
+    dcsi.size_[i] =
+        h == static_cast<size_t>(stick_host_dim) ? valid_width : host_sizes[h];
+    dcsi.stride_src_[i] = padded_is_src ? staging_strides[h] : host_strides[h];
+    dcsi.stride_dst_[i] = padded_is_src ? host_strides[h] : staging_strides[h];
+  }
   dcsi.offset_src_ = 0;
   dcsi.offset_dst_ = 0;
-  dcsi.stride_src_ = {1, padded_is_src ? padded_width : valid_width};
-  dcsi.stride_dst_ = {1, padded_is_src ? valid_width : padded_width};
   return dcsi;
 }
 
@@ -294,17 +336,21 @@ void ea_invert_shuffle(std::vector<int64_t>& sub_elems,
  * @param device_elem_stride Device stride of one element inside a stick.
  * @param device_stick_stride Device stride between two sticks.
  * @param allocated_sticks Number of sticks allocated along the stick dim.
- * @param host_valid_width Real (unpadded) element width of the stick host dim.
- * @param outer_count Product of the host sizes outside the stick host dim.
+ * @param host_sizes Dimension sizes of the host view (PyTorch order,
+ *                   borrowed); the stick host dim's size is its real
+ *                   (unpadded) width.
+ * @param host_strides The host view's own strides (PyTorch order, borrowed);
+ *                     they may be gapped, transposed or strided.
+ * @param stick_host_dim Index of the stick dim into the host dims.
  * @param dim Entry of the stick dim, filled by this function.
  * @param invert True for H2D (apply), false for D2H (restore).
  * @param boundary Pair-straddle adjustment, filled by this function.
  */
 void ea_shuffle(const SpyreTensorLayout& stl, int64_t device_elem_stride,
                 int64_t device_stick_stride, int64_t allocated_sticks,
-                int64_t host_valid_width, int64_t outer_count,
-                perdim_element_arrangement& dim, bool invert,
-                EaPairBoundary& boundary) {
+                c10::IntArrayRef host_sizes, c10::IntArrayRef host_strides,
+                int stick_host_dim, perdim_element_arrangement& dim,
+                bool invert, EaPairBoundary& boundary) {
   constexpr int64_t kSticksPerPair = 2;
   constexpr int64_t kHalvesPerStick = 2;
 
@@ -329,6 +375,7 @@ void ea_shuffle(const SpyreTensorLayout& stl, int64_t device_elem_stride,
                 "DL16_TO_FP32 element arrangement requires whole stick pairs "
                 "along the stick dimension, but ",
                 allocated_sticks, " sticks are allocated");
+    const int64_t host_valid_width = host_sizes[stick_host_dim];
     const int64_t valid_sticks =
         (host_valid_width + elems_per_stick - 1) / elems_per_stick;
     // Only an odd valid-stick count makes a pair straddle real data and pure
@@ -342,13 +389,23 @@ void ea_shuffle(const SpyreTensorLayout& stl, int64_t device_elem_stride,
       boundary.needed = true;
       boundary.valid_width = host_valid_width;
       boundary.padded_width = padded_width;
+      // Strides of the staging buffer, which holds the host sizes densely
+      // with the stick dim widened to padded_width. A broadcast host dim
+      // keeps stride 0 on both sides of the boundary so the staging walk
+      // stays consistent with the main dcsi_'s.
+      boundary.staging_strides.assign(host_sizes.size(), 0);
+      int64_t dense_stride = 1;
+      for (int i = static_cast<int>(host_sizes.size()) - 1; i > -1; i--) {
+        boundary.staging_strides[i] = host_strides[i] == 0 ? 0 : dense_stride;
+        dense_stride *= i == stick_host_dim ? padded_width : host_sizes[i];
+      }
       // D2H restore (!invert): the shuffle output is padded, the host wants the
       //   valid width, so slice with the padded side as the source.
       // H2D apply (invert): the host input is valid, the shuffle wants padded,
       //   so expand with the padded side as the destination.
-      boundary.boundary_dcsi =
-          make_width_boundary_dcsi(outer_count, padded_width, host_valid_width,
-                                   /*padded_is_src=*/!invert);
+      boundary.boundary_dcsi = make_width_boundary_dcsi(
+          host_sizes, host_strides, boundary.staging_strides, stick_host_dim,
+          host_valid_width, /*padded_is_src=*/!invert);
     }
   }
 
@@ -412,13 +469,25 @@ auto identity_dim_ea(const std::vector<int>& tiles,
  *                     covers the pair-aligned (padded) width of the stick host
  *                     dim and the caller splices ea_boundary.boundary_dcsi
  *                     around it.
+ * @param dev_slice_cuts_outer_dim: true when the device tensor is a
+ *                    slice whose cut is not confined to the stick dim: it
+ *                    cuts a row or an outer dimension (the dev_sliced pass
+ *                    in generate_dci has already rewritten stl.stride_map
+ *                    to the slice's own host units, and the pair-boundary
+ *                    staging walk below does not model that rewrite for
+ *                    the dims it cuts). Such slices are rejected when a
+ *                    boundary is needed. A slice confined to the stick dim
+ *                    (a column slice) is allowed: its stride map keeps the
+ *                    outer dims' host units, and its stick-pair alignment
+ *                    is checked separately in generate_dci.
  * @return description of data conversion
  */
 auto get_device_stride_infos(
     c10::IntArrayRef sizes, c10::IntArrayRef strides, int64_t cpu_offset,
     int64_t device_offset, SpyreTensorLayout stl, bool host2device,
     std::vector<perdim_element_arrangement>& dimwise_ea,
-    EaPairBoundary& ea_boundary) -> std::vector<DataConversionStrideInfo> {
+    EaPairBoundary& ea_boundary, bool dev_slice_cuts_outer_dim)
+    -> std::vector<DataConversionStrideInfo> {
   const std::vector<std::vector<int>> tile_map =
       get_tile_map(sizes, strides, stl.device_size, stl.stride_map);
 
@@ -536,38 +605,74 @@ auto get_device_stride_infos(
     // false).
     const int64_t allocated_sticks =
         has_stick_count ? stl.device_size[stick_count_dev_dim] : 1;
-    const int64_t outer_count =
-        std::accumulate(sizes.begin(), sizes.end(), int64_t{1},
-                        std::multiplies<>()) /
-        std::max<int64_t>(sizes[stick_host_dim], 1);
 
     ea_shuffle(stl, device_strides[stick_elem_dim],
                has_stick_count ? device_strides[stick_count_dev_dim] : 0,
-               allocated_sticks, sizes[stick_host_dim], outer_count,
+               allocated_sticks, sizes, strides, stick_host_dim,
                dimwise_ea[stick_host_dim], host2device, ea_boundary);
 
     if (ea_boundary.needed) {
+      // A slice of the device tensor that cuts a row or an outer dimension
+      // reaches this staging path with a stride map already rewritten to
+      // the slice's own host units (the dev_sliced pass in generate_dci),
+      // which the staging walk below does not model. On hardware that
+      // combination is broken in both directions: H2D fails inside the
+      // data conversion with an output-extent DtException (also before
+      // this fix), and D2H silently produces wrong values. A slice
+      // confined to the stick dim (a column slice such as y[:, 8:40])
+      // keeps the outer dims' host units and copies correctly, so it is
+      // allowed; its stick-pair alignment is checked in generate_dci.
+      // Reject the rest before any device work; see
+      // torch-spyre/torch-spyre#7081.
+      TORCH_CHECK(
+          !dev_slice_cuts_outer_dim,
+          "Copying between a host tensor and a slice of a device tensor "
+          "that cuts a row or an outer dimension (not only the stick dim) "
+          "with element arrangement ",
+          elementArrangementToString(stl.element_arrangement),
+          " and an odd stick count is not supported yet "
+          "(torch-spyre/torch-spyre#7081); copy the whole tensor instead "
+          "and take the slice on the host side");
       ea_boundary.stick_host_dim = stick_host_dim;
       walk_sizes[stick_host_dim] = ea_boundary.padded_width;
 
-      // The padded staging buffer (pre-expand output for H2D, intermediate for
-      // D2H) has the padded row length, so every stride that steps over a whole
-      // stick dim must use the padded length too. Otherwise row r lands at
-      // r*valid but is read back at r*padded.
-      const int64_t valid = ea_boundary.valid_width;
-      const int64_t padded = ea_boundary.padded_width;
-      const int64_t threshold = valid * strides[stick_host_dim];
-      auto rescale = [&](int64_t s) -> int64_t {
-        if (s < threshold) return s;
-        TORCH_CHECK(s % valid == 0, "Cannot rescale host stride ", s,
-                    " to the padded stick width ", padded);
-        return s / valid * padded;
-      };
+      // The main dcsi_ built below does not touch the real host buffer: it
+      // walks the staging buffer (the pre-expand output for H2D, the
+      // intermediate for D2H), which generate_dci sizes at the padded host
+      // shape and deeptools allocates dense. The host view's own strides
+      // must not appear in that walk. Every host dim instead walks the
+      // staging buffer at its dense padded stride (a broadcast dim keeps
+      // stride 0), and every device dim k tiled from host dim i keeps its
+      // step -- host_strides[k] / strides[i] host-dim elements per index --
+      // now measured in staging elements. The host view's real strides are
+      // applied by the boundary dcsi alone (make_width_boundary_dcsi), the
+      // one step that does touch the real host buffer. For a packed host
+      // these staging strides coincide with the values the old
+      // host-stride rescale produced, so copies that already worked keep
+      // their exact DCI walk.
+      const std::vector<int64_t>& staging = ea_boundary.staging_strides;
       for (int i = 0; i < host_rank; i++) {
-        if (i != stick_host_dim) walk_strides[i] = rescale(strides[i]);
+        walk_strides[i] = staging[i];
+      }
+      // Host dim that each walked device dim is tiled from.
+      std::vector<int> tile_host(device_rank, -1);
+      for (int i = 0; i < host_rank; i++) {
+        for (const int tile : tile_map[i]) tile_host[tile] = i;
       }
       for (int k = 0; k < device_rank; k++) {
-        if (stl.stride_map[k] > 0) host_strides[k] = rescale(host_strides[k]);
+        if (stl.stride_map[k] <= 0 || stl.device_size[k] == 1) continue;
+        const int i = tile_host[k];
+        // A device dim no host dim claims keeps dcsi size 1 below, so its
+        // stride is never stepped and needs no staging stride.
+        if (i < 0) continue;
+        TORCH_CHECK(
+            strides[i] > 0 && host_strides[k] % strides[i] == 0,
+            "Cannot map the host stride ", host_strides[k],
+            " of device dimension ", k,
+            " onto the padded staging buffer: it is not a multiple of the "
+            "stride ",
+            strides[i], " of host dimension ", i);
+        host_strides[k] = host_strides[k] / strides[i] * staging[i];
       }
     }
   }
@@ -930,6 +1035,13 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
   // dev_tensor is a slice.
   const bool dev_sliced =
       c10::multiply_integers(dma_sizes) > dev_tensor->numel();
+  // Whether the slice is confined to the stick dim: every DMA dim other
+  // than the innermost (stride 1) one is covered in full. A column slice
+  // (y[:, a:b]) is; a row slice, a flat slice or an outer-dim slice is
+  // not. Filled in below for a slice; stays true for a whole tensor, so
+  // dev_sliced && !only_stick_dim_sliced names exactly the slices the
+  // pair-boundary staging path rejects.
+  bool only_stick_dim_sliced = true;
   if (dev_sliced) {
     // In these cases we first update the dma_sizes and dma_strides to reflect
     // the cpu_tensor sizes and strides.
@@ -1048,6 +1160,15 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
     cpu_sizes = std::move(adjusted_cpu_sizes);
     cpu_strides = std::move(adjusted_cpu_strides);
 
+    // Whether the slice cuts a dim other than the stick dim (see the
+    // declaration of only_stick_dim_sliced above). adjusted_dev_sizes is
+    // still in DMA order here, so it compares directly against dma_sizes.
+    for (int i = 0; i < dma_rank; i++) {
+      if (dma_strides[i] != 1 && adjusted_dev_sizes[i] != dma_sizes[i]) {
+        only_stick_dim_sliced = false;
+      }
+    }
+
     // Slices of an EA-shuffled tensor. dimwise_ea describes the whole device
     // tensor, not the slice: for a slice, flex packs the sticks the copy
     // touches into a compact staging buffer and rebases the DCSIs onto it, but
@@ -1069,13 +1190,9 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
       // DL16_TO_FP32 staggers across a pair of sticks, so a D2H copy of a
       // slice of the stick dim must touch whole pairs, or the packed buffer
       // pairs the wrong sticks and the copy returns wrong values.
-      bool only_stick_dim_sliced = true;
       int stick_dma_dim = -1;
       for (int i = 0; i < dma_rank; i++) {
         if (dma_strides[i] == 1 && dma_sizes[i] > 1) stick_dma_dim = i;
-        if (dma_strides[i] != 1 && adjusted_dev_sizes[i] != dma_sizes[i]) {
-          only_stick_dim_sliced = false;
-        }
       }
       if (!host2device &&
           stl.element_arrangement == ElementArrangement::DL16_TO_FP32 &&
@@ -1381,9 +1498,9 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
     // EA shuffle: dimwise_ea is filled only for copies of staggered layouts.
     std::vector<perdim_element_arrangement> dimwise_ea;
     EaPairBoundary ea_boundary;
-    dci.dcsi_ = get_device_stride_infos(cpu_sizes, cpu_strides, cpu_offset,
-                                        device_offset, stl, host2device,
-                                        dimwise_ea, ea_boundary);
+    dci.dcsi_ = get_device_stride_infos(
+        cpu_sizes, cpu_strides, cpu_offset, device_offset, stl, host2device,
+        dimwise_ea, ea_boundary, dev_sliced && !only_stick_dim_sliced);
     // A D2H copy of a slice can build dimwise_ea entries whose device offsets
     // reach past the coordinate space they describe (a host dim of the slice
     // that no longer maps to its device dim, e.g. y[1] of a 3D tensor). The
