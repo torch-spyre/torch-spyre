@@ -133,27 +133,35 @@ For each top-level entry (bundle) in the post-fusion node list:
      maps to the same buffer name as an earlier initializing write) is
      excluded unconditionally, even if all its reads happen to lie within
      the last-writing bundle.
-3. For each bundle's local candidate set, compute live ranges: a buffer's
-   live range is the interval from its producer op to its last consumer op
-   within that bundle.
-4. Sort by producer order (start step), then by end step and name for
-   determinism.
+3. For each bundle's local candidate set, take live ranges from
+   `ScheduledProgram` (`torch_spyre/_inductor/scheduled_queries.py`): the
+   storage live interval of each buffer, in program slots over the bundle's
+   ops, with the ops of a loop body as slots of their own.
+4. Sort by start slot, then by end slot and name for determinism.
 5. Allocate sequentially with a bump-allocator and free-list reuse:
    - Process buffers in order.
    - Before allocating a new buffer, free any previously-allocated blocks
-     whose live range ended before this buffer's start step.
+     whose live range ended before this buffer's start slot.
    - Assign each buffer an offset within the bundle's dedicated pool.
 6. Record the pool's final extent (total bytes needed) in
    `V.graph.hbm_pool_sizes[bundle_name]`.
 
-Step 3 treats a counted loop as one opaque step, so a temporary used only inside
-a loop body is live for the whole loop. `ScheduledProgram`
-(`torch_spyre/_inductor/scheduled_queries.py`) answers the same lifetime question
-over a bundle's scheduled nodes with the loop rules used before scheduling, slot by
-slot inside the loop. It is the place for any pass on scheduler nodes to ask; the
-pool does not use it yet, and a parity test
-(`tests/inductor/test_scheduled_queries_parity.py`) checks that its intervals never
-reach outside the pool's ranges.
+Step 3 uses the loop rules that apply before scheduling (`LoopProgram`), so
+the pool and the LX allocator agree on lifetimes:
+
+- a temporary used only inside a loop body is live over its own uses, so a
+  later temporary in the same body can reuse its bytes;
+- a value born before a loop and used inside it, a value the loop carries
+  round its back edge (the loop's carry record), and a loop's count buffer
+  are live over the whole loop.
+
+Ops inside one kernel, and a loop's trips, run one after another, so a block
+freed after a buffer's last slot is safe to reuse on the same trip. A buffer
+read in the slot where another is written keeps its block through that slot.
+
+The pool's former rule treated a counted loop as one opaque step. It is kept
+as the oracle of a parity test (`tests/inductor/test_scheduled_queries_parity.py`),
+which checks that every interval lies inside it.
 
 Only bundles with at least one pool-eligible buffer get an entry in
 `V.graph.hbm_pool_sizes`; bundles with no pool candidates get no pool

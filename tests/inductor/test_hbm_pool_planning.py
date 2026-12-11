@@ -22,7 +22,7 @@ import regex as re
 import torch
 from sympy import Integer
 from torch import fx
-from torch._inductor.dependencies import MemoryDep
+from torch._inductor.dependencies import MemoryDep, StarDep
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import ComputedBuffer, FlexibleLayout, Pointwise
 from torch._inductor.scheduler import (
@@ -34,12 +34,18 @@ from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
+from test_loop_queries import _Op
 from utils_inductor import mock_backend_compiler
 
 from torch_spyre._C import ElementArrangement, SpyreTensorLayout
 from torch_spyre._inductor import config
 from torch_spyre._inductor.hbm_pool_planning import Allocator, hbm_pool_planning
 from torch_spyre._inductor.ir import FixedTiledLayout
+from torch_spyre._inductor.loop_node import (
+    LoopCarryRecord,
+    LoopCountSource,
+    LoopNode,
+)
 from torch_spyre._inductor.scheduler import CountedLoopSchedulerNode
 from torch_spyre.ops.fallbacks import register_fallback
 
@@ -242,7 +248,19 @@ def _make_snode_with_rw(name, writes, reads, node_type=SchedulerNode):
     snode.read_writes = MagicMock()
     snode.read_writes.writes = {MemoryDep(w, Integer(0), (), ()) for w in writes}
     snode.read_writes.reads = {MemoryDep(r, Integer(0), (), ()) for r in reads}
+    # The IR op ScheduledProgram walks: the same accesses, no loop membership.
+    snode.node = _Op(name, reads=list(reads), writes=list(writes))
+    snode.mutation_renames = {}
     return snode
+
+
+def _counted_loop(snodes, trip=4):
+    """A CountedLoopSchedulerNode over ``snodes`` with the empty
+    ``mutation_renames`` a real LoopSchedulerNode starts with (the bare
+    constructor, which no production path uses, leaves it unset)."""
+    loop = CountedLoopSchedulerNode(MagicMock(), list(snodes), Integer(trip))
+    loop.mutation_renames = {}
+    return loop
 
 
 class TestHbmPoolPlanningPerBundle(unittest.TestCase):
@@ -393,43 +411,15 @@ class TestHbmPoolPlanningPerBundle(unittest.TestCase):
         self.assertEqual(V.graph.hbm_pool_sizes[bundle.get_name()], expected_pool_size)
 
     def test_counted_loop_accumulator_stays_live_across_the_loop(self):
-        """A buffer that is only ever read *inside* a CountedLoopScheduler
-        Node's own body (a loop-carried accumulator, e.g. a running-max/sum
-        pattern where each iteration reads the value the previous iteration
-        wrote) must be treated as live for the whole loop -- not as ending
-        right where that internal read/write happens to sit in a fully
-        flattened node list.
+        """A loop-carried accumulator stays live over the whole loop, so a
+        per-trip scratch buffer written in the same body never takes its bytes.
 
-        CountedLoopSchedulerNode represents a loop that runs loop_count
-        times at runtime as a *single* node in its containing bundle's own
-        node list (see CountedLoopSchedulerNode.unpack(), which refuses to
-        unpack itself). The IR only contains one copy of the loop body, so
-        there is no second, later textual read for a "did this survive
-        another iteration" check to find -- liveness across iterations has
-        to be inferred from the fact that this is a loop, i.e. by treating
-        it as one opaque step whose live buffers are live for that entire
-        step, not by fully flattening its body into separate timesteps.
-
-        Setup: "init" writes "acc" outside the loop. The loop's body reads
-        and writes "acc" (the accumulate step) and separately writes
-        "other" (e.g. a per-iteration scratch tile, freshly written on
-        every pass). After the loop, "final" reads only "other" -- "acc"
-        is never read again outside the loop.
-
-        With the buggy fully-flattened live-range computation, "acc"'s
-        only visible read is inside the loop body itself, so its computed
-        live range collapses to a single point (start == end) that ends
-        before "other"'s start -- the allocator frees "acc"'s block and
-        hands the identical byte offset to "other", even though the loop's
-        accumulator and the loop's own scratch tile are simultaneously
-        live at runtime throughout the loop's execution. With the fix
-        (bundle.get_nodes() -- one entry for the whole loop, not one per
-        body-op -- passed to _compute_live_ranges), the loop node's merged
-        read/write set (ReadWrites.merge_list) drops "acc" entirely, since
-        it is both written and read within the same node; with no visible
-        read, _compute_live_ranges conservatively keeps "acc" live through
-        the rest of the bundle, which safely overlaps "other" and gives the
-        two buffers distinct offsets.
+        "init" writes "acc" before the loop; the body reads and rewrites "acc"
+        (the accumulate step) and writes "other" (a scratch tile, fresh each
+        trip); "final" reads only "other". The pool's lifetimes come from
+        ScheduledProgram slot by slot, and "acc" is born outside the loop and
+        accessed inside it, so the loop rules widen it over the loop's whole
+        span: it overlaps "other", and the two get distinct offsets.
         """
         _make_ftl_buffer("acc")
         _make_ftl_buffer("other")
@@ -437,7 +427,7 @@ class TestHbmPoolPlanningPerBundle(unittest.TestCase):
         init = _make_snode_with_rw("init", writes=["acc"], reads=[])
         acc_step = _make_snode_with_rw("acc_step", writes=["acc"], reads=["acc"])
         other_step = _make_snode_with_rw("other_step", writes=["other"], reads=[])
-        loop = CountedLoopSchedulerNode(MagicMock(), [acc_step, other_step], Integer(4))
+        loop = _counted_loop([acc_step, other_step])
         final = _make_snode_with_rw("final", writes=[], reads=["other"])
         bundle = FusedSchedulerNode(MagicMock(), [init, loop, final])
 
@@ -456,28 +446,14 @@ class TestHbmPoolPlanningPerBundle(unittest.TestCase):
         )
 
     def test_counted_loop_accumulator_stays_live_as_bare_top_level_bundle(self):
-        """The opacity fix above relies on the loop appearing as one entry
-        inside an outer FusedSchedulerNode's own get_nodes() list. When a
-        CountedLoopSchedulerNode has no fusible neighbors, spyre_fuse_nodes's
-        _make_fused returns it directly as the top-level bundle (see
-        _make_fused in fusion.py: `len(nodes) == 1` returns `nodes[0]`
-        unwrapped, not a FusedSchedulerNode of one). In that case `bundle`
-        passed to hbm_pool_planning's per-bundle loop *is* the loop itself,
-        so `bundle.get_nodes()` would return the loop's own internal snodes
-        (acc_step, other_step, other_reader) instead of treating the loop as
-        one opaque step.
+        """A loop that is its own bundle (``_make_fused`` returns a lone loop
+        unwrapped) keeps its carried accumulator live over the whole loop.
 
-        Both "acc" and "other" are written and read entirely within the
-        loop body (a loop-carried accumulator and a same-iteration temp
-        respectively), so both are pool candidates. With the bug, "acc"'s
-        merged read/write set still hides its internal read (start=end=0
-        collapsed away by the opacity check design), but "other" is read by
-        a *distinct* body op (other_reader) at a later flattened index than
-        its writer -- exposing a real, non-degenerate live range that ends
-        before the loop's remaining iterations complete, so the allocator
-        frees and reuses its offset. This reproduces the same class of
-        offset collision as the nested-loop test above, via the
-        independently-reachable bare-top-level-bundle path.
+        "acc" is made and updated only inside the loop, so nothing before the
+        loop shows it crosses trips: the loop's carry record does, as a real
+        LoopNode declares it and as LoopProgram reads it before scheduling. The
+        pool trusts the carry record. "other" is written and read within a trip,
+        so it is live only over those slots and must not take "acc"'s bytes.
         """
         _make_ftl_buffer("acc")
         _make_ftl_buffer("other")
@@ -485,8 +461,13 @@ class TestHbmPoolPlanningPerBundle(unittest.TestCase):
         acc_step = _make_snode_with_rw("acc_step", writes=["acc"], reads=["acc"])
         other_step = _make_snode_with_rw("other_step", writes=["other"], reads=[])
         other_reader = _make_snode_with_rw("other_reader", writes=[], reads=["other"])
-        loop = CountedLoopSchedulerNode(
-            MagicMock(), [acc_step, other_step, other_reader], Integer(4)
+        loop = _counted_loop([acc_step, other_step, other_reader])
+        loop.loop_node = LoopNode(
+            "ir_loop",
+            [],
+            induction=None,
+            trip_count=4,
+            carries=(LoopCarryRecord(storage_name="acc", update_name="acc"),),
         )
 
         hbm_pool_planning([loop])
@@ -764,6 +745,88 @@ class TestHbmPoolPlanningPerBundle(unittest.TestCase):
             buf0.get_layout().allocation["hbm_pool"],
             buf1.get_layout().allocation["hbm_pool"],
         )
+
+    def _offset(self, name):
+        allocation = V.graph.get_buffer(name).get_layout().allocation
+        self.assertIn("hbm_pool", allocation, f"{name} was not pooled")
+        return allocation["hbm_pool"]
+
+    def test_body_temporaries_share_an_offset(self):
+        """Two temporaries used one after the other inside a loop body share
+        pool bytes: each is live only over its own uses (slots 1-2 and 3-4),
+        not over the whole loop."""
+        for name in ("x", "a", "b"):
+            _make_ftl_buffer(name)
+        init = _make_snode_with_rw("init", writes=["x"], reads=[])
+        w_a = _make_snode_with_rw("w_a", writes=["a"], reads=[])
+        r_a = _make_snode_with_rw("r_a", writes=[], reads=["a"])
+        w_b = _make_snode_with_rw("w_b", writes=["b"], reads=[])
+        r_b = _make_snode_with_rw("r_b", writes=[], reads=["b", "x"])
+        loop = _counted_loop([w_a, r_a, w_b, r_b])
+        final = _make_snode_with_rw("final", writes=[], reads=["x"])
+        bundle = FusedSchedulerNode(MagicMock(), [init, loop, final])
+
+        hbm_pool_planning([bundle])
+
+        self.assertEqual(self._offset("a"), self._offset("b"))
+        self.assertNotIn(self._offset("x"), {self._offset("a")})
+
+    def test_count_buffer_is_not_reused_while_the_loop_runs(self):
+        """A loop's count buffer is read only by the loop node (a fake StarDep,
+        as LoopSchedulerNode adds it), so it is live over the whole loop: the
+        body temporaries reuse each other's bytes but never the count's."""
+        for name in ("cnt", "t", "u"):
+            _make_ftl_buffer(name)
+        w_cnt = _make_snode_with_rw("w_cnt", writes=["cnt"], reads=[])
+        w_t = _make_snode_with_rw("w_t", writes=["t"], reads=[])
+        r_t = _make_snode_with_rw("r_t", writes=[], reads=["t"])
+        w_u = _make_snode_with_rw("w_u", writes=["u"], reads=[])
+        r_u = _make_snode_with_rw("r_u", writes=[], reads=["u"])
+        loop = _counted_loop([w_t, r_t, w_u, r_u])
+        loop.loop_node = LoopNode("ir_loop", [], induction=None, trip_count=4)
+        loop.loop_node.count_source = LoopCountSource(
+            buffer="cnt", index=Integer(0), max_value=4
+        )
+        loop.read_writes = loop.read_writes.with_read(StarDep("cnt"))
+        bundle = FusedSchedulerNode(MagicMock(), [w_cnt, loop])
+
+        hbm_pool_planning([bundle])
+
+        self.assertEqual(self._offset("t"), self._offset("u"))
+        self.assertNotIn(self._offset("cnt"), {self._offset("t"), self._offset("u")})
+
+    def test_a_buffer_read_where_another_is_written_keeps_its_block(self):
+        """One op that reads "a" and writes "b" needs both at once: a block is
+        freed only after its last slot, so "b" cannot take "a"'s bytes."""
+        _make_ftl_buffer("a")
+        _make_ftl_buffer("b")
+        w_a = _make_snode_with_rw("w_a", writes=["a"], reads=[])
+        f = _make_snode_with_rw("f", writes=["b"], reads=["a"])
+        r_b = _make_snode_with_rw("r_b", writes=[], reads=["b"])
+        bundle = FusedSchedulerNode(MagicMock(), [w_a, f, r_b])
+
+        hbm_pool_planning([bundle])
+
+        self.assertNotEqual(self._offset("a"), self._offset("b"))
+
+    def test_candidate_without_interval_lives_through_the_bundle(self):
+        """A candidate the program has no interval for is live over every slot
+        of the bundle, never dropped."""
+        from torch_spyre._inductor.hbm_pool_planning import _bundle_live_ranges
+
+        _make_ftl_buffer("a")
+        nodes = [
+            _make_snode_with_rw("w_a", writes=["a"], reads=[]),
+            _make_snode_with_rw("mid", writes=[], reads=[]),
+            _make_snode_with_rw("r_a", writes=[], reads=["a"]),
+        ]
+        with patch(
+            "torch_spyre._inductor.scheduled_queries.ScheduledProgram."
+            "storage_live_interval",
+            return_value=None,
+        ):
+            ranges = _bundle_live_ranges(nodes, {"a"}, lambda name: None)
+        self.assertEqual(ranges, {"a": (0, 2)})
 
 
 class TestHbmPoolPlanningE2E(InductorTestCase):
