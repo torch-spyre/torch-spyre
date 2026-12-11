@@ -1043,14 +1043,12 @@ class TestPrepareKernel:
             assert job_plan.get_step_pipeline_barrier(0) is True, (
                 "HostCompute step must carry pipeline_barrier=True: it is a "
                 "consumer of the correction H2D's seg-7 write (RAW hazard); "
-                "Compute must wait for H2D. Inert under STRICT_ORDERING; "
-                "load-bearing under OP_ORDERING."
+                "Compute must wait for H2D. Inert."
             )
             assert job_plan.get_step_pipeline_barrier(1) is True, (
                 "Compute step must carry pipeline_barrier=True: it is a "
                 "consumer of the correction H2D's seg-7 write (RAW hazard); "
-                "Compute must wait for H2D. Inert under STRICT_ORDERING; "
-                "load-bearing under OP_ORDERING."
+                "Compute must wait for H2D. Inert."
             )
 
     def test_pipeline_barrier_pure_compute_true(self):
@@ -1063,8 +1061,7 @@ class TestPrepareKernel:
             assert job_plan.get_step_type(0) == "Compute"
             assert job_plan.get_step_pipeline_barrier(0) is True, (
                 "Compute step must carry pipeline_barrier=True: consumer of "
-                "DMA'd inputs (RAW hazard). Inert under STRICT_ORDERING; "
-                "load-bearing under OP_ORDERING."
+                "DMA'd inputs (RAW hazard). Inert."
             )
 
     def test_get_step_pipeline_barrier_out_of_range(self):

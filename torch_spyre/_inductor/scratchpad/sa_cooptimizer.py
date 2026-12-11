@@ -1027,6 +1027,10 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                 value_of[sym] = lambda chosen, resident, idx=idx, key=key: chosen[
                     idx
                 ].tiling.count_for(key)
+            for dim, sym in buf.sym_paddings.items():
+                value_of[sym] = lambda chosen, resident, idx=idx, dim=dim, buf=buf: (
+                    buf.padding(dim, chosen[idx].tiling)
+                )
         charges, cost_expr = self._split_relayout_charges(cost_expr)
         try:
             free = sorted(cost_expr.free_symbols, key=str)
@@ -1504,7 +1508,9 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
 
     def _per_core_size(self, idx: int, config: DivisionConfig) -> int:
         """Per-core footprint of buffer ``idx`` under ``config``:
-        ``ceil_div(total_size, output_partition * output_tile_count)``, as
+        ``ceil_div(total_size, output_partition * output_tile_count)``, or the
+        predicted tile over ``output_partition`` for an uneven tiling
+        (``CoreDivisionBuffer.tile_sizes``), as
         :meth:`CoreDivisionBuffer.per_core_size` computes for a menu position.
         It is computed from ``config`` because a generated config has no
         position (``menu_index`` is ``None``).
@@ -1524,8 +1530,13 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         ``mem_usage`` ``-1`` sentinel; what stops an unsized buffer from looking
         *placeable* at zero footprint is
         :meth:`_assert_unsized_buffers_are_pinned`."""
+        buf = self._bufs[idx]
+        tiling = config.division.tiling
+        if tiling in buf.tile_sizes:
+            # An uneven tile is ceil(extent / count) long (#741 stage 2).
+            return max(0, ceil_div(buf.tile_sizes[tiling], config.output_partition))
         divisor = config.output_partition * config.output_tile_count
-        return max(0, ceil_div(self._bufs[idx].size, divisor))
+        return max(0, ceil_div(buf.size, divisor))
 
     def _eligible(self, idx: int) -> bool:
         """Whether buffer ``idx`` may be LX-resident under the current ``W``
@@ -1810,8 +1821,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                         p for p in b.in_place_parents if p in self._name_to_idx
                     ],
                     residency_reason=b.residency_reason,
-                    lifetime_start_override=b.lifetime_start_override,
-                    lifetime_end_override=b.lifetime_end_override,
+                    lifetime=b.lifetime,
                 )
             )
         return out
@@ -1914,7 +1924,9 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         tile count.
 
         Per escaping buffer of ``size`` bytes, with ``r`` consumers outside its
-        run, the difference between the applied graph and the extracted one is:
+        run, the difference between the applied graph and the extracted one is
+        as follows, where the copy op's two terms are of the padded size instead
+        under an uneven tiling (``CoreDivisionBuffer.padded_size``, #741):
 
         * the copy op's read of the per-tile scratch, ``size`` when that scratch
           is in HBM and free when it is resident;
@@ -1972,8 +1984,12 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                 # scratch and allocates no full buffer at all.
                 continue
             size = max(0, buf.size)
-            copy_read = 0 if idx in resident else size
-            copy_write = copy_read if is_graph_output else size
+            # An uneven tiling pads the full buffer, and the copy op moves the
+            # padding with each tile; an outside consumer reads only its own
+            # extent of the padded buffer.
+            copied = max(0, buf.padded_size(self.chosen[idx].tiling))
+            copy_read = 0 if idx in resident else copied
+            copy_write = copy_read if is_graph_output else copied
             outside_reads = size * outside if idx in resident else 0
             yield (lo, hi), copy_read + copy_write + outside_reads
 
