@@ -36,8 +36,13 @@ from torch_spyre._inductor.cost_model import (
     ArgTraffic,
     CostParams,
     OpFeatures,
+    _eff_bw_cases,
+    _fused_hbm_bytes,
     _loop_repeated_read_excess_ns,
+    _loop_reread_base_bytes,
+    _loop_reread_bytes,
     _read_burst_excess_ns,
+    _replicated_operand_reads,
     explain,
     predict_ops,
 )
@@ -489,3 +494,313 @@ def test_co_optimizer_prices_batch_splits_of_an_sdpa_scan(monkeypatch, tmp_path)
     records = [json.loads(line) for line in dump.read_text().splitlines()]
     assert records and all(r["solve"]["status"] == "OPTIMAL" for r in records)
     assert any("log" in b["expr"] for r in records for b in r["bundles"])
+
+
+# A coarse-tiled matmul whose M loop re-enters the same weight on every trip:
+# A advances with the loop (loop_factor 1), B is loop-invariant (loop_factor L).
+# Only B's loop_factor differs between the looped and single-pass variants, so any
+# difference in predicted time is the price of B's repeats.
+_MM_M, _MM_K, _MM_N, _MM_CORES = 8192, 4096, 1024, 32
+
+
+def _row_tiled_matmul(weight_loop_factor):
+    a = ArgTraffic(name="arg0_1", role="input", is_lx=False, elems=_MM_M * _MM_K)
+    b = ArgTraffic(
+        name="arg1_1",
+        role="input",
+        is_lx=False,
+        elems=_MM_K * _MM_N,
+        loop_factor=weight_loop_factor,
+    )
+    out = ArgTraffic(name="buf0", role="output", is_lx=False, elems=_MM_M * _MM_N)
+    return OpFeatures(
+        name="mm",
+        is_reduction=False,
+        out_elems=_MM_M * _MM_N,
+        cores=_MM_CORES,
+        dtype_bytes=2,
+        args=[out, a, b],
+        loop_trip=TRIPS,
+        tiles_output_dim=True,
+        tile_rows_per_core=_MM_M / TRIPS,
+        is_matmul=True,
+        matmul_macs=_MM_M * _MM_N * _MM_K,
+        matmul_rows_per_core=_MM_M / TRIPS,
+        matmul_cols_per_core=_MM_N / _MM_CORES,
+        matmul_a_bytes=_MM_M * _MM_K * 2 // TRIPS,
+        matmul_b_bytes=_MM_K * _MM_N * 2,
+        matmul_n_split=_MM_CORES,
+    )
+
+
+def _repeat_bytes():
+    return _MM_K * _MM_N * 2 * (TRIPS - 1)
+
+
+def test_report_charges_a_loop_invariant_matmul_operand_once():
+    """The repeats sit in R (loop_factor) and in the separate re-read term; the
+    report must charge them once, at the fitted ``loop_reread_scale`` rate."""
+    looped, single = _row_tiled_matmul(TRIPS), _row_tiled_matmul(1)
+    # R holds every pass; the separate term counts the same repeat bytes.
+    r_looped, _ = _fused_hbm_bytes([looped])
+    r_single, _ = _fused_hbm_bytes([single])
+    assert r_looped - r_single == _repeat_bytes()
+    assert _loop_reread_bytes([looped]) == _repeat_bytes()
+
+    # No compute overlap, so the difference is the memory charge for the repeats.
+    p = CostParams(overlap_gamma=0.0)
+    extra = predict_ops([looped], p) - predict_ops([single], p)
+    once = p.loop_reread_scale * _repeat_bytes() / p.mm_bw_read_gbps
+    assert extra == pytest.approx(once, rel=1e-6)
+
+
+def test_planner_params_keep_the_repeats_in_the_base_read():
+    """The allocator disables the separate term; its repeats stay in R at the
+    peak rate, exactly as before the report fix."""
+    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+
+    looped, single = _row_tiled_matmul(TRIPS), _row_tiled_matmul(1)
+    assert _COST_PARAMS.loop_reread_scale == 0.0
+    assert _loop_reread_base_bytes([looped], _COST_PARAMS) == 0
+
+    p = dataclasses.replace(_COST_PARAMS, overlap_gamma=0.0)
+    extra = predict_ops([looped], p) - predict_ops([single], p)
+    assert extra == pytest.approx(_repeat_bytes() / p.bw_peak_gbps, rel=1e-6)
+
+
+def test_explain_shows_the_loop_reread_outside_r():
+    p = CostParams()
+    looped = _row_tiled_matmul(TRIPS)
+    r_looped, _ = _fused_hbm_bytes([looped])
+    text = explain([looped], p)
+    assert f"R={r_looped - _repeat_bytes()}B (read)" in text
+    assert "loop_reread = " in text
+    assert "loop_reread = " not in explain([_row_tiled_matmul(1)], p)
+
+
+_PASS = _MM_K * _MM_N * 2  # one pass over the weight
+
+
+def _shared_weight_bundle(weight=None, tiles=True, name="arg1_1"):
+    """Two row-tiled matmuls of one fused bundle reading the same weight ``name``;
+    ``weight`` overrides the second reader's weight arg, ``tiles`` its output tiling."""
+    first, second = _row_tiled_matmul(TRIPS), _row_tiled_matmul(TRIPS)
+    second = dataclasses.replace(
+        second,
+        name="mm_2",
+        tiles_output_dim=tiles,
+        args=[
+            dataclasses.replace(second.args[0], name="buf1"),
+            dataclasses.replace(second.args[1], name="arg2_1"),
+            dataclasses.replace(second.args[2], **(weight or {})),
+        ],
+    )
+    for op in (first, second):
+        op.args[2].name = name
+    return [first, second]
+
+
+@pytest.mark.parametrize(
+    "weight, tiles, name, repeats, weight_left",
+    [
+        # One load: R keeps one reader's 8 passes, its 7 repeats come out once.
+        (None, True, "arg1_1", TRIPS - 1, 1),
+        # An internal buffer is summed per read, as in `_fused_hbm_bytes`.
+        (None, True, "buf7", 2 * (TRIPS - 1), 2),
+        # R keeps the second reader's 16 replica loads; no repeats are left.
+        ({"loop_factor": 1, "replication": 16}, False, "arg1_1", 0, 0),
+        # R keeps the looped use (8 passes) and 4 of them leave as the other
+        # reader's replica loads: the repeats are capped at the 4 left.
+        ({"loop_factor": 1, "replication": 4}, False, "arg1_1", 4, 0),
+    ],
+    ids=["both-looped", "internal-buffer", "replica-use-kept", "looped-use-kept"],
+)
+def test_r_loses_only_what_it_holds_for_a_shared_weight(
+    weight, tiles, name, repeats, weight_left
+):
+    ops = _shared_weight_bundle(weight, tiles, name)
+    single = [
+        dataclasses.replace(
+            o, args=[dataclasses.replace(a, loop_factor=1) for a in o.args]
+        )
+        for o in ops
+    ]
+    p = CostParams(overlap_gamma=0.0)
+    r, _ = _fused_hbm_bytes(ops)
+    rep_bytes, _ = _replicated_operand_reads(ops, p)
+    activations = sum(o.args[1].elems * o.dtype_bytes for o in ops)
+    assert _loop_reread_bytes(ops) == repeats * _PASS
+    left = r - rep_bytes - _loop_reread_base_bytes(ops, p)
+    assert left == activations + weight_left * _PASS
+    # The repeats cost one fitted charge on the bundle and the per-op path alike.
+    once = p.loop_reread_scale * repeats * _PASS / p.mm_bw_read_gbps
+    for bias in ([], [_bias_add()]):
+        cost = predict_ops(ops + bias, p) - predict_ops(single + bias, p)
+        assert cost == pytest.approx(once, rel=1e-6, abs=1e-6)
+
+
+def test_equal_uses_keep_the_repeats_in_either_order():
+    """Both readers move 8 passes; only the output-tiled one has repeats."""
+    ops = _shared_weight_bundle(None, tiles=False)
+    assert _loop_reread_bytes(ops) == _loop_reread_bytes(ops[::-1]) == _repeat_bytes()
+
+
+def _shared_weight_with(lf1, lf2, lx1, lx2, rep2=1):
+    """The shared-weight bundle with each reader's weight loop count and residency
+    (and the second reader's replica split) set, symbolic or numeric."""
+    ops = _shared_weight_bundle({"loop_factor": lf2, "is_lx": lx2, "replication": rep2})
+    ops[0].args[2] = dataclasses.replace(ops[0].args[2], loop_factor=lf1, is_lx=lx1)
+    return ops
+
+
+def _numeric(v, sub):
+    return int(sympy.sympify(v).subs(sub)) if isinstance(v, sympy.Basic) else v
+
+
+def test_symbolic_repeats_match_the_numeric_construction():
+    """Independent loop counts, residencies and replica splits: building symbolically
+    and substituting gives the numeric construction's repeat bytes, and nothing
+    compares undecided symbolic values."""
+    import itertools
+
+    t1, t2 = sympy.symbols("t1 t2", positive=True, integer=True)
+    x, y = sympy.Symbol("x_lx"), sympy.Symbol("y_lx")
+    s = sympy.Symbol("split", positive=True, integer=True)
+    grid = {t1: (1, 2, 8), t2: (1, 2, 8), x: (0, 1), y: (0, 1), s: (1, 4)}
+    for case in (
+        (t1, t2, False, False, 1),
+        (8, 8, x, y, 1),
+        (t1, t2, x, y, 1),
+        (t1, 1, False, False, s),
+    ):
+        expr = sympy.sympify(_loop_reread_bytes(_shared_weight_with(*case)))
+        free = sorted(expr.free_symbols, key=str)
+        for vals in itertools.product(*(grid[v] for v in free)):
+            sub = dict(zip(free, vals))
+            numeric = _shared_weight_with(*(_numeric(v, sub) for v in case))
+            assert expr.subs(sub) == _loop_reread_bytes(numeric), (case, sub)
+
+
+def test_symbolic_predictions_match_the_numeric_construction():
+    """predict_ops itself, on the bundle and the per-op path, under report and planner
+    params: building with independent loop counts and residencies and then
+    substituting gives the numeric construction's prediction."""
+    import itertools
+
+    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+
+    t1, t2 = sympy.symbols("t1 t2", positive=True, integer=True)
+    x, y = sympy.Symbol("x_lx"), sympy.Symbol("y_lx")
+    grid = {t1: (1, 8), t2: (1, 8), x: (0, 1), y: (0, 1)}
+    params = (CostParams(overlap_gamma=0.0), CostParams(), _COST_PARAMS)
+    for case in ((t1, t2, False, False), (8, 8, x, y), (t1, 8, x, False)):
+        for extra in ([], [_bias_add()]):
+            exprs = [
+                sympy.sympify(predict_ops(_shared_weight_with(*case) + extra, q))
+                for q in params
+            ]
+            free = sorted(set().union(*(e.free_symbols for e in exprs)), key=str)
+            for vals in itertools.product(*(grid[v] for v in free)):
+                sub = dict(zip(free, vals))
+                ops = _shared_weight_with(*(_numeric(v, sub) for v in case)) + extra
+                for e, q in zip(exprs, params):
+                    assert float(e.subs(sub)) == pytest.approx(
+                        predict_ops(ops, q), rel=1e-9
+                    ), (case, sub, q.loop_reread_scale, q.overlap_gamma)
+
+
+def test_planner_params_do_not_evaluate_the_reread_term(monkeypatch):
+    """At loop_reread_scale == 0 nothing is moved out of R, so the fitted term is
+    skipped, not evaluated and multiplied by zero."""
+    from torch_spyre._inductor import cost_model
+    from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+
+    for bundle in (
+        [_row_tiled_matmul(TRIPS)],
+        [_row_tiled_matmul(TRIPS), _bias_add()],
+        _shared_weight_bundle(None),
+    ):
+        expected = predict_ops(bundle, _COST_PARAMS)
+
+        def refuse(ops):
+            raise AssertionError("evaluated at scale 0")
+
+        with monkeypatch.context() as m:
+            m.setattr(cost_model, "_loop_reread_bytes", refuse)
+            assert predict_ops(bundle, _COST_PARAMS) == expected
+
+
+def test_a_shared_weight_follows_the_symbolic_max_r_keeps():
+    """When the solver decides which reader's use is larger, ``_fused_hbm_bytes``
+    keeps a ``sympy.Max``; the repeats follow the same choice."""
+    tiles = sympy.Symbol("tiles", positive=True, integer=True)
+    ops = _shared_weight_bundle({"loop_factor": tiles}, tiles=False)
+    repeats = sympy.sympify(_loop_reread_bytes(ops))
+    assert repeats.subs(tiles, 2) == _repeat_bytes()  # the looped reader is larger
+    assert repeats.subs(tiles, 16) == 0  # the other reader's use is kept
+
+
+def test_a_resident_or_replica_weight_has_no_repeats():
+    """A resident weight is not in R, and a per-core replica's loads (repeats
+    included) are priced as replica reads, so neither has repeats left in R --
+    concretely or under a solver symbol."""
+    resident, replica = _row_tiled_matmul(TRIPS), _row_tiled_matmul(TRIPS)
+    resident.args[2].is_lx = True
+    replica.args[2].replication = 4
+    assert _loop_reread_bytes([resident]) == 0
+    assert _loop_reread_bytes([replica]) == 0
+
+    x = sympy.Symbol("x_lx")
+    split = sympy.Symbol("split", positive=True, integer=True)
+    resident.args[2].is_lx = x
+    replica.args[2].replication = split
+    assert sympy.expand(_loop_reread_bytes([resident]) - _repeat_bytes() * (1 - x)) == 0
+    repeats = sympy.sympify(_loop_reread_bytes([replica]))
+    assert repeats.subs(split, 1) == _repeat_bytes()
+    assert repeats.subs(split, 4) == 0
+
+
+def _bias_add():
+    """A pointwise add of a broadcast bias to the matmul's output: its broadcast
+    operand sends the bundle down the per-op effective-bandwidth path."""
+    rows, cols = _MM_M, _MM_N
+    return OpFeatures(
+        name="add",
+        is_reduction=False,
+        out_elems=rows * cols,
+        cores=_MM_CORES,
+        dtype_bytes=2,
+        args=[
+            ArgTraffic(name="buf5", role="output", is_lx=False, elems=rows * cols),
+            ArgTraffic(name="buf0", role="input", is_lx=False, elems=rows * cols),
+            ArgTraffic(
+                name="arg9_1", role="input", is_lx=False, elems=cols, broadcast=True
+            ),
+        ],
+    )
+
+
+def test_the_per_op_bandwidth_path_charges_the_repeats_once():
+    looped = [_row_tiled_matmul(TRIPS), _bias_add()]
+    single = [_row_tiled_matmul(1), _bias_add()]
+    p = CostParams(overlap_gamma=0.0)
+    assert any(bw for o in looped for bw, _ in _eff_bw_cases(o, p))
+    extra = predict_ops(looped, p) - predict_ops(single, p)
+    once = p.loop_reread_scale * _repeat_bytes() / p.mm_bw_read_gbps
+    assert extra == pytest.approx(once, rel=1e-6)
+
+
+@pytest.mark.parametrize("bundled", [True, False])
+def test_explain_prints_the_r_predict_ops_prices(bundled):
+    """Both matmul explain paths print R without replica loads or loop repeats, as
+    ``predict_ops`` prices it, in whole bytes for extracted (sympy Integer) sizes."""
+    p = CostParams(use_bundled_cost_model=bundled)
+    op = _row_tiled_matmul(TRIPS)
+    op.args = [dataclasses.replace(a, elems=sympy.Integer(a.elems)) for a in op.args]
+    op.args[1].replication = 4
+    r, _ = _fused_hbm_bytes([op])
+    rep_bytes, _ = _replicated_operand_reads([op], p)
+    text = explain([op], p)
+    assert f"R={int(r - rep_bytes) - _repeat_bytes()}B (read)" in text
+    assert "replicated operand reads = " in text
+    assert "loop_reread = " in text

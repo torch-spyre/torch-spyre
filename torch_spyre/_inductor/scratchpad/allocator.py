@@ -202,9 +202,11 @@ _COST_PARAMS = CostParams(
     coarse_underfill_cap=1.0,
     lx_spill_exp=0.0,
     mm_spill_ws_exp=0.0,
-    # The loop-invariant re-read: ``read_bytes`` already charges a tiled matmul's
-    # invariant operand once per iteration through its ``loop_factor``, and
-    # ``_loop_reread_bytes`` charges the repeats again.
+    # The loop-invariant re-read: ``read_bytes`` charges a tiled matmul's invariant
+    # operand once per iteration through its ``loop_factor``. With the separate
+    # re-read term off, ``predict_ops`` keeps those repeats in the base read ``R``
+    # at the peak rate (see ``cost_model._loop_reread_base_bytes``) instead of
+    # pricing them with the fitted ``loop_reread_scale`` term.
     loop_reread_scale=0.0,
 )
 
