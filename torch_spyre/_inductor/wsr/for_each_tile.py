@@ -843,18 +843,6 @@ def for_each_tile(
     if not torch.compiler.is_dynamo_compiling():
         fake_mode = torch._guards.detect_fake_mode(operands)
         if fake_mode is not None:
-            if fake_mode.shape_env is None:
-                # fake_impls.local_scalar_dense raises DataDependentOutputException
-                # when `fake_mode.shape_env is None`, regardless of
-                # fake_mode.allow_scalar_outputs below -- there is no ShapeEnv to
-                # hand back an unbacked SymInt from loop_idx.item(). Surface a
-                # clear error here instead of letting that exception leak out of
-                # Inductor's scan-to-while-loop pass (#6544).
-                raise Unsupported(
-                    "for_each_tile has no active ShapeEnv (fake_mode.shape_env "
-                    "is None), so .item() on its loop index cannot work. Direct "
-                    "calls need torch.compile(..., fullgraph=True)."
-                )
             fake_mode.allow_scalar_outputs = True
     specs, num_tiles = _normalize_in_specs(operands, dims, tile_size)
     if not isinstance(reverse, bool):

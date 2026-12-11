@@ -2095,33 +2095,6 @@ class TestTraceUnderMakeFx(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "reverse must be a bool"):
             self._trace(lambda x: fn(x, reverse=1), torch.ones(3, 4))
 
-    def test_no_shape_env_rejected(self):
-        """Regression test for issue #6544.
-
-        A bare ``FakeTensorMode()`` (no ``shape_env=``) is what some AOT
-        decompositions trace under -- unlike ``make_fx(..., tracing_mode="fake")``,
-        which this class's own ``_trace`` helper uses and which does construct a
-        ``ShapeEnv``. Without one, Inductor's scan-to-while_loop pass cannot call
-        ``.item()`` on its loop index later: ``fake_mode.allow_scalar_outputs =
-        True`` (set a few lines below in ``for_each_tile``) is inert when
-        ``fake_mode.shape_env is None``, per ``fake_impls.local_scalar_dense``. That
-        used to surface as a raw ``DataDependentOutputException`` from deep inside
-        Inductor; `for_each_tile` now rejects it immediately instead, with a message
-        that names the actual cause.
-        """
-        from torch._subclasses.fake_tensor import FakeTensorMode
-
-        from torch_spyre._inductor.errors import Unsupported
-
-        def body(carry, tiles):
-            return carry, tiles[0] * 2
-
-        with (
-            FakeTensorMode(),
-            self.assertRaisesRegex(Unsupported, "no active ShapeEnv"),
-        ):
-            for_each_tile(body, (torch.randn(4, 8),), dims=0, tile_size=2, out_dim=0)
-
 
 class TestZeroTileWalk(unittest.TestCase):
     """A static count of zero tiles runs no loop at all.
