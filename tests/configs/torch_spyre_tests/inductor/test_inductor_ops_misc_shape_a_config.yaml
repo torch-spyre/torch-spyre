@@ -39,6 +39,8 @@ test_suite_config:
             # views that split the stick dim into (heads, D) and then slice or
             # stride D, incl. rotate_half on a transposed q/k (issue #4050)
             - TestOps::test_view_split_stick_slice.*
+            # row slice of two dims merged by a reshape (views.py offsets)
+            - TestOps::test_merged_row_slice.*
             # a stick-dim gather written at an offset inside a wider stick
             - TestOps::test_stick_gather_at_offset.*
             # a strided slice of the stick dim, gathered
