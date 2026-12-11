@@ -87,11 +87,12 @@ The space is **ragged**. Each tiling is judged in its own per-tile frame, the co
 cuts its axis's extent, so a core split of that axis must divide the smaller extent; it cuts the
 per-core span too, so `MAX_SPAN_BYTES` can admit a split map the untiled op cannot take. Each frame
 also computes its own span floors (`span_floors`), so a tiling that shrinks a span lowers them. The
-per-axis domains are therefore not nested: a divisor of the per-tile extent divides the whole one,
-but a per-tile domain can hold a factor below the untiled floor. Every move draws an axis's factors
-from the domain of the tiling at hand (`OpSplitSpace.factor_domains_at`): the flip, the recolor
-anchor and the view inverse alike. The joint verdict is not nested either, so whatever falls back
-from a tiled config to its untiled twin checks the twin, as the recolor anchor does.
+per-axis domains are therefore not nested: under a count that divides its axis, a divisor of the
+per-tile extent divides the whole one, but a per-tile domain can hold a factor below the untiled
+floor. Every move draws an axis's factors from the domain of the tiling at hand
+(`OpSplitSpace.factor_domains_at`): the flip, the recolor anchor and the view inverse alike. The
+joint verdict is not nested either, so whatever falls back from a tiled config to its untiled twin
+checks the twin, as the recolor anchor does.
 
 So a tiling can pair with smaller splits than the untiled op can take. An op that fits at no split
 untiled is still tiled, if at all, by the opt-in span-overflow pass before the search, and an op
@@ -102,7 +103,14 @@ That payoff is not a derate. Every tiling-sensitive derate in the cost model is 
 the objective's `_COST_PARAMS` pins them at 1.0 besides, so none can rank a tiling above not
 tiling. What a tiling does is divide `_per_core_size` by `output_tile_count` as well as
 `output_partition`, which can bring a buffer under `_eligible`'s capacity gate and be repaid in the
-HBM traffic residency then frees.
+HBM traffic residency then frees. A count that does not divide its axis (#741) has tiles of
+`ceil(extent / count)`, so its footprint is the tile the allocator predicts
+(`CoreDivisionBuffer.tile_sizes`) over `output_partition`. The padding its last tile computes is
+priced through `sym_paddings`: output traffic always, compute for a pointwise op only. The companion
+charge moves the padded full buffer (`CoreDivisionBuffer.padded_size`), while an outside consumer
+reads only its own extent of it. Such a count is offered only where every read advancing along the
+axis already holds the padding, never to a matmul (whose MACs the padding does not yet scale), and
+never to relieve a span: the span check judges it by the untiled op.
 
 The tiling half is attached only where `CoOptimizingAllocator._solver_chooses_tilings` holds: a
 solver that both `generates_divisions()` and `chooses_tilings()` (this engine), and

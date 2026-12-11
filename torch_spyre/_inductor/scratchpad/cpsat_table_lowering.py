@@ -35,17 +35,23 @@ values: its rest is the product with the literal at the other, so no table reads
 literal, and it is a switch on the literal whose values are 0 and 1. A relayout
 charge is gated by its literal too. Any other product that divides is one table,
 divided once. Any other product is a switch on one of its operands where that has
-fewer entries than its one table, so no table crosses that factor and the rest. Any
+fewer entries than its one table, so no table crosses that factor and the rest. A
+Piecewise with no table over its inputs is the sum of its arms, each a switch on
+whether it is the arm taken, so only its conditions are tabulated; an And or Or with
+no table over its inputs is by rung on false and true, the min or max of its
+operands' truth. Any
 other node is a table, and a parent that reads a sum or a switch as a list reads the
 node's table, which the printer makes from the node's operands' tables
-(TableLowering.table). A table is over the node's inputs or over its operands'
-positions, each ranked to its distinct values, whichever has fewer entries (rule 3),
-the other where that one's list is not finite, and is refused when neither fits the
-cap. Its list is the node computed from its operands' tables as lambdify computes it
-(lambdify_value): a product and a power by their structure, any other class by the
-numpy core's function of it (``cost_expr_numpy.py``, which the CP-SAT printer
-evaluates its candidates with); a class the core has no function for is refused.
-Nothing imports the module yet.
+(TableLowering.table). A table is over the node's inputs, over its operands'
+positions, each ranked to its distinct values, or, for a Min or Max, by rung: its
+ladder at the min or max of its operands' positions on it. It takes the way with the
+fewest entries (rule 3), the next where that one's list is not finite, and is
+refused when none fits the cap. Its list is the node computed from its operands'
+tables as lambdify computes it (lambdify_value): a product and a power by their
+structure, any other class by the numpy core's function of it
+(``cost_expr_numpy.py``, which the CP-SAT printer evaluates its candidates with); a
+class the core has no function for is refused. The CP-SAT layout solver lowers its
+objective through ``lower_cost_with_tables`` under ``config.cpsat_table_lowering``.
 """
 
 from __future__ import annotations
@@ -55,16 +61,26 @@ import sys
 from abc import ABC, abstractmethod
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Self, TypeAlias, TypeGuard
+from functools import reduce
+from typing import TYPE_CHECKING, Any, Self, TypeAlias, TypeGuard
 
 import numpy as np
 import sympy
-from ortools.sat.python import cp_model
+from sympy.core.function import AppliedUndef
 from sympy.logic.boolalg import Boolean
 from sympy.printing.printer import Printer
 
 from torch_spyre._inductor.scratchpad.cost_expr_numpy import numpy_eval
 from torch_spyre._inductor.scratchpad.cpsat_expr_printer import memoize_method
+from torch_spyre._inductor.scratchpad.plan_solver import RelayoutCharge
+
+if TYPE_CHECKING:
+    from ortools.sat.python import cp_model
+else:
+    try:
+        from ortools.sat.python import cp_model
+    except ImportError:  # pragma: no cover - only where ortools is not installed
+        cp_model = None  # the solver never lowers then: CpSatLayoutSolver refuses
 
 # One cost unit is COST_SCALE objective units: a table entry is
 # rint(COST_SCALE * value).
@@ -74,9 +90,13 @@ MAX_ENTRY = 2**50
 # A switch writes a fraction p / q, q <= MAX_DENOMINATOR, each p * w < MAX_PRODUCT.
 MAX_DENOMINATOR = 2**24
 MAX_PRODUCT = 2**60
+# A Min or Max whose parent reads it linearly stays linear where that needs under
+# 1/LINEAR_MARGIN of its table's entries (rule 3): a table searches faster on a near
+# tie.
+LINEAR_MARGIN = 2
 
 # What CP-SAT takes as a linear expression: a LinearExpr, an IntVar or an int.
-CpExpr: TypeAlias = cp_model.LinearExprT
+CpExpr: TypeAlias = "cp_model.LinearExprT"
 
 
 class TableLoweringError(Exception):
@@ -215,6 +235,37 @@ class CompactIndex(Index):
 
     def on_grid(self, grid: Mapping[Index, np.ndarray]) -> Any:
         return np.asarray(self.remap)[self.parent.on_grid(grid)]
+
+
+@dataclass(frozen=True)
+class ExtremeIndex(Index):
+    """The max of rungs, positions on one ascending ladder of size values, or their
+    min where is_min: the ladder keeps order, so the Max of the rungs is the rung of
+    the Max."""
+
+    rungs: tuple[Index, ...]
+    is_min: bool
+    size: int
+
+    def entries(self) -> int:
+        return sum(rung.entries() for rung in self.rungs)
+
+    def inputs(self) -> tuple[InputIndex, ...]:
+        return tuple(i for rung in self.rungs for i in rung.inputs())
+
+    @memoize_method
+    def cp_expr(self, model: cp_model.CpModel) -> CpExpr:
+        rung = model.new_int_var(0, self.size - 1, "rung")
+        rungs = [r.cp_expr(model) for r in self.rungs]
+        if self.is_min:
+            model.add_min_equality(rung, rungs)
+        else:
+            model.add_max_equality(rung, rungs)
+        return rung
+
+    def on_grid(self, grid: Mapping[Index, np.ndarray]) -> Any:
+        pick = np.minimum if self.is_min else np.maximum
+        return reduce(pick, (rung.on_grid(grid) for rung in self.rungs))
 
 
 def _read_only(values: Any, index: Index) -> np.ndarray:
@@ -385,12 +436,11 @@ class SwitchRealization(AbstractRealization):
         value other than 0 or 1 multiplies is one variable w, so p multiplies one
         coefficient, not each term's: CP-SAT 9.15's presolve calls a model with p
         times a list's step past 2^31 infeasible."""
-        w = self.rest.cp_expr(model)
         scales = any(value not in (0.0, 1.0) for value in self.values)
-        if scales and not isinstance(w, (int, cp_model.IntVar)):
-            rest = model.new_int_var(*self.rest.bounds(), "rest")
-            model.add(rest == w)
-            w = rest
+        if scales:
+            w = _one_variable(model, self.rest, "rest")
+        else:
+            w = self.rest.cp_expr(model)
         q = self.denominator()
         g = model.new_int_var(*self.bounds(), "switch")
         for value, case in zip(self.values, self._cases(model)):
@@ -417,12 +467,16 @@ class SwitchRealization(AbstractRealization):
         rest = self.rest.scaled(factor)
         return SwitchRealization(self.values, self.index, rest)
 
+    @memoize_method
     def bounds(self) -> tuple[int, int]:
+        """Memoized, and its rest's read once: a switch inside a switch reads it
+        again, so a chain of switches is otherwise exponential in its depth."""
         q = self.denominator()
+        rest = self.rest.bounds()
         ends = [
             int(value) * end if value.is_integer() else round(value * q) * end // q
             for value in self.values
-            for end in self.rest.bounds()
+            for end in rest
         ]
         return min(ends), max(ends)
 
@@ -450,6 +504,56 @@ class SwitchRealization(AbstractRealization):
                 raise TableLoweringError(None, "a switched product past 2^60")
             q //= 2
         return q
+
+
+@dataclass(frozen=True, eq=False)
+class ExtremeRealization(AbstractRealization):
+    """A Min (is_min) or Max kept linear: one lin_min or lin_max of its operands, each
+    behind a variable of its own. Its parent reads it linearly, as a sum, a constant,
+    a switch's rest, or another Min or Max kept linear does; any other parent reads
+    its table."""
+
+    is_min: bool
+    operands: tuple[AbstractRealization, ...]
+
+    @memoize_method
+    def cp_expr(self, model: cp_model.CpModel) -> CpExpr:
+        """Each operand one variable: a long sum inside lin_max made CP-SAT's presolve
+        run out of memory."""
+        operands = [_one_variable(model, o, "term") for o in self.operands]
+        target = model.new_int_var(*self.bounds(), "min" if self.is_min else "max")
+        if self.is_min:
+            model.add_min_equality(target, operands)
+        else:
+            model.add_max_equality(target, operands)
+        return target
+
+    def scaled(self, factor: float) -> ExtremeRealization:
+        """A negative factor turns a Min into a Max."""
+        operands = tuple(operand.scaled(factor) for operand in self.operands)
+        return ExtremeRealization(self.is_min == (factor >= 0), operands)
+
+    def bounds(self) -> tuple[int, int]:
+        ends = [operand.bounds() for operand in self.operands]
+        pick = min if self.is_min else max
+        return pick(lo for lo, _ in ends), pick(hi for _, hi in ends)
+
+    def entries(self) -> int:
+        """Its operands' entries only: rule 3 weighs table entries, and the variables
+        and the one lin_min or lin_max it adds are not counted."""
+        return sum(operand.entries() for operand in self.operands)
+
+
+def _one_variable(
+    model: cp_model.CpModel, realization: AbstractRealization, name: str
+) -> CpExpr:
+    """realization's expression in model as one variable, or the number it is."""
+    expr = realization.cp_expr(model)
+    if isinstance(expr, (int, cp_model.IntVar)):
+        return expr
+    var = model.new_int_var(*realization.bounds(), name)
+    model.add(var == expr)
+    return var
 
 
 # --------------------------------------------------------------------- a node's list
@@ -538,40 +642,104 @@ def _size(positions: Sequence[Index]) -> int:
     return math.prod(position.size for position in positions)
 
 
-def _tabulated(
-    expr: sympy.Basic, parts: Sequence[TableRealization], cap: int
-) -> TableRealization:
-    """expr's table within cap from parts, its operands' tables, laid out over the
-    parts' inputs or over the positions of the parts compacted (_compacted), where
-    those are not the inputs: the layout with the fewer entries, its list's and its
-    lookups' (rule 3), the inputs on a tie. Its list is expr computed from the parts'
-    lists on it (_values), and only that table is computed, but where its
-    list is not finite the other is: a compacted layout whose positions share an
-    input also holds rows no assignment reaches."""
+def _layouts(
+    parts: Sequence[TableRealization],
+) -> list[tuple[list[Index], list[TableRealization]]]:
+    """The layouts of a table from parts, each its positions and the parts read on
+    them: over the parts' inputs, and over the positions of the parts compacted
+    (_compacted) where those are not the inputs."""
     inputs = _input_positions(parts)
     layouts = [(inputs, list(parts))]
     compacted = _compacted(parts)
     if set(_own_positions(compacted)) != set(inputs):
         layouts.append((_own_positions(compacted), compacted))
-    sizes = [_size(positions) for positions, _ in layouts]
-    if min(sizes) > cap:
-        over_inputs, *own = sizes
+    return layouts
+
+
+def _tabulated(
+    expr: sympy.Basic,
+    parts: Sequence[TableRealization],
+    cap: int,
+    made: Sequence[TableRealization] = (),
+) -> TableRealization:
+    """expr's cheapest table from parts (_cheapest), refused where none fits cap."""
+    table = _cheapest(expr, parts, cap, made)
+    if table is None:
+        over_inputs, *own = [_size(positions) for positions, _ in _layouts(parts)]
         raise TableLoweringError(
             None,
             f"one table over its inputs would hold {over_inputs} entries, past the cap "
             f"of {cap}" + "".join(f", and one from its parts {size}" for size in own),
         )
+    return table
+
+
+def _cheapest(
+    expr: sympy.Basic,
+    parts: Sequence[TableRealization],
+    cap: int,
+    made: Sequence[TableRealization] = (),
+) -> TableRealization | None:
+    """expr's table within cap from parts, its operands' tables, on one of its
+    layouts (_layouts) or one of made, tables already made: the one with the fewest
+    entries, its list's and its lookups' (rule 3), a layout over one made on a tie
+    and the inputs over the compacted; None where none fits. A layout's list is
+    expr computed from the parts' lists on it (_values), and only the layout taken is
+    computed, but where its list is not finite the next is: a compacted layout whose
+    positions share an input also holds rows no assignment reaches."""
+    layouts = _layouts(parts)
+    sizes = [_size(positions) for positions, _ in layouts]
+    made = [table for table in made if table.index.size <= cap]
     fitting = sorted(
-        (layout for layout, size in zip(layouts, sizes) if size <= cap),
-        key=lambda layout: _size(layout[0]) + sum(p.entries() for p in layout[0]),
+        (
+            (_size(positions) + sum(p.entries() for p in positions), positions, read)
+            for (positions, read), size in zip(layouts, sizes)
+            if size <= cap
+        ),
+        key=lambda f: f[0],
     )
-    for positions, read in fitting:
+    cheapest = min(made, key=lambda table: table.entries(), default=None)
+    for entries, positions, read in fitting:
+        if cheapest is not None and cheapest.entries() < entries:
+            break
         index, grid = _combined(positions), _grid(positions)
         lists = [_values_at(part, index, grid) for part in read]
         values = _values(expr, index.size, lists)
         if np.all(np.isfinite(values)):
-            break
+            return TableRealization(values=values, index=index)
+    if cheapest is not None:
+        return cheapest
+    if not fitting:
+        return None
     return TableRealization(values=values, index=index)
+
+
+def _by_rung(parts: Sequence[TableRealization], is_min: bool) -> TableRealization:
+    """A Min (is_min) or Max of parts by rung (rule 1): its ladder, the values it can
+    take ascending, at the min or max of each part's rung on it. A Max is never below
+    its largest part's minimum, so a value under that bound is clamped to it, and a Min
+    mirrors it. So a part on no input only sets the bound, and a part at the bound
+    everywhere decides nothing. Parts on one position are one rung."""
+    pick = np.minimum if is_min else np.maximum
+    on: dict[Index, np.ndarray] = {}
+    for part in parts:
+        values = part.values
+        on[part.index] = pick(on[part.index], values) if part.index in on else values
+    ends = [values.max() if is_min else values.min() for values in on.values()]
+    bound = min(ends) if is_min else max(ends)
+    ladder = np.unique(np.concatenate([pick(values, bound) for values in on.values()]))
+    still = len(ladder) - 1 if is_min else 0  # the rung that decides nothing
+    rungs: list[Index] = []
+    for index, values in on.items():
+        remap = tuple(np.searchsorted(ladder, pick(values, bound)).tolist())
+        if set(remap) != {still}:
+            identity = remap == tuple(range(index.size))
+            rungs.append(index if identity else CompactIndex(index, remap))
+    if len(rungs) > 1:
+        return TableRealization(
+            values=ladder, index=ExtremeIndex(tuple(rungs), is_min, len(ladder))
+        )
+    return TableRealization(values=ladder, index=rungs[0] if rungs else UnitIndex())
 
 
 # ---------------------------------------------------------------------- the printer
@@ -677,6 +845,8 @@ class TableLowering(Printer):
         self._gates: dict[sympy.Basic, sympy.Mul] = {}
         # one instance per rank, so equal ranks are one lookup
         self._ranks: dict[Index, Index] = {}
+        # one instance per rest and scale, so switches that share a rest share it
+        self._scaled: dict[tuple[AbstractRealization, float], AbstractRealization] = {}
 
     def print(self, expr: sympy.Basic) -> AbstractRealization:
         """expr's realization; raises TableLoweringError for what cannot be lowered."""
@@ -709,7 +879,7 @@ class TableLowering(Printer):
         raise NotImplementedError("TableLowering prints realizations: call print")
 
     def _print_Symbol(self, expr: sympy.Symbol) -> AbstractRealization:
-        """A symbol's column on its variable. A domain with gaps waits for Stage 13."""
+        """A symbol's column on its variable. A domain with gaps is refused."""
         if expr not in self.inputs:
             raise TableLoweringError(expr, "a symbol with no input")
         var, values = self.inputs[expr]
@@ -747,10 +917,11 @@ class TableLowering(Printer):
         gate, its constants in the gate's rest. Otherwise a product that divides
         (divides), 98*k/a, is declined: one table, divided once (lambdify_value) as
         lambdify prints it, and no table of 1/a, so 98*k/a is 2k at a = 49, where k
-        times 98 * (1/49) is under 2k. Any other product of several operands is a
-        switch (_switched), its constants applied to the rest. A constant times one
-        operand is the operand scaled in float, as lambdify prints a/49: (1/49)*a, and
-        any other product is declined."""
+        times 98 * (1/49) is under 2k; where an operand has no table, it is a switch
+        on that quotient of the others (_divided). Any other product of several
+        operands is a switch (_switched), its constants applied to the rest. A constant
+        times one operand is the operand scaled in float, as lambdify prints a/49:
+        (1/49)*a, and any other product is declined."""
         constants = [factor for factor in factors(expr) if not factor.free_symbols]
         symbolic = [factor for factor in expr.args if factor.free_symbols]
         if len(symbolic) > 1:
@@ -758,7 +929,7 @@ class TableLowering(Printer):
             if gated is not None:
                 return gated
         if any(divides(factor) for factor in expr.args):
-            return None
+            return self._divided(expr)
         if len(symbolic) == 1:
             realization: AbstractRealization | None = self._print(symbolic[0])
         else:
@@ -820,22 +991,89 @@ class TableLowering(Printer):
         self, expr: sympy.Basic, operands: Sequence[sympy.Basic]
     ) -> AbstractRealization | None:
         """expr, the product of operands, as a switch (_switch) on the operand with
-        the fewest distinct values among those whose table fits the cap, the first in
-        expr's order on a tie, over the others' product. None where no operand's table
-        fits or the product keeps its table."""
+        the fewest distinct values among those with a table (_has_table), the first in
+        expr's order on a tie, over the others' product. None where no operand has a
+        table or the product keeps its table."""
         tables = {
-            operand: self.table(operand) for operand in operands if self._fits(operand)
+            operand: self.table(operand)
+            for operand in operands
+            if self._has_table(operand)
         }
         if not tables:
             return None
         factor = min(tables, key=lambda o: len(np.unique(tables[o].values)))
-        index, (values,) = _compact_to_unique_rows(
-            tables[factor].index, [tables[factor].values]
-        )
+        return self._switch_on(expr, factor, [o for o in operands if o != factor])
+
+    def _divided(self, expr: sympy.Mul) -> AbstractRealization | None:
+        """A product that divides, declined where each of its operands (operands)
+        has a table, or where one it divides by has none: no switch divides by a sum
+        too wide for any table, so S / T is one table, refused past the cap. Otherwise
+        a switch on the quotient of the factors whose operands have one, its table
+        divided once, over the product of the others, as a sum of residency literals
+        too wide for any table is: S / (d0 * d1)."""
+        wide = [
+            factor
+            for factor, operand in zip(factors(expr), operands(expr))
+            if operand.free_symbols and not self._has_table(operand)
+        ]
+        if not wide or any(divides(factor) for factor in wide):
+            return None
+        quotient = sympy.Mul(*(factor for factor in expr.args if factor not in wide))
+        return self._switch_on(expr, quotient, wide)
+
+    def _switch_on(
+        self, expr: sympy.Basic, factor: sympy.Basic, others: Sequence[sympy.Basic]
+    ) -> AbstractRealization | None:
+        """expr as a switch (_switch) on factor's table, ranked, over the product of
+        others. A factor past 1 is divided by the power of two at or above its largest
+        value, and the rest multiplied by it before it is rounded, both exactly: the
+        rest is rounded at the product's scale, and the switch multiplies that rounding
+        by values at most 1. A rest rounded at its own scale under a factor of 2e6 left
+        a product of five Maxes 5e-4 off, and CP-SAT 9.15's presolve reported a wrong
+        optimum on it."""
+        table = self.table(factor)
+        index, (ranked,) = _compact_to_unique_rows(table.index, [table.values])
         index = self._ranks.setdefault(index, index)
-        rest = self._print(sympy.Mul(*(o for o in operands if o != factor)))
+        values = tuple(ranked.tolist())
+        rest = self._print(sympy.Mul(*others))
+        largest = max(abs(value) for value in values)
+        if largest > 1:
+            size = 2.0 ** math.ceil(math.log2(largest))
+            values = tuple(value / size for value in values)
+            if (rest, size) not in self._scaled:
+                self._scaled[rest, size] = rest.scaled(size)
+            rest = self._scaled[rest, size]
         positions = tuple(self._inputs(expr))
-        return _switch(tuple(values.tolist()), index, rest, positions, self.cap)
+        return _switch(values, index, rest, positions, self.cap)
+
+    def _print_Min(self, expr: sympy.Min) -> AbstractRealization | None:
+        return self._extreme(expr, is_min=True)
+
+    def _print_Max(self, expr: sympy.Max) -> AbstractRealization | None:
+        return self._extreme(expr, is_min=False)
+
+    def _extreme(
+        self, expr: sympy.Basic, *, is_min: bool
+    ) -> AbstractRealization | None:
+        """A Min or Max as its cheapest table, by rung (_by_rung) among its layouts,
+        or kept linear (ExtremeRealization, rule 3): where an operand has no table
+        (_has_table), none of its tables fits the cap, or the linear one needs under
+        1/LINEAR_MARGIN of its table's entries. A Min or Max kept linear keeps the
+        table it weighed, for a parent that reads it as a table. Declined where it
+        reads no symbol."""
+        if not expr.free_symbols:
+            return None
+        operands = tuple(self._print(operand) for operand in expr.args)
+        linear = ExtremeRealization(is_min, operands)
+        if not all(self._has_table(operand) for operand in expr.args):
+            return linear
+        parts = [self.table(operand) for operand in expr.args]
+        table = _cheapest(expr, parts, self.cap, (_by_rung(parts, is_min),))
+        if table is None or LINEAR_MARGIN * linear.entries() < table.entries():
+            if table is not None:
+                self._tables[expr] = table
+            return linear
+        return table
 
     def _print_RelayoutCharge(self, expr: sympy.Function) -> AbstractRealization | None:
         """RelayoutCharge(is_lx, division, *prices), is_lx times the price at the
@@ -846,22 +1084,87 @@ class TableLowering(Printer):
             return None
         return self._gated(expr, [is_lx, expr.func(sympy.S.One, *others)])
 
+    def _print_Piecewise(self, expr: sympy.Piecewise) -> AbstractRealization | None:
+        """A Piecewise with no table over its inputs within the cap is the sum of its
+        arms, each kept where it is the arm taken (_where): where its condition holds
+        and no earlier arm's does. Only the conditions are tabulated, so no table
+        crosses an arm's value and the conditions, as a sum of residency literals
+        under a condition on a few of them needs. Declined where one table over its
+        inputs fits. Refused where no arm is taken at some assignment of the
+        conditions' inputs, which is NaN in its table too."""
+        if self._fits(expr):
+            return None
+        conditions = [condition for _, condition in expr.args]
+        if not np.all(self.table(sympy.Or(*conditions)).values):
+            raise TableLoweringError(expr, "a Piecewise with no arm taken")
+        arms = []
+        for i, (value, condition) in enumerate(expr.args):
+            earlier = (sympy.Not(c) for c in conditions[:i])
+            arm = self._where(sympy.And(condition, *earlier), value)
+            if arm is not None:
+                arms.append(arm)
+        return _sum(arms)
+
+    def _where(
+        self, condition: sympy.Basic, value: sympy.Basic
+    ) -> AbstractRealization | None:
+        """value where condition holds and 0 where it does not: a switch on
+        condition's table, ranked to false and true, over value. value itself where
+        condition always holds, None where it never does, and one list on the
+        condition's rank, with no switch, where value is a constant."""
+        table = self.table(condition)
+        holds = table.values.astype(float)
+        index, (ranked,) = _compact_to_unique_rows(table.index, [holds])
+        if len(ranked) == 1:
+            return self._print(value) if ranked[0] else None
+        index = self._ranks.setdefault(index, index)
+        kept = self._print(value)
+        if isinstance(kept, TableRealization) and kept.index == UnitIndex():
+            return TableRealization(values=ranked * kept.values[0], index=index)
+        return SwitchRealization(tuple(ranked.tolist()), index, kept)
+
+    def _print_And(self, expr: sympy.And) -> AbstractRealization | None:
+        return self._connective(expr, is_min=True)
+
+    def _print_Or(self, expr: sympy.Or) -> AbstractRealization | None:
+        return self._connective(expr, is_min=False)
+
+    def _connective(
+        self, expr: sympy.Basic, *, is_min: bool
+    ) -> AbstractRealization | None:
+        """An And (is_min) or Or with no table over its inputs within the cap, by rung
+        (_by_rung) on the ladder false, true: the min or max of its operands' truth,
+        so only its operands are tabulated. Declined where one table over its inputs
+        fits."""
+        if self._fits(expr):
+            return None
+        return _by_rung([self.table(operand) for operand in expr.args], is_min)
+
     def emptyPrinter(self, expr: sympy.Basic) -> None:
         """Any other node is declined. sympy's own returns str(expr)."""
         return None
 
-    def _operation(self, expr: sympy.Basic) -> TableRealization:
-        """expr as its table (_tabulated) of its operands' tables. An operation on
-        numbers is computed the same way, on a UnitIndex, so sqrt(19) equals sqrt(a)
-        at a = 19 (sympy's float is one double below)."""
+    def _operation(
+        self, expr: sympy.Basic, made: Sequence[TableRealization] = ()
+    ) -> TableRealization:
+        """expr as its table (_tabulated) of its operands' tables, or one of made:
+        tables of expr the caller has built another way, as _extreme builds a Min or
+        Max by rung, which _tabulated weighs against the layouts by their entries. An
+        operation on numbers is computed the same way, on a UnitIndex, so sqrt(19)
+        equals sqrt(a) at a = 19 (sympy's float is one double below)."""
         if not operands(expr):
             return TableRealization(values=[_constant(expr)], index=UnitIndex())
         parts = [self.table(operand) for operand in operands(expr)]
-        return _tabulated(expr, parts, self.cap)
+        return _tabulated(expr, parts, self.cap, made)
 
     def _fits(self, expr: sympy.Basic) -> bool:
         """Whether one table over expr's inputs is within the cap."""
         return math.prod(position.size for position in self._inputs(expr)) <= self.cap
+
+    def _has_table(self, expr: sympy.Basic) -> bool:
+        """Whether expr has a table within the cap: it is one, as a Max by rung over
+        more inputs than one table holds is, or one over its inputs fits."""
+        return isinstance(self._print(expr), TableRealization) or self._fits(expr)
 
     def _inputs(self, expr: sympy.Basic) -> list[Index]:
         """The positions of expr's inputs, in the order of its symbols."""
@@ -873,15 +1176,16 @@ class TableLowering(Printer):
         realization where that is a table, and otherwise its operation's (_operation),
         its gate's for a gated product (_gates). A refusal of that table names expr."""
         if expr not in self._tables:
-            realization = self._print(expr)
-            try:
-                if isinstance(realization, TableRealization):
-                    table = realization
-                else:
-                    table = self._operation(self._gates.get(expr, expr))
-            except TableLoweringError as exc:
-                raise TableLoweringError(expr, exc.reason) from exc
-            self._tables[expr] = table
+            realization = self._print(expr)  # a Min or Max kept linear keeps its own
+            if expr not in self._tables:
+                try:
+                    if isinstance(realization, TableRealization):
+                        table = realization
+                    else:
+                        table = self._operation(self._gates.get(expr, expr))
+                except TableLoweringError as exc:
+                    raise TableLoweringError(expr, exc.reason) from exc
+                self._tables[expr] = table
         return self._tables[expr]
 
 
@@ -968,3 +1272,75 @@ def _constant(expr: sympy.Basic) -> float | bool:
         return float(expr)  # type: ignore[arg-type]
     except TypeError as exc:
         raise TableLoweringError(expr, "a constant with no numeric value") from exc
+
+
+def _intervals(var: cp_model.IntVar) -> list[tuple[int, int]]:
+    """var's domain as its intervals, lowest first."""
+    bounds = list(var.proto.domain)
+    return list(zip(bounds[0::2], bounds[1::2]))
+
+
+# ---------------------------------------------------------------- the solver's maps
+
+
+def inputs_from_maps(
+    sym_map: Mapping[str, Any], buffer_map: Mapping[str, Any], *, cap: int
+) -> dict[str, tuple[cp_model.IntVar, list[float]]]:
+    """Each symbol of the CP-SAT printer's two maps, by name, as its variable and its
+    values: a buffer's symbol its value at each of its buffer's divisions
+    (buffer_map), and any other integer variable its domain's values, a domain past
+    cap no input."""
+    inputs: dict[str, tuple[cp_model.IntVar, list[float]]] = {}
+    for name, (wrapper, raw) in buffer_map.items():
+        if wrapper is not None:
+            inputs[name] = (wrapper.division, [float(value) for value in raw])
+    for name, var in sym_map.items():
+        if name in inputs or not isinstance(var, cp_model.IntVar):
+            continue
+        domain = [v for lo, hi in _intervals(var) for v in range(lo, hi + 1)]
+        if len(domain) <= cap:
+            inputs[name] = (var, [float(value) for value in domain])
+    return inputs
+
+
+def lower_cost_with_tables(
+    model: cp_model.CpModel,
+    sym_map: Mapping[str, Any],
+    buffer_map: Mapping[str, Any],
+    cost_expr: sympy.Basic,
+    *,
+    cap: int,
+) -> CpExpr:
+    """cost_expr as a CP-SAT objective in model, in COST_SCALE units, an int where it
+    is constant. sym_map and buffer_map are the CP-SAT printer's: a number in sym_map
+    is its symbol's value, and a relayout charge on a division with no input, a
+    source this solve does not divide, and an implemented function of a symbol with
+    no input, are 0, as the printer prices them. On any
+    failure the model is as it was, a copy swapped back, and TableLoweringError is
+    raised, from the original exception where that was of another type."""
+    copy = model.clone()
+    try:
+        by_name = inputs_from_maps(sym_map, buffer_map, cap=cap)
+        expr = sympy.sympify(cost_expr)
+        known: dict[sympy.Basic, sympy.Basic] = {
+            symbol: _number(value)
+            for symbol in expr.free_symbols
+            if symbol.name not in by_name
+            and isinstance(value := sym_map.get(symbol.name), (int, float))
+        }
+        for charge in expr.atoms(RelayoutCharge):
+            division = charge.args[1]
+            if isinstance(division, sympy.Symbol) and division.name not in by_name:
+                known[charge] = sympy.S.Zero
+        for function in expr.atoms(AppliedUndef):
+            if any(symbol.name not in by_name for symbol in function.free_symbols):
+                known[function] = sympy.S.Zero
+        expr = expr.xreplace(known)
+        inputs = {s: by_name[s.name] for s in expr.free_symbols if s.name in by_name}
+        return TableLowering(inputs, cap=cap).print(expr).cp_expr(model)
+    except Exception as exc:
+        model.proto.copy_from(copy.proto)
+        model.rebuild_constant_map()  # else a constant of the failed build is reused
+        if isinstance(exc, TableLoweringError):
+            raise
+        raise TableLoweringError(None, f"{type(exc).__name__}: {exc}") from exc
