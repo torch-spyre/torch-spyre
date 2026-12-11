@@ -418,6 +418,7 @@ _KEPT_OUT_OF_THE_CACHE_KEY = {
     "num_cpus": lambda value: (value or 1) + 2,
     "backend_compile_timeout_seconds": lambda value: value + 1,
     "sa_coopt_parallel": lambda value: not value,
+    "sa_coopt_parallel_timeout_seconds": lambda value: value + 1,
     "timing": lambda value: not value,
     "timing_out": lambda value: value + ".other",
     "dump_cost_expr_file": lambda value: value + ".other",
@@ -453,7 +454,7 @@ def test_each_cache_key_ignore_prefix_matches_only_known_settings():
     assert matched == {
         "num_cpus": ["num_cpus"],
         "backend_compile_timeout_seconds": ["backend_compile_timeout_seconds"],
-        "sa_coopt_parallel": ["sa_coopt_parallel"],
+        "sa_coopt_parallel": ["sa_coopt_parallel", "sa_coopt_parallel_timeout_seconds"],
         "timing": ["timing", "timing_out"],
         "dump_cost_expr_file": ["dump_cost_expr_file"],
         "kernel_cost_dir": ["kernel_cost_dir"],
@@ -492,7 +493,74 @@ def test_cpu_count_detects_the_cgroup_quota(monkeypatch, cpu_max, expected):
 
     monkeypatch.setattr(builtins, "open", fake_open)
     monkeypatch.setattr(config.os, "cpu_count", lambda: 32)
+    monkeypatch.setattr(config.os, "sched_getaffinity", lambda pid: set(range(32)))
     assert config.get_cpu_count() == expected
+
+
+@config.patch(num_cpus=None)
+def test_cpu_count_is_capped_by_the_affinity_mask(monkeypatch):
+    """A cpuset narrower than the quota, or with no quota at all, wins."""
+    import builtins
+    import io
+
+    real_open = builtins.open
+    cpu_max = ["400000 100000\n"]
+
+    def fake_open(path, *args, **kwargs):
+        if path == "/sys/fs/cgroup/cpu.max":
+            return io.StringIO(cpu_max[0])
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    monkeypatch.setattr(config.os, "sched_getaffinity", lambda pid: {0, 1})
+    assert config.get_cpu_count() == 2
+    cpu_max[0] = "max 100000\n"
+    assert config.get_cpu_count() == 2
+
+
+def _cgroup_quota(monkeypatch, cpus):
+    """Make the cgroup v2 quota ``cpus`` CPUs."""
+    import builtins
+    import io
+
+    real_open = builtins.open
+
+    def fake_open(path, *args, **kwargs):
+        if path == "/sys/fs/cgroup/cpu.max":
+            return io.StringIO(f"{cpus * 100000} 100000\n")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+
+
+@config.patch(num_cpus=None)
+def test_cpu_count_without_sched_getaffinity_is_the_detected_count(monkeypatch):
+    """Where the platform has no ``sched_getaffinity``, detection stands."""
+    _cgroup_quota(monkeypatch, 6)
+    monkeypatch.delattr(config.os, "sched_getaffinity", raising=False)
+    assert config.get_cpu_count() == 6
+
+
+@pytest.mark.parametrize(
+    "num_cpus,local_world_size,expected",
+    [
+        (None, "4", 16),  # each of four ranks gets a quarter of 64
+        (None, "128", 1),  # never below one
+        (None, None, 64),  # one rank: the whole count
+        (5, "4", 5),  # an explicit budget is the rank's already
+    ],
+)
+def test_rank_cpu_count_divides_by_the_local_ranks(
+    monkeypatch, num_cpus, local_world_size, expected
+):
+    _cgroup_quota(monkeypatch, 64)
+    monkeypatch.setattr(config.os, "sched_getaffinity", lambda pid: set(range(64)))
+    if local_world_size is None:
+        monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    else:
+        monkeypatch.setenv("LOCAL_WORLD_SIZE", local_world_size)
+    with config.patch(num_cpus=num_cpus):
+        assert config.get_rank_cpu_count() == expected
 
 
 @config.patch(num_cpus=None)

@@ -33,8 +33,10 @@ import copy
 import errno
 import json
 import math
+import ctypes
 import multiprocessing
 import os
+import pickle
 import random as rnd
 import signal
 import subprocess
@@ -760,7 +762,10 @@ def _solve_pooled(buffers, cap, **knobs):
 def _forks_reaped(test):
     """Record the pids of the children the solver forks, and check on the way
     out that every one of them was reaped. Checked per pid, not with
-    ``waitpid(-1)``, so a child some other test left running does not count."""
+    ``waitpid(-1)``, so a child some other test left running does not count.
+    A child the solver left behind is killed and reaped here before the test
+    fails, so a hung one cannot outlive the test run (and keep its output
+    pipe open)."""
     pids = []
     real_fork = os.fork
 
@@ -772,9 +777,34 @@ def _forks_reaped(test):
 
     with mock.patch.object(os, "fork", fork):
         yield pids
+    left = []
     for pid in pids:
-        with test.assertRaises(ChildProcessError, msg=f"child {pid} not reaped"):
+        try:
             os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            continue  # reaped by the solver
+        left.append(pid)
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(pid, 0)
+    test.assertEqual(left, [], "children not reaped")
+
+
+def _no_cgroup_quota(real_open):
+    """``open`` as if the cgroup set no CPU quota."""
+
+    def fake_open(path, *args, **kwargs):
+        if path == "/sys/fs/cgroup/cpu.max":
+            raise FileNotFoundError(path)
+        return real_open(path, *args, **kwargs)
+
+    return fake_open
+
+
+def _open_fds():
+    """This process's open file descriptors."""
+    return sorted(int(fd) for fd in os.listdir(f"/proc/{os.getpid()}/fd"))
 
 
 def _fresh_warn_once():
@@ -926,10 +956,10 @@ class ParallelRestartsTest(TestCase):
         self.assertEqual(reported, (want, 2, 0))
         self.assertEqual(proc.exitcode, 0)
 
-    def _assert_falls_back(self, failed, *patches):
-        """Under ``patches``, ``failed`` of the two children fail, their seeds
-        run again in this process, the result is the sequential one, and the
-        solve warns."""
+    def _assert_falls_back(self, failed, *patches, timed_out=0):
+        """Under ``patches``, ``failed`` of the two children fail, ``timed_out``
+        of them past their deadline, their seeds run again in this process,
+        the result is the sequential one, and the solve warns."""
         buffers, cap, want = self._sdpa()
         with contextlib.ExitStack() as stack:
             for patch in patches:
@@ -942,33 +972,151 @@ class ParallelRestartsTest(TestCase):
         self.assertEqual(solver.last_solve_stats["workers"], 2)
         self.assertEqual(solver.last_solve_stats["failed_workers"], failed)
         self.assertEqual(len(logs.output), 1)
-        self.assertIn(f"{failed} of 2 forked restart worker(s) failed", logs.output[0])
+        self.assertIn(
+            f"{failed} of 2 forked restart worker(s) failed, {timed_out} of them "
+            "past their deadline",
+            logs.output[0],
+        )
         return pids
 
-    def test_a_child_that_exits_non_zero_falls_back(self):
+    @staticmethod
+    def _first_child_ends(end):
+        """Patch the first child (the one that runs ``_SEED``) to send a
+        complete, valid result and then call ``end`` instead of exiting 0;
+        the other child runs as usual. Only the child's wait status can then
+        tell the parent that it failed."""
         real_main = SaCoOptimizingSolver._child_main
 
         def child_main(solver, seeds, fd, parent):
-            if seeds[0] == sa_module._SEED:
-                os._exit(1)
-            real_main(solver, seeds, fd, parent)
+            if seeds[0] != sa_module._SEED:
+                real_main(solver, seeds, fd, parent)
+            results = [solver._child_result(solver._run_restart(s)) for s in seeds]
+            sa_module._write_all(fd, pickle.dumps(results))
+            end()
+            os._exit(0)  # not reached
 
-        pids = self._assert_falls_back(
-            1, mock.patch.object(SaCoOptimizingSolver, "_child_main", child_main)
-        )
+        return mock.patch.object(SaCoOptimizingSolver, "_child_main", child_main)
+
+    def test_a_child_that_exits_non_zero_falls_back(self):
+        """A non-zero exit fails the child even after a valid payload."""
+        pids = self._assert_falls_back(1, self._first_child_ends(lambda: os._exit(1)))
         self.assertEqual(len(pids), 2)
 
     def test_a_child_killed_by_a_signal_falls_back(self):
+        """A child killed by a signal fails even after a valid payload."""
+        self._assert_falls_back(
+            1,
+            self._first_child_ends(lambda: os.kill(os.getpid(), signal.SIGKILL)),
+        )
+
+    @staticmethod
+    def _children_hang(which):
+        """Patch the children whose first seed is in ``which`` to hang
+        without writing anything; the others run as usual."""
         real_main = SaCoOptimizingSolver._child_main
 
         def child_main(solver, seeds, fd, parent):
-            if seeds[0] == sa_module._SEED:
-                os.kill(os.getpid(), signal.SIGKILL)
+            if seeds[0] in which:
+                while True:
+                    signal.pause()
             real_main(solver, seeds, fd, parent)
 
+        return mock.patch.object(SaCoOptimizingSolver, "_child_main", child_main)
+
+    def test_a_straggler_is_killed_and_its_seeds_rerun(self):
+        """Once one child finishes, a child still running well past the time
+        that one took is killed, long before the absolute deadline."""
         self._assert_falls_back(
-            1, mock.patch.object(SaCoOptimizingSolver, "_child_main", child_main)
+            1,
+            self._children_hang({sa_module._SEED}),
+            # Killed as soon as the other child finishes.
+            mock.patch.object(sa_module, "_STRAGGLER_FACTOR", 0.0),
+            mock.patch.object(sa_module, "_STRAGGLER_FLOOR_S", 0.0),
+            ts_config.patch(sa_coopt_parallel_timeout_seconds=3600),
+            timed_out=1,
         )
+
+    def test_children_that_all_hang_are_killed_at_the_deadline(self):
+        """With no child finishing, no straggler deadline is set:
+        ``sa_coopt_parallel_timeout_seconds`` ends them."""
+        self._assert_falls_back(
+            2,
+            self._children_hang({sa_module._SEED, sa_module._SEED + 1}),
+            ts_config.patch(sa_coopt_parallel_timeout_seconds=1),
+            timed_out=2,
+        )
+
+    def test_a_non_positive_timeout_sets_no_deadline(self):
+        """A timeout of 0 disables the limit; it is not a deadline at the
+        start, which would kill every child at once. The selector is first
+        asked to wait without a timeout."""
+        buffers, cap, want = self._sdpa()
+        real_select = sa_module.selectors.DefaultSelector.select
+        timeouts = []
+
+        def select(selector, timeout=None):
+            timeouts.append(timeout)
+            return real_select(selector, timeout)
+
+        with (
+            mock.patch.object(sa_module.selectors.DefaultSelector, "select", select),
+            ts_config.patch(sa_coopt_parallel_timeout_seconds=0),
+            _forks_reaped(self),
+        ):
+            solver, got = _solve_pooled(buffers, cap, sa_coopt_parallel=True)
+        self.assertEqual(got, want)
+        self.assertEqual(solver.last_solve_stats["failed_workers"], 0)
+        self.assertIsNone(timeouts[0])
+
+    def test_an_interrupt_kills_and_reaps_every_child(self):
+        """A ``KeyboardInterrupt`` while the children run leaves none of them
+        running or unreaped, and no pipe open."""
+        buffers, cap, _ = self._sdpa()
+
+        def collect(solver, shares, pids, fds, sent, started):
+            self.assertEqual(len(pids), 2)
+            raise KeyboardInterrupt
+
+        fds_before = _open_fds()
+        with (
+            self._children_hang({sa_module._SEED, sa_module._SEED + 1}),
+            mock.patch.object(SaCoOptimizingSolver, "_collect", collect),
+            _forks_reaped(self) as pids,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            _solve_pooled(buffers, cap, sa_coopt_parallel=True)
+        self.assertEqual(len(pids), 2)
+        self.assertEqual(_open_fds(), fds_before)
+
+    def test_an_interrupt_right_after_the_fork_still_reaps_the_child(self):
+        """A ``SIGINT`` that arrives as ``os.fork`` returns in the parent is
+        held back until the child's pid is recorded, so the interrupt that
+        follows still kills and reaps it. Without that, the
+        ``KeyboardInterrupt`` would leave ``os.fork`` before the pid was
+        stored, and the child would run on, unreaped."""
+        buffers, cap, _ = self._sdpa()
+
+        def interrupted_fork(fork):
+            def fork_then_interrupt():
+                pid = fork()
+                if pid:
+                    os.kill(os.getpid(), signal.SIGINT)
+                return pid
+
+            return fork_then_interrupt
+
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            with (
+                self._children_hang({sa_module._SEED, sa_module._SEED + 1}),
+                _forks_reaped(self) as pids,
+                mock.patch.object(os, "fork", interrupted_fork(os.fork)),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                _solve_pooled(buffers, cap, sa_coopt_parallel=True)
+        finally:
+            signal.signal(signal.SIGINT, previous)
+        self.assertEqual(len(pids), 1)
 
     def test_a_refused_fork_falls_back(self):
         refused = OSError(errno.EAGAIN, "Resource temporarily unavailable")
@@ -1019,6 +1167,19 @@ class ParallelRestartsTest(TestCase):
                 )
                 fork.assert_not_called()
                 self.assertEqual(solver.last_solve_stats["workers"], 1)
+
+    def test_the_pool_takes_this_ranks_share_of_the_cpus(self):
+        """Every tensor-parallel rank on the host solves at once, so with no
+        ``num_cpus`` set a rank forks for its share of the CPUs only."""
+        with (
+            mock.patch.object(os, "sched_getaffinity", return_value=set(range(8))),
+            mock.patch.object(os, "cpu_count", return_value=8),
+            mock.patch.dict(sys.modules, {"psutil": None}),  # no physical count
+            mock.patch("builtins.open", side_effect=_no_cgroup_quota(open)),
+            mock.patch.dict(os.environ, {"LOCAL_WORLD_SIZE": "4"}),
+            ts_config.patch(num_cpus=None, sa_coopt_parallel=True),
+        ):
+            self.assertEqual(SaCoOptimizingSolver._pool_size(8), 2)
 
     def test_an_error_in_a_restart_raises_in_the_parent(self):
         """The child that hits it fails; the parent runs its seeds again and
@@ -1087,8 +1248,82 @@ class ParallelRestartsTest(TestCase):
             mask[0] ^= 1
             return replace(r, eligible_mask=bytes(mask))
 
-        with self.assertRaisesRegex(RuntimeError, "SA co-optimizer"):
+        with self.assertRaisesRegex(RuntimeError, "differs from the one it scored"):
             self._solve_with_child_results(flip)
+
+
+class DeferredSignalsTest(TestCase):
+    """``_DeferredSignals`` holds back Python-level handlers and runs them on
+    release, in order, from the ``since``-th signal on."""
+
+    def setUp(self):
+        self.seen = []
+        previous = signal.signal(signal.SIGUSR1, lambda n, f: self.seen.append(n))
+        self.addCleanup(signal.signal, signal.SIGUSR1, previous)
+
+    def test_a_signal_runs_its_handler_on_release(self):
+        with sa_module._DeferredSignals() as deferred:
+            os.kill(os.getpid(), signal.SIGUSR1)
+            self.assertEqual(self.seen, [])
+            self.assertEqual(deferred.caught, 1)
+        self.assertEqual(self.seen, [signal.SIGUSR1])
+        os.kill(os.getpid(), signal.SIGUSR1)  # the handler is back
+        self.assertEqual(self.seen, [signal.SIGUSR1] * 2)
+
+    def test_release_since_skips_the_earlier_signals(self):
+        deferred = sa_module._DeferredSignals()
+        with deferred:
+            os.kill(os.getpid(), signal.SIGUSR1)
+            deferred.release(since=deferred.caught)
+            self.assertEqual(self.seen, [])
+        self.assertEqual(self.seen, [])  # released once, nothing left to run
+
+    def test_a_raising_handler_raises_on_release(self):
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        reached = False
+        with self.assertRaises(KeyboardInterrupt):
+            with sa_module._DeferredSignals():
+                os.kill(os.getpid(), signal.SIGINT)
+                reached = True
+        self.assertTrue(reached)
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+
+@unittest.skipUnless(
+    sys.platform.startswith("linux") and hasattr(os, "fork"), "Linux prctl"
+)
+class DieWithParentTest(TestCase):
+    def test_the_child_gets_sigkill_as_its_parent_death_signal(self):
+        """``prctl`` is called through ctypes as the variadic function it is,
+        and sets ``SIGKILL`` as the death signal; read back with
+        ``PR_GET_PDEATHSIG``."""
+        read_fd, write_fd = os.pipe()
+        parent = os.getpid()
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=DeprecationWarning)
+            pid = os.fork()
+        if pid == 0:
+            code = 1
+            try:
+                sa_module._die_with_parent(parent)
+                prctl = ctypes.CDLL(None).prctl
+                prctl.argtypes = [ctypes.c_int]
+                got = ctypes.c_int(-1)
+                pr_get_pdeathsig = 2  # <linux/prctl.h>
+                prctl(pr_get_pdeathsig, ctypes.byref(got))
+                os.write(write_fd, str(got.value).encode())
+                code = 0
+            finally:
+                os._exit(code)
+        os.close(write_fd)
+        try:
+            got = os.read(read_fd, 64)
+        finally:
+            os.close(read_fd)
+            _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+        self.assertEqual(int(got), int(signal.SIGKILL))
 
 
 class ImprovementSmokeTest(TestCase):
