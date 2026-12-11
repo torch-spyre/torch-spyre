@@ -815,6 +815,48 @@ class ParallelRestartsTest(TestCase):
                 self.assertEqual(par.last_solve_stats["failed_workers"], 0, tag)
                 self.assertEqual(len(pids), 2, tag)
 
+    def test_a_tie_goes_to_the_lowest_seed(self):
+        """At unbounded capacity under the memory-only objective every
+        restart scores the same. The lowest seed wins however the children's
+        results come back (here in reverse), and the state written back is
+        the one rebuilt from that seed's child."""
+        for case in ("sdpa", "big_chain", "multi_region"):
+            buffers = _named_graph(case)
+            single = SaCoOptimizingSolver(copy.deepcopy(buffers), 1 << 30, 128)
+            want = _solved_view(single, single.plan_layout_and_core_divisions())
+
+            solver = SaCoOptimizingSolver(copy.deepcopy(buffers), 1 << 30, 128)
+            forked, install = solver._fork_restarts, solver._install
+            installed = []
+
+            def install_recording(result, install=install, installed=installed):
+                installed.append(result)
+                install(result)
+
+            with (
+                ts_config.patch(
+                    sa_coopt_restarts=4, sa_coopt_parallel=True, num_cpus=2
+                ),
+                mock.patch.object(
+                    solver,
+                    "_fork_restarts",
+                    lambda seeds, workers, forked=forked: forked(seeds, workers)[::-1],
+                ),
+                mock.patch.object(solver, "_install", install_recording),
+                _forks_reaped(self) as pids,
+            ):
+                got = _solved_view(solver, solver.plan_layout_and_core_divisions())
+            stats = solver.last_solve_stats
+            scores = {r["score_ns"] for r in stats["restarts"]}
+            self.assertEqual(len(scores), 1, f"{case}: the restarts do not tie")
+            self.assertEqual(len(pids), 2, case)
+            self.assertEqual(stats["workers"], 2, case)
+            self.assertEqual(stats["winner_seed"], sa_module._SEED, case)
+            [winner] = installed
+            self.assertIsInstance(winner, sa_module._ChildResult, case)
+            self.assertEqual(winner.seed, sa_module._SEED, case)
+            self.assertEqual(got, want, case)
+
     def test_runs_inside_a_daemon_process(self):
         """``multiprocessing`` will not start children from a daemonic
         process, which is where vLLM's tensor-parallel workers compile; a
