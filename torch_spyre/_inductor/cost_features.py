@@ -894,6 +894,60 @@ def _read_run_bytes(op, read, work_slices=None):
         return None
 
 
+def _matmul_m_n_syms(op, out_vars):
+    """The iteration symbols of a matmul's M (row/outer) and N (stick/inner)
+    dims, EXCLUDING batch, from ``out_vars``: ``(|write-index coeff|, symbol)``
+    for each output variable. Prefers the exact named-dim map (present on
+    work_div-hinted runs); else drops the largest-coeff var(s) as batch and
+    takes M/N from the two smallest coeffs. ``n_sym`` is None when there is a
+    single output variable."""
+    m_sym = n_sym = None
+    wdli = getattr(op, "work_div_loop_info", None)
+    if wdli:
+        for _, s in out_vars:
+            names = wdli.get(s, ())
+            if m_sym is None and "M" in names:
+                m_sym = s
+            elif n_sym is None and "N" in names:
+                n_sym = s
+    if m_sym is None or n_sym is None:
+        ordered = sorted(out_vars, key=lambda t: t[0])  # ascending by coeff
+        mn = ordered[:2]  # two smallest = (N, M); larger-coeff vars are batch
+        m_sym = mn[-1][1]
+        n_sym = mn[0][1] if len(mn) >= 2 else None
+    return m_sym, n_sym
+
+
+def _matmul_call_tiles(op, tiling: Optional[Mapping]):
+    """``(m_tiles, n_tiles, k_tiles)``: how many pieces a candidate coarse
+    ``tiling`` (as :func:`_candidate_tiling` takes it) cuts the matmul's M, N
+    and K into, so one call of the tiled body is ``M / m_tiles`` by
+    ``N / n_tiles`` over ``K / k_tiles``. The rest of the trip count tiles the
+    batch. All 1 without a candidate tiling: a committed tiling's record
+    already describes one trip's K and M, and ``_matmul_passes`` tells the
+    rest. Counts may be the solver's symbols; on a write or iteration space
+    this cannot read, every count is 1."""
+    if not tiling:
+        return 1, 1, 1
+    try:
+        write_index = next(iter(op_read_writes(op).writes)).index
+        it_space = iteration_space_from_op(op)
+    except Exception:  # noqa: BLE001 - best-effort feature extraction
+        return 1, 1, 1
+    out_vars = []
+    k_tiles = 1
+    for s in it_space:
+        wc = write_index.coeff(s)
+        if wc != 0:
+            out_vars.append((abs(int(wc)), s))
+        else:
+            k_tiles *= tiling.get(s, 1)
+    if not out_vars:
+        return 1, 1, k_tiles
+    m_sym, n_sym = _matmul_m_n_syms(op, out_vars)
+    return tiling.get(m_sym, 1), tiling.get(n_sym, 1), k_tiles
+
+
 def _matmul_features(
     op,
     out_elems: int,
@@ -964,26 +1018,7 @@ def _matmul_features(
                 else:  # reduction (K) dim -> contributes to the K-split
                     k_split *= max(1, readable.get(s, 1))
             if out_vars:
-                # Identify M (row/outer) and N (stick/inner), EXCLUDING batch. Prefer
-                # the exact named-dim map (present on work_div-hinted runs); else drop
-                # the largest-coeff var(s) as batch and take M/N from the two smallest
-                # coeffs.
-                m_sym = n_sym = None
-                wdli = getattr(op, "work_div_loop_info", None)
-                if wdli:
-                    for _, s in out_vars:
-                        names = wdli.get(s, ())
-                        if m_sym is None and "M" in names:
-                            m_sym = s
-                        elif n_sym is None and "N" in names:
-                            n_sym = s
-                if m_sym is None or n_sym is None:
-                    ordered = sorted(out_vars, key=lambda t: t[0])  # ascending by coeff
-                    mn = ordered[
-                        :2
-                    ]  # two smallest = (N, M); larger-coeff vars are batch
-                    m_sym = mn[-1][1]
-                    n_sym = mn[0][1] if len(mn) >= 2 else None
+                m_sym, n_sym = _matmul_m_n_syms(op, out_vars)
                 m_size = _int(it_space[m_sym], 1)
                 n_size = _int(it_space[n_sym], 1) if n_sym is not None else 1
                 m_split = max(1, readable.get(m_sym, 1))
@@ -1497,6 +1532,7 @@ def extract_op_features(
     matmul_macs, matmul_rows_per_core, matmul_cols_per_core = 0, 0.0, 0.0
     matmul_a_bytes = matmul_b_bytes = 0
     matmul_m_split = matmul_n_split = 1
+    matmul_m_tiles = matmul_n_tiles = matmul_k_tiles = 1
     if is_matmul:
         (
             matmul_macs,
@@ -1517,6 +1553,9 @@ def extract_op_features(
             work_slices,
         )
         reduction_cores = k_split
+        matmul_m_tiles, matmul_n_tiles, matmul_k_tiles = _matmul_call_tiles(
+            op, sym_tiling
+        )
 
     # Per-core per-tile pass-row height for the UNDERFILL derate -- only for OUTPUT-dim
     # (pointwise) tiling (a reduction's tiny output has no pass-row height). The "rows"
@@ -1784,6 +1823,9 @@ def extract_op_features(
         matmul_b_bytes=matmul_b_bytes,
         matmul_m_split=matmul_m_split,
         matmul_n_split=matmul_n_split,
+        matmul_m_tiles=matmul_m_tiles,
+        matmul_n_tiles=matmul_n_tiles,
+        matmul_k_tiles=matmul_k_tiles,
         hbm_pattern=hbm_pattern,
         transport_read_run_bytes=transport_read_run_bytes,
         transport_tile_elems=transport_tile_elems,

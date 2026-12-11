@@ -983,6 +983,501 @@ def test_both_matmul_models_charge_a_stacked_output_loop_once(monkeypatch):
     )
 
 
+def test_split_preferences_price_one_call_in_either_output_form(monkeypatch):
+    """Review of #6120 (B2): the preferences are charged once per invocation, so
+    they must be priced on the geometry of one call. A 128-trip decode loop
+    (T=8, N=2048, K=512, split n=32) re-writing one ``[T, N]`` buffer and the same
+    loop writing its slice of a stacked ``[128, T, N]`` buffer run the same body.
+    Priced on the buffer, the stacked form saw B = 128, lost the decode-scope
+    exemption from the M-tile underfill preference, and cost 2,592.67 vs
+    6,432.67 us."""
+    from torch_spyre._inductor import cost_model as cm
+    from torch_spyre._inductor import work_division as wd
+
+    monkeypatch.setattr(cm.config, "sencores", 32)
+    E, T, N, K = 128, 8, 2048, 512
+    m, n, r0 = sympy.symbols("m n r0", integer=True)
+    common = dict(
+        k=K,
+        trips=[E],
+        tiled_out=[[]],
+        hints=[_hint(u0, sympy.Integer(E))],
+        read_indices=[K * m + r0, N * K * u0 + N * r0 + n],
+        it_space={m: T, n: N, r0: K},
+        work_slices={m: 1, n: 32, r0: 1},
+    )
+    stationary = _looped_matmul_features(
+        monkeypatch, size=[T, N], write_index=N * m + n, **common
+    )
+    stacked = _looped_matmul_features(
+        monkeypatch, size=[E, T, N], write_index=T * N * u0 + N * m + n, **common
+    )
+    axes = [cm._matmul_axes_for_split_cost(f) for f in (stationary, stacked)]
+    assert [(a[0][0], a[4]) for a in axes] == [(1, True), (E, True)]
+    one_call = wd._matmul_split_preference_us(
+        (1, 1), (T, 1), (N, 32), (K, 1), 32, shared_weight=True,
+        include_batch_split=False,
+    )  # fmt: skip
+    assert one_call > 0
+    for feature, feature_axes in zip((stationary, stacked), axes):
+        assert cm._matmul_split_preference_us(feature, feature_axes) == (
+            pytest.approx(E * one_call)
+        )
+    assert _allocator_compute_ns(stationary) == pytest.approx(
+        _allocator_compute_ns(stacked), rel=1e-12
+    )
+
+
+def test_split_preferences_share_the_weight_of_one_call(monkeypatch):
+    """Review of #6120 (B2), sharing classifier: with an unbroadcast weight, a
+    stationary ``[T, N]`` output is classed shared (B = 1) and the stacked
+    ``[E, T, N]`` one unshared (B = E), so K > N with a split N took the
+    shared-weight branch for one and the true-BMM branch for the other. One call is
+    a 2D matmul in both, so both take the shared-weight branch."""
+    from torch_spyre._inductor import cost_model as cm
+    from torch_spyre._inductor import work_division as wd
+    from torch_spyre._inductor.cost_model import ArgTraffic, OpFeatures
+
+    monkeypatch.setattr(cm.config, "sencores", 32)
+    E, T, N, K, m, n = 8, 64, 128, 512, 4, 8
+
+    def record(out_elems):
+        return OpFeatures(
+            name="mm",
+            is_reduction=True,
+            dtype_bytes=2,
+            args=[ArgTraffic("arg1", "input", False, K * N)],
+            is_matmul=True,
+            out_elems=out_elems,
+            cores=m * n,
+            loop_trip=E,
+            matmul_macs=E * T * N * K,
+            matmul_rows_per_core=T // m,
+            matmul_cols_per_core=N // n,
+            matmul_m_split=m,
+            matmul_n_split=n,
+            matmul_a_bytes=T * K * 2,
+            matmul_b_bytes=K * N * 2,
+        )
+
+    stationary, stacked = record(T * N), record(E * T * N)
+    axes = [cm._matmul_axes_for_split_cost(f) for f in (stationary, stacked)]
+    assert [(a[0][0], a[4]) for a in axes] == [(1, True), (E, False)]
+    one_call = wd._matmul_split_preference_us(
+        (1, 1), (T, m), (N, n), (K, 1), 32, shared_weight=True,
+        include_batch_split=False,
+    )  # fmt: skip
+    assert one_call != wd._matmul_split_preference_us(
+        (1, 1), (T, m), (N, n), (K, 1), 32, shared_weight=False,
+        include_batch_split=False,
+    )  # fmt: skip
+    for feature, feature_axes in zip((stationary, stacked), axes):
+        assert cm._matmul_split_preference_us(feature, feature_axes) == (
+            pytest.approx(E * one_call)
+        )
+
+
+def test_split_preferences_use_one_call_with_a_symbolic_trip(monkeypatch):
+    """A symbolic trip count still prices the preferences on one call: the
+    stationary ``[T, N]`` and stacked ``[E, T, N]`` forms of an ``E``-trip loop,
+    with ``E`` a free symbol, both cost ``E`` one-call shared-weight preferences
+    rather than the stacked form keeping ``B = E``. ``T`` is in decode scope, so
+    a stacked form priced on ``B = E`` would also lose the decode-scope exemption
+    from the M-tile underfill preference."""
+    import sympy
+
+    from torch_spyre._inductor import cost_model as cm
+    from torch_spyre._inductor import work_division as wd
+    from torch_spyre._inductor.cost_model import ArgTraffic, OpFeatures
+
+    monkeypatch.setattr(cm.config, "sencores", 32)
+    E = sympy.Symbol("s0", integer=True, positive=True)
+    T, N, K, m, n = 16, 128, 512, 4, 8
+
+    def record(out_elems):
+        return OpFeatures(
+            name="mm",
+            is_reduction=True,
+            dtype_bytes=2,
+            args=[ArgTraffic("arg1", "input", False, K * N)],
+            is_matmul=True,
+            out_elems=out_elems,
+            cores=m * n,
+            loop_trip=E,
+            matmul_macs=E * T * N * K,
+            matmul_rows_per_core=T // m,
+            matmul_cols_per_core=N // n,
+            matmul_m_split=m,
+            matmul_n_split=n,
+            matmul_a_bytes=T * K * 2,
+            matmul_b_bytes=K * N * 2,
+        )
+
+    one_call = wd._matmul_split_preference_us(
+        (1, 1), (T, m), (N, n), (K, 1), 32, shared_weight=True,
+        include_batch_split=False,
+    )  # fmt: skip
+    # Axes as ``_matmul_axes_for_split_cost`` describes one pass over each buffer.
+    forms = [
+        (record(T * N), ((1, 1), (T, m), (N, n), (K, 1), True)),
+        (record(E * T * N), ((E, 1), (T, m), (N, n), (K, 1), False)),
+    ]
+    for feature, axes in forms:
+        preference = cm._matmul_split_preference_us(feature, axes)
+        assert sympy.simplify(preference - E * one_call) == 0
+
+
+def test_split_preferences_branch_on_an_undecided_whole_call_batch(monkeypatch):
+    """A symbolic batch SymPy cannot prove whole (``s0`` buffers over 2 trips is
+    ``s0 / 2`` per call) branches on it: substituting an even ``s0`` prices one
+    call of ``s0 / 2``, an odd one keeps the buffer batch and sharing."""
+    import sympy
+
+    from torch_spyre._inductor import cost_model as cm
+    from torch_spyre._inductor import work_division as wd
+    from torch_spyre._inductor.cost_model import ArgTraffic, OpFeatures
+
+    monkeypatch.setattr(cm.config, "sencores", 32)
+    s = sympy.Symbol("s0", integer=True, positive=True)
+    # K >> N with N split, so sharing and the decode-scope batch both move the price.
+    T, N, K, m, n, trips = 16, 128, 2048, 4, 8, 2
+    feature = OpFeatures(
+        name="mm",
+        is_reduction=True,
+        dtype_bytes=2,
+        args=[ArgTraffic("arg1", "input", False, K * N)],
+        is_matmul=True,
+        out_elems=s * T * N,
+        cores=m * n,
+        loop_trip=trips,
+        matmul_macs=s * T * N * K,
+        matmul_rows_per_core=T // m,
+        matmul_cols_per_core=N // n,
+        matmul_m_split=m,
+        matmul_n_split=n,
+        matmul_a_bytes=T * K * 2,
+        matmul_b_bytes=K * N * 2,
+    )
+    preference = cm._matmul_split_preference_us(
+        feature, ((s, 1), (T, m), (N, n), (K, 1), False)
+    )
+
+    def priced(B, shared):
+        return trips * wd._matmul_split_preference_us(
+            (B, 1), (T, m), (N, n), (K, 1), 32, shared_weight=shared,
+            include_batch_split=False,
+        )  # fmt: skip
+
+    # The even cases tell a call batch from the buffer batch and its sharing.
+    assert priced(1, True) not in (priced(2, True), priced(2, False))
+    assert priced(2, False) != priced(2, True)
+    for value, B, shared in ((2, 1, True), (4, 2, False), (3, 3, False)):
+        assert float(preference.subs(s, value)) == pytest.approx(priced(B, shared))
+
+
+def _aggregate_decode_matmul(loop_trip):
+    """The 128-expert decode body of the review of #6120 (25fda395) as one
+    aggregate record: a stacked ``[128, 8, 2048]`` output over K=512, split
+    ``(B, M, N, K) = (1, 1, 32, 1)``, one pass, invoked ``loop_trip`` times."""
+    from torch_spyre._inductor.cost_model import OpFeatures
+
+    E, T, N, K, n = 128, 8, 2048, 512, 32
+    return OpFeatures(
+        name="mm",
+        is_reduction=True,
+        dtype_bytes=2,
+        args=[ArgTraffic("arg1", "input", False, K * N)],
+        is_matmul=True,
+        out_elems=E * T * N,
+        cores=n,
+        loop_trip=loop_trip,
+        matmul_macs=E * T * N * K,
+        matmul_rows_per_core=T,
+        matmul_cols_per_core=N // n,
+        matmul_m_split=1,
+        matmul_n_split=n,
+        matmul_a_bytes=T * K * 2,
+        matmul_b_bytes=K * N * 2,
+    )
+
+
+def test_a_symbolic_trip_count_binds_to_the_price_of_its_value(monkeypatch):
+    """Review of #6120 (25fda395), the remaining blocker: with the invocation
+    count a free tile-count symbol and the batch a number, the cost model's
+    price must bind to what the same record prices at with that count. Before,
+    the per-call geometry was skipped for a symbolic count, so binding the
+    128-expert decode loop's count to 128 gave 6,400 us of preferences instead
+    of 2,560. Checked through ``_matmul_ns_upstream``, the allocator's wrapper,
+    and through ``lambdify(modules="math")``, as the annealer evaluates it. A
+    count that leaves a whole call batch (1, 8, 128) and one that does not (3)
+    both agree."""
+    from torch_spyre._inductor import cost_model as cm
+
+    monkeypatch.setattr(cm.config, "sencores", 32)
+    tiles = sympy.Symbol("tile_count", integer=True, positive=True)
+    symbolic = _aggregate_decode_matmul(tiles)
+    preference = cm._matmul_split_preference_us(
+        symbolic, cm._matmul_axes_for_split_cost(symbolic)
+    )
+    total = _allocator_compute_ns(symbolic)
+    evaluate = sympy.lambdify([tiles], total, modules="math")
+    for count in (1, 3, 8, 128):
+        bound = _aggregate_decode_matmul(count)
+        direct = cm._matmul_split_preference_us(
+            bound, cm._matmul_axes_for_split_cost(bound)
+        )
+        assert float(preference.subs(tiles, count)) == pytest.approx(direct)
+        assert float(total.subs(tiles, count)) == pytest.approx(
+            _allocator_compute_ns(bound), rel=1e-12
+        )
+        assert evaluate(count) == pytest.approx(_allocator_compute_ns(bound))
+    # The reviewer's numbers: 128 one-expert calls, not one 128-expert call.
+    assert float(preference.subs(tiles, 128)) == pytest.approx(2560.0)
+
+
+def test_a_candidate_tiling_names_the_matmul_axes_it_cuts(monkeypatch):
+    """Review of #6120 (25fda395), question 2: a candidate tiling's trip count
+    alone does not say which dim it divides. ``_matmul_call_tiles`` reads it off
+    the write index: a ``[B, M, N]`` bmm over K, with a count on each loop
+    variable, cuts M by M's count, N by N's, and K by the reduction's; the batch
+    count is left to the trip count."""
+    b, m, n, r0 = sympy.symbols("b m n r0", integer=True)
+    tb, tm, tn, tk = sympy.symbols("tb tm tn tk", integer=True, positive=True)
+    op = SimpleNamespace(work_div_loop_info=None)
+    write = SimpleNamespace(index=64 * 128 * b + 128 * m + n)
+    monkeypatch.setattr(
+        dcm, "op_read_writes", lambda _op: SimpleNamespace(writes=[write])
+    )
+    monkeypatch.setattr(
+        dcm, "iteration_space_from_op", lambda _op: {b: 8, m: 64, n: 128, r0: 512}
+    )
+    assert dcm._matmul_call_tiles(op, None) == (1, 1, 1)
+    assert dcm._matmul_call_tiles(op, {b: tb}) == (1, 1, 1)
+    assert dcm._matmul_call_tiles(op, {m: tm}) == (tm, 1, 1)
+    assert dcm._matmul_call_tiles(op, {n: tn}) == (1, tn, 1)
+    assert dcm._matmul_call_tiles(op, {r0: tk}) == (1, 1, tk)
+    assert dcm._matmul_call_tiles(op, {b: tb, m: tm, r0: tk}) == (tm, 1, tk)
+
+
+def _matmul_record(B, M, N, K, *, trip, passes, m, n, tiles=(1, 1, 1)):
+    """A matmul record: ``B * M * N`` output per pass over a per-trip ``K``,
+    ``passes`` passes over ``trip`` invocations, split ``m`` by ``n``, and a
+    candidate tiling cutting M, N and K into ``tiles``."""
+    from torch_spyre._inductor.cost_model import OpFeatures
+
+    return OpFeatures(
+        name="mm",
+        is_reduction=True,
+        dtype_bytes=2,
+        args=[ArgTraffic("arg1", "input", False, K * N)],
+        is_matmul=True,
+        out_elems=B * M * N,
+        cores=m * n,
+        loop_trip=trip,
+        matmul_macs=passes * B * M * N * K,
+        matmul_rows_per_core=M / m,
+        matmul_cols_per_core=N / n,
+        matmul_m_split=m,
+        matmul_n_split=n,
+        matmul_a_bytes=M * K * 2,
+        matmul_b_bytes=K * N * 2,
+        matmul_m_tiles=tiles[0],
+        matmul_n_tiles=tiles[1],
+        matmul_k_tiles=tiles[2],
+    )
+
+
+@pytest.mark.parametrize("axis", ["batch", "M", "K"])
+def test_a_candidate_tiling_prices_as_the_committed_tiling(monkeypatch, axis):
+    """Review of #6120 (25fda395), question 2: batch, M and reduction tiling are
+    each checked against their own body geometry. A candidate tiling keeps the
+    untiled op's extents with one pass and a symbolic trip count; bound to a
+    count, its preferences must equal those of the committed tiling at that
+    count, whose record describes the body each trip runs:
+
+    * batch: a stacked ``[128, 8, 2048]`` output walked once, ``B / t`` per call;
+    * M: a stacked ``[16, 256, 2048]`` HBM output walked once, ``M / t`` rows per
+      call over the whole batch;
+    * K: an ``[8, 2048]`` output revisited each trip with ``K / t`` of K=4096.
+
+    Taking the call batch as ``B / t`` whatever the tiled dim, the M and K
+    candidates priced 40 vs 0 and 280 vs 80 us at 4 tiles."""
+    from torch_spyre._inductor import cost_model as cm
+
+    monkeypatch.setattr(cm.config, "sencores", 32)
+    t = sympy.Symbol("tile_count", integer=True, positive=True)
+
+    def preference(record):
+        return cm._matmul_split_preference_us(
+            record, cm._matmul_axes_for_split_cost(record)
+        )
+
+    def committed_m(count):
+        record = _matmul_record(
+            16, 256 // count, 2048, 512, trip=count, passes=1, m=4, n=8
+        )
+        # The HBM output keeps its full extent; the body's rows are per tile.
+        return dataclasses.replace(record, out_elems=16 * 256 * 2048)
+
+    cases = {
+        "batch": (
+            _matmul_record(128, 8, 2048, 512, trip=t, passes=1, m=1, n=32),
+            lambda c: _matmul_record(128, 8, 2048, 512, trip=c, passes=1, m=1, n=32),
+        ),
+        "M": (
+            _matmul_record(
+                16, 256, 2048, 512, trip=t, passes=1, m=4, n=8, tiles=(t, 1, 1)
+            ),
+            committed_m,
+        ),
+        "K": (
+            _matmul_record(
+                1, 8, 2048, 4096, trip=t, passes=1, m=1, n=32, tiles=(1, 1, t)
+            ),
+            lambda c: _matmul_record(
+                1, 8, 2048, 4096 // c, trip=c, passes=c, m=1, n=32
+            ),
+        ),
+    }
+    candidate, committed = cases[axis]
+    priced = preference(candidate)
+    for count in (1, 2, 4):
+        want = preference(committed(count))
+        assert float(sympy.sympify(priced).subs(t, count)) == pytest.approx(want)
+    if axis != "batch":
+        # Without the per-axis counts the trips divide the batch, as before.
+        untold = dataclasses.replace(candidate, matmul_m_tiles=1, matmul_k_tiles=1)
+        assert float(sympy.sympify(preference(untold)).subs(t, 4)) != (
+            pytest.approx(preference(committed(4)))
+        )
+
+
+def test_cpsat_lowers_a_symbolic_call_batch(monkeypatch):
+    """A Piecewise call batch puts ``ITE`` conditions in the preferences (SymPy
+    rewrites a condition over a Piecewise, such as ``Eq(B, 1)``, to ``ITE``).
+    The CP-SAT printer lowers them to the value SymPy gives at each batch."""
+    import sympy
+
+    cp_model = pytest.importorskip("ortools.sat.python.cp_model")
+    from torch_spyre._inductor import cost_model as cm
+    from torch_spyre._inductor.cost_model import ArgTraffic, OpFeatures
+    from torch_spyre._inductor.scratchpad.cpsat_expr_printer import (
+        _SympyExprToCpSat,
+    )
+
+    monkeypatch.setattr(cm.config, "sencores", 32)
+    s = sympy.Symbol("s0", integer=True, positive=True)
+    T, N, K, m, n, trips = 16, 128, 2048, 4, 8, 2
+    feature = OpFeatures(
+        name="mm",
+        is_reduction=True,
+        dtype_bytes=2,
+        args=[ArgTraffic("arg1", "input", False, K * N)],
+        is_matmul=True,
+        out_elems=s * T * N,
+        cores=m * n,
+        loop_trip=trips,
+        matmul_macs=s * T * N * K,
+        matmul_rows_per_core=T // m,
+        matmul_cols_per_core=N // n,
+        matmul_m_split=m,
+        matmul_n_split=n,
+        matmul_a_bytes=T * K * 2,
+        matmul_b_bytes=K * N * 2,
+    )
+    preference = cm._matmul_split_preference_us(
+        feature, ((s, 1), (T, m), (N, n), (K, 1), False)
+    )
+    assert preference.has(sympy.ITE)
+    for value in range(1, 7):
+        model = cp_model.CpModel()
+        variable = model.new_int_var(value, value, s.name)
+        model.minimize(
+            _SympyExprToCpSat(model, {s.name: variable}, {}).convert(preference)
+        )
+        solver = cp_model.CpSolver()
+        assert solver.solve(model) == cp_model.OPTIMAL
+        assert solver.objective_value == pytest.approx(
+            float(preference.subs(s, value)), rel=1e-3
+        )
+
+
+def test_cpsat_keeps_the_whole_call_batch_test():
+    """The CP-SAT rewrite drops floors but keeps ceilings, so the whole-call
+    test ``ceiling(b) == b`` still tells an even ``s0 / 2`` from an odd one."""
+    import sympy
+
+    cp_model = pytest.importorskip("ortools.sat.python.cp_model")
+    from torch_spyre._inductor.scratchpad.cpsat_expr_printer import (
+        _SympyExprToCpSat,
+    )
+
+    s = sympy.Symbol("s0", integer=True, positive=True)
+    batch = s / 2
+    expr = sympy.Piecewise((1, sympy.Eq(sympy.ceiling(batch), batch)), (0, True))
+    for value in range(1, 7):
+        model = cp_model.CpModel()
+        variable = model.new_int_var(value, value, s.name)
+        model.maximize(_SympyExprToCpSat(model, {s.name: variable}, {}).convert(expr))
+        solver = cp_model.CpSolver()
+        assert solver.solve(model) == cp_model.OPTIMAL
+        assert solver.objective_value == (value % 2 == 0)
+
+
+def test_split_preferences_branch_on_a_symbolic_shared_weight():
+    """A symbolic sharing condition gives a ``Piecewise`` over both branches."""
+    import sympy
+
+    from torch_spyre._inductor import work_division as wd
+
+    s = sympy.Symbol("s0", integer=True, positive=True)
+    axes = (s, 1), (64, 4), (128, 8), (512, 1)
+    preference = wd._matmul_split_preference_us(*axes, 32, shared_weight=sympy.Eq(s, 1))
+    for value, shared in ((1, True), (2, False)):
+        expected = wd._matmul_split_preference_us(
+            (value, 1), *axes[1:], 32, shared_weight=shared
+        )
+        assert float(preference.subs(s, value)) == pytest.approx(expected)
+
+
+def test_an_uneven_call_batch_keeps_the_buffer_batch(monkeypatch):
+    """A buffer batch that is not a whole number of calls is not rounded to a
+    made-up batch: a ``[6, T, N]`` buffer over 4 trips (1.5 per call) keeps
+    ``B = 6`` and its sharing flag for the preferences."""
+    from torch_spyre._inductor import cost_model as cm
+    from torch_spyre._inductor import work_division as wd
+    from torch_spyre._inductor.cost_model import ArgTraffic, OpFeatures
+
+    monkeypatch.setattr(cm.config, "sencores", 32)
+    E, T, N, K, m, n = 4, 64, 128, 512, 4, 8
+    record = OpFeatures(
+        name="mm",
+        is_reduction=True,
+        dtype_bytes=2,
+        args=[ArgTraffic("arg1", "input", False, K * N)],
+        is_matmul=True,
+        out_elems=6 * T * N,
+        cores=m * n,
+        loop_trip=E,
+        matmul_macs=6 * T * N * K,  # one pass over the buffer
+        matmul_rows_per_core=T // m,
+        matmul_cols_per_core=N // n,
+        matmul_m_split=m,
+        matmul_n_split=n,
+        matmul_a_bytes=T * K * 2,
+        matmul_b_bytes=K * N * 2,
+    )
+    axes = cm._matmul_axes_for_split_cost(record)
+    assert (axes[0][0], axes[4]) == (6, False)
+    buffer_level = wd._matmul_split_preference_us(
+        (6, 1), (T, m), (N, n), (K, 1), 32, shared_weight=False,
+        include_batch_split=False,
+    )  # fmt: skip
+    assert cm._matmul_split_preference_us(record, axes) == pytest.approx(
+        E * buffer_level
+    )
+
+
 def test_both_matmul_models_charge_a_page_loop_and_a_reduction_tiled_loop_per_trip(
     monkeypatch,
 ):
