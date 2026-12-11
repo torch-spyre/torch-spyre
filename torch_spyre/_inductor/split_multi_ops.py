@@ -57,8 +57,11 @@ _DTYPE_OPS = frozenset({"to_dtype", "convert_element_type"})
 # via op_info["constants"] (not as 1-d tensor buffers) in SDSC codegen.
 # When the final op is one of these, intermediate constant ops must NOT be materialized
 # as SpyreConstantFallback buffers — they must remain as V.ops.constant() scalars so
-# SpyreOpFuncs.clamp / layernormscale / softplus can read them out of the RValue tree.
-_OPS_WITH_CONSTANT_ARGS = frozenset({"clamp", "layernormscale", "softplus"})
+# SpyreOpFuncs.clamp / layernormscale / softplus / rotlxori16 can read them out of
+# the RValue tree.
+_OPS_WITH_CONSTANT_ARGS = frozenset(
+    {"clamp", "layernormscale", "softplus", "rotlxori16"}
+)
 
 # Mapping of operation names to their FX graph targets when there is no 1-1 mapping.
 _OP_TARGET_TABLE = {
