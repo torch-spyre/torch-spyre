@@ -106,6 +106,7 @@ from for_each_tile_fixtures import (
     add_tiled_reference,
     gate_up_silu_tiled_fn,
     gate_up_silu_tiled_reference,
+    gram_tile_fn,
     batched_online_softmax_fn,
     carried_expert_sum_fn,
     carried_reduction_fn,
@@ -734,6 +735,40 @@ class TestForEachTileE2E(_DynamoResetTestCase):
 
         # The restickify of a looped consumer ran: the path #4198 was about.
         self.assertGreaterEqual(moved_loop_term.call_count, 1)
+        torch.testing.assert_close(
+            out.cpu().float(), ref, atol=self.ATOL, rtol=self.RTOL
+        )
+
+    def test_map_mode_gram_tile_self_matmul(self):
+        """Issue #6479: a tile read twice by the SAME consumer op within one
+        for_each_tile body (``tile @ tile.T``), rather than
+        test_carry_mode_split_k_self_matmul's workaround immediately above
+        (passing the one input as two separate for_each_tile operands,
+        which gives each operand its own marker and so never reaches this
+        gap). _consume_tile_dim_markers used to crash compiling this shape
+        -- see gram_tile_fn's docstring in for_each_tile_fixtures.py and
+        test_marker_with_single_consumer_two_load_sites_retain_advances in
+        test_for_each_tile_lowering.py for the mechanism -- so this is the
+        end-to-end, real-device correctness coverage for the literal shape
+        the issue was filed on.
+        """
+        X = cached_xavier((M, N))
+        ref = torch.cat(
+            [
+                dl16_round(t.float()) @ dl16_round(t.float()).T
+                for t in X.split(64, dim=0)
+            ],
+            dim=0,
+        )
+
+        X_spyre = X.to(DEVICE_NAME)
+        # Caches off: a cache hit skips the pre-scheduling passes entirely
+        # (including the one this test exists to pin), same rationale as
+        # test_carry_mode_split_k_self_matmul above (#6047).
+        with torch._inductor.config.patch(force_disable_caches=True):
+            compiled = torch.compile(gram_tile_fn, backend="inductor", fullgraph=True)
+            out = compiled(X_spyre, 64)
+
         torch.testing.assert_close(
             out.cpu().float(), ref, atol=self.ATOL, rtol=self.RTOL
         )
