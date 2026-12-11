@@ -153,7 +153,8 @@ class TestSharedHostPoolCrossProcess(TestCase):
             with self._step():
                 if self.comm_rank == 1:
                     # Process 1 only attaches, using the descriptor it received
-                    status, pool = attach_pool(received)
+                    result = attach_pool(received)
+                    status, pool = result.status, result.pool
                     self.assertEqual(status, PoolStatus.Ok)
                     self.assertEqual(pool.slot_count(), num_slots)
                     self.assertEqual(pool.name(), self.pool_name)
@@ -181,7 +182,8 @@ class TestSharedHostPoolCrossProcess(TestCase):
 
             with self._step():
                 if self.comm_rank == 1:
-                    status, pool = attach_pool(received)
+                    result = attach_pool(received)
+                    status, pool = result.status, result.pool
                     self.assertEqual(status, PoolStatus.Ok)
 
             with self._step():
