@@ -417,30 +417,20 @@ identity entry.
 * **Slices of the device tensor:** the `dimwise_ea` entries describe the whole
   device tensor, not the slice. For a slice, flex packs the sticks the copy
   touches into a compact staging buffer and rebases the DCSIs onto it, but not
-  `dimwise_ea`, which the data conversion then applies to the packed buffer as
-  if it were the whole tensor. Whether that gives the right elements depends on
-  the arrangement and the slice:
-  * A stagger inside one stick (`FP32_TO_DL16`, `QFP8CH`) survives the packing,
-    which keeps sticks whole, so a D2H copy of a slice gives the right elements
-    whenever the entries stay inside their coordinate space.
-  * `DL16_TO_FP32` staggers across a pair of sticks, so the packed sticks must
-    keep their pairs: `y[:, 8:40]` of a `(4, 128)` result (sticks 0 and 1) is
-    right, `y[:, 32:96]` (sticks 1 and 2) is not. Some row slices are wrong too
-    (`y[1:3]` of a `(4, 128)` result), while others are right (`y[:, 1:2]` of a
-    `(2, 3, 128)` one).
-  * When a host dim of the slice no longer maps to its device dim (for example
-    `y[1]` of a 3D tensor), the entries reach past their coordinate space and
-    the data conversion fails its index check, leaving the stream in an error
-    state.
-  * An H2D copy into a slice mostly fails in the data conversion
-    (`output_dimwise_ea_ extent ... exceeds output buffer capacity`).
+  `dimwise_ea`, which the data conversion would then apply to the packed buffer
+  as if it were the whole tensor. A direct copy of a slice could therefore
+  return wrong values (`y[:, 32:96]` or `y[1:3]` of a `(4, 128)`
+  `DL16_TO_FP32` result) or fail in the data conversion and leave the stream in
+  an error state (`y[1]` of a 3D tensor). So, for every staggered arrangement:
+  * A D2H copy of a slice (`y[...].cpu()`) copies the whole tensor and takes the
+    slice on the CPU. It gives the right elements, but it moves the whole
+    tensor, even for a small slice.
+  * An H2D copy into a slice (`y[...].copy_(x)`) raises a `RuntimeError` and
+    leaves the tensor unchanged, including the few such copies that happened to
+    work. Update the whole tensor on the CPU and copy it back instead.
 
-  `generate_dci` rejects, with a `RuntimeError`, only the copies known to fail:
-  a D2H copy whose entries would reach past their coordinate space, a D2H copy
-  of a `DL16_TO_FP32` stick-dim slice that touches part of a stick pair, and any
-  H2D copy into a slice of a `QFP8CH` tensor. Other slice copies of
-  `DL16_TO_FP32` and `FP32_TO_DL16` tensors behave as before, including the
-  `DL16_TO_FP32` row slices that return wrong values. Copy the whole tensor
-  instead.
+  Both limits can go once flex rebases `dimwise_ea` onto the compact buffer
+  (issue [#6705][issue-6705]).
 
 [issue-5556]: https://github.com/torch-spyre/torch-spyre/issues/5556
+[issue-6705]: https://github.com/torch-spyre/torch-spyre/issues/6705

@@ -433,7 +433,8 @@ auto get_device_stride_infos(
   // Slices of a staggered tensor: host storage offset must be aligned to whole
   // stick pairs (or sticks for FP32_TO_DL16 and QFP8CH); mid-pair offsets
   // misalign the sticks and are rejected. See issue #5556. Slices of the
-  // device tensor are restricted in generate_dci.
+  // device tensor: spyre_copy_from copies D2H slices whole, and generate_dci
+  // rejects H2D copies into a slice.
   const bool shuffle_ea = is_ea_staggered(stl.element_arrangement);
 
   // EA shuffle: stick tiling facts. The innermost device dim holds the elements
@@ -1052,23 +1053,31 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
     // tensor, not the slice: for a slice, flex packs the sticks the copy
     // touches into a compact staging buffer and rebases the DCSIs onto it, but
     // not dimwise_ea, which ConvertData then applies to the packed buffer as if
-    // it were the whole tensor. Only some slices survive that; see
-    // docs/source/compiler/element_arrangement.md. The checks below reject
-    // only copies that fail without them. TODO(maxdebayser): support slices in
-    // the EA shuffle, then drop them.
+    // it were the whole tensor; see
+    // docs/source/compiler/element_arrangement.md.
+    //
+    // spyre_copy_from copies every D2H slice of such a tensor whole and slices
+    // it on the CPU (case (d)), and copy_sharded copies whole shards, so only
+    // H2D copies into a slice reach here; the check below rejects all of them.
+    // The two D2H checks (stick pairs below, entries past their extent after
+    // the shuffle is built) are not reached by any current caller; they stay
+    // as a safety net for a new one. TODO(#6705): drop them, and lift the H2D
+    // check, once flex rebases dimwise_ea onto the compact buffer.
     if (is_ea_staggered(stl.element_arrangement)) {
-      // QFP8CH: every H2D copy into a slice tried either fails in the data
-      // conversion (leaving the stream in an error state) or overwrites the
-      // rest of the stick.
-      TORCH_CHECK(
-          !host2device || stl.element_arrangement != ElementArrangement::QFP8CH,
-          "Copying into a slice of a device tensor with element "
-          "arrangement QFP8CH is not supported; copy the whole tensor "
-          "instead");
+      // An H2D copy into a slice either fails in the data conversion
+      // (leaving the stream in an error state) or overwrites the rest of the
+      // sticks it touches, for every staggered arrangement (#6705). It needs
+      // a read-modify-write of those sticks (#3976).
+      TORCH_CHECK(!host2device,
+                  "Copying into a slice of a device tensor with element "
+                  "arrangement ",
+                  elementArrangementToString(stl.element_arrangement),
+                  " is not supported; copy the whole tensor instead");
 
       // DL16_TO_FP32 staggers across a pair of sticks, so a D2H copy of a
       // slice of the stick dim must touch whole pairs, or the packed buffer
-      // pairs the wrong sticks and the copy returns wrong values.
+      // pairs the wrong sticks and the copy returns wrong values. Not reached
+      // by any current caller (see above).
       bool only_stick_dim_sliced = true;
       int stick_dma_dim = -1;
       for (int i = 0; i < dma_rank; i++) {
@@ -1388,7 +1397,9 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
     // reach past the coordinate space they describe (a host dim of the slice
     // that no longer maps to its device dim, e.g. y[1] of a 3D tensor). The
     // data conversion then fails its index check and leaves the stream in an
-    // error state, so raise here instead.
+    // error state, so raise here instead. Not reached by any current caller:
+    // spyre_copy_from copies D2H slices of such tensors whole (see the EA
+    // slice checks above).
     if (!dimwise_ea.empty() && dev_sliced && !host2device) {
       int64_t extent = 1;
       int64_t max_offset = 0;
@@ -2611,6 +2622,8 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
     //   (b) the tensor is sliced along a tiled dimension, starts in the middle
     //       of a tile, and goes beyond the tile it starts in.
     //   (c) the tensor is sliced along a dimension not in the stride_map.
+    //   (d) the tensor is a slice of a tensor with an element-arrangement
+    //       shuffle (DL16_TO_FP32, FP32_TO_DL16, QFP8CH).
     if (self_impl != nullptr) {
       auto* spyre_impl = self_impl;
       const bool expanded = std::ranges::any_of(
@@ -2627,6 +2640,20 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
         copy_to = &cpu_alloc;
       } else if (dma_numel > self.numel()) {
         auto stl = spyre_impl->spyre_layout;
+        // (d) A slice of a tensor with an element-arrangement shuffle: the
+        // shuffle in the DCI describes the whole tensor, while flex packs only
+        // the sticks a slice touches, so a direct copy of the slice can return
+        // wrong values or fail in the data conversion (#6705). Copy the whole
+        // allocation, which converts correctly, and slice it on the CPU.
+        // TODO(#6705): this copies the whole allocation for every slice,
+        // including slices a direct copy gets right (whole stick pairs of
+        // DL16_TO_FP32, FP32_TO_DL16 and QFP8CH slices whose entries stay in
+        // range). Copy slices directly once flex's makeCompactDci rebases
+        // *_dimwise_ea_ onto the compact buffer; until then, staging only the
+        // slices that need it would cut the cost.
+        if (is_ea_staggered(stl.element_arrangement)) {
+          non_overlapping_and_dense = false;
+        }
         const std::vector<std::vector<int>> tile_map =
             get_tile_map(spyre_impl->dma_sizes, spyre_impl->dma_strides,
                          stl.device_size, stl.stride_map);
