@@ -6349,20 +6349,28 @@ class TestHoistedInputCloneOnRealGraph(unittest.TestCase):
             name = in_loop_inputs[0]
             program = LoopProgram(graph)
             entry = loop_entry(program, users[name][0])
-            # The gate declines exactly when the input's last reader is the
-            # last op of its outermost loop's span (that reader could take the
-            # clone's slot in place); otherwise it returns the loop entry.  The
-            # placement below is checked at the loop entry either way.
+            # With no solved child at the input's address the gate returns the
+            # loop entry.  Had the solve merged the input's last reader into its
+            # slot, the gate declines exactly when that reader runs in a loop
+            # (it would overwrite the clone on trip 1).  No solve runs here, so
+            # both answers are asked; the placement below is checked at the
+            # loop entry either way.
             last = users[name][-1]
-            last_outer = program.outermost(last)
-            ends_loop = last_outer is not None and program.span(last_outer)[
-                1
-            ] == program.slot(last)
             self.assertIs(
                 allocator_module._hoisted_input_clone_entry(
-                    graph, name, users[name], program=program
+                    graph, name, users[name], program=program, handoff_child=None
                 ),
-                None if ends_loop else entry,
+                entry,
+            )
+            self.assertIs(
+                allocator_module._hoisted_input_clone_entry(
+                    graph,
+                    name,
+                    users[name],
+                    program=program,
+                    handoff_child=last.get_name(),
+                ),
+                None if program.outermost(last) is not None else entry,
             )
             box = self._tile_input(graph, name)
             user_names = {u.get_name() for u in users[name]}

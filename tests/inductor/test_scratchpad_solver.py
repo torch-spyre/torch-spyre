@@ -536,6 +536,24 @@ class TestDrainLifetimeBoundary(TestCase):
         with self.assertRaises(AssertionError):
             LifetimeBoundBuffer("bad", 100, [2, 9], lifetime=(3, 10))
 
+    def test_uses_reassigned_outside_the_lifetime_fail_at_read(self):
+        # ``__post_init__`` sees only the constructor's uses; a pass that moves a
+        # use outside the lifetime without rebuilding it must fail when the
+        # stale lifetime is read, not place the buffer by it.
+        early = LifetimeBoundBuffer("early", 100, [3, 9], lifetime=(3, 10))
+        early.uses = [2, 9]
+        with self.assertRaises(AssertionError):
+            early.start_time
+        late = LifetimeBoundBuffer("late", 100, [3, 9], lifetime=(3, 10))
+        late.uses = [3, 10]
+        with self.assertRaises(AssertionError):
+            late.end_time
+
+    def test_uses_reassigned_inside_the_lifetime_keep_it(self):
+        storage = LifetimeBoundBuffer("carry", 100, [3, 9], lifetime=(1, 12))
+        storage.uses = [4, 8]
+        self.assertEqual((storage.start_time, storage.end_time), (1, 12))
+
 
 def _two_gap_buffers():
     """Buffers that leave two free gaps for x in a 120-byte scratchpad.

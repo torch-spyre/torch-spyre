@@ -927,9 +927,6 @@ def test_buffer_lifetimes_equal_the_legacy_lifetimes_on_the_read_rule(
     assert got == legacy
     # The widened buffers, as (start, exclusive end).
     assert {name: got[name] for name in want} == want
-    # The oracle lists graph inputs first (as `liveness` does); the program's
-    # order is first access, so compare the key sets here.
-    assert sorted(got) == sorted(legacy)
 
 
 def test_buffer_lifetimes_skip_a_storage_reached_only_in_place():
