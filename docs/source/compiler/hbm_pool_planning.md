@@ -153,7 +153,10 @@ the pool and the LX allocator agree on lifetimes:
   later temporary in the same body can reuse its bytes;
 - a value born before a loop and used inside it, a value the loop carries
   round its back edge (the loop's carry record), and a loop's count buffer
-  are live over the whole loop.
+  are live over the whole loop;
+- a buffer written tile by tile, a write whose index moves with a loop's
+  variable, is live over the outermost loop it advances in, so the earlier
+  tiles survive the later trips.
 
 Ops inside one kernel, and a loop's trips, run one after another, so a block
 freed after a buffer's last slot is safe to reuse on the same trip. A buffer
@@ -161,8 +164,8 @@ read in the slot where another is written keeps its block through that slot.
 
 The pool's former rule treated a counted loop as one opaque step. It is kept
 as the oracle of a parity test (`tests/inductor/test_scheduled_queries_parity.py`),
-which checks that every interval lies inside it and that no two live storages
-share pool bytes.
+which checks that every interval lies inside it, that every widening above
+covers its loop, and that no two live storages share pool bytes.
 
 Only bundles with at least one pool-eligible buffer get an entry in
 `V.graph.hbm_pool_sizes`; bundles with no pool candidates get no pool
