@@ -23,6 +23,7 @@ mocked throughout, so unlike the emitter's golden test this file needs neither
 ``mlir_ktdp`` nor deeptools and runs anywhere.
 """
 
+import json
 import os
 import subprocess
 import tempfile
@@ -52,13 +53,25 @@ def _prereqs_met():
     ``ktir_device_mlir`` is no longer a prerequisite, but is set here so the
     default case carries the ``--device`` override: the command-line assertions
     below would otherwise be testing the flag's absence by accident.
+
+    ``backend_pass_timing`` is pinned off so a ``SPYRE_BACKEND_PASS_TIMING``
+    in the environment neither changes the command these tests check nor writes
+    records into the real cache dir; the pass-timing tests turn it on themselves.
     """
     settings = {
         "bundle_symbolic_args": False,
         "ktir_device_mlir": "/nonexistent/device.mlir",
+        "backend_pass_timing": False,
     }
     patches = [mock.patch(f"{_CONFIG}.{k}", v) for k, v in settings.items()]
     patches.append(mock.patch(f"{_MODULE}.shutil.which", return_value="/bin/dbo-opt"))
+    # Whether dbo-opt has --dbo-pass-trace-to is fixed, not probed: the probe
+    # would run the mocked subprocess.run, and its result is cached per process.
+    patches.append(
+        mock.patch(f"{_MODULE}._dbo_opt_supports_pass_trace", return_value=False)
+    )
+    # Nor is the profiler's export patched for the rest of the session.
+    patches.append(mock.patch(f"{_MODULE}._dbo_opt_trace.install"))
     return patches
 
 
@@ -241,6 +254,90 @@ class TestKtirDboSuccess(_PrereqCase):
         ):
             self.compile()
         self.assertIsNone(run.call_args[1].get("env"))
+
+    def _run(self):
+        self._write_spyrecode()
+        return subprocess.CompletedProcess(
+            args=["dbo-opt"], returncode=0, stdout="", stderr=""
+        )
+
+    def _timing_dir(self):
+        return os.path.join(self.output_dir, "timing")
+
+    def test_pass_timing_off_adds_no_flags_and_writes_nothing(self):
+        with (
+            mock.patch(f"{_CONFIG}.backend_pass_timing", False),
+            mock.patch(f"{_MODULE}._dbo_opt_supports_pass_trace", return_value=True),
+            mock.patch(f"{_MODULE}.cache_dir", return_value=self._timing_dir()),
+            mock.patch(f"{_MODULE}.SpyreSDSCKernelRunner"),
+            mock.patch(
+                f"{_MODULE}.subprocess.run", side_effect=lambda *a, **k: self._run()
+            ) as run,
+        ):
+            self.compile()
+        cmd = run.call_args[0][0]
+        self.assertFalse([a for a in cmd if a.startswith("--dbo-pass-trace-to")])
+        self.assertFalse(os.path.exists(self._timing_dir()))
+
+    def test_pass_trace_requested_when_dbo_opt_supports_it(self):
+        """KTIR runs dbo-opt in this process, so RANK comes from os.environ."""
+        out = os.path.join(
+            self._timing_dir(),
+            "spyre-pass-timing",
+            "ktir_fused_add_0",
+            os.path.basename(self.output_dir),
+        )
+        with (
+            mock.patch(f"{_CONFIG}.backend_pass_timing", True),
+            mock.patch(f"{_MODULE}._dbo_opt_supports_pass_trace", return_value=True),
+            mock.patch(f"{_MODULE}.cache_dir", return_value=self._timing_dir()),
+            mock.patch.dict(os.environ, {"RANK": "1"}),
+            mock.patch(f"{_MODULE}.SpyreSDSCKernelRunner"),
+            mock.patch(
+                f"{_MODULE}.subprocess.run", side_effect=lambda *a, **k: self._run()
+            ) as run,
+        ):
+            self.compile()
+        cmd = run.call_args[0][0]
+        trace = os.path.join(out, "dbo-opt.passes.rank1.json")
+        self.assertIn(f"--dbo-pass-trace-to={trace}", cmd)
+        # The flag is an option: the frontend switch and the input stay put.
+        self.assertEqual(cmd[:2], ["dbo-opt", "--from-ktir"])
+        self.assertEqual(cmd[-1], self.ktir_path)
+        # torch-spyre's own record of the dbo-opt run, beside the trace.
+        with open(os.path.join(out, "dbo-opt.span.rank1.json")) as fh:
+            span = json.load(fh)
+        self.assertEqual(span["kernel"], "ktir_fused_add_0")
+        self.assertEqual(span["returncode"], 0)
+        self.assertFalse(span["timed_out"])
+        self.assertGreaterEqual(span["duration_ns"], 0)
+
+    def test_span_recorded_for_a_failed_run(self):
+        out = os.path.join(
+            self._timing_dir(),
+            "spyre-pass-timing",
+            "ktir_fused_add_0",
+            os.path.basename(self.output_dir),
+        )
+        failed = subprocess.CalledProcessError(1, ["dbo-opt"], "", "error")
+        with (
+            mock.patch(f"{_CONFIG}.backend_pass_timing", True),
+            mock.patch(f"{_MODULE}._dbo_opt_supports_pass_trace", return_value=False),
+            mock.patch(f"{_MODULE}.cache_dir", return_value=self._timing_dir()),
+            mock.patch.dict(os.environ, {"RANK": "0"}),
+            mock.patch(f"{_MODULE}.SpyreSDSCKernelRunner"),
+            mock.patch(f"{_MODULE}.try_collect"),
+            mock.patch(f"{_MODULE}.subprocess.run", side_effect=failed) as run,
+        ):
+            with self.assertRaises(RuntimeError):
+                self.compile()
+        self.assertFalse(
+            [a for a in run.call_args[0][0] if a.startswith("--dbo-pass-trace-to")]
+        )
+        with open(os.path.join(out, "dbo-opt.span.rank0.json")) as fh:
+            span = json.load(fh)
+        self.assertEqual(span["returncode"], 1)
+        self.assertFalse(span["timed_out"])
 
     def test_timeout_comes_from_config(self):
         for configured, expected in ((90.0, 90.0), (0.0, None)):
