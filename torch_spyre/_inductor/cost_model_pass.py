@@ -345,9 +345,10 @@ def _per_iteration(f) -> dict:
 
     ``reread_bytes`` defers to ``cost_model._loop_reread_bytes`` rather than re-deriving
     the excess from ``loop_factor``, so it follows the same rules as the charge. It is
-    per op: a graph input shared by a bundle's ops is charged once per bundle, so their
-    figures can add up to more. That function's scope is deliberately narrow -- an
-    input of a matmul whose
+    the op's own figure, as the per-op effective-bandwidth path charges it; the bundle
+    path charges a graph input shared by several ops once, so there the ops' figures can
+    add up to more. That function's scope is deliberately narrow -- an input of a matmul
+    whose
     loop tiles an OUTPUT dim -- because under REDUCTION tiling ``loop_factor > 1`` means
     the opposite thing: each iteration consumes a fresh K-slice, so those inputs advance
     and it is only the accumulator that is re-touched. Reporting those as re-fetched

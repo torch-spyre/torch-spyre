@@ -41,6 +41,7 @@ from torch_spyre._inductor.cost_model import (
     _loop_repeated_read_excess_ns,
     _loop_reread_base_bytes,
     _loop_reread_bytes,
+    _priced_reads,
     _read_burst_excess_ns,
     _replicated_operand_reads,
     explain,
@@ -601,22 +602,25 @@ def _shared_weight_bundle(weight=None, tiles=True, name="arg1_1"):
 
 
 @pytest.mark.parametrize(
-    "weight, tiles, name, repeats, weight_left",
+    "weight, tiles, name, repeats, weight_left, per_op_repeats, per_op_weight_left",
     [
         # One load: R keeps one reader's 8 passes, its 7 repeats come out once.
-        (None, True, "arg1_1", TRIPS - 1, 1),
+        # The per-op path reads the weight per reader: 1 base pass + 7 repeats each.
+        (None, True, "arg1_1", TRIPS - 1, 1, 2 * (TRIPS - 1), 2),
         # An internal buffer is summed per read, as in `_fused_hbm_bytes`.
-        (None, True, "buf7", 2 * (TRIPS - 1), 2),
+        (None, True, "buf7", 2 * (TRIPS - 1), 2, 2 * (TRIPS - 1), 2),
         # R keeps the second reader's 16 replica loads; no repeats are left.
-        ({"loop_factor": 1, "replication": 16}, False, "arg1_1", 0, 0),
+        # Per op, the looped reader keeps 1 base pass + its own 7; the replica
+        # reader's loads are all replica loads.
+        ({"loop_factor": 1, "replication": 16}, False, "arg1_1", 0, 0, TRIPS - 1, 1),
         # R keeps the looped use (8 passes) and 4 of them leave as the other
         # reader's replica loads: the repeats are capped at the 4 left.
-        ({"loop_factor": 1, "replication": 4}, False, "arg1_1", 4, 0),
+        ({"loop_factor": 1, "replication": 4}, False, "arg1_1", 4, 0, TRIPS - 1, 1),
     ],
     ids=["both-looped", "internal-buffer", "replica-use-kept", "looped-use-kept"],
 )
 def test_r_loses_only_what_it_holds_for_a_shared_weight(
-    weight, tiles, name, repeats, weight_left
+    weight, tiles, name, repeats, weight_left, per_op_repeats, per_op_weight_left
 ):
     ops = _shared_weight_bundle(weight, tiles, name)
     single = [
@@ -632,10 +636,33 @@ def test_r_loses_only_what_it_holds_for_a_shared_weight(
     assert _loop_reread_bytes(ops) == repeats * _PASS
     left = r - rep_bytes - _loop_reread_base_bytes(ops, p)
     assert left == activations + weight_left * _PASS
-    # The repeats cost one fitted charge on the bundle and the per-op path alike.
-    once = p.loop_reread_scale * repeats * _PASS / p.mm_bw_read_gbps
-    for bias in ([], [_bias_add()]):
+    # Absolute bytes on each path: base read + repeats is the path's whole read less
+    # replica loads. The bundle path reads a shared graph input once; the per-op path
+    # (a broadcast bias selects it) reads it per reader and charges each reader the
+    # repeats subtracted from its own read.
+    assert _priced_reads(ops, p) == ("bundle", left, repeats * _PASS)
+    assert left + repeats * _PASS == r - rep_bytes
+    bias = _bias_add()
+    per_op = ops + [bias]
+    path, base, loop = _priced_reads(per_op, p)
+    assert path == "per-op"
+    assert base == activations + bias.read_bytes() + per_op_weight_left * _PASS
+    assert loop == per_op_repeats * _PASS
+    # explain, on both matmul branches, reports the bytes the selected path prices:
+    # the bundle R is labelled as such, the per-op line gives the priced bytes, and
+    # the formula and the loop_reread line use the per-op repeats.
+    for bundled in (True, False):
+        text = explain(per_op, dataclasses.replace(p, use_bundled_cost_model=bundled))
+        assert "(read, bundle view)" in text
+        assert f"priced on the per-op effective-BW path: R={base}B (read)" in text
+        assert f"loop_reread bytes={loop}B" in text
+        assert f"loop_reread = {p.loop_reread_scale:g}*{loop}B/" in text
+        if bundled:
+            assert "+ loop_reread --" in text
+    # Each path's fitted charge is exactly its repeats, once.
+    for bias, n in (([], repeats), ([_bias_add()], per_op_repeats)):
         cost = predict_ops(ops + bias, p) - predict_ops(single + bias, p)
+        once = p.loop_reread_scale * n * _PASS / p.mm_bw_read_gbps
         assert cost == pytest.approx(once, rel=1e-6, abs=1e-6)
 
 
@@ -682,19 +709,26 @@ def test_symbolic_repeats_match_the_numeric_construction():
 
 
 def test_symbolic_predictions_match_the_numeric_construction():
-    """predict_ops itself, on the bundle and the per-op path, under report and planner
-    params: building with independent loop counts and residencies and then
-    substituting gives the numeric construction's prediction."""
+    """predict_ops itself, on the bundle path, the per-op path and a per-op override
+    that depends on an undecided residency, under report and planner params: building
+    with independent loop counts and residencies and then substituting gives the
+    numeric construction's prediction."""
     import itertools
 
     from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
 
     t1, t2 = sympy.symbols("t1 t2", positive=True, integer=True)
-    x, y = sympy.Symbol("x_lx"), sympy.Symbol("y_lx")
-    grid = {t1: (1, 8), t2: (1, 8), x: (0, 1), y: (0, 1)}
+    x, y, z = sympy.Symbol("x_lx"), sympy.Symbol("y_lx"), sympy.Symbol("z_lx")
+    grid = {t1: (1, 8), t2: (1, 8), x: (0, 1), y: (0, 1), z: (0, 1)}
     params = (CostParams(overlap_gamma=0.0), CostParams(), _COST_PARAMS)
+    # The residency-dependent override really is conditional.
+    assert any(
+        bw and cond not in (sympy.true, sympy.false)
+        for bw, cond in _eff_bw_cases(_bias_add(z), params[0])
+    )
     for case in ((t1, t2, False, False), (8, 8, x, y), (t1, 8, x, False)):
-        for extra in ([], [_bias_add()]):
+        for bias_lx in (None, False, z):
+            extra = [] if bias_lx is None else [_bias_add(bias_lx)]
             exprs = [
                 sympy.sympify(predict_ops(_shared_weight_with(*case) + extra, q))
                 for q in params
@@ -702,7 +736,10 @@ def test_symbolic_predictions_match_the_numeric_construction():
             free = sorted(set().union(*(e.free_symbols for e in exprs)), key=str)
             for vals in itertools.product(*(grid[v] for v in free)):
                 sub = dict(zip(free, vals))
-                ops = _shared_weight_with(*(_numeric(v, sub) for v in case)) + extra
+                extra_n = (
+                    [] if bias_lx is None else [_bias_add(_numeric(bias_lx, sub) == 1)]
+                )
+                ops = _shared_weight_with(*(_numeric(v, sub) for v in case)) + extra_n
                 for e, q in zip(exprs, params):
                     assert float(e.subs(sub)) == pytest.approx(
                         predict_ops(ops, q), rel=1e-9
@@ -760,9 +797,10 @@ def test_a_resident_or_replica_weight_has_no_repeats():
     assert repeats.subs(split, 4) == 0
 
 
-def _bias_add():
+def _bias_add(is_lx=False):
     """A pointwise add of a broadcast bias to the matmul's output: its broadcast
-    operand sends the bundle down the per-op effective-bandwidth path."""
+    operand sends the bundle down the per-op effective-bandwidth path (only when the
+    full input is in HBM, if ``is_lx`` is a residency decision)."""
     rows, cols = _MM_M, _MM_N
     return OpFeatures(
         name="add",
@@ -772,7 +810,7 @@ def _bias_add():
         dtype_bytes=2,
         args=[
             ArgTraffic(name="buf5", role="output", is_lx=False, elems=rows * cols),
-            ArgTraffic(name="buf0", role="input", is_lx=False, elems=rows * cols),
+            ArgTraffic(name="buf0", role="input", is_lx=is_lx, elems=rows * cols),
             ArgTraffic(
                 name="arg9_1", role="input", is_lx=False, elems=cols, broadcast=True
             ),

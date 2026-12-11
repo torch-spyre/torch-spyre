@@ -1772,7 +1772,7 @@ def _owned_total(charges) -> float:
     return total + sum(external.values())
 
 
-def _loop_reread_bytes(ops: list) -> float:
+def _loop_reread_bytes(ops: list) -> "int | sympy.Expr":
     """HBM bytes re-read because an operand is LOOP-INVARIANT under coarse tiling.
 
     A coarse-tiled kernel is one op containing an L-iteration loop. An operand whose
@@ -1920,6 +1920,44 @@ def _loop_reread_base_bytes(ops: list, p: "CostParams"):
     ):
         return int(extra)
     return extra
+
+
+def _per_op_read(o, p: "CostParams") -> tuple:
+    """``(read bytes at the base rate, repeat bytes)`` for one op on the per-op
+    effective-bandwidth path: its own read, less its own replica loads and its own
+    loop-invariant repeats, which the fitted re-read term prices instead."""
+    loop_o = _loop_reread_base_bytes([o], p)
+    replica = sum(a.replicated_hbm_elems() for a in o.args if a.role == "input")
+    return o.read_bytes() - replica * o.dtype_bytes - loop_o, loop_o
+
+
+def _priced_reads(ops: list, p: "CostParams") -> tuple:
+    """``(path, read bytes at the base rate, repeat bytes)`` as ``predict_ops`` prices
+    them: ``"per-op"`` when a per-op effective bandwidth always applies (each op's own
+    reads, a shared graph input read by each reader), else ``"bundle"`` (a shared graph
+    input read once). Replica loads are excluded from the read on both. A residency-
+    dependent override is reported as the bundle view."""
+    if any(cond == sympy.true for o in ops for bw, cond in _eff_bw_cases(o, p) if bw):
+        reads = [_per_op_read(o, p) for o in ops]
+        return "per-op", sum(r for r, _ in reads), sum(loop for _, loop in reads)
+    r, _ = _fused_hbm_bytes(ops)
+    loop = _loop_reread_base_bytes(ops, p)
+    return "bundle", r - _replicated_operand_reads(ops, p)[0] - loop, loop
+
+
+def _explain_priced_reads(ops: list, p: "CostParams", bundle_loop_bytes) -> tuple:
+    """``(label for the bundle R line, line naming the priced path or None, repeat
+    bytes priced)`` for explain. On the per-op path the bundle R is labelled as the
+    bundle view, the extra line gives the read and repeat bytes that path prices, and
+    those repeats drive the loop_reread line; on the bundle path, the bundle's."""
+    path, read, loop = _priced_reads(ops, p)
+    if path == "per-op":
+        line = (
+            f"     priced on the per-op effective-BW path: R={read}B (read)"
+            f"   loop_reread bytes={loop}B  (each op's own reads)"
+        )
+        return " (read, bundle view)", line, loop
+    return " (read)", None, bundle_loop_bytes
 
 
 def _loop_repeated_read_excess_ns(ops: list, p: "CostParams"):
@@ -3021,8 +3059,10 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
     rep_bytes, rep_ns = _replicated_operand_reads(ops, p)
     r = r - rep_bytes
     # The loop-invariant repeats are charged by the separate re-read term below;
-    # keep them out of R so they are not also charged at the base rate.
-    r = r - _loop_reread_base_bytes(ops, p)
+    # keep them out of R so they are not also charged at the base rate. Each memory
+    # path prices the repeats it removed (`loop_bytes`, used at the re-read term).
+    loop_bytes = _loop_reread_base_bytes(ops, p)
+    r = r - loop_bytes
     # HBM. Pointwise/reduction/transport keep the single-BW turnaround model.
     # Each op's effective-BW override as (bw or None, condition) cases; one case
     # with condition True unless the override depends on an undecided residency.
@@ -3032,16 +3072,15 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
     if override:
         # Per-op effective BW (access-pattern transports OR a broadcast operand); these
         # fold turnaround into the rate. Ops without an override keep the default
-        # single-BW + turnaround.
+        # single-BW + turnaround. This path reads each input per op (a graph input
+        # shared by several ops is read by each), so it removes, and the re-read term
+        # then prices, each op's own repeats.
         per_op_mem = 0.0
+        per_op_loop_bytes = 0
         for o, cases in zip(ops, bw_cases):
-            ro, wo = o.read_bytes(), o.write_bytes()
-            ro = (
-                ro
-                - sum(a.replicated_hbm_elems() for a in o.args if a.role == "input")
-                * o.dtype_bytes
-                - _loop_reread_base_bytes([o], p)
-            )
+            ro, loop_o = _per_op_read(o, p)
+            wo = o.write_bytes()
+            per_op_loop_bytes += loop_o
             priced = [
                 ((ro + wo) / bw if bw else _peak_mem_ns(ro, wo, p), cond)
                 for bw, cond in cases
@@ -3054,6 +3093,7 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
     # so the `max()` at `mem_t` is a no-op for them.
     if override_always:
         mem = per_op_mem
+        loop_bytes = per_op_loop_bytes
     elif (
         len(ops) == 1
         and ops[0].is_reduction
@@ -3106,6 +3146,10 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
         mem = _peak_mem_ns(r, w, p)
     if override and not override_always:
         mem = sympy.Piecewise((per_op_mem, sympy.Or(*override)), (mem, True))
+        if p.loop_reread_scale:
+            loop_bytes = sympy.Piecewise(
+                (per_op_loop_bytes, sympy.Or(*override)), (loop_bytes, True)
+            )
     # Replace the stores' peak-rate charge with the writing cores' limited rate.
     mem = mem + _store_core_excess_ns(ops, p)
     # Sharing slows delivery of these same reads; it does not add HBM bytes.
@@ -3166,13 +3210,11 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
     # inside `mem`). Measured: at cores=32 each extra iteration costs 0.90-1.24x a full
     # HBM pass over B at 150 GB/s (B = 2/4/8/16 MB -> 1.24/0.99/0.97/0.90), while the
     # marginal cost itself spans 5.8x -- so it scales with the operand, and is not a
-    # fixed per-iteration overhead. The bundle path moved exactly these bytes out of R.
-    # The per-op path moved each op's own repeats instead; that is the same set unless
-    # a graph input is shared by several ops, which that path also reads once per op.
-    # Skipped at scale 0 (the scratchpad allocator): nothing was moved, and nothing is
-    # evaluated.
+    # fixed per-iteration overhead. `loop_bytes` is exactly what the selected memory
+    # path moved out of its reads. Skipped at scale 0 (the scratchpad allocator):
+    # nothing was moved, and nothing is evaluated.
     if p.loop_reread_scale:
-        mem_t += p.loop_reread_scale * _loop_reread_bytes(ops) / p.mm_bw_read_gbps
+        mem_t += p.loop_reread_scale * loop_bytes / p.mm_bw_read_gbps
 
     if p.use_bundled_cost_model:
         compute = _matmul_ns_bundled(ops, p)
@@ -3258,6 +3300,7 @@ def _explain_matmul_bundled(lines: list, ops: list, p: CostParams) -> str:
     rep_bytes, rep_ns = _replicated_operand_reads(ops, p)
     loop_bytes = _loop_reread_base_bytes(ops, p)
     R = R - rep_bytes - loop_bytes
+    r_label, priced_line, loop_priced = _explain_priced_reads(ops, p, loop_bytes)
     base = R / p.mm_bw_read_gbps + W / p.mm_bw_write_gbps
     turn = p.rw_turnaround_ns_per_byte * min(R, W)
     # Underfill derate (output-dim tiling): smallest per-core tile governs.
@@ -3302,8 +3345,12 @@ def _explain_matmul_bundled(lines: list, ops: list, p: CostParams) -> str:
         parts = (
             f"{parts} + replicated_bytes/cores/{p.mm_replicated_read_gbps_per_core:g}"
         )
+    if loop_priced:
+        parts = f"{parts} + loop_reread"
     lines.append(f"  -- prediction (turnaround, bundled matmul model): T = {parts} --")
-    lines.append(f"     R={R}B (read)   W={W}B (write)")
+    lines.append(f"     R={R}B{r_label}   W={W}B (write)")
+    if priced_line:
+        lines.append(priced_line)
     lines.extend(mm_lines)
     blab = f"R/{p.mm_bw_read_gbps:.0f} + W/{p.mm_bw_write_gbps:.0f}"
     lines.append(f"     base = {blab} = {base / 1000:.2f} us")
@@ -3352,6 +3399,7 @@ def _explain_matmul_bundled(lines: list, ops: list, p: CostParams) -> str:
             f"[cL*log2(fan_long/{p.mm_split_long_knee:.0f}) + "
             f"cS*log2(fan_short/{p.mm_split_short_knee:.0f})] = {split_us:.2f} us"
         )
+    loop_bytes = loop_priced
     if loop_bytes:
         loop_ns = p.loop_reread_scale * loop_bytes / p.mm_bw_read_gbps
         lines.append(
@@ -3612,9 +3660,12 @@ def explain(ops: list, params: CostParams | None = None) -> str:
         rep_bytes, rep_ns = _replicated_operand_reads(ops, p)
         loop_bytes = _loop_reread_base_bytes(ops, p)
         R = R - rep_bytes - loop_bytes
+        r_label, priced_line, loop_bytes = _explain_priced_reads(ops, p, loop_bytes)
         lines.append(
-            f"     compute = {compute_ns / 1000:.2f} us   R={R}B (read) W={W}B (write)"
+            f"     compute = {compute_ns / 1000:.2f} us   R={R}B{r_label} W={W}B (write)"
         )
+        if priced_line:
+            lines.append(priced_line)
         if rep_bytes:
             lines.append(
                 f"     replicated operand reads = {rep_bytes} B / cores / "
