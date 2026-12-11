@@ -17744,6 +17744,42 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         src = torch.randn(4, 2)
         self.compare_with_cpu(fn, dst, 1, index, src, run_compile=False, run_eager=True)
 
+    def test_index_copy_zero_sized(self):
+        """A write into an empty tensor compiles as a no-op (#4929).
+
+        The scatter has zero elements, so it is scheduled as a no-op and needs
+        no stick layout for its empty target.
+        """
+
+        def fn(dst, index, src):
+            out = dst.clone()
+            out.index_copy_(1, index, src)
+            return out
+
+        self.compare_with_cpu(
+            fn,
+            torch.zeros(4, 8, 0),
+            torch.tensor([1, 4]),
+            torch.zeros(4, 2, 0),
+            run_eager=False,
+        )
+
+    def test_index_put_zero_sized(self):
+        """``index_put_`` into an empty tensor compiles as a no-op (#4929)."""
+
+        def fn(dst, index, values):
+            out = dst.clone()
+            out.index_put_((index,), values, accumulate=False)
+            return out
+
+        self.compare_with_cpu(
+            fn,
+            torch.zeros(4, 0),
+            torch.tensor([0, 2]),
+            torch.zeros(2, 0),
+            run_eager=False,
+        )
+
     def test_index_copy_compiled_cpu(self):
         """torch.compile'd index_copy / index_copy_ / index_copy(out=) match CPU.
 

@@ -1559,6 +1559,10 @@ def insert_restickify_padding(graph: GraphLowering) -> None:
     symbol, so swapping the pass order fails loudly rather than silently.
     """
     for op in list(graph.operations):
+        # A zero-element op is scheduled as a NopKernelSchedulerNode and emits
+        # no kernel, so there is no restickify to pad (#4929).
+        if op.is_no_op():
+            continue
         _raise_if_sliced_restickify(op, graph)
         if is_restickify_op(op, graph):
             _pad_restickify_output(op, graph)

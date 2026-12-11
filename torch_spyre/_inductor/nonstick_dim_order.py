@@ -984,6 +984,9 @@ def _apply_correctness_constraints(
             continue
         if not hasattr(op, "data"):
             continue
+        # A zero-element op emits no kernel, so it constrains no layout (#4929).
+        if op.is_no_op():
+            continue
 
         indirect_dep_names, access_subs, sizes = indirect_info_from_op(op)
         if indirect_dep_names and not isinstance(op.data, Scatter):
