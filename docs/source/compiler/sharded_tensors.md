@@ -30,7 +30,8 @@ allocation. Sharded tensors are the smallest faithful implementation of that mod
   pointwise op whose sharded operands share one placement while one of them
   broadcasts to the op's shape along a non-shard dim (a `[T, 1]` `Shard(0)`
   column operand, or a `[1, 64·n]` `Shard(1)` row operand), or that reads an
-  in-graph `unsqueeze`/`squeeze` of an interior non-shard dim; a chain of
+  in-graph `unsqueeze`/`squeeze` of an interior non-shard dim or an in-graph
+  slice of non-shard dims in whole sticks (`x[:, 64:128]`); a chain of
   them compiles as one graph, and chaining also works across compiled
   calls. Everything else that would touch sharded storage is rejected at
   compile time with a message saying why.
@@ -91,7 +92,16 @@ everything outside it fails at compile time with a specific message:
   input's shard dim lands on (`Shard(1)` of `[4, 8·n, 128]` becomes
   `Shard(2)` of `[4, 1, 8·n, 128]`). A leading size-1 dim (`unsqueeze(0)`)
   or one after the stick dim changes the default layout's order, so each
-  shard would need a relayout; it is rejected. Other views, slices, reshapes
+  shard would need a relayout; it is rejected. The other view admitted is a
+  *box*: a unit-step slice built inside the compiled function, of non-shard
+  dims only, and in whole sticks of the last dim, such as `x[:, 64:128]` of
+  a `[T, 256]` `Shard(0)` input or `x[1:3]` of a `[4, 64·n]` `Shard(1)` one.
+  Each core reads its part of the box from its own chunk, starting at the
+  box's offset into the shard (taken in the shard's own layout:
+  `shard_box_offset_bytes` in `sharded_hbm.py`), and the result is a
+  sharded tensor of the box's shape. A slice of the shard dim would read
+  other cores' chunks, and one that cuts sticks would need each stick
+  repacked; both are rejected. Other views, strided slices, reshapes
   and reindexing are rejected, and so are views built in eager mode and
   passed in (most views of sharded storage are rejected at construction;
   box views are allowed there but only for copies to the CPU; see
@@ -494,10 +504,11 @@ whose `plan_sharded_hbm` admits a graph for sharded compilation or raises
    `_plan_shard_local_reduction`), are admitted; pointwise ops run over
    sharded operands of the op's shape or broadcast to it along non-shard
    dims (the op-kind check is generic — not limited to `add`); mixed
-   dtypes, dynamic shapes, and views of sharded inputs are rejected with
-   specific messages. Each
-   sharded read must be the plain contiguous walk of its own shape with
-   the write's own iteration symbols (`_require_sharded_pointwise_read`):
+   dtypes, dynamic shapes, and views of sharded inputs other than a box
+   (above) are rejected with specific messages. Each sharded read must be
+   the plain contiguous walk of its own shape, or of a box of it
+   (`_box_pointwise_index`), with the write's own iteration symbols
+   (`_require_sharded_pointwise_read`):
    a flipped, permuted or relaid read can send a core outside its shard,
    so it fails closed even when its symbols look right.
 2. Every sharded input must agree with the others on placement (shard dim,
@@ -529,7 +540,10 @@ shard:
 * [compute_ops.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/codegen/compute_ops.py)
   builds the non-unified kernel form for sharded consumption and verifies
   (via `verify_non_unified_split` in `sharded_hbm.py`) that each core's
-  slice is exactly one shard of every sharded argument.
+  slice is exactly one shard of every sharded argument. A box read
+  (`TensorArg.non_unified_offset_bytes`, non-zero) starts each core at that
+  offset into its chunk: a derived address on top of the core's
+  shard-address arg, which `bundle.py` emits as an `arith.addi`.
 * [kernel_runner.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/execution/kernel_runner.py)
   resolves each shard-address symbol at launch with
   `shard_device_address`, passing the compiled `num_shards` down as a

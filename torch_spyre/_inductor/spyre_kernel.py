@@ -75,7 +75,7 @@ from .lx_read_contracts import (
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .padding import write_group_elems
-from .sharded_hbm import placement_of
+from .sharded_hbm import placement_of, shard_box_offset_bytes
 from .scratchpad.lx_relayout import (
     materialized_lx_relayout_for_destination,
 )
@@ -667,6 +667,23 @@ def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
     return placement.shard_device_bytes
 
 
+def _non_unified_offset_bytes(
+    name: str, layout: FixedTiledLayout, index: sympy.Expr
+) -> int:
+    """Device bytes from each core's chunk start to its read of ``name``.
+
+    Non-zero only for a box read of sharded storage (an in-graph slice on
+    non-shard dims, admitted by the sharded planner); 0 for ordinary
+    storage and for whole-shard reads and writes.
+    """
+    placement = placement_of(name)
+    if placement is None:
+        return 0
+    return shard_box_offset_bytes(
+        name, [int(s) for s in layout.size], layout.dtype, placement, index
+    )
+
+
 # TODO(#7023): share one symbol finder with sharded_hbm._plain_pointwise_index
 # (and fold _reduced_input_dims in) when the matmul work shapes it.
 def _non_unified_shard_dim(
@@ -1144,6 +1161,9 @@ class SpyreKernel(Kernel[CSEVariable]):
             non_unified_shard_bytes=_non_unified_shard_bytes(name, tensor.layout),
             non_unified_shard_dim=_non_unified_shard_dim(
                 name, tensor.layout, it_space, tensor.index
+            ),
+            non_unified_offset_bytes=_non_unified_offset_bytes(
+                name, tensor.layout, tensor.index
             ),
             stride_map=list(stl.stride_map),
         )
@@ -2282,6 +2302,11 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                                 buf.writeline(
                                     "non_unified_shard_bytes="
                                     f"{arg.non_unified_shard_bytes},"
+                                )
+                            if arg.non_unified_offset_bytes:
+                                buf.writeline(
+                                    "non_unified_offset_bytes="
+                                    f"{arg.non_unified_offset_bytes},"
                                 )
                             if arg.non_unified_shard_dim is not None:
                                 buf.writeline(

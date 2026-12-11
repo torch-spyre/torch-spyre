@@ -88,6 +88,7 @@ _EXPECTED_TENSOR_ARG_SCHEMA = {
     "replicated_scalar": "bool",
     "non_unified_shard_bytes": "int",
     "non_unified_shard_dim": "Symbol | None",
+    "non_unified_offset_bytes": "int",
     "stride_map": "list[int] | None",
 }
 _EXPECTED_TENSOR_WORK_DIVISION_SCHEMA = {
@@ -372,6 +373,11 @@ def _canonical_tensor_arg(arg: TensorArg) -> object:
     # identity; ordinary tensors keep their exact pre-field key.
     if arg.non_unified_shard_dim is not None:
         result["non_unified_shard_dim"] = _canonical_value(arg.non_unified_shard_dim)
+    # Same rule again: a box read of sharded storage only.  The offset is
+    # baked into the bundle's start addresses, so two boxes of one tensor at
+    # different offsets are different kernels.
+    if arg.non_unified_offset_bytes:
+        result["non_unified_offset_bytes"] = arg.non_unified_offset_bytes
     # stride_map is left out: it only guides binding the coordinates, so its
     # effect is already in device_coordinates.
     return result
