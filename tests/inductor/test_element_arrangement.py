@@ -1764,7 +1764,7 @@ class TestEAShuffle:
         [
             pytest.param(program, shape, id=f"{program}-{shapes2key((shape,))}")
             for program in MIXED_EA_REDUCTIONS
-            for shape in [(2, 32), (2, 64), (4, 128), (64, 256)]
+            for shape in [(2, 32), (2, 60), (2, 64), (2, 124), (4, 128), (64, 256)]
             if not (shape == (2, 32) and program in _STICK_DIM_REDUCTIONS)
         ],
     )

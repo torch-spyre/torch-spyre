@@ -2493,9 +2493,10 @@ _STAGGER_RUN_ELEMS = 4
 
 
 def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
-    """Refuse reduction over a staggered stick dim unless size is within 4 of a multiple of 64.
+    """Refuse a staggered stick-dim reduction unless within 4 of a multiple of 64.
 
-    Issue #4014: Staggered arrangements interleave 4-element runs within 64-element blocks:
+    Issue #4014: Staggered arrangements interleave 4-element runs within 64-element
+    blocks:
       - ``DL16_TO_FP32`` (DL16 -> FP32 conversion):
           Input: elements 0..63 on stick 0 (1 DL16 stick of 64 elements).
           Output: elements 0..3 on stick 0, 4..7 on stick 1, 8..11 on stick 0,
@@ -2516,8 +2517,6 @@ def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
         (for example, missing elements in the second half leave padding holes while the
         first half still has valid elements). A single tail mask cannot mask internal
         holes without corrupting valid data.
-
-    See also ``_prune_unaligned_staggered_inputs`` in ``propagate_layouts.py``.
     """
     if not op_spec.is_reduction:
         return

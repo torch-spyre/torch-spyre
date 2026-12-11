@@ -705,7 +705,7 @@ class TestImplicitPromotion(unittest.TestCase):
     # is fixed. The fp32 -> fp16 cast gives an FP32_TO_DL16 input, so this covers
     # the other staggered arrangement than the DL16_TO_FP32 bool sums in
     # test_inductor_ops.py.
-    @_rejected("issue #4014", "#4014")
+    @_rejected(r"sum over a stick dim of 100 elements of a FP32_TO_DL16 input", "#4014")
     def test_sum_unaligned_fp32_to_fp16_1d_rejected(self):
         """sum of an unaligned fp32 -> fp16 cast, (100,): FP32_TO_DL16 guard."""
         # Integer-valued, so a wrong count would show as a wrong sum.
@@ -720,7 +720,7 @@ class TestImplicitPromotion(unittest.TestCase):
 
     # TODO(#4014): as above. (4, 100) has two reduction variables, so this also
     # checks that the guard considers all of them for FP32_TO_DL16.
-    @_rejected("issue #4014", "#4014")
+    @_rejected(r"sum over a stick dim of 100 elements of a FP32_TO_DL16 input", "#4014")
     def test_sum_unaligned_fp32_to_fp16_2d_rejected(self):
         """sum of an unaligned fp32 -> fp16 cast, (4, 100): two reduction vars."""
         x = utils_inductor.cached_randint(

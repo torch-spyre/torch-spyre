@@ -206,7 +206,7 @@ _LX_KNOWN_FAILURES = (
         r"_lx_planning_reduction",
         "TODO(#4014): the wrap sums the FP32_TO_DL16 result over an unaligned "
         "100-element stick, which is rejected until #4014 lands",
-        match="issue #4014",
+        match="sum over a stick dim of 100 elements of a FP32_TO_DL16 input",
     ),
 )
 
