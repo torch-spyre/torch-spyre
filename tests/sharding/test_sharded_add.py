@@ -1667,19 +1667,21 @@ def test_mixed_dtypes_fail_at_compile():
 @requires_emulation
 @expects_raise
 def test_multi_output_op_with_conversion_fails_at_compile():
-    """argsort (through aten.sort, a multi-output op) feeding a dtype-converting
-    consumer is rejected by the sharding checks, not by a crash in
-    split_multi_ops ("'tuple' object has no attribute 'to'", #5831)."""
+    """argsort (aten.sort, a multi-output op that lowers through topk) feeding a
+    dtype-converting consumer is rejected by the sharding checks, not by a crash
+    in split_multi_ops ("'tuple' object has no attribute 'to'", #5831)."""
     n = num_shards()
     torch.manual_seed(0)
     a = _sharded(torch.randn(8 * n, 64, dtype=torch.float16), 0, n)
     b = _sharded(torch.randn(8 * n, 64, dtype=torch.float16), 0, n)
 
-    # The sort result is an unsharded operand computed in the graph.
-    unsharded_rejection = (
-        "admit an unsharded operand only when it is a scalar constant or a graph input"
+    # Sort lowers to topk reductions, which are not among the shard-local
+    # reductions non-unified kernels support (sum, mean, max, min).
+    topk_rejection = (
+        r"shard-local sum, mean, max, min reductions over 1 sharded operand\(s\) "
+        "only; got topkindex"
     )
-    with pytest.raises(RuntimeError, match=unsharded_rejection):
+    with pytest.raises(RuntimeError, match=topk_rejection):
         torch.compile(lambda x, y: torch.argsort(x, dim=1) + 0 * y, dynamic=False)(a, b)
 
 
