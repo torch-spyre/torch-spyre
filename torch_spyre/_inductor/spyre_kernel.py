@@ -535,6 +535,12 @@ class SpyreKernelOpsHandler(DefaultHandler):
             # dynamic=) resolves to its declared maximum: a table length
             # bounds the index values, it is never a trip count.
             self.kernel.indirect_sizes[sym] = indirect_index_range(size)
+            # Bounds-check the index on the host before launch (see
+            # call_kernel) unless Inductor proved it in range (check=False)
+            # or the kernel reads only part of it: values past a slice are
+            # often padding and must not be rejected.
+            if check and _reads_whole_buffer(self.kernel, index_var.name):
+                self.kernel.indirect_bounds_checked.add(sym)
             return sym
         return sympy_index_symbol(str(index_var))
 
@@ -745,6 +751,8 @@ class SpyreKernel(Kernel[CSEVariable]):
         self.spyre_kernel_args: list[Tuple[str, TensorArg]] = []
         self.indirect_vars: dict[sympy.Symbol, TensorAccess] = {}
         self.indirect_sizes: dict[sympy.Symbol, int] = {}
+        # Indirect symbols whose index tensor call_kernel bounds-checks.
+        self.indirect_bounds_checked: set[sympy.Symbol] = set()
         self._indirect_var_count: int = 0
         self._tile_advance_seen: dict[str, int] = {}
         self._pending_lx_ownership: list[tuple[TensorArg, PerCoreView]] = []
@@ -1994,10 +2002,44 @@ class SpyreKernel(Kernel[CSEVariable]):
         )
         call_args.extend(self._live_call_arg_names)
 
+        if torch._inductor.config.assert_indirect_indexing:
+            self._emit_indirect_index_bounds_checks(wrapper, name)
+
+        # The recorded upload range of a graph input is stale once a kernel
+        # writes it (see forget_uploaded_range).
+        for arg in self._live_call_arg_names:
+            if arg in V.graph.mutated_inputs:
+                wrapper.writeline(f"forget_uploaded_range({arg})")
         call_args_str = ", ".join(call_args)
         wrapper.writeline(f"{name}.run({call_args_str})")
         if emit_pool_tensor:
             wrapper.writeline(f"del {pool_var_name}")
+
+    def _emit_indirect_index_bounds_checks(self, wrapper, name: str) -> None:
+        """Emit a host-side bounds check for each index tensor this kernel reads.
+
+        The device does not bounds-check indirect addresses, so an
+        out-of-range index faults it (issue #6763). The index buffer is often
+        a kernel-local cast (``slots.long()`` fused into the scatter), so it
+        is traced back to a launch argument; when none is found the check is
+        skipped. An unmutated graph input is checked once per graph call: every
+        later kernel indexing through it (each layer's KV-cache write through
+        the same ``slots``) sees the same values.
+        """
+        live = set(self._live_call_arg_names or ())
+        checked = wrapper.__dict__.setdefault("_spyre_checked_indices", set())
+        for sym in self.indirect_bounds_checked:
+            source = _index_source_in_wrapper(self.indirect_vars[sym].name, live)
+            if source is None:
+                continue
+            size = int(self.indirect_sizes[sym])
+            if source in V.graph.graph_inputs and source not in V.graph.mutated_inputs:
+                if (source, size) in checked:
+                    continue
+                checked.add((source, size))
+            wrapper.writeline(
+                f"check_indirect_index_bounds({source}, {size}, {name!r})"
+            )
 
     def emit_layout_restores(self, restores) -> None:
         """Emit set_spyre_tensor_layout wrapper calls after this kernel's run.
@@ -2008,6 +2050,75 @@ class SpyreKernel(Kernel[CSEVariable]):
         wrapper = V.graph.wrapper_code
         for target_name, alt_stl in restores:
             wrapper.writeline(f"set_spyre_tensor_layout({target_name}, {alt_stl!r})")
+
+
+# Ops that change an index tensor's dtype or storage but not its values, so a
+# bounds check on their input is a bounds check on their output. Matched by
+# op name without the overload: Spyre's own passes (insert_restickify) record
+# the packet ``aten.clone``, the decomposition records ``aten.clone.default``.
+_VALUE_PRESERVING_INDEX_OPS = frozenset(
+    {
+        "aten._to_copy",
+        "aten.clone",
+        "aten.copy",
+        "prims.convert_element_type",
+    }
+)
+
+
+def _index_source_in_wrapper(buf_name: str, live: set[str]) -> str | None:
+    """Name of a wrapper-visible tensor holding the same values as ``buf_name``,
+    element for element.
+
+    Returns ``buf_name`` itself when it is a launch argument. Otherwise, while
+    the buffer is a value-preserving cast/copy that reads all of a single
+    other buffer contiguously (so element ``k`` of one is element ``k`` of the
+    other), follows that read. Returns None when no such source is found, for
+    example when the index is computed (``idx + 1``) or sliced inside the
+    kernel.
+    """
+    name = buf_name
+    for _ in range(8):  # cast chains are short; bound the walk regardless
+        if name in live:
+            return name
+        buf = V.graph.try_get_buffer(name)
+        if buf is None:
+            return None
+        origins = getattr(buf, "origins", None)
+        if not origins or not all(
+            str(getattr(n, "target", "")).removesuffix(".default")
+            in _VALUE_PRESERVING_INDEX_OPS
+            for n in origins
+        ):
+            return None
+        reads = list(buf.get_read_writes().reads)
+        if len(reads) != 1 or not isinstance(reads[0], MemoryDep):
+            return None
+        source = V.graph.try_get_buffer(reads[0].name)
+        if (
+            source is None
+            or not reads[0].is_contiguous()
+            or source.get_numel() != buf.get_numel()
+        ):
+            return None
+        name = reads[0].name
+    return None
+
+
+def _reads_whole_buffer(kernel, name: str) -> bool:
+    """True if every read of ``name`` by the current node is a contiguous read
+    of all its elements."""
+    node = getattr(kernel, "current_node", None)
+    buf = V.graph.try_get_buffer(name)
+    if node is None or buf is None:
+        return False
+    deps = [d for d in node.read_writes.reads if d.name == name]
+    return bool(deps) and all(
+        isinstance(d, MemoryDep)
+        and d.is_contiguous()
+        and d.get_numel() == buf.get_numel()
+        for d in deps
+    )
 
 
 def _indirect_syms_used(

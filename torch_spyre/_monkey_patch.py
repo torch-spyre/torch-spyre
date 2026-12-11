@@ -241,9 +241,11 @@ def _reserve_and_copy(
     # (see _UNSET above): torch_spyre._C is a native extension module and
     # this file must stay importable before it's guaranteed ready.
     from torch_spyre._C import copy_tensor
+    from torch_spyre.execution.kernel_runner import record_uploaded_index_range
 
     dst = allocate(src.size(), src.stride(), src.dtype)
     copy_tensor(src, dst, non_blocking=non_blocking)
+    record_uploaded_index_range(src, dst)
 
     # mark_dynamic must run eagerly, before any compile, so Dynamo treats
     # `dim` as symbolic from the first trace.
@@ -507,10 +509,14 @@ def _patch_tensor_for_spyre():
 
             if self.device.type == "cpu":
                 from torch_spyre._C import copy_tensor
+                from torch_spyre.execution.kernel_runner import (
+                    record_uploaded_index_range,
+                )
 
                 copy_tensor(
                     self, dst, non_blocking=_layout_to_non_blocking(args, kwargs)
                 )
+                record_uploaded_index_range(self, dst)
                 return dst
             else:  # device to device copy
                 # If device_layout is the same as self and copy is not True, return self

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 from torch_spyre._C import (
     SymbolicArg,
     SymbolicArgKind,
@@ -33,6 +34,109 @@ from torch_spyre.profiler._ffdc import (
 )
 
 logger = get_inductor_logger("kernel_runner")
+
+
+def check_indirect_index_bounds(
+    index: torch.Tensor, size: int, kernel_name: str
+) -> None:
+    """Raise IndexError if a value in ``index`` is outside ``[0, size)``.
+
+    The generated wrapper calls this before launching a kernel that gathers
+    or scatters through ``index``. The device does not bounds-check indirect
+    addresses, so an out-of-range value faults it and leaves the stream in an
+    error state (issue #6763). Negative values are rejected too: the compiled
+    path does not wrap them. The check runs on a host copy because Spyre has
+    no integer min/max reduction (issue #6878). That copy waits for all queued
+    device work, so an index uploaded from the CPU and not written since uses
+    the range recorded at upload instead (record_uploaded_index_range).
+    """
+    if index.numel() == 0:
+        return
+    known = _uploaded_range(index)
+    if known is not None:
+        lo, hi = known
+    else:
+        host = index.detach().cpu()
+        lo, hi = int(host.min()), int(host.max())
+    if lo < 0 or hi >= size:
+        bad = hi if hi >= size else lo
+        raise IndexError(
+            f"index {bad} is out of bounds for dimension with size {size} "
+            f"[kernel {kernel_name}]"
+        )
+
+
+# Value range of each integer tensor uploaded from the CPU, keyed by its
+# storage, so every view of the same memory sees it (inference-mode views have
+# no ``_base``): {data_ptr: (weakref, {(offset, numel): (lo, hi, version)})}.
+# Writes to a Spyre tensor other than an upload drop its storage's entries
+# (forget_uploaded_range): compiled kernels that mutate a graph input,
+# device-to-device copies (which every eager in-place op ends in) and fills.
+# The version counter guards a non-inference tensor as well; vLLM serves in
+# inference_mode, where tensors have none (version None).
+_uploaded_ranges: dict[int, tuple[StorageWeakRef, dict]] = {}
+_RANGE_DTYPES = (torch.int32, torch.int64)
+_MAX_RANGE_NUMEL = 1 << 20  # index tensors are small; skip bulk uploads
+
+
+def _regions(t: torch.Tensor, create: bool = False) -> dict | None:
+    """The recorded regions of ``t``'s storage, dropping a freed storage's."""
+    storage = t.untyped_storage()
+    ptr = storage.data_ptr()
+    entry = _uploaded_ranges.get(ptr)
+    if entry is not None and entry[0].expired():
+        del _uploaded_ranges[ptr]
+        entry = None
+    if entry is None:
+        if not create:
+            return None
+        entry = _uploaded_ranges[ptr] = (StorageWeakRef(storage), {})
+    return entry[1]
+
+
+def record_uploaded_index_range(src: torch.Tensor, dst: torch.Tensor) -> None:
+    """Remember the value range of ``src`` for ``dst`` after a host-to-Spyre
+    copy, so a bounds check of ``dst`` needs no device-to-host copy."""
+    regions = _regions(dst, create=True)
+    assert regions is not None  # create=True always returns a dict
+    start, end = dst.storage_offset(), dst.storage_offset() + dst.numel()
+    for key in [k for k in regions if start < k[0] + k[1] and k[0] < end]:
+        del regions[key]  # overwritten, at least in part
+    if (
+        src.dtype in _RANGE_DTYPES
+        and src.numel() <= _MAX_RANGE_NUMEL
+        and dst.is_contiguous()
+    ):
+        lo, hi = torch.aminmax(src)
+        # ``.to()`` fills a fresh tensor (version 0) and does not bump it;
+        # copy_ bumps it after this copy returns. A fresh copy_ target is
+        # thus recorded one short, and its check uses the device copy.
+        version = None
+        if not dst.is_inference():
+            version = dst._version + (1 if dst._version else 0)
+        regions[(start, dst.numel())] = (int(lo), int(hi), version)
+
+
+def forget_uploaded_range(t: torch.Tensor) -> None:
+    """Drop the recorded ranges of ``t``'s storage before a write to it."""
+    _uploaded_ranges.pop(t.untyped_storage().data_ptr(), None)
+
+
+def _uploaded_range(index: torch.Tensor) -> tuple[int, int] | None:
+    """The recorded range of an upload that ``index`` lies within, if no
+    write has touched its storage since."""
+    regions = _regions(index)
+    if not regions or not index.is_contiguous():
+        return None
+    start, end = index.storage_offset(), index.storage_offset() + index.numel()
+    for (offset, numel), (lo, hi, version) in regions.items():
+        if (
+            offset <= start
+            and end <= offset + numel
+            and (version is None or version == index._version)
+        ):
+            return lo, hi
+    return None
 
 
 def _symbolic_arg(sk: SymbolKind, arg_offset: int) -> SymbolicArg:

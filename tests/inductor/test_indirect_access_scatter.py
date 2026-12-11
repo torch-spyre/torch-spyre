@@ -32,7 +32,7 @@ import pytest
 import torch
 from torch._dynamo.exc import BackendCompilerFailed
 from torch._inductor.exc import InductorError
-from torch._inductor.utils import run_and_get_code
+from torch._inductor.utils import fresh_cache, run_and_get_code
 
 sys.path.insert(0, os.path.dirname(__file__))
 from indirect_access_common import (  # noqa: E402
@@ -2261,6 +2261,125 @@ class _ScatterMulticoreScenarios:
 register_multicore_variants(
     _ScatterMulticoreScenarios, "TestScatterMulticore", globals()
 )
+
+
+class TestIndirectIndexBounds:
+    """An out-of-range gather/scatter index raises IndexError before launch.
+
+    The device does not bounds-check indirect addresses, so before #6763 an
+    out-of-range slot was a stray HBM write: the device reported a compute
+    CB hardware error and every later launch failed with StreamInErrorState.
+    Each test also runs a kernel afterwards to show the device is still usable.
+    """
+
+    CACHE_SIZE, KV_HEADS, HEAD_DIM = 8192, 8, 128
+
+    @staticmethod
+    def _put(cache, updates, slots):
+        cache.index_put_((slots.long(),), updates)
+        return cache
+
+    def _put_operands(self, slot):
+        cache = torch.zeros(
+            self.CACHE_SIZE, self.KV_HEADS, self.HEAD_DIM, dtype=torch.bfloat16
+        )
+        updates = torch.ones(1, self.KV_HEADS, self.HEAD_DIM, dtype=torch.bfloat16)
+        slots = torch.tensor([slot], dtype=torch.int32)
+        return cache, updates, slots
+
+    @staticmethod
+    def _assert_device_usable():
+        x = torch.ones(64, dtype=torch.float16).to("spyre")
+        torch.testing.assert_close((x + x).cpu(), torch.full((64,), 2.0).half())
+
+    @expects_raise
+    @pytest.mark.parametrize("slot", [99999, 8192, -1])
+    def test_index_put_out_of_range_slot_raises(self, slot):
+        cache, updates, slots = self._put_operands(slot)
+        fn = torch.compile(self._put, dynamic=False)
+        with pytest.raises(IndexError, match=f"index {slot} is out of bounds"):
+            fn(cache.to("spyre"), updates.to("spyre"), slots.to("spyre"))
+        self._assert_device_usable()
+
+    @pytest.mark.parametrize("slot", [0, 8191])
+    def test_index_put_edge_slot_matches_cpu(self, slot):
+        cache, updates, slots = self._put_operands(slot)
+        fn = torch.compile(self._put, dynamic=False)
+        out = fn(cache.to("spyre"), updates.to("spyre"), slots.to("spyre")).cpu()
+        torch.testing.assert_close(out, self._put(cache.clone(), updates, slots))
+
+    @expects_raise
+    def test_index_select_out_of_range_raises(self):
+        src = torch.rand(128, 256, dtype=torch.float16)
+        idx = torch.tensor([3, 128], dtype=torch.int64)
+        fn = torch.compile(lambda s, i: s[i], dynamic=False)
+        with pytest.raises(IndexError, match="index 128 is out of bounds"):
+            fn(src.to("spyre"), idx.to("spyre"))
+        self._assert_device_usable()
+
+    @staticmethod
+    def _put_k_and_v(k_cache, v_cache, k, v, slots):
+        """Two KV-cache writes through one ``slots``, as each decoder layer does."""
+        k_cache.index_put_((slots.long(),), k)
+        v_cache.index_put_((slots.long(),), v)
+        return k_cache, v_cache
+
+    @staticmethod
+    def _wrapper_check_count(source_code: str) -> int:
+        return sum(
+            line.strip().startswith("check_indirect_index_bounds(")
+            for line in source_code.splitlines()
+        )
+
+    def _kv_operands(self, slot):
+        caches = [
+            torch.zeros(self.CACHE_SIZE, self.KV_HEADS, self.HEAD_DIM).bfloat16()
+            for _ in range(2)
+        ]
+        updates = [
+            torch.full((1, self.KV_HEADS, self.HEAD_DIM), v).bfloat16() for v in (1, 2)
+        ]
+        return caches, updates, torch.tensor([slot], dtype=torch.int32)
+
+    def test_shared_slots_checked_once_per_graph(self):
+        """K and V writes through one ``slots`` input share one host check, so
+        a decode step pays one device-to-host sync, not one per kernel."""
+        caches, updates, slots = self._kv_operands(4000)
+        fn = torch.compile(self._put_k_and_v, dynamic=False)
+        dev = [t.to("spyre") for t in (*caches, *updates, slots)]
+        with fresh_cache():
+            (k_out, v_out), codes = run_and_get_code(fn, *dev)
+        assert sum(self._wrapper_check_count(c) for c in codes) == 1
+        k_ref, v_ref = self._put_k_and_v(*caches, *updates, slots)
+        torch.testing.assert_close(k_out.cpu(), k_ref)
+        torch.testing.assert_close(v_out.cpu(), v_ref)
+
+    @expects_raise
+    def test_shared_slots_out_of_range_raises(self):
+        caches, updates, slots = self._kv_operands(99999)
+        fn = torch.compile(self._put_k_and_v, dynamic=False)
+        with pytest.raises(IndexError, match="index 99999 is out of bounds"):
+            fn(*[t.to("spyre") for t in (*caches, *updates, slots)])
+        self._assert_device_usable()
+
+    def test_check_off_with_assert_indirect_indexing_false(self):
+        """Inductor's own switch removes the check (and its sync) entirely."""
+        cache, updates, slots = self._put_operands(17)
+
+        def put(c, u, s):  # its own code object, so Dynamo compiles it afresh
+            c.index_put_((s.long(),), u)
+            return c
+
+        with torch._inductor.config.patch(assert_indirect_indexing=False):
+            with fresh_cache():
+                out, codes = run_and_get_code(
+                    torch.compile(put, dynamic=False),
+                    cache.to("spyre"),
+                    updates.to("spyre"),
+                    slots.to("spyre"),
+                )
+        assert sum(self._wrapper_check_count(c) for c in codes) == 0
+        torch.testing.assert_close(out.cpu(), self._put(cache.clone(), updates, slots))
 
 
 if __name__ == "__main__":
