@@ -105,7 +105,7 @@ def test_the_split_report_is_stored_under_the_catalog_ids(tmp_path, monkeypatch)
     monkeypatch.setenv("CLICKHOUSE_HOST", "ch.invalid")
     monkeypatch.setenv("CLICKHOUSE_DB_V2", "spyre_v2")
     monkeypatch.delenv("INGEST_SCHEMA", raising=False)
-    monkeypatch.setattr(results, "get_client", lambda: client)
+    monkeypatch.setattr(results, "get_client", lambda **_: client)
     run_id = "6c1c4a54-3d0a-5e2f-9a43-0f7a1e9d6b11"
     results.main(
         [

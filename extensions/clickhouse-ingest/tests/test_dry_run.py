@@ -72,7 +72,7 @@ def _run(monkeypatch, tmp_path, schema_gen, *extra):
     live = LiveClient()
     monkeypatch.setenv("CLICKHOUSE_HOST", "ch.invalid")
     monkeypatch.setenv("CLICKHOUSE_DB_V2", "spyre_v2")
-    monkeypatch.setattr(results, "get_client", lambda: live)
+    monkeypatch.setattr(results, "get_client", lambda **_: live)
     # A re-run attempt reaches drop_older_case_attempts' DELETEs and counter rebuild.
     results.main(
         ["--xml-file", str(xml), "--schema", schema_gen, "--strict", "--run-id", RUN,
