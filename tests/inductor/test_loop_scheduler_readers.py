@@ -464,21 +464,24 @@ class TestSchedulerPassThrough(_Graph):
         )
         buf.layout = FixedTiledLayout(torch.device("cpu"), torch.float16, [8], [1], stl)
 
-    def test_hbm_pool_never_frees_a_body_buffer_before_its_loop_ends(self):
+    def test_hbm_pool_reuses_a_body_buffer_only_once_it_is_dead(self):
         # A LoopSchedulerNode keeps only EXTERNAL reads, so a buffer written
         # and read only inside the loop (``t``, read by ``u``) shows no read
-        # at the loop's timestep.  hbm_pool_planning must then keep it live
-        # for the rest of the bundle.  Ending its range at its last read in
-        # the body (step 1) would free it before ``w`` (step 2) is placed and
-        # hand ``w`` the same offset, but the body runs trip_count times:
-        # the next trip writes ``w`` while ``t`` is still to be read.  Checked
-        # with the loop inside a fused bundle and as a bare bundle.
+        # at the loop's step. The pool takes its lifetime from ScheduledProgram
+        # instead: the body ops are slots of their own (t@0, u@1, w@2, u2@3,
+        # w2@4), and each trip runs them one after another. ``t`` is dead once
+        # ``u`` reads it, and the next trip writes ``t`` again before reading it,
+        # so ``w`` may take its bytes. ``pre``, born before the loop and read by
+        # ``w`` on every trip, is live over the whole loop: no body buffer may
+        # take its bytes. Checked with the loop inside a fused bundle and as a
+        # bare bundle (with no ``pre``: ``w`` reads the graph input).
         for bare in (False, True):
             with self.subTest(bare=bare):
                 V.graph.removed_buffers.clear()
+                pre = None if bare else self._buf("pre", reads="x")
                 t = self._buf("t", reads="x", gid=(0,))
                 u = self._buf("u", reads="t", gid=(0,))
-                w = self._buf("w", reads="x", gid=(0,))
+                w = self._buf("w", reads="x" if bare else "pre", gid=(0,))
                 # ``u2`` keeps ``u`` an intermediate (read inside the bundle).
                 u2 = self._buf("u2", reads="u", gid=(0,))
                 w2 = self._buf("w2", reads="w", gid=(0,))
@@ -487,13 +490,14 @@ class TestSchedulerPassThrough(_Graph):
                 outer = self._buf("outer", reads="u2")
                 # Something outside reads the loop, so it survives DNE.
                 self.outputs = ["u2", "w2"] if bare else ["final", "outer"]
-                ops = [self._loop("loopnode0", body)]
+                ops = [] if bare else [pre]
+                ops += [self._loop("loopnode0", body)]
                 ops += [] if bare else [final, outer]
                 nodes = self._front_half(ops)
-                loop = nodes[0]
+                loop = nodes[0] if bare else nodes[1]
                 self.assertIsInstance(loop, LoopSchedulerNode)
                 self.assertNotIn("t", {d.name for d in loop.read_writes.reads})
-                for buf in (*body, final, outer):
+                for buf in (*body, final, outer, *([] if bare else [pre])):
                     self._pool_layout(buf)
                 if bare:
                     bundle = loop
@@ -506,17 +510,23 @@ class TestSchedulerPassThrough(_Graph):
                     for b in body
                 }
                 self.assertIsNotNone(offsets["t"], offsets)
-                self.assertIsNotNone(offsets["w"], offsets)
-                pooled = [o for o in offsets.values() if o is not None]
-                self.assertEqual(len(pooled), len(set(pooled)), offsets)
+                self.assertEqual(offsets["w"], offsets["t"], offsets)
+                # Live together: ``u`` reads ``t``, ``w2`` reads ``w``.
+                self.assertNotEqual(offsets["u"], offsets["t"], offsets)
+                self.assertNotEqual(offsets["w2"], offsets["w"], offsets)
+                if not bare:
+                    pre_offset = pre.get_layout().allocation.get("hbm_pool")
+                    self.assertIsNotNone(pre_offset)
+                    self.assertNotIn(pre_offset, offsets.values(), offsets)
 
     def test_hbm_pool_reuses_a_finished_loops_body_buffer(self):
         # Two sibling loops in one bundle.  A LoopSchedulerNode keeps only
         # external reads, so its body-only buffers showed no read; their
         # range ran to the end of the bundle and the second loop could not
         # reuse the first loop's space (the paged-gather graph: pool 163840
-        # bytes, against 90112 on the since-deleted flat path).  A buffer a loop
-        # writes is live through that loop's step, and no longer unless read later.
+        # bytes, against 90112 on the since-deleted flat path).  A buffer a loop's
+        # body writes is live over its own uses in the body, and to its last read
+        # when that read comes after the loop.
         t1 = self._buf("t1", reads="x", gid=(0,))
         o1 = self._buf("o1", reads="t1", gid=(0,))
         t2 = self._buf("t2", reads="x", gid=(1,))
