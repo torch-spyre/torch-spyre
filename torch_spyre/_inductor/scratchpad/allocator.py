@@ -6037,7 +6037,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     # the source stays pinned for it. No consumer reads the
                     # buffer directly. A local subrange of the result is not
                     # certified after a completed-reduction copy.
-                    if not local_subrange:
+                    if not local_subrange and config.lx_completed_reduction_relayout:
                         reduction = _completed_reduction_for_div(
                             parent_op, write_dep, parent, cd, prep_cache
                         )
@@ -6240,7 +6240,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     # fitted for: a gather into a matmul's replicated operand
                     # measured well above it outside that range. A copy of a
                     # finished split reduction has no fitted price; it is offered
-                    # at the law's estimate.
+                    # at the law's estimate, which measured within 2% of the HBM
+                    # path it replaces on the replicated matmul-operand geometry
+                    # (see the PR description).
                     if reduction is None and not price.fitted:
                         continue
                     # pair_costs is a plan-wide cache keyed on geometry alone

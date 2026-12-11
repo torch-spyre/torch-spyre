@@ -3049,7 +3049,13 @@ def test_split_sum_in_other_shapes_keeps_its_result_in_lx(case, k_fast):
 
 def test_split_softmax_reductions_give_the_same_result_with_and_without_the_copy():
     """Both reductions of a softmax over a split dimension (its max and its sum)
-    feed their consumers through the copy, and the result does not change."""
+    feed their consumers through the copy, and the result does not change.
+
+    The real check is ``torch.equal(with_copy, without_copy)``. The
+    ``atol=1e-3`` against the fp32 reference is loose on purpose: the softmax
+    values are about 1/256, so it is a quarter of the value. Do not tighten it
+    without checking fp16 rounding of the reference first.
+    """
     k, n = 256, 256
     x = (torch.rand(k, n, generator=torch.Generator().manual_seed(0)) * 2 - 1).half()
     _declare_tensor_dim("K", k)
@@ -3434,6 +3440,50 @@ def test_split_max_with_a_same_ownership_consumer_compiles_under_every_solver(
                             op["opFuncName"] for op in body["computeOp_"]
                         )
     assert executed_ops.count("shuffle") == int(enabled)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_completed_reduction_switch_is_independent_of_ordinary_relayouts(enabled):
+    """``lx_completed_reduction_relayout`` off keeps only the split-reduction
+    result in HBM; ordinary relayouts stay offered.
+
+    The same hinted graph with a relayout between two pointwise ops (an
+    ordinary copy, no reduction split) still builds its shuffle with the
+    switch off, so the switch rolls back only the completed-reduction feature.
+    """
+    k = n = 256
+    generator = torch.Generator().manual_seed(1)
+    x = torch.randint(-2, 3, (k, n), generator=generator).half()
+    _declare_tensor_dim("K", k)
+    _declare_tensor_dim("N", n)
+    device_x = x.to("spyre")
+    _name_tensor_dims(device_x, ["K", "N"])
+
+    def fn(x):
+        with spyre_hint(work_div={"K": 2, "N": 4}):
+            reduced = x.amax(dim=0)
+        with spyre_hint(work_div={"K": 1, "N": 4}):
+            first = x - reduced
+        with spyre_hint(work_div={"K": 2, "N": 4}):
+            return first * 2
+
+    actual, specs = _compile_with_lx_copies(
+        fn, [device_x], cores=8, lx_completed_reduction_relayout=enabled
+    )
+    torch.testing.assert_close(
+        actual,
+        ((x.float() - x.float().amax(dim=0)) * 2).half(),
+        rtol=0,
+        atol=0,
+    )
+    completed = [spec for spec in specs if spec.completed_producer_cores]
+    assert len(completed) == int(enabled)
+    if enabled:
+        assert completed[0].completed_producer_cores == (1, 3, 5, 7)
+    else:
+        (reduced,) = [spec for spec in specs if spec.op == "max"]
+        result = next(arg for arg in reduced.args if not arg.is_input)
+        assert "lx" not in result.allocation
 
 
 @pytest.mark.parametrize("k_fast", [True, False])

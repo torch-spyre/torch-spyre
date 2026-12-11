@@ -682,6 +682,18 @@ def derive_completed_reduction_routes(
             raise ValueError("destination has unsupported completed-result coverage")
         for writer in writers:
             routes[writer].append(destination_core)
+    # A gather whose fan-in (finished pieces one destination core collects)
+    # exceeds the finishing-core count cannot be built on today's machines: it
+    # needs a reduction split over 32 cores (#7055's backend register limit
+    # also rules out narrower gathers with a row split). Reject it at planning
+    # rather than in the backend compiler. Fan-out (consumers per finisher) is
+    # not bounded this way: a replicated destination reads every piece.
+    fan_in = max(
+        sum(1 for writer in routes if destination_core in routes[writer])
+        for destination_core in range(destination_count)
+    )
+    if fan_in > len(finishers):
+        raise ValueError("completed-reduction fan-in exceeds its finishing cores")
     # The destination partitions the whole tensor, so every finished piece
     # overlaps some consumer.
     if any(not consumers for consumers in routes.values()):

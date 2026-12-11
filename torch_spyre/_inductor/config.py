@@ -202,6 +202,22 @@ lx_solver_relayout: bool = os.getenv("SPYRE_LX_SOLVER_RELAYOUT", "1").lower() in
     "yes",
 )
 
+# Let a split reduction's finished value stay in LX as the source of a relayout
+# copy that reads only the finishing cores (the last reduction position of each
+# group). Set SPYRE_LX_COMPLETED_REDUCTION_RELAYOUT=0 to keep those results in
+# HBM while ordinary relayouts stay on, so this one feature can be rolled back
+# alone. Independent of SPYRE_LX_PLANNER_RELAYOUT (which turns off every
+# optional relayout) and SPYRE_LX_SOLVER_RELAYOUT (which gates the solver's
+# relayout offers in general): this switch is read where a completed-reduction
+# copy is discovered, on both the solver path and the committed collector.
+lx_completed_reduction_relayout: bool = os.getenv(
+    "SPYRE_LX_COMPLETED_REDUCTION_RELAYOUT", "1"
+).lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
 # How many destination views the CP-SAT relayout enumeration keeps per
 # (source, consumer) edge, cheapest first: a consumer with many equal-core
 # divisions induces one distinct destination partition (one relayout copy the
