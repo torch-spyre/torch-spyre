@@ -417,16 +417,8 @@ class TestSdpaScalarHyperparameters:
         )
 
     @pytest.mark.parametrize("dtype", [torch.float16, torch.float32], ids=str)
-    def test_sdpa_causal_triu_mask_neg_inf(self, request, execution_mode, dtype):
+    def test_sdpa_causal_triu_mask_neg_inf(self, execution_mode, dtype):
         """SDPA: causal mask via ``triu`` + ``masked_fill(..., -inf)``."""
-        if dtype == torch.float32:
-            # fp32 scores need the host-bool mask cast to fp32, which yields a
-            # staggered EA that is refused as mixed EA, pending #5495.
-            strict_xfail(
-                request,
-                (torch._inductor.exc.InductorError, NotImplementedError),
-                "fp32 masked_fill mask refused as mixed EA, pending #5495",
-            )
 
         def causal_attention(q, k, v):
             d_k = q.size(-1)

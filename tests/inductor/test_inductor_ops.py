@@ -58,6 +58,7 @@ from torch._inductor.utils import fresh_inductor_cache, run_and_get_code
 from torch_spyre._C import DataFormats
 from torch_spyre._inductor.dtype_ops import DtypeOpTable, bool_equivalent_dtype
 from torch_spyre._inductor.constants import IDENTITY_OP
+from torch_spyre._inductor.decompositions import _fp32_matmul_product_budget_bytes
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.op_spec import spyre_arange_tensor
 from torch_spyre._inductor.split_multi_ops import (
@@ -1616,6 +1617,23 @@ def _histc_counted_on_cpu(caught):
     )
 
 
+def _linear_of_kn(x, y):
+    """``F.linear`` with the weight given as ``[K, N]``, as a matmul's ``y``."""
+    return F.linear(x, y.transpose(-1, -2).contiguous())
+
+
+def _upcast_matmul(x, y):
+    return x.float() @ y.float()
+
+
+def _mm_fp32_out(x, y):
+    return torch.mm(x, y, out_dtype=torch.float32)
+
+
+def _bmm_fp32_out(x, y):
+    return torch.bmm(x, y, out_dtype=torch.float32)
+
+
 class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
     torch.manual_seed(0xAFFE)  # seeds cached_randn/cached_xavier calls in PARAMS below
 
@@ -2279,6 +2297,76 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ],
                 rand_type="xavier",
             ),
+        },
+        ("test_mm_fp32", "test_mm_fp32_cpu"): {
+            # (op, operand dtype, x shape, y shape)
+            "param_sets": {
+                "mm_aligned": (torch.mm, torch.float32, (64, 128), (128, 96)),
+                "mm_unaligned_mn": (torch.mm, torch.float32, (67, 128), (128, 99)),
+                "mm_k1": (torch.mm, torch.float32, (99, 1), (1, 55)),
+                "bmm_unaligned_mn": (
+                    torch.bmm,
+                    torch.float32,
+                    (2, 99, 128),
+                    (2, 128, 55),
+                ),
+                "matmul_3d_2d": (
+                    torch.matmul,
+                    torch.float32,
+                    (2, 64, 128),
+                    (128, 96),
+                ),
+                "linear": (_linear_of_kn, torch.float32, (64, 2048), (2048, 256)),
+                # A 512 MiB [M, N, K] product, computed in M tiles that fit LX.
+                "mm_tiled": (torch.mm, torch.float32, (512, 512), (512, 512)),
+                "upcast_mm": (_upcast_matmul, torch.float16, (64, 2048), (2048, 256)),
+                "upcast_bmm_unaligned_n": (
+                    _upcast_matmul,
+                    torch.float16,
+                    (4, 64, 128),
+                    (4, 128, 96),
+                ),
+                "mm_out_dtype": (_mm_fp32_out, torch.float16, (64, 2048), (2048, 256)),
+                "bmm_out_dtype_unaligned_n": (
+                    _bmm_fp32_out,
+                    torch.float16,
+                    (4, 64, 128),
+                    (4, 128, 96),
+                ),
+                "mm_unaligned_k": (torch.mm, torch.float32, (67, 255), (255, 99)),
+                "bmm_unaligned_k": (torch.bmm, torch.float32, (2, 99, 65), (2, 65, 55)),
+                "upcast_mm_unaligned_k": (
+                    _upcast_matmul,
+                    torch.float16,
+                    (64, 96),
+                    (96, 64),
+                ),
+                "mm_out_dtype_unaligned_k": (
+                    _mm_fp32_out,
+                    torch.float16,
+                    (64, 100),
+                    (100, 64),
+                ),
+            },
+            # TODO: support a K that is not a multiple of 64; needs the reduction
+            # of a staggered, stick-unaligned dim (#4014). Until then these must
+            # raise rather than return wrong values.
+            "expect_raise": {
+                "mm_unaligned_k": "is not a multiple of 64",
+                "bmm_unaligned_k": "is not a multiple of 64",
+                "upcast_mm_unaligned_k": "is not a multiple of 64",
+                "mm_out_dtype_unaligned_k": "is not a multiple of 64",
+            },
+        },
+        ("test_addmm_fp32", "test_addmm_fp32_cpu"): {
+            # (input shape, mat1 shape, mat2 shape, beta, alpha)
+            "param_sets": {
+                "bias_row": ((256,), (64, 2048), (2048, 256), 1, 1),
+                "full_input_scaled": ((67, 99), (67, 128), (128, 99), 0.5, 2.0),
+                "beta0_ignores_nan": ((64, 96), (64, 128), (128, 96), 0, 1),
+                # A 512 MiB [M, N, K] product, computed in M tiles that fit LX.
+                "tiled": ((512,), (512, 512), (512, 512), 1, 1),
+            },
         },
         ("test_matmul_noncontiguous", "test_mm_relaxed"): {
             "ops_dict": {"matmul": torch.matmul},
@@ -12923,6 +13011,40 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             kwargs.update(_build_fp32_proxy_cpu_refs(op, a, b))
 
         self.compare_with_cpu(op, a, b, **kwargs)
+
+    def test_mm_fp32_cpu(self, op, dtype, x_shape, y_shape):
+        x = cached_randn(x_shape, dtype=dtype, scale=0.1)
+        y = cached_randn(y_shape, differentiation=1, dtype=dtype, scale=0.1)
+        # fp32 accumulation, so compare with an fp32 matmul of the values the
+        # device holds: an fp16 operand is stored as DLFloat16 on the device.
+        x_held, y_held = (t.to(utils_inductor.DEVICE).cpu().float() for t in (x, y))
+        torch._dynamo.reset()
+        device_x, device_y = x.to(utils_inductor.DEVICE), y.to(utils_inductor.DEVICE)
+        out, code = run_and_get_code(
+            torch.compile(op, dynamic=False), device_x, device_y
+        )
+        *batch, m, k = x_shape
+        product_bytes = math.prod(batch) * m * y_shape[-1] * k * 4
+        tiled = k > 1 and product_bytes > _fp32_matmul_product_budget_bytes()
+        self.assertEqual("LoopSpec(" in "\n".join(code), tiled)
+        self.assertEqual(out.dtype, torch.float32)
+        torch.testing.assert_close(out.cpu(), x_held @ y_held, atol=1e-5, rtol=1e-5)
+
+    def test_addmm_fp32_cpu(self, input_shape, x_shape, y_shape, beta, alpha):
+        bias = cached_randn(
+            input_shape, differentiation=2, dtype=torch.float32, scale=0.1
+        )
+        if beta == 0:
+            bias = torch.full(input_shape, float("nan"))
+        x = cached_randn(x_shape, dtype=torch.float32, scale=0.1)
+        y = cached_randn(y_shape, differentiation=1, dtype=torch.float32, scale=0.1)
+        torch._dynamo.reset()
+        out = torch.compile(torch.addmm, dynamic=False)(
+            *(t.to(utils_inductor.DEVICE) for t in (bias, x, y)), beta=beta, alpha=alpha
+        )
+        ref = torch.addmm(bias, x, y, beta=beta, alpha=alpha)
+        self.assertEqual(out.dtype, torch.float32)
+        torch.testing.assert_close(out.cpu(), ref, atol=1e-5, rtol=1e-5)
 
     def test_mm_autocast_cpu(self, enabled, a, b):
         def fn(a, b):
