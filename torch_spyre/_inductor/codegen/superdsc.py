@@ -108,6 +108,10 @@ class SDSCArgs:
     # when this arg is sharded storage; None otherwise. Read only by the
     # codegen guard verify_non_unified_split.
     non_unified_shard_dim: Symbol | None = None
+    # Localized replica (per-core or per-HBM-group Replicate()): each core
+    # reads the whole operand from copy replica_core_map[c].
+    replica_copy_bytes: int = 0
+    replica_core_map: tuple[int, ...] | None = None
 
     @property
     def bundle_local(self) -> bool:
@@ -115,8 +119,19 @@ class SDSCArgs:
         return "hbm_pool" in self.allocation or "lx" in self.allocation
 
     @property
-    def non_unified(self) -> bool:
+    def sharded(self) -> bool:
+        """Sharded storage: core c reads or writes only its own shard c."""
         return self.non_unified_shard_bytes > 0 and not self.bundle_local
+
+    @property
+    def localized_replica(self) -> bool:
+        """A per-core or per-HBM-group replica: core c reads its own copy."""
+        return self.replica_copy_bytes > 0 and not self.bundle_local
+
+    @property
+    def non_unified(self) -> bool:
+        """Each core has its own start address (``nonUnifiedAllocInHBM_``)."""
+        return self.sharded or self.localized_replica
 
     def __str__(self) -> str:
         scales = ", ".join(f"{k}={v}" for k, v in self.scales.items())
@@ -2064,6 +2079,8 @@ def _create_sdsc_tensors(
                 if arg.non_unified_shard_dim is not None
                 else None
             ),
+            replica_copy_bytes=arg.replica_copy_bytes,
+            replica_core_map=arg.replica_core_map,
         )
         if arg.work_division is not None:
             sdsc_arg.work_division = arg.work_division.remap_symbols(symbol_mapping)

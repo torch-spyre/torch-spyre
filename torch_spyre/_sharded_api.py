@@ -22,17 +22,22 @@ from typing import TYPE_CHECKING
 import torch
 
 if TYPE_CHECKING:
-    from torch.distributed.tensor import Shard
+    from torch.distributed.tensor import Replicate, Shard
 
 from torch_spyre._native_placement import (
     _ensure_spyre_runtime_initialized,
+    replicated_receipt_from_native,
     sharded_receipt_from_native,
 )
 from torch_spyre.sharding import (
+    SUPPORTED_SHARD_COUNTS,
+    ReplicaLocality,
+    ReplicatedReceipt,
     ShardedReceipt,
     SpyreShardingSpec,
     _require_exact_int,
     _require_int_list,
+    _require_replica_locality,
     _require_shard_count,
 )
 
@@ -187,8 +192,8 @@ def sharding_info(tensor: torch.Tensor) -> ShardedTensorInfo:
         if is_replicated(tensor):
             raise TypeError(
                 "expected a sharded Spyre tensor; this tensor is Replicate() "
-                "(one unified copy, no shard table). Use "
-                "torch.spyre.is_replicated to query it"
+                "(whole-tensor copies, no shard table). Use "
+                "torch.spyre.replication_info to inspect it"
             )
         raise TypeError("expected a sharded Spyre tensor")
     from torch_spyre import _C
@@ -242,29 +247,138 @@ def is_replicated(tensor: object) -> bool:
     return bool(_C._spyre_is_replicated(tensor))
 
 
-def _to_replicated(tensor: object, num_shards: object) -> torch.Tensor:
-    """Copy a CPU tensor to one unified Spyre copy tagged ``Replicate()``.
+@dataclasses.dataclass(frozen=True, slots=True)
+class ReplicatedTensorInfo:
+    """Read-only ``Replicate()`` record of a replicated Spyre tensor."""
 
-    One copy, read by every core with ordinary unified addressing, so there is
-    no shard table, shard count or receipt. The tag is recorded on the storage
-    and joins the compile guards and cache key.
+    placement: Replicate
+    locality: ReplicaLocality
+    num_copies: int
+    copy_device_bytes: int
+    receipt: ReplicatedReceipt
+
+
+def _num_memory_domains() -> int:
+    from torch_spyre import _C
+
+    return _C.num_memory_domains()
+
+
+def _replication_receipt(tensor: torch.Tensor) -> ReplicatedReceipt:
+    """The validated receipt of the replica storage behind ``tensor``.
+
+    Describes the storage, so ``tensor`` may be a view of it; the compiler
+    decides separately whether a view may be read as that placement.
+    """
+
+    from torch_spyre import _C
+
+    return replicated_receipt_from_native(
+        _C._spyre_replication_info(tensor), _num_memory_domains()
+    )
+
+
+def replication_info(tensor: torch.Tensor) -> ReplicatedTensorInfo:
+    """Return the validated ``Replicate()`` record and placement receipt.
+
+    The receipt is the source of truth for the replica's placement: its
+    locality, copy count and which copy each core reads. Physical placement
+    (reported opaquely per copy) is for inspection only.
+    """
+
+    if not is_replicated(tensor):
+        raise TypeError("expected a Replicate() Spyre tensor")
+    from torch_spyre import _C
+
+    # The record describes the storage, so it is only the tensor's own
+    # placement when the tensor covers all of it.
+    global_shape = _require_int_list(
+        "global_shape", _C._spyre_replication_info(tensor)["global_shape"]
+    )
+    if tensor.storage_offset() != 0 or list(tensor.shape) != global_shape:
+        raise NotImplementedError(
+            "replication_info does not support views of replicated Spyre "
+            f"tensors (view of shape {list(tensor.shape)} at storage offset "
+            f"{tensor.storage_offset()} of a replica of shape {global_shape})"
+        )
+    receipt = _replication_receipt(tensor)
+    from torch.distributed.tensor import Replicate
+
+    return ReplicatedTensorInfo(
+        placement=Replicate(),
+        locality=receipt.locality,
+        num_copies=receipt.num_copies,
+        copy_device_bytes=receipt.copy_device_bytes,
+        receipt=receipt,
+    )
+
+
+def _validate_replica_core_count(locality: ReplicaLocality) -> int:
+    """A localized replica is read per core: it needs a supported core count."""
+
+    active_cores = _active_core_count()
+    if active_cores not in SUPPORTED_SHARD_COUNTS:
+        raise ValueError(
+            f"to_sharded(x, Replicate(), locality={locality.value!r}) keeps "
+            "copies for the active cores, which must number 8 or 16, but "
+            f"SENCORES={active_cores}; set SENCORES to 8 or 16"
+        )
+    return active_cores
+
+
+def _to_replicated(
+    tensor: object, num_shards: object, locality: object
+) -> torch.Tensor:
+    """Copy a CPU tensor to a ``Replicate()`` Spyre tensor.
+
+    ``UNIFIED`` (the default) is one unified copy, read by every core with
+    ordinary unified addressing; there is no shard table or shard count. A
+    localized replica (``HBM_GROUP`` or ``CORE``) keeps one whole-tensor copy
+    per memory domain or per active core, and every copy is written. Either
+    way the placement is recorded on the storage, its receipt is validated
+    before any data is copied, and it joins the compile guards and cache key.
     """
 
     if num_shards is not None:
         raise ValueError(
-            "num_shards applies to Shard placements; Replicate() keeps one copy"
+            "num_shards applies to Shard placements; a Replicate() tensor keeps "
+            "whole-tensor copies"
         )
+    locality = (
+        ReplicaLocality.UNIFIED
+        if locality is None
+        else _require_replica_locality(locality)
+    )
+    num_cores = (
+        0
+        if locality is ReplicaLocality.UNIFIED
+        else _validate_replica_core_count(locality)
+    )
     source = _validate_host_transfer_source(tensor)
     _ensure_spyre_runtime_initialized()
     from torch_spyre import _C
 
-    result = source.detach().to("spyre")
-    _C._spyre_mark_replicated(result)
+    if locality is ReplicaLocality.UNIFIED:
+        result = source.detach().to("spyre")
+        _C._spyre_mark_replicated(result)
+        return result
+    result = _C._spyre_empty_replicated(
+        list(source.shape), source.dtype, locality.value, num_cores
+    )
+    # Validate the native receipt before any data is copied.
+    replication_info(result)
+    # Blocking copy of the source into every copy (spyre_copy_from writes all
+    # of them); on failure ``result`` is dropped and freed.
+    _C.copy_tensor(source.detach(), result, non_blocking=False)
     return result
 
 
 def to_sharded(
-    tensor: object, placement: object, *, num_shards: object = None
+    tensor: object,
+    placement: object,
+    *,
+    num_shards: object = None,
+    locality: object = None,
 ) -> torch.Tensor:
     """Copy a CPU tensor into a sharded Spyre tensor.
 
@@ -273,10 +387,14 @@ def to_sharded(
         y = torch.spyre.to_sharded(x, Shard(0))
         x_back = y.cpu()
 
-    ``Replicate()`` (or ``[Replicate()]``) instead keeps one unified copy that
-    every core reads, tagged as replicated. It is not sharded
-    (``is_sharded`` is ``False``), takes no ``num_shards``, and is the operand
-    to pair with a sharded tensor in a pointwise op.
+    ``Replicate()`` (or ``[Replicate()]``) instead keeps whole-tensor copies
+    and records the placement on the storage. ``locality`` says where:
+    ``"unified"`` (the default) is one unified copy that every core reads;
+    ``"hbm_group"`` keeps one copy per memory domain and ``"core"`` one copy
+    per active core (``SENCORES`` must be 8 or 16), so each core reads a copy
+    near it. A replica is not sharded (``is_sharded`` is ``False``), takes no
+    ``num_shards``, and is the operand to pair with a sharded tensor in a
+    pointwise op; ``replication_info`` returns its placement receipt.
 
     The result is a plain ``torch.Tensor`` on the ``spyre`` device whose
     storage is split across the device's cores — the same relationship
@@ -309,10 +427,15 @@ def to_sharded(
 
     placement = _normalize_placement(placement)
     if type(placement) is Replicate:
-        return _to_replicated(tensor, num_shards)
+        return _to_replicated(tensor, num_shards, locality)
     if type(placement) is not Shard:
         raise TypeError(
             "placement must be exactly torch.distributed.tensor.Shard or Replicate"
+        )
+    if locality is not None:
+        raise ValueError(
+            "locality applies to Replicate() placements; a Shard placement "
+            "keeps each shard on its own core"
         )
     if num_shards is None:
         num_shards = _active_core_count()

@@ -48,6 +48,7 @@ from device_suite import (
     make_device_suite_test,
     requires_emulation,
 )
+from torch._dynamo.exc import BackendCompilerFailed
 from torch.distributed.tensor import Replicate, Shard
 
 from torch_spyre._inductor import config as spyre_config
@@ -484,6 +485,188 @@ def test_replicate_with_replicate_is_an_ordinary_unified_op(launched):
 
     assert not torch.spyre.is_sharded(c)
     assert torch.equal(c.cpu(), add(x_cpu.to("spyre"), y_cpu.to("spyre")).cpu())
+
+
+# ---------------------------------------------------------------------------
+# Localized replicas (#7011): a per-core or per-HBM-group Replicate() operand.
+# Each core reads the whole operand from its own copy, through its own start
+# address (kReplicaAddress, resolved at launch to copy core_to_replica[c]).
+# ---------------------------------------------------------------------------
+
+_LOCALITIES = ["hbm_group", "core"]
+# Bias cases whose index does not walk the shard dim: every core reads all of
+# the bias, so it can come from the core's own copy.
+_WHOLE_BIAS_CASES = ["shard0_bias_row", "shard0_bias_1xN"]
+# Bias cases whose index walks the shard dim: cores read different slices.
+_SLICED_BIAS_CASES = ["shard1_bias_vec", "shard0_bias_column"]
+
+
+def _replicated(cpu: torch.Tensor, locality: str) -> torch.Tensor:
+    return torch.spyre.to_sharded(cpu, Replicate(), locality=locality)
+
+
+def _assert_localized_replica_kernel(runs, n: int, replica: torch.Tensor) -> None:
+    """One kernel ran: x and the output sharded, the bias read per copy.
+
+    Cores that read the same copy share one start address, so the bias has
+    one bundle input per copy, launched as that copy's address.
+    """
+    from torch_spyre._C import SymbolicArgKind
+
+    info = torch.spyre.replication_info(replica)
+    assert len(runs) == 1, [d for d, _ in runs]
+    code_dir, symbolic_args = runs[0]
+    cores, allocs, _ = _kernel_summary(code_dir)
+    assert cores == n
+    assert len(allocs) == 3
+    for alloc in allocs:
+        assert alloc.get("nonUnifiedAllocInHBM_") is True
+    starts = sorted(
+        len(set(alloc["startAddressCoreCorelet_"]["data_"].values()))
+        for alloc in allocs
+    )
+    assert starts == sorted([n, n, info.num_copies])
+    kinds = [a.kind for a in symbolic_args]
+    assert kinds.count(SymbolicArgKind.kShardAddress) == 2 * n
+    replica_args = [
+        a for a in symbolic_args if a.kind == SymbolicArgKind.kReplicaAddress
+    ]
+    assert sorted(a.dim_index for a in replica_args) == list(range(info.num_copies))
+    assert {(a.value, a.num_shards) for a in replica_args} == {
+        (info.copy_device_bytes, info.num_copies)
+    }
+
+
+@requires_emulation
+@pytest.mark.parametrize("locality", _LOCALITIES)
+@pytest.mark.parametrize("case", _WHOLE_BIAS_CASES)
+def test_sharded_plus_localized_bias_matches_unsharded(launched, case, locality):
+    """Each core reads the whole bias from its own copy; the result is the
+    one the unified bias gets, bit for bit."""
+    dim, shape_of, bias_shape_of = _BIAS_CASES[case]
+    n = num_shards()
+    torch.manual_seed(21)
+    a_cpu = torch.randn(*shape_of(n), dtype=torch.float16)
+    bias_cpu = torch.randn(*bias_shape_of(n), dtype=torch.float16)
+    a = _sharded(a_cpu, dim, n)
+    bias = _replicated(bias_cpu, locality)
+    add = torch.compile(lambda x, b: x + b, dynamic=False)
+
+    c = add(a, bias)
+
+    assert torch.spyre.is_sharded(c)
+    assert torch.spyre.sharding_info(c).placement == Shard(dim)
+    _assert_localized_replica_kernel(launched, n, bias)
+    assert torch.equal(c.cpu(), add(a_cpu.to("spyre"), bias_cpu.to("spyre")).cpu())
+
+
+@requires_emulation
+@pytest.mark.parametrize("locality", _LOCALITIES)
+def test_localized_bias_first_matches_unsharded(launched, locality):
+    n = num_shards()
+    torch.manual_seed(22)
+    a_cpu = torch.randn(4 * n, 64, dtype=torch.float16)
+    bias_cpu = torch.randn(64, dtype=torch.float16)
+    a, bias = _sharded(a_cpu, 0, n), _replicated(bias_cpu, locality)
+    sub = torch.compile(lambda b, x: b - x, dynamic=False)
+
+    c = sub(bias, a)
+
+    _assert_localized_replica_kernel(launched, n, bias)
+    assert torch.equal(c.cpu(), sub(bias_cpu.to("spyre"), a_cpu.to("spyre")).cpu())
+
+
+@requires_emulation
+def test_replica_topologies_do_not_share_a_compiled_graph(launched):
+    """The locality and core map are in the guards: each topology compiles
+    its own graph, and all three give the same result."""
+    n = num_shards()
+    torch.manual_seed(23)
+    a_cpu = torch.randn(4 * n, 64, dtype=torch.float16)
+    bias_cpu = torch.randn(64, dtype=torch.float16)
+    a = _sharded(a_cpu, 0, n)
+    add = torch.compile(lambda x, b: x + b, dynamic=False)
+    expected = add(a_cpu.to("spyre"), bias_cpu.to("spyre")).cpu()
+
+    torch._dynamo.utils.counters.clear()
+    results = [
+        add(a, torch.spyre.to_sharded(bias_cpu, Replicate())),
+        *(add(a, _replicated(bias_cpu, loc)) for loc in _LOCALITIES),
+    ]
+
+    assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == 3
+    for got in results:
+        assert torch.equal(got.cpu(), expected)
+
+
+@requires_emulation
+@pytest.mark.parametrize("locality", _LOCALITIES)
+def test_localized_replica_without_a_sharded_operand_reads_copy_0(launched, locality):
+    """No sharded operand, so an ordinary unified kernel: it reads the
+    replica as one tensor, through copy 0."""
+    torch.manual_seed(24)
+    x_cpu = torch.randn(8, 64, dtype=torch.float16)
+    y_cpu = torch.randn(8, 64, dtype=torch.float16)
+    add = torch.compile(lambda a, b: a + b, dynamic=False)
+
+    c = add(_replicated(x_cpu, locality), y_cpu.to("spyre"))
+
+    assert not torch.spyre.is_sharded(c)
+    assert torch.equal(c.cpu(), add(x_cpu.to("spyre"), y_cpu.to("spyre")).cpu())
+
+
+@expects_raise
+@requires_emulation
+@pytest.mark.parametrize("locality", _LOCALITIES)
+@pytest.mark.parametrize("case", _SLICED_BIAS_CASES)
+def test_localized_bias_read_by_shard_fails_at_compile(case, locality):
+    """Cores would need different slices of the operand, but each starts at
+    its own copy's first byte: that operand should be sharded instead."""
+    dim, shape_of, bias_shape_of = _BIAS_CASES[case]
+    n = num_shards()
+    a = _sharded(torch.randn(*shape_of(n), dtype=torch.float16), dim, n)
+    bias = _replicated(torch.randn(*bias_shape_of(n), dtype=torch.float16), locality)
+    add = torch.compile(lambda x, b: x + b, dynamic=False)
+
+    with pytest.raises(
+        BackendCompilerFailed, match=r"shard it with Shard\(d\) instead"
+    ):
+        add(a, bias)
+
+
+@expects_raise
+@requires_emulation
+@pytest.mark.parametrize("locality", _LOCALITIES)
+def test_full_size_localized_operand_fails_at_compile(locality):
+    """A localized replica of the op's shape is read by shard, not whole."""
+    n = num_shards()
+    a = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
+    b = _replicated(torch.randn(4 * n, 64, dtype=torch.float16), locality)
+    add = torch.compile(lambda x, y: x + y, dynamic=False)
+
+    with pytest.raises(
+        BackendCompilerFailed, match=r"shard it with Shard\(d\) instead"
+    ):
+        add(a, b)
+
+
+@expects_raise
+@requires_emulation
+@pytest.mark.parametrize("locality", _LOCALITIES)
+def test_view_of_localized_replica_fails_at_compile(locality):
+    """Core c starts at its copy's first byte, which is only the whole tensor.
+
+    The layout planner is what rejects a view today ("no supported output
+    layout"); it runs before the replica check in ``_localized_replica``, so
+    this test pins the planner's message, not that check's.
+    """
+    n = num_shards()
+    a = _sharded(torch.randn(4 * n, 64, dtype=torch.float16), 0, n)
+    bias = _replicated(torch.randn(2, 64, dtype=torch.float16), locality)
+    add = torch.compile(lambda x, b: x + b, dynamic=False)
+
+    with pytest.raises(BackendCompilerFailed, match="no supported output layout"):
+        add(a, bias[1])
 
 
 @requires_emulation

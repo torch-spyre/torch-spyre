@@ -14,9 +14,9 @@
 
 """How placements combine in a pointwise op (no device needed).
 
-``None`` is a plain unified tensor or a scalar. Only the single-copy
-``Replicate()`` read path exists, so a replica with any other copy count must
-fail closed instead of compiling as if it were one unified copy.
+``None`` is a plain unified tensor or a scalar. ``Replicate()`` placements
+come from the placement receipt (#7011): one unified copy, or a localized
+replica (one copy per HBM group or per core) with its core -> copy map.
 """
 
 from __future__ import annotations
@@ -29,13 +29,27 @@ from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.sharded_hbm import (
     ReplicatedPlacement,
     ShardedPlacement,
+    _reject_writes_into_localized_replicas,
     combine_placements,
 )
+from torch_spyre.sharding import ReplicaLocality
 
 S0 = ShardedPlacement(shard_dim=0, num_shards=8, shard_device_bytes=4096)
 S1 = ShardedPlacement(shard_dim=1, num_shards=8, shard_device_bytes=4096)
 S0_16 = ShardedPlacement(shard_dim=0, num_shards=16, shard_device_bytes=2048)
 R = ReplicatedPlacement()
+R_CORE = ReplicatedPlacement(
+    locality=ReplicaLocality.CORE,
+    copies=8,
+    copy_device_bytes=4096,
+    core_to_replica=tuple(range(8)),
+)
+R_GROUP = ReplicatedPlacement(
+    locality=ReplicaLocality.HBM_GROUP,
+    copies=4,
+    copy_device_bytes=4096,
+    core_to_replica=tuple(c % 4 for c in range(8)),
+)
 
 
 def test_replica_defaults_to_one_unified_copy():
@@ -82,11 +96,103 @@ def test_different_shard_counts_fail_closed_naming_both():
     assert "8 shards" in str(error.value) and "16 shards" in str(error.value)
 
 
-def test_replica_with_other_copy_count_fails_closed():
-    with pytest.raises(Unsupported, match="only as one unified copy"):
-        combine_placements("buf", [S0, ReplicatedPlacement(copies=8)])
+@pytest.mark.parametrize("replica", [R_CORE, R_GROUP])
+@pytest.mark.parametrize("flip", [False, True])
+def test_shard_with_localized_replica_keeps_the_shard(replica, flip):
+    # Each core reads the whole operand from its own copy; the planner checks
+    # the read is whole (its index does not walk the shard dim).
+    operands = [replica, S0] if flip else [S0, replica]
+    assert combine_placements("buf", operands) == S0
 
 
-def test_per_core_replica_without_a_sharded_operand_is_not_a_sharded_op():
+@pytest.mark.parametrize("replica", [R_CORE, R_GROUP])
+def test_localized_replica_for_another_core_count_fails_closed(replica):
+    with pytest.raises(Unsupported, match="maps 8 cores to copies") as error:
+        combine_placements("buf", [S0_16, replica])
+    assert "16 cores" in str(error.value)
+
+
+@pytest.mark.parametrize("replica", [R_CORE, R_GROUP])
+def test_localized_replica_without_a_sharded_operand_is_not_a_sharded_op(replica):
     # Nothing sharded: no sharded kernel is planned, so nothing to reject here.
-    assert combine_placements("buf", [ReplicatedPlacement(copies=8)]) is None
+    assert combine_placements("buf", [replica]) is None
+
+
+def test_replica_placements_differ_by_topology():
+    assert len({R, R_CORE, R_GROUP}) == 3
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"copies": 8},
+        {"core_to_replica": (0,) * 8},
+        {"locality": ReplicaLocality.CORE, "copies": 8},
+        {
+            "locality": ReplicaLocality.CORE,
+            "copies": 8,
+            "core_to_replica": tuple(range(8)),
+        },
+    ],
+)
+def test_inconsistent_replica_placement_is_rejected(fields):
+    with pytest.raises(ValueError, match="replica"):
+        ReplicatedPlacement(**fields)
+
+
+class _FakeOp:
+    """An operation that is not a ComputedBuffer, as an extern or fallback
+    kernel is: its writes show only through ``get_mutation_names()``."""
+
+    def __init__(self, name, mutation_names=()):
+        self._name = name
+        self._mutation_names = list(mutation_names)
+
+    def get_name(self):
+        return self._name
+
+    def get_mutation_names(self):
+        return self._mutation_names
+
+
+class _FakeLoop:
+    """A LoopNode has no ``get_mutation_names``; it lists its body's targets."""
+
+    def __init__(self, name, targets):
+        self._name = name
+        self._targets = list(targets)
+
+    def get_name(self):
+        return self._name
+
+    def mutation_targets(self):
+        return self._targets
+
+
+class _FakeGraph:
+    def __init__(self, operations):
+        self.operations = operations
+
+
+@pytest.mark.parametrize("replica", [R_CORE, R_GROUP])
+def test_extern_kernel_writing_a_localized_replica_fails_closed(replica):
+    graph = _FakeGraph([_FakeOp("op0", mutation_names=["buf0"])])
+
+    with pytest.raises(Unsupported, match="in-place writes into a .*Replicate"):
+        _reject_writes_into_localized_replicas(graph, {"buf0": replica})
+
+
+@pytest.mark.parametrize("replica", [R_CORE, R_GROUP])
+def test_loop_body_writing_a_localized_replica_fails_closed(replica):
+    graph = _FakeGraph([_FakeLoop("op0", ["buf0"])])
+
+    with pytest.raises(Unsupported, match="in-place writes into a .*Replicate"):
+        _reject_writes_into_localized_replicas(graph, {"buf0": replica})
+
+
+def test_writes_into_other_buffers_and_unified_replicas_are_not_rejected():
+    graph = _FakeGraph(
+        [_FakeOp("op0", mutation_names=["buf1"]), _FakeOp("op1", ["buf2"])]
+    )
+
+    _reject_writes_into_localized_replicas(graph, {"buf0": R_CORE, "buf2": R})

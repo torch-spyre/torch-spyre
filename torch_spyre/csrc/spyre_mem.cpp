@@ -1988,6 +1988,57 @@ at::Tensor spyre_empty_sharded(c10::IntArrayRef size, c10::ScalarType dtype,
   return tensor;
 }
 
+at::Tensor spyre_empty_replicated(c10::IntArrayRef size, c10::ScalarType dtype,
+                                  ReplicaLocality locality, int64_t num_cores,
+                                  std::optional<c10::Device> device_opt) {
+  at::detail::check_size_nonnegative(size);
+  c10::Device device = device_opt.value_or(
+      c10::impl::VirtualGuardImpl{c10::DeviceType::PrivateUse1}.getDevice());
+  TORCH_CHECK(device.is_privateuseone(),
+              "spyre_empty_replicated expected a Spyre device, got ", device);
+  TORCH_CHECK(spyre::is_supported_dtype(dtype),
+              "Spyre backend does not support dtype ", dtype);
+  TORCH_CHECK(locality != ReplicaLocality::kUnified,
+              "a unified replica is an ordinary unified tensor; allocate it "
+              "and mark it with spyre_mark_replicated");
+  TORCH_CHECK(num_cores == 8 || num_cores == 16,
+              "localized replicas are read by 8 or 16 cores, got ", num_cores);
+  TORCH_CHECK(!size.empty(), "replicated tensors must not be scalars");
+  const c10::DeviceGuard device_guard(device);
+
+  // Every copy has the layout a plain .to("spyre") of this shape gets, so a
+  // view of any one copy is an ordinary unified tensor.
+  SpyreTensorLayout layout(size.vec(), dtype);
+  const uint64_t copy_device_bytes = get_device_size_in_bytes(layout);
+  const int64_t numel = c10::multiply_integers(size);
+  TORCH_CHECK(copy_device_bytes >=
+                  static_cast<uint64_t>(numel) * c10::elementSize(dtype),
+              "replica copies must hold the whole tensor");
+
+  c10::DataPtr data_ptr = SpyreAllocator::allocateReplicatedStorage(
+      locality, static_cast<uint32_t>(num_cores), copy_device_bytes);
+  auto* ctx = static_cast<SharedOwnerCtx*>(data_ptr.get_context());
+  ctx->replication->global_shape = size.vec();
+  ctx->replication->dtype = dtype;
+  // The storage is one copy (copy 0, through composite_addr): that is what
+  // every unified read path and storage-size check sees.
+  auto storage_impl = c10::make_intrusive<SpyreStorageImpl>(
+      c10::StorageImpl::use_byte_size_t(),
+      static_cast<int64_t>(copy_device_bytes), std::move(data_ptr),
+      &SpyreAllocator::instance());
+
+  constexpr c10::DispatchKeySet pu1_dks(c10::DispatchKey::PrivateUse1);
+  auto tensor = at::detail::make_tensor_base<SpyreTensorImpl>(
+      c10::Storage(std::move(storage_impl)), pu1_dks,
+      c10::scalarTypeToTypeMeta(dtype));
+  auto* impl = static_cast<SpyreTensorImpl*>(tensor.unsafeGetTensorImpl());
+  impl->set_sizes_contiguous(size);
+  impl->spyre_layout = layout;
+  impl->dma_sizes = size.vec();
+  impl->dma_strides = tensor.strides().vec();
+  return tensor;
+}
+
 bool spyre_is_sharded(const at::Tensor& tensor) {
   if (!tensor.is_privateuseone() || !tensor.has_storage()) return false;
   auto* ctx =
@@ -2067,16 +2118,78 @@ void spyre_mark_replicated(const at::Tensor& tensor) {
   auto* ctx =
       static_cast<SharedOwnerCtx*>(tensor.storage().data_ptr().get_context());
   TORCH_CHECK(ctx != nullptr, "cannot mark empty Spyre storage as replicated");
-  TORCH_CHECK(!ctx->sharding.has_value() && ctx->shard_view == nullptr,
+  TORCH_CHECK(!ctx->sharding.has_value() && ctx->shard_view == nullptr &&
+                  ctx->replica_addrs.empty(),
               "only unified Spyre storage can be marked as replicated");
-  ctx->replicated = true;
+  ReplicatedStorageInfo info;
+  info.locality = ReplicaLocality::kUnified;
+  info.num_copies = 1;
+  info.copy_device_bytes = get_device_size_in_bytes(
+      SpyreTensorLayout(tensor.sizes().vec(), tensor.scalar_type()));
+  info.global_shape = tensor.sizes().vec();
+  info.dtype = tensor.scalar_type();
+  ctx->replication = std::move(info);
 }
 
 bool spyre_is_replicated(const at::Tensor& tensor) {
-  if (!tensor.is_privateuseone() || !tensor.has_storage()) return false;
+  return replication_of(tensor) != nullptr;
+}
+
+const ReplicatedStorageInfo* replication_of(const at::Tensor& tensor) {
+  if (!tensor.is_privateuseone() || !tensor.has_storage()) return nullptr;
   auto* ctx =
       static_cast<SharedOwnerCtx*>(tensor.storage().data_ptr().get_context());
-  return ctx != nullptr && ctx->replicated;
+  if (ctx == nullptr || !ctx->replication.has_value()) return nullptr;
+  return &*ctx->replication;
+}
+
+bool spyre_is_localized_replica(const at::Tensor& tensor) {
+  const ReplicatedStorageInfo* info = replication_of(tensor);
+  return info != nullptr && info->locality != ReplicaLocality::kUnified;
+}
+
+at::Tensor spyre_replica_view(const at::Tensor& replicated,
+                              int64_t replica_index) {
+  TORCH_CHECK(spyre_is_localized_replica(replicated),
+              "expected a per-core or per-HBM-group Replicate() tensor");
+  auto* owner = static_cast<SharedOwnerCtx*>(
+      replicated.storage().data_ptr().get_context());
+  const auto& info = *owner->replication;
+  TORCH_CHECK(replica_index >= 0 &&
+                  replica_index < static_cast<int64_t>(info.num_copies),
+              "replica index ", replica_index, " is out of range for ",
+              info.num_copies, " copies");
+  TORCH_CHECK(static_cast<size_t>(replica_index) < owner->replica_addrs.size(),
+              "replica storage has no allocation for copy ", replica_index);
+  flex::Chunk chunk = owner->replica_addrs[replica_index].chunks()[0];
+  TORCH_CHECK(chunk.size >= info.copy_device_bytes, "chunk for copy ",
+              replica_index, " is too small");
+  chunk.size = info.copy_device_bytes;
+
+  // The same single-chunk view context as a shard view: it keeps the parent
+  // storage (and with it every copy) alive.
+  auto view_ctx = std::make_unique<ShardViewCtx>(
+      flex::CompositeAddress(chunk), owner->device_id, replicated.storage());
+  view_ctx->owner.shard_view = view_ctx.get();
+  void* owner_ctx = static_cast<void*>(&view_ctx->owner);
+  c10::DataPtr view_ptr(owner_ctx, owner_ctx, &delete_shard_view,
+                        replicated.device());
+  view_ctx.release();  // now owned by view_ptr's deleter
+
+  auto storage_impl = c10::make_intrusive<SpyreStorageImpl>(
+      c10::StorageImpl::use_byte_size_t(),
+      static_cast<int64_t>(info.copy_device_bytes), std::move(view_ptr),
+      &SpyreAllocator::instance());
+  constexpr c10::DispatchKeySet pu1_dks(c10::DispatchKey::PrivateUse1);
+  auto view = at::detail::make_tensor_base<SpyreTensorImpl>(
+      c10::Storage(std::move(storage_impl)), pu1_dks,
+      c10::scalarTypeToTypeMeta(info.dtype));
+  auto* impl = static_cast<SpyreTensorImpl*>(view.unsafeGetTensorImpl());
+  impl->set_sizes_contiguous(info.global_shape);
+  impl->spyre_layout = SpyreTensorLayout(info.global_shape, info.dtype);
+  impl->dma_sizes = info.global_shape;
+  impl->dma_strides = view.strides().vec();
+  return view;
 }
 
 uint64_t shard_device_address(const at::Tensor& sharded, int64_t shard_index,
@@ -2117,6 +2230,48 @@ uint64_t shard_device_address(const at::Tensor& sharded, int64_t shard_index,
       flex::CompositeAddress(chunk));
 }
 
+uint64_t replica_device_address(const at::Tensor& replicated,
+                                int64_t replica_index,
+                                int64_t expected_num_copies,
+                                int64_t expected_copy_bytes) {
+  // Launch-time check that the tensor is replicated the way the kernel was
+  // compiled for: a localized replica with that copy count and copy size.
+  TORCH_CHECK(spyre_is_localized_replica(replicated),
+              "the kernel was compiled for a per-core or per-HBM-group "
+              "Replicate() tensor, but got another tensor");
+  auto* owner = static_cast<SharedOwnerCtx*>(
+      replicated.storage().data_ptr().get_context());
+  const auto& info = *owner->replication;
+  TORCH_CHECK(
+      static_cast<int64_t>(info.num_copies) == expected_num_copies &&
+          static_cast<int64_t>(info.copy_device_bytes) == expected_copy_bytes,
+      "replicated tensor has ", info.num_copies, " copies of ",
+      info.copy_device_bytes, " bytes, but the kernel was compiled for ",
+      expected_num_copies, " copies of ", expected_copy_bytes, " bytes");
+  TORCH_CHECK(replica_index >= 0 && replica_index < expected_num_copies,
+              "replica index ", replica_index, " is out of range for ",
+              expected_num_copies, " copies");
+  // Core c starts at the beginning of its copy, which is only right for the
+  // whole tensor.
+  TORCH_CHECK(
+      replicated.storage_offset() == 0 && replicated.is_contiguous() &&
+          replicated.sizes().equals(c10::IntArrayRef(info.global_shape)),
+      "non-unified kernels need whole replicated tensors, not views "
+      "of them (got ",
+      replicated.sizes(), " at storage offset ", replicated.storage_offset(),
+      " of ", info.global_shape, ")");
+  TORCH_CHECK(static_cast<size_t>(replica_index) < owner->replica_addrs.size(),
+              "replica storage has no allocation for copy ", replica_index);
+  flex::Chunk chunk = owner->replica_addrs[replica_index].chunks()[0];
+  TORCH_CHECK(chunk.size >= info.copy_device_bytes, "chunk for copy ",
+              replica_index, " is not an addressable chunk of one copy");
+  chunk.size = info.copy_device_bytes;
+  // Non-owning single-chunk address, used only for translation; the
+  // tensor (held by the launch) keeps the allocation alive.
+  return SpyreAllocator::instance().compositeAddressToDeviceAddress(
+      flex::CompositeAddress(chunk));
+}
+
 at::Tensor& spyre_set_storage(at::Tensor& result, at::Storage storage,
                               int64_t storage_offset, c10::IntArrayRef size,
                               c10::IntArrayRef stride) {
@@ -2129,9 +2284,17 @@ at::Tensor& spyre_set_storage(at::Tensor& result, at::Storage storage,
   // rebinding is a metadata-only no-op on the per-shard allocations, which
   // is what set_(source) of an identically-shaped sharded tensor and the
   // aliasing patterns built on it need.
+  TORCH_CHECK(!spyre_is_localized_replica(result),
+              "set_ is not supported on per-core or per-HBM-group replicated "
+              "Spyre tensors");
   if (storage.device().is_privateuseone() &&
       storage.data_ptr().get_context() != nullptr) {
     auto* ctx = static_cast<SharedOwnerCtx*>(storage.data_ptr().get_context());
+    // Rebinding to one copy of a localized replica would make writes reach
+    // that copy alone.
+    TORCH_CHECK(ctx->replica_addrs.empty(),
+                "set_ is not supported on per-core or per-HBM-group "
+                "replicated Spyre storage");
     if (ctx->sharding.has_value()) {
       const ShardedStorageInfo& info = *ctx->sharding;
       bool geometry_ok = storage_offset == 0 &&
@@ -2568,6 +2731,56 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
   }
 }
 
+// Copy a CPU tensor into every copy of a per-core or per-HBM-group replica,
+// each through the ordinary layout-aware copy into a single-chunk view of
+// that copy. Synchronous, like copy_sharded. Only whole-tensor copies from
+// the CPU are supported: any other write would leave the copies different.
+void copy_into_replicated(const at::Tensor& self, const at::Tensor& dst) {
+  const ReplicatedStorageInfo& info = *replication_of(dst);
+  TORCH_CHECK(self.is_cpu(),
+              "per-core and per-HBM-group replicas can only be written from "
+              "the CPU (every copy must be written; got a copy from ",
+              self.device(), ")");
+  TORCH_CHECK(dst.storage_offset() == 0 && dst.is_contiguous() &&
+                  dst.sizes().equals(c10::IntArrayRef(info.global_shape)) &&
+                  dst.scalar_type() == info.dtype,
+              "per-core and per-HBM-group replicas only support copies into "
+              "the whole tensor (got ",
+              dst.sizes(), " ", dst.scalar_type(), " at storage offset ",
+              dst.storage_offset(), " of ", info.global_shape, " ", info.dtype,
+              ")");
+  TORCH_CHECK(self.sizes() == dst.sizes(),
+              "copy shape mismatch: ", self.sizes(), " vs ", dst.sizes());
+  TORCH_CHECK(self.dtype() == dst.dtype(),
+              "replicas can only be copied to the device without a dtype "
+              "change (got ",
+              self.dtype(), " -> ", dst.dtype(), ")");
+  const at::Tensor staging = self.contiguous();
+  SpyreStream stream = getCurrentStream(dst.device());
+  // Enqueue every copy's DMA and synchronize once. Both the host staging and
+  // the copy views must outlive the DMAs: flex keeps the raw CompositeAddress
+  // pointer, which lives in the view's ShardViewCtx and is freed when the
+  // view tensor is destroyed (see the whole-tensor path of copy_sharded).
+  std::vector<at::Tensor> copies;
+  copies.reserve(info.num_copies);
+  try {
+    for (int64_t k = 0; k < static_cast<int64_t>(info.num_copies); ++k) {
+      copies.push_back(spyre_replica_view(dst, k));
+      stream.copyAsync(staging, copies.back());
+    }
+    stream.synchronize();
+  }
+  catch (...) {
+    // Copies already enqueued still read the views and staging above.
+    try {
+      stream.synchronize();
+    }
+    catch (...) {
+    }
+    throw;
+  }
+}
+
 }  // namespace
 
 at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
@@ -2580,6 +2793,12 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
     // Sharded copies are blocking by contract; non_blocking is honored by
     // completing before return.
     copy_sharded(self, dst);
+    return dst;
+  }
+  if (spyre_is_localized_replica(dst)) {
+    // Every copy is written; reads of a localized replica (self) need no
+    // branch: its composite address is copy 0, an ordinary unified tensor.
+    copy_into_replicated(self, dst);
     return dst;
   }
   // Reject a Spyre tensor without a device layout (a dtype view) before any
@@ -2790,6 +3009,10 @@ const at::Tensor& spyre_resize_(
   if (self.sizes() == size_int && self.is_contiguous()) {
     return self;
   }
+  // Reallocation would keep only one copy of a localized replica.
+  TORCH_CHECK(!spyre_is_localized_replica(self),
+              "resize_ is not supported on per-core or per-HBM-group "
+              "replicated Spyre tensors");
   TORCH_CHECK(memory_format_opt != c10::MemoryFormat::Preserve,
               "aten::resize_ does not support MemoryFormat::Preserve");
   TORCH_CHECK(!memory_format_opt.has_value() ||
@@ -3088,6 +3311,25 @@ void fill_sharded(const at::Tensor& sharded, double value) {
   }
 }
 
+// Fill every copy of a per-core or per-HBM-group replica, so the copies stay
+// equal. Only whole replicated tensors may be filled.
+void fill_replicated(const at::Tensor& replicated, double value) {
+  const ReplicatedStorageInfo& info = *replication_of(replicated);
+  TORCH_CHECK(
+      replicated.storage_offset() == 0 && replicated.is_contiguous() &&
+          replicated.sizes().equals(c10::IntArrayRef(info.global_shape)) &&
+          replicated.scalar_type() == info.dtype,
+      "per-core and per-HBM-group replicas only support whole-tensor "
+      "fills (got ",
+      replicated.sizes(), " ", replicated.scalar_type(), " at storage offset ",
+      replicated.storage_offset(), " of ", info.global_shape, " ", info.dtype,
+      ")");
+  for (int64_t k = 0; k < static_cast<int64_t>(info.num_copies); ++k) {
+    at::Tensor copy = spyre_replica_view(replicated, k);
+    launch_device_fill(get_composite_address(copy), value, copy.scalar_type());
+  }
+}
+
 }  // namespace
 
 at::Tensor spyre_fill_tensor(const at::Tensor& self, double value) {
@@ -3100,6 +3342,10 @@ at::Tensor spyre_fill_tensor(const at::Tensor& self, double value) {
   // and rejects anything but the whole tensor.
   if (spyre_is_sharded(self)) {
     fill_sharded(self, value);
+    return self;
+  }
+  if (spyre_is_localized_replica(self)) {
+    fill_replicated(self, value);
     return self;
   }
 

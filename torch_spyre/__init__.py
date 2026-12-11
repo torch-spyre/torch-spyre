@@ -265,6 +265,7 @@ def make_spyre_module() -> types.ModuleType:
     from torch_spyre._sharded_api import (
         is_replicated,
         is_sharded,
+        replication_info,
         sharding_info,
         to_sharded,
     )
@@ -272,6 +273,7 @@ def make_spyre_module() -> types.ModuleType:
     mod.to_sharded = to_sharded
     mod.is_sharded = is_sharded
     mod.is_replicated = is_replicated
+    mod.replication_info = replication_info
     mod.sharding_info = sharding_info
     mod._is_compiled = lambda: True
     mod.memory = memory

@@ -366,18 +366,24 @@ def generate_bundle(
     # that call_kernel passes tensors to .run().
     kernel_arg_sym_indices.sort(key=lambda idx: symbol_kinds[idx].arg_index)
 
-    # Non-unified (sharded) tensors: one input_arg per (arg_index, core), each
-    # an independent start address. Deduplicated across SDSCs like kernel args.
+    # Non-unified tensors: one input_arg per independent start address, each
+    # resolved at launch. A sharded tensor has one per (arg_index, core); a
+    # per-core or per-HBM-group replica one per (arg_index, copy), shared by
+    # the cores that read that copy. Deduplicated across SDSCs like kernel
+    # args.
+    def _per_core_key(sk: SymbolKind) -> tuple[int, str, int]:
+        if sk.is_replica_kernel:
+            return (sk.arg_index, "replica", sk.replica_idx)
+        return (sk.arg_index, "shard", sk.core_idx)
+
     shard_sym_indices, shard_dup_canonical = _dedup_syms(
         symbol_kinds,
-        matches=lambda sk: sk.is_shard_kernel,
-        key=lambda sk: (sk.arg_index, sk.core_idx),
+        matches=lambda sk: sk.is_shard_kernel or sk.is_replica_kernel,
+        key=_per_core_key,
     )
-    shard_sym_indices.sort(
-        key=lambda idx: (symbol_kinds[idx].arg_index, symbol_kinds[idx].core_idx)
-    )
+    shard_sym_indices.sort(key=lambda idx: _per_core_key(symbol_kinds[idx]))
     shard_names: dict[int, str] = {
-        idx: f"%arg_{symbol_kinds[idx].arg_index}_shard_{symbol_kinds[idx].core_idx}"
+        idx: "%arg_{}_{}_{}".format(*_per_core_key(symbol_kinds[idx]))
         for idx in shard_sym_indices
     }
 
@@ -424,7 +430,8 @@ def generate_bundle(
         # device_mem_allocate, not as a function parameter.
         emit_pool_param = has_pool and _spyre_config.frontend_pool_allocation
         # Built in lock-step with the params list so the two can never diverge.
-        # Order: pool (when frontend_pool_allocation), kernel addresses, shards.
+        # Order: pool (when frontend_pool_allocation), kernel addresses, shards
+        # and replica copies.
         param_symbol_kinds: list[SymbolKind] = []
         if (
             emit_pool_param
@@ -650,7 +657,7 @@ def generate_bundle(
                     )
                     pool_addi_emitted[value] = addi_ssa
                 sym_canonical[sym_idx] = pool_addi_emitted[value]
-            elif sk is not None and sk.is_shard_kernel:
+            elif sk is not None and (sk.is_shard_kernel or sk.is_replica_kernel):
                 continue  # replaced by function parameter; resolved via sym_canonical
             else:
                 f.write(f"\t\t%sym_{sym_idx + 1} = arith.constant {value} : index\n")

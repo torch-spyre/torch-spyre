@@ -19,10 +19,14 @@ __all__: list[str] = [
     "SymbolicArgKind",
     "_SpyreStreamBase",
     "_resolve_symbolic_args",
+    "_spyre_empty_replicated",
     "_spyre_empty_sharded",
     "_spyre_is_replicated",
     "_spyre_is_sharded",
     "_spyre_mark_replicated",
+    "_spyre_replica_to_cpu",
+    "_spyre_replication_info",
+    "_spyre_replication_signature",
     "_spyre_sharding_info",
     "current_stream",
     "default_stream",
@@ -90,6 +94,20 @@ def _spyre_empty_sharded(
 def _spyre_is_sharded(tensor: torch.Tensor) -> bool: ...
 def _spyre_mark_replicated(tensor: torch.Tensor) -> None: ...
 def _spyre_is_replicated(tensor: torch.Tensor) -> bool: ...
+def _spyre_replication_info(tensor: torch.Tensor) -> dict[str, object]: ...
+def _spyre_empty_replicated(
+    size: list[int],
+    dtype: torch.dtype,
+    locality: str,
+    num_cores: int,
+    device: torch.device | None = None,
+) -> torch.Tensor: ...
+def _spyre_replica_to_cpu(
+    replicated: torch.Tensor, replica_index: int
+) -> torch.Tensor: ...
+def _spyre_replication_signature(
+    tensor: torch.Tensor,
+) -> tuple[str, int, tuple[int, ...] | None] | None: ...
 def _spyre_sharding_info(tensor: torch.Tensor) -> dict[str, object]: ...
 def _correction_upload_stats() -> dict[str, int]: ...
 def _correction_reads_inputs(hcm_json: str) -> list[bool]: ...
@@ -509,6 +527,7 @@ class SymbolicArgKind:
     kAddress: typing.ClassVar[SymbolicArgKind]
     kDimension: typing.ClassVar[SymbolicArgKind]
     kShardAddress: typing.ClassVar[SymbolicArgKind]
+    kReplicaAddress: typing.ClassVar[SymbolicArgKind]
     __members__: typing.ClassVar[dict[str, SymbolicArgKind]]
     def __eq__(self, other: typing.Any) -> bool: ...
     def __hash__(self) -> int: ...

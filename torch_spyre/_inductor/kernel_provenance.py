@@ -88,6 +88,8 @@ _EXPECTED_TENSOR_ARG_SCHEMA = {
     "replicated_scalar": "bool",
     "non_unified_shard_bytes": "int",
     "non_unified_shard_dim": "Symbol | None",
+    "replica_copy_bytes": "int",
+    "replica_core_map": "tuple[int, ...] | None",
     "stride_map": "list[int] | None",
 }
 _EXPECTED_TENSOR_WORK_DIVISION_SCHEMA = {
@@ -372,6 +374,12 @@ def _canonical_tensor_arg(arg: TensorArg) -> object:
     # identity; ordinary tensors keep their exact pre-field key.
     if arg.non_unified_shard_dim is not None:
         result["non_unified_shard_dim"] = _canonical_value(arg.non_unified_shard_dim)
+    # Localized replicas only, same rule: the copy size is checked at launch
+    # and the core map decides which copy each core's start address names.
+    if arg.replica_copy_bytes:
+        result["replica_copy_bytes"] = arg.replica_copy_bytes
+    if arg.replica_core_map is not None:
+        result["replica_core_map"] = list(arg.replica_core_map)
     # stride_map is left out: it only guides binding the coordinates, so its
     # effect is already in device_coordinates.
     return result
