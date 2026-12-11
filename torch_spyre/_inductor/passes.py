@@ -86,6 +86,7 @@ from .insert_restickify import (
 )
 from .enforce_indirect_access_layout import enforce_indirect_access_layout
 from .fold_shared_indirect_dims import fold_shared_indirect_dims
+from .normalize_indirect_access_indices import normalize_indirect_access_indices
 from .hbm_pool_planning import hbm_pool_planning
 from .sharded_hbm import plan_sharded_hbm
 from .work_division import (
@@ -309,7 +310,11 @@ class CustomPrePasses(_SpyreGraphPassPipeline):
     """
 
     def __init__(self):
-        super().__init__([materialize_hinted_views, collect_spyre_hints])
+        passes = [materialize_hinted_views, collect_spyre_hints]
+        if config.wrap_negative_indices:
+            # The index wrap must land in a real buffer, so it runs before lowering.
+            passes.insert(0, normalize_indirect_access_indices)
+        super().__init__(passes)
 
 
 class CustomPostPasses(_SpyreGraphPassPipeline):
