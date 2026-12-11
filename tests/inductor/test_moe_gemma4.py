@@ -245,14 +245,6 @@ TOPK_STICK_INCOMPATIBLE_EAGER = _xfail(
     "stick incompatibility",
     "no mechanism to resolve stick incompatibility",
 )
-# An FP32 softmax of a BF16 [12, 128] input, or a .float() of its [12, 8] top-k
-# mask, stages a DL16_TO_FP32 operand whose stick pair is on no single dim. This
-# fails before #4639 (wrong compiled / tied topk values) can be observed.
-STAGGERED_UPCAST = _xfail(
-    InductorError,
-    "#6486: staggered read with no unique num-sticks dim on an FP32 upcast",
-    "staggered read with no unique num-sticks dim",
-)
 INDEX_2D = _xfail(
     NotImplementedError,
     "#1219: aten::index.Tensor supports only a 1-D index",

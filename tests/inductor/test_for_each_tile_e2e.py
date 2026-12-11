@@ -2824,6 +2824,27 @@ class TestASymbolicTripCountRunsAtEverySize(_DynamoResetTestCase):
             )
         self.assertEqual(counters["stats"]["unique_graphs"], 1)
 
+    def test_softmax_row_tiled_dynamic_sizes(self):
+        from torch._dynamo.utils import counters
+
+        counters.clear()
+        torch.manual_seed(0)
+        x = torch.randn(512, 128, dtype=torch.float16)
+        y = x.to(DEVICE_NAME, dynamic={0: self.SPEC})
+        compiled = torch.compile(
+            lambda tensor: softmax_row_tiled_fn(tensor, tile_size=32),
+            fullgraph=True,
+        )
+
+        for rows in (128, 64, 512, 96, 256):
+            y.resize_((rows, 128))
+            out = compiled(y).cpu().float()
+            ref = torch.softmax(x[:rows].float(), dim=-1)
+            torch.testing.assert_close(
+                out, ref, atol=2e-2, rtol=2e-2, msg=f"at {rows} rows"
+            )
+        self.assertEqual(counters["stats"]["unique_graphs"], 1)
+
 
 def _length_tiled_sum_and_mean_fn(x: torch.Tensor):
     """Sum over a varying length, then divide by the length after the loop."""
