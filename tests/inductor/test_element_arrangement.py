@@ -1788,22 +1788,52 @@ class TestEAShuffle:
                 reset_dynamo=True,
             )
 
-    @pytest.mark.xfail(
-        raises=InductorError,
-        strict=True,
-        reason="6676: EA shuffle for sliced operands is not yet supported",
-        match="no mechanism to resolve stick incompatibility",
-    )
     @_FP16
-    def test_ea_shuffle_of_sliced_operand(self, fp16):
-        """A staggered operand sliced out of a larger buffer and shuffled."""
+    @pytest.mark.parametrize(
+        "shape", [(4, 128), (3, 256), (64, 256)], ids=lambda s: shapes2key((s,))
+    )
+    @pytest.mark.parametrize("program", ["convert_then_slice", "slice_then_convert"])
+    def test_ea_shuffle_of_sliced_operand(self, program, shape, fp16):
+        """A staggered operand sliced out of a larger buffer and shuffled (#6676).
 
-        def fn(x, y):
-            return x[:, 32:96].to(y.dtype) + y[:, 32:96]
+        The slice starts inside a stagger unit of the downcast result (32:96 of
+        128 fp16 columns), so no layout of the sliced result can serve the add:
+        the fp32 input is restickified before the downcast instead. Whether the
+        conversion runs before or after the slice, the add reads the same
+        elements. Small integers are exact in every dtype on the path.
+        """
+        if program == "convert_then_slice":
 
-        x = torch.randn(4, 128, dtype=torch.float32).to(DEVICE_NAME)
-        y = torch.randn(4, 128, dtype=fp16).to(DEVICE_NAME)
-        _run(fn, x, y, reset_dynamo=True)
+            def fn(x, y):
+                return x.to(y.dtype)[:, 32:96] + y[:, 32:96]
+
+        else:
+
+            def fn(x, y):
+                return x[:, 32:96].to(y.dtype) + y[:, 32:96]
+
+        self._check(fn, shape, fp16, ea=EA.FP32_TO_DL16, reset_dynamo=True)
+
+    @expects_raise
+    @_FP16
+    def test_ea_shuffle_of_sliced_operand_one_row(self, fp16):
+        """One row leaves no dim to move the fp32 stick onto, so it is rejected.
+
+        TODO(#5556): restickify the staggered tensor itself, so a slice of it
+        can be read back; until then this fails at compile time, not with wrong
+        values.
+        """
+        with pytest.raises(
+            (InductorError, BackendCompilerFailed),
+            match="no mechanism to resolve stick incompatibility",
+        ):
+            self._check(
+                lambda x, y: x.to(y.dtype)[:, 32:96] + y[:, 32:96],
+                (1, 128),
+                fp16,
+                ea=EA.FP32_TO_DL16,
+                reset_dynamo=True,
+            )
 
 
 class TestEAValidateOps:

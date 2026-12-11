@@ -796,15 +796,16 @@ def _typecast_layouts(
     out_coords = host_coordinates(output, output_dep, None)
 
     sources = [stl]
-    # ReStickifyOpHBM supports only fp16 in the STANDARD arrangement, so the output
-    # of a conversion from fp16 cannot be restickified. Add candidates from the
-    # input's alternate layouts, so the optimizer restickifies the input just
-    # before the conversion instead. Not for a relocated input: the input edge is
-    # restickified to the relocation (compute_restickify_needed), so an output
-    # derived from any other stick dim could not be fed.
+    # ReStickifyOpHBM supports only fp16 and fp32 in the STANDARD arrangement
+    # (#5486 added fp32), so the output of a conversion from either cannot be
+    # restickified. Add candidates from the input's alternate layouts, so the
+    # optimizer restickifies the input just before the conversion instead. Not
+    # for a relocated input: the input edge is restickified to the relocation
+    # (compute_restickify_needed), so an output derived from any other stick dim
+    # could not be fed.
     if (
         relocated is None
-        and stl.device_dtype == DataFormats.SEN169_FP16
+        and stl.device_dtype in (DataFormats.SEN169_FP16, DataFormats.IEEE_FP32)
         and input_ea == ElementArrangement.STANDARD
     ):
         in_coords = host_coordinates(in_layout, dep, None)
