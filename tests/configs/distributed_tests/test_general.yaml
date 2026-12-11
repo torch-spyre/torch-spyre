@@ -20,3 +20,6 @@ test_suite_config:
     # A device-agnostic FX graph cache entry compiled on card 0 runs on card 1
     - path: ${TORCH_DEVICE_ROOT}/tests/distributed/test_device_agnostic_cache_cards.py
       unlisted_test_mode: mandatory_success
+    # A new thread runs on the runtime's card when set_device and LOCAL_RANK differ
+    - path: ${TORCH_DEVICE_ROOT}/tests/distributed/test_thread_device.py
+      unlisted_test_mode: mandatory_success
