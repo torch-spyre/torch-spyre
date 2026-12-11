@@ -304,3 +304,150 @@ def test_a_loop_over_a_dim_declared_with_an_explicit_layout_is_right_at_every_si
 
     assert counters["stats"]["unique_graphs"] == 1
     assert _kernel_cache_entries() == 1
+
+
+# #6745: torch.cat over declared tensors, then a for_each_tile loop over the
+# result. The cat writes the second input starting at the first input's declared
+# size, and a start position that depends on a declared size is refused (#6651).
+# Two forms that keep each declared size inside a loop work.
+CAT_DTYPE = torch.bfloat16
+CAT_TILE = 38
+CAT_MIN, CAT_MAX = 76, 608
+CAT_FEATURES, CAT_OUT = 64, 48
+CAT_SPEC = {"min": CAT_MIN, "max": CAT_MAX, "granularity": CAT_TILE}
+CAT_COMBINED_SPEC = {
+    "min": 2 * CAT_MIN,
+    "max": 2 * CAT_MAX,
+    "granularity": CAT_TILE,
+}
+# Rows of the first input; the second takes them in reverse order.
+CAT_ROWS = (342, 608, 76, 152, 532, 266, 418)
+# The issue's 7 pairs, plus the joined tensor's declared edges: 76 + 76 = 152
+# rows (4 trips) and 608 + 608 = 1216 rows (32 trips).
+CAT_EDGE_PAIRS = tuple(zip(CAT_ROWS, reversed(CAT_ROWS))) + (
+    (CAT_MIN, CAT_MIN),
+    (CAT_MAX, CAT_MAX),
+)
+# bf16 results against an fp32 reference: the measured max error is 0.016.
+CAT_ATOL = CAT_RTOL = 5e-2
+
+
+def tiled_matmul(x, w, lo, hi):
+    """x @ w, one tile of CAT_TILE rows per trip of a for_each_tile loop."""
+    torch._check(x.shape[0] >= lo)
+    torch._check(x.shape[0] <= hi)
+    torch._check(x.shape[0] % CAT_TILE == 0)
+
+    def body(_carry, tiles):
+        (tile,) = tiles
+        return None, torch.matmul(tile, w)
+
+    _carry, out = for_each_tile(body, (x,), dims=(0,), tile_size=CAT_TILE, out_dim=0)
+    return out
+
+
+def cat_then_loop(a1, a2, w):
+    return tiled_matmul(torch.cat((a1, a2), dim=0), w, 2 * CAT_MIN, 2 * CAT_MAX)
+
+
+def loop_over_combined(x, w):
+    return tiled_matmul(x, w, 2 * CAT_MIN, 2 * CAT_MAX)
+
+
+def one_loop_per_input(a1, a2, w):
+    return (
+        tiled_matmul(a1, w, CAT_MIN, CAT_MAX),
+        tiled_matmul(a2, w, CAT_MIN, CAT_MAX),
+    )
+
+
+# Experiments C (both inputs declared) and D (only the first declared) of #6745.
+CAT_REFUSED_CASES = ("both_declared", "one_declared")
+
+
+@pytest.mark.parametrize("case", CAT_REFUSED_CASES)
+@expects_raise
+def test_a_cat_over_declared_tensors_outside_a_loop_is_refused(case):
+    a1 = torch.randn(CAT_MAX, CAT_FEATURES, dtype=CAT_DTYPE).to(
+        DEVICE, dynamic={0: CAT_SPEC}
+    )
+    a2 = torch.randn(CAT_MAX, CAT_FEATURES, dtype=CAT_DTYPE)
+    a2 = (
+        a2.to(DEVICE, dynamic={0: CAT_SPEC})
+        if case == "both_declared"
+        else a2.to(DEVICE)
+    )
+    w = (torch.randn(CAT_FEATURES, CAT_OUT, dtype=CAT_DTYPE) * 0.125).to(DEVICE)
+    compiled = torch.compile(cat_then_loop, fullgraph=True)
+
+    # The second input's copy starts at 64 * (first input's declared rows).
+    with pytest.raises(
+        InductorError,
+        match=r"start position computed from a declared size .* starts at 64\*s\d+",
+    ):
+        compiled(a1, a2, w)
+
+
+def test_a_cat_on_the_host_with_the_combined_tensor_declared():
+    """The first form that works: join on the host, declare the joined tensor.
+
+    One loop over the combined rows, right at every size pair, one compile.
+    """
+    a1_cpu = torch.randn(CAT_MAX, CAT_FEATURES, dtype=CAT_DTYPE)
+    a2_cpu = torch.randn(CAT_MAX, CAT_FEATURES, dtype=CAT_DTYPE)
+    w_cpu = torch.randn(CAT_FEATURES, CAT_OUT, dtype=CAT_DTYPE) * 0.125
+    w = w_cpu.to(DEVICE)
+    compiled = torch.compile(loop_over_combined, fullgraph=True)
+
+    for r1, r2 in CAT_EDGE_PAIRS:
+        host = torch.cat((a1_cpu[:r1], a2_cpu[:r2]), dim=0)
+        x = host.to(DEVICE, dynamic={0: CAT_COMBINED_SPEC})
+        out = compiled(x, w).cpu().float()
+        torch.testing.assert_close(
+            out,
+            torch.matmul(host.float(), w_cpu.float()),
+            atol=CAT_ATOL,
+            rtol=CAT_RTOL,
+            msg=f"rows ({r1}, {r2})",
+        )
+
+    entries = torch._dynamo.eval_frame._debug_get_cache_entry_list(
+        loop_over_combined.__code__
+    )
+    assert len(entries) == 1
+
+
+def test_one_loop_per_declared_input_with_the_outputs_joined_after():
+    """The second form that works: a loop per declared input, no cat on the card.
+
+    Each input is moved once at the maximum and resized in place through the
+    size pairs, as the issue's reproducer does. The outputs are joined after
+    .cpu(). Right at every size pair, one compile.
+    """
+    a1_cpu = torch.randn(CAT_MAX, CAT_FEATURES, dtype=CAT_DTYPE)
+    a2_cpu = torch.randn(CAT_MAX, CAT_FEATURES, dtype=CAT_DTYPE)
+    w_cpu = torch.randn(CAT_FEATURES, CAT_OUT, dtype=CAT_DTYPE) * 0.125
+    a1 = a1_cpu.to(DEVICE, dynamic={0: CAT_SPEC})
+    a2 = a2_cpu.to(DEVICE, dynamic={0: CAT_SPEC})
+    w = w_cpu.to(DEVICE)
+    compiled = torch.compile(one_loop_per_input, fullgraph=True)
+
+    for index, r1 in enumerate(CAT_ROWS):
+        r2 = CAT_ROWS[-1 - index]
+        a1.resize_((r1, CAT_FEATURES))
+        a2.resize_((r2, CAT_FEATURES))
+        out1, out2 = compiled(a1, a2, w)
+        out = torch.cat((out1.cpu(), out2.cpu())).float()
+        host = torch.cat((a1_cpu[:r1], a2_cpu[:r2]), dim=0)
+        torch.testing.assert_close(
+            out,
+            torch.matmul(host.float(), w_cpu.float()),
+            atol=CAT_ATOL,
+            rtol=CAT_RTOL,
+            msg=f"rows ({r1}, {r2})",
+        )
+
+    entries = torch._dynamo.eval_frame._debug_get_cache_entry_list(
+        one_loop_per_input.__code__
+    )
+    assert len(entries) == 1
