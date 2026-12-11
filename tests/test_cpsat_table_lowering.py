@@ -1925,7 +1925,8 @@ def test_a_product_read_under_a_power_is_exact_as_its_pair():
 def test_parts_on_one_position_share_a_rank_and_a_pair_past_the_cap_is_refused():
     """u and v, one buffer's, take three distinct rows of five, which the Piecewise
     pairs with b > 3's two values: 6 entries, where ranking u and v apart would pair
-    2 * 3 * 2, some of no assignment. At a cap of 5 the pair is refused."""
+    2 * 3 * 2, some of no assignment. At a cap of 5 the pair is refused for a parent
+    that reads the Piecewise as a table, as a log does."""
     case = Case()
     pa = case.add_input("a", u=[1.0, 1.0, 2.0, 2.0, 1.0], v=[3.0, 3.0, 4.0, 5.0, 3.0])
     pb = case.add_input("b", b=[2.0, 6.0, 6.0, 2.0])
@@ -1941,7 +1942,7 @@ def test_parts_on_one_position_share_a_rank_and_a_pair_past_the_cap_is_refused()
         TableLoweringError,
         match="20 entries, past the cap of 5, and one from its parts 6",
     ) as caught:
-        TableLowering(case.inputs, cap=5).print(expr)
+        TableLowering(case.inputs, cap=5).print(sympy.log(expr))
     assert caught.value.node == expr
 
 
@@ -2249,6 +2250,115 @@ def test_a_max_too_wide_to_index_stays_linear_only_under_a_linear_reader(read, l
     else:
         with pytest.raises(TableLoweringError, match="past the cap of 16"):
             case.lower(expr, cap=16)
+
+
+# ------------------------------------------------------ a Piecewise as its arms
+
+
+def _arms(plan: AbstractRealization) -> list[AbstractRealization]:
+    assert type(plan) is SumRealization
+    return list(plan.terms)
+
+
+def test_a_piecewise_over_sums_too_wide_for_a_table_is_its_arms_and_exact():
+    """Each arm a sum of five residency literals with no table under a cap of 16, the
+    condition on two of them: a switch per arm over its sum, both on one rank of the
+    condition's four entries, the only table."""
+    case, first, second = _literal_sums(5)
+    x0, x1 = case.symbol("x0"), case.symbol("x1")
+    expr = sympy.Piecewise((first, sympy.Eq(x0, 1) | sympy.Eq(x1, 1)), (second, True))
+    plan = case.assert_exact(expr, cap=16)
+    taken, default = _arms(plan)
+    assert type(taken) is type(default) is SwitchRealization
+    assert type(taken.rest) is type(default.rest) is SumRealization
+    assert taken.index is default.index and type(taken.index) is CompactIndex
+    assert (taken.values, default.values) == ((0.0, 1.0), (1.0, 0.0))
+    assert _tables(case.model) == [4]
+
+
+def test_a_piecewise_on_one_literal_switches_on_the_literal_with_no_table():
+    case, first, second = _literal_sums(5)
+    x0 = case.symbol("x0")
+    expr = sympy.Piecewise((first, sympy.Eq(x0, 1)), (second, True))
+    plan = case.assert_exact(expr, cap=16)
+    assert all(
+        arm.index == InputIndex(case.inputs[x0][0], size=2) for arm in _arms(plan)
+    )
+    assert _tables(case.model) == []
+
+
+def test_the_first_arm_whose_condition_holds_is_the_arm_taken():
+    """Both conditions hold at x0 = x1 = 1, where the first arm is taken. The default
+    arm is a constant: one list on its condition's rank, and no switch."""
+    case, first, second = _literal_sums(5)
+    x0, x1 = case.symbol("x0"), case.symbol("x1")
+    expr = sympy.Piecewise(
+        (first, sympy.Eq(x0, 1)), (second, sympy.Eq(x1, 1)), (7.5, True)
+    )
+    plan = case.assert_exact(expr, cap=16)
+    assert [type(arm) for arm in _arms(plan)] == [
+        SwitchRealization,
+        SwitchRealization,
+        TableRealization,
+    ]
+
+
+def test_a_piecewise_as_its_arms_is_exact_under_a_coefficient_and_in_a_sum():
+    """The memory term the cost model prices under undecided residency: a Piecewise
+    of two sums on whether any override applies, scaled and added to other terms."""
+    case, first, second = _literal_sums(5)
+    x0, x1, x2 = (case.symbol(f"x{j}") for j in range(3))
+    inner = sympy.Piecewise(
+        (3.5 - x0, sympy.Eq(x0, 0) & sympy.Eq(x1, 0)), (2.25 - x1, True)
+    )
+    expr = 0.3 * sympy.Piecewise(
+        (first + inner, sympy.Eq(x1, 1) | sympy.Eq(x2, 1)), (second, True)
+    ) + sympy.Min(first, second)
+    case.assert_exact(expr, cap=16)
+
+
+def test_a_condition_too_wide_for_a_table_is_by_rung_and_its_piecewise_exact():
+    """An Or of conditions that reads five literals has no table under a cap of 16, and
+    neither has the And of three: each is on the max or min of its operands' truth,
+    false then true, and both arms switch on that rung, the default arm where the
+    condition is false."""
+    case, first, second = _literal_sums(5)
+    x = [case.symbol(f"x{j}") for j in range(5)]
+    any_of = (
+        (sympy.Eq(x[0], 1) & sympy.Eq(x[1], 1))
+        | (sympy.Eq(x[2], 1) & sympy.Eq(x[3], 0))
+        | sympy.Eq(x[4], 1)
+    )
+    all_of = (
+        (sympy.Eq(x[0], 1) | sympy.Eq(x[1], 1))
+        & (sympy.Eq(x[2], 1) | sympy.Eq(x[3], 0))
+        & sympy.Eq(x[4], 0)
+    )
+    for condition, is_min in ((any_of, False), (all_of, True)):
+        expr = sympy.Piecewise((first, condition), (second, True))
+        printer = Recording(case.inputs, cap=16)
+        plan = printer.print(expr)
+        truth = printer.printed[condition]
+        assert type(truth) is TableRealization and list(truth.values) == [False, True]
+        assert type(truth.index) is ExtremeIndex and truth.index.is_min == is_min
+        assert len(truth.index.rungs) == 3
+        assert [arm.index for arm in _arms(plan)] == [truth.index, truth.index]
+        _literal_sums(5)[0].assert_exact(expr, cap=16)
+
+
+def test_a_piecewise_with_no_arm_taken_is_refused_as_its_arms_too():
+    case, first, _ = _literal_sums(5)
+    expr = sympy.Piecewise((first, sympy.Eq(case.symbol("x0"), 1)))
+    with pytest.raises(TableLoweringError, match="no arm taken") as caught:
+        case.lower(expr, cap=16)
+    assert caught.value.node == expr
+
+
+def test_a_piecewise_whose_table_fits_keeps_its_table():
+    case, first, second = _literal_sums(5)
+    expr = sympy.Piecewise((first, sympy.Eq(case.symbol("x0"), 1)), (second, True))
+    plan, _ = case.lower(expr, cap=32)
+    assert type(plan) is TableRealization and plan.index.size == 32
 
 
 # ------------------------------------------------------------- the solver's maps
