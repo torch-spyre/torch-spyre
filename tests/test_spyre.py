@@ -612,6 +612,27 @@ class TestSpyre(TestCase):
         self.assertFalse(destination.is_pinned())
         torch.testing.assert_close(destination, expected, rtol=0, atol=0)
 
+    @parametrize(
+        "view",
+        [
+            subtest(lambda d: d[:4096].reshape(1, 4096).expand(4, 4096), name="expand"),
+            subtest(lambda d: d.reshape(64, 128)[:, 32:96], name="mid_stick_slice"),
+        ],
+    )
+    def test_non_blocking_staged_d2h(self, view):
+        # These views are copied out through a full-allocation CPU staging
+        # buffer and then viewed into dst on the host. A non-blocking copy
+        # must still wait for the DMA before that host step, or dst receives
+        # the staging buffer's stale contents and nothing fixes it later.
+        src = ((torch.arange(8192, dtype=torch.int64) % 31) + 1).to(torch.float16)
+        dev = src.to("spyre")
+        expected = view(src)
+        for _ in range(5):
+            destination = torch.zeros_like(expected)
+            destination.copy_(view(dev), non_blocking=True)
+            torch.accelerator.synchronize()
+            torch.testing.assert_close(destination, expected, rtol=0, atol=0)
+
     # The DCI-skip optimization must reject anything that is not a dense
     # same-format copy: for each layout below, dci_is_identity_copy has to
     # keep the conversion descriptor, and a round trip through the device

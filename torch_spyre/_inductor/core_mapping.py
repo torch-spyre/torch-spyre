@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
 from itertools import permutations, product
@@ -654,6 +654,18 @@ def matmul_reduction_dim(
         if dim not in outputs and all(dim in indexed for indexed in inputs)
     ]
     return reduced[0] if len(reduced) == 1 else None
+
+
+def split_reduction_dim(
+    splits: Mapping[Symbol, int], output_symbols: Collection[Symbol]
+) -> Symbol | None:
+    """Return the one split loop that the output does not index, or None.
+
+    The planner splits at most one reduction loop, so this is that loop. The
+    planner and codegen both use this rule to pick the K-fast loop.
+    """
+    split = [dim for dim, n in splits.items() if n > 1 and dim not in output_symbols]
+    return split[0] if len(split) == 1 else None
 
 
 def derive_core_mapping(
