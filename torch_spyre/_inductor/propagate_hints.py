@@ -257,6 +257,30 @@ def _snapshot_subgraph(sub_gm: torch.fx.GraphModule) -> list[_SnapshotEntry]:
     ]
 
 
+def reject_scan_without_scalar_outputs(graph: torch.fx.Graph) -> None:
+    """Reject a for_each_tile/scan graph with no ShapeEnv scalar support (#6544).
+
+    decompose_scan_to_while_loop later calls .item() on the loop index, which
+    raises a raw DataDependentOutputException when allow_scalar_outputs is
+    False -- set only when the enclosing torch.compile used fullgraph=True.
+    """
+    if not any(
+        n.op == "call_function" and n.target is torch.ops.higher_order.scan
+        for n in graph.nodes
+    ):
+        return
+    fake_mode = torch._guards.detect_fake_mode()
+    if fake_mode is None or fake_mode.shape_env is None:
+        return
+    if not fake_mode.shape_env.allow_scalar_outputs:
+        from torch_spyre._inductor.errors import Unsupported
+
+        raise Unsupported(
+            "for_each_tile needs torch.compile(..., fullgraph=True); without "
+            "it Inductor's scan-to-while_loop decomposition fails later."
+        )
+
+
 def collect_spyre_hints(graph: torch.fx.Graph) -> None:
     """
     Snapshot call_function nodes' (target, custom-meta, name) by topological

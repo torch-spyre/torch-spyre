@@ -335,6 +335,28 @@ class TestForEachTileE2E(_DynamoResetTestCase):
                     torch.testing.assert_close(inputs[2].cpu(), initial, atol=0, rtol=0)
 
     @expects_raise
+    def test_rejects_scan_without_scalar_outputs(self):
+        """#6544: torch.compile(fn) with no fullgraph builds a ShapeEnv that never
+        sets allow_scalar_outputs, so for_each_tile's loop index can't be read as a
+        scalar later. This is now a clear Unsupported naming fullgraph=True instead
+        of a raw DataDependentOutputException from deep inside Inductor.
+        """
+        from torch._inductor.exc import InductorError
+
+        def body(carry, tiles):
+            (tile,) = tiles
+            return carry, tile * 2
+
+        def fn(x):
+            _, out = for_each_tile(body, (x,), dims=0, tile_size=4, out_dim=0)
+            return out
+
+        x = torch.randn(8, 4, dtype=torch.float16).to(DEVICE_NAME)
+        compiled = torch.compile(fn)  # fullgraph defaults to False
+        with self.assertRaisesRegex(InductorError, "fullgraph=True"):
+            compiled(x)
+
+    @expects_raise
     def test_scatter_carry_rejects_interleaved_multi_stick_indices(self):
         from torch._inductor.exc import InductorError
 

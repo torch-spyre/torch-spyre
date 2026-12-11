@@ -66,6 +66,7 @@ from .wsr.for_each_tile_lowering import (
 from . import config
 from .propagate_hints import (
     collect_spyre_hints,
+    reject_scan_without_scalar_outputs,
 )
 from .wsr.propagate_named_dims import (
     propagate_named_dims,
@@ -309,7 +310,13 @@ class CustomPrePasses(_SpyreGraphPassPipeline):
     """
 
     def __init__(self):
-        super().__init__([materialize_hinted_views, collect_spyre_hints])
+        super().__init__(
+            [
+                reject_scan_without_scalar_outputs,
+                materialize_hinted_views,
+                collect_spyre_hints,
+            ]
+        )
 
 
 class CustomPostPasses(_SpyreGraphPassPipeline):
