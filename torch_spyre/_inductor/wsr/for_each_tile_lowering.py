@@ -952,10 +952,19 @@ class MarkerResolution(enum.Enum):
     operations would break coarse_tile.py's _validate_contiguous
     gapless-block invariant), even if other consumers of the same marker
     were inlined.
+
+    MUTATED_KEPT: some OTHER op in the group mutates the marker's own
+    buffer in place (e.g. an index_copy_/Scatter write into the exact tile
+    this marker reads), so inlining would substitute the marker's
+    pre-mutation input and silently discard that write. Like STAR_DEP_KEPT,
+    the marker stays live and every consumer's existing read is left as is,
+    so Inductor's own mutation ordering (not this pass) makes it observe
+    the write (#6412).
     """
 
     INLINE_ERASED = "inline_erased"
     STAR_DEP_KEPT = "star_dep_kept"
+    MUTATED_KEPT = "mutated_kept"
 
 
 def _marker_resolution(op: "ir.Operation") -> "MarkerResolution | None":
@@ -1663,7 +1672,9 @@ def _consume_tile_dim_markers(
     which has no index) reduction-coordinate check.
     """
     from torch._inductor.dependencies import MemoryDep, StarDep
+    from torch._inductor.ir import MutableBox, MutationLayoutSHOULDREMOVE
 
+    from torch_spyre._inductor.errors import Unsupported
     from torch_spyre._inductor.wsr.while_loop_bridge import (
         _substitute_direct_input_refs,
     )
@@ -1684,11 +1695,33 @@ def _consume_tile_dim_markers(
         read_writes_cache[id(op)] = (op, rw)
         return rw
 
+    # Names of every buffer some op in group_ops mutates in place (see
+    # MarkerResolution.MUTATED_KEPT, #6412). Raises rather than silently
+    # skipping an unresolved target: skipping would fall through to the
+    # unsafe inline-and-erase path below instead of failing loud.
+    mutated_buffer_names: set[str] = set()
+    for op in group_ops:
+        layout = getattr(op, "layout", None)
+        if not isinstance(layout, MutationLayoutSHOULDREMOVE):
+            continue
+        target = layout.target
+        while isinstance(target, MutableBox):
+            target = target.data
+        target_name = getattr(target, "get_name", lambda: None)()
+        if target_name is None:
+            raise Unsupported(
+                f"a for_each_tile group whose mutation target {target!r} on "
+                f"{op.get_name()!r} cannot be resolved to a buffer name "
+                "(unrecognized shape for the MUTATED_KEPT check, #6412)"
+            )
+        mutated_buffer_names.add(target_name)
+
     for marker_op in list(group_ops):
         dim = _marker_dim(marker_op)
         if dim is None:
             continue
         marker_name = marker_op.get_name()
+        marker_is_mutated = marker_name in mutated_buffer_names
 
         consumers: list[tuple[ir.Operation, Dep]] = []
         # One `consumers` entry per op (`break` on the first matching read),
@@ -1783,7 +1816,25 @@ def _consume_tile_dim_markers(
         # resolved.
         any_star_dep_consumer = False
         for consumer_op, consumer_dep in consumers:
-            if hasattr(consumer_op, "data"):
+            if marker_is_mutated:
+                # Some other op in the group mutates marker_op's own buffer
+                # in place (see mutated_buffer_names above /
+                # MarkerResolution.MUTATED_KEPT) -- inlining would silently
+                # substitute the marker's pre-mutation input for this read,
+                # discarding that write. Leave the read exactly as it is,
+                # whether it is a MemoryDep (ops.load(marker_name, ...)
+                # already resolves correctly as long as marker_op stays a
+                # live buffer) or a StarDep (no different from the existing
+                # StarDep branch below, which this condition also implies
+                # keeping materialized): no object reconstruction, no
+                # re-pointing, nothing to patch.
+                new_consumer = consumer_op
+                new_deps = [consumer_dep]
+                # No captured load-site coordinate when the marker is kept
+                # materialized rather than inlined (same reasoning as the
+                # StarDep branch below), so it is never classified consumed.
+                consumed_flags = [False]
+            elif hasattr(consumer_op, "data"):
                 # A consumer can independently read marker_input_name BEFORE
                 # inlining too -- e.g. a body op shaped like
                 # `x @ tile_dim_marker(x)` reads the marker's own input
@@ -1944,12 +1995,23 @@ def _consume_tile_dim_markers(
         # leave later consumers' MemoryDep/StarDep reads dangling (naming a
         # marker no longer present in `operations`).
         #
+        # If the marker's own buffer is mutated elsewhere in the group, it
+        # must stay materialized for every consumer's sake, the same way a
+        # StarDep consumer forces it to -- see mutated_buffer_names and
+        # MarkerResolution.MUTATED_KEPT above; marker_is_mutated being True
+        # already routed every consumer through the keep-as-is branch, so
+        # none of them were inlined to begin with. Checked before
+        # any_star_dep_consumer only because it is the more specific reason
+        # when both happen to hold; either alone is sufficient to keep.
+        #
         # If ANY consumer reached the marker via a StarDep, the marker must
         # stay materialized for that consumer's sake (see the StarDep branch
         # above) -- even when OTHER consumers were ComputedBuffers and had
         # the marker's transform inlined into them directly. Erasing here
         # would only be safe if every consumer was inlined.
-        if any_star_dep_consumer:
+        if marker_is_mutated:
+            marker_op.tile_marker_resolution = MarkerResolution.MUTATED_KEPT
+        elif any_star_dep_consumer:
             marker_op.tile_marker_resolution = MarkerResolution.STAR_DEP_KEPT
         else:
             # Only the ComputedBuffer/inline branch actually fuses the
