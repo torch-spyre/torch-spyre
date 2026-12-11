@@ -1101,7 +1101,7 @@ def test_cp_sat_calls_the_functor_at_every_candidate(weight_lx):
         model.add(division == i)
         resident = model.new_bool_var("resident")
         model.add(resident == int(weight_lx))
-        wrapper = types.SimpleNamespace(division=division, buffer=buffer)
+        wrapper = types.SimpleNamespace(division=division, facts=buffer)
         sym_map = {is_lx.name: resident}
         buffer_map = {
             sym.name: (wrapper, [cd.splits.get(key, 1) for cd in buffer.core_divisions])
@@ -1137,7 +1137,7 @@ def test_cp_sat_gates_the_price_on_residency_without_a_product():
     buffer = _decode_buffer()
     model = cp_model.CpModel()
     wrapper = types.SimpleNamespace(
-        division=model.new_int_var(0, len(DECODE_MENU) - 1, "div"), buffer=buffer
+        division=model.new_int_var(0, len(DECODE_MENU) - 1, "div"), facts=buffer
     )
     sym_map = {is_lx.name: model.new_bool_var("resident")}
     buffer_map = {

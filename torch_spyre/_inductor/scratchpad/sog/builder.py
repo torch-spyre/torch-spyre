@@ -525,12 +525,18 @@ class _Build:
     def _set_deferred_writes(self, plans: dict[str, DrainPlan]) -> None:
         for storage_name, plan in plans.items():
             storage = self.node_of[storage_name]
-            if isinstance(storage, ComputeNode):
-                storage.deferred_write = self.node_of[plan.anchor_op.get_name()]
-                if plan.collective is None:
-                    # The storage is held to the graph exit so nothing shares its
-                    # address before the drain reads it.
-                    storage.live_until = len(self.graph.order) - 1
+            if not isinstance(storage, ComputeNode):
+                continue
+            storage.deferred_write = self.node_of[plan.anchor_op.get_name()]
+            if plan.collective is None:
+                # The storage is held to the graph exit so nothing shares its
+                # address before the drain reads it.
+                storage.live_until = len(self.graph.order) - 1
+            # The push repoints every post-loop access at the drain.
+            accesses = {op.get_name() for op in plan.post_loop_accesses}
+            for edge in storage.out.edges:
+                if edge.dst.node is not None and edge.dst.node.name in accesses:
+                    edge.reads_drain = True
 
     def _set_division_menus(self) -> None:
         if self.menus is None:

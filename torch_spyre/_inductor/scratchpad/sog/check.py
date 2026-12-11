@@ -453,7 +453,12 @@ def _consumer_reads_the_edge_view(
     for edge in graph.data_edges:
         steps = sorted(edge.steps, key=lambda s: s.position or 0)
         source = steps[-1] if steps else edge.src.node
-        if source is None or not source.resident or edge.dst.view is None:
+        if (
+            source is None
+            or not source.resident
+            or edge.dst.view is None
+            or edge.reads_drain
+        ):
             continue
         expected = edge.read_view()
         if expected is not None and not edge.dst.view.same_partition(expected):

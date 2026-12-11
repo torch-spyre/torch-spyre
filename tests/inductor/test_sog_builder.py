@@ -192,7 +192,14 @@ def test_an_embedding_is_a_gather_with_a_table_and_an_index(builds):
         rand(100, 128),
     )
     node = build.node(GatherNode)
-    assert isinstance(node.index.edge.src.node, InputNode)
+    # The lowering re-lays the index out before the gather reads it, so walk back
+    # through those one-input copies to where the index comes from.
+    source = node.index.edge.src.node
+    while isinstance(source, PointwiseNode):
+        (port,) = source.in_ports()
+        source = port.edge.src.node
+    assert isinstance(source, InputNode)
+    assert source.layout.dtype == torch.int32
     assert node.table.edge is not None
     assert [port.name for port in node.in_ports()] == ["table", "index"]
 

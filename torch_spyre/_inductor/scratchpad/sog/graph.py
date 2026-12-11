@@ -111,6 +111,9 @@ class DataEdge:
     dst: InPort
     in_place: bool | None = None
     steps: list[Step] = field(default_factory=list)
+    # A post-loop access of a carry drained for a collective: it reads the HBM
+    # drain, not the carry's LX copy.
+    reads_drain: bool = False
 
     def ordered_steps(self) -> list[Step]:
         """The steps in the order the data passes through them: by position, or as

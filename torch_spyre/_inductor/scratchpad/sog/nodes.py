@@ -59,6 +59,7 @@ from torch_spyre._inductor.pass_utils import (
     direct_read_source_dep,
     find_matmul_generated_var,
     find_reduction_var,
+    get_matmul_n_size,
     host_coordinates,
     identify_matmul_inputs,
     indirect_info_from_op,
@@ -539,7 +540,8 @@ class MatmulNode(ComputeNode):
     x: InPort
     y: InPort
     k: Axis
-    n: Axis
+    # ``None`` when N has size one: no loop symbol walks it.
+    n: Axis | None
 
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:
@@ -556,7 +558,13 @@ class MatmulNode(ComputeNode):
             "x": _in_port("x", 0, x, op, axes),
             "y": _in_port("y", 1, y, op, axes),
             "k": axes[find_reduction_var([x, y], write)],
-            "n": axes[find_matmul_generated_var(y, x, write, op)],
+            # With N of size one, ``find_matmul_generated_var`` would fall back to
+            # the output's last var, a batch dim, as ``propagate_layouts`` knows.
+            "n": (
+                None
+                if get_matmul_n_size(op) == 1
+                else axes[find_matmul_generated_var(y, x, write, op)]
+            ),
         }
 
 
@@ -786,6 +794,12 @@ class ScatterNode(ComputeNode):
     ) -> dict[str, Any]:
         index_names, _, _ = indirect_info_from_op(op)
         reads = _memory_reads(op)
+        if not index_names:
+            # Into a size-1 dim Inductor folds the index to 0 in the store address,
+            # so only the load in the store function still reads it: the index is
+            # the read the value function does not make.
+            value_names = {dep.name for dep in op.data.get_reads()}
+            index_names = {d.name for d in reads if d.name not in value_names}
         index = _single([d for d in reads if d.name in index_names], "index", op)
         values = _single([d for d in reads if d.name not in index_names], "values", op)
         return {
