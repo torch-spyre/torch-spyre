@@ -44,7 +44,9 @@ from torch_spyre._inductor import config as ts_inductor_config
 from torch_spyre._inductor.pass_utils import op_read_writes
 from torch_spyre._inductor.patches import enable_spyre_context
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
-from torch_spyre._inductor.scratchpad.utils import calculate_liveness
+from torch_spyre._inductor.scratchpad.utils import liveness
+
+from legacy_loop_lifetimes import calculate_liveness
 
 try:
     from ortools.sat.python import cp_model  # noqa: F401
@@ -1488,14 +1490,18 @@ class TestIntermediateReadTwice(BaseTestScratchpadUsage):
 
 
 class TestLivenessIndicesAreDistinct(BaseTestScratchpadUsage):
-    """``calculate_liveness`` records one distinct op index per accessing op.
+    """``liveness`` records one distinct op index per accessing op.
+
+    ``scratchpad.utils.liveness`` is the production producer, built from a
+    ``LoopProgram``; ``calculate_liveness`` (``legacy_loop_lifetimes``) is the
+    test oracle it replaced, and must agree with it on this loop-free graph.
 
     ``rw.reads | rw.writes`` is a set of *dependencies*, not of names, so an op
     touching one buffer through two index expressions contributes two deps naming
     it; appending per dep would repeat that op's index. The repeat is invisible to
     ``start_time``/``end_time``, inflates ``read_count``, and would let a buffer
     written and read by the same op pass as an in-place parent -- so
-    ``calculate_liveness`` collapses it and
+    ``liveness`` collapses it and
     :class:`LifetimeBoundBuffer` asserts the result is strictly increasing.
 
     That assertion is exercised elsewhere over hand-built lists, which proves it
@@ -1505,10 +1511,12 @@ class TestLivenessIndicesAreDistinct(BaseTestScratchpadUsage):
 
     def test_fused_slice_input_has_one_use_per_op(self):
         seen: dict[str, list[int]] = {}
+        oracle: dict[str, list[int]] = {}
         multi_dep: list[str] = []
 
         def visitor(graph: GraphLowering) -> None:
-            seen.update(calculate_liveness(graph))
+            seen.update(liveness(LoopProgram(graph)))
+            oracle.update(calculate_liveness(graph))
             for op in graph.operations:
                 rw = op_read_writes(op)
                 names = [dep.name for dep in rw.reads | rw.writes]
@@ -1535,6 +1543,8 @@ class TestLivenessIndicesAreDistinct(BaseTestScratchpadUsage):
             # Distinct *and* ascending in one assertion: exactly what
             # LifetimeBoundBuffer requires of ``uses``.
             self.assertEqual(uses, sorted(set(uses)), name)
+        # No loops here, so the program-based producer and the oracle agree.
+        self.assertEqual(seen, oracle)
 
 
 class TestCpSatAllocatorFallback(
@@ -2257,7 +2267,7 @@ class TestInplaceEdgeGate(unittest.TestCase):
                     )
                 )
 
-    def test_counted_loop_overrides_block_handoff(self):
+    def test_counted_loop_lifetimes_block_handoff(self):
         """A buffer kept live across a counted loop cannot hand off in place.
 
         The parent's last use and the child's first use abut at tick 5, but a
@@ -2269,17 +2279,17 @@ class TestInplaceEdgeGate(unittest.TestCase):
             _handoff_parent_end,
         )
 
-        lifetimes = {"p": [2, 5], "c": [5, 7]}
-        for label, starts, ends, expected in (
-            ("no overrides", {}, {}, True),
-            ("parent live through the loop", {}, {"p": 9}, False),
-            ("child widened to the loop start", {"c": 0}, {}, False),
+        # Parent uses [2, 5], child uses [5, 7]: (start, exclusive end) pairs.
+        for label, live_ranges, expected in (
+            ("not widened", {"p": (2, 6), "c": (5, 8)}, True),
+            ("parent live through the loop", {"p": (2, 9), "c": (5, 8)}, False),
+            ("child widened to the loop start", {"p": (2, 6), "c": (0, 8)}, False),
         ):
             with self.subTest(label):
                 kwargs = {
                     **self._base_kwargs(),
-                    "child_start": _handoff_child_start("c", lifetimes, starts),
-                    "parent_end": _handoff_parent_end("p", lifetimes, ends),
+                    "child_start": _handoff_child_start("c", live_ranges),
+                    "parent_end": _handoff_parent_end("p", live_ranges),
                 }
                 self.assertIs(ScratchpadAllocator._inplace_edge_ok(**kwargs), expected)
 

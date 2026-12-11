@@ -1463,13 +1463,13 @@ def test_non_unified_shard_dim_rejects_an_ambiguous_shard_dim(monkeypatch):
             "shard1",
             r"sharded differently \(Shard\(0\).*and Shard\(1\)",
         ),
-        # TODO: a full reduction reduces more than the shard dim, which needs
-        # more than one split reduced dim. Reductions that are supported are
-        # covered in test_sharded_reduction.py.
+        # A shard-local reduction over the stick dim changes each shard's
+        # device layout; cross-shard ones (including full reductions) are
+        # covered positively in test_sharded_reduction.py.
         (
-            lambda x, y: x.sum() + y.sum(),
+            lambda x, y: x.sum(-1) + y.sum(-1),
             "shard0",
-            "must reduce the shard dim only",
+            "reductions over the stick dim",
         ),
         # TODO: in-place writes into sharded storage.
         (lambda x, y: x.add_(y), "shard0", "in-place writes into sharded"),
@@ -2219,13 +2219,12 @@ def test_set_of_plain_spyre_tensor_takes_the_source_layout():
     """set_(source) of a plain (unified) Spyre tensor takes the source's
     device layout, DMA metadata and reservation contract, not the result's
     old ones: the storage rebinding moves bytes, and a stale layout would
-    read them through the wrong shape's layout (PR #6866 review).
+    read them through the wrong shape's layout.
 
     The shapes are chosen so a stale layout MISREADS: [8, 64] rows are one
     stick, but [16, 128] rows are two sticks, so row r sits at a different
     device offset per layout — torch.equal cannot pass if the layout is
-    stale (rereview: the earlier [8,64]-vs-reserved-[8,64] pair addressed
-    the same bytes either way and did not discriminate).
+    stale.
     """
     b_cpu = (torch.arange(16 * 128) % 97).reshape(16, 128).to(torch.float16)
     a = torch.zeros(8, 64, dtype=torch.float16).to("spyre")
@@ -2429,8 +2428,8 @@ def test_inputs_usable_after_compile_rejection():
     a = _sharded(src, 0, n)
     b = _sharded(src.clone(), 0, n)
 
-    with pytest.raises(RuntimeError, match="must reduce the shard dim only"):
-        torch.compile(lambda x, y: x.sum() + y.sum(), dynamic=False)(a, b)
+    with pytest.raises(RuntimeError, match="reductions over the stick dim"):
+        torch.compile(lambda x, y: x.sum(-1) + y.sum(-1), dynamic=False)(a, b)
 
     # Same tensors still work in a supported compile afterwards.
     c = torch.compile(lambda x, y: x + y, dynamic=False)(a, b)
