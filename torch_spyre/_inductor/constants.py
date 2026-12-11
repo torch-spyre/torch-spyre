@@ -362,3 +362,6 @@ POOL_DIM_LABELS = ["mb", "i", "j", "out", "ki", "kj"]
 # for free, so the mapping stays aligned with the surviving iteration-space
 # dims.
 CONV_DIM_LABELS = ["mb", "i", "j", "out", "in", "ki", "kj"]
+
+# Largest magnitude below which float32 holds every integer exactly.
+FLOAT32_EXACT_LIMIT = 1 << 24

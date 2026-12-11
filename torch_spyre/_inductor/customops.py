@@ -169,6 +169,35 @@ def _(
     return x.new_empty(x.size())
 
 
+@torch.library.custom_op("spyre::as_index", mutates_args=(), device_types="spyre")
+def as_index(x: torch.Tensor) -> torch.Tensor:
+    """Retype an fp32 tensor of integers as an int32 index (#6233).
+
+    PyTorch and Inductor accept only integer indices, while the backend's index
+    conversion also reads fp32, which is how a tensor built by fp32 arithmetic
+    (``non_zero_pos_to_idx``, ``topk`` values) reaches it without a conversion.
+    The result has host dtype int32 and keeps ``x``'s fp32 device format, in the
+    STANDARD element arrangement (an fp16 -> fp32 conversion on device leaves a
+    staggered one, which the backend would read in the wrong order).
+
+    Only an index of ``index_put``, ``index_copy_`` and the like: the tensor
+    cannot be read back to the host, and an operation that mixes it with another
+    int32 tensor raises. Compiled only: Inductor lowers this op (lowering.py).
+    The fp32 values must be integers below 2**24.
+    """
+    raise Unsupported("spyre::as_index must be called under torch.compile")
+
+
+@as_index.register_fake
+def _(x: torch.Tensor) -> torch.Tensor:
+    return x.new_empty(x.size(), dtype=torch.int32)
+
+
+@torch.library.register_kernel("spyre::as_index", ["cpu"])
+def as_index_cpu(x: torch.Tensor) -> torch.Tensor:
+    return x.to(torch.int32)
+
+
 @torch.library.custom_op("spyre::topkvalue", mutates_args=(), device_types="spyre")
 def topkvalue(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
     pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.

@@ -2219,6 +2219,24 @@ def lower_copy(x):
     return pw
 
 
+@register_spyre_lowering(torch.ops.spyre.as_index, type_promotion_kind=None)
+def lower_as_index(x):
+    # A copy that is typed int32 but not converted: no cast op, so the device
+    # keeps the fp32 format (layout rule in propagate_layouts._single_arg_op_layout).
+    if x.get_dtype() != torch.float32:
+        raise Unsupported(f"spyre.as_index of {x.get_dtype()}: expected float32")
+    pw = Pointwise.create(
+        device=x.get_device(),
+        dtype=torch.int32,
+        inner_fn=x.make_loader(),
+        ranges=x.get_size(),
+        origin_node=V.get_current_node(),
+        traceback=x.get_traceback(),
+    )
+    pw.realize()
+    return pw
+
+
 @register_spyre_lowering(torch.ops.spyre.restickify)
 def lower_restickify(x):
     # Restickify must operate on base tensors, so we need

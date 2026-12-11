@@ -45,6 +45,7 @@ from .constants import (
     SPYRE_INT32_OPS,
     CONV_OPS,
     DEPTHWISE_CONV_REDUCTION_OPS,
+    FLOAT32_EXACT_LIMIT,
     IDENTITY_OP,
     K_FAST_REDUCTION_OPS,
     MATMUL_REDUCTION_OPS,
@@ -528,6 +529,15 @@ class SpyreKernelOpsHandler(DefaultHandler):
         wrap_neg: bool = True,
     ) -> sympy.Symbol:
         if isinstance(index_var, TensorAccess):
+            extent = indirect_index_range(size)
+            if (
+                index_var.layout.device_layout.device_dtype == DataFormats.IEEE_FP32
+                and extent > FLOAT32_EXACT_LIMIT
+            ):
+                raise Unsupported(
+                    f"float32 index into a dim of {extent} elements: at most "
+                    f"{FLOAT32_EXACT_LIMIT} have an exact float32 index"
+                )
             sym = sympy_index_symbol(f"indirect{self.kernel._indirect_var_count}")
             self.kernel._indirect_var_count += 1
             self.kernel.indirect_vars[sym] = index_var

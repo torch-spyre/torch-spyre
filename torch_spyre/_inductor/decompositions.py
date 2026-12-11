@@ -44,6 +44,7 @@ from torch._prims_common import (
 
 from .constants import (
     DEVICE_NAME,
+    FLOAT32_EXACT_LIMIT as _FLOAT32_EXACT_LIMIT,
     FP16_TOPK_MAX_DIM,
     BF16_TOPK_MAX_DIM,
     FP8_E4M3FN_MAX,
@@ -5397,10 +5398,6 @@ _RAMP_INTEGER_DTYPES = frozenset({torch.int32, torch.int64})
 _RAMP_DTYPES = frozenset(
     {torch.float16, torch.bfloat16, torch.float32} | _RAMP_INTEGER_DTYPES
 )
-
-
-# Largest magnitude below which float32 holds every integer exactly.
-_FLOAT32_EXACT_LIMIT = 1 << 24
 
 
 def _float32_exact(*values) -> bool:
