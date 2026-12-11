@@ -84,6 +84,30 @@ A folder compiled before the spec existed, or by a build that does not write one
 still launches from `-i`/`-o` exactly as before — but nothing is checked, so the
 constraints listed under [SDK](#sdk) apply.
 
+### A folder compiled by a different torch-spyre
+
+The spec records the torch-spyre version that compiled the folder. Launched by a
+different one, the folder still runs, with a warning:
+
+```
+$ spyre launch <folder>
+LaunchSpecVersionWarning: <folder>: compiled by torch-spyre 0.5.0.dev1+gdeadbeef,
+but this is torch-spyre 0.6.0.dev858+HEAD.g03667ed7; slot kinds and layouts can
+differ between versions, so check the results
+```
+
+What a runtime slot or a layout name means can change between versions, so check
+the results, or recompile the folder with the torch-spyre you run. A spec with no
+version recorded loads without a warning. `spyre_cli.load_kernelspec` warns the
+same way; to make it an error in a script:
+
+```
+import warnings
+from spyre_cli.launch_spec import LaunchSpecVersionWarning
+
+warnings.simplefilter("error", LaunchSpecVersionWarning)
+```
+
 ## SDK
 
 Example, in a folder with the "spyreCode" for a torch.add operation:
@@ -107,7 +131,8 @@ device then reports what looks like a hardware error.
 
 `spyre_cli.launch` takes the tensors you hand it. From the folder's launch spec
 it reads only the runtime-slot descriptors, so that each slot is resolved by
-its kind; it does not check the tensors against the spec, so on this path:
+its kind, and the version it was compiled with; it does not check the tensors
+against the spec, so on this path:
 
 1. You need to pass the right input and output list.
 2. If the shapes don't match, there is no error - the code will silently work.

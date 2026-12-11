@@ -25,6 +25,7 @@ need real tensors and skip without one.
 """
 
 import json
+import warnings
 from unittest import mock
 
 import pytest
@@ -346,6 +347,57 @@ def test_a_folder_without_a_spec_is_launched_from_the_arguments(tmp_path, made):
 
     assert len(launched) == 1
     assert len(launched[0]) == 2, "one input, one output, unchecked"
+
+
+# --------------------------------------------------------------------------
+# Which torch-spyre compiled the folder
+# --------------------------------------------------------------------------
+
+
+def _spec_folder(tmp_path, **overrides):
+    (tmp_path / "spyreCodeDir").mkdir()
+    (tmp_path / "spyreCodeDir" / "launch_spec.json").write_text(
+        json.dumps(_spec_dict(**overrides))
+    )
+    return str(tmp_path)
+
+
+def test_a_folder_from_another_torch_spyre_warns_and_still_loads(tmp_path):
+    """A different build is a reason to look, not proof of a problem."""
+    from spyre_cli import launch_spec as ls
+
+    folder = _spec_folder(tmp_path, provenance={"torch_spyre": "0.5.0"})
+    with mock.patch.object(ls, "_running_torch_spyre_version", lambda: "0.6.0"):
+        with pytest.warns(
+            ls.LaunchSpecVersionWarning,
+            match="compiled by torch-spyre 0.5.0, but this is torch-spyre 0.6.0",
+        ):
+            spec = ls.load_kernelspec(folder)
+    assert spec.kernel_name == "sdsc_fused_add_0"
+
+
+@pytest.mark.parametrize(
+    "provenance,running",
+    [
+        ({"torch_spyre": "0.6.0"}, "0.6.0"),
+        (None, "0.6.0"),
+        ({"torch_spyre": "0.5.0"}, None),
+    ],
+    ids=["same-version", "no-provenance", "no-running-version"],
+)
+def test_the_same_version_or_nothing_to_compare_is_silent(
+    tmp_path, provenance, running
+):
+    from spyre_cli import launch_spec as ls
+
+    overrides = {} if provenance is None else {"provenance": provenance}
+    folder = _spec_folder(tmp_path, **overrides)
+    with (
+        mock.patch.object(ls, "_running_torch_spyre_version", lambda: running),
+        warnings.catch_warnings(),
+    ):
+        warnings.simplefilter("error", ls.LaunchSpecVersionWarning)
+        assert ls.load_kernelspec(folder) is not None
 
 
 def test_a_non_default_layout_is_allocated_as_recorded():

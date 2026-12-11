@@ -136,6 +136,11 @@ class TestLaunchSpecEmission(unittest.TestCase):
                 sorted([list(dims), count] for dims, count in actual.items()),
             )
 
+        # What wrote it: the torch-spyre version the kernel cache keys on.
+        from torch_spyre._version import __version__
+
+        self.assertEqual(spec["provenance"], {"torch_spyre": __version__})
+
     def _compile_specs(self, fn, *args, fullgraph=False):
         """Compile ``fn(*args)`` in a fresh cache; return its result and specs.
 
@@ -367,6 +372,45 @@ class TestLaunchSpecPoolSize(unittest.TestCase):
             self.assertFalse(
                 os.path.exists(os.path.join(d, SPYRECODE_DIR, LAUNCH_SPEC_FILE))
             )
+
+
+class TestLaunchSpecProvenance(unittest.TestCase):
+    """The spec records which torch-spyre wrote it, and never fails for want of it."""
+
+    def _written(self):
+        with tempfile.TemporaryDirectory() as d:
+            _write_launch_spec(d, "k", TestLaunchSpecPoolSize.ARGS, [], 0, "sdsc")
+            with open(os.path.join(d, SPYRECODE_DIR, LAUNCH_SPEC_FILE)) as f:
+                return json.load(f)
+
+    def test_the_torch_spyre_version_is_recorded(self):
+        from torch_spyre._version import __version__
+
+        self.assertEqual(self._written()["provenance"], {"torch_spyre": __version__})
+
+    def test_a_build_without_a_version_still_writes_the_spec(self):
+        """A missing version is left out; the rest of the spec is unaffected."""
+        with patch(
+            "torch_spyre.execution.async_compile._get_torch_spyre_version",
+            side_effect=RuntimeError("torch_spyre._version is missing"),
+        ):
+            spec = self._written()
+        self.assertNotIn("provenance", spec)
+        self.assertEqual(spec["kernel_name"], "k")
+
+    def test_provenance_round_trips(self):
+        raw = {
+            "version": 1,
+            "kernel_name": "k",
+            "args": [],
+            "provenance": {"torch_spyre": "0.6.0"},
+        }
+        spec = LaunchSpec.from_dict(raw)
+        self.assertEqual(spec.provenance, {"torch_spyre": "0.6.0"})
+        self.assertEqual(spec.to_dict()["provenance"], {"torch_spyre": "0.6.0"})
+        # Nothing to say is left out, not written empty.
+        del raw["provenance"]
+        self.assertNotIn("provenance", LaunchSpec.from_dict(raw).to_dict())
 
 
 if __name__ == "__main__":

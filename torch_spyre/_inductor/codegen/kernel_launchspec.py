@@ -135,6 +135,13 @@ class LaunchSpec:
     it passes none -- not the kernel's own pool extent, since a bundle can
     allocate scratch internally and so have a pool with no parameter for one.
     ``for_kernel`` takes the resolved value.
+
+    ``provenance`` says what wrote the spec, as ``{"torch_spyre": <version>}``.
+    A folder can be launched by a different build than the one that compiled it,
+    and what a slot kind or layout name means can change between versions, so a
+    reader warns when its own torch-spyre differs. It never refuses on it:
+    ``version`` decides whether a spec can be read, and the layout check whether
+    tensors fit.
     """
 
     kernel_name: str
@@ -144,6 +151,7 @@ class LaunchSpec:
     emitter: Optional[str] = None
     symbol_kinds: list = dataclasses.field(default_factory=list)
     symbols: dict = dataclasses.field(default_factory=dict)
+    provenance: dict = dataclasses.field(default_factory=dict)
     version: int = LAUNCH_SPEC_VERSION
 
     @classmethod
@@ -156,6 +164,7 @@ class LaunchSpec:
         bundle_symbolic_args: bool,
         emitter: Optional[str] = None,
         symbol_kinds: Optional[Sequence] = None,
+        provenance: Optional[dict] = None,
     ) -> "LaunchSpec":
         """Build a spec, deriving the symbol table from ``args``.
 
@@ -178,6 +187,7 @@ class LaunchSpec:
                 for dim in [*arg.shape, *(arg.stride or [])]
                 if isinstance(dim, str) and dim.isidentifier()
             },
+            provenance=dict(provenance or {}),
         )
 
     @classmethod
@@ -210,6 +220,7 @@ class LaunchSpec:
             emitter=raw.get("emitter"),
             symbol_kinds=list(raw.get("symbol_kinds", [])),
             symbols=dict(raw.get("symbols", {})),
+            provenance=dict(raw.get("provenance", {})),
             version=raw.get("version", LAUNCH_SPEC_VERSION),
         )
 
@@ -242,6 +253,8 @@ class LaunchSpec:
             out["symbol_kinds"] = [dataclasses.asdict(sk) for sk in self.symbol_kinds]
         if self.symbols:
             out["symbols"] = self.symbols
+        if self.provenance:
+            out["provenance"] = self.provenance
         return out
 
 
