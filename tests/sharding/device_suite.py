@@ -36,7 +36,13 @@ from xml.etree import ElementTree
 
 import pytest
 
-from device_env import device_available, emulation_ready, mode_usable
+from device_env import (
+    device_available,
+    emulation_ready,
+    mode_usable,
+    num_shards,
+    session_promoted,
+)
 
 # The Flex device mode that admits sharded allocations (the scheduler
 # factory routes it to the multi-chunk scheduler): the EMUL1p5 device
@@ -92,11 +98,23 @@ def make_device_suite_test(source_file):
     device, or the runtime is already open, or the mode cannot open the
     card — a PF-only host has no VFs). On a VF-mode host a plain pytest
     run executes it, and it fails unless the child suites actually ran.
+
+    A promoted session (the sharding conftest rewrote a VF-mode
+    environment into the emulation shape, see ``device_env``) runs the
+    file's device tests in-process at the ambient shape, so the wrapper
+    case for that one shape skips — but the cases for the other shapes
+    and modes still run their children, which is what makes a plain
+    ``FLEX_DEVICE=VF pytest tests/sharding/`` cover both shard shapes
+    (issue #6498). The children must open the VFIO device, which this
+    process excludes once its first in-process device test opens the
+    runtime, so a promoted session runs the wrappers before any device
+    test (see ``conftest.py``).
     """
+    promoted = session_promoted()
 
     @pytest.mark.sharding_device_suite
     @pytest.mark.skipif(
-        emulation_ready() or not device_available(),
+        not device_available() or (emulation_ready() and not promoted),
         reason="needs a Spyre device; in an emulation shape the tests below "
         "run directly",
     )
@@ -107,7 +125,15 @@ def make_device_suite_test(source_file):
     def test_device_suite_in_emulation_shape(mode, shards, tmp_path):
         import torch
 
+        if promoted and mode == "EMUL1p5" and shards == num_shards():
+            pytest.skip(
+                f"this session runs the tests below in-process at "
+                f"{shards} shards (promoted from VF mode)"
+            )
         # The child opens the card itself, so this process must not hold it.
+        # (A promoted session runs every wrapper before its first in-process
+        # device test — see conftest.py — so the runtime is still closed
+        # here even though the session will open it later.)
         if torch.spyre.is_initialized():
             pytest.skip(
                 "the Spyre runtime is already open in this process; run "
@@ -258,6 +284,27 @@ def device_coverage_verdict(
             "ran its device-less tests)",
         )
     return "pass", None
+
+
+def promoted_uncovered_cases(
+    suite_collected: set[str], suite_called: set[str], ambient_shards: int
+) -> list[str]:
+    """Wrapper cases a promoted session owed a child run but did not get.
+
+    In a promoted session the device tests run in-process at the ambient
+    shape only; every other (mode, shards) wrapper case collected must at
+    least reach its body (``suite_called`` counts call-phase reports of any
+    outcome — a body skip for an unusable mode is a ran case, a skipif skip
+    is not). Returns the sorted node ids of the cases that did not, so the
+    coverage guard can fail the session instead of letting the second
+    shard shape silently disappear from a plain VF run (issue #6498).
+    """
+    ambient = f"[EMUL1p5-{ambient_shards}]"
+    return sorted(
+        nodeid
+        for nodeid in suite_collected
+        if not nodeid.endswith(ambient) and nodeid not in suite_called
+    )
 
 
 def session_is_sharding_only(args: list[str], invocation_dir: Path) -> bool:
