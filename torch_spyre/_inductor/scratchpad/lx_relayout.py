@@ -682,14 +682,17 @@ def derive_completed_reduction_routes(
             raise ValueError("destination has unsupported completed-result coverage")
         for writer in writers:
             routes[writer].append(destination_core)
-    # The #7055 register limit rules out a gather whose destination core
-    # collects 10 or 11 finished pieces while another destination axis is
-    # split (a "row split"). For a completed reduction that geometry needs
-    # at least 20 owner slices, which with a reduction split of at least 2
-    # is at least 40 producer cores. No supported machine has that many, so
-    # reject it here at planning rather than in the backend compiler. The
-    # bound is on the whole geometry, not on fan-in alone: fan-in 10 to 16
-    # without a row split compiled and was exact on device.
+    # The #7055 probes measured an ordinary gather, with its destination
+    # split on a second axis, whose backend compile fails for per-core
+    # fan-in 10 and 11 ("more required candidates than there are registers
+    # available for this locale") and passes for 9 and 12 to 16. The
+    # mechanism behind that error is not understood; only the failures are
+    # measured. A completed-reduction copy of the failing shape needs at
+    # least 20 owner slices, which with a reduction split of at least 2 is
+    # at least 40 producer cores, so it cannot be built on a 32-core
+    # machine; this rejects it at planning for when a larger machine can.
+    # Fan-in 10 to 12 without a second split compiled and was exact on
+    # device, so only the combined shape is refused.
     fan_in = max(
         sum(1 for writer in routes if destination_core in routes[writer])
         for destination_core in range(destination_count)
