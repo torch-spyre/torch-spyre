@@ -210,6 +210,18 @@ SPYRE_FP32_OPS = [
 ADDI32TOI32_OP = "addi32toi32"
 MULI32TOI32_OP = "muli32toi32"
 SPYRE_INT32_OPS: frozenset[str] = frozenset({ADDI32TOI32_OP, MULI32TOI32_OP})
+# The device RNG's ops (torch_spyre/ops/_stateless_rng.py). Its 16-bit add is the back
+# end's "add" on int16 data; only an op carrying INT16_WORDS_KEY in its op_info may
+# use it, so aten ops on int16 tensors stay unsupported.
+ROTLXORI16_OP = "rotlxori16"
+I16_LOW24_TO_FP32_OP = "i16_low24_to_fp32"
+I16_TOP3_TO_FP32_OP = "i16_top3_to_fp32"
+INT16_WORDS_KEY = "int16_words"
+SPYRE_INT16_OPS: frozenset[str] = frozenset({ROTLXORI16_OP})
+# Ops reading int32 elements (two 16-bit cipher words each) and writing fp32.
+SPYRE_I16_TO_FP32_OPS: frozenset[str] = frozenset(
+    {I16_LOW24_TO_FP32_OP, I16_TOP3_TO_FP32_OP}
+)
 
 # DLFloat16's largest finite value (0x7FFE); 0x7FFF is NaN-Infinity.
 DLFLOAT16_MAX = (1.0 + 510.0 / 512.0) * float(2**32)
