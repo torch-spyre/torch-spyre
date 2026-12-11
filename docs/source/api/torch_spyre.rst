@@ -717,7 +717,7 @@ Environment Variables
      - Fraction of LX scratchpad available to the planner (default ``0.2``)
    * - ``LX_PLANNING``
      - Enable LX scratchpad planning (default ``1``; set ``0`` to skip the
-       ``scratchpad_planning`` pass)
+       ``plan_allocation`` pass)
    * - ``SPYRE_LX_PLANNER_RELAYOUT``
      - Enable certified LX-to-LX movement, exact fused-axis views,
        consumer-compatible producer ordering and same-core restickify
@@ -764,17 +764,12 @@ Environment Variables
      - Emit LPDDR5 tensor addresses as runtime symbols rather than baked
        integers (default ``1``)
    * - ``LAYOUT_SOLVER``
-     - LX scratchpad layout solver strategy: ``cpsat`` (default),
-       ``greedy``, ``bestfit``, ``firstfit``, ``simulated_annealing``.
+     - LX scratchpad layout solver strategy: ``cpsat`` (default) or
+       ``simulated_annealing``; any other value raises ``ValueError``.
        See :doc:`/compiler/scratchpad_planning`
-   * - ``ALLOW_EXHAUSTIVE_SEARCH``
-     - Allow ``CO_OPTIMIZING_LX_PLANNING`` to fall back to
-       ``ExhaustiveSearchSolver`` (an expensive DFS over core-division
-       candidates) when ``LAYOUT_SOLVER`` names a solver that is not
-       natively core-division-capable -- ``greedy``, ``bestfit``,
-       ``firstfit``, or ``cpsat`` without ``ortools`` installed (default
-       ``0``; without this set, that combination raises ``ValueError``
-       instead). See :doc:`/compiler/scratchpad_planning`
+   * - ``SPYRE_SA_COOPT_PRIMER``
+     - Packer that primes the SA co-optimizer's search: ``firstfit``
+       (default) or ``bestfit``. See :doc:`/compiler/sa_co_optimization`
    * - ``SPYRE_INDUCTOR_ENABLE_REDUCTION_TILING``
      - Enable reduction tiling in the pre-scheduling pipeline (default
        ``1``)

@@ -944,7 +944,7 @@ class TestNodeFacts(unittest.TestCase):
         nor a carry (``_clear_loop_membership_metadata``), so a copy of a member placed
         in the body still reads as not looped."""
         from torch_spyre._inductor.pass_utils import copy_op_metadata
-        from torch_spyre._inductor.scratchpad.allocator import (
+        from torch_spyre._inductor.scratchpad.boundary_clones import (
             _clear_loop_membership_metadata,
         )
 

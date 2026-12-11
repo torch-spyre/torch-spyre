@@ -23,8 +23,7 @@ turned into this file, which pins the engine to the real classes:
 * the captured graphs rehydrate into real :class:`CoreDivisionBuffer` objects
   that are well-formed, self-consistent, and a valid seed state (every op at
   division index 0);
-* the engine really is a :class:`CoreDivisionLayoutSolver` and accepts those
-  objects;
+* the engine accepts those objects;
 * the two capture-derived assumptions the loader and the objective rest on hold:
   the ``boundary_cost`` -> ``BufferType`` mapping is exact, and ``read_count``
   equals the consumer count the old objective scaled by.
@@ -36,12 +35,14 @@ from unittest import TestCase
 
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
+    CoreDivision,
     CoreDivisionBuffer,
-    CoreDivisionLayoutSolver,
-    MemoryPlanSolver,
 )
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
+from torch_spyre._inductor.scratchpad.sa_cooptimizer import SAFamily
+from torch_spyre._inductor.scratchpad.sog.family import family_for
+from torch_spyre._inductor.scratchpad.sog.hardware import SPYRE_V1
 
+from sa_family_solver import SAFamilySolver
 from cooptimization_capture_loader import (
     DEFAULT_CAPTURE_PATH,
     LARGE_CAPTURE_PATH,
@@ -59,44 +60,6 @@ def _all_captures():
         for case, graphs in cases.items():
             for gi, g in enumerate(graphs):
                 yield f"{case}[{gi}]", g
-
-
-class _NoOpSolver(CoreDivisionLayoutSolver):
-    """Minimal concrete engine: seeds every buffer, spills everything."""
-
-    @classmethod
-    def supports_paired_buffers(cls) -> bool:
-        return False
-
-    @classmethod
-    def decides_lx_relayouts(cls) -> bool:
-        return False
-
-    @classmethod
-    def generates_divisions(cls) -> bool:
-        return False
-
-    @classmethod
-    def chooses_tilings(cls) -> bool:
-        return False
-
-    @classmethod
-    def tilings_from_menu(cls) -> bool:
-        return False
-
-    @classmethod
-    def linear_cost_only(cls) -> bool:
-        return False
-
-    def plan_layout(self, log_lx_usage=False):
-        return list(self.buffers)
-
-    def plan_layout_and_core_divisions(self, cost_expr=None):
-        for b in self.buffers:
-            b.chosen_division = SEED_DIVISION_INDEX
-            b.address = None  # spilled
-            b.spill_reason = "no-op solver spills everything"
-        return list(self.buffers)
 
 
 class CaptureRehydrationTest(TestCase):
@@ -235,7 +198,7 @@ class CaptureAssumptionsTest(TestCase):
         ``read_count`` itself: ``read_count`` counts every read, and for a graph
         input the first one is the clone-in that pinning cannot avoid. Both
         engines discount it -- ``SACoOptimizer.spill_cost`` and
-        ``_LifetimeBufferWithCpVars.spill_cost`` -- so the equivalence this test
+        ``_CoreDivisionBufferWithCpVars.spill_cost`` -- so the equivalence this test
         protects is against the discounted count.
         """
         for tag, g in _all_captures():
@@ -256,11 +219,10 @@ class CaptureAssumptionsTest(TestCase):
 
 
 class EngineBindingTest(TestCase):
-    """The engine is bound to the real substrate ABC and consumes real buffers."""
+    """The engine is the registered family for its solver and consumes real buffers."""
 
-    def test_engine_is_a_core_division_layout_solver(self):
-        self.assertTrue(issubclass(SaCoOptimizingSolver, CoreDivisionLayoutSolver))
-        self.assertTrue(issubclass(SaCoOptimizingSolver, MemoryPlanSolver))
+    def test_engine_is_the_registered_family_for_its_solver(self):
+        self.assertIsInstance(family_for("simulated_annealing", SPYRE_V1), SAFamily)
 
     def test_engine_accepts_real_core_division_buffers(self):
         """The check whose absence let the protocol drift from the real class.
@@ -271,7 +233,7 @@ class EngineBindingTest(TestCase):
         """
         _, graph = next(_all_captures())
         footprint = sum(max(0, b.size) for b in graph.buffers)
-        solver = SaCoOptimizingSolver(graph.buffers, max(1024, footprint // 2), 128)
+        solver = SAFamilySolver(graph.buffers, max(1024, footprint // 2), 128)
         out = solver.plan_layout_and_core_divisions()
         self.assertEqual(len(out), len(graph.buffers))
         for b in out:
@@ -281,11 +243,10 @@ class EngineBindingTest(TestCase):
             if b.address is None:
                 self.assertIsNotNone(b.spill_reason)
 
-    def test_placement_only_path_is_refused(self):
-        """Joint-only engine: ``plan_layout`` is a loud stub, not a silent no-op."""
-        solver = SaCoOptimizingSolver([], 1 << 20, 128)
-        with self.assertRaises(NotImplementedError):
-            solver.plan_layout()
+    def test_engine_has_no_placement_only_path(self):
+        """Joint-only engine: it offers ``solve`` and nothing that plans placement
+        over fixed divisions."""
+        self.assertFalse(hasattr(SAFamily, "plan_layout"))
 
     def test_pinned_buffers_are_never_resident(self):
         """The fixed pin gate, asserted on the returned layout.
@@ -298,7 +259,7 @@ class EngineBindingTest(TestCase):
             if not pinned:
                 continue
             footprint = sum(max(0, b.size) for b in g.buffers)
-            solver = SaCoOptimizingSolver(g.buffers, max(1024, footprint // 2), 128)
+            solver = SAFamilySolver(g.buffers, max(1024, footprint // 2), 128)
             out = solver.plan_layout_and_core_divisions()
             by_name = {b.name: b for b in out}
             for name in pinned:
@@ -306,27 +267,6 @@ class EngineBindingTest(TestCase):
                     by_name[name].address,
                     f"{tag} {name}: pinned out of LX but given an address",
                 )
-
-
-class NoOpSolverABCTest(TestCase):
-    """The real ABC still behaves as a usable base for a trivial engine."""
-
-    def test_cannot_instantiate_abstract_base(self):
-        with self.assertRaises(TypeError):
-            CoreDivisionLayoutSolver(1024)  # type: ignore[abstract]
-
-    def test_concrete_subclass_solves_and_writes_outputs(self):
-        _, graph = next(_all_captures())
-        solver = _NoOpSolver(graph.buffers, size=4096, alignment=128)
-        self.assertEqual(solver.limit, 4096)
-        self.assertEqual(solver.alignment, 128)
-
-        out = solver.plan_layout_and_core_divisions()
-        self.assertEqual(len(out), len(graph.buffers))
-        for b in out:
-            self.assertEqual(b.chosen_division, SEED_DIVISION_INDEX)
-            self.assertIsNone(b.address)
-            self.assertIsNotNone(b.spill_reason)
 
 
 class SpillCostTest(TestCase):
@@ -340,30 +280,32 @@ class SpillCostTest(TestCase):
             uses=list(uses),
             first_use_is_read=False,
             boundary=boundary,
+            core_divisions=[CoreDivision()],
         )
 
     def test_intermediate_pays_the_producer_write(self):
         b = self._buf(2048, [0, 1, 2, 3], BufferType.Intermediate)
         # read_count == 3, plus the producer write.
-        self.assertEqual(SaCoOptimizingSolver._spill_cost(b), 4 * 2048)
+        self.assertEqual(SAFamily._spill_cost(b), 4 * 2048)
 
     def test_boundary_buffers_do_not_pay_the_write(self):
         for boundary in (BufferType.Input, BufferType.Output):
             b = self._buf(2048, [0, 1, 2, 3], boundary)
-            self.assertEqual(SaCoOptimizingSolver._spill_cost(b), 3 * 2048)
+            self.assertEqual(SAFamily._spill_cost(b), 3 * 2048)
 
     def test_matches_the_cpsat_engine_formula(self):
         """Duplicated formula, so pin it against the original it copies."""
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import (
-            _LifetimeBufferWithCpVars,
+        from torch_spyre._inductor.scratchpad.sog.ortools_family import (
+            _CoreDivisionBufferWithCpVars,
         )
+        from torch_spyre._inductor.scratchpad.sog.ortools_inputs import buffer_facts
 
         for boundary in BufferType:
             for uses in ([0, 1], [0, 1, 2, 3], [5]):
                 b = self._buf(2048, uses, boundary)
-                mine = SaCoOptimizingSolver._spill_cost(b)
-                theirs = _LifetimeBufferWithCpVars.spill_cost(
-                    type("_S", (), {"buffer": b})()
+                mine = SAFamily._spill_cost(b)
+                theirs = _CoreDivisionBufferWithCpVars.spill_cost(
+                    type("_S", (), {"facts": buffer_facts(b, 1)})()
                 )
                 self.assertEqual(mine, theirs, f"{boundary} uses={uses}")
 

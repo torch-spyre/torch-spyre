@@ -886,7 +886,7 @@ scheduler/codegen lower the resulting nested `LoopNode`s as nested counted loops
    (`apply_planner_tilings` in `scratchpad/coarse_tiling.py`) immediately before
    `validate_coarse_tile_groups` and `tile_groups` run. The caller is
    `_maybe_coarse_tile_span_overflow` in `passes.py`, or under CP-SAT
-   `scratchpad_planning`, and an op whose tiling the solve picks gets no
+   `plan_allocation`, and an op whose tiling the solve picks gets no
    hints (see
    [Span-overflow tiling in the solve](scratchpad_planning.md#span-overflow-tiling-in-the-solve)).
 

@@ -93,8 +93,8 @@ def _before_tile_groups(before):
         # The one switch for who runs the planner: the pass and LX planning ask it.
         mock.patch.object(
             allocator_module,
-            "allocator_plans_span_overflow",
-            lambda allocator, g: False,
+            "family_plans_span_overflow",
+            lambda family, g: False,
         ),
     ):
         yield
@@ -286,10 +286,8 @@ def _allocator_post_call_state():
     from torch._inductor import config as t_inductor_config
 
     from torch_spyre._inductor.loop_node import all_ops
-    from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
-    from torch_spyre._inductor.work_division_constraints import (
-        JOINT_TILING_AND_DIVISION_ATTR,
-    )
+    from torch_spyre._inductor.loop_facts import JOINT_TILING_AND_DIVISION_ATTR
+    from torch_spyre._inductor.scratchpad.sog.division_menus import DivisionMenus
     from torch_spyre.constants import DEVICE_NAME
 
     seen: dict = {}
@@ -314,7 +312,7 @@ def _allocator_post_call_state():
     torch._dynamo.reset()
     with (
         mock.patch.object(
-            CoOptimizingAllocator, "_tiling_candidates", lambda *a, **k: [_D0_BY_4]
+            DivisionMenus, "_tiling_candidates", lambda *a, **k: [_D0_BY_4]
         ),
         torch.no_grad(),
         t_inductor_config.patch(force_disable_caches=True),
@@ -448,7 +446,7 @@ def _compile_with_menu(fn, args, menu):
     from test_solver_auto_coarse_tiling import CollectTilingPasses
     from torch._inductor import config as t_inductor_config
 
-    from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+    from torch_spyre._inductor.scratchpad.sog.division_menus import DivisionMenus
 
     cpu = fn(*args)
     torch._dynamo.reset()
@@ -456,7 +454,7 @@ def _compile_with_menu(fn, args, menu):
     CollectTilingPasses.read_advances = {}
     with (
         mock.patch.object(
-            CoOptimizingAllocator, "_tiling_candidates", lambda a, op, cores: menu(op)
+            DivisionMenus, "_tiling_candidates", lambda a, op, cores: menu(op)
         ),
         torch.no_grad(),
         t_inductor_config.patch(force_disable_caches=True),

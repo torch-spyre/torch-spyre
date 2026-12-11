@@ -47,7 +47,7 @@ from torch_spyre._C import SpyreTensorLayout
 from torch_spyre._inductor import config
 from torch_spyre._inductor.constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP
 from torch_spyre._inductor.ir import FixedTiledLayout
-from torch_spyre._inductor.scratchpad.plan_solver import TileAxis, TileSpec
+from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.wsr import enumerate_tilings as enumerate_tilings_module
 from torch_spyre._inductor.wsr.enumerate_tilings import (
     _MAX_AUTO_TILE_SPLIT_COUNT,

@@ -18,7 +18,7 @@ import math
 from contextlib import contextmanager
 from contextvars import ContextVar
 import dataclasses
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -42,6 +42,7 @@ from torch._inductor.ir import (
     Buffer,
     ComputedBuffer,
     FixedLayout,
+    InputBuffer,
     IRNode,
     Layout,
     Loops,
@@ -54,7 +55,11 @@ from torch._inductor.ir import (
     StorageBox,
     TensorBox,
 )
-from torch._inductor.ops_handler import DefaultHandler, WrapperHandler
+from torch._inductor.ops_handler import (
+    DefaultHandler,
+    KernelFormatterHandler,
+    WrapperHandler,
+)
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.graph import GraphLowering
 from torch._inductor.utils import sympy_subs
@@ -79,6 +84,7 @@ from .core_mapping import (
     split_reduction_dim,
 )
 from .constants import (
+    DEVICE_NAME,
     ELIDED_COPY_BACK_ATTR,
     INDEX_MASKING_OPS,
     INDIRECT_RELAYOUT_ATTR,
@@ -460,6 +466,19 @@ def op_read_writes(op: Operation) -> ReadWrites:
         rw = op.get_read_writes()
         op.__dict__["_ts_cached_read_writes"] = rw
     return rw
+
+
+def is_cpu_host_buffer(op: Operation) -> bool:
+    """True for a ComputedBuffer that is not on the Spyre device.
+
+    CPU/host buffers participate in the joint division map (as producers or
+    consumers in the slicing-match) but never reside in LX and are never
+    re-sliced, so they keep their committed division.
+    """
+    if not isinstance(op, ComputedBuffer):
+        return False
+    layout = op.maybe_get_layout()
+    return layout is None or layout.device.type != DEVICE_NAME
 
 
 def op_short_name(op: Operation) -> str:
@@ -1346,6 +1365,113 @@ def restickify_sweep_dim(
     return 0 if stride_map[0] == 0 and device_coords[0] == 0 else None
 
 
+def ordered_affine_coordinate_terms(
+    coordinate: Expr, ranges: dict[Symbol, int]
+) -> list[tuple[int, int, Symbol]] | None:
+    """Affine terms in the inner-to-outer order used by normalize_coordinates.
+
+    For an affine term, normalize_coordinates sorts by its step (``num``),
+    then its iteration range (``mod``). Return None when that ordering cannot
+    be determined for the whole coordinate.
+    """
+    # A slice before unfold adds a constant base offset. It changes where the
+    # read starts, but not the stride ratio or the overlap between loop vars.
+    _, variable_part = coordinate.as_coeff_Add()
+    terms = []
+    for term, coeff in variable_part.as_coefficients_dict().items():
+        if not isinstance(term, Symbol) or term not in ranges or coeff <= 0:
+            return None
+        if ranges[term] > 1:
+            terms.append((int(coeff), ranges[term], term))
+    terms.sort(key=lambda t: (t[0], t[1], str(t[2])))
+    return terms
+
+
+def overlapping_coordinate_extents(
+    coordinate: Expr, ranges: dict[Symbol, int]
+) -> dict[Symbol, tuple[int, Symbol]]:
+    """Overlapped variables of one device coordinate.
+
+    A coordinate whose variables sweep overlapping element ranges, such as
+    ``2*w + k`` with ``k`` in ``[0, 4)`` from ``x.unfold(dim, 4, 2)``, has no
+    nested-dimension form. ``normalize_coordinates`` (views.py) splits the
+    device dimension by stride ratio, so ``k`` gets a device dimension of size
+    ``2`` while it iterates over ``4`` values. The backend lays every dimension
+    out by its iteration extent, so with ``k`` sweeping 4 values and ``w``
+    sweeping several on one core, ``w`` -- and every dimension outside it -- is
+    addressed with ``4/2`` times its real stride (issue #5347).
+
+    Returns ``{inner: (size, outer)}`` for every term whose range exceeds the
+    device dimension ``size`` that ``normalize_coordinates`` gives it (same
+    ``(num, mod)`` term order), ``outer`` being the term it overlaps.
+    Coordinates with a non-linear term (``floor``, ``Mod``), or whose strides
+    do not nest, are not analysed.
+    """
+    terms = ordered_affine_coordinate_terms(coordinate, ranges)
+    if terms is None:
+        return {}
+    overlaps: dict[Symbol, tuple[int, Symbol]] = {}
+    for (step, extent, var), (next_step, _, outer) in zip(terms, terms[1:]):
+        if next_step % step:
+            return {}
+        size = next_step // step
+        if extent > size:
+            overlaps[var] = (size, outer)
+    return overlaps
+
+
+def moves_coordinate(coordinate: Expr, var: Symbol, extent: int) -> bool:
+    """Whether ``var`` changes ``coordinate`` (``floor(c/64)`` with ``c < 64`` does not)."""
+    others = {v: 0 for v in coordinate.free_symbols if v != var}
+    base = coordinate.xreplace(others)
+    return extent > 1 and base.xreplace({var: 0}) != base.xreplace({var: extent - 1})
+
+
+def direct_read_source_dep(
+    op: ComputedBuffer,
+) -> tuple[MemoryDep, FixedTiledLayout] | None:
+    """Recover a saved direct-read dependency without mutating the graph."""
+    record = getattr(op, "_read_copy_elision_record", None)
+    if record is None or not isinstance(op.data, Pointwise):
+        return None
+
+    try:
+        direct_data = replace(op.data, inner_fn=record.direct_inner_fn)
+        direct_op = ComputedBuffer(
+            name=op.get_name(),
+            layout=op.layout,
+            data=direct_data,
+            _split_size=op._split_size,
+            _original_inner_fn=op._original_inner_fn,
+            _original_ranges=op._original_ranges,
+            _original_reduction_ranges=op._original_reduction_ranges,
+        )
+        source_deps = [
+            dep
+            for dep in op_read_writes(direct_op).reads
+            if isinstance(dep, MemoryDep) and dep.name == record.source_name
+        ]
+        if len(source_deps) != 1:
+            return None
+
+        source = V.graph.get_buffer(record.source_name)
+        if isinstance(source, TensorBox):
+            source = source.data
+        if isinstance(source, StorageBox):
+            source = source.data
+        if not isinstance(source, InputBuffer):
+            return None
+        layout = source.get_layout()
+        if not isinstance(layout, FixedTiledLayout):
+            return None
+        return source_deps[0], layout
+    except Exception:
+        # This is an optional optimization constraint.  The final read-copy
+        # elision proof remains authoritative when the saved direct form can no
+        # longer be reconstructed after another IR rewrite.
+        return None
+
+
 def is_restickify_coords(in_coords: list[Expr], out_coords: list[Expr]) -> bool:
     """Return whether a single-input pointwise copy is a RESTICKIFY (vs IDENTITY).
 
@@ -1606,60 +1732,46 @@ def indirect_sizes_from_op(
     return sizes
 
 
-class _LoadSentinel:
-    """Opaque token returned by load(); carries the buffer name through ops."""
-
-    def __init__(self, name: str):
-        self.name = name
-
-
-class _IndirectIndexFinder:
+class _IndirectIndexFinder(KernelFormatterHandler):
     """Re-executes inner_fn to map each indirect load to its index buffer and valid range.
 
     Inductor bakes the index range into the inner_fn closure as the size argument to
     ops.indirect_indexing() — invisible in printed IR, only accessible by re-execution.
     This handler intercepts those calls to recover both the source buffer name and the size.
+
+    It names values ``tmpN`` the way the tracing in ``extract_read_writes`` does, so an
+    indirect index is the same symbol as in the op's read deps. A wrapper an earlier
+    pass put on ``inner_fn`` that routes loads by their dep index (restickify's
+    ``InputEdgeSwapHandler``) then routes the loads here as it does for the deps.
     """
 
     def __init__(self):
         from torch._inductor.ops_handler import MockHandler
 
-        self._mock = MockHandler()
-        self._pending_indirect_index_buf: str | None = None
-        self._pending_indirect_index_size: int | None = None
+        super().__init__(MockHandler())
+        # The buffer each loaded value came from, by the value's name.
+        self._loaded_from: dict[str, str] = {}
+        # The index buffer and valid range behind each indirect index symbol.
+        self._index_source: dict[sympy.Symbol, tuple[str, int]] = {}
         self.indirect_index_by_buf: dict[str, str] = {}
         self.indirect_index_size_by_buf: dict[str, int] = {}
 
     def load(self, name: str, index):
-        if self._pending_indirect_index_buf is not None:
-            if self._pending_indirect_index_size is None:
-                raise Unsupported(
-                    f"indirect_indexing() set pending buf {self._pending_indirect_index_buf!r} "
-                    "but did not set pending size; single-slot protocol violated"
-                )
-            self.indirect_index_by_buf[name] = self._pending_indirect_index_buf
-            self.indirect_index_size_by_buf[name] = self._pending_indirect_index_size
-            self._pending_indirect_index_buf = None
-            self._pending_indirect_index_size = None
-        return _LoadSentinel(name)
+        for symbol in sympy.sympify(index).free_symbols:
+            source = self._index_source.get(symbol)
+            if source is not None:
+                self.indirect_index_by_buf[name] = source[0]
+                self.indirect_index_size_by_buf[name] = source[1]
+        value = super().load(name, index)
+        self._loaded_from[str(value)] = name
+        return value
 
     def indirect_indexing(self, index_var, size, check=True, wrap_neg=True):
-        # Assumes load() is called immediately after — Inductor's aten.index
-        # lowering always emits indirect_indexing() directly before the
-        # consuming load(), so the single slot is never overwritten in between.
-        if isinstance(index_var, _LoadSentinel):
-            if self._pending_indirect_index_buf is not None:
-                raise Unsupported(
-                    f"indirect_indexing({index_var.name}) called before load() consumed "
-                    f"the previous pending slot ({self._pending_indirect_index_buf}); "
-                    "chained indirect indexing is not supported"
-                )
-            self._pending_indirect_index_buf = index_var.name
-            self._pending_indirect_index_size = indirect_index_range(size)
-        return sympy.S.Zero
-
-    def __getattr__(self, attr):
-        return getattr(self._mock, attr)
+        symbol = super().indirect_indexing(index_var, size, check, wrap_neg)
+        source = self._loaded_from.get(str(index_var))
+        if source is not None:
+            self._index_source[symbol] = (source, indirect_index_range(size))
+        return symbol
 
 
 def _find_indirect_index_bufs(
@@ -2339,22 +2451,15 @@ def shared_indirect_data_syms(op: "ComputedBuffer") -> set[Symbol]:
     return syms
 
 
-def indirect_forbidden_split_syms(op: "ComputedBuffer") -> set[Symbol]:
-    """Iteration dims that must not be core-split for an indirect op.
+def partial_index_entry_syms(op: "ComputedBuffer") -> set[Symbol]:
+    """The index-entry dims whose count is not a whole number of index sticks.
 
-    1. **Shared-table data dims** — the non-row dims of a shared gather/scatter
-       table must not advance per core (all cores share the same base address).
-
-    2. **Partial-last-stick entry dims** — an index-entry dim whose count is not
-       a whole number of index sticks stays on one core, for gathers and
-       scatters alike. Work division splits the entry dim in whole index
-       sticks, so the last core would iterate the padding lanes of the index's
-       last stick and use whatever they hold as rows; an invalid value faults
-       the card.
+    Work division splits the entry dim in whole index sticks, so the last core
+    would iterate the padding lanes of the index's last stick and use whatever
+    they hold as rows; an invalid value faults the card. Keys off the index's
+    logical entry count (``d.ranges[stick_var]``).
     """
-    syms = shared_indirect_data_syms(op)  # (1)
-
-    # (2) keys off the index's logical entry count (d.ranges[stick_var]).
+    syms: set[Symbol] = set()
     subs = indirect_access_subs_from_op(op)
     index_names = {e.args[0].name for e in subs.values() if e.args}
     for d in op_read_writes(op).reads:
@@ -2371,8 +2476,20 @@ def indirect_forbidden_split_syms(op: "ComputedBuffer") -> set[Symbol]:
         )
         if partial:
             syms.add(stick_var)
-
     return syms
+
+
+def indirect_forbidden_split_syms(op: "ComputedBuffer") -> set[Symbol]:
+    """Iteration dims that must not be core-split for an indirect op.
+
+    1. **Shared-table data dims** — the non-row dims of a shared gather/scatter
+       table must not advance per core (all cores share the same base address).
+
+    2. **Partial-last-stick entry dims** (``partial_index_entry_syms``) — an
+       index-entry dim whose count is not a whole number of index sticks stays on
+       one core, for gathers and scatters alike.
+    """
+    return shared_indirect_data_syms(op) | partial_index_entry_syms(op)
 
 
 def indirect_store_entry_syms(
@@ -4077,7 +4194,7 @@ def replace_computed_buffer_body(
     buffer's ``operation_name``, ``origins``, ``origin_node``, and the
     ``_split_size`` / ``_original_*`` fields used by
     ``get_default_sizes_body``.  Preserving body origins is essential because
-    ``dataclasses.replace(op.data, ...)`` constructs a fresh ``Loops`` whose
+    ``replace(op.data, ...)`` constructs a fresh ``Loops`` whose
     ``init=False`` origins otherwise come from the ambient (usually empty)
     ``IRNode._current_origins``.  Layout propagation dispatches on those body
     origins, not the containing buffer's origins.  The ``get_default_sizes_body``
@@ -5522,7 +5639,7 @@ def _per_core_view_on_buf(
     buf_name): two different ops can share the same (splits, dep, buf_name) — e.g.
     a producer's write-dep and a consumer's read-dep on the same buffer at the
     same index — and must NOT alias the same entry (both
-    ``ScratchpadAllocator._cd_parent_matches`` and ``get_ncores_for_buffers``
+    ``read_division_pairs`` and ``get_ncores_for_buffers``
     share one cache across a producer and consumer of the same buffer).
     """
     ownership = ownership_override or getattr(op, "iteration_space_ownership", None)
@@ -5574,46 +5691,6 @@ def _per_core_view_on_buf(
     if cache is not None:
         cache[key] = result
     return result
-
-
-def completed_reduction_split_on_buf(
-    op: Operation,
-    dep: MemoryDep,
-    buf_name: str,
-) -> int | None:
-    """Return the committed reduction split for a matmul result.
-
-    The completed value is on the last reduction slice regardless of OUT.
-    Retain the output-axis ambiguity check when certifying this geometry.
-    Other reductions need their own native-combine and finished-writer rules;
-    a partial output alone does not establish this matmul contract.
-    """
-
-    if not _is_matmul_op(op):
-        return None
-    prep = _prepare_per_core_view(op, dep, buf_name)
-    ownership = getattr(op, "iteration_space_ownership", None)
-    if prep is None or ownership is None:
-        return None
-    write_index_syms = prep.write_index.free_symbols
-    reduction_splits = [
-        int(ownership.work_slices.get(sym, 1))
-        for sym in prep.iter_space
-        if sym not in write_index_syms and int(ownership.work_slices.get(sym, 1)) > 1
-    ]
-    if len(reduction_splits) != 1 or prep.stick_host_stride is None:
-        return None
-
-    # Matmul OUT is the output tensor's stick dimension; size-one OUT can
-    # have no loop symbol.
-    output_symbols = [
-        sym
-        for sym in prep.iter_space
-        if prep.write_index.coeff(sym) == prep.stick_host_stride
-    ]
-    if len(output_symbols) > 1:
-        return None
-    return reduction_splits[0]
 
 
 # torch._inductor.ir.IRNode.common_repr() appends one "stack_traces = { ... }"

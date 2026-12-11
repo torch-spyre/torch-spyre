@@ -87,7 +87,7 @@ from ..ir import FixedTiledLayout, _resize_device_layout
 from ..logging_utils import get_inductor_logger
 from ..pass_utils import iteration_space_from_op
 from ..scratchpad.coarse_tiling import try_resolve_tile_axis_loop_vars
-from ..scratchpad.plan_solver import TileSpec
+from ..scratchpad.sog.tiling import TileSpec
 from .coarse_tile import (
     _loop_var_to_reduction_ranges_pos,
     _rescale_index,

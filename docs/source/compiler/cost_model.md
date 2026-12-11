@@ -19,7 +19,7 @@ page describes does drive compilation on that path — it is how core divisions 
 get chosen. See [The co-optimizer](co_optimizer.md#cost-model) for how each
 solver consumes the expression, [Joint core-division + LX placement](sa_co_optimization.md#the-objective)
 for the simulated-annealing path, and
-[CpSatLayoutSolver](scratchpad_planning.md#cpsatlayoutsolver) for the CP-SAT one.
+[OrToolsFamily](scratchpad_planning.md#ortoolsfamily) for the CP-SAT one.
 
 > **Not to be confused with** `work_division.cost_model_matmul_division`, an unrelated
 > model that chooses a matmul work division. This page describes the whole-program

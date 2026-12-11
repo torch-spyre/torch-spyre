@@ -14,6 +14,7 @@
 
 
 from collections import Counter
+from collections.abc import Mapping
 from typing import NamedTuple
 
 import logging
@@ -121,7 +122,7 @@ from .pass_utils import (
     sparse_stl_from_sizes_strides,
     sparse_target_for_unservable_read,
 )
-from .optimize_restickify import AllSameNode, AnyInNode, FixedInOutNode
+from .optimize_restickify import AllSameNode, AnyInNode, EdgeCostMap, FixedInOutNode
 from .views import compute_coordinates, matching_dim
 
 # ---------------------------------------------------------------------------
@@ -2995,6 +2996,53 @@ def compute_layouts(
         )
     op.restick_cost_fn = AllSameNode.from_args(args, layouts, output_dep, op)
     return layouts
+
+
+class LayoutCandidate(NamedTuple):
+    """One output layout the stick rules offer an op, with the layout each input must
+    be read in for it."""
+
+    layout: SpyreTensorLayout
+    required_inputs: tuple[tuple[EdgeCostMap, SpyreTensorLayout], ...]
+
+
+def layout_candidates(
+    op: ComputedBuffer, read_as: Mapping[str, SpyreTensorLayout] | None = None
+) -> list[LayoutCandidate]:
+    """The layouts the stick rules offer ``op`` for the layouts its inputs have now,
+    each with what it requires of them. ``read_as`` names the layout ``op`` reads an
+    input in where that differs from the input's own (after a restickify). Empty for
+    an op the rules do not offer a layout for. Callable after layouts are committed,
+    with nothing left on ``op``."""
+    if not isinstance(op.data, (Pointwise, Reduction)) or isinstance(
+        op.layout, MutationLayoutSHOULDREMOVE
+    ):
+        return []
+    rw = op_read_writes(op)
+    output_dep = next(iter(rw.writes))
+    args = [
+        arg._replace(layouts=[read_as[arg.dep.name]])
+        if read_as is not None and arg.dep.name in read_as
+        else arg
+        for arg in _get_prop_args(rw.reads)
+    ]
+    had_cost_fn = hasattr(op, "restick_cost_fn")
+    try:
+        if args:
+            layouts = compute_layouts(op, op.get_layout(), output_dep, args)
+        else:
+            layouts = [generic_layout(op)]
+            op.restick_cost_fn = AnyInNode.from_args()
+        cost_fn = op.restick_cost_fn
+    except Unsupported:
+        return []
+    finally:
+        if not had_cost_fn and hasattr(op, "restick_cost_fn"):
+            del op.restick_cost_fn
+    return [
+        LayoutCandidate(layout, tuple(cost_fn.required_input_stls(layout)))
+        for layout in layouts
+    ]
 
 
 def _all_constant_layouts(op: Operation) -> list[SpyreTensorLayout]:

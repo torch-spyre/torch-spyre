@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
+
+import sympy
 
 from torch.fx import Node
 from torch.fx.graph import Graph
@@ -46,6 +48,10 @@ from torch._inductor.ir import (
 )
 from torch._inductor.lowering import clone as clone_lowering, lowerings
 
+from torch_spyre._inductor.insert_restickify import (
+    RestickifyArgInfo,
+    insert_restickify_on_node_inputs,
+)
 from torch_spyre._inductor.ir import AllReduceKernel, FixedTiledLayout, WaitKernel
 from torch_spyre._inductor.loop_node import (
     all_ops,
@@ -54,6 +60,10 @@ from torch_spyre._inductor.loop_node import (
     top_level_entry,
 )
 from torch_spyre._inductor.pass_utils import origin_in_graph
+from torch_spyre._inductor.work_division import divide_deferred_ops
+
+if TYPE_CHECKING:
+    from torch_spyre._inductor.scratchpad.sog.tiling import TileSpec
 
 # In-place collectives whose codegen reads exactly one tensor operand,
 # ``inputs[0]``, and only through ``codegen_reference``/``get_layout``.  The
@@ -154,6 +164,65 @@ class GraphEditor:
             return True
         else:
             return False
+
+    def apply_tilings(self, choices: Mapping[str, "TileSpec"]) -> None:
+        """Nest the ops ``choices`` tiles in loops, cutting where a consumer does
+        not read tile by tile."""
+        from torch_spyre._inductor.scratchpad.coarse_tiling import apply_tilings
+
+        apply_tilings(choices, self.lowering)
+
+    def insert_restickify(
+        self,
+        consumer: ComputedBuffer,
+        source_name: str,
+        dep_index: sympy.Expr | None,
+        occurrence: int,
+        layout: FixedTiledLayout,
+    ) -> ComputedBuffer:
+        """Insert, just before ``consumer``, a restickify of ``source_name`` into
+        ``layout`` and make the read at ``dep_index`` (or every read of the source,
+        for ``None``) read it. ``occurrence`` is the read's place among those of the
+        same index. The construction is the one ``insert_restickify`` uses."""
+        before = {op.get_name() for op in all_ops(self.lowering.operations)}
+        insert_restickify_on_node_inputs(
+            consumer,
+            [RestickifyArgInfo(source_name, dep_index, occurrence, layout)],
+            self.lowering.operations,
+        )
+        (inserted,) = [
+            op
+            for op in all_ops(self.lowering.operations)
+            if op.get_name() not in before
+        ]
+        assert isinstance(inserted, ComputedBuffer)
+        return inserted
+
+    def commit_division(self, op: Operation, splits: dict[sympy.Symbol, int]) -> None:
+        """Give ``op`` the work division ``splits``, in the default core order."""
+        commit_iteration_space_ownership(op, splits)
+
+    def divide_deferred_ops(self) -> None:
+        """Divide the ops whose work division was left to the solve and no
+        decision reached."""
+        divide_deferred_ops(self.lowering)
+
+    def set_allocation(
+        self,
+        buffer: TensorBox | ComputedBuffer,
+        address: int,
+        lx_view: PerCoreView | None,
+    ) -> None:
+        """Place the buffer in LX at ``address``, sliced across cores as
+        ``lx_view``."""
+        if lx_view is None:
+            raise RuntimeError(
+                f"LX placement for {buffer.get_name()} has no accepted physical "
+                "ownership"
+            )
+        layout = buffer.get_layout()
+        layout.allocation["lx"] = address
+        layout.lx_view = lx_view
 
     def change_graph_output(
         self, old: ComputedBuffer | TensorBox, new: ComputedBuffer | TensorBox

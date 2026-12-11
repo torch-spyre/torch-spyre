@@ -435,19 +435,19 @@ def _count_time_limited_solves() -> None:
 
     CP-SAT then returns the best feasible plan it found (status ``FEASIBLE``, not
     ``OPTIMAL``), and the FX graph cache keeps that plan for every later start. The
-    allocator imports the solver module lazily, so the hook sits on its accessor and
-    reaches the solver class when the first plan asks for it.
+    solver module loads OR-Tools, so it is imported only when the first plan asks
+    the allocator's ``family_for`` for a family, and the hook sits there.
     """
     from torch_spyre._inductor.scratchpad import allocator
 
-    original = allocator._cpsat_solver_class
+    original = allocator.family_for
 
-    def solver_class() -> type:
-        cls = original()
-        _hook_time_limited_solves(cls)
-        return cls
+    def family_for(solver: str, hardware: Any) -> Any:
+        made = original(solver, hardware)
+        _hook_time_limited_solves(type(made))
+        return made
 
-    allocator._cpsat_solver_class = solver_class
+    allocator.family_for = family_for
 
 
 def _hook_time_limited_solves(cls: type) -> None:

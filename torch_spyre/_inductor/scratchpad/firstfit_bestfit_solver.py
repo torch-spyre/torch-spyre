@@ -14,11 +14,11 @@
 
 import heapq
 from dataclasses import dataclass, field, replace
+from collections.abc import Sequence
 from typing import Optional, Callable
 
 from torch_spyre._inductor.scratchpad.plan_solver import (
     LifetimeBoundBuffer,
-    MemoryPlanSolver,
     _check_in_place_relationships,
 )
 from torch_spyre._inductor.scratchpad.utils import round_up_to_alignment
@@ -79,7 +79,7 @@ def _topological_sort(
     return result
 
 
-class FirstFitLayoutSolver(MemoryPlanSolver):
+class FirstFitLayoutSolver:
     """Allocates buffers by priority score, placing each in the first gap that fits.
 
     Buffers are sorted topologically (parents before children) with ties broken by ascending
@@ -95,29 +95,38 @@ class FirstFitLayoutSolver(MemoryPlanSolver):
     (address=None).
     """
 
-    @classmethod
-    def supports_paired_buffers(cls) -> bool:
-        return False
+    def __init__(
+        self, buffers: Sequence[LifetimeBoundBuffer], size: int, alignment: int = 128
+    ):
+        """A packer over ``buffers`` for a scratchpad of ``size`` bytes, every
+        placement aligned to ``alignment`` (one Spyre stick by default). It is
+        single-use: make a fresh one for each buffer set to plan."""
+        self.buffers: list[LifetimeBoundBuffer] = list(buffers)
+        self.limit = size
+        self.alignment = alignment
 
-    @classmethod
-    def decides_lx_relayouts(cls) -> bool:
-        return False
+    def excluded(self, buffer: LifetimeBoundBuffer) -> Optional[str]:
+        """Why ``buffer`` may not reside in LX, or ``None`` if it may."""
+        if buffer.residency_reason is not None:
+            return buffer.residency_reason
+        if buffer.untiled_bar is not None:
+            return buffer.untiled_bar
+        if buffer.min_footprint > self.limit:
+            return (
+                f"min footprint {buffer.min_footprint} B > LX capacity {self.limit} B"
+            )
+        return None
 
-    @classmethod
-    def generates_divisions(cls) -> bool:
-        return False
-
-    @classmethod
-    def chooses_tilings(cls) -> bool:
-        return False
-
-    @classmethod
-    def tilings_from_menu(cls) -> bool:
-        return False
-
-    @classmethod
-    def linear_cost_only(cls) -> bool:
-        return False
+    def partition(
+        self,
+    ) -> tuple[list[LifetimeBoundBuffer], list[LifetimeBoundBuffer]]:
+        """Split :attr:`buffers` into ``(placeable, excluded)``, recording each
+        exclusion reason on its buffer's ``spill_reason``."""
+        for buffer in self.buffers:
+            buffer.spill_reason = self.excluded(buffer)
+        placeable = [b for b in self.buffers if b.spill_reason is None]
+        excluded = [b for b in self.buffers if b.spill_reason is not None]
+        return placeable, excluded
 
     def _all_minus(
         self,

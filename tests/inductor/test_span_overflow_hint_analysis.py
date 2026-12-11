@@ -84,13 +84,13 @@ from torch_spyre._inductor.wsr.coarse_tile_span_overflow import (
     span_overflow_groups,
 )
 from torch_spyre._inductor.ir import FixedTiledLayout
-from torch_spyre._inductor.scratchpad.allocator import (
+from torch_spyre._inductor.scratchpad.sog.division_menus import (
     _drop_read_distance_violations,
     _op_read_span_is_evaluable,
     _spec_within_read_distance,
 )
 from torch_spyre._inductor.loop_facts import enclosing_loops
-from torch_spyre._inductor.scratchpad.plan_solver import TileAxis, TileSpec
+from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.wsr.span_overflow_hint_analysis import (
     ChunkingInfo,
     SpanOverflowTileLevel,

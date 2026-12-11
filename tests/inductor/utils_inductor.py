@@ -1124,6 +1124,7 @@ def mock_op_split_space(
 
     context = MagicMock()
     context.axes = list(domains)
+    context.max_cores = None
     context.is_legal.side_effect = legal or (lambda splits: True)
     context.factor_domain.side_effect = domains.__getitem__
     space = OpSplitSpace(

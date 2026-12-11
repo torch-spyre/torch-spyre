@@ -34,7 +34,7 @@ from torch_spyre._inductor.loop_node import LoopNode
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import PerCoreView
 from torch_spyre._inductor.scratchpad import lx_relayout
-from torch_spyre._inductor.scratchpad.allocator import _intern_view_group
+from torch_spyre._inductor.scratchpad.sog.relayout_edges import intern_view_group
 from torch_spyre._inductor import config
 from torch_spyre._inductor.scratchpad.lx_relayout import (
     core_domain_rejection,
@@ -647,10 +647,10 @@ def test_destination_views_are_interned_by_ownership():
     parent must share ONE group (one shuffle serves both), even when the two
     views spell the slot expression differently."""
     groups: dict = {}
-    assert _intern_view_group(groups, _QUARTER_PLAIN) == 0
-    assert _intern_view_group(groups, _QUARTER_MOD) == 0  # same owners -> same group
-    assert _intern_view_group(groups, _HALF_ON_4) == 1  # different owners -> new group
-    assert _intern_view_group(groups, _QUARTER_PLAIN) == 0
+    assert intern_view_group(groups, _QUARTER_PLAIN) == 0
+    assert intern_view_group(groups, _QUARTER_MOD) == 0  # same owners -> same group
+    assert intern_view_group(groups, _HALF_ON_4) == 1  # different owners -> new group
+    assert intern_view_group(groups, _QUARTER_PLAIN) == 0
     # Keyed by physical ownership, which both spellings share.
     assert list(groups) == [_QUARTER_PLAIN.partition_key, _HALF_ON_4.partition_key]
     assert _QUARTER_MOD.partition_key == _QUARTER_PLAIN.partition_key

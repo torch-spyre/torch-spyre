@@ -132,9 +132,11 @@ them with `PARAMS`, and `pr-review` checks them.
 | `SENCORES` | Number of Spyre cores (1–32, default 32) |
 | `LX_PLANNING=1` | Enable LX scratchpad memory planning |
 | `HBM_POOL_PLANNING=1` | Enable HBM-pool planning for intermediates not in LX |
-| `LAYOUT_SOLVER` | LX layout solver: `greedy`, `firstfit`, `bestfit`, `cpsat` (default), `simulated_annealing` |
+| `LX_SOLVE_STICKS=1` | Leave each unpinned op's stick and each edge's step order to the LX solve (off by default) |
+| `LAYOUT_SOLVER` | LX layout solver: `cpsat` (default), `simulated_annealing` |
 | `SPYRE_SA_COOPT_RESTARTS` | SA co-optimizer restarts per solve, run in sequence; the best wins (default 1) |
 | `SPYRE_SA_COOPT_STEPS_PER_BUFFER` | SA co-optimizer anneal steps per division decision, per restart, capped at 50000 in total (default 200) |
+| `SPYRE_SA_COOPT_PRIMER` | Packer that primes the SA co-optimizer's search: `firstfit` (default), `bestfit` |
 | `TORCH_LOGS="+inductor"` | Verbose Inductor logging |
 | `TORCH_COMPILE_DEBUG=1` | Dump Inductor debug artifacts |
 | `TORCH_SPYRE_DOWNCAST_WARN=0` | Suppress int64→int32 downcast warnings |

@@ -25,17 +25,21 @@ from torch_spyre._inductor import config
 from torch_spyre._inductor.cost_model import CostParams
 from torch_spyre._inductor.dump_common import emit_json_line
 from torch_spyre._inductor.pass_utils import PerCoreView
-from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+from torch_spyre._inductor.scratchpad.allocator import _relayout_copy_buffers
 from torch_spyre._inductor.scratchpad.lx_relayout import RelayoutCandidate
+from torch_spyre._inductor.scratchpad.sog.cost import (
+    extra_tile_tiebreak,
+    idle_core_tiebreak,
+    relayout_charge,
+)
 from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivision,
     CoreDivisionBuffer,
     RelayoutCharge,
-    TileAxis,
-    TileSpec,
     cost_expr_record,
     solved_bindings,
 )
+from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
 from torch_spyre._inductor.work_division import OpSplitSpace
 from torch_spyre._inductor.wsr.enumerate_tilings import TilingSpace
 
@@ -139,7 +143,7 @@ def test_solved_bindings_bind_the_padding_of_the_chosen_tiling():
 
 def test_record_evaluates_every_term_under_the_solved_plan():
     p, c = _buffers()
-    (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
+    (copy,) = _relayout_copy_buffers([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
     copy.address = 32
@@ -148,7 +152,7 @@ def test_record_evaluates_every_term_under_the_solved_plan():
         (["P"], 4000 * (1 - p.sym_is_lx)),
         (["C"], 2000 * (1 - c.sym_is_lx)),
     ]
-    cost_expr = spill + copy.cost_term()
+    cost_expr = spill + relayout_charge(copy)
     rec = cost_expr_record(cost_expr, bundle_terms, [p, c, copy], CostParams())
     assert rec["buffers"] == ["P", "C"]
     assert [b["value_ns"] for b in rec["bundles"]] == [0.0, 0.0]
@@ -240,7 +244,7 @@ def test_the_record_carries_the_context_the_buffers_cannot_show():
     context = {
         "op_names": {"C": "amax_1"},
         "op_ids": {"C": "op1"},
-        "env": {"sencores": 8, "lx_capacity": 1234, "solver": "CpSatLayoutSolver"},
+        "env": {"sencores": 8, "lx_capacity": 1234, "solver": "OrToolsFamily"},
         "solve": {"status": "OPTIMAL", "solve_s": 0.4},
     }
     rec = cost_expr_record(sympy.Integer(0), [], [p, c], CostParams(), context=context)
@@ -304,7 +308,7 @@ def test_record_carries_the_divisions_the_choice_was_made_over():
     p, c = _buffers()
     # The gate admits only P's axis-1 split as a per-core match for C.
     c.cd_parent_matches = {"P": [(0, 0)]}
-    (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
+    (copy,) = _relayout_copy_buffers([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
     copy.address = 32
@@ -335,7 +339,7 @@ def test_a_parent_the_gate_refused_outright_is_still_listed():
     """
     p, c = _buffers()
     c.cd_parent_matches = {}  # the gate built no edge for P at all
-    (copy,) = CoOptimizingAllocator._relayout_copy_buffers([p, c])
+    (copy,) = _relayout_copy_buffers([p, c])
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
     copy.address = 32
@@ -375,7 +379,7 @@ def test_the_tiebreak_charges_each_idle_core(monkeypatch):
     monkeypatch.setattr(config, "sencores", 32)
     p, c = _buffers()
     per_core = CostParams().idle_core_tiebreak_ns
-    term = CoOptimizingAllocator._idle_core_tiebreak([p, c])
+    term = idle_core_tiebreak([p, c], CostParams())
     p.address, p.chosen_division = 0, 1
     c.address, c.chosen_division = 16, 0
     rec = cost_expr_record(term, [], [p, c], CostParams(), core_tiebreak=term)
@@ -390,18 +394,14 @@ def test_the_tiebreak_charges_each_idle_core(monkeypatch):
 def test_the_tiebreak_stays_below_a_nanosecond_per_op(monkeypatch):
     monkeypatch.setattr(config, "sencores", 32)
     buffer = _tied_buffer()
-    term = CoOptimizingAllocator._idle_core_tiebreak([buffer])
+    term = idle_core_tiebreak([buffer], CostParams())
     worst = term.xreplace({sym: 1 for sym in term.free_symbols})
     assert 0 < float(worst) < 1.0
 
 
-def test_no_tiebreak_term_without_a_rate(monkeypatch):
-    from torch_spyre._inductor.scratchpad import allocator
-
-    monkeypatch.setattr(
-        allocator, "_COST_PARAMS", CostParams(idle_core_tiebreak_ns=0.0)
-    )
-    assert CoOptimizingAllocator._idle_core_tiebreak([_tied_buffer()]) == 0
+def test_no_tiebreak_term_without_a_rate():
+    params = CostParams(idle_core_tiebreak_ns=0.0)
+    assert idle_core_tiebreak([_tied_buffer()], params) == 0
 
 
 def test_a_record_without_a_tiebreak_says_so():
@@ -430,7 +430,7 @@ def _tiled_buffer():
 def test_the_tile_tiebreak_charges_each_extra_trip():
     buffer = _tiled_buffer()
     per_trip = CostParams().extra_tile_tiebreak_ns
-    term = CoOptimizingAllocator._extra_tile_tiebreak([buffer])
+    term = extra_tile_tiebreak([buffer], CostParams())
     (count,) = buffer.sym_tile_counts.values()
     assert term.free_symbols == {count}
     assert float(term.xreplace({count: 8})) == pytest.approx(7 * per_trip)
@@ -440,19 +440,15 @@ def test_the_tile_tiebreak_charges_each_extra_trip():
     assert CostParams().idle_core_tiebreak_ns > per_trip
 
 
-def test_no_tile_tiebreak_term_without_a_rate(monkeypatch):
-    from torch_spyre._inductor.scratchpad import allocator
-
-    monkeypatch.setattr(
-        allocator, "_COST_PARAMS", CostParams(extra_tile_tiebreak_ns=0.0)
-    )
-    assert CoOptimizingAllocator._extra_tile_tiebreak([_tiled_buffer()]) == 0
+def test_no_tile_tiebreak_term_without_a_rate():
+    params = CostParams(extra_tile_tiebreak_ns=0.0)
+    assert extra_tile_tiebreak([_tiled_buffer()], params) == 0
 
 
 def test_the_record_lists_the_tile_tiebreak_apart():
     buffer = _tiled_buffer()
     buffer.address, buffer.chosen_division = 0, 1
-    term = CoOptimizingAllocator._extra_tile_tiebreak([buffer])
+    term = extra_tile_tiebreak([buffer], CostParams())
     rec = cost_expr_record(term, [], [buffer], CostParams(), tile_tiebreak=term)
     per_trip = CostParams().extra_tile_tiebreak_ns
     assert rec["tile_tiebreak"]["value_ns"] == pytest.approx(7 * per_trip)

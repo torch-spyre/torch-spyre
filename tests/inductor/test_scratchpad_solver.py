@@ -28,29 +28,30 @@ from fractions import Fraction
 import pytest
 import sympy
 import torch
+from typing import Any
 from unittest import TestCase, mock
 
 from torch_spyre._inductor import config
 from torch_spyre._inductor.scratchpad.allocator import (
-    CoOptimizingAllocator,
-    ScratchpadAllocator,
+    _get_spill_reasons,
     _lx_planning_size,
 )
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
-    CoreDivisionLayoutSolver,
-    MemoryPlanSolver,
     CoreDivision,
     CoreDivisionBuffer,
     LifetimeBoundBuffer,
-    TileAxis,
-    TileSpec,
     solved_bindings,
 )
-from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
-from torch_spyre._inductor.scratchpad.exhaustive_search import ExhaustiveSearchSolver
+from torch_spyre._inductor.cost_model import CostParams
+from torch_spyre._inductor.scratchpad.sog.cost import (
+    extra_tile_tiebreak,
+    idle_core_tiebreak,
+)
+from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
+from sa_family_solver import SAFamilySolver
 from utils_inductor import cached_randn, compare_with_cpu
 
 try:
@@ -62,16 +63,16 @@ try:
         _SympyExprToCpSat,
         _simplify_eq_conjunction,
     )
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from ortools_family_solver import OrToolsFamilySolver
 
     _HAS_ORTOOLS = True
 except ImportError:
     # Bound so class bodies below can reference it; Python evaluates a class body
     # before skipUnless can suppress the class.
-    CpSatLayoutSolver = None  # type: ignore[assignment,misc]
+    OrToolsFamilySolver = None  # type: ignore[assignment,misc]
     _SympyExprToCpSat = None  # type: ignore[assignment,misc]
     _HAS_ORTOOLS = False
-    CpSatLayoutSolver = None  # type: ignore[assignment,misc]
+    OrToolsFamilySolver = None  # type: ignore[assignment,misc]
 
 from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     BestFitLayoutSolver,
@@ -79,10 +80,6 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     _check_in_place_relationships,
     _topological_sort,
 )
-from torch_spyre._inductor.scratchpad.simulated_annealing import (
-    SimulatedAnnealingLayoutSolver,
-)
-from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
 
 LARGE_SIZE = 512
 SMALL_SIZE = 10
@@ -118,106 +115,6 @@ class TestCoreDivision(TestCase):
         )
 
 
-class TestExhaustiveSearchResidency(TestCase):
-    def test_mismatched_consumer_spills_the_producer(self):
-        """A consumer mismatch makes its input unsafe in LX, not its output."""
-
-        producer = CoreDivisionBuffer(
-            "producer", 128, [0, 1], core_divisions=[CoreDivision()]
-        )
-        consumer = CoreDivisionBuffer(
-            "consumer",
-            128,
-            [1, 2],
-            core_divisions=[CoreDivision()],
-            parents=["producer"],
-            cd_parent_matches={"producer": []},
-        )
-        sink = CoreDivisionBuffer(
-            "sink",
-            128,
-            [2, 3],
-            core_divisions=[CoreDivision()],
-            parents=["consumer"],
-            cd_parent_matches={"consumer": [(0, 0)]},
-            residency_reason="no consumer reads it from LX",
-        )
-
-        solver = ExhaustiveSearchSolver.wrapping(GreedyLayoutSolver)(
-            [producer, consumer, sink], size=512, alignment=1
-        )
-        result = {
-            buffer.name: buffer for buffer in solver.plan_layout_and_core_divisions()
-        }
-
-        self.assertIsNone(result["producer"].address)
-        self.assertIsNotNone(result["consumer"].address)
-        self.assertEqual(result["producer"].spill_reason, "core div mismatch")
-
-    @staticmethod
-    def _four_output_cores():
-        return CoreDivision(splits={sympy.Symbol("output"): 4})
-
-    @staticmethod
-    def _solve(buffers, lx_size):
-        solver = ExhaustiveSearchSolver.wrapping(GreedyLayoutSolver)(
-            buffers, size=lx_size, alignment=1
-        )
-        return {b.name: b for b in solver.plan_layout_and_core_divisions()}
-
-    def test_tiled_candidates_are_rejected(self):
-        """A tile-sized reservation is unsafe without matching graph tiling."""
-        buffer = CoreDivisionBuffer(
-            "buffer",
-            1024,
-            [0, 1],
-            core_divisions=[
-                CoreDivision(),
-                CoreDivision(tiling=TileSpec((TileAxis(host_dim=0, count=4),))),
-            ],
-        )
-        with self.assertRaisesRegex(ValueError, "requires untiled candidates"):
-            self._solve([buffer], lx_size=256)
-
-    def test_in_place_reuse_compares_per_core_sizes(self):
-        """In-place reuse compares the bytes that one core holds of each buffer."""
-        # In each case, the child starts at the last use of the parent. At that
-        # tick, both buffers are live.
-        with self.subTest("partitioned parent, whole child"):
-            parent = CoreDivisionBuffer(
-                "parent", 1024, [0, 1], core_divisions=[self._four_output_cores()]
-            )
-            child = CoreDivisionBuffer(
-                "child",
-                512,
-                [1, 2],
-                core_divisions=[CoreDivision()],
-                in_place_parents=["parent"],
-            )
-            # Each core holds 256 bytes of the parent. The 512-byte child
-            # cannot reuse that slot; both fit side by side in 768 bytes.
-            result = self._solve([parent, child], lx_size=768)
-            self.assertEqual(result["parent"].address, 0)
-            self.assertEqual(result["child"].address, 256)
-
-        with self.subTest("whole parent, partitioned child"):
-            parent = CoreDivisionBuffer(
-                "parent", 512, [0, 1], core_divisions=[CoreDivision()]
-            )
-            child = CoreDivisionBuffer(
-                "child",
-                1024,
-                [1, 2],
-                core_divisions=[self._four_output_cores()],
-                in_place_parents=["parent"],
-            )
-            # Each core holds 256 bytes of the child, which fits in the
-            # parent's 512-byte slot. LX is full, so the child must reuse it.
-            result = self._solve([parent, child], lx_size=512)
-            self.assertEqual(result["parent"].address, 0)
-            self.assertEqual(result["child"].address, 0)
-
-
 class TestAllocatorSpillReasons(TestCase):
     """The allocator reports spill reasons from the solved buffers alone."""
 
@@ -226,25 +123,12 @@ class TestAllocatorSpillReasons(TestCase):
             "barred", 64, [0, 1], residency_reason="op not allowed"
         )
         first = LifetimeBoundBuffer("first", 128, [0, 2])
-        return GreedyLayoutSolver([barred, first, *extra], 128, 1).plan_layout()
-
-    def test_placement_allocator(self):
-        # "late" is live while "first" fills the scratchpad.
-        allocation = self._solve(LifetimeBoundBuffer("late", 128, [1, 2]))
-        graph = types.SimpleNamespace(operations=[])
-        reasons = ScratchpadAllocator(GreedyLayoutSolver, 128)._get_spill_reasons(
-            graph, allocation
-        )
-        self.assertEqual(set(reasons), {"barred", "late"})
-        self.assertEqual(reasons["barred"], "op not allowed")
-        self.assertIn("no room on scratchpad", reasons["late"])
+        return FirstFitLayoutSolver([barred, first, *extra], 128, 1).plan_layout()
 
     def test_joint_allocator_reports_only_what_the_solver_said(self):
-        allocation = self._solve(LifetimeBoundBuffer("late", 128, [1, 2]))
+        allocation = self._solve(LifetimeBoundBuffer("late", 128, [1, 3]))
         graph = types.SimpleNamespace(operations=[])
-        reasons = CoOptimizingAllocator(GreedyLayoutSolver, 128)._get_spill_reasons(
-            graph, allocation
-        )
+        reasons = _get_spill_reasons(graph, allocation)
         self.assertEqual(reasons, {"barred": "op not allowed"})
 
 
@@ -372,12 +256,18 @@ class TestRelayoutTripMultiplier(TestCase):
 
 
 def _relayout_candidate_costs(place_parent_in_body):
-    """The real ``_cd_parent_relayouts`` on one parent/consumer edge, with every
-    geometry gate stubbed to admit one candidate whose pair cost is 10 ns. The
-    parent has no loop membership; it is placed in a 4-trip body or at top level.
+    """The real relayout reader on one parent/consumer edge, with every geometry
+    gate stubbed to admit one option whose pair cost is 10 ns. The parent has no
+    loop membership; it is placed in a 4-trip body or at top level.
     """
+    from torch_spyre._inductor.cost_model import CostParams
     from torch_spyre._inductor.loop_node import LoopNode
-    from torch_spyre._inductor.scratchpad import allocator as allocator_module
+    from torch_spyre._inductor.scratchpad.sog import relayout_edges
+    from torch_spyre._inductor.scratchpad.sog.solve_facts import (
+        DivisionMenu,
+        DivisionOption,
+        RelayoutPricing,
+    )
 
     def op(name):
         return types.SimpleNamespace(
@@ -411,9 +301,14 @@ def _relayout_candidate_costs(place_parent_in_body):
         else [parent, LoopNode("loop", [consumer], induction=None, trip_count=4)]
     )
     program = LoopProgram(tree, input_names=())
-    division = CoreDivision(splits={sympy.Symbol("m"): 8})
-    allocator = CoOptimizingAllocator(GreedyLayoutSolver, size=2**20)
-    allocator._decides_lx_relayouts = True
+    menu = DivisionMenu((DivisionOption(splits=((sympy.Symbol("m"), 8),)),))
+    reader = relayout_edges._RelayoutReader(
+        types.SimpleNamespace(operations=[parent, consumer]),
+        {"parent": menu, "consumer": menu},
+        None,
+        RelayoutPricing(2**20, CostParams()),
+        program,
+    )
     patches = {
         "solver_relayout_edge_context": lambda *a, **kw: (None,) * 6,
         "prefix_lx_contraction_axis": lambda *a: None,
@@ -427,33 +322,17 @@ def _relayout_candidate_costs(place_parent_in_body):
     }
     views = iter([[(source, False, True)], [(destination, False, True)]])
     with (
-        config.patch(
-            {
-                "lx_solver_relayout": True,
-                "ktir_emitter": False,
-                "lx_solver_relayout_groups_per_edge": 0,
-            }
-        ),
-        mock.patch.multiple(allocator_module, **patches),
+        config.patch(lx_solver_relayout_groups_per_edge=0),
+        mock.patch.multiple(relayout_edges, **patches),
         mock.patch.object(
-            allocator, "_views_for_divs", side_effect=lambda *a: next(views)
+            relayout_edges,
+            "views_for_divisions",
+            side_effect=lambda *a, **k: next(views),
         ),
     ):
-        relayouts = allocator._cd_parent_relayouts(
-            None,
-            consumer,
-            [division],
-            ["parent"],
-            {"parent": [division]},
-            {"parent": parent},
-            {},
-            {"parent": None},
-            carry_writers={},
-            pair_costs={},
-            view_groups={},
-            program=program,
-        )
-    return [candidate.cost_ns for candidate in relayouts["parent"]]
+        edge = reader._edge(consumer, "parent")
+    assert edge is not None
+    return [option.cost_ns for option in edge.options]
 
 
 def test_relayout_copy_cost_scales_by_a_non_member_parent_s_executions():
@@ -672,7 +551,7 @@ def _assert_legal_layout(test, result, size, alignment):
 
 
 class BaseLayoutSolverTests:
-    solver_class: type[MemoryPlanSolver] = None  # type: ignore[assignment]
+    solver_class: Any = None
 
     def make_buffer(self, name, size, uses, **kwargs):
         """Build the buffer flavour the solver under test consumes.
@@ -929,11 +808,7 @@ class BaseLayoutSolverTests:
             self.make_buffer("buffer2", 100, [2, 3]),
             self.make_buffer("buffer3", 100, [3]),
         ]
-        if self.solver_class == GreedyLayoutSolver:
-            self.verify_layout(buffers, [0, 256, 384, 256], LARGE_SIZE, ALIGNMENT)
-        else:
-            # Other solvers are smarter than greedy
-            self.verify_layout(buffers, [256, 0, 128, 0], LARGE_SIZE, ALIGNMENT)
+        self.verify_layout(buffers, [256, 0, 128, 0], LARGE_SIZE, ALIGNMENT)
 
     def test_inplace_allocation(self):
         # Test that adding inplace options allows for more efficient peak usage
@@ -1367,7 +1242,7 @@ class JointDivisionSolverTests(BaseLayoutSolverTests):
     """
 
     # Narrower than the base suite's: these tests drive the joint entry point.
-    solver_class: type[CoreDivisionLayoutSolver] = None  # type: ignore[assignment]
+    solver_class: Any = None
 
     def make_buffer(self, name, size, uses, **kwargs):
         # The joint solver requires every buffer to carry at least one core
@@ -1487,11 +1362,11 @@ class JointDivisionSolverTests(BaseLayoutSolverTests):
         # every buffer must carry at least one enumerated core division (the real
         # allocator always supplies at least the whole-buffer division), so an
         # undivided buffer is a usage error caught up front.
-        plain = [
-            CoreDivisionBuffer("x", 60, [0, 1]),
-            CoreDivisionBuffer("y", 60, [1, 2]),
-        ]
         with self.assertRaises(AssertionError):
+            plain = [
+                CoreDivisionBuffer("x", 60, [0, 1]),
+                CoreDivisionBuffer("y", 60, [1, 2]),
+            ]
             self.solver_class(
                 plain, size=120, alignment=1
             ).plan_layout_and_core_divisions()
@@ -1583,7 +1458,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
     global ``AddNoOverlap2D``, so they pin down chain-sharing and the degenerate
     single-use (zero-width) parent."""
 
-    solver_class = CpSatLayoutSolver
+    solver_class = OrToolsFamilySolver
 
     def test_symbolic_reciprocal_core_count_selects_the_faster_candidate(self):
         buf = CoreDivisionBuffer(
@@ -2026,7 +1901,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
                 solver = self.solver_class([buf], size=1 << 20, alignment=alignment)
                 (result,) = solver.plan_layout_and_core_divisions(
                     sympy.Integer(1000) / buf.sym_cores
-                    + sign * CoOptimizingAllocator._extra_tile_tiebreak([buf])
+                    + sign * extra_tile_tiebreak([buf], CostParams())
                 )
 
                 self.assertEqual(result.chosen_division, chosen)
@@ -2045,7 +1920,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         tiles = buf.sym_tile_counts[(0, False)]
         solver = self.solver_class([buf], size=1 << 20, alignment=1)
         (result,) = solver.plan_layout_and_core_divisions(
-            (4 - tiles) / 2 + CoOptimizingAllocator._extra_tile_tiebreak([buf])
+            (4 - tiles) / 2 + extra_tile_tiebreak([buf], CostParams())
         )
 
         self.assertEqual(result.chosen_division, 1)
@@ -2289,9 +2164,13 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
 
     def test_an_untiled_bar_is_absolute_for_a_solver_without_tilings(self):
         buf = CoreDivisionBuffer(
-            "out", 128, [0], untiled_bar="no consumer reads it from LX"
+            "out",
+            128,
+            [0],
+            core_divisions=_whole(),
+            untiled_bar="no consumer reads it from LX",
         )
-        solver = GreedyLayoutSolver([buf], size=1 << 20)
+        solver = FirstFitLayoutSolver([buf], size=1 << 20)
         self.assertEqual(solver.excluded(buf), "no consumer reads it from LX")
 
     def test_a_cut_is_charged_the_traffic_of_its_copy(self):
@@ -2412,7 +2291,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
 @unittest.skipUnless(_HAS_ORTOOLS, "division gate tests need ortools")
 class TestCpSatDivisionGate(TestCase):
     def test_gate_preserves_exact_allowed_assignments(self):
-        from torch_spyre._inductor.scratchpad.ilp_solver_ortools import _gate_divisions
+        from torch_spyre._inductor.scratchpad.sog.ortools_family import _gate_divisions
 
         class Solutions(cp_model.CpSolverSolutionCallback):
             def __init__(self, variables):
@@ -2953,7 +2832,7 @@ class TestSympyExprToCpSatPrinter(TestCase):
         # A product whose interval bound passes _MAX_PRODUCT_BOUND needs more
         # dynamic range than the model carries. Lowering raises instead of
         # rescaling factors, which could round a small one such as d to 0.
-        # _minimize_cost_expr turns the ValueError into its fallback policy.
+        # _lower_cost_expr turns the ValueError into its fallback policy.
         for domains in (
             {"a": (1, 2**20), "b": (1, 2**20), "d": (1, 32)},
             {"a": (1, 2**30), "d": (1, 32)},
@@ -2974,7 +2853,7 @@ class TestSympyExprToCpSatPrinter(TestCase):
 
     def _pinned_split_cost(self, expr, menus, candidate, full_product=False):
         # One buffer whose split symbols take ``menus[name][i]`` under candidate
-        # division i, wired the way ``_minimize_cost_expr`` wires a real buffer,
+        # division i, wired the way ``_register_symbols`` wires a real buffer,
         # with the division pinned. Returns the objective and the model.
         model = cp_model.CpModel()
         n = len(next(iter(menus.values())))
@@ -3123,73 +3002,51 @@ class TestSympyExprToCpSatPrinter(TestCase):
 
 
 @unittest.skipUnless(_HAS_ORTOOLS, "cpsat placement unit tests need ortools")
-class TestCpSatPlacementOnly(BaseLayoutSolverTests, TestCase):
-    """CP-SAT driven through ``plan_layout`` on plain ``LifetimeBoundBuffer``s.
-
-    This is the placement-only contract: the core division is already fixed
-    upstream, so the footprint is just ``size`` and the division-dependent parts
-    of the model drop out. Unlike the joint path there is no *slicing* gate --
-    a buffer needs no consumer edge to reside -- so the base suite's buffers
-    need no synthetic sink; the allocator's ``residency_reason`` bars still
-    apply on both paths. ``make_buffer`` is inherited from
-    :class:`BaseLayoutSolverTests`, so every shared test below runs against
-    plain buffers; only ``check_result`` is relaxed, because CP-SAT returns a
-    valid packing rather than the gap heuristics' exact addresses.
+class TestCpSatSingleDivision(TestCase):
+    """CP-SAT on buffers that each carry one whole-buffer division, through the
+    joint harness (``JointDivisionSolverTests.make_buffer`` and ``solve``, whose
+    synthetic sink reads every buffer). The shared base suite runs on the same
+    buffers in :class:`TestCpSatJointDivision`; these are the cases the solver
+    decides alone: a buffer with no reader may reside, capacity and the
+    allocator's bars spill a buffer, and in-place reuse fires with one division.
     """
 
-    solver_class = CpSatLayoutSolver
-
-    def solve(self, buffers, size=LARGE_SIZE, alignment=1):
-        if not buffers:
-            return []
-        if size // alignment < 1:
-            # Below one alignment unit the unit-scaled capacity rounds to zero
-            # and the solver cannot represent any placement.
-            return buffers
-        self.last_solver = self.solver_class(buffers, size, alignment)
-        result = self.last_solver.plan_layout()
-        _assert_legal_layout(self, result, size, alignment)
-        return result
-
-    def check_result(self, result, expected_addresses, size, alignment):
-        _assert_legal_packing(self, result, expected_addresses, size, alignment)
+    solver_class = OrToolsFamilySolver
+    make_buffer = JointDivisionSolverTests.make_buffer
+    solve = JointDivisionSolverTests.solve
 
     def test_consumerless_buffer_still_resides(self):
-        # The joint path force-spills a buffer no one reads from LX (the slicing
-        # gate needs a consumer to match against). Placement-only has no such
-        # gate, so the same buffer resides. This is the behavioural difference
-        # between the two entry points.
-        solver = self.solver_class([LifetimeBoundBuffer("solo", 40, [0, 1])], 256, 1)
-        (buf,) = solver.plan_layout()
+        # The slicing gate is per consumer edge, so a buffer no one reads has none
+        # and may reside; the allocator bars such a buffer up front ("no consumer
+        # reads it from LX").
+        solo = self.make_buffer("solo", 40, [0, 1])
+        (buf,) = self.solver_class([solo], 256, 1).plan_layout_and_core_divisions()
         self.assertIsNotNone(buf.address)
         self.assertIsNone(buf.spill_reason)
 
     def test_spilled_buffer_records_reason(self):
         # A buffer larger than capacity is pinned out up front and carries the
         # capacity cause; the one that fits resides with no reason.
-        small = LifetimeBoundBuffer("small", 40, [0, 1])
-        huge = LifetimeBoundBuffer("huge", 4000, [0, 1])
-        solver = self.solver_class([small, huge], 256, 1)
-        result = {b.name: b for b in solver.plan_layout()}
+        small = self.make_buffer("small", 40, [0, 1])
+        huge = self.make_buffer("huge", 4000, [0, 1])
+        result = {b.name: b for b in self.solve([small, huge], size=256)}
         self.assertIsNone(result["huge"].address)
         self.assertIn("capacity", result["huge"].spill_reason)
         self.assertIsNotNone(result["small"].address)
         self.assertIsNone(result["small"].spill_reason)
 
     def test_allocator_residency_reason_is_honoured(self):
-        # The allocator's hard bars (e.g. the restickify cross-frame barrier)
-        # ride on the buffer itself, so the placement-only path force-spills the
-        # buffer up front and surfaces the allocator's reason verbatim -- the
-        # same treatment the joint path gives it.
-        barred = LifetimeBoundBuffer(
+        # The allocator's hard bars ride on the buffer itself, so the solve
+        # force-spills the buffer up front and surfaces the allocator's reason
+        # verbatim.
+        barred = self.make_buffer(
             "barred",
             40,
             [0, 1],
             residency_reason="read by restickify (cross-frame barrier)",
         )
-        free = LifetimeBoundBuffer("free", 40, [0, 1])
-        solver = self.solver_class([barred, free], 256, 1)
-        result = {b.name: b for b in solver.plan_layout()}
+        free = self.make_buffer("free", 40, [0, 1])
+        result = {b.name: b for b in self.solve([barred, free], size=256)}
         self.assertIsNone(result["barred"].address)
         self.assertEqual(
             result["barred"].spill_reason, "read by restickify (cross-frame barrier)"
@@ -3198,26 +3055,25 @@ class TestCpSatPlacementOnly(BaseLayoutSolverTests, TestCase):
 
     def test_inplace_child_shares_parent_address(self):
         # In-place reuse is a placement-model feature (the merge relaxation of
-        # no-overlap), not a division feature, so it must still fire when there
-        # is no division to choose. Capacity fits only one of the two.
-        parent = LifetimeBoundBuffer("parent", 100, [0, 1])
-        child = LifetimeBoundBuffer("child", 100, [1, 2], in_place_parents=["parent"])
+        # no-overlap), so it fires with one division to choose. Capacity fits
+        # only one of the two.
+        parent = self.make_buffer("parent", 100, [0, 1])
+        child = self.make_buffer("child", 100, [1, 2], in_place_parents=["parent"])
         result = {b.name: b for b in self.solve([parent, child], size=150)}
         self.assertIsNotNone(result["parent"].address)
         self.assertEqual(result["parent"].address, result["child"].address)
 
-    def test_core_division_buffer_without_divisions_is_placement_only(self):
-        # ``_wrap`` dispatches on *having candidate divisions*, not on the class:
-        # a CoreDivisionBuffer with an empty candidate list has nothing to
-        # choose, so plan_layout treats it as placement-only instead of
-        # tripping the joint path's enumeration assert.
-        (buf,) = self.solve([CoreDivisionBuffer("x", 40, [0, 1])], size=256)
-        self.assertIsNotNone(buf.address)
+    def test_a_core_division_buffer_needs_a_division(self):
+        # Every CoreDivisionBuffer carries at least one division: the allocator
+        # always supplies the whole-buffer one, so an empty list is refused at
+        # construction.
+        with self.assertRaises(AssertionError):
+            CoreDivisionBuffer("x", 40, [0, 1])
 
 
 @unittest.skipUnless(_HAS_ORTOOLS, "cpsat placement unit tests need ortools")
 class SolveStatsTest(TestCase):
-    """``CpSatLayoutSolver.last_solve_stats``: what the solve cost and returned.
+    """``OrToolsFamilySolver.last_solve_stats``: what the solve cost and returned.
 
     Nothing else in the pipeline records this, and the cost-expression dump
     reports it as the provenance of the plan it describes -- so a reader can
@@ -3234,10 +3090,12 @@ class SolveStatsTest(TestCase):
 
     def test_nothing_is_recorded_before_a_solve(self):
         """Empty, so a reader distinguishes "not recorded" from "no solve"."""
-        self.assertEqual(CpSatLayoutSolver(self._bufs(), 1 << 20).last_solve_stats, {})
+        self.assertEqual(
+            OrToolsFamilySolver(self._bufs(), 1 << 20).last_solve_stats, {}
+        )
 
     def test_an_objective_solve_is_recorded_as_one(self):
-        solver = CpSatLayoutSolver(self._bufs(), 1 << 20)
+        solver = OrToolsFamilySolver(self._bufs(), 1 << 20)
         solver.plan_layout_and_core_divisions(4000 * (1 - solver.buffers[0].sym_is_lx))
         stats = solver.last_solve_stats
         self.assertEqual(stats["status"], "OPTIMAL")
@@ -3246,10 +3104,10 @@ class SolveStatsTest(TestCase):
         self.assertGreater(stats["constraints"], 0)
 
     def test_the_fallback_passes_record_too(self):
-        """``_run`` solves in its own occupancy passes when no objective status
+        """the family solves in its own occupancy passes when no objective status
         comes back. Recording only the objective solve would leave those plans
         described by an earlier call's numbers."""
-        solver = CpSatLayoutSolver(self._bufs(), 1 << 20)
+        solver = OrToolsFamilySolver(self._bufs(), 1 << 20)
         solver.plan_layout_and_core_divisions()
         stats = solver.last_solve_stats
         self.assertEqual(stats["status"], "OPTIMAL")
@@ -3259,7 +3117,7 @@ class SolveStatsTest(TestCase):
         """The fallback records over the NOT_LINEARIZABLE entry, because it is
         the solve that produced the plan -- but the flag must not claim the
         objective chose it."""
-        solver = CpSatLayoutSolver(self._bufs(), 1 << 20)
+        solver = OrToolsFamilySolver(self._bufs(), 1 << 20)
         unlowerable = sympy.Function("NoSuchNode")(solver.buffers[0].sym_is_lx)
         with config.patch({"_cpsat_warn_on_cost_expr": True}):
             solver.plan_layout_and_core_divisions(unlowerable)
@@ -3272,7 +3130,7 @@ class UniquenessCheckTest(TestCase):
     cost is reported with a warning, and the probe never replaces the plan.
     """
 
-    _LOGGER = "torch_spyre._inductor.scratchpad.ilp_solver_ortools"
+    _LOGGER = "torch_spyre._inductor.scratchpad.sog.ortools_family"
 
     def setUp(self):
         # The probe is off by default (SPYRE_ENABLE_UNIQUENESS_CHECK).
@@ -3280,7 +3138,7 @@ class UniquenessCheckTest(TestCase):
 
     @staticmethod
     def _solver(size=1 << 20):
-        return CpSatLayoutSolver(
+        return OrToolsFamilySolver(
             [
                 CoreDivisionBuffer("b0", 128, [0, 2], core_divisions=[CoreDivision()]),
                 CoreDivisionBuffer("b1", 128, [1, 3], core_divisions=[CoreDivision()]),
@@ -3360,7 +3218,7 @@ class TestCpSatUnallocatedReads(TestCase):
         )
 
     def _pinned(self, bufs):
-        out = CpSatLayoutSolver(bufs, 1 << 20).plan_layout_and_core_divisions()
+        out = OrToolsFamilySolver(bufs, 1 << 20).plan_layout_and_core_divisions()
         return {b.name for b in out if b.address is not None}
 
     def test_only_non_candidate_reads_is_pinned(self):
@@ -3396,26 +3254,28 @@ class TestCpSatUnallocatedReads(TestCase):
         self.assertNotIn("b0", pinned)
 
 
-class TestGreedyLayoutSolver(BaseLayoutSolverTests, TestCase):
-    solver_class = GreedyLayoutSolver
+class TestSAFamilyJointDivision(JointDivisionSolverTests, TestCase):
+    """The SA family with every division pinned (whole-buffer only) places buffers
+    under the shared placement contract."""
 
-
-class TestSimulatedAnnealingLayoutSolver(
-    ScoreOrderingTests, BaseLayoutSolverTests, TestCase
-):
-    solver_class = SimulatedAnnealingLayoutSolver
+    solver_class = SAFamilySolver
 
     def test_largest_buffer_evicted_when_full(self):
-        # unlike other solvers, simulated annealing finds the optimal solution
-        self.verify_layout(
-            [
-                LifetimeBoundBuffer("a", 10, [0, 3]),
-                LifetimeBoundBuffer("b", 20, [0, 3]),
-                LifetimeBoundBuffer("c", 30, [0, 3]),
-            ],
-            [None, 0, 20],
-            size=50,
-        )
+        # The annealer finds the optimum: a is the cheapest buffer to evict.
+        result = {
+            b.name: b
+            for b in self.solve(
+                [
+                    self.make_buffer("a", 10, [0, 3]),
+                    self.make_buffer("b", 20, [0, 3]),
+                    self.make_buffer("c", 30, [0, 3]),
+                ],
+                size=50,
+            )
+        }
+        self.assertIsNone(result["a"].address)
+        self.assertIsNotNone(result["b"].address)
+        self.assertIsNotNone(result["c"].address)
 
 
 class TestTopologicalSort(TestCase):
@@ -3777,11 +3637,11 @@ class TestIdleCoreTiebreak(TestCase):
     """Plans the cost model prices equally go to the one with more cores, in
     both co-optimizing engines (issues #6330 and #6753)."""
 
-    SOLVERS = (CpSatLayoutSolver, SaCoOptimizingSolver)
+    SOLVERS = (OrToolsFamilySolver, SAFamilySolver)
 
     @staticmethod
     def _plan(solver_class, buffers, priced):
-        cost_expr = priced + CoOptimizingAllocator._idle_core_tiebreak(buffers)
+        cost_expr = priced + idle_core_tiebreak(buffers, CostParams())
         return solver_class(
             buffers, size=LARGE_SIZE, alignment=1
         ).plan_layout_and_core_divisions(cost_expr)
@@ -3856,7 +3716,7 @@ class TestPaddingSymbol(TestCase):
     binding is tested in ``test_sa_cooptimizer.py``.)"""
 
     def _plan(self, buffers, cost_expr):
-        return CpSatLayoutSolver(
+        return OrToolsFamilySolver(
             buffers, size=LARGE_SIZE, alignment=1
         ).plan_layout_and_core_divisions(cost_expr)
 
@@ -3966,7 +3826,7 @@ class TestPaddingSymbol(TestCase):
             tiles_output_dim=sympy.Gt(count, 1),
             loop_trip=count,
         )
-        solver = CpSatLayoutSolver([buffer], size=1 << 30, alignment=1)
+        solver = OrToolsFamilySolver([buffer], size=1 << 30, alignment=1)
         with config.patch({"_cpsat_warn_on_cost_expr": False}):
             solver.plan_layout_and_core_divisions(predict_ops([op], CostParams()))
         self.assertTrue(solver.last_solve_stats["objective_used"])
