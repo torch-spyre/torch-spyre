@@ -963,12 +963,12 @@ class NativeSolverDifferentialTests(TestCase):
         ref = ReferencePermutationBasedLayoutSolver(buffers, perm, 10_000, 1)
         self._assert_equal(plan, ref, "pokethrough fast path")
 
-    def test_native_solver_honors_an_extended_lifetime_end(self):
+    def test_native_solver_honors_lifetime_end_override(self):
         persistent = LifetimeBoundBuffer(
             "persistent",
             64,
             [0, 1],
-            lifetime=(0, 5),
+            lifetime_end_override=5,
         )
         later = LifetimeBoundBuffer("later", 64, [2, 3])
         buffers = [persistent, later]
@@ -977,10 +977,10 @@ class NativeSolverDifferentialTests(TestCase):
         plan = NativePermutationLayoutSolver(buffers, permutation, 10_000, 1)
         ref = ReferencePermutationBasedLayoutSolver(buffers, permutation, 10_000, 1)
 
-        self._assert_equal(plan, ref, "extended lifetime end")
+        self._assert_equal(plan, ref, "lifetime end override")
         self.assertNotEqual(plan.addresses[0], plan.addresses[1])
 
-    def test_loop_widened_start_does_not_change_unrelated_preloop_plan(self):
+    def test_loop_start_override_does_not_change_unrelated_preloop_plan(self):
         import sympy
 
         from torch_spyre._inductor.scratchpad.exhaustive_search import (
@@ -998,7 +998,8 @@ class NativeSolverDifferentialTests(TestCase):
             "loop_carry",
             64,
             [2, 3],
-            lifetime=(1, 5),
+            lifetime_start_override=1,
+            lifetime_end_override=5,
         )
         preloop = LifetimeBoundBuffer("preloop", 64, [0])
         buffers = [loop_carry, preloop]
@@ -1007,7 +1008,7 @@ class NativeSolverDifferentialTests(TestCase):
         plan = NativePermutationLayoutSolver(buffers, permutation, 10_000, 1)
         ref = ReferencePermutationBasedLayoutSolver(buffers, permutation, 10_000, 1)
 
-        self._assert_equal(plan, ref, "widened lifetime start")
+        self._assert_equal(plan, ref, "lifetime start override")
         self.assertEqual(loop_carry.start_time, 1)
         self.assertEqual(preloop.start_time, 0)
         self.assertEqual(plan.addresses[0], plan.addresses[1])
@@ -1017,7 +1018,7 @@ class NativeSolverDifferentialTests(TestCase):
             "unrelated",
             128,
             [2, 3],
-            lifetime=(2, 5),
+            lifetime_end_override=5,
             core_divisions=[CoreDivision(), CoreDivision(splits={q: 4})],
         )
         before = CoreDivisionBuffer(

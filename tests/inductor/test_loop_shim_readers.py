@@ -59,10 +59,8 @@ def _features_of_the_looped_ops(case):
         return result
 
     fn, args, limit = case_inputs(case)
-    # The expected rows are those of the planner's tilings, so every group stays
-    # with the pass: the solve may tile a 2-D case on M instead.
     with mock.patch.object(coarse_tiling, "tile_groups", spy):
-        compile_span_overflow(fn, args, limit, in_solve=False)
+        compile_span_overflow(fn, args, limit)
     return rows
 
 

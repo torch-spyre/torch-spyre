@@ -76,13 +76,11 @@ from .core_mapping import (
     PerCoreView as PerCoreView,
     core_to_slice_mapping,
     decompose_fused_split_view,
-    split_reduction_dim,
 )
 from .constants import (
     ELIDED_COPY_BACK_ATTR,
     INDEX_MASKING_OPS,
     INDIRECT_RELAYOUT_ATTR,
-    K_FAST_REDUCTION_OPS,
     MATMUL_REDUCTION_OPS,
     REDUCTIONS_NON_STICK_DIM_ONLY,
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
@@ -2640,8 +2638,16 @@ def make_iteration_space_ownership(
     iter_space = iteration_space_from_op(op)
     work_slices = {sym: int(splits.get(sym, 1)) for sym in iter_space}
     dim_splits = tuple(work_slices.values())
-    reduced = _k_fast_dim(op, work_slices)
-    contiguous_dim = None if reduced is None else tuple(iter_space).index(reduced)
+    contiguous_dim = (
+        len(dim_splits) - 1
+        if (
+            isinstance(op, ComputedBuffer)
+            and isinstance(op.data, Reduction)
+            and op.data.reduction_type in MATMUL_REDUCTION_OPS
+            and config.core_id_k_fast_emission
+        )
+        else None
+    )
     # Keep the selected mapping with its splits through LX planning. Physical
     # views preserve this core order after the legacy scheduler transport keeps
     # only the operation's split counts.
@@ -3916,15 +3922,15 @@ def copy_fx_custom_meta(src: "torch.fx.Node", dst: "torch.fx.Node") -> None:
         dst.meta["custom"] = src.meta["custom"]
 
 
-def _repoint_direct_references(
+def _repoint_mutation_targets(
     operations: list[Operation], old_buf: Buffer, new_buf: Buffer
 ) -> None:
     """Repoint any direct object reference to ``old_buf`` still held elsewhere.
 
     Reconstructing a ``ComputedBuffer`` (see ``replace_computed_buffer_body``,
     ``redirect_computed_buffer_reads``) swaps the new object into ``operations``
-    and ``V.graph.name_to_buffer``, but three kinds of ops elsewhere in the
-    graph may hold a *direct* object reference to the old buffer that is never
+    and ``V.graph.name_to_buffer``, but two kinds of ops elsewhere in the graph
+    may hold a *direct* object reference to the old buffer that is never
     re-resolved by name afterwards (unlike ordinary reads, which always go
     through ``V.graph.get_buffer(name)``):
 
@@ -3943,28 +3949,11 @@ def _repoint_direct_references(
       OUTER while_loop's own splice -- so the inner loop's carry can go
       stale one splice before it is itself spliced, producing the same
       "stuck at FixedLayout" crash as the mutation-target case above.
-    - An extern kernel's ``.inputs`` -- set once, when the kernel is lowered.
-      An entry may itself be a list of inputs, which is searched too.
-      A collective and its wait (``AllReduceKernel``, ``WaitKernel``) read
-      their operand through ``inputs[0]``. Left unpatched they keep the old
-      object, which never gets a device layout; LX output staging then copies
-      its HBM drain from the new buffer and rejects it as not
-      addressing-equivalent to the operand (spyre-inference#1942, where
-      ``insert_bmm_padding`` rebuilt a matmul whose K is not stick-aligned).
 
-    ``target``, a carry entry or an extern kernel input may be the bare
-    buffer, or wrapped in one or more ``MutableBox``/``BaseView`` layers
-    (``TensorBox(StorageBox(buf))``, ``ReinterpretView``, ...) -- both wrapper
-    families expose the next layer as ``.data``, so a single attribute name
-    reads both. Views are frozen dataclasses, so the link is written with
-    ``object.__setattr__``.
-
-    Only object references are repointed: names recorded elsewhere
-    (``mutation_names``, ``alias_names``) are left alone. That is complete when
-    ``new_buf`` replaces ``old_buf`` under the same name, as the rebuild helpers
-    do. A caller that swaps in a buffer under another name must rename those
-    itself (``while_loop_bridge._repoint_refs_to_buffer`` does, for top-level
-    ops).
+    ``target``/a carry entry may be the bare buffer, or wrapped in one or
+    more ``MutableBox``/``BaseView`` layers (``TensorBox(StorageBox(buf))``,
+    ``ReinterpretView``, ...) -- both wrapper families expose the next layer
+    as ``.data``, so a single attribute name covers both.
     """
     from torch._inductor import ir
 
@@ -3977,29 +3966,11 @@ def _repoint_direct_references(
         while hasattr(holder, "data"):
             inner = holder.data
             if inner is old_buf:
-                # A view (``ReinterpretView(data=buf)``) is frozen.
-                object.__setattr__(holder, "data", new_buf)
+                holder.data = new_buf
                 return
             holder = inner
 
-    def _swap_input(inp):
-        """``inp`` with ``old_buf`` replaced: a bare slot is swapped, a list of
-        inputs (``InputsKernel.inputs`` may nest one) is rebuilt, and a wrapper
-        chain has its link fixed in place."""
-        if inp is old_buf:
-            return new_buf
-        if isinstance(inp, (list, tuple)):
-            items = [_swap_input(item) for item in inp]
-            if all(a is b for a, b in zip(items, inp)):
-                return inp
-            return type(inp)(items)
-        _repoint_reference_chain(inp)
-        return inp
-
-    # all_ops descends into LoopNode bodies: a body can hold a mutation op, or
-    # an extern kernel Spyre does not run itself (a no-op, or one on another
-    # device), that references the old buffer.
-    for candidate in all_ops(operations):
+    for candidate in operations:
         layout = getattr(candidate, "layout", None)
         if isinstance(layout, MutationLayoutSHOULDREMOVE):
             target = layout.target
@@ -4018,11 +3989,6 @@ def _repoint_direct_references(
                         nested_inputs[i] = new_buf
                     else:
                         _repoint_reference_chain(inp)
-
-        if isinstance(candidate, ir.InputsKernel) and candidate.inputs:
-            swapped = [_swap_input(inp) for inp in candidate.inputs]
-            if any(a is not b for a, b in zip(swapped, candidate.inputs)):
-                candidate.inputs = swapped
 
 
 def replace_computed_buffer_body(
@@ -4047,10 +4013,10 @@ def replace_computed_buffer_body(
     ``IRNode._current_origins``.  Layout propagation dispatches on those body
     origins, not the containing buffer's origins.  The ``get_default_sizes_body``
     cache is cleared on the new buffer so stale size results from the old body
-    are not reused.  Also repoints any ``MutationLayoutSHOULDREMOVE.target``,
-    nested ``ir.WhileLoop.carried_inputs``/``.additional_inputs`` or extern
-    kernel ``.inputs`` elsewhere in ``operations`` that referenced the old
-    object (see ``_repoint_direct_references``).
+    are not reused.  Also repoints any ``MutationLayoutSHOULDREMOVE.target`` or
+    nested ``ir.WhileLoop.carried_inputs``/``.additional_inputs`` elsewhere in
+    ``operations`` that referenced the old object (see
+    ``_repoint_mutation_targets``).
 
     Returns the replacement ComputedBuffer.
     """
@@ -4081,7 +4047,7 @@ def replace_computed_buffer_body(
 
     replace_op(operations, op, new_buf)
     _register_replacement(op, new_buf)
-    _repoint_direct_references(operations, op, new_buf)
+    _repoint_mutation_targets(operations, op, new_buf)
     return new_buf
 
 
@@ -4164,10 +4130,10 @@ def redirect_computed_buffer_reads(
     ``ComputedBuffer`` so the instance-keyed ``get_default_sizes_body`` cache is
     cleanly invalidated (the reconstruct is the reason both this helper and
     ``replace_computed_buffer_body`` rebuild rather than mutate in place). Also
-    repoints any ``MutationLayoutSHOULDREMOVE.target``, nested
-    ``ir.WhileLoop.carried_inputs``/``.additional_inputs`` or extern kernel
-    ``.inputs`` elsewhere in ``operations`` that referenced the old object (see
-    ``_repoint_direct_references``).
+    repoints any ``MutationLayoutSHOULDREMOVE.target`` or nested
+    ``ir.WhileLoop.carried_inputs``/``.additional_inputs`` elsewhere in
+    ``operations`` that referenced the old object (see
+    ``_repoint_mutation_targets``).
 
     Returns the replacement ComputedBuffer.
     """
@@ -4209,7 +4175,7 @@ def redirect_computed_buffer_reads(
 
     replace_op(operations, op, new_buf)
     _register_replacement(op, new_buf)
-    _repoint_direct_references(operations, op, new_buf)
+    _repoint_mutation_targets(operations, op, new_buf)
 
     # Invalidate the sizes/body cache so it is recomputed on next access with
     # the patched inner_fn.
@@ -4633,28 +4599,6 @@ def _is_matmul_op(op: Operation) -> bool:
     )
 
 
-def _is_k_fast_op(op: Operation) -> bool:
-    if not isinstance(op, ComputedBuffer) or not isinstance(op.data, Reduction):
-        return False
-    reduction = op.data.reduction_type
-    return reduction in MATMUL_REDUCTION_OPS or (
-        config.k_fast_plain_reductions and reduction in K_FAST_REDUCTION_OPS
-    )
-
-
-def _k_fast_dim(
-    op: Operation, splits: dict[sympy.Symbol, int]
-) -> Optional[sympy.Symbol]:
-    """The loop whose slices K-fast puts on adjacent cores, if ``op`` has one.
-
-    Codegen (``spyre_kernel._finalize_core_mapping``) uses the same rule.
-    """
-    if not _is_k_fast_op(op):
-        return None
-    write = next(iter(op_read_writes(op).writes))
-    return split_reduction_dim(splits, write.index.free_symbols)
-
-
 def is_topk(op: Operation) -> bool:
     """Return True iff ``op`` is a ``ComputedBuffer`` computing a topk reduction."""
     return (
@@ -4728,7 +4672,7 @@ class _ViewPrep:
     num_stick_dim: Optional[int]
     num_stick: int
     num_stick_stride: int
-    k_fast: bool
+    is_matmul: bool
     # Finished views of this ``(op, dep, buf_name)``, keyed by candidate (see
     # ``_per_core_view_from_prep``). Every prep gets its own dict.
     view_cache: dict = field(default_factory=dict, compare=False, repr=False)
@@ -4814,7 +4758,7 @@ def _prepare_per_core_view(
         num_stick_dim=num_stick_dim,
         num_stick=num_stick,
         num_stick_stride=num_stick_stride,
-        k_fast=_is_k_fast_op(op),
+        is_matmul=_is_matmul_op(op),
     )
 
 
@@ -4830,7 +4774,7 @@ def _per_core_view_from_prep(
     Views from candidate splits are memoized on ``prep``: the same producer and
     consumer candidates are viewed once per residency edge they take part in.
     The result depends only on ``prep``, the splits, whether any reduction axis
-    is split, and the two config flags read below, and it is immutable.
+    is split, and the three config flags read below, and it is immutable.
     """
     has_partial_reduction = any(n > 1 for n in (reduction_splits or {}).values())
     if ownership is not None or prep is None:
@@ -4842,6 +4786,7 @@ def _per_core_view_from_prep(
         has_partial_reduction,
         config.lx_planner_relayout,
         config.lx_extended_ownership,
+        config.core_id_k_fast_emission,
     )
     result = prep.view_cache.get(key)
     if result is None:
@@ -4918,15 +4863,11 @@ def _per_core_view_from_prep_uncached(
             return core_to_slot
         iter_symbols = tuple(iter_space)
         dim_splits = tuple(int(per_sym[sym]) for sym in iter_symbols)
-        # _k_fast_dim's rule, read off the prep.
-        reduced = (
-            split_reduction_dim(
-                dict(zip(iter_symbols, dim_splits)), prep.write_index.free_symbols
-            )
-            if prep.k_fast
+        contiguous_dim = (
+            len(dim_splits) - 1
+            if prep.is_matmul and config.core_id_k_fast_emission
             else None
         )
-        contiguous_dim = None if reduced is None else iter_symbols.index(reduced)
         if ownership is not None:
             if set(ownership.work_slices) != set(iter_symbols) or set(
                 ownership.core_id_to_work_slice

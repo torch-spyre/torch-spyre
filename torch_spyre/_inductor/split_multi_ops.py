@@ -14,14 +14,12 @@
 
 import collections
 import dataclasses
-import math
 import sympy
 import torch
 import torch.fx as fx
 from torch._inductor.ir import (
     ComputedBuffer,
     FixedLayout,
-    FlexibleLayout,
     MutationLayoutSHOULDREMOVE,
     Pointwise,
     Reduction,
@@ -67,17 +65,6 @@ _OP_TARGET_TABLE = {
 }
 
 
-def _constant_key(fill_value, dtype) -> tuple:
-    """Key of a materialized constant in a constant_map.
-
-    NaN is not equal to itself, so a NaN fill value would never find its own
-    entry. It is keyed by a string instead.
-    """
-    if isinstance(fill_value, float) and math.isnan(fill_value):
-        return ("nan", dtype)
-    return (fill_value, dtype)
-
-
 class _SplitOpsHandler(WrapperHandler):
     """Redirect materialized constants to their buffers.
 
@@ -95,7 +82,7 @@ class _SplitOpsHandler(WrapperHandler):
         self._constant_map = constant_map or {}
 
     def constant(self, fill_value, dtype):
-        key = _constant_key(fill_value, dtype)
+        key = (fill_value, dtype)
         if key in self._constant_map:
             # Load from the materialized constant buffer at index 0 (0-dim tensor)
             return super().load(self._constant_map[key], sympy.Integer(0))
@@ -277,16 +264,12 @@ class _TracingHandler:
         return self.constant(value, dtype)
 
 
-def _is_invalid_compute_op(op, allow_flexible=False) -> bool:
+def _is_invalid_compute_op(op) -> bool:
     if not isinstance(op, ComputedBuffer):
         return True
     if not isinstance(op.data, (Pointwise, Reduction)):
         return True
-    # An intermediate this pass lowered has not had its layout frozen yet.
-    layouts: tuple[type, ...] = (FixedLayout, MutationLayoutSHOULDREMOVE)
-    if allow_flexible:
-        layouts += (FlexibleLayout,)
-    if not isinstance(op.layout, layouts):
+    if not isinstance(op.layout, (FixedLayout, MutationLayoutSHOULDREMOVE)):
         return True
 
     return False
@@ -600,7 +583,7 @@ def _make_intermediate_bufs(
         constant_map: Mapping from (fill_value, dtype) to materialized constant buffer name
         op_queues: Mapping from op_name to deque of materialized buffer names in trace order
     """
-    constant_map: dict[tuple, str] = {}
+    constant_map: dict[tuple[float, torch.dtype], str] = {}
     op_queues: dict[str, collections.deque] = {}
     for op_name, vid, inputs, kwargs in intermediate_ops:
         out_dtype = vid_to_dtype.get(vid, layout.dtype)
@@ -616,9 +599,8 @@ def _make_intermediate_bufs(
             out_dtype = kwargs.get("dtype", layout.dtype)
             # Reuse an already-materialized buffer for duplicate (value, dtype) pairs
             # rather than creating a second identical SpyreConstantFallback.
-            key = _constant_key(fill_value, out_dtype)
-            if key in constant_map:
-                vid_to_bufname[vid] = constant_map[key]
+            if (fill_value, out_dtype) in constant_map:
+                vid_to_bufname[vid] = constant_map[(fill_value, out_dtype)]
                 continue
             with gl.graph.inserting_before(orig_node):
                 new_node = gl.graph.create_node(
@@ -653,7 +635,7 @@ def _make_intermediate_bufs(
             buf_name = new_buf.get_name()
             vid_to_bufname[vid] = buf_name
             # Track this materialized constant for the handler's constant_map.
-            constant_map[key] = buf_name
+            constant_map[(fill_value, out_dtype)] = buf_name
             continue
 
         if op_name == "index_expr" and _reads_a_size_symbol(kwargs["_p0"]):
@@ -913,28 +895,8 @@ def split_multi_ops(graph: GraphLowering):
     patch_env(gl)
 
     operations = graph.operations
-    pending = collections.deque(operations)
-    # Track operations by name, not id(). A split replaces the op it splits with
-    # a new object of the same name, which must not be queued again, and the id
-    # of a freed object can be reused by a new one.
-    known = {o.get_operation_name() for o in operations}
-    known_len = len(operations)
-    added_names: set[str] = set()
-    while True:
-        # An intermediate lowered by a split can itself be a multi-op body: an
-        # int32 -> float16 cast lowers to int32 -> float32 -> float16. Split the
-        # operations a split added as well, before moving on.
-        if len(operations) != known_len:
-            added = [o for o in operations if o.get_operation_name() not in known]
-            known.update(o.get_operation_name() for o in added)
-            added_names.update(o.get_operation_name() for o in added)
-            pending.extendleft(reversed(added))
-            known_len = len(operations)
-        if not pending:
-            break
-        op = pending.popleft()
-        allow_flexible = op.get_operation_name() in added_names
-        if _is_invalid_compute_op(op, allow_flexible=allow_flexible):
+    for op in list(operations):
+        if _is_invalid_compute_op(op):
             continue
 
         trace = _trace_inner_fn(op)

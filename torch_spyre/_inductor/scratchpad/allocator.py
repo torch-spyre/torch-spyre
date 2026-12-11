@@ -123,7 +123,7 @@ from torch_spyre._inductor.scratchpad.utils import (
     _would_produce_lx_back_gap,
     OP_OUTPUT_NOT_GOOD_FOR_LX_REUSE,
     loop_entry,
-    buffer_lifetimes,
+    loop_lifetime_overrides,
     is_loop_carry_storage as _is_loop_carry_storage,
 )
 from torch_spyre._inductor.scratchpad.graph_editor import (
@@ -236,123 +236,25 @@ _LX_TRACKER_CAPACITY_BYTES = (
 _LX_ALLOCATION_GRANULARITY_BYTES = 128
 
 
-def _with_widening(
-    uses: Sequence[int], start: Optional[int], end: Optional[int]
-) -> tuple[int, int]:
-    """The lifetime ``(start, exclusive end)`` of a buffer with ``uses``, widened
-    to ``start`` and ``end`` where they lie outside the uses' span; ``None`` is
-    no widening.  ``uses`` must be non-empty: a buffer without uses has no span
-    to widen.  The inverse of :func:`_widening`."""
-    assert uses, "a lifetime needs at least one use"
-    lo, hi = uses[0], uses[-1] + 1
-    return (
-        lo if start is None else min(lo, start),
-        hi if end is None else max(hi, end),
-    )
+def _handoff_child_start(
+    name: str,
+    lifetimes: dict[str, list[int]],
+    lifetime_start_overrides: dict[str, int],
+) -> int:
+    """First tick of ``name`` as an in-place child, widened to a loop's start."""
+    first = lifetimes[name][0]
+    return min(first, lifetime_start_overrides.get(name, first))
 
 
-def _widening(buffer: LifetimeBoundBuffer) -> tuple[Optional[int], Optional[int]]:
-    """How far ``buffer.lifetime`` reaches past its uses: the start when it is
-    below ``uses[0]`` and the end when it is above ``uses[-1] + 1``, each
-    ``None`` otherwise.  ``buffer.uses`` must be non-empty.  The inverse of
-    :func:`_with_widening`."""
-    assert buffer.uses, f"buffer {buffer.name} has no uses to widen past"
-    if buffer.lifetime is None:
-        return None, None
-    start, end = buffer.lifetime
-    return (
-        start if start < buffer.uses[0] else None,
-        end if end > buffer.uses[-1] + 1 else None,
-    )
-
-
-def _handoff_child_start(name: str, live_ranges: Mapping[str, tuple[int, int]]) -> int:
-    """The tick ``name`` is born at as an in-place child: the first tick of its
-    lifetime ``live_ranges[name]``, a loop's start when a loop widens it."""
-    return live_ranges[name][0]
-
-
-def _handoff_parent_end(name: str, live_ranges: Mapping[str, tuple[int, int]]) -> int:
-    """The tick ``name`` dies at as an in-place parent: the inclusive last tick of
-    its lifetime ``live_ranges[name]`` (whose end is exclusive), a loop's end when
-    a loop widens it."""
-    return live_ranges[name][1] - 1
-
-
-def _lx_span(buffer: Any) -> Optional[int]:
-    """Bytes ``buffer`` holds at its LX address: its chosen division's per-core
-    footprint for a :class:`CoreDivisionBuffer` (whose ``size`` is the total),
-    else ``size``; ``None`` when no division was chosen.  The span
-    ``_stage_collective_outputs`` reserves for a placed buffer."""
-    if isinstance(buffer, CoreDivisionBuffer):
-        if buffer.chosen_division is None:
-            return None
-        return buffer.per_core_size(buffer.chosen_division)
-    return buffer.size
-
-
-def _in_place_handoff_children(
-    buffers: Iterable[Any], parents: Collection[str]
-) -> dict[str, str]:
-    """Map each parent in ``parents`` to the solved buffer that took its LX
-    address in place.
-
-    No solver records the in-place merges it made, but every solver shows one
-    the same way: the child gets exactly the parent's address.  A declared
-    parent and child overlap in time at the handoff tick, so without a merge
-    every solver keeps them in disjoint bytes.  A child here therefore has an
-    address, lists the parent in ``in_place_parents`` (a buffer without that
-    attribute lists none), and has the same address as that parent.
-
-    The input-clone hoist is only as safe as that premise, so it is checked
-    here rather than trusted: a declared child at another address whose bytes
-    overlap its parent's raises ``RuntimeError``, as do two children at one
-    input's address (an input has at most one declared child, the op of its
-    last read).  A new or changed solver that broke the premise would
-    otherwise make a hoisted clone read overwritten bytes on trip 2.
-
-    Push passes the graph inputs as ``parents``: only an input clone can be
-    hoisted.  ``buffers`` are the objects the solve placed, so the names match
-    the graph's and the addresses are the solve's.  Between the solve and push
-    an address only becomes ``None`` (a rejected relayout group,
-    ``_clear_lx_relayout_groups``; never an input, whose child then writes
-    HBM) or is newly assigned in bytes disjoint from every placed buffer
-    (``_stage_collective_outputs``); nothing renames a buffer or edits
-    ``in_place_parents`` after ``_prepare_buffers``.
-    """
-    by_name = {b.name: b for b in buffers if b.address is not None}
-    children: dict[str, str] = {}
-    for child in buffers:
-        if child.address is None:
-            continue
-        for parent_name in getattr(child, "in_place_parents", ()):
-            parent = by_name.get(parent_name)
-            if parent_name not in parents or parent is None:
-                continue
-            if parent.address != child.address:
-                parent_span, child_span = _lx_span(parent), _lx_span(child)
-                if (
-                    parent_span is not None
-                    and child_span is not None
-                    and child.address < parent.address + parent_span
-                    and parent.address < child.address + child_span
-                ):
-                    raise RuntimeError(
-                        f"in-place child {child.name} at "
-                        f"[{child.address:#x}, +{child_span:#x}) partly overlaps "
-                        f"its parent {parent_name} at "
-                        f"[{parent.address:#x}, +{parent_span:#x}): a solve "
-                        "either merges a declared pair at one address or keeps "
-                        "it in disjoint bytes"
-                    )
-                continue
-            if parent_name in children:
-                raise RuntimeError(
-                    f"in-place parent {parent_name} has two children at its "
-                    f"address: {children[parent_name]} and {child.name}"
-                )
-            children[parent_name] = child.name
-    return children
+def _handoff_parent_end(
+    name: str,
+    lifetimes: dict[str, list[int]],
+    lifetime_end_overrides: dict[str, int],
+) -> int:
+    """Inclusive last tick of ``name`` as an in-place parent, widened to a loop's
+    end (the override is exclusive)."""
+    last = lifetimes[name][-1]
+    return max(last, lifetime_end_overrides.get(name, last + 1) - 1)
 
 
 def _mutation_target_names(graph: GraphLowering) -> set[str]:
@@ -749,8 +651,8 @@ def _post_loop_collective_accesses(
     return tuple(sorted(accessors, key=graph.operations.index))
 
 
-def _extend_drained_lifetimes(
-    live_ranges: dict[str, tuple[int, int]],
+def _drain_lifetime_end_overrides(
+    lifetime_end_overrides: dict[str, int],
     drain_plans: Mapping[str, DrainPlan],
     graph_end: int,
 ) -> None:
@@ -771,10 +673,11 @@ def _extend_drained_lifetimes(
     """
 
     for planned_name, plan in drain_plans.items():
-        if plan.collective is not None or planned_name not in live_ranges:
+        if plan.collective is not None:
             continue
-        start, end = live_ranges[planned_name]
-        live_ranges[planned_name] = (start, max(end, graph_end))
+        lifetime_end_overrides[planned_name] = max(
+            lifetime_end_overrides.get(planned_name, 0), graph_end
+        )
 
 
 def _drained_accesses(
@@ -831,7 +734,7 @@ def _hoisted_input_clone_entry(
     users: Sequence[Operation],
     *,
     program: LoopProgram,
-    handoff_child: Optional[str] = None,
+    before_push: Optional[LoopProgram] = None,
 ) -> Optional[Operation]:
     """Where an LX clone of graph input ``name`` may run once, before its loop.
 
@@ -840,38 +743,33 @@ def _hoisted_input_clone_entry(
     tile advance included, and only the buffer it names changes.  So when the
     first consumer runs inside a counted loop, re-running the clone on every
     trip rewrites the same LX bytes with the same values; it can run once
-    before the loop.  The input's lifetime (:func:`buffer_lifetimes`, from
-    ``live_interval``) already reserves its LX address from that loop's entry
-    to its end, so the move changes no address, no lifetime and no capacity --
-    only how often the HBM read happens.
+    before the loop.  ``loop_lifetime_overrides`` already reserves the
+    input's LX address from that loop's entry to its end, so the move changes
+    no address, no lifetime and no capacity -- only how often the HBM read
+    happens.
 
     ``program`` is the loop program of ``graph`` as it is now (built after the
     last push edit); where the clone goes (the loop, its entry and end) is its
-    answer.  A stale ``program`` raises ``RuntimeError`` while the loop checks
-    are on.
-
-    ``handoff_child`` is the solved buffer that took the input's LX address in
-    place (:func:`_in_place_handoff_children`), or ``None``.  The input's
-    lifetime covers its loop, so only such a child can reuse its bytes while
-    the loop runs.  A merged child that runs in a loop overwrites them on trip
-    1: a per-trip clone re-copies the input after it, a once-only clone would
-    leave trip 2 reading the child's bytes.  This is a question about the
-    solve's answer, so it is asked of the allocation, not re-derived from the
-    graph: the co-optimizing ``_post_solve`` inserts ops after the solve, so
-    the graph push sees is not the one the solve priced (#7053).
+    answer.  ``before_push`` is the program of the graph before push edited it
+    (``program`` when omitted, a graph push has not edited): the last-reader
+    rule below is a question about the lifetimes reserved before push, so it
+    asks ``before_push``.  An earlier push edit can put an op after the last
+    reader in the body (an output clone follows its last writer), and the
+    program after that edit would no longer see the reader end the loop.  A
+    stale ``program`` raises ``RuntimeError`` while the loop checks are on.
 
     Returns the loop's entry operation (:func:`loop_entry`), or ``None`` (clone
     stays where it is today) when the first consumer runs in no loop, when any
     operation mutates the input (a per-trip clone would then observe the
     writes), or when an opaque extern kernel runs between the loop entry and
     the first consumer (the clone's LX bytes would be live across it, which
-    the residency gate only checked from the first use on), or when
-    ``handoff_child`` runs in any loop of ``program``, or is not in it (a
-    post-solve edit replaced its op, so where it runs is unknown).  Any loop,
-    conservatively: a merged child in a later loop than the clone's would not
-    make the hoist itself unsafe, since no clone re-copies the input in that
-    loop whether or not it is hoisted; the check does not tell the loops
-    apart.
+    the residency gate only checked from the first use on), or when the
+    input's last reader is the last operation of its outermost loop's span in
+    ``before_push`` (whether or not that loop's operations carry
+    ``loop_member``), or is an op ``before_push`` does not hold: no lifetime
+    end override widens the clone then, so the reverse-parent in-place edge
+    (``_handoff_parent_end``) may hand its slot to that reader, and the next
+    trip would read the overwritten bytes that a per-trip clone re-copies.
     A multi-output fallback anywhere in the outer loop's span also prevents
     hoisting: it can run before the loop and overwrite the clone's LX bytes,
     and context switching does not bracket it.
@@ -903,11 +801,16 @@ def _hoisted_input_clone_entry(
     # of the program built after the last push edit (as above).
     if _multi_output_extern_kernel_in_live_range(graph, (start, end)):
         return None
-    if handoff_child is not None:
-        child_op = next(
-            (op for op in program.ops() if op.get_name() == handoff_child), None
-        )
-        if child_op is None or program.outermost(child_op) is not None:
+    before = program if before_push is None else before_push
+    try:
+        last_outer = before.outermost(users[-1])
+        last_slot = before.slot(users[-1])
+    except KeyError:
+        return None
+    if last_outer is not None:
+        last_span = before.span(last_outer)
+        assert last_span is not None  # users[-1] runs in ``last_outer``
+        if last_span[1] == last_slot:
             return None
     return entry
 
@@ -1391,7 +1294,7 @@ class ScratchpadAllocator:
 
         ``program`` is ``graph``'s, built by ``plan_allocation``; the base prices
         nothing and passes it to :meth:`_generate_buffers` for the buffers'
-        uses and lifetimes."""
+        liveness and loop lifetime overrides."""
         assert self.layout_planning is not None
         if not self.layout_planning.supports_paired_buffers():
             if config.lx_planner_relayout:
@@ -1719,7 +1622,7 @@ class ScratchpadAllocator:
         names: "list[str] | set[str]",
         *,
         division_is_fixed: bool,
-        uses_by_buffer: dict[str, list[int]],
+        lifetimes: dict[str, list[int]],
         program: LoopProgram,
         ncores: Optional[dict[str, int]] = None,
         ncores_reasons: Optional[dict[str, str]] = None,
@@ -1731,14 +1634,14 @@ class ScratchpadAllocator:
         """:meth:`_buffer_residency_reason` over ``names``, as ``name -> reason``.
 
         Computes the graph-wide facts the per-buffer check needs once, here, and
-        passes them down -- there is no shared context object.
-        ``uses_by_buffer`` is the caller's (both callers have it) and ``ncores``
-        is accepted so a caller that already has it skips recomputing; ``ncores``
-        is built only on the placement path, since the joint path's slicing gate
-        decides core division and ``_buffer_residency_reason`` skips that check
-        when ``division_is_fixed`` is False.  The flat uses (``uses_by_buffer``)
-        feed the read-count, indirect-access and back-gap checks; each buffer's
-        span for the extern-kernel checks is ``program.live_interval(name)``.
+        passes them down -- there is no shared context object. ``lifetimes`` is the
+        caller's (both callers have it) and ``ncores`` is accepted so a caller that
+        already has it skips recomputing; ``ncores`` is built only on
+        the placement path, since the joint path's slicing gate decides core
+        division and ``_buffer_residency_reason`` skips that check when
+        ``division_is_fixed`` is False.  The flat ``lifetimes`` feed the
+        read-count, indirect-access and back-gap checks; each buffer's span for
+        the extern-kernel checks is ``program.live_interval(name)``.
         """
         op_by_name = {op.name: op for op in graph.operations}
         mutated_buffers = _mutation_target_names(graph)
@@ -1758,7 +1661,7 @@ class ScratchpadAllocator:
             name: self._buffer_residency_reason(
                 graph,
                 name,
-                uses_by_buffer.get(name, []),
+                lifetimes.get(name, []),
                 op_by_name.get(name),
                 span=program.live_interval(name),
                 mutated_buffers=mutated_buffers,
@@ -1899,12 +1802,13 @@ class ScratchpadAllocator:
         mem_usage: dict,
         reasons: dict[str, Optional[str]],
         *,
-        uses_by_buffer: dict[str, list[int]],
+        lifetimes: dict[str, list[int]],
         program: LoopProgram,
         ncores: dict[str, int],
         ncores_reasons: dict[str, str],
         lx_views: dict[str, PerCoreView],
-        live_ranges: Mapping[str, tuple[int, int]],
+        lifetime_start_overrides: Optional[dict[str, int]] = None,
+        lifetime_end_overrides: Optional[dict[str, int]] = None,
     ) -> list[LifetimeBoundBuffer]:
         """Build one :class:`LifetimeBoundBuffer` per buffer, barred or not.
 
@@ -1918,13 +1822,12 @@ class ScratchpadAllocator:
         directly, so their verdict comes from
         :meth:`_input_residency_reason` and their footprint is computed
         here rather than read off ``mem_usage`` (which covers ops only).
-
-        ``live_ranges`` (:func:`buffer_lifetimes`) gives each built buffer its
-        ``lifetime`` and the reverse-parent edge its handoff ticks.
         """
+        lifetime_start_overrides = lifetime_start_overrides or {}
+        lifetime_end_overrides = lifetime_end_overrides or {}
         buffers: list[LifetimeBoundBuffer] = []
         for output_name, info in mem_usage.items():
-            uses = uses_by_buffer.get(output_name, [])
+            uses = lifetimes.get(output_name, [])
             if not uses:
                 continue
             buffers.append(
@@ -1942,7 +1845,8 @@ class ScratchpadAllocator:
                     # in ``_build_cd_bound_buffers``).
                     in_place_parents=list(in_place.get(output_name, [])),
                     residency_reason=reasons.get(output_name),
-                    lifetime=live_ranges[output_name],
+                    lifetime_start_override=lifetime_start_overrides.get(output_name),
+                    lifetime_end_override=lifetime_end_overrides.get(output_name),
                     lx_view=lx_views.get(output_name),
                 )
             )
@@ -1956,7 +1860,7 @@ class ScratchpadAllocator:
         built_by_name = {b.name: b for b in buffers}
         mutated_buffers = _mutation_target_names(graph)
         for input_name in graph.graph_input_names:
-            uses = uses_by_buffer.get(input_name, [])
+            uses = lifetimes.get(input_name, [])
             if not uses:
                 continue
             reason = self._input_residency_reason(
@@ -1978,7 +1882,8 @@ class ScratchpadAllocator:
                     first_use_is_read=True,
                     in_place_parents=[],
                     residency_reason=reason,
-                    lifetime=live_ranges[input_name],
+                    lifetime_start_override=lifetime_start_overrides.get(input_name),
+                    lifetime_end_override=lifetime_end_overrides.get(input_name),
                     lx_view=lx_views.get(input_name),
                 )
             )
@@ -2015,8 +1920,12 @@ class ScratchpadAllocator:
                 parent_size_per_core=clone_size,
                 child_device_layout=consumer_layout.device_layout,
                 parent_device_layout=input_layout.device_layout,
-                child_start=_handoff_child_start(consumer_op.name, live_ranges),
-                parent_end=_handoff_parent_end(input_name, live_ranges),
+                child_start=_handoff_child_start(
+                    consumer_op.name, lifetimes, lifetime_start_overrides
+                ),
+                parent_end=_handoff_parent_end(
+                    input_name, lifetimes, lifetime_end_overrides
+                ),
                 child_core_div_mismatch=mem_usage[consumer_op.name][
                     "core_div_mismatch"
                 ],
@@ -2049,10 +1958,9 @@ class ScratchpadAllocator:
         - single handoff tick (``parent_end == child_start``: the same op that reads
           the parent as its last use writes the child), the invariant the solvers'
           in-place relaxation relies on (see ``_check_in_place_relationships``).
-          Callers pass the ticks of each buffer's lifetime, loops included
-          (``_handoff_child_start`` / ``_handoff_parent_end`` over
-          :func:`buffer_lifetimes`), so a buffer kept live across a loop never
-          qualifies;
+          Callers pass ticks widened by counted-loop lifetime overrides
+          (``_handoff_child_start`` / ``_handoff_parent_end``), so a buffer kept
+          live across a loop never qualifies;
         - matching per-core footprint and no core-division mismatch on the child.
 
         With ``division_invariant`` the last condition (per-core size + core-div) is
@@ -2097,9 +2005,10 @@ class ScratchpadAllocator:
         self,
         graph: GraphLowering,
         mem_usage: dict,
-        uses_by_buffer: dict[str, list[int]],
+        lifetimes: dict[str, list[int]],
         reasons: dict[str, Optional[str]],
-        live_ranges: Mapping[str, tuple[int, int]],
+        lifetime_start_overrides: dict[str, int],
+        lifetime_end_overrides: dict[str, int],
     ) -> dict[str, list[str]]:
         """In-place reuse candidates: ``buf -> [inputs whose slot it may take]``.
 
@@ -2116,13 +2025,15 @@ class ScratchpadAllocator:
             allow_inplace[buf_name] = []
             if not in_place_allowed.get(buf_name):
                 continue
-            if reasons.get(buf_name) is not None or not uses_by_buffer.get(buf_name):
+            if reasons.get(buf_name) is not None or not lifetimes.get(buf_name):
                 continue
-            out_start = _handoff_child_start(buf_name, live_ranges)
+            out_start = _handoff_child_start(
+                buf_name, lifetimes, lifetime_start_overrides
+            )
             out_ten_layout = graph.get_buffer(buf_name).get_layout().device_layout
             out_size = info["size_per_core"]
             for input_buf in info["op_inputs"]:
-                if input_buf not in mem_usage or not uses_by_buffer[input_buf]:
+                if input_buf not in mem_usage or not lifetimes[input_buf]:
                     continue
                 if reasons.get(input_buf) is not None:
                     continue
@@ -2135,7 +2046,9 @@ class ScratchpadAllocator:
                     child_device_layout=out_ten_layout,
                     parent_device_layout=in_ten_layout,
                     child_start=out_start,
-                    parent_end=_handoff_parent_end(input_buf, live_ranges),
+                    parent_end=_handoff_parent_end(
+                        input_buf, lifetimes, lifetime_end_overrides
+                    ),
                     child_core_div_mismatch=info["core_div_mismatch"],
                 ):
                     allow_inplace[buf_name].append(input_buf)
@@ -2156,8 +2069,10 @@ class ScratchpadAllocator:
         # by `op_read_writes`, so it doesn't re-trace across leaves.
         t0 = time.perf_counter()
         program.check_current(graph, where="_generate_buffers")
-        uses_by_buffer = liveness(program)
-        live_ranges = buffer_lifetimes(program)
+        lifetimes = liveness(program)
+        lifetime_start_overrides, lifetime_end_overrides = loop_lifetime_overrides(
+            program
+        )
         ncores, ncores_reasons, lx_views = get_ncores_for_buffers(graph)
         t1 = time.perf_counter()
         mem_usage = mem_usage_by_buf(graph, cache)
@@ -2188,7 +2103,7 @@ class ScratchpadAllocator:
             graph,
             list(mem_usage),
             division_is_fixed=True,
-            uses_by_buffer=uses_by_buffer,
+            lifetimes=lifetimes,
             program=program,
             ncores=ncores,
             ncores_reasons=ncores_reasons,
@@ -2198,21 +2113,23 @@ class ScratchpadAllocator:
         in_place = self._determine_in_place(
             graph,
             mem_usage,
-            uses_by_buffer,
+            lifetimes,
             reasons,
-            live_ranges,
+            lifetime_start_overrides,
+            lifetime_end_overrides,
         )
         buffers = self._build_bound_buffers(
             graph,
             in_place,
             mem_usage,
             reasons,
-            uses_by_buffer=uses_by_buffer,
+            lifetimes=lifetimes,
             program=program,
             ncores=ncores,
             ncores_reasons=ncores_reasons,
             lx_views=lx_views,
-            live_ranges=live_ranges,
+            lifetime_start_overrides=lifetime_start_overrides,
+            lifetime_end_overrides=lifetime_end_overrides,
         )
         if lx_relayout_plans:
             by_name = {buffer.name: buffer for buffer in buffers}
@@ -2246,17 +2163,12 @@ class ScratchpadAllocator:
             ]
         if not entries:
             return
-        # A use ``u`` becomes ``2u + 1`` and a widened bound ``b`` becomes ``2b``;
-        # an unwidened bound follows the doubled uses, so take the widening
-        # before doubling and rebuild the lifetime from the doubled uses.
-        widenings: dict[str, tuple[Optional[int], Optional[int]]] = {}
         for buffer in buffers:
-            start, end = _widening(buffer)
-            start = None if start is None else 2 * start
-            end = None if end is None else 2 * end
-            widenings[buffer.name] = (start, end)
             buffer.uses = [2 * use + 1 for use in buffer.uses]
-            buffer.lifetime = _with_widening(buffer.uses, start, end)
+            if buffer.lifetime_start_override is not None:
+                buffer.lifetime_start_override *= 2
+            if buffer.lifetime_end_override is not None:
+                buffer.lifetime_end_override *= 2
 
         # Adjacent half-ticks rely on DSCs within a bundle executing serially;
         # otherwise the allocator's lifetime reuse is unsound beyond relayout too.
@@ -2268,7 +2180,8 @@ class ScratchpadAllocator:
 
         for source_entries in entries_by_source.values():
             source = source_entries[0][0]
-            original_start, original_end = widenings[source.name]
+            original_start = source.lifetime_start_override
+            original_end = source.lifetime_end_override
             transfer_ticks = []
             for _, plan, original_ticks in source_entries:
                 consumer_ticks = [2 * tick + 1 for tick in original_ticks]
@@ -2292,11 +2205,8 @@ class ScratchpadAllocator:
                         _LX_ALLOCATION_GRANULARITY_BYTES,
                     ),
                     [transfer_tick, *consumer_ticks],
-                    lifetime=_with_widening(
-                        [transfer_tick, *consumer_ticks],
-                        original_start,
-                        destination_end,
-                    ),
+                    lifetime_start_override=original_start,
+                    lifetime_end_override=destination_end,
                     lx_view=plan.destination_view,
                 )
                 buffers.insert(buffers.index(source), destination)
@@ -2307,13 +2217,8 @@ class ScratchpadAllocator:
             # last transfer still needs the original source through the loop.
             remaining_reads = source.uses[0 if source.first_use_is_read else 1 :]
             if not any(use > max(transfer_ticks) for use in remaining_reads):
-                source.lifetime = None
-            else:
-                # The uses changed (consumer reads moved to the destinations, a
-                # transfer read added), so rebuild the lifetime from them.
-                source.lifetime = _with_widening(
-                    source.uses, original_start, original_end
-                )
+                source.lifetime_start_override = None
+                source.lifetime_end_override = None
 
     def _allocated_lx_relayout_sources(
         self, allocation: Sequence[LifetimeBoundBuffer]
@@ -2417,19 +2322,20 @@ class ScratchpadAllocator:
         drain_plans = self._validated_drain_plans
         op_by_name = {op.name: op for op in graph.operations} if drain_plans else {}
         buffers_by_name = {buf.name: buf for buf in buffers} if drain_plans else {}
-        # Whether any input clone may be hoisted. Push inserts clones and rewires
-        # their readers; it never adds a loop, so a graph with no loop here has
-        # none later and no clone can be hoisted.
-        graph_has_loops = False
+        # The graph before push edits it, built only when an input clone may be
+        # hoisted. The hoist's last-reader rule asks it: an earlier clone in this
+        # loop can put an op after that reader in a body (an output clone follows
+        # its last writer), which the program built after the edit would see.
+        # Push inserts clones and rewires their readers; it never adds a loop, so
+        # a graph with no loop here has none later and no clone can be hoisted.
+        before_push: Optional[LoopProgram] = None
         if any(
             b.address is not None and b.name in inputs and buffer_users[b.name]
             for b in buffers
         ):
-            first = LoopProgram(graph)
-            graph_has_loops = any(first.loops_of(op) for op in first.ops())
-        # The solved buffer that took each input's LX address in place: the
-        # hoist asks the allocation, not the graph (#7053).
-        handoff = _in_place_handoff_children(buffers, inputs)
+            before_push = LoopProgram(graph)
+            if not any(before_push.loops_of(op) for op in before_push.ops()):
+                before_push = None
 
         for b in buffers:
             if b.address is None or b.name.startswith("__spyre_lx_relayout__:"):
@@ -2443,13 +2349,13 @@ class ScratchpadAllocator:
                 # the graph.
                 hoist_before = None
                 users = buffer_users[b.name]
-                if users and graph_has_loops:
+                if users and before_push is not None:
                     hoist_before = _hoisted_input_clone_entry(
                         graph,
                         b.name,
                         users,
                         program=LoopProgram(graph),
-                        handoff_child=handoff.get(b.name),
+                        before_push=before_push,
                     )
                 new_buffer = graph_editor.push_allocation_with_clone(
                     buf,
@@ -3923,8 +3829,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             # Hand the solver no cost expression at all and let its
             # lexicographic ladder rank residency, cuts, parallelism and
             # division shape instead. Off this path the expression is unchanged
-            # and still the objective, also for span-overflow menus of several
-            # tilings (``_extra_tile_tiebreak`` orders their ties).
+            # and still the objective.
             logger.debug(
                 "cost objective skipped: auto_coarse_tiling makes tile size and "
                 "cut count decision axes the cost model cannot score"
@@ -3996,12 +3901,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             core_tiebreak = self._idle_core_tiebreak(
                 [bufmap[name] for name in feature_names]
             )
-            # Then the tilings of the span-overflow menus: among plans priced
-            # equally, an op takes the fewest tiles.
-            tile_tiebreak = self._extra_tile_tiebreak(
-                [bufmap[name] for name in sorted(menus) if name in bufmap]
-            )
-            cost_expr = cost_expr + core_tiebreak + tile_tiebreak
+            cost_expr = cost_expr + core_tiebreak
         result = solver.plan_layout_and_core_divisions(cost_expr)
         if any(buffer.lx_relayout_plans for buffer in result):
             raise AssertionError("CoOptimizingAllocator does not support LX relayout")
@@ -4055,7 +3955,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     solver.score_ns(),
                     context=context,
                     core_tiebreak=core_tiebreak,
-                    tile_tiebreak=tile_tiebreak,
                 ),
             )
         return result
@@ -4079,32 +3978,6 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 per_core * (config.sencores - buf.sym_cores)
                 for buf in buffers
                 if isinstance(buf, CoreDivisionBuffer)
-            )
-        )
-
-    @staticmethod
-    def _extra_tile_tiebreak(buffers: Sequence[LifetimeBoundBuffer]):
-        """``CostParams.extra_tile_tiebreak_ns`` for every trip past the first of
-        each tiled axis of ``buffers``' ops, over the tile-count symbols the cost
-        model prices.
-
-        The cost model is flat in the tile count where every input follows the
-        tiled dim, so tilings that differ only in their count tie, and the
-        solver could return any of them. This term is too small to outweigh a
-        difference the model does price, or the idle-core term, so it only orders
-        those ties, toward fewer tiles. It is for the span-overflow menus, which
-        never offer untiled: under ``auto_coarse_tiling`` it would also favour
-        leaving an op untiled. A buffer with no tiling to choose contributes a
-        constant, or nothing."""
-        per_trip = _COST_PARAMS.extra_tile_tiebreak_ns
-        if per_trip <= 0:
-            return sympy.Integer(0)
-        return sympy.sympify(
-            sum(
-                per_trip * (count - 1)
-                for buf in buffers
-                if isinstance(buf, CoreDivisionBuffer)
-                for count in buf.sym_tile_counts.values()
             )
         )
 
@@ -4858,8 +4731,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             op.name: self._op_inputs_good_for_lx_inplace(op) for op in graph.operations
         }
         program.check_current(graph, where="_determine_in_place_division_invariant")
-        uses_by_buffer = liveness(program)
-        live_ranges = buffer_lifetimes(program)
+        lifetimes = liveness(program)
+        lifetime_start_overrides, lifetime_end_overrides = loop_lifetime_overrides(
+            program
+        )
         for buf_name, info in mem_usage.items():
             allow_inplace[buf_name] = []
             if not in_place_allowed[buf_name]:
@@ -4870,14 +4745,16 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             out_layout = graph.get_buffer(buf_name).layout
             if not hasattr(out_layout, "device_layout"):
                 continue
-            out_start = _handoff_child_start(buf_name, live_ranges)
+            out_start = _handoff_child_start(
+                buf_name, lifetimes, lifetime_start_overrides
+            )
             out_ten_layout = out_layout.device_layout
             for input_buf in info["op_inputs"]:
                 # Graph inputs / constants now appear in ``op_inputs`` but are not
                 # solver buffers, so they can't be in-place aliasing parents (the
                 # solver's ``_check_in_place_relationships`` would fail to resolve
                 # them). Skip them, matching the base allocator's guard.
-                if input_buf not in mem_usage or not uses_by_buffer[input_buf]:
+                if input_buf not in mem_usage or not lifetimes[input_buf]:
                     continue
                 in_layout = graph.get_buffer(input_buf).layout
                 if not hasattr(in_layout, "device_layout"):
@@ -4896,7 +4773,9 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     child_device_layout=out_ten_layout,
                     parent_device_layout=in_ten_layout,
                     child_start=out_start,
-                    parent_end=_handoff_parent_end(input_buf, live_ranges),
+                    parent_end=_handoff_parent_end(
+                        input_buf, lifetimes, lifetime_end_overrides
+                    ),
                     division_invariant=True,
                 ):
                     allow_inplace[buf_name].append(input_buf)
@@ -4906,7 +4785,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         self,
         graph: GraphLowering,
         mem_usage: dict,
-        uses_by_buffer: dict[str, list[int]],
+        lifetimes: dict[str, list[int]],
         drain_plans: Collection[str] = (),
         tileable: Collection[str] = (),
         *,
@@ -4928,7 +4807,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             graph,
             list(mem_usage),
             division_is_fixed=False,
-            uses_by_buffer=uses_by_buffer,
+            lifetimes=lifetimes,
             program=program,
             drain_plans=drain_plans,
             tileable=tileable,
@@ -4964,15 +4843,19 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # (see _cd_parent_relayouts).
         relayout_pair_costs: dict[tuple, Optional[float]] = {}
         program.check_current(graph, where="_build_cd_bound_buffers")
-        uses_by_buffer = liveness(program)
-        live_ranges = buffer_lifetimes(program)
+        lifetimes = liveness(program)
+        lifetime_start_overrides, lifetime_end_overrides = loop_lifetime_overrides(
+            program
+        )
         # A planned drain is a new post-solve op that reads the carry storage
         # after the loop, so a graph-output storage must stay live to the graph
         # exit.  This is inside the solve, so the extension only removes reuse
         # and stays priced -- it adds no cost term and no capacity.
         drain_plans = self._validated_drain_plans
         if drain_plans:
-            _extend_drained_lifetimes(live_ranges, drain_plans, len(graph.operations))
+            _drain_lifetime_end_overrides(
+                lifetime_end_overrides, drain_plans, len(graph.operations)
+            )
         # A collective has no division pair with any resident buffer, so its
         # edge to a carry would force the carry into HBM.  A planned drain is
         # what that collective (and every later access) reads instead, so those
@@ -5000,7 +4883,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             if any(not cd.tiling.is_untiled for cd in divs)
         }
         residency_by_buf = self._residency_by_buf(
-            graph, mem_usage, uses_by_buffer, drain_plans, tileable, program=program
+            graph, mem_usage, lifetimes, drain_plans, tileable, program=program
         )
 
         # Resolve every compiler-tagged carry before constructing any buffer.
@@ -5039,7 +4922,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         if clone_at_graph_boundaries():
             buffer_users = get_buffer_users(graph)
             for input_name in self._eligible_clone_inputs(
-                graph, uses_by_buffer, program=program
+                graph, lifetimes, program=program
             ):
                 consumers = [op for op in buffer_users.get(input_name, [])]
                 divs, matches = self._clone_divisions_and_matches(
@@ -5056,7 +4939,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 # Only the op at the clone's last-use tick both reads the clone and
                 # writes its own output, so only it satisfies the single handoff
                 # tick for reusing the clone's slot in place.
-                last_use = uses_by_buffer[input_name][-1]
+                last_use = lifetimes[input_name][-1]
                 last_consumer_clones.setdefault(
                     graph.operations[last_use].name, []
                 ).append(input_name)
@@ -5066,20 +4949,23 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     CoreDivisionBuffer(
                         input_name,
                         size,
-                        uses_by_buffer[input_name],
+                        lifetimes[input_name],
                         first_use_is_read=True,
                         in_place_parents=[],
                         core_divisions=divs,
                         parents=[],
                         cd_parent_matches={},
                         residency_reason=None,
-                        lifetime=live_ranges[input_name],
+                        lifetime_start_override=lifetime_start_overrides.get(
+                            input_name
+                        ),
+                        lifetime_end_override=lifetime_end_overrides.get(input_name),
                         boundary=BufferType.Input,
                     )
                 )
 
         for output_name, info in mem_usage.items():
-            uses = uses_by_buffer[output_name]
+            uses = lifetimes[output_name]
 
             op = op_by_name.get(output_name)
             residency_reason = residency_by_buf[output_name]
@@ -5091,8 +4977,10 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             parents = [
                 parent
                 for parent in in_place.get(output_name, [])
-                if _handoff_parent_end(parent, live_ranges)
-                == _handoff_child_start(output_name, live_ranges)
+                if _handoff_parent_end(parent, lifetimes, lifetime_end_overrides)
+                == _handoff_child_start(
+                    output_name, lifetimes, lifetime_start_overrides
+                )
             ]
             size = info["size"]  # total footprint; solver divides per chosen cd
             parent_proj = [
@@ -5253,8 +5141,12 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     parent_name=clone_name,
                     child_device_layout=out_layout.device_layout,
                     parent_device_layout=clone_layout.device_layout,
-                    child_start=_handoff_child_start(output_name, live_ranges),
-                    parent_end=_handoff_parent_end(clone_name, live_ranges),
+                    child_start=_handoff_child_start(
+                        output_name, lifetimes, lifetime_start_overrides
+                    ),
+                    parent_end=_handoff_parent_end(
+                        clone_name, lifetimes, lifetime_end_overrides
+                    ),
                     division_invariant=True,
                 ):
                     parents.append(clone_name)
@@ -5279,7 +5171,8 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 )
                 if output_name in tileable
                 else None,
-                lifetime=live_ranges[output_name],
+                lifetime_start_override=lifetime_start_overrides.get(output_name),
+                lifetime_end_override=lifetime_end_overrides.get(output_name),
                 op_position=position_by_name.get(output_name),
                 boundary=BufferType.Output
                 if output_name in graph_output_names
@@ -5583,7 +5476,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
     def _eligible_clone_inputs(
         self,
         graph: GraphLowering,
-        uses_by_buffer: dict[str, list[int]],
+        lifetimes: dict[str, list[int]],
         *,
         program: LoopProgram,
     ) -> list[str]:
@@ -5602,7 +5495,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             if self._input_residency_reason(
                 graph,
                 name,
-                uses_by_buffer.get(name, []),
+                lifetimes.get(name, []),
                 span=program.live_interval(name),
                 mutated_buffers=mutated_buffers,
                 division_is_fixed=False,
