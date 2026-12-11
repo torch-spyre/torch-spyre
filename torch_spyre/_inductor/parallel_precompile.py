@@ -942,6 +942,7 @@ def fork_inner_compiles(
     timeout_s: float = 300.0,
     placeholders: bool = False,
     ranks: Optional[tuple[int, int]] = None,
+    opened: Optional[float] = None,
 ):
     """Run each Spyre inner compile in a forked child, at most ``workers`` at once.
 
@@ -955,7 +956,9 @@ def fork_inner_compiles(
 
     ``ranks=(rank, world)`` compiles only the graphs whose key hashes to ``rank``
     (needs ``config.device_agnostic_cache``); the caller barriers the ranks before the
-    pool and before the second run.
+    pool and before the second run. A graph with a collective is then loaded only from
+    an entry older than ``opened``, which the caller takes before that first barrier
+    (default: when the pool opens), so no other rank's pool can have written it.
     """
     import torch_spyre._inductor as spyre_inductor
     from torch_spyre._inductor import config as spyre_config
@@ -974,6 +977,8 @@ def fork_inner_compiles(
 
     original = spyre_inductor._spyre_inner_compile
     pool = _Pool(max(1, workers), timeout_s, placeholders)
+    if opened is not None:
+        pool.opened = opened
 
     def inner_compile(*args: Any, **kwargs: Any) -> Any:
         if _aot_reuse_on():

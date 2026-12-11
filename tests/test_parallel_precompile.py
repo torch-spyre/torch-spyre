@@ -593,6 +593,20 @@ def test_ranks_load_a_graph_with_a_collective_only_from_an_older_entry(
         assert isinstance(out, pp._StandIn) and pool.submitted == 1 and calls == [1]
 
 
+@spyre_config.patch(device_agnostic_cache=True)
+def test_ranks_compare_entry_ages_with_the_callers_time(monkeypatch):
+    whens = []
+    monkeypatch.setattr(spyre_inductor, "_spyre_inner_compile", lambda *a, **k: None)
+    monkeypatch.setattr(pp, "_fx_cache_key", lambda *a, **k: "k")
+    monkeypatch.setattr(pp, "_fx_cache_has", lambda key: True)
+    monkeypatch.setattr(
+        pp, "_fx_cache_written_before", lambda key, when: whens.append(when) or True
+    )
+    with pp.fork_inner_compiles(1, ranks=(pp._owner("k", 2), 2), opened=12.5):
+        spyre_inductor._spyre_inner_compile(_graph_with_collective(), [])
+    assert whens == [12.5]
+
+
 def test_the_entry_age_probe_reads_the_cache(monkeypatch, tmp_path):
     from torch._inductor.codecache import FxGraphCache
 
