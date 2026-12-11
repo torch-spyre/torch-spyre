@@ -204,6 +204,7 @@ in `.claude/skills/`; other tools reach them through a symlink (such as
 - **check-docs** — documentation consistency and staleness audit
 - **daily-status** — automated standup updates from git activity
 - **upgrade-pytorch-version** — PyTorch dependency upgrade workflow
+- **weekly-doc-maintenance** — scheduled docs drift, consistency, and flow audit
 
 Subtree-specific skills live in `torch_spyre/_inductor/.claude/skills/`
 (`inductor-overview`, `logging`); load them when working under that path.
