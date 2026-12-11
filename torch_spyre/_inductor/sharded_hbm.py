@@ -342,12 +342,12 @@ def _require_in_place_target(
     read only if the target is sharded as the op's sharded reads are (same
     shard dim, shard count and shard bytes); any other placement would move
     data between cores, so it fails closed.
-    The aliasing rule is not checked here. The pointwise path of
-    ``plan_sharded_hbm`` already requires every sharded read to use the
-    write's index, so each core reads an element of its chunk before it stores
-    that element.
+    The aliasing rule is not checked here. A read of the target has the op's own
+    shape, so ``_plain_pointwise_index`` gives it exactly the write's index, and
+    each core reads an element before storing it.
     """
-    if target_placement != placement:
+    if (target_placement.shard_dim, target_placement.num_shards) != (
+        placement.shard_dim, placement.num_shards):
         raise Unsupported(
             f"{name}: in-place write into {target} needs the target and the "
             f"sharded operands to share one placement; the target is "
