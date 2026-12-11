@@ -382,24 +382,6 @@ def _host_cpus() -> int:
     return spyre_config.get_cpu_count()
 
 
-def _local_ranks() -> int:
-    """Ranks on this host: ``LOCAL_WORLD_SIZE`` when set (vLLM's workers set it),
-    else the process group's size, else one. The global world size would over-divide
-    the CPUs of a host that holds only some of the ranks."""
-    try:
-        return max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "")))
-    except ValueError:
-        pass
-    try:
-        import torch.distributed as dist
-
-        if dist.is_available() and dist.is_initialized():
-            return max(1, dist.get_world_size())
-    except Exception:  # noqa: BLE001 - no process group means one rank
-        pass
-    return 1
-
-
 _SOLVER_CPUS_PER_CHILD = 16  # a child's solver share, unless the rank's split is more
 
 
@@ -420,7 +402,7 @@ def _solver_cpu_share(workers: int) -> int:
 
     if spyre_config.num_cpus is not None and spyre_config.num_cpus > 0:
         return spyre_config.num_cpus
-    rank_share = max(2, _host_cpus() // _local_ranks())
+    rank_share = max(2, _host_cpus() // spyre_config.local_ranks())
     return min(rank_share, max(_SOLVER_CPUS_PER_CHILD, rank_share // max(1, workers)))
 
 
