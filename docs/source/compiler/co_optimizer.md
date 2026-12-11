@@ -337,6 +337,12 @@ CP-SAT resolves it exactly when it proves its plan optimal.
 Simulated annealing scores the same term, but its coldest temperature is still far above it, so the cool alone leaves a tied op on whatever core count the walk passed through.
 Its final greedy descent (`SaCoOptimizingSolver._quench`) takes every single-op step that lowers the score, which settles each tie that one op's own division can break.
 
+A second tie-break term orders the tilings of the span-overflow menus (`CoOptimizingAllocator._extra_tile_tiebreak`).
+The model is flat in the tile count where every input follows the tiled dim, so 2 and 64 tiles of such an op are priced equally.
+The term charges `CostParams.extra_tile_tiebreak_ns` (1/64 ns) for every trip past the first, under 1 ns per op at 64 tiles, so the tie goes to the fewest tiles; one idle core still outweighs one trip.
+It covers only the ops on a span-overflow menu, which never offers untiled: under `auto_coarse_tiling` it would also favour leaving an op untiled.
+Like the idle-core term, it is never part of `predict_ops`, and the `SPYRE_DUMP_COST_EXPR_FILE` record lists it as `tile_tiebreak`.
+
 ## What gets co-optimized today
 
 **Controlling it**: `config.co_optimizing_lx_planning` and `config.layout_solver` gate both
@@ -423,9 +429,11 @@ the tiled graph's ops, and the placement stands.
   See [The apply round](sa_co_optimization.md#the-apply-round) for the mechanics.
 
 - **Span-overflow tilings (CP-SAT)**: `scratchpad_planning` runs the span-overflow planner
-  before the solve. Each op it tiles is offered a menu of the tilings the solve can take, for now the
-  planner's alone, and the solve picks one with the split. `cost_expr` prices a one-tiling menu with its concrete tile counts.
-  See [Span-overflow tiling in the solve](scratchpad_planning.md#span-overflow-tiling-in-the-solve).
+  before the solve. Each op it tiles is offered the planner's tiling and the other tilings auto
+  tiling offers, less those the solve cannot take, and the solve picks one with the split.
+  `cost_expr` stays the objective, with the cut copies' HBM traffic added and the extra-tile
+  tie-break below. See
+  [Span-overflow tiling in the solve](scratchpad_planning.md#span-overflow-tiling-in-the-solve).
 
 `scratchpad_planning.md`'s "Current limitations"/"Future work" coarse-tiling items now point
 here for current status, rather than carrying their own stale claim.

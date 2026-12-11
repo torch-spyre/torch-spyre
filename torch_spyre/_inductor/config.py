@@ -626,6 +626,9 @@ lx_collective_output_staging: bool = (
     os.environ.get("SPYRE_LX_COLLECTIVE_OUTPUT_STAGING", "1") == "1"
 )
 
+# Share FX graph cache entries between processes on different Spyre cards (TP ranks).
+device_agnostic_cache: bool = os.environ.get("SPYRE_DEVICE_AGNOSTIC_CACHE", "0") == "1"
+
 # Settings left out of the Inductor FX graph cache key. This module is the Spyre
 # backend's ``device_custom_config``, so ``save_config_portable`` puts every
 # other setting's value in the key. A setting belongs here when it describes the
