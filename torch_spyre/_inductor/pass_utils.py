@@ -3799,6 +3799,25 @@ def compute_restickify_needed(
     # restickifying a staggered input (e.g. DL16_TO_FP32, FP32_TO_DL16) would
     # silently drop the stagger and produce wrong data after the conversion.
     if in_stl.element_arrangement != ElementArrangement.STANDARD:
+        if (
+            out_idc[-1] == sympy.S.Zero
+            and op is not None
+            and isinstance(op.data, Pointwise)
+        ):
+            # A copy that moves the stick onto a size-1 dim (the back-pad of a
+            # topk whose k is bumped past a 1-D length). The stagger is not
+            # dropped: insert_ea_shuffle shuffles the input back to STANDARD
+            # first (restickify_requires_STANDARD), so the target is the one a
+            # STANDARD input of the same shape gets, as for topk's own input
+            # edge (EdgeCostMap._compute_and_cache_cost).
+            return compute_restickify_needed(
+                in_stl.with_element_arrangement(ElementArrangement.STANDARD),
+                in_host,
+                in_dep,
+                out_stl,
+                out_dep,
+                op,
+            )
         return True, None
 
     if factorized_layout_mismatch:

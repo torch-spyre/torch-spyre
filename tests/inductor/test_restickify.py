@@ -1652,15 +1652,20 @@ def test_size1_restickify_target_is_only_paired_with_a_synthetic_output():
             _compile_and_run(fn, [x], DEVICE)
 
 
-def test_size1_restickify_target_is_infeasible_from_a_staggered_input():
-    """A size-1 target built from a staggered input is infeasible, per input layout.
+def test_size1_restickify_target_is_feasible_from_a_staggered_input():
+    """A size-1 target is feasible from a staggered input, and the topk is right.
 
-    The size-1 restickify target is built STANDARD, so from a DL16_TO_FP32 input
-    (an fp16 -> fp32 cast on device) it would drop the stagger and read wrong
-    data (#5856). One candidate set can hold a STANDARD and a staggered input
-    that share the synthetic output, so the guard must tell them apart: the same
-    size-1 target and output are feasible from the STANDARD input and not from
-    the staggered one.
+    The size-1 restickify target is built STANDARD. A staggered (DL16_TO_FP32)
+    input, an fp16 -> fp32 cast on device, is shuffled back to STANDARD before the
+    restickify (``restickify_requires_STANDARD``), so the target is the right one
+    and the stagger is not dropped (#5856). The guard therefore accepts the same
+    size-1 target and synthetic output from the STANDARD and the staggered input.
+
+    This used to be a rejection test ("would read wrong ids"). Feasible is not
+    enough, so the result is compared with the CPU. Every score is different and
+    exact in fp16, so the ids have one right answer and the comparison is exact.
+    The ids are converted to int64 in the function: the topk index comes back in
+    the input dtype (#5847), which is not what this test is about.
     """
     from torch_spyre._C import ElementArrangement
     from torch_spyre._inductor import optimize_restickify as opt
@@ -1674,28 +1679,33 @@ def test_size1_restickify_target_is_infeasible_from_a_staggered_input():
         return verdict
 
     def fn(x):
-        return torch.topk(x.float(), 16)
+        values, ids = torch.topk(x.float(), 16)
+        return values, ids.to(torch.int64)
 
-    x = torch.randn(512, dtype=torch.float16)
+    g = torch.Generator().manual_seed(512)
+    x = (torch.randperm(512, generator=g) - 256).half()
     with patch.object(
         opt.EdgeCostMap, "_size1_target_pairs_with_synthetic_output", recording
     ):
-        with pytest.raises(InductorError, match="no mechanism to resolve stick"):
-            _compile_and_run(fn, [x], DEVICE)
+        values, ids = _compile_and_run(fn, [x], DEVICE)
+
+    ref_values, ref_ids = torch.topk(x.float(), 16)
+    assert torch.equal(values.float(), ref_values)
+    assert torch.equal(ids, ref_ids)
 
     staggered = [
         c for c in consulted if c[1].element_arrangement.name == "DL16_TO_FP32"
     ]
     assert staggered, "the guard was not consulted for the staggered input"
-    assert not any(c[4] for c in staggered), [c[4] for c in staggered]
+    assert all(c[4] for c in staggered), [c[4] for c in staggered]
 
     # The same size-1 target and synthetic output, from a STANDARD input of the
-    # same shape, are feasible.
+    # same shape, are feasible too.
     edge_map, staggered_stl, tgt, target_stl, _ = staggered[0]
     standard_stl = SpyreTensorLayout([512], torch.float16)
     assert standard_stl.element_arrangement == ElementArrangement.STANDARD
     assert guard(edge_map, standard_stl, tgt, target_stl)
-    assert not guard(edge_map, staggered_stl, tgt, target_stl)
+    assert guard(edge_map, staggered_stl, tgt, target_stl)
 
 
 def _stale_read_writes_memos(run, prefill_before=()):
