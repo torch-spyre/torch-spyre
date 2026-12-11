@@ -1989,6 +1989,82 @@ def matmul_xt_y_nested_fn(X: torch.Tensor, Y: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def gram_tile_fn(X: torch.Tensor, tile_size: int) -> torch.Tensor:
+    """Map mode: row-tile dim 0, self-contract each tile against its own
+    transpose (``tile @ tile.T``) inside the body -- issue #6479's shape.
+
+    The tile's marker is read from TWO load sites within the SAME matmul
+    consumer op (once plain, once through ``.transpose``), unlike
+    softmax_row_tiled_fn's amax/sub siblings above (two separate consumer
+    ops each reading the marker once) or test_carry_mode_split_k_self_
+    matmul in test_for_each_tile_e2e.py (which sidesteps this exact gap by
+    passing the one input as two separate for_each_tile operands instead
+    of letting the body read a single tiled operand twice).
+    """
+
+    def body(_, ops):
+        (x_tile,) = ops
+        return None, torch.matmul(x_tile, x_tile.transpose(0, 1))
+
+    _, out = for_each_tile(body, (X,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return out
+
+
+def symmetric_self_add_tile_fn(X: torch.Tensor, tile_size: int) -> torch.Tensor:
+    """Map mode: row-tile a SQUARE input on dim 0, add each tile to its own
+    transpose inside the body (``tile + tile.T``) -- the same single-marker,
+    dual-load-site shape as gram_tile_fn's self-matmul above (issue #6479),
+    but elementwise rather than a matmul.
+
+    A matmul lowers on TestConsumeTileDimMarkers's CPU-only `_run_graph`
+    fixture as an aten-fallback ExternKernelOut -- a StarDep-shaped
+    consumer (see test_split_k_marker_resolves_reduction_dim's docstring in
+    test_for_each_tile_lowering.py) -- so it cannot exercise the
+    ComputedBuffer/_inline_marker_into_consumer branch this bug lives in
+    without a real Spyre-device compile. A plain elementwise add lowers to
+    a generic Pointwise ComputedBuffer on any device, including that
+    device-less CPU fixture, so this variant is what pins the bug's exact
+    mechanism (dedup'd consumer collection + multi-load-site marker_map
+    bookkeeping) at the fast, unit-test level; gram_tile_fn's self-matmul is
+    exercised end to end on a real device in test_for_each_tile_e2e.py.
+    """
+
+    def body(_, ops):
+        (x_tile,) = ops
+        return None, x_tile + x_tile.transpose(0, 1)
+
+    _, out = for_each_tile(body, (X,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return out
+
+
+def mixed_consumed_and_retained_tile_fn(
+    X: torch.Tensor, tile_size: int
+) -> torch.Tensor:
+    """Map mode: one op reads the SAME marker from two load sites that
+    classify differently -- ``tile - tile[:1]`` retains the tiled axis on
+    the plain read but consumes it on the ``[:1]`` row-broadcast read.
+
+    Unlike gram_tile_fn/symmetric_self_add_tile_fn above (issue #6479,
+    where BOTH load sites of the one marker stay tiled), this fixture pins
+    the related but distinct classification bug _consume_tile_dim_markers
+    used to have for a MIXED op: ``_inline_marker_into_consumer`` returned
+    one ``consumed`` flag for the whole op (``all(...)`` over every
+    captured load-site coordinate), so a single non-constant coordinate
+    anywhere on the op made every one of its newly-inlined reads enter
+    marker_map -- including the ``[:1]`` read, whose own coordinate IS a
+    constant and should have been omitted (see
+    test_consumed_marker_axis_does_not_resolve_tiled_position's
+    consumed_row_fn for the single-load-site version of that same gap).
+    """
+
+    def body(_, ops):
+        (x_tile,) = ops
+        return None, x_tile - x_tile[:1]
+
+    _, out = for_each_tile(body, (X,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return out
+
+
 def fill_add_tiled_fn(X: torch.Tensor, tile_size: int) -> torch.Tensor:
     """x + full(0.5), with the fill built INSIDE the loop body.
 
