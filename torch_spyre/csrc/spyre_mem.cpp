@@ -51,21 +51,55 @@ namespace py = pybind11;
 namespace spyre {
 
 /*
+ * Whether device dim `j` is padding the compiler added, holding no host
+ * element: a non-stick dim with stride_map 0 that records one valid element.
+ * The padding pass records that; the geometry alone could also be a dim of
+ * data, and a layout with unknown valid elements ({}) has no padding dim.
+ */
+auto is_padding_dim(const SpyreTensorLayout& stl, int j) -> bool {
+  const int device_rank = stl.stride_map.size();
+  if (j >= device_rank - 1 || stl.device_size[j] <= 1 ||
+      stl.stride_map[j] != 0) {
+    return false;
+  }
+  const auto valid = stl.valid_elements.find({j});
+  return valid != stl.valid_elements.end() && valid->second == 1;
+}
+
+/*
+ * Device dim that counts the sticks of the stick dim.
+ *
+ * The default layout is [..., stick count, rows, stick], so the stick count is
+ * the second dim outside the stick. Padding dims are skipped on the way out:
+ * a size-1 restickify's gap dim can sit just outside the stick. When fewer
+ * than two data dims sit outside the stick, the position rank - 3 (or 0) is
+ * kept.
+ */
+auto stick_count_dim_index(const SpyreTensorLayout& stl) -> int {
+  const int device_rank = stl.stride_map.size();
+  int data_dims = 0;
+  for (int j = device_rank - 2; j >= 0; j--) {
+    if (is_padding_dim(stl, j)) continue;
+    if (++data_dims == 2) return j;
+  }
+  return device_rank > 2 ? device_rank - 3 : 0;
+}
+
+/*
  * CPU stride for a dimension.
  *
  * @param sizes: dimension sizes of the CPU tensor
  * @param strides: dimension strides of the CPU tensor
- * @param device_sizes: dimension sizes of dev tensor
- * @param stride_map: mapping of strides of the CPU tensor to sizes of dev
- *                    tensor
+ * @param stl: SpyreTensorLayout of dev tensor
  * @return index in `strides` that the `stride_map` value corresponds to.
  */
 auto get_dim_map(c10::IntArrayRef sizes, c10::IntArrayRef strides,
-                 c10::IntArrayRef device_sizes, c10::IntArrayRef stride_map)
-    -> std::vector<int> {
+                 const SpyreTensorLayout& stl) -> std::vector<int> {
+  const std::vector<int64_t>& device_sizes = stl.device_size;
+  const std::vector<int64_t>& stride_map = stl.stride_map;
   const int host_rank = strides.size();
   const int device_rank = stride_map.size();
-  const int stick_dim_index = device_rank > 2 ? device_rank - 3 : 0;
+  const int stick_dim_index = stick_count_dim_index(stl);
 
   std::vector<int64_t> max_stride_le(device_rank, 0);
   std::vector<int> dim_map(device_rank, -1);
@@ -102,17 +136,15 @@ auto get_dim_map(c10::IntArrayRef sizes, c10::IntArrayRef strides,
  *
  * @param sizes: dimension sizes of the CPU tensor
  * @param strides: dimension strides of the CPU tensor
- * @param device_sizes: dimension sizes of dev tensor
- * @param stride_map: mapping of strides of the CPU tensor to sizes of dev
- *                    tensor
+ * @param stl: SpyreTensorLayout of dev tensor
  * @return ordered indices (from back-to-front) in `stride_map` that the
  *         `strides` value corresponds to
  */
 auto get_tile_map(c10::IntArrayRef sizes, c10::IntArrayRef strides,
-                  c10::IntArrayRef device_sizes, c10::IntArrayRef stride_map)
+                  const SpyreTensorLayout& stl)
     -> std::vector<std::vector<int>> {
-  const std::vector<int> dim_map =
-      get_dim_map(sizes, strides, device_sizes, stride_map);
+  const std::vector<int> dim_map = get_dim_map(sizes, strides, stl);
+  c10::IntArrayRef stride_map = stl.stride_map;
 
   const int host_rank = strides.size();
   const int device_rank = stride_map.size();
@@ -420,7 +452,7 @@ auto get_device_stride_infos(
     std::vector<perdim_element_arrangement>& dimwise_ea,
     EaPairBoundary& ea_boundary) -> std::vector<DataConversionStrideInfo> {
   const std::vector<std::vector<int>> tile_map =
-      get_tile_map(sizes, strides, stl.device_size, stl.stride_map);
+      get_tile_map(sizes, strides, stl);
 
   const int host_rank = strides.size();
   const int device_rank = stl.stride_map.size();
@@ -786,7 +818,7 @@ auto to_host_stride_map(const SpyreTensorLayout& stl,
     -> std::vector<int64_t> {
   const int host_rank = dev_strides.size();
   const std::vector<std::vector<int>> tile_map =
-      get_tile_map(dev_sizes, dev_strides, stl.device_size, stl.stride_map);
+      get_tile_map(dev_sizes, dev_strides, stl);
 
   std::vector<int64_t> host_stride_map = stl.stride_map;
   for (int i = 0; i < host_rank; i++) {
@@ -1178,7 +1210,7 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
 
     // Pass 2: Compute missing values (tiles) using dst_stride_map values.
     const std::vector<std::vector<int>> tile_map =
-        get_tile_map(dma_sizes, dma_strides, stl.device_size, stl.stride_map);
+        get_tile_map(dma_sizes, dma_strides, stl);
 
     for (int i = 0; i < dma_rank; i++) {
       for (const int& j : tile_map[i]) {
@@ -2628,8 +2660,7 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
       } else if (dma_numel > self.numel()) {
         auto stl = spyre_impl->spyre_layout;
         const std::vector<std::vector<int>> tile_map =
-            get_tile_map(spyre_impl->dma_sizes, spyre_impl->dma_strides,
-                         stl.device_size, stl.stride_map);
+            get_tile_map(spyre_impl->dma_sizes, spyre_impl->dma_strides, stl);
         // Iterate through each dimension in self and ensure it either is found
         // in dma_strides or is a valid view of a stride in dma_strides.
         //
