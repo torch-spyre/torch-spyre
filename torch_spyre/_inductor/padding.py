@@ -1222,6 +1222,11 @@ def _restickify_input_required_extent(coord, ranges, stick_sym, dtype) -> int:
     as ``64 * batch + sequence``.  The restickify reads a whole stick starting
     at each outer digit's base.  Account for the last such base, then round only
     the innermost (unit-stride) stick digit's extent.
+
+    A view can also merge input dimensions into the new stick.  The outermost
+    then has the coordinate ``floor(stick / n)``: it counts rows of ``n``
+    elements, so it only has to reach the row holding the last element of the
+    padded window.
     """
     syms = coord.free_symbols
     if stick_sym not in syms:
@@ -1230,12 +1235,13 @@ def _restickify_input_required_extent(coord, ranges, stick_sym, dtype) -> int:
             f"from input coordinate {coord}"
         )
     if len(syms) == 1:
-        # Preserve the existing one-symbol behavior, including coordinates
-        # split across host dimensions with FloorDiv/Mod expressions.
+        padded_range = round_up_to_stick(concretize_expr(ranges[stick_sym]), dtype)
+        if coord.has(sympy.floor) and not coord.has(sympy.Mod):
+            # The outer dim of a merged stick: rows, not elements.
+            last = coord.xreplace({stick_sym: sympy.Integer(padded_range - 1)})
+            return concretize_expr(last) + 1
         slice_offset = concretize_expr(coord.as_coeff_Add()[0])
-        return slice_offset + round_up_to_stick(
-            concretize_expr(ranges[stick_sym]), dtype
-        )
+        return slice_offset + padded_range
 
     digits = _compute_digits(coord, ranges)
     is_dense = _is_dense_flattened_coordinate(digits, ranges)

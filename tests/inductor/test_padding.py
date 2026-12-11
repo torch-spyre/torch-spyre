@@ -164,7 +164,7 @@ class TestRestickifyInputCoordinate(unittest.TestCase):
             )
         )
 
-    def test_single_symbol_required_extent_preserves_split_coordinate(self) -> None:
+    def test_single_symbol_required_extent_of_a_split_coordinate(self) -> None:
         sequence = sympy.symbols("sequence", integer=True)
 
         self.assertEqual(
@@ -174,7 +174,34 @@ class TestRestickifyInputCoordinate(unittest.TestCase):
                 sequence,
                 torch.float16,
             ),
+            2,
+        )
+        self.assertEqual(
+            _restickify_input_required_extent(
+                sympy.floor(sequence / 35),
+                {sequence: 875},
+                sequence,
+                torch.float16,
+            ),
+            26,
+        )
+        self.assertEqual(
+            _restickify_input_required_extent(
+                sympy.Mod(sequence, 64),
+                {sequence: 128},
+                sequence,
+                torch.float16,
+            ),
             128,
+        )
+        self.assertEqual(
+            _restickify_input_required_extent(
+                sequence + 7,
+                {sequence: 100},
+                sequence,
+                torch.float16,
+            ),
+            135,
         )
 
 
@@ -723,6 +750,43 @@ class TestInsertPaddingIR(unittest.TestCase):
         )
 
         torch.testing.assert_close(fn(x_cpu, w_cpu), result.cpu(), atol=0.1, rtol=0.1)
+
+    def test_restickify_onto_a_stick_merged_from_two_dims_pads_rows(self) -> None:
+        """A restickify whose new stick is two dims of its input pads the outer
+        one to the rows a padded stick window reaches.
+
+        2x2 windows of [1, 64, 6, 10] are gathered into a [1, 3, 5, 2, 2, 64]
+        buffer, and the next clone puts L = 15 = (3, 5) on the stick.  A stick
+        window of 64 reaches into row 12 of 5, so the buffer's outer dim grows
+        from 3 to 13 rows.
+        """
+        dtype = torch.float16
+        x_cpu = torch.randn(1, 64, 6, 10, dtype=dtype)
+
+        def fn(x):
+            n, c, h, w = x.shape
+            v = x.permute(0, 2, 3, 1).reshape(n, h // 2, 2, w // 2, 2, c)
+            v = v.permute(0, 1, 3, 2, 4, 5).reshape(n, (h // 2) * (w // 2), 4, c)
+            return v.permute(0, 3, 2, 1).reshape(n, c * 4, (h // 2) * (w // 2))
+
+        ops, result = self.compile_and_run(fn, (x_cpu.to(device="spyre"),))
+        gathers = [
+            op
+            for op in ops
+            if isinstance(op, ComputedBuffer)
+            and [int(s) for s in op.get_size()] == [1, 3, 5, 2, 2, 64]
+        ]
+        self.assertEqual(len(gathers), 1)
+        layout = gathers[0].get_layout()
+        assert isinstance(layout, FixedTiledLayout)
+        dev_size = list(layout.device_layout.device_size)
+        self.assertEqual(
+            math.prod(dev_size),
+            13 * 5 * 2 * 2 * 64,
+            f"gather buffer device_size={dev_size}",
+        )
+        # A copy: fp16 is exact up to the device's dlfloat16 rounding, one ulp.
+        torch.testing.assert_close(fn(x_cpu), result.cpu(), atol=2**-14, rtol=2**-10)
 
     def test_padded_buffer_preserves_stick_dimension(self) -> None:
         """y's padded buffer preserves the original within-stick stride.

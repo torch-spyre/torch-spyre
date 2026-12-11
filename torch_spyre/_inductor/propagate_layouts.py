@@ -1370,6 +1370,11 @@ def _clone_layout(
       - hence, restickify the input onto a size-1 stick before the clone
       - clone op then becomes an identity broadcast fill upto interleaved value.
 
+    Case 1c: Input stick cannot serve the read (the clone copies a view that
+      walks or splits the stick dim, e.g. a window gather of an NCHW tensor)
+      - restickify the input onto a dim the view leaves alone
+        (``dense_relocation_serves_read``); the clone copies from that buffer
+
     Case 2: Input has unsupported stick expression (due to offset)
       - Insert restickify before clone to swap stick with non-stick dimension
       - Clone op also becomes restickify op to swap dimensions back
@@ -1382,6 +1387,19 @@ def _clone_layout(
 
     in_dep = args[0].dep
     in_stl = next(iter(args[0].layouts))
+    relocated_in_stl = None
+    if try_device_coordinates(in_stl, in_dep, None) is None:
+        # The input's stick cannot serve this read. As in
+        # _default_pointwise_layout, try the input with its stick on another
+        # dim and derive the cases below from that layout.
+        relocated_in_stl = (
+            None
+            if output_is_indirectly_mutated(op)
+            else dense_relocation_serves_read(in_stl, args[0].layout, in_dep)
+        )
+        if relocated_in_stl is not None:
+            in_stl = relocated_in_stl
+    # Raises Unsupported for a read that no layout of the input serves.
     in_device_coords = device_coordinates(in_stl, in_dep, None)
     stick_expr = in_device_coords[-1]
 
@@ -1401,11 +1419,14 @@ def _clone_layout(
     )
 
     if is_stick_expr_offset_free(stick_expr, stick_size):
-        required_in_stl = _broadcast_new_stick_input_target(
-            args[0], out_stl, output_dep
-        )
+        required_in_stl = relocated_in_stl
+        if required_in_stl is None:
+            required_in_stl = _broadcast_new_stick_input_target(
+                args[0], out_stl, output_dep
+            )
         if required_in_stl is not None:
             # Case 1b: move the input stick onto a size-1 dim (target stick 0).
+            # Case 1c: move it onto the dim the relocation picked.
             op.restick_cost_fn = FixedInOutNode.from_args(
                 args, out_stl, [required_in_stl], op, output_dep
             )
@@ -1414,6 +1435,13 @@ def _clone_layout(
         # Use AnyInNode to produce the fixed output layout.
         op.restick_cost_fn = AnyInNode.from_args()
         return [out_stl]
+
+    if relocated_in_stl is not None:
+        # Not expected: dense_relocation_serves_read refuses a read at an
+        # offset. Case 2 would plan from a layout the input does not have.
+        raise Unsupported(
+            f"clone of a relocated input with stick expression {stick_expr!r}"
+        )
 
     # Case 2: Find alternative dimension to swap with the current stick dimension.
     # TODO: FixedInOutNode only supports a single required STL, so we select
