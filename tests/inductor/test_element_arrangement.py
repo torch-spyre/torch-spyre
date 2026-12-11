@@ -25,6 +25,7 @@ Tests all 4 conversion cases:
 """
 
 import math
+import os
 from unittest import mock
 
 import pytest
@@ -1552,6 +1553,33 @@ def test_ea_fp32_to_dl16_slice_d2h(shape, index):
     y_dl16 = _convert_one_row_per_core(x_fp32, torch.float16)
     assert_ea(y_dl16, ElementArrangement.FP32_TO_DL16)
     assert torch.equal(y_dl16[index].cpu(), x_fp32.to(torch.float16)[index])
+
+
+@pytest.mark.skipif(
+    os.environ.get("SPYRE_DISABLE_ASYNC_H2D") != "0",
+    reason="non_blocking copies are blocking unless SPYRE_DISABLE_ASYNC_H2D=0",
+)
+@pytest.mark.parametrize(
+    "to_dtype,shape,index",
+    [
+        (torch.float32, (4, 128), (slice(1, 3),)),
+        (torch.float32, (4, 128), (slice(None), slice(32, 96))),
+        (torch.float16, (2, 3, 128), (1,)),
+    ],
+    ids=["dl16_to_fp32_rows", "dl16_to_fp32_split_pair", "fp32_to_dl16_select"],
+)
+def test_ea_slice_d2h_non_blocking(to_dtype, shape, index):
+    """A non_blocking D2H of an EA slice returns the right values.
+
+    The copy stages the whole tensor and slices it on the CPU, so it must wait
+    for the DMA before that CPU copy even when non_blocking.
+    """
+    from_dtype = torch.float16 if to_dtype == torch.float32 else torch.float32
+    x = (torch.arange(math.prod(shape)) % 1024).to(from_dtype).reshape(shape)
+    y = _convert_one_row_per_core(x, to_dtype)
+    got = y[index].to("cpu", non_blocking=True)
+    torch.spyre.synchronize()
+    assert torch.equal(got, x.to(to_dtype)[index])
 
 
 # ---------------------------------------------------------------------------

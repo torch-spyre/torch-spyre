@@ -2569,7 +2569,9 @@ at::Tensor spyre_copy_from(const at::Tensor& self, const at::Tensor& dst,
   }
 
   stream.copyAsync(*copy_from, *copy_to, /*stage_pageable_h2d=*/non_blocking);
-  if (!non_blocking) {
+  // A staged D2H reads cpu_alloc on the CPU right below, so it must wait for
+  // the DMA even when non_blocking: a staged copy is always blocking.
+  if (!non_blocking || !non_overlapping_and_dense) {
     stream.synchronize();
   }
 
