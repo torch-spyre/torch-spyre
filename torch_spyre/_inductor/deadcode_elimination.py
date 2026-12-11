@@ -22,8 +22,9 @@ from torch._inductor.ir import (
 from torch._inductor.dependencies import ReadWrites
 from torch._inductor.graph import GraphLowering
 
-from .loop_info import LoopCarryRecord
+from .loop_node import LoopCarryRecord
 from .loop_node import LoopNode, all_ops, remove_op
+from .loop_node import _nodes_in as loop_nodes_in
 
 
 def live_operations(graph: GraphLowering) -> frozenset[str]:
@@ -43,6 +44,12 @@ def live_operations(graph: GraphLowering) -> frozenset[str]:
     live_bufs: set[str] = set(graph.get_output_names())
     live_bufs |= set(graph.graph_inputs)
     live_bufs |= set(graph.constants)
+    # A pass's flat view (OpsView) shows no LoopNode, so a loop's read of its
+    # device-read trip count is in no op's reads: keep each count buffer.
+    for node in loop_nodes_in(getattr(operations, "real", operations)):
+        source = getattr(node, "count_source", None)
+        if source is not None:
+            live_bufs.add(source.buffer)
     live_ops: set[str] = set()
     # Nothing edits an op while liveness is computed, so trace each op once
     # rather than once per fixed-point iteration.
@@ -155,6 +162,10 @@ def _has_side_effects(op: Operation) -> bool:
     """
     if isinstance(op, LoopNode):
         return op.has_side_effects()
+    # An active_count marker is nobody's input until the splice records it on
+    # its loop (and removes it); keep it until then.
+    if getattr(op, "active_count_max", None) is not None:
+        return True
     if _mutation_targets(op):
         return True
     if isinstance(op, FallbackKernel):
@@ -185,6 +196,7 @@ def deadcode_elimination(graph: GraphLowering) -> None:
             continue
         dead.append(op)
 
+    deleted: set[str] = set()
     for op in dead:
         # A dead LoopNode takes its whole body with it; record each leaf's own
         # writes, as removing those leaves one by one would (the node's
@@ -193,4 +205,26 @@ def deadcode_elimination(graph: GraphLowering) -> None:
             rw = leaf.get_read_writes()
             for dep in rw.writes:
                 graph.removed_buffers.add(dep.name)
+                deleted.add(dep.name)
         remove_op(operations, op)
+
+    _prune_dangling_ordering_deps(graph, deleted)
+
+
+def _prune_dangling_ordering_deps(graph: GraphLowering, deleted: set[str]) -> None:
+    """Forget ordering rules that point at buffers this pass deleted.
+
+    An op can be told to run after every output of an earlier op, unused ones
+    included (eg., an SDPA's logsumexp and philox seeds). Once those unused
+    buffers are deleted, the scheduler can't find them and fails (issue #6418).
+
+    Upstream does the similar cleanup after its own dead-code pass.
+    This ``BaseSchedulerNode.prune_weak_deps`` drops an ordering dep whose producer
+    was deleted. It can only do that because upstream keeps deleted buffers in
+    ``name_to_buf``, ours never get there, so we clean the source table ourself.
+    Like upstream, only names/deps on what this pass deleted are dropped.
+    ``additional_star_deps`` is left untouched.
+    """
+    for deps in graph.additional_buffer_deps.values():
+        for name in [name for name in deps if name in deleted]:
+            deps.discard(name)

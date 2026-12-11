@@ -14,13 +14,13 @@
 
 """Extract cost features without printing reports or recording dump state."""
 
-import contextlib
-import contextvars
+import functools
 import math
-from typing import Callable, Iterator, Mapping, Optional, Sequence, TypeVar
+from typing import Mapping, Optional, Sequence
 
 import sympy
-from torch._inductor.ir import ComputedBuffer, MutationLayoutSHOULDREMOVE
+from torch._inductor.ir import ComputedBuffer, MutationLayoutSHOULDREMOVE, Operation
+from torch._inductor.utils import clear_on_fresh_cache
 
 
 from .constants import BATCH_MATMUL_OP
@@ -31,7 +31,10 @@ from .cost_model import (
     _select,
     max,
 )
+from .loop_facts import enclosing_loops, in_built_node, is_looped
+from .loop_queries import LoopProgram
 from .logging_utils import get_logger, warn_once
+from .pass_counters import COUNTERS, DEVICE_COORDINATES_REQUESTS
 from .pass_utils import (
     _build_indirect_store_subs,
     apply_splits_from_index_coeff,
@@ -44,69 +47,34 @@ from .pass_utils import (
 
 logger = get_logger("cost_model")
 
-_T = TypeVar("_T")
-
-# A memo for the work-division-independent parts of feature extraction, live
-# only inside :func:`feature_memo`. Off by default, so every other caller
-# recomputes as before.
-_FEATURE_MEMO: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
-    "_spyre_feature_memo", default=None
-)
-
-
-@contextlib.contextmanager
-def feature_memo() -> Iterator[None]:
-    """Reuse what feature extraction derives from an op's reads alone (device
-    coordinates, a read's contiguous axes) across the calls made inside.
-
-    For a caller that extracts the same op's features under many candidate
-    work divisions while nothing mutates the graph -- the relayout shortlist
-    pricing one consumer across its divisions. Only the parts that do not
-    depend on the division are reused, so every result is what an unscoped call
-    returns. A nested scope shares the outer one.
-
-    An op's reads need no scope: ``op_read_writes`` memoizes them for every
-    caller, the post-pass cost report included, under its own contract (an
-    in-place edit of an op's reads must call ``invalidate_op_read_writes``).
-    """
-    if _FEATURE_MEMO.get() is not None:
-        yield
-        return
-    token = _FEATURE_MEMO.set({})
-    try:
-        yield
-    finally:
-        _FEATURE_MEMO.reset(token)
-
-
-def _memoized(key: tuple, compute: Callable[[], _T]) -> _T:
-    """``compute()``, reused under ``key`` inside :func:`feature_memo`."""
-    memo = _FEATURE_MEMO.get()
-    if memo is None:
-        return compute()
-    if key not in memo:
-        memo[key] = compute()
-    return memo[key]
-
 
 def _read_device_coordinates(src, read, op):
-    """``device_coordinates(src, read, None, op=op)``, reused inside
-    :func:`feature_memo`: a function of the op and the read (``src`` is the
-    read buffer's layout, fixed while nothing mutates the graph).
+    """``device_coordinates(src, read, None, op=op)``, memoized on ``op`` for
+    every caller.
+
+    The result is a function of the read, the read buffer's device layout
+    ``src``, and the op's WhileLoop-splice loop variables, which
+    ``per_trip_index`` pins to trip zero. All three are in the key, because
+    each can change while the op instance stays: a stick pass replaces a
+    buffer's device layout, and loop lowering adds loop-variable hints to an
+    op (``_stamp_direct_loop_info``). ``V.graph``'s size hints, which
+    ``concretize_index`` reads, need no key: an op belongs to one graph.
 
     ``compute_coordinates`` has a memo of its own, but it declines a symbolic
     range or a dynamic size, and it sits below the index concretization and
-    the stick-expression check that every call here would repeat."""
-    # Outside a scope, exactly the plain call: the key needs the op's name,
-    # which only a scoped caller (the allocator, over real ops) promises.
-    if _FEATURE_MEMO.get() is None:
+    the stick-expression check, which the relayout shortlist would otherwise
+    repeat for the same read under each of a consumer's divisions. A call that
+    raises is not memoized."""
+    if COUNTERS.enabled:
+        COUNTERS.bump(DEVICE_COORDINATES_REQUESTS)
+    memo = getattr(op, "__dict__", None)
+    if memo is None:
         return device_coordinates(src, read, None, op=op)
-    return list(
-        _memoized(
-            ("device_coordinates", op.get_name(), read),
-            lambda: tuple(device_coordinates(src, read, None, op=op)),
-        )
-    )
+    key = (read, src, tuple(sorted(loop_var_ranges_from_dim_hints(op), key=str)))
+    cache = memo.setdefault("_ts_device_coordinates", {})
+    if key not in cache:
+        cache[key] = tuple(device_coordinates(src, read, None, op=op))
+    return list(cache[key])
 
 
 def _int(x, default: int = 1) -> int:
@@ -134,6 +102,19 @@ def _op_name(op) -> str:
     from .dump_common import origin_op_name
 
     return origin_op_name(op)
+
+
+def _compute_op(op, not_pointwise: bool) -> str:
+    """``OpFeatures.compute_op`` of ``op``: "<inductor op>:<dtype>" for a pointwise
+    body with exactly one op besides its loads, else ""."""
+    if not_pointwise:
+        return ""
+    try:
+        used = set(op.data.inner_fn_opcount().used_ops) - {"load"}
+        dtype = str(op.get_dtype()).removeprefix("torch.")
+    except (AttributeError, TypeError):
+        return ""
+    return f"{used.pop()}:{dtype}" if len(used) == 1 else ""
 
 
 def _work_slices(op, write_index, read_index, iteration_space, work_slices=None):
@@ -256,33 +237,55 @@ def _input_traffic(name: str):
     return None, None, None, None
 
 
-def _loop_features(op):
-    """(loop_trip, tiles_reduction_dim, tiles_output_dim) from the coarse-tiling
-    ``loop_info`` (loop_info.py / coarse_tile.py). ``loop_trip`` = product of
-    loop_count (1 if not tiled). tiles_reduction_dim = loop_tiled_reduction_dims is
-    non-empty (reduction-dim tiling); tiles_output_dim = loop_tiled_dims is non-empty
-    (output / pointwise-dim tiling). NOTE the fill/combine ops carry the same loop_info
-    but tile NEITHER (both lists empty), so their accumulators stay fixed (factor L); a
-    genuinely tiled op's args advance (factor 1)."""
-    li = getattr(op, "loop_info", None)
-    if li is None:
-        return 1, False, False
-    trip = 1
-    for c in getattr(li, "loop_count", None) or []:
-        trip *= trip_count_estimate(c)
-    red_dims = getattr(li, "loop_tiled_reduction_dims", None) or []
-    out_dims = getattr(li, "loop_tiled_dims", None) or []
+class LoopProgramRequired(LookupError):
+    """An op in a built loop node was priced without its graph's ``LoopProgram``.
+
+    A ``LookupError``, like the ``KeyError`` ``LoopProgram`` raises for an op it
+    does not hold, so the allocator's best-effort handlers (``ValueError``,
+    ``RuntimeError``, ``TypeError``) cannot turn a missing program into a
+    silently unpriced solve."""
+
+
+def _loop_features(
+    op, program: LoopProgram | None, stands_in_for: Operation | None = None
+):
+    """(loop_trip, tiles_reduction_dim, tiles_output_dim) for one op.
+
+    ``loop_trip`` is ``program.executions_estimate(stands_in_for or op)``, the
+    product of the trip counts of the loops the op is placed in, member or not.
+    ``stands_in_for`` is the op the graph holds when ``op`` is a projected stand-in
+    for it, which runs where that op runs. Without a program, an op in a built loop
+    node raises :class:`LoopProgramRequired`; any other op answers from a one-op
+    program, the product over its pending levels, and 1 if it has none. The tiling
+    flags always come from ``op``'s membership (``loop_facts.enclosing_loops``):
+    tiles_reduction_dim = some level's ``tiled_reduction_dims`` is non-empty
+    (reduction-dim tiling); tiles_output_dim = some level's ``tiled_dims`` is
+    non-empty (output / pointwise-dim tiling). NOTE the fill/combine ops are in the
+    same loops but tile NEITHER (both empty), so their accumulators stay fixed
+    (factor L); a genuinely tiled op's args advance (factor 1)."""
+    levels = enclosing_loops(op)
+    subject = op if stands_in_for is None else stands_in_for
+    if program is None:
+        if in_built_node(subject):
+            raise LoopProgramRequired(
+                f"{subject.get_name()}: in a built loop node; pass the LoopProgram "
+                "of its graph"
+            )
+        program = LoopProgram([subject])
+    trip = program.executions_estimate(subject)
+    if not levels:
+        return max(1, trip), False, False
     return (
         max(1, trip),
-        any(bool(level) for level in red_dims),
-        any(bool(level) for level in out_dims),
+        any(bool(level.tiled_reduction_dims) for level in levels),
+        any(bool(level.tiled_dims) for level in levels),
     )
 
 
 def _tiled_symbols_per_level(op):
     """Per NESTING LEVEL, the set of loop symbols that level tiles.
 
-    ``CoarseTileInfo`` stores the tiled dims as HOST-RANGE indices, one list per level
+    ``LoopMember`` stores the tiled dims as HOST-RANGE indices, one list per level
     (``loop_tiled_dims`` for output dims, ``loop_tiled_reduction_dims`` for reduction
     dims), while the index expressions are written in iteration-space symbols. The
     iteration space SKIPS unit-size ranges, so a host index must be mapped through the
@@ -298,13 +301,11 @@ def _tiled_symbols_per_level(op):
         loop_tiled_dims          = [[0], []]      # level 0 tiles output dim 0 -> i0
         loop_tiled_reduction_dims= [[],  [0]]     # level 1 tiles reduction dim 0 -> r0_0
     """
-    li = getattr(op, "loop_info", None)
-    if li is None:
-        return []
-    counts = list(getattr(li, "loop_count", None) or [])
-    out_lv = list(getattr(li, "loop_tiled_dims", None) or [])
-    red_lv = list(getattr(li, "loop_tiled_reduction_dims", None) or [])
-    n_levels = max(len(out_lv), len(red_lv))
+    loops = enclosing_loops(op)
+    counts = [level.trip_count for level in loops]
+    out_lv = [list(level.tiled_dims) for level in loops]
+    red_lv = [list(level.tiled_reduction_dims) for level in loops]
+    n_levels = len(loops)
     if not n_levels:
         return []
     try:
@@ -363,7 +364,7 @@ def _dep_index(dep):
 def _level_loop_vars(op, levels) -> list:
     """The ``for_each_tile`` loop variable of each level of ``levels``, or ``None``.
 
-    The ``for_each_tile`` lowering stamps one ``CoarseTileInfo`` level per nesting
+    The ``for_each_tile`` lowering stamps one ``LoopMember`` level per nesting
     level, outermost first, and appends one ``DimHint(loop_var, loop_var_range=trip)``
     per level in the same order, so the i-th hint carrying a ``loop_var_range`` (read
     through ``loop_var_ranges_from_dim_hints``) is the loop variable of level i.  Each
@@ -445,7 +446,7 @@ def _loop_factor_for_index(index, levels, advances=None) -> int:
         # An arg REPEATS at a level whenever that level's tiled symbols are absent from
         # its index -- for EITHER reason:
         # * the level tiles nothing this op has (`coarse_tile_fill` / `_combine`, whose
-        # loop_info names a dim they do not iterate), or * the level tiles a dim this
+        # level names a dim they do not iterate), or * the level tiles a dim this
         # arg's address does not depend on (matmul B under M-tiling). Both mean the same
         # physical thing: the op re-enters the same address each iteration of that
         # level. An earlier version guarded this with `if syms`, which silently dropped
@@ -482,10 +483,10 @@ def _candidate_tiling(op, tiling: Mapping):
     flags are conditions rather than bools when a count is symbolic, since the
     candidate the solver picks may leave that axis untiled (count 1).
 
-    The op must not already be coarse-tiled: its ``loop_info`` would describe a
+    The op must not already be coarse-tiled: its enclosing loops would describe a
     second loop nest this cannot compose with.
     """
-    if getattr(op, "loop_info", None) is not None:
+    if is_looped(op):
         raise ValueError(
             f"candidate tiling given for {op.get_name()}, which is already coarse-tiled"
         )
@@ -556,18 +557,11 @@ def _contiguous_device_run(
     """Elements in a core's contiguous input run, or None if not provable.
 
     The access's affine axes do not depend on the work division, only the run
-    does, so the axes are derived once per access inside :func:`feature_memo`
-    (:func:`_device_run_axes`).
+    does, so the axes are derived once per access (:func:`_device_run_axes`
+    is memoized) however many divisions ask.
     """
-    found = _memoized(
-        (
-            "device_run_axes",
-            tuple(coords),
-            tuple(dims),
-            tuple(iteration_space.items()),
-            stick_planes,
-        ),
-        lambda: _device_run_axes(coords, dims, iteration_space, stick_planes),
+    found = _device_run_axes(
+        tuple(coords), tuple(dims), tuple(iteration_space.items()), stick_planes
     )
     if found is None:
         return None
@@ -587,14 +581,22 @@ def _contiguous_device_run(
         )
         inner_whole = sympy.And(inner_whole, sympy.Eq(split, 1))
         extent *= size
-    return run
+    # Concrete splits fold the run to a constant. Return it as an ``int`` so the
+    # cost model prices it with Python arithmetic rather than sympy's.
+    return int(run) if run.is_Integer else run
 
 
-def _device_run_axes(coords, dims, iteration_space, stick_planes):
+@clear_on_fresh_cache
+@functools.lru_cache(maxsize=1 << 14)
+def _device_run_axes(coords: tuple, dims: tuple, space_items: tuple, stick_planes):
     """The affine axes of a device access, innermost first, as ``(stride,
     symbol, size)``, and the ``(dim, stick plane)`` symbol renames the work
     slices need; ``None`` if the access is not provably affine with a
-    stride-one axis.
+    stride-one axis. ``space_items`` is the iteration space's ``(symbol,
+    size)`` items, in order.
+
+    Memoized: a pure function of its arguments, which reads no graph state, so
+    an answer holds for every caller in every graph.
 
     Flatten the *device* access, not the host index. Adjacent stick-plane and
     stick coordinates cancel back into an affine index; a real transpose within
@@ -610,6 +612,7 @@ def _device_run_axes(coords, dims, iteration_space, stick_planes):
     """
     from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
+    iteration_space = dict(space_items)
     index = sum(c * math.prod(dims[i + 1 :]) for i, c in enumerate(coords))
     index = sympy.sympify(index).replace(FloorDiv, lambda a, b: sympy.floor(a / b))
     index = index.replace(
@@ -991,6 +994,10 @@ def _matmul_features(
                     cols_per_core = n_size / n_split
                 a_bytes = m_size * k_size * dtype_bytes
                 b_bytes = k_size * n_size * dtype_bytes
+            elif write_index.is_number:
+                # Constant write index: every output dim is size 1 ([1, K] @ [K, 1]).
+                rows_per_core = cols_per_core = 1.0
+                a_bytes = b_bytes = k_size * dtype_bytes
     except Exception:  # noqa: BLE001 - best-effort feature extraction
         rows_per_core = cols_per_core = 0.0
         a_bytes = b_bytes = 0
@@ -1367,8 +1374,11 @@ def extract_op_features(
     op,
     work_slices=None,
     *,
+    program: LoopProgram | None = None,
+    stands_in_for: Optional[Operation] = None,
     is_lx: Optional[Mapping[str, bool]] = None,
     sym_tiling: Optional[Mapping] = None,
+    sym_padding: Optional[Mapping] = None,
     candidate_work_slices: Optional[Sequence[Mapping[sympy.Symbol, int]]] = None,
 ) -> OpFeatures:
     """Build OpFeatures for one ComputedBuffer op (best-effort).
@@ -1384,10 +1394,29 @@ def extract_op_features(
     ``sym_tiling`` is a candidate coarse tiling of the (untiled) op during LX
     planning: loop variable -> trip count, concrete or the solver's symbols, as
     ``work_slices`` is for the core split (see :func:`_candidate_tiling`).
-    Otherwise the op's committed ``loop_info`` supplies the tiling. The op's
-    sizes are then the whole loop's, not one tile's, so each LX arg is cut to
-    its per-tile size, as a committed tiling allocates it; an HBM arg keeps
-    its full extent either way.
+    ``sym_padding`` goes with it: output loop variable -> how much further
+    than the device extent the candidate tiling runs the op along the dim it
+    tiles, a ratio of at least 1, concrete or ``1 + padding / device extent``
+    over the solver's padding symbols (``CoreDivisionBuffer.sym_paddings``),
+    which stay small enough for CP-SAT's products. A count that does not
+    divide its range makes every tile ``ceil(extent / count)`` long, so the
+    last runs into padding (#741 stage 2): the op computes and writes that much
+    more output. Its reads need no such scaling, since a source it advances
+    through must already hold the padded extent, and is priced at its own.
+    Otherwise the op's committed loops supply the tiling flags (membership,
+    ``enclosing_loops``) and ``program`` the trip count
+    (``LoopProgram.executions_estimate``); the caller builds it from the operations
+    tree. The op's sizes are then the whole loop's, not one tile's, so each LX arg
+    is cut to its per-tile size, as a committed tiling allocates it; an HBM arg
+    keeps its full extent either way. Without a program, an op in a built loop node
+    raises :class:`LoopProgramRequired`, and any other op answers from a one-op
+    program.
+
+    ``stands_in_for`` is the op the graph holds when ``op`` is a projected stand-in
+    for it, such as a direct read from ``project_transport_read_copies``: the
+    stand-in runs where that op runs, so the trip is asked of it, never of the
+    stand-in, which the program does not hold. The tiling flags stay on ``op``,
+    which inherits the original's membership.
 
     ``candidate_work_slices`` is the caller's existing legal menu on this op's
     symbol basis, held constant across symbolic and concrete candidate evaluation.
@@ -1410,7 +1439,9 @@ def extract_op_features(
             _candidate_tiling(op, sym_tiling)
         )
     else:
-        loop_trip, tiles_red_dim, tiles_out_dim = _loop_features(op)
+        loop_trip, tiles_red_dim, tiles_out_dim = _loop_features(
+            op, program, stands_in_for
+        )
         _levels = _tiled_symbols_per_level(op)
     # An arg ADVANCES (factor 1, walks the full tensor once across tiles) when this op
     # tiles a dim the arg traverses: an OUTPUT (pointwise) dim -> all args advance; a
@@ -1444,7 +1475,7 @@ def extract_op_features(
 
     # Per-level loop structure, shared by the output's loop factor (which also scales a
     # matmul's work) and every read's (see the PER-ARG comment below). ``_levels`` is
-    # set above, from the committed loop_info or the candidate tiling.
+    # set above, from the committed loops or the candidate tiling.
     _loop_vars = _level_loop_vars(op, _levels) if _levels else []
     _rw = None
     try:
@@ -1455,7 +1486,7 @@ def extract_op_features(
     if _levels and _write_index is not None:
         _write_advances = _loop_var_advances(_write_index, _loop_vars)
         out_factor = _loop_factor_for_index(_write_index, _levels, _write_advances)
-    else:  # no loop_info (or unreadable index) -> the pre-existing behaviour
+    else:  # in no loop (or unreadable index) -> the pre-existing behaviour
         out_factor = _select(tiles_out_dim, 1, loop_trip)
 
     # Matmul (batchmatmul reduction): compute-bound -> extra additive compute term. Pull
@@ -1516,8 +1547,11 @@ def extract_op_features(
             # tiles. Not loop_trip, which also counts reduction tiles.
             rows = rows / output_tiles
         else:
-            # full-buffer alloc: per-tile slice is rows / loop_trip
-            rows = rows / loop_trip * (1 - out_is_lx) + rows * out_is_lx
+            # full-buffer alloc: per-tile slice is rows / loop_trip. A bool
+            # residency must enter as 0/1: a dynamic row count is a sympy
+            # Symbol, which does not multiply with a Python bool.
+            lx = int(out_is_lx) if isinstance(out_is_lx, bool) else out_is_lx
+            rows = rows / loop_trip * (1 - lx) + rows * lx
         # `loop_trip > 1` is guaranteed by the branch condition; `_row_split` can in
         # principle return 0 if a split map ever records one, and this term is a
         # diagnostic -- a ZeroDivisionError here would take down a compile for a number
@@ -1555,7 +1589,27 @@ def extract_op_features(
     if not is_reduction and (sym_tiling or loop_trip == 1) and out_is_lx is not True:
         out_write_elems = _indirect_write_elems(op, out_elems)
 
+    # The padding an uneven candidate tiling computes and writes past the
+    # output's device extent (see ``sym_padding`` above).
+    out_pad = _tile_count(_write_index, sym_padding)
+
     args: list = []
+    # Against the op's BUFFER name (and its mutation target), not the operation
+    # name the output arg carries. ``None`` means unstamped, not "not a
+    # boundary": no graph at all (see _graph_boundary_names), or an op
+    # _writes_graph_output could not read.
+    out_is_boundary = (
+        None if graph_outputs is None else _writes_graph_output(op, graph_outputs)
+    )
+    write_elems = out_elems if out_write_elems is None else out_write_elems
+    if not out_is_boundary:
+        # A graph output is written to HBM in full, one tile per trip, even when
+        # its tile is in LX, and that write stays charged (ArgTraffic.hbm_elems).
+        # Sized per tile, it would be charged for one trip only, and more tiles
+        # would always look cheaper.
+        write_elems = _per_tile_elems(
+            write_elems, out_is_lx, _tile_count(_write_index, sym_tiling)
+        )
     # Output arg (device-sized).
     args.append(
         ArgTraffic(
@@ -1564,23 +1618,11 @@ def extract_op_features(
             is_lx=out_is_lx,
             # `dims`/`logical` stay the destination's: they describe the buffer
             # this write lands in, while `elems` counts the bytes it moves.
-            elems=_per_tile_elems(
-                out_elems if out_write_elems is None else out_write_elems,
-                out_is_lx,
-                _tile_count(_write_index, sym_tiling),
-            ),
+            elems=write_elems * out_pad,
             dims=list(out_dims),
-            logical=list(out_size),
+            logical=[int(s) if isinstance(s, sympy.Integer) else s for s in out_size],
             loop_factor=out_factor,
-            # Against the op's BUFFER name (and its mutation target), not the
-            # operation name this arg carries. ``None`` means unstamped, not
-            # "not a boundary": no graph at all (see _graph_boundary_names), or
-            # an op _writes_graph_output could not read.
-            is_boundary=(
-                None
-                if graph_outputs is None
-                else _writes_graph_output(op, graph_outputs)
-            ),
+            is_boundary=out_is_boundary,
         )
     )
     # Input args, from the op's reads. Each read is sized by ITS OWN buffer's device
@@ -1722,8 +1764,10 @@ def extract_op_features(
 
     features = OpFeatures(
         name=_op_name(op),
+        compute_op=_compute_op(op, is_reduction or is_matmul),
         is_reduction=is_reduction,
         out_elems=out_elems,
+        out_pad=out_pad,
         cores=cores,
         dtype_bytes=dtype_bytes,
         args=args,
@@ -1765,13 +1809,18 @@ def extract_op_features(
     return features
 
 
-def extract_features(operations: list) -> list:
-    """Build OpFeatures for every ComputedBuffer op in the graph."""
+def extract_features(operations: list, *, program: LoopProgram) -> list:
+    """Build OpFeatures for every ComputedBuffer op in ``operations``.
+
+    ``program`` is required: it supplies the loop trips and must be built from
+    the operations tree. ``operations`` is the flat list of its ops, which holds
+    no loop nodes, so a program built from it would answer 1 for ops that are
+    members of a built loop."""
     feats = []
     for op in operations:
         if isinstance(op, ComputedBuffer):
             try:
-                feats.append(extract_op_features(op))
+                feats.append(extract_op_features(op, program=program))
             except Exception:  # noqa: BLE001 - skip ops we can't model
                 continue
     return feats

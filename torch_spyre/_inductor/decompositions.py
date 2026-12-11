@@ -27,22 +27,28 @@ registry; Spyre never mutates the global table.
 
 import dataclasses
 import math
+import operator
 import threading
 from typing import Any, Callable, Optional, Sequence, Union
 
+import numpy as np
 import torch
 import torch._decomp as decomp
 from torch._prims_common import (
     ELEMENTWISE_TYPE_PROMOTION_KIND,
     canonicalize_dim,
     elementwise_dtypes,
+    NumberType,
+    TensorLikeType,
 )
 
 from .constants import (
     DEVICE_NAME,
     FP16_TOPK_MAX_DIM,
+    BF16_TOPK_MAX_DIM,
     FP8_E4M3FN_MAX,
     FP8_E4M3FN_MIN,
+    TOPK_MAX_K,
 )
 from .dtype_ops import DtypeOpTable
 from .errors import Unsupported
@@ -55,6 +61,7 @@ from .linear_attention import (
     padded_sequence_length,
     single_token_linear_attention,
 )
+from .op_spec import _ARANGE_MAX_LEN
 from .sliding_window_plan import (
     MAX_QUERY_BLOCK,
     STICK,
@@ -64,8 +71,10 @@ from .sliding_window_plan import (
     query_blocking,
     rejection_reason,
 )
+from .work_division_constraints import legal_topk_k_splits
 from . import config
 from .logging_utils import get_inductor_logger
+from .propagate_hints import spyre_hint
 
 from . import customops  # noqa: F401
 from .wsr import for_each_tile
@@ -910,6 +919,12 @@ def _select_sdpa_tiling(
             candidate
             for candidate in candidates
             if candidate.estimated_live_bytes_per_core <= lx_budget_bytes
+            or (
+                candidate.num_blocks == 1
+                and candidate.estimated_live_bytes_per_core
+                // candidate.estimated_restick_active_cores
+                <= lx_budget_bytes
+            )
         ]
         if feasible_decode:
             fewest_executions = min(
@@ -1573,10 +1588,14 @@ _decompositions_lock = threading.RLock()
 spyre_decompositions: dict = {}
 
 # Inductor default decompositions to drop on Spyre. They produce code the
-# backend cannot lower today; falling through to the CPU fallback is preferable
-# until those issues are fixed.
+# backend cannot lower today, so the op reaches a Spyre decomposition or
+# lowering instead.
 spyre_decompositions_to_exclude = [
     torch.ops.aten.tril,
+    torch.ops.aten.triu,
+    # Upstream's arange decomposes into prims.iota, which the backend cannot
+    # lower; the Spyre decompositions serve the functional overloads.
+    torch.ops.aten.arange,
     # PT 2.12 broadened torch._inductor.decomposition.mm/bmm to decompose the
     # K==1 (unit-contraction) case into a broadcast ``self * other`` on all
     # non-cpu/mps devices. That AOT decomposition runs before Spyre's
@@ -1684,7 +1703,14 @@ class _OPWrapper:
         if torch.compiler.is_compiling():
             return self._fn(*args, **kwargs)
         if self._compiled_fn is None:
-            self._compiled_fn = torch.compile(self._fn, dynamic=False)
+            from torch_spyre.ops.eager import _static_compile
+
+            # ``dynamic=False`` does not override ``mark_dynamic`` on a tensor
+            # declared with ``.to("spyre", dynamic=...)``; the kernel gets
+            # unmarked twins instead, as in ``compile_once`` (#6030). No autograd
+            # kernel sits above this wrapper, so a marked tensor that requires
+            # grad is rejected rather than losing its history to the twin.
+            self._compiled_fn = _static_compile(self._fn, autograd_handled=False)
         # ``scan`` lowers to a ``while_loop`` whose traced body extracts its
         # scalar induction variable with ``item()``.  Eager PrivateUse1
         # dispatch reaches that rewrite through this lazy compilation path,
@@ -1776,12 +1802,39 @@ def logical_not_decomp(input: torch.Tensor) -> torch.Tensor:
 
 @register_spyre_decompositions([torch.ops.aten.sign.default])
 def spyre_sign(input: torch.Tensor) -> torch.Tensor:
-    zero = torch.zeros_like(input)
-    return torch.where(
-        torch.gt(input, zero),
-        torch.ones_like(input),
-        torch.where(torch.lt(input, zero), -torch.ones_like(input), zero),
-    )
+    if input.dtype.is_complex:
+        raise NotImplementedError("sign is not supported for complex inputs")
+
+    if input.dtype == torch.bool:
+        return input.clone()
+
+    if not input.dtype.is_floating_point:
+        # Exact for integers, and needs no cast: a cast to a float dtype gives
+        # the operand a layout that cannot be mixed with the comparison's
+        # other operand ("Multi-arg pointwise with mixed EA").
+        return torch.clamp(input, -1, 1)
+
+    zeros = torch.zeros_like(input)
+    pos = torch.gt(input, zeros).to(input.dtype)
+    neg = torch.lt(input, zeros).to(input.dtype)
+    return pos - neg
+
+
+@register_spyre_decompositions([torch.ops.aten.signbit.default])
+def spyre_signbit(input: torch.Tensor) -> torch.Tensor:
+    """Implements signbit without support for -0.0.
+
+    Without bitwise operations, the sign of -0.0 can be detected on CPU with
+    torch.reciprocal(-0.0), because it returns -inf and -inf < 0.0 is True.
+    On Spyre it returns inf, so signbit(-0.0) is False here, not True.
+    """
+    if input.dtype.is_complex:
+        raise NotImplementedError("signbit is not supported for complex inputs")
+
+    if input.dtype == torch.bool:
+        return torch.zeros_like(input)
+
+    return torch.lt(input, 0)
 
 
 ###############################################################################
@@ -1840,6 +1893,39 @@ def silu(input: torch.Tensor) -> torch.Tensor:
     return torch.ops.spyre.silu(input)
 
 
+def _topk_peel(
+    input: torch.Tensor, num_chunks: int, dim: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The largest ``num_chunks * TOPK_MAX_K`` elements along ``dim``, sorted.
+
+    One ``for_each_tile`` loop, so the graph is the same size for any k. The carry
+    is the input with the elements taken so far masked to -inf, so each step takes
+    the next TOPK_MAX_K largest. Step ``i`` lays its values and indices at
+    ``narrow(dim, i * TOPK_MAX_K, TOPK_MAX_K)`` of the outputs.
+
+    The loop needs one sliced operand to count its trips. A peel has nothing to
+    slice (every step reads the whole carry), so a ``(num_chunks, 1)`` dummy
+    stands in for it.
+    """
+    trips = torch.zeros((num_chunks, 1), dtype=input.dtype, device=input.device)
+
+    def step(curr, tiles):
+        values = torch.ops.spyre.topkvalue(curr, TOPK_MAX_K, dim)
+        indices = torch.ops.spyre.topkindex(curr, TOPK_MAX_K, dim)
+        next_curr = torch.ops.spyre.mask_by_index(curr, indices, dim, float("-inf"))
+        return next_curr, (values, indices)
+
+    _, (values, indices) = for_each_tile(
+        step,
+        (trips,),
+        dims=(0,),
+        tile_size=1,
+        init=input.clone(memory_format=torch.contiguous_format),
+        out_dim=dim,
+    )
+    return values, indices
+
+
 @register_spyre_decompositions([torch.ops.aten.topk])
 def spyre_topk(
     input: torch.Tensor,
@@ -1848,26 +1934,295 @@ def spyre_topk(
     largest: bool = True,
     sorted: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if k > 128:
-        raise Unsupported(f"topk with k={k} is not supported (max k=128)")
+    """``topk`` along ``dim``; a k over TOPK_MAX_K is peeled in chunks of it.
+
+    topkvalue/topkindex only return the largest elements, so ``largest=False``
+    runs them on ``-input`` and negates the values back. +inf then plays the part
+    of -inf in the limit below.
+
+    Known limit: the peel masks each taken chunk to -inf, if a later chunk reaches
+    -inf keys, an already-taken element ties with a real -inf and wins (lowest
+    index first). Its index is emitted twice and the real element's index is
+    lost. The values are right; only the indices are wrong. It needs more than
+    one chunk (k or the dim over TOPK_MAX_K) and -inf in the data (#7012). Remapping the
+    mask value to finfo.min is not a clean fix: it aliases genuine finfo.min
+    values (on fp16 a whole device-rounding band), and bf16 -inf already
+    saturates to -2**32 on the device.
+
+    A k over TOPK_MAX_K is peeled by one ``for_each_tile`` loop (``_topk_peel``),
+    so the graph and the compile time do not grow with k.
+    """
+    if dim is None:
+        dim = -1
+    if input.size(dim) == 1:
+        return input.clone(), torch.zeros_like(input, dtype=torch.int64)
     if not largest:
-        raise Unsupported("topk with largest=False")
-    # The index is counted in the input dtype, so a longer fp16 search dim returns
-    # wrong indices without an error (#5847). The way around it is to search in
-    # float32, but the device float16 to float32 cast is not reliable yet (it
-    # permutes elements within a stick pair, #5856), so reject instead.
-    n = input.size(dim)
-    if input.dtype == torch.float16 and n > FP16_TOPK_MAX_DIM:
-        raise Unsupported(
-            f"topk along a float16 dim of size {n}: the indices are held in float16, "
-            f"which is exact only up to {FP16_TOPK_MAX_DIM}; use a float32 input"
+        # The smallest k of x are the largest k of -x. Negating here, before the
+        # back-padding below, keeps the pad in topk's key space.
+        values, indices = spyre_topk(-input, k, dim, largest=True, sorted=sorted)
+        return -values, indices
+    # topk splits k across cores, so a k that cannot be split is bumped to the next
+    # size that can (e.g. a prime above 32). A k over TOPK_MAX_K is peeled in whole
+    # chunks of TOPK_MAX_K by one loop, so it is rounded up to a multiple of it.
+    if k > TOPK_MAX_K:
+        padded_k = -(-k // TOPK_MAX_K) * TOPK_MAX_K
+    else:
+        padded_k = next(
+            (m for m in range(k, TOPK_MAX_K + 1) if legal_topk_k_splits(m)), 0
         )
+        if not padded_k:
+            raise Unsupported(
+                f"topk with k={k}: no chunk size in [{k}, {TOPK_MAX_K}] "
+                f"splits across {config.sencores} cores"
+            )
+
+    # Two reshapes keep the search dim off the stick (last) dim, each undone at the
+    # end in the reverse order. Both come before the back-pad below, so the pad
+    # lands on a non-stick dim.
+    #
+    # 1-D input (squeeze_1d): back-padding needs an outer dim to carry the stick
+    # through restickification, so it runs as (1, n) along dim 1, then is squeezed.
+    #
+    # Peeled search along the last dim (swapped): the peel's carry is written back
+    # into its own storage, so it keeps one layout for the whole loop, and
+    # mask_by_index cannot keep the search dim on the stick. The search dim is
+    # swapped with its neighbour for the loop (the unrolled form restickified
+    # between chunks).
+    #
+    # A peeled 1-D input takes both: (1, n) along dim 1, swapped to (n, 1) along
+    # dim 0. One unsqueeze(-1) cannot replace the pair: the loop only carries a
+    # view of the same rank as its backing storage.
+    squeeze_1d = input.dim() == 1
+    if squeeze_1d:
+        input = input.unsqueeze(0)
+        dim = 1
+    dim = dim % input.dim()
+    swapped = padded_k > TOPK_MAX_K and dim == input.dim() - 1
+    if swapped:
+        input = input.transpose(dim, dim - 1)
+        dim -= 1
+
+    pad = 0
+    n = input.size(dim)
+    if padded_k != k or padded_k > TOPK_MAX_K:
+        if not isinstance(n, int):
+            raise Unsupported(f"topk along a dim of symbolic size {n}")
+        # Back-pad with -inf when the dim is shorter than padded_k. Among
+        # equal keys topk emits the lowest index first, so a pad (which has a
+        # higher index than every real element) comes out after any real
+        # element it ties with: the pads are always the last results, even
+        # when the input holds infinities, and real indices are unchanged.
+        pad = max(padded_k - n, 0)
+        if pad:
+            input = torch.constant_pad_nd(
+                input, [0, 0] * (input.dim() - 1 - dim) + [0, pad], float("-inf")
+            )
+    # The index is counted in the input dtype, so a longer fp16 or bf16 search dim
+    # returns wrong indices without an error (#5847). The way around it is to
+    # search in float32, but the device float16 to float32 cast is not reliable
+    # yet (it permutes elements within a stick pair, #5856), so reject instead.
+
+    max_dim = {
+        torch.float16: FP16_TOPK_MAX_DIM,
+        torch.bfloat16: BF16_TOPK_MAX_DIM,
+    }.get(input.dtype)
+    if max_dim is not None and n + pad > max_dim:
+        name = str(input.dtype).removeprefix("torch.")
+        raise Unsupported(
+            f"topk along a {name} dim of size {n + pad}: the indices are held in {name}, "
+            f"which is exact only up to {max_dim}; use a float32 input"
+        )
+
     # sorted=False is a no-op: our reduction always returns sorted output.
     # Index stays in the input dtype (not int64) all the way out; topkindex's
     # fake reports it so Dynamo traces it with no meta conflict.
-    return torch.ops.spyre.topkvalue(input, k, dim), torch.ops.spyre.topkindex(
-        input, k, dim
-    )
+    if padded_k <= TOPK_MAX_K:
+        values = torch.ops.spyre.topkvalue(input, padded_k, dim)
+        indices = torch.ops.spyre.topkindex(input, padded_k, dim)
+    else:
+        values, indices = _topk_peel(input, padded_k // TOPK_MAX_K, dim)
+    if padded_k != k:
+        values = values.narrow(dim, 0, k)
+        indices = indices.narrow(dim, 0, k)
+    # Undo in the reverse order: swap back, then squeeze.
+    if swapped:
+        # contiguous() puts the stick back on the search dim: left on the
+        # neighbour, a short one is a single stick, which fp16 cannot read back.
+        values = values.transpose(dim, dim + 1).contiguous()
+        indices = indices.transpose(dim, dim + 1).contiguous()
+    if squeeze_1d:
+        values, indices = values.squeeze(0), indices.squeeze(0)
+    return values, indices
+
+
+@register_spyre_decompositions(
+    [torch.ops.aten.sort.default, torch.ops.aten.sort.stable]
+)
+def spyre_sort(
+    input: torch.Tensor,
+    dim: int = -1,
+    descending: bool = False,
+    *,
+    stable: Optional[bool] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``sort`` as a full-length topk (k = size of ``dim``).
+
+    An ascending sort is ``largest=False`` and a descending one ``largest=True``
+    (see ``spyre_topk``). Among equal keys topk emits the lowest index first,
+    which is the stable order, so sort is always stable and ``stable`` needs no
+    extra work.
+
+    Known limits:
+    * Peeled infinities. A sort dim over TOPK_MAX_K is peeled (see
+      ``spyre_topk``), so a descending sort over -inf, or an ascending sort over
+      +inf (topk negates the key), emits a taken element's index twice and loses
+      the real one's. The values are right; only the indices are wrong. (#7012)
+    * Peeled NaN. In an ascending peeled sort the NaN, which ranks last, is
+      reached only after the taken elements are masked, and one of them takes its
+      place: the last element is +inf with a duplicated index instead of NaN with
+      its own. Descending is unaffected, as the first chunk takes the NaN. (#7012)
+    * Integer range. Integers are sorted as fp32, the same design point as the
+      integer compares and div. That is exact within fp32's 24-bit significand,
+      so past +-2**24 neighbouring values round together and the sort returns
+      the rounded values, in index order among the ties.
+    """
+    if input.numel() == 0:
+        # Nothing to reorder, and topk rejects zero-size tensors.
+        return input.clone(), torch.empty_like(input, dtype=torch.int64)
+    if input.dim() == 0:
+        return input.clone(), torch.zeros_like(input, dtype=torch.int64)
+    dim = dim % input.dim()
+    n = input.size(dim)
+    if n == 1:
+        # A single-element sort is the identity; skip the reduction entirely.
+        return input.clone(), torch.zeros_like(input, dtype=torch.int64)
+    if not isinstance(n, int):
+        # k = n must be a concrete topk size.
+        raise Unsupported(f"sort along a dim of symbolic size {n}")
+    orig_dtype = input.dtype
+    if not orig_dtype.is_floating_point:
+        # topkvalue/topkindex (and neg) only bind fp16/fp32 in DeepTools, so
+        # sort integers as fp32 and cast the values back.
+        input = input.to(torch.float32)
+    values, indices = spyre_topk(input, n, dim=dim, largest=descending, sorted=True)
+    if not orig_dtype.is_floating_point:
+        values = values.to(orig_dtype)
+    return values, indices.to(torch.int64)
+
+
+def _histc_bin_index(x, lo, hi, width_den, bins, repair_division=False):
+    """torch's histc bin index for fp32 ``x``: 0..bins-1 in range. Below ``lo``,
+    above ``hi`` or for NaN it is negative or NaN, which matches no bin."""
+    valid = (x <= hi).to(torch.float32)
+    scaled = (x - lo) * float(bins)
+    pos = torch.floor(scaled / width_den)
+    if repair_division:
+        # Dividing by a device tensor can land a float step under a whole
+        # quotient, which floors to the bin below. Multiply back to restore it.
+        rem = scaled - pos * width_den
+        pos = pos + (rem >= width_den).to(torch.float32)
+        pos = pos - (rem < 0).to(torch.float32)
+    pos = pos - torch.relu(pos - (bins - 1.0))  # x == hi -> bins - 1
+    return pos * valid + (valid - 1.0)
+
+
+# The count compares every element with every bin, and its time grows with that
+# table: N x bins (rounded up to a full stick) x the element size. Above 16 MB
+# the CPU round trip is faster (measured at 32 cores), so histc counts there.
+_HISTC_DEVICE_TABLE_MAX_BYTES = 16 * 2**20
+
+
+@register_spyre_decompositions([torch.ops.aten.histc.default])
+def spyre_histc(
+    input: torch.Tensor,
+    bins: int = 100,
+    min: float = 0,
+    max: float = 0,
+) -> torch.Tensor:
+    """1-D int32/int64/float32/float16 histc: bin index per element, then
+    spyre::histc_count. The index maths is fp32, so integers are exact below
+    2**24, and a value within a float step of a bin edge can land in the
+    neighbouring bin: device fp32 arithmetic rounds differently from the CPU's.
+
+    A compare table over _HISTC_DEVICE_TABLE_MAX_BYTES, or an input whose length
+    is symbolic, is counted on the CPU instead (spyre::histc_cpu), with torch's
+    own bin rule."""
+    if input.dtype not in (torch.int32, torch.int64, torch.float32, torch.float16):
+        raise Unsupported(
+            f"histc: {input.dtype} input is not supported "
+            "(int32, int64, float32 and float16 are)"
+        )
+    if input.dim() != 1:
+        raise Unsupported(f"histc: only 1-D input is supported, got {input.dim()}-D")
+    # torch's checks; eager dispatch skips its meta checks.
+    if bins <= 0:
+        raise RuntimeError(f"torch.histc(): bins must be > 0, but got {bins}")
+    lo, hi = float(min), float(max)
+    if not (math.isfinite(lo) and math.isfinite(hi)):
+        raise RuntimeError(f"torch.histc: range of [{lo}, {hi}] is not finite")
+    if lo > hi:
+        raise RuntimeError("torch.histc: max must be larger than min")
+    # An fp16 input is compared and counted as fp16 (the index maths stays in
+    # fp32). Device fp16 holds whole numbers exactly only up to 1024, hence the
+    # two limits.
+    idx_dtype = torch.float16 if input.dtype == torch.float16 else torch.float32
+    if idx_dtype == torch.float16:
+        if bins > 1024:
+            raise Unsupported("histc: float16 input supports at most 1024 bins")
+        if input.numel() > 1024:
+            raise Unsupported("histc: float16 input supports at most 1024 elements")
+    if input.numel() == 0:
+        return input.new_zeros((bins,))
+
+    # Not get_elem_in_stick: an eager call compiles this with Dynamo, which
+    # cannot trace the extension function and would break the graph here.
+    stick = _STICK_BYTES // idx_dtype.itemsize
+    bins_pad = (bins + stick - 1) // stick * stick
+    n = input.numel()
+    if not isinstance(n, int):
+        # The count's lowering needs the length at compile time.
+        logger.debug("histc: the input length %s is symbolic; counting on the CPU", n)
+        return torch.ops.spyre.histc_cpu(input, bins, lo, hi)
+    table_bytes = n * bins_pad * idx_dtype.itemsize
+    if table_bytes > _HISTC_DEVICE_TABLE_MAX_BYTES:
+        logger.debug(
+            "histc: %d elements x %d bins needs a %.1f MB compare table, over "
+            "the %d MB device limit; counting on the CPU",
+            n,
+            bins,
+            table_bytes / 2**20,
+            _HISTC_DEVICE_TABLE_MAX_BYTES // 2**20,
+        )
+        return torch.ops.spyre.histc_cpu(input, bins, lo, hi)
+    # First, so this extern call does not split the kernels that follow.
+    bin_ids = _arange_ramp(bins_pad, idx_dtype, input.device)
+    x = input.to(torch.float32)
+    if lo == hi:
+        # min == max: the data's range, widened by 1 if constant, as torch does.
+        # Unlike torch, NaN or inf in the data does not raise.
+        # An fp16 input's fp32 copy is padded, and a reduction over it would read
+        # the padding, so its range is taken from the input itself.
+        src = input if input.dtype == torch.float16 else x
+        lo_t = torch.amin(src).to(torch.float32)
+        hi_t = torch.amax(src).to(torch.float32)
+        same = lo_t == hi_t
+        lo_t = torch.where(same, lo_t - 1, lo_t)
+        hi_t = torch.where(same, hi_t + 1, hi_t)
+        idx = _histc_bin_index(x, lo_t, hi_t, hi_t - lo_t, bins, repair_division=True)
+    else:
+        # Edges in fp32, as torch computes them.
+        idx = _histc_bin_index(
+            x,
+            float(np.float32(lo)),
+            float(np.float32(hi)),
+            float(np.float32(hi) - np.float32(lo)),
+            bins,
+        )
+    if idx_dtype == torch.float16:
+        # The fp32 index of an fp16 input is in staggered order; the cast back to
+        # fp16 restores standard order for histc_count.
+        idx = idx.to(torch.float16)
+    return torch.ops.spyre.histc_count(idx, bin_ids, bins, input.dtype)
 
 
 @register_spyre_decompositions([torch.ops.aten.gelu.default])
@@ -2829,7 +3184,7 @@ def spyre_linear_attention(
 
     seqlen = query.size(2)
     if seqlen == 1:
-        # Single-token decode: no chunk loop, no mask and no tril_mask transfer.
+        # Single-token decode: no chunk loop and no mask.
         return single_token_linear_attention(
             query,
             key,
@@ -2843,15 +3198,13 @@ def spyre_linear_attention(
     key = pad_sequence_end(key, pad_rows)
     value = pad_sequence_end(value, pad_rows)
 
-    # spyre::tril_mask builds the [C, C] lower-triangular 0/1 mask on CPU and
-    # transfers it to the query device, keeping the CPU-side construction
-    # opaque to torch.compile exactly as spyre_triu does for triu_mask. A
-    # non-causal call reads one shared state and needs no mask.
-    # TODO: if profiling shows the per-call build and transfer of this mask
-    # matters for prefill, cache it per (chunk_size, dtype). A shared tensor
-    # must not be reused in place by Inductor, so check that before caching.
+    # The [C, C] lower-triangular mask is the one ``tril`` builds, from the
+    # cached device ramp, as 0/1 values for the multiply. A non-causal call reads
+    # one shared state and needs no mask.
     intra_mask = (
-        torch.ops.spyre.tril_mask(chunk_size, chunk_size, 0, query.dtype, query.device)
+        _build_mask(
+            chunk_size, chunk_size, 0, operator.le, query.dtype, query.device
+        ).to(query.dtype)
         if is_causal
         else None
     )
@@ -2915,6 +3268,472 @@ def spyre_max_dim_decomp(input, dim, keepdim=False):
         values = torch.ops.aten.amax(input, dim=dim, keepdim=keepdim)
         indices = torch.ops.aten.argmax(input, dim=dim, keepdim=keepdim)
         return torch.return_types.max((values, indices))
+
+
+# A dim longer than this is ranked in this many interleaved chunks: element v
+# is (l, c) with v = l * chunks + c.
+_ARG_REDUCE_CHUNKS = 1024
+
+# The longest dim whose index each dtype holds exactly, for an index returned in
+# the input dtype: float16 up to 1024, the most DLFloat16 holds; bfloat16 only up
+# to 256, the most bfloat16 holds once it reaches the host.
+_ARG_REDUCE_EXACT_INDEX_LIMIT = {torch.float16: _ARG_REDUCE_CHUNKS, torch.bfloat16: 256}
+
+
+def _nan_first_key(x: torch.Tensor, largest: bool) -> torch.Tensor:
+    """x, or -x for the smallest, with every NaN written as a positive NaN.
+
+    The device topk ranks a positive NaN first, but the float32 one ranks a NaN
+    with the sign bit set last of all, so it would lose to every number. NaNs
+    made on the device, and float("nan"), are positive, but a host-made one (x86
+    0/0 and inf - inf give one) keeps its sign bit through the copy in, and the
+    topk has no room to check for it. Making it positive takes three passes over
+    x, as abs, <= and where are each an op of their own; a cheaper test misses it
+    on the device, where -nan <= inf holds. abs(x) <= inf is false only for a NaN,
+    of either sign; negating a NaN on the device flips its sign bit, so -x is
+    written back the same way.
+    """
+    if largest:
+        key = x
+    else:
+        key = -x
+    return torch.where(x.abs() <= float("inf"), key, float("nan"))
+
+
+def _rank_key(x: torch.Tensor, largest: bool, nan_first: bool = True) -> torch.Tensor:
+    """What a k=1 topk ranks for the largest (or smallest) element of ``x``.
+
+    The float16/bfloat16 (DLFloat16) topk ranks every NaN first whatever its
+    sign, equal ones lowest index first, so x or -x serves as it is; float32
+    needs every NaN made positive, unless ``nan_first`` is off.
+    """
+    if x.dtype != torch.float32 or not nan_first:
+        if largest:
+            return x
+        else:
+            return -x
+    return _nan_first_key(x, largest)
+
+
+def _key_for_upcast(x: torch.Tensor, largest: bool, nan_first: bool) -> torch.Tensor:
+    """The rank key of a float16/bfloat16 ``x``, formed before its float32 upcast.
+
+    The key ranks as the largest: -x for the smallest, and with ``nan_first``
+    every NaN written as positive, which the upcast keeps. It is formed in the
+    input dtype because an op on the upcast read through a view returns its
+    elements in staggered order (#6686), which moves the key by up to a stick
+    pair; the topk is then the only op that reads the upcast.
+    """
+    if nan_first:
+        return _nan_first_key(x, largest)
+    if largest:
+        return x
+    return -x
+
+
+def _chunk_topk_hint(
+    shape: Sequence[int], scanned_dim: int, dtype: torch.dtype
+) -> dict[str, Any]:
+    """spyre_hint arguments that split a chunk topk over the cores.
+
+    ``shape`` is the chunk view: the topk scans the dim at ``scanned_dim``, and
+    its chunks follow it. The planner prices a topk whose scanned dim is off the
+    stick the same on any number of cores and so gives it too few (#6753), so the
+    split is given as a hint: the chunks take the cores first, then the other
+    dims, innermost first, and the scanned dim is never split.
+
+    The decomposition cannot see which dim the layout puts on the stick, so a
+    dim is split k ways only if its size is a multiple of k sticks, a split that
+    is legal whether or not the dim holds the stick.
+
+    A user's own ``work_div`` hint around the argmax merges with this one by dim
+    name (``_work_div_hint_by_name``), a later hint winning only for a name both
+    give; the names here (``_arg_reduce_d{i}``) do not collide with a user's.
+    """
+    elems_per_stick = _STICK_BYTES // dtype.itemsize
+    names = [f"_arg_reduce_d{i}" for i in range(len(shape))]
+    chunk_dim = scanned_dim + 1
+    others = [
+        d for d in reversed(range(len(shape))) if d not in (scanned_dim, chunk_dim)
+    ]
+    work_div = {}
+    free = config.sencores
+    for d in [chunk_dim, *others]:
+        sticks, rest = divmod(shape[d], elems_per_stick)
+        if rest:
+            split = 1
+        else:
+            split = math.gcd(sticks, free)
+        work_div[names[d]] = split
+        free //= split
+    return {"named_dims": names, "work_div": work_div}
+
+
+def _first_max_index_of_chunk_view(
+    xv: torch.Tensor,
+    dim: int,
+    largest: bool,
+    nan_first: bool = True,
+    hint_dtype: Optional[torch.dtype] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Rank a chunk view [..., length, chunks, ...] (``length`` at ``dim``) whole.
+
+    Returns the index l * chunks + c of its first largest (or smallest) element
+    in float32, in the shape of ``xv`` reduced over ``dim`` and ``dim + 1`` with
+    one size-1 dim left, and the best key and NaN count the tail of a chunked
+    dim is compared against. l and c come from topks in the input dtype, so a
+    float16/bfloat16 view needs ``length`` and ``chunks`` of at most 1024.
+    ``hint_dtype`` sets the stick width the core split falls on, for a float32
+    view upcast from float16/bfloat16, whose staggered sticks hold 64 elements.
+    """
+    length, chunks = xv.shape[dim], xv.shape[dim + 1]
+    view = list(xv.shape)
+
+    # TODO(#6753): drop the hint once the planner splits the topk itself.
+    with spyre_hint(**_chunk_topk_hint(view, dim, hint_dtype or xv.dtype)):
+        # Keyed on the chunk view: a pointwise op over the whole long dim exceeds
+        # the LX relayout planner's proof limit.
+        xc = _rank_key(xv, largest, nan_first)
+        local = torch.ops.spyre.topkindex(xc, 1, dim)
+        best = torch.ops.spyre.topkvalue(xc, 1, dim)
+
+    local, best = local.squeeze(dim), best.squeeze(dim)
+    is_nan = ~(best.abs() <= float("inf"))
+    nan_count = torch.amax(is_nan.to(best.dtype), dim=dim, keepdim=True)
+    has_nan = nan_count > 0
+    top = torch.amax(best, dim=dim, keepdim=True)
+
+    match = torch.where(has_nan, is_nan, best == top)
+    matched_l = torch.where(match, local, float(length))
+    l_min = torch.amin(matched_l, dim=dim, keepdim=True)
+    # topk returns the lowest index among equal values, so the first chunk at
+    # the smallest l is the index of the largest -l.
+    c_min = torch.ops.spyre.topkindex(-matched_l, 1, dim)
+    # In float32 a row of -inf matches no chunk (best == top fails), which
+    # leaves l_min at length; such a row gives index 0.
+    no_match = l_min >= length
+    l_min = torch.where(no_match, 0.0, l_min)
+    c_min = torch.where(no_match, 0.0, c_min)
+    index = l_min.to(torch.float32) * chunks + c_min.to(torch.float32)
+
+    return index, top, nan_count
+
+
+def _first_max_index_chunked(
+    x: torch.Tensor,
+    dim: int,
+    largest: bool,
+    nan_first: bool = True,
+    own_buffer: bool = False,
+) -> torch.Tensor:
+    """Index of the largest (or smallest) element along ``dim``, in keepdim shape.
+
+    The head of ``dim``, its ``length`` whole chunks, is viewed as [length,
+    chunks]: element v is (l, c) with v = l * chunks + c. A k=1 topk over
+    ``length`` gives each chunk's best value and its l, split over the cores by
+    a hint (``_chunk_topk_hint``). The first match is then the smallest l among
+    the chunks holding the best value (or its NaN, where there is one), and the
+    first c among those, a k=1 topk of -l. Both stay below 1024, exact in
+    DLFloat16, and l * chunks + c is formed in float32 on the reduced size-1 dim;
+    an all -inf head gives 0. A float16/bfloat16 dim of more than 1024 chunks,
+    whose l would pass 1024, is ranked in float32.
+
+    The tail, the fewer than ``chunks`` elements left over, is ranked by one k=1
+    topk and wins only with a larger value, or a NaN the head lacks, as ties go
+    to the lowest index.
+
+    ``own_buffer`` says ``x`` was just written to a buffer of its own (by a copy),
+    so its head needs no copy of its own for a slice along the last dim.
+    """
+    dim = dim % x.dim()
+    before, elements, after = x.shape[:dim], x.shape[dim], x.shape[dim + 1 :]
+    chunks = _ARG_REDUCE_CHUNKS
+    length, rest = divmod(elements, chunks)
+
+    hint_dtype = x.dtype
+    if x.dtype != torch.float32 and length > FP16_TOPK_MAX_DIM:
+        # TODO(#5847): rank in the input dtype once the topk returns an exact
+        # integer index. A float16/bfloat16 chunk index l past 1024 is not exact
+        # in its DLFloat16 index, so such a dim is ranked in float32, which holds
+        # every value and so keeps every tie. A strided view is copied first, as
+        # its upcast does not compile.
+        if rest:
+            # TODO(#6686): rank a dim with a tail here once an op on a slice of the
+            # upcast reads its elements in order. The head and tail are slices of
+            # the staggered upcast, which the chunk ranking reads out of order.
+            raise Unsupported(
+                f"argmax/argmin over a {x.dtype} dim of {elements} elements: past "
+                f"{FP16_TOPK_MAX_DIM * chunks + chunks - 1} elements, only a "
+                f"multiple of {chunks} is supported"
+            )
+        if x.storage_offset() != 0 or not x.is_contiguous():
+            x = torch.ops.spyre.copy(x)
+        x = _key_for_upcast(x, largest, nan_first).to(torch.float32)
+        largest, nan_first = True, False
+        own_buffer = True
+
+    head_elements = length * chunks
+    head = x.narrow(dim, 0, head_elements) if rest else x
+    sliced_off_stick = rest and dim != x.dim() - 1
+    sliced_input = rest and not own_buffer
+    if (
+        sliced_off_stick
+        or sliced_input
+        or x.storage_offset() != 0
+        or not x.is_contiguous()
+    ):
+        # TODO(#6738): view the head in place once a reshape of a slice reads the
+        # right elements. A reshape of a slice can read them from the wrong place:
+        # along a non-stick dim, of a view at an offset, or of an input whose
+        # device layout is a view merging dims (x.view(-1, v) of [b, l, v]), which
+        # the decomposition cannot tell from a plain tensor. So the head of a
+        # sliced input is copied to a buffer of its own first; a buffer this
+        # decomposition just wrote, sliced along its last dim, views correctly.
+        head = torch.ops.spyre.copy(head)
+    # TODO(#6972): rank a head of more than 256 MiB, which raises Unsupported: the
+    # cores split the chunks, so each core reads one stick column of every chunk
+    # and walks the whole buffer, past the per-core span limit. Grouping the
+    # chunks so the cores split an outer dim would shorten the walk.
+    view = [*before, length, chunks, *after]
+    index, top, nan_count = _first_max_index_of_chunk_view(
+        head.view(view), dim, largest, nan_first, hint_dtype
+    )
+
+    if not rest:
+        return index
+
+    # A topk restickifies the buffer it reads, which for a slice is all of x, so
+    # the tail gets a buffer of its own in every dtype: the float32 NaN key, -x,
+    # or a copy.
+    tail = x.narrow(dim, head_elements, rest)
+    if nan_first and x.dtype == torch.float32:
+        tail = _nan_first_key(tail, largest)
+    elif not largest:
+        tail = -tail
+    else:
+        tail = torch.ops.spyre.copy(tail)
+    tail_index = torch.ops.spyre.topkindex(tail, 1, dim)
+    tail_best = torch.ops.spyre.topkvalue(tail, 1, dim)
+
+    # The head-or-tail choice is counted in the data dtype and compared once: a
+    # bool op over operands of different device formats is not supported.
+    tail_is_nan = (~(tail_best.abs() <= float("inf"))).to(x.dtype)
+    tail_larger = (tail_best > top).to(x.dtype)
+    tail_wins = ((tail_is_nan + tail_larger) * (1 - nan_count)).to(torch.float32) > 0
+    return torch.where(tail_wins, tail_index.to(torch.float32) + head_elements, index)
+
+
+def _flat_first_max_index_2d(
+    x: torch.Tensor, largest: bool, dtype: torch.dtype, nan_first: bool
+) -> torch.Tensor:
+    """The flat index of the first largest (or smallest) element of a 2-D ``x``.
+
+    The flat index of (r, c) is r * cols + c, so x is already the chunk view of
+    its flattened form, its rows the chunks: ranking it whole gives that index
+    without the flatten, which does not compile (#5850). The rows and columns are
+    each a topk index in the input dtype, so float16/bfloat16 holds at most 1024
+    of each; a longer float16/bfloat16 x is ranked in float32.
+    """
+    rows, cols = x.shape
+    if rows * cols > _FLOAT32_EXACT_LIMIT:
+        # TODO: rank larger tensors in a second level, or with an int32 index.
+        raise Unsupported(
+            f"argmax/argmin with dim=None of {list(x.shape)}: at most "
+            f"{_FLOAT32_EXACT_LIMIT} elements have an exact float32 index"
+        )
+    limit = _ARG_REDUCE_EXACT_INDEX_LIMIT.get(dtype)
+    if limit is not None and rows * cols > limit:
+        raise Unsupported(
+            f"argmax/argmin with dim=None of {list(x.shape)} returning {dtype}: "
+            f"its index is exact only up to {limit}"
+        )
+    hint_dtype = x.dtype
+    # TODO(#6880): view in place once a reduction reads a view that merges
+    # dims correctly. The rows are ranked by a topk over dim 0, which can read a
+    # view merging dims from the wrong rows, and the upcast below does not
+    # compile for a strided view, so x is copied to a buffer of its own first.
+    x = torch.ops.spyre.copy(x)
+    if x.dtype != torch.float32 and max(rows, cols) > _ARG_REDUCE_CHUNKS:
+        # TODO(#5847): rank in the input dtype once the topk returns an exact
+        # integer index. A float16/bfloat16 row or column index past 1024 is not
+        # exact in its DLFloat16 index, so such an x is ranked in float32, which
+        # holds every value and so keeps every tie.
+        x = _key_for_upcast(x, largest, nan_first)
+        largest, nan_first = True, False
+        x = x.to(torch.float32)
+    index, _, _ = _first_max_index_of_chunk_view(x, 0, largest, nan_first, hint_dtype)
+    return _index_in_dtype(index, dtype)
+
+
+def _index_in_dtype(index: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """An integer-valued float index in ``dtype``, as ``spyre::argmax`` returns it."""
+    if dtype in (torch.int64, torch.int32):
+        # The index is integer-valued, so flooring converts it exactly.
+        # TODO(#5580): squeeze before converting, so the values share sticks
+        # rather than each fill one in the keepdim shape. A float16/bfloat16
+        # index becomes an integer through a staggered float32 value, which a
+        # conversion of the squeezed view tags STANDARD.
+        return torch.ops.spyre.to_int_floored(index, dtype)
+    if index.dtype != dtype:
+        return index.to(dtype)
+    return index
+
+
+def _arg_reduce(
+    input: torch.Tensor,
+    dim: Optional[int],
+    keepdim: bool,
+    largest: bool,
+    dtype: torch.dtype = torch.int64,
+    nan_first: bool = True,
+) -> torch.Tensor:
+    """argmax (largest) or argmin of ``input`` along ``dim``, as PyTorch picks it.
+
+    The lowest index wins among equal values, and a NaN wins over any number.
+    A dim of at most 1024 elements is a k=1 topk index; a longer one, at any
+    position, is ranked in interleaved chunks (``_first_max_index_chunked``), as
+    a DLFloat16 index is exact only up to 1024 and a single topk keeps the scan
+    on few cores. A dim longer than 2**24 elements is not supported, as its
+    index is not exact in float32. ``dim=None`` ranks a tensor with one dim
+    longer than 1 along it, as ``[1, V]`` logits, and any other as rows of its
+    last long dim (``_flat_first_max_index_2d``), so it is never flattened.
+
+    An integer input is ranked in float32, which is exact for values of
+    magnitude up to 2**24, as with_int64_fallback assumes for maximum/minimum.
+
+    The index is a float until it is returned in ``dtype`` (see
+    ``spyre::argmax``): converted for int64 and int32, or kept as a float.
+    ``nan_first`` off skips the float32 pass that makes every NaN positive, for
+    an input known to hold no NaN with the sign bit set (see ``spyre::argmax``).
+    """
+    if dtype not in (torch.int64, torch.int32, torch.float32, input.dtype):
+        raise Unsupported(f"argmax/argmin of {input.dtype} returning {dtype}")
+    if input.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        if input.dtype.is_floating_point or input.dtype.is_complex:
+            raise Unsupported(f"argmax/argmin of {input.dtype}")
+        if input.dtype == torch.bool:
+            # As torch.argmax: bool input is not supported.
+            raise Unsupported("argmax/argmin of torch.bool")
+        # An integer input is ranked in float32, as with_int64_fallback
+        # computes maximum and minimum. That is exact for values of magnitude up
+        # to 2**24; past it, distinct values can round to the same float, and an
+        # earlier one can win. An integer holds no NaN, so the NaN pass is skipped.
+        input = input.to(torch.float32)
+        nan_first = False
+
+    if dim is None:
+        if keepdim:
+            shape = [1] * input.dim()
+        else:
+            shape = []
+        long_dims = [d for d, size in enumerate(input.shape) if size != 1]
+        if len(long_dims) > 1:
+            # Every dim after the last long one has size 1, so the dims before
+            # it merge into rows of it in the flattened order.
+            rows = input.reshape(-1, input.shape[long_dims[-1]])
+            return _flat_first_max_index_2d(rows, largest, dtype, nan_first).reshape(
+                shape
+            )
+        if input.dim() > 1:
+            # The flat index is the index along the one dim longer than 1, as
+            # [1, V] logits have, so it is ranked there without flattening.
+            ranked_dim = long_dims[0] if long_dims else 0
+            return _arg_reduce(
+                input, ranked_dim, True, largest, dtype, nan_first
+            ).reshape(shape)
+        return _arg_reduce(
+            input.reshape(-1), 0, False, largest, dtype, nan_first
+        ).reshape(shape)
+
+    if input.dim() == 0 or input.shape[dim] == 1:
+        # A single candidate is the answer.
+        shape = list(input.shape)
+        if input.dim() > 0:
+            if keepdim:
+                shape[dim] = 1
+            else:
+                del shape[dim]
+        return input.new_zeros(shape, dtype=dtype)
+
+    if input.shape[dim] > _FLOAT32_EXACT_LIMIT:
+        # TODO: rank longer dims in a second level of chunks, or with an int32 index.
+        raise Unsupported(
+            f"argmax/argmin over a dim of {input.shape[dim]} elements: at most "
+            f"{_FLOAT32_EXACT_LIMIT} have an exact float32 index"
+        )
+
+    limit = _ARG_REDUCE_EXACT_INDEX_LIMIT.get(dtype)
+    if limit is not None and input.shape[dim] > limit:
+        raise Unsupported(
+            f"argmax/argmin over a dim of {input.shape[dim]} elements returning "
+            f"{dtype}: its index is exact only up to {limit}"
+        )
+
+    chunked = input.shape[dim] > _ARG_REDUCE_CHUNKS
+    copied = dim % input.dim() != input.dim() - 1 or not chunked
+    if copied:
+        # TODO(#6880): view in place once a reduction reads a view that
+        # merges dims correctly. A topk over a dim other than the last can read
+        # such a view from the wrong rows (float16 [2, 4, 256].view(8, 256) over
+        # dim 0), and the decomposition cannot tell it from a plain tensor, so
+        # the input is copied to a buffer of its own first.
+        # TODO(#5850): the same holds for one topk over the last dim, which does
+        # not compile on such a view (logits.view(-1, v) of [b, l, v]).
+        input = torch.ops.spyre.copy(input)
+
+    if chunked:
+        index = _first_max_index_chunked(
+            input, dim, largest, nan_first, own_buffer=copied
+        )
+    else:
+        index = torch.ops.spyre.topkindex(_rank_key(input, largest, nan_first), 1, dim)
+
+    index = _index_in_dtype(index, dtype)
+
+    if keepdim:
+        return index
+    else:
+        return index.squeeze(dim)
+
+
+@register_spyre_decompositions([torch.ops.aten.argmax.default])
+def spyre_argmax(
+    input: torch.Tensor, dim: Optional[int] = None, keepdim: bool = False
+) -> torch.Tensor:
+    return _arg_reduce(input, dim, keepdim, largest=True)
+
+
+@register_spyre_decompositions([torch.ops.aten.argmin.default])
+def spyre_argmin(
+    input: torch.Tensor, dim: Optional[int] = None, keepdim: bool = False
+) -> torch.Tensor:
+    return _arg_reduce(input, dim, keepdim, largest=False)
+
+
+@register_spyre_decompositions([torch.ops.spyre.argmax.default])
+def spyre_argmax_dtype(
+    input: torch.Tensor,
+    dim: Optional[int] = None,
+    keepdim: bool = False,
+    dtype: torch.dtype = torch.int64,
+    nan_first: bool = True,
+) -> torch.Tensor:
+    return _arg_reduce(
+        input, dim, keepdim, largest=True, dtype=dtype, nan_first=nan_first
+    )
+
+
+@register_spyre_decompositions([torch.ops.spyre.argmin.default])
+def spyre_argmin_dtype(
+    input: torch.Tensor,
+    dim: Optional[int] = None,
+    keepdim: bool = False,
+    dtype: torch.dtype = torch.int64,
+    nan_first: bool = True,
+) -> torch.Tensor:
+    return _arg_reduce(
+        input, dim, keepdim, largest=False, dtype=dtype, nan_first=nan_first
+    )
 
 
 @register_spyre_decompositions([torch.ops.aten.min.dim])
@@ -2991,6 +3810,12 @@ def spyre_amin_decomp(
 
 @register_spyre_decompositions([torch.ops.aten.ceil.default])
 def spyre_ceil(input: torch.Tensor) -> torch.Tensor:
+    if input.dtype.is_complex:
+        raise NotImplementedError("ceil is not supported for complex inputs")
+
+    if not input.dtype.is_floating_point:
+        return input.clone()
+
     return torch.ops.aten.neg.default(
         torch.ops.aten.floor.default(torch.ops.aten.neg.default(input))
     )
@@ -3247,12 +4072,26 @@ def spyre_cumsum(
 
     if dtype in _CUMSUM_MATMUL_DTYPES:
         # matmul sums along the last dim, so the scan dim goes there and comes
-        # back. Both swaps do nothing when it is already last.
+        # back. Both swaps do nothing when it is already last. The contraction
+        # is padded to whole sticks with explicit zeros on both operands: the
+        # activation's padding lanes are otherwise uninitialised, and a mask
+        # cannot cover them when the other input stick dim is unaligned too.
+        eps = get_elem_in_stick(dtype)
+        k = -(-n // eps) * eps
         upper = torch.triu(torch.ones(n, n, dtype=dtype, device=x.device))
         operand = torch.ops.aten.clone.default(
             x.to(dtype).transpose(dim, -1), memory_format=torch.contiguous_format
         )
-        return torch.ops.aten.matmul(operand, upper).transpose(dim, -1)
+        # A 1-D operand's only dim is the stick, and a pad needs an outer dim to
+        # offset into, so it is padded as a (1, n) row.
+        rank1 = operand.dim() == 1
+        if rank1:
+            operand = operand.unsqueeze(0)
+        if k != n:
+            operand = torch.ops.aten.constant_pad_nd(operand, [0, k - n], 0)
+            upper = torch.ops.aten.constant_pad_nd(upper, [0, 0, 0, k - n], 0)
+        result = torch.ops.aten.matmul(operand, upper)
+        return (result.squeeze(0) if rank1 else result).transpose(dim, -1)
 
     # Shifting only works off the innermost dim. A 1-D input has no other dim,
     # so it gets one.
@@ -3681,7 +4520,8 @@ def conv2d_via_bmm_decomp(
                 f"dilation, got stride={stride}, padding={padding}, "
                 f"dilation={dilation}"
             )
-        input = input.unsqueeze(2)
+        # `input` is the aten.conv2d schema's parameter name, so it is kept.
+        input = input.unsqueeze(2)  # NOSONAR
         weight = weight.unsqueeze(2)
         stride = [1, stride[0]]
         padding = [0, padding[0]]
@@ -4102,6 +4942,41 @@ def spyre_flip(input: torch.Tensor, dims: Sequence[int]) -> torch.Tensor:
     return out if reversed_any else out.clone()
 
 
+def _promote_bool_dividend(
+    a: TensorLikeType | NumberType, b: TensorLikeType | NumberType
+) -> TensorLikeType | NumberType:
+    """Cast a bool tensor dividend to the result dtype: x - q * y rejects bool."""
+    if isinstance(a, torch.Tensor) and a.dtype == torch.bool:
+        return a.to(torch.result_type(a, b))
+    return a
+
+
+@register_spyre_decompositions([torch.ops.aten.fmod.Tensor, torch.ops.aten.fmod.Scalar])
+def spyre_fmod(
+    a: TensorLikeType | NumberType, b: TensorLikeType | NumberType
+) -> torch.Tensor:
+    a = _promote_bool_dividend(a, b)
+    return a - torch.div(a, b, rounding_mode="trunc") * b
+
+
+@register_spyre_decompositions(
+    [
+        torch.ops.aten.remainder.Tensor,
+        torch.ops.aten.remainder.Scalar,
+        torch.ops.aten.remainder.Scalar_Tensor,
+    ]
+)
+def spyre_remainder(
+    a: TensorLikeType | NumberType, b: TensorLikeType | NumberType
+) -> torch.Tensor:
+    if not isinstance(a, torch.Tensor):
+        # Scalar_Tensor (``5 % x``): torch.div takes no scalar dividend, so
+        # broadcast it to the divisor's shape in the promoted dtype.
+        a = torch.full_like(b, a, dtype=torch.result_type(a, b))
+    a = _promote_bool_dividend(a, b)
+    return a - torch.div(a, b, rounding_mode="floor") * b
+
+
 @register_spyre_decompositions(
     [torch.ops.aten.all.default, torch.ops.aten.all.dim, torch.ops.aten.all.dims]
 )
@@ -4508,23 +5383,500 @@ def spyre_grouped_mm(
     return out
 
 
-@register_spyre_decompositions([torch.ops.aten.triu.default])
-def spyre_triu(
-    input: torch.Tensor,
+def _on_spyre(device) -> bool:
+    """Whether a factory's ``device`` argument places its result on Spyre.
+
+    An omitted device is the host's default, so it does not.
+    """
+    return device is not None and torch.device(device).type == DEVICE_NAME
+
+
+# Output types a device ramp serves.  The ramp is built on the host, so the set
+# is bounded by the shift/scale arithmetic, not by the construction.
+_RAMP_INTEGER_DTYPES = frozenset({torch.int32, torch.int64})
+_RAMP_DTYPES = frozenset(
+    {torch.float16, torch.bfloat16, torch.float32} | _RAMP_INTEGER_DTYPES
+)
+
+
+# Largest magnitude below which float32 holds every integer exactly.
+_FLOAT32_EXACT_LIMIT = 1 << 24
+
+
+def _float32_exact(*values) -> bool:
+    """Whether float32 holds each value, and every integer up to it, exactly."""
+    return all(abs(v) <= _FLOAT32_EXACT_LIMIT for v in values)
+
+
+def _arange_ramp(
+    length: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    *,
+    column: bool = False,
+    owned: bool = False,
+) -> torch.Tensor:
+    """The ``spyre.arange`` ramp at any length, ``[length]`` or ``[length, 1]``.
+
+    The cache keeps a ramp only up to its form's ``_ARANGE_MAX_LEN``.  A
+    longer one is assembled in the graph from the longest cached one, each step
+    appending the part built so far shifted by its length, so it costs a few
+    device kernels rather than a host build and transfer on every call.  That
+    result is a fresh buffer, so ``owned`` matters only within the bound.
+
+    Past the type's exact integer range an appended value is rounded on top of
+    an already rounded one, so it can differ from aten's by one ulp, as the
+    cached ramp itself can.
+    """
+    bound = _ARANGE_MAX_LEN[column]
+    if length <= bound:
+        return torch.ops.spyre.arange(length, dtype, device, column=column, owned=owned)
+    coord = torch.ops.spyre.arange(bound, dtype, device, column=column)
+    built = bound
+    while built < length:
+        appended = min(built, length - built)
+        coord = torch.cat([coord, coord[:appended] + float(built)])
+        built += appended
+    return coord
+
+
+@register_spyre_decompositions([torch.ops.aten.arange.start_step])
+def arange_start_step_decomp(
+    start,
+    end,
+    step=1,
+    *,
+    dtype: Optional[torch.dtype] = None,
+    layout: Optional[torch.layout] = None,
+    device: Optional[torch.device] = None,
+    pin_memory: Optional[bool] = None,
+) -> torch.Tensor:
+    """``torch.arange(start, end, step)`` from a cached device ramp.
+
+    A repeated ``arange`` costs the arithmetic that shifts and scales the shared
+    ramp rather than a fresh copy each pass. Raises ``Unsupported`` for what it
+    cannot serve, such as a symbolic bound, which cannot size a cached buffer.
+
+    The shift and scale are exact for every served type; how far the values
+    themselves stay exact is the element type's own property.  An integer type
+    computes in ``float32`` and converts once at the end, as int64 arithmetic
+    does through ``with_int64_fallback``, so it is served only while every value
+    stays within 2**24 and raises ``Unsupported`` past that.
+    """
+    assert layout in (torch.strided, None), f"doesn't support layout={layout}"
+    assert not pin_memory, f"doesn't support pin_memory={pin_memory}"
+
+    # Judge an omitted dtype by the default it will actually produce: aten
+    # infers int64 from all-integral bounds, and the default float type as soon
+    # as any bound is floating.
+    if dtype is not None:
+        out_dtype = dtype
+    elif all(isinstance(v, int) for v in (start, end, step)):
+        out_dtype = torch.int64
+    else:
+        out_dtype = torch.get_default_dtype()
+    if not _on_spyre(device):
+        # The table is chosen per graph, so a host arange reaches here when it
+        # shares a graph with a Spyre op.
+        raise Unsupported(f"arange on {device} inside a Spyre graph")
+    if out_dtype not in _RAMP_DTYPES:
+        raise Unsupported(f"arange in {out_dtype}")
+    if any(isinstance(v, (torch.SymInt, torch.Tensor)) for v in (start, end, step)):
+        # TODO: serve a symbolic bound; needs a ramp sized at run time.
+        raise Unsupported(
+            "arange with a symbolic bound, which cannot size the cached ramp"
+        )
+    if step == 0:
+        raise RuntimeError("arange: step must be nonzero")
+    if (step > 0 and end < start) or (step < 0 and end > start):
+        raise RuntimeError(
+            "arange: upper bound and lower bound inconsistent with step sign"
+        )
+
+    length = math.ceil((end - start) / step)
+    if length == 0:
+        return torch.empty(0, dtype=out_dtype, device=device)
+    if out_dtype in _RAMP_INTEGER_DTYPES:
+        # aten takes the length from the bounds as given, then truncates start
+        # and step toward zero, so arange(0, 10, 2.5) in int64 is [0, 2, 4, 6].
+        start, step = int(start), int(step)
+    # The ramp index, its scaled form and both ends all pass through float32.
+    last = length - 1
+    if out_dtype in _RAMP_INTEGER_DTYPES and not _float32_exact(
+        last, last * step, start, start + last * step
+    ):
+        # TODO: serve integer values past 2**24; needs integer arithmetic on
+        # device rather than float32.
+        raise Unsupported(
+            f"arange({start}, {end}, {step}) in {out_dtype} has values past 2**24, "
+            "which the float32 it computes in cannot hold exactly"
+        )
+    compute_dtype = torch.float32 if out_dtype in _RAMP_INTEGER_DTYPES else out_dtype
+    if (
+        compute_dtype != out_dtype
+        and step == 1
+        and start == 0
+        and length <= _ARANGE_MAX_LEN[False]
+    ):
+        # The lowering converts the float32 ramp to the integer type without
+        # the trunc a float -> int cast takes.
+        return torch.ops.spyre.arange(length, out_dtype, device)
+    # torch.arange owes its caller a mutable tensor, not the shared ramp.  Every
+    # other path computes a fresh one; the bare ramp asks the lowering for a copy.
+    owned = step == 1 and start == 0 and compute_dtype == out_dtype
+    ramp = _arange_ramp(length, compute_dtype, device, owned=owned)
+    if step != 1:
+        ramp = ramp * float(step)
+    if start != 0:
+        ramp = ramp + float(start)
+    return ramp if compute_dtype == out_dtype else ramp.to(out_dtype)
+
+
+@register_spyre_decompositions([torch.ops.aten.arange.default])
+def arange_decomp(
+    end,
+    *,
+    dtype: Optional[torch.dtype] = None,
+    layout: Optional[torch.layout] = None,
+    device: Optional[torch.device] = None,
+    pin_memory: Optional[bool] = None,
+) -> torch.Tensor:
+    return arange_start_step_decomp(
+        0, end, 1, dtype=dtype, layout=layout, device=device, pin_memory=pin_memory
+    )
+
+
+@register_spyre_decompositions([torch.ops.aten.arange.start])
+def arange_start_decomp(
+    start,
+    end,
+    *,
+    dtype: Optional[torch.dtype] = None,
+    layout: Optional[torch.layout] = None,
+    device: Optional[torch.device] = None,
+    pin_memory: Optional[bool] = None,
+) -> torch.Tensor:
+    return arange_start_step_decomp(
+        start, end, 1, dtype=dtype, layout=layout, device=device, pin_memory=pin_memory
+    )
+
+
+# Bytes in one stick, whatever the element type.
+_STICK_BYTES = 128
+
+# Block edge a mask is tiled from, per element type: the largest integer that
+# type holds exactly, since the comparison reads coordinates as values and a
+# wider block lands the kept/dropped boundary a column off the diagonal.
+# Blocks keep coordinates local, so the mask's own extent is unbounded.
+#
+# Membership is also the served-dtype gate.  bfloat16's ramp is built at the
+# requested type and keeps 7 mantissa bits, so 258 collides (measured exact to
+# 257); the integer types compute in float32, so they inherit that bound, not
+# their own, and bool computes in float16, so it inherits float16's.
+_TRIANGULAR_BLOCK = {
+    torch.float16: 1024,
+    torch.bfloat16: 256,
+    torch.float32: 1 << 24,
+    torch.int32: 1 << 24,
+    torch.int64: 1 << 24,
+    torch.bool: 1024,
+}
+
+
+def _mask_compute_dtype(dtype: torch.dtype) -> torch.dtype:
+    """The type a mask of element type ``dtype`` computes at.
+
+    The integer types reach an exact-integer device comparison only through
+    float32, so their mask compares at float32 while the data they mask stays
+    integer. bool computes in float16, the format it takes on device by default;
+    every other served type computes at its own width. A bool from a float32 or
+    integer compare is stored in the float32 format, which this decomposition
+    cannot see; it converts to a staggered float16, and the compiler shuffles it
+    to the standard arrangement where it meets the mask.
+    """
+    if dtype == torch.bool:
+        return torch.float16
+    return torch.float32 if dtype in _RAMP_INTEGER_DTYPES else dtype
+
+
+# A mask keeps ``keep(col, row + diagonal)``: ``operator.le`` for ``tril``,
+# ``operator.ge`` for ``triu`` and ``operator.eq`` for ``eye``.  The comparison
+# applies to device tensors and Python ints alike, so ``_mask_blocks`` can tell a
+# constant block from its offsets without building it.
+_MaskKeep = Callable[[Any, Any], Any]
+
+
+def _mask_compare(
+    rows: int,
+    cols: int,
+    keep: _MaskKeep,
+    dtype: torch.dtype,
+    device: torch.device,
     diagonal: int = 0,
 ) -> torch.Tensor:
-    # Narrow integral dtypes have no on-device elementwise masking op (mul and
-    # where are both rejected for SENUINT32/SENINT8/IEEE_INT32), so keep them
-    # on the CPU fallback that aten.triu used before this decomposition existed.
-    if not (input.dtype.is_floating_point or input.dtype == torch.bool):
-        return torch.ops.spyre.triu_cpu(input, diagonal)
+    """The bool mask from one dense comparison, exact only within a block.
 
-    h, w = input.shape[-2], input.shape[-1]
+    Callers must keep both extents within the dtype's ``_TRIANGULAR_BLOCK``,
+    since the coordinates are held as device values; ``_mask_blocks`` is what
+    makes that true for an arbitrary mask.
 
-    # spyre::triu_mask builds [H,W] upper triangular mask on CPU and
-    # transfers it to the input device. Wrapping this in a custom op keeps the
-    # CPU-side construction opaque to torch.compile, so assert_functional_graph
-    # is satisfied and the compiled graph sees only the resulting Spyre tensor.
-    mask = torch.ops.spyre.triu_mask(h, w, diagonal, input.dtype, input.device)
-    # Masking +/-inf this way works on device but would produce NaN under IEEE
-    return input * mask
+    Width comes from broadcasting a ``[rows, 1]`` column against a ``[cols]``
+    ramp rather than from widening the column: a ``cat`` along the stick dim
+    would make the operand ``[rows, tiles, cols]``, a higher rank than the
+    output, and layout propagation projects an output dim order onto its inputs
+    assuming broadcast only drops *leading* dims, so it cannot describe such an
+    operand ("Incompatible host_size and dim_order").
+
+    The diagonal offset folds into the column ramp, whose values are a device
+    buffer rather than loop coordinates, keeping it clear of the unimplemented
+    ``index_expr``.
+    """
+    # ``column=True`` is a materialized ``[rows, 1]`` buffer rather than a view
+    # of the ramp: a ``[N]`` vector admits exactly one device layout (stick on
+    # its only dim), so comparing ``ramp[:, None]`` against ``ramp[None, :]``
+    # leaves no feasible assignment, one read having to gather across sticks or
+    # scatter within one ("no mechanism to resolve stick incompatibility").
+    row_index = _arange_ramp(rows, dtype, device, column=True)
+    col_index = _arange_ramp(cols, dtype, device)
+    if diagonal != 0:
+        # tril keeps col <= row + diagonal, so shifting the column coordinate
+        # down by the diagonal is the same predicate with an unshifted row.
+        col_index = col_index - float(diagonal)
+    return keep(col_index, row_index)
+
+
+def _mask_blocks(
+    rows: int,
+    cols: int,
+    diagonal: int,
+    keep: _MaskKeep,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """``_build_mask`` tiled from square blocks, exact at any extent.
+
+    A block's own predicate is the global one rewritten in block-local
+    coordinates: ``col <= row + diagonal`` over a block based at
+    ``(row0, col0)`` is ``j <= i + (diagonal + row0 - col0)``. So each block is
+    the same kind of mask at its own local diagonal, and only that integer
+    varies. Coordinates stay block-local, so no coordinate above the dtype's
+    ``_TRIANGULAR_BLOCK`` is ever formed and the extent DLFloat16 can represent
+    stops bounding the mask. Only the 16-bit element types reach here in
+    practice; float32 holds every coordinate a mask needs exactly.
+
+    A block that ``keep`` gives one verdict at every offset ``col - row`` it
+    holds is a constant, and one buffer serves every block with that value, which
+    is what keeps the far corners from multiplying the work. It is still built
+    with the comparison, at the first local diagonal that gives it, rather than
+    filled: every tile is then a bool in the comparison's format, so the ``cat``
+    never joins two formats. The local diagonal of a constant block lies a whole
+    block edge past the band, so ``col - local`` stays on one side of every row
+    even where the dtype rounds it. The other blocks are built one per distinct
+    local diagonal and shared across the blocks that repeat it: a zero diagonal
+    needs exactly one, since every block on the diagonal is the same, and a
+    shifted band needs two, the band straddling one block column boundary.
+
+    Block edges are whole sticks, so the ``cat`` boundaries land on stick
+    boundaries and no sub-stick write is emitted. Rows and cols need not be
+    equal or a multiple of the block edge; a partial block at either far edge is
+    sliced from a full one.
+    """
+    edge = min(_TRIANGULAR_BLOCK[dtype], rows, cols)
+
+    # Keyed by local diagonal, so blocks repeating one share a buffer. Constant
+    # blocks are also keyed by value, so a mask with the same constant on both
+    # sides of the band (a diagonal band, both False) builds one buffer.
+    blocks: dict[int, torch.Tensor] = {}
+    constants: dict[bool, torch.Tensor] = {}
+
+    def block(local: int) -> torch.Tensor:
+        if local not in blocks:
+            verdicts = {keep(offset, local) for offset in range(1 - edge, edge)}
+            value = verdicts.pop() if len(verdicts) == 1 else None
+            if value is None:
+                blocks[local] = _mask_compare(edge, edge, keep, dtype, device, local)
+            else:
+                if value not in constants:
+                    constants[value] = _mask_compare(
+                        edge, edge, keep, dtype, device, local
+                    )
+                blocks[local] = constants[value]
+        return blocks[local]
+
+    # A one-element ``cat`` copies rather than aliasing its operand, and a mask
+    # longer than it is wide reaches here with one tile per strip (or one strip
+    # of tiles), so both assemblies skip the cat at a single operand.
+    strips = []
+    for row in range(0, rows, edge):
+        height = min(edge, rows - row)
+        tiles = [
+            block(diagonal + row - col)[:height, : min(edge, cols - col)]
+            for col in range(0, cols, edge)
+        ]
+        strips.append(torch.cat(tiles, dim=1) if len(tiles) > 1 else tiles[0])
+    return torch.cat(strips, dim=0) if len(strips) > 1 else strips[0]
+
+
+def _build_mask(
+    rows: int,
+    cols: int,
+    diagonal: int,
+    keep: _MaskKeep,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """``True`` where ``keep(col, row + diagonal)`` holds, ``False`` elsewhere.
+
+    Any ``diagonal`` is served, including one at or past a corner that keeps
+    everything or nothing.
+
+    The bool is the output of a comparison in ``dtype``, and the backend has no
+    bool buffer format, so it is stored in ``dtype``'s format. A caller that
+    needs 0/1 values converts it; one that selects with it reads it as is.
+
+    Serves the element types keyed in ``_TRIANGULAR_BLOCK``, which callers check
+    before reaching here. A mask is the cached ramp and one comparison, both of
+    which the backend admits at either served width, so what bounds an element
+    type is only the integers it holds exactly.
+
+    Any extent is served, and needs no upper bound: float16 tiles past its bound
+    and float32 never reaches one. The stick dim is built up to the next boundary
+    of the dtype's own stick so every concatenated tile spans whole sticks, and
+    the requested extent is a view of that. The padding is free: a consumer's use
+    of the view fuses into the consuming op, so the slice becomes loop bounds
+    rather than a copy.
+    """
+    # Not get_elem_in_stick: an eager call compiles this decomposition with
+    # Dynamo, which cannot trace the extension function and would break the
+    # graph here.  Every served compute type has a whole-byte element.
+    stick = _STICK_BYTES // dtype.itemsize
+    padded_cols = ((cols + stick - 1) // stick) * stick
+    if max(rows, padded_cols) <= _TRIANGULAR_BLOCK[dtype]:
+        # Within one block the comparison is already exact, so keep the single
+        # dense pointwise rather than routing a small mask through a 1-tile cat.
+        # Every float32 extent lands here, its coordinates being exact far past
+        # any mask built.
+        mask = _mask_compare(rows, padded_cols, keep, dtype, device, diagonal)
+    else:
+        mask = _mask_blocks(rows, padded_cols, diagonal, keep, dtype, device)
+    return mask if padded_cols == cols else mask[:, :cols]
+
+
+def _static_shape(shape) -> bool:
+    """Whether every extent is known at trace time.
+
+    A symbolic extent cannot size a cached coordinate buffer, so a mask built
+    from one is refused. Covers the whole shape, batch dims included, since
+    those size the broadcast the mask applies to.
+    """
+    return not any(isinstance(v, torch.SymInt) for v in shape)
+
+
+def _triangular_decomp(self: torch.Tensor, diagonal, keep: _MaskKeep):
+    """``tril``/``triu`` as device compute, masking instead of copying to host.
+
+    ``keep`` is which side of the band the mask keeps, the only difference
+    between the two. A rank above 2 masks the trailing two dims and broadcasts
+    over the batch. Any ``diagonal`` is served at any supported extent, including
+    one past a corner that keeps everything or nothing.
+
+    Raises ``Unsupported`` for what ``_build_mask`` cannot serve.
+    """
+    name = "tril" if keep is operator.le else "triu"
+    if isinstance(diagonal, (torch.SymInt, torch.Tensor)):
+        raise Unsupported(f"{name} with a symbolic diagonal")
+    if self.dim() < 2:
+        raise Unsupported(f"{name} of a {self.dim()}-D tensor")
+    if not _static_shape(self.shape):
+        # TODO: serve a symbolic shape; needs coordinates sized at run time.
+        raise Unsupported(f"{name} with a symbolic shape")
+    if self.dtype not in _TRIANGULAR_BLOCK:
+        raise Unsupported(f"{name} in {self.dtype}")
+    rows, cols = int(self.shape[-2]), int(self.shape[-1])
+    compute_dtype = _mask_compute_dtype(self.dtype)
+    mask = _build_mask(rows, cols, int(diagonal), keep, compute_dtype, self.device)
+    if self.dtype in _RAMP_INTEGER_DTYPES:
+        # The data stays integer: a device select reads it as float32, exact
+        # only to 2**24, while an integer multiply is exact over the type's range.
+        return self * mask.to(self.dtype)
+    # A select rather than a multiply: a dropped element is 0 whatever it holds,
+    # as aten defines it, where ``NaN * 0`` would stay NaN.
+    kept = torch.where(mask, self.to(compute_dtype), 0.0)
+    if kept.dtype != self.dtype:
+        kept = kept.to(self.dtype)
+    return kept
+
+
+@register_spyre_decompositions([torch.ops.aten.tril.default])
+def tril_decomp(self: torch.Tensor, diagonal=0) -> torch.Tensor:
+    """``torch.tril``, keeping ``col <= row + diagonal``."""
+    return _triangular_decomp(self, diagonal, operator.le)
+
+
+@register_spyre_decompositions([torch.ops.aten.triu.default])
+def triu_decomp(self: torch.Tensor, diagonal=0) -> torch.Tensor:
+    """``torch.triu``, keeping ``col >= row + diagonal``."""
+    return _triangular_decomp(self, diagonal, operator.ge)
+
+
+@register_spyre_decompositions([torch.ops.aten.eye.m])
+def eye_m_decomp(
+    n,
+    m,
+    *,
+    dtype: Optional[torch.dtype] = None,
+    layout: Optional[torch.layout] = None,
+    device: Optional[torch.device] = None,
+    pin_memory: Optional[bool] = None,
+) -> torch.Tensor:
+    """``torch.eye`` as device compute, from the mask ``tril`` already builds.
+
+    ``eye`` keeps ``col == row``, so the identity is a row/column index mask, and
+    being a factory the mask is the result rather than applied to an input. Upstream's
+    decomposition compares an ``int32`` iota instead, which the backend cannot
+    lower ("torch.bool result from operands with device format(s) IEEE_INT32").
+    Raises ``Unsupported`` for what ``_build_mask`` cannot serve.
+    """
+    assert layout in (torch.strided, None), f"doesn't support layout={layout}"
+    assert not pin_memory, f"doesn't support pin_memory={pin_memory}"
+
+    out_dtype = dtype if dtype is not None else torch.get_default_dtype()
+    if not _on_spyre(device):
+        # The table is chosen per graph, so a host eye reaches here when it
+        # shares a graph with a Spyre op.
+        raise Unsupported(f"eye on {device} inside a Spyre graph")
+    if out_dtype not in _TRIANGULAR_BLOCK:
+        raise Unsupported(f"eye in {out_dtype}")
+    if not _static_shape((n, m)):
+        # TODO: serve a symbolic size; needs coordinates sized at run time.
+        raise Unsupported("eye with a symbolic size")
+    compute_dtype = _mask_compute_dtype(out_dtype)
+    identity = _build_mask(
+        int(n),
+        int(m),
+        0,
+        operator.eq,
+        compute_dtype,
+        torch.device(device),
+    )
+    if out_dtype == torch.bool:
+        return identity
+    identity = identity.to(compute_dtype)
+    if identity.dtype != out_dtype:
+        identity = identity.to(out_dtype)
+    return identity
+
+
+@register_spyre_decompositions([torch.ops.aten.eye.default])
+def eye_decomp(
+    n,
+    *,
+    dtype: Optional[torch.dtype] = None,
+    layout: Optional[torch.layout] = None,
+    device: Optional[torch.device] = None,
+    pin_memory: Optional[bool] = None,
+) -> torch.Tensor:
+    """Square ``torch.eye``, which is ``eye.m`` at equal extents."""
+    return eye_m_decomp(
+        n, n, dtype=dtype, layout=layout, device=device, pin_memory=pin_memory
+    )

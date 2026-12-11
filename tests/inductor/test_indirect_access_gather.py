@@ -47,7 +47,9 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from torch._inductor.utils import run_and_get_code
+from torch._dynamo.utils import counters
+from torch._inductor.exc import InductorError
+from torch._inductor.utils import fresh_cache, run_and_get_code
 
 sys.path.insert(0, os.path.dirname(__file__))
 from indirect_access_common import (  # noqa: E402
@@ -78,7 +80,7 @@ from torch_spyre._C import (  # noqa: E402
 from torch_spyre._inductor.constants import IDENTITY_OP, RESTICKIFY_OP  # noqa: E402
 from torch_spyre._inductor.op_spec import find_unimplemented  # noqa: E402
 from torch_spyre._inductor.work_division_constraints import ConstraintResult  # noqa: E402
-from utils_inductor import mock_backend_compiler
+from utils_inductor import expects_raise, mock_backend_compiler
 
 
 class _GatherScenarios:
@@ -474,6 +476,38 @@ class _GatherScenarios:
         # relaid out to outermost or the gather reads only the first stick --
         # check() asserts that (assert_indirect_source_indexed_dim_outermost).
         self._stage_and_e2e(lambda k, i: k[i], keys, slot_idxs, expect=GATHER_OP_SPEC)
+
+    def test_gather_dim1_broadcast_index(self):
+        """logits.gather(1, pos.view(-1, 1, 1).expand(-1, 1, V)) -- #4840.
+
+        Decode-step last-token extraction, logits[b, pos[b], :]. Inductor drops
+        the expanded (stride-0) index dims, so the value is read at
+        x[b, IndirectAccess(pos[b]), v]: the batch dim b drives the index load
+        and also addresses the value directly.
+        """
+        B, T, V = 12, 4, 512
+        x = self.to_spyre(torch.rand(B, T, V, dtype=torch.float16))
+        pos = torch.randint(0, T, (B,), dtype=torch.int64).to("spyre")
+        self.name_dims(x, {"B": B, "T": T, "V": V})
+        self.name_dims(pos, {"B": B})
+
+        def kernel(x, pos):
+            idx = pos.view(-1, 1, 1).expand(-1, 1, x.shape[-1])
+            return x.gather(1, idx).squeeze(1)
+
+        self._stage_and_e2e(kernel, x, pos, expect=GATHER_OP_SPEC)
+
+    def test_gather_dim0_broadcast_index(self):
+        """x.gather(0, idx.expand(P, N)) with idx[P, 1] -- whole rows, no prefix."""
+        M, N, P = 64, 256, 8
+        x = self.to_spyre(torch.rand(M, N, dtype=torch.float16))
+        idx = torch.randint(0, M, (P, 1), dtype=torch.int64).to("spyre")
+        self.name_dims(x, {"M": M, "N": N})
+
+        def kernel(x, idx):
+            return x.gather(0, idx.expand(-1, x.shape[-1]))
+
+        self._stage_and_e2e(kernel, x, idx, expect=GATHER_OP_SPEC)
 
     def test_gather_multistick_source_indexed_dim_outermost(self):
         """Gather whose source rows span several sticks: the source relayout must
@@ -1134,9 +1168,10 @@ class _GatherMulticoreScenarios:
     # (c1 = K) -- splitting K makes every core read address 0 of the shared
     # table, silently returning wrong results. Shapes are chosen so the planner
     # *would* prefer K (its largest output-coordinate dim) if the guard were
-    # absent. Aligned c0 sizes split in whole sticks; partial-stick c0 sizes stay
-    # unsplit, since the last core would read the index's padding lanes as rows.
-    # c1 always stays unsplit.
+    # absent. An index of fewer sticks than cores is laid out one entry per stick
+    # first, so c0 splits per entry; a longer one splits in whole sticks, and a
+    # partial last stick stays unsplit, since the last core would read the index's
+    # padding lanes as rows (expected_gather_entry_split). c1 always stays unsplit.
     #
     # After the work-division check each scenario runs through the shared
     # _stage_and_e2e path (fresh inputs, since run_and_get_code has already
@@ -1162,12 +1197,13 @@ class _GatherMulticoreScenarios:
 
         fn = self._gather_fn
         _, source_codes = run_and_get_code(torch.compile(fn, dynamic=False), *make())
-        self.assert_indexed_dim_split(source_codes[0], index_size=1024, data_size=64)
+        self.assert_gather_entry_split(source_codes[0], index_size=1024, data_size=64)
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
     def test_work_division_index_split_capped(self):
-        """Index dim has only 8 sticks (Q=256): when SENCORES exceeds 8 the split
-        caps at 8 and must never spill onto the forbidden K dim."""
+        """Index dim has only 8 sticks (Q=256): up to 8 cores it splits in whole
+        sticks; with more cores the index is spread one entry per stick and splits
+        per entry. It must never spill onto the forbidden K dim."""
 
         def make():
             x = torch.rand(128, 64, 256, dtype=torch.float16).to("spyre")
@@ -1176,7 +1212,51 @@ class _GatherMulticoreScenarios:
 
         fn = self._gather_fn
         _, source_codes = run_and_get_code(torch.compile(fn, dynamic=False), *make())
-        self.assert_indexed_dim_split(source_codes[0], index_size=256, data_size=64)
+        self.assert_gather_entry_split(source_codes[0], index_size=256, data_size=64)
+        self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
+
+    def test_work_division_one_stick_index_splits_per_entry(self):
+        """A one-stick index (Q=32) is spread one entry per stick, so the gather
+        splits per entry instead of running on one core. A gather inside a loop that
+        cannot be divided cannot keep its output in LX either, so this decides
+        whether a loop re-reads it from HBM on every trip."""
+
+        def make():
+            x = torch.rand(128, 64, 256, dtype=torch.float16).to("spyre")
+            i = (torch.arange(32) * 7 % 128).int().to("spyre")
+            return x, i
+
+        fn = self._gather_fn
+        _, source_codes = run_and_get_code(torch.compile(fn, dynamic=False), *make())
+        self.assert_gather_entry_split(source_codes[0], index_size=32, data_size=64)
+        self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
+
+    def test_work_division_prime_index_is_not_spread(self):
+        """A prime entry count (Q=37) has no divisor but 1 within any core count, so
+        spreading its index would add no core: the index gets no relayout copy, and
+        the partial-stick entry dim stays on one core."""
+        from torch_spyre._inductor import enforce_indirect_access_layout as eial
+
+        def make():
+            x = torch.rand(128, 64, 256, dtype=torch.float16).to("spyre")
+            i = (torch.arange(37) * 7 % 128).int().to("spyre")
+            return x, i
+
+        fn = self._gather_fn
+        with patch.object(
+            eial, "_insert_relayout_copy", wraps=eial._insert_relayout_copy
+        ) as relayout:
+            _, source_codes = run_and_get_code(
+                torch.compile(fn, dynamic=False), *make()
+            )
+        # The value table may be relaid out too; only the index is int32.
+        index_copies = [
+            c.args[2].get_name()
+            for c in relayout.call_args_list
+            if c.args[2].get_dtype() == torch.int32
+        ]
+        self.assertEqual(index_copies, [], "the 37-entry index must not be spread")
+        self.assert_entry_dim_unsplit(source_codes[0], index_size=37, data_size=64)
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
     def test_work_division_unaligned_data_dim(self):
@@ -1190,7 +1270,7 @@ class _GatherMulticoreScenarios:
 
         fn = self._gather_fn
         _, source_codes = run_and_get_code(torch.compile(fn, dynamic=False), *make())
-        self.assert_indexed_dim_split(source_codes[0], index_size=256, data_size=48)
+        self.assert_gather_entry_split(source_codes[0], index_size=256, data_size=48)
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
     # -- stick-aligned vs partial-last-stick index-entry counts -----------
@@ -1202,9 +1282,10 @@ class _GatherMulticoreScenarios:
 
     def test_work_division_index_split_aligned_six_sticks(self):
         """Stick-aligned index with exactly 6 sticks (P=192): a non-power-of-two
-        stick count, so the split is the largest divisor of 6 that fits the core
-        count -- 6 at SENCORES>=6, 3 at 4 cores, 2 at 2 -- exercising the
-        SENCORES=6 case. Complements the 8- and 32-stick aligned cases.
+        stick count, so up to 6 cores the split is the largest divisor of 6 that
+        fits the core count -- 6 at SENCORES=6, 3 at 4 cores, 2 at 2 -- exercising
+        the SENCORES=6 case; with more cores the index is spread and splits per
+        entry. Complements the 8- and 32-stick aligned cases.
         """
 
         def make():
@@ -1214,12 +1295,14 @@ class _GatherMulticoreScenarios:
 
         fn = self._gather_fn
         _, source_codes = run_and_get_code(torch.compile(fn, dynamic=False), *make())
-        self.assert_indexed_dim_split(source_codes[0], index_size=192, data_size=64)
+        self.assert_gather_entry_split(source_codes[0], index_size=192, data_size=64)
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
     def test_work_division_index_split_partial_stick(self):
-        """Non-stick-aligned index (P=40 = one full stick + a partial second):
-        the entry dim stays on one core."""
+        """Non-stick-aligned index (P=40 = one full stick + a partial second): at
+        two cores the entry dim stays on one core; with more, the index is spread
+        one entry per stick, so the entry dim splits per entry and no core reads a
+        padding lane. The e2e leg checks the result under that split."""
 
         def make():
             x = torch.rand(128, 64, 256, dtype=torch.float16).to("spyre")
@@ -1228,11 +1311,12 @@ class _GatherMulticoreScenarios:
 
         fn = self._gather_fn
         _, source_codes = run_and_get_code(torch.compile(fn, dynamic=False), *make())
-        self.assert_entry_dim_unsplit(source_codes[0], index_size=40, data_size=64)
+        self.assert_gather_entry_split(source_codes[0], index_size=40, data_size=64)
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
     def test_work_division_index_split_partial_stick_mid(self):
-        """A larger partial-stick index (P=250) also stays unsplit."""
+        """A larger partial-stick index (P=250, 8 sticks) stays unsplit up to 8
+        cores and is spread, splitting per entry, beyond."""
 
         def make():
             x = torch.rand(128, 64, 256, dtype=torch.float16).to("spyre")
@@ -1241,11 +1325,12 @@ class _GatherMulticoreScenarios:
 
         fn = self._gather_fn
         _, source_codes = run_and_get_code(torch.compile(fn, dynamic=False), *make())
-        self.assert_entry_dim_unsplit(source_codes[0], index_size=250, data_size=64)
+        self.assert_gather_entry_split(source_codes[0], index_size=250, data_size=64)
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
     def test_work_division_index_split_partial_stick_full(self):
-        """A full-scale partial-stick index (P=1000) also stays unsplit."""
+        """A full-scale partial-stick index (P=1000, 32 sticks) is never spread at
+        up to 32 cores, so it stays unsplit."""
 
         def make():
             x = torch.rand(128, 64, 256, dtype=torch.float16).to("spyre")
@@ -1254,7 +1339,7 @@ class _GatherMulticoreScenarios:
 
         fn = self._gather_fn
         _, source_codes = run_and_get_code(torch.compile(fn, dynamic=False), *make())
-        self.assert_entry_dim_unsplit(source_codes[0], index_size=1000, data_size=64)
+        self.assert_gather_entry_split(source_codes[0], index_size=1000, data_size=64)
         self._stage_and_e2e(fn, *make(), expect=GATHER_OP_SPEC)
 
     def test_work_division_partial_stick_unsplit_by_indirect_rule(self):
@@ -1262,7 +1347,8 @@ class _GatherMulticoreScenarios:
 
         The planner sees a gather's only direct input, the index, whose stick dim
         differs from the output's, so the restickify-padding rule also blocks the
-        dim. With that rule disabled the entry dim must still stay on one core.
+        dim. With that rule disabled the entry dim must still stay on one core. The
+        index is not spread here, which would leave no partial stick to guard.
         """
 
         def make():
@@ -1275,7 +1361,12 @@ class _GatherMulticoreScenarios:
             "restickify_padding_blocked_vars",
             return_value=ConstraintResult(),
         )
-        with no_restickify_rule:
+        no_spread = patch(
+            "torch_spyre._inductor.enforce_indirect_access_layout."
+            "_spread_small_gather_index",
+            side_effect=lambda graph, op: op,
+        )
+        with no_restickify_rule, no_spread:
             _, source_codes = run_and_get_code(
                 torch.compile(self._gather_fn, dynamic=False), *make()
             )
@@ -1310,6 +1401,44 @@ class _GatherMulticoreScenarios:
 
     def test_gather_index_padding_past_table_fp32(self):
         self._gather_with_index_padding(torch.float32, 1000)
+
+    # -- partial-stick gather output: same layout as a fresh tensor --------
+    def _gather_feeds_graph_compiled_on_fresh_tensor(self, entries):
+        """A partial-stick gather output reuses a graph compiled on a fresh tensor.
+
+        The consumer is compiled first on a fresh tensor of the output's shape,
+        as a decoder block is during warmup. The Dynamo layout guard compares
+        whole device layouts, so a gather output padded past its entry count
+        recompiles the consumer. The table is two sticks wide, so an output whose
+        layout does not describe its allocation reads the second stick column
+        from the wrong addresses.
+        """
+        cols = 128
+        table = torch.rand(300, cols, dtype=torch.float16).to("spyre")
+        rows = torch.randint(0, 300, (entries,), dtype=torch.int32)
+        expected = table.cpu()[rows.long()]
+        gather = torch.compile(lambda t, i: torch.index_select(t, 0, i), dynamic=False)
+        consumer = torch.compile(lambda hidden: hidden * 2.0, dynamic=False)
+        with fresh_cache():
+            gathered = gather(table, rows.to("spyre"))
+            consumer(torch.zeros(entries, cols, dtype=torch.float16).to("spyre"))
+            counters.clear()
+            doubled = consumer(gathered)
+        self.assertEqual(
+            counters["stats"]["unique_graphs"],
+            0,
+            "the consumer recompiled for the gather output's layout",
+        )
+        torch.testing.assert_close(gathered.cpu(), expected, atol=0, rtol=0)
+        torch.testing.assert_close(doubled.cpu(), expected * 2.0, atol=0, rtol=0)
+
+    def test_gather_one_partial_stick_feeds_graph_compiled_on_fresh_tensor(self):
+        """P=4: a single partial index stick, as in a small decode bucket."""
+        self._gather_feeds_graph_compiled_on_fresh_tensor(4)
+
+    def test_gather_partial_last_stick_feeds_graph_compiled_on_fresh_tensor(self):
+        """P=40: one full index stick plus a partial second."""
+        self._gather_feeds_graph_compiled_on_fresh_tensor(40)
 
     # -- shared value table: cross-core read correctness ------------------
     def test_gather_cross_core_shared_value(self):
@@ -1359,8 +1488,7 @@ class _EmbeddingAllIndexBucketsScenario:
     The index is int32 (32 entries/stick), so ceil(N/32) is the number of index
     sticks. For each count s:
       N = s*32 - offset  (offset ∈ [1,31] seeded from s)
-      → N is non-stick-aligned, _pad_output_for_stick_aligned_split fires
-      → the partial-stick entry dim stays on one core
+      → N is non-stick-aligned, so the entry dim stays on one core
       → classified as GATHER_OP_SPEC, then validated end-to-end on the backend.
     """
 
@@ -1698,6 +1826,171 @@ def test_gather_stick_indexed_32bit(dtype):
     idx = torch.tensor([3, 17, 40, 5], dtype=torch.int32)
     out = torch.compile(lambda x, i: x[i])(x.to("spyre"), idx.to("spyre"))
     torch.testing.assert_close(out.cpu(), x[idx], atol=0, rtol=0)
+
+
+# ---------------------------------------------------------------------------
+# Per-core span of a large gather
+#
+# Work division cannot split a gather's data dims, so past the 256 MB
+# per-core span the op runs as a loop over blocks of the table's rows.
+# A gather is a pure copy, so every case below requires an exact match.
+# ---------------------------------------------------------------------------
+
+_MOE_DOWN_PROJ = (32, 2880, 2880)  # gpt-oss-20b, 15.8 MB per expert
+_MOE_GATE_UP = (32, 2880, 5760)  # gpt-oss-20b, 31.6 MB per expert
+# 8 MB per entry, so 32 entries land exactly on the 256 MB span limit and the
+# sweep below crosses it without allocating a production-sized table.
+_SPAN_SWEEP_TABLE = (8, 2048, 2048)
+
+
+def _assert_gather_matches_cpu(table_shape, idx_shape, dtype=torch.bfloat16):
+    """Compile ``table[idx]`` and require the identical bit pattern back."""
+    torch._dynamo.reset()
+    table = torch.randn(*table_shape, dtype=dtype)
+    idx = torch.randint(0, table_shape[0], idx_shape, dtype=torch.int64)
+    out = torch.compile(lambda t, i: t[i], dynamic=False)(
+        table.to("spyre"), idx.to("spyre")
+    )
+    torch.testing.assert_close(out.cpu(), table[idx], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("experts", [4, 44], ids=lambda n: f"{n}experts")
+def test_moe_gather_down_proj_model_sizes(experts):
+    """``down_proj[expert_ids]`` at a shipping model's size.
+
+    Decode selects 4 experts, 63 MB, which fits outright. An 11-token top-4
+    prefill selects 44, and 44 x 15.8 MB admits no legal core split: one index
+    stick of entries is 32 rows, already 506 MB.
+    """
+    _assert_gather_matches_cpu(_MOE_DOWN_PROJ, (experts,))
+
+
+@pytest.mark.parametrize("experts", [4, 44], ids=lambda n: f"{n}experts")
+def test_moe_gather_gate_up_proj_model_sizes(experts):
+    """``gate_up_proj[expert_ids]``, the wider half of the same MoE layer."""
+    _assert_gather_matches_cpu(_MOE_GATE_UP, (experts,))
+
+
+@pytest.mark.parametrize("entries", [1, 2, 16, 31, 32, 33, 48, 63, 64])
+def test_gather_span_entry_count_sweep(entries):
+    """Entry counts either side of the span limit, on one table.
+
+    At 8 MB per entry the limit falls at exactly 32 entries, so this covers
+    outputs that fit outright (1 to 32), the boundary itself, and outputs that
+    only run once the data dim is tiled (33 to 64) -- including 33 and 63,
+    which are not a whole number of index sticks, so no core split is legal.
+    """
+    _assert_gather_matches_cpu(_SPAN_SWEEP_TABLE, (entries,))
+
+
+@pytest.mark.parametrize(
+    "idx_shape", [(4, 4), (11, 4), (8, 8)], ids=lambda s: f"{s[0]}x{s[1]}"
+)
+def test_gather_span_two_dim_index(idx_shape):
+    """A ``[tokens, top_k]`` index, the shape MoE routing actually produces.
+
+    A 2-D index gives the output two entry dims instead of one, so the same
+    span question is asked on a different coordinate geometry.
+    """
+    _assert_gather_matches_cpu(_SPAN_SWEEP_TABLE, idx_shape)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_gather_span_dtypes(dtype):
+    """The span limit is a byte count, so a tiled gather must hold for either
+    2-byte dtype.
+
+    The reference is the table as the device holds it, not the host tensor: an
+    fp16 table loses mantissa bits on the transfer, which happens before the
+    gather. Against the device's own values the gather is exact for both.
+    """
+    torch._dynamo.reset()
+    table = torch.randn(*_SPAN_SWEEP_TABLE, dtype=dtype)
+    idx = torch.randint(0, _SPAN_SWEEP_TABLE[0], (48,), dtype=torch.int64)
+    on_device = table.to("spyre")
+    expected = on_device.cpu()[idx]
+    out = torch.compile(lambda t, i: t[i], dynamic=False)(on_device, idx.to("spyre"))
+    torch.testing.assert_close(out.cpu(), expected, atol=0, rtol=0)
+
+
+@expects_raise
+def test_gather_span_unfactorable_data_dim_is_rejected():
+    """A data dim with no useful divisor cannot be tiled, and says so.
+
+    Tiling and work division both need an exact divisor of the overflowing dim.
+    2879 is prime, so neither has one and the compile reports the span error
+    instead of emitting a tile that still overflows. Tiling the other data
+    dim does not rescue it either: the collector buffer keeps 2879 outermost.
+    """
+    torch._dynamo.reset()
+    table = torch.randn(8, 2879, 2880, dtype=torch.bfloat16)
+    idx = torch.randint(0, 8, (44,), dtype=torch.int64)
+    with pytest.raises(InductorError, match="per-core tensor span"):
+        torch.compile(lambda t, i: t[i], dynamic=False)(
+            table.to("spyre"), idx.to("spyre")
+        )
+
+
+# ---------------------------------------------------------------------------
+# F.embedding on a large vocab table
+#
+# A vocab table runs only because nn.Embedding uploads it in the gather's own
+# layout, so the span follows the sequence length rather than the vocab size.
+# Moved as a plain tensor it keeps the default tiling and has to be re-copied,
+# a relayout no core split fits -- the last test here.
+# ---------------------------------------------------------------------------
+
+# vocab, hidden, prefill seq_len, model -- five shipping models' tables.
+_VOCAB_TABLES = [
+    (262144, 2816, 34, "gemma-4-26B"),
+    (201088, 2880, 11, "gpt-oss-20b"),
+    (131072, 5120, 14, "Ministral-3-14B"),
+    (131072, 5120, 855, "Mistral-Small-3.2-24B"),
+    (152064, 3584, 39, "Qwen2.5-7B"),
+]
+
+_EMBEDDING_CASES = [
+    (vocab, hidden, seq_len, f"{model}-{phase}")
+    for vocab, hidden, prefill, model in _VOCAB_TABLES
+    for seq_len, phase in ((1, "decode"), (prefill, "prefill"))
+]
+
+
+@pytest.mark.parametrize(
+    "vocab,hidden,seq_len",
+    [case[:3] for case in _EMBEDDING_CASES],
+    ids=[case[3] for case in _EMBEDDING_CASES],
+)
+def test_embedding_vocab_table_model_sizes(vocab, hidden, seq_len):
+    """nn.Embedding at each shipping table size, decode and prefill."""
+    torch._dynamo.reset()
+    emb = torch.nn.Embedding(vocab, hidden, dtype=torch.bfloat16)
+    ids = torch.randint(0, vocab, (1, seq_len), dtype=torch.int64)
+    # nn.Module.to() moves in place, so take the reference before moving.
+    expected = emb(ids)
+    emb.to("spyre")
+    out = torch.compile(lambda m, i: m(i), dynamic=False)(emb, ids.to("spyre"))
+    torch.testing.assert_close(out.cpu(), expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("seq_len", [1, 34], ids=["decode", "prefill"])
+def test_embedding_plain_tensor_table(seq_len):
+    """F.embedding on a vocab table moved as a plain tensor.
+
+    The table arrives in the default layout, so a relayout copy of all 1.38 GB
+    is inserted ahead of the gather. No core split fits that copy, so it runs
+    as sequential trips over blocks of the table. Uploading in gather layout
+    (the test above) skips it; this pins that the slow route is still correct.
+    """
+    torch._dynamo.reset()
+    vocab, hidden = 262144, 2816
+    weight = torch.randn(vocab, hidden, dtype=torch.bfloat16)
+    ids = torch.randint(0, vocab, (1, seq_len), dtype=torch.int64)
+    expected = torch.nn.functional.embedding(ids, weight)
+    out = torch.compile(torch.nn.functional.embedding, dynamic=False)(
+        ids.to("spyre"), weight.to("spyre")
+    )
+    torch.testing.assert_close(out.cpu(), expected, atol=0, rtol=0)
 
 
 if __name__ == "__main__":

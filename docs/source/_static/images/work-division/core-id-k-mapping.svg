@@ -110,5 +110,5 @@
   <text class="pairtxt" x="126" y="396" text-anchor="middle">adjacent</text>
   <text class="costok" x="380" y="396" text-anchor="middle">PSUM accumulation is a single ring hop</text>
 
-  <text x="380" y="440" text-anchor="middle" class="caption">core_to_slice_mapping in core_mapping.py, gated by SPYRE_CORE_ID_K_FAST_EMISSION (default on).</text>
+  <text x="380" y="440" text-anchor="middle" class="caption">core_to_slice_mapping in core_mapping.py.</text>
 </svg>

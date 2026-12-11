@@ -731,6 +731,16 @@ Environment Variables
      - Wall-clock budget for one CP-SAT solve (default ``60``; ``0``
        disables the limit). Applies separately to each optimization phase.
        A timeout may return a feasible plan without proving optimality.
+   * - ``CPSAT_TABLE_LOWERING``
+     - Lower the CP-SAT cost objective from exact element tables
+       (``scratchpad/cpsat_table_lowering.py``) instead of the CP-SAT
+       printer (default ``0``). An objective the tables cannot lower raises
+       ``TableLoweringError``, with no fallback: no handler catches it, so
+       the compile fails. With it on, the cost expression of auto coarse
+       tiling is lowered too
+   * - ``CPSAT_TABLE_CAP``
+     - The largest table the table lowering makes, in entries
+       (``config.cpsat_table_cap``; default ``8192``)
    * - ``HBM_POOL_PLANNING``
      - Enable HBM-pool planning for intermediates not in LX
        (default ``1``)
@@ -746,10 +756,10 @@ Environment Variables
        and ``0``/``false``/``no``; invalid values raise an error. The resolved
        boolean is part of the kernel cache key. See
        :doc:`/compiler/working_set_reduction` for Python configuration.
-   * - ``SPYRE_CORE_ID_K_FAST_EMISSION``
-     - Permute physical core IDs at SDSC emission so K-collaborator cores
-       sit on adjacent ring positions, reducing PSUM chain hops (default
-       ``1``)
+   * - ``SPYRE_K_FAST_PLAIN_REDUCTIONS``
+     - Give split plain reductions (sum, mean, max, min, prod, exx2, absmax and
+       quantscalepertokenfp8) the K-fast core order of split-K matmuls, so the
+       cores that share one output slice get adjacent core IDs (default ``1``)
    * - ``BUNDLE_SYMBOLIC_ARGS``
      - Emit LPDDR5 tensor addresses as runtime symbols rather than baked
        integers (default ``1``)
@@ -791,8 +801,6 @@ Environment Variables
    * - ``MAX_BUCKETS``
      - Maximum number of buckets, ``max / granularity``, a declared dimension
        may have (default ``256``)
-   * - ``MIN_DEFAULT_GRANULARITY``
-     - Minimum default granularity for work division (default ``4``)
    * - ``SPYRE_INDUCTOR_IGNORE_WORK_DIV_HINTS``
      - Ignore ``spyre_hint(work_div={...})`` work-division hints and use
        the automatic work-distribution planner (default ``0``)

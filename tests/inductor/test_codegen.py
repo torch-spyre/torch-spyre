@@ -12,11 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import warnings
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import regex as re
 import sympy
 import torch
 from torch._inductor.exc import InductorError
@@ -35,51 +33,24 @@ from torch_spyre._C import (
 )
 from torch_spyre._inductor import config
 from torch_spyre._inductor.codegen.compute_ops import (
-    SymbolKind,
-    _per_core_symbolic_dim_info,
-    _symbolic_split_info,
-    _tensor_has_symbolic_split,
     core_idx_to_slice_offset,
     generate_constant_info,
 )
 from torch_spyre._inductor.codegen import superdsc
 from torch_spyre._inductor.codegen.superdsc import (
     _align_pool_dim_labels,
-    _resolve_sdsc_size,
+    _concretize_for_sdsc,
     compile_op_spec,
     parse_op_spec,
 )
 from torch_spyre._inductor.core_mapping import derive_operation_mapping
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.op_spec import OpSpec, TensorArg
-from utils_inductor import mock_backend_compiler
-from torch_spyre._inductor.spyre_kernel import simplify_op_spec
-from torch_spyre._inductor.work_division import (
-    _collect_symbol_metadata,
-    _effective_size,
-    _valid_divisor_basis,
-    adjust_it_space_for_sticks,
+from utils_inductor import mock_backend_compiler, total_core_split
+from torch_spyre._inductor.spyre_kernel import (
+    _check_staggered_reduction_reads_live_elements,
+    simplify_op_spec,
 )
-
-
-def _total_core_split(source: str) -> int:
-    """Return the product of split factors in the emitted ``iteration_space``.
-
-    Co-optimization spreads the work division across several ``c`` dims rather
-    than loading all cores onto ``c0``, so the total core usage is the product
-    of the per-dim split factors (e.g. ``c0:(256, 2), c1:(128, 4), c2:(512, 4)``
-    uses ``2 * 4 * 4 == 32`` cores).
-    """
-    match = re.search(r"iteration_space=\{([^}]*)\}", source)
-    assert match, "no iteration_space found in emitted source"
-    factors = [
-        int(f) for f in re.findall(r"sympify\('\d+'\),\s*(\d+)\)", match.group(1))
-    ]
-    assert factors, f"no split factors found in {match.group(1)!r}"
-    product = 1
-    for f in factors:
-        product *= f
-    return product
 
 
 class TestSpyreConfig(InductorTestCase):
@@ -98,7 +69,7 @@ class TestSpyreConfig(InductorTestCase):
         FileCheck().check("sdsc_fused_abs").run(source_codes[0])
         # Co-optimization spreads the split across dims; the product of the
         # per-dim split factors must add up to the configured core count.
-        self.assertEqual(_total_core_split(source_codes[0]), config.sencores)
+        self.assertEqual(total_core_split(source_codes[0]), config.sencores)
 
     @config.patch({"sencores": 64})
     def test_config_too_many_sencores(self):
@@ -123,117 +94,7 @@ class TestSpyreConfig(InductorTestCase):
         FileCheck().check("sdsc_fused_abs").run(source_codes[0])
         # Co-optimization spreads the split across dims; the product of the
         # per-dim split factors must add up to the configured core count.
-        self.assertEqual(_total_core_split(source_codes[0]), config.sencores)
-
-    @config.patch({"sencores": 32})
-    def test_symbolic_batch_dim_pointwise_split(self):
-        """Symbolic batch dim must split by ``granularity`` not ``max_size`` (#2287).
-
-        ``[s, 128]`` fp16 with ``s in [64, 1024]`` (granularity = 64). The planner picks the largest
-        divisor of granularity ≤ SENCORES = 32, so the batch dim absorbs all
-        32 cores and the static stick dim gets split 1.
-        """
-        fn = torch.add
-        x = torch.randn((1024, 128), dtype=torch.float16)
-        y = torch.randn_like(x)
-        torch._dynamo.mark_dynamic(x, 0, min=64, max=1024)
-        torch._dynamo.mark_dynamic(y, 0, min=64, max=1024)
-        # dynamic=True not needed: mark_dynamic already makes dim 0 symbolic.
-        comp_fn = torch.compile(fn, dynamic=False)
-        _, source_codes = run_and_get_code(comp_fn, x.to("spyre"), y.to("spyre"))
-        # Iteration space embeds (size_expr, split). The symbolic batch dim's
-        # split must equal SENCORES=32; the static stick dim's split must be 1.
-        FileCheck().check("sdsc_fused_add").run(source_codes[0])
-        # Co-optimization spreads the split across dims; the product of the
-        # per-dim split factors must add up to the configured core count.
-        self.assertEqual(_total_core_split(source_codes[0]), config.sencores)
-
-    # ------------------------------------------------------------------
-    # Unit tests for the symbolic-shape sidecar in work_division.py
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _mock_v(lower=None, upper=None, optimization_hint=None):
-        """
-        Mock V whose ShapeEnv reports the given lower / upper bounds.
-        """
-        shape_env = SimpleNamespace(
-            bound_sympy=lambda _e: SimpleNamespace(lower=lower, upper=upper)
-        )
-        sizevars = SimpleNamespace(shape_env=shape_env)
-        if optimization_hint is not None:
-            sizevars.optimization_hint = lambda _e: optimization_hint
-        return SimpleNamespace(graph=SimpleNamespace(sizevars=sizevars))
-
-    def test_collect_symbol_metadata_opt_in(self):
-        """
-        User-marked dynamic dim (finite max) enters the metadata dict.
-        """
-        s0 = sympy.Symbol("s0", integer=True, positive=True)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            with (
-                patch(
-                    "torch_spyre._inductor.pass_utils.V",
-                    self._mock_v(lower=sympy.Integer(2), upper=sympy.Integer(512)),
-                ),
-                # Pinned at the old default: the test checks the divisor pick,
-                # not the current max_buckets default.
-                config.patch(max_buckets=32),
-            ):
-                result = _collect_symbol_metadata({s0: s0})
-        # max comes straight from the ShapeEnv upper bound;
-        # granularity is the smallest divisor of 512 with d >= 4 and
-        # 512/d <= 32 (the pinned cap), which is 16.
-        self.assertEqual(result, {s0: (512, 16)})
-
-    def test_collect_symbol_metadata_auto_dynamic_skipped(self):
-        """
-        Dynamo-promoted symbols (no finite max) are skipped, not assigned.
-        """
-        s0 = sympy.Symbol("s0", integer=True, positive=True)
-        with patch(
-            "torch_spyre._inductor.pass_utils.V",
-            self._mock_v(
-                lower=sympy.Integer(2), upper=sympy.oo, optimization_hint=1024
-            ),
-        ):
-            self.assertEqual(_collect_symbol_metadata({s0: s0}), {})
-
-    def test_dispatch_helpers_symbolic_vs_concrete(self):
-        """
-        ``_effective_size`` and ``_valid_divisor_basis`` dispatch on ``v in meta``.
-        """
-        s0 = sympy.Symbol("s0")
-        it_space = {s0: sympy.Integer(128)}
-        meta = {s0: (512, 16)}
-        # In meta: use the (max, granularity) tuple.
-        self.assertEqual(_effective_size(s0, it_space, meta), 512)
-        self.assertEqual(_valid_divisor_basis(s0, it_space, meta), 16)
-        # Not in meta: fall through to concretize_expr(it_space[v]).
-        self.assertEqual(_effective_size(s0, it_space, meta={}), 128)
-        self.assertEqual(_valid_divisor_basis(s0, it_space, meta={}), 128)
-
-    def test_symbolic_stick_dim_raises_unsupported(self):
-        """
-        A symbolic dim that lands on a tensor's stick coord is rejected.
-        This is a follow up work.
-        """
-        s0 = sympy.Symbol("s0", integer=True, positive=True)
-        # Minimal TensorDep stand-in: the function only reads
-        # device_coords[-1], dep.name, and layout.device_layout.elems_per_stick().
-        fake_td = SimpleNamespace(
-            dep=SimpleNamespace(name="fake_buf"),
-            layout=SimpleNamespace(
-                device_layout=SimpleNamespace(elems_per_stick=lambda: 64)
-            ),
-            device_coords=[s0],
-        )
-        with self.assertRaises(Unsupported) as cm:
-            adjust_it_space_for_sticks(
-                {s0: sympy.Integer(128)}, [fake_td], {s0: (512, 64)}
-            )
-        self.assertIn("symbolic stick dim", str(cm.exception))
+        self.assertEqual(total_core_split(source_codes[0]), config.sencores)
 
     def test_inplace_op_run_call_deduplicates_args(self):
         """An inplace op (x *= 2) must not pass the same tensor twice to .run().
@@ -357,22 +218,17 @@ class TestSpyreConfig(InductorTestCase):
         )
 
 
-class TestResolveSdscSize(InductorTestCase):
-    """Unit tests for superdsc._resolve_sdsc_size."""
+class TestConcretizeForSdsc(InductorTestCase):
+    """Unit tests for superdsc._concretize_for_sdsc."""
 
     def test_concrete_sympy_integer(self):
-        self.assertEqual(_resolve_sdsc_size(sympy.Integer(256), {}), 256)
+        self.assertEqual(_concretize_for_sdsc(sympy.Integer(256)), 256)
 
     def test_concrete_python_int(self):
-        self.assertEqual(_resolve_sdsc_size(128, {}), 128)
+        self.assertEqual(_concretize_for_sdsc(128), 128)
 
-    def test_symbolic_in_bounds_returns_max(self):
-        # bounds carries (max, granularity); index [0] is max.
-        s0 = sympy.Symbol("s0", integer=True, positive=True)
-        self.assertEqual(_resolve_sdsc_size(s0, {"s0": (1024, 64)}), 1024)
-
-    def test_symbolic_not_in_bounds_uses_guarding_hint(self):
-        # Symbol absent from bounds → _concretize_for_sdsc → guarding_hint_or_throw.
+    def test_symbolic_uses_guarding_hint(self):
+        # A size symbol resolves through guarding_hint_or_throw.
         # The SDSC/DeepTools boundary is correctness-critical, so it must resolve
         # the *true* concrete size (guarding_hint_or_throw), not an optimization
         # heuristic that could silently emit a fallback (e.g. sys.maxsize).
@@ -380,12 +236,12 @@ class TestResolveSdscSize(InductorTestCase):
         sizevars = SimpleNamespace(guarding_hint_or_throw=lambda _: 128)
         mock_v = SimpleNamespace(graph=SimpleNamespace(sizevars=sizevars))
         with patch("torch_spyre._inductor.codegen.superdsc.V", mock_v):
-            self.assertEqual(_resolve_sdsc_size(s0, {}), 128)
+            self.assertEqual(_concretize_for_sdsc(s0), 128)
 
-    def test_symbolic_not_in_bounds_raises_on_unbacked(self):
+    def test_symbolic_raises_on_unbacked(self):
         # An unbacked symbol at the SDSC boundary must fail loudly rather than
         # produce a bogus concrete size, so guarding_hint_or_throw's raise
-        # propagates out of _concretize_for_sdsc.
+        # propagates.
         s0 = sympy.Symbol("s0", integer=True, positive=True)
 
         def _raise(_e):
@@ -395,7 +251,7 @@ class TestResolveSdscSize(InductorTestCase):
         mock_v = SimpleNamespace(graph=SimpleNamespace(sizevars=sizevars))
         with patch("torch_spyre._inductor.codegen.superdsc.V", mock_v):
             with self.assertRaises(RuntimeError):
-                _resolve_sdsc_size(s0, {})
+                _concretize_for_sdsc(s0)
 
 
 class TestAlignPoolDimLabels(InductorTestCase):
@@ -447,149 +303,6 @@ class TestAlignPoolDimLabels(InductorTestCase):
     def test_wrong_rank_ranges_raises(self):
         with self.assertRaises(ValueError):
             _align_pool_dim_labels((2, 3, 8), 5)
-
-
-class TestSymbolKindDimension(InductorTestCase):
-    """Unit tests for the dimension variant added to compute_ops.SymbolKind."""
-
-    def test_factory_sets_all_fields(self):
-        sk = SymbolKind.dimension(granularity=64, max_value=1024, pytorch_sym="s0")
-        self.assertEqual(sk.kind, "dimension")
-        self.assertEqual(sk.granularity, 64)
-        self.assertEqual(sk.max_value, 1024)
-        self.assertEqual(sk.pytorch_sym, "s0")
-
-    def test_is_dimension_true(self):
-        sk = SymbolKind.dimension(granularity=64, max_value=1024, pytorch_sym="s0")
-        self.assertTrue(sk.is_dimension)
-
-    def test_address_fields_are_sentinels(self):
-        # Address-specific fields must not be set by the dimension factory so
-        # they don't collide with kernel/pool symbol-table entries.
-        sk = SymbolKind.dimension(granularity=64, max_value=1024, pytorch_sym="s0")
-        self.assertEqual(sk.arg_index, -1)
-        self.assertEqual(sk.base_sym_idx, -1)
-        self.assertEqual(sk.offset, 0)
-
-    def test_kernel_is_not_dimension(self):
-        self.assertFalse(SymbolKind.kernel(arg_index=0).is_dimension)
-
-    def test_pool_is_not_dimension(self):
-        self.assertFalse(SymbolKind.pool().is_dimension)
-
-
-class TestPerCoreSymbolicDimInfo(InductorTestCase):
-    """Unit tests for compute_ops._per_core_symbolic_dim_info."""
-
-    def test_no_symbolic_dims_returns_empty(self):
-        self.assertEqual(_per_core_symbolic_dim_info({}, {}), {})
-
-    def test_single_dim_no_split(self):
-        # work_slices == 1 means undivided: maxSize_/granularity_ pass through.
-        symbolic_dims = {"c0": ("s0", 64, 1024)}
-        work_slices = {sympy.Symbol("c0"): 1}
-        self.assertEqual(
-            _per_core_symbolic_dim_info(symbolic_dims, work_slices),
-            {"c0": {"maxSize_": 1024, "granularity_": 64}},
-        )
-
-    def test_single_dim_split_across_cores(self):
-        symbolic_dims = {"c0": ("s0", 64, 1024)}
-        work_slices = {sympy.Symbol("c0"): 4}
-        self.assertEqual(
-            _per_core_symbolic_dim_info(symbolic_dims, work_slices),
-            {"c0": {"maxSize_": 256, "granularity_": 16}},
-        )
-
-    def test_granularity_floors_at_one(self):
-        # granularity // wk_slices would floor to 0; result must clamp to 1
-        # so the runtime never sees a zero batch-size granularity.
-        symbolic_dims = {"c0": ("s0", 1, 1024)}
-        work_slices = {sympy.Symbol("c0"): 4}
-        result = _per_core_symbolic_dim_info(symbolic_dims, work_slices)
-        self.assertEqual(result["c0"], {"maxSize_": 256, "granularity_": 1})
-
-    def test_multiple_symbolic_dims_independent(self):
-        symbolic_dims = {
-            "c0": ("s0", 64, 1024),
-            "c1": ("s1", 32, 512),
-        }
-        work_slices = {
-            sympy.Symbol("c0"): 4,
-            sympy.Symbol("c1"): 2,
-        }
-        self.assertEqual(
-            _per_core_symbolic_dim_info(symbolic_dims, work_slices),
-            {
-                "c0": {"maxSize_": 256, "granularity_": 16},
-                "c1": {"maxSize_": 256, "granularity_": 16},
-            },
-        )
-
-
-class TestSdscJsonSymbolicDimSmoke(InductorTestCase):
-    """Smoke test: a symbolic iteration-space dim survives end-to-end through
-    compile_op_spec (parse_op_spec + generate_sdsc) into the emitted SDSC
-    JSON's dimToSymbolMapping_ / symbolicDimInfo_ fields.
-
-    Fixture uses a [512, 256] fp16 stick-layout tensor with the row dim
-    made symbolic. Because _resolve_sdsc_size resolves a symbolic dim to
-    its declared max (512), every downstream computation (padding,
-    stick-dim detection, core slicing) runs identically to the equivalent
-    concrete case -- only the symbolic_dims side-channel asserted on here
-    differs.
-    """
-
-    _DEVICE_SIZE = [4, 512, 64]
-    _HBM_BASE = 0x400000000
-
-    def _make_symbolic_op_spec(self) -> OpSpec:
-        c_row, c_col = sympy.Symbol("c_row"), sympy.Symbol("c_col")
-        s0 = sympy.Symbol("s0", integer=True, positive=True)
-        coords = [c_col // 64, c_row, sympy.Mod(c_col, 64)]
-
-        def _tensor_arg(is_input, arg_index, hbm_base):
-            return TensorArg(
-                is_input=is_input,
-                arg_index=arg_index,
-                device_dtype=DataFormats.SEN169_FP16,
-                device_size=list(self._DEVICE_SIZE),
-                device_coordinates=coords,
-                allocation={"hbm": hbm_base},
-            )
-
-        iteration_space = {
-            c_row: (s0, 1),
-            c_col: (sympy.Integer(256), 1),
-        }
-        return OpSpec(
-            op="add",
-            is_reduction=False,
-            iteration_space=iteration_space,
-            core_id_to_work_slice=derive_operation_mapping(iteration_space),
-            args=[
-                _tensor_arg(True, 0, self._HBM_BASE),
-                _tensor_arg(True, 1, self._HBM_BASE + 0x1000),
-                _tensor_arg(False, 2, self._HBM_BASE + 0x100000000),
-            ],
-            op_info={},
-            symbolic_dim_bounds={"s0": (512, 64)},  # (max, granularity)
-        )
-
-    def test_symbolic_dim_fields_in_sdsc_json(self):
-        op_spec = self._make_symbolic_op_spec()
-        sdsc_json, _, _, _ = compile_op_spec(idx=0, op_spec=op_spec, symbols=[])
-
-        top = next(iter(sdsc_json.values()))
-        dsc = next(iter(top["dscs_"][0].values()))
-
-        # "s0" is registered as dim-symbol id -1 and bound to the SDSC "mb"
-        # dim (c_row maps to the first non-output dim label for a 2-dim op).
-        self.assertEqual(dsc["dimToSymbolMapping_"], {"mb": [-1]})
-
-        for stage in ("ss_", "el_"):
-            sym_info = dsc["dataStageParam_"]["0"][stage]["symbolicDimInfo_"]
-            self.assertEqual(sym_info, {"mb": {"maxSize_": 512, "granularity_": 64}})
 
 
 class TestOverlappingWindowCoreOffsets(InductorTestCase):
@@ -1007,289 +720,6 @@ class TestSdscIgnoresSymbolIdentity(InductorTestCase):
                 )
 
 
-class TestSymbolKindKernelDerivedSymbolic(InductorTestCase):
-    """Unit tests for the kernel_derived_symbolic variant of SymbolKind, added
-    for per-core symbolic start addresses.
-
-    This is the SDSC-JSON marker only: is_derived_symbolic gates the SDSC
-    per-core registration. is_derived stays False so the existing bundle
-    kernel_derived addi branch does not match it (the real per-core arith
-    formula is a separate later PR).
-    """
-
-    def test_factory_sets_all_fields(self):
-        sk = SymbolKind.kernel_derived_symbolic(
-            arg_index=2,
-            core_idx=5,
-            split_count=8,
-            base_sym_idx=3,
-            pytorch_sym="s0",
-        )
-        self.assertEqual(sk.kind, "kernel_derived_symbolic")
-        self.assertEqual(sk.arg_index, 2)
-        self.assertEqual(sk.core_idx, 5)
-        self.assertEqual(sk.split_count, 8)
-        self.assertEqual(sk.base_sym_idx, 3)
-        self.assertEqual(sk.pytorch_sym, "s0")
-
-    def test_no_stride_stored_on_marker(self):
-        # This PR only tags the symbolic split; no per-element stride is
-        # computed here (that is the bundle-arm follow-up), so offset stays at
-        # its default sentinel.
-        sk = SymbolKind.kernel_derived_symbolic(
-            arg_index=0,
-            core_idx=1,
-            split_count=4,
-            base_sym_idx=0,
-            pytorch_sym="s0",
-        )
-        self.assertEqual(sk.offset, 0)
-
-    def test_is_derived_symbolic_true(self):
-        sk = SymbolKind.kernel_derived_symbolic(
-            arg_index=0,
-            core_idx=1,
-            split_count=4,
-            base_sym_idx=0,
-            pytorch_sym="s0",
-        )
-        self.assertTrue(sk.is_derived_symbolic)
-
-    def test_is_derived_strict_check(self):
-        # is_derived must be False so the existing bundle.py arith.addi branch
-        # (which matches kernel_derived) does not pick up this variant.
-        sk = SymbolKind.kernel_derived_symbolic(
-            arg_index=0,
-            core_idx=1,
-            split_count=4,
-            base_sym_idx=0,
-            pytorch_sym="s0",
-        )
-        self.assertFalse(sk.is_derived)
-        self.assertFalse(sk.is_pool)
-        self.assertFalse(sk.is_dimension)
-
-    def test_kernel_derived_is_distinguishable(self):
-        # kernel_derived and kernel_derived_symbolic share base_sym_idx
-        # semantics but must be distinguishable by the codegen.
-        concrete = SymbolKind.kernel_derived(base_sym_idx=0, offset=128, arg_index=0)
-        self.assertFalse(concrete.is_derived_symbolic)
-        self.assertTrue(concrete.is_derived)
-
-
-class TestSymbolicSplitPredicates(InductorTestCase):
-    """Unit tests for _symbolic_split_info and _tensor_has_symbolic_split.
-
-    The predicates decide whether a tensor's core split lands on a symbolic
-    dim, which is what gates per-core symbolic address emission in
-    generate_sdsc. Lightweight stubs avoid the full TensorArg / SDSCSpec
-    construction path.
-    """
-
-    _SYMBOLIC_DIMS_MB = {"mb": ("s0", 64, 1024)}
-    _MB_SYM = sympy.Symbol("mb")
-    _OUT_SYM = sympy.Symbol("out")
-
-    @staticmethod
-    def _stub_tensor(arg_index, scales, strides):
-        return SimpleNamespace(
-            arg_index=arg_index,
-            scales=scales,
-            strides=strides,
-        )
-
-    def test_symbolic_split_returns_info(self):
-        # mb is symbolic and split across 8 cores; the tensor uses it.
-        tensor = self._stub_tensor(
-            arg_index=0,
-            scales={self._MB_SYM: 1, self._OUT_SYM: 1},
-            strides={self._MB_SYM: 256, self._OUT_SYM: 1},
-        )
-        work_slices = {self._MB_SYM: 8, self._OUT_SYM: 1}
-        info = _symbolic_split_info(tensor, work_slices, self._SYMBOLIC_DIMS_MB)
-        self.assertEqual(info, ("mb", 8, "s0"))
-        self.assertTrue(
-            _tensor_has_symbolic_split(tensor, work_slices, self._SYMBOLIC_DIMS_MB)
-        )
-
-    def test_symbolic_dim_not_split_returns_none(self):
-        # mb is symbolic but work_slices == 1, so it is not actually split.
-        tensor = self._stub_tensor(
-            arg_index=0,
-            scales={self._MB_SYM: 1, self._OUT_SYM: 1},
-            strides={self._MB_SYM: 256, self._OUT_SYM: 1},
-        )
-        work_slices = {self._MB_SYM: 1, self._OUT_SYM: 8}
-        self.assertIsNone(
-            _symbolic_split_info(tensor, work_slices, self._SYMBOLIC_DIMS_MB)
-        )
-        self.assertFalse(
-            _tensor_has_symbolic_split(tensor, work_slices, self._SYMBOLIC_DIMS_MB)
-        )
-
-    def test_no_symbolic_dims_returns_none(self):
-        tensor = self._stub_tensor(
-            arg_index=0,
-            scales={self._MB_SYM: 1, self._OUT_SYM: 1},
-            strides={self._MB_SYM: 256, self._OUT_SYM: 1},
-        )
-        work_slices = {self._MB_SYM: 8, self._OUT_SYM: 1}
-        self.assertIsNone(_symbolic_split_info(tensor, work_slices, {}))
-
-    def test_pool_tensor_skipped(self):
-        # Pool tensors have arg_index < 0 and no kernel base to derive from, so
-        # the predicate skips them even when a symbolic dim is split.
-        tensor = self._stub_tensor(
-            arg_index=-1,
-            scales={self._MB_SYM: 1, self._OUT_SYM: 1},
-            strides={self._MB_SYM: 256, self._OUT_SYM: 1},
-        )
-        work_slices = {self._MB_SYM: 8, self._OUT_SYM: 1}
-        self.assertIsNone(
-            _symbolic_split_info(tensor, work_slices, self._SYMBOLIC_DIMS_MB)
-        )
-
-    def test_reduced_or_broadcast_dim_skipped(self):
-        # scales <= 0 means the tensor reduces along or broadcasts against this
-        # dim, so its per-core address does not depend on the symbolic value.
-        tensor = self._stub_tensor(
-            arg_index=0,
-            scales={self._MB_SYM: -1, self._OUT_SYM: 1},
-            strides={self._MB_SYM: 0, self._OUT_SYM: 1},
-        )
-        work_slices = {self._MB_SYM: 8, self._OUT_SYM: 1}
-        self.assertIsNone(
-            _symbolic_split_info(tensor, work_slices, self._SYMBOLIC_DIMS_MB)
-        )
-
-
-class TestGenerateSdscSymbolicPerCoreAddresses(InductorTestCase):
-    """End-to-end at the SDSC-JSON layer: a symbolic-batch add with a per-core
-    split emits kernel_derived_symbolic per-core addresses.
-
-    Fixture mirrors TestSdscJsonSymbolicDimSmoke but with work_slices that
-    actually split the symbolic dim across 8 cores (s0 max=512, granularity=64).
-    This asserts on the SDSC JSON only. The real per-core arith formula and its
-    symbolDefinitions_ content are a separate later PR, so symbolDefinitions_
-    stays empty here.
-    """
-
-    _DEVICE_SIZE = [4, 512, 64]
-    _HBM_BASE = 0x400000000
-    _NUM_CORES = 8
-
-    def _make_symbolic_op_spec(self) -> OpSpec:
-        c_row, c_col = sympy.Symbol("c_row"), sympy.Symbol("c_col")
-        s0 = sympy.Symbol("s0", integer=True, positive=True)
-        coords = [c_col // 64, c_row, sympy.Mod(c_col, 64)]
-
-        def _tensor_arg(is_input, arg_index, hbm_base):
-            return TensorArg(
-                is_input=is_input,
-                arg_index=arg_index,
-                device_dtype=DataFormats.SEN169_FP16,
-                device_size=list(self._DEVICE_SIZE),
-                device_coordinates=coords,
-                allocation={"hbm": hbm_base},
-            )
-
-        iteration_space = {
-            c_row: (s0, self._NUM_CORES),
-            c_col: (sympy.Integer(256), 1),
-        }
-        return OpSpec(
-            op="add",
-            is_reduction=False,
-            iteration_space=iteration_space,
-            core_id_to_work_slice=derive_operation_mapping(iteration_space),
-            args=[
-                _tensor_arg(True, 0, self._HBM_BASE),
-                _tensor_arg(True, 1, self._HBM_BASE + 0x1000),
-                _tensor_arg(False, 2, self._HBM_BASE + 0x100000000),
-            ],
-            op_info={},
-            symbolic_dim_bounds={"s0": (512, 64)},
-        )
-
-    def test_per_core_symbolic_addresses_emitted(self):
-        op_spec = self._make_symbolic_op_spec()
-        sdsc_json, _, _, symbol_kinds = compile_op_spec(
-            idx=0, op_spec=op_spec, symbols=[]
-        )
-
-        top = next(iter(sdsc_json.values()))
-        dsc = next(iter(top["dscs_"][0].values()))
-
-        # The dim symbol s0 -> mb is still bound the same way; this change
-        # layers per-core symbols on top of the dim mapping.
-        self.assertEqual(dsc["dimToSymbolMapping_"], {"mb": [-1]})
-
-        # Every HBM tensor's allocate node carries the symbolic-address flag and
-        # a full per-core data_ map whose c>0 values are symbol id strings.
-        hbm_allocate_nodes = [
-            node
-            for node in dsc["scheduleTree_"]
-            if node.get("nodeType_") == "allocate" and node.get("component_") == "hbm"
-        ]
-        self.assertEqual(len(hbm_allocate_nodes), 3)
-
-        per_core_symbol_ids: list[int] = []
-        for node in hbm_allocate_nodes:
-            self.assertEqual(node["isStartAddrSymbolic_"], 1)
-            data = node["startAddressCoreCorelet_"]["data_"]
-            self.assertEqual(len(data), self._NUM_CORES)
-            for c in range(self._NUM_CORES):
-                key = f"[{c}, 0, 0]"
-                self.assertIn(key, data)
-                value = int(data[key])
-                # c>0 must be a negative symbol id: a positive value would mean
-                # the per-core symbolic path did not fire for that core.
-                if c > 0:
-                    self.assertLess(value, 0)
-                    per_core_symbol_ids.append(value)
-
-        # The dim-symbol id (-1) must not collide with any per-core address id.
-        self.assertNotIn(-1, per_core_symbol_ids)
-
-        # symbol_kinds carries the dim kinds followed by the address kinds.
-        # Exactly 3 HBM tensors * (NUM_CORES - 1) symbolic per-core addresses.
-        symbolic_kinds = [sk for sk in symbol_kinds if sk.is_derived_symbolic]
-        self.assertEqual(len(symbolic_kinds), 3 * (self._NUM_CORES - 1))
-        for sk in symbolic_kinds:
-            self.assertEqual(sk.split_count, self._NUM_CORES)
-            self.assertEqual(sk.pytorch_sym, "s0")
-            self.assertGreaterEqual(sk.core_idx, 1)
-
-        # This PR only tags the symbolic split; no per-element stride is stored
-        # on the marker (that is the bundle-arm follow-up), so offset stays at
-        # its default sentinel for every symbolic per-core symbol.
-        for sk in symbolic_kinds:
-            self.assertEqual(sk.offset, 0)
-
-        # SDSC-only change: the real per-core arith formula is a later PR, so
-        # symbolDefinitions_ stays empty.
-        self.assertEqual(top["symbolDefinitions_"], {})
-
-    def test_dim_symbol_ids_lower_magnitude_than_address_ids(self):
-        # Dim symbols must occupy the smallest-magnitude (closest to zero) ids
-        # in the SDSC's local range, before any address symbol. A future change
-        # that inverts this would silently shift bundle.mlir operand positions.
-        op_spec = self._make_symbolic_op_spec()
-        _, _, _, symbol_kinds = compile_op_spec(idx=0, op_spec=op_spec, symbols=[])
-        first_address = next(
-            i for i, sk in enumerate(symbol_kinds) if not sk.is_dimension
-        )
-        # All dimension kinds come before any address kind.
-        for sk in symbol_kinds[:first_address]:
-            self.assertTrue(sk.is_dimension)
-        for sk in symbol_kinds[first_address:]:
-            self.assertFalse(sk.is_dimension)
-        # And at least one symbolic per-core address was registered.
-        self.assertTrue(
-            any(sk.is_derived_symbolic for sk in symbol_kinds[first_address:])
-        )
-
-
 class TestClipConstants(InductorTestCase):
     def test_unbounded_limits_use_device_format(self):
         for data_format, limit, expected in (
@@ -1460,6 +890,77 @@ class TestMatmulReuseDims(InductorTestCase):
         )
 
 
+class TestMatmulCoordinateMask(InductorTestCase):
+    """A matmul masks the pure-padding lanes of one padded dim with 0.
+
+    The masked dim is K (iterated by both inputs but not the output) or,
+    failing that, N (iterated by the output and the kernel but not the
+    activation). The mask covers the lanes past the dim's logical extent.
+    """
+
+    def _compiled_matmul_specs(self, fn, *inputs) -> list:
+        captured = []
+        real_parse_op_spec = superdsc.parse_op_spec
+
+        def _spy(*args, **kwargs):
+            result = real_parse_op_spec(*args, **kwargs)
+            captured.append(result[0])
+            return result
+
+        with (
+            patch("torch_spyre.execution.kernel_runner.launch_jobplan"),
+            patch("torch_spyre.execution.kernel_runner.prepare_kernel"),
+            mock_backend_compiler(),
+            patch.object(superdsc, "parse_op_spec", side_effect=_spy),
+        ):
+            run_and_get_code(torch.compile(fn), *(t.to("spyre") for t in inputs))
+        specs = [s for s in captured if s.opfunc == "batchmatmul"]
+        self.assertTrue(specs, "no batchmatmul SDSC generated")
+        return specs
+
+    def _assert_masks(self, spec, name: str, n: int, padded_n: int):
+        (dim,) = spec.coordinate_masking
+        self.assertEqual(str(dim), name)
+        self.assertEqual(spec.iteration_space[dim], padded_n)
+        self.assertEqual(spec.coordinate_masking[dim], [[n, padded_n - n]])
+        constants = list(spec.constants)
+        self.assertEqual(constants[spec.masking_const_id], "samv-maskvalue")
+        self.assertEqual(spec.constants["samv-maskvalue"], 0.0)
+
+    def test_unaligned_n_is_masked(self):
+        x = torch.randn(64, 128, dtype=torch.float16)
+        w = torch.randn(128, 100, dtype=torch.float16)
+        for spec in self._compiled_matmul_specs(lambda a, b: a @ b, x, w):
+            self._assert_masks(spec, "out", 100, 128)
+
+    def test_batched_unaligned_n_and_k_masks_only_k(self):
+        # The backend masks one dim at a time; K wins over N, since K padding
+        # reaches valid outputs and N padding only the output's padding.
+        x = torch.randn(3, 64, 100, dtype=torch.float16)
+        w = torch.randn(3, 100, 90, dtype=torch.float16)
+        for spec in self._compiled_matmul_specs(lambda a, b: a @ b, x, w):
+            self._assert_masks(spec, "in", 100, 128)
+
+    def test_unaligned_k_is_masked(self):
+        # The activation's K padding lanes hold whatever its producer left
+        # there; against the kernel's zero-padded K rows, inf * 0 = NaN.
+        x = torch.randn(64, 32, dtype=torch.float16)
+        w = torch.randn(32, 64, dtype=torch.float16)
+        for spec in self._compiled_matmul_specs(lambda a, b: a @ b, x, w):
+            (dim,) = spec.coordinate_masking
+            self.assertEqual(str(dim), "in")
+            self.assertEqual(spec.iteration_space[dim], 64)
+            self.assertEqual(spec.coordinate_masking[dim], [[32, 32]])
+            self.assertEqual(spec.constants["samv-maskvalue"], 0.0)
+
+    def test_aligned_n_is_not_masked(self):
+        x = torch.randn(64, 128, dtype=torch.float16)
+        w = torch.randn(128, 128, dtype=torch.float16)
+        for spec in self._compiled_matmul_specs(lambda a, b: a @ b, x, w):
+            self.assertEqual(spec.coordinate_masking, {})
+            self.assertEqual(spec.masking_const_id, -1)
+
+
 class TestStaggeredFp32Consumer(InductorTestCase):
     """An op that keeps the staggered arrangement iterates the whole stick pair.
 
@@ -1497,3 +998,80 @@ class TestStaggeredFp32Consumer(InductorTestCase):
         sdsc_spec, _ = parse_op_spec(spec)
         sizes = sorted(int(size) for size in sdsc_spec.iteration_space.values())
         self.assertEqual(sizes, [4, 64])
+
+
+class TestStaggeredReductionGuard(InductorTestCase):
+    """A sum over a staggered stick dim is refused unless it reads the live lanes.
+
+    The guard admits an extent within 4 of a multiple of 64 (``r = extent % 64``,
+    ``min(r, 64 - r) <= 4``), for both staggered arrangements (#4014).
+    """
+
+    @staticmethod
+    def _sum_spec(ea, extent):
+        row, lane = sympy.symbols("c0 c1")
+        # The stick coordinate of the input is the reduced var; the output keeps row.
+        in_coords = [sympy.Integer(0), row, lane]
+        out_coords = [sympy.Integer(0), row]
+        iteration_space = {row: (sympy.Integer(2), 1), lane: (sympy.Integer(extent), 1)}
+        # A DL16_TO_FP32 operand is fp32 with 32 elements per stick. A FP32_TO_DL16
+        # operand is fp16-backed with 64 per stick; both write groups hold 64.
+        if ea == ElementArrangement.FP32_TO_DL16:
+            dtype, stick = DataFormats.SEN169_FP16, 64
+        else:
+            dtype, stick = DataFormats.IEEE_FP32, 32
+        return OpSpec(
+            op="sum",
+            is_reduction=True,
+            iteration_space=iteration_space,
+            args=[
+                TensorArg(
+                    is_input=True,
+                    arg_index=0,
+                    device_dtype=dtype,
+                    device_size=[1, 2, stick],
+                    device_coordinates=in_coords,
+                    allocation={"hbm": 0},
+                    element_arrangement=ea,
+                ),
+                TensorArg(
+                    is_input=False,
+                    arg_index=1,
+                    device_dtype=DataFormats.IEEE_FP32,
+                    device_size=[1, 2],
+                    device_coordinates=out_coords,
+                    allocation={"hbm": 0x100000},
+                ),
+            ],
+            op_info={},
+        )
+
+    def test_boundary_sizes(self):
+        # 4 past a multiple of 64 and 4 short of one are admitted, 5 either way not.
+        admitted = {1, 4, 60, 63, 64, 65, 68, 124, 128, 132}
+        rejected = {5, 32, 59, 69, 100, 123, 855}
+        for ea in (ElementArrangement.DL16_TO_FP32, ElementArrangement.FP32_TO_DL16):
+            for extent in sorted(admitted | rejected):
+                with self.subTest(ea=ea.name, extent=extent):
+                    spec = self._sum_spec(ea, extent)
+                    if extent in rejected:
+                        with self.assertRaisesRegex(
+                            Unsupported, "which holds them in groups of 64"
+                        ):
+                            _check_staggered_reduction_reads_live_elements(spec)
+                    else:
+                        _check_staggered_reduction_reads_live_elements(spec)
+
+    def test_standard_input_is_not_checked(self):
+        spec = self._sum_spec(ElementArrangement.STANDARD, 100)
+        _check_staggered_reduction_reads_live_elements(spec)
+
+    def test_reduction_off_the_stick_is_not_checked(self):
+        # The stick var is kept by the output, so the stick dim is not reduced.
+        spec = self._sum_spec(ElementArrangement.DL16_TO_FP32, 100)
+        spec.args[-1].device_coordinates = [
+            sympy.Integer(0),
+            sympy.Symbol("c0"),
+            sympy.Symbol("c1"),
+        ]
+        _check_staggered_reduction_reads_live_elements(spec)

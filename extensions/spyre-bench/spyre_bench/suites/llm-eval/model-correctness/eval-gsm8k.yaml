@@ -1,0 +1,48 @@
+# yaml-language-server: $schema=../../../core/schemas/resources.schema.json
+# The identity block lives here rather than in the adopter's defaults because its discriminators are
+# per task (`num_fewshot` is 2 for GSM8K and 0 for MMLU) and a per-suite default cannot vary by
+# Benchmark. The two values that are not the task's are read from the case instead: the model comes
+# from the slot row and the harness from the adopter's defaults, both through `workload.flags`,
+# which is the only free field the lm-eval workload type has.
+apiVersion: bench/v1alpha1
+kind: Benchmark
+metadata:
+  name: eval-gsm8k
+  description: GSM8K accuracy of the model under test, over the first fifty questions.
+spec:
+  type: quality
+  level: service
+  system: lm-eval-target
+  workload:
+    type: llm/lm-eval
+    inputs: [{name: tasks, dataset: gsm8k, subset: first-50, expect: {records: 50}}]
+    eval: {task: gsm8k, num_fewshot: 2, limit: 50}
+  metrics:
+    required: [llm.eval.exact_match]
+    headline: [llm.eval.exact_match]
+  run:
+    cache: warm
+    repeats: 1
+    timeout: 90m
+  identity:
+    mode: ingest
+    profile: generic
+    discriminators:
+      - {key: dataset, value: gsm8k}
+      - {key: harness, from: case.flags.eval_harness}
+      - {key: model, from: case.flags.eval_model}
+      - {key: num_fewshot, value: 2}
+      - {key: num_questions, value: 50}
+      - {key: record_type, value: quality}
+      - {key: task, value: gsm8k}
+  matrix:
+    name_template: eval_gsm8k_{model}_l50
+    axes:
+      model:
+        slot: eval_models
+        token: '{name}'
+        set:
+          tier: '{tier}'
+          est_hours: '{est_hours}'
+          workload.flags.eval_model: '{model}'
+          identity.name: eval_gsm8k_{name}_l50

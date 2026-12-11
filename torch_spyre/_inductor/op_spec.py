@@ -301,7 +301,7 @@ class TensorArg:
             level's own symbol, reprojected to
             device-element space via views.tiling_expr_to_device_expr, and summed into a
             single combined Expr. This is the sole tile-advance mechanism. ``None`` for
-            ops without loop_info/coarse tiling.
+            ops in no counted loop.
         work_division: Optional tensor-specific ownership used when it differs
             from the operation's work division.
         kernel_local: True when nothing outside the kernel that produced this
@@ -323,6 +323,17 @@ class TensorArg:
             sharded storage (core c reads or writes only chunk c, through its
             own start address, ``nonUnifiedAllocInHBM_``; see sharded_hbm.py);
             0 for ordinary storage. Checked against the real tensor at launch.
+        non_unified_shard_dim: The iteration-space symbol of the shard dim of
+            this tensor's sharding, when the tensor is sharded storage; None
+            otherwise. The sharded planner pins the work split on the shard
+            dim, and the codegen guard (``verify_non_unified_split``) checks
+            the committed split against this symbol, so a later pass that
+            re-divides the op on any other dim is rejected. Derived from the
+            tensor's placement against the same iteration space the SDSC is
+            emitted from (Inductor mints fresh index symbols per trace, so a
+            symbol captured at planning time can be renamed by scheduling);
+            the SDSC layer maps it to the emitted dim label alongside every
+            other symbol.
     """
 
     is_input: bool
@@ -340,11 +351,8 @@ class TensorArg:
     kernel_local: bool = False
     replicated_scalar: bool = False
     non_unified_shard_bytes: int = 0
+    non_unified_shard_dim: Symbol | None = None
     stride_map: list[int] | None = None
-
-    @property
-    def non_unified(self) -> bool:
-        return self.non_unified_shard_bytes > 0
 
 
 def is_lx_relayout_identity(
@@ -397,7 +405,7 @@ class OpSpec:
             outermost-first and builds per-level affine.apply stride maps, mapping
             each level's strides to the correct loop variable by explicit index.
         tiled_symbol_trip_counts: Maps each symbol appearing in tiled_symbols
-            to its own nesting level's trip count (CoarseTileInfo.loop_count
+            to its own nesting level's trip count (LoopMember.loop_count
             for that level). Used by SDSC codegen to compute each tiled
             tensor's full pre-tiling extent as
             (per-unit-step device element advance) * trip_count, without
@@ -416,12 +424,6 @@ class OpSpec:
     tiled_symbols: list[list[Symbol]] = dataclasses.field(default_factory=list)
     core_id_to_work_slice: dict[Symbol, Expr] | None = None
     tiled_symbol_trip_counts: dict[Symbol, int] = dataclasses.field(
-        default_factory=dict
-    )
-    # Maps PyTorch symbol name (e.g. 's97') -> (max, granularity) bounds.
-    # create_op_spec no longer populates it (it refuses mark_dynamic(max=...)
-    # sizes outside for_each_tile), so it is empty in every compile.
-    symbolic_dim_bounds: dict[str, tuple[int, int]] = dataclasses.field(
         default_factory=dict
     )
     # Full logical output ranges of the write/reduction node (NCHW for pools),
@@ -469,6 +471,38 @@ class UnimplementedOp:
     op: str
 
 
+@dataclasses.dataclass(frozen=True)
+class CountSource:
+    """Where a loop reads its trip count from device memory at run time.
+
+    The count stays in device memory, so the host never needs to see it. It is
+    an FP32 value holding a whole number of trips. Only a count stored in the
+    bundle's pool is supported for now, as the first value of a stick, typically
+    written by an earlier op in the same bundle. The code that builds a
+    CountSource checks that stick alignment from the count buffer's layout.
+
+    Plain integers only, so the record survives the generated-code round trip.
+
+    Attributes:
+        pool_offset: Byte offset of the count in the bundle's pool.
+        max_value: Largest count that can be read. The loop is planned for this
+            many trips, so it equals the owning ``LoopSpec.count``.
+        granularity: A number the count is always a multiple of.
+        outer_strides: Bytes the count moves per trip of each enclosing loop,
+            outermost first, one per enclosing loop. Empty reads one count for
+            every trip (as in decode). Prefill's expert loop over its tile loop
+            is ``(128,)``: one stick per expert, ``pool_offset + 128 * e``.
+            Under a chunk loop as well, ``(E * 128, 128)`` reads chunk b,
+            expert e at ``pool_offset + E*128 * b + 128 * e``. A 0 keeps the
+            count fixed across that loop.
+    """
+
+    pool_offset: int
+    max_value: int
+    granularity: int = 1
+    outer_strides: tuple[int, ...] = ()
+
+
 @dataclasses.dataclass
 class LoopSpec:
     """A counted loop whose body is a sequence of ops, possibly nested.
@@ -487,6 +521,16 @@ class LoopSpec:
             name. Resolved during kernel codegen, where the launch argument
             ordering is still live. A symbol that cannot be placed is left out,
             and bundle generation then refuses to declare a parameter for it.
+        count_from_buffer: When set, the loop runs as many trips as a count
+            read from device memory right before the loop starts. ``count``
+            then stays the static maximum, so every pass that reads it is
+            unchanged. None for every other loop.
+        pending_count_source: Compile time only. The ``(LoopCountSource,
+            enclosing induction variables)`` pair ``SpyreKernel.counted_loop``
+            records before pooling has placed the count buffer;
+            ``scheduler.resolve_count_sources`` turns it into
+            ``count_from_buffer`` and clears it. Always None in a finished
+            kernel: codegen refuses a loop that still has one.
 
     Each OpSpec in the body carries its own ``tiled_symbols`` list identifying
     which of its iteration-space symbols are tiled by the loop that directly
@@ -504,6 +548,10 @@ class LoopSpec:
     )
     count_symbol_sources: dict[str, tuple[int, int]] = dataclasses.field(
         default_factory=dict
+    )
+    count_from_buffer: CountSource | None = None
+    pending_count_source: tuple | None = dataclasses.field(
+        default=None, repr=False, compare=False
     )
 
 
@@ -536,8 +584,11 @@ def spyre_constant_tensor(const_val, device, dtype=torch.float16):
     (value, device, dtype). In-place mutation would corrupt all callers.
 
     Inductor enforces immutability via:
-      - SpyreConstantFallback.should_allocate() == False
+      - SpyreConstantFallback's buffer in V.graph.never_reuse_buffers, so no
+        later buffer or kernel output takes its storage
       - SpyreConstantFallback.get_mutation_names() == []
+      - SpyreConstantFallback.should_allocate() == False, so Inductor never
+        allocates a buffer of its own for the cached tensor
 
     Any pass that modifies this contract MUST update this function.
 
@@ -588,6 +639,119 @@ def spyre_constant_tensor(const_val, device, dtype=torch.float16):
             _CONSTANT_TENSOR_CACHE.popitem(last=False)  # Remove oldest (LRU)
 
         return t
+
+
+# Smallest coordinate buffer built, in elements.  Growth starts here and
+# doubles, so every cached length is a whole number of sticks at either served
+# width and a shorter request slices out of one without narrowing a stick.  Set
+# above one stick because a coordinate is small next to what reads it: 256
+# elements is 512 bytes at fp16, and starting there spares the doublings a mask
+# of ordinary extent would otherwise walk through on its first pass.
+_ARANGE_SEED_LEN = 256
+
+# Longest coordinate kept, per form.  A cached buffer lives for the process, so
+# without a bound one long request would pin its memory for good.  A longer
+# coordinate is assembled in the graph from the bound's, so it is never
+# requested here (``_arange_ramp`` in decompositions.py).  The
+# column is the costly form: a ``[N, 1]`` buffer spends a whole stick on each
+# element (128 bytes), against 2 or 4 for the ramp.  Its readers are mask rows,
+# which float16 and bfloat16 tile into blocks of at most 1024, so a few blocks'
+# worth covers them; the ramp's bound is 4 MB at float32.  Both are a seed
+# multiple by a power of two, so growth by doubling lands on them exactly.
+_ARANGE_MAX_LEN = {False: 1 << 20, True: 1 << 13}
+
+# One entry per (device, dtype, form), each holding the longest coordinate built
+# so far, up to its form's ``_ARANGE_MAX_LEN``.  Requests shorter than that are
+# served as slices, so an entry only ever grows: a coordinate buffer is a
+# prefix of every longer one, which a per-length cache cannot exploit.  The
+# ramp and the column are kept apart so a plain ``arange`` never builds the
+# costlier column.
+_ARANGE_TENSOR_CACHE: dict[tuple, tuple[int, torch.Tensor]] = {}
+
+
+def clear_arange_tensor_cache():
+    """Release every cached coordinate buffer.
+
+    Companion to ``clear_constant_tensor_cache`` for test isolation: a cached
+    coordinate outlives ``torch.compiler.reset()`` the same way a scalar
+    constant does.
+    """
+    _ARANGE_TENSOR_CACHE.clear()
+
+
+def _build_arange_tensor(length, device, dtype, column):
+    host = torch.arange(length, dtype=dtype)
+    if column:
+        host = host.unsqueeze(-1).clone()
+    return host.to(device)
+
+
+def spyre_arange_tensor(length, device, dtype=torch.float16, column=False):
+    """A cached coordinate of ``length``: the ramp, or a mask's row coordinate.
+
+    ``column=False`` gives the ``[length]`` ramp ``[0, length)``; ``column=True``
+    gives the ``[length, 1]`` form ``out[i][0] = i``.  The column is a distinct
+    buffer rather than a view of the ramp because a ``[N]`` vector admits exactly
+    one device layout (stick on its only dim), leaving ``ramp[:, None]`` against
+    ``ramp[None, :]`` with no feasible assignment.
+
+    WARNING: returns a view of a buffer shared across every forward pass, which
+    MUST NEVER be mutated in place.  Inductor upholds this via
+    ``SpyreArangeFallback``'s buffer in ``V.graph.never_reuse_buffers``, so no
+    later buffer or kernel output takes its storage, its empty
+    ``get_mutation_names()``, and ``should_allocate() == False``, so Inductor
+    never allocates a buffer of its own for it; any pass that changes that
+    contract must update this function.
+
+    The slice is taken here rather than left to the caller because
+    ``SpyreArangeFallback`` declares its device layout from the requested
+    length, so the result must be exactly that long while the buffer behind it
+    may be longer.  Slicing the column's leading dim keeps its trailing stick
+    dim whole.
+
+    Each form keeps only its longest request, up to ``_ARANGE_MAX_LEN``, and a
+    shorter one is served as a slice of it.  A request past that bound is
+    refused: the decomposition assembles a longer coordinate on device instead.
+    """
+    if isinstance(device, str):
+        device = torch.device(device)
+    if device.type != "spyre":
+        # Reached only from generated wrapper code, which emits the device the
+        # node was laid out for.
+        raise ValueError(f"spyre_arange_tensor requires a spyre device, got {device}")
+
+    length = int(length)
+    column = bool(column)
+    max_len = _ARANGE_MAX_LEN[column]
+    if length > max_len:
+        raise ValueError(
+            f"spyre_arange_tensor serves at most {max_len} elements, got {length}"
+        )
+
+    cache_key = ((device.type, device.index), dtype, column)
+
+    with _CACHE_LOCK:
+        cached = _ARANGE_TENSOR_CACHE.get(cache_key)
+
+    if cached is None or cached[0] < length:
+        # Build outside the lock: the host arange and the H2D copy are the
+        # expensive part and need no exclusion, and a duplicate build on a race
+        # is wasteful but correct.
+        grown = _ARANGE_SEED_LEN
+        while grown < length:
+            grown *= 2
+        entry = (grown, _build_arange_tensor(grown, device, dtype, column))
+
+        with _CACHE_LOCK:
+            cached = _ARANGE_TENSOR_CACHE.get(cache_key)
+            if cached is None or cached[0] < grown:
+                # A shorter entry is replaced rather than kept: any slice already
+                # handed out keeps its own reference, so the old buffer lives
+                # exactly as long as it is still read.
+                _ARANGE_TENSOR_CACHE[cache_key] = entry
+                cached = entry
+
+    return cached[1][:length]
 
 
 def find_unimplemented(specs: list) -> UnimplementedOp | None:
@@ -646,10 +810,6 @@ def format_op_spec_list(specs: list, indent: int = 0) -> str:
                 )
             if item.tiled_symbols:
                 lines.append(f"{prefix}  tiled_symbols={item.tiled_symbols}")
-            if item.symbolic_dim_bounds:
-                lines.append(
-                    f"{prefix}  symbolic_dim_bounds={item.symbolic_dim_bounds}"
-                )
         elif isinstance(item, UnimplementedOp):
             lines.append(f"{prefix}UnimplementedOp(op={item.op!r})")
         elif isinstance(item, _LoopClose):

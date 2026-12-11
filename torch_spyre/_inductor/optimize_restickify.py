@@ -36,6 +36,7 @@ from torch_spyre._C import SpyreTensorLayout, get_device_size_in_bytes
 from .constants import (
     RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT,
     RESTICKIFY_SUPPORTED_DEVICE_DTYPES,
+    STAGGERED_EAS,
 )
 from .pass_utils import (
     compute_restickify_needed,
@@ -47,6 +48,15 @@ from .pass_utils import (
 INF = math.inf
 
 logger = get_inductor_logger("optimize_restickify")
+
+
+def _weighted_device_bytes(stl: "SpyreTensorLayout") -> float:
+    """Device size of ``stl`` in bytes, weighted by its device dtype
+    (RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT)."""
+    return float(
+        get_device_size_in_bytes(stl)
+        * RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT[stl.device_dtype]
+    )
 
 
 class EdgeCostMap:
@@ -86,14 +96,48 @@ class EdgeCostMap:
     # can raise instead of silently skipping.
     INFEASIBLE: "SpyreTensorLayout" = object()  # type: ignore[assignment]
 
+    def _size1_target_pairs_with_synthetic_output(
+        self,
+        in_stl: "SpyreTensorLayout",
+        tgt: "SpyreTensorLayout",
+        target_stl: "SpyreTensorLayout",
+    ) -> bool:
+        """Whether restickify ``in_stl`` to ``tgt`` may feed an output laid out as ``target_stl``.
+
+        A restickify target whose stick has no variable (a size-1 stick, one
+        element per stick) is only valid for an op whose output stick is
+        synthetic too, as topk's and prod's are when the stick var is reduced.
+        Paired with an output whose stick is a real dim it compiles but reads the
+        padded buffer in the wrong order: rows after the first (and, for a view,
+        the first as well) return wrong data (#5850). ``_topk_layouts`` and
+        ``_reduction_layouts`` never offer that pairing as a candidate, and this
+        check keeps a later change to a candidate set or to the target
+        construction from introducing it: such an edge is infeasible, not
+        trusted.
+
+        A size-1 target is built STANDARD, so from a staggered ``in_stl``
+        (DL16_TO_FP32, e.g. an fp16 -> fp32 cast on device) it would drop the
+        stagger and read wrong data (#5856). Such an edge is infeasible too. The
+        check is per ``in_stl`` because one candidate set can mix STANDARD and
+        staggered inputs while sharing the synthetic output.
+        """
+        tgt_stick = device_coordinates(tgt, self.dep, None)[-1]
+        if tgt_stick.free_symbols:
+            return True
+        if in_stl.element_arrangement in STAGGERED_EAS:
+            return False
+        out_stick = device_coordinates(target_stl, self._target_dep, None)[-1]
+        return not out_stick.free_symbols
+
     def _compute_and_cache_cost(
         self, in_stl: "SpyreTensorLayout", target_stl: "SpyreTensorLayout"
     ) -> None:
         """Populate _cost and _layout for (in_stl, target_stl).
 
-        Cost is 0 if stick-compatible, the input device size in bytes weighted by the
-        device dtype (RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT; 32-bit formats cost 2x fp16
-        per byte) if restickifiable, or INF if infeasible.
+        Cost is 0 if stick-compatible, the larger of the input and restickify-target
+        device sizes in bytes, each weighted by its device dtype
+        (RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT; 32-bit formats cost 2x fp16 per byte)
+        if restickifiable, or INF if infeasible.
         _layout stores:
           None               — compatible, no restickify needed
           INFEASIBLE         — restickify needed but compute_restickify_target_layout returned None
@@ -123,6 +167,15 @@ class EdgeCostMap:
                         in device_coordinates(tgt, self.dep, None)[-1].free_symbols
                     ):
                         tgt = None
+        if (
+            needed
+            and tgt is not None
+            and self._forbidden_stick_sym is not None
+            and not self._size1_target_pairs_with_synthetic_output(
+                in_stl, tgt, target_stl
+            )
+        ):
+            tgt = None
         if not needed:
             cost = 0.0
             self._layout[in_stl][target_stl] = None
@@ -130,10 +183,9 @@ class EdgeCostMap:
             cost = INF  # infeasible restickify
             self._layout[in_stl][target_stl] = EdgeCostMap.INFEASIBLE
         else:
-            cost = float(
-                get_device_size_in_bytes(in_stl)
-                * RESTICKIFY_DEVICE_DTYPE_COST_WEIGHT[in_stl.device_dtype]
-            )
+            # A restickify reads the input and writes the target, so the larger of
+            # the two bounds its cost: a padded target costs more than its input.
+            cost = max(_weighted_device_bytes(in_stl), _weighted_device_bytes(tgt))
             self._layout[in_stl][target_stl] = tgt
         self._cost[in_stl][target_stl] = cost
 
@@ -676,6 +728,8 @@ def compute_future_min_cost(
 def _compute_last_use(operations: list, step_of: "dict[str, int]") -> "dict[str, int]":
     """Return last_use[op_name] = step of its last consumer. Graph outputs are absent;
     callers use .get(name, -1) so absent entries never satisfy > current_step."""
+    # ``step_of`` is program order used as a decision order over layout choices,
+    # not as execution: it is not a runtime lifetime (AGENTS.md, "Loop questions").
     last_use: dict[str, int] = {}
     for op in operations:
         if not hasattr(op, "layouts"):

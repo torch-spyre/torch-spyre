@@ -34,6 +34,7 @@ from torch_spyre._C import (
 )
 from torch_spyre._inductor.codegen.compute_ops import SymbolKind
 from torch_spyre._inductor.op_spec import (
+    CountSource,
     DebugHandle,
     IndirectAccess,
     LoopSpec,
@@ -84,7 +85,6 @@ def _op(
     op_info=None,
     tiled_symbols=None,
     tiled_symbol_trip_counts=None,
-    symbolic_dim_bounds=None,
     node_output_ranges=None,
     completed_producer_cores=(),
 ) -> OpSpec:
@@ -97,9 +97,6 @@ def _op(
         tiled_symbols=[] if tiled_symbols is None else tiled_symbols,
         tiled_symbol_trip_counts=(
             {} if tiled_symbol_trip_counts is None else tiled_symbol_trip_counts
-        ),
-        symbolic_dim_bounds=(
-            {} if symbolic_dim_bounds is None else symbolic_dim_bounds
         ),
         node_output_ranges=node_output_ranges,
         completed_producer_cores=completed_producer_cores,
@@ -159,6 +156,29 @@ class TestKernelProvenanceDescriptor:
 
         assert result.completed_producer_cores == producers
 
+    def test_device_read_count_changes_bundle_identity(self):
+        def key(source):
+            loop = LoopSpec(
+                count=Integer(4), body=[_op(None)], count_from_buffer=source
+            )
+            return build_kernel_provenance_descriptor([_op(None), loop]).key
+
+        plain = key(None)
+        at_0 = key(CountSource(pool_offset=0, max_value=4))
+        at_128 = key(CountSource(pool_offset=128, max_value=4))
+
+        assert len({plain, at_0, at_128}) == 3
+
+    def test_device_read_count_strides_change_bundle_identity(self):
+        def key(strides):
+            source = CountSource(pool_offset=0, max_value=4, outer_strides=strides)
+            loop = LoopSpec(
+                count=Integer(4), body=[_op(None)], count_from_buffer=source
+            )
+            return build_kernel_provenance_descriptor([_op(None), loop]).key
+
+        assert len({key(()), key((128,)), key((512, 128))}) == 3
+
     def test_builds_bundle_identity_without_handles(self):
         specs = [
             _op(None),
@@ -205,7 +225,7 @@ class TestKernelProvenanceDescriptor:
         reverse = build_kernel_provenance_descriptor([_op(second), _op(first)])
 
         assert independently_reconstructed == forward
-        assert forward.key == "vsancadvtjfcq6cv"
+        assert forward.key == "3nn5uq6adb74jsx3"
         assert reverse.key != forward.key
         assert len(forward.key) == KERNEL_PROVENANCE_KEY_BASE32_WIDTH
         assert set(forward.key) <= set("abcdefghijklmnopqrstuvwxyz234567")
@@ -343,7 +363,6 @@ class TestKernelProvenanceDescriptor:
             },
             tiled_symbols=[[c0]],
             tiled_symbol_trip_counts={c0: 4},
-            symbolic_dim_bounds={"s0": (128, 64)},
             node_output_ranges=(Integer(1), Integer(2), c0, Integer(64)),
         )
 
@@ -356,7 +375,7 @@ class TestKernelProvenanceDescriptor:
             "aten.mm.default",
             "aten.permute.default",
         )
-        assert descriptor.key == "2y3kqixggcejkcas"
+        assert descriptor.key == "spw6vyuxztgfdllj"
 
     def test_generated_wrapper_roundtrip_reproduces_descriptor(self):
         constituent = _handle(8, aten_op="aten.permute.default")
@@ -384,7 +403,6 @@ class TestKernelProvenanceDescriptor:
                         op_info={"constants": {"alpha": 1.0}},
                         tiled_symbols=[[c0]],
                         tiled_symbol_trip_counts={c0: 2},
-                        symbolic_dim_bounds={"s0": (128, 64)},
                         node_output_ranges=(Integer(1), Integer(2), c0),
                     )
                 ],

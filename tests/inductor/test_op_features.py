@@ -34,12 +34,15 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
+import pytest
 import sympy
 
 from torch_spyre._inductor.cost_model import (
     ArgTraffic,
+    CostParams,
     OpFeatures,
     _loop_reread_bytes,
+    _op_cols,
     op_from_dict,
     predict_by_bundle,
     predict_ops,
@@ -103,25 +106,89 @@ class CandidateDivisionTest(TestCase):
                 return_value=frozenset(),
             ),
         ):
+            program = object()  # forwarded as is: extract_op_features is patched
             CoOptimizingAllocator._extract_op_features(
-                None, None, "out", buffers, {}, op=op
+                None, None, "out", buffers, {}, program=program, op=op
             )
             self.assertEqual(
                 extract.call_args.kwargs["candidate_work_slices"], expected
             )
+            self.assertIs(extract.call_args.kwargs["program"], program)
             self.assertEqual(extract.call_args.args[1], {m: split, n: 1, k: 1})
             extract.reset_mock()
 
             # Shortlisting prices only candidate 0, but applicability must still
             # see candidate 1. Otherwise symbolic and concrete prices disagree.
             CoOptimizingAllocator._relayout_consumer_costs(
-                op, divisions, "weight", [SimpleNamespace(consumer_division=0)]
+                op,
+                divisions,
+                "weight",
+                [SimpleNamespace(consumer_division=0)],
+                program=program,
             )
             extract.assert_called_once()
+            self.assertIs(extract.call_args.kwargs["program"], program)
             self.assertEqual(
                 extract.call_args.kwargs["candidate_work_slices"], expected
             )
             self.assertEqual(extract.call_args.args[1], expected[0])
+
+    def test_an_uneven_candidate_is_priced_with_its_padding(self):
+        """A candidate tiling of 3 over a range of 10 runs the op over 12 (#741
+        stage 2). The allocator hands the extractor that as ``sym_padding``:
+        6/5 when the menu holds only that tiling, and ``1 + padding / 10`` over
+        the buffer's padding symbol when the solve still chooses."""
+        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.scratchpad.plan_solver import (
+            CoreDivisionBuffer,
+            TileAxis,
+            TileSpec,
+        )
+
+        row = sympy.Symbol("row", integer=True, positive=True)
+        uneven = TileSpec((TileAxis(0, 3),))
+        buffer = CoreDivisionBuffer(
+            "out",
+            640,
+            [0, 1],
+            core_divisions=[CoreDivision(), CoreDivision(tiling=uneven)],
+        )
+        buffer.padded_extents = {0: (10, 10)}
+        (padding,) = buffer.sym_paddings.values()
+        op = SimpleNamespace(get_name=lambda: "out")
+        for menu, expected in (
+            ([uneven], {row: sympy.Rational(6, 5)}),
+            ([TileSpec(), uneven], {row: 1 + padding / 10}),
+        ):
+            with (
+                self.subTest(menu=len(menu)),
+                patch(
+                    "torch_spyre._inductor.scratchpad.sa_cooptimizer.iteration_space_from_op",
+                    return_value={row: 10},
+                ),
+                patch(
+                    "torch_spyre._inductor.cost_features.extract_op_features"
+                ) as extract,
+                patch(
+                    "torch_spyre._inductor.scratchpad.coarse_tiling.try_resolve_tile_axis_loop_vars",
+                    return_value=([row], None),
+                ),
+                patch(
+                    "torch_spyre._inductor.scratchpad.allocator._reduction_syms",
+                    return_value=frozenset(),
+                ),
+            ):
+                CoOptimizingAllocator._extract_op_features(
+                    None,
+                    None,
+                    "out",
+                    {"out": buffer},
+                    {},
+                    program=object(),
+                    op=op,
+                    menu=menu,
+                )
+                self.assertEqual(extract.call_args.kwargs["sym_padding"], expected)
 
 
 class FixturePresentTest(TestCase):
@@ -208,6 +275,36 @@ class DiscriminationTest(TestCase):
                 )
 
 
+class OpColsTest(TestCase):
+    def test_plain_int_shapes(self):
+        """Features loaded from JSON carry plain ints. ``_op_cols`` used to return 0
+        for them (issue #6536), which disabled the coarse-underfill and LX-spill
+        derates in offline pricing."""
+
+        def arg(role, name, logical):
+            return ArgTraffic(
+                name=name,
+                role=role,
+                is_lx=False,
+                elems=math.prod(logical),
+                dims=list(logical),
+                logical=logical,
+            )
+
+        op = OpFeatures(
+            name="neg",
+            is_reduction=False,
+            out_elems=4096 * 2048,
+            cores=32,
+            dtype_bytes=2,
+            args=[
+                arg("output", "buf0", [4096, 2048]),
+                arg("input", "buf1", [4096, 1024]),
+            ],
+        )
+        self.assertEqual(_op_cols(op), 2048)
+
+
 class SymbolicTiledFeatureTest(TestCase):
     """Coarse-tiled features carrying the co-optimizer's UNDECIDED symbols.
 
@@ -223,7 +320,34 @@ class SymbolicTiledFeatureTest(TestCase):
     deterministic pre-scheduling extraction, never from
     ``CoOptimizingAllocator``'s symbolic path -- so it never sees a symbolic
     feature and there is no regression surface to test.
+
+    Tests that model the co-optimizer's objective take its derate settings from
+    ``allocator._COST_PARAMS``, which every symbolic call in the allocator
+    passes. Those zero the coarse-underfill and LX-spill exponents, so neither
+    derate keeps the split symbol. With the default params both derates are
+    fractional powers of a symbolic ``rpc``, which CP-SAT cannot linearize. The
+    rest of ``_COST_PARAMS`` (the upstream matmul model) needs matmul fields
+    this fixture predates, so it is left at the defaults.
     """
+
+    #: The ``CostParams`` fields with which ``allocator._COST_PARAMS`` neutralizes
+    #: the tiling derates.
+    _DERATE_FIELDS = (
+        "coarse_underfill_exp",
+        "coarse_underfill_col_exp",
+        "coarse_underfill_cap",
+        "lx_spill_exp",
+        "mm_spill_ws_exp",
+    )
+
+    @classmethod
+    def _params(cls) -> CostParams:
+        from torch_spyre._inductor.scratchpad.allocator import _COST_PARAMS
+
+        return dataclasses.replace(
+            CostParams(),
+            **{f: getattr(_COST_PARAMS, f) for f in cls._DERATE_FIELDS},
+        )
 
     #: One residency symbol PER BUFFER NAME, matching ``LifetimeBoundBuffer.sym_is_lx``
     #: (plan_solver.py) and how ``cost_features.extract_op_features`` looks each arg's
@@ -273,7 +397,7 @@ class SymbolicTiledFeatureTest(TestCase):
                     continue
                 op = self._symbolize(op_from_dict(raw))
                 # The bug: this raised TypeError rather than returning anything.
-                expr = sympy.sympify(predict_ops([op]))
+                expr = sympy.sympify(predict_ops([op], self._params()))
                 self.assertFalse(
                     self._leaked_symbols(expr),
                     f"{gname}/{bname}: a non-residency symbol leaked into the cost "
@@ -283,21 +407,43 @@ class SymbolicTiledFeatureTest(TestCase):
         self.assertGreater(checked, 10)
 
     def test_the_tiled_cost_expression_stays_linearizable(self):
-        """``_SympyExprToCpSat`` handles Add/Mul/Min/Max and ``symbol**-1`` only.
+        """``_SympyExprToCpSat`` linearizes Add/Mul/Min/Max, ``symbol**-1``, and a
+        ``Piecewise`` whose arms are linear and whose conditions it can turn into
+        literals.
 
         A symbolic derate would be a ``Piecewise`` over a fractional ``Pow``,
         which does not linearize -- CP-SAT then discards the WHOLE cost
         objective and falls back to its lexicographic solve, so neutralising the
-        derate is what keeps the objective usable, not a shortcut around it.
+        derate is what keeps the objective usable, not a shortcut around it. The
+        one ``Piecewise`` allowed here branches on residency alone: an op's
+        effective bandwidth can depend on which of its args are in HBM.
         """
         for _, _, b in _entries():
             raw = next((f for f in b["features"] if f is not None), None)
             if raw is None:
                 continue
-            expr = sympy.sympify(predict_ops([self._symbolize(op_from_dict(raw))]))
-            self.assertFalse(expr.atoms(sympy.Piecewise))
+            expr = sympy.sympify(
+                predict_ops([self._symbolize(op_from_dict(raw))], self._params())
+            )
+            for piecewise in expr.atoms(sympy.Piecewise):
+                for _, cond in piecewise.args:
+                    self.assertFalse(
+                        self._leaked_symbols(cond),
+                        f"a Piecewise branches on more than residency: {cond}",
+                    )
             for pow_ in expr.atoms(sympy.Pow):
                 self.assertEqual(pow_.exp, -1, f"non-invertible power {pow_}")
+
+    def test_default_params_keep_the_tiled_derates(self):
+        """The default params DO apply the derates to a symbolic ``rpc``: only the
+        co-optimizer's params neutralize them. Offline pricing (``eval_model.py``)
+        and the in-compile report keep them."""
+        raw = next(
+            (f for _, _, b in _entries() for f in b["features"] if f is not None), None
+        )
+        self.assertIsNotNone(raw)
+        op = self._symbolize(op_from_dict(raw))
+        self.assertIn(self.SPLIT, sympy.sympify(predict_ops([op])).free_symbols)
 
     def test_a_loop_reread_arg_does_not_consult_symbolic_mem(self):
         """``ArgTraffic.mem`` REJECTS a symbolic ``is_lx``, and
@@ -455,7 +601,9 @@ class SymbolicTiledFeatureTest(TestCase):
         with patch(
             "torch_spyre._inductor.fusion.estimate_bundles", return_value=[fake_ops]
         ):
-            expr = sympy.sympify(predict_by_bundle(fake_ops, features_by_buffer))
+            expr = sympy.sympify(
+                predict_by_bundle(fake_ops, features_by_buffer, self._params())
+            )
         self.assertFalse(
             self._leaked_symbols(expr),
             "a non-residency symbol leaked into the bundle-level cost",
@@ -754,6 +902,113 @@ class SymbolicTileCountCostTest(TestCase):
             ],
         )
         self.assertEqual(_reduction_rows(op), 256)
+
+
+# ---------------------------------------------------------------------------
+# The loop trip comes from the program model
+# ---------------------------------------------------------------------------
+
+
+def test_loop_trip_counts_a_non_member_in_a_built_body():
+    from test_loop_queries import _Op, _node
+
+    from torch_spyre._inductor.cost_features import _loop_features
+    from torch_spyre._inductor.loop_queries import LoopProgram
+
+    op = _Op("clone")  # no loop_member: the membership answer is 1
+    outer = _node("n1", [_node("n0", [op], trip=4)], trip=2)
+    assert _loop_features(op, LoopProgram([outer]))[0] == 8
+
+
+def test_loop_trip_without_a_program_keeps_a_pending_op_s_levels():
+    from test_loop_queries import _Op
+
+    from torch_spyre._inductor.cost_features import _loop_features
+
+    op = _Op("p", gid=(0, 1), counts=[2, 4])
+    assert _loop_features(op, None)[0] == 8
+
+
+def _built(*ops):
+    """``ops`` collapsed into built nodes (facts recorded, chains set): the graph
+    and its program."""
+    from test_loop_queries import _U
+
+    from torch_spyre._inductor.loop_node import collapse
+    from torch_spyre._inductor.loop_queries import LoopProgram
+
+    graph = SimpleNamespace(operations=list(ops), graph_input_names=[])
+    collapse(graph, inductions={0: _U[0]})
+    return graph, LoopProgram(graph)
+
+
+def test_loop_trip_without_a_program_raises_for_a_built_node_member():
+    from test_loop_queries import _Op
+
+    from torch_spyre._inductor.cost_features import LoopProgramRequired, _loop_features
+    from torch_spyre._inductor.loop_facts import in_built_node
+
+    member = _Op("m", gid=(0,), counts=[4])
+    _graph, program = _built(_Op("pre"), member)
+    assert in_built_node(member)
+    assert _loop_features(member, program)[0] == 4
+    with pytest.raises(LoopProgramRequired, match="pass the LoopProgram"):
+        _loop_features(member, None)
+    # The allocator's best-effort handlers catch these; a missing program must not
+    # hide behind them as an unpriced solve.
+    assert not issubclass(LoopProgramRequired, (ValueError, RuntimeError, TypeError))
+
+
+def test_a_stand_in_is_priced_as_the_op_it_stands_in_for():
+    """A pricing view's copy of a graph op (``project_transport_read_copies``) is not
+    in the program; its trip is asked of the op it stands in for, and without a
+    program the built-node rule applies to that op."""
+    import copy
+
+    from test_loop_queries import _Op
+
+    from torch_spyre._inductor.cost_features import LoopProgramRequired, _loop_features
+
+    member = _Op("m", gid=(0,), counts=[4])
+    _graph, program = _built(_Op("pre"), member)
+    stand_in = copy.copy(member)
+    with pytest.raises(KeyError):
+        _loop_features(stand_in, program)
+    assert _loop_features(stand_in, program, stands_in_for=member)[0] == 4
+    with pytest.raises(LoopProgramRequired, match="pass the LoopProgram"):
+        _loop_features(_Op("pending"), None, stands_in_for=member)
+
+
+def test_extract_op_features_forwards_the_program_to_the_loop_trip():
+    """The real extractor, on a non-member placed in a built body: only the program
+    sees the body's trips, so dropping its forwarding prices the op once."""
+    import torch
+    from test_loop_queries import _Op
+
+    from torch_spyre._inductor.cost_features import extract_op_features
+    from torch_spyre._inductor.loop_queries import LoopProgram
+
+    class _Priced(_Op):
+        """Just enough of an op for the extractor's sizes."""
+
+        def get_dtype(self):
+            return torch.float16
+
+        def get_size(self):
+            return [64]
+
+        def get_layout(self):
+            return SimpleNamespace()
+
+    clone = _Priced("clone")  # no loop_member: membership alone would answer 1
+    clone.name = "clone"
+    member = _Op("m", gid=(0,), counts=[4])
+    graph, _ = _built(_Op("pre"), member)
+    graph.operations[1].body.insert(0, clone)
+    program = LoopProgram(graph)
+    assert program.executions_estimate(clone) == 4
+    assert extract_op_features(clone, {}, program=program).loop_trip == 4
+    assert extract_op_features(clone, {}).loop_trip == 1
 
 
 if __name__ == "__main__":

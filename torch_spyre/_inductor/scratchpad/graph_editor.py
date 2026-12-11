@@ -64,6 +64,23 @@ from torch_spyre._inductor.pass_utils import origin_in_graph
 _REWRITABLE_COLLECTIVES = (AllReduceKernel,)
 
 
+def _layout_mismatches(old_layout: Any, new_layout: Any) -> list[str]:
+    """``field: operand=... replacement=...`` for each addressing field that
+    differs between an operand's layout and its replacement's."""
+    fields = {
+        "dtype": lambda layout: layout.dtype,
+        "size": lambda layout: list(layout.size),
+        "stride": lambda layout: list(layout.stride),
+        "offset": lambda layout: layout.offset,
+        "device_layout": lambda layout: getattr(layout, "device_layout", None),
+    }
+    return [
+        f"{field} operand={get(old_layout)} replacement={get(new_layout)}"
+        for field, get in fields.items()
+        if get(old_layout) != get(new_layout)
+    ]
+
+
 def unwrapped_buffer_name(node: Any) -> str | None:
     """The name of the buffer under ``node``'s wrappers, or None if unwrappable."""
     while not isinstance(node, Buffer):
@@ -166,8 +183,9 @@ class GraphEditor:
         ``lower_anchor`` in the lowered operation order (and after ``after_fx``
         in the FX graph) instead of after the producer.  They exist for the
         post-loop drain of a resident loop carry, whose value only becomes
-        final after the whole counted loop: the drain must be inserted after the
-        loop's last member, not after the pre-loop initializer.  Both default
+        final after the whole counted loop: the anchor may be any op of the
+        loop, and the clone goes after the top-level entry that holds it (the
+        whole loop), not after the pre-loop initializer.  Both default
         to ``None``, which keeps every existing caller byte-identical.
 
         ``lower_before`` is the mirror image for an input clone: it places the
@@ -241,6 +259,8 @@ class GraphEditor:
         # groups are name-sorted, so buf121 precedes buf59). A clone placed after
         # a consumer that reads it breaks the topological order the Scheduler
         # relies on.
+        # This is program order, used as a decision order and not as execution
+        # (AGENTS.md, "Loop questions").
         operations = self.lowering.operations
         first_user = min(buffer_users, key=operations.index) if buffer_users else None
         # Input buffers have no loop metadata, so input clones inherit it from
@@ -270,6 +290,9 @@ class GraphEditor:
             from torch_spyre._inductor.scratchpad.lx_relayout import (
                 work_division_from_view,
             )
+            from torch_spyre._inductor.work_division import (
+                padded_iteration_space,
+            )
 
             clone_writes = [
                 dep
@@ -283,11 +306,12 @@ class GraphEditor:
                 )
             clone_write = clone_writes[0]
             clone_space = iteration_space_from_op(new_com_buf)
+            padded_space = padded_iteration_space(new_com_buf)
             clone_ownership = work_division_from_view(
                 lx_view,
                 clone_layout.device_layout.device_size,
                 device_coordinates(clone_layout.device_layout, clone_write, None),
-                clone_space,
+                padded_space,
             )
             if clone_ownership is None:
                 raise ValueError("LX clone is missing its accepted physical ownership")
@@ -362,15 +386,15 @@ class GraphEditor:
           anchor, so it goes right after the outermost loop entry of the anchor
           (the anchor itself when it is not in a loop);
         * a hoisted input clone (``lower_before``) runs once, before the loop its
-          consumers run in, so it goes right before that outermost entry, when
-          ``lower_before`` is the entry's first op. If ops that are not counted
-          loop members (extern kernels keep their ``loop_info``) come first in the
-          loop, ``lower_before`` is not the first op and the clone goes right before
-          it, in the body, as before: the allocator's live-range gate only looked
-          from ``lower_before`` on;
+          consumers run in. The allocator passes the loop's first op
+          (``scratchpad.utils.loop_entry``), so the clone goes right before that
+          outermost entry, outside the loop. When ``lower_before`` is not the
+          entry's first op, the clone goes right before it, in the body; no caller
+          does that today, and the branch is kept as a defensive fallback;
         * an output clone with no drain plan copies the buffer's final value and
-          carries the buffer's ``loop_info``, so it goes right after its last
-          writer, in that writer's list (a member stays a member);
+          takes the writer's loop membership (``copy_op_metadata``), so it goes
+          right after its last writer, in that writer's list (a member stays a
+          member);
         * any other clone goes right before its first consumer, in that
           consumer's list: it runs every trip when the consumer is in a loop body.
 
@@ -552,18 +576,22 @@ class GraphEditor:
         while not isinstance(node, Buffer):
             wrappers.append(type(node))
             node = node.data
-        old_layout, new_layout = node.get_layout(), new.get_layout()
-        if (
-            old_layout.dtype != new_layout.dtype
-            or list(old_layout.size) != list(new_layout.size)
-            or list(old_layout.stride) != list(new_layout.stride)
-            or old_layout.offset != new_layout.offset
-            or getattr(old_layout, "device_layout", None)
-            != getattr(new_layout, "device_layout", None)
-        ):
-            raise ValueError(
-                f"{new.get_name()} is not addressing-equivalent to {old_name}"
+        mismatches = _layout_mismatches(node.get_layout(), new.get_layout())
+        if mismatches:
+            message = (
+                f"{new.get_name()} is not addressing-equivalent to {old_name}, "
+                f"the operand of {op.get_name()}: {'; '.join(mismatches)}"
             )
+            current = self.lowering.name_to_buffer.get(old_name)
+            if current is not None and node is not current:
+                message += (
+                    f". The operand is not the buffer the graph holds as "
+                    f"{old_name}; most likely a pass replaced {old_name} "
+                    f"without repointing {op.get_name()}. To find which, rerun "
+                    "with SPYRE_VALIDATE_EVERY_PASS=1, which names the pass "
+                    "that left the old copy"
+                )
+            raise ValueError(message)
         replacement: IRNode = new
         for wrapper in reversed(wrappers):
             replacement = wrapper(replacement)

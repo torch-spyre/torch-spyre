@@ -461,21 +461,24 @@ compiler raises an error.
 
 TopK reductions use constraint-based work division:
 
-1. **k is split, capped at 4 rows per core.** The legal splits are divisors
-   `d` of `k` with `k / d <= 4`. The planner uses the smallest legal divisor:
-   larger factors are not supported because they can produce incorrect output
-   mapping for 4D TopK results. If no valid divisor exists within max_cores, the compiler
-   raises `Unsupported`.
+1. **k is split, capped at 4 rows per core.** Every divisor `d` of `k` with
+   `k / d <= 4` is admitted as a candidate, subject to the core budget. For
+   example, `k=8` admits splits 2, 4, and 8; the planner can choose a larger
+   factor when it benefits work distribution. If no valid divisor exists within
+   max_cores, the compiler raises `Unsupported`.
 2. **The search-space dimension is never split.** The dimension being
    searched (the `dim` argument to `torch.topk`) must stay whole on one core.
 
 Other output/batch dimensions are distributed across the remaining core budget
 under the constraint that total cores used is `k_cores * product(other_dims) <= max_cores`.
 
-## Keep-by-index work division
+## Keep-by-index and mask-by-index work division
 
-`keep_by_index` applies an index-selected mask while preserving the values
-shape. Its index tensor adds a K axis that is absent from the output. One output
+`keep_by_index` and `mask_by_index` apply an index-selected mask while
+preserving the values shape. `keep_by_index` keeps the selected elements and
+replaces the rest with `fill_value`; `mask_by_index` replaces the selected
+elements with `fill_value` and keeps the rest. Both share the same work division
+rules. Their index tensor adds a K axis that is absent from the output. One output
 coordinate absent from the semantic indices operand is selected as the full
 search axis; other absent coordinates can be broadcast batch/output axes.
 
@@ -558,16 +561,16 @@ When any planner selects a K-split, the compiler permutes physical
 core IDs so the cores collaborating on the K reduction occupy adjacent
 ring positions. The permutation is implemented in
 `core_to_slice_mapping` in `core_mapping.py`, invoked from
-`pass_utils.py` with a `contiguous_dim` argument, and gated by the
-`core_id_k_fast_emission` config flag (checked in `pass_utils.py` and
-`spyre_kernel.py`). It drops PSUM accumulation hops from
+`pass_utils.py` and `spyre_kernel.py` with a `contiguous_dim` argument.
+It drops PSUM accumulation hops from
 `m × n` to 1, which is what makes cross-core K reductions cheap at
-runtime. The flag `SPYRE_CORE_ID_K_FAST_EMISSION` (default on)
-controls this codegen-side permutation. The name is legacy from when
-k-fast was also a planner. The permutation runs whenever any planner
+runtime. The permutation runs whenever any planner
 picks a K-split. It takes K as the matmul's last loop. Alignment can add
 range-1 loops after K, for example for a batch-1 matmul in a `for_each_tile`
 body. `simplify_op_spec` moves these batch loops to the front, so K stays last.
+Split plain reductions (`K_FAST_REDUCTION_OPS`: sum, mean, max, min, prod,
+exx2, absmax and quantscalepertokenfp8) get the same order unless
+`SPYRE_K_FAST_PLAIN_REDUCTIONS=0`.
 
 :::{figure} ../_static/images/work-division/core-id-k-mapping.svg
 :alt: Default core order places the two K slices of one output tile four cores apart; contiguous_dim on K places them on adjacent cores.
@@ -720,6 +723,11 @@ dimension the hint does not name stays unsplit, and `raise_if_per_core_overflow`
 then raises `Unsupported` if the resulting per-core span exceeds the hardware
 limit.
 
+`fits_span_without_tiling(op, max_cores)` answers the same question without
+committing anything: it runs the search `work_distribution_pass` runs, applies
+the check above, and returns whether the span fits. Span-overflow tiling uses it
+to tile only what work division cannot place on its own.
+
 Set `SPYRE_INDUCTOR_IGNORE_WORK_DIV_HINTS=1` to ignore `spyre_hint(work_div={...})`
 annotations and use the automatic work-distribution planner.
 
@@ -754,9 +762,14 @@ dimensions are not pinned.
   because pricing the broadcast of the shared weight needs weight-rank
   awareness the current cost function does not have. Those bmms fall
   through to Pass 2.
-- Padding is approximated rather than retrieved from the layout (FIXME
-  in `adjust_it_space_for_sticks`). Improved padding handling is being
-  added in [#2359](https://github.com/torch-spyre/torch-spyre/pull/2359).
+- Stick-dim padding is approximated rather than retrieved from the
+  layout: `adjust_it_space_for_sticks` rounds each stick variable up to
+  a whole number of sticks (FIXME there). Non-stick dims do read their
+  padding from the layout: `adjust_it_space_for_padding` grows an
+  output dim into its device padding when every tensor using it agrees
+  on the padded size and the output's `valid_elements` shows the extra
+  rows are padding, not live data (`pad_iteration_space` in
+  `padding.py`, [#741](https://github.com/torch-spyre/torch-spyre/issues/741)).
 
 **Potential future enhancements:**
 

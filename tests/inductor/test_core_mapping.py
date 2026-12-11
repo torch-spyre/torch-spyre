@@ -30,8 +30,10 @@ from torch_spyre._C import DataFormats, ElementArrangement
 from torch_spyre._inductor.codegen.opspec_utils import per_core_extent
 from torch_spyre._inductor.codegen.superdsc import parse_op_spec
 from torch_spyre._inductor.constants import (
+    ABSMAX_OP,
     BATCH_MATMUL_FP8_OP,
     BATCH_MATMUL_OP,
+    K_FAST_REDUCTION_OPS,
 )
 from torch_spyre._inductor.core_mapping import (
     aligned_split_keeps_blocks,
@@ -126,7 +128,7 @@ _view_prep = partial(
     num_stick_dim=None,
     num_stick=0,
     num_stick_stride=0,
-    is_matmul=False,
+    k_fast=False,
 )
 
 
@@ -163,6 +165,9 @@ def test_owner_evaluation_reuse_keeps_domain_and_range_checks():
     wrapped = {dim: sympy.Mod(_CORE_ID, 4)}
     evaluate = core_mapping_module._owner_at_core
     evaluate.cache_clear()
+    # core_mappings_equal answers from _owner_values when an earlier test has
+    # already compared these formulas, and then evaluates nothing to reuse.
+    core_mapping_module._owner_values.cache_clear()
     assert core_mappings_equal(direct, wrapped, 4)
     misses = evaluate.cache_info().misses
     assert core_mapping_module.owner_slots(direct, {dim: 4}, 4) == tuple(
@@ -687,11 +692,8 @@ def _bmm_op_spec(op: str) -> OpSpec:
 
 
 @pytest.mark.parametrize("op", [BATCH_MATMUL_OP, BATCH_MATMUL_FP8_OP])
-@pytest.mark.parametrize("reduction_contiguous", [False, True])
 @pytest.mark.parametrize("dim_splits", [(2, 4, 4), (1, 1, 4)])
-def test_planner_and_sdsc_use_the_same_mapping(
-    monkeypatch, op, reduction_contiguous, dim_splits
-):
+def test_planner_and_sdsc_use_the_same_mapping(monkeypatch, op, dim_splits):
     class FakeReduction:
         def __init__(self, reduction_type):
             self.reduction_type = reduction_type
@@ -702,70 +704,207 @@ def test_planner_and_sdsc_use_the_same_mapping(
 
     monkeypatch.setattr(pass_utils_module, "Reduction", FakeReduction)
     monkeypatch.setattr(pass_utils_module, "ComputedBuffer", FakeComputedBuffer)
-    # config.patch rather than monkeypatch.setattr: monkeypatch records a config
-    # option's old value as unset (it is not in the module __dict__), so its undo
-    # deletes the option and hides it from every later test. superdsc's
-    # _spyre_config is the same module, so one patch covers both.
-    with pass_utils_module.config.patch(core_id_k_fast_emission=reduction_contiguous):
-        op_spec = _bmm_op_spec(op)
-        dims = tuple(op_spec.iteration_space)
-        splits = dict(zip(dims, dim_splits))
-        op_spec.iteration_space = {
-            dim: (extent, splits[dim])
-            for dim, (extent, _) in op_spec.iteration_space.items()
-        }
+    op_spec = _bmm_op_spec(op)
+    dims = tuple(op_spec.iteration_space)
+    splits = dict(zip(dims, dim_splits))
+    op_spec.iteration_space = {
+        dim: (extent, splits[dim])
+        for dim, (extent, _) in op_spec.iteration_space.items()
+    }
+    monkeypatch.setattr(
+        pass_utils_module,
+        "iteration_space_from_op",
+        lambda _: {dim: extent for dim, (extent, _) in op_spec.iteration_space.items()},
+    )
+    writes = SimpleNamespace(writes=[SimpleNamespace(index=dims[0] + dims[1])])
+    monkeypatch.setattr(pass_utils_module, "op_read_writes", lambda _: writes)
+    ownership = pass_utils_module.make_iteration_space_ownership(
+        FakeComputedBuffer(op), splits
+    )
+    assert ownership.num_cores == math.prod(dim_splits)
+    assert dataclasses.replace(
+        ownership, num_cores=None
+    ).physical_core_count == math.prod(dim_splits)
+    prep = _view_prep(
+        iter_space={
+            dim: extent for dim, (extent, _) in op_spec.iteration_space.items()
+        },
+        write_index=dims[0],
+        dep_coeff={dims[0]: 1, dims[1]: 2, dims[2]: 0},
+        dep_device_coordinates=(dims[0], dims[1]),
+        device_size=[2, 4],
+        stride_map=[1, 2],
+        device_stride_to_dim={1: 0, 2: 1},
+        k_fast=pass_utils_module._is_k_fast_op(FakeComputedBuffer(op)),
+    )
+    planner_view, partial, representable = pass_utils_module._per_core_view_from_prep(
+        prep,
+        ownership.work_slices,
+        {dims[2]: dim_splits[2]},
+        ownership=ownership,
+    )
+
+    op_spec.core_id_to_work_slice = derive_operation_mapping(
+        op_spec.iteration_space,
+        contiguous_dim=dims[-1],
+    )
+    sdsc_spec, renamed = parse_op_spec(op_spec)
+    sdsc_output_mapping = {
+        device_dim: sdsc_spec.core_id_to_work_slice[renamed[dim]]
+        for device_dim, dim in enumerate(dims[:2])
+        if splits[dim] > 1
+    }
+    assert representable
+    assert partial
+    assert planner_view.num_cores == ownership.num_cores
+    assert dict(planner_view.core_to_slot) == sdsc_output_mapping
+    if dim_splits[:2] == (1, 1):
+        assert planner_view.work_slice_dims == ()
+        assert not planner_view.same_partition(PerCoreView((), (), num_cores=1))
+
+
+def _plain_reduction_op_spec(op: str, restored_loop: bool) -> OpSpec:
+    """Codegen's ``op`` over dim 1 of a (2, 4096, 128) x, split 2 x 2 x 8 on 32 cores.
+
+    With ``restored_loop``, alignment has added a range-1 loop that every tensor
+    indexes after the reduction loop, so the reduction loop is not the last loop.
+    """
+    names = "batch stick reduction restored"
+    batch, stick, reduction, restored = sympy.symbols(names)
+    head = [restored] if restored_loop else []
+    size = [1] if restored_loop else []
+    args = [
+        TensorArg(
+            True,
+            0,
+            DataFormats.SEN169_FP16,
+            size + [2, 2, 4096, 64],
+            head + [batch, sympy.floor(stick / 64), reduction, sympy.Mod(stick, 64)],
+            {"hbm": 0},
+        ),
+        TensorArg(
+            False,
+            1,
+            DataFormats.SEN169_FP16,
+            size + [2, 2, 64],
+            head + [batch, sympy.floor(stick / 64), sympy.Mod(stick, 64)],
+            {"hbm": 0x400000000},
+        ),
+    ]
+    space = {batch: (2, 2), stick: (128, 2), reduction: (4096, 8)}
+    if restored_loop:
+        space[restored] = (1, 1)
+    return OpSpec(op, True, space, args, {})
+
+
+@pytest.mark.parametrize("restored_loop", [False, True])
+@pytest.mark.parametrize("k_fast", [False, True])
+@pytest.mark.parametrize("op", sorted(K_FAST_REDUCTION_OPS))
+def test_split_reduction_gets_one_core_order_in_planner_and_codegen(
+    monkeypatch, op, k_fast, restored_loop
+):
+    """K-fast puts the 8 reduction slices of each output slice on adjacent cores."""
+
+    class FakeReduction:
+        reduction_type = op
+
+    class FakeComputedBuffer:
+        data = FakeReduction()
+
+    monkeypatch.setattr(pass_utils_module, "Reduction", FakeReduction)
+    monkeypatch.setattr(pass_utils_module, "ComputedBuffer", FakeComputedBuffer)
+    # spyre_kernel's _spyre_config is the same module, so one patch covers both.
+    with pass_utils_module.config.patch(k_fast_plain_reductions=k_fast):
+        op_spec = _plain_reduction_op_spec(op, restored_loop)
+        dims = tuple(op_spec.iteration_space)[:3]
+        batch, stick, reduction = dims
+        spyre_kernel_module._finalize_core_mapping(op_spec)
+        codegen = _mapping_coordinates(op_spec.core_id_to_work_slice, dims, 32)
+        if k_fast:
+            assert codegen == [(c // 8 % 2, c // 16, c % 8) for c in range(32)]
+        else:
+            assert codegen == [(c % 2, c // 2 % 2, c // 4) for c in range(32)]
+
+        # The planner sees Inductor's loops, without alignment's restored loop.
+        planner_space = {batch: 2, stick: 128, reduction: 4096}
         monkeypatch.setattr(
-            pass_utils_module,
-            "iteration_space_from_op",
-            lambda _: {
-                dim: extent for dim, (extent, _) in op_spec.iteration_space.items()
-            },
+            pass_utils_module, "iteration_space_from_op", lambda _: planner_space
         )
+        write_index = batch + 2 * stick
+        writes = SimpleNamespace(writes=[SimpleNamespace(index=write_index)])
+        monkeypatch.setattr(pass_utils_module, "op_read_writes", lambda _: writes)
+        splits = {batch: 2, stick: 2, reduction: 8}
         ownership = pass_utils_module.make_iteration_space_ownership(
-            FakeComputedBuffer(op), splits
+            FakeComputedBuffer(), splits
         )
-        assert ownership.num_cores == math.prod(dim_splits)
-        assert dataclasses.replace(
-            ownership, num_cores=None
-        ).physical_core_count == math.prod(dim_splits)
+        planned = _mapping_coordinates(ownership.core_id_to_work_slice, dims, 32)
+        assert planned == codegen
+
+        # A per-core view with no committed ownership derives the same order.
         prep = _view_prep(
-            iter_space={
-                dim: extent for dim, (extent, _) in op_spec.iteration_space.items()
-            },
-            write_index=dims[0],
-            dep_coeff={dims[0]: 1, dims[1]: 2, dims[2]: 0},
-            dep_device_coordinates=(dims[0], dims[1]),
+            iter_space=planner_space,
+            write_index=write_index,
+            dep_coeff={batch: 1, stick: 2, reduction: 0},
+            dep_device_coordinates=(batch, stick),
             device_size=[2, 4],
             stride_map=[1, 2],
             device_stride_to_dim={1: 0, 2: 1},
-            is_matmul=pass_utils_module._is_matmul_op(FakeComputedBuffer(op)),
+            k_fast=pass_utils_module._is_k_fast_op(FakeComputedBuffer()),
         )
-        planner_view, partial, representable = (
-            pass_utils_module._per_core_view_from_prep(
-                prep,
-                ownership.work_slices,
-                {dims[2]: dim_splits[2]},
-                ownership=ownership,
-            )
-        )
+        view = partial(pass_utils_module._per_core_view_from_prep, prep, splits)
+        derived, partial_sums, representable = view({reduction: 8})
+        committed, _, _ = view({reduction: 8}, ownership=ownership)
+        assert representable and partial_sums
+        assert dict(derived.core_to_slot) == dict(committed.core_to_slot)
 
-        op_spec.core_id_to_work_slice = derive_operation_mapping(
-            op_spec.iteration_space,
-            contiguous_dim=dims[-1] if reduction_contiguous else None,
+
+@pytest.mark.parametrize("split_outer", [False, True])
+def test_two_loop_reduction_gets_one_core_order_in_planner_and_codegen(
+    monkeypatch, split_outer
+):
+    """``torch.any(x, dim=(0, 1))`` is one absmax with two reduction loops.
+
+    Whichever of them is split, the planner and codegen put its slices on
+    adjacent cores.
+    """
+
+    class FakeReduction:
+        reduction_type = ABSMAX_OP
+
+    class FakeComputedBuffer:
+        data = FakeReduction()
+
+    stick, outer, inner = sympy.symbols("stick outer inner")
+    sizes = {stick: 128, outer: 4, inner: 4096}
+    splits = {stick: 2, outer: 4 if split_outer else 1, inner: 1 if split_outer else 16}
+    input_coordinates = [outer, inner, sympy.floor(stick / 64), sympy.Mod(stick, 64)]
+    output_coordinates = [sympy.floor(stick / 64), sympy.Mod(stick, 64)]
+    args = [
+        TensorArg(
+            True, 0, DataFormats.SEN169_FP16, [4, 4096, 2, 64], input_coordinates, {}
+        ),
+        TensorArg(False, 1, DataFormats.SEN169_FP16, [2, 64], output_coordinates, {}),
+    ]
+    space = {dim: (size, splits[dim]) for dim, size in sizes.items()}
+    op_spec = OpSpec(ABSMAX_OP, True, space, args, {})
+    monkeypatch.setattr(pass_utils_module, "Reduction", FakeReduction)
+    monkeypatch.setattr(pass_utils_module, "ComputedBuffer", FakeComputedBuffer)
+    monkeypatch.setattr(pass_utils_module, "iteration_space_from_op", lambda _: sizes)
+    writes = SimpleNamespace(writes=[SimpleNamespace(index=stick)])
+    monkeypatch.setattr(pass_utils_module, "op_read_writes", lambda _: writes)
+    with pass_utils_module.config.patch(k_fast_plain_reductions=True):
+        spyre_kernel_module._finalize_core_mapping(op_spec)
+        ownership = pass_utils_module.make_iteration_space_ownership(
+            FakeComputedBuffer(), splits
         )
-        sdsc_spec, renamed = parse_op_spec(op_spec)
-        sdsc_output_mapping = {
-            device_dim: sdsc_spec.core_id_to_work_slice[renamed[dim]]
-            for device_dim, dim in enumerate(dims[:2])
-            if splits[dim] > 1
-        }
-        assert representable
-        assert partial
-        assert planner_view.num_cores == ownership.num_cores
-        assert dict(planner_view.core_to_slot) == sdsc_output_mapping
-        if dim_splits[:2] == (1, 1):
-            assert planner_view.work_slice_dims == ()
-            assert not planner_view.same_partition(PerCoreView((), (), num_cores=1))
+    dims = tuple(sizes)
+    num_cores = math.prod(splits.values())
+    codegen = _mapping_coordinates(op_spec.core_id_to_work_slice, dims, num_cores)
+    planned = _mapping_coordinates(ownership.core_id_to_work_slice, dims, num_cores)
+    assert planned == codegen
+    split_loop = dims.index(outer if split_outer else inner)
+    count = splits[dims[split_loop]]
+    assert [coords[split_loop] for coords in codegen[:count]] == list(range(count))
 
 
 def test_matmul_reduction_dim_is_found_by_identity():
@@ -815,7 +954,6 @@ def _bmm_op_spec_on_a_slice(op: str, restored_loops: int) -> OpSpec:
     "restored_loops,labels",
     [(1, ["x", "mb", "out", "in"]), (2, ["y", "x", "mb", "out", "in"])],
 )
-@pass_utils_module.config.patch(core_id_k_fast_emission=True)
 def test_restored_loops_go_in_front_of_k(op, restored_loops, labels):
     """Every reader that takes K as the last loop sees K after alignment."""
     op_spec = _bmm_op_spec_on_a_slice(op, restored_loops)
@@ -1061,7 +1199,7 @@ def test_fused_split_view_checks_complete_owned_tuple(feature_owned):
         device_size=sizes,
         stride_map=[0, 0, 1, 1] if feature_owned else [0, 0],
         device_stride_to_dim={1: 2} if feature_owned else {},
-        is_matmul=True,
+        k_fast=True,
         **kwargs,
     )
     ownership = TensorWorkDivision(splits, slots, num_cores=32)
@@ -1174,6 +1312,61 @@ def test_tile_ownership_view_runs_the_innermost_level_fastest():
     # The same two levels nested the other way walk the buffer differently.
     swapped = pass_utils_module.tile_ownership_view(prep, ((flat, 4), (head, 2)))
     assert not view.same_partition(swapped)
+
+
+def _prepare_rows_view(rows, device_rows):
+    """A view prep of a ``(rows, 64)`` buffer laid out ``[1, device_rows, 64]``,
+    read at ``64 * r + c``."""
+    r, c = sympy.symbols("r c", integer=True, nonnegative=True)
+    device_layout = pass_utils_module.SpyreTensorLayout(
+        [1, device_rows, 64],
+        [64, 64, 1],
+        DataFormats.SEN169_FP16,
+        {(0, 2): 64, (1,): rows},
+        ElementArrangement.STANDARD,
+    )
+    layout = pass_utils_module.FixedTiledLayout(
+        "spyre:0", pass_utils_module.torch.float16, [rows, 64], [64, 1], device_layout
+    )
+    iter_space = {r: rows, c: 64}
+    dep = pass_utils_module.MemoryDep(
+        "buf", 64 * r + c, tuple(iter_space), tuple(iter_space.values())
+    )
+    graph = SimpleNamespace(
+        _repeat_info={}, get_buffer=lambda name: SimpleNamespace(layout=layout)
+    )
+    rw = SimpleNamespace(writes={dep}, reads={dep})
+    with (
+        pass_utils_module.V.set_graph_handler(graph),
+        mock.patch.object(pass_utils_module, "op_read_writes", return_value=rw),
+        mock.patch.object(
+            pass_utils_module, "iteration_space_from_op", return_value=iter_space
+        ),
+    ):
+        prep = pass_utils_module._prepare_per_core_view(object(), dep, "buf")
+    assert prep is not None
+    return prep, r, c
+
+
+@pytest.mark.parametrize("device_rows", [7, 8])
+def test_tile_ownership_view_rounds_an_uneven_tiling_up(device_rows):
+    # 7 rows in 2 tiles of 4, the last running into an eighth row: the view an
+    # even tiling of 8 rows has, whether the buffer holds the eighth row
+    # (padded) or not (a tile of the loop, unpadded in its own layout).
+    prep, r, _ = _prepare_rows_view(7, device_rows)
+    view = pass_utils_module.tile_ownership_view(prep, ((r, 2),))
+    even, r8, _ = _prepare_rows_view(8, 8)
+    assert view is not None
+    assert view.same_partition(pass_utils_module.tile_ownership_view(even, ((r8, 2),)))
+    # The prep itself is left alone.
+    assert prep.iter_space[r] == 7 and prep.device_size[1] == device_rows
+
+
+def test_tile_ownership_view_refuses_an_uneven_tiling_of_the_stick_dim():
+    # 64 columns in 3 tiles: c indexes a stick and a place in it, not one
+    # device dim that a last tile could run into padding on.
+    prep, _, c = _prepare_rows_view(8, 8)
+    assert pass_utils_module.tile_ownership_view(prep, ((c, 3),)) is None
 
 
 def test_direct_axis_proof_budget_boundary():

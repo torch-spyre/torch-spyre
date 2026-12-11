@@ -34,10 +34,10 @@ from torch_spyre._inductor import config
 from torch_spyre._inductor.scratchpad.allocator import (
     CoOptimizingAllocator,
     ScratchpadAllocator,
-    _coarse_tile_loop_trip_count,
     _lx_planning_size,
 )
-from torch_spyre._inductor.loop_info import CoarseTileInfo
+from torch_spyre._inductor.loop_node import LoopMember
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.scratchpad.plan_solver import (
     BufferType,
     CoreDivisionLayoutSolver,
@@ -82,6 +82,7 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
 from torch_spyre._inductor.scratchpad.simulated_annealing import (
     SimulatedAnnealingLayoutSolver,
 )
+from torch_spyre._inductor.scratchpad.sa_cooptimizer import SaCoOptimizingSolver
 
 LARGE_SIZE = 512
 SMALL_SIZE = 10
@@ -268,16 +269,22 @@ class TestLxPlanningContract(TestCase):
                         _lx_planning_size()
 
 
-class TestCoarseTileLoopTripCount(TestCase):
-    """_coarse_tile_loop_trip_count: the same-group relayout cost multiplier
+def _executions(op):
+    """The same-group relayout cost multiplier ``_cd_parent_relayouts`` asks the
+    program for, on a one-op program (the op's pending levels)."""
+    return LoopProgram([op], input_names=()).executions_estimate(op)
+
+
+class TestRelayoutTripMultiplier(TestCase):
+    """The same-group relayout cost multiplier, ``LoopProgram.executions_estimate``
     (cyang49's PR #5057 review -- a same-group candidate's price must scale
-    by the loop's real trip count, not price one tile's worth as if it ran
+    by how often the parent runs, not price one tile's worth as if it ran
     once).
     """
 
     @staticmethod
     def _tiled(loop_count):
-        return CoarseTileInfo(
+        return LoopMember(
             loop_group_id=(0,) * len(loop_count),
             loop_count=loop_count,
             loop_tiled_dims=[[] for _ in loop_count],
@@ -285,16 +292,16 @@ class TestCoarseTileLoopTripCount(TestCase):
         )
 
     def test_untiled_op_is_one_trip(self):
-        op = types.SimpleNamespace(loop_info=None)
-        self.assertEqual(_coarse_tile_loop_trip_count(op), 1)
+        op = types.SimpleNamespace(loop_member=None)
+        self.assertEqual(_executions(op), 1)
 
     def test_single_level_concrete_count(self):
-        op = types.SimpleNamespace(loop_info=self._tiled([4]))
-        self.assertEqual(_coarse_tile_loop_trip_count(op), 4)
+        op = types.SimpleNamespace(loop_member=self._tiled([4]))
+        self.assertEqual(_executions(op), 4)
 
     def test_nested_levels_multiply(self):
-        op = types.SimpleNamespace(loop_info=self._tiled([2, 4]))
-        self.assertEqual(_coarse_tile_loop_trip_count(op), 8)
+        op = types.SimpleNamespace(loop_member=self._tiled([2, 4]))
+        self.assertEqual(_executions(op), 8)
 
     _UNRESOLVED = mock.patch(
         "torch_spyre._inductor.pass_utils.concretize_expr",
@@ -306,9 +313,9 @@ class TestCoarseTileLoopTripCount(TestCase):
         one trip, not propagated as a symbol into RelayoutCandidate.cost_ns
         (a float consumed by min()/round() in the solver)."""
         n = sympy.Symbol("n", positive=True, integer=True)
-        op = types.SimpleNamespace(loop_info=self._tiled([n]))
+        op = types.SimpleNamespace(loop_member=self._tiled([n]))
         with self._UNRESOLVED:
-            self.assertEqual(_coarse_tile_loop_trip_count(op), 1)
+            self.assertEqual(_executions(op), 1)
 
     def test_unresolved_trip_count_warns_once(self):
         """Falling back to one trip logs a warning, once per exception type."""
@@ -327,41 +334,133 @@ class TestCoarseTileLoopTripCount(TestCase):
 
     def test_symbolic_level_does_not_suppress_a_concrete_sibling_level(self):
         n = sympy.Symbol("n", positive=True, integer=True)
-        op = types.SimpleNamespace(loop_info=self._tiled([n, 4]))
+        op = types.SimpleNamespace(loop_member=self._tiled([n, 4]))
         with self._UNRESOLVED:
-            self.assertEqual(_coarse_tile_loop_trip_count(op), 4)
+            self.assertEqual(_executions(op), 4)
 
     def test_unbacked_trip_count_is_one_trip(self):
         """An unbacked count is one trip, not the unbacked-symint fallback hint
         that concretize_expr would return."""
         u = sympy.Symbol("u0", positive=True, integer=True)
-        op = types.SimpleNamespace(loop_info=self._tiled([u // 8, 4]))
+        op = types.SimpleNamespace(loop_member=self._tiled([u // 8, 4]))
         with mock.patch(
             "torch_spyre._inductor.pass_utils.concretize_expr", return_value=1024
         ) as concretize:
-            self.assertEqual(_coarse_tile_loop_trip_count(op), 4)
+            self.assertEqual(_executions(op), 4)
         concretize.assert_not_called()
 
     def test_symbolic_trip_count_resolves_through_concretize_expr(self):
         """A symbolic count that concretize_expr resolves (the declared maximum
         or the hint) is priced at that value, not as one trip."""
         n = sympy.Symbol("n", positive=True, integer=True)
-        op = types.SimpleNamespace(loop_info=self._tiled([n // 8, 2]))
+        op = types.SimpleNamespace(loop_member=self._tiled([n // 8, 2]))
         with mock.patch(
             "torch_spyre._inductor.pass_utils.concretize_expr", return_value=32
         ):
-            self.assertEqual(_coarse_tile_loop_trip_count(op), 64)
+            self.assertEqual(_executions(op), 64)
 
     def test_cost_features_loop_trip_resolves_a_symbolic_count(self):
         """cost_features prices a symbolic loop with the same resolved count."""
         from torch_spyre._inductor.cost_features import _loop_features
 
         n = sympy.Symbol("n", positive=True, integer=True)
-        op = types.SimpleNamespace(loop_info=self._tiled([n // 8]))
+        op = types.SimpleNamespace(loop_member=self._tiled([n // 8]))
         with mock.patch(
             "torch_spyre._inductor.pass_utils.concretize_expr", return_value=32
         ):
-            self.assertEqual(_loop_features(op)[0], 32)
+            self.assertEqual(_loop_features(op, None)[0], 32)
+
+
+def _relayout_candidate_costs(place_parent_in_body):
+    """The real ``_cd_parent_relayouts`` on one parent/consumer edge, with every
+    geometry gate stubbed to admit one candidate whose pair cost is 10 ns. The
+    parent has no loop membership; it is placed in a 4-trip body or at top level.
+    """
+    from torch_spyre._inductor.loop_node import LoopNode
+    from torch_spyre._inductor.scratchpad import allocator as allocator_module
+
+    def op(name):
+        return types.SimpleNamespace(
+            get_name=lambda: name,
+            name=name,
+            layout=types.SimpleNamespace(
+                device_layout=types.SimpleNamespace(device_size=[8, 64])
+            ),
+            get_dtype=lambda: torch.float16,
+        )
+
+    from torch_spyre._inductor.pass_utils import PerCoreView
+
+    core = sympy.Symbol("core_id")
+    # The measured configuration's two 8-core views (test_solver_relayout_candidates).
+    source = PerCoreView(
+        ((0, 2), (2, 4)),
+        ((0, sympy.floor(core / 4)), (2, sympy.Mod(core, 4))),
+        num_cores=8,
+    )
+    destination = PerCoreView(
+        ((0, 4), (2, 2)),
+        ((0, sympy.floor(core / 2)), (2, sympy.Mod(core, 2))),
+        num_cores=8,
+    )
+
+    parent, consumer = op("parent"), op("consumer")
+    tree = (
+        [LoopNode("loop", [parent, consumer], induction=None, trip_count=4)]
+        if place_parent_in_body
+        else [parent, LoopNode("loop", [consumer], induction=None, trip_count=4)]
+    )
+    program = LoopProgram(tree, input_names=())
+    division = CoreDivision(splits={sympy.Symbol("m"): 8})
+    allocator = CoOptimizingAllocator(GreedyLayoutSolver, size=2**20)
+    allocator._decides_lx_relayouts = True
+    patches = {
+        "solver_relayout_edge_context": lambda *a, **kw: (None,) * 6,
+        "prefix_lx_contraction_axis": lambda *a: None,
+        "local_lx_subrange_geometry": lambda *a: None,
+        "work_division_from_view": lambda *a: object(),
+        "core_domain_rejection": lambda *a: None,
+        "grouped_gather_rejection": lambda *a: None,
+        "_unsupported_relayout_transition_reason": lambda *a: None,
+        "partition_footprint": lambda *a: 64,
+        "solver_relayout_pair_cost": lambda *a, **k: 10.0,
+    }
+    views = iter([[(source, False, True)], [(destination, False, True)]])
+    with (
+        config.patch(
+            {
+                "lx_solver_relayout": True,
+                "ktir_emitter": False,
+                "lx_solver_relayout_groups_per_edge": 0,
+            }
+        ),
+        mock.patch.multiple(allocator_module, **patches),
+        mock.patch.object(
+            allocator, "_views_for_divs", side_effect=lambda *a: next(views)
+        ),
+    ):
+        relayouts = allocator._cd_parent_relayouts(
+            None,
+            consumer,
+            [division],
+            ["parent"],
+            {"parent": [division]},
+            {"parent": parent},
+            {},
+            {"parent": None},
+            carry_writers={},
+            pair_costs={},
+            view_groups={},
+            program=program,
+        )
+    return [candidate.cost_ns for candidate in relayouts["parent"]]
+
+
+def test_relayout_copy_cost_scales_by_a_non_member_parent_s_executions():
+    """A parent placed in a 4-trip body runs every trip, member or not, so its
+    candidate's copy is paid 4 times; at top level it runs once."""
+    assert _relayout_candidate_costs(place_parent_in_body=True) == [40.0]
+    assert _relayout_candidate_costs(place_parent_in_body=False) == [10.0]
 
 
 class TestTripCountEstimate(TestCase):
@@ -399,7 +498,7 @@ class TestDrainLifetimeBoundary(TestCase):
     def test_extended_end_excludes_the_loop_end_boundary_sharer(self):
         # Storage fill at tick 0, tagged update read/write at tick 5
         # (loop_end = 5, so N = 7 with the post-loop drain op's slot).
-        storage = LifetimeBoundBuffer("carry", 100, [0, 5], lifetime_end_override=7)
+        storage = LifetimeBoundBuffer("carry", 100, [0, 5], lifetime=(0, 7))
         self.assertEqual(storage.end_time, 7)
         sharer = LifetimeBoundBuffer("sharer", 100, [6])
         self.assertTrue(
@@ -414,15 +513,46 @@ class TestDrainLifetimeBoundary(TestCase):
         sharer = LifetimeBoundBuffer("sharer", 100, [6])
         self.assertFalse(storage.overlaps_in_time(sharer))
 
-    def test_override_extending_beyond_nominal_end_is_kept(self):
-        storage = LifetimeBoundBuffer("carry", 100, [0, 9], lifetime_end_override=12)
+    def test_lifetime_extending_beyond_nominal_end_is_kept(self):
+        storage = LifetimeBoundBuffer("carry", 100, [0, 9], lifetime=(0, 12))
         self.assertEqual(storage.end_time, 12)
 
-    def test_override_below_nominal_end_is_rejected(self):
-        # The extension helper takes a max(), so it can never build this; the
-        # constructor is the backstop for any other caller.
+    def test_lifetime_starting_before_first_use_is_kept(self):
+        storage = LifetimeBoundBuffer("carry", 100, [3, 9], lifetime=(1, 10))
+        self.assertEqual((storage.start_time, storage.end_time), (1, 10))
+
+    def test_no_lifetime_takes_its_times_from_uses(self):
+        storage = LifetimeBoundBuffer("plain", 100, [2, 4, 9])
+        self.assertIsNone(storage.lifetime)
+        self.assertEqual((storage.start_time, storage.end_time), (2, 10))
+
+    def test_lifetime_ending_before_nominal_end_is_rejected(self):
+        # A lifetime from the program covers every use, so it can never be this
+        # narrow; the constructor is the backstop for any other caller.
         with self.assertRaises(AssertionError):
-            LifetimeBoundBuffer("bad", 100, [0, 9], lifetime_end_override=9)
+            LifetimeBoundBuffer("bad", 100, [0, 9], lifetime=(0, 9))
+
+    def test_lifetime_starting_after_first_use_is_rejected(self):
+        with self.assertRaises(AssertionError):
+            LifetimeBoundBuffer("bad", 100, [2, 9], lifetime=(3, 10))
+
+    def test_uses_reassigned_outside_the_lifetime_fail_at_read(self):
+        # ``__post_init__`` sees only the constructor's uses; a pass that moves a
+        # use outside the lifetime without rebuilding it must fail when the
+        # stale lifetime is read, not place the buffer by it.
+        early = LifetimeBoundBuffer("early", 100, [3, 9], lifetime=(3, 10))
+        early.uses = [2, 9]
+        with self.assertRaises(AssertionError):
+            early.start_time
+        late = LifetimeBoundBuffer("late", 100, [3, 9], lifetime=(3, 10))
+        late.uses = [3, 10]
+        with self.assertRaises(AssertionError):
+            late.end_time
+
+    def test_uses_reassigned_inside_the_lifetime_keep_it(self):
+        storage = LifetimeBoundBuffer("carry", 100, [3, 9], lifetime=(1, 12))
+        storage.uses = [4, 8]
+        self.assertEqual((storage.start_time, storage.end_time), (1, 12))
 
 
 def _two_gap_buffers():
@@ -1863,6 +1993,130 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
             cd_parent_matches={parent: [(0, 0)]},
         )
 
+    # The cost objective with tilings on the menus: the span-overflow menus,
+    # which never hold untiled. Residency is barred, so it cannot decide.
+    _BARRED = "keep residency out of the choice"
+
+    def test_tied_tilings_go_to_the_fewest_tiles(self):
+        # The price is flat between the two-core tilings d0:8 and d0:4, so the
+        # allocator's extra-tile term orders the tie: d0:4. Not d0:2, which has
+        # fewer tiles but costs twice as much. The same term with its sign
+        # flipped takes d0:8, so the term decides, not the search order. At 8 MB
+        # a cut copy costs tens of thousands of ns, and the term still decides.
+        x = sympy.Symbol("x")
+        d2, d4, d8 = (TileSpec((TileAxis(host_dim=0, count=c),)) for c in (2, 4, 8))
+        cases = [
+            (size, alignment, sign, chosen)
+            for size, alignment in ((128, 1), (8 * 1024 * 1024, 128))
+            for sign, chosen in ((1, 1), (-1, 0))
+        ]
+        for size, alignment, sign, chosen in cases:
+            with self.subTest(size=size, sign=sign):
+                buf = CoreDivisionBuffer(
+                    "out",
+                    size,
+                    [0, 1],
+                    core_divisions=[
+                        CoreDivision(splits={x: 2}, tiling=d8),
+                        CoreDivision(splits={x: 2}, tiling=d4),
+                        CoreDivision(splits={x: 1}, tiling=d2),
+                    ],
+                    residency_reason=self._BARRED,
+                )
+                solver = self.solver_class([buf], size=1 << 20, alignment=alignment)
+                (result,) = solver.plan_layout_and_core_divisions(
+                    sympy.Integer(1000) / buf.sym_cores
+                    + sign * CoOptimizingAllocator._extra_tile_tiebreak([buf])
+                )
+
+                self.assertEqual(result.chosen_division, chosen)
+                self.assertTrue(solver.last_solve_stats["objective_used"])
+
+    def test_a_priced_difference_outweighs_the_tile_tiebreak(self):
+        # d0:2 costs 1 ns more than d0:4. The term only orders ties, so d0:4.
+        d2, d4 = (TileSpec((TileAxis(host_dim=0, count=c),)) for c in (2, 4))
+        buf = CoreDivisionBuffer(
+            "out",
+            128,
+            [0, 1],
+            core_divisions=[CoreDivision(tiling=d2), CoreDivision(tiling=d4)],
+            residency_reason=self._BARRED,
+        )
+        tiles = buf.sym_tile_counts[(0, False)]
+        solver = self.solver_class([buf], size=1 << 20, alignment=1)
+        (result,) = solver.plan_layout_and_core_divisions(
+            (4 - tiles) / 2 + CoOptimizingAllocator._extra_tile_tiebreak([buf])
+        )
+
+        self.assertEqual(result.chosen_division, 1)
+
+    def test_a_tiling_choice_under_the_cost_keeps_a_consumer_in_its_nest(self):
+        # a can only be tiled d0:4. Its consumer c may share a's nest (d0:4), or
+        # take its own (d0:2), which cuts a: a copy drains a into a full buffer
+        # for c. The expression prefers d0:2 by half what that copy costs, and
+        # does not see the copy. With the copy's traffic added, c takes d0:4.
+        d2, d4 = (TileSpec((TileAxis(host_dim=0, count=c),)) for c in (2, 4))
+        a = CoreDivisionBuffer(
+            "a",
+            128,
+            [0, 1],
+            core_divisions=[CoreDivision(tiling=d4)],
+            residency_reason=self._BARRED,
+        )
+        c = CoreDivisionBuffer(
+            "c",
+            128,
+            [1, 2],
+            core_divisions=[CoreDivision(tiling=d2), CoreDivision(tiling=d4)],
+            parents=["a"],
+            cd_parent_matches={"a": [(0, 0), (0, 1)]},
+            residency_reason=self._BARRED,
+        )
+        solver = self.solver_class([a, c], size=1 << 20, alignment=1)
+        # A spilled cut tile is written to HBM and read back by its copy.
+        copy_ns = 2 * 128 * solver._ns_per_unit()
+        cost = 10 + sympy.Float(copy_ns / 4) * c.sym_tile_counts[(0, False)]
+        result = {buf.name: buf for buf in solver.plan_layout_and_core_divisions(cost)}
+
+        self.assertEqual(result["c"].chosen_division, 1)
+        # Only c is cut then: nothing reads it, so its tile is copied out.
+        self.assertEqual(
+            solver.off_expression_ns(), {"cut copies": pytest.approx(copy_ns)}
+        )
+
+    def test_with_no_choice_of_tiling_only_its_cut_is_added(self):
+        # A menu of one tiling (the planner's alone) is still cut, so the copy's
+        # traffic is in the objective, and reported. An untiled graph adds
+        # nothing, as before span-overflow menus.
+        x = sympy.Symbol("x")
+        for count, copied in ((4, 2 * 128), (None, 0)):
+            with self.subTest(count=count):
+                tiling = TileSpec(
+                    () if count is None else (TileAxis(host_dim=0, count=count),)
+                )
+                buf = CoreDivisionBuffer(
+                    "out",
+                    128,
+                    [0, 1],
+                    core_divisions=[
+                        CoreDivision(splits={x: 2}, tiling=tiling),
+                        CoreDivision(splits={x: 1}, tiling=tiling),
+                    ],
+                    residency_reason=self._BARRED,
+                )
+                solver = self.solver_class([buf], size=1 << 20, alignment=1)
+                (result,) = solver.plan_layout_and_core_divisions(
+                    sympy.Integer(1000) / buf.sym_cores
+                )
+
+                self.assertEqual(result.chosen_division, 0)
+                expected = (
+                    {"cut copies": pytest.approx(copied * solver._ns_per_unit())}
+                    if copied
+                    else {}
+                )
+                self.assertEqual(solver.off_expression_ns(), expected)
+
     def test_a_cut_tile_resides_though_its_reader_is_outside_the_nest(self):
         # p can only be tiled and its reader c only untiled, so c reads p's
         # copied-out full buffer from HBM and asks nothing of the tile. The
@@ -1954,6 +2208,58 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         self.assertIsNone(res["w"].address)
         self.assertIsNotNone(res["b"].address)
         self.assertIsNotNone(res["c"].address)
+
+    def test_a_cut_copies_out_the_padding_of_an_uneven_tiling(self):
+        # p is tiled 5 or 6 ways over 12 rows, and its reader c is untiled, so
+        # p is cut either way. 5 tiles of 3 pad the full buffer to 15 rows
+        # (#741), and the copy moves all of them, resident or spilled; 6 tiles
+        # of 2 pad nothing. Priced at the unpadded size, the two tie on
+        # traffic and the tile-count tiebreak takes 5.
+        for capacity in (1 << 20, 1):
+            with self.subTest(resident=capacity > 1):
+                p = CoreDivisionBuffer(
+                    "p",
+                    1200,
+                    [0, 1],
+                    core_divisions=[
+                        CoreDivision(tiling=TileSpec((TileAxis(0, count),)))
+                        for count in (5, 6)
+                    ],
+                )
+                p.padded_extents = {0: (12, 12)}
+                c = CoreDivisionBuffer(
+                    "c", 1200, [1, 2], core_divisions=_whole(), parents=["p"]
+                )
+                res = self._plan([p, c, self._sink("c")], size=capacity)
+                self.assertEqual((res["p"].address is not None), capacity > 1)
+                tiling = res["p"].core_divisions[res["p"].chosen_division].tiling
+                self.assertEqual(tiling.count_for((0, False)), 6)
+
+    def test_a_graph_output_cut_copies_out_the_padding_of_an_uneven_tiling(self):
+        # As above, for a graph output: spill_cost drops its write-out as
+        # unavoidable, but only the unpadded part is. 5 tiles of 3 write a
+        # 15-row buffer where 6 tiles of 2 write 12 rows, resident or spilled,
+        # and SA charges that through the extractor's padded write. Without
+        # the padding priced here, the two tie and 5 wins the tile-count
+        # tiebreak.
+        for capacity in (1 << 20, 1):
+            with self.subTest(resident=capacity > 1):
+                p = CoreDivisionBuffer(
+                    "p",
+                    1200,
+                    [0, 1],
+                    core_divisions=[
+                        CoreDivision(tiling=TileSpec((TileAxis(0, count),)))
+                        for count in (5, 6)
+                    ],
+                    boundary=BufferType.Output,
+                    untiled_bar="no consumer reads it from LX",
+                )
+                p.padded_extents = {0: (12, 12)}
+                res = self._plan([p], size=capacity)
+                self.assertEqual((res["p"].address is not None), capacity > 1)
+                tiling = res["p"].core_divisions[res["p"].chosen_division].tiling
+                self.assertEqual(tiling.count_for((0, False)), 6)
 
     def test_a_tiled_graph_output_resides_as_a_tile(self):
         # Nothing reads a graph output from LX while it is untiled. Tiled, its
@@ -3443,6 +3749,228 @@ class TestObjectiveCostParams(TestCase):
         self.assertFalse(eff.free_symbols)
         self.assertEqual(float(eff), 1.0)
         self.assertLess(coarse_underfill_eff(2.0, 512, CostParams()), 1)
+
+
+def _core_ladder(name, start):
+    """A buffer no residency can help, offered 1 to 32 cores on one axis."""
+    return CoreDivisionBuffer(
+        name,
+        64,
+        [start, start + 1],
+        core_divisions=[CoreDivision()]
+        + [CoreDivision(splits={1: cores}) for cores in (2, 4, 8, 16, 32)],
+        residency_reason="no consumer reads it from LX",
+    )
+
+
+def _cores_used(planned, prefix=""):
+    return [
+        b.core_divisions[b.chosen_division].cores_used
+        for b in planned
+        if b.name.startswith(prefix)
+    ]
+
+
+@unittest.skipUnless(_HAS_ORTOOLS, "needs ortools")
+@mock.patch.object(config, "sencores", 32)
+class TestIdleCoreTiebreak(TestCase):
+    """Plans the cost model prices equally go to the one with more cores, in
+    both co-optimizing engines (issues #6330 and #6753)."""
+
+    SOLVERS = (CpSatLayoutSolver, SaCoOptimizingSolver)
+
+    @staticmethod
+    def _plan(solver_class, buffers, priced):
+        cost_expr = priced + CoOptimizingAllocator._idle_core_tiebreak(buffers)
+        return solver_class(
+            buffers, size=LARGE_SIZE, alignment=1
+        ).plan_layout_and_core_divisions(cost_expr)
+
+    def test_equally_priced_divisions_go_to_the_most_cores(self):
+        """A price that ignores the core count left the choice to chance."""
+        for solver_class in self.SOLVERS:
+            with self.subTest(solver=solver_class.__name__):
+                buffer = _core_ladder("tied", 0)
+                planned = self._plan(
+                    solver_class, [buffer], 5000 * (1 - buffer.sym_is_lx)
+                )
+                self.assertEqual(_cores_used(planned), [32])
+
+    def test_a_priced_difference_outweighs_the_tiebreak(self):
+        """The term only orders ties: 5 ns in favour of one core still wins."""
+        for solver_class in self.SOLVERS:
+            with self.subTest(solver=solver_class.__name__):
+                buffer = _core_ladder("priced", 0)
+                planned = self._plan(solver_class, [buffer], 5 * buffer.sym_cores)
+                self.assertEqual(_cores_used(planned), [1])
+
+    def test_ties_are_broken_beside_terms_orders_of_magnitude_larger(self):
+        """Six ops priced in tens of microseconds per core beside five the
+        price ignores: the first set the scale of the search, the tie-break of
+        the rest is under a nanosecond."""
+        for solver_class in self.SOLVERS:
+            with self.subTest(solver=solver_class.__name__):
+                priced = [_core_ladder(f"priced{i}", i) for i in range(6)]
+                tied = [_core_ladder(f"tied{i}", i + 6) for i in range(5)]
+                planned = self._plan(
+                    solver_class,
+                    [*priced, *tied],
+                    sum(50_000 * b.sym_cores for b in priced),
+                )
+                self.assertEqual(_cores_used(planned, "priced"), [1] * 6)
+                self.assertEqual(_cores_used(planned, "tied"), [32] * 5)
+
+
+def _uneven_menu(name, counts=(1, 2, 3), extent=10):
+    """A buffer offered tilings of ``counts`` on an output range of ``extent``
+    whose device extent is the same. By default 3 is uneven, so its tiles of 4
+    run the op over 12, 2 past the device extent (#741 stage 2)."""
+    buffer = CoreDivisionBuffer(
+        name,
+        64,
+        [0, 1],
+        core_divisions=[
+            CoreDivision(
+                tiling=TileSpec((TileAxis(host_dim=0, count=count),))
+                if count > 1
+                else TileSpec()
+            )
+            for count in counts
+        ],
+        residency_reason="no consumer reads it from LX",
+    )
+    buffer.padded_extents = {0: (extent, extent)}
+    return buffer
+
+
+def _chosen_count(buffer):
+    tiling = buffer.core_divisions[buffer.chosen_division].tiling
+    return tiling.count_for((0, False))
+
+
+@unittest.skipUnless(_HAS_ORTOOLS, "needs ortools")
+class TestPaddingSymbol(TestCase):
+    """CP-SAT binds a buffer's padding symbol to how far the chosen tiling runs
+    the op past the device extent, so a price on padding steers the choice. (The
+    SA co-optimizer takes tilings from a division space, never from a menu; its
+    binding is tested in ``test_sa_cooptimizer.py``.)"""
+
+    def _plan(self, buffers, cost_expr):
+        return CpSatLayoutSolver(
+            buffers, size=LARGE_SIZE, alignment=1
+        ).plan_layout_and_core_divisions(cost_expr)
+
+    def test_padding_is_bound_per_division(self):
+        """More tiles earn 100 each; the padding costs ``weight`` a unit. Count
+        3 wins under a weight below 50 and loses to 2 above it, which holds
+        only if the solve binds its padding to 2 (and 2's to 0)."""
+        buffer = _uneven_menu("u")
+        (padding,) = buffer.sym_paddings.values()
+        self.assertEqual(padding.name, "padding_u_o0")
+        self.assertEqual(
+            [buffer.padding(0, cd.tiling) for cd in buffer.core_divisions], [0, 0, 2]
+        )
+        for weight, expected in ((45, 3), (55, 2)):
+            with self.subTest(weight=weight):
+                buffer = _uneven_menu("u")
+                (padding,) = buffer.sym_paddings.values()
+                (count,) = buffer.sym_tile_counts.values()
+                (chosen,) = self._plan([buffer], weight * padding - 100 * count)
+                self.assertEqual(_chosen_count(chosen), expected)
+
+    def test_a_one_entry_menu_binds_its_padding_as_a_constant(self):
+        """A buffer with one division binds its padding as a constant (2 for 3
+        tiles over 10). A second buffer's count is priced by it: ``count * (60 *
+        padding - 100)`` keeps 1 tile only if the padding is above 5/3, and
+        ``count * (100 - 40 * padding)`` only if it is below 5/2."""
+        for name, price in (
+            ("above", lambda p: 60 * p - 100),
+            ("below", lambda p: 100 - 40 * p),
+        ):
+            with self.subTest(name):
+                fixed = _uneven_menu("fixed", counts=(3,))
+                free = _uneven_menu("free", counts=(1, 2))
+                (padding,) = fixed.sym_paddings.values()
+                (count,) = free.sym_tile_counts.values()
+                planned = self._plan([fixed, free], count * price(padding))
+                chosen = {b.name: _chosen_count(b) for b in planned}
+                self.assertEqual(chosen, {"fixed": 3, "free": 1})
+
+    def test_a_price_on_padding_steers_away_from_an_uneven_count(self):
+        """More tiles pay 1000 / count, so 3 beats 2 by 167 without the
+        padding term, and loses to it by 33 with it."""
+        for priced, expected in ((False, 3), (True, 2)):
+            with self.subTest(priced=priced):
+                buffer = _uneven_menu("u")
+                (padding,) = buffer.sym_paddings.values()
+                (count,) = buffer.sym_tile_counts.values()
+                work = 1000 + 100 * padding if priced else 1000
+                (chosen,) = self._plan([buffer], work + 1000 / count)
+                self.assertEqual(_chosen_count(chosen), expected)
+
+    def test_the_padding_of_a_long_dim_stays_within_the_cpsat_bound(self):
+        """The cost model scales an output's traffic by ``1 + padding /
+        extent``, and an LX output's traffic divides by the tile count, so the
+        printer multiplies the padding by the count's inverse. Over a range of
+        600000 the padded extent itself would pass CP-SAT's 2**30 product bound,
+        and the solve would drop its objective; the padding, below the count,
+        does not."""
+        from torch_spyre._inductor.cost_model import (
+            ArgTraffic,
+            CostParams,
+            OpFeatures,
+            predict_ops,
+        )
+
+        extent, cols = 600_000, 64
+        buffer = CoreDivisionBuffer(
+            "long",
+            extent * cols * 2,
+            [0, 1],
+            core_divisions=[
+                CoreDivision(
+                    splits={0: split},
+                    tiling=TileSpec((TileAxis(host_dim=0, count=count),))
+                    if count > 1
+                    else TileSpec(),
+                )
+                for split in (1, 2, 4, 8, 16, 32)
+                for count in (1, 3, 7, 13, 31, 61)
+            ],
+            residency_reason="no consumer reads it from LX",
+        )
+        buffer.padded_extents = {0: (extent, extent)}
+        (padding,) = buffer.sym_paddings.values()
+        (count,) = buffer.sym_tile_counts.values()
+        (split,) = buffer.sym_core_divs.values()
+        lx = buffer.sym_is_lx
+        out_pad = 1 + padding / extent
+        elems = extent * cols
+        op = OpFeatures(
+            name="mul_long",
+            is_reduction=False,
+            out_elems=elems,
+            out_pad=out_pad,
+            cores=split,
+            dtype_bytes=2,
+            compute_op="mul:int32",
+            args=[
+                ArgTraffic(
+                    "long",
+                    "output",
+                    lx,
+                    (elems * (1 - lx) + elems / count * lx) * out_pad,
+                ),
+                ArgTraffic("in0", "input", False, elems),
+            ],
+            tiles_output_dim=sympy.Gt(count, 1),
+            loop_trip=count,
+        )
+        solver = CpSatLayoutSolver([buffer], size=1 << 30, alignment=1)
+        with config.patch({"_cpsat_warn_on_cost_expr": False}):
+            solver.plan_layout_and_core_divisions(predict_ops([op], CostParams()))
+        self.assertTrue(solver.last_solve_stats["objective_used"])
+        self.assertEqual(solver.last_solve_stats["status"], "OPTIMAL")
 
 
 if __name__ == "__main__":

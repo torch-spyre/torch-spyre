@@ -14,7 +14,7 @@
 
 """A reader that takes its facts from a shim op's index: the cost features.
 
-``LoopShim`` carries no per-read lists, so ``cost_features.extract_op_features`` reads
+A strict ``LoopMember`` carries no per-read lists, so ``cost_features.extract_op_features`` reads
 whether an operand advances at a level from the access's index. The device-free
 accessor tests are in ``test_loop_shim.py``; this file runs the reader on the shim ops
 of real compiled graphs and checks the loop facts it reports against what the plan
@@ -25,12 +25,11 @@ import pytest
 import torch  # noqa: F401  (must precede torch_spyre._inductor imports)
 from torch._inductor.ir import ComputedBuffer
 
-from torch_spyre._inductor import passes
+from torch_spyre._inductor.scratchpad import coarse_tiling
 from torch_spyre._inductor.cost_features import extract_op_features
-from torch_spyre._inductor.loop_info import LoopShim
 from torch_spyre._inductor.loop_node import all_ops
 
-from test_span_overflow_gate import CASES, _shaped, compile_span_overflow
+from test_span_overflow_gate import case_inputs, compile_span_overflow
 from unittest import mock
 
 
@@ -39,13 +38,15 @@ def _features_of_the_looped_ops(case):
     every shim op of ``case``, in graph order, read straight after the lowering;
     ``advances`` is whether that operand moves with the loop variable."""
     rows = []
-    original = passes.tile_groups
+    original = coarse_tiling.tile_groups
 
     def spy(graph, groups, group_idx_offset=0):
         result = original(graph, groups=groups, group_idx_offset=group_idx_offset)
         for op in all_ops(graph.operations):
-            info = getattr(op, "loop_info", None)
-            if isinstance(op, ComputedBuffer) and isinstance(info, LoopShim):
+            info = getattr(op, "loop_member", None)
+            if isinstance(op, ComputedBuffer) and getattr(
+                info, "strict_loop_vars", False
+            ):
                 features = extract_op_features(op)
                 rows.append(
                     (
@@ -57,10 +58,11 @@ def _features_of_the_looped_ops(case):
                 )
         return result
 
-    fn, shapes, limit, *_ = CASES[case]
-    args = [_shaped(shape, seed) for seed, shape in enumerate(shapes)]
-    with mock.patch.object(passes, "tile_groups", spy):
-        compile_span_overflow(fn, args, limit)
+    fn, args, limit = case_inputs(case)
+    # The expected rows are those of the planner's tilings, so every group stays
+    # with the pass: the solve may tile a 2-D case on M instead.
+    with mock.patch.object(coarse_tiling, "tile_groups", spy):
+        compile_span_overflow(fn, args, limit, in_solve=False)
     return rows
 
 

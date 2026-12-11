@@ -1,0 +1,34 @@
+# yaml-language-server: $schema=../../../core/schemas/resources.schema.json
+apiVersion: bench/v1alpha1
+kind: Benchmark
+metadata:
+  name: matmul
+spec:
+  type: perf
+  level: kernel
+  tier: sanity
+  system: op-library
+  est_hours: 0.1
+  workload:
+    type: kernel/op
+    op: matmul
+    load:
+      executor: iterations
+      iterations: 100
+      warmup_iterations: 3
+  matrix:
+    name_template: matmul_{shape}
+    axes:
+      shape:
+        - token: prefill-n1024
+          patch: {workload: {flags: {input_shapes: '[[1, 512, 4096], [4096, 1024]]'}}}
+        - token: prefill-n4096
+          patch: {workload: {flags: {input_shapes: '[[1, 512, 4096], [4096, 4096]]'}}}
+        - token: prefill-n12800
+          patch: {workload: {flags: {input_shapes: '[[1, 512, 4096], [4096, 12800]]'}}}
+        - token: decode-n1024
+          patch: {workload: {flags: {input_shapes: '[[4, 1, 4096], [4096, 1024]]'}}}
+        - token: decode-n4096
+          patch: {workload: {flags: {input_shapes: '[[4, 1, 4096], [4096, 4096]]'}}}
+        - token: decode-n12800
+          patch: {workload: {flags: {input_shapes: '[[4, 1, 4096], [4096, 12800]]'}}}

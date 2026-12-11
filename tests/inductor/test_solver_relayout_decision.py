@@ -49,8 +49,9 @@ import sympy
 pytest.importorskip("ortools")
 
 import torch_spyre._inductor.scratchpad.allocator as allocator_module
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import config
-from torch_spyre._inductor.loop_info import CoarseTileInfo
+from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.pass_utils import PerCoreView
 from torch_spyre._inductor.scratchpad import ilp_solver_ortools, sa_cooptimizer, utils
 from torch_spyre._inductor.scratchpad.allocator import (
@@ -116,11 +117,13 @@ def test_relayout_consumer_costs_prices_the_lx_source_only(monkeypatch):
     ]
     consumer_divs = ["div0", "div1"]  # opaque: _work_slices is mocked below
     seen = []
+    programs = [LoopProgram([consumer_op], input_names=())]
 
     def fake_work_slices(op, division):
         return {"division": division}
 
-    def fake_extract(op, work_slices, *, is_lx, candidate_work_slices=None):
+    def fake_extract(op, work_slices, *, program, is_lx, candidate_work_slices=None):
+        assert program is programs[0]
         seen.append((op, work_slices, dict(is_lx), candidate_work_slices))
         return work_slices
 
@@ -140,7 +143,11 @@ def test_relayout_consumer_costs_prices_the_lx_source_only(monkeypatch):
     )
 
     costs = CoOptimizingAllocator._relayout_consumer_costs(
-        consumer_op, consumer_divs, "P", candidates
+        consumer_op,
+        consumer_divs,
+        "P",
+        candidates,
+        program=programs[0],
     )
 
     assert costs == {0: 10.0, 1: 20.0}
@@ -195,8 +202,8 @@ def test_sibling_pins_are_kept_only_for_a_coarse_tiled_parent(tiled):
     """A sibling parent's free division keeps its group past the cap only when
     this parent is coarse-tiled, the same-tile-group case #5057 needs. Group 1
     is the costlier one, so the cap keeps it only if it is pinned."""
-    loop_info = (
-        CoarseTileInfo(
+    loop_member = (
+        LoopMember(
             loop_group_id=(0,),
             loop_count=[4],
             loop_tiled_dims=[[]],
@@ -205,7 +212,7 @@ def test_sibling_pins_are_kept_only_for_a_coarse_tiled_parent(tiled):
         if tiled
         else None
     )
-    parent_op = SimpleNamespace(loop_info=loop_info)
+    parent_op = SimpleNamespace(loop_member=loop_member)
     pinned = _sibling_pinned_divisions("P", parent_op, {"Q": [(0, 1)]})
     candidates = [
         _candidate("C", 0, 100, group=0, j=0),
@@ -412,6 +419,7 @@ _KEPT_OUT_OF_THE_CACHE_KEY = {
     "timing": lambda value: not value,
     "timing_out": lambda value: value + ".other",
     "dump_cost_expr_file": lambda value: value + ".other",
+    "kernel_cost_dir": lambda value: value + "/other",
     "spyre_kernel_cache": lambda value: not value,
 }
 
@@ -445,6 +453,7 @@ def test_each_cache_key_ignore_prefix_matches_only_known_settings():
         "backend_compile_timeout_seconds": ["backend_compile_timeout_seconds"],
         "timing": ["timing", "timing_out"],
         "dump_cost_expr_file": ["dump_cost_expr_file"],
+        "kernel_cost_dir": ["kernel_cost_dir"],
         "spyre_kernel_cache": ["spyre_kernel_cache"],
         "precomputed_kernel_key": ["precomputed_kernel_key"],
     }
@@ -1534,6 +1543,8 @@ def _score_oracle(s, expr, resident: set[int]) -> int:
             bindings[sym] = division.splits.get(key, 1)
         for key, sym in b.sym_tile_counts.items():
             bindings[sym] = division.tiling.count_for(key)
+        for dim, sym in b.sym_paddings.items():
+            bindings[sym] = b.padding(dim, division.tiling)
     return utils.to_fixed_us(max(0.0, float(expr.xreplace(bindings))) / 1000.0)
 
 

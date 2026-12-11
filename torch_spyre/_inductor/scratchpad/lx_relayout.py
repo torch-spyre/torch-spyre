@@ -58,8 +58,8 @@ from ..lx_read_contracts import (
     local_read_certificate,
 )
 from ..ir import FixedTiledLayout, SpyreConstantFallback
-from ..loop_facts import counted_loop_path
-from ..loop_info import COUNTED_LOOP_INFO
+from ..loop_facts import is_looped
+from ..loop_queries import LoopProgram
 from ..logging_utils import get_inductor_logger
 from ..op_spec import TensorWorkDivision
 from ..padding import is_restickify_op
@@ -693,7 +693,7 @@ def _is_activation_source(
         if (
             isinstance(previous, ComputedBuffer)
             and isinstance(previous.layout, MutationLayoutSHOULDREMOVE)
-            and getattr(previous, "loop_info", None) is None
+            and not is_looped(previous)
             and previous.layout.get_buffer().get_name() == reads[0].name
         ):
             updated = True
@@ -785,8 +785,8 @@ def _persistent_scatter_consumer(
             or _pointwise_scatter_materializer(graph, producer, consumer, source_name)
         )
         or not isinstance(consumer.data, Pointwise)
-        or getattr(producer, "loop_info", None) is not None
-        or getattr(consumer, "loop_info", None) is not None
+        or is_looped(producer)
+        or is_looped(consumer)
     ):
         return False
     return _persistent_scatter_storage_safe(graph, producer, consumer, source_name)
@@ -841,6 +841,8 @@ def _persistent_scatter_storage_safe(graph, producer, consumer, source_name):
     operations = graph.operations
     if producer not in operations or consumer not in operations:
         return False
+    # Program order, used as a decision order and not as execution: the producer
+    # comes before the consumer (AGENTS.md, "Loop questions").
     if operations.index(producer) >= operations.index(consumer):
         return False
     deps = op_read_writes(consumer)
@@ -867,7 +869,9 @@ def _persistent_scatter_storage_safe(graph, producer, consumer, source_name):
     return storage_has_single_writer(graph, producer)
 
 
-def _relayout_consumer_kind_supported(producer: Operation, consumer: Operation) -> bool:
+def _relayout_consumer_kind_supported(
+    producer: Operation, consumer: Operation, *, program: LoopProgram
+) -> bool:
     """Whether the solver may offer ``consumer`` a relayout copy of ``producer``.
 
     A pointwise or matmul consumer qualifies. A reduction qualifies in one
@@ -879,9 +883,8 @@ def _relayout_consumer_kind_supported(producer: Operation, consumer: Operation) 
     would live in HBM. The copy gives the sum the per-core view that its own
     division reads, as it does for a pointwise consumer.
 
-    Loop membership comes from ``counted_loop_path``, the loop-facts read API,
-    not from ``loop_info``, so the rule follows that API when the loop
-    representation changes (#5863).
+    Whether the sum runs in a loop is an execution question, so it asks
+    ``program`` (the allocator's ``LoopProgram``), not ``loop_member``.
 
     The carry clause is a limit of scope, not of legality: it is the reduction
     that has a test. The copy is still subject to every later gate (movement
@@ -893,7 +896,7 @@ def _relayout_consumer_kind_supported(producer: Operation, consumer: Operation) 
     return (
         isinstance(data, Reduction)
         and data.reduction_type == "sum"
-        and not counted_loop_path(consumer)
+        and not program.loops_of(consumer)
         and is_loop_carry_storage(producer)
     )
 
@@ -911,6 +914,8 @@ def solver_relayout_edge_context(
     consumer: Operation,
     source_name: str,
     operations: dict[str, Operation],
+    *,
+    program: LoopProgram,
 ) -> tuple | None:
     """Division-independent relayout eligibility of one producer->consumer edge.
 
@@ -930,8 +935,9 @@ def solver_relayout_edge_context(
     # A coarse-tiled endpoint can usually never host a relayout: a tiled
     # consumer in general reads cross-group data through a per-iteration
     # staging op a relayout can't account for. That doesn't apply when
-    # producer and consumer share the exact same loop_group_id -- same
-    # iteration, same tile, direct read, no staging op between them -- so
+    # producer and consumer are both loop members and run in the same
+    # iteration of the same loops (``same_iteration``) -- same
+    # tile, direct read, no staging op between them -- so
     # that one case is let through, unless the consumer is already a
     # restickify under read-copy-elision's own deferred direct-read handling
     # (the same marker _distribute_work's division gate checks): that
@@ -941,22 +947,23 @@ def solver_relayout_edge_context(
     # the parent's own loop trip count before handing a same-group candidate
     # to the solver, so a repeated shuffle is priced at its real total cost,
     # not once.
-    producer_loop_info = getattr(producer, "loop_info", None)
-    consumer_loop_info = getattr(consumer, "loop_info", None)
+    #
+    # ``program.same_iteration`` answers "do the two run in the same
+    # iteration of the same loops". It is also true for an LX clone the
+    # allocator placed beside a body consumer, which is no member of the loop
+    # (test_gather_attention), so the ``is_looped`` clauses keep non-members
+    # out: they are the membership guard.
     same_tile_group = (
         config.lx_same_tile_group_relayout
-        and isinstance(producer_loop_info, COUNTED_LOOP_INFO)
-        and isinstance(consumer_loop_info, COUNTED_LOOP_INFO)
-        and counted_loop_path(producer, include_extern=True)
-        == counted_loop_path(consumer, include_extern=True)
+        and is_looped(producer)
+        and is_looped(consumer)
+        and program.same_iteration(producer, consumer)
         and not (
             hasattr(consumer, "_read_copy_elision_record")
             and is_restickify_op(consumer, graph)
         )
     )
-    if (
-        producer_loop_info is not None or consumer_loop_info is not None
-    ) and not same_tile_group:
+    if (is_looped(producer) or is_looped(consumer)) and not same_tile_group:
         return None
     if (
         not isinstance(producer, ComputedBuffer)
@@ -984,7 +991,7 @@ def solver_relayout_edge_context(
         return None
     if not _supported_consumer_layout(graph, producer, consumer, source_name):
         return None
-    if not _relayout_consumer_kind_supported(producer, consumer):
+    if not _relayout_consumer_kind_supported(producer, consumer, program=program):
         return None
     consumer_deps = [
         d for d in op_read_writes(consumer).reads if isinstance(d, MemoryDep)
@@ -1022,6 +1029,9 @@ def solver_relayout_edge_context(
         read_dep,
         producer_coords,
         consumer_coords,
+        # TODO(#741): host extents. A view split over a padded dim cannot
+        # project onto them, so the solver offers no relayout for it. Pad these
+        # together with collect_lx_relayout_plans and materialize_lx_relayouts.
         iteration_space_from_op(producer),
         iteration_space_from_op(consumer),
     )
@@ -1047,8 +1057,8 @@ def prefix_lx_contraction_axis(producer: Operation, consumer: Operation) -> int 
         or len(layout.size) < 2
         or any(not sympy.sympify(x).is_Integer for x in layout.size)
         or any(x != 1 for x in layout.size[:-2])
-        or getattr(producer, "loop_info", None) is not None
-        or getattr(consumer, "loop_info", None) is not None
+        or is_looped(producer)
+        or is_looped(consumer)
         or getattr(producer, "_input_layout_overrides", None)
         or getattr(consumer, "_input_layout_overrides", None)
     ):
@@ -1186,7 +1196,7 @@ def _local_lx_parent_read(graph, producer, consumer):
             or len(constant.constant_args) != 1
             or type(constant.constant_args[0]) not in (bool, int, float)
             or op_read_writes(constant).reads
-            or getattr(constant, "loop_info", None) is not None
+            or is_looped(constant)
             or not storage_has_single_writer(graph, constant)
         ):
             return None
@@ -1219,7 +1229,7 @@ def _local_lx_pointwise_read(graph, producer, consumer):
         or sibling.layout.offset != 0
         or sibling.get_device() != consumer.get_device()
         or sibling.get_dtype() != consumer.get_dtype()
-        or getattr(sibling, "loop_info", None) is not None
+        or is_looped(sibling)
         or getattr(sibling, "_input_layout_overrides", None)
         or not storage_has_single_writer(graph, sibling)
         or is_partial_lx_read(sibling, dep)
@@ -1273,8 +1283,7 @@ def _local_lx_scatter_geometry(graph, producer, consumer):
         or producer.get_dtype() != consumer.get_dtype()
         or producer.layout.offset != 0
         or any(
-            getattr(op, "loop_info", None) is not None
-            or getattr(op, "_input_layout_overrides", None)
+            is_looped(op) or getattr(op, "_input_layout_overrides", None)
             for op in (producer, consumer)
         )
         or not storage_has_single_writer(graph, producer)
@@ -1351,7 +1360,7 @@ def local_lx_subrange_geometry(graph, producer, consumer):
         or producer.get_device() != consumer.get_device()
         or producer.get_dtype() != consumer.get_dtype()
         or any(
-            getattr(op, "loop_info", None) is not None
+            is_looped(op)
             or getattr(op, "_input_layout_overrides", None)
             or op.layout.offset != 0
             for op in (producer, consumer)
@@ -1637,14 +1646,7 @@ def collect_lx_relayout_plans(
             source_view is None
             or not representable
             or source_view.num_cores != source_num_cores
-            or (
-                partial
-                and (
-                    reduction is None
-                    or source_num_cores != config.sencores
-                    or not config.core_id_k_fast_emission
-                )
-            )
+            or (partial and (reduction is None or source_num_cores != config.sencores))
         ):
             continue
 
@@ -1663,6 +1665,9 @@ def collect_lx_relayout_plans(
                 source_name,
             )
             continue
+        # TODO(#741): host extents, as in solver_relayout_edge_context: a source
+        # split over a padded dim fails to project and the candidate is
+        # rejected.
         try:
             work_division_from_view(
                 source_view,
@@ -2026,9 +2031,9 @@ def anchor_lx_relayout_ownership(graph: GraphLowering) -> list[LXRelayoutPlan] |
         )
         if len(split_dims) <= 1:
             continue
-        if _is_matmul_op(producer) and config.core_id_k_fast_emission:
+        if _is_matmul_op(producer):
             logger.debug(
-                "keep %s owner order: matmul K-fast emission is active",
+                "keep %s owner order: matmuls use the K-fast order",
                 source_name,
             )
             continue

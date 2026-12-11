@@ -106,7 +106,7 @@ REDUCTION_OPS = (
 
 DTYPE_OPS = DtypeOpTable.op_names()
 
-SPECIAL_OPS = frozenset({constants.RESTICKIFY_OP})
+SPECIAL_OPS = frozenset({constants.RESTICKIFY_OP, constants.SHUFFLE_OP})
 
 BINARY_OPS = frozenset(
     {
@@ -146,6 +146,9 @@ def __getattr__(name: str):
 
 NORM_OPS = frozenset({"exx2"})
 TOPK_OPS = frozenset(constants.TOPK_OPS)
+# Same stick rule as topk: the reduced dim (kept with size 1 in the output)
+# and the reduction dim itself may not be in the stick.
+COUNT_NON_ZERO_OPS = constants.COUNT_NON_ZERO_OPS
 
 STICK_STAGE = "after_simplification"
 
@@ -204,9 +207,9 @@ def validate_op_specs(
         elif isinstance(item, OpSpec):
             _validate_op_spec(item, stage, loop_depth)
         elif isinstance(item, UnimplementedOp):
-            pass
+            pass  # placeholder op: nothing to validate
         elif _is_unimplemented_op(item):
-            pass
+            pass  # placeholder op: nothing to validate
         else:
             raise OpSpecValidationError(
                 item,
@@ -655,8 +658,8 @@ def _check_stick_constraints(op_spec: OpSpec, stage: str) -> None:
         _check_stick_matmul(op_spec, stage)
     elif op in NORM_OPS:
         _check_stick_norm(op_spec, stage)
-    elif op in TOPK_OPS:
-        _check_stick_topk(op_spec, stage)
+    elif op in TOPK_OPS or op in COUNT_NON_ZERO_OPS:
+        _check_stick_scan(op_spec, stage)
     elif op == constants.RESTICKIFY_OP:
         _check_stick_restickify(op_spec, stage)
     elif op in constants.CONV_OPS:
@@ -759,8 +762,10 @@ def _check_stick_norm(op_spec: OpSpec, stage: str) -> None:
         )
 
 
-def _check_stick_topk(op_spec: OpSpec, stage: str) -> None:
-    """topkvalue/topkindex: neither the reduction dim nor the k dim may be in the stick.
+def _check_stick_scan(op_spec: OpSpec, stage: str) -> None:
+    """topkvalue/topkindex (and count_non_zero_*): reduction dim and k dim not in stick.
+
+    For count_non_zero_* the kept size-1 output dim plays the role of k.
 
     reduction_sym = in input coords, absent from output coords.
     k_sym         = in output coords, absent from input coords (the kept-k axis).

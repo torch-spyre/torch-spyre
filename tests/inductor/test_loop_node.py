@@ -38,12 +38,20 @@ from torch._inductor.ir import (
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
-from torch_spyre._inductor import loop_node as ln
+from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.deadcode_elimination import (
     _has_side_effects,
     deadcode_elimination,
 )
-from torch_spyre._inductor.loop_info import CoarseTileInfo, LoopCarryRecord
+from torch_spyre._inductor.loop_facts import (
+    counted_loop_path,
+    enclosing_loops,
+    is_looped,
+    node_levels,
+    pending_levels,
+)
+from torch_spyre._inductor.loop_node import LoopMember
+from torch_spyre._inductor.loop_node import LoopCarryRecord
 from torch_spyre._inductor.loop_node import (
     LoopNode,
     OpsView,
@@ -52,15 +60,18 @@ from torch_spyre._inductor.loop_node import (
     building_loop,
     collapse,
     expand,
-    expanded,
     in_building_loop,
     insert_after,
+    insert_at_start,
     insert_before,
+    insert_on_back_edge,
     move_after,
     move_before,
     owning_list,
+    inherit_loop_membership,
+    record_member,
     remove_op,
-    peel_non_members,
+    replace_op,
     request_loop_nodes,
     top_level_entry,
 )
@@ -71,12 +82,12 @@ def _dep(name):
 
 
 class _Op:
-    """A stub op: a name, reads/writes, optional loop_info and layout."""
+    """A stub op: a name, reads/writes, optional loop_member and layout."""
 
     def __init__(self, name, gid=None, counts=None, reads=(), writes=None):
         self._name = name
         if gid is not None:
-            self.loop_info = CoarseTileInfo(
+            self.loop_member = LoopMember(
                 loop_group_id=tuple(gid),
                 loop_count=list(counts),
                 loop_tiled_dims=[[] for _ in gid],
@@ -326,17 +337,32 @@ class TestCollapse(unittest.TestCase):
         self.assertEqual(graph.operations, ops)
 
     def test_extern_kernel_with_loop_info_is_not_a_member(self):
+        """An extern kernel runs once, before its loop. Ahead of the loop's first
+        member it is already there, and the round trip keeps it. Between members
+        node build moves it before the node, so this round trip deliberately does
+        not give back the list it was given: ``expand`` restores the moved order."""
         ext = MagicMock(spec=ExternKernel)
-        ext.loop_info = CoarseTileInfo((0,), [4], [[]], [[]])
+        ext.loop_member = LoopMember((0,), [4], [[]], [[]])
         ext.get_name.return_value = "ext"
+        ext.is_no_op.return_value = False
+        ext.get_device.return_value = torch.device("spyre")
+        ext.get_read_writes.return_value = ReadWrites(
+            OrderedSet(), OrderedSet([_dep("ext")]), OrderedSet()
+        )
         a = _Op("a", (0,), [4])
         out = _round_trip(self, [ext, a])
         self.assertIs(out[0], ext)
         self.assertEqual(out[1].body, [a])
-        # Between members, it stays in the span like any other non-member.
-        b = _Op("b", (0,), [4])
-        (node,) = _round_trip(self, [a, ext, b])
-        self.assertEqual(node.body, [a, ext, b])
+        # Between members it is moved before the node. (Fresh ops: the first
+        # collapse spent the lowering's record on ``a``.)
+        a2, b2 = _Op("a2", (0,), [4]), _Op("b2", (0,), [4])
+        graph = _graph([a2, ext, b2])
+        collapse(graph)
+        moved, node = graph.operations
+        self.assertIs(moved, ext)
+        self.assertEqual(node.body, [a2, b2])
+        expand(graph)
+        self.assertEqual(graph.operations, [ext, a2, b2])
 
     def test_induction_and_carries(self):
         u0, u1 = sympy.Symbol("u0"), sympy.Symbol("u1")
@@ -352,36 +378,6 @@ class TestCollapse(unittest.TestCase):
         self.assertEqual((outer.induction, inner.induction), (u0, u1))
         self.assertEqual(outer.carries, (record,))
         self.assertEqual(inner.carries, (record,))
-
-    def test_expanded_runs_flat_then_rebuilds(self):
-        u0, u1 = sympy.Symbol("u0"), sympy.Symbol("u1")
-        const = _Op("const")
-        a = _Op("a", (0,), [2])
-        b = _Op("b", (0, 1), [2, 8])
-        graph = _graph([a, b, const])
-        collapse(graph, inductions={0: u0, 1: u1})
-        real = graph.operations
-        with expanded(graph):
-            self.assertEqual(graph.operations, [a, b, const])
-            # A pass hoists the constant across the loop, as dedup does.
-            graph.operations[:] = [const, a, b]
-        self.assertIs(graph.operations, real)
-        self.assertIs(real[0], const)
-        (outer,) = real[1:]
-        self.assertEqual(outer.induction, u0)
-        self.assertEqual(outer.body[1].induction, u1)
-        self.assertEqual(list(all_ops(real)), [const, a, b])
-
-    def test_disabled_switch_builds_nothing(self):
-        ops = [_Op("a", (0,), [4])]
-        graph = _graph(ops)
-        old = ln.BUILD_LOOP_NODES
-        ln.BUILD_LOOP_NODES = False
-        try:
-            collapse(graph)
-        finally:
-            ln.BUILD_LOOP_NODES = old
-        self.assertEqual(graph.operations, ops)
 
     def test_unique_node_names(self):
         ops = [
@@ -445,6 +441,40 @@ class TestPendingLoopNodes(unittest.TestCase):
         )
         self.assertEqual(graph.operations[1].body, [c, d])
 
+    def test_a_later_build_keeps_an_earlier_nodes_strict_flag(self):
+        """Two passes that tile build their nodes at different times (span-overflow
+        tiling, then the allocator's). The second build must not read the first
+        node's leaves, whose records were spent, as "not strict"."""
+        a, b = _Op("a", (0,), [2]), _Op("b", (0,), [2])
+        a.loop_member.strict_loop_vars = b.loop_member.strict_loop_vars = True
+        c, d = _Op("c", (1,), [4]), _Op("d", (1,), [4])
+        c.loop_member.strict_loop_vars = d.loop_member.strict_loop_vars = True
+        graph = _graph([a, b])
+        request_loop_nodes(graph, {0: sympy.Symbol("u0")})
+        build_pending_loop_nodes(graph)
+        first = graph.operations[0]
+        self.assertTrue(first.strict_loop_vars)
+        graph.operations.extend([c, d])
+        request_loop_nodes(graph, {1: sympy.Symbol("u1")})
+        build_pending_loop_nodes(graph)
+        second = graph.operations[1]
+        self.assertIsNot(first, second)
+        self.assertTrue(first.strict_loop_vars)
+        self.assertTrue(second.strict_loop_vars)
+        self.assertFalse(hasattr(a, "loop_member"))
+
+    def test_a_nested_strict_loop_gives_the_inner_node_its_flag_too(self):
+        """The outer node's records are not deleted before the inner node reads
+        its own flag."""
+        a, b = _Op("a", (0, 0), [2, 3]), _Op("b", (0, 0), [2, 3])
+        a.loop_member.strict_loop_vars = b.loop_member.strict_loop_vars = True
+        graph = _graph([a, b])
+        collapse(graph)
+        (outer,) = graph.operations
+        (inner,) = outer.body
+        self.assertTrue(outer.strict_loop_vars)
+        self.assertTrue(inner.strict_loop_vars)
+
     def test_building_twice_changes_nothing(self):
         c, d = _Op("c", (1,), [4]), _Op("d", (1,), [4])
         graph = _graph([c, d])
@@ -494,69 +524,51 @@ class TestOpsView(unittest.TestCase):
         OpsView(real).append(x)
         self.assertIs(real[-1], x)
 
-    def test_insert_before_op_in_body(self):
+    def test_the_list_mutators_refuse_and_change_nothing(self):
+        """``insert`` / ``remove`` / item assignment / ``del`` place an op by its flat
+        neighbour, which cannot say whether it belongs in a body or beside the node.
+        They raise, and the graph is untouched."""
         real, outer, inner, (a, b, c, d, e, f) = _nested()
         view = OpsView(real)
         x = _Op("x")
-        view.insert(view.index(d), x)
+        edits = {
+            "insert": lambda: view.insert(view.index(d), x),
+            "insert at end": lambda: view.insert(len(view), x),
+            "remove": lambda: view.remove(c),
+            "setitem": lambda: view.__setitem__(view.index(d), x),
+            "slice assignment": lambda: view.__setitem__(slice(None), list(view)),
+            "delitem": lambda: view.__delitem__(view.index(e)),
+            "pop": lambda: view.pop(),
+            "reverse": lambda: view.reverse(),
+            "clear": lambda: view.clear(),
+        }
+        for what, edit in edits.items():
+            with self.subTest(what), self.assertRaisesRegex(TypeError, "read-only"):
+                edit()
+        self.assertEqual(list(view), [a, b, c, d, e, f])
+        self.assertEqual(real, [a, outer, f])
+        self.assertEqual(outer.body, [b, inner, e])
+        self.assertEqual(inner.body, [c, d])
+
+    def test_helpers_edit_through_the_view_and_the_view_follows(self):
+        real, outer, inner, (a, b, c, d, e, f) = _nested()
+        view = OpsView(real)
+        self.assertEqual(len(view), 6)
+        x, y = _Op("x"), _Op("y")
+        insert_before(view, d, x)
         self.assertEqual(inner.body, [c, x, d])
         self.assertEqual(list(view), [a, b, c, x, d, e, f])
+        remove_op(view, c)
+        self.assertEqual(inner.body, [x, d])
+        replace_op(view, x, y)
+        self.assertEqual(inner.body, [y, d])
+        self.assertEqual(len(view), 6)
+        view.append(x)
+        self.assertIs(view[-1], x)
 
-    def test_insert_after_op_in_body(self):
-        real, outer, inner, (a, b, c, d, e, f) = _nested()
-        view = OpsView(real)
-        x = _Op("x")
-        # "after d" is "before e", which lives in the outer body.
-        view.insert(view.index(d) + 1, x)
-        self.assertEqual(outer.body, [b, inner, x, e])
-        self.assertEqual(list(view), [a, b, c, d, x, e, f])
-
-    def test_insert_at_end(self):
-        real, *_ = _nested()
-        view = OpsView(real)
-        x, y = _Op("x"), _Op("y")
-        view.insert(len(view), x)
-        view.insert(100, y)
-        self.assertEqual(real[-2:], [x, y])
-
-    def test_insert_negative_index(self):
-        real, outer, inner, (a, b, c, d, e, f) = _nested()
-        view = OpsView(real)
-        x = _Op("x")
-        view.insert(-1, x)  # before f, as list.insert does
-        self.assertEqual(real, [a, outer, x, f])
-
-    def test_remove(self):
-        real, outer, inner, (a, b, c, d, e, f) = _nested()
-        view = OpsView(real)
-        view.remove(c)
-        self.assertEqual(inner.body, [d])
-        view.remove(a)
-        self.assertEqual(real, [outer, f])
-        with self.assertRaises(ValueError):
-            view.remove(_Op("z"))
-
-    def test_setitem(self):
-        real, outer, inner, (a, b, c, d, e, f) = _nested()
-        view = OpsView(real)
-        x = _Op("x")
-        view[view.index(d)] = x
-        self.assertEqual(inner.body, [c, x])
-        y = _Op("y")
-        view[-1] = y
-        self.assertIs(real[-1], y)
-
-    def test_delitem(self):
-        real, outer, inner, (a, b, c, d, e, f) = _nested()
-        view = OpsView(real)
-        del view[view.index(e)]
-        self.assertEqual(outer.body, [b, inner])
-        del view[0]
-        self.assertEqual(real, [outer, f])
-
-    def test_mutation_while_iterating_matches_list(self):
+    def test_removing_the_visited_op_matches_a_list_iteration(self):
         # A pass that removes the op it is visiting skips the next one on a
-        # list; the view must behave the same.
+        # list; iterating the view while editing through the helpers must too.
         real, *_ = _nested()
         flat = list(all_ops(real))
         seen_view, seen_list = [], []
@@ -564,59 +576,13 @@ class TestOpsView(unittest.TestCase):
         for op in view:
             seen_view.append(op)
             if op.get_name() in ("b", "d"):
-                view.remove(op)
+                remove_op(view, op)
         for op in flat:
             seen_list.append(op)
             if op.get_name() in ("b", "d"):
                 flat.remove(op)
         self.assertEqual(seen_view, seen_list)
         self.assertEqual(list(view), flat)
-
-    def test_reorder_permutes_within_each_list(self):
-        real, outer, inner, (a, b, c, d, e, f) = _nested()
-        view = OpsView(real)
-        # Move f and d to the front, as a "hoist to front" rewrite would.
-        view[:] = [f, d, a, b, c, e]
-        # Each op stays in its own list, and a node sorts by its earliest op:
-        # d (rank 1) drags inner ahead of b and outer ahead of a. So the flat
-        # result differs from the same rewrite on a flat list.
-        self.assertEqual(real, [f, outer, a])
-        self.assertEqual(outer.body, [inner, b, e])
-        self.assertEqual(inner.body, [d, c])
-        self.assertEqual(list(view), [f, d, c, b, e, a])
-
-    def test_reorder_node_sorts_by_earliest_body_op(self):
-        real, outer, inner, (a, b, c, d, e, f) = _nested()
-        view = OpsView(real)
-        view[:] = [c, a, b, d, e, f]
-        # outer sorts by its earliest op (c), ahead of a.
-        self.assertEqual(real, [outer, a, f])
-
-    def test_reorder_rejects_added_or_dropped_ops(self):
-        real, outer, inner, (a, b, c, d, e, f) = _nested()
-        view = OpsView(real)
-        with self.assertRaises(RuntimeError):
-            view[:] = [a, b, c, d, e]
-        with self.assertRaises(RuntimeError):
-            view[:] = [a, b, c, d, e, f, _Op("x")]
-        with self.assertRaises(RuntimeError):
-            view[:] = [a, b, c, d, e, e]
-        with self.assertRaises(NotImplementedError):
-            view[1:3] = [b, c]
-        self.assertEqual(list(view), [a, b, c, d, e, f])
-
-    def test_cache_invalidated_by_every_edit(self):
-        real, outer, inner, (a, b, c, d, e, f) = _nested()
-        view = OpsView(real)
-        self.assertEqual(len(view), 6)
-        x = _Op("x")
-        view.insert(2, x)
-        self.assertEqual(len(view), 7)
-        view.remove(x)
-        view.append(x)
-        self.assertIs(view[-1], x)
-        del view[-1]
-        self.assertEqual(len(view), 6)
 
 
 class TestOpsViewCrossingNodes(unittest.TestCase):
@@ -655,8 +621,8 @@ class TestOpsViewCrossingNodes(unittest.TestCase):
             OpsView(real).hoist_to_front([_Op("stranger")])
 
     def test_insert_after_through_the_view_stays_beside_the_anchor(self):
-        """``view.insert`` past the last flat position goes to the top level; the
-        function puts the op next to its anchor, inside the body."""
+        """After the last op of a body the op still belongs in the body, next to its
+        anchor, not at the top level."""
         x, y, z = _Op("x"), _Op("y"), _Op("z")
         node = _node("loop", [x, y])
         real = [node, z]
@@ -679,10 +645,9 @@ class TestOpsViewCrossingNodes(unittest.TestCase):
 class TestExplicitEdits(unittest.TestCase):
     """Edits that say where the op belongs (stage 8.0).
 
-    ``view.insert(view.index(anchor), op)`` puts the op in the list that holds the op
-    at that flat position, so "just before a loop" lands inside the body when the
-    flat neighbour is the loop's first member. These say it explicitly: an op placed
-    before a node is outside it, an op placed before a body op is in that body.
+    A flat position cannot say whether "just before the loop's first member" means
+    inside the body or beside the node. These say it explicitly: an op placed before
+    a node is outside it, an op placed before a body op is in that body.
     """
 
     def test_insert_before_a_body_op_joins_its_body_through_the_view(self):
@@ -697,13 +662,12 @@ class TestExplicitEdits(unittest.TestCase):
     def test_insert_before_a_node_is_outside_it_even_when_its_first_member_is_next(
         self,
     ):
-        """The case the flat view gets wrong: ``c`` is the first flat op of
-        ``inner``. ``view.insert(index(c))`` puts the op inside; naming the node puts
-        it before the loop, where it runs once."""
+        """``c`` is the first flat op of ``inner``. Naming ``c`` puts the op inside
+        the body; naming the node puts it before the loop, where it runs once."""
         real, outer, inner, (a, b, c, d, e, f) = _nested()
         view = OpsView(real)
         inside, outside = _Op("inside"), _Op("outside")
-        view.insert(view.index(c), inside)
+        insert_before(view, c, inside)
         self.assertEqual(inner.body, [inside, c, d])
         insert_before(view, inner, outside)
         self.assertEqual(outer.body, [b, outside, inner, e])
@@ -841,56 +805,219 @@ class TestTopLevelEntry(unittest.TestCase):
             top_level_entry(OpsView(real), _Op("stranger"))
 
 
-class TestPeelNonMembers(unittest.TestCase):
-    """An op without the loop's ``loop_info`` at the edge of a body (where
-    ``OpsView.insert`` puts an op inserted "before the loop" at its first
-    member's flat position) leaves the node; one between members stays."""
+class TestNodeFacts(unittest.TestCase):
+    """Once the nodes are built they hold the loop facts: the group id, trip count and
+    each member's tiled dims, and each leaf op points at its enclosing nodes. The
+    lowering's ``loop_member`` record is spent and removed from the ops they hold."""
 
-    def _collapsed(self, ops):
-        graph = _graph(ops)
-        collapse(graph)
-        return graph
-
-    def test_leading_and_trailing_non_members_leave_the_node(self):
+    def _tiled_pair(self):
         a, b = _Op("a", (0,), [4]), _Op("b", (0,), [4])
-        graph = self._collapsed([_Op("pre"), a, b, _Op("post")])
-        view = OpsView(graph.operations)
-        clone, drain = _Op("clone"), _Op("drain")
-        view.insert(view.index(a), clone)  # "before the loop entry"
+        a.loop_member.loop_tiled_dims = [[1]]
+        b.loop_member.loop_tiled_reduction_dims = [[0]]
+        graph = _graph([_Op("pre"), a, b, _Op("post")])
+        collapse(graph)
         node = next(o for o in graph.operations if isinstance(o, LoopNode))
-        node.body.append(drain)  # "after the loop's last member", in the body
-        self.assertEqual(_names(node.body), ["clone", "a", "b", "drain"])
-        peel_non_members(graph)
-        self.assertEqual(_names(node.body), ["a", "b"])
-        self.assertEqual(
-            [o.get_name() for o in graph.operations],
-            ["pre", "clone", node.get_name(), "drain", "post"],
+        return graph, node, a, b
+
+    @staticmethod
+    def _facts(levels):
+        return [
+            (x.group_path, x.trip_count, x.tiled_dims, x.tiled_reduction_dims)
+            for x in levels
+        ]
+
+    def test_collapse_records_group_id_tiling_and_chain_and_spends_the_record(self):
+        graph, node, a, b = self._tiled_pair()
+        self.assertEqual(node.group_id, 0)
+        self.assertEqual(node.tiling, {"a": ((1,), ()), "b": ((), (0,))})
+        self.assertEqual(a._loop_chain, (node,))
+        self.assertTrue(node.facts_recorded)
+        self.assertEqual(self._facts(enclosing_loops(a)), [((0,), 4, (1,), ())])
+        self.assertEqual(self._facts(enclosing_loops(b)), [((0,), 4, (), (0,))])
+        self.assertEqual(enclosing_loops(a), node_levels(a))
+        self.assertEqual(counted_loop_path(a), (0,))
+        for op in (a, b):
+            self.assertFalse(hasattr(op, "loop_member"))
+            self.assertEqual(pending_levels(op), ())
+
+    def test_an_op_no_node_holds_answers_from_its_pending_record(self):
+        a = _Op("a", (0,), [4])
+        a.loop_member.loop_tiled_dims = [[1]]
+        self.assertEqual(node_levels(a), ())
+        (level,) = enclosing_loops(a)
+        self.assertEqual((level.group_path, level.tiled_dims), ((0,), (1,)))
+        self.assertEqual(counted_loop_path(a), (0,))
+
+    def test_an_op_moved_out_of_its_loop_is_no_longer_looped(self):
+        graph, node, a, b = self._tiled_pair()
+        move_after(graph.operations, node, a)
+        self.assertEqual(a._loop_chain, ())
+        self.assertEqual(node_levels(a), ())
+        self.assertEqual(enclosing_loops(a), ())
+        self.assertFalse(is_looped(a))
+
+    def test_nested_chain_is_outermost_first(self):
+        b = _Op("b", (0,), [4])
+        c = _Op("c", (0, 0), [4, 2])
+        c.loop_member.loop_tiled_dims = [[], [2]]
+        graph = _graph([b, c])
+        collapse(graph)
+        (outer,) = graph.operations
+        inner = outer.body[1]
+        self.assertEqual(c._loop_chain, (outer, inner))
+        self.assertEqual(b._loop_chain, (outer,))
+        self.assertEqual(inner.tiling["c"], ((2,), ()))
+        self.assertEqual(outer.tiling["c"], ((), ()))
+        self.assertEqual([level.group_path for level in node_levels(c)], [(0,), (0, 0)])
+
+    def test_an_op_placed_in_a_body_joins_its_chain_and_a_stale_record_is_dropped(
+        self,
+    ):
+        graph, node, a, b = self._tiled_pair()
+        new = _Op("new", (0,), [4])
+        new.loop_member.loop_tiled_dims = [[0]]
+        insert_before(graph.operations, b, new)
+        self.assertEqual(new._loop_chain, (node,))
+        self.assertEqual(node.tiling["new"], ((0,), ()))
+        self.assertFalse(hasattr(new, "loop_member"))
+        out = _Op("out")
+        insert_after(graph.operations, node, out)
+        self.assertEqual(out._loop_chain, ())
+
+    def test_moving_an_op_out_of_a_body_clears_its_chain(self):
+        graph, node, a, b = self._tiled_pair()
+        move_after(graph.operations, node, a)
+        self.assertEqual(a._loop_chain, ())
+        self.assertEqual(node_levels(a), ())
+
+    def test_record_member_makes_a_placed_op_a_member(self):
+        graph, node, a, b = self._tiled_pair()
+        late = _Op("late")
+        insert_before(graph.operations, b, late)
+        self.assertNotIn("late", node.tiling)
+        self.assertFalse(is_looped(late))
+        record_member(late, [([2], [])])
+        self.assertEqual(node.tiling["late"], ((2,), ()))
+        self.assertTrue(is_looped(late))
+        self.assertEqual(self._facts(enclosing_loops(late)), [((0,), 4, (2,), ())])
+
+    def test_record_member_needs_one_entry_per_node(self):
+        graph, node, a, b = self._tiled_pair()
+        with self.assertRaises(ValueError):
+            record_member(a, [([], []), ([], [])])
+        with self.assertRaises(ValueError):
+            record_member(graph.operations[0], [([], [])])  # "pre": in no node
+
+    def test_an_unplaced_member_op_inherits_its_stand_in_s_nodes(self):
+        graph, node, a, b = self._tiled_pair()
+        probe = _Op("a")
+        inherit_loop_membership(a, probe)
+        self.assertEqual(probe._loop_chain, (node,))
+        self.assertTrue(is_looped(probe))
+
+    def test_a_copy_of_a_member_placed_in_its_nodes_tiles_what_it_tiles(self):
+        """``copy_op_metadata`` marks a copy with its donor; placing the copy in the
+        donor's nodes makes it a member (an allocator clone beside its consumer)."""
+        from torch_spyre._inductor.pass_utils import copy_op_metadata
+
+        graph, node, a, b = self._tiled_pair()
+        clone = _Op("clone")
+        copy_op_metadata(a, clone)
+        insert_before(graph.operations, b, clone)
+        self.assertEqual(node.tiling["clone"], node.tiling["a"])
+        self.assertTrue(is_looped(clone))
+        self.assertFalse(hasattr(clone, "_member_like"))
+
+    def test_a_copy_of_a_non_member_stays_a_non_member(self):
+        from torch_spyre._inductor.pass_utils import copy_op_metadata
+
+        graph, node, a, b = self._tiled_pair()
+        pre = graph.operations[0]
+        clone = _Op("clone")
+        copy_op_metadata(pre, clone)
+        insert_before(graph.operations, b, clone)
+        self.assertNotIn("clone", node.tiling)
+        self.assertFalse(is_looped(clone))
+
+    def test_an_allocator_drain_or_hoisted_clone_is_not_a_member(self):
+        """The allocator clears the donor marker for a clone that is neither a member
+        nor a carry (``_clear_loop_membership_metadata``), so a copy of a member placed
+        in the body still reads as not looped."""
+        from torch_spyre._inductor.pass_utils import copy_op_metadata
+        from torch_spyre._inductor.scratchpad.allocator import (
+            _clear_loop_membership_metadata,
         )
 
-    def test_nested_edges_peel_to_the_level_they_belong_to(self):
-        b = _Op("b", (0,), [4])
-        c, d = _Op("c", (0, 0), [4, 2]), _Op("d", (0, 0), [4, 2])
-        graph = self._collapsed([b, c, d])
-        outer = graph.operations[0]
-        inner = outer.body[1]
-        # A member of the OUTER loop at the head of the inner body, and an
-        # op of no loop at the head of the outer body.
-        x, y = _Op("x", (0,), [4]), _Op("y")
-        inner.body.insert(0, x)
-        outer.body.insert(0, y)
-        peel_non_members(graph)
-        self.assertEqual(graph.operations[0].get_name(), "y")
-        self.assertEqual(_names(outer.body[:2]), ["b", "x"])
-        self.assertIs(outer.body[2], inner)
-        self.assertEqual(_names(inner.body), ["c", "d"])
+        graph, node, a, b = self._tiled_pair()
+        clone = _Op("clone")
+        copy_op_metadata(a, clone)
+        _clear_loop_membership_metadata(clone)
+        insert_before(graph.operations, b, clone)
+        self.assertNotIn("clone", node.tiling)
+        self.assertFalse(is_looped(clone))
 
-    def test_a_non_member_between_members_stays(self):
+    def test_a_probe_that_inherits_membership_drops_its_donor_marker(self):
+        from torch_spyre._inductor.pass_utils import copy_op_metadata
+
+        graph, node, a, b = self._tiled_pair()
+        probe = _Op("a")
+        copy_op_metadata(a, probe)
+        self.assertTrue(hasattr(probe, "_member_like"))
+        inherit_loop_membership(a, probe)
+        self.assertFalse(hasattr(probe, "_member_like"))
+        self.assertTrue(is_looped(probe))
+
+    def test_a_loop_that_mixes_the_tiling_lowering_with_another_is_refused(self):
         a, b = _Op("a", (0,), [4]), _Op("b", (0,), [4])
-        graph = self._collapsed([a, b])
-        node = graph.operations[0]
-        node.body.insert(1, _Op("mid"))
-        peel_non_members(graph)
-        self.assertEqual(_names(node.body), ["a", "mid", "b"])
+        a.loop_member.strict_loop_vars = True
+        with self.assertRaisesRegex(RuntimeError, "holds ops of the loop-tiling"):
+            collapse(_graph([a, b]))
+
+    def test_a_loop_the_tiling_lowering_made_is_strict_as_a_whole(self):
+        a, b = _Op("a", (0,), [4]), _Op("b", (0,), [4])
+        a.loop_member.strict_loop_vars = b.loop_member.strict_loop_vars = True
+        graph = _graph([a, b])
+        collapse(graph)
+        (node,) = graph.operations
+        self.assertTrue(node.strict_loop_vars)
+
+    def test_an_unstamped_op_in_a_body_is_not_a_member(self):
+        """Being placed in a body is not being a member of the loop: an LX clone
+        beside a body consumer runs every trip but tiles nothing and has no entry, so
+        it answers "not looped" (counting it as looped made the same-tile-group
+        relayout offer a wrong candidate for it)."""
+        graph, node, a, b = self._tiled_pair()
+        once = _Op("once")
+        insert_before(graph.operations, b, once)
+        self.assertEqual(once._loop_chain, (node,))
+        self.assertEqual(len(node_levels(once)), 1)
+        self.assertEqual(enclosing_loops(once), ())
+        self.assertFalse(is_looped(once))
+        self.assertTrue(is_looped(a))
+
+    def test_replace_op_takes_the_new_ops_tiling(self):
+        graph, node, a, b = self._tiled_pair()
+        new = _Op("a", (0,), [4])
+        new.loop_member.loop_tiled_dims = [[0, 2]]
+        replace_op(graph.operations, a, new)
+        self.assertEqual(new._loop_chain, (node,))
+        self.assertEqual(node.tiling["a"], ((0, 2), ()))
+        self.assertFalse(hasattr(new, "loop_member"))
+
+    def test_remove_op_forgets_the_op_but_a_move_keeps_it(self):
+        graph, node, a, b = self._tiled_pair()
+        move_before(graph.operations, a, b)
+        self.assertEqual(node.tiling["b"], ((), (0,)))
+        self.assertEqual(b._loop_chain, (node,))
+        remove_op(graph.operations, a)
+        self.assertNotIn("a", node.tiling)
+        self.assertEqual(a._loop_chain, ())
+        self.assertEqual(node.tiling["b"], ((), (0,)))
+
+    def test_hoist_to_front_clears_the_chain(self):
+        graph, node, a, b = self._tiled_pair()
+        OpsView(graph.operations).hoist_to_front([a])
+        self.assertEqual(a._loop_chain, ())
 
 
 class TestDeadcodeOnRealNestedList(unittest.TestCase):
@@ -1001,5 +1128,365 @@ class TestDeadcodeOnRealNestedList(unittest.TestCase):
         self.assertEqual(survivors, [node])
 
 
+# ---------------------------------------------------------------------------
+# Node build moves an extern kernel out of the loop body
+# ---------------------------------------------------------------------------
+
+
+class _Extern(_Op, ExternKernel):
+    """A stub extern kernel on the Spyre device: it runs once, so node build moves
+    it out of a body."""
+
+    def is_no_op(self):
+        return False
+
+    def get_device(self):
+        return torch.device("spyre")
+
+    # ir.Operation's dataclass __eq__ compares fields this stub never sets.
+    def __eq__(self, other):
+        return self is other
+
+    def __hash__(self):
+        return id(self)
+
+
+class _Alloc(_Extern):
+    """Stands for the defensive ``is_no_op()`` clause of ``runs_once_outside_loops``,
+    not for a production kind: real allocations are zero-element ``ComputedBuffer``s,
+    which are not extern kernels at all."""
+
+    def is_no_op(self):
+        return True
+
+
+def test_an_extern_between_members_moves_before_its_node():
+    a, b = _Op("a", gid=(0,), counts=[4]), _Op("b", gid=(0,), counts=[4])
+    ext = _Extern("ext", gid=(0,), counts=[4])
+    graph = _graph([_Op("pre"), a, ext, b])
+    collapse(graph)
+    assert [x.get_name() for x in graph.operations] == ["pre", "ext", "loopnode0"]
+    assert [x.get_name() for x in graph.operations[2].body] == ["a", "b"]
+    assert not hasattr(ext, "loop_member")  # it runs once; its record is spent
+
+
+def test_an_extern_in_a_nested_body_moves_before_the_outermost_node():
+    o1, o2 = _Op("o1", (0,), [2]), _Op("o2", (0,), [2])
+    i1, i2 = _Op("i1", (0, 0), [2, 4]), _Op("i2", (0, 0), [2, 4])
+    ext = _Extern("ext", (0, 0), [2, 4])
+    graph = _graph([o1, i1, ext, i2, o2])
+    collapse(graph)
+    assert _names(graph.operations) == ["ext", "loopnode0"]
+    outer = graph.operations[1]
+    assert ext not in list(all_ops(outer.body))
+    assert _names(all_ops(outer.body)) == ["o1", "i1", "i2", "o2"]
+    assert ext._loop_chain == ()
+    assert not hasattr(ext, "loop_member")
+
+
+def test_an_extern_outside_the_first_and_last_member_stays_where_it_is():
+    """An extern with a ``loop_member`` just before the first member or after the
+    last is in no span, so node build leaves it where it is. It runs once, outside
+    the loop, like an extern node build moves, so its record is spent too (#7044)."""
+    a, b = _Op("a", gid=(0,), counts=[4]), _Op("b", gid=(0,), counts=[4])
+    before = _Extern("before", gid=(0,), counts=[4])
+    after = _Extern("after", gid=(0,), counts=[4])
+    graph = _graph([before, a, b, after])
+    collapse(graph)
+    assert _names(graph.operations) == ["before", "loopnode0", "after"]
+    assert _names(graph.operations[1].body) == ["a", "b"]
+    assert not hasattr(before, "loop_member")
+    assert not hasattr(after, "loop_member")
+    assert counted_loop_path(before, include_extern=True) == ()
+
+
+def test_a_pending_build_keeps_the_record_of_an_extern_of_a_loop_it_does_not_build():
+    """``build_pending_loop_nodes`` wraps only the loops a lowering asked for. An
+    extern at the edge of another loop keeps its record for that loop's build, which
+    spends it; one at the edge of a built loop loses it."""
+    a, b = _Op("a", (0,), [4]), _Op("b", (0,), [4])
+    c, d = _Op("c", (1,), [4]), _Op("d", (1,), [4])
+    e0, e1 = _Extern("e0", (0,), [4]), _Extern("e1", (1,), [4])
+    graph = _graph([e0, a, b, e1, c, d])
+    request_loop_nodes(graph, {0: sympy.Symbol("u0")})
+    build_pending_loop_nodes(graph)
+    assert _names(graph.operations) == ["e0", "loopnode0", "e1", "c", "d"]
+    assert not hasattr(e0, "loop_member")
+    assert e1.loop_member.loop_group_id == (1,)
+    # That loop's own build spends the record it kept.
+    request_loop_nodes(graph, {1: sympy.Symbol("u1")})
+    build_pending_loop_nodes(graph)
+    assert _names(graph.operations) == ["e0", "loopnode0", "e1", "loopnode1"]
+    assert not hasattr(e1, "loop_member")
+    assert counted_loop_path(e1, include_extern=True) == ()
+
+
+def test_two_sibling_loops_each_get_their_own_extern_first():
+    a, b = _Op("a", (0,), [4]), _Op("b", (0,), [4])
+    c, d = _Op("c", (1,), [4]), _Op("d", (1,), [4])
+    e0, e1 = _Extern("e0", (0,), [4]), _Extern("e1", (1,), [4])
+    graph = _graph([a, e0, b, c, e1, d])
+    collapse(graph)
+    assert _names(graph.operations) == ["e0", "loopnode0", "e1", "loopnode1"]
+    assert graph.operations[1].body == [a, b]
+    assert graph.operations[3].body == [c, d]
+
+
+def test_moved_externs_keep_their_order():
+    a, b = _Op("a", (0,), [4]), _Op("b", (0,), [4])
+    e1, e2 = _Extern("e1", (0,), [4]), _Extern("e2", (0,), [4])
+    graph = _graph([a, e1, e2, b])
+    collapse(graph)
+    assert _names(graph.operations) == ["e1", "e2", "loopnode0"]
+
+
+def test_an_extern_feeding_a_body_op_still_comes_before_it():
+    a = _Op("a", (0,), [4])
+    ext = _Extern("mask", gid=(0,), counts=[4])
+    r = _Op("r", gid=(0,), counts=[4], reads=["mask"])
+    graph = _graph([a, ext, r])
+    collapse(graph)
+    assert graph.operations[0] is ext
+    assert graph.operations[1].body == [a, r]
+    expand(graph)
+    flat = graph.operations
+    assert flat.index(ext) < flat.index(r)
+
+
+def test_an_extern_reading_a_buffer_its_loop_writes_is_refused():
+    w = _Op("w", gid=(0,), counts=[4])
+    ext = _Extern("ext", gid=(0,), counts=[4], reads=["w"])
+    with pytest.raises(Unsupported, match=r"reads \['w'\], which the loop writes"):
+        collapse(_graph([w, ext, _Op("z", gid=(0,), counts=[4])]))
+
+
+def test_an_extern_reading_a_carry_storage_is_refused():
+    """The update writes the carry's storage in place, not under its own name;
+    an extern in the body that reads the storage cannot run before the loop."""
+    init = _Op("acc")
+    upd = _Op("upd", (0,), [4], reads=["acc"], writes=["upd"])
+    upd.layout = MagicMock(spec=MutationLayoutSHOULDREMOVE)
+    upd.layout.get_buffer.return_value = init
+    # _mutation_target only accepts a ComputedBuffer.
+    upd.__class__ = type("_MutOp", (_Op, ComputedBuffer), {})
+    ext = _Extern("ext", (0,), [4], reads=["acc"])
+    z = _Op("z", (0,), [4])
+    with pytest.raises(
+        Unsupported,
+        match=r"_Extern ext in counted loop loopnode0 reads \['acc'\], which the "
+        r"loop writes, so it cannot be placed before the loop",
+    ):
+        collapse(_graph([init, upd, ext, z]))
+
+
+def test_an_extern_mutating_a_buffer_the_loop_reads_is_refused():
+    """Moving it before the loop would change what the body reads: it ran after
+    the first member, which read the old value."""
+    x = _Op("X")
+    a = _Op("a", (0,), [4], reads=["X"])
+    ext = _Extern("ext", (0,), [4], reads=["X"], writes=["ext", "X"])
+    b = _Op("b", (0,), [4])
+    with pytest.raises(
+        Unsupported,
+        match=r"_Extern ext in counted loop loopnode0 writes \['X'\], which the "
+        r"loop reads or writes, so it cannot be placed before the loop",
+    ):
+        collapse(_graph([x, a, ext, b]))
+
+
+def test_an_extern_mutating_a_buffer_the_loop_writes_is_refused():
+    w = _Op("w", (0,), [4])
+    ext = _Extern("ext", (0,), [4], writes=["ext", "w"])
+    with pytest.raises(Unsupported, match=r"writes \['w'\], which the loop reads"):
+        collapse(_graph([w, ext, _Op("z", (0,), [4])]))
+
+
+def test_an_extern_reporting_a_mutation_name_is_refused():
+    class _Mutating(_Extern):
+        def get_mutation_names(self):
+            return ["X"]
+
+    a = _Op("a", (0,), [4], reads=["X"])
+    ext = _Mutating("ext", (0,), [4])
+    with pytest.raises(Unsupported, match=r"writes \['X'\]"):
+        collapse(_graph([_Op("X"), a, ext, _Op("b", (0,), [4])]))
+
+
+def test_an_extern_writing_only_its_own_output_still_moves():
+    """The extern's own output is read by a body op, and the loop 'reads' it, but
+    nothing in the body touched it before the extern ran."""
+    a = _Op("a", (0,), [4])
+    ext = _Extern("ext", (0,), [4])
+    r = _Op("r", (0,), [4], reads=["ext"])
+    graph = _graph([a, ext, r])
+    collapse(graph)
+    assert _names(graph.operations) == ["ext", "loopnode0"]
+
+
+def test_inserting_an_extern_that_mutates_a_loop_buffer_is_refused():
+    a = _Op("a", reads=["X"])
+    node = _node("n0", [a])
+    real = [node]
+    with pytest.raises(Unsupported, match=r"writes \['X'\], which the loop reads"):
+        insert_after(real, a, _Extern("ext", writes=["ext", "X"]))
+    assert real == [node]
+
+
+class _CpuExtern(_Extern):
+    """An extern kernel on the CPU device (a graph lowered on CPU tensors)."""
+
+    def get_device(self):
+        return torch.device("cpu")
+
+
+def test_an_extern_on_another_device_stays_in_the_body():
+    """Only Spyre codegen cannot run an extern kernel in a counted loop: one on
+    another device stays where it is, and is not refused even though it reads
+    what the loop writes."""
+    w = _Op("w", (0,), [4])
+    mm = _CpuExtern("mm", (0,), [4], reads=["w"])
+    z = _Op("z", (0,), [4], reads=["mm"])
+    graph = _graph([w, mm, z])
+    collapse(graph)
+    (node,) = graph.operations
+    assert node.body == [w, mm, z]
+
+
+def test_an_extern_with_no_known_device_counts_as_spyre():
+    class _NoDevice(_Extern):
+        def get_device(self):
+            return None
+
+    a, b = _Op("a", (0,), [4]), _Op("b", (0,), [4])
+    ext = _NoDevice("ext", (0,), [4])
+    graph = _graph([a, ext, b])
+    collapse(graph)
+    assert _names(graph.operations) == ["ext", "loopnode0"]
+
+
+def test_an_allocation_in_a_body_stays_in_place():
+    a, b = _Op("a", (0,), [4]), _Op("b", (0,), [4])
+    alloc = _Alloc("alloc", (0,), [4])
+    graph = _graph([a, alloc, b])
+    collapse(graph)
+    (node,) = graph.operations
+    assert node.body == [a, alloc, b]
+
+
+def test_expand_after_a_move_keeps_producers_first():
+    pre = _Op("pre")
+    a = _Op("a", (0,), [4], reads=["pre"])
+    ext = _Extern("ext", (0,), [4], reads=["pre"])
+    r = _Op("r", (0,), [4], reads=["a", "ext"])
+    graph = _graph([pre, a, ext, r])
+    collapse(graph)
+    expand(graph)
+    flat = graph.operations
+    assert _names(flat) == ["pre", "ext", "a", "r"]
+    seen: set[str] = set()
+    for op in flat:
+        assert {d.name for d in op.get_read_writes().reads} <= seen, op
+        seen.add(op.get_name())
+
+
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+# ---------------------------------------------------------------------------
+# The edit helpers never put an extern kernel in a loop body
+# ---------------------------------------------------------------------------
+
+
+def test_inserting_an_extern_next_to_a_body_op_lands_before_the_outer_loop():
+    a = _Op("a")
+    node = _node("n0", [_node("n1", [a])])
+    real = [_Op("pre"), node]
+    insert_after(real, a, _Extern("ext"))
+    assert _names(real) == ["pre", "ext", "n0"]
+    real = [_Op("pre"), node]
+    insert_before(real, a, _Extern("ext2"))
+    assert _names(real) == ["pre", "ext2", "n0"]
+    assert _names(all_ops(node.body)) == ["a"]
+
+
+def test_moving_an_extern_next_to_a_body_op_lands_before_the_outer_loop():
+    a = _Op("a")
+    node = _node("n0", [_node("n1", [a])])
+    ext = _Extern("ext")
+    real = [_Op("pre"), node, ext]
+    move_after(real, a, ext)
+    assert _names(real) == ["pre", "ext", "n0"]
+    ext2 = _Extern("ext2")
+    real = [node, ext2]
+    move_before(real, a, ext2)
+    assert _names(real) == ["ext2", "n0"]
+
+
+def test_externs_placed_next_to_a_body_keep_their_order():
+    a = _Op("a")
+    node = _node("n0", [a])
+    real = [node]
+    insert_after(real, a, _Extern("e1"))
+    insert_after(real, a, _Extern("e2"))
+    assert _names(real) == ["e1", "e2", "n0"]
+
+
+def test_an_extern_inserted_next_to_a_top_level_op_stays_put():
+    pre = _Op("pre")
+    node = _node("n0", [_Op("a")])
+    real = [pre, node]
+    insert_after(real, pre, _Extern("ext"))
+    assert _names(real) == ["pre", "ext", "n0"]
+    insert_after(real, node, _Extern("post"))
+    assert _names(real) == ["pre", "ext", "n0", "post"]
+
+
+def test_inserting_an_extern_that_reads_what_the_loop_writes_is_refused():
+    a = _Op("a")
+    node = _node("n0", [a])
+    real = [node]
+    with pytest.raises(Unsupported, match=r"reads \['a'\], which the loop writes"):
+        insert_after(real, a, _Extern("ext", reads=["a"]))
+    assert real == [node]
+    ext = _Extern("ext2", reads=["a"])
+    real = [node, ext]
+    with pytest.raises(Unsupported, match="cannot be placed before the loop"):
+        move_before(real, a, ext)
+    assert real == [node, ext]  # a refused move changes nothing
+
+
+def test_explicit_body_positions_refuse_an_extern():
+    for place in (
+        lambda n, op: insert_at_start(n, op),
+        lambda n, op: insert_on_back_edge(n, op),
+    ):
+        node = _node("n0", [_Op("a")])
+        with pytest.raises(ValueError, match="cannot run in a loop body"):
+            place(node, _Extern("ext"))
+        assert _names(node.body) == ["a"]
+    a = _Op("a")
+    node = _node("n0", [a])
+    real = [node]
+    with pytest.raises(ValueError, match="cannot run in a loop body"):
+        replace_op(real, a, _Extern("ext"))
+    assert node.body == [a]
+
+
+def test_replacing_a_top_level_op_by_an_extern_is_allowed():
+    pre = _Op("pre")
+    real = [pre]
+    ext = _Extern("ext")
+    replace_op(real, pre, ext)
+    assert real == [ext]
+
+
+def test_an_allocation_can_still_go_in_a_body():
+    a = _Op("a")
+    node = _node("n0", [a])
+    real = [node]
+    insert_after(real, a, _Alloc("alloc"))
+    assert _names(node.body) == ["a", "alloc"]
+    insert_at_start(node, _Alloc("alloc2"))
+    insert_on_back_edge(node, _Alloc("alloc3"))
+    assert _names(node.body) == ["alloc2", "a", "alloc", "alloc3"]

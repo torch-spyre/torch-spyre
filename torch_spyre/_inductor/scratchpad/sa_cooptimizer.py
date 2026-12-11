@@ -35,8 +35,15 @@ unlike a menu draw it depends on the state.
 Best-seen over ``(pi, W)`` from the seed state (every op at its seed config,
 ``pi`` from FirstFit) keeps every returned state no worse than that baseline.
 
+Multi-start: a solve runs ``config.sa_coopt_restarts`` anneals, restart k with
+seed ``_SEED + k``, each from a fresh copy of the same seed state, and keeps
+the lowest ``(score, seed)``. The per-buffer memo caches the restarts share
+return the same value whichever restart fills them, so restart k is exactly a
+one-restart solve with ``_SEED = _SEED + k``.
+
 Determinism: a seeded ``Random`` over index-ordered domains and the integer
-fixed-point score make a run bit-for-bit reproducible.
+fixed-point score make each anneal, and so the best of the fixed seed set,
+bit-for-bit reproducible.
 
 Design notes: ``docs/source/compiler/sa_co_optimization.md``.
 """
@@ -49,6 +56,7 @@ import keyword
 import math
 import random as rnd
 import statistics
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field, replace
@@ -78,6 +86,7 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
 )
 from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
 from torch_spyre._C import NativePermutationLayoutSolver
+from torch_spyre._inductor import config as spyre_config
 from torch_spyre._inductor.scratchpad import utils
 from torch_spyre._inductor.logging_utils import get_inductor_logger
 from torch_spyre._inductor.pass_utils import iteration_space_from_op
@@ -89,20 +98,48 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 logger = get_inductor_logger("scratchpad.sa_cooptimizer")
 
-# RNG seed; fixes the (deterministic) search trajectory.
+# Base of the restart seeds: restart k runs from ``_SEED + k``, which fixes the
+# (deterministic) set of trajectories. See ``config.sa_coopt_restarts``.
 _SEED = 0
 
-# Step budget, see _step_budget. The ceiling sits above the layout-only
-# annealer's clamp (``SelfCalibratingReheatingSchedule.max_steps``, 5_000) since
-# this engine searches divisions too, and binds only well past the validated
-# corpus. It bounds *steps*, not wall-clock.
-_STEPS_PER_BUFFER = 200
+# Ceiling on the per-restart step budget, see _step_budget. It sits above the
+# layout-only annealer's clamp (``SelfCalibratingReheatingSchedule.max_steps``,
+# 5_000) since this engine searches divisions too, and binds only well past the
+# validated corpus. It bounds *steps*, not wall-clock.
 _MAX_STEPS = 50_000
 
 
+def _positive_config(name: str) -> int:
+    """``config.<name>``, which must be an integer of at least 1. Checked at
+    solve time rather than at import, so a ``config.patch`` value is checked
+    too."""
+    value = getattr(spyre_config, name)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"config.{name} must be an integer >= 1, got {value!r}")
+    return value
+
+
+def _fixed_to_ns(score: int) -> float:
+    """A fixed-point score (see :meth:`SaCoOptimizingSolver._score`) in ns."""
+    return score * 1000.0 / utils.US_FIXED_POINT_SCALE
+
+
 def _step_budget(n: int) -> int:
-    """The anneal's step count for ``n`` buffers that carry a division decision."""
-    return min(_MAX_STEPS, _STEPS_PER_BUFFER * n)
+    """One restart's step count for ``n`` buffers that carry a division
+    decision: ``config.sa_coopt_steps_per_buffer`` each, capped at
+    ``_MAX_STEPS``. Logs when the cap binds."""
+    per_buffer = _positive_config("sa_coopt_steps_per_buffer")
+    if per_buffer * n > _MAX_STEPS:
+        logger.debug(
+            "SA co-optimizer step budget clamped to %d for %d buffers (%d "
+            "steps/buffer would ask for %d); layout quality is traded for "
+            "bounded compile time.",
+            _MAX_STEPS,
+            n,
+            per_buffer,
+            per_buffer * n,
+        )
+    return min(_MAX_STEPS, per_buffer * n)
 
 
 # Fixed proposal weights over the move types. Reorder's weight is effectively 0
@@ -703,7 +740,8 @@ class _ViewRelation(_EdgeRelation):
 
 # The joint state ``(pi, W)`` as :meth:`SaCoOptimizingSolver._snapshot` takes it:
 # the packer, the division vector, the eligible count and mask, the relayout copies
-# switched on, and the ones eligible.
+# switched on, and the ones eligible. Only ``_snapshot``, ``_copy_snapshot`` and
+# ``_adopt`` look inside.
 _Snapshot = tuple[
     NativePermutationLayoutSolver,
     list[DivisionConfig],
@@ -714,6 +752,16 @@ _Snapshot = tuple[
 ]
 
 
+@dataclass
+class _RestartResult:
+    """One anneal's outcome: its best-seen state and that state's score."""
+
+    seed: int
+    score: int  # fixed point, as :meth:`SaCoOptimizingSolver._score` returns it
+    steps: int  # steps run; below the budget when no move applied any more
+    snapshot: _Snapshot
+
+
 class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
     """SA joint core-division + LX-placement engine.
 
@@ -721,8 +769,10 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
     relayout group, the search switches each on or off, and a consumer reading
     a resident parent through a resident copy gets ``chosen_relayouts``.
 
-    The search is fully determined by the module constants above; there is
-    nothing to configure per call.
+    The search is fully determined by the module constants above and by
+    ``config.sa_coopt_restarts`` and ``config.sa_coopt_steps_per_buffer``: the
+    result is the best of a fixed seed set, so it is bit-for-bit reproducible.
+    There is nothing to configure per call.
 
     Args:
         buffers: the buffers to plan, in the allocator's order. Declared as
@@ -787,10 +837,18 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         # The division vector ``W``: one config per buffer, positionally. Set at
         # the seed (see :meth:`_seed_configs`); declared here for the types.
         self.chosen: list[DivisionConfig]
-        # Best-seen over the anneal (set in _anneal, read in _step); declared for
-        # the types.
+        # Each restart's step budget, computed once per solve (set in _prepare).
+        self._steps: int
+        # The seed state every restart starts from (set in _prepare); never
+        # adopted itself, only copies of it.
+        self._seed_state: _Snapshot
+        # Best-seen over the current restart (set in _begin_restart, read in
+        # _step); declared for the types.
         self._best_score: int
         self._best_snap: _Snapshot
+        # Per-restart (seed, score, steps), the winner's seed, and timing; the
+        # allocator copies it into the cost-expression dump.
+        self.last_solve_stats: dict = {}
         # Number of buffers passing :meth:`_eligible` under the live ``W``,
         # carried by the two ripple sites as the change over the buffers a move
         # can change.
@@ -817,31 +875,113 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
     def plan_layout_and_core_divisions(
         self, cost_expr: Optional[sympy.Expr] = None
     ) -> list[CoreDivisionBuffer]:
-        """Anneal the joint ``(pi, W)`` state and write ``chosen_division`` /
-        ``address`` / ``spill_reason`` back to each buffer. Returns the
-        solver's own buffers. Single-use: construct a fresh solver per set.
+        """Anneal the joint ``(pi, W)`` state ``config.sa_coopt_restarts``
+        times from the same seed state, keep the lowest ``(score, seed)``, and
+        write its ``chosen_division`` / ``address`` / ``spill_reason`` back to
+        each buffer. Returns the solver's own buffers. Single-use: construct a
+        fresh solver per set.
         """
-        n = len(self._bufs)
-        if n == 0:
+        restarts = _positive_config("sa_coopt_restarts")
+        if not self._bufs:
             return list(self._bufs)
 
+        self._prepare(cost_expr)
+        start = time.perf_counter()
+        results = self._solve_restarts(range(_SEED, _SEED + restarts))
+        wall_s = time.perf_counter() - start
+        results.sort(key=lambda r: (r.score, r.seed))
+        self._install(results[0])
+        self._record_restarts(results, wall_s)
+
+        self._log_tilings()
+        self._write_back()
+        return list(self._bufs)
+
+    def _n_decisions(self) -> int:
+        """The buffers that carry a division decision, which the step budget
+        is per. Per decision, not per slot: a relayout copy carries no division
+        decision (which one an edge reads is the divisions' call), and a graph
+        can carry thousands."""
+        return sum(not isinstance(b, RelayoutCopyBuffer) for b in self._bufs)
+
+    # -- restarts ------------------------------------------------------------
+
+    def _prepare(self, cost_expr: Optional[sympy.Expr]) -> None:
+        """Everything up to the anneal, shared by every restart: the step
+        budget, the objective, the static topology, and the seed state (every
+        op at its committed division, ``pi`` from FirstFit), kept as
+        :attr:`_seed_state`."""
+        self._steps = _step_budget(self._n_decisions())
         self._score_fn = self._build_score_fn(cost_expr)
         if self._score_fn is None:
             logger.info(
                 "no usable cost expression; falling back to the memory-only objective"
             )
-
-        self._rng = rnd.Random(_SEED)
         self._precompute_topology()
-
-        # Seed: every op at its committed division; pi from FirstFit.
         self.chosen = self._seed_configs()
         self.packer = self._build_seed_packer()
+        self._flippable_ops = self._flippable()
+        self._seed_state = self._snapshot()
 
-        self._anneal()
-        self._log_tilings()
-        self._write_back()
-        return list(self._bufs)
+    def _solve_restarts(self, seeds: Iterable[int]) -> list[_RestartResult]:
+        """One restart per seed, in sequence, in seed order."""
+        return [self._run_restart(seed) for seed in seeds]
+
+    def _run_restart(self, seed: int) -> _RestartResult:
+        """One anneal from the seed state with ``seed``, returning its best-seen
+        state. Leaves the live state wherever the anneal ended."""
+        self._begin_restart(seed)
+        steps = self._anneal()
+        return _RestartResult(seed, self._best_score, steps, self._best_snap)
+
+    def _begin_restart(self, seed: int) -> None:
+        """Put the solver where an anneal starts: a fresh copy of the seed
+        state, a ``Random(seed)``, and best-seen at the seed state. Nothing
+        before the anneal draws from the RNG, so creating it here rather than
+        before :meth:`_prepare` changes no trajectory."""
+        self._adopt(self._copy_snapshot(self._seed_state))
+        self._rng = rnd.Random(seed)
+        self._best_score = self._score()
+        self._best_snap = self._snapshot()
+
+    def _install(self, result: _RestartResult) -> None:
+        """Make ``result`` the live state and publish its score. The engine
+        must not mutate the state after this: ``best_score`` describes it, and
+        the write-back reads it."""
+        self.best_score = result.score
+        self._adopt(result.snapshot)
+
+    def _record_restarts(self, results: list[_RestartResult], wall_s: float) -> None:
+        """Fill :attr:`last_solve_stats` from ``results`` (sorted, winner
+        first) and log the solve."""
+        ns = _fixed_to_ns
+        winner = results[0]
+        self.last_solve_stats = {
+            "restarts": [
+                {"seed": r.seed, "score_ns": ns(r.score), "steps": r.steps}
+                for r in results
+            ],
+            "winner_seed": winner.seed,
+            "steps_per_restart": self._steps,
+            "workers": 1,
+            "wall_s": wall_s,
+        }
+        for r in sorted(results, key=lambda r: r.seed):
+            logger.debug(
+                "SA co-optimizer restart seed %d: %.1f ns after %d steps",
+                r.seed,
+                ns(r.score),
+                r.steps,
+            )
+        logger.info(
+            "SA co-optimizer: best of %d restart(s) is seed %d at %.1f ns "
+            "(spread %.1f ns) in %.2f s",
+            len(results),
+            winner.seed,
+            ns(winner.score),
+            ns(results[-1].score - winner.score),
+            wall_s,
+        )
 
     def _build_score_fn(self, cost_expr: Optional[sympy.Expr]):
         """Compile ``cost_expr`` into a ``(chosen, resident) -> fixed-point ns``
@@ -887,6 +1027,10 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                 value_of[sym] = lambda chosen, resident, idx=idx, key=key: chosen[
                     idx
                 ].tiling.count_for(key)
+            for dim, sym in buf.sym_paddings.items():
+                value_of[sym] = lambda chosen, resident, idx=idx, dim=dim, buf=buf: (
+                    buf.padding(dim, chosen[idx].tiling)
+                )
         charges, cost_expr = self._split_relayout_charges(cost_expr)
         try:
             free = sorted(cost_expr.free_symbols, key=str)
@@ -1364,7 +1508,9 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
 
     def _per_core_size(self, idx: int, config: DivisionConfig) -> int:
         """Per-core footprint of buffer ``idx`` under ``config``:
-        ``ceil_div(total_size, output_partition * output_tile_count)``, as
+        ``ceil_div(total_size, output_partition * output_tile_count)``, or the
+        predicted tile over ``output_partition`` for an uneven tiling
+        (``CoreDivisionBuffer.tile_sizes``), as
         :meth:`CoreDivisionBuffer.per_core_size` computes for a menu position.
         It is computed from ``config`` because a generated config has no
         position (``menu_index`` is ``None``).
@@ -1384,8 +1530,13 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         ``mem_usage`` ``-1`` sentinel; what stops an unsized buffer from looking
         *placeable* at zero footprint is
         :meth:`_assert_unsized_buffers_are_pinned`."""
+        buf = self._bufs[idx]
+        tiling = config.division.tiling
+        if tiling in buf.tile_sizes:
+            # An uneven tile is ceil(extent / count) long (#741 stage 2).
+            return max(0, ceil_div(buf.tile_sizes[tiling], config.output_partition))
         divisor = config.output_partition * config.output_tile_count
-        return max(0, ceil_div(self._bufs[idx].size, divisor))
+        return max(0, ceil_div(buf.size, divisor))
 
     def _eligible(self, idx: int) -> bool:
         """Whether buffer ``idx`` may be LX-resident under the current ``W``
@@ -1670,8 +1821,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                         p for p in b.in_place_parents if p in self._name_to_idx
                     ],
                     residency_reason=b.residency_reason,
-                    lifetime_start_override=b.lifetime_start_override,
-                    lifetime_end_override=b.lifetime_end_override,
+                    lifetime=b.lifetime,
                 )
             )
         return out
@@ -1774,7 +1924,9 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         tile count.
 
         Per escaping buffer of ``size`` bytes, with ``r`` consumers outside its
-        run, the difference between the applied graph and the extracted one is:
+        run, the difference between the applied graph and the extracted one is
+        as follows, where the copy op's two terms are of the padded size instead
+        under an uneven tiling (``CoreDivisionBuffer.padded_size``, #741):
 
         * the copy op's read of the per-tile scratch, ``size`` when that scratch
           is in HBM and free when it is resident;
@@ -1832,8 +1984,12 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                 # scratch and allocates no full buffer at all.
                 continue
             size = max(0, buf.size)
-            copy_read = 0 if idx in resident else size
-            copy_write = copy_read if is_graph_output else size
+            # An uneven tiling pads the full buffer, and the copy op moves the
+            # padding with each tile; an outside consumer reads only its own
+            # extent of the padded buffer.
+            copied = max(0, buf.padded_size(self.chosen[idx].tiling))
+            copy_read = 0 if idx in resident else copied
+            copy_write = copy_read if is_graph_output else copied
             outside_reads = size * outside if idx in resident else 0
             yield (lo, hi), copy_read + copy_write + outside_reads
 
@@ -1852,7 +2008,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
     def score_ns(self) -> Optional[float]:
         if not self._bufs:
             return None
-        return self._score() * 1000.0 / utils.US_FIXED_POINT_SCALE
+        return _fixed_to_ns(self._score())
 
     def _score(self) -> int:
         """The shared objective for the current state, in integer fixed-point
@@ -2394,6 +2550,21 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             set(self._eligible_copies),
         )
 
+    @staticmethod
+    def _copy_snapshot(snap: _Snapshot) -> _Snapshot:
+        """An independent copy of ``snap``, as :meth:`_snapshot` copies the live
+        state, so ``snap`` survives adopting the copy. Every mutable part is
+        copied; ``DivisionConfig`` is frozen, so the list's entries are shared."""
+        packer, chosen, n_eligible, eligible_mask, relayout_on, eligible_copies = snap
+        return (
+            packer.copy(),
+            list(chosen),
+            n_eligible,
+            bytearray(eligible_mask),
+            set(relayout_on),
+            set(eligible_copies),
+        )
+
     def _adopt(self, snap: _Snapshot) -> None:
         """Install ``snap`` as the live state by *taking ownership* of it -- no
         copy, so the engine goes on mutating those objects and the caller must
@@ -2452,21 +2623,25 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             options = self._sources[idx].neighbours(self.chosen[idx])
             if not options:
                 return
-            config = self._rng.choice(options)
-            # Two arms, two scopes. A step in the division lattice is this op's
-            # alone; a step in the tiling lattice moves a *boundary*, re-speccing
-            # a stretch that reaches one end of the op's run rather than the op
-            # alone (see ``_retile_boundary`` for where it stops short).
-            if config.tiling == self.chosen[idx].tiling:
-                seams = self._atomic_flip(idx, config, buy_seams=True)
-            else:
-                seams = self._retile_boundary(idx, config)
-            self._settle(seams)
+            self._flip_to(idx, self._rng.choice(options))
         elif name == "recolor":
             self._recolor()
         elif name == "relayout":
             self._relayout()
         # "none": no applicable move; no-op.
+
+    def _flip_to(self, idx: int, config: DivisionConfig) -> None:
+        """Move buffer ``idx`` to ``config``, a division one step from its own
+        (:meth:`_DivisionSource.neighbours`), and settle the seams that buys."""
+        # Two arms, two scopes. A step in the division lattice is this op's
+        # alone; a step in the tiling lattice moves a *boundary*, re-speccing
+        # a stretch that reaches one end of the op's run rather than the op
+        # alone (see ``_retile_boundary`` for where it stops short).
+        if config.tiling == self.chosen[idx].tiling:
+            seams = self._atomic_flip(idx, config, buy_seams=True)
+        else:
+            seams = self._retile_boundary(idx, config)
+        self._settle(seams)
 
     # -- annealing loop ------------------------------------------------------
 
@@ -2605,29 +2780,61 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         self._adopt(snap)  # this step's snapshot dies here
         return cur
 
-    def _anneal(self) -> None:
-        """One geometric cool over the clamped step budget, at fixed proposal
-        weights, publishing the best state seen."""
-        # Per decision, not per slot: a relayout copy carries no division
-        # decision (which one an edge reads is the divisions' call), and a graph
-        # can carry thousands.
-        n = sum(not isinstance(b, RelayoutCopyBuffer) for b in self._bufs)
-        steps = _step_budget(n)
-        if steps < _STEPS_PER_BUFFER * n:
-            logger.debug(
-                "SA co-optimizer step budget clamped to %d for %d buffers (%d "
-                "steps/buffer would ask for %d); layout quality is traded for "
-                "bounded compile time.",
-                _MAX_STEPS,
-                n,
-                _STEPS_PER_BUFFER,
-                _STEPS_PER_BUFFER * n,
-            )
-        self._flippable_ops = self._flippable()
+    def _quench(self, budget: int) -> int:
+        """Greedy descent from the live state: take any single flip that lowers
+        the score, until none does or ``budget`` flips have been tried. Returns
+        the score it stops at.
 
+        The cool ends at ``t0 / _COOLING_SPAN``, and ``t0`` is the size of a
+        typical move, tens of microseconds on a graph with a residency worth
+        winning. Differences far below that final temperature are never
+        resolved by the cool: it accepts them in either direction with near
+        equal odds, so the best state seen holds them at whatever values the
+        walk happened to pass through. The allocator's idle-core tie-break,
+        under a nanosecond per op, is the standing case (issue #6330): without
+        this pass an op whose core count the model does not price is left on
+        any number of cores.
+
+        A flip is the only move tried. It is the one-step move of the division
+        lattice, and every division of an op is a chain of them away, so a tie
+        that one op's own flips can break is broken; a gain that needs two ops
+        to move together is left to the cool, as before. Each accepted flip
+        strictly lowers an integer score, so the pass terminates.
+        """
         cur = self._score()
-        self._best_score = cur
-        self._best_snap = self._snapshot()
+        tried = 0
+        improved = True
+        while improved and tried < budget:
+            improved = False
+            for idx in self._flippable_ops:
+                # Re-read the neighbours after every accepted flip: they are
+                # the neighbours of the division the op holds now.
+                moved = True
+                while moved and tried < budget:
+                    moved = False
+                    for config in self._sources[idx].neighbours(self.chosen[idx]):
+                        if tried >= budget:
+                            break
+                        tried += 1
+                        snap = self._snapshot()
+                        self._flip_to(idx, config)
+                        new = self._score()
+                        if new < cur:
+                            cur = new
+                            moved = improved = True
+                            break
+                        self._adopt(snap)
+        return cur
+
+    def _anneal(self) -> int:
+        """One geometric cool over the clamped step budget, at fixed proposal
+        weights, from the state :meth:`_begin_restart` set up, then a greedy
+        descent from the best state seen (:meth:`_quench`); where that stops
+        ends up in ``_best_score`` / ``_best_snap``. Returns the number of
+        steps the cool ran."""
+        steps = self._steps
+        cur = self._best_score
+        run = 0
 
         if self._applicable_moves():
             t0 = self._calibrate_temperature()
@@ -2641,11 +2848,14 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                     break
                 frac = step / (steps - 1) if steps > 1 else 1.0
                 cur = self._step(move, t0 * (t_end / t0) ** frac, cur)
+                run += 1
 
-        self.best_score = self._best_score
-        # Adopting is safe only because nothing mutates the state after this: the
-        # engine must not go on rewriting the layout that ``best_score`` describes.
+        # The live state is wherever the cool ended; the descent starts from the
+        # best state seen, and where it stops is this restart's result.
         self._adopt(self._best_snap)
+        self._best_score = self._quench(steps)
+        self._best_snap = self._snapshot()
+        return run
 
     # -- write-back ----------------------------------------------------------
 

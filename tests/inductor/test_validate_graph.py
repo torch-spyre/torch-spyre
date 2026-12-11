@@ -189,13 +189,40 @@ class TestLowerFxNodeOrder:
 
         node = graph.graph.create_node("placeholder", "n")
         with patch.object(graph, "run_node", run_node):
-            buf, count = smo._lower_fx_node(node, graph, graph.operations, 1)
+            buf = smo._lower_fx_node(node, graph, graph.operations, consumer)
 
         kernel, out = registered
         assert buf is out
-        assert count == 2
         assert graph.operations == [before, kernel, out, consumer]
         check_operation_order(graph.operations, "split_multi_ops")
+
+    def test_the_new_ops_join_the_body_of_the_op_being_split(self, graph):
+        """As the pass runs it: ``graph.operations`` is the flat view, the op being
+        split is in a loop body, and what its lowering registers lands in that body,
+        right before it, not at the top level."""
+        from torch_spyre._inductor.loop_node import LoopNode, OpsView
+
+        x = _input("x")
+        before = _pointwise("before", x)
+        member = _pointwise("member", x)
+        consumer = _pointwise("consumer", x)
+        node = LoopNode("loop", [member, consumer], induction=None, trip_count=4)
+        real = [before, node]
+        graph.operations = OpsView(real)
+        registered = []
+
+        def run_node(fx_node):
+            kernel, out = _fallback_with_output(x)
+            registered.extend([kernel, out])
+            return TensorBox(StorageBox(out))
+
+        fx_node = graph.graph.create_node("placeholder", "n")
+        with patch.object(graph, "run_node", run_node):
+            smo._lower_fx_node(fx_node, graph, graph.operations, consumer)
+
+        kernel, out = registered
+        assert node.body == [member, kernel, out, consumer]
+        assert real == [before, node]
 
 
 def _out_of_order_pass(graph):
@@ -243,6 +270,61 @@ class TestFinalCheck:
             r"reads a.*SPYRE_VALIDATE_EVERY_PASS=1",
         ):
             check_final_operation_order([b, a], "Pipeline")
+
+
+class TestStaleBufferReferences:
+    def test_while_loop_carries_are_checked(self, graph):
+        """A nested WhileLoop reads its carries; each stale one is reported
+        once, though ``inputs`` repeats it, and the repoint clears it. A stale
+        ``inputs`` entry is still reported when the carries are current. The
+        loop has no name, and is still reported."""
+        from torch._inductor.ir import WhileLoop
+
+        from torch_spyre._inductor.pass_utils import _repoint_direct_references
+        from torch_spyre._inductor.passes import stale_buffer_references
+
+        x = _input("x")
+        old_a, old_b = _pointwise("a", x), _pointwise("b", x)
+        new_a, new_b = _pointwise("a", x), _pointwise("b", x)  # the graph's now
+        loop = WhileLoop.__new__(WhileLoop)
+        loop.carried_inputs = [TensorBox(StorageBox(old_a))]
+        loop.additional_inputs = [old_b]
+        # As WhileLoop.__init__ builds it: the carries again.
+        loop.inputs = [*loop.carried_inputs, *loop.additional_inputs]
+        graph.operations[:] = [new_a, new_b, loop]
+
+        assert stale_buffer_references(graph) == [
+            "WhileLoop carried_inputs is an old copy of a",
+            "WhileLoop additional_inputs is an old copy of b",
+        ]
+        _repoint_direct_references(graph.operations, old_a, new_a)
+        _repoint_direct_references(graph.operations, old_b, new_b)
+        assert stale_buffer_references(graph) == []
+
+        # A pass that updates the carry lists but not ``inputs``.
+        loop.inputs = [old_a]
+        assert stale_buffer_references(graph) == ["WhileLoop input is an old copy of a"]
+
+    def test_inputs_inside_a_nested_list_are_checked(self, graph):
+        """``InputsKernel.inputs`` may hold a list of inputs; a stale buffer in
+        it is reported, and the repoint clears it."""
+        from torch._inductor.ir import ExternKernel
+
+        from torch_spyre._inductor.pass_utils import _repoint_direct_references
+        from torch_spyre._inductor.passes import stale_buffer_references
+
+        x = _input("x")
+        old = _pointwise("a", x)
+        new = _pointwise("a", x)
+        kernel = ExternKernel.__new__(ExternKernel)
+        kernel.inputs = [[x, TensorBox(StorageBox(old))]]
+        graph.operations[:] = [new, kernel]
+
+        assert stale_buffer_references(graph) == [
+            "ExternKernel input is an old copy of a"
+        ]
+        _repoint_direct_references(graph.operations, old, new)
+        assert stale_buffer_references(graph) == []
 
 
 class TestNotCounted:

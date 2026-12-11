@@ -42,6 +42,7 @@
 
 #include "job_plan.h"
 #include "kernel_provenance_registry.h"
+#include "layout_guard.h"
 
 #ifdef USE_SPYRE_CCL
 #include <pybind11/chrono.h>
@@ -299,12 +300,37 @@ PYBIND11_MODULE(_C, m) {
   m.def("free_runtime", &spyre::freeRuntime);
   m.def("device_count", &spyre::getVisibleDeviceCount);
   m.def("encode_constant", &spyre::encodeConstant);
+  m.def(
+      "_correction_upload_stats",
+      []() {
+        const spyre::CorrectionUploadStats stats =
+            spyre::correction_upload_stats();
+        py::dict result;
+        result["launches"] = stats.launches;
+        result["prefixed"] = stats.prefixed;
+        result["bytes_full"] = stats.bytes_full;
+        result["bytes_sent"] = stats.bytes_sent;
+        return result;
+      },
+      "Process-lifetime counters of program-correction uploads: host-compute "
+      "launches, uploads cut to the current trip count, bytes held by the "
+      "correction regions and bytes uploaded");
+  m.def(
+      "_correction_reads_inputs",
+      [](const std::string& hcm_json) {
+        return spyre::correctionReadsInputs(nlohmann::json::parse(hcm_json));
+      },
+      py::arg("hcm_json"),
+      "Per host-compute input slot of a ComputeOnHost command's Hcm (JSON "
+      "text), whether its symbol definitions read that slot; empty when the "
+      "metadata lacks the fields. The loop-prefix gate's input, for tests");
 
   // Initialize logging bindings
   torch_spyre::logging::init_logging_bindings(m);
 
   // Register the native scratchpad layout packer accelerator.
   torch_spyre::scratchpad::register_perm_layout_native(m);
+  spyre::register_layout_guard(m);
 
   py::enum_<spyre::ElementArrangement>(m, "ElementArrangement")
       .value("STANDARD", spyre::ElementArrangement::STANDARD)
@@ -443,12 +469,12 @@ PYBIND11_MODULE(_C, m) {
           }));
 
   // smart_holder lets detach_pool() take the pool's unique_ptr back from
-  // Python, which flex::DetachPool() requires.
+  // Python, which flex::detachPool() requires.
   py::classh<flex::SharedPool>(m, "SharedPool")
-      .def("slot_count", &flex::SharedPool::SlotCount)
-      .def("slot_bytes", &flex::SharedPool::SlotBytes)
-      .def("name", &flex::SharedPool::Name)
-      .def("total_bytes", &flex::SharedPool::TotalBytes);
+      .def("slot_count", &flex::SharedPool::slotCount)
+      .def("slot_bytes", &flex::SharedPool::slotBytes)
+      .def("name", &flex::SharedPool::name)
+      .def("total_bytes", &flex::SharedPool::totalBytes);
 
   // (status, descriptor), with None for the descriptor on failure, like
   // attach_pool(). Builds Python objects, so call it with the GIL held.
@@ -460,7 +486,7 @@ PYBIND11_MODULE(_C, m) {
     return py::make_tuple(result.status, result.descriptor);
   };
 
-  // Delegator side: no device needed. CreatePool() and DestroyPool() wait on
+  // Delegator side: no device needed. createPool() and destroyPool() wait on
   // a per-name lock another process may hold, so release the GIL.
   m.def(
       "create_pool",
@@ -471,7 +497,7 @@ PYBIND11_MODULE(_C, m) {
         flex::PoolDescriptorResult result;
         {
           py::gil_scoped_release release;
-          result = flex::CreatePool(config_copy);
+          result = flex::createPool(config_copy);
         }
         return descriptor_result(result);
       },
@@ -482,7 +508,7 @@ PYBIND11_MODULE(_C, m) {
         flex::PoolDescriptorResult result;
         {
           py::gil_scoped_release release;
-          result = flex::OpenPool(name);
+          result = flex::openPool(name);
         }
         return descriptor_result(result);
       },
@@ -493,7 +519,7 @@ PYBIND11_MODULE(_C, m) {
         // Copy while holding the GIL, as in create_pool().
         const flex::PoolDescriptor descriptor_copy = descriptor;
         py::gil_scoped_release release;
-        return flex::DestroyPool(descriptor_copy);
+        return flex::destroyPool(descriptor_copy);
       },
       py::arg("descriptor"));
 
@@ -506,11 +532,11 @@ PYBIND11_MODULE(_C, m) {
         const flex::PoolDescriptor descriptor_copy = descriptor;
         flex::AttachResult result;
         {
-          // Release the GIL for AttachPool; the closing brace takes it back
+          // Release the GIL for attachPool; the closing brace takes it back
           // before py::make_tuple() below touches Python objects.
           py::gil_scoped_release release;
           result =
-              flex::AttachPool(spyre::GlobalRuntime::get(), descriptor_copy);
+              flex::attachPool(spyre::GlobalRuntime::get(), descriptor_copy);
         }
         return py::make_tuple(result.status, std::move(result.pool));
       },
@@ -533,7 +559,7 @@ PYBIND11_MODULE(_C, m) {
         // Unpinning and unmapping a large pool can take a while; let other
         // Python threads run meanwhile.
         py::gil_scoped_release release;
-        flex::DetachPool(std::move(owned));
+        flex::detachPool(std::move(owned));
       },
       py::arg("pool"));
 
@@ -556,6 +582,9 @@ PYBIND11_MODULE(_C, m) {
            [](const spyre::SpyreTensorLayout& c) { return c.toString(); })
       .def("elems_per_stick", &spyre::SpyreTensorLayout::elems_per_stick)
       .def(py::self == py::self)
+      .def("equals_ignoring_valid_elements",
+           &spyre::SpyreTensorLayout::equals_ignoring_valid_elements,
+           py::arg("other"))
       .def("__hash__",
            [](const spyre::SpyreTensorLayout& c) {
              return std::hash<spyre::SpyreTensorLayout>{}(c);
@@ -779,8 +808,10 @@ PYBIND11_MODULE(_C, m) {
   // of the time goes to turning the host data into the device format.
   // spyre_copy_from does not use any Python object.
   m.def("copy_tensor", &spyre::spyre_copy_from,
-        "Copy tensor between host and device using DMA", py::arg("self"),
-        py::arg("dst"), py::arg("non_blocking") = false,
+        "Copy tensor between host and device using DMA. A non_blocking H2D "
+        "copy returns before the DMA completes: a pageable source may be "
+        "modified at once, a pinned one only after synchronize().",
+        py::arg("self"), py::arg("dst"), py::arg("non_blocking") = false,
         py::call_guard<py::gil_scoped_release>());
 
   // Single KV page copy
@@ -918,7 +949,12 @@ PYBIND11_MODULE(_C, m) {
           [](const spyre::JobPlan& plan) {
             return plan.job_allocation.at(0).total_size();
           },
-          "Get the size of the job allocation")
+          "Get the size of the static job allocation")
+      .def(
+          "dynamic_size",
+          [](const spyre::JobPlan& plan) { return plan.dynamic_size; },
+          "Get the size of the job's dynamic allocation, which is allocated "
+          "and freed per execution (0 if the job has no dynamic region)")
       .def(
           "get_step_type",
           [](const spyre::JobPlan& plan, size_t idx) {
@@ -965,6 +1001,7 @@ PYBIND11_MODULE(_C, m) {
         return "<JobPlan steps=" + std::to_string(plan.steps.size()) +
                " job_allocation_size=" +
                std::to_string(plan.job_allocation.at(0).total_size()) +
+               " dynamic_size=" + std::to_string(plan.dynamic_size) +
                " expected_inputs=" +
                std::to_string(plan.expected_input_shapes.size()) +
                " pinned_buffers=" + std::to_string(plan.pinned_buffers.size()) +
@@ -979,18 +1016,21 @@ PYBIND11_MODULE(_C, m) {
   py::class_<spyre::SymbolicArg>(m, "SymbolicArg")
       .def(py::init([](spyre::SymbolicArgKind kind, int64_t tensor_id,
                        int64_t dim_index, int64_t value, int64_t num_shards,
-                       int64_t granularity, int64_t max_value) {
-             return spyre::SymbolicArg{kind,     tensor_id,  dim_index,
-                                       value,    num_shards, granularity,
-                                       max_value};
+                       int64_t granularity, int64_t max_value,
+                       bool outermost_loop) {
+             return spyre::SymbolicArg{kind,      tensor_id,     dim_index,
+                                       value,     num_shards,    granularity,
+                                       max_value, outermost_loop};
            }),
            py::arg("kind"), py::arg("tensor_id"),
            py::arg("dim_index") = int64_t{-1}, py::arg("value") = int64_t{-1},
            py::arg("num_shards") = int64_t{-1},
            py::arg("granularity") = int64_t{-1},
-           py::arg("max_value") = int64_t{-1})
+           py::arg("max_value") = int64_t{-1},
+           py::arg("outermost_loop") = false)
       .def_readwrite("granularity", &spyre::SymbolicArg::granularity)
       .def_readwrite("max_value", &spyre::SymbolicArg::max_value)
+      .def_readwrite("outermost_loop", &spyre::SymbolicArg::outermost_loop)
       .def_readwrite("num_shards", &spyre::SymbolicArg::num_shards)
       .def_readwrite("kind", &spyre::SymbolicArg::kind)
       .def_readwrite("value", &spyre::SymbolicArg::value)
@@ -1183,6 +1223,11 @@ PYBIND11_MODULE(_C, m) {
       "Allocate an uninitialized sharded Spyre tensor.");
   m.def("_spyre_is_sharded", &spyre::spyre_is_sharded, py::arg("tensor"),
         "Whether a tensor's storage is sharded storage.");
+  m.def("_spyre_mark_replicated", &spyre::spyre_mark_replicated,
+        py::arg("tensor"),
+        "Tag a unified Spyre tensor's storage with the Replicate() placement.");
+  m.def("_spyre_is_replicated", &spyre::spyre_is_replicated, py::arg("tensor"),
+        "Whether a tensor's storage carries the Replicate() placement.");
   m.def(
       "_spyre_sharding_info",
       [](const at::Tensor& tensor) {
@@ -1199,6 +1244,9 @@ PYBIND11_MODULE(_C, m) {
         result["num_shards"] = info.num_shards;
         result["shard_device_bytes"] = info.shard_device_bytes;
         result["total_bytes"] = ctx->composite_addr.total_size();
+        // The shape the storage was allocated for; a view of it has a
+        // different shape.
+        result["global_shape"] = info.global_shape;
         py::list entries;
         // The shard table is indexed by shard ordinal; shard i backs core i.
         // logical_core_id and is_device_addressable are asserted by

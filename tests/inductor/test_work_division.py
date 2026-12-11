@@ -51,7 +51,11 @@ from torch._inductor.ir import (
 )
 from torch._inductor.utils import fresh_cache, sympy_index_symbol
 from torch._inductor.virtualized import V
-from torch.utils._sympy.functions import ModularIndexing
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+)
+from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._ordered_set import OrderedSet
 from utils_inductor import mock_op_split_space
 
@@ -61,6 +65,7 @@ from torch_spyre._C import (
     SpyreTensorLayout,
     get_device_dtype,
 )
+from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor import pass_utils as pass_utils_module
 from torch_spyre._inductor import passes, work_division_constraints
 from torch_spyre._inductor import work_division as work_division_module
@@ -75,11 +80,9 @@ from torch_spyre._inductor.constants import (
 )
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
-from torch_spyre._inductor.loop_info import (
-    CoarseTileInfo,
-    LoopCarryRecord,
-    copy_op_metadata,
-)
+from torch_spyre._inductor.loop_node import LoopMember
+from torch_spyre._inductor.loop_node import LoopCarryRecord
+from torch_spyre._inductor.pass_utils import copy_op_metadata
 from torch_spyre._inductor.pass_utils import PerCoreView, SchedNodeArg, op_read_writes
 from torch_spyre._inductor.scratchpad import allocator as allocator_module
 from torch_spyre._inductor.scratchpad import coarse_tiling as coarse_tiling_module
@@ -106,6 +109,7 @@ from torch_spyre._inductor.work_division import (
     _HBM_BW_GBS,
     TensorDep,
     WorkDivisionContext,
+    _cost_model_divide_op,
     _cost_model_matmul_planner,
     _decode_weight_delivery_us,
     _default_split,
@@ -114,6 +118,7 @@ from torch_spyre._inductor.work_division import (
     _matmul_multicast_penalty,
     _matmul_split_cost,
     _work_distribution_op,
+    adjust_it_space_for_padding,
     adjust_it_space_for_sticks,
     apply_splits,
     defer_work_division,
@@ -124,6 +129,8 @@ from torch_spyre._inductor.work_division import (
     work_division_context_for_op,
     work_division_splits_are_legal,
 )
+from torch_spyre._inductor.op_spec import IndirectAccess
+from torch_spyre._inductor.padding import _pad_iteration_space
 from torch_spyre._inductor.work_division_constraints import (
     JOINT_TILING_AND_DIVISION_ATTR,
     ConstraintResult,
@@ -228,6 +235,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             graph=_residency_graph(op),
             name="buf",
             uses=[0, 1],
+            span=(0, 1),
             op=op,
             mutated_buffers={"buf"},
             graph_output_names={"buf"},
@@ -286,6 +294,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                 graph=_residency_graph(op),
                 name="buf",
                 uses=[0, 1],
+                span=(0, 1),
                 op=op,
                 mutated_buffers=set(),
                 graph_output_names=set(),
@@ -353,6 +362,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
                     "graph": _residency_graph(op),
                     "name": "buf",
                     "uses": [0, 1],
+                    "span": (0, 1),
                     "op": op,
                     "mutated_buffers": set(),
                     "graph_output_names": set(),
@@ -473,6 +483,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             "graph": graph,
             "name": "carry",
             "uses": [0, 1],
+            "span": (0, 1),
             "mutated_buffers": {"carry"},
             "graph_output_names": set(),
             "reinterpret_output_names": set(),
@@ -533,6 +544,7 @@ class TestLoopCarryLxEligibility(unittest.TestCase):
             "graph": graph,
             "name": "carry",
             "uses": [0, 1],
+            "span": (0, 1),
             "mutated_buffers": {"carry"},
             "graph_output_names": {"carry"},
             "reinterpret_output_names": set(),
@@ -604,6 +616,7 @@ class TestRestickifyBarrierDeferredOnJointPath(unittest.TestCase):
             "graph": _residency_graph(self.op),
             "name": "buf",
             "uses": [0, 1],
+            "span": (0, 1),
             "op": self.op,
             "mutated_buffers": set(),
             "graph_output_names": set(),
@@ -695,7 +708,12 @@ class TestEmptyLxEligibility(unittest.TestCase):
             allocator_module, "clone_at_graph_boundaries", return_value=True
         ):
             reason = allocator._input_residency_reason(
-                graph, "value", [0, 1], division_is_fixed=False
+                graph,
+                "value",
+                [0, 1],
+                span=(0, 1),
+                mutated_buffers=set(),
+                division_is_fixed=False,
             )
         self.assertEqual(reason, "empty tensor")
         with patch.object(allocator, "_op_output_good_for_lx_reuse", return_value=True):
@@ -704,6 +722,7 @@ class TestEmptyLxEligibility(unittest.TestCase):
                 "value",
                 [0, 1],
                 SimpleNamespace(layout=empty),
+                span=(0, 1),
                 mutated_buffers=set(),
                 graph_output_names=set(),
                 reinterpret_output_names=set(),
@@ -713,6 +732,50 @@ class TestEmptyLxEligibility(unittest.TestCase):
                 buf_user_deps={},
             )
         self.assertEqual(reason, "empty tensor")
+
+
+class TestMutatedInputLxEligibility(unittest.TestCase):
+    def test_input_written_in_place_is_not_cloned(self):
+        """Both planners refuse to clone a graph input the graph writes in place."""
+        allocator = ScratchpadAllocator(GreedyLayoutSolver, 2**20)
+        nonempty = SimpleNamespace(
+            try_get_buffer=lambda _name: SimpleNamespace(
+                layout=_fixed_tiled_layout((64, 64))
+            )
+        )
+        empty = SimpleNamespace(
+            try_get_buffer=lambda _name: SimpleNamespace(
+                layout=_fixed_tiled_layout((0, 64))
+            )
+        )
+        with patch.object(
+            allocator_module, "clone_at_graph_boundaries", return_value=True
+        ):
+            for division_is_fixed in (False, True):
+                with self.subTest(division_is_fixed=division_is_fixed):
+                    self.assertEqual(
+                        allocator._input_residency_reason(
+                            nonempty,
+                            "value",
+                            [0, 1],
+                            span=(0, 1),
+                            mutated_buffers={"value"},
+                            division_is_fixed=division_is_fixed,
+                        ),
+                        "mutation target",
+                    )
+            # Writing a different buffer does not refuse this input.
+            self.assertEqual(
+                allocator._input_residency_reason(
+                    empty,
+                    "value",
+                    [0, 1],
+                    span=(0, 1),
+                    mutated_buffers={"other"},
+                    division_is_fixed=False,
+                ),
+                "empty tensor",
+            )
 
 
 def _make_context(
@@ -1005,7 +1068,7 @@ class TestDirectReadSourceStickSplitDomains(unittest.TestCase):
     def test_only_whole_stick_partitions_are_legal(self):
         head, feature, key = (_isym(name) for name in ("head", "feature", "key"))
         op = _computed_buffer((2, 128, 64), name="direct_read_candidate")
-        op.loop_info = CoarseTileInfo(
+        op.loop_member = LoopMember(
             loop_group_id=(0,),
             loop_count=[sympy.Integer(3)],
             loop_tiled_dims=[[]],
@@ -1042,7 +1105,7 @@ class TestDirectReadSourceStickSplitDomains(unittest.TestCase):
     def test_short_loop_does_not_force_source_compatible_division(self):
         head, feature, key = (_isym(name) for name in ("head", "feature", "key"))
         op = _computed_buffer((2, 128, 64), name="short_direct_read_candidate")
-        op.loop_info = CoarseTileInfo(
+        op.loop_member = LoopMember(
             loop_group_id=(0,),
             loop_count=[sympy.Integer(2)],
             loop_tiled_dims=[[]],
@@ -1156,6 +1219,361 @@ class TestMultiDimIterationSpaceSplit(unittest.TestCase):
                 [r0, r1],
                 allowed_splits={r0: frozenset({2}), r1: frozenset({2})},
             )
+
+
+def _with_padded_dim(td, sym, extent, valid_elements=None):
+    """Return ``td`` with the device dim it reads ``sym`` through grown to ``extent``.
+
+    The padding is device-only, as on a padded graph input: host size, strides
+    and ``valid_elements`` are unchanged, unless ``valid_elements`` is specified.
+    """
+    k = td.device_coords.index(sym)
+    stl = td.layout.device_layout
+    device_size = list(stl.device_size)
+    device_size[k] = extent
+    padded = SpyreTensorLayout(
+        device_size,
+        stl.stride_map,
+        stl.device_dtype,
+        stl.valid_elements if valid_elements is None else valid_elements,
+    )
+    layout = FixedTiledLayout(
+        td.layout.device, td.layout.dtype, td.layout.size, td.layout.stride, padded
+    )
+    return TensorDep(dep=td.dep, layout=layout)
+
+
+class TestAdjustItSpaceForPadding(unittest.TestCase):
+    """``adjust_it_space_for_padding`` grows a non-stick output var to the padded
+    device extent only when every dep that reads it agrees on that extent."""
+
+    def setUp(self):
+        self.rows, self.cols = _isym("d0"), _isym("d1")
+        self.it_space = {self.rows: sympy.Integer(7), self.cols: sympy.Integer(64)}
+        self.op_no_loop = SimpleNamespace()
+
+    def _dep(self, name, padded_rows=None):
+        """A ``[7, 64]`` access over (rows, cols), its row dim padded if asked."""
+        td = _tensor_dep(name, (7, 64), (self.rows, self.cols))
+        if padded_rows is None:
+            return td
+        return _with_padded_dim(td, self.rows, padded_rows)
+
+    def test_padded_input_and_output_grow_rows(self):
+        result = adjust_it_space_for_padding(
+            self.op_no_loop, self.it_space, [self._dep("x", 8)], self._dep("out", 8)
+        )
+        self.assertEqual(result, {self.rows: 8, self.cols: 64})
+        # A copy: the caller's iteration space is untouched.
+        self.assertEqual(self.it_space[self.rows], 7)
+
+    def test_op_in_counted_loop_keeps_extent(self):
+        # The same deps grow rows in test_padded_input_and_output_grow_rows;
+        # only the enclosing loop differs. Unreachable end to end today
+        # (_resize_device_layout refuses a padded buffer), so pin it here.
+        op_in_loop = SimpleNamespace(
+            loop_member=LoopMember(
+                loop_group_id=(0,),
+                loop_count=[2],
+                loop_tiled_dims=[[]],
+                loop_tiled_reduction_dims=[[]],
+            )
+        )
+        result = adjust_it_space_for_padding(
+            op_in_loop, self.it_space, [self._dep("x", 8)], self._dep("out", 8)
+        )
+        self.assertEqual(result[self.rows], 7)
+        self.assertEqual(result, self.it_space)
+
+    def test_other_vars_keep_extent_and_order(self):
+        # k stands in for a reduction var: in it_space, in no output coordinate.
+        k = _isym("d2")
+        it_space = {self.rows: sympy.Integer(7), k: sympy.Integer(32)}
+        it_space[self.cols] = sympy.Integer(64)
+        result = adjust_it_space_for_padding(
+            self.op_no_loop, it_space, [self._dep("x", 8)], self._dep("out", 8)
+        )
+        self.assertEqual(list(result), [self.rows, k, self.cols])
+        self.assertEqual(result[k], 32)
+        self.assertEqual(result[self.cols], 64)
+
+    def test_unpadded_output_keeps_rows(self):
+        # Iterating to 8 would write past the output's allocation.
+        result = adjust_it_space_for_padding(
+            self.op_no_loop, self.it_space, [self._dep("x", 8)], self._dep("out")
+        )
+        self.assertEqual(result, self.it_space)
+
+    def test_disagreeing_padding_keeps_rows(self):
+        result = adjust_it_space_for_padding(
+            self.op_no_loop, self.it_space, [self._dep("x", 8)], self._dep("out", 16)
+        )
+        self.assertEqual(result, self.it_space)
+
+    def test_broadcast_input_does_not_constrain(self):
+        bias = _tensor_dep("bias", (64,), (self.cols,))
+        result = adjust_it_space_for_padding(
+            self.op_no_loop,
+            self.it_space,
+            [self._dep("x", 8), bias],
+            self._dep("out", 8),
+        )
+        self.assertEqual(result[self.rows], 8)
+
+    def test_compound_access_after_padded_dep_keeps_rows(self):
+        # x[1:8] read from a [9, 64] buffer: rows appears as ``rows + 1``. It
+        # comes after a padded identity dep, which had already fixed p = 8.
+        shifted = TensorDep(
+            dep=MemoryDep(
+                "src",
+                64 * (self.rows + 1) + self.cols,
+                (self.rows, self.cols),
+                (7, 64),
+            ),
+            layout=_fixed_tiled_layout((9, 64)),
+        )
+        result = adjust_it_space_for_padding(
+            self.op_no_loop,
+            self.it_space,
+            [self._dep("x", 8), shifted],
+            self._dep("out", 8),
+        )
+        self.assertEqual(result, self.it_space)
+
+    def test_var_in_a_stick_coordinate_keeps_extent(self):
+        # out[c, r] = x[r, c]: c is a padded non-stick dim of the output (64 ->
+        # 72) but x's stick dim, so iterating past 64 would leave x's sticks.
+        c, r = self.cols, self.rows
+        out = _with_padded_dim(_tensor_dep("out", (64, 7), (c, r)), c, 72)
+        x = TensorDep(
+            dep=MemoryDep("x", 64 * r + c, (c, r), (64, 7)),
+            layout=_fixed_tiled_layout((7, 64)),
+        )
+        it_space = {c: sympy.Integer(64), r: sympy.Integer(7)}
+        self.assertEqual(
+            adjust_it_space_for_padding(self.op_no_loop, it_space, [x], out),
+            it_space,
+        )
+
+    def test_symbolic_extent_keeps_extent(self):
+        s0 = _isym("s0")
+        it_space = {self.rows: s0, self.cols: sympy.Integer(64)}
+        result = adjust_it_space_for_padding(
+            self.op_no_loop, it_space, [self._dep("x", 8)], self._dep("out", 8)
+        )
+        self.assertEqual(result, it_space)
+
+    def test_plain_int_extents(self):
+        # Some callers build iteration spaces with Python ints, not sympy.
+        it_space = {self.rows: 7, self.cols: 64}
+        grown = adjust_it_space_for_padding(
+            self.op_no_loop, it_space, [self._dep("x", 8)], self._dep("out", 8)
+        )
+        self.assertEqual(grown, {self.rows: 8, self.cols: 64})
+        kept = adjust_it_space_for_padding(
+            self.op_no_loop, it_space, [self._dep("x", 8)], self._dep("out")
+        )
+        self.assertEqual(kept, it_space)
+
+    def test_live_slice_output_keeps_rows(self):
+        # An op outputting into a slice of a bigger, live, buffer should not
+        # grow padding: that would overwrite the rest of the buffer.
+        out_dep = _tensor_dep("out", (8, 64), (self.rows, self.cols))
+        in_dep = self._dep("x", 8)
+        result = adjust_it_space_for_padding(
+            self.op_no_loop, self.it_space, [in_dep], out_dep
+        )
+        self.assertEqual(result[self.rows], 7)
+
+    def test_unknown_valid_elements_keeps_rows(self):
+        # If valid_elements is empty, we cannot distinguish the case of
+        # test_live_slice_output_keeps_rows from the case of
+        # test_padded_input_and_output_grow_rows, so we should not grow.
+        out_dep = _with_padded_dim(
+            _tensor_dep("out", (7, 64), (self.rows, self.cols)), self.rows, 8, {}
+        )
+        in_dep = self._dep("x", 8)
+        result = adjust_it_space_for_padding(
+            self.op_no_loop, self.it_space, [in_dep], out_dep
+        )
+        self.assertEqual(result[self.rows], 7)
+
+
+class TestPadIterationSpaceIndirect(unittest.TestCase):
+    """``_pad_iteration_space`` never pads an op with indirect access: iterating
+    into an index tensor's padding would use garbage as indices.
+
+    Both forms are covered: work division sees an ``IndirectAccess`` call in a
+    coordinate, while codegen, before that substitution, sees the raw indirect
+    symbol, which is not an iteration var. Accesses are given as
+    ``(device_coords, device_size)`` pairs, as codegen passes them.
+    """
+
+    def setUp(self):
+        self.rows, self.cols = _isym("d0"), _isym("d1")
+        self.it_space = {self.rows: sympy.Integer(7), self.cols: sympy.Integer(64)}
+        # The output reads rows as a whole coordinate, padded 7 -> 8, so rows
+        # would grow if nothing else blocked it.
+        self.output = ([sympy.Integer(0), self.rows, self.cols], [1, 8, 64])
+        self.output_valid_elements = {(0, 2): 64, (1,): 7}
+
+    def _pad(self, gather_row_coord):
+        """Pad for ``out[rows, cols] = x[gather_row_coord, cols]``, ``x`` being
+        a 100-row source table."""
+        source = ([sympy.Integer(0), gather_row_coord, self.cols], [1, 100, 64])
+        return _pad_iteration_space(
+            self.it_space,
+            self.output[0],
+            self.output_valid_elements,
+            [source, self.output],
+        )
+
+    def test_direct_source_lets_rows_grow(self):
+        # The control: with a direct read of x, rows grows to the padded 8.
+        self.assertEqual(self._pad(sympy.Integer(3))[self.rows], 8)
+
+    def test_indirect_access_keeps_rows(self):
+        gathered = IndirectAccess(sympy.Symbol("idx"))
+        self.assertEqual(self._pad(gathered), self.it_space)
+
+    def test_raw_indirect_symbol_keeps_rows(self):
+        self.assertEqual(self._pad(sympy.Symbol("tmp0")), self.it_space)
+
+
+class TestWorkDivisionContextPadding(unittest.TestCase):
+    """``work_division_context_for_op`` offers splits of the padded extent, but
+    a tiled frame keeps its per-tile extents.
+
+    Only the inputs the context is derived from are patched; padding, the stick
+    adjustment and the factor domains run for real.
+    """
+
+    def setUp(self):
+        self.rows, self.cols = _isym("d0"), _isym("d1")
+        self.op = _computed_buffer((7, 64), name="out")
+
+    def _context(self, output_padded_rows, tiling=None, frame_it_space=None):
+        """The context for ``out = f(x)`` over ``[7, 64]``, ``x`` padded to 8
+        rows and ``out`` padded to ``output_padded_rows`` (``None``: unpadded).
+        """
+        x = _with_padded_dim(
+            _tensor_dep("x", (7, 64), (self.rows, self.cols)), self.rows, 8
+        )
+        out = _tensor_dep("out", (7, 64), (self.rows, self.cols))
+        if output_padded_rows is not None:
+            out = _with_padded_dim(out, self.rows, output_padded_rows)
+        rw = MagicMock(writes=[out.dep], reads=[x.dep])
+        with ExitStack() as stack:
+            for target, value in [
+                ("iteration_space_from_op", {self.rows: 7, self.cols: 64}),
+                ("collect_tensor_deps", ([x], out)),
+                ("op_read_writes", rw),
+                ("get_mem_deps_from_rw", []),
+                ("collect_work_division_constraints", ConstraintResult()),
+            ]:
+                stack.enter_context(
+                    patch(
+                        f"torch_spyre._inductor.work_division.{target}",
+                        return_value=value,
+                    )
+                )
+            if frame_it_space is not None:
+                stack.enter_context(
+                    patch(
+                        "torch_spyre._inductor.wsr.tile_prediction.predict_frame",
+                        return_value=MagicMock(iter_space=frame_it_space),
+                    )
+                )
+            return work_division_context_for_op(self.op, 8, tiling)
+
+    def test_padded_rows_split_the_padded_extent(self):
+        ctx = self._context(output_padded_rows=8)
+        self.assertEqual(ctx.it_space[self.rows], 8)
+        self.assertEqual(ctx.factor_domain(self.rows), [1, 2, 4, 8])
+        self.assertTrue(ctx.is_legal({self.rows: 4}))
+
+    def test_unpadded_output_splits_the_host_extent(self):
+        ctx = self._context(output_padded_rows=None)
+        self.assertEqual(ctx.it_space[self.rows], 7)
+        self.assertEqual(ctx.factor_domain(self.rows), [1, 7])
+
+    def test_a_tiled_frame_is_not_padded(self):
+        # Four tiles over the rows: each tile has 2 rows, which is far below
+        # the padded device extent of 8 but must not grow to it.
+        tiling = TileSpec((TileAxis(host_dim=0, count=4),))
+        ctx = self._context(
+            output_padded_rows=8,
+            tiling=tiling,
+            frame_it_space={self.rows: 2, self.cols: 64},
+        )
+        self.assertEqual(ctx.it_space[self.rows], 2)
+        self.assertEqual(ctx.factor_domain(self.rows), [1, 2])
+
+
+@instantiate_parametrized_tests
+class TestMatMulCostModelUsesPadding(unittest.TestCase):
+    @parametrize(
+        "rows,padded_rows,cols",
+        [
+            (24, 32, 128),
+            (40, 64, 128),
+            (12, 16, 256),
+        ],
+    )
+    def test_m_split_divides_padded_extent(self, rows, padded_rows, cols) -> None:
+        """The matmul cost model splits M over its padded extent.
+
+        x and z are padded on M; iteration_space_from_op returns the host M on
+        purpose, as it does for a real padded input. The cost model must then
+        pick an M split that divides the padded M and use every core, instead of
+        a split of the host M that align_tensors_pure shrinks later.
+        """
+        K = 64
+        cores = 32
+        m, n, k = (_isym("m"), _isym("n"), _isym("k"))
+        op = _computed_buffer(
+            (rows, cols),
+            name="z",
+            reduction_type=BATCH_MATMUL_OP,
+            reduction_ranges=(K,),
+        )
+        x = _tensor_dep("x", (rows, K), (m, k))
+        w = _tensor_dep("w", (K, cols), (k, n))
+        z = _tensor_dep("z", (rows, cols), (m, n))
+
+        x = _with_padded_dim(x, m, padded_rows)
+        z = _with_padded_dim(z, m, padded_rows)
+
+        rw = MagicMock(writes=[z.dep], reads=[x.dep, w.dep])
+        with ExitStack() as stack:
+            for target, value in [
+                ("iteration_space_from_op", {m: rows, n: cols, k: K}),
+                ("collect_tensor_deps", ([x, w], z)),
+                ("op_read_writes", rw),
+                ("get_mem_deps_from_rw", []),
+                ("_apply_input_layout_overrides", []),
+                ("collect_work_division_constraints", ConstraintResult()),
+                ("work_division_transport_indexes", None),
+            ]:
+                stack.enter_context(
+                    patch(
+                        f"torch_spyre._inductor.work_division.{target}",
+                        return_value=value,
+                    )
+                )
+
+            committed = {}
+            stack.enter_context(
+                patch(
+                    "torch_spyre._inductor.work_division.apply_splits",
+                    side_effect=lambda o, s: committed.update(s),
+                )
+            )
+            took = _cost_model_divide_op(op, cores)
+
+        self.assertTrue(took, "the cost model should re-split this matmul")
+        self.assertEqual(padded_rows % committed[m], 0, f"split {committed}")
+        self.assertEqual(math.prod(committed.values()), cores, f"split {committed}")
 
 
 class TestWorkDivisionCandidates(unittest.TestCase):
@@ -1275,7 +1693,6 @@ class _CandidateCase:
         it_space_adjusted=None,
         stick_vars=None,
         constraints=None,
-        symbol_meta=None,
         span_floors=None,
     ):
         self.name = name
@@ -1292,7 +1709,6 @@ class _CandidateCase:
         )
         self.stick_vars = stick_vars or {}
         self.constraints = constraints or ConstraintResult()
-        self.symbol_meta = symbol_meta
         self.span_floors = span_floors or {}
 
     def patches(self):
@@ -1318,11 +1734,7 @@ class _CandidateCase:
                 {"return_value": self.constraints},
             ),
             ("must_split_vars", {"return_value": self.span_floors}),
-        ] + (
-            []
-            if self.symbol_meta is None
-            else [("_collect_symbol_metadata", {"return_value": self.symbol_meta})]
-        ):
+        ]:
             stack.enter_context(
                 patch(
                     f"torch_spyre._inductor.work_division.{target}",
@@ -1498,22 +1910,6 @@ def _candidate_cases():
                 _Probe({x: 8, y: 4}, committed=True, proposed=True),
             ],
         ),
-        _CandidateCase(
-            name="symbolic_granularity",
-            op=_computed_buffer((1024,), name="symbolic_out"),
-            it_space={x: 1024},
-            output_td=_tensor_dep("symbolic_out", (1024,), (x,)),
-            symbol_meta={x: (1024, 256)},
-            max_cores=32,
-            axes=(x,),
-            # Factors come off the granularity, capped by the core budget.
-            candidates=[{x: 1}, {x: 2}, {x: 4}, {x: 8}, {x: 16}, {x: 32}],
-            probes=[
-                _Probe({x: 1}, committed=True, proposed=True),
-                _Probe({x: 4}, committed=True, proposed=True),
-                _Probe({x: 8}, committed=True, proposed=True),
-            ],
-        ),
     ]
 
 
@@ -1609,7 +2005,6 @@ class TestWorkDivisionContextAnswers(unittest.TestCase):
             it_space={i0: 8, i1: 8},
             it_space_adjusted={i0: 8, i1: 1},  # i1 looks trivial only here
             stick_vars={i1: 64},
-            symbol_meta={},
             tensor_deps=[],
             reduction_vars=[],
             constraints=ConstraintResult(),
@@ -2234,7 +2629,6 @@ class TestConvSpatialBlockedVars(unittest.TestCase):
             output_td,
             {},
             32,
-            {},
             {i, j},
             {},
         )
@@ -3226,11 +3620,11 @@ class TestResidencyEdgeMatching(unittest.TestCase):
 
         # One counted loop holds the update and the reader. The update writes
         # through the storage.
-        loop = CoarseTileInfo(
+        loop = LoopMember(
             loop_group_id=(0,), loop_count=[sympy.Integer(4)], loop_tiled_dims=[[]]
         )
-        update_op.loop_info = loop
-        reader_op.loop_info = loop
+        update_op.loop_member = loop
+        reader_op.loop_member = loop
         record = LoopCarryRecord(
             storage_name="plain",
             update_name="update",
@@ -3266,6 +3660,13 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 stack.enter_context(
                     patch(f"torch_spyre._inductor.scratchpad.{target}", **kwargs)
                 )
+            # The program reads each op's accesses through its own import.
+            stack.enter_context(
+                patch(
+                    "torch_spyre._inductor.loop_queries.op_read_writes",
+                    side_effect=lambda op: self.rw[op],
+                )
+            )
             stack.enter_context(
                 patch.object(
                     allocator,
@@ -3290,12 +3691,16 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 GraphEditor.is_repointable_access
             )
 
+            program = LoopProgram(graph)
             plans = allocator_module.validated_drain_plans(
-                graph, division_is_fixed=False
+                graph, division_is_fixed=False, program=program
             )
             allocator._validated_drain_plans = plans
             built = allocator._build_cd_bound_buffers(
-                graph, {}, allocator_module._DivisionMap(divisions, set())
+                graph,
+                {},
+                allocator_module._DivisionMap(divisions, set()),
+                program=program,
             )
             solver = allocator.layout_planning(built, allocator.size)
             solved = {b.name: b for b in solver.plan_layout()}
@@ -3547,7 +3952,9 @@ class TestResidencyEdgeMatching(unittest.TestCase):
                 ),
             ):
                 return allocator_module.validated_drain_plans(
-                    graph, division_is_fixed=False
+                    graph,
+                    division_is_fixed=False,
+                    program=LoopProgram(graph),
                 )
 
         with self.subTest("the collective and its wait follow the drain"):
@@ -3823,7 +4230,9 @@ class TestCarryWriterEdges(unittest.TestCase):
             patch.object(
                 allocator_module,
                 "solver_relayout_edge_context",
-                lambda graph, producer, *args: asked.append(producer.get_name()),
+                lambda graph, producer, *args, **kwargs: asked.append(
+                    producer.get_name()
+                ),
             ),
         ):
             relayouts = self.allocator._cd_parent_relayouts(
@@ -3836,6 +4245,9 @@ class TestCarryWriterEdges(unittest.TestCase):
                 {},
                 self.residency,
                 carry_writers=carry_writers,
+                pair_costs={},
+                view_groups={},
+                program=LoopProgram(self.graph),
             )
         self.assertEqual(relayouts, {})
         self.assertIsNone(self.residency["storage"])
@@ -3951,7 +4363,9 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             ),
             patch.object(allocator, "_enumerate_core_divisions") as enumerate_divs,
         ):
-            divisions = allocator._division_map(graph).divisions
+            divisions = allocator._division_map(
+                graph, program=LoopProgram(graph)
+            ).divisions
 
         self.assertEqual(divisions[op.name], [fixed])
         enumerate_divs.assert_not_called()
@@ -3966,7 +4380,6 @@ class TestCoOptimizingAllocator(unittest.TestCase):
             it_space={i0: 8, i1: 8},
             it_space_adjusted={i0: 8, i1: 8},
             stick_vars={},
-            symbol_meta={},
             tensor_deps=[],
             reduction_vars=[],
             constraints=ConstraintResult(),
@@ -4053,7 +4466,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 side_effect=lambda _op, splits: splits == safe,
             ) as is_legal,
         ):
-            division_map = allocator._division_map(graph)
+            division_map = allocator._division_map(graph, program=LoopProgram(graph))
             divisions = division_map.divisions[op.name]
 
         self.assertEqual(divisions, [CoreDivision(splits={m: 8})])
@@ -4157,7 +4570,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 return_value=True,
             ),
         ):
-            division_map = allocator._division_map(graph)
+            division_map = allocator._division_map(graph, program=LoopProgram(graph))
 
         self.assertEqual(
             division_map.divisions[op.name],
@@ -4265,7 +4678,7 @@ class TestCoOptimizingAllocator(unittest.TestCase):
                 AssertionError, r"over_budget_out: .*over the 32-core budget"
             ),
         ):
-            allocator._division_map(graph)
+            allocator._division_map(graph, program=LoopProgram(graph))
 
     def test_a_tiling_the_applied_graph_outgrew_is_refused(self):
         """A tiled buffer's applied footprint must fit the one it was placed at."""
@@ -4797,8 +5210,9 @@ class TestFp8MatmulConsumerAlignment(unittest.TestCase):
                 side_effect=lambda op, *_: aligned if op.name == "mul" else None,
             ) as align,
         ):
+            graph = MagicMock(operations=list(ops.values()))
             division_map = self.allocator._division_map(
-                MagicMock(operations=list(ops.values()))
+                graph, program=LoopProgram(graph)
             )
         self.assertEqual(
             division_map.divisions,
@@ -4877,7 +5291,7 @@ class TestFp8MatmulConsumerAlignmentOnDevice(unittest.TestCase):
 
 
 class TestTopKConstraints(unittest.TestCase):
-    def test_topk_uses_minimum_supported_split_domains(self):
+    def test_topk_exposes_all_per_core_legal_k_splits(self):
         k, search = _isym("k"), _isym("search")
         op = _computed_buffer(
             (8, 16),
@@ -4896,18 +5310,18 @@ class TestTopKConstraints(unittest.TestCase):
             )
         )
         self.assertEqual(result.allowed_splits[search], frozenset({1}))
-        self.assertEqual(result.allowed_splits[k], frozenset({2}))
+        self.assertEqual(result.allowed_splits[k], frozenset({2, 4, 8}))
 
-    def test_default_planner_uses_minimum_supported_k_split(self):
+    def test_default_planner_uses_largest_allowed_k_split(self):
         k, search = _isym("k"), _isym("search")
         splits = multi_dim_iteration_space_split(
             {k: 8, search: 16},
             32,
             [k],
             [search],
-            allowed_splits={search: frozenset({1}), k: frozenset({2})},
+            allowed_splits={search: frozenset({1}), k: frozenset({2, 4, 8})},
         )
-        self.assertEqual(splits[k], 2)
+        self.assertEqual(splits[k], 8)
         self.assertEqual(splits[search], 1)
 
 
@@ -5133,6 +5547,56 @@ class TestOpSplitSpace(unittest.TestCase):
             self.assertIsNone(
                 work_division_module.build_op_split_space(case.op, case.max_cores)
             )
+
+    def test_nonlinear_write_symbol_is_an_output_axis_everywhere(self):
+        """A symbol that appears in the write index only under ``FloorDiv`` or
+        ``ModularIndexing`` has coefficient 0 there but is still an output axis.
+        The space, the classifier, the scheduler encoder and its validator must
+        all say so; the validator then rejects a split on it, since the
+        coefficient transport has no key to carry it by."""
+        s0, s1 = _isym("s0"), _isym("s1")
+        read_index = 64 * s0 + s1
+        for write_index in (
+            FloorDiv(s0, 64) * 64 + s1,
+            ModularIndexing(s0, 1, 64) * 64 + s1,
+        ):
+            with self.subTest(write_index=str(write_index)):
+                self.assertEqual(write_index.coeff(s0), 0)
+                op = _computed_buffer((128, 64), name="nonlinear_write")
+                write = MemoryDep("nonlinear_write", write_index, (s0, s1), (128, 64))
+                read = MemoryDep("nonlinear_read", read_index, (s0, s1), (128, 64))
+                rw = SimpleNamespace(writes=[write], reads=[read])
+                context = MagicMock()
+                context.axes = [s0, s1]
+                context.factor_domain.side_effect = lambda axis: [1, 2]
+                splits = {s0: 2, s1: 1}
+                with (
+                    patch.object(
+                        work_division_module, "op_read_writes", return_value=rw
+                    ),
+                    patch.object(
+                        work_division_module,
+                        "work_division_context_for_op",
+                        return_value=context,
+                    ),
+                ):
+                    space = work_division_module.build_op_split_space(op, 32)
+                    expected = work_division_module._core_division(op, splits)
+                self.assertEqual(space.output_axes, frozenset({s0, s1}))
+                self.assertEqual(space.division(splits).reduction_syms, frozenset())
+                self.assertEqual(expected.reduction_syms, frozenset())
+                self.assertEqual(
+                    pass_utils_module.splits_by_index_coeff(
+                        splits, write_index, read_index
+                    ),
+                    ({}, {}),
+                )
+                self.assertEqual(
+                    pass_utils_module.unrepresentable_splits_by_index_coeff(
+                        splits, {s0: 128, s1: 64}, write_index, read_index
+                    ),
+                    ["output:s0=absent"],
+                )
 
 
 _SPEC_ON_DIM_0 = TileSpec((TileAxis(host_dim=0, count=2),))
@@ -5786,9 +6250,9 @@ class TestJointTilingAndDivisionExemption(unittest.TestCase):
     def _tiled_op(self, marked):
         op = MagicMock()
         op.get_name.return_value = "buf0"
-        # One level, as CoarseTileInfo always has: group id, count and the
+        # One level, as LoopMember always has: group id, count and the
         # tiled-dim lists are the same length.
-        op.loop_info = SimpleNamespace(
+        op.loop_member = SimpleNamespace(
             loop_group_id=(0,),
             loop_count=[8],
             loop_tiled_dims=[[0]],
@@ -5922,3 +6386,235 @@ class TestResidencyRuleRegistry(unittest.TestCase):
                 self.assertIn(
                     name, {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
                 )
+
+
+def _host_tiled_layout(size, stride, dim_order=None):
+    """The default device layout of a host tensor, built as the compiler builds it."""
+    order = list(range(len(size))) if dim_order is None else dim_order
+    stl = SpyreTensorLayout(list(size), list(stride), torch.float16, order)
+    return FixedTiledLayout(
+        torch.device("spyre:0"), torch.float16, list(size), list(stride), stl
+    )
+
+
+def _with_gap_dim(layout):
+    """``layout`` with the gap dim the padding pass gives a size-1 restickify."""
+    from torch_spyre._inductor import padding
+
+    class _Buf:
+        def __init__(self, layout):
+            self.layout = layout
+
+        def get_layout(self):
+            return self.layout
+
+    buf = _Buf(layout)
+    padding._pad_elided_dim(buf)
+    return buf.layout
+
+
+class TestRestickifyWholeStickSpan(unittest.TestCase):
+    """The per-core span counts a restickify's paired dim in whole sticks.
+
+    Modelled on ``x[2, 20, C].transpose(1, 2).clone()``: the new stick dim, 20
+    wide, sits outermost on the input, padded to 64.  The restickify walks all
+    64 slices, so the span counts 64 of them, not the 20 the index reaches.
+    """
+
+    A, S, C = 2, 20, 1310720
+
+    def _restickify_tds(self):
+        from torch_spyre._inductor import padding
+
+        A, S, C = self.A, self.S, self.C
+        d0, d1, d2 = _isym("d0"), _isym("d1"), _isym("d2")
+        # The input's 20-wide dim is outermost, [20, C / 64, A, 64], and the
+        # padding pass grows it to a whole stick.
+        in_layout = padding._pad_device_dim(
+            _host_tiled_layout([A, S, C], [S * C, C, 1]), 0, 64
+        )
+        out_layout = _host_tiled_layout([A, C, S], [S * C, S, 1])
+        sizes = (A, C, S)
+        src = TensorDep(
+            MemoryDep("buf_x", S * C * d0 + C * d2 + d1, (d0, d1, d2), sizes),
+            in_layout,
+        )
+        dst = TensorDep(
+            MemoryDep("buf_y", S * C * d0 + S * d1 + d2, (d0, d1, d2), sizes),
+            out_layout,
+        )
+        op = _computed_buffer([A, C, S], name="buf_y")
+        work_division_module._mark_restickify_sweep_dim(op, [src], dst)
+        it_space = {d0: sympy.Integer(A), d1: sympy.Integer(C), d2: sympy.Integer(S)}
+        return src, dst, it_space, d1
+
+    def test_other_operand_stick_vars_are_marked(self):
+        src, dst, _, d1 = self._restickify_tds()
+        self.assertEqual(src.whole_stick_vars, {_isym("d2")})
+        self.assertEqual(dst.whole_stick_vars, {d1})
+
+    def test_padded_paired_dim_counts_all_its_slices(self):
+        src, _, it_space, d1 = self._restickify_tds()
+        padded_input = 64 * (self.C // 64) * self.A * 64 * 2
+        for split in (1, 32):
+            self.assertEqual(
+                work_division_module.get_per_core_span(src, {d1: split}, it_space),
+                padded_input,
+            )
+
+    def test_padded_paired_dim_over_the_limit_raises(self):
+        src, dst, it_space, d1 = self._restickify_tds()
+        with self.assertRaisesRegex(Unsupported, "per-core tensor span 320.000 MB"):
+            work_division_module.raise_if_per_core_overflow(
+                [src, dst], it_space, {d1: 32}, "buf_y"
+            )
+
+
+class TestRestickifySweepSpan(unittest.TestCase):
+    """The per-core span counts a size-1 restickify's sweep over its gap dim.
+
+    Modelled on ``x.sum(-1) + y`` (#6083): ``y`` (``[R]``) is restickified into
+    the sum's sparse layout, and its padded copy carries an outermost size-64 gap
+    dim, ``[64, R / 64, 64]``, that every core sweeps whatever the split.
+    """
+
+    def _restickify_tds(self, rows, intact_layout=None):
+        d0 = _isym("d0")
+        if intact_layout is None:
+            intact_layout = _with_gap_dim(_host_tiled_layout([rows], [1]))
+        spyre = torch.device("spyre:0")
+        sparse_stl = pass_utils_module.sparse_stl_from_host(
+            FixedLayout(spyre, torch.float16, [rows], [1])
+        )
+        sparse_layout = FixedTiledLayout(spyre, torch.float16, [rows], [1], sparse_stl)
+        intact = TensorDep(MemoryDep("buf_y", d0, (d0,), (rows,)), intact_layout)
+        elided = TensorDep(MemoryDep("buf_r", d0, (d0,), (rows,)), sparse_layout)
+        op = _computed_buffer([rows], name="buf_r")
+        work_division_module._mark_restickify_sweep_dim(op, [intact], elided)
+        return intact, elided, {d0: sympy.Integer(rows)}, d0
+
+    def test_sweep_dim_marked_on_intact_operand(self):
+        intact, elided, _, _ = self._restickify_tds(4096)
+        self.assertEqual(intact.sweep_dim, 0)
+        self.assertIsNone(elided.sweep_dim)
+
+    def test_span_is_the_whole_sweep_whatever_the_split(self):
+        rows = 2**21 + 2048
+        intact, _, it_space, d0 = self._restickify_tds(rows)
+        sweep = 64 * (rows // 64) * 64 * 2
+        for split in (1, 32):
+            self.assertEqual(
+                work_division_module.get_per_core_span(intact, {d0: split}, it_space),
+                sweep,
+            )
+        self.assertGreater(sweep, work_division_module.MAX_SPAN_BYTES)
+
+    def test_overflowing_sweep_raises(self):
+        rows = 2**21 + 2048
+        intact, elided, it_space, d0 = self._restickify_tds(rows)
+        with self.assertRaisesRegex(Unsupported, "sweep over gap dim 0"):
+            work_division_module.raise_if_per_core_overflow(
+                [intact, elided], it_space, {d0: 32}, "buf_r"
+            )
+
+    def test_sweep_at_the_limit_passes(self):
+        intact, elided, it_space, d0 = self._restickify_tds(2**21)
+        work_division_module.raise_if_per_core_overflow(
+            [intact, elided], it_space, {d0: 32}, "buf_r"
+        )
+
+    def test_unfixable_sweep_commits_no_split(self):
+        # Every split leaves the sweep at its full size, so no split helps and
+        # the search keeps the op on one core rather than spreading it for nothing.
+        intact, elided, it_space, d0 = self._restickify_tds(2**21 + 2048)
+        splits = work_division_module.must_split_vars(
+            [intact],
+            it_space,
+            {d0: sympy.Integer((2**21 + 2048) // 64)},
+            {d0: 64},
+            32,
+            {},
+        )
+        self.assertTrue(all(s == 1 for s in splits.values()), splits)
+
+    def test_inner_size64_dim_is_not_a_sweep_dim(self):
+        # Only the outermost position is a gap dim: an inner size-64 dim with
+        # coordinate 0 sits inside the split dim, so the coordinate span covers it.
+        rows = 2**21 + 2048
+        sticks = rows // 64
+        inner = SpyreTensorLayout(
+            [sticks, 64, 64],
+            [64, 0, 1],
+            DataFormats.SEN169_FP16,
+            {(0, 2): rows, (1,): 1},
+        )
+        intact_layout = FixedTiledLayout(
+            torch.device("spyre:0"), torch.float16, [rows], [1], inner
+        )
+        intact, _, it_space, d0 = self._restickify_tds(rows, intact_layout)
+        self.assertIsNone(intact.sweep_dim)
+        self.assertEqual(
+            work_division_module.get_per_core_span(intact, {d0: 32}, it_space),
+            work_division_module._coordinate_span(intact, {d0: 32}, it_space),
+        )
+
+    def test_size64_dim_holding_data_is_not_a_sweep_dim(self):
+        # The gap dim holds no data (stride map 0). An outermost size-64 dim with
+        # a real stride, here host [64, R] read at row 0, is an ordinary dim.
+        rows = 4096
+        real = SpyreTensorLayout(
+            [64, rows // 64, 64],
+            [rows, 64, 1],
+            DataFormats.SEN169_FP16,
+            {(0,): 64, (1, 2): rows},
+        )
+        intact_layout = FixedTiledLayout(
+            torch.device("spyre:0"), torch.float16, [64, rows], [rows, 1], real
+        )
+        intact, _, _, _ = self._restickify_tds(rows, intact_layout)
+        self.assertIsNone(intact.sweep_dim)
+
+    def test_non_restickify_op_has_no_sweep_dim(self):
+        # A copy whose stick stays on the same host dim is an identity, even when
+        # the destination happens to have an outermost size-64 coordinate-0 dim.
+        d0 = _isym("d0")
+        rows = 4096
+        layout = _with_gap_dim(_host_tiled_layout([rows], [1]))
+        src = TensorDep(MemoryDep("buf_a", d0, (d0,), (rows,)), layout)
+        dst = TensorDep(MemoryDep("buf_b", d0, (d0,), (rows,)), layout)
+        op = _computed_buffer([rows], name="buf_b")
+        work_division_module._mark_restickify_sweep_dim(op, [src], dst)
+        self.assertIsNone(src.sweep_dim)
+        self.assertIsNone(dst.sweep_dim)
+
+
+class TestSymbolicMinMax(unittest.TestCase):
+    """``work_division.max``/``min`` behave like the builtins for every argument
+    form, including a single generator (issue #6536)."""
+
+    def test_generator_matches_builtin(self):
+        for fn, builtin in (
+            (work_division_module.max, max),
+            (work_division_module.min, min),
+        ):
+            with self.subTest(fn=fn.__name__):
+                self.assertEqual(fn(x for x in [3, 7, 5]), builtin([3, 7, 5]))
+                self.assertEqual(
+                    fn((x for x in [3, 7, 5]), default=0), builtin([3, 7, 5])
+                )
+                self.assertEqual(
+                    fn((x for x in [3, 7, 5]), key=lambda v: -v),
+                    builtin([3, 7, 5], key=lambda v: -v),
+                )
+
+    def test_empty_generator_uses_default(self):
+        self.assertEqual(work_division_module.max((x for x in []), default=-1), -1)
+        with self.assertRaises(ValueError):
+            work_division_module.max(x for x in [])
+
+    def test_symbolic_generator(self):
+        s = Symbol("s", positive=True, integer=True)
+        self.assertEqual(
+            work_division_module.max(x for x in [s, 2 * s]),
+            sympy.Max(s, 2 * s),
+        )

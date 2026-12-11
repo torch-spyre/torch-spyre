@@ -23,13 +23,19 @@ every step of turning one into tiled, schedulable ops:
    count. Every for_each_tile-specific assumption lives in this module;
    while_loop_bridge.py (the generic splice mechanism) knows none of them.
 
-2. Splice: once accepted, splice_while_loops hands the WhileLoop to
+2. Split: split_multi_ops_in_while_loop_bodies runs just before splice_while_loops,
+   splitting any fused multi-op body (e.g. lower_trunc's floor(abs(x))) inside
+   each still-unspliced WhileLoop's own body_subgraph.graph. It must run before
+   the splice below: split_multi_ops needs the body's own FX graph, still
+   intact, to find where a fused op's new intermediates go.
+
+3. Splice: once accepted, splice_while_loops hands the WhileLoop to
    while_loop_bridge.splice_while_loop, which flattens the loop body into
    graph.operations in place. For a nested for_each_tile, splicing runs to a
    fixed point, outermost level first -- an inner WhileLoop only becomes
    visible once the outer splice has flattened its body in.
 
-3. Identify the tile: each tile's real read/write is marked by a
+4. Identify the tile: each tile's real read/write is marked by a
    tile_dim_marker op (lowering.py's lower_tile_dim_marker).
    _consume_tile_dim_markers finds every marker's consuming op(s), inlines
    the marker's own per-iteration coordinate transform directly into each
@@ -39,8 +45,8 @@ every step of turning one into tiled, schedulable ops:
    ground truth lookup_marker_dim later uses to say which read/write of an
    op is the tile and which of its own index variables is the tiled one.
 
-4. Stamp: _stamp_direct_loop_info directly constructs and stamps a
-   CoarseTileInfo on every op in a spliced group, one nesting level at a
+5. Stamp: _stamp_direct_loop_info directly constructs and stamps a
+   LoopMember on every op in a spliced group, one nesting level at a
    time, from ground truth already available at this point -- trip count
    (from the prover), loop var (from the spliced body), and tiled-dim
    position (from lookup_marker_dim, or a structural fallback anchored on
@@ -95,6 +101,8 @@ import sympy
 import torch
 
 from torch._inductor.ops_handler import DefaultHandler, WrapperHandler
+from torch._inductor.index_propagation import SymPyOps, TypedExpr
+from torch._prims_common import is_integer_dtype
 from torch._inductor.virtualized import V
 
 from .. import timing_recorder
@@ -312,12 +320,13 @@ def _pointwise_zero_failure(init: Any) -> str | None:
     return None
 
 
-def _counter_init_failure(while_op: "ir.WhileLoop") -> str | None:
-    """Why the loop counter is not provably initialized to 0, or None if it is.
+def _counter_init_failure(while_op: "ir.WhileLoop", carry: int = 0) -> str | None:
+    """Why ``carried_inputs[carry]`` is not provably initialized to 0, or None.
 
     The trip count ``N`` of ``lt(counter, N)`` is the number of iterations only
-    if the counter starts at 0. The frontend's counter (``carried_inputs[0]``)
-    is always ``torch.zeros([], int64)``, which reaches the IR as an
+    if the counter starts at 0. The loop's counter (``carried_inputs[0]``), and
+    the step counter for_each_tile carries itself, are always
+    ``torch.zeros([], int64)``, which reaches the IR as an
     ``aten.full.default`` ``FallbackKernel`` with no tensor inputs. Before
     PyTorch 2.14 its output was wrapped in a ``MultiOutput``; 2.14 returns the
     kernel directly. Both representations must satisfy the same checks.
@@ -328,7 +337,9 @@ def _counter_init_failure(while_op: "ir.WhileLoop") -> str | None:
     carried = getattr(while_op, "carried_inputs", None)
     if not carried:
         return "loop has no carried inputs, so no counter to prove"
-    init = _unwrap_to_buffer(carried[0])
+    if len(carried) <= carry:
+        return f"loop has no carried input {carry}, so no counter to prove"
+    init = _unwrap_to_buffer(carried[carry])
     get_dtype = getattr(init, "get_dtype", None)
     dtype = get_dtype() if get_dtype is not None else None
     if dtype != torch.int64:
@@ -369,12 +380,12 @@ def _counter_init_failure(while_op: "ir.WhileLoop") -> str | None:
     return None
 
 
-def _counter_step_failure(while_op: "ir.WhileLoop") -> str | None:
-    """Why the body does not provably advance the counter by exactly 1, or None.
+def _counter_step_failure(while_op: "ir.WhileLoop", carry: int = 0) -> str | None:
+    """Why the body does not provably advance a counter by exactly 1, or None.
 
-    The body's first output is the next value of ``carried_inputs[0]``. The
-    frontend produces ``counter + 1`` as a scalar ComputedBuffer computing
-    ``ops.load(<body's first placeholder>, 0) + ops.constant(1)``. This runs
+    The body's output ``carry`` is the next value of ``carried_inputs[carry]``.
+    A counter's update is ``counter + 1``, a scalar ComputedBuffer computing
+    ``ops.load(<the carry's placeholder>, 0) + ops.constant(1)``. This runs
     that ``inner_fn`` under a recorder (the same read-only pattern as
     ``_extract_trip_count``) and requires exactly that shape.
     """
@@ -386,11 +397,11 @@ def _counter_step_failure(while_op: "ir.WhileLoop") -> str | None:
         return "no body_subgraph.graph to inspect"
     outputs = getattr(body_graph, "graph_outputs", None)
     graph_inputs = getattr(body_graph, "graph_inputs", None)
-    if not outputs or not graph_inputs:
+    if not outputs or not graph_inputs or len(outputs) <= carry:
         return "body subgraph has no outputs or inputs"
-    first_placeholder = next(iter(graph_inputs), None)
+    placeholder = list(graph_inputs)[carry]
 
-    out0 = _unwrap_to_buffer(outputs[0])
+    out0 = _unwrap_to_buffer(outputs[carry])
     if not isinstance(out0, ir.ComputedBuffer):
         return (
             "body does not compute a new counter in a ComputedBuffer "
@@ -409,7 +420,7 @@ def _counter_step_failure(while_op: "ir.WhileLoop") -> str | None:
     if len(recorder.loads) != 1 or len(recorder.constants) != 1:
         return "body's counter update is not load(counter) + constant"
     loaded_name, loaded_index = recorder.loads[0]
-    if loaded_name != first_placeholder or loaded_index != 0:
+    if loaded_name != placeholder or loaded_index != 0:
         return "body's counter update does not read its own counter input"
     step = recorder.constants[0]
     if isinstance(step, bool) or not isinstance(step, (int, sympy.Integer)):
@@ -446,6 +457,301 @@ def try_prove_for_each_tile(while_op: "ir.WhileLoop") -> ProverResult:
     return result
 
 
+class _ScatterPositionRecorder(DefaultHandler):
+    """Evaluates a Scatter's ``output_indexer`` as sympy, outside a kernel.
+
+    Index arithmetic goes through Inductor's ``SymPyOps``, the typed sympy ops of its
+    index propagation, and ``indirect_indexing`` returns the expression. A load of
+    one of ``buffers``, the small Pointwise buffers the body computes the position
+    in, is evaluated through that buffer's ``inner_fn``, and a load of a cached ramp
+    or integer constant among them is its value (``_cached_value``). Any other load
+    is recorded and returns a fresh symbol, so a position read from a buffer comes
+    back in terms of that load. An op ``SymPyOps`` cannot express is recorded in
+    ``unexpected``.
+    """
+
+    def __init__(self, buffers: dict[str, Any]) -> None:
+        self.buffers = buffers
+        self.loads: list[tuple[str, Any, sympy.Symbol]] = []
+        self.unexpected: list[str] = []
+
+    def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        if name == "load":
+            buffer = self.buffers.get(args[0])
+            if buffer is not None:
+                if _is_cached(buffer):
+                    return _cached_value(buffer, args[1])
+                value = buffer.data.inner_fn([args[1]] if buffer.get_size() else [])
+                return getattr(value, "value", value)  # an OpsValue from ops.*
+            symbol = sympy.Symbol(f"__load{len(self.loads)}__", integer=True)
+            self.loads.append((args[0], args[1], symbol))
+            return TypedExpr(symbol, torch.int64)
+        if name == "indirect_indexing" and isinstance(args[0], TypedExpr):
+            return args[0].expr
+        op = getattr(SymPyOps, name, None)
+        if op is not None and name != "indirect_indexing":
+            try:
+                value = op(*args, **kwargs)
+            except Exception:  # noqa: BLE001 -- an operand that is not a TypedExpr
+                value = NotImplemented
+            if isinstance(value, TypedExpr):
+                return value
+        self.unexpected.append(name)
+        symbol = sympy.Symbol(f"__{name}{len(self.unexpected)}__", integer=True)
+        return symbol if name == "indirect_indexing" else TypedExpr(symbol, torch.int64)
+
+
+def _is_cached(buffer) -> bool:
+    """Whether ``buffer`` is the cached ``[0, length)`` ramp or an integer constant."""
+    from torch_spyre._inductor.ir import SpyreArangeFallback, SpyreConstantFallback
+
+    if isinstance(buffer, SpyreArangeFallback):
+        return len(buffer.get_size()) == 1
+    if isinstance(buffer, SpyreConstantFallback):
+        value = buffer.constant_args[0]
+        return is_integer_dtype(buffer.get_dtype()) and float(value).is_integer()
+    return False
+
+
+def _cached_value(buffer, index) -> TypedExpr:
+    """What a load of the ``_is_cached`` ``buffer`` at ``index`` reads."""
+    from torch_spyre._inductor.ir import SpyreArangeFallback
+
+    if isinstance(buffer, SpyreArangeFallback):
+        return TypedExpr(index, buffer.get_dtype())
+    value = sympy.Integer(int(buffer.constant_args[0]))
+    return TypedExpr(value, buffer.get_dtype())
+
+
+def _index_buffers(body_graph) -> dict[str, Any]:
+    """The body's 0-d and 1-d dense Pointwise buffers and cached values, by name.
+
+    The frontend computes an ``out_dim=int`` write's rows, ``step * extent +
+    arange(extent)``, in such buffers; the arange reads the cached ramp, and
+    ``split_multi_ops`` moves ``extent`` into a cached constant.
+    """
+    from torch._inductor import ir
+
+    buffers = {}
+    for op in body_graph.operations:
+        if _is_cached(op):
+            buffers[op.get_name()] = op
+            continue
+        data = getattr(op, "data", None)
+        if not isinstance(op, ir.ComputedBuffer) or type(data) is not ir.Pointwise:
+            continue
+        layout = op.get_layout()
+        if len(layout.size) > 1 or list(layout.stride) not in ([], [1]):
+            continue
+        if layout.offset != 0:
+            continue
+        buffers[op.get_name()] = op
+    return buffers
+
+
+def _scatter_position(
+    scatter: "ir.Scatter", buffers: dict[str, Any]
+) -> tuple[list[sympy.Symbol], list[Any], _ScatterPositionRecorder]:
+    """The loop index, the position the Scatter writes it to, and the recorder."""
+    index = [
+        sympy.Symbol(f"__i{k}__", integer=True, nonnegative=True)
+        for k in range(len(scatter.ranges))
+    ]
+    recorder = _ScatterPositionRecorder(buffers)
+    with V.set_ops_handler(recorder):
+        position = list(scatter.output_indexer(index))
+    return index, position, recorder
+
+
+def _counter_indexed_writes(
+    while_op: "ir.WhileLoop",
+) -> list[tuple["ir.ComputedBuffer", list[int]]]:
+    """Scatters into an additional input at a position read from an evolving carry.
+
+    ``for_each_tile(out=..., out_dim=int)`` writes step ``i``'s tile at the
+    position its step counter holds, a carry the body advances every trip. Each
+    such write is returned with the indices of the carries its position reads.
+    ``out_dim=Gather``'s rows come from a tensor the loop slices, so its writes
+    are not among them.
+    """
+    from torch._inductor import ir
+
+    from torch_spyre._inductor.wsr.while_loop_bridge import (
+        _body_fx_carry_is_passthrough,
+    )
+
+    body_graph = while_op.body_subgraph.graph
+    placeholders = list(body_graph.graph_inputs.keys())
+    num_carried = len(while_op.carried_inputs)
+    additional = set(placeholders[num_carried:])
+    evolving = {
+        name: i
+        for i, (name, output) in enumerate(
+            zip(placeholders[:num_carried], body_graph.graph_outputs)
+        )
+        if getattr(output, "get_name", lambda: None)() != name
+        and not _body_fx_carry_is_passthrough(while_op, i)
+    }
+    buffers = _index_buffers(body_graph)
+    writes = []
+    for op in body_graph.operations:
+        layout = getattr(op, "layout", None)
+        if not isinstance(layout, ir.MutationLayoutSHOULDREMOVE):
+            continue
+        if not isinstance(getattr(op, "data", None), ir.Scatter):
+            continue
+        if layout.get_buffer().get_name() not in additional:
+            continue
+        _, _, recorder = _scatter_position(op.data, buffers)
+        carries = sorted({evolving[n] for n, _, _ in recorder.loads if n in evolving})
+        if carries:
+            writes.append((op, carries))
+    return writes
+
+
+def _counter_write_dim(
+    while_op: "ir.WhileLoop", op: "ir.ComputedBuffer", carry: int, trip_count
+) -> "tuple[int | None, str | None]":
+    """``(dim, None)`` for the dim ``op`` writes at the counter, else ``(None, why)``.
+
+    Lowered only when the carry is a counter (starts at 0, steps by 1), and the
+    Scatter writes one tile of extent ``e`` along one dim at rows
+    ``counter * e + [0, e)`` and in place along every other dim, as the frontend's
+    ``out_dim=int`` write does. The destination must hold a tile for every trip:
+    Spyre does not check the write's bounds.
+    """
+    from torch._inductor import ir
+
+    failure = _counter_init_failure(while_op, carry) or _counter_step_failure(
+        while_op, carry
+    )
+    if failure is not None:
+        return None, f"carry {carry} is not a step counter: {failure}"
+    scatter = op.data
+    if scatter.scatter_mode is not None:
+        return None, f"it accumulates ({scatter.scatter_mode}) instead of writing"
+    body_graph = while_op.body_subgraph.graph
+    index, position, recorder = _scatter_position(scatter, _index_buffers(body_graph))
+    counter = list(body_graph.graph_inputs)[carry]
+    if recorder.unexpected or len(recorder.loads) != 1:
+        return None, (
+            f"its position is computed with {recorder.unexpected} and "
+            f"{len(recorder.loads)} loads, not from the counter alone"
+        )
+    name, load_index, value = recorder.loads[0]
+    if name != counter or load_index != 0:
+        return None, f"its position reads {name} at {load_index}, not the counter"
+    dims = [k for k, e in enumerate(position) if e.has(value)]
+    if len(dims) != 1 or len(position) != len(index):
+        return None, f"it writes the counter at positions {dims}, not along one dim"
+    (dim,) = dims
+    extent = scatter.ranges[dim]
+    rest_in_place = all(
+        e == i for k, (e, i) in enumerate(zip(position, index)) if k != dim
+    )
+    if (
+        not rest_in_place
+        or sympy.expand(position[dim] - extent * value - index[dim]) != 0
+    ):
+        return None, (
+            "it does not write step i at rows i * extent + [0, extent), as under "
+            "reverse=True, which is not supported"
+        )
+    target = op.layout.target
+    storage = target.data if isinstance(target, ir.TensorBox) else target
+    if (
+        not isinstance(storage, ir.StorageBox)
+        or storage.data is not op.layout.get_buffer()
+    ):
+        return None, "it writes through a view of the destination"
+    sizes = op.layout.real_layout().size
+    covers = all(
+        V.graph.sizevars.statically_known_equals(r, s)
+        for k, (r, s) in enumerate(zip(scatter.ranges, sizes))
+        if k != dim
+    )
+    if len(sizes) != len(scatter.ranges) or not covers:
+        return None, "its tile does not span the destination outside the counter's dim"
+    if not V.graph.sizevars.statically_known_leq(trip_count * extent, sizes[dim]):
+        return None, (
+            f"its destination has size {sizes[dim]} along dim {dim}, less than the "
+            f"{trip_count} tiles of {extent} it writes"
+        )
+    return dim, None
+
+
+def _write_at_loop_var(
+    while_op: "ir.WhileLoop", op: "ir.ComputedBuffer", dim: int, loop_var: sympy.Symbol
+) -> None:
+    """Replace a counter-indexed Scatter by the same write at ``loop_var``.
+
+    The replacement is what ``decompose_scan_to_while_loop`` emits for a stacked
+    output: a Pointwise over the tile, stored through a view of the destination
+    one tile further along ``dim`` per trip.
+    """
+    from torch._inductor import ir
+
+    from torch_spyre._inductor.pass_utils import replace_computed_buffer_body
+
+    body_graph = while_op.body_subgraph.graph
+    scatter = op.data
+    storage = op.layout.target
+    if isinstance(storage, ir.TensorBox):
+        storage = storage.data
+    dest = op.layout.real_layout()
+    tile = ir.ReinterpretView(
+        data=storage,
+        layout=ir.FixedLayout(
+            dest.device,
+            dest.dtype,
+            list(scatter.ranges),
+            list(dest.stride),
+            dest.offset + loop_var * scatter.ranges[dim] * dest.stride[dim],
+        ),
+    )
+    pointwise = ir.Pointwise(
+        device=scatter.device,
+        dtype=scatter.dtype,
+        inner_fn=scatter.inner_fn,
+        ranges=list(scatter.ranges),
+    )
+    with V.set_graph_handler(body_graph):
+        new_op = replace_computed_buffer_body(
+            op,
+            pointwise,
+            body_graph.operations,
+            pass_name="splice_while_loops",
+            reason="write the out_dim=int tile at the loop variable",
+        )
+        new_op.layout = ir.MutationLayoutSHOULDREMOVE(tile)
+
+
+def _lower_counter_indexed_writes(
+    while_op: "ir.WhileLoop", loop_var: sympy.Symbol, trip_count: sympy.Expr
+) -> str | None:
+    """Lower each ``out_dim=int`` write as a tile-advancing write, or say why not.
+
+    ``for_each_tile(out=..., out_dim=int)`` writes step ``i``'s tile at the
+    position its step counter holds, a carry read as a runtime index, which the
+    indirect-access path cannot index by. The counter starts at 0 and steps by 1,
+    like the loop's own counter, so it equals ``loop_var``: the write becomes the
+    one at ``loop_var``. Returns None once every such write is rewritten.
+    """
+    for op, carries in _counter_indexed_writes(while_op):
+        dim, failure = (
+            _counter_write_dim(while_op, op, carries[0], trip_count)
+            if len(carries) == 1
+            else (None, f"its position reads several carries {carries}")
+        )
+        if dim is None:
+            return (
+                f"{op.get_name()} writes {op.layout.get_buffer().get_name()} at a "
+                f"position read from a carry, and {failure}"
+            )
+        _write_at_loop_var(while_op, op, dim, loop_var)
+    return None
+
+
 def _body_loop_var(while_op: "ir.WhileLoop") -> sympy.Symbol | None:
     """Find the real per-iteration index symbol the spliced body already uses.
 
@@ -469,7 +775,7 @@ def _body_loop_var(while_op: "ir.WhileLoop") -> sympy.Symbol | None:
 
     Returns None if the body subgraph does not have this exact shape (no
     DynamicScalar reading the first placeholder), signaling the caller to
-    decline rather than stamp loop_info nothing will ever resolve against.
+    decline rather than stamp loop_member nothing will ever resolve against.
     """
     from torch._inductor import ir
 
@@ -646,10 +952,19 @@ class MarkerResolution(enum.Enum):
     operations would break coarse_tile.py's _validate_contiguous
     gapless-block invariant), even if other consumers of the same marker
     were inlined.
+
+    MUTATED_KEPT: some OTHER op in the group mutates the marker's own
+    buffer in place (e.g. an index_copy_/Scatter write into the exact tile
+    this marker reads), so inlining would substitute the marker's
+    pre-mutation input and silently discard that write. Like STAR_DEP_KEPT,
+    the marker stays live and every consumer's existing read is left as is,
+    so Inductor's own mutation ordering (not this pass) makes it observe
+    the write (#6412).
     """
 
     INLINE_ERASED = "inline_erased"
     STAR_DEP_KEPT = "star_dep_kept"
+    MUTATED_KEPT = "mutated_kept"
 
 
 def _marker_resolution(op: "ir.Operation") -> "MarkerResolution | None":
@@ -713,13 +1028,57 @@ def _delinearize_index(
     separately -- peeled apart in decreasing-stride order, the same
     mixed-radix approach ``tile.py``'s ``compute_tile_offset`` uses.
 
+    A dim's coordinate can also combine a loop-index symbol AND a
+    compile-time constant together: a tile body's own offset slice along a
+    dimension that stays symbolic -- e.g. the upper half of
+    ``t.chunk(2, dim=-1)`` reads column ``d1 + 12800`` -- adds a same-dim
+    constant on top of the loop symbol (issue #6329). The mixed-radix
+    peeling above runs across every live dim, not just symbol-free ones, so
+    such a dim's digit is added onto its already-matched symbol instead of
+    only ever being assigned a bare digit; a dim needing no part of the
+    constant simply gets digit 0 added, so a symbol-only dim decomposes the
+    same way as before. A large enough digit can land on a dim with a
+    LARGER stride than the one its constant conceptually "belongs to" --
+    e.g. a dim-2 constant big enough to carry into dim-1's stride -- which
+    is exactly the same mixed-radix carry a dense index already relies on
+    (digit 2 of 37, base 10, carries into digit 1); it is not a new kind of
+    answer, just the same peeling reaching one dim further than before.
+
+    Landing a nonzero digit onto a dim that already carries a symbol is
+    gated on ``fold_into_any_dim`` -- the same gate the coeff-multiple-of-
+    stride fold below already uses, and for the same reason. The one call
+    site (``_InlineMarkerHandler.load``) only guarantees that ``index`` is
+    a genuine Inductor load-site index into a buffer shaped exactly like
+    ``size``/``stride``/``offset``, which by Inductor's own indexing
+    invariant keeps the FLAT index in bounds for every concrete value the
+    symbol takes -- it says nothing about any one per-dim coordinate, which
+    is simply whatever split this function happens to produce. So the
+    combined symbol-plus-digit coordinate can carry past its own dim's
+    size for some values the symbol takes, the same way an inner dim can
+    overflow in the coeff-multiple-of-stride fold below (e.g. ``128*r``
+    into ``[2, 4, 64]`` gives ``b + 2*r``, up to 7). That is harmless only
+    when the caller recomposes the coordinates through the marker's own
+    strides afterward -- every exact split then sums back to the same flat
+    address regardless of any one coordinate's range -- which is exactly
+    what ``fold_into_any_dim`` (``_reads_at_own_strides``) establishes for
+    this call site. Without it, this function refuses rather than hand
+    back a coordinate whose range nothing here can vouch for. A digit
+    landing on a dim with no symbol match is unaffected by this gate: its
+    own value is fully bounds-checked below (``digit >= size[i]``), so it
+    is sound regardless of ``fold_into_any_dim`` -- the same way the
+    pre-existing symbol-only branch's coordinate was never bounds-checked
+    either and did not need to be.
+
     Raises ``AssertionError`` if two dims share a non-zero stride, if the
-    constant portion doesn't decompose evenly across the constant dims, if
-    a recovered digit is out of bounds for its dim's size, or if a leftover
-    symbolic term is not an integer multiple of a single symbol or its
-    coefficient is not a multiple of a stride it may be folded into -- all
-    of which indicate the one-symbol/one-stride-per-term assumption above
-    doesn't hold for this index.
+    constant portion doesn't decompose evenly across the live dims, if
+    a recovered digit is out of bounds for its dim's size, if a nonzero
+    digit would land on a dim that already carries a symbol while
+    ``fold_into_any_dim`` is false, or if a leftover symbolic term is not
+    an integer multiple of a single symbol or its coefficient is not a
+    multiple of a stride it may be folded into -- all of which indicate
+    the one-symbol/one-stride-per-term assumption above doesn't hold for
+    this index, or that combining a digit with a symbol on the same dim
+    is not safe for this caller.
     """
     remaining = sympy.expand(index - offset)
     free_syms = remaining.free_symbols
@@ -737,7 +1096,7 @@ def _delinearize_index(
 
     coords: list[sympy.Expr | None] = []
     seen_strides: dict[sympy.Expr, int] = {}
-    const_dims: list[int] = []
+    live_dims: list[int] = []
     for i, (sz, st) in enumerate(zip(size, stride)):
         if sz == 1:
             coords.append(sympy.Integer(0))
@@ -758,20 +1117,36 @@ def _delinearize_index(
             # here, it returns the WHOLE expression unchanged.
             coords.append(sympy.Integer(0))
             continue
+        live_dims.append(i)
         sym_coeff = symbolic_remaining.coeff(st)
         if sym_coeff != 0:
             coords.append(sym_coeff)
         else:
             # No surviving symbol carries this dim's stride: either it is
             # genuinely absent (coordinate 0) or its coordinate is a literal
-            # constant folded into const_total above. Resolved below, once
-            # every constant dim is known, by peeling const_total apart from
-            # the largest stride down.
-            const_dims.append(i)
+            # constant folded into const_total above. Resolved below by
+            # peeling const_total apart from the largest stride down.
             coords.append(None)
 
+    # Peel const_total apart across every live dim, largest stride first --
+    # not only the dims with no symbol match. A dim can carry a loop symbol
+    # AND a same-dim compile-time offset together: the upper half of
+    # `t.chunk(2, dim=-1)` inside a for_each_tile body reads column
+    # `d1 + 12800`, a symbol plus a constant within the SAME marker
+    # dimension, produced by the tile body's own slicing on top of the
+    # marker's write index (issue #6329). A symbol-free dim absorbs its
+    # digit outright, as before; a symbol-matched dim gets its digit added
+    # on top of the symbol instead of only ever being assigned a bare
+    # digit -- both are positions in the same mixed-radix decomposition
+    # `tile.py`'s compute_tile_offset uses, just no longer restricted to
+    # symbol-free dims. A dim that doesn't need any part of const_total
+    # simply gets digit 0 added, so previously-passing cases decompose the
+    # same way as before. Combining a NONZERO digit onto an already-matched
+    # symbol is only in-bounds once composed through the marker's own
+    # strides (see the docstring), so it requires fold_into_any_dim; a zero
+    # digit changes nothing and is never gated.
     const_residual = const_total
-    for i in sorted(const_dims, key=lambda d: stride[d], reverse=True):
+    for i in sorted(live_dims, key=lambda d: stride[d], reverse=True):
         st = int(stride[i])
         digit, const_residual = divmod(const_residual, st)
         if digit < 0 or digit >= size[i]:
@@ -780,12 +1155,24 @@ def _delinearize_index(
                 f"{i} is out of bounds for size {size[i]!r} (index "
                 f"{index!r}, offset {offset!r}, const_total {const_total!r})."
             )
-        coords[i] = sympy.Integer(digit)
+        existing_coord = coords[i]
+        if digit != 0 and existing_coord is not None and not fold_into_any_dim:
+            raise AssertionError(
+                f"_delinearize_index: a compile-time offset of {digit} for "
+                f"dim {i} would land on top of that dim's own loop symbol "
+                f"{existing_coord!r} (index {index!r}, offset {offset!r}); "
+                "combining them is only safe when the caller composes "
+                "coordinates through the marker's own strides "
+                "(fold_into_any_dim=True)."
+            )
+        coords[i] = (
+            existing_coord if existing_coord is not None else sympy.Integer(0)
+        ) + digit
     if const_residual != 0:
         raise AssertionError(
             f"_delinearize_index: {const_residual} left over after "
             f"decomposing the constant portion of index {index!r} (offset "
-            f"{offset!r}) across const dims {const_dims!r}; cannot recover "
+            f"{offset!r}) across dims {live_dims!r}; cannot recover "
             "distinct per-dim coordinates for this index."
         )
     assert all(c is not None for c in coords), (
@@ -1094,7 +1481,7 @@ def _inline_marker_into_consumer(
     consumer_op: "ir.Operation",
     marker_op: "ir.Operation",
     operations: list["ir.Operation"],
-) -> "tuple[ir.Operation, bool]":
+) -> "tuple[ir.Operation, list[sympy.Expr]]":
     """Erase marker_op by inlining its body into consumer_op's load of it.
 
     See _InlineMarkerHandler for why a plain name-swap
@@ -1107,11 +1494,13 @@ def _inline_marker_into_consumer(
     target/nested-WhileLoop repointing) for a caller supplying a full new
     body object rather than a bare name map.
 
-    Returns ``(new_consumer, consumed)``: the replacement buffer and whether the
-    marker's tiled axis was consumed at the consumer. The new read/write info is
-    materialized once here to fill the one-shot collector, which is then closed
-    (the closed-over ``capture`` is rebound to None) so later re-evaluations of
-    this long-lived inner_fn stop recording.
+    Returns ``(new_consumer, axis_coords)``: the replacement buffer, and one
+    captured tiled-axis coordinate per load site, in inlining order, so the
+    caller can pair each with its own newly-inlined read and classify it
+    individually (#6479's ``tile - tile[:1]``: one site stays tiled, the
+    other is a constant). The one-shot collector is filled by materializing
+    the new read/write info once, then closed (``capture`` rebound to None)
+    so later re-evaluations of this long-lived inner_fn stop recording.
     """
     from torch._inductor.ir import Scatter
     from torch._inductor.virtualized import V
@@ -1157,14 +1546,19 @@ def _inline_marker_into_consumer(
         reason=f"inline erased tile_dim_marker {marker_name!r} body",
     )
     # Fill the one-shot collector once (this evaluates the replacement body),
-    # classify, then close it by rebinding the closed-over `capture` to None:
-    # later re-evaluations of this long-lived inner_fn pass None to the handler.
+    # snapshot it, then close it by rebinding the closed-over `capture` to
+    # None: later re-evaluations of this long-lived inner_fn pass None to the
+    # handler. `capture` is keyed by each load site's own pre-substitution
+    # index, so repeated evaluations within this one call REPLACE a given
+    # site's entry in place rather than appending a duplicate (see
+    # _InlineMarkerHandler.load) -- dict order is otherwise insertion order,
+    # i.e. first-encounter order of each distinct load site.
     result.get_read_writes()
-    consumed = _marker_axis_is_consumed(
-        list(capture.values()) if capture is not None else []
-    )
+    # The guard is for the type checker: capture is typed `dict | None` because it is
+    # rebound to None below, so it is always the {} bound above at this point.
+    axis_coords = list(capture.values()) if capture is not None else []  # NOSONAR
     capture = None
-    return result, consumed
+    return result, axis_coords
 
 
 def _consume_tile_dim_markers(
@@ -1251,7 +1645,7 @@ def _consume_tile_dim_markers(
     ``ComputedBuffer`` are ``(unsafe_hash=False, eq=True)`` dataclasses, so
     Python sets their ``__hash__`` to ``None`` and they cannot be dict/set
     keys directly (see ``coarse_tile.py``'s ``plan: dict[int,
-    CoarseTileInfo]`` docstring for the same, already-established
+    LoopMember]`` docstring for the same, already-established
     convention in this codebase for using ``id()`` instead of the object).
     But ``id(op)`` itself is NOT safe here the way it is for that other
     convention's own single-pass, single-object lifetime: a *later*
@@ -1278,7 +1672,9 @@ def _consume_tile_dim_markers(
     which has no index) reduction-coordinate check.
     """
     from torch._inductor.dependencies import MemoryDep, StarDep
+    from torch._inductor.ir import MutableBox, MutationLayoutSHOULDREMOVE
 
+    from torch_spyre._inductor.errors import Unsupported
     from torch_spyre._inductor.wsr.while_loop_bridge import (
         _substitute_direct_input_refs,
     )
@@ -1299,13 +1695,41 @@ def _consume_tile_dim_markers(
         read_writes_cache[id(op)] = (op, rw)
         return rw
 
+    # Names of every buffer some op in group_ops mutates in place (see
+    # MarkerResolution.MUTATED_KEPT, #6412). Raises rather than silently
+    # skipping an unresolved target: skipping would fall through to the
+    # unsafe inline-and-erase path below instead of failing loud.
+    mutated_buffer_names: set[str] = set()
+    for op in group_ops:
+        layout = getattr(op, "layout", None)
+        if not isinstance(layout, MutationLayoutSHOULDREMOVE):
+            continue
+        target = layout.target
+        while isinstance(target, MutableBox):
+            target = target.data
+        target_name = getattr(target, "get_name", lambda: None)()
+        if target_name is None:
+            raise Unsupported(
+                f"a for_each_tile group whose mutation target {target!r} on "
+                f"{op.get_name()!r} cannot be resolved to a buffer name "
+                "(unrecognized shape for the MUTATED_KEPT check, #6412)"
+            )
+        mutated_buffer_names.add(target_name)
+
     for marker_op in list(group_ops):
         dim = _marker_dim(marker_op)
         if dim is None:
             continue
         marker_name = marker_op.get_name()
+        marker_is_mutated = marker_name in mutated_buffer_names
 
         consumers: list[tuple[ir.Operation, Dep]] = []
+        # One `consumers` entry per op (`break` on the first matching read),
+        # not per read: an op can load the same marker from more than one
+        # site (issue #6479, e.g. `x @ x.T`), and inlining resolves every
+        # site in one pass, so a second entry would re-inline an already-
+        # replaced op. The stored dep is unused except on the StarDep
+        # branch, which is name-only.
         for candidate in group_ops:
             # No `id(candidate) not in group_op_ids` check here: every
             # candidate iterated is, by construction, an element of
@@ -1322,6 +1746,7 @@ def _consume_tile_dim_markers(
             for dep in rw.reads:
                 if isinstance(dep, (MemoryDep, StarDep)) and dep.name == marker_name:
                     consumers.append((candidate, dep))
+                    break
 
         if len(consumers) == 0:
             raise AssertionError(
@@ -1391,24 +1816,51 @@ def _consume_tile_dim_markers(
         # resolved.
         any_star_dep_consumer = False
         for consumer_op, consumer_dep in consumers:
-            # Set by the ComputedBuffer branch; stays False (unchanged behavior)
-            # for a StarDep consumer, which has no captured load-site coordinate.
-            _marker_axis_consumed = False
-            if hasattr(consumer_op, "data"):
+            if marker_is_mutated:
+                # Some other op in the group mutates marker_op's own buffer
+                # in place (see mutated_buffer_names above /
+                # MarkerResolution.MUTATED_KEPT) -- inlining would silently
+                # substitute the marker's pre-mutation input for this read,
+                # discarding that write. Leave the read exactly as it is,
+                # whether it is a MemoryDep (ops.load(marker_name, ...)
+                # already resolves correctly as long as marker_op stays a
+                # live buffer) or a StarDep (no different from the existing
+                # StarDep branch below, which this condition also implies
+                # keeping materialized): no object reconstruction, no
+                # re-pointing, nothing to patch.
+                new_consumer = consumer_op
+                new_deps = [consumer_dep]
+                # No captured load-site coordinate when the marker is kept
+                # materialized rather than inlined (same reasoning as the
+                # StarDep branch below), so it is never classified consumed.
+                consumed_flags = [False]
+            elif hasattr(consumer_op, "data"):
                 # A consumer can independently read marker_input_name BEFORE
                 # inlining too -- e.g. a body op shaped like
                 # `x @ tile_dim_marker(x)` reads the marker's own input
                 # directly as one operand and through the marker as the
                 # other. Snapshot those pre-existing reads so the check below
                 # only requires exactly one NEW read of marker_input_name
-                # (the one _inline_marker_into_consumer just composed in),
-                # not exactly one in total.
+                # (the ones _inline_marker_into_consumer just composed in),
+                # not exactly that many in total.
                 pre_inline_reads = [
                     d
                     for d in read_writes(consumer_op).reads
                     if isinstance(d, MemoryDep) and d.name == marker_input_name
                 ]
-                new_consumer, _marker_axis_consumed = _inline_marker_into_consumer(
+                # Snapshot how many distinct load sites actually named the
+                # MARKER itself before inlining, so the check below can
+                # verify inlining resolved every one of them -- not just
+                # that it resolved "at least one" -- catching a load site
+                # silently dropped or coalesced by _inline_marker_into_consumer
+                # (e.g. an unintended CSE of two structurally-different
+                # load-site indices) as loudly as the zero-reads case.
+                marker_load_sites = [
+                    d
+                    for d in read_writes(consumer_op).reads
+                    if isinstance(d, MemoryDep) and d.name == marker_name
+                ]
+                new_consumer, axis_coords = _inline_marker_into_consumer(
                     consumer_op, marker_op, operations
                 )
                 # Its inner_fn now reads through the inlined marker.
@@ -1432,16 +1884,37 @@ def _consume_tile_dim_markers(
                     if isinstance(d, MemoryDep) and d.name == marker_input_name
                 ]
                 brand_new_reads = [d for d in new_reads if d not in pre_inline_reads]
-                if len(brand_new_reads) != 1:
+                if len(brand_new_reads) != len(marker_load_sites):
                     raise AssertionError(
-                        f"consumer {consumer_op.get_name()!r} has "
-                        f"{len(brand_new_reads)} newly-inlined MemoryDep reads "
-                        f"named {marker_input_name!r} (of {len(new_reads)} "
-                        f"total, {len(pre_inline_reads)} pre-existing); "
-                        "expected exactly 1 new one (the inlined read that "
-                        f"used to go through erased marker {marker_name!r})."
+                        f"consumer {consumer_op.get_name()!r} read erased "
+                        f"marker {marker_name!r} from {len(marker_load_sites)} "
+                        f"load site(s) but inlining produced "
+                        f"{len(brand_new_reads)} newly-inlined MemoryDep "
+                        f"read(s) named {marker_input_name!r} (of "
+                        f"{len(new_reads)} total, {len(pre_inline_reads)} "
+                        "pre-existing); expected exactly one new read per "
+                        f"original load site of erased marker {marker_name!r}."
                     )
-                new_dep = brand_new_reads[0]
+                # One new MemoryDep per distinct load site (#6479, e.g.
+                # `x @ x.T`), in the same order as axis_coords -- both come
+                # from the one evaluation of the replacement body -- so
+                # zipping pairs each read with its own coordinate below.
+                new_deps = brand_new_reads
+                if len(axis_coords) != len(new_deps):
+                    raise AssertionError(
+                        f"consumer {consumer_op.get_name()!r}: "
+                        f"{len(axis_coords)} captured load-site coordinates "
+                        f"but {len(new_deps)} newly-inlined reads for erased "
+                        f"marker {marker_name!r}; cannot pair them to "
+                        "classify each read's own consumed-ness."
+                    )
+                # Classified per load site, not as a per-op aggregate: a
+                # mixed op's retained site (e.g. `tile - tile[:1]`'s plain
+                # read) still enters marker_map even when another site on
+                # the same op is consumed.
+                consumed_flags = [
+                    _marker_axis_is_consumed([coord]) for coord in axis_coords
+                ]
             else:
                 # StarDep-shaped consumer (ExternKernelOut/FallbackKernel/
                 # ConcatKernel/... -- including a nested ir.WhileLoop, whose own
@@ -1496,15 +1969,22 @@ def _consume_tile_dim_markers(
                 # nothing renamed it) -- unlike the erase-and-redirect path this
                 # replaced, there is no post-substitution name change to
                 # re-derive a new dep from.
-                new_dep = consumer_dep
+                new_deps = [consumer_dep]
+                # No captured load-site coordinate for a StarDep consumer
+                # (no inner_fn to intercept a load within), so it is never
+                # classified consumed.
+                consumed_flags = [False]
                 any_star_dep_consumer = True
 
             # Skip a consumed read: its `dim` names a marker axis that no longer
-            # exists in the read, and recording it is what would let
+            # exists in that read, and recording it is what would let
             # lookup_marker_dim's coefficient coincidence mis-resolve it. A
-            # retained read of a mixed op is still entered and still resolves.
-            if not _marker_axis_consumed:
-                marker_map[(new_consumer.get_name(), new_dep)] = dim
+            # retained read is still entered and still resolves, even when
+            # another load site on the SAME op was consumed (e.g. `tile -
+            # tile[:1]`).
+            for new_dep, is_consumed in zip(new_deps, consumed_flags):
+                if not is_consumed:
+                    marker_map[(new_consumer.get_name(), new_dep)] = dim
             if id(consumer_op) in group_op_ids:
                 group_op_ids.discard(id(consumer_op))
                 group_op_ids.add(id(new_consumer))
@@ -1515,12 +1995,23 @@ def _consume_tile_dim_markers(
         # leave later consumers' MemoryDep/StarDep reads dangling (naming a
         # marker no longer present in `operations`).
         #
+        # If the marker's own buffer is mutated elsewhere in the group, it
+        # must stay materialized for every consumer's sake, the same way a
+        # StarDep consumer forces it to -- see mutated_buffer_names and
+        # MarkerResolution.MUTATED_KEPT above; marker_is_mutated being True
+        # already routed every consumer through the keep-as-is branch, so
+        # none of them were inlined to begin with. Checked before
+        # any_star_dep_consumer only because it is the more specific reason
+        # when both happen to hold; either alone is sufficient to keep.
+        #
         # If ANY consumer reached the marker via a StarDep, the marker must
         # stay materialized for that consumer's sake (see the StarDep branch
         # above) -- even when OTHER consumers were ComputedBuffers and had
         # the marker's transform inlined into them directly. Erasing here
         # would only be safe if every consumer was inlined.
-        if any_star_dep_consumer:
+        if marker_is_mutated:
+            marker_op.tile_marker_resolution = MarkerResolution.MUTATED_KEPT
+        elif any_star_dep_consumer:
             marker_op.tile_marker_resolution = MarkerResolution.STAR_DEP_KEPT
         else:
             # Only the ComputedBuffer/inline branch actually fuses the
@@ -1537,6 +2028,8 @@ def _consume_tile_dim_markers(
             # `_marker_dim(op) is not None` individually -- or, where the finer INLINE_ERASED/STAR_DEP_KEPT distinction
             # matters, on `_marker_resolution(op)`.
             marker_op.tile_marker_resolution = MarkerResolution.INLINE_ERASED
+            # A plain list edit is right here: this runs inside splice_while_loops,
+            # before ``collapse`` builds any LoopNode, so there is no node to tell.
             operations.remove(marker_op)
             if marker_op in group_ops:
                 group_ops.remove(marker_op)
@@ -1557,6 +2050,12 @@ def lookup_marker_dim(
     to identify which of THAT read's own index variables carries loop_var's
     per-trip advance. Returns None if no mapped read resolves, signaling the
     caller (coarse_tile.py's _hint_ranges_pos) to raise rather than guess.
+    `op` can have more than one mapped read (e.g. a self-contraction's
+    plain and transposed loads, issue #6479) that legitimately resolve to
+    DIFFERENT positions -- both are correct, since the loop advances both
+    of the op's own output coordinates -- so this returns the FIRST one
+    that resolves, in `.reads`' own (load-site) order, rather than treating
+    a cross-read disagreement as an error.
 
     The marker map's stored int (see _consume_tile_dim_markers) is NOT the
     position this function returns -- it is tile_dim_marker's own `dim`
@@ -1702,6 +2201,19 @@ def lookup_marker_dim(
                     "here surfaces the gap instead of silently picking "
                     "one candidate over the other."
                 )
+            # `op` can have a second mapped read (e.g. a self-contraction's
+            # transposed load, issue #6479) that resolves to a DIFFERENT
+            # position than this one -- both are correct, since the loop
+            # genuinely advances both of the op's own output coordinates.
+            # `.reads` is an OrderedSet filled in load order, so returning
+            # on the first one that resolves is deterministic by program
+            # order, not an arbitrary pick -- it is the plain read for
+            # `tile + tile.T`, but would be the transposed read for
+            # `tile.T + tile`. Either way the choice only affects the cost
+            # model's loop factors and the padding copy -- both reads carry
+            # every advance term that actually matters -- not kernel
+            # codegen (stage 7.4 part A: an access's advance comes from its
+            # own index, not this position).
             if candidates:
                 pos, is_reduction, _ = candidates[0]
                 return pos, is_reduction
@@ -1714,10 +2226,10 @@ def _stamp_direct_loop_info(
     trip_count: sympy.Expr,
     group_idx: int,
 ) -> None:
-    """Directly construct and stamp one CoarseTileInfo level per op.
+    """Directly construct and stamp one LoopMember level per op.
 
     NOTE (stage 7.4): the stored per-read / output advance lists stamped below are
-    read by nothing since part A (``CoarseTileInfo`` documents this); the kernel and
+    read by nothing since part A (``LoopMember`` documents this); the kernel and
     every other reader take the advance from the index, and part B deletes the
     lists. Comments below that say ``SpyreKernel._index_tile_advance`` re-derives
     from them describe the code before part A and go with them.
@@ -1732,9 +2244,9 @@ def _stamp_direct_loop_info(
     Called once per while_loop nesting level, in group_idx-ascending
     (outermost-first) order -- see splice_while_loops's own docstring for
     why stamping is deferred to a single final phase in this order. Each
-    call extends whatever single CoarseTileInfo a strictly-outer level's
-    own call already stamped, never overwriting it. ``op.loop_info`` is
-    ALWAYS a single ``CoarseTileInfo`` (never a list of them): its per-level
+    call extends whatever single LoopMember a strictly-outer level's
+    own call already stamped, never overwriting it. ``op.loop_member`` is
+    ALWAYS a single ``LoopMember`` (never a list of them): its per-level
     list fields (loop_group_id/loop_count/loop_tiled_dims/
     loop_tiled_reduction_dims) encode every nesting level inside ONE object,
     outermost first. An access's per-trip advance is not recorded: it is the
@@ -1761,7 +2273,7 @@ def _stamp_direct_loop_info(
     from torch._inductor.ir import Reduction
 
     from torch_spyre._inductor.errors import Unsupported
-    from torch_spyre._inductor.loop_info import CoarseTileInfo
+    from torch_spyre._inductor.loop_node import LoopMember
     from torch_spyre._inductor.propagate_hints import DimHint
     from torch_spyre._inductor.pass_utils import op_out_coords
     from torch_spyre._inductor.wsr.loop_tiling_common import (
@@ -1925,7 +2437,7 @@ def _stamp_direct_loop_info(
         return None
 
     for op in group_ops:
-        existing: CoarseTileInfo | None = getattr(op, "loop_info", None)
+        existing: LoopMember | None = getattr(op, "loop_member", None)
 
         prior_hints = list(getattr(op, "dim_hints", None) or [])
         op.dim_hints = [
@@ -2029,14 +2541,14 @@ def _stamp_direct_loop_info(
         # ``loop_group_id[0]`` agrees across an outer loop's members and
         # ``scheduler.py`` groups siblings, not nests.
         if existing is None:
-            op.loop_info = CoarseTileInfo(
+            op.loop_member = LoopMember(
                 loop_group_id=(group_idx,),
                 loop_count=[trip_count],
                 loop_tiled_dims=[loop_tiled_dims],
                 loop_tiled_reduction_dims=[loop_tiled_reduction_dims],
             )
         else:
-            op.loop_info = dataclasses.replace(
+            op.loop_member = dataclasses.replace(
                 existing,
                 loop_group_id=(*existing.loop_group_id, group_idx),
                 loop_count=[*existing.loop_count, trip_count],
@@ -2109,7 +2621,7 @@ def _recordable_op_names(group_ops: list["ir.Operation"]) -> list[str]:
     for) is deliberately kept materialized (STAR_DEP_KEPT) as a real,
     addressable buffer that group_ops still legitimately contains and that
     DOES need this level's own stamp -- excluding it here silently drops it
-    from `pending_levels`, leaving its `dim_hints`/`loop_info` unstamped and
+    from `pending_levels`, leaving its `dim_hints`/`loop_member` unstamped and
     producing a codegen-time "indirect symbol ... not found in
     indirect_sizes" failure. So the marker check below only fires while
     recursing into a still-nested WhileLoop's own body (`nested`), never at
@@ -2278,10 +2790,12 @@ def _identity_chain_has_valid_loop_advances(
     from torch._inductor.dependencies import MemoryDep
     from torch._inductor.ir import FixedLayout
 
-    from torch_spyre._inductor.loop_info import CoarseTileInfo
+    from torch_spyre._inductor.loop_node import LoopMember
 
-    final_info = getattr(final_consumer, "loop_info", None)
-    if not isinstance(final_info, CoarseTileInfo):
+    final_info = getattr(final_consumer, "loop_member", None)
+    # for_each_tile ops only: splice_while_loops runs before the loop-tiling
+    # lowering, so no strict_loop_vars op exists yet.
+    if not isinstance(final_info, LoopMember):
         return False
 
     def memory_reads(op):
@@ -2294,8 +2808,10 @@ def _identity_chain_has_valid_loop_advances(
         final_consumer,
     ]
     for reader in readers:
-        reader_info = getattr(reader, "loop_info", None)
-        if not isinstance(reader_info, CoarseTileInfo):
+        reader_info = getattr(reader, "loop_member", None)
+        # for_each_tile ops only: splice_while_loops runs before the loop-tiling
+        # lowering, so no strict_loop_vars op exists yet.
+        if not isinstance(reader_info, LoopMember):
             return False
         reader_group = reader_info.loop_group_id
         if (
@@ -2390,7 +2906,7 @@ def _is_declared_carry_update(op: Any) -> bool:
     No known graph reaches this check: it restores the earlier behaviour (a
     carry update was never a candidate) and has no test that depends on it.
     """
-    from torch_spyre._inductor.loop_info import LoopCarryRecord
+    from torch_spyre._inductor.loop_node import LoopCarryRecord
 
     record = getattr(op, "_loop_carry_record", None)
     return isinstance(record, LoopCarryRecord) and record.update_name == op.get_name()
@@ -2405,7 +2921,7 @@ def _contract_cross_scope_input_materializations(
     A full graph can normalize a non-contiguous graph input before an outer
     ``for_each_tile`` and then select successively smaller tiles in nested
     loops.  The loop-external normalization intentionally has no
-    :class:`CoarseTileInfo`; it is not a loop operation.  Instead of assigning
+    :class:`LoopMember`; it is not a loop operation.  Instead of assigning
     it fictitious loop membership, bypass the intervening pure identities,
     make the final consumer read that normalization with the composed loop
     address, and save the equivalent graph-input read for the post-layout
@@ -2416,10 +2932,8 @@ def _contract_cross_scope_input_materializations(
     from torch._inductor.ir import FixedLayout
 
     from torch_spyre._inductor.constants import MATMUL_REDUCTION_OPS
-    from torch_spyre._inductor.loop_info import (
-        CoarseTileInfo,
-        ReadCopyElisionRecord,
-    )
+    from torch_spyre._inductor.loop_node import LoopMember
+    from torch_spyre._inductor.read_copy_elision import ReadCopyElisionRecord
     from torch_spyre._inductor.pass_utils import replace_computed_buffer_body
     from torch_spyre._inductor.wsr.loop_tiling_common import (
         _rescale_index,
@@ -2494,7 +3008,7 @@ def _contract_cross_scope_input_materializations(
             name
             for name, (source_name, _index, _indices) in identities.items()
             if source_name in graph.graph_input_names
-            and getattr(graph.try_get_buffer(name), "loop_info", None) is None
+            and getattr(graph.try_get_buffer(name), "loop_member", None) is None
         ]
         transformed = False
 
@@ -2539,8 +3053,10 @@ def _contract_cross_scope_input_materializations(
 
             if not valid_chain or terminal_consumer is None or terminal_dep is None:
                 continue
-            terminal_info = getattr(terminal_consumer, "loop_info", None)
-            if not isinstance(terminal_info, CoarseTileInfo):
+            terminal_info = getattr(terminal_consumer, "loop_member", None)
+            # for_each_tile ops only: splice_while_loops runs before the loop-tiling
+            # lowering, so no strict_loop_vars op exists yet.
+            if not isinstance(terminal_info, LoopMember):
                 continue
 
             # Keep the deepest identity that already belongs to the terminal
@@ -2555,7 +3071,7 @@ def _contract_cross_scope_input_materializations(
                     for idx in range(len(chain_names) - 1, 0, -1)
                     if getattr(
                         getattr(
-                            graph.try_get_buffer(chain_names[idx]), "loop_info", None
+                            graph.try_get_buffer(chain_names[idx]), "loop_member", None
                         ),
                         "loop_group_id",
                         None,
@@ -2578,8 +3094,10 @@ def _contract_cross_scope_input_materializations(
                 if len(matching) != 1:
                     continue
 
-            final_info = getattr(final_consumer, "loop_info", None)
-            if not isinstance(final_info, CoarseTileInfo):
+            final_info = getattr(final_consumer, "loop_member", None)
+            # for_each_tile ops only: splice_while_loops runs before the loop-tiling
+            # lowering, so no strict_loop_vars op exists yet.
+            if not isinstance(final_info, LoopMember):
                 continue
             if isinstance(
                 getattr(final_consumer, "_read_copy_elision_record", None),
@@ -2755,6 +3273,7 @@ def _contract_cross_scope_input_materializations(
                     None,
                 )
                 if dead_identity is not None:
+                    # Plain list edit: before ``collapse`` (see _consume_tile_dim_markers).
                     operations.remove(dead_identity)
                     graph.removed_buffers.add(name)
             transformed = True
@@ -2837,7 +3356,7 @@ def _contract_exact_stride_input_materializations(
     from torch._inductor.dependencies import MemoryDep
     from torch._inductor.ir import FixedLayout
 
-    from torch_spyre._inductor.loop_info import ReadCopyElisionRecord
+    from torch_spyre._inductor.read_copy_elision import ReadCopyElisionRecord
     from torch_spyre._inductor.wsr.loop_tiling_common import (
         _AddLoopTermHandler,
         _NameSwapHandler,
@@ -2875,8 +3394,8 @@ def _contract_exact_stride_input_materializations(
         # different tuple lengths, so resolve the slot per op instead of using
         # group_idx as a positional index.
         def level_index(op: "ir.Operation") -> int | None:
-            loop_info = getattr(op, "loop_info", None)
-            group_ids = getattr(loop_info, "loop_group_id", ())
+            loop_member = getattr(op, "loop_member", None)
+            group_ids = getattr(loop_member, "loop_group_id", ())
             try:
                 return group_ids.index(group_idx)
             except ValueError:
@@ -2893,7 +3412,7 @@ def _contract_exact_stride_input_materializations(
             if not isinstance(consumer, ir.ComputedBuffer):
                 continue
             consumer_level = level_index(consumer)
-            consumer_info = getattr(consumer, "loop_info", None)
+            consumer_info = getattr(consumer, "loop_member", None)
             if consumer_level is None or consumer_info is None:
                 continue
             reads = [dep for dep in level_reads(consumer) if isinstance(dep, MemoryDep)]
@@ -3043,7 +3562,7 @@ def _contract_exact_stride_input_materializations(
             continue
 
         group_ids = {
-            getattr(graph.try_get_buffer(name), "loop_info").loop_group_id
+            getattr(graph.try_get_buffer(name), "loop_member").loop_group_id
             for name in selected
         }
         if len(group_ids) != 1:
@@ -3052,7 +3571,7 @@ def _contract_exact_stride_input_materializations(
         group_ops = [
             op
             for op in operations
-            if getattr(getattr(op, "loop_info", None), "loop_group_id", None)
+            if getattr(getattr(op, "loop_member", None), "loop_group_id", None)
             == group_id
         ]
 
@@ -3199,7 +3718,7 @@ def _contract_exact_stride_input_materializations(
         if copy_offset != 0:
             continue
 
-        copy_info = getattr(copy_op, "loop_info", None)
+        copy_info = getattr(copy_op, "loop_member", None)
         copy_reads = [dep for dep in final_reads(copy_op) if isinstance(dep, MemoryDep)]
         if copy_info is None or len(copy_reads) != 1:
             continue
@@ -3228,12 +3747,64 @@ def _contract_exact_stride_input_materializations(
         )
 
 
+def split_multi_ops_in_while_loop_bodies(graph) -> None:
+    """CustomPreSchedulingPasses entry point: split fused ops inside WhileLoop bodies.
+
+    Runs split_multi_ops (split_multi_ops.py) against each still-unspliced
+    for_each_tile WhileLoop's own body_subgraph.graph, before splice_while_loops
+    (the next pass) flattens that body into graph.operations.
+
+    Must run before splice_while_loops: split_multi_ops's origin_in_graph
+    lookup finds the FX node that anchors where a new intermediate's node is
+    inserted, by searching V.graph.graph -- the FX graph of whichever
+    GraphLowering is currently active. A for_each_tile body's ops carry
+    origins in body_subgraph.graph's own FX graph, a different object from
+    the top-level graph's; splicing flattens the body's IR ops into
+    graph.operations but does not re-parent their FX origins into the
+    top-level graph. Running split_multi_ops here, while body and FX graph
+    still match, lets it find that anchor and split every fused op before
+    splicing happens.
+
+    The resulting intermediate ComputedBuffers become ordinary members of
+    body_subgraph.graph.operations, so splice_while_loop picks them up like
+    any other body op.
+
+    A nested for_each_tile's inner WhileLoop is only reachable through the
+    outer body's own body_subgraph.graph.operations (it has not been spliced
+    to the top level yet either), so this recurses into a body's operations
+    before running split_multi_ops on that body itself. Each level is its own
+    independent GraphLowering with its own FX graph, so the relative order
+    between an inner and an outer level's split_multi_ops call does not affect
+    correctness -- recursing innermost-first here simply mirrors
+    splice_while_loops's own nesting discipline.
+    """
+    from torch._inductor import ir
+
+    from ..split_multi_ops import split_multi_ops
+
+    def visit(ops) -> None:
+        for op in list(ops):
+            if not isinstance(op, ir.WhileLoop):
+                continue
+            body_subgraph = getattr(op, "body_subgraph", None)
+            body_graph = (
+                getattr(body_subgraph, "graph", None) if body_subgraph else None
+            )
+            if body_graph is None:
+                continue
+            visit(body_graph.operations)
+            with V.set_graph_handler(body_graph):
+                split_multi_ops(body_graph)
+
+    visit(graph.operations)
+
+
 def splice_while_loops(graph) -> None:
     """CustomPreSchedulingPasses entry point: splice every for_each_tile WhileLoop.
 
     Runs to a fixed point (handles nested for_each_tile, whose inner
     WhileLoop only appears after the outer one's body has been spliced in).
-    Directly constructs and stamps CoarseTileInfo per accepted group from
+    Directly constructs and stamps LoopMember per accepted group from
     ground truth (trip count, loop var, tile_dim_marker resolution, carry
     roles) via _stamp_direct_loop_info -- never hands the group to
     coarse_tile.py's planner for re-inference, since its
@@ -3303,6 +3874,7 @@ def splice_while_loops(graph) -> None:
     from torch_spyre._inductor.errors import Unsupported
     from torch_spyre._inductor.wsr.while_loop_bridge import (
         carry_bindings_for,
+        elide_forwarded_carry_copies,
         splice_while_loop,
     )
 
@@ -3336,6 +3908,18 @@ def splice_while_loops(graph) -> None:
                     f"WhileLoop {while_op.get_name()}: the body has no scalar read of "
                     "its counter to take the loop variable from, so it is not a "
                     "for_each_tile loop this backend can run"
+                )
+
+            failure = _lower_counter_indexed_writes(
+                while_op, loop_var, result.trip_count
+            )
+            if failure is not None:
+                raise Unsupported(
+                    f"WhileLoop {while_op.get_name()}: a write at a position read "
+                    "from a carry (as for_each_tile(out=..., out_dim=int) makes) "
+                    f"cannot be lowered: {failure}. For out_dim=int, use "
+                    "out_dim=Gather with a [trip count, rows] index table, or leave "
+                    "out=None."
                 )
 
             # Operations synthesized while splicing this loop (notably a
@@ -3423,6 +4007,7 @@ def splice_while_loops(graph) -> None:
     # loop before splicing but is now an ordinary member of every counted
     # iteration.  Stream one tile through that temporary instead of copying
     # the complete K/V cache on each trip.
+    elide_forwarded_carry_copies(graph)
     _contract_exact_stride_input_materializations(graph, pending_levels)
 
     # A point read keeps its loop term in the index (not rebased to iteration 0).
@@ -3462,3 +4047,73 @@ def splice_while_loops(graph) -> None:
                 for loop_var, _trip, level_group_idx, _names in pending_levels
             },
         )
+        _take_active_counts(graph)
+
+
+def _take_active_counts(graph) -> None:
+    """Record each ``for_each_tile(active_count=...)`` count on its loop.
+
+    The marker (``spyre::active_count_marker``) is a one-element read of the
+    count in the body of the loop it counts. Its read, the count buffer and the
+    index over the enclosing loop variables, becomes the ``LoopNode``'s
+    ``count_source``, and the marker is removed: it is compile-time only.
+
+    #6506: a loop whose count is read on the device holds no collective. Under
+    tensor parallelism each rank reads its own count, so a collective in the
+    body could hang or combine tiles of different trips.
+    """
+    from torch._inductor.dependencies import MemoryDep
+
+    from torch_spyre._inductor.errors import Unsupported
+    from torch_spyre._inductor.ir import SpyreCollectiveKernel
+    from torch_spyre._inductor.loop_node import (
+        LoopCountSource,
+        LoopNode,
+        all_ops,
+        remove_op,
+    )
+
+    def is_marker(op) -> bool:
+        return getattr(op, "active_count_max", None) is not None
+
+    def visit(entries) -> None:
+        for node in [e for e in entries if isinstance(e, LoopNode)]:
+            visit(node.body)
+            markers = [op for op in node.body if is_marker(op)]
+            if not markers:
+                continue
+            if len(markers) > 1:
+                raise Unsupported(
+                    f"loop {node.get_name()} has {len(markers)} active_count "
+                    "markers; a loop has one trip count"
+                )
+            (marker,) = markers
+            reads = [
+                d for d in marker.get_read_writes().reads if isinstance(d, MemoryDep)
+            ]
+            if len(reads) != 1:
+                raise Unsupported(
+                    f"active_count marker {marker.get_name()} should read exactly "
+                    f"one buffer, reads {[d.name for d in reads]}"
+                )
+            (read,) = reads
+            node.count_source = LoopCountSource(
+                buffer=read.name,
+                index=read.index,
+                max_value=int(marker.active_count_max),
+            )
+            remove_op(graph.operations, marker)
+            graph.removed_buffers.add(marker.get_name())
+            for op in all_ops(node.body):
+                if isinstance(op, SpyreCollectiveKernel):
+                    raise Unsupported(
+                        f"collective {op.get_name()} inside loop {node.get_name()}, "
+                        "whose trip count is read from device memory: every rank "
+                        "would run its own count; move the collective before or "
+                        "after the loop"
+                    )
+
+    visit(graph.operations)
+    stray = [op.get_name() for op in all_ops(graph.operations) if is_marker(op)]
+    if stray:
+        raise Unsupported(f"active_count marker(s) {stray} outside any loop")

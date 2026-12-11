@@ -48,6 +48,7 @@ from torch_spyre._C import (  # noqa: E402
     get_device_dtype,
     get_elem_in_stick,
 )
+from torch_spyre._inductor.errors import Unsupported  # noqa: E402
 
 
 # The backend scheduler's rejection of a scatter bundle (#4409), as it appears in
@@ -684,6 +685,79 @@ class _ScatterScenarios:
 
         self._assert_compiled_matches_cpu(kernel, y, src_y, idx_y, z, src_z, idx_z)
 
+    def test_index_copy_twice_into_one_destination_e2e(self):
+        """Two in-place index_copy_ calls into one graph input: the second
+        scatter must start from the destination the first one wrote."""
+        dst = torch.zeros(128, 128, dtype=torch.float16).to("spyre")
+        src0 = torch.rand(4, 128, dtype=torch.float16).to("spyre")
+        src1 = torch.rand(4, 128, dtype=torch.float16).to("spyre")
+        idx0 = torch.arange(0, 4, dtype=torch.int64).to("spyre")
+        idx1 = torch.arange(64, 68, dtype=torch.int64).to("spyre")
+
+        def kernel(dst, src0, src1, idx0, idx1):
+            dst.index_copy_(0, idx0, src0)
+            dst.index_copy_(0, idx1, src1)
+            return dst
+
+        self._assert_compiled_matches_cpu(kernel, dst, src0, src1, idx0, idx1)
+
+    def test_substick_index_copy_over_many_outer_entries_e2e(self):
+        """index_copy_ into [T, N, 1] with N >= 64: every outer entry of every
+        row must go to the row its index names. The index is one value per
+        row, repeated over N; it must not be read as an N-long tensor."""
+        for n in (64, 128):
+            with self.subTest(n=n):
+                cache = torch.zeros(8, n, 1, dtype=torch.float16).to("spyre")
+                src = torch.rand(4, n, 1, dtype=torch.float16).to("spyre")
+                idx = torch.tensor([7, 6, 5, 4], dtype=torch.int64).to("spyre")
+
+                def kernel(cache, idx, src):
+                    cache.index_copy_(0, idx, src)
+                    return cache
+
+                self._assert_compiled_matches_cpu(kernel, cache, idx, src)
+
+    @staticmethod
+    def _lx_planner(co_opt):
+        """LX planning on; both planners decide input clones, in separate code."""
+        from torch_spyre._inductor import config
+
+        torch._dynamo.reset()
+        return config.patch(lx_planning=True, co_optimizing_lx_planning=co_opt)
+
+    def _default_layout_pool_operands(self, P=192, D=64, rows=32):
+        """A default-layout pool, which a scatter relayouts, two row sets, a source."""
+        pool = torch.full((P, D), 3.0, dtype=torch.float16)
+        src = torch.rand(rows, D, dtype=torch.float16)
+        perm = torch.randperm(P)
+        idx_a, idx_b = perm[:rows], perm[rows : 2 * rows]
+        return pool.to("spyre"), src.to("spyre"), idx_a.to("spyre"), idx_b.to("spyre")
+
+    def test_index_copy_then_read_default_layout_input_e2e(self):
+        """A later read of a scattered graph input sees the write, not a stale LX clone."""
+
+        def kernel(pool, src, idx):
+            pool.index_copy_(0, idx, src)
+            return pool * 2
+
+        for co_opt in (True, False):
+            with self.subTest(co_opt=co_opt), self._lx_planner(co_opt):
+                pool, src, idx, _ = self._default_layout_pool_operands()
+                self._assert_compiled_matches_cpu(kernel, pool, src, idx)
+
+    def test_index_copy_twice_into_default_layout_input_e2e(self):
+        """Two scatters into one graph input keep both writes."""
+
+        def kernel(pool, src, idx_a, idx_b):
+            pool.index_copy_(0, idx_a, src)
+            pool.index_copy_(0, idx_b, src + 1)
+            return pool
+
+        for co_opt in (True, False):
+            with self.subTest(co_opt=co_opt), self._lx_planner(co_opt):
+                pool, src, idx_a, idx_b = self._default_layout_pool_operands()
+                self._assert_compiled_matches_cpu(kernel, pool, src, idx_a, idx_b)
+
     def test_index_put_3d_scatter_dim1_e2e(self):
         """3-D tensor [B, H, D] scatter on dim 1 (H): y[:, idx, :] = src.
         Tests indirect access on a non-leading dimension, validating stride
@@ -906,6 +980,38 @@ class _ScatterScenarios:
         self._assert_compiled_matches_cpu(
             kernel, *self._flat_view_operands(N=8, P=4, dtype=torch.float16)
         )
+
+    @expects_raise
+    def test_scatter_1d_fp32_below_one_stick_unsupported(self):
+        """out.scatter_(0, index, src) on a 1-D fp32 tensor of 5 elements.
+
+        The indexed coordinate is the stick, so the destination is re-tiled to
+        one entry per stick (copy-in, scatter, copy-back). The re-tile needs the
+        scattered dim's size, which the op alone cannot supply, so
+        nonstick_dim_order passes it in; without it the compile fails earlier
+        with 'cannot re-tile: no size-1 stick target'.
+
+        The copy-back is a restickify written into a mutation target, which
+        insert_restickify_padding cannot pad, so the compile is rejected there.
+        """
+        x = torch.zeros(5, dtype=torch.float32).to("spyre")
+        index = torch.tensor([1, 3], dtype=torch.int64).to("spyre")
+        src = torch.tensor([100.0, 200.0], dtype=torch.float32).to("spyre")
+
+        def kernel(d, i, s):
+            out = d.clone()
+            out.scatter_(0, i, s)
+            return out
+
+        # TODO(#6163): the copy-back restickify cannot be padded in place. Once
+        # insert_restickify_padding restickifies into a fresh stick-multiple
+        # buffer and copies it into the target, turn this into a positive test
+        # that compares with the CPU result via _assert_compiled_matches_cpu.
+        with pytest.raises(
+            InductorError,
+            match="restickify written into a slice of another buffer",
+        ):
+            torch.compile(kernel, dynamic=False)(x, index, src)
 
     def test_scatter_through_bias_view_e2e(self):
         """A 4-D fp32 attention bias viewed as [B, S*S].
@@ -1848,6 +1954,53 @@ class _ScatterScenarios:
             return torch.masked_scatter(inp, mask, src)
 
         self.check(kernel, inp, mask, src, expect=CRASHED)
+
+    # -- masked_scatter in eager mode ------------------------------------------
+    def test_masked_scatter_eager_row_mask(self):
+        """Eager masked_scatter with an un-expanded [rows, 1] row mask.
+
+        The form real models pass, e.g. Mistral's
+        inputs_embeds.masked_scatter(image_mask, image_features).
+        """
+        for rows in (5, 6, 7, 8, 9, 31):
+            with self.subTest(rows=rows):
+                g = torch.Generator().manual_seed(rows)
+                mask = torch.rand(rows, 1, generator=g) > 0.5
+                x = torch.randn(rows, 64, dtype=torch.float16, generator=g)
+                src = torch.randn(rows, 64, dtype=torch.float16, generator=g)
+                expected = x.masked_scatter(mask, src)
+                out = x.to("spyre").masked_scatter(mask.to("spyre"), src.to("spyre"))
+                # fp16 values round-trip with 1-ulp error on device, so not exact.
+                torch.testing.assert_close(out.cpu(), expected)
+
+    def test_masked_scatter_eager_inplace_row_mask(self):
+        """Eager masked_scatter_ writes into ``self`` and returns it.
+
+        masked_scatter_ had no Spyre kernel and failed at ATen lookup (#4437).
+        """
+        rows = 7
+        g = torch.Generator().manual_seed(0)
+        mask = torch.rand(rows, 1, generator=g) > 0.5
+        x = torch.randn(rows, 64, dtype=torch.float16, generator=g)
+        src = torch.randn(rows, 64, dtype=torch.float16, generator=g)
+        expected = x.clone().masked_scatter_(mask, src)
+        x_spyre = x.to("spyre")
+        out = x_spyre.masked_scatter_(mask.to("spyre"), src.to("spyre"))
+        self.assertIs(out, x_spyre)
+        torch.testing.assert_close(x_spyre.cpu(), expected)
+
+    def test_masked_scatter_eager_inplace_element_mask_rejected(self):
+        """Eager masked_scatter_ with a per-element mask raises Unsupported.
+
+        A deliberate rejection: a lane within a stick is not addressable on
+        Spyre (#4437). In-place now reaches it instead of failing at ATen
+        lookup with NotImplementedError.
+        """
+        x = torch.zeros(4, dtype=torch.float16, device="spyre")
+        mask = torch.tensor([True, False, True, False], device="spyre")
+        src = torch.tensor([10.0, 20.0], dtype=torch.float16, device="spyre")
+        with self.assertRaisesRegex(Unsupported, "masked_scatter needs a mask"):
+            x.masked_scatter_(mask, src)
 
     # -- Rank-changing view (issue #4443) -----------------
 

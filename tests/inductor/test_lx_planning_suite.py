@@ -17,7 +17,8 @@
 
 The lx classes wrap tests from TestOps to check LX planning. A TestOps test that is
 marked xfail fails for reasons unrelated to LX planning, and the wrap can hide or
-change that failure, so the lx classes must not contain copies of such tests.
+change that failure, so the lx classes must not contain copies of such tests. A copy
+that fails although its base test passes is declared in _LX_KNOWN_FAILURES.
 """
 
 import os
@@ -25,6 +26,7 @@ import sys
 import unittest
 from unittest import mock
 
+import pytest
 import regex as re
 
 _test_dir = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -50,12 +52,25 @@ def _expects_raise(fn):
 
 
 class TestLxPlanningSuiteGeneration(unittest.TestCase):
-    def test_lx_classes_have_no_xfail_marked_tests(self):
+    def test_lx_classes_xfail_only_known_lx_failures(self):
+        # The only xfail marks on copies are the strict ones _LX_KNOWN_FAILURES adds.
         for cls in _LX_CLASSES:
             with self.subTest(cls=cls.__name__):
                 self.assertTrue(_tests(cls))
-                marked = [n for n, v in _tests(cls).items() if _has_xfail(v)]
-                self.assertEqual(marked, [])
+                for n, v in _tests(cls).items():
+                    marks = [
+                        m for m in getattr(v, "pytestmark", []) if m.name == "xfail"
+                    ]
+                    if not marks:
+                        continue
+                    entry = lx._lx_known_failure(n)
+                    self.assertIsNotNone(entry, n)
+                    self.assertIsNotNone(entry.raises, n)
+                    self.assertEqual(
+                        [(m.kwargs["strict"], m.kwargs["raises"]) for m in marks],
+                        [(True, entry.raises)],
+                        n,
+                    )
 
     def test_xfail_marked_testops_tests_are_not_copied(self):
         xfail_names = {n for n, v in _tests(ops.TestOps).items() if _has_xfail(v)}
@@ -85,8 +100,7 @@ class TestLxPlanningSuiteGeneration(unittest.TestCase):
         for cls in _LX_CLASSES:
             with self.subTest(cls=cls.__name__):
                 copied = {re.sub(r"_lx_planning_\w+$", "", n) for n in _tests(cls)}
-                # _DELEGATOR_TESTS are deliberately not wrapped.
-                missing = ok_names - copied - lx._DELEGATOR_TESTS
+                missing = ok_names - copied
                 self.assertEqual(sorted(missing), [])
 
     def test_expect_raise_tests_are_not_copied(self):
@@ -108,6 +122,78 @@ class TestLxPlanningSuiteGeneration(unittest.TestCase):
         self.assertEqual(
             sorted(n for n in vars(Dst) if n.startswith("test_")), ["test_ok_sfx"]
         )
+
+    def test_known_lx_failures_mark_their_copies(self):
+        class Src:
+            def test_ok(self):
+                pass
+
+            def test_rejected(self):
+                raise RuntimeError("Spyre backend does not support: thing (x)")
+
+            def test_wrong(self):
+                raise AssertionError("mismatch")
+
+        class Dst:
+            pass
+
+        known = (
+            lx._LxKnownFailure(
+                r"test_rejected_sfx", "TODO(#1): not supported", match="thing (x)"
+            ),
+            lx._LxKnownFailure(r"test_wrong_sfx", "#2: wrong", raises=AssertionError),
+        )
+        with (
+            mock.patch.object(lx, "tests_lx_planning_full", True),
+            mock.patch.object(lx, "_LX_KNOWN_FAILURES", known),
+            mock.patch.object(lx, "_used_lx_known_failures", set()),
+        ):
+            lx._copy_canonical_tests(Src, Dst, "sfx", None, [])
+            lx._check_lx_known_failures_used()
+        self.assertFalse(_has_xfail(Dst.test_ok_sfx))
+        # A rejection is asserted: the copy passes only if it raises the message.
+        self.assertTrue(_expects_raise(Dst.test_rejected_sfx))
+        Dst.test_rejected_sfx(None)
+        self.assertFalse(_has_xfail(Dst.test_rejected_sfx))
+        (mark,) = Dst.test_wrong_sfx.pytestmark
+        self.assertEqual(mark.name, "xfail")
+        self.assertEqual(
+            (mark.kwargs["strict"], mark.kwargs["raises"], mark.kwargs["reason"]),
+            (True, AssertionError, "#2: wrong"),
+        )
+
+    def test_known_lx_failure_rejection_must_raise(self):
+        class Src:
+            def test_rejected(self):
+                pass
+
+        class Dst:
+            pass
+
+        known = (lx._LxKnownFailure(r"test_rejected_sfx", "TODO(#1)", match="boom"),)
+        with (
+            mock.patch.object(lx, "tests_lx_planning_full", True),
+            mock.patch.object(lx, "_LX_KNOWN_FAILURES", known),
+            mock.patch.object(lx, "_used_lx_known_failures", set()),
+        ):
+            lx._copy_canonical_tests(Src, Dst, "sfx", None, [])
+        with pytest.raises(pytest.fail.Exception):
+            Dst.test_rejected_sfx(None)
+
+    def test_unused_known_lx_failure_is_reported(self):
+        known = (lx._LxKnownFailure(r"test_gone_sfx", "#1", raises=AssertionError),)
+        with (
+            mock.patch.object(lx, "_LX_KNOWN_FAILURES", known),
+            mock.patch.object(lx, "_used_lx_known_failures", set()),
+        ):
+            with pytest.raises(AssertionError, match="test_gone_sfx"):
+                lx._check_lx_known_failures_used()
+
+    def test_known_lx_failure_needs_match_or_raises(self):
+        with pytest.raises(AssertionError, match="exactly one"):
+            lx._LxKnownFailure(r"x", "#1")
+        with pytest.raises(AssertionError, match="exactly one"):
+            lx._LxKnownFailure(r"x", "#1", match="m", raises=AssertionError)
 
     def test_hand_written_expects_raise_tests_are_not_copied(self):
         # A hand-written test that wraps its body in pytest.raises is tagged with

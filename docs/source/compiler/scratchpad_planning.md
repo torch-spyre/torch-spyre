@@ -197,6 +197,69 @@ Two ordering constraints fix this slot:
 - **Stickification must run first.** All buffers need `FixedTiledLayout`
   for device-memory size computation.
 
+### Span-overflow tiling in the solve
+
+Under CP-SAT with ortools, the span-overflow pass does nothing.
+`scratchpad_planning` runs the planner instead (`_plan_span_overflow`), before
+the co-optimizing allocator reads the graph. The pass and `scratchpad_planning`
+ask one switch, `allocator_plans_span_overflow`, so they agree on who runs it.
+One function in `coarse_tiling.py`, `span_overflow_tilings(graph)`, does the
+work. It runs the planner, which decides which ops tile and groups them into
+loop nests. Each op of a group then gets a menu of the tilings the solve can
+take (`_span_overflow_menu`), in three steps:
+
+1. Check the op. The solve takes no tiling of a restickify, of an op it pins
+   to a fixed core split, or of an op in a `for_each_tile` region.
+2. Generate the candidates (`_span_overflow_candidates`): the planner's tiling
+   first, then the output tilings auto tiling offers the op, with auto
+   tiling's span filter (`_spec_within_read_distance`). Untiled is never a
+   candidate. The planner's tiling stands alone when the filter cannot rank
+   tilings: the op's spans cannot be evaluated, or the untiled op is not shown
+   to overflow.
+3. Drop each candidate the solve cannot take: a reduction-range (K) axis, an
+   axis that lowers to no loop, a tiling the solver's tiling space does not
+   admit (the stick dim), and one that leaves no legal core split per tile.
+
+The per-tile split check is what keeps every choice legal: work division checks
+each split in the tile's frame against the full buffers, including the output
+the copy op writes back.
+
+A group whose every op has a non-empty menu is left to the solve. The menus, a
+dict from op name to tilings, are passed to the allocator
+(`plan_allocation(span_overflow_menus=...)`), which does not store them.
+`_enumerate_core_divisions` offers an op its menu in place of auto tiling's
+options. Each op's candidates are the divisions of each menu tiling's per-tile
+frame, so the solve picks a tiling with the split, and `apply_chosen_tilings`
+applies it after the solve.
+
+The cost objective prices a one-tiling menu with its concrete tile counts, and
+a menu of several with the symbolic counts `auto_coarse_tiling` uses. The
+solver adds the cut copies' traffic, which the expression cannot see. The
+model is flat in the tile count where every input follows the tiled dim, so
+tilings that differ only in their count tie. The allocator adds a tie-break term
+to the objective, `CostParams.extra_tile_tiebreak_ns` for every trip past the
+first (`CoOptimizingAllocator._extra_tile_tiebreak`), so the tie goes to the
+fewest tiles. Like the idle-core term (see
+[co_optimizer.md](co_optimizer.md)), it is too small to outweigh a difference
+the model prices.
+
+Every other group is tiled with the planner's tilings right away
+(`apply_planner_tilings`), so the solve plans the graph the pass would have
+built for those groups. If the solve fails, `scratchpad_planning` tiles the
+groups left to it with the planner's tilings before greedy placement.
+
+The tiling of a group the solve cannot take now runs after `plan_sharded_hbm`,
+work division and `report_output_layouts`, not before them. Under CP-SAT work
+division only records the ops to divide later, and the ops tiling adds join
+that record. A graph with sharded placements keeps the pass, because the shard
+plan must see every op that reads a sharded buffer, and tiling adds such ops.
+
+The planner decides which ops tile; the solve decides how, and its nests need
+not be the planner's groups (`derive_tiling_groups`). An op the planner tiles
+on its stick dim (a 2-D op) or on K goes to the solve only when a tiling of
+another dim (M) fits. The solve tiles M, with a copy-out, without comparing it
+with the planner's tiling, which is not on the menu.
+
 ## Optimizations on softmax
 
 The softmax example (`max → sub → exp → sum → div` over a `(512, 1024)`
@@ -300,6 +363,7 @@ The relevant code lives under `torch_spyre/_inductor/scratchpad/`:
 | `firstfit_bestfit_solver.py` | `FirstFitLayoutSolver`, `BestFitLayoutSolver` |
 | `ilp_solver_ortools.py` | `CpSatLayoutSolver` (OR-Tools CP-SAT) |
 | `cpsat_expr_printer.py` | `cost_expr_to_cpsat`, lowering the sympy cost expression into the CP-SAT objective |
+| `cpsat_table_lowering.py` | `lower_cost_with_tables`, the cost expression as exact element tables, linear sums and `lin_min`/`lin_max`, under `config.cpsat_table_lowering` |
 | `simulated_annealing.py` | `SimulatedAnnealingLayoutSolver` |
 | `cooling_schedules.py` | cooling schedules for the annealing search |
 | `torch_spyre/csrc/perm_layout_native.cpp` | `NativePermutationLayoutSolver`, the C++ permutation packer |
@@ -318,7 +382,9 @@ scratchpad_planning(graph, allocator=ScratchpadAllocator())
 1. **Input-boundary cloning.** When `clone_at_graph_boundaries()` is set,
    `_eligible_clone_inputs` walks graph inputs and inserts a `clone` for any
    HBM input that is read more than once *and* fits on LX. The clone output
-   becomes a fresh LX-eligible buffer.
+   becomes a fresh LX-eligible buffer. An input the graph writes in place is
+   never cloned: the write lands in HBM, so the clone would go stale for every
+   later read.
 2. **Buffer analysis.** `_generate_buffers` produces one
    `LifetimeBoundBuffer` per buffer, *including* the ones that may not
    reside. Nothing is filtered out; `ScratchpadAllocator._residency_reasons`
@@ -398,7 +464,7 @@ The checks, in evaluation order (the first failure is the reason reported):
 | `unsized (no device layout)` | Without a device layout, the allocator cannot measure the LX footprint. | computable footprint | None | `TestEmptyLxEligibility`; `test_buffer_residency_adapter_rejection_strings` |
 | `empty tensor` | A zero-sized tensor needs no LX reservation. | nonempty output | None | `TestEmptyLxEligibility` |
 | `mutation target` | Offset writes cannot use one fixed LX base. A counted-loop carry is accepted only when the solver also chooses its update division. | no mutation target | Counted-loop carry: `_is_loop_carry_storage` (joint division choice) | `TestLoopCarryLxEligibility` |
-| `tiled (advancing)` | LX addresses cannot use affine.apply symbols. The write or read advances per tile; loop_info supplies the tile geometry. | fixed LX address | None | `TestLoopCarryLxEligibility`; `test_buffer_residency_adapter_rejection_strings` |
+| `tiled (advancing)` | LX addresses cannot use affine.apply symbols. The write or read advances per tile; the loop node supplies the tile geometry. | fixed LX address | None | `TestLoopCarryLxEligibility`; `test_buffer_residency_adapter_rejection_strings` |
 | `read by restickify` | A transposed or uncertified local read may cross cores. The joint solver checks each candidate division, so the committed-division barrier can reject a valid candidate (#4655). | fixed divisions agree or exact local-read proof | None | `test_buffer_residency_adapter_rejection_strings` |
 | `extern kernel user or live across extern kernel` | Extern kernels read HBM. PR #3683 added this guard; enable_lx_context_switching uses LxContextSwitchingPass to dump and restore LX around the call. | extern boundary protected | None | `test_buffer_residency_adapter_rejection_strings` |
 | `live across multi-output extern kernel` | Multi-output extern calls need HBM under either flag setting. LxContextSwitchingPass does not bracket them; the earlier extern guard handles the disabled case. | multi-output boundary protected | None | `test_buffer_residency_adapter_rejection_strings` |
@@ -420,7 +486,8 @@ detail, such as the restickify proof failure or the mismatched core division.
 The adapter tests check the returned strings; the table does not replace them.
 
 Graph inputs use `_input_residency_reason`. They also require boundary cloning,
-rewritable uses, complete reads and useful LX reuse.
+rewritable uses, complete reads and useful LX reuse, and must not be written in
+place.
 
 A narrow exception permits an untiled matmul to read a zero-offset prefix made
 of complete storage sticks. It requires one private, full-width producer and a
@@ -643,10 +710,17 @@ Those two modes minimize two different objectives:
   whole expression into the constraint model via `cost_expr_to_cpsat`
   (`_SympyExprToCpSat` in
   `scratchpad/cpsat_expr_printer.py`), so CP-SAT searches it symbolically
-  rather than evaluating it per candidate. When there is no usable
+  rather than evaluating it per candidate. With `config.cpsat_table_lowering`
+  on, `lower_cost_with_tables` (`scratchpad/cpsat_table_lowering.py`) lowers
+  it instead: every cost value computed in floating point before the solve,
+  CP-SAT reading which entry of a table applies, and an expression the tables
+  cannot lower raising `TableLoweringError`. With span-overflow menus (see
+  [Span-overflow tiling in the solve](#span-overflow-tiling-in-the-solve)),
+  the cuts' copy traffic is added, and a tie-break term sends ties between
+  tilings to the fewest tiles. When there is no usable
   expression -- symbolic shapes, a serialized capture, `auto_coarse_tiling`
-  on (the allocator withholds it, the model being flat in tile size), or
-  the lowering raising -- the solve falls back to the ladder above, which
+  on with the printer (the allocator withholds it, the model being flat in
+  tile size), or the printer raising -- the solve falls back to the ladder above, which
   knows no relayout price and therefore pins every relayout copy out. See
   [The co-optimizer](co_optimizer.md#cost-model) for how both production
   solvers consume the same expression, and
@@ -909,8 +983,8 @@ bugs that the hand-written cases miss.
 - [`work_division_planning.md`](work_division_planning.md) describes how
   work distribution decides per-op core splits that scratchpad planning
   then consumes.
-- [`coarse_tiling_loops.md`](coarse_tiling_loops.md) describes coarse
-  tiling, which reduces working sets so adjacent ops can fit on LX in
+- [`loop_nodes.md`](loop_nodes.md) describes the counted loops by which coarse
+  tiling reduces working sets so adjacent ops can fit on LX in
   the first place.
 - [`hbm_pool_planning.md`](hbm_pool_planning.md) describes the
   complementary device-memory pass, which packs every intermediate that
