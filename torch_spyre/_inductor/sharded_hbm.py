@@ -255,21 +255,23 @@ def _shard_device_bytes(
     )
 
 
-def _check_core_match(placement: ShardedPlacement) -> None:
-    """Non-unified kernels need one core per shard.
+def _check_core_match(placement: ShardedPlacement) -> int:
+    """Non-unified kernels need the shard count to divide the core count.
 
     The storage side is validated where the tensor is created:
     ``to_sharded`` checks the placement receipt in Python. This checks
     the compiler-side core count so the pinned work split has a core to pin
-    to.
+    to. Returns the group size: the number of subcores that cooperate on
+    one shard (#7159). Group size 1 is the one-core-per-shard model.
     """
 
-    if placement.num_shards != config.sencores:
+    if config.sencores % placement.num_shards:
         raise Unsupported(
-            "non-unified kernels need one core per shard: sharded operands have "
-            f"{placement.num_shards} shards but "
+            "non-unified kernels need the shard count to divide SENCORES: "
+            f"sharded operands have {placement.num_shards} shards but "
             f"SENCORES={config.sencores}"
         )
+    return config.sencores // placement.num_shards
 
 
 # TODO(#7023): share one symbol finder with spyre_kernel._non_unified_shard_dim
@@ -386,12 +388,21 @@ def verify_mixed_args(sdsc_spec, shard_kernel_args) -> None:
 
 
 def verify_non_unified_split(sdsc_spec, shard_kernel_args) -> None:
-    """Codegen guard: core c's work slice is shard c, and nothing else splits.
+    """Codegen guard: every core's work slice lies in its group's shard.
 
     The pass pins the split; this re-checks the committed division the SDSC
     is emitted from, so a later pass cannot silently re-divide a sharded op.
-    The split dim may be a reduction dim (a ring reduction over the shard
-    dim): the check is the same, core c's slice of it is shard c.
+
+    Group size 1 (one core per shard, ``num_shards == SENCORES``) is the
+    historical shape: the shard dim alone is split ``n`` ways and core
+    ``c``'s slice of it is shard ``c``. A subcore group (#7159) generalizes
+    it: the shard dim is still split exactly ``num_shards`` ways (invariant
+    1 -- shard storage and addressing are untouched, every core maps to its
+    group's shard), one or more further dims are split so the product of
+    all splits is ``n``, and the core-to-slice map is injective (invariant
+    2 -- two cores never own the same within-shard elements, so their
+    writes are disjoint). The split dim may be a reduction dim (a ring
+    reduction over the shard dim), which is the group-size-1 shape only.
     """
     n = sdsc_spec.num_cores
     try:
@@ -406,19 +417,6 @@ def verify_non_unified_split(sdsc_spec, shard_kernel_args) -> None:
             f"non-unified kernel work split is not statically decidable: "
             f"{sdsc_spec.work_slices} on {n} cores"
         ) from error
-    if len(split_dims) != 1 or next(iter(split_dims.values())) != n:
-        raise Unsupported(
-            "non-unified kernel work split must be exactly num_shards on the "
-            f"shard dim; got {sdsc_spec.work_slices} on {n} cores"
-        )
-    (dim,) = split_dims
-    for (c, d), got in core_slices.items():
-        want = c if d == dim else 0
-        if got != want:
-            raise Unsupported(
-                f"non-unified kernel maps core {c} to slice {got} of dim "
-                f"{d}; it must own shard {c}"
-            )
     # The split dim must be the shard dim. Non-unified args are NOT addressed
     # by the unified model (compute_ops.core_idx_to_slice_offset never runs for
     # them -- each core starts from its own symbolic shard address), so the
@@ -430,32 +428,95 @@ def verify_non_unified_split(sdsc_spec, shard_kernel_args) -> None:
     # 1024). Instead each sharded arg carries the shard dim's symbol
     # (TensorArg.non_unified_shard_dim, derived from the tensor's placement
     # against the iteration space the SDSC is emitted from), and the
-    # committed split is checked against it directly. With exactly one dim
-    # split n ways, core c on slice c, and that dim the shard dim, core c's
-    # work slice is shard c's element set by construction -- the shard is the
-    # tensor divided n ways on its shard dim, which the planner already
-    # checked divides evenly.
+    # committed split is checked against it directly.
+    shard_dims = set()
     for tensor in shard_kernel_args:
-        # Defence in depth: the arg must actually index
-        # the split dim in the emitted SDSC, so a later tiling pass that
-        # splits the shard dim into sub-dims fails closed here even if
-        # the dim label survives the symbol comparison below.
-        if tensor.scales.get(dim, 0) <= 0:
-            raise Unsupported(
-                f"non-unified kernel splits {dim}, which tensor arg "
-                f"{tensor.arg_index} does not index"
-            )
         shard_dim = tensor.non_unified_shard_dim
         if shard_dim is None:
             raise Unsupported(
-                f"non-unified kernel splits {dim}, but tensor arg "
-                f"{tensor.arg_index} records no shard dim (its producer was "
-                "not admitted by the sharded planner)"
+                f"non-unified kernel tensor arg {tensor.arg_index} records no "
+                "shard dim (its producer was not admitted by the sharded "
+                "planner)"
             )
-        if shard_dim != dim:
+        shard_dims.add(shard_dim)
+    if len(shard_dims) != 1:
+        raise Unsupported(
+            f"non-unified kernel operands are sharded on different dims: {shard_dims}"
+        )
+    (shard_dim,) = shard_dims
+    if shard_dim not in split_dims:
+        raise Unsupported(
+            "non-unified kernel work split must divide the shard dim "
+            f"{shard_dim} exactly num_shards ways; got {sdsc_spec.work_slices} "
+            f"on {n} cores"
+        )
+    num_shards = split_dims[shard_dim]
+    if math.prod(split_dims.values()) != n:
+        raise Unsupported(
+            "non-unified kernel work split must use every core exactly once "
+            "(the product of the splits must be SENCORES): got "
+            f"{sdsc_spec.work_slices} on {n} cores"
+        )
+    for c in range(n):
+        got = core_slices[(c, shard_dim)]
+        if not 0 <= got < num_shards:
             raise Unsupported(
-                f"non-unified kernel splits {dim}, but tensor arg "
-                f"{tensor.arg_index} is sharded on {shard_dim}"
+                f"non-unified kernel maps core {c} to slice {got} of the shard "
+                f"dim {shard_dim}, outside the {num_shards} shards"
+            )
+    # Invariant 2: distinct cores own distinct work slices, so their writes
+    # are disjoint. (With product == n and every slice in range this holds
+    # by construction for a well-formed division; a division that mapped two
+    # cores to the same slice combination fails closed here.)
+    slice_keys = {
+        tuple(core_slices[(c, d)] for d in sdsc_spec.core_id_to_work_slice)
+        for c in range(n)
+    }
+    if len(slice_keys) != n:
+        raise Unsupported(
+            "non-unified kernel work split maps two cores to the same work "
+            f"slice: {sdsc_spec.work_slices} on {n} cores"
+        )
+    for tensor in shard_kernel_args:
+        # Defence in depth: the arg must actually index
+        # the shard dim in the emitted SDSC, so a later tiling pass that
+        # splits the shard dim into sub-dims fails closed here even if
+        # the dim label survives the symbol comparison below.
+        if tensor.scales.get(shard_dim, 0) <= 0:
+            raise Unsupported(
+                f"non-unified kernel splits {shard_dim}, which tensor arg "
+                f"{tensor.arg_index} does not index"
+            )
+    # A within-shard split dim must be indexed by at least one sharded arg
+    # (the output indexes every op dim; a broadcast operand need not). A dim
+    # no arg indexes would divide work that does not exist.
+    for dim in split_dims:
+        if dim != shard_dim and not any(
+            t.scales.get(dim, 0) > 0 for t in shard_kernel_args
+        ):
+            raise Unsupported(
+                f"non-unified kernel splits {dim}, which no tensor arg indexes"
+            )
+    # Contiguity (invariant 2's price): DeepTools' non-unified memory model
+    # is chunk-contiguous -- a core's datastage chunk is one contiguous block
+    # of the buffer, walked row-major over the chunk (dsc2.cpp,
+    # elemOffsetForIndexStep: "what is left over crosses whole chunks, which
+    # are contiguous"). The chunk holds its slice of the shard's default
+    # local layout, and only a cut on the local layout's OUTERMOST dim
+    # yields contiguous blocks (any inner cut interleaves with the other
+    # cores' slices). So a within-shard split is admitted on the outermost
+    # dim only, one dim only, and never on the shard dim itself (which the
+    # shard-dim pin above already fixes at num_shards).
+    for tensor in shard_kernel_args:
+        if not tensor.dim_order:
+            continue
+        outermost = tensor.dim_order[0]
+        within = {d for d in split_dims if d != shard_dim}
+        if within and (shard_dim == outermost or within != {outermost}):
+            raise Unsupported(
+                "non-unified kernel with a subcore group must split the "
+                f"within-shard work on the outermost dim {outermost} only "
+                f"(contiguous chunks); got {sdsc_spec.work_slices}"
             )
 
 
@@ -1235,9 +1296,12 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
       mm with a plain input #6176); single-read
       reductions keep rejecting unsharded reads.
 
-    The output is allocated sharded. The split is ``{shard_dim: num_shards}``;
-    ``work_distribution`` commits it instead of choosing one, and LX planning
-    keeps it fixed.
+    The output is allocated sharded. The split pins the shard dim to
+    ``num_shards``; ``work_distribution`` commits it instead of choosing one,
+    and LX planning keeps it fixed. When ``num_shards`` divides SENCORES with
+    a quotient above 1 (subcore groups, #7159), the pin no longer exhausts
+    the cores and work_distribution's default distributor fills the rest on
+    the other dims, partitioning the within-shard work across the group.
     """
     placements = graph_placements(graph)
     if not placements:
@@ -1348,8 +1412,17 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
             raise Unsupported(
                 f"{name}: non-unified kernels need BUNDLE_SYMBOLIC_ARGS=1"
             )
-        _check_core_match(placement)
+        group_size = _check_core_match(placement)
         if is_reduction:
+            if group_size > 1:
+                # TODO(#7159): the reduction planners below pin only the
+                # shard-dim split; with a group of subcores per shard the
+                # combine across cores would also have to span the group.
+                raise Unsupported(
+                    f"{name}: non-unified reductions need one core per shard "
+                    f"(SENCORES == num_shards); got a subcore group of "
+                    f"{group_size} per shard"
+                )
             write = next(iter(rw.writes))
             sharded_reads = [dep for dep in reads if dep.name in placements]
             if not sharded_reads or not isinstance(write, MemoryDep):
@@ -1450,6 +1523,26 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
         _check_shard_layout(name, size, op.get_dtype(), out_placement)
         for dep in unsharded:
             _require_replica_read(graph, name, dep, write, size)
+        # The pin names only the shard split. Group size 1 exhausts the
+        # cores; a subcore group (#7159) leaves the remaining cores to
+        # work_distribution's default distributor, which fills them on the
+        # other dims (the within-shard work partition) while this pin holds
+        # the shard dim at exactly num_shards. The within split must land on
+        # the op's outermost dim: DeepTools' non-unified memory model walks
+        # a core's chunk as one contiguous block (see
+        # verify_non_unified_split), and only an outermost-dim cut of the
+        # shard's local layout is contiguous. Record that dim so the
+        # distributor fills it and nothing else.
+        if group_size > 1:
+            if op_shard_dim == 0 or size[0] <= 1 or size[0] % group_size:
+                raise Unsupported(
+                    f"{name}: subcore groups need the within-shard work "
+                    f"split on the op's outermost dim (dim 0, extent "
+                    f"{size[0] if size else None}), which cannot be the "
+                    f"shard dim {op_shard_dim} and must divide into "
+                    f"{group_size} slices"
+                )
+            op.shard_within_dim = write_dims[0]
         op.shard_pinned_splits = {sym: placement.num_shards}
         placements[name] = out_placement
     # Only pinned non-unified ops may read sharded storage. Any other

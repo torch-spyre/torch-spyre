@@ -108,6 +108,11 @@ class SDSCArgs:
     # when this arg is sharded storage; None otherwise. Read only by the
     # codegen guard verify_non_unified_split.
     non_unified_shard_dim: Symbol | None = None
+    # Host shape of one shard (positional, aligned with dim_order) when this
+    # arg is sharded storage; None otherwise. Read by the codegen to compute
+    # a subcore group's (#7159) within-shard slice offset in the chunk's
+    # default local layout.
+    non_unified_local_size: list[int] | None = None
 
     @property
     def bundle_local(self) -> bool:
@@ -2064,6 +2069,7 @@ def _create_sdsc_tensors(
                 if arg.non_unified_shard_dim is not None
                 else None
             ),
+            non_unified_local_size=arg.non_unified_local_size,
         )
         if arg.work_division is not None:
             sdsc_arg.work_division = arg.work_division.remap_symbols(symbol_mapping)
