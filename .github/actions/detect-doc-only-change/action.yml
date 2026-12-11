@@ -2,16 +2,37 @@ name: Detect doc-only change
 description: |
   Determines whether the triggering pull_request or merge_group event only
   touched doc paths (tests/docs/, docs/, extensions/clickhouse-ingest/docs/,
-  README.md, extensions/clickhouse-ingest/README.md, CODEOWNERS). push and
-  workflow_dispatch events have nothing to diff against, so they always
-  report a code change.
+  README.md, extensions/clickhouse-ingest/README.md, CODEOWNERS). A
+  workflow_dispatch that passes `ref` (the commit a dispatching CI asked to
+  test) is compared against `base` the same way. push events, and dispatches
+  without a ref, have nothing to diff against, so they always report a code
+  change.
+
+inputs:
+  ref:
+    description: >-
+      workflow_dispatch only: the torch-spyre ref under test (a commit sha, or a
+      branch of `repository`). Compared as `base...ref`. Empty = no comparison,
+      report a code change.
+    required: false
+    default: ''
+  repository:
+    description: >-
+      workflow_dispatch only: full clone URL of the fork that holds `ref`, when it
+      is a branch name rather than a sha. Empty = this repository.
+    required: false
+    default: ''
+  base:
+    description: workflow_dispatch only. The branch `ref` is compared against.
+    required: false
+    default: main
 
 outputs:
   code_changed:
     description: >-
       'true' if any file outside the doc paths changed (or there is nothing
-      to diff, e.g. push/workflow_dispatch); 'false' if only doc/CODEOWNERS
-      files changed.
+      to diff, e.g. push or a dispatch without a ref); 'false' if only
+      doc/CODEOWNERS files changed.
     value: ${{ steps.filter.outputs.code_changed }}
 
 runs:
@@ -22,13 +43,19 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
+        DISPATCH_REF: ${{ inputs.ref }}
+        DISPATCH_REPOSITORY: ${{ inputs.repository }}
+        DISPATCH_BASE: ${{ inputs.base }}
       run: |
         # On pull_request events, fetch the full list of changed files via
         # the GitHub API. On merge_group events (merge queue), there is no
         # PR to query, so diff the queue's base against the temporary merge
         # commit instead -- this yields the same file list a pull_request
-        # event would see. On push to main/tag or workflow_dispatch, assume
-        # tests should always run since we don't have anything to diff.
+        # event would see. A workflow_dispatch with a ref (e.g. the Jenkins
+        # test legs, which dispatch with the PR head or merge-group sha) is
+        # diffed as base...ref: everything that ref adds on top of its merge
+        # base. On push to main/tag, or a dispatch without a ref, assume tests
+        # should always run since we don't have anything to diff.
         if [[ -n "${{ github.event.pull_request.number }}" ]]; then
           FILES=$(gh pr view ${{ github.event.pull_request.number }} \
             --repo ${{ github.repository }} \
@@ -36,8 +63,31 @@ runs:
         elif [[ "${{ github.event_name }}" == "merge_group" ]]; then
           FILES=$(gh api "repos/${{ github.repository }}/compare/${{ github.event.merge_group.base_sha }}...${{ github.event.merge_group.head_sha }}" \
             --jq '.files[].filename')
+        elif [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${DISPATCH_REF}" ]]; then
+          HEAD="${DISPATCH_REF}"
+          # A fork branch is named owner:branch in a compare; a sha needs no owner.
+          if [[ ! "${HEAD}" =~ ^[0-9a-f]{40}$ && -n "${DISPATCH_REPOSITORY}" ]]; then
+            FORK_OWNER=$(echo "${DISPATCH_REPOSITORY}" | sed -E 's#^(https?://)?[^/]+/([^/]+)/.*#\2#')
+            [[ -n "${FORK_OWNER}" ]] && HEAD="${FORK_OWNER}:${HEAD}"
+          fi
+          # Any error, an identical ref (e.g. a leg testing main itself) or a
+          # compare GitHub truncates (300 files) reports a code change. Renames
+          # also list their old path, so moving code into docs/ is code.
+          if CMP=$(gh api "repos/${{ github.repository }}/compare/${DISPATCH_BASE:-main}...${HEAD}" \
+              --jq '[(.files | length), (.files[] | .filename, (.previous_filename // empty))] | @tsv' 2>/dev/null); then
+            COUNT=$(echo "${CMP}" | cut -f1)
+            if [[ "${COUNT}" -gt 0 && "${COUNT}" -lt 300 ]]; then
+              FILES=$(echo "${CMP}" | cut -f2- | tr '\t' '\n')
+            else
+              echo "Compare ${DISPATCH_BASE:-main}...${HEAD} listed ${COUNT} file(s) -- running tests."
+              FILES="non-doc-change"
+            fi
+          else
+            echo "Could not compare ${DISPATCH_BASE:-main}...${HEAD} -- running tests."
+            FILES="non-doc-change"
+          fi
         else
-          # push to main, tag, or manual dispatch -- always run tests
+          # push to main, tag, or a dispatch without a ref -- always run tests
           FILES="non-doc-change"
         fi
 
