@@ -34,9 +34,9 @@ def _wrappers():
     return (torch.Tensor.to, torch.empty)
 
 
-def test_names_match_the_installed_wrappers():
-    names = {f"{fn.__module__}.{fn.__name__}" for fn in _wrappers()}
-    assert names == set(_TENSOR_WRAPPER_NAMES)
+def test_names_match_the_installed_to_wrapper():
+    fn = torch.Tensor.to
+    assert (f"{fn.__module__}.{fn.__name__}",) == _TENSOR_WRAPPER_NAMES
 
 
 def test_wrappers_pickle_by_import_path():
@@ -53,7 +53,7 @@ def test_flag_off_leaves_the_wrappers_unmarked():
         assert inductor_config.unsafe_marked_cacheable_functions == {}
 
 
-def test_flag_on_marks_both_wrappers():
+def test_flag_on_marks_the_to_wrapper():
     with (
         mock.patch.dict("os.environ", {"TORCH_SPYRE_CACHE_TENSOR_WRAPPERS": "1"}),
         inductor_config.patch(unsafe_marked_cacheable_functions={}),
