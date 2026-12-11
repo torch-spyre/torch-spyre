@@ -347,7 +347,9 @@ def _require_in_place_target(
     each core reads an element before storing it.
     """
     if (target_placement.shard_dim, target_placement.num_shards) != (
-        placement.shard_dim, placement.num_shards):
+        placement.shard_dim,
+        placement.num_shards,
+    ):
         raise Unsupported(
             f"{name}: in-place write into {target} needs the target and the "
             f"sharded operands to share one placement; the target is "
