@@ -41,6 +41,16 @@ the lowest ``(score, seed)``. The per-buffer memo caches the restarts share
 return the same value whichever restart fills them, so restart k is exactly a
 one-restart solve with ``_SEED = _SEED + k``.
 
+Parallel restarts: with ``config.sa_coopt_parallel`` the restarts run in
+``os.fork`` children, each sending back its best state in a compact picklable
+form (:class:`_ChildResult`) that the parent rebuilds only for the winner. The
+solver state holds live Inductor objects and lambdified closures, so it cannot
+be pickled for ``spawn``; and ``multiprocessing`` refuses to start children
+from a daemonic process, which is where vLLM's tensor-parallel workers compile.
+By the restart-k invariant above, the result does not depend on the number of
+workers, and a child that fails or runs past its deadline costs only time: its
+seeds run again in the parent.
+
 Determinism: a seeded ``Random`` over index-ordered domains and the integer
 fixed-point score make each anneal, and so the best of the fixed seed set,
 bit-for-bit reproducible.
@@ -50,17 +60,27 @@ Design notes: ``docs/source/compiler/sa_co_optimization.md``.
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import ctypes
+import gc
 import heapq
 import keyword
 import math
+import os
+import pickle
 import random as rnd
+import selectors
+import signal
 import statistics
+import sys
+import threading
 import time
+import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Callable, Optional, cast
+from typing import TYPE_CHECKING, Any, Callable, NoReturn, Optional, Union, cast
 
 import sympy
 
@@ -88,7 +108,7 @@ from torch_spyre._inductor.scratchpad.lx_relayout import ChosenRelayout
 from torch_spyre._C import NativePermutationLayoutSolver
 from torch_spyre._inductor import config as spyre_config
 from torch_spyre._inductor.scratchpad import utils
-from torch_spyre._inductor.logging_utils import get_inductor_logger
+from torch_spyre._inductor.logging_utils import get_inductor_logger, warn_once
 from torch_spyre._inductor.pass_utils import iteration_space_from_op
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -740,8 +760,8 @@ class _ViewRelation(_EdgeRelation):
 
 # The joint state ``(pi, W)`` as :meth:`SaCoOptimizingSolver._snapshot` takes it:
 # the packer, the division vector, the eligible count and mask, the relayout copies
-# switched on, and the ones eligible. Only ``_snapshot``, ``_copy_snapshot`` and
-# ``_adopt`` look inside.
+# switched on, and the ones eligible. Only ``_snapshot``, ``_copy_snapshot``,
+# ``_adopt`` and ``_adopt_child_result`` (which builds one by position) look inside.
 _Snapshot = tuple[
     NativePermutationLayoutSolver,
     list[DivisionConfig],
@@ -762,6 +782,179 @@ class _RestartResult:
     snapshot: _Snapshot
 
 
+@dataclass(frozen=True)
+class _ChildResult:
+    """One anneal's outcome as a forked child sends it back: the best-seen
+    state in a picklable form, which the parent rebuilds.
+
+    No config, packer or source crosses the process boundary: only plain
+    values and, for a generated division, the ``CoreDivision`` itself. The
+    permutation, with the sizes, eligibility and lifetimes, determines the
+    placement, so the parent can rebuild the packer from it; it then checks
+    the addresses and score it gets against ``addresses`` and ``score``. The
+    relayout and eligibility state is sent as the child tracked it, so the
+    write-back's recount still checks that tracking.
+    """
+
+    seed: int
+    score: int  # fixed point, as :meth:`SaCoOptimizingSolver._score` returns it
+    steps: int
+    permutation: tuple[int, ...]
+    # :meth:`SaCoOptimizingSolver._resident_addresses` of the state.
+    addresses: tuple[Optional[int], ...]
+    # Per buffer, ``("menu", menu_index)`` for a config from its menu, else
+    # ``("gen", division)`` for one its generated source made.
+    divisions: tuple[tuple[str, Any], ...]
+    relayout_on: tuple[int, ...]
+    n_eligible: int
+    eligible_mask: bytes
+    eligible_copies: tuple[int, ...]
+
+
+_AnyRestartResult = Union[_RestartResult, _ChildResult]
+
+# ``prctl`` option that sends the calling process a signal when the thread that
+# forked it exits (``<linux/prctl.h>``).
+_PR_SET_PDEATHSIG = 1
+
+# A forked restart worker still running this many times as long as the first
+# worker to finish took, per restart, is killed and its restarts run again in
+# the parent; never before _STRAGGLER_FLOOR_S seconds. Anneals of one graph take
+# about as long as each other, so only a hung or starved worker gets that far.
+# config.sa_coopt_parallel_timeout_seconds bounds every worker, including when
+# none finishes.
+_STRAGGLER_FACTOR = 4.0
+_STRAGGLER_FLOOR_S = 10.0
+
+
+class _DeferredSignals:
+    """Holds back the Python-level signal handlers while the parent forks a
+    child and records its pid, and while it reaps one and forgets it, so that a
+    ``KeyboardInterrupt`` (or a ``SystemExit`` from a host's ``SIGTERM``
+    handler) cannot land between the two and leave a child unknown, or kill a
+    pid already reaped.
+
+    Blocking the signals with ``pthread_sigmask`` would not do it: the mask is
+    per thread, the kernel then delivers the signal to another thread of a
+    multithreaded process, and CPython still runs the Python handler in the main
+    thread at its next bytecode check. So while active, every Python-level
+    handler is swapped for one that records the signal, and :meth:`release`
+    puts the handlers back and runs them for what was recorded. Only the main
+    thread runs Python handlers, so on any other thread no signal can raise
+    into this code at all, and this does nothing.
+
+    A forked child inherits the recording handlers and calls :meth:`release`
+    itself, with ``since`` so it replays only the signals it caught after the
+    fork, not the parent's.
+    """
+
+    def __init__(self) -> None:
+        self._saved: dict[int, Callable[..., Any]] = {}
+        self._caught: list[tuple[int, Any]] = []
+
+    def __enter__(self) -> _DeferredSignals:
+        if threading.current_thread() is not threading.main_thread():
+            return self
+        for signum in signal.valid_signals():
+            try:
+                handler = signal.getsignal(signum)
+                if callable(handler):
+                    signal.signal(signum, self._record)
+                    self._saved[signum] = handler
+            except (OSError, ValueError):  # not settable, or not the main interpreter
+                continue
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.release()
+
+    def _record(self, signum: int, frame: Any) -> None:
+        self._caught.append((signum, frame))
+
+    @property
+    def caught(self) -> int:
+        """How many signals were recorded so far."""
+        return len(self._caught)
+
+    def release(self, since: int = 0) -> None:
+        """Put the handlers back and run each for the signals recorded, from
+        the ``since``-th on, in order; a handler that raises (as
+        ``default_int_handler`` does) stops the rest."""
+        saved, self._saved = self._saved, {}
+        caught, self._caught = self._caught[since:], []
+        for signum, handler in saved.items():
+            signal.signal(signum, handler)
+        for signum, frame in caught:
+            saved[signum](signum, frame)
+
+
+def _die_with_parent(parent: int) -> None:
+    """In a forked child: have the kernel kill this process when ``parent``
+    dies, so a parent killed mid-solve leaves no anneal running.
+
+    Best-effort, and Linux only. The signal fires when the *thread* that
+    forked exits, which here is the one waiting on the children. The parent
+    can die between the fork and the ``prctl``, so ``getppid`` is checked
+    after it.
+
+    ``prctl`` is variadic. Its fixed argument is declared and the rest are
+    passed typed, so ctypes makes a variadic call (``ffi_prep_cif_var``): on
+    some ABIs, ppc64le among them, a variadic callee expects stack space from
+    its caller that a plain call does not provide."""
+    if sys.platform.startswith("linux"):
+        try:
+            prctl = ctypes.CDLL(None).prctl
+            prctl.argtypes = [ctypes.c_int]
+            prctl.restype = ctypes.c_int
+            ulong = ctypes.c_ulong
+            prctl(
+                _PR_SET_PDEATHSIG, ulong(signal.SIGKILL), ulong(0), ulong(0), ulong(0)
+            )
+        except (OSError, AttributeError):
+            pass
+    if os.getppid() != parent:
+        os._exit(1)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view) :]
+
+
+def _reap(pid: int) -> Optional[int]:
+    """Wait for child ``pid`` and return its wait status, or ``None`` if it
+    cannot be had: with ``SIGCHLD`` ignored, the kernel reaps children
+    itself."""
+    try:
+        return os.waitpid(pid, 0)[1]
+    except ChildProcessError:
+        return None
+
+
+def _decode_child(
+    data: bytes, status: Optional[int], seeds: Sequence[int]
+) -> Optional[list[_ChildResult]]:
+    """What a child that ran ``seeds`` sent back, or ``None`` if it failed:
+    it exited non-zero or by a signal (``status`` as ``waitpid`` reports it;
+    ``None`` when unknown, which leaves the payload to decide), or what it
+    sent is truncated, does not unpickle, or is not one result per seed, in
+    order."""
+    if status is not None and os.waitstatus_to_exitcode(status) != 0:
+        return None
+    try:
+        results = pickle.loads(data)
+    except Exception:
+        return None
+    if not isinstance(results, list) or not all(
+        isinstance(r, _ChildResult) for r in results
+    ):
+        return None
+    if [r.seed for r in results] != list(seeds):
+        return None
+    return results
+
+
 class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
     """SA joint core-division + LX-placement engine.
 
@@ -772,7 +965,8 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
     The search is fully determined by the module constants above and by
     ``config.sa_coopt_restarts`` and ``config.sa_coopt_steps_per_buffer``: the
     result is the best of a fixed seed set, so it is bit-for-bit reproducible.
-    There is nothing to configure per call.
+    ``config.sa_coopt_parallel`` and the CPU count decide only where the
+    restarts run. There is nothing to configure per call.
 
     Args:
         buffers: the buffers to plan, in the allocator's order. Declared as
@@ -849,6 +1043,12 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         # Per-restart (seed, score, steps), the winner's seed, and timing; the
         # allocator copies it into the cost-expression dump.
         self.last_solve_stats: dict = {}
+        # The processes the restarts ran in, and the forked ones that failed
+        # (set in _solve_restarts).
+        self._workers = 1
+        self._failed_workers = 0
+        # Of the failed ones, those killed past their deadline (see _collect).
+        self._timed_out_workers = 0
         # Number of buffers passing :meth:`_eligible` under the live ``W``,
         # carried by the two ripple sites as the change over the buffers a move
         # can change.
@@ -923,9 +1123,262 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         self._flippable_ops = self._flippable()
         self._seed_state = self._snapshot()
 
-    def _solve_restarts(self, seeds: Iterable[int]) -> list[_RestartResult]:
-        """One restart per seed, in sequence, in seed order."""
-        return [self._run_restart(seed) for seed in seeds]
+    def _solve_restarts(self, seeds: Iterable[int]) -> list[_AnyRestartResult]:
+        """One restart per seed: in forked children when
+        :meth:`_pool_size` allows more than one process, else in sequence, in
+        seed order. Records the pool in ``_workers`` and ``_failed_workers``
+        for the stats."""
+        seeds = list(seeds)
+        workers = self._pool_size(len(seeds))
+        self._workers = workers
+        self._failed_workers = 0
+        self._timed_out_workers = 0
+        if workers == 1:
+            return [self._run_restart(seed) for seed in seeds]
+        return self._fork_restarts(seeds, workers)
+
+    @staticmethod
+    def _pool_size(n: int) -> int:
+        """Processes to spread ``n`` restarts over: 1 (run in sequence) for a
+        single restart, with ``config.sa_coopt_parallel`` off, with one CPU, or
+        where ``os.fork`` does not exist; else one per CPU of this rank's share
+        (``config.get_rank_cpu_count``: every tensor-parallel rank on the host
+        solves at once), at most one per restart. A daemonic caller forks too
+        (see :meth:`_fork_restarts`)."""
+        if n == 1 or not spyre_config.sa_coopt_parallel or not hasattr(os, "fork"):
+            return 1
+        return max(1, min(n, spyre_config.get_rank_cpu_count()))
+
+    def _fork_restarts(self, seeds: list[int], workers: int) -> list[_AnyRestartResult]:
+        """Run ``seeds`` in ``workers`` forked children, child j running
+        ``seeds[j::workers]`` in sequence, and collect their results; re-run
+        in this process the seeds of any child that failed.
+
+        Plain ``os.fork``, not ``multiprocessing``: a daemonic process (a vLLM
+        tensor-parallel worker, which compiles) may not start
+        ``multiprocessing`` children, and the solver state cannot be pickled
+        for anything but a fork. Round-robin and static, with no work queue:
+        anneals of one graph take about as long as each other, and a child
+        running several seeds reuses the memo caches its first one warmed,
+        which by the restart-k invariant changes no trajectory.
+
+        A failed child, whatever the cause (refused fork, non-zero exit, a
+        signal, a bad payload, or a deadline passed: see :meth:`_collect`),
+        costs only time: its seeds run again here and, by determinism, give the
+        same results, while a real bug in the anneal raises again here with its
+        own exception and traceback.
+        """
+        shares = [seeds[j::workers] for j in range(workers)]
+        parent = os.getpid()
+        # Per share whose child started: its pid until reaped, and the read
+        # end of its pipe until closed.
+        pids: dict[int, int] = {}
+        fds: dict[int, int] = {}
+        sent: list[Optional[list[_ChildResult]]] = [None] * workers
+        started = time.monotonic()
+        try:
+            # Forking a multi-threaded process warns (Python 3.12+), since a
+            # child that takes a lock another thread held can hang. The child
+            # here runs only Python, sympy and the native packer: no torch op,
+            # OpenMP pool or device call, so it takes none of those locks, and
+            # torch_spyre's own after-fork hook marks it unable to start the
+            # runtime. CPython re-initialises the logging locks itself. Should
+            # a child hang all the same, its deadline ends it (_collect).
+            # catch_warnings swaps the process-wide filters, so while the
+            # children are forked this also hides the same warning from any
+            # other thread's fork; it is the standard idiom, and the only
+            # warning it hides is this one.
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", message=r".*fork\(\)", category=DeprecationWarning
+                )
+                for j, share in enumerate(shares):
+                    self._fork_child(j, share, parent, pids, fds)
+            self._collect(shares, pids, fds, sent, started)
+        finally:
+            # Only when interrupted (KeyboardInterrupt, say): leave no child
+            # behind, running or unreaped.
+            with _DeferredSignals():
+                for fd in fds.values():
+                    os.close(fd)
+                for pid in pids.values():
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGKILL)
+                    _reap(pid)
+                fds.clear()
+                pids.clear()
+
+        results: list[_AnyRestartResult] = []
+        for share, got in zip(shares, sent):
+            if got is None:
+                self._failed_workers += 1
+                results.extend(self._run_restart(seed) for seed in share)
+            else:
+                results.extend(got)
+        if self._failed_workers:
+            warn_once(
+                logger,
+                "restart_child_failed",
+                "SA co-optimizer: %d of %d forked restart worker(s) failed, %d of "
+                "them past their deadline; their restarts ran again in this "
+                "process (same result, more time)",
+                self._failed_workers,
+                workers,
+                self._timed_out_workers,
+            )
+        return results
+
+    def _collect(
+        self,
+        shares: list[list[int]],
+        pids: dict[int, int],
+        fds: dict[int, int],
+        sent: list[Optional[list[_ChildResult]]],
+        started: float,
+    ) -> None:
+        """Read every child's pipe as data arrives, until each one's write end
+        closes or its deadline passes, and set ``sent[j]`` to what child j sent
+        (``None`` if it failed). Each child is reaped, and dropped from
+        ``pids`` and ``fds``, as it finishes.
+
+        A child's deadline is ``config.sa_coopt_parallel_timeout_seconds``
+        after ``started`` (none if non-positive). Once the first child
+        finishes, every other one's deadline also becomes
+        ``_STRAGGLER_FACTOR`` times as long as that child took, scaled by the
+        number of seeds each runs, and at least ``_STRAGGLER_FLOOR_S``. A child
+        past its deadline is killed, counted in ``_timed_out_workers``, and its
+        seeds re-run like any failed child's. The pipes are read all at once
+        rather than in order, so a child's write never waits on another's.
+        """
+        limit = spyre_config.sa_coopt_parallel_timeout_seconds
+        deadline = {j: started + limit if limit > 0 else math.inf for j in fds}
+        chunks: dict[int, list[bytes]] = {j: [] for j in fds}
+        straggler_set = False
+        with selectors.DefaultSelector() as selector:
+            for j, fd in fds.items():
+                selector.register(fd, selectors.EVENT_READ, j)
+            while fds:
+                now = time.monotonic()
+                for j in [j for j in fds if deadline[j] <= now]:
+                    self._end_child(j, pids, fds, selector, kill=True)
+                    self._timed_out_workers += 1
+                if not fds:
+                    break
+                wait = min(deadline[j] for j in fds) - now
+                ready = selector.select(None if wait == math.inf else max(0.0, wait))
+                for key, _ in ready:
+                    j = key.data
+                    chunk = os.read(fds[j], 1 << 20)
+                    if chunk:
+                        chunks[j].append(chunk)
+                        continue
+                    status = self._end_child(j, pids, fds, selector, kill=False)
+                    sent[j] = _decode_child(b"".join(chunks.pop(j)), status, shares[j])
+                    if sent[j] is not None and not straggler_set:
+                        straggler_set = True
+                        took = time.monotonic() - started
+                        for k in fds:
+                            allowed = _STRAGGLER_FACTOR * took * len(shares[k])
+                            allowed /= len(shares[j])
+                            deadline[k] = min(
+                                deadline[k],
+                                started + max(_STRAGGLER_FLOOR_S, allowed),
+                            )
+
+    @staticmethod
+    def _end_child(
+        j: int,
+        pids: dict[int, int],
+        fds: dict[int, int],
+        selector: selectors.BaseSelector,
+        kill: bool,
+    ) -> Optional[int]:
+        """Close child j's pipe, kill it first if ``kill``, reap it, and drop
+        it from ``pids`` and ``fds``; return its wait status as :func:`_reap`
+        does. Signals are deferred, so an interrupt cannot leave a reaped pid
+        in ``pids`` for the cleanup to kill after its number is reused."""
+        with _DeferredSignals():
+            fd = fds.pop(j)
+            selector.unregister(fd)
+            os.close(fd)
+            pid = pids[j]
+            if kill:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+            status = _reap(pid)
+            del pids[j]
+        return status
+
+    def _fork_child(
+        self,
+        j: int,
+        seeds: list[int],
+        parent: int,
+        pids: dict[int, int],
+        fds: dict[int, int],
+    ) -> None:
+        """Fork child j, which runs ``seeds`` and writes their results to a
+        pipe, and record its pid and the pipe's read end in ``pids`` and
+        ``fds``; record nothing if the pipe or the fork failed. The new child
+        closes the read ends of the children already in ``fds``.
+
+        Signals are deferred from the fork until the pid is recorded, so an
+        interrupt in between cannot leave a child that the cleanup does not
+        know about, and in the child until it is inside the ``try`` that ends
+        in ``os._exit``, so it cannot unwind into the parent's code."""
+        try:
+            read_fd, write_fd = os.pipe()
+        except OSError:
+            return
+        read_ends = list(fds.values())
+        with _DeferredSignals() as deferred:
+            before_fork = deferred.caught
+            try:
+                pid = os.fork()
+            except OSError:
+                os.close(read_fd)
+                os.close(write_fd)
+                return
+            if pid == 0:
+                # The child keeps only its own write end. An earlier child's
+                # read end held open here would keep that child's write from
+                # failing, which is how it stops if the parent dies where
+                # PR_SET_PDEATHSIG does not exist. Whatever happens, the child
+                # never returns into the parent's code.
+                try:
+                    deferred.release(since=before_fork)
+                    for fd in (read_fd, *read_ends):
+                        os.close(fd)
+                    self._child_main(seeds, write_fd, parent)
+                finally:
+                    os._exit(1)
+            pids[j], fds[j] = pid, read_fd
+            # Closed before the next fork, so no later child holds this write
+            # end open and the read sees EOF once this child exits.
+            os.close(write_fd)
+
+    def _child_main(self, seeds: list[int], fd: int, parent: int) -> NoReturn:
+        """The body of a forked child: run ``seeds``, write the pickled list
+        of their :class:`_ChildResult` to ``fd``, and exit.
+
+        First moves every object inherited from the parent into the garbage
+        collector's permanent generation (``gc.freeze``), so a collection here
+        never walks them: touching each one's header would copy most of a
+        large compiling process's heap, page by page.
+
+        Always ends in ``os._exit``, so no atexit handler, finalizer or
+        torch_spyre shutdown hook of the parent's runs here: 0 once everything
+        is written, 1 after any exception. The exception itself is not sent;
+        the parent re-runs the seeds and gets it first-hand."""
+        code = 1
+        try:
+            gc.freeze()
+            _die_with_parent(parent)
+            results = [self._child_result(self._run_restart(seed)) for seed in seeds]
+            _write_all(fd, pickle.dumps(results, protocol=pickle.HIGHEST_PROTOCOL))
+            code = 0
+        finally:
+            os._exit(code)
 
     def _run_restart(self, seed: int) -> _RestartResult:
         """One anneal from the seed state with ``seed``, returning its best-seen
@@ -944,14 +1397,18 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
         self._best_score = self._score()
         self._best_snap = self._snapshot()
 
-    def _install(self, result: _RestartResult) -> None:
-        """Make ``result`` the live state and publish its score. The engine
-        must not mutate the state after this: ``best_score`` describes it, and
-        the write-back reads it."""
+    def _install(self, result: _AnyRestartResult) -> None:
+        """Make ``result`` the live state and publish its score: adopt an
+        in-process restart's snapshot, or rebuild a forked child's state. The
+        engine must not mutate the state after this: ``best_score`` describes
+        it, and the write-back reads it."""
+        if isinstance(result, _ChildResult):
+            self._adopt_child_result(result)
+        else:
+            self._adopt(result.snapshot)
         self.best_score = result.score
-        self._adopt(result.snapshot)
 
-    def _record_restarts(self, results: list[_RestartResult], wall_s: float) -> None:
+    def _record_restarts(self, results: list[_AnyRestartResult], wall_s: float) -> None:
         """Fill :attr:`last_solve_stats` from ``results`` (sorted, winner
         first) and log the solve."""
         ns = _fixed_to_ns
@@ -963,7 +1420,10 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             ],
             "winner_seed": winner.seed,
             "steps_per_restart": self._steps,
-            "workers": 1,
+            # Processes the restarts were spread over (1: in sequence), and how
+            # many of those children failed and had their seeds re-run here.
+            "workers": self._workers,
+            "failed_workers": self._failed_workers,
             "wall_s": wall_s,
         }
         for r in sorted(results, key=lambda r: r.seed):
@@ -975,12 +1435,13 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             )
         logger.info(
             "SA co-optimizer: best of %d restart(s) is seed %d at %.1f ns "
-            "(spread %.1f ns) in %.2f s",
+            "(spread %.1f ns) in %.2f s on %d worker(s)",
             len(results),
             winner.seed,
             ns(winner.score),
             ns(results[-1].score - winner.score),
             wall_s,
+            self._workers,
         )
 
     def _build_score_fn(self, cost_expr: Optional[sympy.Expr]):
@@ -2579,6 +3040,88 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             self._relayout_on,
             self._eligible_copies,
         ) = snap
+
+    def _child_result(self, result: _RestartResult) -> _ChildResult:
+        """``result`` in the form a forked child sends back. Adopts its
+        snapshot to read it, so the snapshot is dead afterwards, as after
+        :meth:`_adopt`; the next restart starts from a fresh copy of the seed
+        state anyway."""
+        self._adopt(result.snapshot)
+        return _ChildResult(
+            seed=result.seed,
+            score=result.score,
+            steps=result.steps,
+            permutation=tuple(self.packer.permutation),
+            addresses=tuple(self._resident_addresses()),
+            divisions=tuple(
+                ("gen", config.division)
+                if config.menu_index is None
+                else ("menu", config.menu_index)
+                for config in self.chosen
+            ),
+            relayout_on=tuple(sorted(self._relayout_on)),
+            n_eligible=self._n_eligible,
+            eligible_mask=bytes(self._eligible_mask),
+            eligible_copies=tuple(sorted(self._eligible_copies)),
+        )
+
+    def _adopt_child_result(self, result: _ChildResult) -> None:
+        """Rebuild the state a forked child sent back and make it the live
+        state, then check that it places and scores as the child said.
+
+        A menu config maps back to the menu's own object, which keeps its
+        ``menu_index`` and ``position_disambiguates``; a generated one goes
+        through its source's ``config_for``, the only source that makes
+        configs without a position. The tracked eligibility is installed as
+        sent, not recounted, so the write-back's recount
+        (:meth:`_check_tracked_eligibility`) still checks the child's tracking.
+        The packer is rebuilt the way the seed packer is built, from this
+        state's per-core sizes, the child's permutation, and the eligibility.
+
+        Raises ``RuntimeError`` if the rebuilt state's addresses or score
+        differ from the child's: that would mean the placement or the score
+        depends on something the result does not carry, and the plan written
+        back must be the one that was scored."""
+        chosen = []
+        for idx, (kind, value) in enumerate(result.divisions):
+            if kind == "menu":
+                chosen.append(self._menus[idx].configs[value])
+                continue
+            source = self._sources[idx]
+            if not isinstance(source, _GeneratedDivisions):
+                raise RuntimeError(
+                    f"SA co-optimizer: a forked restart sent a generated division "
+                    f"for {self._bufs[idx].name}, which only has a menu"
+                )
+            chosen.append(source.config_for(value))
+        sizes = [self._per_core_size(i, config) for i, config in enumerate(chosen)]
+        eligible_mask = bytearray(result.eligible_mask)
+        packer = NativePermutationLayoutSolver(
+            self._lifetime_buffers(sizes),
+            list(result.permutation),
+            self.limit,
+            self.alignment,
+            eligible=[bool(flag) for flag in eligible_mask],
+        )
+        self._adopt(
+            (
+                packer,
+                chosen,
+                result.n_eligible,
+                eligible_mask,
+                set(result.relayout_on),
+                set(result.eligible_copies),
+            )
+        )
+        addresses = tuple(self._resident_addresses())
+        score = self._score()
+        if addresses != result.addresses or score != result.score:
+            raise RuntimeError(
+                f"SA co-optimizer: the state rebuilt from restart seed "
+                f"{result.seed}'s forked child differs from the one it scored "
+                f"(score {score} vs {result.score}, addresses "
+                f"{'equal' if addresses == result.addresses else 'differ'})"
+            )
 
     # -- move selection & execution -----------------------------------------
 

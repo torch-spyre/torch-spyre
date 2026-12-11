@@ -638,6 +638,84 @@ class AutomatedCoarseTilingTests(
             self, factory(self), params["solver_method"]
         )
 
+    # ------------------------------------------------------------------
+    # Parallel SA restarts
+    # ------------------------------------------------------------------
+    def _compile_recording_sa_plans(self, case: "_TilingCase", parallel: bool):
+        """Compile ``case`` with the SA's auto tiling at four restarts, in
+        forked children or in sequence, and return the device result, the
+        tiling, and per solve what it wrote back."""
+        plans = []
+        real = sa.SaCoOptimizingSolver.plan_layout_and_core_divisions
+
+        def plan(solver, cost_expr=None):
+            out = real(solver, cost_expr)
+            stats = dict(solver.last_solve_stats)
+            plans.append(
+                SimpleNamespace(
+                    view=[
+                        (
+                            b.name,
+                            b.chosen_division,
+                            str(b.core_divisions[b.chosen_division]),
+                            b.address,
+                            b.spill_reason,
+                        )
+                        for b in out
+                    ],
+                    workers=(stats.pop("workers"), stats.pop("failed_workers")),
+                    stats={k: v for k, v in stats.items() if k != "wall_s"},
+                    # Buffers whose winning division is generated and tiled.
+                    generated_tiled=[
+                        b.name
+                        for b, config in zip(out, solver.chosen)
+                        if config.menu_index is None and not config.tiling.is_untiled
+                    ],
+                )
+            )
+            return out
+
+        with (
+            patch.object(
+                sa.SaCoOptimizingSolver, "plan_layout_and_core_divisions", plan
+            ),
+            ts_inductor_config.patch(
+                sa_coopt_restarts=4, sa_coopt_parallel=parallel, num_cpus=2
+            ),
+        ):
+            _, device, tiling = self._compile_and_collect(
+                case, (), layout_solver="simulated_annealing", auto_tiling=True
+            )
+        return device, tiling, plans
+
+    def test_sa_parallel_restarts_send_back_a_generated_tiled_division(self):
+        """A forked restart sends its divisions back pickled, and a generated
+        tiled ``CoreDivision`` carries Inductor index symbols; the card-free
+        corpus has no generated divisions at all. Parallel and sequential
+        restarts must give the same plan, tiling and kernel results."""
+        case = self._mlp_case()
+        seq_device, seq_tiling, seq_plans = self._compile_recording_sa_plans(
+            case, parallel=False
+        )
+        torch.compiler.reset()
+        par_device, par_tiling, par_plans = self._compile_recording_sa_plans(
+            case, parallel=True
+        )
+        self.assertTrue(par_plans, "the SA solved nothing")
+        self.assertEqual(len(par_plans), len(seq_plans))
+        for seq, par in zip(seq_plans, par_plans):
+            self.assertEqual(seq.workers, (1, 0))
+            self.assertEqual(par.workers, (2, 0), "the restarts did not fork")
+            self.assertEqual(par.view, seq.view)
+            self.assertEqual(par.stats, seq.stats)
+            self.assertEqual(par.generated_tiled, seq.generated_tiled)
+        self.assertTrue(
+            any(p.generated_tiled for p in par_plans),
+            "no winning division is both generated and tiled, so none crossed the pipe",
+        )
+        self.assertEqual(_describe(par_tiling), _describe(seq_tiling))
+        self.assertTrue(torch.equal(par_device, seq_device))
+
 
 # ---------------------------------------------------------------------------
 # Read-distance (span-limit) enforcement on the discovery path
