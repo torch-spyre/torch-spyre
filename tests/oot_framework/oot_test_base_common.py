@@ -53,6 +53,7 @@ from oot_framework.oot_upstream_patcher import (
     _OOTTestTypeMarkerPatcher,
 )
 from oot_framework.oot_test_config_models import (
+    GlobalConfig,
     OOTTestConfig,
     OpsNamedItem,
     Precision,
@@ -78,6 +79,7 @@ from oot_framework.oot_test_utilities import (
     _select_entry_for_variant,
     _extract_op_name_from_method,
     _OOT_PLATFORM_ARCH,
+    effective_suite_global,
 )
 
 warnings.filterwarnings("ignore", category=pytest.PytestUnknownMarkWarning)
@@ -199,30 +201,46 @@ class OOTTestBase(PrivateUse1TestBase):  # type: ignore[name-defined]  # noqa: F
 
         config: OOTTestConfig = load_yaml_config(path)
 
+        file_entry: FileEntry = resolve_current_file(config, path)
+
+        # In a multi-config (merged) run the top-level global section is the
+        # UNION of every source config's lists (superset semantics, see
+        # merge_yaml_configs/_deep_merge_globals). Unioning supported_dtypes
+        # across suites with different dtype support silently disables dtype
+        # filtering for the narrower suite -- e.g. an upstream-beta config
+        # (bfloat16/bool/float16/float32/int64) merged with a model-ops
+        # config (all dtypes) stops skipping complex/float64/unsigned
+        # variants of the beta files and they fail as mandatory_success
+        # (issues #7039/#7040). merge_yaml_configs() therefore threads each
+        # source config's own global onto its file entries as
+        # FileEntry.suite_global; prefer it over the merged union when set
+        # (effective_suite_global). A file whose source config declared no
+        # global falls back to the merged top-level global, which is also
+        # what a single-config run uses.
+        global_config: GlobalConfig = effective_suite_global(
+            file_entry, config.global_config
+        )
+
         # global op filtering and overrides
-        cls._supported_ops = config.global_config.resolved_supported_ops()
-        op_configs = config.global_config.resolved_supported_ops_config()
+        cls._supported_ops = global_config.resolved_supported_ops()
+        op_configs = global_config.resolved_supported_ops_config()
         if op_configs:
             apply_op_config_overrides(op_configs)
             cls.SUPPORTED_OPS_CONFIG = op_configs
 
         # global modules filtering and overrides
-        cls._supported_modules = config.global_config.resolved_supported_modules()
-        module_configs = config.global_config.resolved_supported_modules_config()
+        cls._supported_modules = global_config.resolved_supported_modules()
+        module_configs = global_config.resolved_supported_modules_config()
         if module_configs:
             cls.SUPPORTED_MODULES_CONFIG = module_configs
             # Register module input generators for modules with inline inputs
             cls._register_module_input_generators(module_configs)
 
-        cls.GLOBAL_SUPPORTED_DTYPES = config.global_config.resolved_supported_dtypes()
-        cls.GLOBAL_DTYPE_PRECISION = (
-            config.global_config.resolved_supported_dtypes_precision()
-        )
+        cls.GLOBAL_SUPPORTED_DTYPES = global_config.resolved_supported_dtypes()
+        cls.GLOBAL_DTYPE_PRECISION = global_config.resolved_supported_dtypes_precision()
         cls.GLOBAL_DTYPE_FORCE_XFAIL = (
-            config.global_config.resolved_supported_dtypes_force_xfail()
+            global_config.resolved_supported_dtypes_force_xfail()
         )
-
-        file_entry: FileEntry = resolve_current_file(config, path)
 
         # Prefer file_entry.labels: for a multi-config directory run,
         # merge_yaml_configs() threads each source config's own
