@@ -64,6 +64,7 @@ from .kernel_cache import (
     register_precomputed_key,
     resolve_precomputed_key,
     save_symbol_kinds,
+    _get_torch_spyre_version,
     _move_to_failed_dir,
 )
 
@@ -246,6 +247,18 @@ def _compile_to_dir(
     return symbol_kinds
 
 
+def _launch_spec_provenance() -> dict:
+    """What wrote the spec: the torch-spyre version the kernel cache keys on.
+
+    Empty when the build carries no version (a wheel built without
+    setuptools_scm), so the spec is still written, just without it.
+    """
+    try:
+        return {"torch_spyre": _get_torch_spyre_version()}
+    except RuntimeError:
+        return {}
+
+
 def _write_launch_spec(
     compile_dir: str,
     kernel_name: str,
@@ -277,6 +290,7 @@ def _write_launch_spec(
             bundle_symbolic_args=_spyre_config.bundle_symbolic_args,
             emitter=emitter,
             symbol_kinds=symbol_kinds,
+            provenance=_launch_spec_provenance(),
         )
         save_launch_spec(compile_dir, spec.to_dict())
     except Exception:  # noqa: BLE001 - a missing spec must not fail a compile

@@ -73,6 +73,40 @@ from torch_spyre._inductor.codegen.kernel_launchspec import (
 # ---------------------------------------------------------------------------
 
 
+class LaunchSpecVersionWarning(UserWarning):
+    """The folder was compiled by a different torch-spyre than the one running."""
+
+
+def _running_torch_spyre_version() -> Optional[str]:
+    """This torch-spyre's version, the string the producer records; None if unset."""
+    try:
+        from torch_spyre._version import __version__
+    except ImportError:
+        return None
+    return __version__
+
+
+def _warn_on_provenance(spec, path) -> None:
+    """Warn when the spec was written by a different torch-spyre than this one.
+
+    Only a warning: what a slot kind or a layout name means can change between
+    versions, but whether the spec can be read is ``version``'s job and whether
+    the tensors fit is the layout check's. A spec without the field, or a build
+    without a version, says nothing to compare, so it stays silent.
+    """
+    written = spec.provenance.get("torch_spyre")
+    running = _running_torch_spyre_version()
+    if not written or not running or written == running:
+        return
+    warnings.warn(
+        f"{path}: compiled by torch-spyre {written}, but this is torch-spyre "
+        f"{running}; slot kinds and layouts can differ between versions, so "
+        "check the results",
+        LaunchSpecVersionWarning,
+        stacklevel=3,
+    )
+
+
 def load_kernelspec(path):
     """``path``'s launch spec as a ``LaunchSpec``, or None when it has none.
 
@@ -82,11 +116,18 @@ def load_kernelspec(path):
     that are only known at launch, and ``spec.caller_passes_pool`` whether a
     pool tensor must be prepended.
 
+    Warns with ``LaunchSpecVersionWarning`` when the folder was compiled by a
+    different torch-spyre than the one running.
+
     Imported lazily, like ``_launch``: this package does not list torch-spyre
     as an install dependency, though a launch needs it present.
     """
     raw = load_launch_spec(str(path))
-    return None if raw is None else LaunchSpec.from_dict(raw)
+    if raw is None:
+        return None
+    spec = LaunchSpec.from_dict(raw)
+    _warn_on_provenance(spec, path)
+    return spec
 
 
 def _symbol_kinds_from_spec(spec) -> list:
