@@ -2891,6 +2891,14 @@ class TestSympyExprToCpSatPrinter(TestCase):
                             ArgTraffic("buf1", "output", False, 64),
                         ],
                         is_matmul=True,
+                        # An 8x2 @ 2x8 product split 2x4 over the 8 cores.
+                        matmul_macs=128,
+                        matmul_rows_per_core=4,
+                        matmul_cols_per_core=2,
+                        matmul_a_bytes=8 * 2 * 2,
+                        matmul_b_bytes=2 * 8 * 2,
+                        matmul_m_split=2,
+                        matmul_n_split=4,
                     )
                 ]
             )

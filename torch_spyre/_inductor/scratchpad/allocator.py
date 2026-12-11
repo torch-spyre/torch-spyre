@@ -189,7 +189,6 @@ _COST_PARAMS = CostParams(
     # whereas the default gives max(compute, mem_t)
     # which optimizes compute only when there's a matmul
     overlap_gamma=0.46,
-    use_bundled_cost_model=False,
     # The coarse underfill and LX-spill derates: zero exponents drop the tile height
     # from both (``rpc**0 == 1``) and the 1.0 cap pins the underfill there, so each
     # derate is exactly 1. CP-SAT cannot lower their fractional powers of a symbolic

@@ -437,7 +437,7 @@ def test_batch_split_latency_changes_the_cost_and_is_explained():
             loop_trip=8,
         )
 
-    p = CostParams(use_bundled_cost_model=False)
+    p = CostParams()
     disabled = dataclasses.replace(p, mm_batch_split_ns_per_step=0)
     batch, rows = bmm(2), bmm(8)
     assert predict_ops([batch], disabled) == pytest.approx(
@@ -447,9 +447,6 @@ def test_batch_split_latency_changes_the_cost_and_is_explained():
     assert "batched-matmul batch splits: +64.00 us" in explain([batch], p)
     assert "batched-matmul batch splits" not in explain([rows], p)
     assert "batched-matmul batch splits" not in explain([batch], disabled)
-    assert "batched-matmul batch splits" not in explain(
-        [batch], dataclasses.replace(p, use_bundled_cost_model=True)
-    )
 
 
 def test_co_optimizer_prices_batch_splits_of_an_sdpa_scan(monkeypatch, tmp_path):
