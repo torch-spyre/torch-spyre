@@ -38,18 +38,22 @@ allocation. Sharded tensors are the smallest faithful implementation of that mod
   `mm`/`bmm` to one two-loader reduction, so every matmul shape the
   planner admits is a shard-local reduction with the same contract:
   exactly one pinned split, one core per shard, and a result whose
-  placement the planner records. Three shapes are admitted today; a
-  fourth, the row-parallel shape with both operands sharded on the
-  contraction dim, lands with #6979:
+  placement the planner records. Four shapes are admitted today:
   *batch-sharded bmm* (#6174): both operands `Shard(0)` with the same
   shard count, core *c* multiplies shard *c* of each, result `Shard(0)`;
   *row-sharded mm* (#6177): `x` `[T, d]` `Shard(0)` with a plain weight
-  every core reads whole, result `Shard(0)`; and *column-parallel mm*
+  every core reads whole, result `Shard(0)`; *column-parallel mm*
   (#6176): `W` `[K, N]` `Shard(1)` with `x` `[M, K]` a plain or
   `Replicate()`d graph input — core *c* reads all of `x`, multiplies it
   by its own columns of `W`, and writes its own columns of the result,
   so no data crosses cores and the result is sharded on its last dim
-  with `W`'s count (the first-MLP-layer / QKV-projection pattern). The
+  with `W`'s count (the first-MLP-layer / QKV-projection pattern); and
+  *row-parallel mm* (#6175): both operands sharded on the contraction
+  dim — `x` `[M, K]` `Shard(1)` with `w` `[K, N]` `Shard(0)` — core *c*
+  multiplies its own slices into a partial result, the partials are
+  combined across cores (as for split-K of an ordinary matmul), and the
+  result is an ordinary unsharded tensor (see the placement rules below
+  for the weight-storage caveat). The
   gate admits the output's last dim for 2-D, 3-D batched, and 4-D
   operands (measured: plain `x` `[B, T, d]` with `W` `[B, d, out]`
   `Shard(2)`, and the 4-D equivalent, both bit-exact); higher ranks
@@ -98,6 +102,20 @@ everything outside it fails at compile time with a specific message:
   read as a replica (see the placement table below). Operands
   sharded differently (`Shard(0)` with `Shard(1)`) are rejected with both
   placements named: combining them needs data movement between shards.
+  The one exception is the row-parallel matmul (#6175): both operands sharded on
+  their own contraction dim (a matched contraction pair, keyed structurally),
+  same shard count, equal shard extents — `x [M, K]` `Shard(1)` with the weight
+  `w [K, N]` `Shard(0)`, passed to `torch.mm`. The contraction symbol is
+  pinned to `num_shards`; each core multiplies its own slices into a partial
+  result, the backend combines the partials across cores (as for split-K of an
+  ordinary matmul), and the result is an ordinary unsharded tensor. The
+  same-dim rules above still govern every other op family.
+  The weight must be stored `[K, N]` and passed to `torch.mm`. `F.linear`'s
+  `[N, K]` convention is not supported on sharded operands: it reads the
+  weight through an in-graph transpose, and a transposed layout of sharded
+  storage is not chunk-addressable, so it fails closed (tracked in #7017).
+  Transpose the weight on the host (for example
+  `w_cpu.t().contiguous()`) before `to_sharded`.
 * **Unsharded operands are read-only replicas.** A pointwise op on a sharded
   tensor may also read a scalar (a replicated constant) or a plain unified
   graph input of the op's shape or broadcast to it, such as a bias along the
@@ -132,6 +150,19 @@ everything outside it fails at compile time with a specific message:
   `ReplicatedPlacement(copies=1)`. Only the one-copy read path exists, so a
   replica with any other copy count fails closed instead of compiling as a
   unified operand.
+* **Reductions of one sharded operand are admitted** (`sum`, `mean`,
+  `amax`/`amin`). Reducing only non-shard dims is *shard-local*: each core
+  reduces its own shard and the result stays sharded. Reducing the shard
+  dim is *cross-shard*: the shard dim is split across cores on the shard
+  boundaries and the backend combines the per-core partials, so the result
+  is an ordinary unsharded tensor. Other reduced dims may accompany the
+  shard dim — including a full reduction — they reduce locally inside each
+  core (only the shard dim is split). `mean` divides once by the global
+  reduced-element count — the whole tensor's element count for a full
+  reduction. Limits: the shard dim itself must not be the stick dim,
+  and a shard-local reduction over the stick dim is rejected (it would
+  change each shard's device layout); a reduction reading more than the
+  one sharded operand is the matmul family only.
 * Each shard must be a whole device dim of whole sticks: the shard keeps
   the global device layout's dim structure, the shard boundary falls on
   whole sticks for a last-dim shard (a stick cannot be split between
@@ -458,13 +489,13 @@ The Inductor side is led by
 whose `plan_sharded_hbm` admits a graph for sharded compilation or raises
 `Unsupported`. Its checks, in order:
 
-1. Pointwise ops and the matmul family of shard-local reductions (the
-   shapes in the Scope bullet above, planned by
-   `_plan_shard_local_reduction`) are admitted; pointwise ones run over
-   sharded operands of the op's shape
-   or broadcast to it along non-shard dims (the op-kind check is
-   generic — not limited to `add`); mixed dtypes, dynamic shapes, and
-   views of sharded inputs are rejected with specific messages. Each
+1. Pointwise ops, and the reduction shapes in the Scope bullets above
+   (single-sharded-operand reductions and the matmul family, planned by
+   `_plan_shard_local_reduction`), are admitted; pointwise ops run over
+   sharded operands of the op's shape or broadcast to it along non-shard
+   dims (the op-kind check is generic — not limited to `add`); mixed
+   dtypes, dynamic shapes, and views of sharded inputs are rejected with
+   specific messages. Each
    sharded read must be the plain contiguous walk of its own shape with
    the write's own iteration symbols (`_require_sharded_pointwise_read`):
    a flipped, permuted or relaid read can send a core outside its shard,

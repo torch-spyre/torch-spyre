@@ -928,6 +928,23 @@ torch.library.register_kernel("aten::floor_divide_.Tensor", ["spyre"])(
     _make_inplace_kernel(aten.floor_divide.default)
 )
 
+# fmod and remainder are not in COMPILED_OPS: their functional overloads run the
+# Spyre decomposition eagerly (see ``register_spyre_decompositions``), so
+# ``register_inplace_kernels`` does not derive their in-place siblings. Without
+# these registrations ``x.fmod_(y)``, ``x.remainder_(y)`` and ``x %= y`` reach
+# the ``{fmod,remainder}.Tensor_out`` composite, which has no Spyre kernel.
+for _inplace_op in (
+    aten.fmod_.Tensor,
+    aten.fmod_.Scalar,
+    aten.remainder_.Tensor,
+    aten.remainder_.Scalar,
+):
+    _sibling = _functional_sibling(_inplace_op)
+    assert _sibling is not None, f"{_inplace_op.name()} has no functional sibling"
+    torch.library.register_kernel(_inplace_op.name(), ["spyre"])(
+        _make_inplace_kernel(_sibling)
+    )
+del _inplace_op, _sibling
 # ``masked_scatter`` reaches eager through its Spyre decomposition (see
 # ``spyre_masked_scatter``), not ``COMPILED_OPS``, so ``register_inplace_kernels``
 # does not pick up its in-place sibling. Without this, ``masked_scatter_`` has

@@ -28,8 +28,9 @@ existing ``coarse_tile`` machinery verbatim; the only new work is lowering a
 ops that run the same loop nest.
 
 It also gives the joint solve its span-overflow menus
-(:func:`span_overflow_tilings`): the planner's tilings, less those the solve
-cannot take.
+(:func:`span_overflow_tilings`): for each op the planner tiles, the planner's
+tiling and the other tilings auto tiling offers, less those the solve cannot
+take.
 """
 
 from __future__ import annotations
@@ -1050,25 +1051,49 @@ def _planner_tiling(
 
 
 def _span_overflow_candidates(
-    op: ComputedBuffer, planned: Optional[TileSpec]
+    op: ComputedBuffer, planned: Optional[TileSpec], ctx: _SolveTilingContext
 ) -> list[TileSpec]:
     """Every tiling of ``op`` that may stand in for the planner's (``planned``),
-    before :func:`_span_overflow_menu` drops those the solve cannot take. Never
-    untiled: the planner found that the untiled op overflows.
+    before :func:`_span_overflow_menu` drops those the solve cannot take.
 
-    TODO(#5682): generate every tiling of ``op`` whose spans fit, not just the
-    planner's. Before this returns several, the objective has to tell them
-    apart: ``cost_expr`` has no term for tile size or cut count, which is why
-    ``CoOptimizingAllocator._solve`` drops it under ``auto_coarse_tiling``.
+    The planner's tiling comes first, then the output tilings auto tiling offers
+    the op, with auto tiling's span filter (``_spec_within_read_distance``). The
+    filter keeps a tiling it cannot evaluate. Whether a tiling is legal is
+    checked per tile later: it needs a core split that keeps every span within
+    the limit (:func:`_tiling_refusal`). Untiled is never a candidate.
 
-    A menu of several already has a path through the solve, but no test runs a
-    span-overflow menu of several through it: add one with the generator.
-    ``_enumerate_core_divisions`` offers such a menu
-    (``test_an_op_with_a_menu_is_offered_its_menu``). ``_extract_op_features``
-    prices it with the symbolic tile counts ``auto_coarse_tiling`` uses, which
-    ``test_solver_auto_coarse_tiling.py`` and ``test_cost_expr_dump.py`` cover.
+    The planner's tiling stands alone when the filter cannot rank tilings: the
+    op's spans cannot be evaluated, or the untiled op is not shown to overflow
+    (only a test that forces a plan does that). Empty when the planner's hints
+    name no single axis (``planned`` is None).
     """
-    return [] if planned is None else [planned]
+    if planned is None:
+        return []
+    from ..wsr.enumerate_tilings import enumerate_tile_options
+    from .allocator import _op_read_span_is_evaluable, _spec_within_read_distance
+
+    max_cores = config.sencores
+    if not _op_read_span_is_evaluable(op) or _spec_within_read_distance(
+        op, TileSpec(), max_cores
+    ):
+        return [planned]
+    try:
+        options = enumerate_tile_options(
+            op,
+            max_dims=MAX_SEARCH_TILE_DEPTH,
+            readers=ctx.readers.get(op.get_name(), ()),
+        )
+    except Unsupported:
+        return [planned]
+    others = [
+        spec
+        for spec in options
+        if spec.is_clean
+        and not spec.is_untiled
+        and spec != planned
+        and _spec_within_read_distance(op, spec, max_cores)
+    ]
+    return [planned, *others]
 
 
 def _op_refusal(op: ComputedBuffer, ctx: _SolveTilingContext) -> Optional[str]:
@@ -1119,19 +1144,21 @@ def _span_overflow_menu(
     """The tilings of ``op`` the solve picks from, and why each other candidate
     was dropped.
 
-    Every candidate (:func:`_span_overflow_candidates`) has to meet the
-    constraints of the solve: first those on the op (:func:`_op_refusal`), which
-    drop every candidate, then those on the tiling (:func:`_tiling_refusal`). An
-    empty menu keeps the op's group out of the solve: it is tiled with the
-    planner's tilings.
+    The checks on the op (:func:`_op_refusal`) come first, since they drop every
+    tiling. Then each candidate (:func:`_span_overflow_candidates`) has to pass
+    the checks on the tiling (:func:`_tiling_refusal`). An empty menu keeps the
+    op's group out of the solve: it gets the planner's tilings.
     """
     planned, reason = _planner_tiling(op, hints)
-    refused = [] if reason is None else [f"the planner's tiling: {reason}"]
-    candidates = _span_overflow_candidates(op, planned)
-    op_reason = _op_refusal(op, ctx) if candidates else None
+    if reason is not None:
+        return [], [f"the planner's tiling: {reason}"]
+    reason = _op_refusal(op, ctx)
+    if reason is not None:
+        return [], [f"the op: {reason}"]
     menu: list[TileSpec] = []
-    for spec in candidates:
-        reason = op_reason or _tiling_refusal(op, spec, ctx)
+    refused: list[str] = []
+    for spec in _span_overflow_candidates(op, planned, ctx):
+        reason = _tiling_refusal(op, spec, ctx)
         if reason is None:
             menu.append(spec)
         else:
@@ -1203,6 +1230,8 @@ def _tile_planner_groups(
         if counted_loop_path(op, include_extern=True)
     ]
     group_idx_offset = max(used_ids, default=-1) + 1
+    # Program order, used as a decision order and not as execution: it only sorts
+    # the groups (AGENTS.md, "Loop questions").
     op_order = {id(op): idx for idx, op in enumerate(graph.operations)}
     groups.sort(key=lambda group: op_order.get(id(group[0][0]), len(op_order)))
     validate_coarse_tile_groups(groups)

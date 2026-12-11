@@ -35,6 +35,7 @@ from torch_spyre._inductor.constants import (
     FP16_MAX,
     FP16_MIN,
     FP32TOINT32_OP,
+    COUNT_NON_ZERO_OPS,
     FP8TODL16_OP,
     IDENTITY_OP,
     INPUT_DIM_LABELS,
@@ -360,9 +361,14 @@ def _get_matmul_coordinate_mask(
       K zeroes those lanes. K is rounded up by ``_extend_matmul_k_to_padded``,
       which reports the padding it added.
 
-    The backend masks one dim at a time, so when both qualify only N is
-    masked and K's activation padding is left as it is. No symbolic dim reaches
-    here: a declared size runs as an explicit loop over concrete tiles.
+    The backend masks one dim at a time, so when both qualify only K is
+    masked. Garbage in K's padding reaches every valid output element, while
+    garbage in N's padding reaches only the output's padding columns. Those
+    columns are then left as the kernel's padding made them, not zeroed: a
+    consumer that contracts or reduces over them masks them itself (a chained
+    matmul K-masks them, a reduction masks its reduced stick dim). A symbolic
+    dim is never masked (the iteration space holds its maximum, so a mask
+    computed from it would not match the runtime extent).
     """
     if len(inputs) < 2:
         return {}
@@ -380,9 +386,10 @@ def _get_matmul_coordinate_mask(
         )
     }
     if len(mask) > 1:
-        # The backend masks one dim at a time: keep N, whose padding lanes
-        # are uninitialized in both the kernel and the accumulated output.
-        mask = {dim: m for dim, m in mask.items() if dim in arg.scales}
+        # The backend masks one dim at a time: keep K, whose padding lanes
+        # would corrupt valid outputs. N's padding lanes only reach the
+        # output's padding columns.
+        mask = {dim: m for dim, m in mask.items() if dim not in arg.scales}
     return mask if len(mask) == 1 else {}
 
 
@@ -2080,6 +2087,10 @@ def _get_op_func(
     # quantscalepertokenfp8 maps directly to deeptools operator (no "nonstick" suffix)
     if op == QUANTSCALEPERTOKENFP8_OP:
         return op
+    # count_non_zero_* are nonstick reductions, but deeptools names the opfunc
+    # without the suffix (SuperDSC-Bundle spec: "count_non_zero_round_up").
+    if op in COUNT_NON_ZERO_OPS:
+        return op
     if (
         is_reduction
         and not _is_matmul(op)
@@ -2930,8 +2941,9 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
         else len(args)
     )
 
-    if _is_topk(op_spec.op):
-        num_inputs = 1  # topk has exactly 1 input tensor and 1 output tensor
+    if _is_topk(op_spec.op) or op_spec.op in COUNT_NON_ZERO_OPS:
+        # topk and the count ops have exactly 1 input tensor and 1 output tensor
+        num_inputs = 1
 
     if _is_index_masking_op(op_spec.op):
         # keep/mask_by_index have exactly 2 input tensors (values, indices)
