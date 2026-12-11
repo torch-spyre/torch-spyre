@@ -134,9 +134,10 @@ def _bundle_live_ranges(
     (inclusive program slots), the same answer a pass before scheduling gets
     from ``LoopProgram``: a loop's body ops are slots of their own, a value born
     outside a loop or carried round its back edge is live over the whole loop,
-    and a loop reads its count buffer on every trip. Names that share one
-    storage (``alloc_id_of``, the ``layout.allocation`` an in-place alias
-    shares) get the same interval, so the caller allocates the group once.
+    a loop reads its count buffer on every trip, and a buffer written tile by
+    tile is live over the outermost loop its write advances in. Names that
+    share one storage (``alloc_id_of``, the ``layout.allocation`` an in-place
+    alias shares) get the same interval, so the caller allocates the group once.
 
     A candidate with no interval is live over the whole bundle.
     """
