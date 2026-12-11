@@ -82,6 +82,7 @@ from .constants import BATCH_MATMUL_OP
 from .errors import Unsupported
 from .ir import SpyreConstantFallback
 from .pass_utils import op_read_writes
+from .views import compute_coordinates
 from torch_spyre.sharding import _require_exact_int, _require_int_list
 
 
@@ -276,11 +277,25 @@ def shard_box_offset_bytes(
     taken there: split the constant into per-dim starts with the global
     strides, recombine them with the shard's strides (the start on the
     shard dim is 0; the planner admits boxes on non-shard dims only), and
-    map that element to its device position with the shard layout's
-    ``stride_map``. The global layout's offset is wrong whenever a sliced
-    dim lies outside the shard dim in device order (measured: a ``[:, 64:]``
-    box of a Shard(0) ``[16, 256]`` tensor starts 256 bytes into each
-    8-way shard, not the 2048 the global layout gives).
+    map that element to device coordinates with ``compute_coordinates`` on
+    the shard's layout, as ``alignment_coordinates`` does for ordinary
+    tensors (it skips the stride-0, extent-1 device axes such layouts have
+    for size-1 dims).
+
+    Why not the offsets the ordinary path derives: a sharded arg's SDSC keeps
+    the global layout (DeepTools walks each core's tile with the shard-local
+    strides itself), so the constant terms of its device coordinates, which
+    SDSC turns into ``offsets``, give the box's start in the global layout.
+    A core's start address is the one thing given per core, so its offset
+    into the chunk is computed here; codegen uses this value instead of
+    ``offsets`` for non-unified args, so the start is counted once. The
+    global offset is wrong whenever a sliced dim lies outside the shard dim
+    in device order (measured: a ``[:, 64:]`` box of a Shard(0) ``[16, 256]``
+    tensor starts 256 bytes into each 8-way shard, not the 2048 the global
+    layout gives). Nor can the index itself be mapped on the shard's layout:
+    its coefficients are global strides, which differ from the shard's on
+    dims outside the shard dim (``[1:3]`` of a Shard(1) ``[4, 512]``: 1024
+    bytes instead of 128).
 
     0 for a read without a constant term (every whole-operand read).
     """
@@ -314,10 +329,12 @@ def shard_box_offset_bytes(
     local[placement.shard_dim] //= placement.num_shards
     local_strides = [math.prod(local[d + 1 :]) for d in range(len(local))]
     element = sum(st * ls for st, ls in zip(starts, local_strides))
-    device_size = list(stl.device_size)
+    device_size = [int(n) for n in stl.device_size]
     coords = [
-        (element // host_stride) % extent
-        for host_stride, extent in zip(stl.stride_map, device_size)
+        int(c)
+        for c in compute_coordinates(
+            device_size, list(stl.stride_map), {}, sympy.Integer(element)
+        )
     ]
     elems_per_stick = device_size[-1]
     if coords[-1] != 0:

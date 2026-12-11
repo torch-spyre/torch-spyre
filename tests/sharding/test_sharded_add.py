@@ -802,6 +802,8 @@ _BOX_VIEW_CASES = {
     "middle_dim": (lambda n: (2 * n, 4, 128), 0, lambda t: t[:, 1:3]),
     "one_of_middle_dim": (lambda n: (2 * n, 4, 128), 0, lambda t: t[:, 2:3]),
     "outer_dim_shard_1": (lambda n: (4, 2 * n, 128), 1, lambda t: t[1:3]),
+    # A size-1 dim gives the shard's layout a stride-0 device axis.
+    "size_one_dim": (lambda n: (2 * n, 1, 256), 0, lambda t: t[:, :, 64:128]),
 }
 
 
@@ -1290,6 +1292,11 @@ def test_pointwise_read_admits_a_box_view():
         # [1:3] of [4, 16, 128] Shard(1): the global layout would give 2048
         # elements, the shard's is 64.
         ([4, 16, 128], 1, "2048*r + 128*m + c + 2048", 128),
+        # A size-1 dim gives the shard's layout a stride-0 device axis
+        # (extent 1), which the mapping skips.
+        ([16, 1, 256], 0, "256*r + c + 64", 256),
+        ([1, 16, 256], 1, "256*m + c + 64", 128),
+        ([8, 1, 4, 128], 0, "512*r + 128*m + c + 128", 256),
         # A whole-operand read has no offset.
         ([16, 256], 0, "256*r + c", 0),
     ],
@@ -1300,6 +1307,9 @@ def test_pointwise_read_admits_a_box_view():
         "row_shard_1",
         "middle",
         "outer_shard_1",
+        "size_one_dim",
+        "size_one_shard_1",
+        "size_one_middle",
         "whole",
     ],
 )
