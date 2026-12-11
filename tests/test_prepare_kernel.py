@@ -600,7 +600,7 @@ class TestPrepareKernel:
         inserts the cross-stream RAW/WAR edges dynamically at enqueue. There is
         no plan rewrite and no event-step emission (3 steps, never 7).
 
-        SPYRE_HAZARD_TRACKER only affects launch-time routing (whether the
+        SPYRE_AUTO_STREAM_DEPS only affects launch-time routing (whether the
         S_prep/S_dev split engages), never the prepared plan's shape, so this
         holds regardless of the flag.
         """

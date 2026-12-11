@@ -86,7 +86,7 @@ void set_downcast_warn_enabled(bool enabled) {
   g_downcast_warn_enabled.store(enabled, std::memory_order_relaxed);
 }
 
-// SPYRE_HAZARD_TRACKER: on = split the correction triple across S_prep/S_dev
+// SPYRE_AUTO_STREAM_DEPS: on = split the correction triple across S_prep/S_dev
 // and let flex insert the cross-stream H2D->Compute edge. off = single-stream
 // floor (all on S_dev; FIFO enforces the edge). Default OFF to match flex: if
 // we split but flex isn't tracking, nothing enforces H2D->Compute and results
@@ -111,10 +111,10 @@ static void init_from_env() {
     bool enable = !(s == "0" || s == "false" || s == "off");
     g_downcast_warn_enabled.store(enable, std::memory_order_relaxed);
   }
-  // SPYRE_HAZARD_TRACKER: match flex's BooleanEnvVar grammar exactly, since
+  // SPYRE_AUTO_STREAM_DEPS: match flex's BooleanEnvVar grammar exactly, since
   // flex reads the same var. On = {"1","true","t","yes","y"} (case-sensitive);
   // anything else is off. Defaults OFF when unset.
-  if (const char* v = std::getenv("SPYRE_HAZARD_TRACKER")) {
+  if (const char* v = std::getenv("SPYRE_AUTO_STREAM_DEPS")) {
     const std::string s(v);
     const bool enable =
         (s == "1" || s == "true" || s == "t" || s == "yes" || s == "y");
@@ -159,7 +159,7 @@ void _startRuntime() {
       flex::RuntimeContext::create(logical_device_id);
   init_from_env();
   GlobalRuntime::set(runtime);
-  // SPYRE_HAZARD_TRACKER (read in init_from_env) is latched per stream at
+  // SPYRE_AUTO_STREAM_DEPS (read in init_from_env) is latched per stream at
   // creation via track_hazards; nothing to toggle on the runtime here.
   SPYRE_RUNTIME_DEBUG() << "runtime started with logical_device_id "
                         << logical_device_id;
