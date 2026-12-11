@@ -6,7 +6,7 @@
 #        bench-case BENCH_CASE_OP=... (the adapter a case's run.command calls)
 
 # Defaults we differ on; set before the include, which uses ?= throughout.
-BENCH_ENVIRONMENT ?= one-device
+BENCH_ENVIRONMENT ?= spyre-1card
 BENCH_RESULTS_DIR ?= bench-results
 # Also the fragment's default, set here too so bench-case needs no engine.
 BENCH_DIR ?= benchmarks

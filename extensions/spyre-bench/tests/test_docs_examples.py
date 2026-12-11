@@ -46,6 +46,11 @@ RUNNABLE = {
 }
 VALIDATE_ONLY = ["docs-ingest-identity"]
 INGEST = [p for p in [EXT.parent / "clickhouse-ingest"] if p.is_dir()]
+SHARED = EXT / "spyre_bench" / "catalogs" / "llm"
+# catalog -> shared catalogs it needs, for an example that names a definition the engine ships
+# instead of declaring its own. real-vllm-bench declares its own card-count Environments, which
+# pin CPUs, so handing it the shared ones would be a duplicate rather than a resolution.
+CENTRALS = {"real-perf-suite": [SHARED]}
 
 
 def verb(*args, cwd=None):
@@ -61,6 +66,10 @@ def verb(*args, cwd=None):
 
 def pack_args(name):
     return [a for p in PACKS.get(name, []) for a in ("--pack", p)]
+
+
+def central_args(name):
+    return [a for c in CENTRALS.get(name, []) for a in ("--central", c)]
 
 
 class DocsCatalogs(unittest.TestCase):
@@ -198,13 +207,13 @@ def project_of(catalog):
 class RealCatalogs(unittest.TestCase):
     def test_validate_and_plan_the_nightly_and_weekly_selections(self):
         for name, plans in REAL.items():
-            rc, out, err = verb("validate", X / name)
+            rc, out, err = verb("validate", X / name, *central_args(name))
             self.assertEqual(rc, 0, name + out + err)
             for sel, purpose, n in plans:
                 with self.subTest(name, selection=sel), tempfile.TemporaryDirectory() as t:
                     plan = Path(t) / "plan.json"
                     rc, out, err = verb(
-                        "plan", "--catalog", X / name, "--purpose", purpose, "--select", sel,
+                        "plan", "--catalog", X / name, *central_args(name), "--purpose", purpose, "--select", sel,
                         "--subject-id", SUBJECT, "--arch", "x86_64", "--out", plan,
                     )  # fmt: skip
                     self.assertEqual(rc, 0, out + err)
@@ -232,7 +241,7 @@ class RealCatalogs(unittest.TestCase):
                 self.assertEqual(ing["profile"], "vllm-sweep" if sweep else "vllm")
 
     def test_the_perf_kernel_cases_keep_the_ingest_key_list(self):
-        cat = engine.Catalog([X / "real-perf-suite"], [], [])
+        cat = engine.Catalog([X / "real-perf-suite"], [], [SHARED])
         self.assertEqual(cat.errors, [])
         for c in cat.cases:
             ing = cat.ingest_inputs(c)
