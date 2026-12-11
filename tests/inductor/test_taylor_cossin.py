@@ -447,20 +447,16 @@ def test_low_precision_compiles_and_accurate(op_name, dtype, tol):
 
 
 # Integral dtypes that can actually reach the device, out of
-# ``_ATEN_INTEGRAL_DTYPES``.  Two are excluded, neither for a cos/sin reason:
-#
-# * int16 is refused at H2D -- "Unsupported DCI data format conversion: src=9
-#   dst=9 (cpu_type=int16, dev_type=int16)" -- so no int16 tensor exists on
-#   device for cos/sin to serve.  ``test_promotes_integral_and_bool_to_float``
-#   still covers the promotion on the CPU side.
-# * uint8 places and reads back exactly, and the compiled result is correct, but
-#   the process then dies in senlib at teardown (SIGSEGV, reproduced standalone
-#   with an H2D roundtrip and no cos/sin in the graph).  Excluded so it cannot
-#   take the suite down; the crash is a backend issue, not this decomposition's.
+# ``_ATEN_INTEGRAL_DTYPES``.  One is excluded, not for a cos/sin reason:
+# uint8 places and reads back exactly, and the compiled result is correct, but
+# the process then dies in senlib at teardown (SIGSEGV, reproduced standalone
+# with an H2D roundtrip and no cos/sin in the graph).  Excluded so it cannot
+# take the suite down; the crash is a backend issue, not this decomposition's.
 _DEVICE_INTEGRAL_DTYPES = [
     pytest.param(torch.int32, False, id="int32"),
     pytest.param(torch.int64, True, id="int64"),
     pytest.param(torch.int8, True, id="int8"),
+    pytest.param(torch.int16, True, id="int16"),
     pytest.param(torch.bool, False, id="bool"),
 ]
 
@@ -475,8 +471,8 @@ def test_integral_promotes_on_device(op_name, dtype, cast_offloads):
     runs on device for every integral dtype and only the *input cast* differs.
     int32 -> fp32 is element-size preserving, so no stick reordering is emitted
     and the promotion costs nothing in layout terms -- nothing offloads at all.
-    int64 / int8 -> fp32 do offload the cast, for reasons that differ per dtype
-    and neither of which is cos/sin's:
+    int64 / int8 / int16 -> fp32 do offload the cast, for reasons that differ
+    per dtype and none of which is cos/sin's:
 
     * int64 has no *distinct* device representation today: int32 is its only
       physical form (H2D downcasts it -- "Backend Spyre does not support int64" in
@@ -494,10 +490,11 @@ def test_integral_promotes_on_device(op_name, dtype, cast_offloads):
       first, as bool sources already do via ``get_bool_src_operator``, would keep
       it on device.  A needless host round-trip, not a cast the device cannot
       perform.
-    * int8 does have a device format of its own (``SENINT8``), and there the gap
-      is the plain one: ``DtypeOpTable`` carries no int8 -> fp32 entry at all, so
-      the cast has nowhere to go but CPU.  The promoted polynomial still runs on
-      device and the result matches aten.
+    * int8 and int16 do have device formats of their own (``SENINT8``,
+      ``SENINT16``), and there the gap is the plain one: ``DtypeOpTable`` carries
+      no int8 or int16 -> fp32 entry at all, so the cast has nowhere to go but
+      CPU.  The promoted polynomial still runs on device and the result
+      matches aten.
     * bool -> fp32 runs on device (``dl16tofp32``) and does not offload, but its
       float32 result is staggered with a single partial stick, which D2H rejects
       as requiring whole stick pairs.
@@ -508,8 +505,8 @@ def test_integral_promotes_on_device(op_name, dtype, cast_offloads):
     ``prims.convert_element_type(arg0_1, torch.float32)`` node ahead of the
     polynomial nodes -- so the divergence is entirely in how that one node
     lowers.  int32 fuses it into the kernel as ``OpSpec(op='int32tofp32')`` at op
-    #0, widening ``IEEE_INT32`` straight into LX at no HBM cost; int64 / int8
-    instead emit
+    #0, widening ``IEEE_INT32`` straight into LX at no HBM cost; int64 / int8 /
+    int16 instead emit
     ``buf0 = torch.ops.spyre.to_dtype_cpu.default(arg0_1, torch.float32)`` in
     ``call()`` ahead of the kernel, whose OpSpec list then starts at ``mul``.
     Recorded for future reference rather than as a task: it is a D2H+H2D round

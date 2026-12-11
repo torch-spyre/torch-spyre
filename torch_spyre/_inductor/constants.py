@@ -210,6 +210,41 @@ SPYRE_FP32_OPS = [
 ADDI32TOI32_OP = "addi32toi32"
 MULI32TOI32_OP = "muli32toi32"
 SPYRE_INT32_OPS: frozenset[str] = frozenset({ADDI32TOI32_OP, MULI32TOI32_OP})
+# The bitwise ops, constant shifts included, work on the bits of each lane: every
+# 32-bit operand (int32 or fp32) is described as fp32 and every 16-bit one (int16
+# or fp16) as fp16, whatever the data.
+SPYRE_BITWISE_OPS: frozenset[str] = frozenset(
+    {
+        "bitwiseand",
+        "bitwiseor",
+        "bitwisexor",
+        "bitwisenot",
+        "bitwiseleftshift",
+        "bitwiserightshift",
+    }
+)
+# Dtypes the device stores as their raw bits at PyTorch's element size, so a
+# view(dtype) between two of them reads what PyTorch defines. float16 holds
+# DLFloat16 bits, not IEEE fp16 ones. int64 (kept in 32 bits), bool (DLFloat16
+# 0.0/1.0), uint8 (32 bits) and bfloat16 (DLFloat16) are not.
+SPYRE_RAW_BITS_DTYPES: frozenset = frozenset(
+    {torch.float32, torch.int32, torch.float16, torch.int16}
+)
+
+
+def check_bit_view(src: torch.dtype, dst: torch.dtype) -> None:
+    """Refuse a view(dtype) whose device bits differ from what PyTorch defines."""
+    if src == dst:
+        return
+    if src not in SPYRE_RAW_BITS_DTYPES or dst not in SPYRE_RAW_BITS_DTYPES:
+        # TODO: views of int8 may be sound (one byte on both sides) once checked.
+        from .errors import Unsupported
+
+        raise Unsupported(
+            f"view of a {src} tensor as {dst}: the device does not store both "
+            "as PyTorch's bits"
+        )
+
 
 # DLFloat16's largest finite value (0x7FFE); 0x7FFF is NaN-Infinity.
 DLFLOAT16_MAX = (1.0 + 510.0 / 512.0) * float(2**32)

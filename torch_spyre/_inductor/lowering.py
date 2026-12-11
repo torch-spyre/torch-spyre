@@ -56,6 +56,7 @@ from .constants import (
     QUANTSCALEPERTOKENFP8_CLIP_MAX,
     QUANTSCALEPERTOKENFP8_CLIP_MIN,
     QUANTSCALEPERTOKENFP8_OP,
+    check_bit_view,
 )
 from .errors import Unsupported
 from .ir import (
@@ -171,7 +172,7 @@ def register_fallback_over_decomp(fallback_ops):
     Checking both tables closes the gap where an overload is present in the
     global post-autograd table (e.g. via ``_refs`` registrations) but absent
     from Inductor's decomposition table — which is what caused the CI guard to
-    fire for ``cumsum`` and ``bitwise_xor`` after Spyre unregistered those lowerings.
+    fire for ``cumsum`` after Spyre unregistered its lowering.
     """
     added = []
     for op in fallback_ops:
@@ -1657,6 +1658,35 @@ def lower_silu(x):
     return pw
 
 
+def _lower_shift_by_constant(op, x, amount: int):
+    """A shift as its own kernel, the amount passed as a scalar like clamp's bounds.
+
+    The amount becomes the instruction immediate, so it must reach the op
+    handler as a Python int and not as a constant buffer.
+    """
+    fn = lowering.ops_wrapper(op.__name__)
+    pw = Pointwise.create(
+        device=x.get_device(),
+        dtype=x.get_dtype(),
+        inner_fn=lambda index: fn(x.make_loader()(index), amount),
+        ranges=x.get_size(),
+        origin_node=x.get_origin_node(),
+        traceback=x.get_traceback(),
+    )
+    pw.realize()
+    return pw
+
+
+@register_spyre_lowering(torch.ops.spyre.shift_left)
+def lower_shift_left(x, amount):
+    return _lower_shift_by_constant(torch.ops.spyre.shift_left, x, amount)
+
+
+@register_spyre_lowering(torch.ops.spyre.shift_right)
+def lower_shift_right(x, amount):
+    return _lower_shift_by_constant(torch.ops.spyre.shift_right, x, amount)
+
+
 @register_spyre_lowering(torch.ops.spyre.softplus)
 def lower_softplus(x, beta=1.0, threshold=20.0):
     fn = lowering.ops_wrapper(torch.ops.spyre.softplus.__name__)
@@ -1674,6 +1704,13 @@ def lower_softplus(x, beta=1.0, threshold=20.0):
     )
     pw.realize()
     return pw
+
+
+@register_spyre_lowering(torch.ops.aten.view.dtype, type_promotion_kind=None)
+def lower_view_dtype(x, dtype):
+    """``x.view(dtype)``, for dtypes the device stores as PyTorch's bits."""
+    check_bit_view(x.get_dtype(), dtype)
+    return lowering.to_dtype_bitcast(x, dtype)
 
 
 @register_spyre_lowering(torch.ops.spyre.clamp)

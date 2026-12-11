@@ -233,10 +233,6 @@ def register_fallback_default(ops):
 register_fallback_default(
     [
         aten.isin,
-        aten.bitwise_xor.Tensor,
-        aten.bitwise_xor.Tensor_out,
-        aten.bitwise_or.Tensor,
-        aten.bitwise_or.Tensor_out,
         aten.where.default,
     ]
 )

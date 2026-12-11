@@ -71,7 +71,7 @@ host. `torch.fft.*` itself is not supported on the device (it is complex).
 | `torch.sign` | Y | Y | Spyre | Custom decomposition |
 | `torch.signbit` | Y | Y | Spyre | Custom decomposition; `signbit(-0.0)` gives `False`, since the device cannot tell `-0.0` from `0.0` |
 | `torch.logical_not` | Y | Y | Spyre | Custom decomposition |
-| `torch.bitwise_not` | Y | Y | Spyre | Custom decomposition |
+| `torch.bitwise_not` | Y | Y | Spyre | int32 and int16 run natively via `bitwisenot`, also on int32 views of float32 and int16 views of float16 data (whose bits are DLFloat16 on device); bool runs as `logical_not`; other integer dtypes raise `Unsupported` |
 | `torch.sin` | Y | Y | Spyre | Custom decomposition (Cody-Waite range reduction + degree-9 Taylor); max abs error ~5e-5 in fp32 |
 | `torch.cos` | Y | Y | Spyre | Custom decomposition (Cody-Waite range reduction + degree-9 Taylor); max abs error ~5e-5 in fp32 |
 | `torch.clamp` | Y | Y | Spyre | Custom op + lowering |
@@ -87,7 +87,11 @@ host. `torch.fft.*` itself is not supported on the device (it is complex).
 | `torch.remainder` | Y | Y | Spyre | Custom decomposition `x - div(x, y, rounding_mode="floor") * y`; same limits and accuracy as `torch.fmod`. A Python scalar dividend (`5 % x`, `torch.remainder(5, x)`) is broadcast to the divisor's shape first. |
 | `torch.maximum` | Y | Y | Spyre | |
 | `torch.minimum` | Y | Y | Spyre | |
-| `torch.bitwise_and` | Y | Y | Spyre | Custom decomposition; boolean inputs run on Spyre (`logical_and`), integer inputs decompose through `bitwise_or`, which falls back to CPU |
+| `torch.bitwise_and` | Y | Y | Spyre | int32 and int16 run natively via `bitwiseand`, also on int32 views of float32 and int16 views of float16 data (whose bits are DLFloat16 on device); bool runs as `logical_and`; other integer dtypes raise `Unsupported` |
+| `torch.bitwise_or` | Y | Y | Spyre | int32 and int16 run natively via `bitwiseor`, also on int32 views of float32 and int16 views of float16 data (whose bits are DLFloat16 on device); other dtypes raise `Unsupported` |
+| `torch.bitwise_xor` | Y | Y | Spyre | int32 and int16 run natively via `bitwisexor`, also on int32 views of float32 and int16 views of float16 data (whose bits are DLFloat16 on device); other dtypes raise `Unsupported` |
+| `torch.bitwise_left_shift` / `<<` | Y | Y | Spyre | int32 and int16 by a constant amount (custom op `spyre::shift_left`), also on int32 views of float32 and int16 views of float16 data; an amount outside the lane width gives 0, as in torch; int8/int64 inputs and a tensor amount raise |
+| `torch.bitwise_right_shift` / `>>` | Y | Y | Spyre | int32 and int16 by a constant amount (custom op `spyre::shift_right`), sign-filling, also on int32 views of float32 and int16 views of float16 data; an amount outside the lane width acts as one less than the width, as in torch; int8/int64 inputs and a tensor amount raise |
 | `torch.where` | Y | Y | Spyre | `where.self` registered eagerly; `where.Scalar*` overloads via custom decomposition; `where.default` (condition-only form) falls back to CPU. A host bool mask with fp32 or int32 values is refused as mixed EA (#5495) |
 | `torch.masked_fill` | Y | Y | Spyre | Lowers to `where`, so the same limitation applies: a host bool mask with fp32 or int32 values is refused as mixed EA (#5495) |
 | **Comparison** | | | | |
@@ -165,8 +169,6 @@ host. `torch.fft.*` itself is not supported on the device (it is complex).
 | `torch.Tensor.to` (dtype cast) | | Y | Spyre | Compiled only; eager dtype casts not yet supported. Converts fp16, bf16, int32, int64, and bool on device; int32 and int64 share one storage layout, so a cast between them is an identity |
 | **CPU Fallback** | | | | |
 | `torch.isin` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
-| `torch.bitwise_xor` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
-| `torch.bitwise_or` | Y | Y | CPU fallback | Runs on CPU, result transferred back |
 
 > **Column key:**
 >

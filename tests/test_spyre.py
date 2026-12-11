@@ -1858,14 +1858,10 @@ class TestSpyre(TestCase):
         self.assertEqual(t.dtype, torch.uint8)
 
     def test_supported_dtypes_still_transferable(self):
-        """The width gate must not reject dtypes whose host width matches.
-
-        int16 is excluded because isDCIConversionSupported has no
-        {SENINT16, SENINT16} pair, so its H2D fails on the conversion check
-        rather than on this gate.
-        """
+        """The width gate must not reject dtypes whose host width matches."""
         for dtype in (
             torch.int8,
+            torch.int16,
             torch.int32,
             torch.int64,
             torch.bool,

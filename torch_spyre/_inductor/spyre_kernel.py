@@ -18,10 +18,13 @@ import math
 from typing import Any, Callable, Self, Sequence, Tuple, Union
 from abc import ABC
 
+import copy
+import dataclasses
+
 import torch
 import sympy
 
-from torch_spyre._C import DataFormats, ElementArrangement
+from torch_spyre._C import DataFormats, ElementArrangement, SpyreTensorLayout
 
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.codegen.common import (
@@ -42,6 +45,8 @@ from torch._inductor.virtualized import V
 from .constants import (
     BATCH_MATMUL_OP,
     SPYRE_FP32_OPS,
+    SPYRE_BITWISE_OPS,
+    check_bit_view,
     SPYRE_INT32_OPS,
     CONV_OPS,
     DEPTHWISE_CONV_REDUCTION_OPS,
@@ -212,8 +217,9 @@ def _serialize_value(v):
 def _has_int32_operands(*operands: RValue) -> bool:
     """Whether the operands are loaded IEEE_INT32 tensors.
 
-    The add/mul lowerings apply default type promotion, so int32 never meets
-    another format here; a mix means that invariant was broken upstream.
+    The add/mul and bitwise lowerings apply default type promotion, so int32
+    never meets another format here; a mix means that invariant was broken
+    upstream.
     """
     kinds = [
         x.layout.device_layout.device_dtype if isinstance(x, TensorAccess) else None
@@ -228,6 +234,59 @@ def _has_int32_operands(*operands: RValue) -> bool:
         ]
         raise Unsupported(f"IEEE_INT32 operand mixed with other operands: {described}")
     return True
+
+
+# Device formats of the dtypes in SPYRE_RAW_BITS_DTYPES, and their lane widths: a
+# bitwise op takes operands of one width in any of these formats.
+_RAW_BITS_FORMATS = {
+    torch.float32: DataFormats.IEEE_FP32,
+    torch.int32: DataFormats.IEEE_INT32,
+    torch.float16: DataFormats.SEN169_FP16,
+    torch.int16: DataFormats.SENINT16,
+}
+_LANE_BITS = {
+    DataFormats.IEEE_FP32: 32,
+    DataFormats.IEEE_INT32: 32,
+    DataFormats.SEN169_FP16: 16,
+    DataFormats.SENINT16: 16,
+}
+
+
+def _require_bitwise_operands(op: str, *operands: RValue) -> None:
+    """Refuse a bitwise op unless its operands are tensors of one lane width.
+
+    A bitwise op only sees bits, so an int16 view of fp16 data works on DLFloat16
+    bit patterns, which differ from the IEEE fp16 bits a host view would see. bool
+    takes the logical ops in the decompositions.
+    """
+    kinds = [
+        x.layout.device_layout.device_dtype if isinstance(x, TensorAccess) else None
+        for x in operands
+    ]
+    widths = {_LANE_BITS.get(k) if k is not None else None for k in kinds}
+    if None in widths or len(widths) != 1:
+        # TODO: int64, 8-bit integers and mixed formats have no device bitwise op.
+        raise Unsupported(f"{op} on operands of formats {[str(k) for k in kinds]}")
+
+
+def _shift_lane_bits(op: str, x: RValue) -> int:
+    """The lane width a shift works on, refusing operands a bitwise op refuses."""
+    _require_bitwise_operands(op, x)
+    return _LANE_BITS[x.layout.device_layout.device_dtype]
+
+
+def _shift_amount(amount: Union[int, RValue], lane_bits: int) -> int:
+    """The constant amount of a shift, as the int the back end encodes."""
+    value = amount.value if isinstance(amount, Constant) else amount
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 0 <= value < lane_bits
+    ):
+        raise Unsupported(
+            f"shift by {amount!r}: needs a constant int in [0, {lane_bits - 1}]"
+        )
+    return value
 
 
 class SpyreOpFuncs:
@@ -246,6 +305,36 @@ class SpyreOpFuncs:
         if _has_int32_operands(a, b):
             return PointwiseOp("addi32toi32", [a, b])
         return PointwiseOp("add", [a, b])
+
+    @staticmethod
+    def bitwise_and(a, b):
+        _require_bitwise_operands("bitwise_and", a, b)
+        return PointwiseOp("bitwiseand", [a, b])
+
+    @staticmethod
+    def bitwise_left_shift(a, b):
+        # TODO: a tensor shift amount; the device shift takes a constant only.
+        raise Unsupported("bitwise_left_shift by a tensor amount")
+
+    @staticmethod
+    def bitwise_not(x):
+        _require_bitwise_operands("bitwise_not", x)
+        return PointwiseOp("bitwisenot", [x])
+
+    @staticmethod
+    def bitwise_or(a, b):
+        _require_bitwise_operands("bitwise_or", a, b)
+        return PointwiseOp("bitwiseor", [a, b])
+
+    @staticmethod
+    def bitwise_right_shift(a, b):
+        # TODO: a tensor shift amount; the device shift takes a constant only.
+        raise Unsupported("bitwise_right_shift by a tensor amount")
+
+    @staticmethod
+    def bitwise_xor(a, b):
+        _require_bitwise_operands("bitwise_xor", a, b)
+        return PointwiseOp("bitwisexor", [a, b])
 
     @staticmethod
     def clamp(x, min, max):
@@ -398,6 +487,18 @@ class SpyreOpFuncs:
         return PointwiseOp("softplus", [x], op_info)
 
     @staticmethod
+    def shift_left(x, amount):
+        lane_bits = _shift_lane_bits("shift_left", x)
+        op_info = {"constants": {"shiftAmount": _shift_amount(amount, lane_bits)}}
+        return PointwiseOp("bitwiseleftshift", [x], op_info)
+
+    @staticmethod
+    def shift_right(x, amount):
+        lane_bits = _shift_lane_bits("shift_right", x)
+        op_info = {"constants": {"shiftAmount": _shift_amount(amount, lane_bits)}}
+        return PointwiseOp("bitwiserightshift", [x], op_info)
+
+    @staticmethod
     def sqrt(x):
         return PointwiseOp("sqrt", [x])
 
@@ -412,6 +513,25 @@ class SpyreOpFuncs:
     @staticmethod
     def tanh(x):
         return PointwiseOp("tanh", [x])
+
+    @staticmethod
+    def to_dtype_bitcast(x, dtype, src_dtype):
+        # Inductor emits this only between dtypes of one width (wider or narrower
+        # views run eagerly), so the device bits are already the result; only the
+        # format the operand is described with changes.
+        check_bit_view(src_dtype, dtype)
+        if not isinstance(x, TensorAccess):
+            return x
+        old = x.layout.device_layout
+        layout = copy.copy(x.layout)
+        layout.device_layout = SpyreTensorLayout(
+            old.device_size,
+            old.stride_map,
+            _RAW_BITS_FORMATS[dtype],
+            old.valid_elements,
+            old.element_arrangement,
+        )
+        return dataclasses.replace(x, layout=layout)
 
     @staticmethod
     def to_dtype(x, dtype, src_dtype=None, use_compute_types=False):
@@ -1265,6 +1385,7 @@ class SpyreKernel(Kernel[CSEVariable]):
                 or (
                     op in SPYRE_INT32_OPS and arg.device_dtype == DataFormats.IEEE_INT32
                 )
+                or (op in SPYRE_BITWISE_OPS and arg.device_dtype in _LANE_BITS)
                 or arg.device_dtype == DataFormats.SEN169_FP16
                 or (
                     op in SPYRE_FP8_OPS
