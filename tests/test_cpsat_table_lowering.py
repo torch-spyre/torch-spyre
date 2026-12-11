@@ -2067,6 +2067,8 @@ def test_a_refusal_names_no_table_from_parts_that_are_on_its_inputs():
         TableLowering(case.inputs, cap=2).print(case.symbol("a") ** 0.5)
     assert caught.value.reason == (
         "one table over its inputs would hold 3 entries, past the cap of 2"
+        " (raise the cap with CPSAT_TABLE_CAP, or set "
+        "CPSAT_TABLE_LOWERING_FALLBACK=1 to solve by the ladder objective)"
     )
 
 
