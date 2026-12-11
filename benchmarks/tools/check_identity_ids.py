@@ -26,6 +26,7 @@ missing unless BENCH_OPTIONAL is set (and BENCH_REQUIRED is not). Kernel names a
 """
 
 import argparse
+import functools
 import regex as re
 import json
 import os
@@ -48,6 +49,25 @@ CLASSNAME = (
 )
 
 
+@functools.cache
+def central():
+    """`--central` for the catalogs the engine ships, the way mk/bench.mk passes them.
+
+    A card-count Environment such as the `spyre-1card` this catalog names lives
+    there rather than in benchmarks/, so without them nothing here resolves. An
+    explicit BENCH_CENTRAL composes with the shared ones, it does not replace them.
+    """
+    out = subprocess.run(
+        [sys.executable, "-m", "spyre_bench", "catalogs", "--path", "llm"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    shared = [out.stdout.strip()] if out.returncode == 0 and out.stdout.strip() else []
+    extra = [p for p in os.environ.get("BENCH_CENTRAL", "").split(os.pathsep) if p]
+    return [a for p in shared + extra for a in ("--central", p)]
+
+
 def engine(*args, catalog=CATALOG):
     out = subprocess.run(
         [
@@ -57,6 +77,7 @@ def engine(*args, catalog=CATALOG):
             *args,
             "--catalog",
             str(catalog),
+            *central(),
             "--json",
         ],
         capture_output=True,
