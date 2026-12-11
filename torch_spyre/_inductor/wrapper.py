@@ -239,6 +239,52 @@ class _SpyreWrapperCodegenMixin(PythonWrapperCodegen):
         reinterpret_view = f"reinterpret_tensor_with_layout({old_name}, {new.get_size()}, {new.get_stride()}, {offset_increment}, {new_stl!r})"
         return f"{self.declare}{new_name} = {reinterpret_view}{del_line}  {self.comment} reuse"
 
+    def codegen_reinterpret_view(
+        self, data, size, stride, offset, writeline, dtype=None
+    ) -> str:
+        """A view of a graph input that sits at a storage offset.
+
+        Upstream gives every graph input a layout offset of 0, so a view's
+        offset is relative to its input, and ``reinterpret_tensor`` adds it to
+        the input's runtime ``storage_offset``.  Spyre keeps the input's real
+        offset on its layout (``_preserve_spyre_input_storage_offsets``), so the
+        view's offset is absolute; passed as is, the input's offset is counted
+        twice.  A compiled ``t.t() * 1.0`` of ``x[:, 65:]``, whose ``* 1.0`` is
+        removed, returned the transposed view at offset 130 instead of 65.
+        Pass the difference instead, as ``make_buffer_reuse`` does.
+        """
+        base = data
+        while isinstance(base, (ir.TensorBox, ir.StorageBox, ir.ReinterpretView)):
+            base = base.data
+        base_offset = (
+            base.get_layout().offset
+            if isinstance(base, ir.InputBuffer)
+            and base.get_name() in V.graph.graph_inputs
+            else 0
+        )
+        if not base_offset:
+            return super().codegen_reinterpret_view(
+                data, size, stride, offset, writeline, dtype
+            )
+        base_layout = base.get_layout()
+        name = base.get_name()
+        if (
+            list(size) == list(base_layout.size)
+            and list(stride) == list(base_layout.stride)
+            and offset == base_offset
+        ):
+            expr = name
+        else:
+            expr = (
+                f"reinterpret_tensor({name}, "
+                f"{self.codegen_python_shape_tuple(size)}, "
+                f"{self.codegen_python_shape_tuple(stride)}, "
+                f"{self.codegen_sizevar(offset - base_offset)})"
+            )
+        if dtype is not None and dtype != base.get_dtype():
+            return f"aten.view.dtype({expr}, {dtype})"
+        return expr
+
 
 class SpyrePythonWrapperCodegen(_SpyreWrapperCodegenMixin, PythonWrapperCodegen):
     def __init__(self):

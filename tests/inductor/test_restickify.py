@@ -3852,6 +3852,59 @@ def test_several_dims_pointwise_matches_cpu(
     )
 
 
+# -------- the base implied by a _base-less input at an offset (#6772) ----------
+#
+# Host only.  A tensor returned by another compiled graph can sit at a storage
+# offset with a view's strides but no ``_base``; _implied_base_size recovers the
+# row-major tensor it is a sub-region of, which layout propagation then lays the
+# input out as, like a view.
+
+
+def _strided(base_shape, size, stride, offset):
+    base = torch.zeros(base_shape, dtype=torch.float16)
+    return base.as_strided(size, stride, offset)
+
+
+@pytest.mark.parametrize(
+    "base_shape, size, stride, offset",
+    [
+        ((8, 130), (8, 65), (130, 1), 65),
+        ((4, 32, 140), (4, 32, 70), (4480, 140, 1), 70),
+        ((1, 16, 32, 130), (1, 16, 32, 65), (66560, 4160, 130, 1), 65),
+        ((8, 192), (8, 96), (192, 1), 96),
+    ],
+    ids=["2d_off65", "3d_off70", "4d_off65", "2d_off96"],
+)
+def test_implied_base_size_of_a_row_sub_region(base_shape, size, stride, offset):
+    from torch_spyre._inductor.propagate_layouts import _implied_base_size
+
+    t = _strided(base_shape, size, stride, offset)
+    stl = SpyreTensorLayout(list(base_shape), torch.float16)
+    assert _implied_base_size(t, stl) == list(base_shape)
+
+
+@pytest.mark.parametrize(
+    "base_shape, size, stride, offset, stl_shape",
+    [
+        # Rows exactly as wide as the tensor: no wider base to recover.
+        ((9, 64), (8, 64), (64, 1), 64, (8, 64)),
+        # Transposed: the innermost dim is not dense.
+        ((130, 8), (65, 8), (1, 130), 65, (130, 8)),
+        # An outer dim that skips rows: not one row-major tensor.
+        ((4, 64, 140), (4, 32, 70), (8960, 140, 1), 70, (4, 64, 140)),
+        # A device layout that does not step by the 130-wide rows.
+        ((8, 130), (8, 65), (130, 1), 65, (8, 65)),
+    ],
+    ids=["no_gap", "transposed", "outer_dim_not_dense", "layout_other_rows"],
+)
+def test_implied_base_size_none(base_shape, size, stride, offset, stl_shape):
+    from torch_spyre._inductor.propagate_layouts import _implied_base_size
+
+    t = _strided(base_shape, size, stride, offset)
+    stl = SpyreTensorLayout(list(stl_shape), torch.float16)
+    assert _implied_base_size(t, stl) is None
+
+
 class _LoopStub:
     """A stub op carrying only a ``loop_member``."""
 

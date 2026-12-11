@@ -2884,11 +2884,26 @@ def _zero_outer_dim_for_stick(stl: SpyreTensorLayout, idc: list) -> int | None:
     restickify rewrites the stick group rather than an unrelated size-1 dim (which
     would leave one dim in two valid_elements keys).  Falls back to the first
     zero-coordinate dim.
+
+    The variable is absent when the read fits inside one stick.  That stick need
+    not be the first: ``[8, 130][:, 97:]`` reads 33 elements of the row's second
+    stick, so its stick group's outer coordinate is the constant 1, not 0.  With
+    no zero-coordinate dim, a constant one in the stick's group is taken.
+
+    Both callers take that fallback: ``compute_restickify_target_layout`` and
+    ``compute_size1_restickify_layout``, so it also serves a size-1 restickify of
+    such a read (``x[:, 97:].unsqueeze(-1) * 2.0`` for ``x`` ``[8, 130]``).
     """
     zeros = [j for j in range(len(idc) - 1) if idc[j] == sympy.S.Zero]
     stick_dim = len(stl.device_size) - 1
     stick_key = next((k for k in stl.valid_elements if stick_dim in k), ())
-    return next((j for j in zeros if j in stick_key), next(iter(zeros), None))
+    found = next((j for j in zeros if j in stick_key), next(iter(zeros), None))
+    if found is not None:
+        return found
+    return next(
+        (j for j in range(len(idc) - 1) if j in stick_key and idc[j].is_Integer),
+        None,
+    )
 
 
 def restickify_device_size(

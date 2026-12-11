@@ -197,7 +197,7 @@ class TestCopyFromD2DStridedViews(unittest.TestCase):
 
     permute and select work (the offset fix carries them), and so does a
     stepped slice since issue #4050 fixed strided stick-tile coordinates.
-    transpose cases are marked expectedFailure: they fail in the Spyre
+    Two transpose cases are marked expectedFailure: they fail in the Spyre
     restickify layout pass ("no mechanism to resolve stick incompatibility" /
     "scatter elements from one stick to multiple sticks"), NOT in offset
     handling. Verified to fail identically on the pre-fix baseline (offset==0
@@ -260,7 +260,6 @@ class TestCopyFromD2DStridedViews(unittest.TestCase):
         out = x[::2].clone()  # rows 0,2,4,6 ; offset=0, stride[0]=256
         torch.testing.assert_close(out.cpu(), x.cpu()[::2])
 
-    @unittest.expectedFailure
     def test_transpose_varying_offsets_loop(self):
         """Multiple distinct offsets on a transposed view in one process."""
         x = torch.arange(8 * 64, dtype=DTYPE, device=DEVICE).reshape(8, 64)

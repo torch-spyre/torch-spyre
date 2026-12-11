@@ -758,6 +758,26 @@ def _cached_to_dtype_input(shape, src):
     return _cached_randint(shape, src)
 
 
+def _baseless_last_dim_chunk(start):
+    """Slicer for ``t[..., start:]`` that, on Spyre, has no ``_base``.
+
+    On the device the chunk is the output of a compiled ``t[..., start:] * 1.0``:
+    a tensor at storage offset ``start`` whose strides step over the full rows,
+    like a view, but which is not one (#6772).  On the CPU it is the plain view,
+    which holds the same values.
+    """
+
+    def slicer(t):
+        if t.device.type != "spyre":
+            return t[..., start:]
+        torch.compiler.reset()
+        chunk = torch.compile(lambda u: u[..., start:] * 1.0, dynamic=False)(t)
+        assert chunk._base is None and chunk.storage_offset() == start
+        return chunk
+
+    return slicer
+
+
 # The device has no integer compare, so integers are compared as fp32 and two that
 # differ by less than the fp32 spacing at that magnitude read as equal. See the
 # test_cmp_bigint comment for why this is recorded and not fixed.
@@ -9934,6 +9954,9 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "amax_stick": lambda x: torch.amax(x, dim=-1, keepdim=False),
                 "sum_dim0": lambda x: torch.sum(x, dim=0, keepdim=True),
                 "amax_dim0": lambda x: torch.amax(x, dim=0, keepdim=False),
+                # Returns a view of the input (`* 1.0` is dropped): its offset
+                # must not be counted twice in the returned view.
+                "transpose_noop": lambda x: x.transpose(-1, -2) * 1.0,
             },
             "param_sets": {
                 "2d_off32": (
@@ -9961,6 +9984,23 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "3d_off32_dim1_alt": (
                     lambda t: t[:, :, 32:96],
                     cached_randn((2, 192, 256), differentiation="ph_3d_d1alt"),
+                ),
+                # The reduced dim (192, 256) is stick-aligned and the 8-row dim is
+                # not: a reduction over the stick dim must still move the stick
+                # onto the rows rather than stop at the reduced dim.
+                "2d_off96_aligned_reduced_dim": (
+                    lambda t: t[:, 96:],
+                    cached_randn((8, 192), differentiation="ph_2d_off96_8rows"),
+                ),
+                "2d_off160_aligned_reduced_dim": (
+                    lambda t: t[:, 160:],
+                    cached_randn((8, 256), differentiation="ph_2d_off160_8rows"),
+                ),
+                # 33 elements inside the row's second stick: the stick group's
+                # outer coordinate is the constant 1.
+                "2d_off97_one_stick": (
+                    lambda t: t[:, 97:],
+                    cached_randn((8, 130), differentiation="ph_2d_off97_one_stick"),
                 ),
                 # dim0=5 is the only alternative and isn't a stick multiple,
                 # so restickify padding has to grow it (5 -> 64).
@@ -9992,6 +10032,53 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "3d_off32_dim1_alt": (
                     lambda t: t[:, :, 32:96],
                     cached_randn((2, 192, 256), differentiation="ph_3d_d1alt_r1"),
+                ),
+            },
+        },
+        # A stick-dim offset on an input with no ``_base``: the output of another
+        # compiled graph (#6772).  It has a view's strides and offset, so it must
+        # be laid out as a sub-region of the wider rows, as a view is; laid out
+        # with its own size, every op that restickifies it read wrong values.
+        (
+            "test_storage_offset_placeholder_baseless",
+            "test_storage_offset_placeholder_compiled_only",
+        ): {
+            "ops_dict": {
+                "mul": lambda x: x * 1.0,
+                "clone": torch.clone,
+                "transpose_contiguous": lambda x: x.transpose(-1, -2).contiguous(),
+                "sum_stick": lambda x: torch.sum(x, dim=-1),
+                "sum_dim0": lambda x: torch.sum(x, dim=0),
+                "clone_mul": lambda x: x.clone() * 1.0,
+                # `* 1.0` is dropped, so the graph returns a view of its input:
+                # its offset must not be counted twice.
+                "transpose_noop": lambda x: x.transpose(-1, -2) * 1.0,
+            },
+            "param_sets": {
+                "2d_off65": (
+                    _baseless_last_dim_chunk(65),
+                    cached_randn((8, 130), differentiation="ph_baseless_2d_off65"),
+                ),
+                "3d_off70": (
+                    _baseless_last_dim_chunk(70),
+                    cached_randn((4, 32, 140), differentiation="ph_baseless_3d_off70"),
+                ),
+                "4d_off65": (
+                    _baseless_last_dim_chunk(65),
+                    cached_randn(
+                        (1, 16, 32, 130), differentiation="ph_baseless_4d_off65"
+                    ),
+                ),
+                # Offset past the first stick, 8 rows: the reduced dim (192) is
+                # stick-aligned and the row dim is not.
+                "2d_off96": (
+                    _baseless_last_dim_chunk(96),
+                    cached_randn((8, 192), differentiation="ph_baseless_2d_off96"),
+                ),
+                # 33 elements inside the row's second stick.
+                "2d_off97_one_stick": (
+                    _baseless_last_dim_chunk(97),
+                    cached_randn((8, 130), differentiation="ph_baseless_2d_off97"),
                 ),
             },
         },

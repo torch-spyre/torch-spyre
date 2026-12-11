@@ -1062,6 +1062,10 @@ def _reduction_layout_from_stl(
         all_dims, in_layout.size, stick_size
     )
     layouts: list[SpyreTensorLayout] = []
+    found_output_dim = False
+    stick_at_offset = (
+        x_stick_expr.xreplace({s: sympy.S.Zero for s in x_stick_expr.free_symbols}) != 0
+    )
     for dims in (aligned_dims, unaligned_dims):
         for in_dim in dims:
             in_coord = in_coords[in_dim]
@@ -1081,9 +1085,17 @@ def _reduction_layout_from_stl(
                 out_stick_dim,
                 out_dtype_for_layout,
             )
-            if out_stl is not None:
+            if out_stl is not None and out_stl not in layouts:
                 layouts.append(out_stl)
-        if layouts:
+                found_output_dim |= out_stick_dim >= 0
+        # The reduced dim collapses, so its candidate is a one-element-per-stick
+        # output whatever its alignment, and reaching it from a stick that
+        # starts inside a stick takes a restickify that removes the offset in
+        # place, which there is none of.  For such a stick only a candidate on
+        # an output dim ends the search: [8, 192][:, 96:].sum(-1) found the
+        # reduced dim aligned and stopped before the 8-row dim, the one its
+        # stick can move to.  Any other stick keeps the aligned-first order.
+        if found_output_dim or (layouts and not stick_at_offset):
             break
     return layouts
 
@@ -3643,6 +3655,34 @@ def _resolve_copy_back_candidates(operations: list[Operation]) -> None:
         remove_op(operations, op)
 
 
+def _implied_base_size(
+    real_input: torch.Tensor, stl: "SpyreTensorLayout | None"
+) -> "list[int] | None":
+    """Size of the row-major tensor a ``_base``-less input at an offset is a
+    sub-region of, or ``None`` if its strides do not describe one.
+
+    ``[8, 65]`` with stride ``[130, 1]`` steps over rows of 130: it is
+    ``[:, k:k + 65]`` of an ``[8, 130]`` tensor, so the base size is
+    ``[8, 130]``.  Only the innermost dim may be narrower than the step of the
+    dim outside it; every outer dim must be dense.  When ``stl`` is given, the
+    input's device layout must also step by the same rows (a device stride
+    equal to the row stride), so the base is the tensor that layout was built
+    for; without it (an FX pass, before device layouts) only the strides are
+    checked.
+    """
+    sizes, strides = list(real_input.shape), list(real_input.stride())
+    if len(sizes) < 2 or strides[-1] != 1:
+        return None
+    row = strides[-2]
+    if row <= sizes[-1] or (stl is not None and row not in list(stl.stride_map)):
+        return None
+    # Any other stride pattern keeps the input's own size, as before.
+    for d in range(len(sizes) - 2):
+        if sizes[d] != 1 and strides[d] != strides[d + 1] * sizes[d + 1]:
+            return None
+    return [*sizes[:-1], row]
+
+
 def _eager_view_input_layout(
     real_input: torch.Tensor,
     ptl: FixedLayout,
@@ -3688,10 +3728,23 @@ def _eager_view_input_layout(
     if not (is_sub_region or storage_offset != 0):
         return None
 
+    # A tensor at an offset with no ``_base`` (the output of another compiled
+    # graph, e.g. ``t.split(65, -1)[1] * 1.0``) is still a sub-region of its
+    # storage: its device layout is the one of the wider rows its strides step
+    # over.  Laid out with its own size, a restickify of it copies the wrong
+    # elements (#6772), so give it the base its strides imply, as a view gets.
+    implied_size = (
+        _implied_base_size(real_input, real_input.device_tensor_layout())
+        if base is None and storage_offset != 0
+        else None
+    )
     if is_sub_region:
         # Offset (via make_indexer) + dep.ranges recover the view extent.
         new_size = list(base.size())
         new_stride = list(base.stride())
+    elif implied_size is not None:
+        new_size = implied_size
+        new_stride = list(real_input.stride())
     else:
         # Keep the view's permuted size/stride, just attach the offset.
         new_size = list(real_input.size())

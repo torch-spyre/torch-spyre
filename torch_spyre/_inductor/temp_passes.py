@@ -14,9 +14,11 @@
 
 # This file contains inductor passes that are only needed as temp fixes
 
+import operator
 from math import prod
 
 import torch
+from torch._inductor.virtualized import V
 from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
 from torch._inductor.pattern_matcher import (
     Arg,
@@ -25,8 +27,10 @@ from torch._inductor.pattern_matcher import (
     PatternMatcherPass,
     register_graph_pattern,
 )
+from torch_spyre._C import get_elem_in_stick
 from .logging_utils import get_inductor_logger
 from .pass_utils import copy_fx_custom_meta
+from .propagate_layouts import _implied_base_size
 
 aten = torch.ops.aten
 
@@ -475,5 +479,192 @@ def strided_stick_slice_to_index_select(graph: torch.fx.Graph) -> None:
             gather = view(permute(picked), list(out_val.shape))
         node.replace_all_uses_with(gather)
         graph.erase_node(node)
+
+    graph.lint()
+
+
+def _in_stick_offset(node: torch.fx.Node) -> int | None:
+    """How far into a stick ``node``'s value starts, if it starts inside one.
+
+    Read from the value's own strides and storage offset, so it covers any slice
+    or ``split`` chunk of the last dim (``x[..., 65:]``), however it was taken.
+    In the row-major device layout each row starts on a stick, so the offset
+    within a row decides where the stick starts.  ``None`` for an offset that is
+    a whole number of sticks, for a value whose last dim is not dense, for a
+    one-element-wide one, and for a view of a graph input at an offset that is
+    not a sub-region of wider rows.
+    """
+    val = node.meta.get("val")
+    if not isinstance(val, torch.Tensor) or val.dim() == 0:
+        return None
+    root = _view_root(node)
+    root_val = root.meta.get("val")
+    if root.op == "placeholder" and (
+        not isinstance(root_val, torch.Tensor)
+        or (
+            root_val.storage_offset() != 0
+            and _propagated_base_size(root, root_val) is None
+        )
+    ):
+        # A graph input that is itself at an offset is laid out as the rows its
+        # strides step over (_implied_base_size, #6772), and its clone reads the
+        # right elements.  One that layout propagation will not lay out that way
+        # is left alone: how its clone would read it is not known.
+        return None
+    sizes, strides = list(val.shape), list(val.stride())
+    offset = val.storage_offset()
+    if not all(isinstance(v, int) for v in (*sizes, *strides, offset)):
+        return None
+    if strides[-1] != 1 or sizes[-1] <= 1:
+        # TODO(#6435): a one-element-wide chunk's clone asserts in the padding
+        # pass, so cloning it would replace this error with that one.
+        return None
+    rows = [st for sz, st in zip(sizes[:-1], strides[:-1]) if sz > 1 and st > 0]
+    if rows:
+        offset %= min(rows)
+    return offset % get_elem_in_stick(val.dtype) or None
+
+
+def _propagated_base_size(
+    placeholder: torch.fx.Node, val: torch.Tensor
+) -> list[int] | None:
+    """``_implied_base_size`` of a graph input, as layout propagation computes it.
+
+    Propagation checks the real input's device layout too: an input whose strides
+    step over wider rows (``[4, 65]``, stride ``[260, 1]``, a chunk whose rows
+    skip) keeps its own size when its device layout has no stride of that row.
+    The strides alone would take it for a sub-region of ``[4, 260]`` rows, and a
+    clone would then read the wrong elements.  So the same real input and layout
+    are used here, matched to the placeholder by position as propagation does.
+    ``None`` when the input cannot be matched.  Outside a compile (a host-only
+    check of the pass) there is no real input, and only the strides are checked.
+    """
+    try:
+        real_inputs = V.get_real_inputs()
+    except RuntimeError:
+        real_inputs = None
+    if not isinstance(real_inputs, (list, tuple)):
+        return _implied_base_size(val, None)
+    placeholders = [n for n in placeholder.graph.nodes if n.op == "placeholder"]
+    if len(placeholders) != len(real_inputs):
+        return None
+    real = real_inputs[placeholders.index(placeholder)]
+    if not isinstance(real, torch.Tensor):
+        return None
+    return _implied_base_size(real, real.device_tensor_layout())
+
+
+_VIEW_OPS = (
+    aten.slice.Tensor,
+    aten.split.Tensor,
+    aten.split_with_sizes.default,
+    aten.unsqueeze.default,
+    aten.squeeze.dim,
+    aten.view.default,
+    aten.reshape.default,
+    aten._unsafe_view.default,
+    aten.permute.default,
+    aten.expand.default,
+)
+
+
+def _view_root(node: torch.fx.Node) -> torch.fx.Node:
+    """The node whose storage ``node`` views: follows views and split chunks."""
+    while node.op == "call_function":
+        if node.target is operator.getitem:
+            node = node.args[0]
+        elif node.target in _VIEW_OPS:
+            node = node.args[0]
+        else:
+            break
+    return node
+
+
+def _is_pointwise(node: torch.fx.Node) -> bool:
+    return node.op == "call_function" and torch.Tag.pointwise in getattr(
+        node.target, "tags", ()
+    )
+
+
+def clone_in_stick_views_into_cat(graph: torch.fx.Graph) -> None:
+    """Copy a view that starts inside a stick before a ``cat`` writes it.
+
+    ``torch.stack([c * 1.0 for c in x.split(65, -1)])`` writes each chunk into a
+    slice of the stack buffer, whose layout fixes the writer's output stick.  The
+    second chunk's stick starts one element into a stick (``Mod(d1, 64) + 1``), and
+    removing that offset takes two restickifies, onto a non-stick dim and back; an
+    edge in the restickify planner carries one, so it reports "no mechanism to
+    resolve stick incompatibility" (#5216).  ``clone`` is the op whose layout rule
+    takes that route (``_clone_layout``, case 2), so the view is cloned where it
+    is read and the writer then copies an offset-free tensor.
+
+    The view is any value that starts inside a stick (``_in_stick_offset``): a
+    slice or chunk taken in this graph, or a graph input that already starts
+    inside a stick (a chunk computed by an earlier graph), which layout
+    propagation lays out as the rows its strides step over (#6772).  Only views that
+    reach a ``cat`` or ``stack`` input through pointwise ops and ``unsqueeze`` are
+    cloned, and only when the ``cat`` is not on the input's last dim: a cat along
+    the stick dim puts the chunk back at the same in-stick offset and needs no
+    copy.  A chunk one element wide is left alone (#6435).
+
+    Temporary: this pays two restickifies of the view.  Drop it once the planner
+    can remove an in-stick offset on an edge whose output layout is fixed, which
+    is tracked in #7079.
+    """
+    path_users: dict[torch.fx.Node, list[torch.fx.Node]] = {}
+    for node in graph.nodes:
+        if node.op != "call_function" or node.target not in (
+            aten.cat.default,
+            aten.stack.default,
+        ):
+            continue
+        inputs = node.args[0]
+        dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", 0)
+        first = inputs[0].meta.get("val") if inputs else None
+        if not isinstance(first, torch.Tensor):
+            continue
+        rank = first.dim() + (node.target is aten.stack.default)
+        if dim % rank >= first.dim() - (node.target is aten.cat.default):
+            continue  # Along the stick dim: no offset to remove.
+        stack = [(inp, node) for inp in inputs if isinstance(inp, torch.fx.Node)]
+        # A view can be read along several paths (``stack([t, t * 2.0])`` reads
+        # ``t`` directly and through the multiply), so every user that reaches
+        # it is recorded; only the walk through an op is done once.
+        seen: set[torch.fx.Node] = set()
+        while stack:
+            cur, user = stack.pop()
+            if _is_pointwise(cur) or cur.target is aten.unsqueeze.default:
+                if cur not in seen:
+                    seen.add(cur)
+                    stack.extend(
+                        (a, cur) for a in cur.all_input_nodes if "val" in a.meta
+                    )
+            elif _in_stick_offset(cur) is not None:
+                path_users.setdefault(cur, [])
+                if user not in path_users[cur]:
+                    path_users[cur].append(user)
+
+    order = {n: i for i, n in enumerate(graph.nodes)}
+    for view, users in path_users.items():
+        val = view.meta["val"]
+        # One clone, placed before the first user on a path to a cat, serves
+        # every such user; other users of the view keep reading the view.
+        with graph.inserting_before(min(users, key=order.__getitem__)):
+            copy = graph.call_function(
+                aten.clone.default,
+                (view,),
+                {"memory_format": torch.contiguous_format},
+            )
+        copy.meta["val"] = torch.empty_like(val, device="meta").contiguous()
+        copy_fx_custom_meta(view, copy)
+        for user in users:
+            user.replace_input_with(view, copy)
+        logger.debug(
+            "clone_in_stick_views_into_cat: %s starts %d elements into a stick; "
+            "cloned for %s",
+            view.name,
+            _in_stick_offset(view),
+            [u.name for u in users],
+        )
 
     graph.lint()
