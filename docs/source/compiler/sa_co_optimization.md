@@ -40,17 +40,55 @@ decision and `s` is `config.sa_coopt_steps_per_buffer` (default 200, env
 `SPYRE_SA_COOPT_STEPS_PER_BUFFER`).
 
 A solve runs `config.sa_coopt_restarts` such cools (default 1, env `SPYRE_SA_COOPT_RESTARTS`), in
-sequence. Restart `k` draws from seed `_SEED + k` and starts from its own copy of the same seed
+parallel where it can (see [Parallel restarts](#parallel-restarts)). Restart `k` draws from seed `_SEED + k` and starts from its own copy of the same seed
 state, which is built once. Each restart ends with a greedy descent from the best state it saw, and
 the solve writes back the restart with the lowest `(score, seed)`, so a tie goes to the lowest seed.
 The result is never worse than the seed state.
 
 The restarts share only the per-buffer memo caches, and those return the same value whichever
 restart fills them. So restart `k` is exactly the one-restart solve with `_SEED` set to `_SEED + k`,
-and adding restarts never makes the result worse. Each restart costs the whole step budget, so the
-solve takes about `sa_coopt_restarts` times as long. The solver records every restart's seed, score
-and step count, and the winner, in `last_solve_stats`, and logs the best score and its spread over
-the restarts at info level.
+and adding restarts never makes the result worse. Each restart costs the whole step budget, so in
+sequence the solve takes about `sa_coopt_restarts` times as long. The solver records every
+restart's seed, score and step count, the winner, and the processes the restarts ran in, in
+`last_solve_stats`, and logs the best score and its spread over the restarts at info level.
+
+### Parallel restarts
+
+With `config.sa_coopt_parallel` (default on, env `SPYRE_SA_COOPT_PARALLEL`), the restarts run in
+`w = min(sa_coopt_restarts, config.get_cpu_count())` forked child processes. Child `j` runs seeds
+`j, j + w, ...` in sequence. Each child sends back, for each of its restarts, the best state in a
+compact form: the score, the permutation, the addresses, one division per buffer (a menu position,
+or the generated `CoreDivision` itself), the relayout copies switched on, and the eligibility it
+tracked. The parent rebuilds only the winner. It maps each division back to its config, builds the
+packer from the permutation, and raises if the rebuilt state places or scores differently from what
+the child reported. It installs the tracked eligibility as sent, so the recount the write-back
+starts with still checks the child's tracking.
+
+The restarts run in sequence instead when there is one restart, when `sa_coopt_parallel` is off,
+when `get_cpu_count()` is 1, or where `os.fork` does not exist.
+
+The pool forks with `os.fork` directly, for two reasons:
+
+* The solver state cannot be pickled, so `spawn` cannot send it to a child. It holds live Inductor
+  operations that the memo caches read during the anneal, and the objective is a
+  `sympy.lambdify` closure.
+* `multiprocessing` refuses to start children from a daemonic process, and its pools start their
+  workers that way. vLLM runs each tensor-parallel rank, and so `torch.compile`, in a daemonic
+  worker process. A plain fork is not subject to that rule.
+
+Threads would not help: the step loop is Python around the native packer and holds the GIL. A child
+runs only Python, sympy and the native packer: no torch op, OpenMP pool or device call. It always
+ends in `os._exit`, and on Linux it asks the kernel to kill it if the parent dies.
+
+The result does not depend on the number of workers. Restart `k` is the same anneal in whichever
+process it runs, and the winner is still the lowest `(score, seed)`. A child that fails (the fork
+is refused, it exits non-zero or by a signal, or it sends a truncated payload) costs only time:
+the parent logs a warning once per process and runs that child's seeds again itself. A bug in the
+anneal then raises in the parent with its own exception and traceback.
+
+`get_cpu_count()` honours `SPYRE_NUM_CPUS` and a cgroup CPU quota. Without either it counts the
+host's physical cores. With tensor parallelism every rank on a host solves at once, so set
+`SPYRE_NUM_CPUS` per rank to keep the anneals from oversubscribing the CPUs.
 
 The descent (`_quench`) exists because the cool cannot resolve small differences.
 Its temperature starts at the size of a typical move and ends a thousand times lower, which on a graph with a residency worth winning is still tens of nanoseconds.

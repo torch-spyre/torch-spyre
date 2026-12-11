@@ -499,6 +499,11 @@ sa_coopt_steps_per_buffer: int = int(
     os.environ.get("SPYRE_SA_COOPT_STEPS_PER_BUFFER", "200")
 )
 
+# Run the SA co-optimizer's restarts in forked child processes, at most
+# min(sa_coopt_restarts, get_cpu_count()) at a time. The result does not depend
+# on it: only the wall time does.
+sa_coopt_parallel: bool = os.environ.get("SPYRE_SA_COOPT_PARALLEL", "1") == "1"
+
 
 def _positive_int_env(name: str) -> int | None:
     """``name`` as a positive integer, or None when it is unset or not one."""
@@ -631,6 +636,9 @@ _cache_config_ignore_prefix: list[str] = [
     "num_cpus",
     # A limit on compiler execution time, not an input to generated code.
     "backend_compile_timeout_seconds",
+    # Whether the SA co-optimizer forks its restarts: the plan is the same
+    # either way, only the wall time differs.
+    "sa_coopt_parallel",
     # Where logs go and whether kernels are kept on disk: these do not change
     # the compiled code (spyre_kernel_cache only picks between the kernel disk
     # cache and a fresh backend compile). Without them, a run that only writes
