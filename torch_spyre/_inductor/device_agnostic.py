@@ -17,6 +17,9 @@
 
 Assumes one card per process, which the runtime enforces. torch's compile-on-one-rank
 leaves both the Spyre device emit sites and the FX graph cache key as they are.
+
+Assumes ``torch._inductor.config.wrap_inductor_compiled_regions`` is off: with it on, an
+entry also stores the original graph, whose devices keep their index.
 """
 
 import functools
