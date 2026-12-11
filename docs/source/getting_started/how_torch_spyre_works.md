@@ -716,7 +716,7 @@ remaining work is the backend lowering path that lets KTIR replace SuperDSC in t
 flow.
 
 **Scratchpad optimization.** The scratchpad planner is in-tree under
-`torch_spyre/_inductor/scratchpad/`. The default greedy solver has shipped along with first-fit
+`torch_spyre/_inductor/scratchpad/`. The default CP-SAT solver ships along with first-fit
 and best-fit variants, an in-place reuse pass, a clone-input pre-pass, and a multi-core layout
 mode. A graph-aware co-optimisation pass that aligns work-division splits with LX placement is
 in proof-of-concept form. See [Scratchpad planning](../compiler/scratchpad_planning.md).

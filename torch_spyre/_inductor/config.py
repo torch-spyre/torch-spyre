@@ -193,9 +193,10 @@ lx_extended_ownership: bool = os.getenv("SPYRE_LX_EXTENDED_OWNERSHIP", "1").lowe
 # offer it no relayout candidates, so an edge whose views differ spills to HBM, and
 # nothing else about the plan changes; unlike SPYRE_LX_PLANNER_RELAYOUT=0, which
 # also turns off restickify residency and fused-axis views. It does not gate the
-# greedy fallback after a failed solve, which plans relayouts under
-# SPYRE_LX_PLANNER_RELAYOUT. For measuring what a relayout is worth (the cost-model
-# sweep's `relayout` op) and for tests that need the spill side of an edge.
+# first-fit fallback after a failed solve, which plans no LX relayouts: no
+# placement-only solver supports paired buffers. For measuring what a relayout is
+# worth (the cost-model sweep's `relayout` op) and for tests that need the spill
+# side of an edge.
 lx_solver_relayout: bool = os.getenv("SPYRE_LX_SOLVER_RELAYOUT", "1").lower() in (
     "1",
     "true",
@@ -437,7 +438,6 @@ sdsc_cache: bool = os.environ.get("SPYRE_INDUCTOR_SDSC_CACHE", "1") == "1"
 
 # Layout solver class used by default in scratchpad.allocator.ScratchpadAllocator.
 # Options:
-#  "greedy":       GreedyLayoutSolver,
 #  "bestfit":      BestFitLayoutSolver,
 #  "firstfit":     FirstFitLayoutSolver,
 #  "simulated_annealing":  SimulatedAnnealingLayoutSolver, or -- when
@@ -448,31 +448,26 @@ sdsc_cache: bool = os.environ.get("SPYRE_INDUCTOR_SDSC_CACHE", "1") == "1"
 #              LX placement, minimizing HBM transfer traffic) (default).
 #
 # For "cpsat" and "simulated_annealing" the value names a solver *family* whose
-# joint-ness is selected by ``co_optimizing_lx_planning``; for the gap-based
-# solvers, co-optimization instead requires wrapping them in
-# ExhaustiveSearchSolver -- see ``allow_exhaustive_search`` below, which gates
-# that wrapping. The joint "simulated_annealing" solver's search effort is set
-# by ``sa_coopt_restarts`` and ``sa_coopt_steps_per_buffer`` below.
+# joint-ness is selected by ``co_optimizing_lx_planning``; the placement-only
+# solvers cannot co-optimize (see ``co_optimizing_lx_planning`` below). The
+# joint "simulated_annealing" solver's search effort is set by
+# ``sa_coopt_restarts`` and ``sa_coopt_steps_per_buffer`` below.
 
-layout_solver: Literal[
-    "greedy", "bestfit", "firstfit", "cpsat", "simulated_annealing"
-] = os.environ.get("LAYOUT_SOLVER", "cpsat")  # type: ignore[assignment]
+layout_solver: Literal["bestfit", "firstfit", "cpsat", "simulated_annealing"] = (
+    os.environ.get("LAYOUT_SOLVER", "cpsat")  # type: ignore[assignment]
+)
 
 # co_optimizing_lx_planning requires a layout_solver whose solver is natively
 # core-division-capable ("cpsat" with ortools installed, or
-# "simulated_annealing"). Every other combination -- "greedy"/"bestfit"/
-# "firstfit", or "cpsat" without ortools -- can only participate in
-# co-optimization by wrapping the placement-only solver in
-# ExhaustiveSearchSolver, an expensive DFS over core-division candidates.
-# That is opt-in: select_allocator() raises ValueError for such a combination
-# unless this is explicitly set. Set ALLOW_EXHAUSTIVE_SEARCH=1 to opt in.
-allow_exhaustive_search: bool = os.environ.get("ALLOW_EXHAUSTIVE_SEARCH", "0") == "1"
+# "simulated_annealing"). Every other combination -- "bestfit"/"firstfit", or
+# "cpsat" without ortools -- raises ValueError in select_allocator(); set
+# co_optimizing_lx_planning=False to use placement-only solving.
 
 # Wall-clock budget for one CP-SAT solve, in seconds. This applies to the cost
 # objective or to each phase of the fallback lexicographic objective, not the
 # whole compilation. A timeout can return a feasible plan without proving
 # optimality; without an incumbent it raises SolveError and scratchpad_planning
-# falls back to greedy placement. Override for difficult graphs; 0 disables
+# falls back to first-fit placement. Override for difficult graphs; 0 disables
 # the limit.
 cpsat_time_limit_seconds: float = float(
     os.environ.get("CPSAT_TIME_LIMIT_SECONDS", "60")
