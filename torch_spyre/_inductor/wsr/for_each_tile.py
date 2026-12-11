@@ -851,12 +851,9 @@ def for_each_tile(
                 # clear error here instead of letting that exception leak out of
                 # Inductor's scan-to-while-loop pass (#6544).
                 raise Unsupported(
-                    "for_each_tile was traced outside Dynamo capture with no "
-                    "active ShapeEnv (fake_mode.shape_env is None), so Inductor's "
-                    "scan-to-while_loop decomposition cannot call .item() on its "
-                    "loop index. This happens when for_each_tile is introduced by "
-                    "an AOT decomposition whose FakeTensorMode was built without "
-                    "symbolic shape tracing."
+                    "for_each_tile has no active ShapeEnv (fake_mode.shape_env "
+                    "is None), so .item() on its loop index cannot work. Direct "
+                    "calls need torch.compile(..., fullgraph=True)."
                 )
             fake_mode.allow_scalar_outputs = True
     specs, num_tiles = _normalize_in_specs(operands, dims, tile_size)

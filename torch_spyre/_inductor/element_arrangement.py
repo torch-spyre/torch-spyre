@@ -292,7 +292,7 @@ def _get_op_name(op) -> str:
         if isinstance(getattr(n, "target", None), torch._ops.HigherOrderOperator)
     }
     candidates = [n for n in origins if n.graph not in hop_graphs]
-    origin_node = (candidates or list(origins))[-1]
+    origin_node = (candidates or list(origins))[0]
 
     target = getattr(origin_node, "target", None)
     if target and hasattr(target, "name"):
