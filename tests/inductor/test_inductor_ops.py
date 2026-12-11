@@ -2213,10 +2213,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     cached_randn((64, 64), differentiation=3, dtype=torch.float16),
                 ),
             },
-            "expect_fail": {
-                "fp32_enabled": "autocast casts the fp32 inputs to fp16 on the device, "
-                "and a matmul of those cast operands returns wrong values, #5368"
-            },
         },
         ("test_einsum", "test_mm_relaxed"): {
             "ops_dict": {

@@ -1991,6 +1991,37 @@ def generate_stl_with_required_stick(
     )
 
 
+def _matmul_output_arrangement(
+    data: Reduction,
+    x: PropArg,
+    y: PropArg,
+    y_stl: SpyreTensorLayout,
+    out_dtype: torch.dtype,
+    n_size: int,
+) -> ElementArrangement:
+    """The output's element arrangement: y's when y is staggered along N.
+
+    Each output column comes from one column of y, so a y staggered along its stick
+    (N) yields its columns in that order, and the output keeps it rather than y being
+    shuffled. A staggered x is always shuffled (``insert_ea_shuffle``). The output
+    stays STANDARD, and a staggered y is shuffled, when:
+
+    - N ends inside a stick: a staggered y spreads the live columns of its last
+      stick over the whole stick, past the ones coordinate masking computes.
+    - x and y are one buffer: the shuffle for x changes y too.
+    """
+    y_ea = y_stl.element_arrangement
+    if (
+        data.reduction_type != BATCH_MATMUL_OP
+        or y_ea != ElementArrangement.FP32_TO_DL16
+        or out_dtype != y.layout.dtype
+        or x.dep.name == y.dep.name
+        or n_size % y_stl.elems_per_stick() != 0
+    ):
+        return ElementArrangement.STANDARD
+    return y_ea
+
+
 def _matmul_layouts(
     op: Operation,
     output: FixedLayout,
@@ -2149,7 +2180,13 @@ def _matmul_layouts(
     c_size = [concretize_expr(s) for s in output.size]
     c_stride = [concretize_expr(s) for s in output.stride]
 
-    out_stl = SpyreTensorLayout(c_size, c_stride, output.dtype, out_dim_order)
+    out_stl = SpyreTensorLayout(
+        c_size,
+        c_stride,
+        output.dtype,
+        out_dim_order,
+        _matmul_output_arrangement(data, x, y, y_req_stl, output.dtype, n_size),
+    )
 
     op.restick_cost_fn = FixedInOutNode.from_args(
         [x, y],

@@ -20,11 +20,12 @@ raises Unsupported when not compatible. It runs after
 
 ``insert_ea_shuffle`` runs after ``finalize_layouts`` commits the layouts and
 after ``insert_restickify``. It finds the ops that mix STANDARD and
-staggered operands and not broadcast (layout propagation case 3.3), and the
-copies from a DL16_TO_FP32 operand into a mutation target short of whole stick
-pairs, and inserts a shuffle op for each EA mismatched operand. The committed
-output EA is retained, so layouts are not re-propagated. It first marks all such
-ops, then inserts the shuffles.
+staggered operands and not broadcast (layout propagation case 3.3), the copies
+from a DL16_TO_FP32 operand into a mutation target short of whole stick pairs,
+and the matmuls whose staggered operands cannot be read in place, and inserts a
+shuffle op for each EA mismatched operand. The committed output EA is retained,
+so layouts are not re-propagated. It first marks all such ops, then inserts the
+shuffles.
 """
 
 import sympy
@@ -43,7 +44,7 @@ from torch._inductor.ir import (
 from torch._inductor.virtualized import V
 from torch_spyre._C import ElementArrangement, SpyreTensorLayout
 
-from .constants import STAGGERED_EAS, is_ea_compatible
+from .constants import BATCH_MATMUL_OP, STAGGERED_EAS, is_ea_compatible
 from .errors import Unsupported
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger
@@ -51,6 +52,7 @@ from .loop_facts import enclosing_loops, is_looped
 from .loop_node import move_before
 from .pass_utils import (
     drop_loop_terms,
+    identify_matmul_inputs,
     indirect_info_from_op,
     is_topk,
     origin_in_graph,
@@ -420,6 +422,41 @@ def _copies_into_partial_stick_pair(
     return write_group_shortfall(op, out_layout, group_elems) is not None
 
 
+def _matmul_shuffle_targets(
+    op, stls: dict[str, SpyreTensorLayout], out_ea: ElementArrangement
+) -> dict[str, ElementArrangement]:
+    """Operands of a matmul to shuffle to STANDARD.
+
+    A staggered x is shuffled: its K order would pair its elements with the wrong
+    rows of y. A y staggered along N is read in place when the output carries its
+    arrangement (``_matmul_output_arrangement`` in layout propagation), since each
+    output column comes from one column of y; otherwise it is shuffled too.
+    """
+    (out_dep,) = op.get_read_writes().writes
+    x_dep, y_dep = identify_matmul_inputs(_memory_reads(op), out_dep)
+    targets = {}
+    for dep in (x_dep, y_dep):
+        stl = stls.get(dep.name)
+        if stl is None or stl.element_arrangement == EA.STANDARD or _is_broadcast(stl):
+            continue
+        keeps_order = (
+            dep is y_dep
+            and dep.name != x_dep.name
+            and stl.element_arrangement == out_ea
+        )
+        if not keeps_order:
+            targets[dep.name] = EA.STANDARD
+    y_stl = stls.get(y_dep.name)
+    if out_ea != EA.STANDARD and (
+        y_dep.name in targets or y_stl is None or y_stl.element_arrangement != out_ea
+    ):
+        raise Unsupported(
+            f"{op.get_name()}: a {out_ea.name} matmul output needs y in "
+            f"{out_ea.name}, its N order"
+        )
+    return targets
+
+
 def _without_constants(
     graph: GraphLowering, stls: dict[str, SpyreTensorLayout]
 ) -> dict[str, SpyreTensorLayout]:
@@ -487,6 +524,17 @@ def _mark_mismatched_ea(
                 "output_holds_partial_stick_pair",
             )
             marked.append((op, targets))
+            continue
+        if isinstance(op.data, Reduction) and op.data.reduction_type == BATCH_MATMUL_OP:
+            targets = _matmul_shuffle_targets(
+                op, stls_no_const, out_stl.element_arrangement
+            )
+            reason = "matmul_needs_STANDARD" if targets else "matmul_no_shuffle"
+            _log_ea_decision(
+                op_name, op_type, out_shape, out_ea, in_str, targets, reason
+            )
+            if targets:
+                marked.append((op, targets))
             continue
         if len(stls) < 2:
             continue
