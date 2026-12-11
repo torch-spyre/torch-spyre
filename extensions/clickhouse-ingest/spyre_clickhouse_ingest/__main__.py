@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""`python -m spyre_clickhouse_ingest {artifacts|results|ci-run-timings|dispatch|spool|relay} ...` (also `spyre-clickhouse-ingest`)."""
+"""`python -m spyre_clickhouse_ingest {artifacts|results|ci-run-timings|dispatch|spool|relay|bench-verdicts|experiments} ...` (also `spyre-clickhouse-ingest`)."""
 
 import sys
 
@@ -30,6 +30,7 @@ def main(argv=None):
         "spool",
         "relay",
         "bench-verdicts",
+        "experiments",
     )
     if not argv or argv[0] not in commands:
         sys.exit(
@@ -48,6 +49,8 @@ def main(argv=None):
         from .relay import main as run
     elif command == "bench-verdicts":
         from .bench_verdicts import main as run
+    elif command == "experiments":
+        from .experiments import main as run
     elif any(a.split("=")[0] in OFFLINE_FLAGS for a in rest):
         from .offline import main as run
     else:
