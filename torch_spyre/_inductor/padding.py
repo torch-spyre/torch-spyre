@@ -1249,6 +1249,14 @@ def _restickify_input_required_extent(coord, ranges, stick_sym, dtype) -> int:
         )
 
     stick_extent = concretize_expr(ranges[stick_sym])
+    if (
+        is_dense
+        and digits[0][1] != stick_sym
+        and not coord.xreplace({s: sympy.Integer(0) for s in syms})
+    ):
+        # The new stick is an outer digit of the flattening (``h`` in
+        # ``64*h + e``), held alone by a device dim: pad that dim's extent.
+        return round_up_to_stick(stick_extent, dtype)
     if not has_disjoint_stick_windows:
         raise Unsupported(
             f"insert_restickify_padding: new-stick extent {stick_extent} in "

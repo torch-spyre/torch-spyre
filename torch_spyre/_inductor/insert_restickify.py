@@ -31,6 +31,7 @@ from .loop_node import move_after, move_before
 from .optimize_restickify import AnyInNode, EdgeCostMap
 from .logging_utils import get_inductor_logger
 from .pass_utils import (
+    concretize_expr,
     drop_moved_term,
     invalidate_op_read_writes,
     patch_env,
@@ -236,6 +237,41 @@ def _record_restickify(
     )
 
 
+def _folded_stick_split(layout: FixedTiledLayout) -> "tuple[int, int, int] | None":
+    """Host dim split that gives a stick inside one host dim a variable of its own.
+
+    A restickify can put the stick on the outer part of a host dim whose inner
+    part stays on an outer device dim (``64*h + e`` with ``h`` on the stick).
+    Returns (host dim, outer size, inner size), or None when the stick's stride is
+    a host dim's own stride.
+    """
+    stick_stride = concretize_expr(layout.device_layout.stride_map[-1])
+    for d, (size, stride) in enumerate(zip(layout.size, layout.stride)):
+        size, stride = concretize_expr(size), concretize_expr(stride)
+        if stride < stick_stride < stride * size and stick_stride % stride == 0:
+            inner = stick_stride // stride
+            if size % inner == 0:
+                return d, size // inner, inner
+    return None
+
+
+def _split_host_layout(
+    layout: FixedTiledLayout, split: "tuple[int, int, int]"
+) -> FixedTiledLayout:
+    dim, outer, inner = split
+    size, stride = list(layout.size), list(layout.stride)
+    size[dim : dim + 1] = [outer, inner]
+    stride[dim : dim + 1] = [stride[dim] * inner, stride[dim]]
+    return FixedTiledLayout(
+        layout.device,
+        layout.dtype,
+        size,
+        stride,
+        layout.device_layout,
+        offset=layout.offset,
+    )
+
+
 def _create_restickify_node(
     restick_arg_info: RestickifyArgInfo, op: ComputedBuffer
 ) -> tuple[str, ComputedBuffer]:
@@ -273,8 +309,28 @@ def _create_restickify_node(
         None,
     )
     first_compute_node = next(n for n in fx_graph.nodes if n.op != "placeholder")
+    target_layout = restick_arg_info.target_layout
+    split = _folded_stick_split(target_layout)
 
-    if fx_arg_node is None:
+    if split is not None:
+        arg_tb = (
+            graph_lowering.env[fx_arg_node]
+            if fx_arg_node is not None
+            else TensorBox(StorageBox(graph_lowering.get_buffer(arg_name)))
+        )
+        with fx_graph.inserting_before(first_compute_node):
+            restick_fx_node = fx_graph.create_node(
+                "call_function",
+                torch.ops.spyre.restickify.default,
+                (fx_arg_node,) if fx_arg_node is not None else (),
+            )
+        with (
+            IRNode.current_origins(OrderedSet([restick_fx_node])),
+            V.set_current_node(restick_fx_node),
+        ):
+            restick_tb = lower_restickify(arg_tb, split)
+        target_layout = _split_host_layout(target_layout, split)
+    elif fx_arg_node is None:
         # Synthetically-created buffers (e.g. coarse_tile_copy_*) have no
         # FX node. Build a TensorBox from the buffer and call lower_restickify
         # directly; realize() inside lower_restickify registers the output in
@@ -312,7 +368,7 @@ def _create_restickify_node(
     # set it to the synthetic FX node so code that expects non-empty origins doesn't crash.
     restick_buff.origins = OrderedSet([restick_fx_node])
     graph_lowering.env[restick_fx_node] = restick_tb
-    restick_buff.layout = restick_arg_info.target_layout
+    restick_buff.layout = target_layout
     return arg_name, restick_buff
 
 

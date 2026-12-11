@@ -2220,7 +2220,12 @@ def lower_copy(x):
 
 
 @register_spyre_lowering(torch.ops.spyre.restickify)
-def lower_restickify(x):
+def lower_restickify(x, split=None):
+    """Copy x's base buffer, for a restickify to give a new device layout.
+
+    split, a (host dim, outer size, inner size) triple, iterates that host dim as
+    two dims, so a stick placed on its outer part has a variable of its own.
+    """
     # Restickify must operate on base tensors, so we need
     # to unwrap any views.
     base = x
@@ -2235,15 +2240,26 @@ def lower_restickify(x):
     base.realize()
 
     loader = base.make_loader()
+    ranges = list(base.get_size())
+    if split is None:
 
-    def inner_fn(index):
-        return loader(index)
+        def inner_fn(index):
+            return loader(index)
+
+    else:
+        dim, outer, inner = split
+        ranges[dim : dim + 1] = [outer, inner]
+
+        def inner_fn(index):
+            index = list(index)
+            index[dim : dim + 2] = [index[dim] * inner + index[dim + 1]]
+            return loader(index)
 
     pw = Pointwise.create(
         device=x.get_device(),
         dtype=x.get_dtype(),
         inner_fn=inner_fn,
-        ranges=base.get_size(),
+        ranges=ranges,
         origin_node=V.get_current_node(),
         traceback=x.get_traceback(),
     )
