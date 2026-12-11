@@ -3118,8 +3118,7 @@ at::Tensor spyre_fill_tensor(const at::Tensor& self, double value) {
   //    (d[8:16].detach().view(-1)), whose base is that partial tensor. For a
   //    reservation (to("spyre", dynamic=...)) the layout is sized for the
   //    reserved max, and the space beyond the current shape holds no other
-  //    tensor's data, so the current shape is the whole tensor. A layout
-  //    whose valid_elements is unknown ({}) is not checked.
+  //    tensor's data, so the current shape is the whole tensor.
   //  - A tracked view must also cover all of its base: the same storage
   //    offset and element count.
   // TODO(brunhe704): fill partial views that cover whole sticks with per-run
@@ -3138,7 +3137,7 @@ at::Tensor spyre_fill_tensor(const at::Tensor& self, double value) {
   int64_t whole_elements = -1;  // -1: unknown, do not check the root
   if (root_impl->has_intact_reservation()) {
     whole_elements = root.numel();
-  } else if (!root_impl->spyre_layout.valid_elements.empty()) {
+  } else {
     whole_elements = 1;
     for (const auto& [dims, count] : root_impl->spyre_layout.valid_elements) {
       whole_elements *= count;

@@ -139,7 +139,11 @@ def _stl_generic(shape, dtype) -> "SpyreTensorLayout":
         device_size=device_size,
         stride_map=stride_map,
         device_dtype=get_device_dtype(dtype),
-        valid_elements={},
+        # Each leading dim holds its own size; the stick pair holds the last dim.
+        valid_elements={
+            **{(k,): shape[k] for k in range(len(lead))},
+            (len(lead), len(lead) + 1): last,
+        },
     )
 
 

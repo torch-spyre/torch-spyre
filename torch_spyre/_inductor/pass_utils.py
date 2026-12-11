@@ -398,15 +398,21 @@ def restickify_valid_elements(
 
     Updates the stick group's count to new_sd_host_size and makes
     new_sd_outer_dim a standalone key with old_sd_host_size. Dims that shared a
-    touched key are split out with count 1. Returns {} (valid extents unknown)
-    when old == new, or when ``stl`` has no valid_elements stick group to update.
+    touched key are split out with count 1. When old == new the stick stays on
+    its dim, so only the stick group's count changes. ``stl`` always has a stick
+    group: its valid_elements are never empty.
     """
-    if old_sd_outer_dim == new_sd_outer_dim:
-        return {}
     stick_dim = len(stl.device_size) - 1
     old_stick_key = next((k for k in stl.valid_elements if stick_dim in k), None)
     if old_stick_key is None:
-        return {}
+        raise ValueError(
+            f"valid_elements has no stick group for device dim {stick_dim}: {stl}"
+        )
+    if old_sd_outer_dim == new_sd_outer_dim:
+        return {
+            k: (new_sd_host_size if k == old_stick_key else v)
+            for k, v in stl.valid_elements.items()
+        }
     # Fold the old outer dim into the stick group if it still holds sticks.
     stick_size = stl.device_size[stick_dim]
     new_old_outer_size = -(-new_sd_host_size // stick_size)
@@ -3102,17 +3108,18 @@ def compute_restickify_target_layout(
         new_sd_host_stride,
         stick_size,
     )
+    new_ve = restickify_valid_elements(
+        stl,
+        old_sd_outer_dim,
+        old_sd_host_size,
+        new_sd_outer_dim,
+        new_sd_host_size,
+    )
     return SpyreTensorLayout(
         device_size,
         stride_map,
         stl.device_dtype,
-        restickify_valid_elements(
-            stl,
-            old_sd_outer_dim,
-            old_sd_host_size,
-            new_sd_outer_dim,
-            new_sd_host_size,
-        ),
+        new_ve,
     )
 
 
@@ -3199,15 +3206,13 @@ def compute_size1_restickify_layout(
         # its key but its count becomes 1 (one element per stick).
         stick_dim = len(stl.device_size) - 1
         old_stick_key = next((k for k in stl.valid_elements if stick_dim in k), None)
-        # No stick group (extents unknown): nothing to update, so stay unknown.
-        new_ve = (
-            {}
-            if old_stick_key is None
-            else {
-                k: (1 if k == old_stick_key else v)
-                for k, v in stl.valid_elements.items()
-            }
-        )
+        if old_stick_key is None:
+            raise ValueError(
+                f"valid_elements has no stick group for device dim {stick_dim}"
+            )
+        new_ve = {
+            k: (1 if k == old_stick_key else v) for k, v in stl.valid_elements.items()
+        }
     else:
         new_ve = restickify_valid_elements(
             stl,

@@ -153,11 +153,9 @@ class SpyreTensorLayout {
    * and valid_elements. This constructor is intended for use only by the
    * compiler or the expert programmer. It enables complete control over the
    * device memory layout, but callers are responsible for ensuring that all
-   * device layout invariants are satisfied. valid_elements is required so
-   * callers supply accurate padding information; pass {} when the valid
-   * extents are unknown. No consumer uses valid_elements for layout decisions
-   * yet, but one that does must not treat {} as "every device element is
-   * valid".
+   * device layout invariants are satisfied. valid_elements is required and must
+   * be non-empty: every layout states its valid extents, and an empty map is
+   * rejected by validate_shape().
    */
   SpyreTensorLayout(
       std::vector<int64_t> device_size, std::vector<int64_t> stride_map,
@@ -205,13 +203,17 @@ class SpyreTensorLayout {
    * Consistency between stride_map and the host strides is only knowable at
    * use time and is checked in get_device_stride_infos.
    *
-   * valid_elements is validated here, too: keys are disjoint, strictly
+   * valid_elements is validated here, too: it is never empty (the valid
+   * extents of every layout are known), keys are disjoint, strictly
    * increasing, in-range dimension tuples, and each count is between 0 and the
-   * product of the group's device extents. This is vacuously true for {}.
+   * product of the group's device extents.
    */
   void validate_shape() const {
     TORCH_CHECK(!device_size.empty(),
                 "Invalid SpyreTensorLayout: device_size is empty");
+    TORCH_CHECK(!valid_elements.empty(),
+                "Invalid SpyreTensorLayout: valid_elements is empty; the valid "
+                "extents of a layout must always be given");
     TORCH_CHECK(stride_map.size() == device_size.size(),
                 "Invalid SpyreTensorLayout: stride_map has ", stride_map.size(),
                 " entries for ", device_size.size(), " device dimensions");
