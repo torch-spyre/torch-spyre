@@ -682,18 +682,24 @@ def derive_completed_reduction_routes(
             raise ValueError("destination has unsupported completed-result coverage")
         for writer in writers:
             routes[writer].append(destination_core)
-    # A gather whose fan-in (finished pieces one destination core collects)
-    # exceeds the finishing-core count cannot be built on today's machines: it
-    # needs a reduction split over 32 cores (#7055's backend register limit
-    # also rules out narrower gathers with a row split). Reject it at planning
-    # rather than in the backend compiler. Fan-out (consumers per finisher) is
-    # not bounded this way: a replicated destination reads every piece.
+    # The #7055 register limit rules out a gather whose destination core
+    # collects 10 or 11 finished pieces while another destination axis is
+    # split (a "row split"). For a completed reduction that geometry needs
+    # at least 20 owner slices, which with a reduction split of at least 2
+    # is at least 40 producer cores. No supported machine has that many, so
+    # reject it here at planning rather than in the backend compiler. The
+    # bound is on the whole geometry, not on fan-in alone: fan-in 10 to 16
+    # without a row split compiled and was exact on device.
     fan_in = max(
         sum(1 for writer in routes if destination_core in routes[writer])
         for destination_core in range(destination_count)
     )
-    if fan_in > len(finishers):
-        raise ValueError("completed-reduction fan-in exceeds its finishing cores")
+    destination_axes = max((split for split in target.values() if split > 1), default=1)
+    if fan_in in (10, 11) and destination_axes > 1:
+        raise ValueError(
+            "completed-reduction gather with fan-in "
+            f"{fan_in} and a split destination axis is not emittable (#7055)"
+        )
     # The destination partitions the whole tensor, so every finished piece
     # overlaps some consumer.
     if any(not consumers for consumers in routes.values()):

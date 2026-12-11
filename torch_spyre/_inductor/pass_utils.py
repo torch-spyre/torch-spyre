@@ -5657,7 +5657,10 @@ def completed_reduction_on_buf(
     output alone does not establish this contract.
     """
 
-    if not config.lx_completed_reduction_relayout:
+    if (
+        not config.lx_completed_reduction_relayout
+        or not completed_reduction_op_supported(op)
+    ):
         return None
     prep = _prepare_per_core_view(op, dep, buf_name)
     ownership = getattr(op, "iteration_space_ownership", None)

@@ -3467,9 +3467,10 @@ def test_completed_reduction_switch_is_independent_of_ordinary_relayouts(enabled
         with spyre_hint(work_div={"K": 2, "N": 4}):
             return first * 2
 
-    actual, specs = _compile_with_lx_copies(
-        fn, [device_x], cores=8, lx_completed_reduction_relayout=enabled
-    )
+    with _capture_backend_output_dirs() as directories:
+        actual, specs = _compile_with_lx_copies(
+            fn, [device_x], cores=8, lx_completed_reduction_relayout=enabled
+        )
     torch.testing.assert_close(
         actual,
         ((x.float() - x.float().amax(dim=0)) * 2).half(),
@@ -3484,6 +3485,19 @@ def test_completed_reduction_switch_is_independent_of_ordinary_relayouts(enabled
         (reduced,) = [spec for spec in specs if spec.op == "max"]
         result = next(arg for arg in reduced.args if not arg.is_input)
         assert "lx" not in result.allocation
+    # The ordinary copy between the two pointwise ops stays a shuffle in both
+    # settings, which is what tells this switch apart from the global one.
+    executed_ops = []
+    for directory in dict.fromkeys(directories):
+        bundle = (directory / "bundle.mlir").read_text()
+        for filename in re.findall(r'sdsc_filename="([^"]+)"', bundle):
+            for root in json.loads((directory / filename).read_text()).values():
+                for dsc in root["dscs_"]:
+                    for body in dsc.values():
+                        executed_ops.extend(
+                            op["opFuncName"] for op in body["computeOp_"]
+                        )
+    assert executed_ops.count("shuffle") == 1 + int(enabled)
 
 
 @pytest.mark.parametrize("k_fast", [True, False])
@@ -4028,6 +4042,35 @@ def test_completed_reduction_split_is_independent_of_output_split():
         op.iteration_space_ownership.work_slices[n] = 1
         assert get_reduction(op, SimpleNamespace(), "result") == _reduction(4, 32)
 
+        # The switch and the op-type check both apply, whichever order.
+        with config.patch(lx_completed_reduction_relayout=False):
+            assert get_reduction(op, SimpleNamespace(), "result") is None
+
+
+def test_completed_reduction_on_buf_refuses_an_unsupported_reduction_type():
+    """The op-type check survives alongside the dedicated switch: a split
+    reduction whose finished core has not been shown on device (here ``argmax``,
+    which is not a matmul and not in the allowlist) certifies nothing.
+    """
+    from torch._inductor.ir import Reduction
+
+    def _typed(rtype):
+        node = Reduction.__new__(Reduction)
+        object.__setattr__(node, "reduction_type", rtype)
+        return node
+
+    get_reduction = lx_relayout_module.completed_reduction_on_buf
+    with mock_patch(
+        "torch_spyre._inductor.pass_utils._prepare_per_core_view",
+        return_value=None,
+    ):
+        assert (
+            get_reduction(
+                SimpleNamespace(data=_typed("argmax")), SimpleNamespace(), "result"
+            )
+            is None
+        )
+
 
 @pytest.mark.parametrize("k_fast", [True, False])
 def test_candidate_division_reduction_follows_the_ownership_policy(k_fast):
@@ -4271,6 +4314,30 @@ def test_completed_reduction_rejects_a_core_count_that_does_not_divide_the_sourc
         lx_relayout_module.derive_completed_reduction_routes(
             source, destination, _reduction(2, 8)
         )
+
+
+def test_completed_reduction_rejects_the_fan_in_ten_geometry_with_a_row_split():
+    """The gather geometry #7055 rules out -- fan-in 10 with a second split
+    destination axis -- is rejected at planning, not in the backend compiler.
+
+    The geometry needs 20 owner slices with a reduction split of 2, so 40
+    producer cores; no supported machine has that many. Fan-in 10 without a
+    row split compiled and was exact, so only the combined shape is refused.
+    """
+    source = _view({0: 20}, {0: Mod(_CORE_ID, 20)}, 40)
+    reduction = _reduction(2, 40, slot=lambda core: core // 20)
+    destination = _view(
+        {0: 2, 1: 10}, {0: floor(_CORE_ID / 10), 1: Mod(_CORE_ID, 10)}, 20
+    )
+    with pytest.raises(ValueError, match="not emittable"):
+        lx_relayout_module.derive_completed_reduction_routes(
+            source, destination, reduction
+        )
+    # Fan-in 10 over the whole result (no split destination axis) stays legal.
+    replicated = _view({}, {}, 2)
+    assert lx_relayout_module.derive_completed_reduction_routes(
+        source, replicated, reduction
+    )
 
 
 @pytest.mark.parametrize(
