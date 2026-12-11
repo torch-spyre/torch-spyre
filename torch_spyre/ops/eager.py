@@ -1382,6 +1382,12 @@ def spyre__copy_from(self, dst, non_blocking=False):
                 stacklevel=2,
             )
             cpu_tmp = self.to("cpu")
+            if cpu_tmp.dtype != dst.dtype:
+                # Convert on the host, so neither route below sees two dtypes:
+                # the H2D DMA converts only some pairs (int32 -> float16 is
+                # refused), and the d2d kernel leaves a mixed-dtype destination
+                # unchanged (issue #5568).
+                cpu_tmp = cpu_tmp.to(dst.dtype)
             if (
                 dst.storage_offset() == 0
                 and dst.is_contiguous()

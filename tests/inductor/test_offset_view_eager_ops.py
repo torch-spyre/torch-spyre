@@ -309,8 +309,7 @@ class TestUnalignedSourceNeverSilentlyWrong:
     The H2D DMA writes host order into the destination's storage and ignores
     strides, so it is only safe when the destination is a plain contiguous
     buffer at offset 0. Any other destination has to go through the d2d kernel,
-    which either copies correctly or raises. This test accepts both of those
-    outcomes and rejects the third.
+    which copies correctly.
     """
 
     def test_transposed_destination(self):
@@ -319,10 +318,59 @@ class TestUnalignedSourceNeverSilentlyWrong:
         dst = torch.zeros(2, 3, dtype=torch.int64).to(DEVICE).t()
         assert dst.storage_offset() == 0 and not dst.is_contiguous()
 
-        try:
-            dst.copy_(dev_src[1:7].reshape(3, 2))
-        except Exception:
-            return  # a loud rejection is acceptable
+        dst.copy_(dev_src[1:7].reshape(3, 2))
+
         torch.testing.assert_close(
             dst.to("cpu"), src[1:7].reshape(3, 2), rtol=0, atol=0
         )
+
+
+_MIXED_DTYPES = [
+    (torch.float16, torch.float32),
+    (torch.float32, torch.float16),
+    (torch.int64, torch.int32),
+    (torch.int32, torch.float16),
+    (torch.float16, torch.int32),
+]
+
+
+@pytest.mark.filterwarnings(
+    "ignore::torch_spyre.ops.warning_types.HostStagedCopyWarning"
+)
+@pytest.mark.parametrize(
+    "src_dtype,dst_dtype",
+    _MIXED_DTYPES,
+    ids=[f"{s}_to_{d}".replace("torch.", "") for s, d in _MIXED_DTYPES],
+)
+class TestUnalignedSourceMixedDtype:
+    """``copy_`` from an unaligned view into a destination of another dtype.
+
+    ATen hands a mixed-dtype ``copy_`` to ``_copy_from`` unconverted, so the
+    host-staging path sees both dtypes. It converts on the host, where every
+    pair is defined, and the result must match CPU ``copy_`` exactly (the
+    values are small integers, exact in every dtype here).
+    """
+
+    @staticmethod
+    def _src(src_dtype):
+        return torch.arange(200).to(src_dtype)
+
+    def test_into_whole_buffer(self, src_dtype, dst_dtype):
+        """The destination takes the staged data directly."""
+        src = self._src(src_dtype)
+        dst = torch.zeros(64, dtype=dst_dtype, device=DEVICE)
+
+        dst.copy_(src.to(DEVICE)[1:65])
+
+        ref = torch.zeros(64, dtype=dst_dtype).copy_(src[1:65])
+        torch.testing.assert_close(dst.to("cpu"), ref, rtol=0, atol=0)
+
+    def test_into_broadcast_destination(self, src_dtype, dst_dtype):
+        """The destination broadcasts, so the copy goes through the kernel."""
+        src = self._src(src_dtype)
+        dst = torch.zeros(64, 8, dtype=dst_dtype, device=DEVICE)
+
+        dst.copy_(src.to(DEVICE)[1:65].unsqueeze(1))
+
+        ref = torch.zeros(64, 8, dtype=dst_dtype).copy_(src[1:65].unsqueeze(1))
+        torch.testing.assert_close(dst.to("cpu"), ref, rtol=0, atol=0)
