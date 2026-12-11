@@ -1893,6 +1893,39 @@ def silu(input: torch.Tensor) -> torch.Tensor:
     return torch.ops.spyre.silu(input)
 
 
+def _topk_peel(
+    input: torch.Tensor, num_chunks: int, dim: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The largest ``num_chunks * TOPK_MAX_K`` elements along ``dim``, sorted.
+
+    One ``for_each_tile`` loop, so the graph is the same size for any k. The carry
+    is the input with the elements taken so far masked to -inf, so each step takes
+    the next TOPK_MAX_K largest. Step ``i`` lays its values and indices at
+    ``narrow(dim, i * TOPK_MAX_K, TOPK_MAX_K)`` of the outputs.
+
+    The loop needs one sliced operand to count its trips. A peel has nothing to
+    slice (every step reads the whole carry), so a ``(num_chunks, 1)`` dummy
+    stands in for it.
+    """
+    trips = torch.zeros((num_chunks, 1), dtype=input.dtype, device=input.device)
+
+    def step(curr, tiles):
+        values = torch.ops.spyre.topkvalue(curr, TOPK_MAX_K, dim)
+        indices = torch.ops.spyre.topkindex(curr, TOPK_MAX_K, dim)
+        next_curr = torch.ops.spyre.mask_by_index(curr, indices, dim, float("-inf"))
+        return next_curr, (values, indices)
+
+    _, (values, indices) = for_each_tile(
+        step,
+        (trips,),
+        dims=(0,),
+        tile_size=1,
+        init=input.clone(memory_format=torch.contiguous_format),
+        out_dim=dim,
+    )
+    return values, indices
+
+
 @register_spyre_decompositions([torch.ops.aten.topk])
 def spyre_topk(
     input: torch.Tensor,
@@ -1916,14 +1949,9 @@ def spyre_topk(
     values (on fp16 a whole device-rounding band), and bf16 -inf already
     saturates to -2**32 on the device.
 
-    k is currently limited to 8192 to avoid long compile times (#6261)
-    This is an arbitrary value: larger sizes work but take substantial time.
+    A k over TOPK_MAX_K is peeled by one ``for_each_tile`` loop (``_topk_peel``),
+    so the graph and the compile time do not grow with k.
     """
-    if k > 8192:
-        raise Unsupported(
-            f"topk with k = {k}: max k is currently limited to 8192 "
-            f"due to long compile times from peeling (#6261)"
-        )
     if dim is None:
         dim = -1
     if input.size(dim) == 1:
@@ -1933,30 +1961,46 @@ def spyre_topk(
         # back-padding below, keeps the pad in topk's key space.
         values, indices = spyre_topk(-input, k, dim, largest=True, sorted=sorted)
         return -values, indices
+    # topk splits k across cores, so a k that cannot be split is bumped to the next
+    # size that can (e.g. a prime above 32). A k over TOPK_MAX_K is peeled in whole
+    # chunks of TOPK_MAX_K by one loop, so it is rounded up to a multiple of it.
+    if k > TOPK_MAX_K:
+        padded_k = -(-k // TOPK_MAX_K) * TOPK_MAX_K
+    else:
+        padded_k = next(
+            (m for m in range(k, TOPK_MAX_K + 1) if legal_topk_k_splits(m)), 0
+        )
+        if not padded_k:
+            raise Unsupported(
+                f"topk with k={k}: no chunk size in [{k}, {TOPK_MAX_K}] "
+                f"splits across {config.sencores} cores"
+            )
+
+    # Two reshapes keep the search dim off the stick (last) dim, each undone at the
+    # end in the reverse order. Both come before the back-pad below, so the pad
+    # lands on a non-stick dim.
+    #
+    # 1-D input (squeeze_1d): back-padding needs an outer dim to carry the stick
+    # through restickification, so it runs as (1, n) along dim 1, then is squeezed.
+    #
+    # Peeled search along the last dim (swapped): the peel's carry is written back
+    # into its own storage, so it keeps one layout for the whole loop, and
+    # mask_by_index cannot keep the search dim on the stick. The search dim is
+    # swapped with its neighbour for the loop (the unrolled form restickified
+    # between chunks).
+    #
+    # A peeled 1-D input takes both: (1, n) along dim 1, swapped to (n, 1) along
+    # dim 0. One unsqueeze(-1) cannot replace the pair: the loop only carries a
+    # view of the same rank as its backing storage.
     squeeze_1d = input.dim() == 1
     if squeeze_1d:
-        # Back-padding needs an outer dim to carry the stick through
-        # restickification. Run as (1, n) along dim 1 and squeeze at the end.
         input = input.unsqueeze(0)
         dim = 1
     dim = dim % input.dim()
-
-    # topk splits k across cores, and k > TOPK_MAX_K is peeled into chunks of
-    # TOPK_MAX_K, so only the last chunk (the remainder) can be unsplittable
-    # (e.g. a prime remainder above 32). Bump it to the next size that can.
-    full_chunks, remainder = divmod(k, TOPK_MAX_K)
-    padded_k = full_chunks * TOPK_MAX_K
-    if remainder:
-        legal_remainder = next(
-            (m for m in range(remainder, TOPK_MAX_K + 1) if legal_topk_k_splits(m)),
-            None,
-        )
-        if legal_remainder is None:
-            raise Unsupported(
-                f"topk with k={k}: no chunk size in [{remainder}, {TOPK_MAX_K}] "
-                f"splits across {config.sencores} cores"
-            )
-        padded_k += legal_remainder
+    swapped = padded_k > TOPK_MAX_K and dim == input.dim() - 1
+    if swapped:
+        input = input.transpose(dim, dim - 1)
+        dim -= 1
 
     pad = 0
     n = input.size(dim)
@@ -1989,37 +2033,23 @@ def spyre_topk(
             f"which is exact only up to {max_dim}; use a float32 input"
         )
 
-    # Peel in chunks of at most TOPK_MAX_K elements. After each chunk its
-    # elements are masked to -inf so the next chunk takes the next largest ones.
     # sorted=False is a no-op: our reduction always returns sorted output.
     # Index stays in the input dtype (not int64) all the way out; topkindex's
     # fake reports it so Dynamo traces it with no meta conflict.
-    vals_list = []
-    idxs_list = []
-    curr_input = input
-    remaining_k = padded_k
-
-    # TODO: (#6261) Reconfigure this peeling to use a for_each_tile instead of looping like this
-    while remaining_k > 0:
-        chunk_k = min(remaining_k, TOPK_MAX_K)
-        v = torch.ops.spyre.topkvalue(curr_input, chunk_k, dim)
-        i = torch.ops.spyre.topkindex(curr_input, chunk_k, dim)
-        vals_list.append(v)
-        idxs_list.append(i)
-        remaining_k -= chunk_k
-        if remaining_k > 0:
-            curr_input = torch.ops.spyre.mask_by_index(
-                curr_input, i, dim, float("-inf")
-            )
-
-    if len(vals_list) == 1:
-        values, indices = vals_list[0], idxs_list[0]
+    if padded_k <= TOPK_MAX_K:
+        values = torch.ops.spyre.topkvalue(input, padded_k, dim)
+        indices = torch.ops.spyre.topkindex(input, padded_k, dim)
     else:
-        values = torch.cat(vals_list, dim=dim)
-        indices = torch.cat(idxs_list, dim=dim)
+        values, indices = _topk_peel(input, padded_k // TOPK_MAX_K, dim)
     if padded_k != k:
         values = values.narrow(dim, 0, k)
         indices = indices.narrow(dim, 0, k)
+    # Undo in the reverse order: swap back, then squeeze.
+    if swapped:
+        # contiguous() puts the stick back on the search dim: left on the
+        # neighbour, a short one is a single stick, which fp16 cannot read back.
+        values = values.transpose(dim, dim + 1).contiguous()
+        indices = indices.transpose(dim, dim + 1).contiguous()
     if squeeze_1d:
         values, indices = values.squeeze(0), indices.squeeze(0)
     return values, indices
@@ -2041,8 +2071,6 @@ def spyre_sort(
     (see ``spyre_topk``). Among equal keys topk emits the lowest index first,
     which is the stable order, so sort is always stable and ``stable`` needs no
     extra work.
-
-    Currently limited to n=8192 through topk's (#6261) gate
 
     Known limits:
     * Peeled infinities. A sort dim over TOPK_MAX_K is peeled (see
