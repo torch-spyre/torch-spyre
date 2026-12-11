@@ -59,23 +59,19 @@ CONFIG_ROOT = Path("tests/configs/torch_spyre_tests")
 # another config also lists, so that lookup is unambiguous. A pod-level retry overwrites its report,
 # so first attempts and retries are not double-counted. Per config, only the {last_runs} most recent
 # runs (by their latest case) with no failed or errored case count.
-# The runs whose trigger is one of {names}. A test leg dispatched by Jenkins has no
-# trigger_source of its own in v_result_run_context, so it is traced from its component-build job
-# (run_key) through pipeline_run_legs to the orchestrator run that dispatched it; a run started by a
-# GitHub Actions trigger carries trigger_source itself.
+# The runs whose trigger is one of {names}. A run started by a GitHub Actions trigger carries
+# trigger_source in v_result_run_context. A test leg dispatched by a Jenkins orchestrator is found by its
+# GitHub Actions run: ci_run_timings records each leg with its orchestrator's trigger_source and the
+# runs it dispatched (exec_run_keys), the same keys v_result_run_context has as gha_run_key.
 TRIGGER_FILTER = """
           AND run_id IN (
             SELECT run_id FROM {db}.v_result_run_context
             WHERE result_ts > now() - INTERVAL {days} DAY
               AND (trigger_source IN ({names})
-                   OR run_key IN (
-                     SELECT concat(replaceAll(extract(l.url, '/job/(.+)/[0-9]+/?$'), '/job/', '/'),
-                                   '#', extract(l.url, '/([0-9]+)/?$'))
-                     FROM {db}.pipeline_run_legs AS l FINAL
-                     WHERE l.started_at > now() - INTERVAL {days} DAY
-                       AND l.run_key IN (SELECT run_key FROM {db}.pipeline_runs FINAL
-                                         WHERE trigger_source IN ({names})
-                                           AND started_at > now() - INTERVAL {days} DAY))))"""
+                   OR gha_run_key IN (
+                     SELECT arrayJoin(exec_run_keys) FROM {db}.ci_run_timings FINAL
+                     WHERE entry = 'test' AND trigger_source IN ({names})
+                       AND updated_at > now() - INTERVAL {days} DAY)))"""
 
 QUERY = """
 SELECT stem, round(arrayReduce('quantile(0.5)', mins), 3) AS p50_min,
