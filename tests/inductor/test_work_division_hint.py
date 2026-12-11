@@ -1461,14 +1461,11 @@ def test_equal_ownership_needs_no_relayout_device(same_division):
 
 
 @config.patch({"sencores": 8})
-@pytest.mark.parametrize("k_fast", [True, False], ids=["k_fast", "ordinary"])
-def test_physical_core_mapping_policy_reaches_codegen_device(k_fast):
-    """#3268: the K-fast-vs-ordinary core mapping policy, proven end to end.
-    A hinted matmul and a hinted pointwise op are compiled in one graph. Under
-    core_id_k_fast_emission the matmul's adjacent cores (0 and 1) differ on K
-    while the pointwise op's differ on B, its first split dim in iteration
-    order. With the flag off the matmul follows iteration order too (B), so
-    the flag is what moves K to the fastest-varying position.
+def test_physical_core_mapping_policy_reaches_codegen_device():
+    """#3268: the K-fast core mapping policy, proven end to end.
+    A hinted matmul and a hinted pointwise op are compiled in one graph. The
+    matmul's adjacent cores (0 and 1) differ on K while the pointwise op's
+    differ on B, its first split dim in iteration order.
 
     K is 128 (two fp16 sticks) because work division counts the stick dim in
     sticks: K=64 is one stick, which cannot be split two ways and is correctly
@@ -1495,10 +1492,7 @@ def test_physical_core_mapping_policy_reaches_codegen_device(k_fast):
         return matmul, pointwise
 
     torch._inductor.codecache.FxGraphCache.clear()
-    with (
-        config.patch(core_id_k_fast_emission=k_fast),
-        _emitted_kernels() as kernels,
-    ):
+    with _emitted_kernels() as kernels:
         matmul_out, pointwise_out = torch.compile(fn, dynamic=False)(device_a, device_b)
     _pnd.reset()
     torch.testing.assert_close(
@@ -1527,9 +1521,7 @@ def test_physical_core_mapping_policy_reaches_codegen_device(k_fast):
 
     assert size_splits(matmul_specs[0]) == [(8, 4), (32, 1), (32, 1), (128, 2)]
     assert size_splits(pointwise_specs[0]) == [(8, 4), (32, 2), (128, 1)]
-    assert sizes_differing_on_cores_0_and_1(matmul_specs[0]) == (
-        [128] if k_fast else [8]
-    )
+    assert sizes_differing_on_cores_0_and_1(matmul_specs[0]) == [128]
     assert sizes_differing_on_cores_0_and_1(pointwise_specs[0]) == [8]
 
 
@@ -2479,7 +2471,7 @@ def test_unhinted_moe_down_route_preserves_the_chosen_split(enabled):
     )
     torch._inductor.codecache.FxGraphCache.clear()
     with (
-        config.patch(lx_planner_relayout=enabled, core_id_k_fast_emission=True),
+        config.patch(lx_planner_relayout=enabled),
         _emitted_kernels() as kernels,
         _capture_backend_output_dirs() as directories,
         _captured_completed_reduction_routes() as route_calls,
@@ -2681,15 +2673,15 @@ def test_lx_relayout_copies_loop_lifetime_to_every_destination():
         ),
     ]
     graph = _allocation_graph("producer", "consumer_a", "consumer_b", "consumer_c")
-    source = LifetimeBoundBuffer("source", 64, [0, 1, 2, 3], lifetime_end_override=6)
+    source = LifetimeBoundBuffer("source", 64, [0, 1, 2, 3], lifetime=(0, 6))
     source.lx_relayout_plans = list(plans)
     buffers = [source]
     ScratchpadAllocator(GreedyLayoutSolver, 256)._append_lx_relayout_destinations(
         graph, buffers
     )
 
-    assert source.lifetime_end_override is None
-    assert [buffer.lifetime_end_override for buffer in source.paired_with] == [12, 12]
+    assert source.lifetime is None
+    assert [b.end_time for b in source.paired_with] == [12, 12]
     tail = LifetimeBoundBuffer("tail", 64, [8, 11])
     buffers.append(tail)
     _assert_live_buffers_do_not_share_addresses(graph, buffers, 384)
@@ -2697,18 +2689,63 @@ def test_lx_relayout_copies_loop_lifetime_to_every_destination():
 
 def test_lx_relayout_keeps_source_lifetime_for_later_original_reader():
     graph = _allocation_graph("producer", "relayout_consumer", "ordinary_consumer")
-    source = LifetimeBoundBuffer("source", 64, [0, 1, 2], lifetime_end_override=4)
+    source = LifetimeBoundBuffer("source", 64, [0, 1, 2], lifetime=(0, 4))
     source.lx_relayout_plans = [_relayout_plan("source", "relayout_consumer")]
     buffers = [source]
     ScratchpadAllocator(GreedyLayoutSolver, 192)._append_lx_relayout_destinations(
         graph, buffers
     )
 
-    assert source.lifetime_end_override == 8
-    assert source.paired_with[0].lifetime_end_override == 8
+    assert source.end_time == 8
+    assert source.paired_with[0].end_time == 8
     tail = LifetimeBoundBuffer("tail", 64, [6, 7])
     buffers.append(tail)
     _assert_live_buffers_do_not_share_addresses(graph, buffers, 384)
+
+
+def test_lx_relayout_doubles_an_unwidened_start_to_the_doubled_first_use():
+    """Doubling maps a use ``u`` to ``2u + 1`` and a widened bound ``b`` to
+    ``2b``; a start that was never widened must follow the uses, not become
+    ``2 * lifetime[0]``, and a destination starts at its transfer tick."""
+    graph = _allocation_graph("producer", "consumer", "reader", "last")
+    # End widened past the last use (6 > 4), start not (0 is uses[0]).
+    source = LifetimeBoundBuffer("source", 64, [0, 1, 2, 3], lifetime=(0, 6))
+    source.lx_relayout_plans = [_relayout_plan("source", "consumer")]
+    plain = LifetimeBoundBuffer("plain", 64, [1, 2])
+    buffers = [source, plain]
+    ScratchpadAllocator(GreedyLayoutSolver, 256)._append_lx_relayout_destinations(
+        graph, buffers
+    )
+
+    assert source.start_time == 2 * 0 + 1
+    assert plain.start_time == 2 * 1 + 1
+    assert plain.end_time == 2 * 2 + 1 + 1
+    (destination,) = source.paired_with
+    consumer_tick = 1
+    assert destination.start_time == 2 * consumer_tick
+    # A later original reader keeps the source's widened end, doubled.
+    assert source.end_time == 12
+    assert destination.end_time == 12
+
+
+def test_lx_relayout_rebuilds_a_source_lifetime_from_its_rewritten_uses():
+    """An input source whose first read moves to a destination takes the transfer
+    tick ``2u`` as its first use, one below the doubled ``2u + 1``; its start is
+    that tick, as the rewritten uses say."""
+    graph = _allocation_graph("consumer", "reader", "last")
+    source = LifetimeBoundBuffer(
+        "source", 64, [0, 1, 2], first_use_is_read=True, lifetime=(0, 5)
+    )
+    source.lx_relayout_plans = [_relayout_plan("source", "consumer")]
+    buffers = [source]
+    ScratchpadAllocator(GreedyLayoutSolver, 256)._append_lx_relayout_destinations(
+        graph, buffers
+    )
+
+    assert source.uses == [0, 3, 5]
+    assert (source.start_time, source.end_time) == (0, 10)
+    (destination,) = source.paired_with
+    assert (destination.start_time, destination.end_time) == (0, 10)
 
 
 class _RelayoutNode:
@@ -2889,7 +2926,6 @@ def test_for_each_tile_carried_sum_after_relayout_producer():
         # co-optimization select_allocator drops relayout for solvers that do
         # not decide it, so enabled=True would count zero copies.
         "co_optimizing_lx_planning": False,
-        "core_id_k_fast_emission": True,
     }
 )
 @pytest.mark.parametrize(
