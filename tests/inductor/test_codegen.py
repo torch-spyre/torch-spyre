@@ -889,9 +889,9 @@ class TestMatmulReuseDims(InductorTestCase):
 class TestMatmulCoordinateMask(InductorTestCase):
     """A matmul masks the pure-padding lanes of one padded dim with 0.
 
-    The masked dim is N (iterated by the output and the kernel but not the
-    activation) or, failing that, K (iterated by both inputs but not the
-    output). The mask covers the lanes past the dim's logical extent.
+    The masked dim is K (iterated by both inputs but not the output) or,
+    failing that, N (iterated by the output and the kernel but not the
+    activation). The mask covers the lanes past the dim's logical extent.
     """
 
     def _compiled_matmul_specs(self, fn, *inputs) -> list:
@@ -914,9 +914,9 @@ class TestMatmulCoordinateMask(InductorTestCase):
         self.assertTrue(specs, "no batchmatmul SDSC generated")
         return specs
 
-    def _assert_masks_columns(self, spec, n: int, padded_n: int):
+    def _assert_masks(self, spec, name: str, n: int, padded_n: int):
         (dim,) = spec.coordinate_masking
-        self.assertEqual(str(dim), "out")
+        self.assertEqual(str(dim), name)
         self.assertEqual(spec.iteration_space[dim], padded_n)
         self.assertEqual(spec.coordinate_masking[dim], [[n, padded_n - n]])
         constants = list(spec.constants)
@@ -927,14 +927,15 @@ class TestMatmulCoordinateMask(InductorTestCase):
         x = torch.randn(64, 128, dtype=torch.float16)
         w = torch.randn(128, 100, dtype=torch.float16)
         for spec in self._compiled_matmul_specs(lambda a, b: a @ b, x, w):
-            self._assert_masks_columns(spec, 100, 128)
+            self._assert_masks(spec, "out", 100, 128)
 
-    def test_batched_unaligned_n_and_k_masks_only_n(self):
-        # The backend masks one dim at a time; N wins over K.
+    def test_batched_unaligned_n_and_k_masks_only_k(self):
+        # The backend masks one dim at a time; K wins over N, since K padding
+        # reaches valid outputs and N padding only the output's padding.
         x = torch.randn(3, 64, 100, dtype=torch.float16)
-        w = torch.randn(3, 100, 100, dtype=torch.float16)
+        w = torch.randn(3, 100, 90, dtype=torch.float16)
         for spec in self._compiled_matmul_specs(lambda a, b: a @ b, x, w):
-            self._assert_masks_columns(spec, 100, 128)
+            self._assert_masks(spec, "in", 100, 128)
 
     def test_unaligned_k_is_masked(self):
         # The activation's K padding lanes hold whatever its producer left
