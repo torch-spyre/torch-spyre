@@ -161,10 +161,6 @@ _KV_CACHE_WRITE_DROPPED = (
     "index_copy_ on a cloned 4-D KV block in for_each_tile with a matmul-computed source compiles but drops the write on Spyre: the slot keeps the old cache value, so attention reads stale K/V (output mismatches CPU), #6412",
     AssertionError,
 )
-_VISION_MASK_FAIL = (
-    "AssertionError in _consume_tile_dim_markers: multiple newly-inlined MemoryDep reads, #6479",
-    InductorError,
-)
 _VISION_POOL_PROJ_FAIL = (
     "reshape(9, -1, C).sum(0) in for_each_tile: AssertionError Unsupported coordinate expression 64*c2/9 (non-unit fraction in views.py Term.from_coordinate), #1353",
     InductorError,
@@ -1909,7 +1905,6 @@ CASES: tuple[Case, ...] = (
         lambda r: ((_segments(r),), ()),
         op="pointwise",
         chunked_reference=True,
-        xfail_reason=_VISION_MASK_FAIL,
     ),
     Case(
         "mistral_vision_block",
@@ -1923,7 +1918,6 @@ CASES: tuple[Case, ...] = (
         n_dyn=4,
         out_dim=1,
         chunked_reference=True,
-        xfail_reason=_VISION_MASK_FAIL,
     ),
     Case(
         "ministral_qkv_split",

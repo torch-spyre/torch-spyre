@@ -4608,6 +4608,429 @@ class TestConsumeTileDimMarkers(unittest.TestCase):
         self.assertNotIn(marker_op, graph.operations)
         self.assertNotIn(marker_op, group_ops)
 
+    def test_marker_with_single_consumer_two_load_sites_retain_advances(self):
+        """Issue #6479's shape: one marker, ONE ComputedBuffer consumer that
+        reads it from TWO load sites within its own body (``tile +
+        tile.T``'s self-transpose add) -- distinct from the two-SEPARATE-
+        consumer shape test_marker_with_two_computed_buffer_consumers_
+        retain_advances (directly above) pins. Elementwise rather than
+        gram_tile_fn's self-matmul (issue #6479's own literal shape,
+        exercised end to end on a real device in test_for_each_tile_e2e.py)
+        because a matmul lowers as a StarDep-shaped ExternKernelOut on this
+        class's CPU-only _run_graph fixture -- see
+        symmetric_self_add_tile_fn's own docstring in
+        for_each_tile_fixtures.py -- and so cannot reach the
+        ComputedBuffer/_inline_marker_into_consumer branch this bug lives
+        in without a real Spyre-device compile.
+
+        _consume_tile_dim_markers used to collect one `consumers` entry per
+        matching READ rather than per op, so this op's single consumer got
+        queued twice; the second pass then handed
+        _inline_marker_into_consumer a stale object reference the first
+        pass had already swapped out of `operations`, crashing with "is not
+        in the operations list". A separate, now-relaxed assertion used to
+        reject this shape earlier still, requiring exactly one newly-inlined
+        read per consumer. The contract this pins: exactly one consumer op
+        is found (not two), and after erasure that one consumer keeps BOTH
+        post-inline reads -- each still carrying the marker's own per-trip
+        advance term -- with both entered into marker_map.
+        """
+        from torch._inductor import ir
+        from torch._inductor.dependencies import MemoryDep
+
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import (
+            MarkerResolution,
+            _body_loop_var,
+            _consume_tile_dim_markers,
+            _marker_resolution,
+            _stacking_carry_indices,
+            try_prove_for_each_tile,
+        )
+        from torch_spyre._inductor.wsr.while_loop_bridge import (
+            carry_bindings_for,
+            splice_while_loop,
+        )
+
+        from for_each_tile_fixtures import symmetric_self_add_tile_fn
+
+        # Square tiles (64x64): tile.transpose(0, 1) must match tile's own
+        # shape for the elementwise add to be valid.
+        args = (torch.randn(256, 64),)
+        graph = self._run_graph(lambda X: symmetric_self_add_tile_fn(X, 64), args)
+
+        while_ops = [op for op in graph.operations if isinstance(op, ir.WhileLoop)]
+        self.assertEqual(len(while_ops), 1)
+        while_op = while_ops[0]
+
+        result = try_prove_for_each_tile(while_op)
+        self.assertTrue(result.accepted)
+        loop_var = _body_loop_var(while_op)
+        self.assertIsNotNone(loop_var)
+
+        with V.set_graph_handler(graph):
+            carries = carry_bindings_for(
+                while_op, _stacking_carry_indices(while_op, loop_var)
+            )
+            group_ops = splice_while_loop(
+                graph, while_op, carries, trip_count=result.trip_count
+            )
+
+            markers = [
+                op
+                for op in group_ops
+                if getattr(op, "tile_marker_dim", None) is not None
+            ]
+            self.assertEqual(
+                len(markers),
+                1,
+                "fixture assumption violated: only the tiled input is "
+                f"tiled here, so exactly one marker is expected; got {markers!r}",
+            )
+            marker_op = markers[0]
+            marker_name = marker_op.get_name()
+
+            marker_reads = [
+                d for d in marker_op.get_read_writes().reads if isinstance(d, MemoryDep)
+            ]
+            self.assertEqual(len(marker_reads), 1)
+            marker_input_name = marker_reads[0].name
+            marker_own_index = marker_reads[0].index
+            self.assertIn(
+                loop_var,
+                marker_own_index.free_symbols,
+                "fixture assumption violated: expected the marker's own "
+                f"read index to carry the per-trip advance ({loop_var}); "
+                f"got {marker_own_index!r}",
+            )
+
+            consumer_names = {
+                op.get_name()
+                for op in group_ops
+                if isinstance(op, ir.ComputedBuffer)
+                and op is not marker_op
+                and any(
+                    isinstance(d, MemoryDep) and d.name == marker_name
+                    for d in op.get_read_writes().reads
+                )
+            }
+            self.assertEqual(
+                len(consumer_names),
+                1,
+                "fixture assumption violated: the self-matmul must lower "
+                "to a single consumer op reading the marker twice, not two "
+                f"separate consumer ops; got {sorted(consumer_names)}",
+            )
+            (consumer_name,) = consumer_names
+
+            # The single consumer reads the marker from two distinct load
+            # sites (plain + transposed) BEFORE erasure -- the shape this
+            # test exists to pin.
+            pre_consumer = next(o for o in group_ops if o.get_name() == consumer_name)
+            pre_marker_reads = [
+                d
+                for d in pre_consumer.get_read_writes().reads
+                if isinstance(d, MemoryDep) and d.name == marker_name
+            ]
+            self.assertEqual(
+                len(pre_marker_reads),
+                2,
+                "fixture assumption violated: expected the self-matmul to "
+                f"read the marker from two load sites; got {pre_marker_reads!r}",
+            )
+
+            marker_map = _consume_tile_dim_markers(group_ops, graph.operations)
+
+            consumer = next(o for o in group_ops if o.get_name() == consumer_name)
+            post_reads = [
+                d
+                for d in consumer.get_read_writes().reads
+                if isinstance(d, MemoryDep) and d.name == marker_input_name
+            ]
+
+        self.assertEqual(
+            len(post_reads),
+            2,
+            "both load sites must survive erasure as two distinct "
+            f"post-inline reads of the marker's input; got {post_reads!r}",
+        )
+        for read in post_reads:
+            self.assertEqual(
+                read.index.coeff(loop_var),
+                marker_own_index.coeff(loop_var),
+                "a post-inline read lost or altered the marker's own "
+                f"per-trip advance term ({loop_var}) -- got {read.index!r}, "
+                f"marker's own index is {marker_own_index!r}.",
+            )
+
+        mapped_entries = [
+            (name, dep) for name, dep in marker_map if name == consumer_name
+        ]
+        self.assertEqual(
+            len(mapped_entries),
+            2,
+            "marker_map must hold one entry per load site for the single "
+            f"consumer; got {mapped_entries!r}",
+        )
+
+        self.assertEqual(
+            _marker_resolution(marker_op),
+            MarkerResolution.INLINE_ERASED,
+            "with the marker's sole consumer fully inlined, the marker no "
+            "longer needs to be materialized",
+        )
+        self.assertNotIn(marker_op, graph.operations)
+        self.assertNotIn(marker_op, group_ops)
+
+    def test_lookup_marker_dim_picks_first_load_site_on_disagreement(self):
+        """A self-contraction's two mapped reads can resolve to DIFFERENT
+        positions -- both correct, since the loop advances both of the
+        op's own output coordinates (issue #6479) -- so lookup_marker_dim
+        must return the first one that resolves, not raise.
+
+        Same fixture/shape as test_marker_with_single_consumer_two_load_
+        sites_retain_advances above (symmetric_self_add_tile_fn's ``tile +
+        tile.T``, the CPU-reachable stand-in for gram_tile_fn's self-matmul
+        -- see that test's docstring for why the real matmul can't be
+        unit-tested here). The plain read advances dim 0 (rows); the
+        transposed read advances dim 1 (cols) instead. `.reads` is an
+        OrderedSet filled in load order, and for this fixture's body
+        (``tile + tile.T``) the plain read is the first load site, so
+        position 0 is the deterministic answer here -- this pins that, so
+        a future change to read order would show up here rather than only
+        in the slower e2e suite.
+        """
+        from torch._inductor import ir
+        from torch._inductor.dependencies import MemoryDep
+
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import (
+            _body_loop_var,
+            _consume_tile_dim_markers,
+            _stacking_carry_indices,
+            lookup_marker_dim,
+            try_prove_for_each_tile,
+        )
+        from torch_spyre._inductor.wsr.while_loop_bridge import (
+            carry_bindings_for,
+            splice_while_loop,
+        )
+
+        from for_each_tile_fixtures import symmetric_self_add_tile_fn
+
+        args = (torch.randn(256, 64),)
+        graph = self._run_graph(lambda X: symmetric_self_add_tile_fn(X, 64), args)
+
+        while_op = next(op for op in graph.operations if isinstance(op, ir.WhileLoop))
+        result = try_prove_for_each_tile(while_op)
+        self.assertTrue(result.accepted)
+        loop_var = _body_loop_var(while_op)
+        self.assertIsNotNone(loop_var)
+
+        with V.set_graph_handler(graph):
+            carries = carry_bindings_for(
+                while_op, _stacking_carry_indices(while_op, loop_var)
+            )
+            group_ops = splice_while_loop(
+                graph, while_op, carries, trip_count=result.trip_count
+            )
+            marker_op = next(
+                op
+                for op in group_ops
+                if getattr(op, "tile_marker_dim", None) is not None
+            )
+            marker_name = marker_op.get_name()
+            consumer_name = next(
+                op.get_name()
+                for op in group_ops
+                if isinstance(op, ir.ComputedBuffer)
+                and op is not marker_op
+                and any(
+                    isinstance(d, MemoryDep) and d.name == marker_name
+                    for d in op.get_read_writes().reads
+                )
+            )
+
+            _consume_tile_dim_markers(group_ops, graph.operations)
+
+            consumer = next(o for o in group_ops if o.get_name() == consumer_name)
+            result = lookup_marker_dim(consumer, loop_var)
+
+        self.assertEqual(
+            result,
+            (0, False),
+            "lookup_marker_dim must deterministically resolve to the plain "
+            "read's position (0), the first load site in .reads' own "
+            f"order; got {result!r}",
+        )
+
+    def test_marker_with_mixed_consumed_and_retained_load_sites(self):
+        """A single consumer reading one marker from two load sites that
+        classify DIFFERENTLY: ``tile - tile[:1]`` retains the tiled axis on
+        the plain read but consumes it (slices to a constant row) on the
+        ``[:1]`` read -- distinct from test_marker_with_single_consumer_
+        two_load_sites_retain_advances directly above, where both sites of
+        the self-add stay tiled.
+
+        _inline_marker_into_consumer used to return one `consumed` flag for
+        the WHOLE op (`all(...)` over every captured load-site coordinate),
+        so the op's one non-constant coordinate (the plain read) made
+        BOTH newly-inlined reads enter marker_map -- including the `[:1]`
+        read, whose own coordinate is a constant and should be omitted the
+        same way consumed_row_fn's single-load-site read already is (see
+        test_consumed_marker_axis_does_not_resolve_tiled_position). Both
+        reads happen to carry the SAME per-trip advance coefficient here,
+        so entering the consumed one does not read as obviously wrong
+        without checking which read it actually maps to.
+
+        The contract this pins: both load sites still survive erasure as
+        two distinct post-inline reads (inlining itself is unaffected), but
+        marker_map holds exactly ONE entry for this consumer -- the
+        retained (plain) read -- not two.
+        """
+        from torch._inductor import ir
+        from torch._inductor.dependencies import MemoryDep
+
+        from torch_spyre._inductor.wsr.for_each_tile_lowering import (
+            MarkerResolution,
+            _body_loop_var,
+            _consume_tile_dim_markers,
+            _marker_resolution,
+            _stacking_carry_indices,
+            try_prove_for_each_tile,
+        )
+        from torch_spyre._inductor.wsr.while_loop_bridge import (
+            carry_bindings_for,
+            splice_while_loop,
+        )
+
+        from for_each_tile_fixtures import mixed_consumed_and_retained_tile_fn
+
+        args = (torch.randn(256, 64),)
+        graph = self._run_graph(
+            lambda X: mixed_consumed_and_retained_tile_fn(X, 64), args
+        )
+
+        while_ops = [op for op in graph.operations if isinstance(op, ir.WhileLoop)]
+        self.assertEqual(len(while_ops), 1)
+        while_op = while_ops[0]
+
+        result = try_prove_for_each_tile(while_op)
+        self.assertTrue(result.accepted)
+        loop_var = _body_loop_var(while_op)
+        self.assertIsNotNone(loop_var)
+
+        with V.set_graph_handler(graph):
+            carries = carry_bindings_for(
+                while_op, _stacking_carry_indices(while_op, loop_var)
+            )
+            group_ops = splice_while_loop(
+                graph, while_op, carries, trip_count=result.trip_count
+            )
+
+            markers = [
+                op
+                for op in group_ops
+                if getattr(op, "tile_marker_dim", None) is not None
+            ]
+            self.assertEqual(
+                len(markers),
+                1,
+                "fixture assumption violated: only the tiled input is "
+                f"tiled here, so exactly one marker is expected; got {markers!r}",
+            )
+            marker_op = markers[0]
+            marker_name = marker_op.get_name()
+
+            marker_reads = [
+                d for d in marker_op.get_read_writes().reads if isinstance(d, MemoryDep)
+            ]
+            self.assertEqual(len(marker_reads), 1)
+            marker_input_name = marker_reads[0].name
+            marker_own_index = marker_reads[0].index
+            self.assertIn(
+                loop_var,
+                marker_own_index.free_symbols,
+                "fixture assumption violated: expected the marker's own "
+                f"read index to carry the per-trip advance ({loop_var}); "
+                f"got {marker_own_index!r}",
+            )
+
+            consumer_names = {
+                op.get_name()
+                for op in group_ops
+                if isinstance(op, ir.ComputedBuffer)
+                and op is not marker_op
+                and any(
+                    isinstance(d, MemoryDep) and d.name == marker_name
+                    for d in op.get_read_writes().reads
+                )
+            }
+            self.assertEqual(
+                len(consumer_names),
+                1,
+                "fixture assumption violated: tile - tile[:1] must lower "
+                "to a single consumer op reading the marker twice, not two "
+                f"separate consumer ops; got {sorted(consumer_names)}",
+            )
+            (consumer_name,) = consumer_names
+
+            # The single consumer reads the marker from two distinct load
+            # sites (plain + row-0-broadcast) BEFORE erasure.
+            pre_consumer = next(o for o in group_ops if o.get_name() == consumer_name)
+            pre_marker_reads = [
+                d
+                for d in pre_consumer.get_read_writes().reads
+                if isinstance(d, MemoryDep) and d.name == marker_name
+            ]
+            self.assertEqual(
+                len(pre_marker_reads),
+                2,
+                "fixture assumption violated: expected tile - tile[:1] to "
+                f"read the marker from two load sites; got {pre_marker_reads!r}",
+            )
+
+            marker_map = _consume_tile_dim_markers(group_ops, graph.operations)
+
+            consumer = next(o for o in group_ops if o.get_name() == consumer_name)
+            post_reads = [
+                d
+                for d in consumer.get_read_writes().reads
+                if isinstance(d, MemoryDep) and d.name == marker_input_name
+            ]
+
+        self.assertEqual(
+            len(post_reads),
+            2,
+            "both load sites must survive erasure as two distinct "
+            f"post-inline reads of the marker's input; got {post_reads!r}",
+        )
+        mapped_entries = [
+            (name, dep) for name, dep in marker_map if name == consumer_name
+        ]
+        self.assertEqual(
+            len(mapped_entries),
+            1,
+            "marker_map must hold exactly one entry for this consumer -- "
+            "the retained (plain) read -- not one per load site, since the "
+            f"[:1] read's own coordinate is consumed; got {mapped_entries!r}",
+        )
+        ((_, mapped_dep),) = mapped_entries
+        self.assertEqual(
+            mapped_dep.index,
+            marker_own_index,
+            "the one entry marker_map keeps must be the retained (plain) "
+            f"read, not the consumed [:1] read; got {mapped_dep.index!r}, "
+            f"expected {marker_own_index!r}",
+        )
+
+        self.assertEqual(
+            _marker_resolution(marker_op),
+            MarkerResolution.INLINE_ERASED,
+            "with the marker's sole consumer fully inlined, the marker no "
+            "longer needs to be materialized",
+        )
+        self.assertNotIn(marker_op, graph.operations)
+        self.assertNotIn(marker_op, group_ops)
+
     def test_split_k_marker_resolves_reduction_dim(self):
         """IR-level value assertion for split_k_fn's reduction-dim marker.
 
