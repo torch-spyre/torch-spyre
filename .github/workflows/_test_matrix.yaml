@@ -1007,7 +1007,7 @@ jobs:
           BENCH_MODE: ${{ inputs.bench_mode }}
           ARTIFACT_RECORD: ${{ needs.artifact_identity.outputs.record }}
           BENCH_PURPOSE: on-demand
-          BENCH_ENVIRONMENT: one-device
+          BENCH_ENVIRONMENT: spyre-1card
           BENCH_REUSE: never
           BENCH_INVOKER: gha
           BENCH_QUIET: '1'
@@ -1079,6 +1079,8 @@ jobs:
           triggered-at: ''
           pr-number: ''
           trigger-type: perf
+          # No bundle carries run.purpose here; keep it level with bench-mirror's.
+          purpose: on-demand
           platform: x86_64
           artifact-id: ${{ needs.artifact_identity.outputs.record }}
           torch-spyre-dir: ${{ github.workspace }}

@@ -43,7 +43,11 @@ from .constants import (
     BATCH_MATMUL_OP,
     CONV2D_FWD_OP,
     COPY_BACK_CANDIDATE_ATTR,
+    COUNT_NON_ZERO_DIV_CEIL_OP,
+    COUNT_NON_ZERO_ROUND_UP_OP,
     DEPTHWISE_CONV2D_OP,
+    FP16_COUNT_NON_ZERO_MAX_CONSTANT,
+    FP16_COUNT_NON_ZERO_MAX_REDUCED,
     FP16_MIN,
     MAXPOOL2D_OP,
     DEVICE_NAME,
@@ -933,6 +937,54 @@ def lower_topkindex(x, k, dim):
     return result
 
 
+def _lower_count_non_zero(x, constant, dim, op, constant_name):
+    """Shared lowering for count_non_zero_{round_up,div_ceil}.
+
+    The reduced dim is kept with size 1, as topk keeps `k`, so the topk kwargs
+    builder is reused with size 1. The constant travels as an SDSC op constant.
+
+    """
+    dtype = x.get_dtype()
+    if dtype not in (torch.float16, torch.float32):
+        raise Unsupported(f"{op} supports float16 and float32, got {dtype}")
+    if constant < 1 or constant & (constant - 1):
+        raise Unsupported(f"{op}: {constant_name}={constant} must be a power of two")
+    if dtype == torch.float16:
+        n = x.get_size()[dim % len(x.get_size())]
+        # `n` may be symbolic; reject unless it is provably within the limit.
+        if not V.graph.sizevars.statically_known_leq(
+            n, FP16_COUNT_NON_ZERO_MAX_REDUCED
+        ):
+            raise Unsupported(
+                f"{op} along a float16 dim of size {n}: at most "
+                f"{FP16_COUNT_NON_ZERO_MAX_REDUCED} elements can be reduced; "
+                "use a float32 input"
+            )
+        if constant > FP16_COUNT_NON_ZERO_MAX_CONSTANT:
+            raise Unsupported(
+                f"{op} on float16: {constant_name}={constant} exceeds "
+                f"{FP16_COUNT_NON_ZERO_MAX_CONSTANT}"
+            )
+    result = SpyreReduction.create(
+        reduction_type=op,
+        input_node=x,
+        op_info={"constants": {constant_name: constant}},
+        **_topk_reduction_kwargs(x, 1, dim),
+    )
+    result.realize()
+    return result
+
+
+@register_spyre_lowering(torch.ops.spyre.count_non_zero_round_up)
+def lower_count_non_zero_round_up(x, roundup, dim):
+    return _lower_count_non_zero(x, roundup, dim, COUNT_NON_ZERO_ROUND_UP_OP, "roundup")
+
+
+@register_spyre_lowering(torch.ops.spyre.count_non_zero_div_ceil)
+def lower_count_non_zero_div_ceil(x, divisor, dim):
+    return _lower_count_non_zero(x, divisor, dim, COUNT_NON_ZERO_DIV_CEIL_OP, "divisor")
+
+
 def _pool2d_pair(value, default=None):
     """Normalize an int-or-pair pooling argument to a ``(h, w)`` tuple."""
     if value is None:
@@ -1499,6 +1551,78 @@ def lower_mean(x, axis=None, keepdim=False, *, dtype=None):
 def lower_mean_default(x, *, dtype=None):
     axis = list(range(len(x.get_size())))
     return lower_mean(x, axis=axis, keepdim=False, dtype=dtype)
+
+
+def _lower_sum_impl(x, axis, keepdim, dtype=None):
+    """Lower sum over ``axis``, accumulating in ``comp_dtype``.
+
+    bool/int32/int64 inputs accumulate in fp32 (INT_TO_FLOAT). fp32 holds integers
+    exactly only up to 2**24, so an int32/int64 input with an element or a running
+    sum above 2**24 that fp32 cannot represent gives an inexact result (#6683).
+    A bool sum is a count, so it is exact while the element count stays below 2**24.
+    """
+    comp_dtype = _promoted_dtype(x, kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT)
+    # When the caller requests a wider float output dtype (e.g. fp16.sum(dtype=fp32)),
+    # widen comp_dtype so the accumulation runs in that wider type rather than reducing
+    # in fp16 and upcasting only after.  This avoids large precision loss on fp16 inputs
+    # (max abs err ~50 on (8, 4096) inputs when reduced in fp16).
+    if dtype is not None and dtype.is_floating_point:
+        comp_dtype = torch.promote_types(comp_dtype, dtype)
+
+    if dtype is not None:
+        result_dtype = dtype
+    elif not x.get_dtype().is_floating_point:
+        result_dtype = torch.int64
+    else:
+        result_dtype = x.get_dtype()
+
+    if x.get_dtype() != comp_dtype:
+        x_comp = to_dtype(x, comp_dtype)
+        origin = x.get_origin_node() if isinstance(x, ir.IRNode) else None
+        _ensure_synthetic_origin(
+            x_comp,
+            torch.ops.prims.convert_element_type.default,
+            () if origin is None else (origin,),
+        )
+        x_comp.realize()
+    else:
+        x_comp = x
+
+    kwargs = lowering._make_reduction_inner(
+        x_comp,
+        axis=axis,
+        keepdims=keepdim,
+        dtype=comp_dtype,
+        override_return_dtype=None,
+    )
+    result = Reduction.create(
+        reduction_type="sum",
+        input_node=x_comp,
+        **kwargs,
+    )
+    result.realize()
+
+    if comp_dtype != result_dtype:
+        skip_trunc = not x.get_dtype().is_floating_point
+        return to_dtype(result, result_dtype, skip_trunc=skip_trunc)
+    return result
+
+
+@register_spyre_lowering(torch.ops.aten.sum.dim_IntList, type_promotion_kind=None)
+def lower_sum_dim(x, dim=None, keepdim=False, *, dtype=None):
+    if dim is None:
+        axis = list(range(len(x.get_size())))
+    elif isinstance(dim, int):
+        axis = [dim]
+    else:
+        axis = list(dim)
+    return _lower_sum_impl(x, axis=axis, keepdim=keepdim, dtype=dtype)
+
+
+@register_spyre_lowering(torch.ops.aten.sum.default, type_promotion_kind=None)
+def lower_sum_default(x, *, dtype=None):
+    axis = list(range(len(x.get_size())))
+    return _lower_sum_impl(x, axis=axis, keepdim=False, dtype=dtype)
 
 
 @register_spyre_lowering(torch.ops.spyre.gelu)

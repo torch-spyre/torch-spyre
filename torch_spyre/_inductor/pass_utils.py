@@ -1120,6 +1120,12 @@ def patch_env(gl: GraphLowering):
     View ops (e.g. permute) lower to ReinterpretView with no buffer name and
     are absent from env. Patch env from name_to_users so they can be found.
 
+    name_to_users only recovers the FX origin nodes of the IR values recorded as
+    users of a buffer. Nothing in it has the origin node of a buffer allocated
+    with empty and filled through mutate_to (e.g. the output of aten.cat). Patch
+    env from name_to_buffer for these, keyed on the buffer's origin node, so that
+    find_fx_node can resolve a fused body that loads them directly.
+
     Prefer the origin in the current lowering graph so subgraph buffers key on
     their subgraph-local node rather than a foreign parent-graph invoke_subgraph node.
     """
@@ -1134,6 +1140,13 @@ def patch_env(gl: GraphLowering):
                     # but one call sites.
                     fx_node = next(iter(tb.data.origins))
                 env[fx_node] = tb
+    # Buffers whose origin node neither name_to_users nor env covers (see docstring):
+    # rebuild the entry from the buffer's origin node, without overriding an
+    # existing mapping.
+    for buf in gl.name_to_buffer.values():
+        fx_node = origin_in_graph(buf.origins, gl.graph)
+        if fx_node is not None and fx_node not in gl.env and fx_node not in env:
+            env[fx_node] = TensorBox.create(buf)
     gl.env.update(env)
 
 
@@ -1280,9 +1293,31 @@ def op_out_coords(op: ComputedBuffer) -> list[sympy.Expr]:
     eff = _effective_output_layout(op)
     sizes = indirect_sizes_from_op(op)
 
+    # Only fold in a loop var's range when this dep's own index actually
+    # carries that var: merging unconditionally would turn `sizes=None` --
+    # a Scatter op's deliberate "I can't size the scatter-row symbol, skip
+    # unknowns silently" signal (see indirect_sizes_from_op /
+    # _build_indirect_store_subs) -- into a real-but-incomplete dict the
+    # moment for_each_tile stamps a dim_hints loop var onto the op, even
+    # when that var plays no part in THIS op's write index. compute_coordinates
+    # then raises Unsupported for the still-unresolved scatter symbol instead
+    # of skipping it, e.g. an index_copy write whose destination row is a
+    # loaded, data-dependent position (tmp0) rather than an affine function
+    # of the spliced loop var.
+    # This covers only the case where the write index carries no OTHER
+    # unresolved symbol besides the loop var: a write index carrying both
+    # the loop var and a data-dependent row (e.g. a scattered index_copy
+    # whose destination mixes a loaded position with the spliced loop var)
+    # would still leave sizes incomplete and hit the same Unsupported path
+    # this fix avoids for the loop-var-only case.
     loop_var_ranges = loop_var_ranges_from_dim_hints(op)
     if loop_var_ranges:
-        sizes = {**(sizes or {}), **loop_var_ranges}
+        free_syms = output_dep.index.free_symbols
+        relevant_loop_var_ranges = {
+            lv: rng for lv, rng in loop_var_ranges.items() if lv in free_syms
+        }
+        if relevant_loop_var_ranges:
+            sizes = {**(sizes or {}), **relevant_loop_var_ranges}
 
     return host_coordinates(eff, output_dep, sizes)
 

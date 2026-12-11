@@ -193,6 +193,9 @@ def enable_spyre_compile_fx_wrapper():
             return
 
         patch_inductor_fusions()
+        from torch_spyre._inductor import device_agnostic
+
+        device_agnostic.install()
 
         _orig = cfx.compile_fx
         from torch_spyre._inductor import cost_model_pass, timing_recorder
