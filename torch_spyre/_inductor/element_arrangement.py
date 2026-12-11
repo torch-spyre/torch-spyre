@@ -274,18 +274,20 @@ def _get_op_name(op) -> str:
     # inherits the ambient origins of the enclosing lowering context -- the
     # HOP call node itself and its subgraph get_attr nodes, which all live in
     # the *parent* graph -- in addition to its own subgraph's compute node.
-    # IRNode.current_origins unions as ``old | new``, ambient (outer,
-    # earlier-entered) context first, so those enclosing-HOP nodes sort first
-    # and the node that actually produced this buffer's IR -- what we want --
-    # sorts last. Matching against the current lowering graph (``V.graph``)
-    # is not a safe way to pick it out: after splicing, the parent graph that
+    # Matching against the current lowering graph (``V.graph``) is not a safe
+    # way to pick the real one out: after splicing, the parent graph that
     # holds the HOP *is* the current lowering graph, while the subgraph's own
     # compute node still points at its original (pre-splice) graph object, so
     # a graph-identity match would select the enclosing HOP node instead.
-    # Skip origins whose graph holds a HOP call and take the last of what
+    # Skip origins whose graph holds a HOP call and take the first of what
     # remains; when every origin belongs to such a graph (no subgraph node
     # survived, or there was no HOP at all -- the common, non-loop case),
-    # fall back to the literal last origin.
+    # fall back to the first origin overall. That matches what the non-loop
+    # case has always resolved to: the old origin_in_graph's own fallback was
+    # also the first origin. Taking the *last* candidate instead broke that
+    # case -- a reshape fused right after a layer_norm picks the reshape's
+    # own node as last, not the layernormnorm node that produced the EXX2
+    # buffer, so the EXX2 exemption below stopped matching.
     hop_graphs = {
         n.graph
         for n in origins

@@ -115,13 +115,13 @@ from for_each_tile_fixtures import (
     embedding_restickify_table_fn,
     fill_add_tiled_fn,
     gather_by_body_index_tiled_fn,
-    layer_norm_row_tiled_fn,
-    layer_norm_row_tiled_reference,
     gather_by_body_index_tiled_reference,
     gather_by_body_packed_index_tiled_fn,
     gather_by_body_packed_index_tiled_reference,
     gather_by_loop_invariant_index_tiled_fn,
     gather_by_loop_invariant_index_tiled_reference,
+    layer_norm_row_tiled_fn,
+    layer_norm_row_tiled_reference,
     matmul_x_yt_nested_fn,
     matmul_x_yt_tile_m_fn,
     matmul_x_yt_tile_n_fn,
@@ -1215,9 +1215,8 @@ class TestForEachTilePointwiseE2E(_DynamoResetTestCase):
         )
         out = compiled(X_spyre, weight_spyre, bias_spyre, tile_size)
 
-        # Same tolerance as test_rms_norm in test_building_blocks.py: layer_norm's
-        # output isn't bounded like softmax's, so it keeps the class default
-        # rather than softmax's tighter atol.
+        # Uses the class's ATOL=RTOL=0.1 default: layer_norm's output isn't
+        # bounded like softmax's, so it keeps that rather than a tighter atol.
         torch.testing.assert_close(
             out.cpu().float(), ref, atol=self.ATOL, rtol=self.RTOL
         )

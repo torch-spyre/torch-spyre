@@ -133,8 +133,8 @@ SCALE_MIN = 1.1920928955078125e-07
 # XFAIL definitions: (reason, raises) with the exact exception each tracked issue raises.
 # Every compile failure surfaces from torch.compile as torch._inductor.exc.InductorError
 # (the inner AssertionError / KeyError / RuntimeError / Unsupported is wrapped by it).
-_LAYER_NORM_IN_LOOP = (
-    "F.layer_norm in for_each_tile body: Incompatible ElementArrangement in multi-arg op, op: while_loop, #6612",
+_INSERT_RESTICKIFY_PADDING_LOOP = (
+    "bert_mlm_head in for_each_tile: LoopStructureError after insert_restickify_padding, a buf is in the body of loopnode0 but is not a member of the loop, #6487",
     InductorError,
 )
 _ROW_AXIS_RESHAPE = (
@@ -1651,7 +1651,7 @@ CASES: tuple[Case, ...] = (
             ),
         ),
         op="matmul",
-        xfail_reason=_LAYER_NORM_IN_LOOP,
+        xfail_reason=_INSERT_RESTICKIFY_PADDING_LOOP,
     ),
     Case(
         "self_output_linear_residual_layer_norm",
