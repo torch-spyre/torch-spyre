@@ -382,6 +382,8 @@ jobs:
           gha-run-id: ${{ github.run_id }}
           component: torch-spyre
           trigger-type: ${{ inputs.test_type || 'perf' }}
+          # No bundle carries run.purpose here, so the flag is the only channel.
+          purpose: ${{ env.BENCH_PURPOSE }}
           platform: x86_64
           artifact-id: ${{ needs.artifact_identity.outputs.record }}
           torch-spyre-dir: ${{ github.workspace }}
