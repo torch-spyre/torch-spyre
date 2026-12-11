@@ -432,7 +432,10 @@ jobs:
           run-id: ${{ inputs.run_id || steps.collect.outputs.run_id }}
           gha-run-id: ${{ github.run_id }}
           component: torch-spyre
-          trigger-type: ${{ inputs.test_type || 'perf' }}
+          # A prediction is a perf record whatever asked for the run, and the
+          # bundle kinds take test_type from here: 'bench' is not one of its
+          # values, and the whole ingest is rejected for it.
+          trigger-type: perf
           platform: x86_64
           artifact-id: ${{ needs.artifact_identity.outputs.record }}
           torch-spyre-dir: ${{ github.workspace }}
