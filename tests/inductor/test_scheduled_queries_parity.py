@@ -17,15 +17,17 @@
 the scheduler's own accesses, on real compiles.
 
 The cases of ``test_loop_queries_parity`` are compiled on the device with LX
-planning on and off. At the pool's call site (``_compute_live_ranges``, once per
+planning on and off. At the pool's call site (``_bundle_live_ranges``, once per
 bundle) a ``ScheduledProgram`` is built over the same nodes, and for every pool
 candidate:
 
-- its ``storage_live_interval``, projected from slots onto the bundle's direct
-  children (``step_of``), must lie inside today's range. Today's rule treats a
-  counted loop as one opaque step, so the program may only narrow it: an interval
-  that reaches outside would keep a lifetime the pool does not, a sign the
-  program sees accesses the pool's rule misses;
+- the pool's range is the program's ``storage_live_interval``, in slots;
+- that interval, projected from slots onto the bundle's direct children
+  (``step_of``), must lie inside the range of the pool's former rule
+  (``legacy_pool_live_ranges``, the oracle). That rule treats a counted loop as one
+  opaque step, so the program may only narrow it: an interval that reaches outside
+  would keep a lifetime the old rule did not, a sign the program sees accesses the
+  old rule misses;
 - every access the scheduler records to the candidate's storage (the names that
   share its allocation) must lie inside its ``storage_live_interval``, in slots: a
   leaf's ``read_writes`` at its slot, and a loop node's own reads over the loop's
@@ -66,6 +68,7 @@ from torch_spyre._inductor.loop_facts import is_looped, loop_depth
 from torch_spyre._inductor.scheduled_queries import ScheduledProgram
 from torch_spyre._inductor.scheduler import CountedLoopSchedulerNode
 
+from legacy_pool_live_ranges import compute_live_ranges as legacy_live_ranges
 from test_loop_queries_parity import _CASES
 from test_loop_scheduler_review import _compile
 
@@ -110,9 +113,10 @@ def _whole_schedule_record(nodes) -> dict:
     return record
 
 
-def _bundle_record(nodes, ranges, alloc_id_of) -> dict:
-    """Both answers for every candidate of one bundle, or the error the program
-    raised (reported by the test rather than failing the compile)."""
+def _bundle_record(nodes, ranges, alloc_id_of, taken) -> dict:
+    """Both answers for every candidate of one bundle (``ranges`` from the old
+    rule, ``taken`` the ranges the pool used), or the error the program raised
+    (reported by the test rather than failing the compile)."""
     try:
         program = ScheduledProgram(nodes, alloc_id_of=alloc_id_of)
         candidates = {}
@@ -121,7 +125,12 @@ def _bundle_record(nodes, ranges, alloc_id_of) -> dict:
             projected = (
                 None if iv is None else (program.step_of(iv[0]), program.step_of(iv[1]))
             )
-            candidates[name] = {"pool": (start, end), "program": projected}
+            candidates[name] = {
+                "pool": (start, end),
+                "program": projected,
+                "slots": iv,
+                "taken": taken.get(name),
+            }
         accesses = _scheduler_accesses(nodes, program)
         for name, c in candidates.items():
             alloc_id = alloc_id_of(name)
@@ -290,12 +299,13 @@ def _at_pool(case: str, lx: bool) -> list[dict]:
     if key in _RESULTS:
         return _RESULTS[key]
     records: list[dict] = []
-    real = hbm._compute_live_ranges
+    real = hbm._bundle_live_ranges
 
     def live_ranges(nodes, pool_candidates, alloc_id_of):
-        ranges = real(nodes, pool_candidates, alloc_id_of)
-        records.append(_bundle_record(nodes, ranges, alloc_id_of))
-        return ranges
+        taken = real(nodes, pool_candidates, alloc_id_of)
+        legacy = legacy_live_ranges(nodes, pool_candidates, alloc_id_of)
+        records.append(_bundle_record(nodes, legacy, alloc_id_of, taken))
+        return taken
 
     post_fusion = ts_passes.CustomPostFusionPasses.__call__
 
@@ -313,7 +323,7 @@ def _at_pool(case: str, lx: bool) -> list[dict]:
                 config.patch({"lx_planning": lx, "hbm_pool_planning": True})
             )
             stack.enter_context(
-                mock.patch.object(hbm, "_compute_live_ranges", live_ranges)
+                mock.patch.object(hbm, "_bundle_live_ranges", live_ranges)
             )
             stack.enter_context(
                 mock.patch.object(
@@ -377,6 +387,15 @@ def test_storage_interval_inside_pool_range(case, lx):
         or not (c["pool"][0] <= c["program"][0] and c["program"][1] <= c["pool"][1])
     }
     assert not outside, f"{case} (lx={lx}): program interval outside pool: {outside}"
+    not_taken = {
+        f"bundle{i}:{name}": (c["taken"], c["slots"])
+        for i, r in enumerate(records)
+        for name, c in r["candidates"].items()
+        if c["taken"] != c["slots"]
+    }
+    assert not not_taken, (
+        f"{case} (lx={lx}): pool range is not the program's: {not_taken}"
+    )
 
 
 @pytest.mark.parametrize("case, lx", _PARAMS)
