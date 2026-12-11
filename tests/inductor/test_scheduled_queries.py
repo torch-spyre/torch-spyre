@@ -209,7 +209,9 @@ def test_unknown_name_is_none():
 
 
 def test_a_read_from_an_earlier_bundle_is_born_outside():
-    # "e" is made by an earlier bundle: its read in the loop widens over the loop.
+    # "e" is made by an earlier bundle. No op here writes it, so the engine finds it
+    # born outside (not a graph input, and no adapter rule), and its read in the
+    # loop widens over the loop.
     body = [_leaf(_Op("l1", reads=["e"])), _leaf(_Op("l2"))]
     p = _program([_loop("loop", body)])
     assert p.live_interval("e") == (0, 1)

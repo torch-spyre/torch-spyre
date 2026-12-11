@@ -36,7 +36,7 @@ Execution model: inside one kernel, ops run one after another and so do a loop's
 trips (trip ``i`` ends before trip ``i + 1`` begins). A slot reused after a live
 interval ends, by a body op or across the back edge, is therefore safe.
 
-The adapter adds four rules the engine does not have:
+The adapter adds three rules the engine does not have:
 
 1. Every read the loop node records (its trip-count buffer's ``StarDep``, its
    other fake dependencies, and the children's reads from outside the loop) is
@@ -49,9 +49,10 @@ The adapter adds four rules the engine does not have:
    whole schedule meets it (test_scheduled_queries_parity).
 3. Every read the scheduler records for a leaf (fake and weak dependencies
    included) is fed into the engine as an access of that leaf, in IR names.
-4. ``input_names`` is the graph's inputs plus every buffer read in ``nodes``
-   that no op in ``nodes`` writes: a value made by an earlier bundle is born
-   outside.
+
+``input_names`` is the graph's inputs alone. A value made by an earlier bundle
+needs no rule: no op in ``nodes`` writes it, so the engine already finds it born
+outside every loop.
 
 Names: the engine works in IR names. A scheduler name differs from them only by
 mutation renames (``snode.mutation_renames``, IR name -> scheduler name). Every
@@ -145,15 +146,9 @@ class ScheduledProgram:
         tree: list[Any] = []
         for step, snode in enumerate(self._nodes):
             tree.extend(self._entries(snode, step))
-        reads: set[str] = set()
-        writes: set[str] = set()
-        for leaf in self._leaves:
-            rw = self._accesses(leaf.node)
-            reads.update(d.name for d in rw.reads)
-            writes.update(d.name for d in rw.writes)
         self._program = LoopProgram(
             tree,
-            input_names=(*graph_inputs, *sorted(reads - writes)),
+            input_names=tuple(graph_inputs),
             accesses=self._accesses,
             exempt_from_depth_check=self._exempt,
         )
