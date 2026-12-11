@@ -4300,7 +4300,7 @@ class TestCloneDivisionMatching(unittest.TestCase):
         index = [cd.splits for cd in self.consumer_divs].index(division.splits)
         return (self.views[index], False, True)
 
-    def _menu(self):
+    def _menu(self, **menu_kwargs):
         allocator = CoOptimizingAllocator(_UNBUILT_SOLVER, size=1)
         with ExitStack() as stack:
             for target, kwargs in [
@@ -4314,7 +4314,11 @@ class TestCloneDivisionMatching(unittest.TestCase):
                     )
                 )
             return allocator._clone_divisions_and_matches(
-                "inp", [self.consumer], {"consumer": self.consumer_divs}, {}
+                "inp",
+                [self.consumer],
+                {"consumer": self.consumer_divs},
+                {},
+                **menu_kwargs,
             )
 
     def test_broadcast_read_reaches_neither_the_menu_nor_the_table(self):
@@ -4323,6 +4327,26 @@ class TestCloneDivisionMatching(unittest.TestCase):
             [cd.splits for cd in divs], [{_isym("x"): split} for split in (4, 2)]
         )
         self.assertEqual(matches, {"consumer": [(0, 0), (1, 2)]})
+
+    def test_view_the_clone_cannot_own_reaches_neither_the_menu_nor_the_table(self):
+        """The clone writes each view through its own loop, not the consumer's.
+        A view it cannot own there is offered to no consumer (issue #7013)."""
+        asked = []
+
+        def clone_view_failure(view):
+            asked.append(view)
+            return "proof limit" if view == self.views[0] else None
+
+        divs, matches = self._menu(clone_view_failure=clone_view_failure)
+        self.assertEqual([cd.splits for cd in divs], [{_isym("x"): 2}])
+        self.assertEqual(matches, {"consumer": [(0, 2)]})
+        # The broadcast view is dropped before the clone is asked about it.
+        self.assertEqual(asked, [self.views[0], self.views[2]])
+
+    def test_no_view_the_clone_can_own_leaves_an_empty_menu(self):
+        divs, matches = self._menu(clone_view_failure=lambda view: "proof limit")
+        self.assertEqual(divs, [])
+        self.assertEqual(matches, {"consumer": []})
 
 
 class TestCoOptimizingAllocator(unittest.TestCase):

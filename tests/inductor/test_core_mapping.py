@@ -1372,8 +1372,19 @@ def test_tile_ownership_view_refuses_an_uneven_tiling_of_the_stick_dim():
 def test_direct_axis_proof_budget_boundary():
     prove = core_mapping_module.direct_axis_ownership_failure
     point = core_mapping_module._LOOP_POINT
-    assert prove(65536, 1, point, 65536, 1) is None
-    assert prove(65537, 1, point, 65537, 1).startswith("proof limit:")
+    # The budget bounds the proof that evaluates every loop value, which a
+    # coordinate the index parser cannot read as quotient/remainder terms needs.
+    permuted = sympy.Mod(point + 4 * sympy.Mod(point, 4), 65536)
+    assert prove(65536, 1, permuted, 65536, 1) is None
+    permuted = sympy.Mod(point + 4 * sympy.Mod(point, 4), 65544)
+    assert prove(65544, 1, permuted, 65544, 1).startswith("proof limit:")
+    # A parsed coordinate is bounded from partition endpoints at any extent:
+    # the [8, 262144] fp32 input of issue #7013, 8192 sticks split 32 ways.
+    assert prove(65537, 1, point, 65537, 1) is None
+    assert prove(262144, 32, sympy.floor(point / 32), 8192, 32) is None
+    assert prove(262144, 32, sympy.floor(point / 32), 8192, 16).startswith(
+        "ownership mismatch:"
+    )
     assert prove(8, 2, sympy.Mod(point, 4), 8, 2).startswith("ownership mismatch:")
 
 

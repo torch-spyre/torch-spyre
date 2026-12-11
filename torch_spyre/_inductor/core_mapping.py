@@ -43,7 +43,16 @@ _MAX_SHUFFLE_FANIN = 8
 _MAX_EXACT_OWNERSHIP_POINTS = 1024
 
 
+# Budget for proving a direct axis by evaluating every loop value. A coordinate
+# the index parser reads as quotient/remainder terms is bounded from each
+# partition's endpoints instead, at a cost that does not depend on the extent.
 _MAX_EXACT_DIRECT_AXIS_POINTS = 1 << 16
+
+
+class _ProofLimit(ValueError):
+    """The proof needs more work than its budget allows; nothing is disproved."""
+
+
 _LOOP_POINT = Symbol("direct_axis_loop", integer=True, nonnegative=True)
 _PARTITION_CROSSES_SLICES = (
     "ownership mismatch: one loop partition crosses physical slices"
@@ -260,6 +269,10 @@ def _loop_regions(
         if known_modulus % den == 0 and mod % known_modulus == 0:
             known_modulus = mod
     analytic = bool(terms) and (not rectangles or known_modulus >= extent)
+    if not analytic and extent > _MAX_EXACT_DIRECT_AXIS_POINTS:
+        raise _ProofLimit(
+            f"proof limit: direct axis needs {extent} points; limit is {_MAX_EXACT_DIRECT_AXIS_POINTS}"
+        )
     result = []
     width = extent // split
     for slot in range(split):
@@ -297,8 +310,6 @@ def direct_axis_ownership_failure(
     extent: int, split: int, coordinate: Expr, device_extent: int, physical_split: int
 ) -> str | None:
     """Check the stride proposal: loop partition p must stay in physical slice p."""
-    if extent > _MAX_EXACT_DIRECT_AXIS_POINTS:
-        return f"proof limit: direct axis needs {extent} points; limit is {_MAX_EXACT_DIRECT_AXIS_POINTS}"
     if split <= 0 or extent % split or device_extent <= 0 or device_extent % split:
         return "unsupported ownership input: incompatible extents, splits or cores"
     if split != physical_split:
@@ -316,6 +327,8 @@ def direct_axis_ownership_failure(
         if signatures != list(range(split)):
             return "ownership mismatch: loop and physical slices have different core owners"
         return None
+    except _ProofLimit as exc:
+        return str(exc)
     except _EVALUATION_ERRORS as exc:
         return f"unsupported ownership evaluation: {type(exc).__name__}: {exc}"
 
@@ -1294,10 +1307,6 @@ def work_division_from_view(
                 padded = int(device_size[first] * device_size[-1])
                 if padded - device_size[-1] < extent <= padded:
                     extent = padded
-            if extent > _MAX_EXACT_DIRECT_AXIS_POINTS:
-                raise ValueError(
-                    f"proof limit: direct axis needs {extent} points; limit is {_MAX_EXACT_DIRECT_AXIS_POINTS}"
-                )
         else:
             fused_states += extent + split
             if fused_states > _MAX_EXACT_OWNERSHIP_POINTS:
@@ -1315,6 +1324,8 @@ def work_division_from_view(
                 tuple(int(device_size[a]) for a in axes),
                 split,
             )
+        except _ProofLimit:
+            raise
         except _EVALUATION_ERRORS as exc:
             raise ValueError(
                 f"unsupported ownership evaluation: {type(exc).__name__}: {exc}"
