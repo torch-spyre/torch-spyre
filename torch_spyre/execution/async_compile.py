@@ -473,6 +473,12 @@ class SpyreAsyncCompile(AsyncCompile):
         assert not _spyre_config.frontend_only, (
             "frontend-only must stop before the backend is submitted"
         )
+        # A placement that moves work off the dense core IDs addresses cores
+        # up to the card's physical count, so the backend needs the card
+        # topology. Dense work keeps the environment the backend always got.
+        backend_env = dict(os.environ)
+        if _spyre_config.core_placement_mode != "dense":
+            backend_env["SENCORES"] = str(_spyre_config.sencores_physical)
         if get_compile_threads() > 1:
             # The first use creates the pool and submits its readiness probe.
             # Waiting for that short probe guarantees the first Spyre kernel is
@@ -483,7 +489,7 @@ class SpyreAsyncCompile(AsyncCompile):
                     _run_backend_compiler,
                     kernel_name,
                     compile_dir,
-                    dict(os.environ),
+                    backend_env,
                     backend_loop_unroll,
                     ktir_device_mlir,
                     timeout,
@@ -493,7 +499,7 @@ class SpyreAsyncCompile(AsyncCompile):
             _run_backend_compiler(
                 kernel_name,
                 compile_dir,
-                dict(os.environ),
+                backend_env,
                 backend_loop_unroll,
                 ktir_device_mlir,
                 timeout,

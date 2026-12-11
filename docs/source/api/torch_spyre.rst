@@ -712,7 +712,23 @@ Environment Variables
    * - Variable
      - Purpose
    * - ``SENCORES``
-     - Number of Spyre cores (1--32, default 32)
+     - Logical core budget for work division and LX planning (1--32,
+       default 32). It must not exceed ``SENCORES_PHYSICAL``. In
+       ``dense`` placement the SDSC backend receives this value. In
+       ``clamshell`` placement it receives ``SENCORES_PHYSICAL``.
+   * - ``SENCORES_PHYSICAL``
+     - Physical core count for placement (1--32, default ``32``). Set it
+       to the card's physical core count. The SDSC backend uses it as its
+       ``SENCORES`` only in ``clamshell`` placement.
+   * - ``SPYRE_CORE_PLACEMENT``
+     - Physical placement mode: ``dense`` (default) or ``clamshell``.
+       Each operation maps ``n`` logical cores with a shift and step.
+       Dense uses shift ``0`` and step ``1``. Clamshell uses shift
+       ``-(n // 2)`` and step ``1``, modulo ``SENCORES_PHYSICAL``.
+       An operation that uses all physical cores uses dense placement.
+       Split reductions use the selected physical core placement.
+       The KTIR emitter does not support clamshell placement.
+       Wrapped placements require a recent backend build.
    * - ``DXP_LX_FRAC_AVAIL``
      - Fraction of LX scratchpad available to the planner (default ``0.2``)
    * - ``LX_PLANNING``
