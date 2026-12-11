@@ -20,7 +20,12 @@ tests/oot_framework/utils/test_layout.py). It is generated, never hand-edited: r
 schedule and review the data diff in a PR.
 
 Each config's time is the median of its summed test-case durations per run, on first attempts, over
-its most recent --last-runs runs within the --days window. Counting runs rather than days lets a
+its most recent --last-runs passing runs within the --days window. A run with a failed or errored
+case is left out: failing runs can take about twice as long (view_ops: about 14 min against 7), so
+counting them would move a config onto a larger runner because it was broken, not because it was
+slow. By default only merge-queue runs count (--triggers): a /spyre-test
+run tests a PR's own version of the configs, which may add or drop tests that never merge, and a main
+push runs a smaller subset. --triggers all counts every trigger. Counting runs rather than days lets a
 config that suddenly gets slower (or faster) move at the next refresh: configs run many times a day,
 so a 30-day median would take weeks to follow a step change.
 
@@ -53,7 +58,21 @@ CONFIG_ROOT = Path("tests/configs/torch_spyre_tests")
 # {file_owner}, built from the configs on disk. The grouping never buckets a config whose test file
 # another config also lists, so that lookup is unambiguous. A pod-level retry overwrites its report,
 # so first attempts and retries are not double-counted. Per config, only the {last_runs} most recent
-# runs (by their latest case) count.
+# runs (by their latest case) with no failed or errored case count.
+# The runs whose trigger is one of {names}. A run started by a GitHub Actions trigger carries
+# trigger_source in v_result_run_context. A test leg dispatched by a Jenkins orchestrator is found by its
+# GitHub Actions run: ci_run_timings records each leg with its orchestrator's trigger_source and the
+# runs it dispatched (exec_run_keys), the same keys v_result_run_context has as gha_run_key.
+TRIGGER_FILTER = """
+          AND run_id IN (
+            SELECT run_id FROM {db}.v_result_run_context
+            WHERE result_ts > now() - INTERVAL {days} DAY
+              AND (trigger_source IN ({names})
+                   OR gha_run_key IN (
+                     SELECT arrayJoin(exec_run_keys) FROM {db}.ci_run_timings FINAL
+                     WHERE entry = 'test' AND trigger_source IN ({names})
+                       AND updated_at > now() - INTERVAL {days} DAY)))"""
+
 QUERY = """
 SELECT stem, round(arrayReduce('quantile(0.5)', mins), 3) AS p50_min,
        round(arrayReduce('quantile(0.9)', mins), 3) AS p90_min,
@@ -68,14 +87,14 @@ FROM (
             {file_owner}[extract(c.classname, '(?:^|\\\\.)(test_[A-Za-z0-9_]+?)(?:__oot_wrapper)?(?:\\\\.|$)')],
             src) AS stem,
          r.run_id AS run_id, sum(r.duration_s) / 60 AS run_min, count() AS cases,
-         max(r.ts) AS last_ts
+         max(r.ts) AS last_ts, countIf(r.status IN ('failed', 'error')) AS failed
   FROM (SELECT *, replaceRegexpOne(props['source_file'], '\\\\.xml$', '') AS src
         FROM {db}.test_case_runs
         WHERE component = 'torch-spyre' AND ts > now() - INTERVAL {days} DAY
-          AND props['source_file'] != '' AND duration_s >= 0) AS r
+          AND props['source_file'] != '' AND duration_s >= 0{trigger_filter}) AS r
   JOIN {db}.test_cases AS c ON c.test_case_id = r.test_case_id
   GROUP BY stem, run_id
-  HAVING stem != ''
+  HAVING stem != '' AND failed = 0
  )
  GROUP BY stem
 )
@@ -139,7 +158,12 @@ def main(argv=None) -> int:
         "--last-runs",
         type=int,
         default=50,
-        help="median over each config's most recent N runs in the window",
+        help="median over each config's most recent N passing runs in the window",
+    )
+    ap.add_argument(
+        "--triggers",
+        default="merge-queue",
+        help="comma-separated trigger_source values whose runs count, or 'all'",
     )
     ap.add_argument("--db", default="spyre_v2")
     ap.add_argument(
@@ -148,10 +172,21 @@ def main(argv=None) -> int:
     ap.add_argument("--token-file", default="", help="file holding the HTTP password")
     args = ap.parse_args(argv)
 
+    triggers = [t.strip() for t in args.triggers.split(",") if t.strip()]
+    trigger_filter = (
+        ""
+        if triggers == ["all"]
+        else TRIGGER_FILTER.format(
+            db=args.db,
+            days=args.days,
+            names=", ".join("'" + t.replace("'", "") + "'" for t in triggers),
+        )
+    )
     sql = QUERY.format(
         db=args.db,
         days=args.days,
         last_runs=args.last_runs,
+        trigger_filter=trigger_filter,
         file_owner=sql_map(file_owners()),
     )
     if args.http_url:
@@ -177,8 +212,9 @@ def main(argv=None) -> int:
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "window_days": args.days,
         "last_runs": args.last_runs,
+        "triggers": triggers,
         "source": f"ClickHouse {args.db}.test_case_runs, median of per-run summed case minutes "
-        f"over each config's last {args.last_runs} runs",
+        f"over each config's last {args.last_runs} passing runs",
         "configs": configs,
     }
     Path(args.out).write_text(json.dumps(out, indent=1, sort_keys=False) + "\n")
