@@ -1300,6 +1300,27 @@ def _require_sharded_pointwise_read(
     )
 
 
+def _mutated_buffer_names(op) -> set[str]:
+    """Every buffer ``op`` writes in place, however it is lowered.
+
+    A ``ComputedBuffer`` names its target through a mutation layout; an
+    ``ExternKernel`` or ``FallbackKernel`` (a custom op with ``mutates_args``)
+    through ``get_mutation_names()``; a ``LoopNode`` through its body.
+    """
+    names: set[str] = set()
+    if isinstance(op, ComputedBuffer):
+        target = _mutation_target(op)
+        if target is not None:
+            names.add(target)
+    mutation_names = getattr(op, "get_mutation_names", None)
+    if callable(mutation_names):
+        names.update(mutation_names())
+    mutation_targets = getattr(op, "mutation_targets", None)
+    if callable(mutation_targets):
+        names.update(mutation_targets())
+    return names
+
+
 def _reject_writes_into_localized_replicas(
     graph: GraphLowering, replicas: dict[str, ReplicatedPlacement]
 ) -> None:
@@ -1310,17 +1331,16 @@ def _reject_writes_into_localized_replicas(
     that reach every copy are the eager ``copy_`` from the CPU and ``fill_``.
     """
     for op in graph.operations:
-        if not isinstance(op, ComputedBuffer):
-            continue
-        target = _mutation_target(op)
-        replica = replicas.get(target) if target is not None else None
-        if replica is not None and replica.localized:
-            raise Unsupported(
-                f"{op.get_name()}: in-place writes into a {replica.locality.value} "
-                f"Replicate() tensor ({target}) are not supported by compiled "
-                "kernels: every copy would have to be written (copy_ from the "
-                "CPU and fill_ write all of them)"
-            )
+        for target in sorted(_mutated_buffer_names(op)):
+            replica = replicas.get(target)
+            if replica is not None and replica.localized:
+                raise Unsupported(
+                    f"{op.get_name()}: in-place writes into a "
+                    f"{replica.locality.value} Replicate() tensor ({target}) "
+                    "are not supported by compiled kernels: every copy would "
+                    "have to be written (copy_ from the CPU and fill_ write "
+                    "all of them)"
+                )
 
 
 def plan_sharded_hbm(graph: GraphLowering) -> None:

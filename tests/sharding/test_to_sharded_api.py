@@ -677,7 +677,7 @@ def _copies_on_host(replicated: torch.Tensor) -> list[torch.Tensor]:
     from torch_spyre import _C
 
     info = torch.spyre.replication_info(replicated)
-    return [_C._spyre_replica_view(replicated, k).cpu() for k in range(info.num_copies)]
+    return [_C._spyre_replica_to_cpu(replicated, k) for k in range(info.num_copies)]
 
 
 @_requires_spyre

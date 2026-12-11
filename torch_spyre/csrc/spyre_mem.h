@@ -173,7 +173,9 @@ at::Tensor spyre_empty_replicated(c10::IntArrayRef size, c10::ScalarType dtype,
 
 // A single-chunk, non-owning view of copy `replica_index` of a localized
 // replica, with the replica's global shape and layout. It keeps the parent
-// storage alive. Used to write every copy and to read one back.
+// storage alive. Used to write every copy and to read one back. It carries no
+// replication record, so it must stay internal to C++: a write through it
+// reaches one copy alone (_spyre_replica_to_cpu is the Python readback).
 at::Tensor spyre_replica_view(const at::Tensor& replicated,
                               int64_t replica_index);
 

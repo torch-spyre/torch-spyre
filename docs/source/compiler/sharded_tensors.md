@@ -294,7 +294,11 @@ Reads of a localized replica see copy 0, an ordinary unified tensor
 `copy_` from the CPU and `fill_` of the whole tensor write all of them;
 anything else that would write one copy (a copy from the device or into a
 view, a fill of a view, `resize_`, `set_`, and in-place writes in a compiled
-graph) fails closed. `locality` with a `Shard` placement raises `ValueError`.
+graph) fails closed. A `copy_` or `fill_` that fails partway (an allocation
+or transfer error) may already have written some copies: after it, the
+replica's contents are undefined, and the whole tensor must be written again
+before it is read or launched. `locality` with a `Shard` placement raises
+`ValueError`.
 
 The tag costs compiles today: the same bias used once as a plain tensor and
 once as `Replicate()` compiles twice, to a bit-identical kernel. That

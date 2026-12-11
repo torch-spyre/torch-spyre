@@ -1330,10 +1330,16 @@ PYBIND11_MODULE(_C, m) {
       py::arg("size"), py::arg("dtype"), py::arg("locality"),
       py::arg("num_cores"), py::arg("device") = std::nullopt,
       "Allocate an uninitialized per-core or per-HBM-group replica.");
-  m.def("_spyre_replica_view", &spyre::spyre_replica_view,
-        py::arg("replicated"), py::arg("replica_index"),
-        "Single-chunk view of one copy of a per-core or per-HBM-group "
-        "replica (for readback).");
+  // Readback only. The device view of one copy stays internal to C++: handed
+  // to Python it would be an ordinary unified tensor, and a write through it
+  // would update that copy alone.
+  m.def(
+      "_spyre_replica_to_cpu",
+      [](const at::Tensor& replicated, int64_t replica_index) {
+        return spyre::spyre_replica_view(replicated, replica_index).cpu();
+      },
+      py::arg("replicated"), py::arg("replica_index"),
+      "Copy one copy of a per-core or per-HBM-group replica to the CPU.");
   m.def(
       "_spyre_sharding_info",
       [](const at::Tensor& tensor) {

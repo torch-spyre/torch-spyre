@@ -48,6 +48,7 @@ from device_suite import (
     make_device_suite_test,
     requires_emulation,
 )
+from torch._dynamo.exc import BackendCompilerFailed
 from torch.distributed.tensor import Replicate, Shard
 
 from torch_spyre._inductor import config as spyre_config
@@ -627,7 +628,9 @@ def test_localized_bias_read_by_shard_fails_at_compile(case, locality):
     bias = _replicated(torch.randn(*bias_shape_of(n), dtype=torch.float16), locality)
     add = torch.compile(lambda x, b: x + b, dynamic=False)
 
-    with pytest.raises(Exception, match=r"shard it with Shard\(d\) instead"):
+    with pytest.raises(
+        BackendCompilerFailed, match=r"shard it with Shard\(d\) instead"
+    ):
         add(a, bias)
 
 
@@ -641,7 +644,9 @@ def test_full_size_localized_operand_fails_at_compile(locality):
     b = _replicated(torch.randn(4 * n, 64, dtype=torch.float16), locality)
     add = torch.compile(lambda x, y: x + y, dynamic=False)
 
-    with pytest.raises(Exception, match=r"shard it with Shard\(d\) instead"):
+    with pytest.raises(
+        BackendCompilerFailed, match=r"shard it with Shard\(d\) instead"
+    ):
         add(a, b)
 
 
@@ -660,7 +665,7 @@ def test_view_of_localized_replica_fails_at_compile(locality):
     bias = _replicated(torch.randn(2, 64, dtype=torch.float16), locality)
     add = torch.compile(lambda x, b: x + b, dynamic=False)
 
-    with pytest.raises(Exception, match="no supported output layout"):
+    with pytest.raises(BackendCompilerFailed, match="no supported output layout"):
         add(a, bias[1])
 
 

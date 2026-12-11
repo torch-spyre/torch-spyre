@@ -347,7 +347,10 @@ def test_missing_native_field_fails_closed():
 
 def test_native_copies_must_not_overlap_within_a_segment():
     native = _native_localized("core")
-    native["copies"][6] = copy.deepcopy(native["copies"][0]) | {"replica_ordinal": 6}
+    native["copies"][6] = copy.deepcopy(native["copies"][0]) | {
+        "replica_ordinal": 6,
+        "physical_domain_id": 6 % _DOMAINS,
+    }
 
     with pytest.raises(ValueError, match="overlap within a physical segment"):
         replicated_receipt_from_native(native, _DOMAINS)
@@ -358,6 +361,15 @@ def test_per_group_copy_must_sit_in_its_own_domain():
     native["copies"][2]["physical_domain_id"] = 0
 
     with pytest.raises(ValueError, match="copy 2 .* domain 0, not 2"):
+        replicated_receipt_from_native(native, _DOMAINS)
+
+
+def test_per_core_copy_must_sit_in_the_domain_of_its_shard():
+    # Copy 5 belongs in domain 5 % _DOMAINS: where core 5's own shard lives.
+    native = _native_localized("core")
+    native["copies"][5]["physical_domain_id"] = (5 % _DOMAINS + 1) % _DOMAINS
+
+    with pytest.raises(ValueError, match="copy 5 of a per-core replica"):
         replicated_receipt_from_native(native, _DOMAINS)
 
 
