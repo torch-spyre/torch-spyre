@@ -1890,6 +1890,10 @@ _run_pytest_isolated() {
     # against a wedged device (see _run_xdist_fallback). Normal runs are unbounded
     # so a legitimately long suite is never cut short.
     local _tmo=("${_OOT_TIMEOUT_PREFIX[@]+"${_OOT_TIMEOUT_PREFIX[@]}"}")
+    # A --foreground timeout signals only its direct child. Nested under the retry bound,
+    # an inner timeout is that child: the KILL takes it and orphans pytest, which runs on.
+    local _bounded=0
+    [[ " ${_tmo[*]-} " == *" timeout "* ]] && _bounded=1
     (
         set +euo pipefail
         cd "$_dir"
@@ -1961,7 +1965,9 @@ _run_pytest_isolated() {
             _DIST_RUN_TIMEOUT="${TORCH_SPYRE_DIST_RUN_TIMEOUT:-30m}"
             _DIST_KILL_AFTER="${TORCH_SPYRE_DIST_KILL_AFTER:-30s}"
             # --foreground: without it, torchrun ends up outside the stall-watcher's killable process group (see serial `timeout` call below).
-            _run_cmd "${_tmo[@]+"${_tmo[@]}"}" timeout --foreground --kill-after="${_DIST_KILL_AFTER}" "${_DIST_RUN_TIMEOUT}" \
+            local _dist_tmo=(timeout --foreground --kill-after="${_DIST_KILL_AFTER}" "${_DIST_RUN_TIMEOUT}")
+            [[ $_bounded == 1 ]] && _dist_tmo=()
+            _run_cmd "${_tmo[@]+"${_tmo[@]}"}" "${_dist_tmo[@]+"${_dist_tmo[@]}"}" \
                 torchrun --nproc-per-node "$_NPROC" --no-python bash "${_dir}/split_output.sh" python3 -u -m pytest "$_base" "${_args[@]}"
 
             # split_output.sh tees only rank 0 to stdout, so on failure the
@@ -2001,7 +2007,7 @@ _run_pytest_isolated() {
             _SERIAL_RUN_TIMEOUT="${TORCH_SPYRE_SERIAL_RUN_TIMEOUT:-60m}"
             _SERIAL_KILL_AFTER="${TORCH_SPYRE_SERIAL_KILL_AFTER:-30s}"
             _serial_tmo=()
-            if [[ -n "$_SERIAL_RUN_TIMEOUT" ]] && command -v timeout >/dev/null 2>&1; then
+            if [[ $_bounded == 0 && -n "$_SERIAL_RUN_TIMEOUT" ]] && command -v timeout >/dev/null 2>&1; then
                 # --foreground: without it, `timeout` reparents pytest into a new pgid the stall-watcher's -pgid kill can't reach, leaking the VFIO fd.
                 _serial_tmo=(timeout --foreground --kill-after="$_SERIAL_KILL_AFTER" "$_SERIAL_RUN_TIMEOUT")
             fi
