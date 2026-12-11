@@ -3340,9 +3340,21 @@ def _fresh_allocation_layout(
     ``constant_pad_nd`` writers are lowered before the allocation, so they are
     already laid out, and a staggered element arrangement among them is carried
     onto the allocation rather than written into a buffer tagged STANDARD.
+
+    When no writer's source layout can serve its read (every piece of a
+    ``torch.cat`` is a reshape that cuts the stick dim, #6163), the allocation
+    takes the sparse layout of its own host shape, one element per stick, as a
+    pointwise op does for such a read. The planner gives each such source a
+    sparse layout too (#5804), even where a dense relocation exists, so each
+    piece is copied in without a restickify. A restickify from a sparse source
+    into a dense layout would need a new stick dim built from two of its device
+    dims, which neither the padding pass nor the backend can do.
     """
-    stl = generic_layout(op)
     name = op.get_name()
+    _refuse_unservable_offset_source(writers, name)
+    if _every_source_read_unservable(writers, name):
+        return sparse_stl_from_host(op.get_layout())
+    stl = generic_layout(op)
     source_eas: set[ElementArrangement] = set()
     for writer in writers:
         reads = [
@@ -3369,6 +3381,75 @@ def _fresh_allocation_layout(
     for writer in writers:
         _check_whole_stagger_units(writer, op.get_layout(), stl)
     return stl
+
+
+def _refuse_unservable_offset_source(writers: list[ComputedBuffer], name: str) -> None:
+    """Raise ``Unsupported`` when a writer of allocation ``name`` copies a source
+    read that starts at a storage offset and that its layout cannot serve.
+
+    Such a read (``x[1].reshape(1, 8, -1)``, a reshape that cuts the stick dim
+    of an offset view) is copied through a relocated or sparse layout, which
+    gives wrong values (also on main for ``x[1].reshape(1, 8, -1) * 2``). Before
+    #6163 a ``torch.cat`` of it was refused, and it still is, whether every
+    piece is such a read or only one. ``device_coordinates`` raises the error it
+    raised then; the second raise is for a read it does not reject.
+    """
+    for writer in writers:
+        reads = [
+            r
+            for r in op_read_writes(writer).reads
+            if isinstance(r, MemoryDep) and r.name != name
+        ]
+        for arg in _get_prop_args(reads, strict=False):
+            if not arg.layouts or not _read_starts_at_an_offset(arg):
+                continue
+            in_stl = next(iter(arg.layouts))
+            if try_device_coordinates(in_stl, arg.dep, None) is None:
+                device_coordinates(in_stl, arg.dep, None)
+                raise Unsupported(
+                    f"a read at a storage offset its layout cannot serve "
+                    f"({arg.dep.name}), copied into {name}"
+                )
+
+
+def _every_source_read_unservable(writers: list[ComputedBuffer], name: str) -> bool:
+    """Whether every writer of allocation ``name`` copies one source whose
+    candidate layouts all fail to serve the read (``try_device_coordinates`` is
+    ``None``). ``False`` with no writers, or for a writer with any other reads.
+    """
+    if not writers:
+        return False
+    for writer in writers:
+        reads = [
+            r
+            for r in op_read_writes(writer).reads
+            if isinstance(r, MemoryDep) and r.name != name
+        ]
+        args = _get_prop_args(reads, strict=False)
+        if len(reads) != 1 or len(args) != 1 or not args[0].layouts:
+            return False
+        arg = args[0]
+        if _read_starts_at_an_offset(arg) or any(
+            try_device_coordinates(s, arg.dep, None) is not None for s in arg.layouts
+        ):
+            return False
+    return True
+
+
+def _read_starts_at_an_offset(arg: PropArg) -> bool:
+    """Whether ``arg``'s read starts at a nonzero storage offset: an input that is
+    an offset view (``x[1]``), or a read offset in the graph.
+
+    A reshape that cuts the stick dim of such a read gives wrong values when
+    copied through a relocated or sparse layout (the existing offset-view defect,
+    also wrong on main for a plain ``x.reshape(1, 8, -1) * 2``). Before #6163 a
+    ``torch.cat`` of it was refused, and it still is: neither the sparse
+    allocation nor the first-candidate fallback below is taken for it.
+    """
+    if concretize_expr(arg.layout.offset) != 0:
+        return True
+    index = arg.dep.index
+    return index.subs({s: 0 for s in index.free_symbols}) != 0
 
 
 def _carries_element_arrangement(read, dtype: torch.dtype) -> bool:
@@ -3472,7 +3553,8 @@ def _find_alt_target_stl(
     with no usable real dim at all (a 1-D ``torch.cat`` buffer, say) takes the
     synthetic size-1 stick of ``_make_sparse_output_stl`` instead (issue #3916)
     -- but only when the caller opts in with ``allow_sparse_stick=True``.
-    Falls back to the first offset-free candidate.
+    Falls back to the first offset-free candidate, also when the input's layout
+    cannot serve its read.
 
     The synthetic size-1 stick needs ``stick_size`` times the target's dense
     memory, so it is offered only for an internal target: the compiler
@@ -3511,12 +3593,28 @@ def _find_alt_target_stl(
     # Prefer a restickify-feasible candidate: a cost node holds one required STL,
     # so an infeasible pairing cannot be renegotiated once committed -- see the
     # FixedInOutNode TODO in _clone_layout.
+    #
+    # The preference needs the input's device coordinates. A read its layout
+    # cannot serve (a reshape that cuts the stick dim, #6163) has none: no
+    # restickify from that layout reaches any candidate, and the planner moves
+    # such an input to a relocated or sparse layout anyway (#5966, #5804). Take
+    # the first candidate then, as with no input; except for a read at a storage
+    # offset, which is refused as before #6163 (``_read_starts_at_an_offset``):
+    # ``device_coordinates`` raises the error it raised then.
+    in_device_coords = None
     if in_arg is not None:
         in_stl = next(iter(in_arg.layouts))
+        in_device_coords = try_device_coordinates(in_stl, in_arg.dep, None)
+        if in_device_coords is None and _read_starts_at_an_offset(in_arg):
+            device_coordinates(in_stl, in_arg.dep, None)
+            raise Unsupported(
+                f"a read at a storage offset its layout cannot serve "
+                f"({in_arg.dep.name}), copied into a mutation target"
+            )
+    if in_arg is not None and in_device_coords is not None:
         in_dep = in_arg.dep
         in_layout = in_arg.layout
         in_host_coords = host_coordinates(in_layout, in_dep, None)
-        in_device_coords = device_coordinates(in_stl, in_dep, None)
         for candidate in candidates:
             target_stick = device_coordinates(candidate, output_dep, None)[-1]
             if (

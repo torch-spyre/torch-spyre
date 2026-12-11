@@ -95,7 +95,7 @@ SCATTER_REDUCE_COMPILE_MISSING = (
     InductorError,
     r"upstream lowers this form to a mutating fallback",
 )
-# TODO(#6163): compiled scatter_reduce_(sum) on a (4,) fp32 destination. The re-tile
+# TODO(#6730): compiled scatter_reduce_(sum) on a (4,) fp32 destination. The re-tile
 # (#4399) now succeeds, and the copy-back restickify, written into a mutation target,
 # is rejected by insert_restickify_padding.
 SCATTER_REDUCE_SUM_PADDING = (
