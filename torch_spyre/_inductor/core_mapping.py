@@ -657,14 +657,15 @@ def matmul_reduction_dim(
 
 
 def split_reduction_dim(
-    splits: Mapping[Symbol, int], output_symbols: Collection[Symbol]
+    splits: Mapping[Symbol, int], indexed: Collection[Symbol]
 ) -> Symbol | None:
-    """Return the one split loop that the output does not index, or None.
+    """Return the one split loop that is not in ``indexed``, or None.
 
-    The planner splits at most one reduction loop, so this is that loop. The
+    Given an op's output loops, this is its split reduction loop: the planner
+    splits at most one. Given topk's input loops, it is topk's split k. The
     planner and codegen both use this rule to pick the K-fast loop.
     """
-    split = [dim for dim, n in splits.items() if n > 1 and dim not in output_symbols]
+    split = [dim for dim, n in splits.items() if n > 1 and dim not in indexed]
     return split[0] if len(split) == 1 else None
 
 
