@@ -279,6 +279,82 @@ def _handoff_parent_end(name: str, live_ranges: Mapping[str, tuple[int, int]]) -
     return live_ranges[name][1] - 1
 
 
+def _lx_span(buffer: Any) -> Optional[int]:
+    """Bytes ``buffer`` holds at its LX address: its chosen division's per-core
+    footprint for a :class:`CoreDivisionBuffer` (whose ``size`` is the total),
+    else ``size``; ``None`` when no division was chosen.  The span
+    ``_stage_collective_outputs`` reserves for a placed buffer."""
+    if isinstance(buffer, CoreDivisionBuffer):
+        if buffer.chosen_division is None:
+            return None
+        return buffer.per_core_size(buffer.chosen_division)
+    return buffer.size
+
+
+def _in_place_handoff_children(
+    buffers: Iterable[Any], parents: Collection[str]
+) -> dict[str, str]:
+    """Map each parent in ``parents`` to the solved buffer that took its LX
+    address in place.
+
+    No solver records the in-place merges it made, but every solver shows one
+    the same way: the child gets exactly the parent's address.  A declared
+    parent and child overlap in time at the handoff tick, so without a merge
+    every solver keeps them in disjoint bytes.  A child here therefore has an
+    address, lists the parent in ``in_place_parents`` (a buffer without that
+    attribute lists none), and has the same address as that parent.
+
+    The input-clone hoist is only as safe as that premise, so it is checked
+    here rather than trusted: a declared child at another address whose bytes
+    overlap its parent's raises ``RuntimeError``, as do two children at one
+    input's address (an input has at most one declared child, the op of its
+    last read).  A new or changed solver that broke the premise would
+    otherwise make a hoisted clone read overwritten bytes on trip 2.
+
+    Push passes the graph inputs as ``parents``: only an input clone can be
+    hoisted.  ``buffers`` are the objects the solve placed, so the names match
+    the graph's and the addresses are the solve's.  Between the solve and push
+    an address only becomes ``None`` (a rejected relayout group,
+    ``_clear_lx_relayout_groups``; never an input, whose child then writes
+    HBM) or is newly assigned in bytes disjoint from every placed buffer
+    (``_stage_collective_outputs``); nothing renames a buffer or edits
+    ``in_place_parents`` after ``_prepare_buffers``.
+    """
+    by_name = {b.name: b for b in buffers if b.address is not None}
+    children: dict[str, str] = {}
+    for child in buffers:
+        if child.address is None:
+            continue
+        for parent_name in getattr(child, "in_place_parents", ()):
+            parent = by_name.get(parent_name)
+            if parent_name not in parents or parent is None:
+                continue
+            if parent.address != child.address:
+                parent_span, child_span = _lx_span(parent), _lx_span(child)
+                if (
+                    parent_span is not None
+                    and child_span is not None
+                    and child.address < parent.address + parent_span
+                    and parent.address < child.address + child_span
+                ):
+                    raise RuntimeError(
+                        f"in-place child {child.name} at "
+                        f"[{child.address:#x}, +{child_span:#x}) partly overlaps "
+                        f"its parent {parent_name} at "
+                        f"[{parent.address:#x}, +{parent_span:#x}): a solve "
+                        "either merges a declared pair at one address or keeps "
+                        "it in disjoint bytes"
+                    )
+                continue
+            if parent_name in children:
+                raise RuntimeError(
+                    f"in-place parent {parent_name} has two children at its "
+                    f"address: {children[parent_name]} and {child.name}"
+                )
+            children[parent_name] = child.name
+    return children
+
+
 def _mutation_target_names(graph: GraphLowering) -> set[str]:
     return {
         op.layout.target.get_name()
@@ -755,7 +831,7 @@ def _hoisted_input_clone_entry(
     users: Sequence[Operation],
     *,
     program: LoopProgram,
-    before_push: Optional[LoopProgram] = None,
+    handoff_child: Optional[str] = None,
 ) -> Optional[Operation]:
     """Where an LX clone of graph input ``name`` may run once, before its loop.
 
@@ -771,26 +847,31 @@ def _hoisted_input_clone_entry(
 
     ``program`` is the loop program of ``graph`` as it is now (built after the
     last push edit); where the clone goes (the loop, its entry and end) is its
-    answer.  ``before_push`` is the program of the graph before push edited it
-    (``program`` when omitted, a graph push has not edited): the last-reader
-    rule below is a question about the lifetimes reserved before push, so it
-    asks ``before_push``.  An earlier push edit can put an op after the last
-    reader in the body (an output clone follows its last writer), and the
-    program after that edit would no longer see the reader end the loop.  A
-    stale ``program`` raises ``RuntimeError`` while the loop checks are on.
+    answer.  A stale ``program`` raises ``RuntimeError`` while the loop checks
+    are on.
+
+    ``handoff_child`` is the solved buffer that took the input's LX address in
+    place (:func:`_in_place_handoff_children`), or ``None``.  The input's
+    lifetime covers its loop, so only such a child can reuse its bytes while
+    the loop runs.  A merged child that runs in a loop overwrites them on trip
+    1: a per-trip clone re-copies the input after it, a once-only clone would
+    leave trip 2 reading the child's bytes.  This is a question about the
+    solve's answer, so it is asked of the allocation, not re-derived from the
+    graph: the co-optimizing ``_post_solve`` inserts ops after the solve, so
+    the graph push sees is not the one the solve priced (#7053).
 
     Returns the loop's entry operation (:func:`loop_entry`), or ``None`` (clone
     stays where it is today) when the first consumer runs in no loop, when any
     operation mutates the input (a per-trip clone would then observe the
     writes), or when an opaque extern kernel runs between the loop entry and
     the first consumer (the clone's LX bytes would be live across it, which
-    the residency gate only checked from the first use on), or when the
-    input's last reader is the last operation of its outermost loop's span in
-    ``before_push`` (whether or not that loop's operations carry
-    ``loop_member``), or is an op ``before_push`` does not hold: the clone's
-    lifetime then ends at that read, so the reverse-parent in-place edge
-    (``_handoff_parent_end``) may hand its slot to that reader, and the next
-    trip would read the overwritten bytes that a per-trip clone re-copies.
+    the residency gate only checked from the first use on), or when
+    ``handoff_child`` runs in any loop of ``program``, or is not in it (a
+    post-solve edit replaced its op, so where it runs is unknown).  Any loop,
+    conservatively: a merged child in a later loop than the clone's would not
+    make the hoist itself unsafe, since no clone re-copies the input in that
+    loop whether or not it is hoisted; the check does not tell the loops
+    apart.
     A multi-output fallback anywhere in the outer loop's span also prevents
     hoisting: it can run before the loop and overwrite the clone's LX bytes,
     and context switching does not bracket it.
@@ -822,16 +903,11 @@ def _hoisted_input_clone_entry(
     # of the program built after the last push edit (as above).
     if _multi_output_extern_kernel_in_live_range(graph, (start, end)):
         return None
-    before = program if before_push is None else before_push
-    try:
-        last_outer = before.outermost(users[-1])
-        last_slot = before.slot(users[-1])
-    except KeyError:
-        return None
-    if last_outer is not None:
-        last_span = before.span(last_outer)
-        assert last_span is not None  # users[-1] runs in ``last_outer``
-        if last_span[1] == last_slot:
+    if handoff_child is not None:
+        child_op = next(
+            (op for op in program.ops() if op.get_name() == handoff_child), None
+        )
+        if child_op is None or program.outermost(child_op) is not None:
             return None
     return entry
 
@@ -2341,20 +2417,19 @@ class ScratchpadAllocator:
         drain_plans = self._validated_drain_plans
         op_by_name = {op.name: op for op in graph.operations} if drain_plans else {}
         buffers_by_name = {buf.name: buf for buf in buffers} if drain_plans else {}
-        # The graph before push edits it, built only when an input clone may be
-        # hoisted. The hoist's last-reader rule asks it: an earlier clone in this
-        # loop can put an op after that reader in a body (an output clone follows
-        # its last writer), which the program built after the edit would see.
-        # Push inserts clones and rewires their readers; it never adds a loop, so
-        # a graph with no loop here has none later and no clone can be hoisted.
-        before_push: Optional[LoopProgram] = None
+        # Whether any input clone may be hoisted. Push inserts clones and rewires
+        # their readers; it never adds a loop, so a graph with no loop here has
+        # none later and no clone can be hoisted.
+        graph_has_loops = False
         if any(
             b.address is not None and b.name in inputs and buffer_users[b.name]
             for b in buffers
         ):
-            before_push = LoopProgram(graph)
-            if not any(before_push.loops_of(op) for op in before_push.ops()):
-                before_push = None
+            first = LoopProgram(graph)
+            graph_has_loops = any(first.loops_of(op) for op in first.ops())
+        # The solved buffer that took each input's LX address in place: the
+        # hoist asks the allocation, not the graph (#7053).
+        handoff = _in_place_handoff_children(buffers, inputs)
 
         for b in buffers:
             if b.address is None or b.name.startswith("__spyre_lx_relayout__:"):
@@ -2368,13 +2443,13 @@ class ScratchpadAllocator:
                 # the graph.
                 hoist_before = None
                 users = buffer_users[b.name]
-                if users and before_push is not None:
+                if users and graph_has_loops:
                     hoist_before = _hoisted_input_clone_entry(
                         graph,
                         b.name,
                         users,
                         program=LoopProgram(graph),
-                        before_push=before_push,
+                        handoff_child=handoff.get(b.name),
                     )
                 new_buffer = graph_editor.push_allocation_with_clone(
                     buf,
