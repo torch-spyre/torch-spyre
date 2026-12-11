@@ -64,7 +64,10 @@ class InputInitArgs(BaseModel):
     """Optional extra arguments for tensor initialization strategies."""
 
     low: Union[int, float] = 0  # randint / uniform: lower bound
-    high: Optional[Union[int, float]] = None  # randint (required) / uniform: upper
+    # randint (required) / randperm (required) / uniform: upper (exclusive)
+    high: Optional[Union[int, float]] = None
+    numel: Optional[int] = None  # randperm: element count, checked against shape
+    dim: Optional[int] = None  # randperm: distinct values per slice along dim
     total: Optional[int] = None  # cumsum_offsets: total (required)
     fill_value: Optional[float] = None  # full: fill value (required)
     path: Optional[str] = None  # file: path to .pt / .npy / .safetensors
@@ -152,33 +155,7 @@ class InputTensorSpec(BaseModel):
         if self.init == "randint" and self.init_args.high is None:
             raise ValueError("init_args.high is required when init: randint")
         if self.init == "randperm":
-            if self.init_args.high is None:
-                raise ValueError("init_args.high is required when init: randperm")
-            if not isinstance(self.init_args.low, int) or not isinstance(
-                self.init_args.high, int
-            ):
-                raise ValueError(
-                    f"randperm requires integer bounds, got low={self.init_args.low!r} high={self.init_args.high!r}"
-                )
-            if self.init_args.low >= self.init_args.high:
-                raise ValueError(
-                    f"randperm requires low < high, got low={self.init_args.low} high={self.init_args.high}"
-                )
-            if self.stride is not None:
-                needed = (
-                    self.storage_offset
-                    + sum((s - 1) * st for s, st in zip(self.shape, self.stride))
-                    + 1
-                    if self.shape
-                    else 1
-                )
-            else:
-                needed = self.storage_offset + math.prod(self.shape)
-            available = self.init_args.high - self.init_args.low
-            if needed > available:
-                raise ValueError(
-                    f"randperm requires needed elements ({needed}) <= high - low ({available})"
-                )
+            self._validate_randperm()
         if self.init == "cumsum_offsets" and self.init_args.total is None:
             raise ValueError("init_args.total is required when init: cumsum_offsets")
         if self.init == "full" and self.init_args.fill_value is None:
@@ -211,6 +188,114 @@ class InputTensorSpec(BaseModel):
 
     def resolved_dtype(self) -> torch.dtype:
         return _resolve_dtype_str(self.dtype)
+
+    def _validate_randperm(self) -> None:
+        """Check that init: randperm can produce distinct indices for this shape.
+
+        Values are drawn from [low, high). Without ``dim`` every element of the
+        backing buffer gets its own value, so the buffer (stride and
+        storage_offset included) must fit in high - low. With ``dim`` each slice
+        along ``dim`` is a separate permutation, so only shape[dim] must fit.
+        """
+        ia = self.init_args
+        if ia.high is None:
+            raise ValueError("init_args.high is required when init: randperm")
+        if not isinstance(ia.low, int) or not isinstance(ia.high, int):
+            raise ValueError(
+                f"randperm requires integer bounds, got low={ia.low!r} high={ia.high!r}"
+            )
+        if ia.low >= ia.high:
+            raise ValueError(
+                f"randperm requires low < high, got low={ia.low} high={ia.high}"
+            )
+        dtype = self.resolved_dtype()
+        if dtype.is_floating_point or dtype.is_complex or dtype == torch.bool:
+            raise ValueError(f"randperm requires an integer dtype, got {self.dtype!r}")
+        numel = math.prod(self.shape)
+        if ia.numel is not None and ia.numel != numel:
+            raise ValueError(
+                f"randperm numel {ia.numel} does not match shape {self.shape} "
+                f"({numel} elements)"
+            )
+        available = ia.high - ia.low
+        if ia.dim is None:
+            if self.stride is not None:
+                needed = (
+                    self.storage_offset
+                    + sum((s - 1) * st for s, st in zip(self.shape, self.stride))
+                    + 1
+                    if self.shape
+                    else 1
+                )
+            else:
+                needed = self.storage_offset + numel
+            if needed > available:
+                raise ValueError(
+                    f"randperm requires needed elements ({needed}) <= high - low ({available})"
+                )
+            return
+        rank = len(self.shape)
+        if not -rank <= ia.dim < rank:
+            raise ValueError(
+                f"randperm dim {ia.dim} is out of range for shape {self.shape}"
+            )
+        size = self.shape[ia.dim % rank]
+        if size > available:
+            raise ValueError(
+                f"randperm shape[{ia.dim}] = {size} exceeds the {available} distinct "
+                f"values in [{ia.low}, {ia.high})"
+            )
+
+    def _build_randperm(
+        self, *, seed: Optional[int], dtype: torch.dtype
+    ) -> torch.Tensor:
+        """Build an init: randperm tensor with ``dim``: one permutation per slice.
+
+        scatter's index has the input's rank and needs distinct values only
+        within each slice along ``dim``, so each slice is an independent
+        permutation of [low, high) cut to shape[dim] values. Seeded so the CPU
+        reference and the device run get the same indices. A custom
+        stride/storage_offset lays the same values out in a backing buffer,
+        like the other random inits. Without ``dim`` build() and
+        _build_fallback() use _randperm_values.
+        """
+        ia = self.init_args
+        assert ia.high is not None and ia.dim is not None  # validate_cross_fields
+        low = int(ia.low)
+        high = int(ia.high)
+        shape = list(self.shape)
+        dim = ia.dim % len(shape)
+        with torch.random.fork_rng(devices=[]):
+            if seed is not None:
+                torch.manual_seed(int(seed))
+            perm_shape = list(shape)
+            perm_shape[dim] = high - low
+            # argsort of uniform noise: one random permutation per slice.
+            t = (
+                (
+                    torch.rand(perm_shape).argsort(dim=dim).narrow(dim, 0, shape[dim])
+                    + low
+                )
+                .to(dtype)
+                .contiguous()
+            )
+
+        if self.stride is not None or self.storage_offset != 0:
+            stride = self.stride if self.stride is not None else list(t.stride())
+            offset = self.storage_offset
+            if stride == list(t.stride()) and offset == 0:
+                return t
+            needed = offset + (
+                sum((s - 1) * st for s, st in zip(shape, stride)) + 1 if shape else 1
+            )
+            backing = torch.zeros(needed, dtype=dtype)
+            view = torch.as_strided(backing, shape, stride, offset)
+            with torch.no_grad():
+                # Fails for a self-overlapping stride, which could not hold
+                # distinct values anyway.
+                view.copy_(t)
+            return view
+        return t
 
     def _uniform_bounds(self) -> tuple[float, float]:
         """[low, high) for init: uniform; zero-mean [-1, 1) unless overridden."""
@@ -394,6 +479,8 @@ class InputTensorSpec(BaseModel):
             return self._load_from_file()
         elif init == "uniform":
             return self._build_uniform(seed=seed, dtype=dtype)
+        elif init == "randperm" and ia.dim is not None:
+            return self._build_randperm(seed=seed, dtype=dtype)
         elif init == "arange":
             return torch.arange(shape[0], dtype=dtype)
         elif init == "eye":
@@ -495,6 +582,8 @@ class InputTensorSpec(BaseModel):
 
         if init == "uniform":
             return self._build_uniform(seed=seed, dtype=dtype)
+        if init == "randperm" and ia.dim is not None:
+            return self._build_randperm(seed=seed, dtype=dtype)
 
         with torch.random.fork_rng(devices=[]):
             if seed is not None:

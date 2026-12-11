@@ -2833,9 +2833,6 @@ test_suite_config:
                     - constant
                     - torch.add_.1
                 - name: torch.index_copy_
-                  mode: xfail_strict
-                  raises: AssertionError
-                  reason: the index is drawn with repeats, where index_copy_ is undefined, so CPU and device keep different writers (#6883)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -2855,6 +2852,7 @@ test_suite_config:
                           init: randperm
                           init_args:
                             high: 2048
+                            numel: 855
                       - tensor:
                           shape: [1, 8, 855, 128]
                           stride: [875520, 128, 1024, 1]
@@ -3961,6 +3959,7 @@ test_suite_config:
                           init: randperm
                           init_args:
                             high: 2048
+                            numel: 1
                       - tensor:
                           shape: [1, 8, 1, 128]
                           stride: [1024, 128, 128, 1]
@@ -3994,6 +3993,7 @@ test_suite_config:
                           init: randperm
                           init_args:
                             high: 2048
+                            numel: 1
                       - tensor:
                           shape: [1, 8, 1, 128]
                           stride: [1024, 128, 1024, 1]
