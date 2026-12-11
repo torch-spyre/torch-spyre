@@ -83,8 +83,7 @@ void JobPlanStepH2D::construct(LaunchContext&,
       std::move(host), makeDeviceEndpoint(device_address_), std::nullopt,
       /*use_compute_pipeline=*/false, pipeline_barrier_,
       /*skip_hazard=*/false, /*op_name=*/"",
-      [host_buffer = host_buffer_](void*, const flex::FlexCallbackMetadata*) {
-      });
+      [host_buffer = host_buffer_](void*, const flex::FlexCallbackMetadata*) {});
   stream.launchH2D(params);
   flex::destroyTransferParams(params);
 }
@@ -110,8 +109,8 @@ void JobPlanStepD2H::construct(LaunchContext& ctx,
         makeDeviceEndpoint(device_address), std::move(host), std::nullopt,
         /*use_compute_pipeline=*/false, pipeline_barrier_,
         /*skip_hazard=*/false, /*op_name=*/"",
-        [host_buffer = host_buffer_](void*, const flex::FlexCallbackMetadata*) {
-        });
+        [host_buffer = host_buffer_](void*,
+                                     const flex::FlexCallbackMetadata*) {});
     stream.launchD2H(params);
     flex::destroyTransferParams(params);
   } else {
@@ -145,8 +144,8 @@ void JobPlanStepD2H::construct(LaunchContext& ctx,
         makeDeviceEndpoint(device_address), std::move(host), std::nullopt,
         /*use_compute_pipeline=*/false, pipeline_barrier_,
         /*skip_hazard=*/false, /*op_name=*/"",
-        [host_buffer = host_buffer_](void*, const flex::FlexCallbackMetadata*) {
-        });
+        [host_buffer = host_buffer_](void*,
+                                     const flex::FlexCallbackMetadata*) {});
     stream.launchD2H(params);
     flex::destroyTransferParams(params);
   }
