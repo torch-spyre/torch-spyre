@@ -1346,13 +1346,24 @@ def test_movement_rule_reads_the_owner_maps(
             {_LOOP: 8},
             "ownership mismatch",
         ),
-        # A direct axis beyond the exact proof cap is a limit.
+        # A direct axis that must be proved value by value is a limit beyond
+        # the exact proof cap.
         (
             _view({0: 2}, {0: floor(_CORE_ID / 4)}, 8),
-            (65538,),
-            (_LOOP,),
-            {_LOOP: 65538},
-            "proof limit.*65538.*65536",
+            (65544,),
+            (Mod(_LOOP + 4 * Mod(_LOOP, 4), 65544),),
+            {_LOOP: 65544},
+            "proof limit.*65544.*65536",
+        ),
+        # A quotient/remainder coordinate is bounded from partition endpoints,
+        # so the cap does not apply: the clone of an [8, 262144] fp32 input
+        # under the 32-way stick split its readers accepted (issue #7013).
+        (
+            _view({0: 32}, {0: Mod(_CORE_ID, 32)}, 32),
+            (8192, 8, 32),
+            (floor(_LOOP / 32), _FUSED, Mod(_LOOP, 32)),
+            {_FUSED: 8, _LOOP: 262144},
+            {_LOOP: 32},
         ),
     ],
 )

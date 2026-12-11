@@ -21,7 +21,7 @@ from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, cast, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Callable, cast, NamedTuple, Optional
 
 import sympy
 from torch._inductor.ir import (
@@ -128,6 +128,8 @@ from torch_spyre._inductor.scratchpad.utils import (
 )
 from torch_spyre._inductor.scratchpad.graph_editor import (
     GraphEditor,
+    input_clone_view_failure,
+    preview_input_clone,
     unwrapped_buffer_name,
 )
 from torch_spyre._inductor.scratchpad.coarse_tiling import (
@@ -1955,6 +1957,7 @@ class ScratchpadAllocator:
         # last read reuse the clone's slot for its own output.
         built_by_name = {b.name: b for b in buffers}
         mutated_buffers = _mutation_target_names(graph)
+        buffer_users: Optional[dict[str, list[Operation]]] = None
         for input_name in graph.graph_input_names:
             uses = uses_by_buffer.get(input_name, [])
             if not uses:
@@ -1969,6 +1972,19 @@ class ScratchpadAllocator:
                 ncores_reasons=ncores_reasons,
                 division_is_fixed=True,
             )
+            if reason is None:
+                # The readers accepted this view through their own loops; the
+                # clone writes it through a loop over the input's own shape.
+                if buffer_users is None:
+                    buffer_users = get_buffer_users(graph)
+                failure = input_clone_view_failure(
+                    preview_input_clone(
+                        graph, graph.get_buffer(input_name), buffer_users[input_name]
+                    ),
+                    lx_views[input_name],
+                )
+                if failure is not None:
+                    reason = f"clone ownership: {failure}"
             clone_size = self._input_footprint(graph, input_name, ncores)
             buffers.append(
                 LifetimeBoundBuffer(
@@ -5042,10 +5058,20 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                 graph, uses_by_buffer, program=program
             ):
                 consumers = [op for op in buffer_users.get(input_name, [])]
-                divs, matches = self._clone_divisions_and_matches(
-                    input_name, consumers, divisions, prep_cache
+                clone = preview_input_clone(
+                    graph, graph.get_buffer(input_name), consumers
                 )
-                # No division matched any consumer -> the clone has no valid core
+                divs, matches = self._clone_divisions_and_matches(
+                    input_name,
+                    consumers,
+                    divisions,
+                    prep_cache,
+                    clone_view_failure=functools.partial(
+                        input_clone_view_failure, clone
+                    ),
+                )
+                # No division matched any consumer, or the clone can own none of
+                # the views they accept -> the clone has no valid core
                 # division and could never reside, so don't hand an unplaceable
                 # buffer to the solver (it would trip the >=1-division invariant).
                 # The input simply stays in HBM, as it would uncloned.
@@ -5616,9 +5642,18 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         consumers: list[Operation],
         divisions: dict[str, list[CoreDivision]],
         prep_cache: dict,
+        *,
+        clone_view_failure: Callable[[PerCoreView], Optional[str]] | None = None,
     ) -> tuple[list[CoreDivision], dict[str, list[tuple[int, int]]]]:
         """Determine the core divisions which are applicable to the clone
         node based on the read per core views of the clone's consumers.
+
+        A consumer's view is how that consumer slices the input through its own
+        loop. The clone writes the same slices through a loop over the input's
+        own shape, and ``clone_view_failure`` says why it cannot for a given
+        view (``None`` when it can). A view the clone cannot own is offered to
+        no consumer: the push would otherwise fail on it after the solve, when
+        the LX address is already assigned (issue #7013).
 
         A consumer that *broadcast-reads* the input -- its view covers fewer
         cores than its division runs, because it splits an axis the input does
@@ -5641,6 +5676,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         """
         clone_divs: list[CoreDivision] = []
         clone_views: list[PerCoreView] = []
+        unowned_views: list[PerCoreView] = []
         matches: dict[str, list[tuple[int, int]]] = {}
         for consumer in consumers:
             cname = consumer.get_name()
@@ -5679,6 +5715,20 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     None,
                 )
                 if k is None:
+                    if any(v.same_partition(view) for v in unowned_views):
+                        continue
+                    failure = clone_view_failure(view) if clone_view_failure else None
+                    if failure is not None:
+                        logger.debug(
+                            "[lx input clone] %s: clone cannot own view %s read "
+                            "by %s: %s",
+                            input_name,
+                            dict(view.work_slice_dims),
+                            cname,
+                            failure,
+                        )
+                        unowned_views.append(view)
+                        continue
                     cd = consumer_divs[j]
                     per_sym = cd.splits
                     # Project onto the input: a consumer split on an axis the
