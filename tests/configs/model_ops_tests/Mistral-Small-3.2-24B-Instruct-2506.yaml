@@ -1801,7 +1801,7 @@ test_suite_config:
                 - name: torch.sum
                   mode: xfail_strict
                   raises: torch._inductor.exc.InductorError
-                  reason: 'summing a bool tensor lowers to a dl16tofp32 argument the backend rejects (no issue yet; #6937)'
+                  reason: summing the host bool [1, 855] is rejected. stick-dim size 855 is not within 4 of a multiple of 64 (#4014)
                   sample_inputs_func:
                     args:
                       - tensor:
@@ -1810,6 +1810,9 @@ test_suite_config:
                           storage_offset: 0
                           dtype: torch.bool
                           device: cuda:0
+                          init: randint
+                          init_args:
+                            high: 2
                   description: 'https://github.com/huggingface/transformers/blob/v5.15.0/src/transformers/models/mistral3/modeling_mistral3.py#L263 in get_placeholder_mask,
                     code: n_image_tokens = special_image_mask.sum()'
                   tags:

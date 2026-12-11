@@ -146,6 +146,15 @@ For each top-level entry (bundle) in the post-fusion node list:
 6. Record the pool's final extent (total bytes needed) in
    `V.graph.hbm_pool_sizes[bundle_name]`.
 
+Step 3 treats a counted loop as one opaque step, so a temporary used only inside
+a loop body is live for the whole loop. `ScheduledProgram`
+(`torch_spyre/_inductor/scheduled_queries.py`) answers the same lifetime question
+over a bundle's scheduled nodes with the loop rules used before scheduling, slot by
+slot inside the loop. It is the place for any pass on scheduler nodes to ask; the
+pool does not use it yet, and a parity test
+(`tests/inductor/test_scheduled_queries_parity.py`) checks that its intervals never
+reach outside the pool's ranges.
+
 Only bundles with at least one pool-eligible buffer get an entry in
 `V.graph.hbm_pool_sizes`; bundles with no pool candidates get no pool
 allocation and no allocation overhead.
