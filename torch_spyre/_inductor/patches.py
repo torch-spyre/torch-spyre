@@ -258,6 +258,81 @@ def _resolve_scan_shapes_by_expression():
         _post_grad.resolve_shape_to_proxy = original
 
 
+DECOMPOSE_SCAN_PARAMS = ("gm",)
+
+
+@contextmanager
+def _clear_scan_scalar_output_error():
+    """Give for_each_tile's #6544 failure a clear message, not a raw exception.
+
+    ``decompose_scan_to_while_loop`` retraces each scan's body and calls
+    ``.item()`` on its loop index, which raises ``DataDependentOutputException``
+    from deep inside PyTorch when the compile's active ``ShapeEnv`` has
+    ``allow_scalar_outputs=False`` -- which Dynamo sets precisely when the
+    enclosing ``torch.compile`` was not called with ``fullgraph=True``.
+
+    Catching it here, around the one call that can raise it for this reason,
+    is deliberately not the same as checking ``allow_scalar_outputs`` ahead of
+    time in an earlier pass: a `for_each_tile` call reached through an AOT
+    decomposition patches the *right* fake mode for its own retrace
+    (``wsr/for_each_tile.py``), so an earlier, ambient check
+    (``detect_fake_mode()`` with no arguments) can see a different, stale
+    mode and reject a graph that was always going to compile fine -- exactly
+    what broke ``test_linear_attention.py`` when tried this way. Catching the
+    exception this call actually raises has no such false-positive risk.
+
+    The wrapper is installed only over the signature it was written against,
+    like ``_resolve_scan_shapes_by_expression`` above.
+    """
+    from torch._inductor.fx_passes import post_grad as _post_grad
+    from torch._subclasses.fake_tensor import DataDependentOutputException
+
+    original = getattr(_post_grad, "decompose_scan_to_while_loop", None)
+    if original is None:
+        logger.warning(
+            "post_grad.decompose_scan_to_while_loop is absent, so for_each_tile's "
+            "#6544 failure is not given a clear message. Upstream may have "
+            "renamed or moved it."
+        )
+        yield
+        return
+    try:
+        params = tuple(inspect.signature(original).parameters)
+    except (TypeError, ValueError):
+        params = None
+    if params != DECOMPOSE_SCAN_PARAMS:
+        logger.warning(
+            "post_grad.decompose_scan_to_while_loop has parameters %s, the "
+            "#6544 patch was written for %s, so it is not installed. "
+            "for_each_tile's missing-fullgraph failure may surface as a raw "
+            "DataDependentOutputException until this patch is updated or "
+            "removed",
+            params,
+            DECOMPOSE_SCAN_PARAMS,
+        )
+        yield
+        return
+
+    @wraps(original)
+    def decompose_scan_to_while_loop(gm):
+        try:
+            return original(gm)
+        except DataDependentOutputException as e:
+            if e.func is not torch.ops.aten._local_scalar_dense.default:
+                raise
+            raise Unsupported(
+                "for_each_tile needs torch.compile(..., fullgraph=True): "
+                "without it Inductor's scan-to-while_loop decomposition "
+                "cannot call .item() on its loop index."
+            ) from None
+
+    _post_grad.decompose_scan_to_while_loop = decompose_scan_to_while_loop
+    try:
+        yield
+    finally:
+        _post_grad.decompose_scan_to_while_loop = original
+
+
 def _contiguous_stride_first(sizes, strides, false_if_dde=False):
     """torch's check_contiguous_sizes_strides, but compares the stride before
     asking size == 1, so a correct stride installs no Ne(size, 1) guard (#6018).
@@ -468,6 +543,7 @@ def enable_spyre_context(
         _preserve_spyre_input_storage_offsets(),
         _unique_operation_names(),
         _resolve_scan_shapes_by_expression(),
+        _clear_scan_scalar_output_error(),
         _contiguity_stride_first(),
         enable_spyre_lowerings(),
         # Analysis-call counters ride the timing gate: they exist to annotate
