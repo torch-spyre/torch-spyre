@@ -597,6 +597,8 @@ kernel preparation keeps it, the carry and its in-loop updates stay in LX.
 Existing core-domain, capacity, lifetime and whole-source fallback
 restrictions still apply; this does not change the work chooser's policy.
 
+(split-k-results-in-lx)=
+
 #### Split-K results in LX
 
 For `A[128,256] @ B[256,128]`, let eight producer cores use
@@ -624,6 +626,16 @@ those cores as holders of the input. The existing backend derives the
 connections and byte ranges from the producer and consumer placements.
 There is no separate producer-consumer list stored or emitted by the frontend.
 
+The copy keeps the source and destination physical core domains separate from
+their slice counts. If several destination cores hold the same slice, the
+schedule frame repeats over the destination's physical core domain, not over
+the number of slices. Source-only scheduling cores do not add destination
+copies.
+
+Consumers with the same destination ownership share one copy. Different
+destination ownerships require separate copies. Each copy must satisfy the LX
+capacity and lifetime checks.
+
 Different dimensions can require different movements in one copy. For an
 8×8 tensor, a 2×4 producer partition holds 4×2 pieces; a 4×2 consumer partition
 needs 2×4 pieces. Each producer splits its rows between two consumers, and
@@ -633,20 +645,36 @@ Completed-result copies use the same intersections, subject to the limits below.
 
 **Current limits:**
 
-- The producer must have a supported native reduction and a proven finished
-  core for each output piece. This path admits single-corelet matmuls with contiguous K-fast
-  groups; other reductions need their own finished-producer rule, not a new
-  copying mechanism.
-- Every consumer must receive its requested pieces exactly once. Each
-  consumer must use the same number of producers, and each finished producer
-  must serve the same number of consumers. Uneven cases are not supported.
-- The copy uses either the producer's full core count or one consumer core
-  per finished producer. Copies to fewer cores currently require one
-  finished producer per consumer. Thus the ordinary 2×4 → 4×2 example above
-  does **not** imply support for a split-K producer shrinking from 16 physical
-  cores to eight consumers while each consumer collects two pieces.
+- The core at the last position of each reduction group holds the finished
+  value. Position, not core number, decides: the cores of a group need not be
+  adjacent. The K-fast order is a placement preference, not a requirement.
+- The consumer can take the producer's own ownership. With the K-fast order, a
+  pointwise consumer that uses the same division reads the slice of its group
+  on every core of the group, but only the last core of the group holds it. The
+  copy is certified by its finished producer cores, so it is built even though
+  the two ownerships are equal. An ordinary copy with equal ownerships is still
+  rejected: nothing would move.
+- The producer is a matmul, or a `sum`, `max`, `min`, `prod`, `mean` or
+  `absmax` (`any`, `all`) reduction. It can use fewer cores than the machine.
+  Other reductions keep their result in HBM, including a reduction over the
+  stick dimension and a `sum` in fp32.
+- The consumer core count must divide the producer's core count or be a
+  multiple of it. A consumer core can collect several finished pieces, and
+  several consumer cores can read the same piece. The numbers do not need to
+  match across cores: with 24 cores, 12 output slices and 8 consumer cores, some
+  finished pieces feed one consumer and some feed two.
+- A consumer core can collect at most as many pieces as the producer has
+  finishing cores. The reduction split is at least 2, so this is at most half
+  of the producer's cores (16 on 32 cores). The eight-source limit of ordinary
+  copies does not apply. Fan-in 16 was run on 32 cores.
+- A consumer that reads only part of the result does not use this copy.
+- A producer inside a counted loop needs `SPYRE_LX_SAME_TILE_GROUP_RELAYOUT=1`.
+  An in-place update of a loop carry can read the copy when the producer is
+  fresh storage written once in the same loop body.
 - Existing LX capacity, lifetime, layout and whole-source fallback checks
   still apply. A legal copy is not a promise that LX has space or is faster.
+  The solver prices these copies with the ordinary relayout cost law, which
+  was not fitted for them.
 
 Without a supported relayout, different producer and consumer partitions
 prevent direct LX reuse. The following example shows that HBM fallback.

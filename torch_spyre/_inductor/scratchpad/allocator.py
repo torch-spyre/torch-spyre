@@ -54,6 +54,7 @@ from torch_spyre._inductor.pass_utils import (
     op_short_name,
 )
 from torch_spyre._C import get_device_size_in_bytes
+from torch_spyre._inductor.core_mapping import CompletedReduction
 from torch_spyre._inductor.work_division import (
     OpSplitSpace,
     ResidencyEdge,
@@ -68,6 +69,7 @@ from torch_spyre._inductor.work_division import (
     work_division_context_for_op,
     work_division_splits_are_legal,
     _core_division,
+    _completed_reduction_for_div,
     _reduction_syms,
     _view_for_div,
 )
@@ -161,15 +163,18 @@ from torch_spyre._inductor.scratchpad.lx_relayout import (
     _unsupported_relayout_transition_reason,
     collect_lx_relayout_plans,
     materialized_lx_relayouts,
+    check_completed_reduction_plans,
     FiredRelayoutGroup,
     core_domain_rejection,
+    completed_reduction_pair_price,
     grouped_gather_rejection,
     LXRelayoutPlan,
     materialize_lx_relayouts,
     partition_footprint,
     RelayoutCandidate,
+    RelayoutPrice,
     solver_relayout_edge_context,
-    solver_relayout_pair_cost,
+    solver_relayout_pair_price,
     prefix_lx_contraction_axis,
     prefix_lx_gather_source,
     local_lx_subrange_source,
@@ -4264,6 +4269,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         # solve committed no division to keeps the split the pass would have
         # given it, exactly as when the pass ran up front.
         divide_deferred_ops(graph)
+        check_completed_reduction_plans(graph, accepted_lx_relayouts)
         commit_lx_views(
             graph,
             allocation,
@@ -4962,7 +4968,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         relayout_view_groups: dict[str, dict[object, int]] = {}
         # Relayout prices by geometry, shared by every consumer of this plan
         # (see _cd_parent_relayouts).
-        relayout_pair_costs: dict[tuple, Optional[float]] = {}
+        relayout_pair_costs: dict[tuple, Optional[RelayoutPrice]] = {}
         program.check_current(graph, where="_build_cd_bound_buffers")
         uses_by_buffer = liveness(program)
         live_ranges = buffer_lifetimes(program)
@@ -5927,7 +5933,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         cd_parent_matches: Optional[dict[str, list[tuple[int, int]]]] = None,
         *,
         carry_writers: Mapping[str, Sequence[str]],
-        pair_costs: dict[tuple, Optional[float]],
+        pair_costs: dict[tuple, Optional[RelayoutPrice]],
         view_groups: dict[str, dict[object, int]],
         program: LoopProgram,
     ) -> dict[str, list[RelayoutCandidate]]:
@@ -5946,16 +5952,16 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         ``_add_carry_writer_edges`` returns; it is a required argument, so the
         writers are recorded before any candidate is built. The per-pair gates
         (permutation compatibility, projectable ownership on both frames, the
-        law's fitted split range) live in ``solver_relayout_pair_cost``. Gated
-        on the solver's ``decides_lx_relayouts`` and on
-        ``config.lx_solver_relayout``.
+        law's fitted split range) live in ``solver_relayout_pair_price``. Gated
+        on the solver's ``decides_lx_relayouts``, ``config.lx_planner_relayout``
+        and ``config.lx_solver_relayout``.
 
         ``cd_parent_matches`` (the caller's own ``_cd_parent_matches`` result)
         gives a coarse-tiled parent's cap-and-rank step the other parents'
         already-free divisions, so it won't drop the one group that would let
         this parent join them.
 
-        ``pair_costs`` caches ``solver_relayout_pair_cost`` by geometry for the
+        ``pair_costs`` caches ``solver_relayout_pair_price`` by geometry for the
         whole plan; the caller owns it.
 
         ``view_groups`` is the plan's interning table of destination views,
@@ -5969,6 +5975,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         """
         if (
             not self._decides_lx_relayouts
+            or not config.lx_planner_relayout
             or not config.lx_solver_relayout
             or config.ktir_emitter
         ):
@@ -6011,14 +6018,33 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             parent_divs = divisions[parent]
             # Same per-candidate view screens as _cd_parent_matches: the source
             # gets LX-pinned exactly like a matched producer, so the same
-            # coherence bars apply (partial-reduction write, unrepresentable
-            # slicing). Movement is checked on the complete per-core views.
-            prod_views: list[Optional[PerCoreView]] = [
-                view if repr_ok and not partial else None
-                for view, partial, repr_ok in self._views_for_divs(
+            # coherence bars apply (unrepresentable slicing). A partial-reduction
+            # write is the exception: a matmul's finished value is offered only
+            # as the source of a completed-reduction copy. Movement is checked
+            # on the complete per-core views.
+            prod_views: list[Optional[PerCoreView]] = []
+            prod_reductions: list[Optional[CompletedReduction]] = []
+            for cd, (view, partial, repr_ok) in zip(
+                parent_divs,
+                self._views_for_divs(
                     parent_op, write_dep, parent, parent_divs, prep_cache
+                ),
+            ):
+                reduction = None
+                if repr_ok and partial:
+                    # A split reduction leaves its finished value on one core of
+                    # each reduction group. The copy reads only those cores, so
+                    # the source stays pinned for it. No consumer reads the
+                    # buffer directly. A local subrange of the result is not
+                    # certified after a completed-reduction copy.
+                    if not local_subrange and config.lx_completed_reduction_relayout:
+                        reduction = _completed_reduction_for_div(
+                            parent_op, write_dep, parent, cd, prep_cache
+                        )
+                prod_views.append(
+                    view if repr_ok and (not partial or reduction is not None) else None
                 )
-            ]
+                prod_reductions.append(reduction)
             cons_views: list[Optional[PerCoreView]] = [
                 view if repr_ok else None
                 for view, _partial, repr_ok in self._views_for_divs(
@@ -6096,10 +6122,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
             for i, pv in enumerate(prod_views):
                 if pv is None or _candidate_tiled(parent_divs[i]):
                     continue
+                reduction = prod_reductions[i]
                 for j, cv in enumerate(cons_views):
                     # Physical ownership, not structural equality: two slot
                     # spellings of one partition are a match, never a shuffle.
-                    if cv is None or pv.same_partition(cv):
+                    if cv is None or (reduction is None and pv.same_partition(cv)):
                         continue
                     if (
                         padded_axis is not None
@@ -6123,10 +6150,13 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     # The committed collector's consumer rules (#3440): the core
                     # domains, then the gather rule on the destination view; the
                     # geometric half is movement_supported's, inside the pair cost.
-                    if core_domain_rejection(ncores, dst_cores):
-                        continue
-                    if grouped_gather_rejection(consumer_op, ncores, cv):
-                        continue
+                    # A split-reduction source takes the completed-reduction
+                    # route rules in its pair cost instead.
+                    if reduction is None:
+                        if core_domain_rejection(ncores, dst_cores):
+                            continue
+                        if grouped_gather_rejection(consumer_op, ncores, cv):
+                            continue
                     if _projected(pv, prod_coords, prod_space, "prod") is None:
                         continue
                     # The relayout copy iterates the producer's shape, so the
@@ -6151,9 +6181,11 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     # Distinct per-core views that collapse to one logical work
                     # division would codegen as a plain identity copy with the
                     # cross-core movement silently omitted (#3926); the solver
-                    # must never be offered such a pair.
+                    # must never be offered such a pair. A completed reduction
+                    # is exempt: its source cores are named explicitly.
                     if (
-                        _unsupported_relayout_transition_reason(
+                        reduction is None
+                        and _unsupported_relayout_transition_reason(
                             src_division, dst_division
                         )
                         is not None
@@ -6172,6 +6204,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                     key = (
                         pv,
                         cv,
+                        reduction,
                         ncores,
                         dst_cores,
                         tuple(device_dims),
@@ -6179,23 +6212,44 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                         dtype_bytes,
                     )
                     if key not in pair_costs:
-                        pair_costs[key] = solver_relayout_pair_cost(
-                            pv,
-                            cv,
-                            ncores,
-                            device_dims,
-                            out_elems,
-                            dtype_bytes,
-                            destination_num_cores=dst_cores,
-                        )
-                    cost = pair_costs[key]
-                    if cost is None:
+                        if reduction is None:
+                            pair_costs[key] = solver_relayout_pair_price(
+                                pv,
+                                cv,
+                                ncores,
+                                device_dims,
+                                out_elems,
+                                dtype_bytes,
+                                destination_num_cores=dst_cores,
+                            )
+                        else:
+                            pair_costs[key] = completed_reduction_pair_price(
+                                pv,
+                                cv,
+                                reduction,
+                                ncores,
+                                device_dims,
+                                out_elems,
+                                dtype_bytes,
+                                destination_num_cores=dst_cores,
+                            )
+                    price = pair_costs[key]
+                    if price is None:
+                        continue
+                    # An ordinary relayout is offered only at a price the law was
+                    # fitted for: a gather into a matmul's replicated operand
+                    # measured well above it outside that range. A copy of a
+                    # finished split reduction has no fitted price; it is offered
+                    # at the law's estimate, which measured within 2% of the HBM
+                    # path it replaces on the replicated matmul-operand geometry
+                    # (see the PR description).
+                    if reduction is None and not price.fitted:
                         continue
                     # pair_costs is a plan-wide cache keyed on geometry alone
                     # (shared across parents), so the trip multiplier is
                     # applied to this candidate's own cost, never written
                     # back into the cached value.
-                    cost = cost * loop_trip_count
+                    cost = price.ns * loop_trip_count
                     candidates.append(
                         RelayoutCandidate(
                             parent=parent,
@@ -6208,6 +6262,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
                             cost_ns=cost,
                             source_footprint_bytes=source_span,
                             destination_footprint_bytes=destination_span,
+                            reduction=reduction,
                         )
                     )
             consumer_costs = None

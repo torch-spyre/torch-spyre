@@ -6372,9 +6372,18 @@ class TestResidencyRuleRegistry(unittest.TestCase):
 
         from torch_spyre._inductor.scratchpad.residency_rules import (
             TRANSFER_CERTIFICATES,
+            transfer_certificates_markdown,
         )
 
         root = Path(__file__).resolve().parents[2]
+        path = root / "docs/source/compiler/scratchpad_planning.md"
+        body = path.read_text()
+        self.assertEqual(
+            body.split("<!-- BEGIN GENERATED TRANSFER CERTIFICATES -->\n", 1)[1].split(
+                "<!-- END GENERATED TRANSFER CERTIFICATES -->", 1
+            )[0],
+            transfer_certificates_markdown(),
+        )
         self.assertEqual(
             len({row.name for row in TRANSFER_CERTIFICATES}), len(TRANSFER_CERTIFICATES)
         )

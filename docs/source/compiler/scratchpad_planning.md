@@ -551,9 +551,11 @@ table below. It is separate from `SLICE_OWNERSHIP_PROOFS`.
 | Floor-affine rectangle containment; floor-only recovery | `project_floor_affine_slice_axis` | one ascending affine floor, complete physical read rectangle, unchanged coordinates and caller admission | `test_floor_slice_projection_rejects_unproven_access`; `test_attention_output_repack_handoff`; `test_ownership_callers_keep_their_admission_policy` |
 <!-- END GENERATED OWNERSHIP PROOFS -->
 
-The following rows describe transfer checks and shortlist selection. They do
-not change admission order or authorize storage reuse. A reserved shortlist
-slot is a search heuristic, not an ownership proof or a performance guarantee.
+The following rows describe transfer-route checks, materializers and shortlist
+selection. A route certificate is one admission gate, not permission by itself:
+source eligibility, storage, lifetime, capacity and emission checks still apply.
+A reserved shortlist slot is a search heuristic, not an ownership proof or a
+performance guarantee.
 
 <!-- BEGIN GENERATED TRANSFER CERTIFICATES -->
 | Certificate | Function | Requires | Predicate tests | Integration tests |
@@ -562,8 +564,9 @@ slot is a search heuristic, not an ownership proof or a performance guarantee.
 | Full-replica shortlist reservation | `torch_spyre._inductor.scratchpad.allocator.CoOptimizingAllocator._cap_relayout_groups` | ownership flag ON; cheapest priced full replica; an existing unpinned slot; sibling pins, prices and cap preserved; solver may decline the copy | `test_solver_relayout_decision.py::test_relayout_full_replica_preserves_sibling_pins` | `test_solver_relayout_e2e.py::test_attention_cache_transpose_handoff` |
 | Updated-input cache snapshot | `torch_spyre._inductor.scratchpad.lx_relayout._is_activation_source` | earlier direct cache mutation; immutable restickified snapshot; original cache load and dependencies preserved | `test_work_division_hint.py::test_lx_relayout_activation_policy_is_source_wide` | `test_solver_relayout_e2e.py::test_attention_cache_transpose_handoff` |
 | Fewer-core complete partitions | `torch_spyre._inductor.scratchpad.lx_relayout.core_domain_rejection` | integral core ratio; complete disjoint partitions; larger domain uses every compute core; physical spans stay separate | `test_solver_relayout_candidates.py::test_consumer_rules_are_shared_with_the_committed_collector` | `test_solver_relayout_e2e.py::test_k_projection_rope_complete_contraction` |
+| Completed-reduction transfer routes | `torch_spyre._inductor.scratchpad.lx_relayout.derive_completed_reduction_routes` | one supported split reduction; every output group has each reduction position once; the last-position cores alone supply finished values; complete destination coverage and an integral core-count ratio; the committed plan retains the candidate's finishing cores | `test_work_division_hint.py::test_completed_reduction_finisher_is_the_last_position_not_the_last_core`; `test_work_division_hint.py::test_completed_reduction_serves_any_destination_that_divides_the_source`; `test_work_division_hint.py::test_completed_reduction_serves_uneven_fan_in_and_fan_out` | `test_work_division_hint.py::test_split_k_result_reaches_a_consumer_on_other_cores`; `test_work_division_hint.py::test_split_reduction_result_reaches_a_consumer_with_the_same_ownership`; `test_work_division_hint.py::test_completed_result_serves_two_pointwise_consumers` |
 | Persistent external cache scatter | `torch_spyre._inductor.scratchpad.lx_relayout._persistent_scatter_consumer` | fresh immutable matmul source; one external indirect overwrite; no source alias or cache read; mutation order and lifetime preserved | `test_solver_relayout_candidates.py::test_persistent_scatter_requires_independent_immutable_source` | `test_solver_relayout_e2e.py::test_v_projection_cache_handoff_preserves_persistent_alias` |
-| Post-loop sum of a loop carry | `torch_spyre._inductor.scratchpad.lx_relayout._relayout_consumer_kind_supported` | co-optimizing solve that decides relayouts; carry storage with an FX origin and no writer after its loop; a sum outside every loop; in-loop accesses keep the carry's own ownership; movement, capacity and price gates unchanged | `test_solver_relayout_candidates.py::test_a_sum_takes_a_relayout_only_from_a_loop_carry`; `test_solver_relayout_candidates.py::test_an_edge_needs_an_fx_origin_at_both_ends` | `test_solver_relayout_e2e.py::test_post_loop_sum_reads_a_relayout_of_a_grouped_carry` |
+| Post-loop sum of a loop carry | `torch_spyre._inductor.scratchpad.lx_relayout._relayout_consumer_kind_supported` | co-optimizing solve that decides relayouts; carry storage with an FX origin and no writer after its loop; a sum outside every loop; in-loop accesses keep the carry's own ownership; movement, capacity and price gates unchanged | `test_solver_relayout_candidates.py::test_a_sum_takes_a_relayout_only_from_a_loop_carry`; `test_solver_relayout_candidates.py::test_an_edge_needs_an_fx_origin_at_both_ends`; `test_solver_relayout_candidates.py::test_a_sum_the_program_puts_in_a_loop_takes_no_relayout`; `test_solver_relayout_candidates.py::test_a_post_loop_sum_of_a_carry_is_a_supported_consumer` | `test_solver_relayout_e2e.py::test_post_loop_sum_reads_a_relayout_of_a_grouped_carry` |
 | Contained local LX read | `torch_spyre._inductor.scratchpad.lx_relayout.local_lx_emission_contract` | ownership flag ON; shared graph and compact-read geometry gate; same-core byte certificate; fresh final access; disjoint live allocations | `test_lx_read_contracts.py::test_stale_or_unsafe_final_facts_are_rejected`; `test_work_division_hint.py::test_local_read_rollout_declines_before_graph_access` | `test_solver_relayout_e2e.py::test_gate_up_full_parent_repartition`; `test_solver_relayout_e2e.py::test_gate_up_halves_read_the_matmul_output_in_place` |
 | Full-parent copy for local subranges | `torch_spyre._inductor.scratchpad.lx_relayout.materialize_lx_relayouts` | complete parent copied once per destination group; every partial reader re-certified against the destination view; positive disjoint LX spans | `test_subrange_transfer.py::test_gate_up_siblings_have_distinct_copy_identity`; `test_solver_relayout_decision.py::test_copy_is_sized_by_the_destination_span_not_the_source_share` | `test_solver_relayout_e2e.py::test_gate_up_full_parent_repartition` |
 | Pointwise persistent-scatter materializer | `torch_spyre._inductor.scratchpad.lx_relayout._pointwise_scatter_materializer` | ownership flag ON; one certified compact parent subrange; complete scatter read; persistent-scatter storage, alias and ordering checks | `test_solver_relayout_candidates.py::test_pointwise_scatter_materializer_admission` | None |
@@ -599,10 +602,12 @@ each buffer and is the gate for whether a buffer is even eligible.
   `pass_utils.py`), which device dim each core's slice occupies, and the
   core→slice mapping, matches. A genuine single-core "owns the whole
   buffer" access is encoded distinctly from a multi-core broadcast that
-  also touches the whole buffer, so the two never compare equal by
-  accident. A writer/reader core-count disagreement, a partial-sum
-  (K-split-reduction) writer, or any unrepresentable geometry yields
-  `core_div_mismatch` (`-1`) and disqualifies the buffer from LX.
+  accident. Without a planned copy, a writer/reader core-count disagreement,
+  a partial-sum (K-split-reduction) writer, or any unrepresentable geometry
+  yields `core_div_mismatch` (`-1`) and disqualifies the buffer from direct LX
+  residency. A completed-reduction copy names only the cores that hold finished
+  values as its source; it does not make unfinished partial values readable.
+  See [Split-K results in LX](work_division_planning.md#split-k-results-in-lx).
 
 :::{figure} ../_static/images/lx/core-div-mismatch-spill.svg
 :alt: When writer and reader agree on the per-core split the buffer stays on LX at no off-chip cost; when they disagree it is written to HBM and read back, costing twice its size in off-chip traffic.

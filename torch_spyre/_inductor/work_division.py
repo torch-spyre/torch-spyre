@@ -42,6 +42,7 @@ from torch._inductor.ir import (
 from torch_spyre._C import ElementArrangement, get_device_size_in_bytes
 
 from . import config
+from .core_mapping import CompletedReduction
 from .constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP, DEVICE_NAME
 from .errors import Unsupported
 from .ir import (
@@ -69,6 +70,8 @@ from .pass_utils import (
     is_restickify_coords,
     iteration_space_from_op,
     commit_iteration_space_ownership,
+    completed_reduction_for_splits,
+    completed_reduction_op_supported,
     op_out_coords,
     op_read_writes,
     unrepresentable_splits_by_index_coeff,
@@ -1344,6 +1347,25 @@ def _prep_for(op: Operation, dep: MemoryDep, buf_name: str, prep_cache: dict):
     if key not in prep_cache:
         prep_cache[key] = _prepare_per_core_view(op, dep, buf_name)
     return prep_cache[key]
+
+
+def _completed_reduction_for_div(
+    op: Operation,
+    dep: MemoryDep,
+    buf_name: str,
+    division: CoreDivision,
+    prep_cache: dict,
+) -> CompletedReduction | None:
+    """The split reduction ``division`` gives ``op``, or ``None`` when it has
+    none, the reduction is not one whose finished value is certified, or the
+    geometry is not certified. See :func:`completed_reduction_for_splits`."""
+    if not completed_reduction_op_supported(op):
+        return None
+    return completed_reduction_for_splits(
+        _prep_for(op, dep, buf_name, prep_cache),
+        division.splits,
+        division.cores_used,
+    )
 
 
 @dataclasses.dataclass

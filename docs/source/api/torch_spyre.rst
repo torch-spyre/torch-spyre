@@ -853,6 +853,11 @@ Environment Variables
        else about the plan changes. Unlike ``SPYRE_LX_PLANNER_RELAYOUT=0``,
        restickify residency and fused-axis views stay on. Used by the
        cost-model sweep to measure the spill side of an edge
+   * - ``SPYRE_LX_COMPLETED_REDUCTION_RELAYOUT``
+     - Let a split reduction's finished value stay in LX as the source of a
+       relayout copy that reads only the finishing cores (default ``1``). Set
+       ``0`` to keep those results in HBM while ordinary relayouts stay on,
+       rolling back only this feature
    * - ``SPYRE_LX_SOLVER_RELAYOUT_GROUPS_PER_EDGE``
      - Number of destination views the CP-SAT relayout enumeration keeps per
        (source, consumer) edge, cheapest first (default ``4``; ``0`` keeps

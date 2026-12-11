@@ -1476,6 +1476,11 @@ class SpyreKernel(Kernel[CSEVariable]):
             completed_producer_cores=(
                 relayout_plans[0].completed_producer_cores if relayout_plans else ()
             ),
+            completed_reduction_positions=(
+                relayout_plans[0].completed_reduction_positions
+                if relayout_plans
+                else ()
+            ),
             debug_handle=debug_handle,
         )
         # Finish the operation here, while its inputs and its node are live.
@@ -2249,6 +2254,11 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                     buf.writeline(
                         f"completed_producer_cores={op_spec.completed_producer_cores!r},"
                     )
+                if op_spec.completed_reduction_positions:
+                    buf.writeline(
+                        "completed_reduction_positions="
+                        f"{op_spec.completed_reduction_positions!r},"
+                    )
                 if op_spec.debug_handle is not None:
                     # Source-to-kernel provenance must survive the OpSpec ->
                     # generated-source -> exec round-trip. DebugHandle/SourceLoc
@@ -2780,7 +2790,12 @@ def simplify_op_spec(
     if op_spec.op in MATMUL_REDUCTION_OPS:
         _restore_matmul_loop_order(op_spec)
     _finalize_tensor_work_divisions(op_spec)
-    is_relayout = is_lx_relayout_identity(op_spec.op, op_spec.args, op_spec.op_info)
+    is_relayout = is_lx_relayout_identity(
+        op_spec.op,
+        op_spec.args,
+        op_spec.op_info,
+        completed_producer_cores=op_spec.completed_producer_cores,
+    )
     if is_relayout:
         source, destination = (arg.work_division for arg in op_spec.args)
         assert source is not None and destination is not None

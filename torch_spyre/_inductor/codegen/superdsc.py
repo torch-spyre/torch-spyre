@@ -2431,7 +2431,12 @@ def _changes_element_arrangement(spec, is_ea_shuffle: bool) -> bool:
 def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
     is_matmul = _is_matmul(op_spec.op)
     is_conv2d = _is_conv(op_spec.op)
-    is_relayout = is_lx_relayout_identity(op_spec.op, op_spec.args, op_spec.op_info)
+    is_relayout = is_lx_relayout_identity(
+        op_spec.op,
+        op_spec.args,
+        op_spec.op_info,
+        completed_producer_cores=op_spec.completed_producer_cores,
+    )
     is_restickify = op_spec.op == RESTICKIFY_OP
     is_ea_shuffle = op_spec.op == SHUFFLE_OP
     is_pool = _is_pool(op_spec.op)
@@ -3022,25 +3027,20 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
     # Every non-unit dimension must already have a final assignment.
     mapping_dims = tuple(sdsc_iteration_space)
     if is_relayout:
-        operation_cores = num_cores
+        destination_division = args[-1].work_division
+        assert destination_division is not None, "relayout lost its destination"
+        destination_cores = destination_division.physical_core_count
         num_cores = max(
             num_cores,
             *(arg.work_division.num_cores or 1 for arg in args if arg.work_division),
         )
-        if num_cores != operation_cores:
-            # A contraction must schedule every source core. Repeat the
-            # operation's destination frame within its original domain; the
-            # per-tensor maps below keep the exact source and destination
-            # domains. Example: with 16 output row slices, source core 16 must
-            # not become row 16.
-            # Core-domain admission rejects contraction when
-            # lx_extended_ownership is OFF. This frame patch relies on that
-            # earlier gate; it has no separate flag check.
-            # Explicit core domains:
-            # https://github.com/torch-spyre/torch-spyre/issues/5716
+        if num_cores > destination_cores:
+            # Extend the destination frame over source-only scheduling cores.
+            # Its period is the physical destination domain, not its slice count:
+            # several destination cores can hold the same slice.
             core_id_to_work_slice = {
                 dim: owner.xreplace(
-                    {Symbol("core_id"): Mod(Symbol("core_id"), operation_cores)}
+                    {Symbol("core_id"): Mod(Symbol("core_id"), destination_cores)}
                 )
                 for dim, owner in core_id_to_work_slice.items()
             }

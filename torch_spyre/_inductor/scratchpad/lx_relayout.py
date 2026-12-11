@@ -41,6 +41,7 @@ from .. import config
 from ..core_mapping import (
     work_division_from_view as physical_work_division_from_view,
     dense_read_rectangle as _dense_read_rectangle,
+    CompletedReduction,
     DenseSubrangeTransfer,
     core_slices as _core_slices,
     partition_lx_size_bytes,
@@ -58,7 +59,7 @@ from ..lx_read_contracts import (
     local_read_certificate,
 )
 from ..ir import FixedTiledLayout, SpyreConstantFallback
-from ..loop_facts import is_looped
+from ..loop_facts import counted_loop_path, is_looped
 from ..loop_queries import LoopProgram
 from ..logging_utils import get_inductor_logger
 from ..op_spec import TensorWorkDivision
@@ -68,7 +69,7 @@ from ..pass_utils import (
     _is_matmul_op,
     _per_core_view_on_buf,
     commit_tensor_work_division,
-    completed_reduction_split_on_buf,
+    completed_reduction_on_buf,
     indirect_info_from_op,
     iteration_space_from_op,
     iteration_space_with_splits,
@@ -96,6 +97,7 @@ class LXRelayoutPlan:
     source_footprint_bytes: int = 0
     destination_footprint_bytes: int = 0
     completed_producer_cores: tuple[int, ...] = ()
+    completed_reduction_positions: tuple[int, ...] = ()
     source_address: int | None = None
     destination_address: int | None = None
 
@@ -140,6 +142,9 @@ class RelayoutCandidate:
     once at enumeration: the copy buffer is sized from the destination span and
     the plan hands both to the allocator, so the solver never reserves less for
     a shuffle than the committed path would.
+
+    ``reduction`` is set for a split-reduction source (see
+    :class:`CompletedReduction`); the plan then names the finishing cores.
     """
 
     parent: str
@@ -152,6 +157,11 @@ class RelayoutCandidate:
     cost_ns: float
     source_footprint_bytes: int
     destination_footprint_bytes: int
+    # Set when the source is a split reduction: only the core at the last
+    # reduction position of each group holds the finished value, and the copy
+    # reads only those cores. The source view then covers the output slices
+    # alone, so it spans fewer cores than ``num_cores``.
+    reduction: CompletedReduction | None = None
 
     @property
     def num_cores(self) -> int:
@@ -182,7 +192,8 @@ class RelayoutCandidate:
             or max(self.destination_num_cores, self.num_cores)
             % min(self.destination_num_cores, self.num_cores)
             or (
-                self.destination_num_cores < self.num_cores
+                self.reduction is None
+                and self.destination_num_cores < self.num_cores
                 and (
                     self.source_view.split_product != self.num_cores
                     or self.destination_view.split_product != self.destination_num_cores
@@ -194,7 +205,11 @@ class RelayoutCandidate:
                 f"on {self.destination_num_cores} cores is incompatible with the "
                 f"source's {self.num_cores}"
             )
-        if self.source_view.same_partition(self.destination_view):
+        # A completed reduction can have equal views: only its finishing cores
+        # hold the source values, so the pair is a relayout, not a parent match.
+        if self.reduction is None and self.source_view.same_partition(
+            self.destination_view
+        ):
             raise ValueError(
                 f"relayout candidate {self.parent} -> {self.consumer} has equal "
                 "views; that pair belongs to cd_parent_matches"
@@ -267,6 +282,18 @@ class FiredRelayoutGroup:
 
     def plan(self, source_address: int) -> LXRelayoutPlan:
         c = self.candidate
+        # Recomputed from the views, as the committed collector does. The fired
+        # members share one source division, so they share one reduction.
+        completed_producer_cores = (
+            tuple(
+                core
+                for core, _ in derive_completed_reduction_routes(
+                    c.source_view, c.destination_view, c.reduction
+                )
+            )
+            if c.reduction is not None
+            else ()
+        )
         return LXRelayoutPlan(
             self.parent,
             self.consumer_names,
@@ -275,6 +302,10 @@ class FiredRelayoutGroup:
             c.num_cores,
             source_footprint_bytes=c.source_footprint_bytes,
             destination_footprint_bytes=c.destination_footprint_bytes,
+            completed_producer_cores=completed_producer_cores,
+            completed_reduction_positions=(
+                c.reduction.core_slots if c.reduction is not None else ()
+            ),
             source_address=source_address,
             destination_address=self.destination_address,
         )
@@ -583,66 +614,87 @@ def grouped_gather_rejection(
 def derive_completed_reduction_routes(
     source: PerCoreView,
     destination: PerCoreView,
-    reduction_split: int,
+    reduction: CompletedReduction,
 ) -> tuple[tuple[int, tuple[int, ...]], ...]:
     """Select finished producers, then intersect producer/consumer partitions.
 
-    A matmul writes its completed piece on the last core of each contiguous
-    K-fast group. Other cores' buffers are unwritten, not additional copies.
+    Each output slice is reduced by a group of cores. The core at the last
+    position of its group writes the completed piece. Other cores' buffers are
+    unwritten, not additional copies. The group's cores need not be adjacent.
     The remaining producer map uses the same intersections as ordinary copies:
     several producers may supply disjoint pieces, never unfinished sums.
+
+    The destination may use any core count that divides the source's, or that
+    the source's divides. A destination core can collect several finished
+    pieces, a finished piece can feed several destination cores, and a
+    destination layout may be replicated. The numbers of pieces per destination
+    core and of destination cores per piece need not be equal. Every
+    destination core must receive the pieces it needs. The source may use only
+    some of the machine's cores.
     """
     source_count, destination_count = source.num_cores, destination.num_cores
+    reduction_split = reduction.split
     splits, target = dict(source.work_slice_dims), dict(destination.work_slice_dims)
     owners = math.prod(splits.values())
     if (
         source_count is None
         or destination_count is None
         or reduction_split <= 1
+        or len(reduction.core_slots) != source_count
         or owners * reduction_split != source_count
-        or math.prod(target.values()) != destination_count
-        or destination_count not in (source_count, owners)
-        or (
-            destination_count != source_count
-            and any(
-                target.get(d, 1) % splits.get(d, 1)
-                for d in splits.keys() | target.keys()
-            )
-        )
+        or destination_count <= 0
+        or (source_count % destination_count and destination_count % source_count)
     ):
         raise ValueError("unsupported completed-reduction ownership geometry")
     source_map = _core_slices(source, source_count)
     target_map = _core_slices(destination, destination_count)
-    groups: dict[tuple, list[int]] = {}
+    # One core per reduction position in every group of cores that share an
+    # output slice. The finisher is the core at the last position.
+    groups: dict[tuple, dict[int, int]] = {}
     for core, row in source_map.items():
-        groups.setdefault(tuple(sorted(row.items())), []).append(core)
-    if (
-        len(groups) != owners
-        or len({tuple(sorted(row.items())) for row in target_map.values()})
-        != destination_count
-        or any(
-            group != list(range(group[0], group[0] + reduction_split))
-            for group in groups.values()
-        )
+        positions = groups.setdefault(tuple(sorted(row.items())), {})
+        position = reduction.core_slots[core]
+        if position in positions:
+            raise ValueError(
+                "completed-reduction groups must hold each reduction position once"
+            )
+        positions[position] = core
+    if len(groups) != owners or any(
+        set(group) != set(range(reduction_split)) for group in groups.values()
     ):
         raise ValueError(
-            "completed-reduction owners require contiguous source groups and distinct destinations"
+            "completed-reduction groups must hold every reduction position"
         )
+    # Every slice the destination splits into has an owner, so no destination
+    # piece goes unread.
+    if len({tuple(sorted(row.items())) for row in target_map.values()}) != math.prod(
+        target.values()
+    ):
+        raise ValueError("completed-reduction destination leaves a slice without owner")
     # Mask unfinished producers before the common ownership intersection.
-    source_map = {group[-1]: source_map[group[-1]] for group in groups.values()}
+    finishers = [group[reduction.finisher_slot] for group in groups.values()]
+    source_map = {core: source_map[core] for core in finishers}
     routes: dict[int, list[int]] = {core: [] for core in sorted(source_map)}
     edges = transfer_edges(splits, target, source_map, target_map)
-    fanins = set()
     for destination_core in range(destination_count):
         writers = [s for s, d in edges if d == destination_core]
-        if not writers or (destination_count != source_count and len(writers) != 1):
+        if not writers:
             raise ValueError("destination has unsupported completed-result coverage")
-        fanins.add(len(writers))
         for writer in writers:
             routes[writer].append(destination_core)
-    counts = {len(consumers) for consumers in routes.values()}
-    if 0 in counts or len(counts) != 1 or len(fanins) != 1:
-        raise ValueError("completed-reduction routes require uniform fanin and fanout")
+    # The producer count must fit on the machine: every core slot must name
+    # a real core, so a route whose source exceeds ``config.sencores``
+    # (for example a pinned hint that contradicts SENCORES) is refused here
+    # rather than emitting instructions for cores that do not exist.
+    if source_count > config.sencores:
+        raise ValueError(
+            f"completed-reduction route needs {source_count} producer cores, "
+            f"more than the machine's {config.sencores}"
+        )
+    # The destination partitions the whole tensor, so every finished piece
+    # overlaps some consumer.
+    if any(not consumers for consumers in routes.values()):
+        raise ValueError("a finished piece reaches no consumer")
     return tuple((core, tuple(consumers)) for core, consumers in routes.items())
 
 
@@ -712,6 +764,10 @@ def _unsupported_relayout_transition_reason(
     copy as an ordinary identity and silently omit the required cross-core
     movement. Dropping the optimization keeps consumers on the original,
     correctly addressed buffer.
+
+    This applies to ordinary relayouts only. A completed-reduction relayout
+    names its source cores explicitly (``completed_producer_cores``), so its two
+    ownerships may be equal.
     """
 
     if source_work_division.same_ownership(destination_work_division):
@@ -901,10 +957,63 @@ def _relayout_consumer_kind_supported(
     )
 
 
+def _loop_carry_update_consumer(
+    graph: GraphLowering,
+    producer: ComputedBuffer,
+    consumer: ComputedBuffer,
+    source_name: str,
+) -> bool:
+    """Permit a fresh loop-body result at an in-place update of a loop carry.
+
+    The consumer reads the source and updates its carry in place, as an
+    accumulating add does. A copy of the source changes what the consumer
+    reads. It does not change the target, the write or the order. Require that
+    the source is fresh storage written once in the same loop body, that the
+    consumer is a pointwise update whose only write is its carry, and that the
+    carry is not the source. Like every copy inside a loop, it needs
+    ``lx_same_tile_group_relayout``.
+    """
+    if (
+        not config.lx_same_tile_group_relayout
+        or not isinstance(consumer.data, Pointwise)
+        or not isinstance(consumer.layout, MutationLayoutSHOULDREMOVE)
+        or source_name != producer.get_name()
+        or not is_looped(producer)
+        or not is_looped(consumer)
+        or counted_loop_path(producer, include_extern=True)
+        != counted_loop_path(consumer, include_extern=True)
+    ):
+        return False
+    target = consumer.layout.target
+    while isinstance(target, MutableBox):
+        target = target.data
+    target_name = target.get_name()
+    if target_name == source_name or not is_loop_carry_storage(
+        graph.try_get_buffer(target_name)
+    ):
+        return False
+    try:
+        if producer.get_mutation_names() or producer.get_inputs_that_alias_output():
+            return False
+    except NotImplementedError:
+        return False
+    writes = list(op_read_writes(consumer).writes)
+    if (
+        len(writes) != 1
+        or not isinstance(writes[0], MemoryDep)
+        or writes[0].is_indirect()
+        or writes[0].name not in (consumer.get_name(), target_name)
+        or set(consumer.get_mutation_names()) != {target_name}
+    ):
+        return False
+    return storage_has_single_writer(graph, producer)
+
+
 def _supported_consumer_layout(graph, producer, consumer, source_name) -> bool:
     return isinstance(consumer, ComputedBuffer) and (
         not isinstance(consumer.layout, MutationLayoutSHOULDREMOVE)
         or _persistent_scatter_consumer(graph, producer, consumer, source_name)
+        or _loop_carry_update_consumer(graph, producer, consumer, source_name)
     )
 
 
@@ -1541,7 +1650,20 @@ def local_lx_emission_contract(graph, name, consumer) -> LocalReadEmission | Non
     )
 
 
-def solver_relayout_pair_cost(
+@dataclasses.dataclass(frozen=True)
+class RelayoutPrice:
+    """The price of one relayout copy, kept apart from whether it can be built.
+
+    ``ns`` is the law's estimate. ``fitted`` is whether the copy's governing
+    split lies in the range the law was measured on. A price is a number, not a
+    verdict: the caller decides whether to offer one that is not fitted.
+    """
+
+    ns: float
+    fitted: bool
+
+
+def solver_relayout_pair_price(
     source_view: PerCoreView,
     destination_view: PerCoreView,
     num_cores: int,
@@ -1551,13 +1673,16 @@ def solver_relayout_pair_cost(
     params=None,
     *,
     destination_num_cores: int | None = None,
-) -> float | None:
-    """Price one candidate relayout (source view -> destination view), in ns.
+) -> RelayoutPrice | None:
+    """Price one candidate relayout (source view -> destination view).
 
-    Return ``None`` for matching ownership, unsupported movement, or a split
-    outside the measured range. Permutations use the cost model's split range;
-    grouped movements use [``relayout_split_min``, ``_GROUPED_SPLIT_MAX``].
-    The caller also applies the consumer's core-domain and gather rules.
+    Return ``None`` for matching ownership or unsupported movement: no copy
+    can be built. Otherwise return the price in ns and whether it is ``fitted``:
+    permutations use the cost model's split range, grouped movements use
+    [``relayout_split_min``, ``_GROUPED_SPLIT_MAX``]. Outside that range the law
+    was not measured and ``relayout_ns`` clamps the split. The caller decides
+    whether to offer an unfitted price, and applies the consumer's core-domain
+    and gather rules.
 
     Unequal complete partitions use the same estimate on the smaller domain;
     this is not a separately fitted law.
@@ -1580,6 +1705,11 @@ def solver_relayout_pair_cost(
     )
     run_elems, split = features.relayout_run_elems, features.relayout_split
     p = params or CostParams()
+    # Legality: the movement exists. Nothing below changes it.
+    if run_elems <= 0 or not movement_supported(
+        source_view, destination_view, num_cores, destination_num_cores or num_cores
+    ):
+        return None
     complete_partition = (
         source_view.split_product == num_cores
         and destination_view.split_product == (destination_num_cores or num_cores)
@@ -1589,13 +1719,46 @@ def solver_relayout_pair_cost(
     # smaller core count below: the larger slice governs send or receive work.
     # This is an estimate for unequal domains, not a new measured cost law.
     top = p.relayout_split_max if complete_partition else _GROUPED_SPLIT_MAX
-    if run_elems <= 0 or not p.relayout_split_min <= split <= top:
+    return RelayoutPrice(
+        relayout_ns(features, p), fitted=p.relayout_split_min <= split <= top
+    )
+
+
+def completed_reduction_pair_price(
+    source_view: PerCoreView,
+    destination_view: PerCoreView,
+    reduction: CompletedReduction,
+    num_cores: int,
+    device_dims: Sequence[int],
+    out_elems: int,
+    dtype_bytes: int,
+    params=None,
+    *,
+    destination_num_cores: int | None = None,
+) -> RelayoutPrice | None:
+    """Price one copy of a finished split-reduction result.
+
+    ``None`` means the copy cannot be built: no route exists for these views.
+    The relayout law was fitted on complete repartitions, not on copies that
+    read only the finishing cores, so the price is never ``fitted``. It is an
+    estimate, with the split clamped into the fitted range.
+    """
+    try:
+        derive_completed_reduction_routes(source_view, destination_view, reduction)
+    except ValueError:
         return None
-    if not movement_supported(
-        source_view, destination_view, num_cores, destination_num_cores or num_cores
-    ):
+    features = relayout_cost_features(
+        source_view,
+        destination_view,
+        num_cores,
+        device_dims,
+        out_elems,
+        dtype_bytes,
+        destination_num_cores=destination_num_cores,
+    )
+    if features.relayout_run_elems <= 0:
         return None
-    return relayout_ns(features, p)
+    return RelayoutPrice(relayout_ns(features, params or CostParams()), fitted=False)
 
 
 def collect_lx_relayout_plans(
@@ -1638,7 +1801,7 @@ def collect_lx_relayout_plans(
         )
         source_num_cores = _op_num_cores(producer)
         reduction = (
-            completed_reduction_split_on_buf(producer, write, source_name)
+            completed_reduction_on_buf(producer, write, source_name)
             if partial
             else None
         )
@@ -1646,7 +1809,7 @@ def collect_lx_relayout_plans(
             source_view is None
             or not representable
             or source_view.num_cores != source_num_cores
-            or (partial and (reduction is None or source_num_cores != config.sencores))
+            or (partial and reduction is None)
         ):
             continue
 
@@ -1889,8 +2052,12 @@ def collect_lx_relayout_plans(
                     raise RuntimeError(
                         "LX relayout destination lost its certified physical ownership"
                     )
-                if reason := _unsupported_relayout_transition_reason(
-                    source_work_division, destination_work_division
+                # A completed reduction is exempt: only its finishing cores hold
+                # the source values, so equal ownerships still move data.
+                if reduction is None and (
+                    reason := _unsupported_relayout_transition_reason(
+                        source_work_division, destination_work_division
+                    )
                 ):
                     rejection_reason = reason
                     break
@@ -1932,6 +2099,9 @@ def collect_lx_relayout_plans(
                     source_footprint_bytes=source_footprint,
                     destination_footprint_bytes=destination_footprint,
                     completed_producer_cores=tuple(core for core, _ in routes),
+                    completed_reduction_positions=(
+                        reduction.core_slots if reduction is not None else ()
+                    ),
                 )
                 for (
                     destination_view,
@@ -2094,6 +2264,53 @@ def validate_relayout_spans(plan: LXRelayoutPlan) -> None:
         raise RuntimeError("LX relayout source and destination spans overlap")
 
 
+def check_completed_reduction_plans(
+    graph: GraphLowering, plans: Sequence[LXRelayoutPlan]
+) -> None:
+    """Require each completed-reduction plan to match the committed ownership.
+
+    The solver names finishing cores from a candidate division before that
+    division is committed. Both must give the same core at the last reduction
+    position, or the copy would read a core that holds no finished value.
+
+    ``_finalize_lx_relayout_allocation`` already proves that the committed
+    views equal the priced views. This check adds the part those views do not
+    carry: the reduction positions, which come from the committed ownership.
+    """
+    operations = {op.get_name(): op for op in graph.operations}
+    for plan in plans:
+        if not plan.completed_producer_cores:
+            continue
+        producer = operations[plan.source_name]
+        write = (
+            _single_write(producer, plan.source_name)
+            if isinstance(producer, ComputedBuffer)
+            else None
+        )
+        reduction = (
+            completed_reduction_on_buf(producer, write, plan.source_name)
+            if write is not None
+            else None
+        )
+        if reduction is None:
+            raise RuntimeError(
+                f"{plan.source_name}: the committed division has no completed "
+                "reduction, but its LX copy reads finishing cores"
+            )
+        committed = tuple(
+            core
+            for core, _ in derive_completed_reduction_routes(
+                plan.source_view, plan.destination_view, reduction
+            )
+        )
+        if committed != plan.completed_producer_cores:
+            raise RuntimeError(
+                f"{plan.source_name}: planned finishing cores "
+                f"{plan.completed_producer_cores} differ from the committed "
+                f"division's {committed}"
+            )
+
+
 def materialize_lx_relayouts(graph: GraphLowering, plans: list[LXRelayoutPlan]) -> None:
     if not plans:
         if materialized_lx_relayouts(graph):
@@ -2135,7 +2352,13 @@ def materialize_lx_relayouts(graph: GraphLowering, plans: list[LXRelayoutPlan]) 
     setattr(graph, _REGISTRY, copies)
     for plan in plans:
         source = cast(ComputedBuffer, graph.get_buffer(plan.source_name))
-        if plan.source_view.same_partition(plan.destination_view):
+        # A completed reduction moves data between different cores even when the
+        # source and destination spell the same ownership: only the finishing
+        # cores hold the source values. Its copy is told apart by
+        # ``completed_producer_cores``, not by the two partitions.
+        if not plan.completed_producer_cores and plan.source_view.same_partition(
+            plan.destination_view
+        ):
             raise RuntimeError("LX relayout plan has identical source and destination")
         source_layout = cast(FixedTiledLayout, source.layout)
         if (
@@ -2158,8 +2381,13 @@ def materialize_lx_relayouts(graph: GraphLowering, plans: list[LXRelayoutPlan]) 
         mutations = []
         for consumer in consumers:
             if isinstance(consumer.layout, MutationLayoutSHOULDREMOVE):
-                if not _persistent_scatter_consumer(
-                    graph, source, consumer, plan.source_name
+                if not (
+                    _persistent_scatter_consumer(
+                        graph, source, consumer, plan.source_name
+                    )
+                    or _loop_carry_update_consumer(
+                        graph, source, consumer, plan.source_name
+                    )
                 ):
                     raise RuntimeError(
                         "relayout cache mutation no longer has a safe source"
