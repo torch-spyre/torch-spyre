@@ -1741,6 +1741,63 @@ def gather_by_body_index_tiled_reference(
     return pool[entries[..., 0].to(torch.int64)]
 
 
+def gather_by_body_packed_index_tiled_fn(
+    rows: torch.Tensor, pool: torch.Tensor
+) -> torch.Tensor:
+    """Map mode, one token per trip: the body casts a packed row, then gathers.
+
+    ``rows`` is ``[T, K]`` fp32, so a trip's ``K`` entries land side by side in
+    one stick -- unlike ``gather_by_body_index_tiled_fn``'s ``amax`` over a
+    ``[T, K, 32]`` operand, whose reduction already spaces each entry its own
+    stick apart before the cast. The cast here keeps the packed layout, so the
+    gather reads ``K`` entries sharing a stick: the case
+    ``_spread_small_gather_index`` has to relayout before the entry dim can
+    split.
+    """
+
+    def body(_, ops):
+        (r,) = ops
+        index = r.reshape(-1).to(torch.int32)
+        return None, pool[index].unsqueeze(0)
+
+    _, out = for_each_tile(body, (rows,), dims=(0,), tile_size=1, out_dim=0)
+    return out
+
+
+def gather_by_body_packed_index_tiled_reference(
+    rows: torch.Tensor, pool: torch.Tensor
+) -> torch.Tensor:
+    return pool[rows.to(torch.int64)]
+
+
+def gather_by_loop_invariant_index_tiled_fn(
+    x: torch.Tensor, pool: torch.Tensor, idx: torch.Tensor
+) -> torch.Tensor:
+    """Map mode: each trip adds a tile of ``x`` to the same rows of ``pool``,
+    gathered through ``idx``, which is loop-invariant -- not computed inside the
+    loop and not sliced per trip. ``_spread_small_gather_index`` must leave this
+    index alone (its ``shared_loop_depth`` with the gather is 0, not the gather's
+    loop depth), rather than try to spread it: the restickify-padding clone in
+    front of the copy does not join the loop today, independent of that check
+    (issue #7036), and a wrong spread decision here hits that gap.
+    """
+
+    def body(_, ops):
+        x_tile, p, i = ops
+        return None, x_tile + p[i].unsqueeze(0)
+
+    _, out = for_each_tile(
+        body, (x, pool, idx), dims=(0, None, None), tile_size=1, out_dim=0
+    )
+    return out
+
+
+def gather_by_loop_invariant_index_tiled_reference(
+    x: torch.Tensor, pool: torch.Tensor, idx: torch.Tensor
+) -> torch.Tensor:
+    return x + pool[idx].unsqueeze(0)
+
+
 # ---------------------------------------------------------------------------
 # Graph-shape fixtures: for_each_tile bodies that interact with other passes
 # (restickify, views, broadcast, outside consumers, E-tiled matmul, carried
@@ -1929,6 +1986,82 @@ def matmul_xt_y_nested_fn(X: torch.Tensor, Y: torch.Tensor) -> torch.Tensor:
         return None, row_out
 
     _, out = for_each_tile(outer_body, (X, Y), dims=(1, None), tile_size=128, out_dim=0)
+    return out
+
+
+def gram_tile_fn(X: torch.Tensor, tile_size: int) -> torch.Tensor:
+    """Map mode: row-tile dim 0, self-contract each tile against its own
+    transpose (``tile @ tile.T``) inside the body -- issue #6479's shape.
+
+    The tile's marker is read from TWO load sites within the SAME matmul
+    consumer op (once plain, once through ``.transpose``), unlike
+    softmax_row_tiled_fn's amax/sub siblings above (two separate consumer
+    ops each reading the marker once) or test_carry_mode_split_k_self_
+    matmul in test_for_each_tile_e2e.py (which sidesteps this exact gap by
+    passing the one input as two separate for_each_tile operands instead
+    of letting the body read a single tiled operand twice).
+    """
+
+    def body(_, ops):
+        (x_tile,) = ops
+        return None, torch.matmul(x_tile, x_tile.transpose(0, 1))
+
+    _, out = for_each_tile(body, (X,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return out
+
+
+def symmetric_self_add_tile_fn(X: torch.Tensor, tile_size: int) -> torch.Tensor:
+    """Map mode: row-tile a SQUARE input on dim 0, add each tile to its own
+    transpose inside the body (``tile + tile.T``) -- the same single-marker,
+    dual-load-site shape as gram_tile_fn's self-matmul above (issue #6479),
+    but elementwise rather than a matmul.
+
+    A matmul lowers on TestConsumeTileDimMarkers's CPU-only `_run_graph`
+    fixture as an aten-fallback ExternKernelOut -- a StarDep-shaped
+    consumer (see test_split_k_marker_resolves_reduction_dim's docstring in
+    test_for_each_tile_lowering.py) -- so it cannot exercise the
+    ComputedBuffer/_inline_marker_into_consumer branch this bug lives in
+    without a real Spyre-device compile. A plain elementwise add lowers to
+    a generic Pointwise ComputedBuffer on any device, including that
+    device-less CPU fixture, so this variant is what pins the bug's exact
+    mechanism (dedup'd consumer collection + multi-load-site marker_map
+    bookkeeping) at the fast, unit-test level; gram_tile_fn's self-matmul is
+    exercised end to end on a real device in test_for_each_tile_e2e.py.
+    """
+
+    def body(_, ops):
+        (x_tile,) = ops
+        return None, x_tile + x_tile.transpose(0, 1)
+
+    _, out = for_each_tile(body, (X,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return out
+
+
+def mixed_consumed_and_retained_tile_fn(
+    X: torch.Tensor, tile_size: int
+) -> torch.Tensor:
+    """Map mode: one op reads the SAME marker from two load sites that
+    classify differently -- ``tile - tile[:1]`` retains the tiled axis on
+    the plain read but consumes it on the ``[:1]`` row-broadcast read.
+
+    Unlike gram_tile_fn/symmetric_self_add_tile_fn above (issue #6479,
+    where BOTH load sites of the one marker stay tiled), this fixture pins
+    the related but distinct classification bug _consume_tile_dim_markers
+    used to have for a MIXED op: ``_inline_marker_into_consumer`` returned
+    one ``consumed`` flag for the whole op (``all(...)`` over every
+    captured load-site coordinate), so a single non-constant coordinate
+    anywhere on the op made every one of its newly-inlined reads enter
+    marker_map -- including the ``[:1]`` read, whose own coordinate IS a
+    constant and should have been omitted (see
+    test_consumed_marker_axis_does_not_resolve_tiled_position's
+    consumed_row_fn for the single-load-site version of that same gap).
+    """
+
+    def body(_, ops):
+        (x_tile,) = ops
+        return None, x_tile - x_tile[:1]
+
+    _, out = for_each_tile(body, (X,), dims=(0,), tile_size=tile_size, out_dim=0)
     return out
 
 
