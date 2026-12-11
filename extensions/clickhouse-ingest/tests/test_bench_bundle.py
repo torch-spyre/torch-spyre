@@ -685,6 +685,130 @@ def test_a_placement_update_can_replace_devices_and_needs_an_existing_run(tmp_pa
         )
 
 
+PROPS = {
+    "node.machine_type": "class-a",
+    "cpu.sockets": "2",
+    "dev.0000:1d:00.0.numa": "0",
+}
+
+
+def with_props(props, name="decode", **over):
+    return result(
+        name,
+        placement={
+            "nodes": [NODE],
+            "devices": [{"node": NODE, "serial": "SN0", "pci": "0000:1d:00.0"}],
+            "props": props,
+        },
+        **over,
+    )
+
+
+def placement_props_rows(db):
+    return db.rows("SELECT repeat, props FROM run_placements ORDER BY repeat")
+
+
+def test_placement_props_land_in_run_placements_and_the_channel_keys_win(tmp_path, db):
+    out = seal(
+        tmp_path,
+        run_dir(tmp_path, with_props({**PROPS, "run.queue": "x1"})),
+        "b.tgz",
+        "--seal-trust",
+        "none",
+    )
+    ingest(out, trust="ci")
+    for repeat, props in placement_props_rows(db):
+        assert {k: props[k] for k in (*PROPS, "run.queue")} == {
+            **PROPS,
+            "run.queue": "x1",
+        }, repeat
+        assert (props["run.trust"], props["placement.source"]) == ("ci", "probe")
+    assert db.rows("SELECT count() FROM run_placements") == [(3,)]
+
+
+def test_a_result_without_placement_props_stores_none(tmp_path, db):
+    ingest(seal(tmp_path, run_dir(tmp_path, result())))
+    for _, props in placement_props_rows(db):
+        assert not [k for k in props if k.startswith(("node.", "dev.", "cpu."))]
+        assert "placement.props_clash" not in props
+
+
+def test_a_retry_with_other_placement_props_is_a_different_repeat(tmp_path, db):
+    ingest(seal(tmp_path, run_dir(tmp_path, with_props(PROPS)), "a.tgz"))
+    assert (
+        ingest(
+            seal(tmp_path, run_dir(tmp_path, with_props(PROPS), name="again"), "b.tgz")
+        )["status"]
+        == "duplicate"
+    )
+    other = with_props({**PROPS, "cpu.sockets": "1"})
+    with pytest.raises(offline.BundleError, match="different content"):
+        ingest(seal(tmp_path, run_dir(tmp_path, other, name="other"), "c.tgz"))
+
+
+def test_cases_of_one_repeat_that_disagree_on_a_prop_drop_it_and_say_so(tmp_path, db):
+    a = with_props(PROPS)
+    b = with_props({**PROPS, "cpu.sockets": "1", "cpu.smt": "2"}, "prefill")
+    ingest(seal(tmp_path, run_dir(tmp_path, a, b)))
+    for _, props in placement_props_rows(db):
+        assert "cpu.sockets" not in props
+        assert props["placement.props_clash"] == "cpu.sockets"
+        assert (props["node.machine_type"], props["cpu.smt"]) == ("class-a", "2")
+
+
+@pytest.mark.parametrize("props,problem", [
+    ({"memory.size": "1"}, "must start with"),
+    ({"run.trust": "ci"}, "run.trust"),
+    ({"claim.run.purpose": "x"}, "claim\\."),
+    ({"cpu.x": ["a"]}, "maps names to strings"),
+])  # fmt: skip
+def test_bad_placement_props_are_refused_at_seal(tmp_path, props, problem):
+    with pytest.raises(offline.BundleError, match=problem):
+        seal(tmp_path, run_dir(tmp_path, with_props(props)))
+
+
+def test_a_placement_update_adds_props_keeps_the_old_ones_and_is_idempotent(
+    tmp_path, db
+):
+    ev = ingest(
+        seal(
+            tmp_path,
+            run_dir(tmp_path, with_props(PROPS)),
+            "b.tgz",
+            "--seal-trust",
+            "none",
+        ),
+        trust="ci",
+    )
+    upd = {"node.vendor": "v1", "cpu.sockets": "1"}
+    out = admin_bundle(
+        tmp_path, "bench-placement", placement(ev["run_id"], repeats=[2], props=upd)
+    )
+    assert ingest(out, trust="ci")["new_records"] == 1
+    assert ingest(out, trust="ci")["status"] == "duplicate"
+    newest = db.rows(
+        "SELECT repeat, argMax(props, (ts, audit_timestamp, audit_uuid)) FROM run_placements GROUP BY repeat ORDER BY repeat"
+    )
+    assert newest[0][1]["cpu.sockets"] == "2" and "node.vendor" not in newest[0][1]
+    two = newest[1][1]
+    assert (two["cpu.sockets"], two["node.vendor"], two["node.machine_type"]) == (
+        "1",
+        "v1",
+        "class-a",
+    )
+    assert (two["placement.source"], two["run.trust"]) == ("ci_update", "ci")
+    assert two["bundle_sha256"] != "" and "run.content_sha256" not in two
+
+
+@pytest.mark.parametrize("props,problem", [
+    ({"memory.size": "1"}, "must start with"),
+    ({"run.trust": "ci"}, "run.trust"),
+])  # fmt: skip
+def test_a_bad_placement_update_prop_is_refused_at_seal(tmp_path, props, problem):
+    with pytest.raises(offline.BundleError, match=problem):
+        admin_bundle(tmp_path, "bench-placement", placement(RUN, props=props))
+
+
 @pytest.mark.parametrize("update,problem", [
     ({"run_id": "x", "clean": {"a": "b"}}, "run_id is a UUID"),
     ({"run_id": RUN, "repeats": []}, "non-empty list"),

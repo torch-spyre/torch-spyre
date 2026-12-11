@@ -97,6 +97,9 @@ RESERVED_RUN_KEYS = (
     "run.content_sha256", "run.row_sha256", "run.on_behalf_of", "run.lib_ref", "upload_id", "round",
 )  # fmt: skip
 RESERVED_PREFIXES = ("claim.",)
+# What a placement may record about its host, beside the identity columns; the stored row's props also hold the
+# channel's own keys, which win.
+PLACEMENT_PROP_PREFIXES = ("node.", "dev.", "cpu.", "run.")
 BENCH_API = "bench/"
 MAX_REPEAT = 65535
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -631,6 +634,18 @@ def _strmap(value, where: str) -> dict:
     return {str(k): str(v) for k, v in value.items()}
 
 
+def placement_props(value, where: str) -> dict:
+    """A placement's `props` as a string map, refused for a key outside PLACEMENT_PROP_PREFIXES or one the channel sets."""
+    props = _strmap(value, where)
+    for k in props:
+        if not k.startswith(PLACEMENT_PROP_PREFIXES):
+            raise BundleError(
+                f"{where}: {k!r} must start with one of {PLACEMENT_PROP_PREFIXES}"
+            )
+    _reserved(props, where)
+    return props
+
+
 def bench_result(path: Path) -> dict:
     """A bench Result file, checked for shape (the receiving side recomputes every id)."""
     try:
@@ -724,6 +739,7 @@ def bench_result(path: Path) -> dict:
         devs = pl.get("devices", [])
         if not isinstance(devs, list) or not all(isinstance(d, dict) for d in devs):
             raise BundleError(f"{at}: placement.devices is a list of objects")
+        placement_props(pl.get("props"), f"{at} placement.props")
     return data
 
 
@@ -852,9 +868,10 @@ def check_admin(root: Path, meta: dict, results: list) -> None:
                 and all(isinstance(d, dict) for d in u["devices"])
             ):
                 raise BundleError(f"{at}: devices is a list of objects")
-            if not any(k in u for k in ("clean", "nodes", "devices", "links")):
+            placement_props(u.get("props"), f"{at} props")
+            if not any(k in u for k in ("clean", "nodes", "devices", "links", "props")):
                 raise BundleError(
-                    f"{at}: nothing to update (clean, nodes, devices or links)"
+                    f"{at}: nothing to update (clean, nodes, devices, links or props)"
                 )
     else:
         for i, e in enumerate(_records(path, "events")):
