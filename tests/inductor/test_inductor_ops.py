@@ -14426,16 +14426,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             run_eager=False,
         )
 
-    @pytest.mark.xfail(
-        reason=(
-            "Spyre compiled backend has no lowering for the isnan in "
-            "torch.nansum (stable error signature: RuntimeError: Invoked "
-            "<kernel> which contains unimplemented operation isnan)"
-        ),
-        raises=RuntimeError,
-        strict=True,
-    )
-    def test_nansum_all_dims_known_xfail(self):
+    def test_nansum_all_dims(self):
         x = torch.tensor(
             [
                 [float("nan"), 1.0, -2.0, 3.0],
