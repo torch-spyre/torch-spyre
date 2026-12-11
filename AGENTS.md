@@ -200,6 +200,7 @@ in `.claude/skills/`; other tools reach them through a symlink (such as
 - **write-spyre-op-test** — compiled-path op test framework and patterns
 - **pr-review** — PR review checklist
 - **debug-compilation** — troubleshooting compilation failures
+- **debug-graph-validation** — debugging GraphValidationError from the invariant validator
 - **find-numerical-divergence** — the first kernel where a right run and a wrong run part
 - **check-docs** — documentation consistency and staleness audit
 - **daily-status** — automated standup updates from git activity

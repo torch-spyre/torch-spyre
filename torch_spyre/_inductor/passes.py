@@ -38,6 +38,7 @@ from torch._inductor.ir import MultiOutput, Operation
 from torch._inductor.scheduler import BaseSchedulerNode
 
 from . import timing_recorder
+from .graph_validation import validate_graph
 from .logging_utils import get_inductor_logger
 from .parallel_precompile import report_output_layouts
 from . import pass_counters
@@ -463,6 +464,18 @@ def _log_after_pass(graph: GraphLowering, pass_name: str) -> None:
         logger.debug("AFTER %s\n%s", pass_name, format_operations(graph.operations))
 
 
+def _buffer_count_snapshot(graph: GraphLowering) -> int | None:
+    """Snapshot for INV-2 (buffer-list immutability), or None to skip it.
+
+    None when the invariant check is off or the graph is not a GraphLowering
+    (unit tests drive the pass loop with synthetic graphs); validate_graph
+    treats None as "do not check INV-2" and guards non-GraphLowering itself.
+    """
+    if config.validate_graph_invariants and isinstance(graph, GraphLowering):
+        return len(graph.buffers)
+    return None
+
+
 @contextlib.contextmanager
 def _flat_operations(graph: GraphLowering, pass_name: str) -> Iterator[None]:
     """For one pre-scheduling pass: if the graph holds LoopNodes, show the pass
@@ -754,6 +767,7 @@ class CustomPreSchedulingPasses:
     def _run_pass_loop(self, graph: GraphLowering) -> None:
         """Run the pass list. Split out so it gets its own timed region."""
         pipeline = type(self).__name__
+        prev_buf_count = _buffer_count_snapshot(graph)
         for pass_fn in self.passes:
             pass_name = _get_pass_name(pass_fn)
             with _flat_operations(graph, pass_name):
@@ -767,6 +781,14 @@ class CustomPreSchedulingPasses:
             # After the view is put back: the checker reads the real tree, and a
             # violation then names the pass that left it.
             check_loops(graph, where=pass_name)
+
+            if config.validate_graph_invariants:
+                validate_graph(
+                    graph,
+                    pass_name=pass_name,
+                    prev_buffer_count=prev_buf_count,
+                )
+            prev_buf_count = _buffer_count_snapshot(graph)
 
     def _run_one_pass(
         self,
