@@ -40,11 +40,15 @@ candidate:
   outside; not a body temporary), one whose first access in the body is a read
   (born outside the loop),
   and a carry of the loop that holds its update directly. Also judged from the
-  scheduler's records, so a widening the program drops fails it.
+  scheduler's records, so a widening the program drops fails it. A storage
+  written tile by tile must be live over the outermost loop the write advances
+  in, read with ``loop_facts``' affine reading (``advancing_spans``) rather than
+  the engine's own check.
 
-Together these are what A4b relies on, since the pool will free a block at the
-interval's end. Not checked from the records: an advancing write read after its
-loop (which tile a write lands in is the engine's own judgment).
+Together these are what A4b relies on, since the pool frees a block at the
+interval's end. ``test_live_storages_never_share_pool_bytes`` checks the
+placement against those intervals: the allocator and alias grouping, not the
+intervals themselves.
 
 It also checks that no allocation-only op is scheduled inside a loop of a pool
 bundle, and that a program over the whole schedule answers: where it holds an
@@ -66,11 +70,16 @@ from torch_spyre._inductor import hbm_pool_planning as hbm
 from torch_spyre._inductor import passes as ts_passes
 from torch_spyre._inductor.fusion import _is_hoistable_node
 from torch_spyre._inductor.loop_facts import is_looped, loop_depth
+from torch_spyre._inductor.pass_utils import op_read_writes
 from torch_spyre._inductor.scheduled_queries import ScheduledProgram
 from torch_spyre._inductor.scheduler import CountedLoopSchedulerNode
 
 from legacy_pool_live_ranges import compute_live_ranges as legacy_live_ranges
-from test_loop_queries_parity import _CASES
+from test_loop_queries_parity import (
+    _CASES,
+    _storages_written_through,
+    advancing_spans,
+)
 from test_loop_scheduler_review import _compile
 
 
@@ -196,7 +205,9 @@ def _widening_misses(nodes, program, alloc_id_of) -> dict[str, tuple]:
     records, not the engine: a storage the loop node itself reads (its count
     buffer, external reads; not a body temporary), one whose first access in the body is a read (born
     outside the loop, or carried round the back edge), and a carry the IR loop
-    declares, are read again on the next trip."""
+    declares, are read again on the next trip. A storage written tile by tile is
+    live over the outermost loop its write advances in (``advancing_spans``, read
+    through ``loop_facts``, not the engine)."""
     slots = {id(leaf): program.slot(leaf) for leaf in program.ops()}
     spans: dict[int, list[int]] = {}
     for leaf in program.ops():
@@ -257,6 +268,16 @@ def _widening_misses(nodes, program, alloc_id_of) -> dict[str, tuple]:
 
     for snode in nodes:
         visit(snode)
+    # The engine program over the loop shells: its slots are the scheduled ones.
+    engine = program._program
+    written: set[str] = set()
+    for op in engine.ops():
+        if engine.loops_of(op) and not program._exempt(op):
+            written.update(d.name for d in op_read_writes(op).writes)
+            written.update(_storages_written_through(op))
+    for name in sorted(written):
+        for span in advancing_spans(engine, name):
+            require(name, span, "advancing write")
     return misses
 
 
