@@ -90,6 +90,9 @@ class AiuptiActivityProfilerSession
   void handlePtiActivity(const AIUpti_Activity* record,
                          libkineto::ActivityLogger* logger);
 
+  void addEventMetadata(libkineto::GenericTraceActivity& event,
+                        uint32_t metadataId);
+
   template <class memory_activity_type>
   uint32_t getResourceId(memory_activity_type* activity);
 
@@ -122,6 +125,8 @@ class AiuptiActivityProfilerSession
 
   std::map<std::pair<int64_t, int64_t>, libkineto::ResourceInfo> resourceInfo_;
   std::map<std::pair<uint32_t, uint32_t>, std::string> threadNames_;
+  std::unordered_map<uint32_t, std::vector<uint8_t>> metadataRecords_;
+
   bool hasDeviceResource(uint32_t device, uint32_t id);
   void recordStream(uint32_t device, uint32_t id);
   void recordMemoryStream(uint32_t device, uint32_t id, std::string kind);

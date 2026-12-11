@@ -22,13 +22,17 @@
  * Those portions are licensed under the BSD 3-Clause License; see
  * LICENSE in that repository for the full license text.
  */
+#include <libaiupti/aiupti_activity.h>
+#include <libaiupti/aiupti_metadata.h>
 #include <libaiupti/aiupti_runtime_cbid.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -60,6 +64,16 @@ class RuntimeTraceActivity : public libkineto::GenericTraceActivity {
 
   int64_t submissionFlowId{0};
 };
+
+// Kineto writes metadata keys and quoted values into the trace JSON verbatim,
+// and producers choose both freely, so escape them here. Invalid UTF-8 is
+// replaced rather than allowed to throw.
+inline std::string jsonEscaped(std::string_view text) {
+  const auto dumped =
+      nlohmann::json(std::string(text))
+          .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+  return dumped.substr(1, dumped.size() - 2);  // drop the surrounding quotes
+}
 
 }  // namespace
 
@@ -486,6 +500,54 @@ inline void addCbHardwareMetadata(trace_activity_type& trace_activity,
   trace_activity->addMetadata("cb_idx", activity->cb_idx);
 }
 
+void AiuptiActivityProfilerSession::addEventMetadata(
+    libkineto::GenericTraceActivity& event, uint32_t metadataId) {
+  if (metadataId == 0) return;
+  const auto found = metadataRecords_.find(metadataId);
+  // The record travels separately and can be dropped.
+  if (found == metadataRecords_.end()) return;
+  const auto& bytes = found->second;
+  if (bytes.size() < sizeof(AIUpti_ActivityMetadata)) return;
+  const auto& record =
+      *reinterpret_cast<const AIUpti_ActivityMetadata*>(bytes.data());
+  // Kineto keeps the first value for a key, so arguments this exporter already
+  // set (correlation, stream, ...) cannot be overwritten by a producer's key.
+  AIUpti_MetadataReader reader(record);
+  AIUpti_MetadataEntry entry;
+  while (reader.next(entry)) {
+    const std::string key = jsonEscaped(entry.key);
+    switch (entry.type) {
+      case AIUPTI_METADATA_TYPE_INT64:
+        event.addMetadata(key, entry.int64_value);
+        break;
+      case AIUPTI_METADATA_TYPE_UINT64:
+        event.addMetadata(key, entry.uint64_value);
+        break;
+      case AIUPTI_METADATA_TYPE_DOUBLE:
+        // JSON has no NaN or infinity; keep the information as text.
+        if (std::isfinite(entry.double_value)) {
+          event.addMetadata(key, entry.double_value);
+        } else {
+          event.addMetadataQuoted(key, std::isnan(entry.double_value) ? "nan"
+                                       : entry.double_value > 0       ? "inf"
+                                                                      : "-inf");
+        }
+        break;
+      case AIUPTI_METADATA_TYPE_BOOL:
+        event.addMetadata(key, entry.bool_value);
+        break;
+      case AIUPTI_METADATA_TYPE_STRING:
+        event.addMetadataQuoted(key, jsonEscaped(entry.string_value));
+        break;
+    }
+  }
+  // Entries before a malformed one were kept; the rest are unreadable.
+  if (reader.malformed()) {
+    errors_.push_back("Malformed event metadata record " +
+                      std::to_string(metadataId));
+  }
+}
+
 void AiuptiActivityProfilerSession::handleRuntimeActivity(
     const AIUpti_ActivityAPI* activity, libkineto::ActivityLogger* logger) {
   traceBuffer_.span.opCount += 1;
@@ -690,6 +752,8 @@ void AiuptiActivityProfilerSession::handleRuntimeActivity(
     default:
       break;
   }
+
+  addEventMetadata(*runtime_activity, activity->metadata_id);
   runtime_activity->log(*logger);
 }
 
@@ -1085,6 +1149,10 @@ void AiuptiActivityProfilerSession::handlePtiActivity(
   switch (record->kind) {
     case (uint8_t)AIUPTI_ACTIVITY_KIND_THREAD:
       // Names were collected by the prepass; metadata is not a timeline span.
+      break;
+    case (uint8_t)AIUPTI_ACTIVITY_KIND_METADATA:
+      // Collected by the prepass and attached to its event; not a timeline
+      // span.
       break;
     case (uint8_t)AIUPTI_ACTIVITY_KIND_RUNTIME:
       handleRuntimeActivity(reinterpret_cast<const AIUpti_ActivityAPI*>(record),
