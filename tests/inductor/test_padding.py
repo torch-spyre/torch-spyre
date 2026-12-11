@@ -31,6 +31,7 @@ import sympy
 import torch
 import torch.fx as fx
 from torch._inductor import config as t_inductor_config
+from torch._inductor.exc import InductorError
 from torch._inductor.ir import (
     ComputedBuffer,
     FixedLayout,
@@ -66,6 +67,7 @@ from torch_spyre._inductor.scratchpad import allocator
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad import utils as scratchpad_utils
 from utils_inductor import (
+    expects_raise,
     try_reinterpret_host_shape,
     total_core_split,
     cached_randn,
@@ -73,6 +75,66 @@ from utils_inductor import (
 
 
 Ts = TypeVarTuple("Ts")
+
+
+class TestRestickifyInputLoop(unittest.TestCase):
+    @expects_raise
+    def test_padded_input_clone_rejects_flattened_unaligned_sequence(self) -> None:
+        """Flattened batch/sequence needs a re-base copy for each stick window."""
+        score = (torch.arange(4 * 8 * 8 * 64).reshape(32, 8, 64) % 13).to(
+            torch.float16
+        ) / 64
+        # This view keeps batch and sequence flattened in one physical axis.
+        source = score.to("spyre").reshape(4, 8, 8, 64).permute(0, 2, 1, 3)
+
+        query = torch.zeros((4, 8, 1, 64), dtype=torch.float16).to("spyre")
+
+        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4760
+        with self.assertRaisesRegex(
+            InductorError, "new-stick extent 8 .* requires a re-base copy"
+        ):
+            torch.nn.functional.scaled_dot_product_attention(query, source, source)
+
+    def test_padded_input_clone_in_dynamic_gather_loop(self) -> None:
+        def selected_columns(score, ids, count):
+            def body(carry, tiles):
+                index, weights = tiles
+                return carry + weights.index_select(1, index.squeeze(0)), None
+
+            return for_each_tile(
+                body,
+                (ids, score),
+                dims=(0, None),
+                tile_size=1,
+                init=torch.zeros(
+                    (score.shape[0], 32), device=score.device, dtype=score.dtype
+                ),
+                active_count=count.abs(),
+            )[0]
+
+        ids = torch.tensor([2, 4, 65, 127], dtype=torch.int64)
+        for batch in (1, 8, 32):
+            with self.subTest(batch=batch):
+                torch.compiler.reset()
+                # Binary fractions keep every addition exact in DF16.
+                score = (torch.arange(batch * 128).reshape(batch, 128) % 13).to(
+                    torch.float16
+                ) / 64
+                score_device = score.to("spyre")
+                ids_device = ids[:, None].expand(-1, 32).contiguous().to("spyre")
+                compiled = torch.compile(
+                    selected_columns, fullgraph=True, dynamic=False
+                )
+                for trips in (3, 1, 4):
+                    count = torch.full((1, 32), float(trips)).to("spyre")
+                    actual = compiled(score_device, ids_device, count).cpu()
+                    expected = (
+                        score.float()
+                        .index_select(1, ids[:trips])
+                        .sum(1, keepdim=True)
+                        .expand(batch, 32)
+                    )
+                    torch.testing.assert_close(actual.float(), expected, rtol=0, atol=0)
 
 
 class TestRestickifyInputCoordinate(unittest.TestCase):

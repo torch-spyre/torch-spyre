@@ -106,6 +106,7 @@ from .pass_utils import (
     host_coordinates,
     identify_matmul_inputs,
     is_restickify_coords,
+    join_consumer_loops,
     loop_induction_symbols,
     lower_pad_sequence,
     op_read_writes,
@@ -1404,6 +1405,8 @@ def _clone_input_for_padding(
         insert_before=next(iter(op.origins)),
     )
     _move_ops_before(graph.operations, new_ops, op)
+    # This copy reads the whole input, so it has no per-trip tiled axes.
+    join_consumer_loops(clone_buf, op, tiled=False)
     # The clone of a sliced input starts at 0, not at the offset: shift op's reads.
     clone_read = next(
         r for r in op_read_writes(clone_buf).reads if getattr(r, "name", None)
@@ -1481,6 +1484,15 @@ def _pad_restickify_input(op: Operation, graph: GraphLowering) -> None:
         dim_size = concretize_expr(in_layout.device_layout.device_size[device_dim])
         padded_dim_size = _restickify_input_required_extent(
             coord, in_dep.ranges, out_stick_sym, dtype
+        )
+        # A device axis may flatten several host dimensions even when each host
+        # coordinate has one symbol. Validate that physical read too: padding a
+        # tail after all batches does not create a stick window for each batch.
+        device_coord = device_coordinates(in_layout.device_layout, in_dep, op=op)[
+            device_dim
+        ]
+        _restickify_input_required_extent(
+            device_coord, in_dep.ranges, out_stick_sym, dtype
         )
         if padded_dim_size <= dim_size:
             return
