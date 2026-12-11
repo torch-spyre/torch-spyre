@@ -828,6 +828,71 @@ class TestHbmPoolPlanningPerBundle(unittest.TestCase):
             ranges = _bundle_live_ranges(nodes, {"a"}, lambda name: None)
         self.assertEqual(ranges, {"a": (0, 2)})
 
+    def _two_disjoint_candidates(self):
+        """``a`` dies before ``b`` is written: they share bytes when the program
+        answers."""
+        _make_ftl_buffer("a")
+        _make_ftl_buffer("b")
+        return [
+            _make_snode_with_rw("w_a", writes=["a"], reads=[]),
+            _make_snode_with_rw("r_a", writes=["x"], reads=["a"]),
+            _make_snode_with_rw("w_b", writes=["b"], reads=[]),
+            _make_snode_with_rw("r_b", writes=["y"], reads=["b"]),
+        ]
+
+    def test_disjoint_candidates_get_disjoint_ranges(self):
+        """The control for the fallback tests: with the program answering, ``a``
+        and ``b`` are never live together."""
+        from torch_spyre._inductor.hbm_pool_planning import _bundle_live_ranges
+
+        ranges = _bundle_live_ranges(
+            self._two_disjoint_candidates(), {"a", "b"}, lambda name: None
+        )
+        self.assertLess(ranges["a"][1], ranges["b"][0], ranges)
+
+    def test_program_error_falls_back_to_no_reuse(self):
+        """With the loop checks off (a model compile), a program that cannot be
+        built leaves every candidate live at once: no reuse, and the compile
+        goes on, with a warning that names the error."""
+        from torch_spyre._inductor.hbm_pool_planning import _bundle_live_ranges
+
+        nodes = self._two_disjoint_candidates()
+        with (
+            patch(
+                "torch_spyre._inductor.scheduled_queries.ScheduledProgram.__init__",
+                side_effect=RuntimeError("membership and placement disagree"),
+            ),
+            patch(
+                "torch_spyre._inductor.loop_checker.checking_enabled",
+                return_value=False,
+            ),
+            self.assertLogs(
+                "spyre.inductor.HBM_POOL_PLANNING", level="WARNING"
+            ) as logs,
+        ):
+            ranges = _bundle_live_ranges(nodes, {"a", "b"}, lambda name: None)
+        self.assertEqual(ranges["a"], ranges["b"])
+        self.assertIn("membership and placement disagree", "\n".join(logs.output))
+
+    def test_program_error_raises_with_the_loop_checks_on(self):
+        """Under the loop checks (pytest, ``TORCH_SPYRE_CHECK_LOOPS=1``) the
+        program's error is raised, so a test still catches the compiler bug."""
+        from torch_spyre._inductor.hbm_pool_planning import _bundle_live_ranges
+
+        nodes = self._two_disjoint_candidates()
+        with (
+            patch(
+                "torch_spyre._inductor.scheduled_queries.ScheduledProgram.__init__",
+                side_effect=RuntimeError("membership and placement disagree"),
+            ),
+            patch(
+                "torch_spyre._inductor.loop_checker.checking_enabled",
+                return_value=True,
+            ),
+            self.assertRaisesRegex(RuntimeError, "membership and placement"),
+        ):
+            _bundle_live_ranges(nodes, {"a", "b"}, lambda name: None)
+
 
 class TestHbmPoolPlanningE2E(InductorTestCase):
     """End-to-end compiled-path tests for hbm_pool threading into codegen."""

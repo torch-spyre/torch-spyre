@@ -160,7 +160,15 @@ the pool and the LX allocator agree on lifetimes:
 
 Ops inside one kernel, and a loop's trips, run one after another, so a block
 freed after a buffer's last slot is safe to reuse on the same trip. A buffer
-read in the slot where another is written keeps its block through that slot.
+read in the slot where another is written keeps its block through that slot. LX planning
+relies on the same model: its lifetimes (`buffer_lifetimes` in
+`torch_spyre/_inductor/scratchpad/utils.py`) come from the same engine, and it
+reuses LX bytes inside a loop body the same way.
+
+A program that cannot be built over a bundle (the schedule and the loop
+membership disagree, a compiler bug) raises under the loop checks (pytest, or
+`TORCH_SPYRE_CHECK_LOOPS=1`). Otherwise the pool logs a warning and keeps every
+candidate of that bundle live at once, so none of them share bytes.
 
 The pool's former rule treated a counted loop as one opaque step. It is kept
 as the oracle of a parity test (`tests/inductor/test_scheduled_queries_parity.py`),

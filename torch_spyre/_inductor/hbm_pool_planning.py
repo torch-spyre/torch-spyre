@@ -28,7 +28,7 @@ from .ir import FixedTiledLayout, SpyreEmptyFallback
 from .logging_utils import get_inductor_logger
 from .scheduled_queries import ScheduledProgram
 from .scheduler import CountedLoopSchedulerNode
-from . import config
+from . import config, loop_checker
 
 logger = get_inductor_logger("HBM_POOL_PLANNING")
 
@@ -139,9 +139,24 @@ def _bundle_live_ranges(
     share one storage (``alloc_id_of``, the ``layout.allocation`` an in-place
     alias shares) get the same interval, so the caller allocates the group once.
 
-    A candidate with no interval is live over the whole bundle.
+    A candidate with no interval is live over the whole bundle. A program that
+    cannot be built (the schedule and the loop membership disagree: a compiler
+    bug) raises under the loop checks (``loop_checker.checking_enabled``: pytest
+    or ``TORCH_SPYRE_CHECK_LOOPS=1``). Otherwise every candidate is live at
+    once, so nothing shares bytes, and the compile goes on with a warning.
     """
-    program = ScheduledProgram(nodes, alloc_id_of=alloc_id_of)
+    try:
+        program = ScheduledProgram(nodes, alloc_id_of=alloc_id_of)
+    except (RuntimeError, AssertionError) as e:
+        if loop_checker.checking_enabled():
+            raise
+        logger.warning(
+            "hbm_pool_planning: no loop program for the bundle (%s); its %d "
+            "pool candidate(s) share no bytes",
+            e,
+            len(pool_candidates),
+        )
+        return {name: (0, 0) for name in pool_candidates}
     whole = (0, len(program.ops()) - 1)
     live_ranges: dict[str, tuple[int, int]] = {}
     for name in pool_candidates:
