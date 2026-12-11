@@ -632,22 +632,19 @@ The adopting Project supplies the other half, once:
               - {key: is_total, value: ''}
 ```
 
-The Environment is one device:
+The Environment is one card, and the catalog does not declare it. A card count is not this product's
+noun — every product that measures on one card wants the same request — so it comes from the shared
+catalog the engine ships (`spyre-bench catalogs --path llm`), which the Project names as
+`default_environment: spyre-1card` and a caller passes as `--central`:
 
-```yaml validated in=real-perf-suite/project.yaml
+```yaml validated catalog=llm/environments.yaml
 apiVersion: bench/v1alpha1
 kind: Environment
-metadata:
-  name: one-device
-  description: One accelerator device; the placer decides where.
+metadata: {name: spyre-1card, description: one Spyre card}
 spec:
   devices:
-    requests:
-      - name: cards
-        device_class: spyre/pf
-        count: 1
-  labels:
-    device.count: 1
+    requests: [{name: cards, device_class: spyre/pf, count: 1}]
+  labels: {device.count: 1}
 ```
 
 ### The models (hf-adapters)
@@ -734,10 +731,13 @@ spec:
 
 ### Check it
 
+`real-perf-suite` names the shared `spyre-1card`, so every verb over it takes the shared catalog as
+`--central`; `catalogs/llm` below is what `spyre-bench catalogs --path llm` prints.
+
 ```bash validated
-spyre-bench validate examples/real-perf-suite
-spyre-bench explain matmul_prefill-n4096 --catalog examples/real-perf-suite
-spyre-bench ids --catalog examples/real-perf-suite --inputs
+spyre-bench validate examples/real-perf-suite --central catalogs/llm
+spyre-bench explain matmul_prefill-n4096 --catalog examples/real-perf-suite --central catalogs/llm
+spyre-bench ids --catalog examples/real-perf-suite --central catalogs/llm --inputs
 spyre-bench validate examples/real-perf-suite-models
 spyre-bench explain "gpt2/config=one-block/mode=prefill-only" --catalog examples/real-perf-suite-models
 ```
@@ -758,8 +758,8 @@ synthetic report and compares them ([guide 10](10-contribute.md)). Run it whenev
 ### Nightly
 
 ```bash validated
-spyre-bench plan --catalog examples/real-perf-suite --purpose nightly --select ops-core --arch x86_64 \
-    --subject-id 9b8e17c5-d204-5f60-8a31-2c7f90e4b1d2 --out plan-b-ops-nightly.json
+spyre-bench plan --catalog examples/real-perf-suite --central catalogs/llm --purpose nightly --select ops-core \
+    --arch x86_64 --subject-id 9b8e17c5-d204-5f60-8a31-2c7f90e4b1d2 --out plan-b-ops-nightly.json
 spyre-bench plan --catalog examples/real-perf-suite-models --purpose nightly --select models-nightly --arch x86_64 \
     --subject-id 9b8e17c5-d204-5f60-8a31-2c7f90e4b1d2 --out plan-b-models-nightly.json
 ```
@@ -768,7 +768,7 @@ spyre-bench plan --catalog examples/real-perf-suite-models --purpose nightly --s
 {
   "purpose": "nightly",
   "summary": {"cases": 19, "run": 19, "reuse": 0, "skip": 0},
-  "cases": [{"name": "attention_prefill", "environment": "one-device", "id_mode": "ingest", "id_profile": "kernel"}]
+  "cases": [{"name": "attention_prefill", "environment": "spyre-1card", "id_mode": "ingest", "id_profile": "kernel"}]
 }
 ```
 
@@ -786,8 +786,8 @@ plan: run 12, reuse 0, skip 0
 ### Weekly
 
 ```bash validated
-spyre-bench plan --catalog examples/real-perf-suite --purpose weekly --select ops-extended --arch x86_64 \
-    --subject-id 9b8e17c5-d204-5f60-8a31-2c7f90e4b1d2 --out plan-b-ops-weekly.json
+spyre-bench plan --catalog examples/real-perf-suite --central catalogs/llm --purpose weekly --select ops-extended \
+    --arch x86_64 --subject-id 9b8e17c5-d204-5f60-8a31-2c7f90e4b1d2 --out plan-b-ops-weekly.json
 spyre-bench plan --catalog examples/real-perf-suite-models --purpose weekly --select models-weekly --arch x86_64 \
     --subject-id 9b8e17c5-d204-5f60-8a31-2c7f90e4b1d2 --out plan-b-models-weekly.json
 ```
