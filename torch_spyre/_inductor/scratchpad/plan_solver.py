@@ -102,7 +102,10 @@ class LifetimeBoundBuffer:
     # loop can widen past ``uses`` (a value read inside a loop stays alive
     # through it). ``None`` means the lifetime is the uses' own span. Keep it
     # separate from ``uses``: it changes address overlap, but must not
-    # manufacture reads or inflate residency/spill benefit.
+    # manufacture reads or inflate residency/spill benefit. The lifetime must
+    # contain ``uses``: whoever reassigns ``uses`` must rebuild ``lifetime``
+    # (``start_time``/``end_time`` assert it, since ``__post_init__`` only sees
+    # the uses given at construction).
     lifetime: Optional[tuple[int, int]] = None
     # Buffers that must be placed atomically with this one. Despite the name,
     # this is one-to-many: only the group root carries the complete partner list.
@@ -162,12 +165,22 @@ class LifetimeBoundBuffer:
     @property
     def start_time(self) -> int:
         if self.lifetime is not None:
+            assert self.lifetime[0] <= self.uses[0], (
+                f"buffer {self.name} has lifetime={self.lifetime}, which starts "
+                f"after its first use {self.uses[0]}; whoever reassigned uses "
+                "must rebuild lifetime"
+            )
             return self.lifetime[0]
         return self.uses[0]
 
     @property
     def end_time(self) -> int:
         if self.lifetime is not None:
+            assert self.lifetime[1] >= self.uses[-1] + 1, (
+                f"buffer {self.name} has lifetime={self.lifetime}, which ends "
+                f"before its last use {self.uses[-1]}; whoever reassigned uses "
+                "must rebuild lifetime"
+            )
             return self.lifetime[1]
         return self.uses[-1] + 1
 

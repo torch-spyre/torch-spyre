@@ -1079,6 +1079,8 @@ jobs:
           triggered-at: ''
           pr-number: ''
           trigger-type: perf
+          # No bundle carries run.purpose here; keep it level with bench-mirror's.
+          purpose: on-demand
           platform: x86_64
           artifact-id: ${{ needs.artifact_identity.outputs.record }}
           torch-spyre-dir: ${{ github.workspace }}
