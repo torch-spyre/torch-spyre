@@ -2073,6 +2073,20 @@ class TestSpyre(TestCase):
         self.assertEqual(copied.device.type, "spyre")
         torch.testing.assert_close(copied.cpu(), expected)
 
+    def test_unservable_integer_view_is_rebuilt_on_device(self):
+        """An integer view its layout cannot serve is rebuilt on the device.
+
+        The rebuild flips the sign twice; the device has no ``neg`` on integers
+        ("neg on DataFormats.IEEE_INT32"), only ``add`` and ``mul``, so it
+        multiplies by -1 twice. int64 is held as int32 on the device."""
+        for dtype in (torch.int32, torch.int64):
+            with self.subTest(dtype=dtype):
+                base_cpu = torch.arange(2 * 8 * 40, dtype=dtype).reshape(2, 8, 40) - 300
+                view = base_cpu.to("spyre").reshape(2, 320)  # cuts the stick dim
+                torch.testing.assert_close(
+                    (view + 1).cpu(), base_cpu.reshape(2, 320) + 1
+                )
+
     def test_unsupported_d2d_dtype_conversion_falls_back(self):
         """Unsupported native D2D pairs retain the CPU fallback behavior."""
         from torch_spyre._C import ElementArrangement, get_spyre_tensor_layout

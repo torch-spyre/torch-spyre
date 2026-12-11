@@ -731,7 +731,8 @@ def _typecast_layouts(
     as ``_default_pointwise_layout`` handles it (#6557): the input's stick is first
     relocated densely onto a dim the read leaves alone, and the layouts below are
     derived from that; failing that, the output takes the sparse layout.
-    ``compute_restickify_needed`` picks the same targets for the input edge.
+    ``compute_restickify_needed`` picks the same targets for the input edge. An
+    fp8 (QFP8CH) output takes neither and keeps no candidate for such a read.
 
     A read that can take the source's layout (``_can_rescale_input_stl``)
     rescales it (``rescale_stl_for_dtype``), keeping all its device dims. A slice
@@ -747,6 +748,14 @@ def _typecast_layouts(
     in_device_coords = try_device_coordinates(stl, dep, None)
     relocated = None
     if in_device_coords is None:
+        if output.dtype == torch.float8_e4m3fn:
+            # Neither fallback for a QFP8CH output. A sparse layout does not
+            # carry the arrangement, and a relocated stick lands on a dim the
+            # fp8 matmul reading this output cannot contract over
+            # (_find_quantized_candidate needs the contraction dim on the
+            # stick), which a QFP8CH tensor cannot be restickified back from.
+            # The cast stays unsupported for such a read, as before #6557.
+            return []
         # As in _default_pointwise_layout: a dense relocation of the stick may
         # serve the read, and the candidates below are then derived from it.
         relocated = (
@@ -758,15 +767,11 @@ def _typecast_layouts(
             stl = relocated
             in_device_coords = try_device_coordinates(stl, dep, None)
     if in_device_coords is None:
-        if (
-            output.dtype != torch.float8_e4m3fn
-            and sparse_target_for_unservable_read(stl, in_layout, dep) is not None
-        ):
+        if sparse_target_for_unservable_read(stl, in_layout, dep) is not None:
             # As in _default_pointwise_layout: compute_restickify_needed moves the
             # input to its sparse layout, and the output is sparse on its own host
             # dims. A sparse stick holds one element at any width, so the cast
-            # needs no rescale. Not for QFP8CH, whose arrangement a sparse layout
-            # does not carry.
+            # needs no rescale.
             # TODO(#5872): offer this next to the normal candidates, not early.
             return [sparse_stl_from_host(output, output.dtype)]
         # This input layout cannot address the read, e.g. a row read of a layout

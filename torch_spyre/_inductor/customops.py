@@ -20,7 +20,7 @@ import torch._higher_order_ops.effects
 from torch._inductor.fx_passes.reinplace import InplaceableOp, inplaceable_ops
 from torch._prims_common import canonicalize_dim
 
-from torch_spyre.ops.eager import compile_once
+from torch_spyre.ops.eager import _materialize_cast_input, compile_once
 from torch_spyre.ops.fallbacks import warn_fallback
 
 from .constants import FP8_E4M3FN_MAX
@@ -662,7 +662,18 @@ def to_dtype_d2d(
     converted tensor (rather than mutating a preallocated destination) also lets
     ``propagate_layouts`` attach the conversion's staggered element arrangement
     to the compiled graph's output layout.
+
+    A view whose device layout cannot serve its own shape (a reshape that cuts
+    the stick dim, such as ``x.reshape(1, 64, 160, 160)`` of a ``(1, 64, 25600)``
+    fp16 tensor) is copied first, as for every other eager op
+    (``_materialize_cast_input``); read through its base's layout, the
+    conversion's stick expression is rejected (#6659).
     """
+    prepared = _materialize_cast_input(src, dtype)
+    if prepared is not src:
+        if prepared.dtype == dtype:
+            return prepared  # a bool view rebuilt as float16, cast with .half()
+        src, src_off = prepared, prepared.storage_offset()
     with torch._dynamo.config.patch(specialize_int=True):
         return compiled(src, dtype, src_off)
 

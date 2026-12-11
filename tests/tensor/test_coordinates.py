@@ -2042,13 +2042,40 @@ class TestTypecastOfUnservableRead(TestCase):
                 self.assertTrue(needed)
                 self.assertIsNotNone(target, "the sparse restickify is infeasible")
 
-    def test_an_fp8_output_does_not_take_the_sparse_layout(self):
-        # A sparse layout carries the STANDARD arrangement, not QFP8CH, so an fp8
-        # cast of such a read is left without a candidate, as before #6557.
-        stl, host, dep, output, output_dep = self._reshape_read(
-            (1, 2, 4, 8, 7), (1, 8, 56), torch.float8_e4m3fn
-        )
-        self.assertEqual(_typecast_layouts(output, output_dep, dep, host, stl), [])
+    def test_an_fp8_output_takes_neither_fallback(self):
+        # A QFP8CH output is read by the fp8 matmul, which needs its contraction
+        # dim on the stick, and cannot be restickified; a sparse layout does not
+        # carry the arrangement. So an fp8 cast of such a read keeps no
+        # candidate, as before #6557, and the relocation is not even tried. The
+        # first case has a free dim, so a relocation exists for it.
+        import torch_spyre._inductor.propagate_layouts as propagate_layouts
+
+        cases = [((2, 8, 40), (2, 320), True), ((1, 2, 4, 8, 7), (1, 8, 56), False)]
+        for in_shape, out_shape, has_relocation in cases:
+            with self.subTest(in_shape=in_shape, out_shape=out_shape):
+                stl, host, dep, output, output_dep = self._reshape_read(
+                    in_shape, out_shape, torch.float8_e4m3fn
+                )
+                self.assertEqual(
+                    dense_relocation_serves_read(stl, host, dep) is not None,
+                    has_relocation,
+                )
+                with (
+                    mock.patch.object(
+                        propagate_layouts,
+                        "dense_relocation_serves_read",
+                        wraps=dense_relocation_serves_read,
+                    ) as relocate,
+                    mock.patch.object(
+                        propagate_layouts,
+                        "sparse_target_for_unservable_read",
+                        wraps=sparse_target_for_unservable_read,
+                    ) as sparse,
+                ):
+                    layouts = _typecast_layouts(output, output_dep, dep, host, stl)
+                self.assertEqual(layouts, [])
+                relocate.assert_not_called()
+                sparse.assert_not_called()
 
     def test_a_read_the_input_serves_never_consults_the_fallbacks(self):
         # The fallbacks run only where the rule used to return no candidates: a
