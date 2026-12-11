@@ -55,7 +55,11 @@ from torch._inductor.ir import (
     StorageBox,
     TensorBox,
 )
-from torch._inductor.ops_handler import DefaultHandler, WrapperHandler
+from torch._inductor.ops_handler import (
+    DefaultHandler,
+    KernelFormatterHandler,
+    WrapperHandler,
+)
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.graph import GraphLowering
 from torch._inductor.utils import sympy_subs
@@ -1706,60 +1710,46 @@ def indirect_sizes_from_op(
     return sizes
 
 
-class _LoadSentinel:
-    """Opaque token returned by load(); carries the buffer name through ops."""
-
-    def __init__(self, name: str):
-        self.name = name
-
-
-class _IndirectIndexFinder:
+class _IndirectIndexFinder(KernelFormatterHandler):
     """Re-executes inner_fn to map each indirect load to its index buffer and valid range.
 
     Inductor bakes the index range into the inner_fn closure as the size argument to
     ops.indirect_indexing() — invisible in printed IR, only accessible by re-execution.
     This handler intercepts those calls to recover both the source buffer name and the size.
+
+    It names values ``tmpN`` the way the tracing in ``extract_read_writes`` does, so an
+    indirect index is the same symbol as in the op's read deps. A wrapper an earlier
+    pass put on ``inner_fn`` that routes loads by their dep index (restickify's
+    ``InputEdgeSwapHandler``) then routes the loads here as it does for the deps.
     """
 
     def __init__(self):
         from torch._inductor.ops_handler import MockHandler
 
-        self._mock = MockHandler()
-        self._pending_indirect_index_buf: str | None = None
-        self._pending_indirect_index_size: int | None = None
+        super().__init__(MockHandler())
+        # The buffer each loaded value came from, by the value's name.
+        self._loaded_from: dict[str, str] = {}
+        # The index buffer and valid range behind each indirect index symbol.
+        self._index_source: dict[sympy.Symbol, tuple[str, int]] = {}
         self.indirect_index_by_buf: dict[str, str] = {}
         self.indirect_index_size_by_buf: dict[str, int] = {}
 
     def load(self, name: str, index):
-        if self._pending_indirect_index_buf is not None:
-            if self._pending_indirect_index_size is None:
-                raise Unsupported(
-                    f"indirect_indexing() set pending buf {self._pending_indirect_index_buf!r} "
-                    "but did not set pending size; single-slot protocol violated"
-                )
-            self.indirect_index_by_buf[name] = self._pending_indirect_index_buf
-            self.indirect_index_size_by_buf[name] = self._pending_indirect_index_size
-            self._pending_indirect_index_buf = None
-            self._pending_indirect_index_size = None
-        return _LoadSentinel(name)
+        for symbol in sympy.sympify(index).free_symbols:
+            source = self._index_source.get(symbol)
+            if source is not None:
+                self.indirect_index_by_buf[name] = source[0]
+                self.indirect_index_size_by_buf[name] = source[1]
+        value = super().load(name, index)
+        self._loaded_from[str(value)] = name
+        return value
 
     def indirect_indexing(self, index_var, size, check=True, wrap_neg=True):
-        # Assumes load() is called immediately after — Inductor's aten.index
-        # lowering always emits indirect_indexing() directly before the
-        # consuming load(), so the single slot is never overwritten in between.
-        if isinstance(index_var, _LoadSentinel):
-            if self._pending_indirect_index_buf is not None:
-                raise Unsupported(
-                    f"indirect_indexing({index_var.name}) called before load() consumed "
-                    f"the previous pending slot ({self._pending_indirect_index_buf}); "
-                    "chained indirect indexing is not supported"
-                )
-            self._pending_indirect_index_buf = index_var.name
-            self._pending_indirect_index_size = indirect_index_range(size)
-        return sympy.S.Zero
-
-    def __getattr__(self, attr):
-        return getattr(self._mock, attr)
+        symbol = super().indirect_indexing(index_var, size, check, wrap_neg)
+        source = self._loaded_from.get(str(index_var))
+        if source is not None:
+            self._index_source[symbol] = (source, indirect_index_range(size))
+        return symbol
 
 
 def _find_indirect_index_bufs(

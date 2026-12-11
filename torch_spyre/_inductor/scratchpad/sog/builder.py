@@ -65,6 +65,7 @@ from torch_spyre._inductor.scratchpad.sog.nodes import (
     ComputeNode,
     InputNode,
     OpNode,
+    PointwiseNode,
     ScatterNode,
     coarse_tile_local,
     iteration_axes,
@@ -80,6 +81,7 @@ from torch_spyre._inductor.scratchpad.sog.solve_facts import SolveReadOptions
 from torch_spyre._inductor.scratchpad.sog.steps import Restickify, Step
 from torch_spyre._inductor.scratchpad.sog.sticks import candidates_by_stick
 from torch_spyre._inductor.scratchpad.sog.tiling import TileAxis, TileSpec
+from torch_spyre._inductor.scratchpad.utils import is_loop_carry_storage
 from torch_spyre._inductor.work_division import (
     TensorDep,
     _has_span_floors,
@@ -280,10 +282,16 @@ class _Build:
         self.program = LoopProgram(lowering)
         self.op_of = {op.get_name(): op for op in self.leaf_ops}
         self.deferred = deferred_work_division(lowering)
+        relayouts = {
+            name for name, op in self.op_of.items() if is_restickify_op(op, lowering)
+        }
+        # A loop carry's storage is written again by its update, so it is a node of
+        # its own even when its first value is a relayout copy.
+        self.relayout_nodes = {
+            name for name in relayouts if is_loop_carry_storage(self.op_of[name])
+        }
         self.restickify_ops = {
-            name: op
-            for name, op in self.op_of.items()
-            if is_restickify_op(op, lowering)
+            name: self.op_of[name] for name in relayouts - self.relayout_nodes
         }
         self.node_of: dict[str, OpNode] = {}
         self.step_of: dict[str, Restickify] = {}
@@ -367,6 +375,8 @@ class _Build:
         node = self.factory.make(op)
         node.loop_path = counted_loop_path(op)
         node.stick = self._stick(node, op)
+        if isinstance(node, PointwiseNode) and node.name in self.relayout_nodes:
+            node.relayout = True
         if isinstance(node, ComputeNode):
             node.work_split = committed_work_split(
                 op, node.axes, self.deferred, self.divisions_pinned

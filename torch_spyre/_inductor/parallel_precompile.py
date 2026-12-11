@@ -434,11 +434,20 @@ def _count_time_limited_solves() -> None:
     """Child: count the LX planning solves that stop at ``cpsat_time_limit_seconds``.
 
     CP-SAT then returns the best feasible plan it found (status ``FEASIBLE``, not
-    ``OPTIMAL``), and the FX graph cache keeps that plan for every later start.
+    ``OPTIMAL``), and the FX graph cache keeps that plan for every later start. The
+    solver module loads OR-Tools, so it is imported only when the first plan asks
+    the allocator's ``family_for`` for a family, and the hook sits there.
     """
-    from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
+    from torch_spyre._inductor.scratchpad import allocator
 
-    _hook_time_limited_solves(OrToolsFamily)
+    original = allocator.family_for
+
+    def family_for(solver: str, hardware: Any) -> Any:
+        made = original(solver, hardware)
+        _hook_time_limited_solves(type(made))
+        return made
+
+    allocator.family_for = family_for
 
 
 def _hook_time_limited_solves(cls: type) -> None:

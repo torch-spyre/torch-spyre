@@ -21,6 +21,7 @@ enumerator, the passes that divide before planning, and ``check_decisions``.
 """
 
 import dataclasses
+import itertools
 import math
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any
@@ -822,20 +823,34 @@ class StickTable:
 
 def _pointwise_sticks(node: PointwiseNode) -> StickTable:
     """Every input that indexes the out stick axis sticks on it; one that does not
-    (a broadcast over it) has no stick axis."""
+    (a broadcast over it) has no stick axis. A relayout copy moves the stick, so
+    its sticks are any axes of its ports, and a QFP8WT output may read inputs with
+    no stick axis."""
+    if node.relayout:
+        choices = [(*port.axis_map, None) for port in (node.out, *node.inputs)]
+        return StickTable(
+            ("out", *(port.name for port in node.inputs)),
+            frozenset(itertools.product(*choices)),
+        )
     rows = {
         (axis, *(axis if axis in port.axis_map else None for port in node.inputs))
         for axis in node.out.axis_map
     }
     rows.add((None, *(None for _ in node.inputs)))
+    if PortFact.QFP8WT in node.out.facts:
+        # The quantize that writes a QFP8WT weight builds its 2D stick from any
+        # input, as for an N of size one, whose input has no stick axis.
+        rows |= {(axis, *(None for _ in node.inputs)) for axis in node.out.axis_map}
     return StickTable(("out", *(port.name for port in node.inputs)), frozenset(rows))
 
 
 def _matmul_sticks(node: MatmulNode) -> StickTable:
     """``x`` sticks on K, ``y`` and the output on N. With N of size one no axis walks
-    N, so ``y`` and the output have no stick axis."""
+    N, so ``y`` and the output have no stick axis, except that a QFP8WT ``y`` keeps
+    its own 2D stick, on K, as ``propagate_layouts`` gives it."""
     n = node.n if node.n in node.y.axis_map else None
-    return StickTable(("out", "x", "y"), frozenset({(n, node.k, n)}))
+    y = node.k if n is None and PortFact.QFP8WT in node.y.facts else n
+    return StickTable(("out", "x", "y"), frozenset({(n, node.k, y)}))
 
 
 STICK_RULES: dict[Restriction, Callable[[Any], StickTable]] = {

@@ -511,6 +511,9 @@ class PointwiseNode(ComputeNode):
     # many times the op runs; ``None`` and ``1`` when there is no such copy.
     direct_read: tuple[MemoryDep, FixedTiledLayout] | None = None
     loop_trips: int = 1
+    # A copy that moves the stick, kept as a node of its own (a loop carry's
+    # storage): its input and output stick on any axes.
+    relayout: bool = False
 
     @classmethod
     def matches(cls, op: "Operation | Buffer") -> bool:
@@ -571,7 +574,7 @@ class MatmulNode(ComputeNode):
 @dataclass(eq=False, kw_only=True)
 class ReductionNode(ComputeNode):
     RESTRICTIONS = Restriction.WHOLE_STICKS | Restriction.MULTI_AXIS_REDUCTION_UNSPLIT
-    src: InPort
+    src: InPort | None  # None: an empty reduction reads nothing
     others: tuple[InPort, ...] = ()  # the reads after the first: a conv's weights
     # The dims a cross-shard ring reduction splits (sharded_hbm), ``None`` when the
     # op is not one.
@@ -586,11 +589,11 @@ class ReductionNode(ComputeNode):
         cls, op: ComputedBuffer, axes: dict[sympy.Symbol, Axis]
     ) -> dict[str, Any]:
         reads = _memory_reads(op)
-        if not reads:
-            raise Unsupported(f"{op.get_name()}: a reduction that reads nothing")
-        src, *others = reads
+        # A reduction over no elements (an empty output) loads nothing: Inductor
+        # folds the body to its constant.
+        src, *others = reads or [None]
         return {
-            "src": _in_port("src", 0, src, op, axes),
+            "src": None if src is None else _in_port("src", 0, src, op, axes),
             "others": tuple(
                 _in_port(f"other{i}", i, dep, op, axes)
                 for i, dep in enumerate(others, start=1)
@@ -779,7 +782,7 @@ class ScatterNode(ComputeNode):
     RESTRICTIONS = Restriction.WHOLE_STICKS | Restriction.INDIRECT_ACCESS
     dest: InPort
     index: InPort
-    values: InPort
+    values: InPort | None  # None: the scatter stores a constant
     # As for a gather, for the destination's data dims.
     shared_data_syms: "frozenset[sympy.Symbol] | Unsupported" = frozenset()
     partial_entry_syms: "frozenset[sympy.Symbol] | Unsupported" = frozenset()
@@ -801,11 +804,16 @@ class ScatterNode(ComputeNode):
             value_names = {dep.name for dep in op.data.get_reads()}
             index_names = {d.name for d in reads if d.name not in value_names}
         index = _single([d for d in reads if d.name in index_names], "index", op)
-        values = _single([d for d in reads if d.name not in index_names], "values", op)
+        # A scatter of a constant (``scatter_(dim, index, value)``) reads only its
+        # index.
+        value_reads = [d for d in reads if d.name not in index_names]
+        values = _single(value_reads, "values", op) if value_reads else None
         return {
             "dest": _destination_port("dest", 0, op, axes),
             "index": _in_port("index", 1, index, op, axes),
-            "values": _in_port("values", 2, values, op, axes),
+            "values": None
+            if values is None
+            else _in_port("values", 2, values, op, axes),
             "shared_data_syms": _derived(shared_indirect_data_syms, op),
             "partial_entry_syms": _derived(partial_index_entry_syms, op),
         }
