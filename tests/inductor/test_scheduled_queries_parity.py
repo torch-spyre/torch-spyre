@@ -59,6 +59,7 @@ from unittest import mock
 
 import pytest
 from torch._inductor.scheduler import FusedSchedulerNode
+from torch._inductor.virtualized import V
 
 from torch_spyre._inductor import config
 from torch_spyre._inductor import hbm_pool_planning as hbm
@@ -304,7 +305,18 @@ def _at_pool(case: str, lx: bool) -> list[dict]:
     def live_ranges(nodes, pool_candidates, alloc_id_of):
         taken = real(nodes, pool_candidates, alloc_id_of)
         legacy = legacy_live_ranges(nodes, pool_candidates, alloc_id_of)
-        records.append(_bundle_record(nodes, legacy, alloc_id_of, taken))
+        record = _bundle_record(nodes, legacy, alloc_id_of, taken)
+        # What the byte check needs: the pool writes "hbm_pool" into each
+        # allocation dict after this returns, so the dict is read after compile.
+        record["placement"] = {
+            name: (
+                iv,
+                hbm._compute_size_bytes(name),
+                V.graph.get_buffer(name).get_layout().allocation,
+            )
+            for name, iv in taken.items()
+        }
+        records.append(record)
         return taken
 
     post_fusion = ts_passes.CustomPostFusionPasses.__call__
@@ -396,6 +408,28 @@ def test_storage_interval_inside_pool_range(case, lx):
     assert not not_taken, (
         f"{case} (lx={lx}): pool range is not the program's: {not_taken}"
     )
+
+
+@pytest.mark.parametrize("case, lx", _PARAMS)
+def test_live_storages_never_share_pool_bytes(case, lx):
+    """Two pooled storages whose slot intervals overlap are live at once, so their
+    pool bytes ``[offset, offset + size)`` must be disjoint. Aliases share one
+    allocation dict and are one storage."""
+    clashes = []
+    for i, r in enumerate(_at_pool(case, lx)):
+        storages: dict[int, tuple] = {}
+        for name, (iv, size, allocation) in r.get("placement", {}).items():
+            offset = allocation.get("hbm_pool")
+            if offset is not None:
+                storages.setdefault(id(allocation), (name, iv, offset, size))
+        placed = sorted(storages.values())
+        for j, (a, a_iv, a_off, a_size) in enumerate(placed):
+            for b, b_iv, b_off, b_size in placed[j + 1 :]:
+                live_together = a_iv[0] <= b_iv[1] and b_iv[0] <= a_iv[1]
+                share_bytes = a_off < b_off + b_size and b_off < a_off + a_size
+                if live_together and share_bytes:
+                    clashes.append((f"bundle{i}", a, a_iv, b, b_iv))
+    assert not clashes, f"{case} (lx={lx}): {clashes}"
 
 
 @pytest.mark.parametrize("case, lx", _PARAMS)

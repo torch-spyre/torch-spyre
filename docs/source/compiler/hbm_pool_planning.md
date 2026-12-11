@@ -161,7 +161,8 @@ read in the slot where another is written keeps its block through that slot.
 
 The pool's former rule treated a counted loop as one opaque step. It is kept
 as the oracle of a parity test (`tests/inductor/test_scheduled_queries_parity.py`),
-which checks that every interval lies inside it.
+which checks that every interval lies inside it and that no two live storages
+share pool bytes.
 
 Only bundles with at least one pool-eligible buffer get an entry in
 `V.graph.hbm_pool_sizes`; bundles with no pool candidates get no pool
