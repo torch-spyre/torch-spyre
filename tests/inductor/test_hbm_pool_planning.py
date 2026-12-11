@@ -34,7 +34,7 @@ from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
-from test_loop_queries import _Op
+from loop_stub_ops import _Op
 from utils_inductor import mock_backend_compiler
 
 from torch_spyre._C import ElementArrangement, SpyreTensorLayout
@@ -769,7 +769,7 @@ class TestHbmPoolPlanningPerBundle(unittest.TestCase):
         hbm_pool_planning([bundle])
 
         self.assertEqual(self._offset("a"), self._offset("b"))
-        self.assertNotIn(self._offset("x"), {self._offset("a")})
+        self.assertNotEqual(self._offset("x"), self._offset("a"))
 
     def test_count_buffer_is_not_reused_while_the_loop_runs(self):
         """A loop's count buffer is read only by the loop node (a fake StarDep,

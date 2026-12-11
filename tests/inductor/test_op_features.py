@@ -899,7 +899,8 @@ class SymbolicTileCountCostTest(TestCase):
 
 
 def test_loop_trip_counts_a_non_member_in_a_built_body():
-    from test_loop_queries import _Op, _node
+    from loop_stub_ops import _Op
+    from test_loop_queries import _node
 
     from torch_spyre._inductor.cost_features import _loop_features
     from torch_spyre._inductor.loop_queries import LoopProgram
@@ -910,7 +911,7 @@ def test_loop_trip_counts_a_non_member_in_a_built_body():
 
 
 def test_loop_trip_without_a_program_keeps_a_pending_op_s_levels():
-    from test_loop_queries import _Op
+    from loop_stub_ops import _Op
 
     from torch_spyre._inductor.cost_features import _loop_features
 
@@ -921,7 +922,7 @@ def test_loop_trip_without_a_program_keeps_a_pending_op_s_levels():
 def _built(*ops):
     """``ops`` collapsed into built nodes (facts recorded, chains set): the graph
     and its program."""
-    from test_loop_queries import _U
+    from loop_stub_ops import _U
 
     from torch_spyre._inductor.loop_node import collapse
     from torch_spyre._inductor.loop_queries import LoopProgram
@@ -932,7 +933,7 @@ def _built(*ops):
 
 
 def test_loop_trip_without_a_program_raises_for_a_built_node_member():
-    from test_loop_queries import _Op
+    from loop_stub_ops import _Op
 
     from torch_spyre._inductor.cost_features import LoopProgramRequired, _loop_features
     from torch_spyre._inductor.loop_facts import in_built_node
@@ -954,7 +955,7 @@ def test_a_stand_in_is_priced_as_the_op_it_stands_in_for():
     program the built-node rule applies to that op."""
     import copy
 
-    from test_loop_queries import _Op
+    from loop_stub_ops import _Op
 
     from torch_spyre._inductor.cost_features import LoopProgramRequired, _loop_features
 
@@ -972,7 +973,7 @@ def test_extract_op_features_forwards_the_program_to_the_loop_trip():
     """The real extractor, on a non-member placed in a built body: only the program
     sees the body's trips, so dropping its forwarding prices the op once."""
     import torch
-    from test_loop_queries import _Op
+    from loop_stub_ops import _Op
 
     from torch_spyre._inductor.cost_features import extract_op_features
     from torch_spyre._inductor.loop_queries import LoopProgram

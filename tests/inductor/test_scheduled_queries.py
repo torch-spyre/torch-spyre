@@ -28,7 +28,8 @@ from torch._inductor.scheduler import (
 )
 from torch.utils._ordered_set import OrderedSet
 
-from test_loop_queries import _mutation, _Op, _storage
+from loop_stub_ops import _Op
+from test_loop_queries import _mutation, _storage
 from torch_spyre._inductor.loop_node import LoopCarryRecord, LoopNode
 from torch_spyre._inductor.scheduled_queries import ScheduledProgram
 from torch_spyre._inductor.scheduler import CountedLoopSchedulerNode
