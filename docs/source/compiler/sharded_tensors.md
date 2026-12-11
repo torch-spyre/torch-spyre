@@ -322,18 +322,23 @@ whole-tensor copies close to the cores that read them:
 Shard *c* is allocated in domain `c % D`, so with either localized layout core
 *c* reads a copy in the domain of its own shard. The copies cost *D* or
 `SENCORES` times the tensor's device bytes: use them for small operands read
-by every core (biases, scales, replicated weights). The receipt
-(`replication_info`) records the locality, the copy count and the core map,
-and all three are part of the compile signature, so the three layouts never
-share a compiled entry, even on a one-domain backend. In a sharded kernel
-each core reads its own copy (see the placement table above).
+by every core (biases, scales, replicated weights). Localized replicas are
+opt-in, and on the current stack they have measured slower than unified for small
+add and mm operations. The receipt (`replication_info`) records the locality,
+the copy count and the core map, and all three are part of the compile signature,
+so the three layouts never share a compiled entry, even on a one-domain backend.
+In a sharded kernel each core reads its own copy (see the placement table above).
 
 Reads of a localized replica see copy 0, an ordinary unified tensor
 (`.cpu()` and eager reads are unchanged). Writes must reach every copy:
 `copy_` from the CPU and `fill_` of the whole tensor write all of them;
 anything else that would write one copy (a copy from the device or into a
 view, a fill of a view, `resize_`, `set_`, and in-place writes in a compiled
-graph) fails closed. `locality` with a `Shard` placement raises `ValueError`.
+graph) fails closed. A `copy_` or `fill_` that fails partway (an allocation
+or transfer error) may already have written some copies: after it, the
+replica's contents are undefined, and the whole tensor must be written again
+before it is read or launched. `locality` with a `Shard` placement raises
+`ValueError`.
 
 The tag costs compiles today: the same bias used once as a plain tensor and
 once as `Replicate()` compiles twice, to a bit-identical kernel. That
