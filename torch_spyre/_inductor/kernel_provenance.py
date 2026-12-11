@@ -89,6 +89,7 @@ _EXPECTED_TENSOR_ARG_SCHEMA = {
     "non_unified_shard_bytes": "int",
     "non_unified_shard_dim": "Symbol | None",
     "non_unified_local_size": "list[int] | None",
+    "non_unified_host_symbols": "list[object] | None",
     "stride_map": "list[int] | None",
 }
 _EXPECTED_TENSOR_WORK_DIVISION_SCHEMA = {

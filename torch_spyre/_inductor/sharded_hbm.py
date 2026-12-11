@@ -1542,6 +1542,34 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
                     f"shard dim {op_shard_dim} and must divide into "
                     f"{group_size} slices"
                 )
+            # The within-shard slice offset is computed against the unpadded
+            # row-major walk of the shard's local host shape (codegen,
+            # _within_shard_offset), so the chunk's default device layout
+            # must be stick-dense: no padding between host elements. A
+            # non-stick-multiple innermost extent pads (a [4, 32, 24] fp16
+            # shard becomes device_size [32, 1, 4, 64]: 8192 device elements
+            # for 3072 host elements) and the offsets land in the padding
+            # -- measured: silent wrong values. _check_shard_layout's
+            # whole-stick clause only covers an innermost shard dim, so the
+            # density is checked here for groups.
+            from torch_spyre._C import SpyreTensorLayout
+
+            local = list(size)
+            local[op_shard_dim] //= placement.num_shards
+            dense = math.prod(local) == math.prod(
+                SpyreTensorLayout(local, op.get_dtype()).device_size
+            )
+            if not dense:
+                raise Unsupported(
+                    f"{name}: subcore groups need a stick-dense shard (the "
+                    f"chunk's default device layout must hold exactly the "
+                    f"shard's {math.prod(local)} elements, no stick padding); "
+                    f"shard-local shape {local} of {size} pads"
+                )
+            # TODO(#7159): a broadcast sharded operand whose rows do not
+            # span the op's within dim (e.g. [1, C] Shard(1) beside [R, C])
+            # is rejected conservatively by _require_sharded_pointwise_read
+            # under groups; admitting it needs its own local-layout math.
             op.shard_within_dim = write_dims[0]
         op.shard_pinned_splits = {sym: placement.num_shards}
         placements[name] = out_placement

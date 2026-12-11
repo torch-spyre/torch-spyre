@@ -2873,3 +2873,61 @@ def test_compiled_add_with_subcore_group(launched):
         a_cpu.to("spyre"), b_cpu.to("spyre")
     ).cpu()
     assert torch.equal(c.cpu(), expected)
+
+
+@requires_emulation
+@pytest.mark.parametrize("shape", [(4, 256, 24), (8, 512, 40)])
+@expects_raise
+def test_subcore_groups_reject_a_padded_shard_layout(launched, shape):
+    """A shard whose default device layout pads (a non-stick-multiple
+    innermost extent) cannot take a subcore group (#7159).
+
+    The within-shard slice offset is computed against the unpadded
+    row-major walk of the shard's local host shape, so a padded chunk
+    would land offsets in the padding -- measured: silent wrong values.
+    The same shapes at group size 1 stay bit-exact (the plain
+    one-core-per-shard path never computes an offset).
+    """
+
+    n = 8
+    sencores = num_shards()
+    if sencores % n or sencores <= n:
+        pytest.skip(f"needs SENCORES a multiple of {n} above {n} (got {sencores})")
+
+    torch.manual_seed(0)
+    a_cpu = torch.randn(*shape, dtype=torch.float16)
+    a = _sharded(a_cpu, 1, n)
+
+    with pytest.raises(RuntimeError, match="stick-dense shard"):
+        torch.compile(lambda x: x * 2, dynamic=False)(a)
+
+
+@requires_emulation
+def test_eager_ops_on_a_subcore_group():
+    """The eager path is core-count agnostic: with a group of subcores per
+    shard (#7159), clone, eager pointwise and the device-to-host copy are
+    bit-exact (each shard is still one chunk worked by its owner)."""
+
+    n = 8
+    sencores = num_shards()
+    if sencores % n or sencores <= n:
+        pytest.skip(f"needs SENCORES a multiple of {n} above {n} (got {sencores})")
+
+    # DL16-exact sources (integers below 1024, the suite convention): a
+    # round-trip through the device rounds randn-scale values, so a CPU
+    # reference would false-fail on healthy hardware.
+    rows, cols = 16, 64 * n
+    # Both operands and their sum stay whole numbers below 1024, the
+    # DL16-exact range (see _box_source).
+    a_cpu = (_box_source((rows, cols), torch.float16) % 500).to(torch.float16)
+    b_cpu = (_box_source((rows, cols), torch.float16) % 500).to(torch.float16)
+    a, b = _sharded(a_cpu, 1, n), _sharded(b_cpu, 1, n)
+
+    cloned = a.clone()
+    assert torch.spyre.is_sharded(cloned)
+    assert torch.spyre.sharding_info(cloned).num_shards == n
+    assert torch.equal(cloned.cpu(), a_cpu)
+
+    c = a + b
+    assert torch.spyre.is_sharded(c)
+    assert torch.equal(c.cpu(), a_cpu + b_cpu)

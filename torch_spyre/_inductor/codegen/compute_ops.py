@@ -931,6 +931,23 @@ def generate_sdsc(
                         f"the within-shard slice offset (local size "
                         f"{local_size}, dim order {dim_order})"
                     )
+                # Identity-dim_order assertion (#7159): the offset math
+                # walks dim_order positionally against the shard's host
+                # shape, so the emitted dim order must be the host dims
+                # outermost-first. The planner's host-dim symbols (mapped
+                # to labels) pin it; ambiguous positions (None) are
+                # skipped, and a mismatch fails closed.
+                expected = tensor.non_unified_dim_labels
+                if expected is not None and len(expected) == len(dim_order):
+                    for i, want in enumerate(expected):
+                        if want is not None and dim_order[i] != str(want):
+                            raise Unsupported(
+                                f"non-unified arg {tensor.arg_index}: the "
+                                f"emitted dim order {dim_order} is not the "
+                                f"host dims in order (expected {want} at "
+                                f"position {i}); cannot compute the "
+                                "within-shard slice offset"
+                            )
             else:
                 # Group size 1 (or an undivided within dim): every core's
                 # slice is a whole shard and the offset is 0 for every core;
