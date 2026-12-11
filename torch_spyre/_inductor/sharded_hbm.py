@@ -24,8 +24,9 @@ Two op kinds are admitted:
 - pointwise ops whose sharded operands have the op's shape, or broadcast to
   it along non-shard dims (each core's shard broadcasts locally), or differ
   from it only by size-1 dims (an in-graph ``unsqueeze``/``squeeze`` of a
-  non-shard dim): the result is sharded on the op dim the operands' shard
-  dim lands on.
+  non-shard dim), or are a box of a larger operand (an in-graph slice of
+  non-shard dims in whole sticks, ``x[:, 64:128]``): the result is sharded
+  on the op dim the operands' shard dim lands on.
   Such an op may also read *unsharded* operands, which act as read-only
   replicas: a scalar constant, or a plain unified graph input (a bias, or a
   full-size tensor), or one tagged ``Replicate()`` (``to_sharded``): the

@@ -504,10 +504,11 @@ whose `plan_sharded_hbm` admits a graph for sharded compilation or raises
    `_plan_shard_local_reduction`), are admitted; pointwise ops run over
    sharded operands of the op's shape or broadcast to it along non-shard
    dims (the op-kind check is generic — not limited to `add`); mixed
-   dtypes, dynamic shapes, and views of sharded inputs are rejected with
-   specific messages. Each
-   sharded read must be the plain contiguous walk of its own shape with
-   the write's own iteration symbols (`_require_sharded_pointwise_read`):
+   dtypes, dynamic shapes, and views of sharded inputs other than a box
+   (above) are rejected with specific messages. Each sharded read must be
+   the plain contiguous walk of its own shape, or of a box of it
+   (`_box_pointwise_index`), with the write's own iteration symbols
+   (`_require_sharded_pointwise_read`):
    a flipped, permuted or relaid read can send a core outside its shard,
    so it fails closed even when its symbols look right.
 2. Every sharded input must agree with the others on placement (shard dim,
