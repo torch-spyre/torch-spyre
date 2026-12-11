@@ -841,6 +841,8 @@ def _persistent_scatter_storage_safe(graph, producer, consumer, source_name):
     operations = graph.operations
     if producer not in operations or consumer not in operations:
         return False
+    # Program order, used as a decision order and not as execution: the producer
+    # comes before the consumer (AGENTS.md, "Loop questions").
     if operations.index(producer) >= operations.index(consumer):
         return False
     deps = op_read_writes(consumer)

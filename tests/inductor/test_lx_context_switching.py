@@ -107,7 +107,7 @@ def _model(x, ws, read_count=1):
     for w in ws:
         r = h * 1.5 + 0.25  # live across the opaque op, at risk if LX-resident
         o = torch.ops.test_lx_context_switching.opaque_clone(h @ w)
-        # read_count separate reads of r, not r*read_count -- calculate_liveness
+        # read_count separate reads of r, not r*read_count -- liveness
         # (scratchpad/utils.py) counts distinct *operations* touching a buffer,
         # so folding read_count into one op (e.g. scaling r) would still count
         # as a single read; each += below is its own op in graph.operations,

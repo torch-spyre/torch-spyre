@@ -177,8 +177,9 @@ jobs:
       PROD_SET: ${{ (secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) != '' && secrets.CLICKHOUSE_V2_USER != '' && secrets.CLICKHOUSE_V2_PASSWORD
         != '' }}
       # Both halves of the read-only pair must be set, or the verdict keeps the ingest connection.
-      VERDICT_RO_SET: ${{ (inputs.clickhouse_env == 'prod' && secrets.CLICKHOUSE_V2_RO_USER != '' && secrets.CLICKHOUSE_V2_RO_PASSWORD != '') || (inputs.clickhouse_env
-        != 'prod' && secrets.CLICKHOUSE_V2_RO_USER_DEV != '' && secrets.CLICKHOUSE_V2_RO_PASSWORD_DEV != '') }}
+      # RO login is opt-in: vars.BENCH_VERDICT_RO=1 once it has db-wide SELECT.
+      VERDICT_RO_SET: ${{ vars.BENCH_VERDICT_RO == '1' && ((inputs.clickhouse_env == 'prod' && secrets.CLICKHOUSE_V2_RO_USER != '' && secrets.CLICKHOUSE_V2_RO_PASSWORD
+        != '') || (inputs.clickhouse_env != 'prod' && secrets.CLICKHOUSE_V2_RO_USER_DEV != '' && secrets.CLICKHOUSE_V2_RO_PASSWORD_DEV != '')) }}
       # Non-secret names the benchmark command needs from the runner setup (the engine passes an allowlist only).
       BENCH_PASS_ENV: ${{ vars.BENCH_PASS_ENV }}
       CH_REQUIRE_V2_HOST: ${{ vars.CH_REQUIRE_V2_HOST }}
@@ -431,7 +432,10 @@ jobs:
           run-id: ${{ inputs.run_id || steps.collect.outputs.run_id }}
           gha-run-id: ${{ github.run_id }}
           component: torch-spyre
-          trigger-type: ${{ inputs.test_type || 'perf' }}
+          # A prediction is a perf record whatever asked for the run, and the
+          # bundle kinds take test_type from here: 'bench' is not one of its
+          # values, and the whole ingest is rejected for it.
+          trigger-type: perf
           platform: x86_64
           artifact-id: ${{ needs.artifact_identity.outputs.record }}
           torch-spyre-dir: ${{ github.workspace }}
