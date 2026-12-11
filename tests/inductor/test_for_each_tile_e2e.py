@@ -106,6 +106,7 @@ from for_each_tile_fixtures import (
     add_tiled_reference,
     gate_up_silu_tiled_fn,
     gate_up_silu_tiled_reference,
+    gram_tile_fn,
     batched_online_softmax_fn,
     carried_expert_sum_fn,
     carried_reduction_fn,
@@ -115,6 +116,10 @@ from for_each_tile_fixtures import (
     fill_add_tiled_fn,
     gather_by_body_index_tiled_fn,
     gather_by_body_index_tiled_reference,
+    gather_by_body_packed_index_tiled_fn,
+    gather_by_body_packed_index_tiled_reference,
+    gather_by_loop_invariant_index_tiled_fn,
+    gather_by_loop_invariant_index_tiled_reference,
     matmul_x_yt_nested_fn,
     matmul_x_yt_tile_m_fn,
     matmul_x_yt_tile_n_fn,
@@ -526,6 +531,82 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             rtol=0,
         )
 
+    def test_gather_by_body_packed_index_tiled_splits_across_cores(self):
+        """A packed per-trip index (`K=8` entries sharing a stick, unlike
+        `test_gather_by_body_index_tiled`'s `amax`-derived one, which already
+        lands one entry per stick without this pass's help) is short enough for
+        `_spread_small_gather_index` to spread it one entry per stick, so the
+        gather's entry dim splits across cores inside the loop body instead of
+        running on one core every trip.
+        """
+        from torch._inductor.utils import run_and_get_code
+        from torch_spyre._inductor import config
+
+        tokens, k, experts = 4, 8, 16
+        rows = torch.randint(
+            0, experts, (tokens, k), generator=torch.Generator().manual_seed(0)
+        ).float()
+        pool = (torch.arange(experts * STICK_COLS) % 257 / 64).to(torch.float16)
+        pool = pool.reshape(experts, STICK_COLS)
+
+        compiled = torch.compile(
+            gather_by_body_packed_index_tiled_fn,
+            backend="inductor",
+            fullgraph=True,
+            dynamic=False,
+        )
+        dev_rows, dev_pool = rows.to(DEVICE_NAME), pool.to(DEVICE_NAME)
+        out, code = run_and_get_code(compiled, dev_rows, dev_pool)
+
+        torch.testing.assert_close(
+            out.cpu(),
+            gather_by_body_packed_index_tiled_reference(rows, pool),
+            atol=0,
+            rtol=0,
+        )
+
+        if config.sencores > 1:
+            expected_split = max(d for d in range(1, config.sencores + 1) if k % d == 0)
+            self.assertIn(
+                f"sympify('c0'): (sympify('{k}'), {expected_split})",
+                code[0],
+                f"the per-trip {k}-entry gather index must split by "
+                f"{expected_split} at {config.sencores} cores: it should be "
+                "spread one entry per stick inside the loop body, not left on "
+                "one core",
+            )
+
+    def test_gather_by_loop_invariant_index_tiled(self):
+        """A loop-invariant gather index inside `for_each_tile` -- not computed
+        inside the loop and not sliced per trip -- must keep compiling and stay
+        correct. `_spread_small_gather_index` must leave it alone rather than try
+        to spread it, or the restickify-padding clone in front of the copy fails
+        to join the loop (issue #7037).
+        """
+        tokens, k, experts = 4, 8, 16
+        idx = torch.randint(
+            0, experts, (k,), generator=torch.Generator().manual_seed(0)
+        ).int()
+        pool = (torch.arange(experts * STICK_COLS) % 257 / 64).to(torch.float16)
+        pool = pool.reshape(experts, STICK_COLS)
+        x = (torch.arange(tokens * k * STICK_COLS) % 101 / 64).to(torch.float16)
+        x = x.reshape(tokens, k, STICK_COLS)
+
+        compiled = torch.compile(
+            gather_by_loop_invariant_index_tiled_fn,
+            backend="inductor",
+            fullgraph=True,
+            dynamic=False,
+        )
+        out = compiled(x.to(DEVICE_NAME), pool.to(DEVICE_NAME), idx.to(DEVICE_NAME))
+
+        torch.testing.assert_close(
+            out.cpu(),
+            gather_by_loop_invariant_index_tiled_reference(x, pool, idx),
+            atol=0,
+            rtol=0,
+        )
+
     def test_computed_where_condition_in_broadcast_tile(self):
         from torch_spyre.ops.fallbacks import FallbackWarning
 
@@ -654,6 +735,40 @@ class TestForEachTileE2E(_DynamoResetTestCase):
 
         # The restickify of a looped consumer ran: the path #4198 was about.
         self.assertGreaterEqual(moved_loop_term.call_count, 1)
+        torch.testing.assert_close(
+            out.cpu().float(), ref, atol=self.ATOL, rtol=self.RTOL
+        )
+
+    def test_map_mode_gram_tile_self_matmul(self):
+        """Issue #6479: a tile read twice by the SAME consumer op within one
+        for_each_tile body (``tile @ tile.T``), rather than
+        test_carry_mode_split_k_self_matmul's workaround immediately above
+        (passing the one input as two separate for_each_tile operands,
+        which gives each operand its own marker and so never reaches this
+        gap). _consume_tile_dim_markers used to crash compiling this shape
+        -- see gram_tile_fn's docstring in for_each_tile_fixtures.py and
+        test_marker_with_single_consumer_two_load_sites_retain_advances in
+        test_for_each_tile_lowering.py for the mechanism -- so this is the
+        end-to-end, real-device correctness coverage for the literal shape
+        the issue was filed on.
+        """
+        X = cached_xavier((M, N))
+        ref = torch.cat(
+            [
+                dl16_round(t.float()) @ dl16_round(t.float()).T
+                for t in X.split(64, dim=0)
+            ],
+            dim=0,
+        )
+
+        X_spyre = X.to(DEVICE_NAME)
+        # Caches off: a cache hit skips the pre-scheduling passes entirely
+        # (including the one this test exists to pin), same rationale as
+        # test_carry_mode_split_k_self_matmul above (#6047).
+        with torch._inductor.config.patch(force_disable_caches=True):
+            compiled = torch.compile(gram_tile_fn, backend="inductor", fullgraph=True)
+            out = compiled(X_spyre, 64)
+
         torch.testing.assert_close(
             out.cpu().float(), ref, atol=self.ATOL, rtol=self.RTOL
         )
