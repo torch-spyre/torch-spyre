@@ -259,6 +259,8 @@ class GraphEditor:
         # groups are name-sorted, so buf121 precedes buf59). A clone placed after
         # a consumer that reads it breaks the topological order the Scheduler
         # relies on.
+        # This is program order, used as a decision order and not as execution
+        # (AGENTS.md, "Loop questions").
         operations = self.lowering.operations
         first_user = min(buffer_users, key=operations.index) if buffer_users else None
         # Input buffers have no loop metadata, so input clones inherit it from

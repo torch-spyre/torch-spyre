@@ -97,6 +97,7 @@ SELECT
     if(has(mapKeys(measurements), 'memory_transfer_mean_ms'), measurements['memory_transfer_mean_ms'], NULL) AS memory_transfer_mean_ms,
     if(has(mapKeys(measurements), 'compile_ms'), measurements['compile_ms'], NULL) AS compile_ms,
     if(has(mapKeys(measurements), 'runtime_ms'), measurements['runtime_ms'], NULL) AS runtime_ms,
+    if(has(mapKeys(measurements), 'runtime_launch_ms'), measurements['runtime_launch_ms'], NULL) AS runtime_launch_ms,
     if(has(mapKeys(measurements), 'mem_size_mb'), measurements['mem_size_mb'], NULL) AS mem_size_mb,
     if(has(mapKeys(measurements), 'pt_util_percent'), measurements['pt_util_percent'], NULL) AS pt_util_percent,
     iterations
