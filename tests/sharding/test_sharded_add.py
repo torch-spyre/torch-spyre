@@ -1672,8 +1672,9 @@ def test_multi_output_op_with_conversion_fails_at_compile():
     in split_multi_ops ("'tuple' object has no attribute 'to'", #5831)."""
     n = num_shards()
     torch.manual_seed(0)
-    a = _sharded(torch.randn(8 * n, 64, dtype=torch.float16), 0, n)
-    b = _sharded(torch.randn(8 * n, 64, dtype=torch.float16), 0, n)
+    # A sort dim of 32 (k = 32) splits across 8 and 16 cores; at 64, 8 cores cannot.
+    a = _sharded(torch.randn(8 * n, 32, dtype=torch.float16), 0, n)
+    b = _sharded(torch.randn(8 * n, 32, dtype=torch.float16), 0, n)
 
     # Sort lowers to topk reductions, which are not among the shard-local
     # reductions non-unified kernels support (sum, mean, max, min).
