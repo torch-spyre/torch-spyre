@@ -41,7 +41,9 @@ The adapter adds three rules the engine does not have:
 1. Every read the loop node records (its trip-count buffer's ``StarDep``, its
    other fake dependencies, and the children's reads from outside the loop) is
    a read by its first leaf, inside the loop, so a value born outside lives over
-   the whole loop. A child's own reads are also kept at its slot (rule 3).
+   the whole loop. A child's own reads are also kept at its slot (rule 3). A
+   read of a body temporary (a name the loop's leaves write before any of them
+   reads it) is left out: the value never leaves the trip.
 2. An allocation-only op (``fusion._is_hoistable_node``) is exempt from the
    engine's loop-depth check: the scheduler hoists such an op out of its loop
    to the top level, where its chain still records the loop. It never happens
@@ -171,7 +173,13 @@ class ScheduledProgram:
             self._loop_of[id(shell)] = snode
             if len(self._leaves) > first:
                 # Rule 1: the loop node's own reads are its first leaf's.
-                self._add_reads(self._leaves[first], snode)
+                inside = self._leaves[first:]
+                self._add_reads(
+                    self._leaves[first],
+                    snode,
+                    renames_of=inside,
+                    skip=self._made_each_trip(inside),
+                )
             return [shell]
         if isinstance(snode, FusedSchedulerNode):
             out: list[Any] = []
@@ -214,17 +222,43 @@ class ScheduledProgram:
         shell.strict_loop_vars = ir_loop.strict_loop_vars
         return shell
 
-    def _add_reads(self, leaf: BaseSchedulerNode, owner: BaseSchedulerNode) -> None:
+    def _add_reads(
+        self,
+        leaf: BaseSchedulerNode,
+        owner: BaseSchedulerNode,
+        *,
+        renames_of: Sequence[BaseSchedulerNode] = (),
+        skip: Iterable[str] = (),
+    ) -> None:
         """Rule 3: ``owner``'s scheduler reads, in IR names, as reads of
-        ``leaf``'s op. A renamed read maps back through ``leaf``'s renames (and
-        ``owner``'s, for a loop node)."""
+        ``leaf``'s op. A renamed read maps back through ``leaf``'s renames,
+        ``owner``'s and those of ``renames_of`` (a loop's leaves). IR names in
+        ``skip`` are left out."""
         back: dict[str, list[str]] = {}
-        for renames in (leaf.mutation_renames, owner.mutation_renames):
-            for ir_name, sched_name in renames.items():
+        for node in (leaf, owner, *renames_of):
+            for ir_name, sched_name in node.mutation_renames.items():
                 back.setdefault(sched_name, []).append(ir_name)
+        skipped = set(skip)
         extra = self._extra.setdefault(id(leaf.node), [])
         for dep in owner.read_writes.reads:
-            extra.extend(back.get(dep.name, [dep.name]))
+            extra.extend(n for n in back.get(dep.name, [dep.name]) if n not in skipped)
+
+    def _made_each_trip(self, inside: Sequence[BaseSchedulerNode]) -> set[str]:
+        """IR names a loop's leaves write before any of them reads (an op that
+        reads and writes a name reads it first): a body temporary, made afresh
+        every trip. A loop node can still record a read of one, when the read's
+        dep differs from the write's (``ReadWrites.merge_list`` removes only an
+        equal dep), and rule 1 leaves such a read out: filed under the first
+        leaf it would widen the temporary over the whole loop. Every leaf's own
+        read stays at its slot (rule 3), so a value read before the loop makes
+        it still widens."""
+        read: set[str] = set()
+        made: set[str] = set()
+        for leaf in inside:
+            rw = self._accesses(leaf.node)
+            read.update(d.name for d in rw.reads)
+            made.update(d.name for d in rw.writes if d.name not in read)
+        return made
 
     def _accesses(self, op: Operation) -> ReadWrites:
         rw = op_read_writes(op)

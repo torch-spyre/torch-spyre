@@ -140,6 +140,27 @@ def test_count_source_lives_through_the_loop():
     assert p.live_interval("c") == (0, 2)
 
 
+def test_a_loop_node_read_of_a_body_temporary_stays_in_the_body():
+    # t is made by l1 and read by l2 every trip. Its read survives in the loop
+    # node's merged reads (a dep unequal to the write), but the value never
+    # leaves the trip, so it is not filed under the first leaf.
+    l0 = _leaf(_Op("l0"))
+    l1 = _leaf(_Op("t"))
+    l2 = _leaf(_Op("l2", reads=["t"]))
+    p = _program([_loop("loop", [l0, l1, l2], reads=[StarDep("t")])])
+    assert p.live_interval("t") == (1, 2)
+
+
+def test_a_loop_node_read_of_a_value_updated_in_place_still_widens():
+    # l1 reads t and writes it again every trip, so t is read before the loop
+    # makes it: the loop node's read keeps it live over the whole loop.
+    l0 = _leaf(_Op("l0"))
+    l1 = _leaf(_Op("t", reads=["t"]))
+    l2 = _leaf(_Op("l2"))
+    p = _program([_loop("loop", [l0, l1, l2], reads=[StarDep("t")])])
+    assert p.live_interval("t") == (0, 2)
+
+
 def test_a_scheduler_only_read_is_kept():
     a = _leaf(_Op("x"))
     b = _leaf(_Op("y"))

@@ -29,11 +29,14 @@ candidate:
 - every access the scheduler records to the candidate's storage (the names that
   share its allocation) must lie inside its ``storage_live_interval``, in slots: a
   leaf's ``read_writes`` at its slot, and a loop node's own reads over the loop's
-  whole span. This check does not go through the engine, so a read the program
-  loses or files under the wrong name fails it;
+  whole span, except a read of a body temporary (a name the loop's leaves write
+  before any of them reads it, in scheduler names). This check does not go
+  through the engine, so a read the program loses or files under the wrong name
+  fails it;
 - every storage a loop reads again on its next trip must be live over the loop's
   whole span: one the loop node itself reads (its count buffer, reads from
-  outside), one whose first access in the body is a read (born outside the loop),
+  outside; not a body temporary), one whose first access in the body is a read
+  (born outside the loop),
   and a carry of the loop that holds its update directly. Also judged from the
   scheduler's records, so a widening the program drops fails it.
 
@@ -150,11 +153,38 @@ def _bundle_record(nodes, ranges, alloc_id_of) -> dict:
     }
 
 
+def _leaves(snode):
+    """The leaf scheduler nodes under ``snode``, in schedule order."""
+    if isinstance(snode, (CountedLoopSchedulerNode, FusedSchedulerNode)):
+        children = (
+            snode.snodes
+            if isinstance(snode, CountedLoopSchedulerNode)
+            else snode.get_nodes()
+        )
+        for child in children:
+            yield from _leaves(child)
+    else:
+        yield snode
+
+
+def _made_each_trip(loop) -> set[str]:
+    """Scheduler names the loop's leaves write before any of them reads (a leaf
+    that reads and writes a name reads it first): body temporaries. A loop node's
+    read of one does not cross the trip."""
+    read: set[str] = set()
+    made: set[str] = set()
+    for leaf in _leaves(loop):
+        rw = leaf.read_writes
+        read.update(d.name for d in rw.reads)
+        made.update(d.name for d in rw.writes if d.name not in read)
+    return made
+
+
 def _widening_misses(nodes, program, alloc_id_of) -> dict[str, tuple]:
     """Storages a loop must keep alive over its whole span, but whose
     ``storage_live_interval`` does not cover it. Judged from the scheduler's own
     records, not the engine: a storage the loop node itself reads (its count
-    buffer, external reads), one whose first access in the body is a read (born
+    buffer, external reads; not a body temporary), one whose first access in the body is a read (born
     outside the loop, or carried round the back edge), and a carry the IR loop
     declares, are read again on the next trip."""
     slots = {id(leaf): program.slot(leaf) for leaf in program.ops()}
@@ -177,24 +207,14 @@ def _widening_misses(nodes, program, alloc_id_of) -> dict[str, tuple]:
         if iv is None or iv[0] > lo or iv[1] < hi:
             misses[f"{name}@{lo}-{hi}"] = (why, iv)
 
-    def leaves(snode):
-        if isinstance(snode, (CountedLoopSchedulerNode, FusedSchedulerNode)):
-            children = (
-                snode.snodes
-                if isinstance(snode, CountedLoopSchedulerNode)
-                else snode.get_nodes()
-            )
-            for child in children:
-                yield from leaves(child)
-        else:
-            yield snode
-
     def visit(snode):
         if isinstance(snode, CountedLoopSchedulerNode):
             span = spans.get(id(snode))
             if span:
+                made = _made_each_trip(snode)
                 for dep in snode.read_writes.reads:
-                    require(dep.name, span, "loop-node read")
+                    if dep.name not in made:
+                        require(dep.name, span, "loop-node read")
                 ir_loop = getattr(snode, "loop_node", None)
                 for carry in getattr(ir_loop, "carries", ()):
                     # The loop whose body holds the update directly carries the
@@ -209,7 +229,7 @@ def _widening_misses(nodes, program, alloc_id_of) -> dict[str, tuple]:
                     if holder is snode:
                         require(carry.storage_name, span, "carry")
                 seen: set = set()
-                for leaf in leaves(snode):
+                for leaf in _leaves(snode):
                     rw = leaf.read_writes
                     read = {d.name for d in rw.reads}
                     for name in dict.fromkeys(d.name for d in (*rw.reads, *rw.writes)):
@@ -232,7 +252,8 @@ def _widening_misses(nodes, program, alloc_id_of) -> dict[str, tuple]:
 
 def _scheduler_accesses(nodes, program) -> dict[str, set[int]]:
     """Scheduler name -> the slots of every access the scheduler records: a leaf's
-    reads and writes at its slot, a loop node's own reads over its span."""
+    reads and writes at its slot, a loop node's own reads over its span (but not
+    a read of a body temporary, which its leaves record at their own slots)."""
     slots = {id(leaf): program.slot(leaf) for leaf in program.ops()}
     spans: dict[int, list[int]] = {}
     for leaf in program.ops():
@@ -243,8 +264,10 @@ def _scheduler_accesses(nodes, program) -> dict[str, set[int]]:
     def visit(snode):
         if isinstance(snode, CountedLoopSchedulerNode):
             span = spans.get(id(snode), [])
+            made = _made_each_trip(snode)
             for dep in snode.read_writes.reads:
-                out.setdefault(dep.name, set()).update(span)
+                if dep.name not in made:
+                    out.setdefault(dep.name, set()).update(span)
             for child in snode.snodes:
                 visit(child)
         elif isinstance(snode, FusedSchedulerNode):
