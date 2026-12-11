@@ -445,11 +445,10 @@ void SpyreStream::copyAsyncImpl(void* cpu_ptr, size_t host_capacity,
 
   // Create and launch operation through SpyreStream's typed launch methods.
   flex::TransferParams* params =
-      host2device
-          ? flex::createTransferParams(std::move(host), std::move(device),
-                                       std::move(dci_ptr))
-          : flex::createTransferParams(std::move(device), std::move(host),
-                                       std::move(dci_ptr));
+      host2device ? flex::createTransferParams(
+                        std::move(host), std::move(device), std::move(dci_ptr))
+                  : flex::createTransferParams(
+                        std::move(device), std::move(host), std::move(dci_ptr));
   try {
     if (host2device) {
       launchH2D(params);
