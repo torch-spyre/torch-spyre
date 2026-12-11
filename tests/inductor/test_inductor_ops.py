@@ -2791,6 +2791,23 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 # peeled masking have an outer dim to carry the stick.
                 "1d_k4": (unique_randn_along_dim((256,), dim=0), 4, 0),
                 "1d_k35_n35_padded": (unique_randn_along_dim((35,), dim=0), 35, 0),
+                "2d_k8193_dim0_fp32": (
+                    unique_randn_along_dim((8193, 8), dim=0, dtype=torch.float32),
+                    8193,
+                    0,
+                ),
+                "2d_k8193_dim0_smallest_fp32": (
+                    unique_randn_along_dim((8193, 8), dim=0, dtype=torch.float32),
+                    8193,
+                    0,
+                    False,
+                ),
+                # The search dim is the stick, so the loop swaps it with dim 0.
+                "2d_k4097_dim1_fp32": (
+                    unique_randn_along_dim((16, 4200), dim=1, dtype=torch.float32),
+                    4097,
+                    1,
+                ),
                 "1d_k192_peeling": (unique_randn_along_dim((320,), dim=0), 192, 0),
                 "1d_k165_peeling_padded_fp32": (
                     unique_randn_along_dim((256,), dim=0, dtype=torch.float32),
@@ -3260,6 +3277,11 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     unique_randn_along_dim((256, 64), dim=0, dtype=torch.bfloat16),
                     0,
                     False,
+                ),
+                "2d_dim0_n8193_fp32": (
+                    unique_randn_along_dim((8193, 8), dim=0, dtype=torch.float32),
+                    0,
+                    True,
                 ),
                 # n=129 peels as 128 + 1. The last chunk reaches the real -inf and
                 # re-takes an element already taken, so the index is duplicated.
@@ -13687,21 +13709,6 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             x = torch.randn(max_dim + 1, 8).to(dtype)
             with pytest.raises(Exception, match="the indices are held in"):
                 _compile_and_run(lambda x: torch.sort(x, dim=0), [x], "spyre")
-
-    @expects_raise
-    def test_topk_sort_peel_gate_rejected(self):
-        # Peeling unrolls one topk per 128 elements into the graph, so compile time
-        # grows with k. Past 8192 (64 chunks) topk and sort are refused instead of
-        # compiling for a very long time. TODO(#6261): positive once the peel is a
-        # for_each_tile loop and the gate is lifted.
-        x = torch.randn(8193, 8)
-        for fn in (
-            lambda x: torch.topk(x, 8193, dim=0),
-            lambda x: torch.topk(x, 8193, dim=0, largest=False),
-            lambda x: torch.sort(x, dim=0),
-        ):
-            with pytest.raises(Exception, match="limited to 8192"):
-                _compile_and_run(fn, [x], "spyre")
 
     def test_masking_ops_cpu(self, op, x, k: int, dim: int, fill_value: float):
         _, indices = torch.topk(x, k, dim=dim, largest=True)

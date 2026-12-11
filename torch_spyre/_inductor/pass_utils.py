@@ -1120,6 +1120,12 @@ def patch_env(gl: GraphLowering):
     View ops (e.g. permute) lower to ReinterpretView with no buffer name and
     are absent from env. Patch env from name_to_users so they can be found.
 
+    name_to_users only recovers the FX origin nodes of the IR values recorded as
+    users of a buffer. Nothing in it has the origin node of a buffer allocated
+    with empty and filled through mutate_to (e.g. the output of aten.cat). Patch
+    env from name_to_buffer for these, keyed on the buffer's origin node, so that
+    find_fx_node can resolve a fused body that loads them directly.
+
     Prefer the origin in the current lowering graph so subgraph buffers key on
     their subgraph-local node rather than a foreign parent-graph invoke_subgraph node.
     """
@@ -1134,6 +1140,13 @@ def patch_env(gl: GraphLowering):
                     # but one call sites.
                     fx_node = next(iter(tb.data.origins))
                 env[fx_node] = tb
+    # Buffers whose origin node neither name_to_users nor env covers (see docstring):
+    # rebuild the entry from the buffer's origin node, without overriding an
+    # existing mapping.
+    for buf in gl.name_to_buffer.values():
+        fx_node = origin_in_graph(buf.origins, gl.graph)
+        if fx_node is not None and fx_node not in gl.env and fx_node not in env:
+            env[fx_node] = TensorBox.create(buf)
     gl.env.update(env)
 
 
