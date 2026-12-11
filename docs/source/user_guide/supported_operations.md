@@ -75,6 +75,7 @@ host. `torch.fft.*` itself is not supported on the device (it is complex).
 | `torch.sin` | Y | Y | Spyre | Custom decomposition (Cody-Waite range reduction + degree-9 Taylor); max abs error ~5e-5 in fp32 |
 | `torch.cos` | Y | Y | Spyre | Custom decomposition (Cody-Waite range reduction + degree-9 Taylor); max abs error ~5e-5 in fp32 |
 | `torch.clamp` | Y | Y | Spyre | Custom op + lowering |
+| `torch.clamp_min` / `torch.clamp_max` | Y | Y | Spyre | Lowering to the clamp op; eager supports functional, `out=`, and in-place (`clamp_min_`/`clamp_max_`) with scalar bounds (fp16/fp32/int32) and floating-point tensor bounds (int32 tensor bounds lower to `maximum`/`minimum`, which are unsupported on IEEE_INT32) |
 | `torch.pow` | Y | Y | Spyre | `pow.Tensor_Scalar` custom decomposition (`exp(n·log(x))` with an integer fast path); an integer base raises |
 | `torch.nn.functional.mish` | Y | Y | Spyre | Eager via `aten.mish.out` |
 | **Pointwise Binary** | | | | |

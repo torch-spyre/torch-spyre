@@ -53,11 +53,6 @@ _NUMERICAL_MISMATCH = (
     "Eager gather followed by a sum accumulate mismatches CPU.",
     r"spyre <-> cpu\S* mismatch\s+Tensor-likes are not (?:close|equal)!",
 )
-_CLAMP_MIN_EAGER = rejection(
-    6340,
-    "aten::clamp_min.out is not registered on Spyre.",
-    r"Could not run 'aten::clamp_min.out'",
-)
 _STICK_INCOMPATIBLE = rejection(
     3732,
     "compile single-row gather: Pointwise no mechanism to resolve stick incompatibility.",
@@ -659,8 +654,6 @@ class TestGatherBoundaryNumericsAndAPIForms:
 
     def test_cor_gather_then_norm(self, execution_mode):
         """Gather + F.normalize downstream."""
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/6340
-        _xfail_existing(execution_mode, eager=_CLAMP_MIN_EAGER)
         x = cached_randn((64, 128), differentiation="cor09", dtype=torch.float16)
         idx = torch.randint(0, 64, (32,), dtype=torch.int64)
         compare_mode(
