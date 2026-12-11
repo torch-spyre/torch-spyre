@@ -62,6 +62,7 @@ from torch._inductor.ir import (
 )
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.symbol import SymT, symbol_is_type
 
 from torch_spyre._C import SpyreTensorLayout
 
@@ -453,7 +454,9 @@ def _has_indirect_access(op: ComputedBuffer) -> bool:
     read_writes = op_read_writes(op)
     return any(
         isinstance(dep, MemoryDep)
-        and any(str(s).startswith(("indirect", "tmp")) for s in dep.index.free_symbols)
+        and any(
+            symbol_is_type(s, (SymT.INDIRECT, SymT.TMP)) for s in dep.index.free_symbols
+        )
         for dep in (*read_writes.reads, *read_writes.writes)
     )
 

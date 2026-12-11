@@ -251,10 +251,20 @@ two kinds of symbol, one pair per buffer: `sym_is_lx` (1 if the buffer ends up L
 it spills to HBM) and `sym_core_divs` (which division was chosen). Simulated annealing, choosing
 coarse tilings, adds a third, `sym_tile_counts`: one tile count per axis the buffer's op may
 tile (see [b) LX placement, work division, and coarse
-tiling](#b-lx-placement-work-division-and-coarse-tiling)). `predict_ops`'s real model
-has many more terms (turnaround, replicated-read pricing, access-pattern bandwidth overrides,
-and per-bundle dedup for a graph-boundary input a fused kernel's clone-in loads only once — see
-its docstring); simplified down to the shape that matters for co-optimization:
+tiling](#b-lx-placement-work-division-and-coarse-tiling)). An output axis a candidate may tile with
+a count that does not divide it also carries `sym_paddings`: how far past the device extent the op
+then runs along that dim, `count * ceil(extent / count)` less the device extent, since its last tile
+runs into padding (#741). The symbol is the excess rather than the padded extent because it stays
+below the count, which keeps CP-SAT's products over it within the solver's integer bound. The cost
+model scales the op's output traffic by `1 + padding / device extent`, and its compute by the same
+factor for a pointwise op only; matmuls are never offered such a count, since their MACs are not
+scaled yet. The copy of an escaping buffer out to HBM is priced at the padded size too
+(`CoreDivisionBuffer.padded_size`). CP-SAT's tiling ladder, which drops a graph output's write-out
+as unavoidable, charges the padding on that write as a cut term, so both solvers price it.
+`predict_ops`'s real model has many more terms (turnaround,
+replicated-read pricing, access-pattern bandwidth overrides, and per-bundle dedup for a
+graph-boundary input a fused kernel's clone-in loads only once — see its docstring); simplified down
+to the shape that matters for co-optimization:
 
 ```python
 # Build: walk the graph once, symbols only, nothing bound yet.
@@ -294,8 +304,9 @@ side that traffic term is the first level of the lexicographic ladder in
 [CpSatLayoutSolver](scratchpad_planning.md#cpsatlayoutsolver), whose later levels break the
 remaining ties by cut count, parallelism, division balance and tile count; CP-SAT also takes
 that ladder when `cost_expr_to_cpsat` cannot lower the expression, and whenever
-`auto_coarse_tiling` is on, since the allocator then withholds the expression (the model is flat
-in tile size and cut count).
+`auto_coarse_tiling` is on with the printer, since the allocator then withholds the expression
+(the model is flat in tile size and cut count). With `config.cpsat_table_lowering` the allocator
+hands it over, and the table lowering raises rather than falling back.
 
 :::{warning}
 Even when the expression survives, parts of the model go quiet. Both engines price the *same*
@@ -325,6 +336,12 @@ It is never part of `predict_ops` or the `SPYRE_DUMP_COST` report, and the `SPYR
 CP-SAT resolves it exactly when it proves its plan optimal.
 Simulated annealing scores the same term, but its coldest temperature is still far above it, so the cool alone leaves a tied op on whatever core count the walk passed through.
 Its final greedy descent (`SaCoOptimizingSolver._quench`) takes every single-op step that lowers the score, which settles each tie that one op's own division can break.
+
+A second tie-break term orders the tilings of the span-overflow menus (`CoOptimizingAllocator._extra_tile_tiebreak`).
+The model is flat in the tile count where every input follows the tiled dim, so 2 and 64 tiles of such an op are priced equally.
+The term charges `CostParams.extra_tile_tiebreak_ns` (1/64 ns) for every trip past the first, under 1 ns per op at 64 tiles, so the tie goes to the fewest tiles; one idle core still outweighs one trip.
+It covers only the ops on a span-overflow menu, which never offers untiled: under `auto_coarse_tiling` it would also favour leaving an op untiled.
+Like the idle-core term, it is never part of `predict_ops`, and the `SPYRE_DUMP_COST_EXPR_FILE` record lists it as `tile_tiebreak`.
 
 ## What gets co-optimized today
 
@@ -412,9 +429,11 @@ the tiled graph's ops, and the placement stands.
   See [The apply round](sa_co_optimization.md#the-apply-round) for the mechanics.
 
 - **Span-overflow tilings (CP-SAT)**: `scratchpad_planning` runs the span-overflow planner
-  before the solve. Each op it tiles is offered a menu of the tilings the solve can take, for now the
-  planner's alone, and the solve picks one with the split. `cost_expr` prices a one-tiling menu with its concrete tile counts.
-  See [Span-overflow tiling in the solve](scratchpad_planning.md#span-overflow-tiling-in-the-solve).
+  before the solve. Each op it tiles is offered the planner's tiling and the other tilings auto
+  tiling offers, less those the solve cannot take, and the solve picks one with the split.
+  `cost_expr` stays the objective, with the cut copies' HBM traffic added and the extra-tile
+  tie-break below. See
+  [Span-overflow tiling in the solve](scratchpad_planning.md#span-overflow-tiling-in-the-solve).
 
 `scratchpad_planning.md`'s "Current limitations"/"Future work" coarse-tiling items now point
 here for current status, rather than carrying their own stale claim.
@@ -440,8 +459,10 @@ solvers differ in what "substitute and evaluate" compiles down to:
   decision variable (`sym_map[t.buffer.sym_is_lx.name] = t.in_buffer`, and similarly for
   `sym_core_divs`), then hands the whole expression, still unevaluated, to the constraint model
   as the objective to minimize via `cost_expr_to_cpsat(...)`
-  (`scratchpad/cpsat_expr_printer.py`). CP-SAT never evaluates `cost_expr` in Python; it
-  searches the symbolic constraint space directly.
+  (`scratchpad/cpsat_expr_printer.py`), or via `lower_cost_with_tables(...)`
+  (`scratchpad/cpsat_table_lowering.py`) under `config.cpsat_table_lowering`. CP-SAT never
+  evaluates `cost_expr` in Python; the printer hands it the symbolic constraint space, and the
+  table lowering exact tables of values computed before the solve.
 - **Simulated annealing (compiled, then evaluated numerically per move)**: `_build_score_fn`
   (`scratchpad/sa_cooptimizer.py`) instead compiles `cost_expr` once via `sympy.lambdify` into
   a plain Python function of `(chosen, resident)`, and calls that function fresh for every

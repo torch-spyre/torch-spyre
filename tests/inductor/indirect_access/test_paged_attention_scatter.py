@@ -102,12 +102,6 @@ SCATTER_REDUCE_SUM_PADDING = (
     InductorError,
     r"insert_restickify_padding: restickify written into a slice of another buffer",
 )
-# TODO(#6685): fp32 ``masked_fill`` with a bool mask, in eager and compiled mode. The
-# input is native fp32, but the bool mask is cast to fp32 on device, which gives a
-# DL16_TO_FP32 element arrangement; with a stick dim of 32 the shuffle counts one stick
-# and refuses it ("requires whole stick pairs, got 1 stick(s) for a stick dim of 32").
-# A stick dim of 64 passes, which matches the #6685 stick-dim condition.
-MASKED_FILL_FP32 = (InductorError, r"requires whole stick pairs")
 # TODO(#6335): boolean-mask ``aten::index.Tensor``, in eager and compiled mode.
 BOOL_INDEX_MISSING = (
     NotImplementedError,
@@ -1499,7 +1493,6 @@ def test_masked_fill_boolean_eviction(mode):
 
 
 @pytest.mark.parametrize("mode", MODES)
-@expects_raise
 def test_masked_fill_causal_triangular_mask(mode):
     """Masked fill applying causal triangular attention masking with -inf."""
     B, HEADS, S = 4, 32, 32
@@ -1513,7 +1506,6 @@ def test_masked_fill_causal_triangular_mask(mode):
         _kernel,
         [torch.ones(B, HEADS, S, S, dtype=torch.float32), causal_mask],
         mode,
-        raises=MASKED_FILL_FP32,
     )
 
 

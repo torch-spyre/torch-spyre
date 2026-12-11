@@ -68,7 +68,7 @@ present in the output but absent from x (N).  This handles M==K==N and
 M=1 (decode phase) correctly.
 """
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 
 import sympy
 import torch
@@ -1570,6 +1570,25 @@ def insert_restickify_padding(graph: GraphLowering) -> None:
 # --------------------------------------------------------------------------- #
 
 
+def write_group_elems(
+    element_arrangements: Collection[ElementArrangement],
+    elems_per_stick: Collection[int],
+) -> int:
+    """Elements of the group an op converts or reorders at once, given its operands.
+
+    The hardware converts and reorders whole sticks of the operand with the most
+    elements per stick, and a ``DL16_TO_FP32`` value spreads each FP16 stick over a
+    pair of FP32 sticks, so an op touching one moves whole FP16 sticks even when
+    every operand is FP32.  Each buffer such an op owns holds whole groups
+    (``insert_staggered_ea_padding``), and the op iterates them
+    (``_adjust_for_staggered_ea`` in spyre_kernel).
+    """
+    group_elems = max(elems_per_stick)
+    if ElementArrangement.DL16_TO_FP32 in element_arrangements:
+        group_elems = max(group_elems, DataFormats.SEN169_FP16.elems_per_stick())
+    return group_elems
+
+
 def _pad_num_sticks(
     layout: FixedTiledLayout, num_sticks_dim: int, new_num_sticks: int
 ) -> FixedTiledLayout:
@@ -1685,37 +1704,52 @@ def _pad_downcast_input(
     )
 
 
+def write_group_shortfall(
+    op: ComputedBuffer, layout: FixedTiledLayout, group_elems: int
+) -> tuple[int, int, int] | None:
+    """How far ``op``'s output ``layout`` falls short of whole write groups.
+
+    Returns ``(num_sticks_dim, num_sticks, required_num_sticks)`` when the sticks
+    the output holds do not cover whole groups of ``group_elems`` elements
+    (``write_group_elems``), and None when they do or the output has no num-sticks
+    dim.
+    """
+    stl = layout.device_layout
+    num_sticks_dim = _num_sticks_dim(layout, _write_dep(op))
+    if num_sticks_dim is None:
+        return None
+    out_eps = stl.device_size[-1]
+    if out_eps >= group_elems:
+        return None
+    sticks_per_group = ceildiv(group_elems, out_eps)
+    num_sticks = stl.device_size[num_sticks_dim]
+    required_num_sticks = ceildiv(num_sticks, sticks_per_group) * sticks_per_group
+    if num_sticks >= required_num_sticks:
+        return None
+    return num_sticks_dim, num_sticks, required_num_sticks
+
+
 def _pad_upcast_output(
-    op: ComputedBuffer, layout: FixedTiledLayout, source_eps: int
+    op: ComputedBuffer, layout: FixedTiledLayout, group_elems: int
 ) -> None:
-    """Grow an upcast output to cover whole sticks of the input dtype.
+    """Grow an output written in groups of several sticks to whole groups.
 
     An upcast writes one input stick across several output sticks: an FP16 stick
     staggers across a pair of FP32 sticks, and an FP8 stick converts into two FP16
     sticks.  The hardware writes the whole group, but layout propagation sizes the
-    output by the sticks its live elements occupy.  An op downstream that keeps the
-    ``DL16_TO_FP32`` arrangement writes whole pairs the same way.
+    output by the sticks its live elements occupy.  An op that keeps the
+    ``DL16_TO_FP32`` arrangement, or un-staggers it, writes whole pairs the same
+    way.
 
     Args:
         op: The buffer to grow.
         layout: ``op``'s layout.
-        source_eps: Elements per stick of the dtype upcast from.
+        group_elems: Elements per write group (``write_group_elems``).
     """
-    stl = layout.device_layout
-
-    dep = _write_dep(op)
-    num_sticks_dim = _num_sticks_dim(layout, dep)
-    if num_sticks_dim is None:
+    shortfall = write_group_shortfall(op, layout, group_elems)
+    if shortfall is None:
         return
-    out_eps = stl.device_size[-1]
-    if out_eps >= source_eps:
-        return
-    sticks_per_pair = ceildiv(source_eps, out_eps)
-
-    current_num_sticks = stl.device_size[num_sticks_dim]
-    required_num_sticks = ceildiv(current_num_sticks, sticks_per_pair) * sticks_per_pair
-    if current_num_sticks >= required_num_sticks:
-        return
+    num_sticks_dim, current_num_sticks, required_num_sticks = shortfall
 
     op.layout = _pad_num_sticks(layout, num_sticks_dim, required_num_sticks)
 
@@ -1729,7 +1763,7 @@ def _pad_upcast_output(
 
 
 def insert_staggered_ea_padding(graph: GraphLowering) -> None:
-    """Pad the side of a typecast with fewer elements per stick, and what it feeds.
+    """Pad the buffers that typecasts and staggered ops access to whole write groups.
 
     A typecast maps one stick of the dtype with more elements per stick onto
     several sticks of the other: an FP16 stick staggers across a pair of FP32
@@ -1739,10 +1773,17 @@ def insert_staggered_ea_padding(graph: GraphLowering) -> None:
 
     - An op with a ``DL16_TO_FP32`` output, the FP16 -> FP32 upcast or an op
       downstream that keeps the arrangement, pads its output.
-    - Any other typecast, found by comparing the elements per stick of its input
-      and output, pads the side with fewer: a downcast its input, an upcast its
-      output.  Converting a staggered input back yields a ``STANDARD`` output, so
-      the arrangement alone would miss it.
+    - Any other single-input op pads the side holding fewer elements per stick
+      than its write group (``write_group_elems``): a downcast its input, an
+      upcast or a copy out of ``DL16_TO_FP32`` its output.  Converting a staggered
+      input back yields a ``STANDARD`` output, so the output arrangement alone
+      would miss it.  A reduction writes reduced values, so only a change in
+      elements per stick counts for it, not the stagger of its input.
+
+    A mutation target cannot be padded.  A typecast into one writes a buffer of
+    its own that a separate copy moves into the target, and a copy out of
+    ``DL16_TO_FP32`` into one reads a padded shuffle that ``insert_ea_shuffle``
+    inserts.
 
     Padding never touches the host size.  Growing a dim in place changes only
     ``device_size``, and codegen's backGap path covers the gap; a prepended gap dim
@@ -1763,8 +1804,7 @@ def insert_staggered_ea_padding(graph: GraphLowering) -> None:
             _pad_upcast_output(op, out_layout, fp16_eps)
             continue
 
-        # Other typecasts: a single input whose elements per stick differ from the
-        # output's.
+        # Single-input ops: typecasts and copies out of DL16_TO_FP32.
         reads = [r for r in op.get_read_writes().reads if hasattr(r, "name")]
         if len(reads) != 1:
             continue
@@ -1775,12 +1815,22 @@ def insert_staggered_ea_padding(graph: GraphLowering) -> None:
         in_layout = in_buf.get_layout()
         if not isinstance(in_layout, FixedTiledLayout):
             continue
-        in_eps = in_layout.device_layout.device_size[-1]
-        out_eps = out_stl.device_size[-1]
-
-        if in_eps < out_eps:
-            # Downcasts, from any arrangement: FP32 -> FP16, FP16 -> FP8.
+        in_stl = in_layout.device_layout
+        # A reduction of a DL16_TO_FP32 input writes reduced values, not the
+        # input's stick pairs.
+        arrangements = (
+            (in_stl.element_arrangement, out_stl.element_arrangement)
+            if isinstance(op.data, Pointwise)
+            else ()
+        )
+        group_elems = write_group_elems(
+            arrangements, (in_stl.device_size[-1], out_stl.device_size[-1])
+        )
+        if out_stl.device_size[-1] < group_elems:
+            # Several output sticks per group: upcasts to STANDARD, missed above
+            # (FP8 -> FP16, FP32_TO_DL16 -> FP32), and copies out of DL16_TO_FP32.
+            _pad_upcast_output(op, out_layout, group_elems)
+        elif in_stl.device_size[-1] < group_elems:
+            # Several input sticks per output stick: downcasts, from any
+            # arrangement (FP32 -> FP16, FP16 -> FP8).
             _pad_downcast_input(op, out_layout, in_dep, in_buf, in_layout, graph)
-        elif in_eps > out_eps:
-            # Upcasts to STANDARD, missed above: FP8 -> FP16, FP32_TO_DL16 -> FP32.
-            _pad_upcast_output(op, out_layout, in_eps)

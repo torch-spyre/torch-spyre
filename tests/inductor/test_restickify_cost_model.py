@@ -68,54 +68,95 @@ def test_source_run_matches_measured_dma_burst(sb, sx, expected):
 
 
 @pytest.mark.parametrize("stick_planes", [False, True])
-def test_a_feature_memo_changes_no_device_run(stick_planes):
-    """Inside :func:`dcm.feature_memo` the division-independent axes are reused;
-    every run must still be what an unscoped call returns."""
+def test_a_memoized_device_run_matches_an_uncached_one(monkeypatch, stick_planes):
+    """The division-independent axes are memoized; every run, the first and
+    the repeated ones, must still be what an uncached derivation returns."""
     access = (
         [N, B, sympy.floor(X / 64), sympy.Mod(X, 64)],
         [33280, 8, 2, 64],
         {B: 8, X: 128, N: 1024},
     )
     divisions = [{B: sb, X: sx, N: 1} for sb in (1, 2, 4, 8) for sx in (1, 2)]
-    plain = [
-        dcm._contiguous_device_run(*access, d, stick_planes=stick_planes)
-        for d in divisions
-    ]
-    with dcm.feature_memo():
-        scoped = [
+
+    def runs():
+        return [
             dcm._contiguous_device_run(*access, d, stick_planes=stick_planes)
             for d in divisions
         ]
-    assert scoped == plain
+
+    dcm._device_run_axes.cache_clear()
+    memoized = runs() + runs()
+    monkeypatch.setattr(dcm, "_device_run_axes", dcm._device_run_axes.__wrapped__)
+    assert memoized == runs() + runs()
 
 
-def test_a_feature_memo_derives_an_access_once_and_only_inside(monkeypatch):
-    """The axes of one access are derived once per scope however many
-    divisions ask, a nested scope shares the outer one, and outside any scope
-    nothing is kept."""
+def test_an_access_is_derived_once_however_many_divisions_ask():
+    dcm._device_run_axes.cache_clear()
+    run_bytes(8, 1)
+    run_bytes(4, 2)
+    run_bytes(2, 1)
+    info = dcm._device_run_axes.cache_info()
+    assert (info.misses, info.hits) == (1, 2)
+
+
+def test_device_coordinates_are_memoized_on_the_op(monkeypatch):
+    """A read's device coordinates are derived once per op, and again whenever
+    what they depend on changes on the same op: the read buffer's device layout, or a loop variable
+    that loop lowering declares on the op."""
     calls = []
-    real = dcm._device_run_axes
 
-    def counted(*args):
-        calls.append(args)
-        return real(*args)
+    def counted(src, read, indirect_sizes, *, op):
+        calls.append((src, read))
+        return [sympy.Integer(len(calls))]
 
-    monkeypatch.setattr(dcm, "_device_run_axes", counted)
-    with dcm.feature_memo():
-        run_bytes(8, 1)
-        run_bytes(4, 2)
-        with dcm.feature_memo():
-            run_bytes(2, 1)
+    monkeypatch.setattr(dcm, "device_coordinates", counted)
+    op = SimpleNamespace(dim_hints=[])
+    layout = SpyreTensorLayout([8, 128], torch.float16)
+    first = dcm._read_device_coordinates(layout, "read", op)
+    first.append("edited")  # a caller's edit must not reach the memo
+    assert dcm._read_device_coordinates(layout, "read", op) == [1]
+    same = SpyreTensorLayout([8, 128], torch.float16)
+    assert dcm._read_device_coordinates(same, "read", op) == [1]
     assert len(calls) == 1
-    run_bytes(8, 1)
-    run_bytes(8, 1)
-    assert len(calls) == 3
+
+    other = SpyreTensorLayout([16, 128], torch.float16)
+    assert dcm._read_device_coordinates(other, "read", op) == [2]
+    u0 = sympy.Symbol("u0", integer=True)
+    op.dim_hints = [SimpleNamespace(loop_var=u0, loop_var_range=4)]
+    assert dcm._read_device_coordinates(layout, "read", op) == [3]
+    assert dcm._read_device_coordinates(layout, "read", SimpleNamespace()) == [4]
+    assert len(calls) == 4
 
 
-def test_reads_follow_the_shared_memo_outside_a_feature_memo(monkeypatch):
+def test_memoized_device_coordinates_match_a_fresh_derivation():
+    """The memo key must hold every input ``device_coordinates`` reads; if it
+    missed one, a hit would return a stale answer. Check each hit, and each
+    change the key exists for, against the real, uncached function."""
+    d0, d1 = sympy.symbols("d0 d1", integer=True, nonnegative=True)
+    u0 = sympy.Symbol("u0", integer=True)
+    read = MemoryDep("buf0", 128 * d0 + d1 + 1024 * u0, (d0, d1), (8, 128))
+    layout = SpyreTensorLayout([32, 128], torch.float16)
+    restickified = SpyreTensorLayout([32, 128], [128, 1], torch.float16, [1, 0])
+    op = SimpleNamespace(dim_hints=[])
+
+    def check(src):
+        cached = dcm._read_device_coordinates(src, read, op)
+        assert cached == dcm.device_coordinates(src, read, None, op=op)
+        return cached
+
+    first = check(layout)
+    assert check(layout) == first  # a hit
+    # What loop lowering does: declare the splice trip counter on the op.
+    op.dim_hints = [SimpleNamespace(loop_var=u0, loop_var_range=4)]
+    check(layout)
+    # What a stick pass does: replace the read buffer's device layout.
+    assert check(restickified) != first
+    assert check(layout) == first
+
+
+def test_reads_follow_the_shared_memo(monkeypatch):
     """Feature extraction reads an op's dependencies through ``op_read_writes``
-    with or without a :func:`dcm.feature_memo` scope, the post-pass report
-    included. An in-place edit of an op's reads therefore reaches it only once
+    for every caller, the post-pass report included. An in-place edit of an op's reads therefore reaches it only once
     the edit calls ``invalidate_op_read_writes``, as the memo's contract says."""
     from torch_spyre._inductor.pass_utils import invalidate_op_read_writes
 

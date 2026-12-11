@@ -73,6 +73,7 @@ struct ReservedDimInfo {
   int64_t min;
   int64_t max;
   int64_t granularity;
+  bool operator==(const ReservedDimInfo&) const = default;
 };
 
 inline std::string elementArrangementToString(ElementArrangement ea) {

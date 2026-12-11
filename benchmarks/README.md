@@ -5,7 +5,7 @@ benchmarks, not where or when they run. The catalog is advisory; nothing here ga
 
 | File | Contents |
 |---|---|
-| `project.yaml` | Project, the `ops` and `models` Suites, the `one-device` Environment request and the named Selections (`perf-core` is what one perf-suite report holds) |
+| `project.yaml` | Project, the `ops` and `models` Suites, the `spyre-1card` Environment request and the named Selections (`perf-core` is what one perf-suite report holds) |
 | `systems.yaml` | the operator library under test |
 | `validity-policy.yaml` | ValidityPolicy: per purpose, the gates a result must pass to be `valid`. `nightly`, `weekly`, `release`, `reference` and `qualification` set `throttle: none`, so a run the kernel throttled for CPU bandwidth is capped at `suspect` and cannot anchor a series; `pr`, `on-demand` and `investigate` record the readings without capping |
 | `ops/<operation>.yaml` | one Benchmark per operation name, expanded over input shapes into cases (`<operation>_<shape token>`) |
@@ -37,7 +37,9 @@ uv pip install 'spyre-bench @ git+https://github.com/torch-spyre/torch-spyre@mai
 When the engine is not installed, or lacks the verb a target needs, the target prints the install command and exits 2.
 A caller that must not fail without the engine (the `bench-validate` pre-commit hook) sets `BENCH_OPTIONAL=1`, which
 turns that into a notice and exit 0; `BENCH_REQUIRED` (any non-empty value, including `0`) wins over it and keeps exit 2.
-`BENCH_ENVIRONMENT` defaults to `one-device`, the Environment this catalog defines. The request is the `BENCH_*`
+`BENCH_ENVIRONMENT` defaults to `spyre-1card`, which the shared catalog the engine ships defines, so the card-count
+Environments are one definition across products; `spyre-bench catalogs --path llm` prints that directory and
+`mk/bench.mk` passes it as `--central`. The request is the `BENCH_*`
 variables, which the engine also reads from the environment: `BENCH_PURPOSE`, `BENCH_ENVIRONMENT`,
 `BENCH_SELECTION`, `BENCH_CASES`, `BENCH_TIER`, `BENCH_SUITES`, `BENCH_SUBJECT`, `BENCH_SUBJECT_ID`, `BENCH_REUSE`,
 `BENCH_SET`, `BENCH_PLAN`, `BENCH_INGEST`, `BENCH_INVOKER`, `BENCH_CLEAN`, `BENCH_MAX_WAIT`, `BENCH_MAX_HOLD`,
@@ -108,7 +110,7 @@ The targets assume no GitHub Actions state: paths are relative to the checkout (
    ./extensions/spyre-bench ./extensions/clickhouse-ingest lxml` into a venv of its own; pass `BENCH=<venv>/bin/spyre-bench`).
    The benchmark command gets an allowlisted environment only: list any extra non-secret names the card setup exports
    in `BENCH_PASS_ENV`.
-3. **Request variables**: `BENCH_PURPOSE` (`nightly` or `weekly`), `BENCH_SELECTION`, `BENCH_ENVIRONMENT=one-device`,
+3. **Request variables**: `BENCH_PURPOSE` (`nightly` or `weekly`), `BENCH_SELECTION`, `BENCH_ENVIRONMENT=spyre-1card`,
    `BENCH_REUSE=never`, `BENCH_SUBJECT_ID` (the artifact id of the image under test), `BENCH_INVOKER=jenkins`,
    `BENCH_QUIET=1`, `BENCH_REQUIRED=1`.
 4. **Steps**: `make bench-validate bench-check-ids`, `make bench-run BENCH_INGEST=0` (plans first), then collect and

@@ -102,7 +102,7 @@ env:
   RUNNER_SETUP_SCRIPT: /etc/profile.d/ibm-aiu-setup.sh
   BENCH_SELECTION: ${{ inputs.selection || 'ops-core' }}
   BENCH_PURPOSE: ${{ inputs.purpose || 'on-demand' }}
-  BENCH_ENVIRONMENT: one-device
+  BENCH_ENVIRONMENT: spyre-1card
   BENCH_REUSE: never
   BENCH_INVOKER: gha
   BENCH_QUIET: '1'
@@ -177,8 +177,9 @@ jobs:
       PROD_SET: ${{ (secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) != '' && secrets.CLICKHOUSE_V2_USER != '' && secrets.CLICKHOUSE_V2_PASSWORD
         != '' }}
       # Both halves of the read-only pair must be set, or the verdict keeps the ingest connection.
-      VERDICT_RO_SET: ${{ (inputs.clickhouse_env == 'prod' && secrets.CLICKHOUSE_V2_RO_USER != '' && secrets.CLICKHOUSE_V2_RO_PASSWORD != '') || (inputs.clickhouse_env
-        != 'prod' && secrets.CLICKHOUSE_V2_RO_USER_DEV != '' && secrets.CLICKHOUSE_V2_RO_PASSWORD_DEV != '') }}
+      # RO login is opt-in: vars.BENCH_VERDICT_RO=1 once it has db-wide SELECT.
+      VERDICT_RO_SET: ${{ vars.BENCH_VERDICT_RO == '1' && ((inputs.clickhouse_env == 'prod' && secrets.CLICKHOUSE_V2_RO_USER != '' && secrets.CLICKHOUSE_V2_RO_PASSWORD
+        != '') || (inputs.clickhouse_env != 'prod' && secrets.CLICKHOUSE_V2_RO_USER_DEV != '' && secrets.CLICKHOUSE_V2_RO_PASSWORD_DEV != '')) }}
       # Non-secret names the benchmark command needs from the runner setup (the engine passes an allowlist only).
       BENCH_PASS_ENV: ${{ vars.BENCH_PASS_ENV }}
       CH_REQUIRE_V2_HOST: ${{ vars.CH_REQUIRE_V2_HOST }}
@@ -278,7 +279,10 @@ jobs:
           # The derived id when the identity job produced one, else the image the caller named.
           export BENCH_SUBJECT_ID="${ARTIFACT_RECORD%%|*}"
           [ -n "${BENCH_SUBJECT_ID}" ] || export BENCH_SUBJECT_ID="${PREBAKED_IMAGE}"
-          make bench-plan BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1
+          # BENCH_MK as well as BENCH, because the venv is not on PATH here: BENCH is the engine the
+          # target calls, BENCH_MK is how mk/bench.mk finds the fragment that defines the target.
+          make bench-plan BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
+            BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench"
 
       # Card topology is refreshed exactly as the perf job does; the engine runs from its own venv, the
       # benchmark runner comes from the image's shared venv on PATH.
@@ -315,6 +319,7 @@ jobs:
           # shellcheck disable=SC1091
           source "${PREBAKED_VENV_PATH}/bin/activate"
           make bench-run BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
+            BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" \
             BENCH_PLAN="${BENCH_PLAN_FILE}" BENCH_INGEST=0
 
       # `repeats_failed` names no cause: the exit code and the command's own stderr sit in the run tree, which
@@ -377,6 +382,8 @@ jobs:
           gha-run-id: ${{ github.run_id }}
           component: torch-spyre
           trigger-type: ${{ inputs.test_type || 'perf' }}
+          # No bundle carries run.purpose here, so the flag is the only channel.
+          purpose: ${{ env.BENCH_PURPOSE }}
           platform: x86_64
           artifact-id: ${{ needs.artifact_identity.outputs.record }}
           torch-spyre-dir: ${{ github.workspace }}
@@ -427,7 +434,10 @@ jobs:
           run-id: ${{ inputs.run_id || steps.collect.outputs.run_id }}
           gha-run-id: ${{ github.run_id }}
           component: torch-spyre
-          trigger-type: ${{ inputs.test_type || 'perf' }}
+          # A prediction is a perf record whatever asked for the run, and the
+          # bundle kinds take test_type from here: 'bench' is not one of its
+          # values, and the whole ingest is rejected for it.
+          trigger-type: perf
           platform: x86_64
           artifact-id: ${{ needs.artifact_identity.outputs.record }}
           torch-spyre-dir: ${{ github.workspace }}
@@ -474,7 +484,9 @@ jobs:
           # The ingest threads --run-id verbatim (RunId.for_args), so the engine run id is the stored one; the
           # target fails loudly when no row exists under it.
           BENCH_RUN_ID: ${{ inputs.run_id || steps.collect.outputs.stored_run_id || steps.collect.outputs.run_id }}
-        run: make bench-verdict BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1
+        run: |
+          make bench-verdict BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
+            BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench"
 
       # Counts and stage outcomes only: no measured values reach the public log or summary.
       - name: Summary
