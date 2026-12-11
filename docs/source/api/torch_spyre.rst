@@ -760,6 +760,9 @@ Environment Variables
      - Give split plain reductions (sum, mean, max, min, prod, exx2, absmax and
        quantscalepertokenfp8) the K-fast core order of split-K matmuls, so the
        cores that share one output slice get adjacent core IDs (default ``1``)
+   * - ``SPYRE_K_FAST_CONV2D``
+     - Give the direct conv2d lowering (``SPYRE_CONV2D_DIRECT=1``) the same
+       order when it splits its in-channel loop (default ``1``)
    * - ``BUNDLE_SYMBOLIC_ARGS``
      - Emit LPDDR5 tensor addresses as runtime symbols rather than baked
        integers (default ``1``)

@@ -79,6 +79,7 @@ from .core_mapping import (
     split_reduction_dim,
 )
 from .constants import (
+    CONV2D_FWD_OP,
     ELIDED_COPY_BACK_ATTR,
     INDEX_MASKING_OPS,
     INDIRECT_RELAYOUT_ATTR,
@@ -4668,13 +4669,18 @@ def _is_matmul_op(op: Operation) -> bool:
     )
 
 
+def is_k_fast_reduction(reduction_type: str) -> bool:
+    return (
+        reduction_type in MATMUL_REDUCTION_OPS
+        or (config.k_fast_plain_reductions and reduction_type in K_FAST_REDUCTION_OPS)
+        or (config.k_fast_conv2d and reduction_type == CONV2D_FWD_OP)
+    )
+
+
 def _is_k_fast_op(op: Operation) -> bool:
     if not isinstance(op, ComputedBuffer) or not isinstance(op.data, Reduction):
         return False
-    reduction = op.data.reduction_type
-    return reduction in MATMUL_REDUCTION_OPS or (
-        config.k_fast_plain_reductions and reduction in K_FAST_REDUCTION_OPS
-    )
+    return is_k_fast_reduction(op.data.reduction_type)
 
 
 def _k_fast_dim(
