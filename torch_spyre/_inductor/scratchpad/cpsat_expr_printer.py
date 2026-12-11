@@ -13,7 +13,7 @@
 # limitations under the License.
 
 """Lowering of a sympy cost expression (``cost_model``) into an OR-Tools CP-SAT
-objective, kept apart from the layout model in ``ilp_solver_ortools`` that
+objective, kept apart from the layout model in ``sog/ortools_family.py`` that
 calls it.
 
 :func:`cost_expr_to_cpsat` reads the solver only through the two maps it is
@@ -30,7 +30,7 @@ import logging
 import math
 import operator
 from fractions import Fraction
-from functools import cache
+from functools import cache, lru_cache
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -63,6 +63,67 @@ _CORE_INV_SCALE = 1024
 _CORE_INV_SCALE_MAX_VALUE = 32
 # constant limit on product terms to avoid int32 overflow in CP-SAT
 _MAX_PRODUCT_BOUND = 2**30
+
+
+_SCALED_ROUND_CACHE_LIMIT = 1 << 16
+_scaled_round_cache: dict = {}
+
+
+def _scaled_round(number: sympy.Number, scale: int) -> sympy.Expr:
+    """``(number * scale).round()``, remembered by the number's exact value: the
+    same few coefficients recur through a cost expression, and ``Expr.round`` costs
+    far more than the lookup."""
+    if isinstance(number, sympy.Float):
+        key = ("float", number._mpf_, number._prec, scale)
+    elif isinstance(number, sympy.Rational):
+        key = ("rational", number.p, number.q, scale)
+    else:
+        return (number * scale).round()
+    rounded = _scaled_round_cache.get(key)
+    if rounded is None:
+        if len(_scaled_round_cache) >= _SCALED_ROUND_CACHE_LIMIT:
+            _scaled_round_cache.clear()
+        rounded = _scaled_round_cache[key] = (number * scale).round()
+    return rounded
+
+
+def _replace_each_subtree_once(expr: sympy.Expr, query, value) -> sympy.Expr:
+    """``expr.replace(query, value)`` for callable ``query`` and ``value``, with
+    each distinct subexpression walked and rebuilt once.
+
+    The walk is ``Basic.replace``'s -- arguments first, a rebuilt node skips the
+    callback only when it became one of its own changed arguments, the callback
+    applied to atoms too -- with the result of every subtree remembered by value,
+    which holds because ``query`` and ``value`` are functions of the node alone.
+    A cost expression repeats its subtrees (every layer of a transformer block
+    prices the same terms), and ``replace`` rebuilds each repetition."""
+    walked: dict = {}
+
+    def walk(node):
+        args = getattr(node, "args", None)
+        if args is None:
+            return node
+        done = walked.get(node)
+        if done is not None:
+            return done
+        rebuilt = node
+        if args:
+            new_args = tuple(walk(arg) for arg in args)
+            if args != new_args:
+                rebuilt = node.func(*new_args)
+                for old, new in zip(args, new_args):
+                    if rebuilt == old and old != new:
+                        walked[node] = rebuilt
+                        return rebuilt
+        matched = query(rebuilt)
+        if matched or matched == {}:
+            replacement = value(rebuilt)
+            if replacement is not None and replacement != rebuilt:
+                rebuilt = replacement
+        walked[node] = rebuilt
+        return rebuilt
+
+    return walk(expr)
 
 
 _operator_map = {
@@ -249,7 +310,7 @@ class _SympyExprToCpSat(Printer):
                 wrapper = self._sym_map.get(f"_division_of_{name}")
                 if wrapper is None:
                     return None
-                entry = wrapper, range(len(wrapper.buffer.core_divisions))
+                entry = wrapper, range(len(wrapper.facts.core_divisions))
             wrapper, raw = entry
             if wrapper is None:
                 # Domain-only entries can set reciprocal scales without a
@@ -340,21 +401,25 @@ class _SympyExprToCpSat(Printer):
         Min/Max/Piecewise, floats truncated. Min/Max are rebuilt lazily first
         (see :class:`_LazyMin`)."""
         cost_expr = _lazy_minmax(cost_expr)
-        cost_expr = cost_expr.replace(
+        cost_expr = _replace_each_subtree_once(
+            cost_expr,
             lambda e: e.func == sympy.floor,
             lambda e: e.args[0],
         )
         cost_expr = sympy.expand(cost_expr)
-        cost_expr = cost_expr.replace(
+        cost_expr = _replace_each_subtree_once(
+            cost_expr,
             lambda e: e.func in [sympy.log, sympy.Piecewise],
             lambda e: self._piecewise_canonical(self._log_min(e)),
         )
         cost_expr = sympy.expand(cost_expr)
-        cost_expr = cost_expr.replace(
+        cost_expr = _replace_each_subtree_once(
+            cost_expr,
             lambda e: e.func in [sympy.log, sympy.Pow, sympy.Mul],
             self._inv_log_sym,
         )
-        cost_expr = cost_expr.replace(
+        cost_expr = _replace_each_subtree_once(
+            cost_expr,
             lambda e: e.func == sympy.Mul,
             lambda e: self._min_piecewise_expand(e),
         )
@@ -545,6 +610,7 @@ class _SympyExprToCpSat(Printer):
         return rel_op(lhs, rhs)
 
     @staticmethod
+    @lru_cache(maxsize=1 << 14)
     def _min_piecewise_expand(expr):
         # re-writes 2.1*Min(x, y) as Min(2.1*x, 2.1*y)
         # len(expr.args) may exceed 2 when extra scalar factors ride alongside
@@ -571,7 +637,8 @@ class _SympyExprToCpSat(Printer):
                     return (apply(arg[0]), *arg[1:])
                 else:
                     new_arg = arg * abs(m)
-                    return new_arg.replace(
+                    return _replace_each_subtree_once(
+                        new_arg,
                         lambda e: e.func == sympy.Mul,
                         lambda e: _SympyExprToCpSat._min_piecewise_expand(e),
                     )
@@ -591,7 +658,8 @@ class _SympyExprToCpSat(Printer):
         # can erase a large cost multiplied by scaled reciprocal variables.
         # Keep upstream's lazy Min/Max classes when rebuilding their subtrees.
         if isinstance(expr, (sympy.Min, sympy.Max)):
-            return expr.replace(
+            return _replace_each_subtree_once(
+                expr,
                 lambda e: isinstance(e, (sympy.Min, sympy.Max, sympy.Piecewise)),
                 cls._truncate_floats_min,
             )
@@ -607,10 +675,10 @@ class _SympyExprToCpSat(Printer):
 
         def _process_inner(expr):
             if isinstance(expr, sympy.Mul) and isinstance(expr.args[0], sympy.Number):
-                a = (expr.args[0] * m).round()
+                a = _scaled_round(expr.args[0], m)
                 r = sympy.Mul(a, *expr.args[1:])
             elif isinstance(expr, sympy.Number):
-                r = (expr * m).round()
+                r = _scaled_round(expr, m)
             else:
                 r = expr * m
             return r
@@ -724,7 +792,7 @@ class _SympyExprToCpSat(Printer):
         # A product past _MAX_PRODUCT_BOUND needs more dynamic range than the
         # model can carry. Rescaling its factors would trade the overflow for
         # rounding that can zero a small factor such as a split count, so
-        # refuse it and let _minimize_cost_expr apply its fallback policy.
+        # refuse it and let _lower_cost_expr apply its fallback policy.
         if max(abs(lb), abs(ub)) > _MAX_PRODUCT_BOUND:
             raise ValueError(
                 f"product {' * '.join(arg.name for arg in ints)} spans "
@@ -818,8 +886,8 @@ class _SympyExprToCpSat(Printer):
         wrapper = self._sym_map.get(f"_division_of_{division.name}")
         if wrapper is None:
             return 0
-        table += [0] * (len(wrapper.buffer.core_divisions) - len(table))
-        table = table[: len(wrapper.buffer.core_divisions)]
+        table += [0] * (len(wrapper.facts.core_divisions) - len(table))
+        table = table[: len(wrapper.facts.core_divisions)]
         top = max(table, default=0)
         if top <= 0:
             return 0
@@ -859,7 +927,7 @@ class _SympyExprToCpSat(Printer):
         if len(owners) != 1:
             return 0
         (wrapper,) = owners.values()
-        buffer = wrapper.buffer
+        buffer = wrapper.facts
         if not expr.free_symbols <= set(buffer.sym_core_divs.values()):
             return 0
         table = []
@@ -1009,7 +1077,7 @@ class _SympyExprToCpSat(Printer):
         workers, whose neighbourhood solves presolve, run out of memory. Behind
         an IntVar with interval bounds the same operand costs nothing and the
         optimum is unchanged. Float-coefficient operands pass through as
-        before (``AddMaxEquality`` rejects them and ``_minimize_cost_expr``
+        before (``AddMaxEquality`` rejects them and ``_lower_cost_expr``
         falls back)."""
         if isinstance(arg, (int, float)):
             return arg

@@ -20,6 +20,7 @@ import importlib.util
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -31,6 +32,10 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     CoreDivisionBuffer,
     solved_bindings,
 )
+
+# The solver-class adapter over OrToolsFamily lives with the inductor solver tests.
+sys.path.insert(0, str(Path(__file__).parent / "inductor"))
+from ortools_family_solver import OrToolsFamilySolver  # noqa: E402
 
 needs_ortools = pytest.mark.skipif(
     importlib.util.find_spec("ortools") is None,
@@ -65,15 +70,15 @@ def _cost(buffers: list[CoreDivisionBuffer]) -> sympy.Expr:
 def test_with_the_flag_the_solve_lowers_from_tables_and_never_the_printer():
     """OPTIMAL with the objective used, and its plan's exact cost no higher than the
     printer's plan's."""
-    from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+    from torch_spyre._inductor.scratchpad.sog import ortools_family
 
     exact = {}
     for flag in (False, True):
         buffers = _buffers()
         cost = _cost(buffers)
-        solver = ilp_solver_ortools.CpSatLayoutSolver(buffers, 1 << 20, alignment=1)
+        solver = OrToolsFamilySolver(buffers, 1 << 20, alignment=1)
         printer = mock.patch.object(
-            ilp_solver_ortools,
+            ortools_family,
             "cost_expr_to_cpsat",
             side_effect=AssertionError("the printer was called"),
         )
@@ -89,10 +94,9 @@ def test_with_the_flag_the_solve_lowers_from_tables_and_never_the_printer():
 @needs_ortools
 def test_without_the_flag_the_solve_never_calls_the_table_lowering():
     from torch_spyre._inductor.scratchpad import cpsat_table_lowering
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 
     buffers = _buffers()
-    solver = CpSatLayoutSolver(buffers, 1 << 20, alignment=1)
+    solver = OrToolsFamilySolver(buffers, 1 << 20, alignment=1)
     with mock.patch.object(
         cpsat_table_lowering,
         "lower_cost_with_tables",
@@ -110,7 +114,6 @@ def test_with_the_flag_a_failure_in_the_lowering_leaves_the_solve(failure):
     printer's failures fall back: a node of a class the numpy core has no function
     for, and a ValueError raised inside the lowering."""
     from torch_spyre._inductor.scratchpad import cpsat_table_lowering
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
 
     buffers = _buffers()
     cost = _cost(buffers)
@@ -121,7 +124,7 @@ def test_with_the_flag_a_failure_in_the_lowering_leaves_the_solve(failure):
         patch = mock.patch.object(
             cpsat_table_lowering.TableLowering, "print", side_effect=ValueError("boom")
         )
-    solver = CpSatLayoutSolver(buffers, 1 << 20, alignment=1)
+    solver = OrToolsFamilySolver(buffers, 1 << 20, alignment=1)
     flags = {"cpsat_table_lowering": True, "_cpsat_warn_on_cost_expr": True}
     with config.patch(flags), patch:
         with pytest.raises(cpsat_table_lowering.TableLoweringError):
@@ -133,25 +136,25 @@ def test_with_the_flag_a_failure_in_the_lowering_leaves_the_solve(failure):
 def test_with_the_flag_the_solver_takes_a_cost_expression_that_is_not_linear():
     """linear_cost_only is the printer's limit: with the tables the allocator hands
     the solver auto coarse tiling's cost expression too."""
-    from torch_spyre._inductor.scratchpad.ilp_solver_ortools import CpSatLayoutSolver
+    from torch_spyre._inductor.scratchpad.sog.ortools_family import OrToolsFamily
 
     for flag in (False, True):
         with config.patch({"cpsat_table_lowering": flag}):
-            assert CpSatLayoutSolver.linear_cost_only() is not flag
+            assert OrToolsFamily.linear_cost_only() is not flag
 
 
 def test_the_table_lowering_and_the_solver_import_without_ortools():
     """In a fresh interpreter that cannot import ortools, as on s390x and ppc64le, the
-    table module imports with cp_model None, and so does ilp_solver_ortools."""
+    table module imports with cp_model None, and so does ortools_family."""
     code = textwrap.dedent(
         """
         import sys
         sys.modules["ortools"] = None
         import torch
         from torch_spyre._inductor.scratchpad import cpsat_table_lowering
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools
+        from torch_spyre._inductor.scratchpad.sog import ortools_family
         assert cpsat_table_lowering.cp_model is None
-        assert ilp_solver_ortools.cp_model is None
+        assert ortools_family.cp_model is None
         """
     )
     done = subprocess.run(

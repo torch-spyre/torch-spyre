@@ -12,13 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The allocator's substage timers: what ``_time_hooks`` wraps, and what it does not.
+"""The LX planning substage timers: which functions ``_timed`` wraps, and what it
+does.
 
-``_time_hooks`` names the hooks it wraps rather than wrapping them at their call
-sites, so that main can reshape ``plan_allocation``'s skeleton without conflicting
-here. The cost of that choice is silence: a hook that upstream renames or removes
-is simply skipped, and the metric disappears from the nightly sweep with nothing
-raised and no test failing.
+A function that upstream renames or drops silently loses its metric from the
+nightly sweep, with nothing raised and no test failing. So the table below lists,
+for **every** stage the sweeps hold, the function that records it, and a rename
+fails here, on the change that made it, rather than show up as a flat line on a
+chart three weeks later -- which is what happened when ``pre_passes`` and
+``post_passes`` became ``run_passes``: twelve nights of sweeps hold the old names
+and nothing said so.
 
 It sits here rather than under ``tests/inductor`` deliberately: that directory's
 ``conftest.py`` poisons device HBM in a session-scoped autouse fixture, which
@@ -26,176 +29,111 @@ makes every test in it need a device. Nothing here does -- the decorator is plai
 Python and the solver is driven with mocks -- so it keeps company with
 ``test_frontend_timing_summarize.py`` instead.
 
-So the coverage tests below assert, for **every** entry in the table, that some
-allocator class defines that hook and that the decorator wrapped it. They are the
-point of this file. A rename should fail here, on the change that made it, rather
-than show up as a flat line on a chart three weeks later -- which is what happened
-when ``pre_passes`` and ``post_passes`` became ``run_passes``: twelve nights of
-sweeps hold the old names and nothing said so.
-
 Strict rather than tolerant, and deliberately not keyed to the subset the nightly
 report charts: that list lives in ``tools/frontend_timing/nightly``, which is not
 in this repository, so a copy of it here would drift with nothing to catch it.
 """
 
+import unittest
 from unittest import mock
-
-from torch.testing._internal.common_utils import (
-    TestCase,
-    instantiate_parametrized_tests,
-    parametrize,
-    run_tests,
-)
 
 from torch_spyre._inductor import config
 from torch_spyre._inductor.timing_recorder import RECORDER
-from torch_spyre._inductor.scratchpad.allocator import (
-    _TIMED_HOOKS,
-    CoOptimizingAllocator,
-    ScratchpadAllocator,
-    _time_hooks,
-)
+from torch_spyre._inductor.scratchpad import allocator
 
-TIMED_CLASSES = (ScratchpadAllocator, CoOptimizingAllocator)
+# Stage suffix -> the function that records it. Keep a suffix when its function is
+# renamed, so the metric stays comparable with the nights already recorded under it.
+TIMED_FUNCTIONS = {
+    "run_passes": "_run_passes",
+    "prepare_buffers": "_prepare_buffers",
+    "solve": "_solve",
+    "finalize_relayout": "_finalize_lx_relayout_allocation",
+    "post_solve": "_post_solve",
+    "spill_reasons": "_get_spill_reasons",
+    "push_allocation": "_push_allocation",
+    "log_pinning": "_log_lx_pinning",
+}
 
 
 def regions(events):
     return [event.name for event in events]
 
 
-def is_timed(attr):
-    """Whether this class attribute is a hook ``_time_hooks`` has wrapped.
+class TestStageCoverage(unittest.TestCase):
+    """What ``_timed`` wrapped in ``allocator`` as it stands."""
 
-    Unwraps the descriptor first: a staticmethod carries the marker on the
-    function it holds, not on itself.
-    """
-    held = attr.__func__ if isinstance(attr, (staticmethod, classmethod)) else attr
-    return getattr(held, "_ts_timed", False)
+    def test_every_stage_is_recorded_by_a_function_that_is_timed(self):
+        for suffix, name in sorted(TIMED_FUNCTIONS.items()):
+            with self.subTest(suffix=suffix):
+                self.check_stage(suffix, name)
 
-
-@instantiate_parametrized_tests
-class TestHookCoverage(TestCase):
-    """What the decorator actually wrapped on the classes as they stand."""
-
-    @parametrize("hook", sorted(_TIMED_HOOKS))
-    def test_every_entry_in_the_table_is_a_hook_that_gets_timed(self, hook):
-        """Strict on purpose: an entry that times nothing is a lost metric.
-
-        The decorator skips a hook the class does not define, which is what lets
-        this branch survive main reshaping ``plan_allocation``. That tolerance
-        belongs there and not here: skipping keeps the merge clean and the
-        compile working, while this test fails CI on the change that renamed the
-        hook, for the author who still remembers why.
-        """
-        suffix = _TIMED_HOOKS[hook]
-        defining = [c for c in TIMED_CLASSES if hook in c.__dict__]
-        self.assertTrue(
-            defining,
-            f"no allocator class defines {hook!r}, so stage:Scratchpad:{suffix} is "
-            f"recorded nowhere. If the hook was renamed, point _TIMED_HOOKS at the "
-            f"new name and keep {suffix!r} as the suffix, so the metric stays "
-            f"comparable with the nights already recorded under it. If the hook is "
-            f"gone for good, delete the entry in the same change.",
+    def check_stage(self, suffix, name):
+        function = getattr(allocator, name, None)
+        self.assertIsNotNone(
+            function,
+            f"allocator has no {name!r}, so stage:Scratchpad:{suffix} is recorded "
+            f"nowhere. If it was renamed, update TIMED_FUNCTIONS and keep "
+            f"{suffix!r} as the suffix. If it is gone for good, delete the entry "
+            f"in the same change.",
         )
-        for cls in defining:
-            self.assertTrue(
-                is_timed(cls.__dict__[hook]),
-                f"{cls.__name__}.{hook} is defined but not wrapped",
-            )
+        self.assertEqual(
+            getattr(function, "_stage", None), f"stage:Scratchpad:{suffix}"
+        )
 
-    @parametrize("cls", TIMED_CLASSES, name_fn=lambda c: c.__name__)
-    def test_every_hook_the_class_defines_is_wrapped(self, cls):
-        defined = {n: a for n in _TIMED_HOOKS if (a := cls.__dict__.get(n)) is not None}
-        untimed = sorted(n for n, attr in defined.items() if not is_timed(attr))
-        self.assertEqual(untimed, [], f"{cls.__name__} defines but does not time these")
+    def test_no_function_is_timed_without_being_listed(self):
+        timed = {
+            name
+            for name, value in vars(allocator).items()
+            if getattr(value, "_stage", None)
+        }
+        self.assertEqual(timed, set(TIMED_FUNCTIONS.values()))
 
 
-class TestTimeHooks(TestCase):
-    """The decorator's own contract, on classes built for the test."""
+class TestTimed(unittest.TestCase):
+    """The decorator's own contract, on functions built for the test."""
 
     def setUp(self):
         super().setUp()
         RECORDER._reset()
         self.addCleanup(RECORDER._reset)
 
-    def test_a_hook_the_class_does_not_define_is_skipped(self):
-        @_time_hooks
-        class Bare:
-            pass
-
-        for name in _TIMED_HOOKS:
-            self.assertNotIn(name, Bare.__dict__, f"{name} invented on a bare class")
-
-    def test_a_wrapped_hook_records_its_region_and_returns_its_value(self):
-        @_time_hooks
-        class One:
-            def _solve(self, value):
-                return value * 2
+    def test_a_timed_function_records_its_region_and_returns_its_value(self):
+        @allocator._timed("solve")
+        def solve(value):
+            return value * 2
 
         with config.patch({"timing": True}):
-            self.assertEqual(One()._solve(21), 42)
+            self.assertEqual(solve(21), 42)
         self.assertEqual(regions(RECORDER.events), ["stage:Scratchpad:solve"])
 
-    def test_applying_twice_does_not_double_wrap(self):
-        @_time_hooks
-        class One:
-            def _solve(self):
-                return "once"
+    def test_a_timed_function_keeps_its_name(self):
+        @allocator._timed("solve")
+        def solve():
+            """Docs."""
 
-        twice = _time_hooks(One)
-        with config.patch({"timing": True}):
-            self.assertEqual(twice()._solve(), "once")
-        self.assertEqual(regions(RECORDER.events), ["stage:Scratchpad:solve"])
+        self.assertEqual((solve.__name__, solve.__doc__), ("solve", "Docs."))
 
-    def test_a_staticmethod_stays_a_staticmethod(self):
-        """``_run_passes`` is one, and wrapping the bare function adds a ``self``."""
-
-        @_time_hooks
-        class One:
-            @staticmethod
-            def _run_passes(graph):
-                return f"ran {graph}"
-
-        self.assertIsInstance(One.__dict__["_run_passes"], staticmethod)
-        with config.patch({"timing": True}):
-            self.assertEqual(One._run_passes("g"), "ran g")
-            self.assertEqual(One()._run_passes("g"), "ran g")
-        self.assertEqual(
-            regions(RECORDER.events),
-            ["stage:Scratchpad:run_passes"] * 2,
-        )
-
-    def test_an_override_in_a_subclass_is_timed_as_well_as_the_base(self):
-        @_time_hooks
-        class Base:
-            def _solve(self):
-                return "base"
-
-        @_time_hooks
-        class Sub(Base):
-            def _solve(self):
-                return "sub"
+    def test_each_call_records_one_region(self):
+        @allocator._timed("run_passes")
+        def run_passes(graph):
+            return f"ran {graph}"
 
         with config.patch({"timing": True}):
-            self.assertEqual(Sub()._solve(), "sub")
-            self.assertEqual(Base()._solve(), "base")
-        self.assertEqual(
-            regions(RECORDER.events),
-            ["stage:Scratchpad:solve"] * 2,
-        )
+            self.assertEqual(run_passes("g"), "ran g")
+            self.assertEqual(run_passes("h"), "ran h")
+        self.assertEqual(regions(RECORDER.events), ["stage:Scratchpad:run_passes"] * 2)
 
     def test_nothing_is_recorded_when_timing_is_off(self):
-        @_time_hooks
-        class One:
-            def _solve(self):
-                return "value"
+        @allocator._timed("solve")
+        def solve():
+            return "value"
 
         with config.patch({"timing": False}):
-            self.assertEqual(One()._solve(), "value")
+            self.assertEqual(solve(), "value")
         self.assertEqual(RECORDER.events, ())
 
 
-class TestCpSatSolveStage(TestCase):
+class TestCpSatSolveStage(unittest.TestCase):
     """The solver's own region, which carries the model size the sweep tracks."""
 
     def setUp(self):
@@ -204,19 +142,17 @@ class TestCpSatSolveStage(TestCase):
         self.addCleanup(RECORDER._reset)
 
     def test_the_solve_region_carries_the_model_size_and_the_status(self):
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools as ilp
+        from torch_spyre._inductor.scratchpad.sog import ortools_family as ilp
 
-        solver_cls = ilp.CpSatLayoutSolver
+        solver_cls = ilp.OrToolsFamily
         proto = mock.Mock(variables=[0] * 1200, constraints=[0] * 900)
-        model = mock.Mock(proto=proto)
+        # `facts` has to be a real sequence: a bare Mock attribute has no len().
+        model = mock.Mock(model=mock.Mock(proto=proto), facts=[object()] * 48)
         solver = mock.Mock()
         solver.Solve.return_value = "OPTIMAL_SENTINEL"
         solver.StatusName.return_value = "OPTIMAL"
         solver.WallTime.return_value = 1.2345
-        # `buffers` has to be a real sequence: MemoryPlanSolver.__init__ sets it
-        # to list(buffers), and a bare Mock attribute has no len().
         this = mock.Mock(spec=solver_cls)
-        this.buffers = [object()] * 48
 
         with config.patch({"timing": True}):
             solver_cls._solve_and_record(this, solver, model, objective=True)
@@ -237,15 +173,17 @@ class TestCpSatSolveStage(TestCase):
         self.assertIs(meta["objective"], True)
 
     def test_the_solve_region_defaults_the_objective_flag_to_false(self):
-        from torch_spyre._inductor.scratchpad import ilp_solver_ortools as ilp
+        from torch_spyre._inductor.scratchpad.sog import ortools_family as ilp
 
-        solver_cls = ilp.CpSatLayoutSolver
-        model = mock.Mock(proto=mock.Mock(variables=[0] * 3, constraints=[0] * 4))
+        solver_cls = ilp.OrToolsFamily
+        model = mock.Mock(
+            model=mock.Mock(proto=mock.Mock(variables=[0] * 3, constraints=[0] * 4)),
+            facts=[],
+        )
         solver = mock.Mock()
         solver.StatusName.return_value = "FEASIBLE"
         solver.WallTime.return_value = 0.5
         this = mock.Mock(spec=solver_cls)
-        this.buffers = []
 
         with config.patch({"timing": True}):
             solver_cls._solve_and_record(this, solver, model)
@@ -258,4 +196,4 @@ class TestCpSatSolveStage(TestCase):
 
 
 if __name__ == "__main__":
-    run_tests()
+    unittest.main()

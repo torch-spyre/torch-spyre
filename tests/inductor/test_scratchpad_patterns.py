@@ -31,16 +31,51 @@ from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
     BestFitLayoutSolver,
     FirstFitLayoutSolver,
 )
-from torch_spyre._inductor.scratchpad.simulated_annealing import (
-    SimulatedAnnealingLayoutSolver,
-)
 from torch_spyre._inductor.scratchpad.plan_solver import (
-    MemoryPlanSolver,
+    CoreDivision,
+    CoreDivisionBuffer,
     LifetimeBoundBuffer as Buffer,
 )
-from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
+from sa_family_solver import SAFamilySolver
 
 AVAILABLE_LX_SIZE = _lx_planning_size()
+
+
+class PinnedSAFamilyPacker:
+    """The SA family with every division pinned to the whole buffer, behind the
+    packer interface the patterns drive: ``plan_layout`` returns the buffers given."""
+
+    def __init__(self, buffers: list[Buffer], size: int) -> None:
+        self.buffers = buffers
+        self.size = size
+
+    def plan_layout(self) -> list[Buffer]:
+        names = [b.name for b in self.buffers]
+        pinned = [
+            CoreDivisionBuffer(
+                b.name,
+                b.size,
+                b.uses,
+                first_use_is_read=b.first_use_is_read,
+                in_place_parents=b.in_place_parents,
+                core_divisions=[CoreDivision()],
+                cd_parent_matches={p: [(0, 0)] for p in b.in_place_parents},
+            )
+            for b in self.buffers
+        ]
+        # The sink reads every buffer, so each may reside.
+        sink = CoreDivisionBuffer(
+            "__sink__",
+            1,
+            [max(max(b.uses) for b in self.buffers) + 1],
+            core_divisions=[CoreDivision()],
+            parents=names,
+            cd_parent_matches={name: [(0, 0)] for name in names},
+        )
+        solver = SAFamilySolver(pinned + [sink], self.size, 128)
+        planned = solver.plan_layout_and_core_divisions()
+        return [b for b in planned if b.name != "__sink__"]
+
 
 BYPASS_XFAIL = os.environ.get("SCRATCHPAD_PATTERN_BYPASS_XFAIL", "0") == "1"
 
@@ -461,7 +496,7 @@ class PatternTests:
 
         return hbm_usage
 
-    def run_pattern(self, solver_type: type[MemoryPlanSolver], pattern: Pattern):
+    def run_pattern(self, solver_type: type, pattern: Pattern):
         buffers_to_plan = [
             copy.deepcopy(buf)
             for buf in pattern.buffers.values()
@@ -1067,19 +1102,6 @@ class TestVerifyPatterns(PatternTests, TestCase, role="verify"):
     pass
 
 
-class TestGreedyPatterns(PatternTests, TestCase, role="solver"):
-    solver_type = GreedyLayoutSolver
-    expected_failures: ClassVar[frozenset[str]] = frozenset(
-        {
-            "simple_fragmentation",
-            "staircase",
-            "downward_staircase",
-            "simple_eviction",
-            "eviction_reallocation",
-        }
-    )
-
-
 class TestBestFitPatterns(PatternTests, TestCase, role="solver"):
     solver_type = BestFitLayoutSolver
     expected_failures: ClassVar[frozenset[str]] = frozenset(
@@ -1094,9 +1116,9 @@ class TestFirstFitPatterns(PatternTests, TestCase, role="solver"):
     )
 
 
-class TestSimulatedAnnealingPatterns(PatternTests, TestCase, role="solver"):
-    solver_type = SimulatedAnnealingLayoutSolver
-    # Simulated annealing is a permutation-based layout solver: it assigns each buffer a
+class TestSAFamilyPatterns(PatternTests, TestCase, role="solver"):
+    solver_type = PinnedSAFamilyPacker
+    # The SA family assigns each buffer a
     # single fixed address for its whole lifetime and never evicts or reallocates.
     # The two eviction patterns require moving a buffer to HBM and back (possibly
     # at a different address), which this abstraction cannot express -- the same

@@ -62,7 +62,7 @@ from ..pass_utils import (
 )
 from ..propagate_hints import DimHint
 from ..views import convert_modular_indexing
-from ..work_division_constraints import JOINT_TILING_AND_DIVISION_ATTR
+from ..loop_facts import JOINT_TILING_AND_DIVISION_ATTR
 from ..wsr.coarse_tile import (
     _loop_var_to_reduction_ranges_pos,
     reduction_loop_vars,
@@ -72,7 +72,7 @@ from ..wsr.coarse_tile import (
 from ..wsr.coarse_tile_span_overflow import span_overflow_groups
 from ..wsr.loop_tiling_lowering import tile_groups
 from ..wsr.span_overflow_hint_analysis import _layout_has_static_span_metadata
-from .plan_solver import CoreDivisionBuffer, TileAxis, TileSpec
+from .sog.tiling import TileAxis, TileSpec
 from .utils import buffer_not_read_in_full
 
 # The deepest nest the allocator's search may propose. The lowering builds one
@@ -539,7 +539,7 @@ def derive_tiling_groups(
     not only the current group: that over-splits only where the producer is
     already in an earlier group, and it keeps where a group starts a function of
     the ops between a consumer and what it reads, which the SA co-optimizer
-    re-derives per move (``SaCoOptimizingSolver._run_bounds``). Returns
+    re-derives per move (``SAFamily._run_bounds``). Returns
     ``(ops, level counts)`` per group.
 
     ``choices`` is keyed by operation name (``op.get_operation_name()``).
@@ -739,7 +739,7 @@ def apply_tilings(choices: Mapping[str, TileSpec], graph: GraphLowering) -> None
     (or all-untiled) ``choices`` it is a no-op and the op count is unchanged --
     which is what keeps it inert while ``auto_coarse_tiling`` is off.
 
-    For :func:`planned_splits`, each op it tiled is stamped with
+    For ``apply_plan``, each op it tiled is stamped with
     ``symbols_on_tile``, the symbol each of its iteration symbols became, and
     each op it tiled or added to a nest with ``JOINT_TILING_AND_DIVISION_ATTR``.
     """
@@ -824,7 +824,7 @@ def apply_tilings(choices: Mapping[str, TileSpec], graph: GraphLowering) -> None
                 symbol: now[dim] for dim, symbol in was.items() if dim in now
             }
     # The solve ties the divisions of a nest together edge by edge, so
-    # ``commit_divisions`` takes them as chosen for these ops, where
+    # ``apply_plan`` takes them as chosen for these ops, where
     # ``coarse_tile_local_dim_split_domains`` would keep a tiled dim whole on
     # every core. The same holds for a cut's copy op, which has to read the
     # tile as its producer slices it.
@@ -834,48 +834,6 @@ def apply_tilings(choices: Mapping[str, TileSpec], graph: GraphLowering) -> None
         added = name not in before and is_looped(op)
         if name in tiled or added:
             setattr(op, JOINT_TILING_AND_DIVISION_ATTR, True)
-
-
-def chosen_tilings(
-    graph: GraphLowering, planned: Sequence[CoreDivisionBuffer]
-) -> dict[str, TileSpec]:
-    """The non-empty tiling the solve's plan carries for each op, keyed by
-    operation name (the key :func:`apply_tilings` and
-    :func:`derive_tiling_groups` consume)."""
-    op_by_name = {op.name: op for op in graph.operations}
-    choices: dict[str, TileSpec] = {}
-    for buf in planned:
-        op = op_by_name.get(buf.name)
-        if op is None or buf.chosen_division is None:
-            continue
-        cd = buf.core_divisions[buf.chosen_division]
-        if not cd.tiling.is_untiled:
-            choices[op.get_operation_name()] = cd.tiling
-    return choices
-
-
-def apply_chosen_tilings(
-    graph: GraphLowering, planned: Sequence[CoreDivisionBuffer]
-) -> bool:
-    """Apply the coarse tilings ``planned`` carries; whether any was."""
-    choices = chosen_tilings(graph, planned)
-    if not choices:
-        return False
-    for name, spec in choices.items():
-        logger.debug("chosen_tiling: %s -> %s", name, spec.label)
-    op_count = len(graph.operations)
-    try:
-        apply_tilings(choices, graph)
-    except Unsupported as exc:
-        chosen = ", ".join(
-            f"{name}={spec.label}" for name, spec in sorted(choices.items())
-        )
-        exc.add_note(f"auto_coarse_tiling chose: {chosen}")
-        raise
-    assert len(graph.operations) >= op_count, (
-        "coarse tiling apply must not drop operations"
-    )
-    return True
 
 
 def splits_on_tile(
@@ -901,51 +859,6 @@ def splits_on_tile(
     }
 
 
-def planned_splits(
-    graph: GraphLowering, planned: Sequence[CoreDivisionBuffer]
-) -> tuple[dict[str, dict[sympy.Symbol, int]], list[str]]:
-    """The core division each op of ``graph`` takes from the solve's plan, as
-    split factors keyed by the symbols the op iterates now, and one line for
-    each division that cannot be stated on its op.
-
-    A cut's copy op, which the solve never saw, walks the output of the one op
-    it drains: it takes that op's division over its output, so each core
-    copies the slice it wrote.
-    """
-    chosen = {
-        buf.name: buf.core_divisions[buf.chosen_division]
-        for buf in planned
-        if buf.chosen_division is not None
-    }
-    planned_names = {buf.name for buf in planned}
-    ops = {op.get_name(): op for op in graph.operations}
-    splits: dict[str, dict[sympy.Symbol, int]] = {}
-    violations: list[str] = []
-    for name, op in ops.items():
-        if name in chosen:
-            source, division, wanted = op, chosen[name], chosen[name].splits
-        elif name not in planned_names and getattr(
-            op, JOINT_TILING_AND_DIVISION_ATTR, False
-        ):
-            reads = {dep.name for dep in op_read_writes(op).reads}
-            if len(reads) != 1 or not reads <= chosen.keys():
-                continue
-            (drained,) = reads
-            source, division = ops[drained], chosen[drained]
-            wanted = division.output_splits
-        else:
-            continue
-        on_tile = splits_on_tile(source, wanted)
-        if on_tile is None:
-            violations.append(
-                f"{name}: the division {division.label} the solve chose "
-                "splits a dim its tile no longer iterates"
-            )
-            continue
-        splits[name] = on_tile
-    return splits, violations
-
-
 # --------------------------------------------------------------------------
 # Span-overflow tilings the joint solve picks (#5682)
 #
@@ -953,7 +866,7 @@ def planned_splits(
 # planner instead, before the allocator reads the graph (span_overflow_tilings,
 # called by allocator._plan_span_overflow). Each op of a planner group gets a
 # menu: the tilings of it the solve can take. The solve picks one tiling from
-# each menu, and apply_chosen_tilings applies it after the solve. A group the
+# each menu, and apply_plan applies it after the solve. A group the
 # solve cannot take is tiled before the solve with the planner's tilings
 # (apply_planner_tilings), as the pass would have tiled it.
 # --------------------------------------------------------------------------
@@ -982,10 +895,10 @@ class _SolveTilingContext:
     graph, and each op's tiling space, built once per op."""
 
     def __init__(self, graph: GraphLowering) -> None:
-        from .allocator import _DivisionPins
+        from .sog.division_menus import DivisionPins
 
         self.graph = graph
-        self.pins = _DivisionPins(graph, allow_deferred_read_candidates=True)
+        self.pins = DivisionPins(graph, allow_deferred_read_candidates=True)
         self.region_ops = frozenset(
             name
             for region in prescribed_regions(LoopProgram(graph))
@@ -1070,7 +983,10 @@ def _span_overflow_candidates(
     if planned is None:
         return []
     from ..wsr.enumerate_tilings import enumerate_tile_options
-    from .allocator import _op_read_span_is_evaluable, _spec_within_read_distance
+    from .sog.division_menus import (
+        _op_read_span_is_evaluable,
+        _spec_within_read_distance,
+    )
 
     max_cores = config.sencores
     if not _op_read_span_is_evaluable(op) or _spec_within_read_distance(

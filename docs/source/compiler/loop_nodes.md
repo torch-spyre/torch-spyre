@@ -261,7 +261,7 @@ through `tile_groups(graph, groups, group_idx_offset)`:
   for every op except one taking part in an indirect access, which is always
   considered because work division cannot bring a large one under the limit.
   The span-overflow pass (`_maybe_coarse_tile_span_overflow`) calls it. Under
-  CP-SAT the pass does nothing: `scratchpad_planning` runs the planner
+  CP-SAT the pass does nothing: `plan_allocation` runs the planner
   instead, before the solve, so that the solve picks the tilings, and calls it
   for the groups the solve cannot take
   ([Span-overflow tiling in the solve](scratchpad_planning.md#span-overflow-tiling-in-the-solve));

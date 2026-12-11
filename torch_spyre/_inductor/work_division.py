@@ -14,6 +14,7 @@
 
 
 import builtins
+import copy
 import dataclasses
 import functools
 import itertools
@@ -42,7 +43,12 @@ from torch._inductor.ir import (
 from torch_spyre._C import ElementArrangement, get_device_size_in_bytes
 
 from . import config
-from .constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP, DEVICE_NAME
+from .constants import (
+    BATCH_MATMUL_FP8_OP,
+    BATCH_MATMUL_OP,
+    DEVICE_NAME,
+    SPYRE_STICK_BYTES,
+)
 from .errors import Unsupported
 from .ir import (
     FixedTiledLayout,
@@ -52,7 +58,7 @@ from .ir import (
 )
 from .logging_utils import get_inductor_logger
 from .op_spec import IndirectAccess
-from .padding import pad_iteration_space
+from .padding import _pad_iteration_space, pad_iteration_space
 from .lx_read_contracts import (
     LocalReadGeometry,
     has_partial_read,
@@ -79,13 +85,12 @@ from .pass_utils import (
     tile_ownership_view,
 )
 from .propagate_hints import get_op_hints
-from .scratchpad.plan_solver import CoreDivision, TileAxis, TileSpec
-from .work_division_constraints import (
-    ConstraintResult,
-    WorkDivConstraintContext,
-    collect_work_division_constraints,
-    has_qfp8wt_tensor,
-)
+from .scratchpad.plan_solver import CoreDivision
+from .scratchpad.sog.nodes import ComputeNode
+from .scratchpad.sog.rules import DivisionFrame, constraints_for_op
+from .scratchpad.sog.tiling import TileAxis, TileSpec
+from .scratchpad.sog.rules import ConstraintResult
+from .work_division_constraints import has_qfp8wt_tensor
 
 if TYPE_CHECKING:
     from .wsr.enumerate_tilings import TilingSpace
@@ -445,13 +450,19 @@ def adjust_it_space_for_padding(
     output_td: TensorDep,
 ) -> dict[Symbol, Expr]:
     """:func:`pad_iteration_space` for an op's tensor deps."""
+    return pad_iteration_space(op, it_space, *_padding_args(input_tds, output_td))
+
+
+def _padding_args(
+    input_tds: list[TensorDep], output_td: TensorDep
+) -> tuple[list[Expr], dict[tuple[int, ...], int], list[tuple[list[Expr], list[int]]]]:
+    """The output coordinates, output valid elements and accesses that
+    :func:`pad_iteration_space` takes, for an op's tensor deps."""
     accesses = [
         (td.device_coords, td.layout.device_layout.device_size)
         for td in input_tds + [output_td]
     ]
-    return pad_iteration_space(
-        op,
-        it_space,
+    return (
         output_td.device_coords,
         dict(output_td.layout.device_layout.valid_elements),
         accesses,
@@ -901,6 +912,36 @@ def _resolve_layout(op: ComputedBuffer) -> "FixedTiledLayout":
     return layout
 
 
+def division_tensor_deps(op: ComputedBuffer) -> tuple[list[TensorDep], TensorDep]:
+    """The tensor deps ``op`` is divided by: its inputs as it reads them after the
+    input layout overrides, and its output."""
+    return collect_tensor_deps(
+        op, _apply_input_layout_overrides(op, get_mem_deps_from_rw(op_read_writes(op)))
+    )
+
+
+def division_frame(
+    it_space: dict[Symbol, Expr], input_tds: list[TensorDep], output_td: TensorDep
+) -> DivisionFrame:
+    """The frame the rules judge an op in, for its element-valued ``it_space``:
+    padded and counted in sticks from the tensor deps, as
+    :func:`make_op_iteration_space` does. (Inside a counted loop the padding grows
+    nothing; see :func:`pad_iteration_space`.)"""
+    padded = _pad_iteration_space(it_space, *_padding_args(input_tds, output_td))
+    it_space_adjusted, stick_vars = adjust_it_space_for_sticks(
+        padded, input_tds + [output_td]
+    )
+    return DivisionFrame.from_op_iteration_space(
+        OpIterationSpace(
+            input_tds=input_tds,
+            output_td=output_td,
+            it_space=padded,
+            it_space_adjusted=it_space_adjusted,
+            stick_vars=stick_vars,
+        )
+    )
+
+
 def collect_tensor_deps(
     op: ComputedBuffer, args: list[SchedNodeArg]
 ) -> tuple[list[TensorDep], TensorDep]:
@@ -953,7 +994,7 @@ def apply_splits(op: ComputedBuffer, splits: dict) -> None:
     write never goes through that transport, so nothing is checked for it
     here.
 
-    The LX co-optimizer (``scratchpad.allocator.commit_divisions``) does not
+    The LX co-optimizer (``scratchpad.sog.apply_plan``) does not
     go through this gate: it commits its chosen division directly via
     ``commit_iteration_space_ownership``, but its candidates come from
     ``enumerate_work_division_candidates``, which already filters through
@@ -1014,6 +1055,7 @@ class WorkDivisionContext:
         op: ComputedBuffer,
         oi_space: OpIterationSpace,
         max_cores: int | None = None,
+        node: ComputeNode | None = None,
     ) -> "WorkDivisionContext":
         """The context for dividing ``op`` over ``oi_space``.
 
@@ -1028,14 +1070,14 @@ class WorkDivisionContext:
         transport indexes are still chosen from ``oi_space``; the choice depends
         only on the iteration symbols, not their extents.
 
+        ``node`` carries the op's rules; it is made from ``op`` when ``None``.
+
         Raises ``Unsupported`` where :func:`_compute_span_floors` does.
         """
-        constraint_ctx = WorkDivConstraintContext.from_op_iteration_space(
-            op, oi_space, committed_splits={}
-        )
-        constraints = collect_work_division_constraints(constraint_ctx)
+        constraint_ctx = DivisionFrame.from_op_iteration_space(oi_space)
+        constraints = constraints_for_op(op, constraint_ctx, node)
         span_min_splits = (
-            _compute_span_floors(constraint_ctx, constraints)
+            _compute_span_floors(op, constraint_ctx, constraints, node)
             if _has_span_floors(op)
             else {}
         )
@@ -1175,6 +1217,7 @@ def work_division_context_for_op(
     op: ComputedBuffer,
     max_cores: int | None = None,
     tiling: "TileSpec | None" = None,
+    node: ComputeNode | None = None,
 ) -> "WorkDivisionContext | None":
     """Build the context for ``op``, doing the candidate-invariant work once.
 
@@ -1212,7 +1255,9 @@ def work_division_context_for_op(
         frame_it_space = frame.iter_space
     args = _apply_input_layout_overrides(op, get_mem_deps_from_rw(op_read_writes(op)))
     oi_space = make_op_iteration_space(op, args, frame_it_space)
-    return WorkDivisionContext.from_op_iteration_space(op, oi_space, max_cores)
+    return WorkDivisionContext.from_op_iteration_space(
+        op, oi_space, max_cores, node=node
+    )
 
 
 def enumerate_work_division_candidates(
@@ -1264,6 +1309,30 @@ def work_division_splits_are_legal(
         ctx.obeys_op_constraints(splits)
         and ctx.meets_span_floors(splits)
         and ctx.representable_by_index_coeff(splits)
+    )
+
+
+def hard_domain_violation(
+    op: ComputedBuffer,
+    splits: dict[Symbol, int],
+    described: str = "",
+    split_kind: str = "chosen",
+) -> str:
+    """The ``Unsupported`` message for ``splits`` failing ``op``'s hard domains;
+    ``described`` says what division produced them."""
+    ctx = work_division_context_for_op(op)
+    assert ctx is not None, "an op with no context passes every hard domain"
+    failed = []
+    if not ctx.obeys_op_constraints(splits):
+        failed.append("op constraints")
+    if not ctx.meets_span_floors(splits):
+        failed.append(f"span floors {ctx.span_min_splits}")
+    if not ctx.representable_by_index_coeff(splits):
+        failed.append("scheduler coefficient-keyed transport")
+    return (
+        f"{op.name}: {split_kind} split {splits} violates hard domain "
+        f"(fails {' and '.join(failed)}; {described}"
+        f"ranges {[str(r) for r in op.data.ranges]})"
     )
 
 
@@ -1736,6 +1805,35 @@ class ResidencyEdge:
             and self._local_reads_compatible(parent_view, consumer_view)
         )
 
+    def compatible_split_pairs(
+        self,
+        parent_splits: Sequence[dict[sympy.Symbol, int]],
+        consumer_splits: Sequence[dict[sympy.Symbol, int]],
+    ) -> list[tuple[int, int]]:
+        """The ``(parent index, consumer index)`` pairs :meth:`compatible`
+        accepts, found by grouping the divisions on their core count and
+        partition rather than by comparing every pair."""
+        consumers_by_slicing: dict[tuple, list[tuple[int, PerCoreView]]] = {}
+        for j, splits in enumerate(consumer_splits):
+            division = _core_division(self.consumer_op, splits)
+            view = self.consumer_view(division)
+            if view is not None and view.partition_key is not None:
+                slicing = (self._cores_used(division), view.partition_key)
+                consumers_by_slicing.setdefault(slicing, []).append((j, view))
+        pairs: list[tuple[int, int]] = []
+        for i, splits in enumerate(parent_splits):
+            division = _core_division(self.parent_op, splits)
+            view = self.parent_view(division)
+            if view is None or view.partition_key is None:
+                continue
+            slicing = (self._cores_used(division), view.partition_key)
+            pairs.extend(
+                (i, j)
+                for j, consumer_view in consumers_by_slicing.get(slicing, ())
+                if self._local_reads_compatible(view, consumer_view)
+            )
+        return sorted(pairs)
+
     def _local_reads_compatible(self, parent_view, consumer_view) -> bool:
         """Interpret the planner's read facts without querying its graph state."""
         if not self._has_partial_read():
@@ -2125,8 +2223,10 @@ def _commit_user_splits(op: ComputedBuffer, splits: dict[Symbol, int]) -> None:
 
 
 def _compute_span_floors(
-    ctx: WorkDivConstraintContext,
+    op: ComputedBuffer,
+    ctx: DivisionFrame,
     constraints: ConstraintResult,
+    node: ComputeNode | None = None,
 ) -> dict[Symbol, int]:
     """Hard minimum splits for MAX_SPAN_BYTES in the frame ``ctx`` describes.
 
@@ -2157,8 +2257,8 @@ def _compute_span_floors(
     if min_splits:
         # The constraints again, now checking the floors against them. With no
         # floors this is the call that produced ``constraints``.
-        collect_work_division_constraints(
-            dataclasses.replace(ctx, committed_splits=min_splits)
+        constraints_for_op(
+            op, dataclasses.replace(ctx, committed_splits=min_splits), node
         )
 
     coord_vars = {
@@ -2183,7 +2283,7 @@ def _compute_span_floors(
 
     if logger.isEnabledFor(logging.DEBUG) and math.prod(min_splits.values()) > 1:
         logger.debug(
-            f"span floors {ctx.op.get_name()}: cores={math.prod(min_splits.values())}, "
+            f"span floors {op.get_name()}: cores={math.prod(min_splits.values())}, "
             f"iteration_space={ctx.it_space}, "
             f"it_space_adjusted={ctx.it_space_adjusted}, "
             f"min_splits={min_splits}"
@@ -2251,16 +2351,14 @@ def work_distribution_pass(
     """
     oi_space = make_op_iteration_space(op, args)
 
-    constraint_ctx = WorkDivConstraintContext.from_op_iteration_space(
-        op, oi_space, committed_splits={}
-    )
-    constraint_result = collect_work_division_constraints(constraint_ctx)
+    constraint_ctx = DivisionFrame.from_op_iteration_space(oi_space)
+    constraint_result = constraints_for_op(op, constraint_ctx)
     blocked = constraint_result.blocked
     allowed_splits = constraint_result.allowed_splits
     # Also checks the floors against the constraints.
     committed_splits = {
         s: v
-        for s, v in _compute_span_floors(constraint_ctx, constraint_result).items()
+        for s, v in _compute_span_floors(op, constraint_ctx, constraint_result).items()
         if v > 1
     }
 
@@ -2430,7 +2528,7 @@ _M_MIN = _PT_ROWS // 2  # below half a PT pass an m-split buys nothing
 _PEAK_MACS_US_CORE = (98.304e12 / 2 / 32) / 1e6  # DL16 peak / 32 cores, MACs/us/core
 _HBM_BW_GBS = 204.8  # LPDDR5 aggregate peak bandwidth
 _DTYPE_BYTES = 2  # fp16
-_STICK_BYTES = 128  # fixed HW stick size in bytes for every DataFormats
+_STICK_BYTES = SPYRE_STICK_BYTES
 _PSUM_PER_CORE_ELEM_US = 1.0e-3
 _BMM_PSUM_PER_CORE_ELEM_US = 1.0e-4
 _COHORT_LIMIT = 8  # cores sharing a broadcast before it contends for bandwidth
@@ -3128,9 +3226,9 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
         if isinstance(v, Symbol)
     }
     reduction_vars = [v for v in it_space_adjusted if v not in coord_vars]
-    constraint_result = collect_work_division_constraints(
-        WorkDivConstraintContext(
-            op=op,
+    constraint_result = constraints_for_op(
+        op,
+        DivisionFrame(
             it_space=it_space,
             it_space_adjusted=it_space_adjusted,
             output_td=output_td,
@@ -3138,7 +3236,7 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
             stick_vars=stick_vars,
             reduction_vars=reduction_vars,
             committed_splits=committed_splits,
-        )
+        ),
     )
     blocked = constraint_result.blocked
     allowed_splits = constraint_result.allowed_splits
@@ -3239,10 +3337,22 @@ def divide_deferred_op(graph: GraphLowering, op: Operation) -> None:
     if op.get_name() not in deferred:
         return
     deferred.discard(op.get_name())
+    _commit_default_division(op)
+
+
+def _commit_default_division(op: Operation) -> None:
     assert isinstance(op, ComputedBuffer)
     max_cores = _validate_max_cores()
     if not _cost_model_divide_op(op, max_cores):
         _work_distribution_op(op, max_cores)
+
+
+def divided_copy_of_deferred_op(op: Operation) -> Operation:
+    """A copy of ``op`` carrying the split :func:`divide_deferred_op` would commit,
+    so that the split can be read while ``op`` itself stays undivided."""
+    divided = copy.copy(op)
+    _commit_default_division(divided)
+    return divided
 
 
 def divide_deferred_ops(graph: GraphLowering) -> None:

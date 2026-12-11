@@ -24,14 +24,12 @@ class ResidencyChecks(Protocol):
     def empty(self) -> Optional[str]: ...
     def mutation(self) -> Optional[str]: ...
     def advancing(self) -> Optional[str]: ...
-    def restickify(self) -> Optional[str]: ...
     def extern(self) -> Optional[str]: ...
     def multi_output_extern(self) -> Optional[str]: ...
     def indirect(self) -> Optional[str]: ...
     def reinterpret_output(self) -> Optional[str]: ...
     def mutated_output(self) -> Optional[str]: ...
     def partial_read(self) -> Optional[str]: ...
-    def core_division(self) -> Optional[str]: ...
     def untiled(self) -> Optional[str]: ...
     def back_gap(self) -> Optional[str]: ...
     def loop_carry(self) -> bool: ...
@@ -151,18 +149,6 @@ BUFFER_RESIDENCY_RULES = (
         ),
     ),
     ResidencyRule(
-        "restickify",
-        "read by restickify",
-        lambda c: c.restickify(),
-        ("fixed divisions agree or exact local-read proof",),
-        (
-            "A transposed or uncertified local read may cross cores. The joint "
-            "solver checks each candidate division, so the committed-division "
-            "barrier can reject a valid candidate (#4655)."
-        ),
-        ("test_buffer_residency_adapter_rejection_strings",),
-    ),
-    ResidencyRule(
         "extern",
         "extern kernel user or live across extern kernel",
         lambda c: c.extern(),
@@ -248,17 +234,6 @@ BUFFER_RESIDENCY_RULES = (
                 ("test_registry_exception_keeps_later_guards",),
             ),
         ),
-    ),
-    ResidencyRule(
-        "core_division",
-        "core div mismatch: ...",
-        lambda c: c.core_division(),
-        ("compatible fixed division",),
-        (
-            "Fixed divisions must agree across users. The joint solver chooses "
-            "compatible divisions instead of rejecting a provisional mismatch."
-        ),
-        ("test_buffer_residency_adapter_rejection_strings",),
     ),
     ResidencyRule(
         "untiled",
@@ -358,7 +333,7 @@ TRANSFER_CERTIFICATES = (
     ),
     TransferCertificate(
         "Full-replica shortlist reservation",
-        "torch_spyre._inductor.scratchpad.allocator.CoOptimizingAllocator._cap_relayout_groups",
+        "torch_spyre._inductor.scratchpad.allocator._cap_relayout_groups",
         "ownership flag ON; cheapest priced full replica; an existing unpinned "
         "slot; sibling pins, prices and cap preserved; solver may decline the copy",
         (

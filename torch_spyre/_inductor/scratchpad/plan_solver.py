@@ -16,11 +16,12 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Optional, TYPE_CHECKING
-from abc import ABC, abstractmethod
 import itertools
 import math
 import sympy
 from torch_spyre._inductor.logging_utils import get_inductor_logger
+from torch_spyre._inductor.scratchpad.sog.symbols import Sym
+from torch_spyre._inductor.scratchpad.sog.tiling import TileSpec
 
 from enum import Enum
 
@@ -157,7 +158,7 @@ class LifetimeBoundBuffer:
         This counts the buffer's reads, not the reads residency would save: an
         input's first read is the clone-in that pinning cannot avoid, so a cost
         model has to discount it separately (see
-        :meth:`_LifetimeBufferWithCpVars.spill_cost`).  The ``max`` only guards
+        :meth:`_CoreDivisionBufferWithCpVars.spill_cost`).  The ``max`` only guards
         the transient empty-``uses`` state described in :meth:`__post_init__`.
         """
         return max(0, len(self.uses) - (0 if self.first_use_is_read else 1))
@@ -195,100 +196,7 @@ class LifetimeBoundBuffer:
 
     @property
     def sym_is_lx(self) -> sympy.Symbol:
-        return sympy.Symbol(f"is_lx_{self.name}", integer=True, nonnegative=True)
-
-
-@dataclass(frozen=True)
-class TileAxis:
-    """One coarse-tiling level.
-
-    ``host_dim`` is a *positional* index: into ``op_out_coords(op)`` for an
-    output axis, or into the op's ordered reduction loop variables (see
-    :func:`wsr.coarse_tile.reduction_loop_vars`) for a reduction axis.
-    ``is_reduction`` selects which frame ``host_dim`` indexes. ``count`` is the
-    split factor -- how many equal tiles the axis is cut into.
-    """
-
-    host_dim: int
-    count: int
-    is_reduction: bool = False
-
-
-@dataclass(frozen=True)
-class TileSpec:
-    """An ordered, outermost-first tuple of :class:`TileAxis` levels.
-
-    Ordered -- where the core-division splits are dicts and so order-free --
-    because tile levels *nest*: swapping two levels is a different plan. Frozen
-    and hashable. The empty spec is *untiled*, and is the inert default every
-    :class:`CoreDivision` carries unless a solver chose otherwise.
-    """
-
-    axes: tuple[TileAxis, ...] = ()
-
-    @property
-    def is_untiled(self) -> bool:
-        return not self.axes
-
-    @property
-    def depth(self) -> int:
-        """Number of nested tile levels."""
-        return len(self.axes)
-
-    @property
-    def tile_count(self) -> int:
-        """Total number of loop tiles across every level (all axes)."""
-        return math.prod(a.count for a in self.axes)
-
-    @property
-    def level_counts(self) -> tuple[int, ...]:
-        """Trip count of each level, outermost first: the loop nest alone,
-        without the dims it tiles. ``host_dim`` is positional in each op's own
-        output, so two specs can be equal and tile different dims of a buffer
-        they share, or differ and tile the same one. Ops therefore share a loop
-        group on equal nests (``derive_tiling_groups``), and whether a consumer
-        reads its producer tile by tile is checked per edge."""
-        return tuple(a.count for a in self.axes)
-
-    @property
-    def output_tile_count(self) -> int:
-        """Product of the split factors over output (non-reduction) axes only.
-
-        This is the factor by which a tiled op's own per-tile scratch shrinks,
-        and so the factor :attr:`CoreDivisionBuffer.min_footprint` divides by. A
-        reduction-tiled level does *not* shrink that buffer -- the op's own
-        output is the accumulator, which keeps the full output extent -- so
-        reduction axes are excluded here even though they count in
-        :attr:`tile_count`.
-        """
-        return math.prod(a.count for a in self.axes if not a.is_reduction)
-
-    def count_for(self, key: tuple[int, bool]) -> int:
-        """Total split factor this spec puts on the axis ``key``, a
-        ``(host_dim, is_reduction)`` pair; 1 for an axis it does not tile."""
-        return math.prod(
-            a.count for a in self.axes if (a.host_dim, a.is_reduction) == key
-        )
-
-    @property
-    def is_clean(self) -> bool:
-        """True when no reduction axis is tiled, so every tile produces a
-        finished slice of the output rather than a partial accumulation.
-
-        Landed with stage 1 and removed again by #4519 as unused; the
-        solver-driven tiling path in ``CoOptimizingAllocator._tiling_candidates``
-        is the caller that makes it live, and it is the single filter that keeps
-        reduction tilings (numerically fragile on e.g. softmax's max/sum) out of
-        the candidate menu."""
-        return not any(a.is_reduction for a in self.axes)
-
-    @property
-    def label(self) -> str:
-        if not self.axes:
-            return "untiled"
-        return "/".join(
-            f"{'~' if a.is_reduction else ''}d{a.host_dim}:{a.count}" for a in self.axes
-        )
+        return Sym.is_lx(self.name)
 
 
 @dataclass
@@ -368,8 +276,7 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
     # consumer's slicing: the two views differ but are relayout-compatible (a
     # permutation), priced by the fitted relayout law. Sibling of
     # ``cd_parent_matches`` (which holds the free, equal-view pairs); populated
-    # only for a solver whose ``decides_lx_relayouts()`` holds, for its
-    # relayout decision variables. The record carries the views, core count,
+    # for the solver's relayout decision variables. The record carries the views, core count,
     # group and price, so the solver and the commit path never re-derive them.
     cd_parent_relayouts: dict[str, list["RelayoutCandidate"]] = field(
         default_factory=dict
@@ -454,6 +361,10 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
                 size = ceil_div(size * padded, device)
         return size
 
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        assert self.core_divisions, f"buffer {self.name} holds no core division"
+
     def per_core_size(self, division: int) -> int:
         """Bytes per core after output partitioning and output tiling.
 
@@ -466,11 +377,7 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
 
     @property
     def min_footprint(self) -> int:
-        """Smallest :meth:`per_core_size` any candidate division allows. With no
-        candidates there is nothing to divide by, so it falls back to ``size``
-        (the placement-only case ``_wrap`` also dispatches on)."""
-        if not self.core_divisions:
-            return self.size
+        """Smallest :meth:`per_core_size` any candidate division allows."""
         return min(self.per_core_size(i) for i in range(len(self.core_divisions)))
 
     @property
@@ -484,10 +391,10 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
         The per-axis split symbols (:attr:`sym_core_divs`) carry the division's
         *shape* into the cost model; this carries its *identity*, for terms that
         are tables over candidates rather than functions of the splits - the
-        relayout price (:meth:`RelayoutCopyBuffer.cost_term`) is one. Engines
+        relayout price (:func:`sog.cost.relayout_charge`) is one. Engines
         bind it to their division variable (CP-SAT) or to the chosen index (the
         annealer's ``chosen``)."""
-        return division_symbol(self.name)
+        return Sym.division(self.name)
 
     @property
     def sym_core_divs(self) -> dict[sympy.Symbol, sympy.Symbol]:
@@ -503,10 +410,7 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
 
         keys = unique(itertools.chain.from_iterable(cd.splits for cd in core_divs))
 
-        return {
-            key: sympy.Symbol(f"split_{self.name}_{key}", integer=True, positive=True)
-            for key in keys
-        }
+        return {key: Sym.split(self.name, key) for key in keys}
 
     @property
     def sym_tile_counts(self) -> dict[tuple[int, bool], sympy.Symbol]:
@@ -531,13 +435,8 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
         if space is not None and space.tiling is not None:
             keys.update(dict.fromkeys((dim, False) for dim in space.tiling.output_dims))
         return {
-            (dim, is_red): sympy.Symbol(
-                f"tile_{self.name}_{'r' if is_red else 'o'}{dim}",
-                integer=True,
-                positive=True,
-            )
-            # keys is an ordered set of (dim, is_red) tuples (dict.fromkeys).
-            for (dim, is_red) in keys  # NOSONAR
+            (dim, is_red): Sym.tile_count(self.name, dim, is_red)
+            for (dim, is_red) in keys
         }
 
     @property
@@ -552,14 +451,6 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
             )
             for dim in self.padded_extents
         }
-
-
-def division_symbol(buffer_name: str) -> sympy.Symbol:
-    """The objective symbol for ``buffer_name``'s chosen division index (see
-    :attr:`CoreDivisionBuffer.sym_division`). One constructor so a term built
-    from a buffer's *name* (a relayout copy pricing its source) and the
-    engine's binding built from the buffer agree on name and assumptions."""
-    return sympy.Symbol(f"division_{buffer_name}", integer=True, nonnegative=True)
 
 
 class RelayoutCharge(sympy.Function):
@@ -695,6 +586,8 @@ def cost_expr_record(
     the record's own."""
     import dataclasses
 
+    from torch_spyre._inductor.scratchpad.sog.cost import relayout_charge
+
     bindings = solved_bindings(buffers)
     copies = [b for b in buffers if isinstance(b, RelayoutCopyBuffer)]
     bundles = [
@@ -709,8 +602,8 @@ def cost_expr_record(
         {
             "copy": copy.name,
             "source": copy.relayout_parent,
-            "expr": sympy.srepr(copy.cost_term()),
-            "value_ns": _evaluate(copy.cost_term(), bindings),
+            "expr": sympy.srepr(relayout_charge(copy)),
+            "value_ns": _evaluate(relayout_charge(copy), bindings),
             "resident": copy.address is not None,
         }
         for copy in copies
@@ -861,16 +754,16 @@ class RelayoutCopyBuffer(CoreDivisionBuffer):
       already runs, so capacity vetoes it like any other buffer. One copy serves
       every consumer of the group: the model never re-shuffles a view it
       released, it spills the source instead.
-    * **The price is a plain objective term.** :meth:`cost_term` charges the
-      shuffle, priced by the SOURCE's chosen division, through the shared sympy
+    * **The price is a plain objective term.** :func:`sog.cost.relayout_charge`
+      charges the shuffle, priced by the SOURCE's chosen division, through the shared sympy
       objective, so every engine charges it the same way and none needs a
       private cost binding.
 
     What an engine must add itself is the coupling this buffer cannot express as
     data: a resident copy needs its source resident under a priced division, a
     consumer reads the copy only under a division pair its candidates list, and
-    a resident copy must serve at least one consumer (``CpSatLayoutSolver``
-    carries the CP-SAT encoding; ``SaCoOptimizingSolver`` keeps the division
+    a resident copy must serve at least one consumer (``OrToolsFamily``
+    carries the CP-SAT encoding; ``SAFamily`` keeps the division
     half as eligibility and the placement half after packing).
 
     ``size`` is the destination's per-core span (the candidates'
@@ -929,27 +822,6 @@ class RelayoutCopyBuffer(CoreDivisionBuffer):
                 f"{known} vs {c.cost_ns}"
             )
         return prices
-
-    def cost_term(self) -> sympy.Expr:
-        """The group's objective contribution: the fitted shuffle price of the
-        source's chosen division, charged once, only while the copy is resident.
-
-        ``RelayoutCharge(is_lx_copy, division_source, price_0, ..., price_n)``,
-        the table of prices in nanoseconds (rounded to the objective's integer
-        unit) indexed by the source's division, 0 where a division is unpriced.
-        Every argument is a symbol an engine already binds (:attr:`sym_is_lx`,
-        :attr:`sym_division`) or a constant, so it lowers wherever the rest of
-        the objective does; see :class:`RelayoutCharge` for why it is one node
-        rather than a sum of deltas.
-        """
-        prices = self.cost_by_source_division
-        table = [
-            sympy.Integer(round(prices.get(i, 0.0)))
-            for i in range(max(prices, default=-1) + 1)
-        ]
-        return RelayoutCharge(
-            self.sym_is_lx, division_symbol(self.relayout_parent), *table
-        )
 
 
 def build_relayout_copy(
@@ -1057,7 +929,7 @@ def _check_in_place_relationships(
                 check_in_place_parent_is_read(parent, child.name)
                 # With core_divisions ``size`` is the *total* footprint, so a static
                 # size check doesn't apply; the per-core match is enforced against the
-                # chosen division in ``CpSatLayoutSolver._add_inplace_relaxation``. Only
+                # chosen division in ``OrToolsFamily._add_inplace_relaxation``. Only
                 # the division-fixed case (plain ``LifetimeBoundBuffer``, no
                 # ``core_divisions``) keeps the static check.
                 if not (
@@ -1069,236 +941,3 @@ def _check_in_place_relationships(
                             f"In-place child {child.name}.size={child.size} "
                             f"must be <= parent {parent_name}.size={parent.size}"
                         )
-
-
-class MemoryPlanSolver(ABC):
-    """Solves *placement*: where, if anywhere, each buffer lives in scratchpad.
-
-    Every solver implements this. Each buffer's core division is already fixed
-    by the time a placement-only solver sees it, so the buffer's ``size`` is the
-    footprint to pack. :class:`CoreDivisionLayoutSolver` extends the contract for
-    solvers that can also choose the division.
-    """
-
-    # What a solver can do, asked of its class before any instance exists. Every
-    # concrete solver answers each abstract one itself; __init_subclass__ fails
-    # the class definition otherwise, or on a combination that makes no sense.
-
-    @classmethod
-    def chooses_core_divisions(cls) -> bool:
-        """Chooses each buffer's core division jointly with its placement:
-        exactly the :class:`CoreDivisionLayoutSolver` subclasses."""
-        return False
-
-    @classmethod
-    @abstractmethod
-    def supports_paired_buffers(cls) -> bool:
-        """Places a committed LX relayout's source and destination as a pair
-        (``LifetimeBoundBuffer.paired_with``). The allocator collects committed
-        relayout plans only for such a solver."""
-
-    @classmethod
-    @abstractmethod
-    def decides_lx_relayouts(cls) -> bool:
-        """Places a :class:`RelayoutCopyBuffer` under the coupling its
-        docstring lists and writes ``chosen_relayouts`` back on the consumers it
-        serves. The allocator enumerates relayout candidates only for such a
-        solver; the others never see a copy and their objective carries no
-        relayout term."""
-
-    @classmethod
-    @abstractmethod
-    def generates_divisions(cls) -> bool:
-        """Generates each buffer's candidate divisions from its op's split
-        space (``CoreDivisionBuffer.division_space``) rather than only choosing
-        among the enumerated ``core_divisions``. The allocator builds a split
-        space only for such a solver; with ``chooses_tilings`` too, the space
-        carries the op's tilings, and the allocator applies the ones chosen."""
-
-    @classmethod
-    @abstractmethod
-    def chooses_tilings(cls) -> bool:
-        """Chooses each op's coarse tiling jointly with its core division. With
-        ``linear_cost_only`` too, the allocator hands it no cost expression
-        while ``auto_coarse_tiling`` is on: the cost model cannot score tile
-        size or cut count."""
-
-    @classmethod
-    @abstractmethod
-    def tilings_from_menu(cls) -> bool:
-        """Takes each op's tiling candidates off the menu the allocator
-        enumerates, rather than generating its own. The allocator enumerates
-        tiled candidates only for such a solver."""
-
-    @classmethod
-    @abstractmethod
-    def linear_cost_only(cls) -> bool:
-        """Can only minimize a cost expression that lowers to linear terms, so
-        the objective must avoid the cost model's fractional powers."""
-
-    _CAPABILITIES = (
-        "supports_paired_buffers",
-        "decides_lx_relayouts",
-        "generates_divisions",
-        "chooses_tilings",
-        "tilings_from_menu",
-        "linear_cost_only",
-    )
-
-    def __init_subclass__(cls, **kwargs) -> None:
-        super().__init_subclass__(**kwargs)
-        abstract = {
-            name
-            for name in dir(cls)
-            if getattr(getattr(cls, name, None), "__isabstractmethod__", False)
-        }
-        if abstract - set(MemoryPlanSolver._CAPABILITIES):
-            return  # still abstract in its solve methods: not a concrete solver
-        if abstract:
-            raise TypeError(f"{cls.__name__} must answer {', '.join(sorted(abstract))}")
-        chooses = cls.chooses_core_divisions()
-        if chooses != issubclass(cls, CoreDivisionLayoutSolver):
-            raise TypeError(
-                f"{cls.__name__}.chooses_core_divisions() must be "
-                f"{not chooses}: it is exactly the CoreDivisionLayoutSolver "
-                "subclasses"
-            )
-        for implied, prerequisite in (
-            ("decides_lx_relayouts", "chooses_core_divisions"),
-            ("generates_divisions", "chooses_core_divisions"),
-            ("chooses_tilings", "chooses_core_divisions"),
-            ("linear_cost_only", "chooses_core_divisions"),
-            ("tilings_from_menu", "chooses_tilings"),
-        ):
-            if getattr(cls, implied)() and not getattr(cls, prerequisite)():
-                raise TypeError(f"{cls.__name__}.{implied}() requires {prerequisite}()")
-
-    def __init__(
-        self, buffers: Sequence["LifetimeBoundBuffer"], size: int, alignment: int = 128
-    ):
-        """Initialize the solver with its buffers, a fixed scratchpad capacity,
-        and alignment.
-
-        ``buffers`` is a :class:`Sequence` (not ``list``) because ``Sequence`` is
-        covariant in its element type: that lets a caller hand over a
-        ``list[CoreDivisionBuffer]`` -- a subtype of ``LifetimeBoundBuffer`` -- and
-        still type-check.
-
-        Args:
-            buffers (Sequence[LifetimeBoundBuffer]): The set of candidate buffers
-                for memory planning. A solver instance is single-use: construct a
-                fresh one for each buffer set to plan.
-            size (int): Total scratchpad size in bytes. Buffers whose aligned
-                placement would exceed this limit are evicted (address=None).
-            alignment (int): Byte alignment boundary. Every buffer is placed at
-                the next address that is a multiple of this value. Defaults to
-                128 (one Spyre stick), which is also what every concrete solver
-                defaults to.
-        """
-        self.buffers: list["LifetimeBoundBuffer"] = list(buffers)
-        assert self.supports_paired_buffers() or not any(
-            buffer.paired_with for buffer in self.buffers
-        ), f"{type(self).__name__} does not support paired-buffer placement"
-        self.limit = size
-        self.alignment = alignment
-
-    def excluded(self, buffer: "LifetimeBoundBuffer") -> Optional[str]:
-        """Why ``buffer`` may not reside in LX, or ``None`` if it may."""
-        if buffer.residency_reason is not None:
-            return buffer.residency_reason
-        if buffer.untiled_bar is not None and not self.tilings_from_menu():
-            # Only a solver choosing among the menu's tilings can lift it.
-            return buffer.untiled_bar
-        if buffer.min_footprint > self.limit:
-            return (
-                f"min footprint {buffer.min_footprint} B > LX capacity {self.limit} B"
-            )
-        return None
-
-    def record_exclusions(self) -> dict[str, str]:
-        """Compute and return the ``name -> reason`` map of every buffer in
-        :attr:`buffers` barred from LX residency.
-
-        This is the piece a solver that keeps barred buffers in its model (e.g.
-        CP-SAT, which pins them non-resident rather than dropping them) needs on
-        its own; :meth:`partition` layers the placeable/excluded split on top.
-        Each reason is also written to its buffer's ``spill_reason``.
-        """
-        reasons: dict[str, str] = {}
-        for buffer in self.buffers:
-            buffer.spill_reason = self.excluded(buffer)
-            if buffer.spill_reason is not None:
-                reasons[buffer.name] = buffer.spill_reason
-        return reasons
-
-    def partition(
-        self,
-    ) -> tuple[list["LifetimeBoundBuffer"], list["LifetimeBoundBuffer"]]:
-        """Split :attr:`buffers` into ``(placeable, excluded)``, recording every
-        exclusion on its buffer via :meth:`record_exclusions`.
-        """
-        excluded_reasons = self.record_exclusions()
-        placeable = [b for b in self.buffers if b.name not in excluded_reasons]
-        excluded = [b for b in self.buffers if b.name in excluded_reasons]
-        return placeable, excluded
-
-    @abstractmethod
-    def plan_layout(self, log_lx_usage: bool = False) -> list[LifetimeBoundBuffer]:
-        """
-        Utilizes an implementation defined algorithm to determine
-        if and where :attr:`buffers` should be placed in scratchpad memory based
-        on their attributes.
-
-        Args:
-            log_lx_usage (bool): If True, emit per-timestep scratchpad usage at DEBUG level.
-
-        Returns:
-            list[LifetimeBoundBuffer]: The set of buffers with their placements defined.
-        """
-
-
-class CoreDivisionLayoutSolver(MemoryPlanSolver):
-    """A solver that chooses each buffer's *core division* jointly with its
-    placement, rather than accepting a division fixed upstream.
-
-    The two decisions are coupled: the division sets the per-core footprint the
-    placement has to fit, and residency requires a producer and its consumers to
-    slice the shared buffer the same way. Solving them together lets a buffer
-    take the division that lets it reside.
-
-    Such a solver still satisfies :meth:`plan_layout` -- placement-only is the
-    special case where there is nothing to choose.
-    """
-
-    @classmethod
-    def chooses_core_divisions(cls) -> bool:
-        return True
-
-    def off_expression_ns(self) -> dict[str, float]:
-        """The terms this engine's objective adds outside ``cost_expr`` for the
-        solved plan, by name, in ns as added; the cost dump reports them."""
-        return {}
-
-    def score_ns(self) -> Optional[float]:
-        """The total this engine minimized for the solved plan, in ns, where
-        that is not ``cost_expr`` alone; the cost dump reports it."""
-        return None
-
-    @abstractmethod
-    def plan_layout_and_core_divisions(
-        self, cost_expr: sympy.Expr | None = None
-    ) -> list[CoreDivisionBuffer]:
-        """Choose each buffer's core division and its LX placement together.
-
-        On top of the :meth:`plan_layout` contract, implementations write the
-        index of the chosen division back to ``chosen_division`` for the
-        allocator to commit. Operates on :attr:`buffers`, each of which must
-        carry its enumerated candidate core divisions.
-
-        ``cost_expr`` carries every :class:`RelayoutCopyBuffer`'s price as one
-        :class:`RelayoutCharge` node (:meth:`RelayoutCopyBuffer.cost_term`),
-        which each engine lowers in its own vocabulary.
-
-        Returns:
-            The same buffers, with placements and chosen divisions defined.
-        """
