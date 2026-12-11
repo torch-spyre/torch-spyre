@@ -44,7 +44,9 @@ loop (which tile a write lands in is the engine's own judgment).
 It also checks that no allocation-only op is scheduled inside a loop of a pool
 bundle, and that a program over the whole schedule answers: where it holds an
 allocation the scheduler hoisted out of its loop, only because of the depth
-exemption.
+exemption. Every run must reach a pool bundle with a candidate, unless it is
+declared in ``_NO_POOL_BUNDLE``: otherwise the checks above would pass with
+nothing to check.
 """
 
 import contextlib
@@ -309,6 +311,34 @@ _PARAMS = [
     for case in sorted(_CASES)
     for lx in (True, False)
 ]
+
+
+# Runs in which the pool computes no live ranges, because no bundle has a pool
+# candidate: with LX planning on, these cases' intermediates are placed in LX, and
+# the buffers left in HBM are not pool-eligible.
+_NO_POOL_BUNDLE = {
+    ("cumsum_split_k", True): "no pool candidate with LX planning on",
+    ("split_k", True): "no pool candidate with LX planning on",
+}
+
+
+@pytest.mark.parametrize("case, lx", _PARAMS)
+def test_case_reaches_the_pool(case, lx):
+    """The record-based tests check nothing in a run that reaches no pool bundle, so
+    every run must reach one with a candidate, except those in ``_NO_POOL_BUNDLE``.
+    A listed run must still reach none, so a stale entry fails too."""
+    records = _at_pool(case, lx)
+    candidates = sum(len(r.get("candidates", {})) for r in records)
+    if (case, lx) in _NO_POOL_BUNDLE:
+        assert not records, (
+            f"{case} (lx={lx}) now reaches {len(records)} pool bundle(s) with "
+            f"{candidates} candidate(s): remove it from _NO_POOL_BUNDLE"
+        )
+    else:
+        assert records and candidates, (
+            f"{case} (lx={lx}) reaches {len(records)} pool bundle(s) with "
+            f"{candidates} candidate(s): the parity checks see nothing"
+        )
 
 
 @pytest.mark.parametrize("case, lx", _PARAMS)
