@@ -1195,16 +1195,30 @@ def _default_pointwise_layout(
         ]
         if out_stl is not None
     ]
-    if output_stls:
-        return output_stls
-    return _candidate_output_stls(
-        out_coords,
-        output_dep,
-        c_size,
-        c_stride,
-        stick_expr,
-        out_dtype_for_layout,
-    )
+    if not output_stls:
+        output_stls = _candidate_output_stls(
+            out_coords,
+            output_dep,
+            c_size,
+            c_stride,
+            stick_expr,
+            out_dtype_for_layout,
+        )
+    # A pointwise op keeps each element where it was, so its output holds the
+    # input's staggered arrangement even when the access is not an identity (e.g.
+    # a narrow). Left STANDARD, insert_ea_shuffle sees nothing to reorder and a
+    # consumer mixes this staggered data with operands it has restored. Note that
+    # readback is still wrong for a narrow of the stick dim at an offset that
+    # isn't pair-aligned, or for an access whose output stick dim differs from
+    # the input's (#5556)
+    if stl.element_arrangement in STAGGERED_EAS and same_device_size(
+        in_dtype_for_layout, out_dtype_for_layout
+    ):
+        output_stls = [
+            _with_input_ea(out_stl, output_dep, stl.element_arrangement)
+            for out_stl in output_stls
+        ]
+    return output_stls
 
 
 def _origin_target(data: Pointwise | Reduction):
@@ -2762,9 +2776,24 @@ def _topk_layouts(
         if reduction_var in x_stick_expr.free_symbols:
             for c in surviving_coords:
                 out_stick_dims.add(matching_dim(out_coords, c))
-            if not surviving_coords:
-                # Every other dim has host size 1 (e.g. (1, N) with dim=1),
-                # so the output falls back to a synthetic stick.
+            # Also offer the synthetic stick (one element per stick). It is the
+            # only output a size-1 input restickify is valid for, and the only
+            # one reachable when the surviving dim is split across host dims, as
+            # for a view [2, 3072] -> (8, 768), where moving the stick onto it
+            # is infeasible (#5850). Where a dense restickify exists it is
+            # cheaper and the beam search keeps choosing it.
+            # TODO(#7067): the size-1 path pads the data 64x, so for a split view
+            # it is slower than a dense restickify would be, e.g. (64,3072) ->
+            # (256,768) takes about 2.1 ms against 0.29 ms with a copy.
+            # Only for a STANDARD input (or when no dim survives, as before):
+            # the size-1 restickify target is built STANDARD, so on a staggered
+            # input (DL16_TO_FP32, e.g. an fp16 -> fp32 cast on device) it would
+            # drop the stagger and read wrong data (#5856). That edge stays
+            # infeasible, as it was before this candidate.
+            if (
+                not surviving_coords
+                or stl.element_arrangement == ElementArrangement.STANDARD
+            ):
                 out_stick_dims.add(None)
         else:
             out_stick_dims.add(matching_dim(out_coords, x_stick_expr))
@@ -2775,7 +2804,9 @@ def _topk_layouts(
     c_size = [concretize_expr(s) for s in output.size]
     c_stride = [concretize_expr(s) for s in output.stride]
     results: list[SpyreTensorLayout] = []
-    for out_stick_dim in out_stick_dims:
+    # Deterministic order (the synthetic stick last) so beam-search ties do not
+    # depend on the set's iteration order.
+    for out_stick_dim in sorted(out_stick_dims, key=lambda d: (d is None, d or 0)):
         if out_stick_dim is None:
             out_dim_order = list(range(len(output.size))) + [-1]
         else:

@@ -88,7 +88,7 @@ def _write_target(record: LoopCarryRecord, storage: ir.Buffer) -> Any:
 
     A view reaches its backing buffer through ``.data`` links. When a pass
     rebuilt the storage since the splice, the link still names the old object;
-    point it at the live buffer, as ``pass_utils._repoint_mutation_targets``
+    point it at the live buffer, as ``pass_utils._repoint_direct_references``
     does for a mutation target.
     """
     view = record.storage_view
@@ -122,8 +122,9 @@ def _repoint_mutation_targets_by_name(
 
     By name, not identity: an op the splice repointed at an update (a copy
     back into the loop's result) may hold an object that a later rebuild of
-    the update left behind. Same walk as
-    ``pass_utils._repoint_mutation_targets``.
+    the update left behind. Same mutation-target walk as
+    ``pass_utils._repoint_direct_references``, which also repoints extern
+    kernel inputs and while-loop carries.
     """
 
     def replacement(node: Any) -> Any:
