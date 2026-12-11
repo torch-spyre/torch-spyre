@@ -857,6 +857,43 @@ class ParallelRestartsTest(TestCase):
             self.assertEqual(winner.seed, sa_module._SEED, case)
             self.assertEqual(got, want, case)
 
+    def test_a_child_holds_no_other_childs_pipe(self):
+        """Each child closes the read ends of the pipes forked before its
+        own. One left open would keep an earlier child's write from failing
+        once the parent is gone, which is how that child stops where
+        ``PR_SET_PDEATHSIG`` does not exist. A child that finds one open
+        exits non-zero here, which the stats count as a failed worker."""
+        buffers, cap, want = self._sdpa()
+        read_ends = []
+        real_pipe = os.pipe
+        real_main = SaCoOptimizingSolver._child_main
+
+        def pipe():
+            read_end, write_end = real_pipe()
+            read_ends.append(read_end)
+            return read_end, write_end
+
+        def child_main(solver, seeds, fd, parent):
+            # Checked before the child opens anything that could reuse an fd.
+            for read_end in read_ends:
+                with contextlib.suppress(OSError):
+                    os.fstat(read_end)
+                    os._exit(1)
+            real_main(solver, seeds, fd, parent)
+
+        with (
+            mock.patch.object(os, "pipe", pipe),
+            mock.patch.object(SaCoOptimizingSolver, "_child_main", child_main),
+            _forks_reaped(self) as pids,
+        ):
+            solver, got = _solve_pooled(
+                buffers, cap, sa_coopt_parallel=True, num_cpus=4
+            )
+        self.assertEqual(len(pids), 4)
+        self.assertEqual(solver.last_solve_stats["workers"], 4)
+        self.assertEqual(solver.last_solve_stats["failed_workers"], 0)
+        self.assertEqual(got, want)
+
     def test_runs_inside_a_daemon_process(self):
         """``multiprocessing`` will not start children from a daemonic
         process, which is where vLLM's tensor-parallel workers compile; a

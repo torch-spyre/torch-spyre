@@ -1108,7 +1108,7 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
                     "ignore", message=r".*fork\(\)", category=DeprecationWarning
                 )
                 for j, share in enumerate(shares):
-                    child = self._fork_child(share, parent)
+                    child = self._fork_child(share, parent, list(fds.values()))
                     if child is not None:
                         pids[j], fds[j] = child
             for j in sorted(pids):
@@ -1146,10 +1146,13 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             )
         return results
 
-    def _fork_child(self, seeds: list[int], parent: int) -> Optional[tuple[int, int]]:
+    def _fork_child(
+        self, seeds: list[int], parent: int, read_ends: Iterable[int]
+    ) -> Optional[tuple[int, int]]:
         """Fork a child that runs ``seeds`` and writes their results to a
         pipe; return its pid and the pipe's read end, or ``None`` if the pipe
-        or the fork failed."""
+        or the fork failed. ``read_ends`` are the pipes of the children
+        already forked, which the new child closes."""
         try:
             read_fd, write_fd = os.pipe()
         except OSError:
@@ -1161,8 +1164,17 @@ class SaCoOptimizingSolver(CoreDivisionLayoutSolver):
             os.close(write_fd)
             return None
         if pid == 0:
-            os.close(read_fd)
-            self._child_main(seeds, write_fd, parent)
+            # The child keeps only its own write end. An earlier child's read
+            # end held open here would keep that child's write from failing,
+            # which is how it stops if the parent dies where
+            # PR_SET_PDEATHSIG does not exist. Whatever happens, the child
+            # never returns into the parent's code.
+            try:
+                for fd in (read_fd, *read_ends):
+                    os.close(fd)
+                self._child_main(seeds, write_fd, parent)
+            finally:
+                os._exit(1)
         # Closed before the next fork, so no later child holds this write
         # end open and the read sees EOF once this child exits.
         os.close(write_fd)
