@@ -20,11 +20,12 @@ raises Unsupported when not compatible. It runs after
 
 ``insert_ea_shuffle`` runs after ``finalize_layouts`` commits the layouts and
 after ``insert_restickify``. It finds the ops that mix STANDARD and
-staggered operands and not broadcast (layout propagation case 3.3), and the
-copies from a DL16_TO_FP32 operand into a mutation target short of whole stick
-pairs, and inserts a shuffle op for each EA mismatched operand. The committed
-output EA is retained, so layouts are not re-propagated. It first marks all such
-ops, then inserts the shuffles.
+staggered operands and not broadcast (layout propagation case 3.3), the copies
+from a DL16_TO_FP32 operand into a mutation target short of whole stick pairs,
+and the reductions along the stick of a staggered operand whose live elements
+coordinate masking cannot select. It inserts a shuffle op for each EA mismatched
+operand. The committed output EA is retained, so layouts are not re-propagated.
+It first marks all such ops, then inserts the shuffles.
 """
 
 import sympy
@@ -43,19 +44,22 @@ from torch._inductor.ir import (
 from torch._inductor.virtualized import V
 from torch_spyre._C import ElementArrangement, SpyreTensorLayout
 
-from .constants import STAGGERED_EAS, is_ea_compatible
+from .constants import BATCH_MATMUL_OP, STAGGERED_EAS, is_ea_compatible
 from .errors import Unsupported
 from .ir import FixedTiledLayout, SpyreConstantFallback
 from .logging_utils import get_inductor_logger
 from .loop_facts import enclosing_loops, is_looped
 from .loop_node import move_before
 from .pass_utils import (
+    concretize_expr,
     drop_loop_terms,
     indirect_info_from_op,
     is_topk,
     origin_in_graph,
     place_copy_in_consumer_loops,
     redirect_computed_buffer_reads,
+    reduced_loop_vars,
+    try_device_coordinates,
 )
 from .provenance import decompose_provenance
 
@@ -385,6 +389,43 @@ def _shuffle_targets_with_reason(
     return targets, "mixed_ea_needs_shuffle"
 
 
+def _staggered_stick_reductions(op, stls: dict[str, SpyreTensorLayout]) -> set[str]:
+    """Staggered operands that ``op`` reduces along their stick, past masking's reach.
+
+    Coordinate masking keeps the live elements of a stick-unaligned dim as one run at
+    its end, which a staggered arrangement breaks up once the last write group holds
+    more than its first run (``stick_reduction_reads_padding``). In STANDARD order
+    they are that run, so these operands are shuffled first.
+
+    A matmul is not one of these: whether its staggered operand needs a shuffle
+    depends on whether it is x or y, for every K, not on masking.
+    """
+    from .padding import stick_reduction_reads_padding
+
+    if not isinstance(op.data, Reduction) or op.data.reduction_type == BATCH_MATMUL_OP:
+        return set()
+    (out_dep,) = op.get_read_writes().writes
+    names = set()
+    for dep in _memory_reads(op):
+        stl = stls.get(dep.name)
+        if stl is None or stl.element_arrangement not in STAGGERED_EAS:
+            continue
+        coords = try_device_coordinates(stl, dep, None)
+        if coords is None:
+            continue
+        stick_vars = coords[-1].free_symbols & reduced_loop_vars((dep,), out_dep)
+        if any(
+            stick_reduction_reads_padding(
+                stl.element_arrangement,
+                stl.device_size[-1],
+                concretize_expr(dep.ranges[var]),
+            )
+            for var in stick_vars
+        ):
+            names.add(dep.name)
+    return names
+
+
 def _copies_into_partial_stick_pair(
     graph: GraphLowering, op, stls: dict[str, SpyreTensorLayout]
 ) -> bool:
@@ -474,6 +515,20 @@ def _mark_mismatched_ea(
             )
             if targets:
                 marked.append((op, targets))
+            continue
+        staggered_reduced = _staggered_stick_reductions(op, stls_no_const)
+        if staggered_reduced:
+            targets = {name: EA.STANDARD for name in staggered_reduced}
+            _log_ea_decision(
+                op_name,
+                op_type,
+                out_shape,
+                out_ea,
+                in_str,
+                targets,
+                "stick_reduction_reads_padding",
+            )
+            marked.append((op, targets))
             continue
         if _copies_into_partial_stick_pair(graph, op, stls_no_const):
             targets = {name: EA.STANDARD for name in stls_no_const}
