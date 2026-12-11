@@ -227,7 +227,8 @@ class TestSharedHostPoolCrossProcess(TestCase):
 
             with self._step():
                 if self.comm_rank == 1:
-                    status, pool = attach_pool(old)
+                    result = attach_pool(old)
+                    status, pool = result.status, result.pool
                     self.assertEqual(status, PoolStatus.StaleGeneration)
                     self.assertIsNone(pool)
         finally:
