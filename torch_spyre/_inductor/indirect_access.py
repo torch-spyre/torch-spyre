@@ -133,6 +133,29 @@ def _get_index_tensor_device_size_at(
     return None
 
 
+def _get_index_tensor_device_size_for_dim(
+    index_arg: TensorArg,
+    dim: Symbol,
+    stride_idx: int,
+    symbol_mapping: dict,
+) -> int | None:
+    """Return the index tensor's device size along ``dim``.
+
+    The value tensor and its index tensor need not order their device axes
+    alike: a value tensor whose indexed dim was moved outermost puts every
+    other dim one position off the index's. So find the index axis whose
+    coordinate is ``dim`` alone, and fall back to the value's own position
+    only when no such axis exists.
+    """
+    coords = index_arg.device_coordinates
+    for pos, coord in enumerate(coords[:-1]):  # the last coordinate is the stick
+        if not hasattr(coord, "free_symbols"):
+            continue
+        if coord.xreplace(symbol_mapping).free_symbols == {dim}:
+            return index_arg.device_size[pos]
+    return _get_index_tensor_device_size_at(index_arg, stride_idx)
+
+
 def _get_index_active_dims_for_value(
     index_arg: "TensorArg",
     symbol_mapping: dict,
@@ -188,7 +211,9 @@ def compute_indirect_max_dim_sizes(
         indirect_dims = get_indirect_dim_symbols(arg, index_arg, symbol_mapping)
         if dim not in indirect_dims:
             return -1
-        idx_size = _get_index_tensor_device_size_at(index_arg, stride_idx)
+        idx_size = _get_index_tensor_device_size_for_dim(
+            index_arg, dim, stride_idx, symbol_mapping
+        )
         if idx_size is None:
             return -1
         active_dims = _get_index_active_dims_for_value(index_arg, symbol_mapping)

@@ -2351,6 +2351,13 @@ def indirect_forbidden_split_syms(op: "ComputedBuffer") -> set[Symbol]:
        sticks, so the last core would iterate the padding lanes of the index's
        last stick and use whatever they hold as rows; an invalid value faults
        the card.
+
+    3. **Scatter page dims** — with an index that varies along more than one
+       dim, each index dim but the innermost addresses a destination page as
+       long as the index's whole extent along it (see
+       ``compute_indirect_max_dim_sizes``), and the backend needs each core's
+       share of a dim to be whole pages. A split would leave each core part of
+       a page, so these stay on one core (#6575).
     """
     syms = shared_indirect_data_syms(op)  # (1)
 
@@ -2361,7 +2368,9 @@ def indirect_forbidden_split_syms(op: "ComputedBuffer") -> set[Symbol]:
         if not (isinstance(d, MemoryDep) and d.name in index_names):
             continue
         layout = _fixed_read_layout(V.graph.get_buffer(d.name))
-        stick_expr = device_coordinates(layout.device_layout, d, None)[-1]
+        coords = device_coordinates(layout.device_layout, d, None)
+        stick_expr = coords[-1]
+        syms |= _scatter_page_syms(op, d, coords)  # (3)
         if len(stick_expr.free_symbols) != 1:
             continue
         stick_var = next(iter(stick_expr.free_symbols))
@@ -2373,6 +2382,42 @@ def indirect_forbidden_split_syms(op: "ComputedBuffer") -> set[Symbol]:
             syms.add(stick_var)
 
     return syms
+
+
+def _scatter_page_syms(
+    op: "ComputedBuffer", index_dep: MemoryDep, index_coords: list[Expr]
+) -> set[Symbol]:
+    """Dims of a scatter whose destination page spans the index's whole extent.
+
+    Mirrors ``compute_indirect_max_dim_sizes``: the index's active dims in
+    coordinate order, outer to inner; the innermost has a one-row page and the
+    destination's stick dim has none, and every other one has a page of the
+    index's extent along it.
+    """
+    from torch._inductor.ir import Scatter
+
+    if not isinstance(op.data, Scatter) or not indirect_store_subs_from_op(op):
+        return set()
+    active: list[Symbol] = []
+    for coord in index_coords:
+        for sym in sorted(coord.free_symbols, key=str):
+            if isinstance(sym, Symbol) and sym not in active:
+                active.append(sym)
+    if len(active) < 2:
+        return set()
+    layout = op.get_layout()
+    if isinstance(layout, MutationLayoutSHOULDREMOVE):
+        layout = layout.real_layout()
+    write = next(iter(op_read_writes(op).writes))
+    dest_stick = device_coordinates(
+        layout.device_layout, write, indirect_store_sizes(write, layout)
+    )[-1]
+    return {
+        sym
+        for sym in active[:-1]
+        if sym not in dest_stick.free_symbols
+        and concretize_expr(index_dep.ranges.get(sym, 1)) > 1
+    }
 
 
 def indirect_store_entry_syms(
