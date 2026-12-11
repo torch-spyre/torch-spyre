@@ -16,6 +16,8 @@
 
 import uuid
 
+import pytest
+
 from spyre_clickhouse_ingest import (
     gha_artifact_id,
     insert_gha_artifact_result,
@@ -361,3 +363,34 @@ def test_a_tag_entry_without_a_ref_names_the_artifacts_own():
         )
         (tag,) = _rows(c, ArtifactTags)
         assert [r[3] for r in tag["refs"]] == [NODE["ref"]], entry
+
+
+@pytest.mark.parametrize(
+    ("kind", "ref", "download_uri"),
+    [
+        (
+            "wheel",
+            "torchvision==0.29.1+cpu.7f46a88f1e81",
+            "https://index.example/torchvision-0.29.1+cpu.7f46a88f1e81-cp312-cp312-linux_s390x.whl",
+        ),
+        ("wheel", "torchvision==0.29.1+cpu.7f46a88f1e81", ""),
+        (
+            "rpm",
+            "ibm-flex-*.7f46a88f1e81.*.s390x",
+            "https://repo.example/ibm-flex-1.0-1.7f46a88f1e81.s390x.rpm",
+        ),
+    ],
+)
+def test_a_batch_records_download_uri_as_index_uri(kind, ref, download_uri):
+    from spyre_clickhouse_ingest.artifacts import write_batch
+    from spyre_clickhouse_ingest.schema import ARTIFACT_REFS
+
+    node = {"component": "c", "artifact_name": "n", "id12": "7f46a88f1e81",
+            "arch": "s390x", "kind": kind, "ref": ref}  # fmt: skip
+    if download_uri:
+        node["download_uri"] = download_uri
+    c = FakeClient()
+    write_batch(c, "db", {"artifacts": [{"artifact": node}]})
+    (row,) = _rows(c, ARTIFACT_REFS)
+    # No download_uri: a pip spec or dnf glob names no host, so index_uri stays ''.
+    assert (row["ref"], row["index_uri"]) == (ref, download_uri)
