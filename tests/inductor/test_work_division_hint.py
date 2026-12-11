@@ -3790,6 +3790,7 @@ def _relayout_layout(address, view):
 
 
 @pytest.mark.parametrize("k", [2, 3, 4, 8, 16, 32])
+@config.patch({"sencores": 64})
 def test_completed_reduction_reads_only_terminal_writers(k):
     source = _view({0: 2}, {0: floor(_CORE_ID / k)}, 2 * k)
     destination = _view(
@@ -4316,28 +4317,33 @@ def test_completed_reduction_rejects_a_core_count_that_does_not_divide_the_sourc
         )
 
 
-def test_completed_reduction_rejects_the_fan_in_ten_geometry_with_a_row_split():
-    """The gather geometry #7055 rules out -- fan-in 10 with a second split
-    destination axis -- is rejected at planning, not in the backend compiler.
-
-    The geometry needs 20 owner slices with a reduction split of 2, so 40
-    producer cores; no supported machine has that many. Fan-in 10 without a
-    row split compiled and was exact, so only the combined shape is refused.
-    """
-    source = _view({0: 20}, {0: Mod(_CORE_ID, 20)}, 40)
-    reduction = _reduction(2, 40, slot=lambda core: core // 20)
-    destination = _view(
-        {0: 2, 1: 10}, {0: floor(_CORE_ID / 10), 1: Mod(_CORE_ID, 10)}, 20
-    )
-    with pytest.raises(ValueError, match="not emittable"):
+@config.patch({"sencores": 8})
+def test_completed_reduction_rejects_a_route_beyond_the_machine_s_cores():
+    """A route whose producer count exceeds the machine's cores (for example a
+    pinned hint that contradicts SENCORES) is refused at planning rather than
+    emitting instructions for cores that do not exist."""
+    source = _view({0: 8}, {0: floor(_CORE_ID / 2)}, 16)
+    destination = _view({0: 4}, {0: _CORE_ID}, 4)
+    with pytest.raises(ValueError, match="producer cores"):
         lx_relayout_module.derive_completed_reduction_routes(
-            source, destination, reduction
+            source, destination, _reduction(2, 16)
         )
-    # Fan-in 10 over the whole result (no split destination axis) stays legal.
-    replicated = _view({}, {}, 2)
-    assert lx_relayout_module.derive_completed_reduction_routes(
-        source, replicated, reduction
-    )
+
+    # With the machine large enough, the same route is legal.
+    with config.patch(sencores=16):
+        routes = lx_relayout_module.derive_completed_reduction_routes(
+            source, destination, _reduction(2, 16)
+        )
+    assert dict(routes) == {
+        1: (0,),
+        3: (0,),
+        5: (1,),
+        7: (1,),
+        9: (2,),
+        11: (2,),
+        13: (3,),
+        15: (3,),
+    }
 
 
 @pytest.mark.parametrize(

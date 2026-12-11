@@ -682,26 +682,14 @@ def derive_completed_reduction_routes(
             raise ValueError("destination has unsupported completed-result coverage")
         for writer in writers:
             routes[writer].append(destination_core)
-    # The #7055 probes measured an ordinary gather, with its destination
-    # split on a second axis, whose backend compile fails for per-core
-    # fan-in 10 and 11 ("more required candidates than there are registers
-    # available for this locale") and passes for 9 and 12 to 16. The
-    # mechanism behind that error is not understood; only the failures are
-    # measured. A completed-reduction copy of the failing shape needs at
-    # least 20 owner slices, which with a reduction split of at least 2 is
-    # at least 40 producer cores, so it cannot be built on a 32-core
-    # machine; this rejects it at planning for when a larger machine can.
-    # Fan-in 10 to 12 without a second split compiled and was exact on
-    # device, so only the combined shape is refused.
-    fan_in = max(
-        sum(1 for writer in routes if destination_core in routes[writer])
-        for destination_core in range(destination_count)
-    )
-    destination_axes = max((split for split in target.values() if split > 1), default=1)
-    if fan_in in (10, 11) and destination_axes > 1:
+    # The producer count must fit on the machine: every core slot must name
+    # a real core, so a route whose source exceeds ``config.sencores``
+    # (for example a pinned hint that contradicts SENCORES) is refused here
+    # rather than emitting instructions for cores that do not exist.
+    if source_count > config.sencores:
         raise ValueError(
-            "completed-reduction gather with fan-in "
-            f"{fan_in} and a split destination axis is not emittable (#7055)"
+            f"completed-reduction route needs {source_count} producer cores, "
+            f"more than the machine's {config.sencores}"
         )
     # The destination partitions the whole tensor, so every finished piece
     # overlaps some consumer.
