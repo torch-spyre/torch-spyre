@@ -232,16 +232,18 @@ allocated and `dimShape_ = 128`. Host column 96 is in the second pair
 * **Stick pairs must be allocated:** the stick dim must be allocated as whole
   stick pairs (`allocated_sticks` is even). A stick dim of 96 uses 3 FP32
   sticks of data but 4 are allocated, so it is supported.
-* **Stick dims narrower than 64:** a 16-bit stick dim narrower than 64 elements
-  (for example 16, 32 or 44) is converted to a single FP32 stick, so half of
-  each pair has nowhere to go. These tensors are rejected instead of being
-  read or written wrong:
-
-```text
-  DL16_TO_FP32 element arrangement requires whole stick pairs along the stick
-  dimension, but 1 sticks are allocated
-```
-
+* **Stick dims of at most 32 elements:** a 16-bit stick dim of at most 32
+  elements is converted to a single FP32 stick. `insert_staggered_ea_padding`
+  completes its pair with an outermost device dim of size 2 and `stride_map` 0
+  that records `valid_elements[(0,)] == 1` (a `(4, 16)` result has
+  `device_size` `[2, 1, 4, 32]`), and the host copy reads that dim as the
+  second stick of the pair. Wider stick dims fill whole pairs without it: 33 to
+  64 elements take two FP32 sticks. Such a padded pair is copied only as the
+  whole tensor, to or from a host tensor with its strides. A copy of a slice,
+  one to or from a host view with gaps between rows, and an H2D copy into a
+  view that merges the stick dim with another host dim (`y.view(-1)`) raise
+  instead of being read or written wrong ([#6705][issue-6705],
+  [#6648][issue-6648], [#6932][issue-6932], [#7094][issue-7094]).
 * **Stick dimension:** the stick dim must be identified unambiguously from the
   tile map, otherwise `Unable to determine the stick dimension for
   DL16_TO_FP32` is raised.
@@ -398,7 +400,8 @@ directions.
 | :--- | :--- | :--- |
 | fp16 to fp32 | multiple of 64 (64, 128, ...) | Supported. |
 | | not a multiple of 64 but at least 64 (68, 96, 100, 160, ...) | Supported. The permutation covers the allocated pairs. |
-| | narrower than 64 (16, 32, 44, ...) | Rejected: `requires whole stick pairs`. |
+| | 33 to 63 (33, 44, 60) | Supported. The two FP32 sticks form one pair. |
+| | at most 32 (8, 16, 32) | Supported for whole-tensor copies. The pair is completed by padding; see *Constraints*. |
 | fp32 to fp16 | multiple of 64 (64, 128, ...) | Supported. |
 | | a whole stick plus a partial stick (100) | Supported. |
 | | a single partial stick (16, 44) | Supported. |
@@ -450,3 +453,7 @@ STANDARD, even when the op has a single operand.
   instead.
 
 [issue-5556]: https://github.com/torch-spyre/torch-spyre/issues/5556
+[issue-6648]: https://github.com/torch-spyre/torch-spyre/issues/6648
+[issue-6705]: https://github.com/torch-spyre/torch-spyre/issues/6705
+[issue-6932]: https://github.com/torch-spyre/torch-spyre/issues/6932
+[issue-7094]: https://github.com/torch-spyre/torch-spyre/issues/7094
