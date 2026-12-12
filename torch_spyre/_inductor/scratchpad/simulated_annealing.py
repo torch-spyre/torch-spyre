@@ -62,7 +62,6 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     LifetimeBoundBuffer,
     MemoryPlanSolver,
 )
-from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
 from torch_spyre._C import NativePermutationLayoutSolver
 
 
@@ -96,7 +95,7 @@ class SolverToPermutation:
 
 
 SolverInitialOption: TypeAlias = (
-    list[int] | Literal["first_fit", "best_fit", "greedy"] | MemoryPlanSolver
+    list[int] | Literal["first_fit", "best_fit"] | MemoryPlanSolver
 )
 SolverScheduleOption: TypeAlias = CoolingSchedule | Literal["auto"]
 
@@ -173,10 +172,6 @@ class SimulatedAnnealingLayoutSolver(MemoryPlanSolver):
                 )
             elif initial == "best_fit":
                 initial = BestFitLayoutSolver(
-                    copy.deepcopy(self.buffers), size, alignment
-                )
-            elif initial == "greedy":
-                initial = GreedyLayoutSolver(
                     copy.deepcopy(self.buffers), size, alignment
                 )
 
