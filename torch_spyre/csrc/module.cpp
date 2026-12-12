@@ -122,6 +122,12 @@ static void init_from_env() {
   }
 }
 
+std::atomic<int> g_runtime_device{-1};
+
+int runtimeDevice() {
+  return g_runtime_device.load();
+}
+
 void _startRuntime() {
   SPYRE_RUNTIME_DEBUG() << "starting runtime";
   // Determine logical device index with priority:
@@ -159,6 +165,7 @@ void _startRuntime() {
       flex::RuntimeContext::create(logical_device_id);
   init_from_env();
   GlobalRuntime::set(runtime);
+  g_runtime_device.store(logical_device_id);
   // SPYRE_HAZARD_TRACKER (read in init_from_env) is latched per stream at
   // creation via track_hazards; nothing to toggle on the runtime here.
   SPYRE_RUNTIME_DEBUG() << "runtime started with logical_device_id "
@@ -171,6 +178,7 @@ void startRuntime() {
 
 void freeRuntime() {
   GlobalRuntime::reset();
+  g_runtime_device.store(-1);
 }
 
 uint32_t encodeConstant(float torch_const, DataFormats df) {

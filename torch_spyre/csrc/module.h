@@ -58,4 +58,6 @@ DataFormats get_device_dtype(c10::ScalarType torch_dtype);
 
 int device_count();
 void startRuntime();
+// The card the runtime started on, or -1 while none is running.
+int runtimeDevice();
 }  // namespace spyre

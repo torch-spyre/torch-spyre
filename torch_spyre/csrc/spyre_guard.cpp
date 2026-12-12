@@ -169,7 +169,15 @@ static c10::DeviceIndex parse_local_rank_safe() noexcept {
   }
 }
 
-thread_local c10::DeviceIndex SpyreGuardImpl::tls_idx = parse_local_rank_safe();
+// A thread first used after the runtime started starts on its card: the stream
+// pool holds that one card, so LOCAL_RANK naming another would fail every op.
+static c10::DeviceIndex initial_device_index() noexcept {
+  const int card = runtimeDevice();
+  return card >= 0 ? static_cast<c10::DeviceIndex>(card)
+                   : parse_local_rank_safe();
+}
+
+thread_local c10::DeviceIndex SpyreGuardImpl::tls_idx = initial_device_index();
 
 // Registration — runs when _C.so is loaded.
 // Loading _C.so does NOT trigger device initialization; that only
