@@ -151,7 +151,7 @@ def test_extern_check_uses_the_live_interval():
                 graph,
                 ["x"],
                 division_is_fixed=False,
-                lifetimes={"x": [0]},
+                uses_by_buffer={"x": [0]},
                 program=_StubProgram({"x": interval}),
             )["x"]
 

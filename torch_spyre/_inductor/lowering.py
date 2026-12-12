@@ -43,7 +43,11 @@ from .constants import (
     BATCH_MATMUL_OP,
     CONV2D_FWD_OP,
     COPY_BACK_CANDIDATE_ATTR,
+    COUNT_NON_ZERO_DIV_CEIL_OP,
+    COUNT_NON_ZERO_ROUND_UP_OP,
     DEPTHWISE_CONV2D_OP,
+    FP16_COUNT_NON_ZERO_MAX_CONSTANT,
+    FP16_COUNT_NON_ZERO_MAX_REDUCED,
     FP16_MIN,
     MAXPOOL2D_OP,
     DEVICE_NAME,
@@ -933,6 +937,54 @@ def lower_topkindex(x, k, dim):
     return result
 
 
+def _lower_count_non_zero(x, constant, dim, op, constant_name):
+    """Shared lowering for count_non_zero_{round_up,div_ceil}.
+
+    The reduced dim is kept with size 1, as topk keeps `k`, so the topk kwargs
+    builder is reused with size 1. The constant travels as an SDSC op constant.
+
+    """
+    dtype = x.get_dtype()
+    if dtype not in (torch.float16, torch.float32):
+        raise Unsupported(f"{op} supports float16 and float32, got {dtype}")
+    if constant < 1 or constant & (constant - 1):
+        raise Unsupported(f"{op}: {constant_name}={constant} must be a power of two")
+    if dtype == torch.float16:
+        n = x.get_size()[dim % len(x.get_size())]
+        # `n` may be symbolic; reject unless it is provably within the limit.
+        if not V.graph.sizevars.statically_known_leq(
+            n, FP16_COUNT_NON_ZERO_MAX_REDUCED
+        ):
+            raise Unsupported(
+                f"{op} along a float16 dim of size {n}: at most "
+                f"{FP16_COUNT_NON_ZERO_MAX_REDUCED} elements can be reduced; "
+                "use a float32 input"
+            )
+        if constant > FP16_COUNT_NON_ZERO_MAX_CONSTANT:
+            raise Unsupported(
+                f"{op} on float16: {constant_name}={constant} exceeds "
+                f"{FP16_COUNT_NON_ZERO_MAX_CONSTANT}"
+            )
+    result = SpyreReduction.create(
+        reduction_type=op,
+        input_node=x,
+        op_info={"constants": {constant_name: constant}},
+        **_topk_reduction_kwargs(x, 1, dim),
+    )
+    result.realize()
+    return result
+
+
+@register_spyre_lowering(torch.ops.spyre.count_non_zero_round_up)
+def lower_count_non_zero_round_up(x, roundup, dim):
+    return _lower_count_non_zero(x, roundup, dim, COUNT_NON_ZERO_ROUND_UP_OP, "roundup")
+
+
+@register_spyre_lowering(torch.ops.spyre.count_non_zero_div_ceil)
+def lower_count_non_zero_div_ceil(x, divisor, dim):
+    return _lower_count_non_zero(x, divisor, dim, COUNT_NON_ZERO_DIV_CEIL_OP, "divisor")
+
+
 def _pool2d_pair(value, default=None):
     """Normalize an int-or-pair pooling argument to a ``(h, w)`` tuple."""
     if value is None:
@@ -1499,6 +1551,78 @@ def lower_mean(x, axis=None, keepdim=False, *, dtype=None):
 def lower_mean_default(x, *, dtype=None):
     axis = list(range(len(x.get_size())))
     return lower_mean(x, axis=axis, keepdim=False, dtype=dtype)
+
+
+def _lower_sum_impl(x, axis, keepdim, dtype=None):
+    """Lower sum over ``axis``, accumulating in ``comp_dtype``.
+
+    bool/int32/int64 inputs accumulate in fp32 (INT_TO_FLOAT). fp32 holds integers
+    exactly only up to 2**24, so an int32/int64 input with an element or a running
+    sum above 2**24 that fp32 cannot represent gives an inexact result (#6683).
+    A bool sum is a count, so it is exact while the element count stays below 2**24.
+    """
+    comp_dtype = _promoted_dtype(x, kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT)
+    # When the caller requests a wider float output dtype (e.g. fp16.sum(dtype=fp32)),
+    # widen comp_dtype so the accumulation runs in that wider type rather than reducing
+    # in fp16 and upcasting only after.  This avoids large precision loss on fp16 inputs
+    # (max abs err ~50 on (8, 4096) inputs when reduced in fp16).
+    if dtype is not None and dtype.is_floating_point:
+        comp_dtype = torch.promote_types(comp_dtype, dtype)
+
+    if dtype is not None:
+        result_dtype = dtype
+    elif not x.get_dtype().is_floating_point:
+        result_dtype = torch.int64
+    else:
+        result_dtype = x.get_dtype()
+
+    if x.get_dtype() != comp_dtype:
+        x_comp = to_dtype(x, comp_dtype)
+        origin = x.get_origin_node() if isinstance(x, ir.IRNode) else None
+        _ensure_synthetic_origin(
+            x_comp,
+            torch.ops.prims.convert_element_type.default,
+            () if origin is None else (origin,),
+        )
+        x_comp.realize()
+    else:
+        x_comp = x
+
+    kwargs = lowering._make_reduction_inner(
+        x_comp,
+        axis=axis,
+        keepdims=keepdim,
+        dtype=comp_dtype,
+        override_return_dtype=None,
+    )
+    result = Reduction.create(
+        reduction_type="sum",
+        input_node=x_comp,
+        **kwargs,
+    )
+    result.realize()
+
+    if comp_dtype != result_dtype:
+        skip_trunc = not x.get_dtype().is_floating_point
+        return to_dtype(result, result_dtype, skip_trunc=skip_trunc)
+    return result
+
+
+@register_spyre_lowering(torch.ops.aten.sum.dim_IntList, type_promotion_kind=None)
+def lower_sum_dim(x, dim=None, keepdim=False, *, dtype=None):
+    if dim is None:
+        axis = list(range(len(x.get_size())))
+    elif isinstance(dim, int):
+        axis = [dim]
+    else:
+        axis = list(dim)
+    return _lower_sum_impl(x, axis=axis, keepdim=keepdim, dtype=dtype)
+
+
+@register_spyre_lowering(torch.ops.aten.sum.default, type_promotion_kind=None)
+def lower_sum_default(x, *, dtype=None):
+    axis = list(range(len(x.get_size())))
+    return _lower_sum_impl(x, axis=axis, keepdim=False, dtype=dtype)
 
 
 @register_spyre_lowering(torch.ops.spyre.gelu)
@@ -2608,7 +2732,9 @@ def with_int64_fallback(fn, *args, convert_output=True):
     Args:
         fn: The lowering function to call
         *args: Arguments to pass to fn
-        convert_output: If True, convert output back to int64.
+        convert_output: If True, convert the output to the dtype the operands
+                       promote to: int64 when every operand is an integer,
+                       otherwise the float dtype (int64 - fp32 -> fp32).
                        Set to False for operations like div that should return float.
     """
     # Skip constants (int/float literals) that don't have get_dtype()
@@ -2644,8 +2770,26 @@ def with_int64_fallback(fn, *args, convert_output=True):
     output = fn(*[convert(x) for x in args])
 
     if convert_output:
-        # The ops served here combine integer values into integer values.
-        return to_dtype(output, torch.int64, skip_trunc=True)
+        result_dtype = _promoted_dtype(
+            *args, kind=ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH
+        )
+        if result_dtype == torch.int64:
+            # Integer operands combine into an integer value.
+            return to_dtype(output, torch.int64, skip_trunc=True)
+        if output.get_dtype() != result_dtype:
+            # A cast to float16 changes the stick size, which layout propagation
+            # handles only for a convert_element_type origin; fused into the
+            # result it would carry fn's origin instead. So realize the result
+            # and give the cast a buffer and an origin of its own.
+            output.realize()
+            cast = to_dtype(output, result_dtype)
+            origin = output.get_origin_node()
+            _ensure_synthetic_origin(
+                cast,
+                torch.ops.prims.convert_element_type.default,
+                () if origin is None else (origin,),
+            )
+            return cast
 
     return output
 
@@ -2860,14 +3004,21 @@ def lower_mul(x, y):
 
 # NOTE (follow-up): int64 sub still goes through the fp32 round-trip in
 # with_int64_fallback, so unlike add/mul it is inexact above 2**24. The planned
-# fix is to rewrite ``x - alpha * y`` as ``x + (-alpha) * y`` so that int32/int64
-# sub reuses the native addi32toi32 / muli32toi32 path.
+# fix is to rewrite ``x - alpha * y`` as ``x + (-alpha) * y`` so that int64
+# sub reuses the native add/mul path, as int32 sub already does below.
 @register_spyre_lowering(
     torch.ops.aten.sub.Tensor,
     type_promotion_kind=None,
     broadcast=False,
 )
 def lower_sub(x, y, *, alpha=1):
+    result_dtype = _promoted_dtype(x, y, kind=ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH)
+    if result_dtype == torch.int32:
+        # There is no subi32toi32 intrinsic: compute x + (-alpha) * y with the
+        # native addi32toi32 / muli32toi32 ops instead.
+        if isinstance(y, (int, float)):
+            return lowering.add(x, -alpha * y)
+        return lowering.add(x, lowering.mul(y, -alpha))
     x, y = _broadcast_keeping_zero_dim_promotion(x, y)
     if alpha != 1:
         alpha_tensor = lower_full(
@@ -2907,16 +3058,16 @@ def _div_operand_dtypes(x, y):
       fp32 / fp32     | fp32      | fp32         | no
       fp16 / fp16     | fp16      | fp16         | no
       fp16 / fp32     | fp32      | fp32         | no
-      int32 / int32   | fp32      | int32        | yes (floor only)
-      int64 / int64   | fp32      | int64        | yes (floor only)
+      int32 / int32   | fp32      | int32        | yes (floor/trunc)
+      int64 / int64   | fp32      | int64        | yes (floor/trunc)
       int32 / fp32    | fp32      | fp32         | no
       int32 / fp16    | fp16      | fp16         | no (fp16 dominates)
       int64 / fp32    | fp32      | fp32         | no
       int64 / fp16    | fp16      | fp16         | no (fp16 dominates)
       bool / fp16     | fp16      | fp16         | no (fp16 dominates)
       bool / fp32     | fp32      | fp32         | no (fp32 dominates)
-      bool / int32    | fp32      | int32        | yes (floor only)
-      bool / int64    | fp32      | int64        | yes (floor only)
+      bool / int32    | fp32      | int32        | yes (floor/trunc)
+      bool / int64    | fp32      | int64        | yes (floor/trunc)
     """
     if not any(hasattr(v, "get_dtype") for v in (x, y)):
         return None, None
@@ -2950,7 +3101,13 @@ def _lower_div_impl(x, y, *, rounding_mode=None):
                              Emits ~20 realize() barriers for a tensor divisor
                              (~15 for a scalar divisor) — one per SDSC op; this
                              is the minimum required for the sign-aware correction.
-    - rounding_mode="trunc": not yet implemented (raises Unsupported).
+    - rounding_mode="trunc": comp_dtype for the correction arithmetic; cast back
+                             to result_dtype at the end (int inputs → int out).
+                             Runs the "floor" correction on |x| / |y|, where it
+                             needs no sign handling, then applies sign(x)*sign(y)
+                             by negation (exact). Emits ~18 realize() barriers
+                             for a tensor divisor (~15 for a scalar divisor,
+                             whose |y| and sign fold at compile time).
 
     The scalar-divisor sign optimisation (y < 0 fold) requires y to be a
     concrete Python int or float; sympy/symbolic scalars are not supported.
@@ -2960,6 +3117,9 @@ def _lower_div_impl(x, y, *, rounding_mode=None):
     if comp_dtype is not None:
         x = _convert_to_dtype(x, comp_dtype)
         y = _convert_to_dtype(y, comp_dtype)
+
+    aten_ge = lowering.lowerings[torch.ops.aten.ge.Tensor]
+    aten_lt = lowering.lowerings[torch.ops.aten.lt.Tensor]
 
     if rounding_mode == "floor":
         # All operands are now at comp_dtype (fp32 for integer inputs).
@@ -3003,8 +3163,6 @@ def _lower_div_impl(x, y, *, rounding_mode=None):
         #   rem_s <  0      => qf overestimated  by 1  (subtract 1)
         # The two conditions are mutually exclusive (rem_s < 0 and rem_s >= abs_y
         # cannot both hold), so at most one correction is applied per element.
-        aten_ge = lowering.lowerings[torch.ops.aten.ge.Tensor]
-        aten_lt = lowering.lowerings[torch.ops.aten.lt.Tensor]
         prod = _realized(lowering.mul(qf, y))
         rem = _realized(lowering.sub(x, prod))
         if hasattr(y, "get_dtype"):
@@ -3054,8 +3212,60 @@ def _lower_div_impl(x, y, *, rounding_mode=None):
         return qf
 
     elif rounding_mode == "trunc":
-        # TODO(PR#3610): implement trunc-mode floor-division
-        raise Unsupported("div with rounding_mode='trunc' is not yet implemented")
+        # trunc(x/y) = sign(x)*sign(y) * floor(|x| / |y|). Negation is exact, so
+        # the quotient is computed on magnitudes with the same residual correction
+        # as the "floor" branch, and the sign is applied last.
+        # Same barrier / built-in conventions as the "floor" branch; the same
+        # quotient-magnitude bound, residual-destruction and DL16 limits apply.
+        #
+        # With both operands non-negative, the floor branch's special cases go
+        # away:
+        #   - sign(|y|) = +1, so rem needs no normalisation (no rem_s / abs_y
+        #     select).
+        #   - |x| < |y| => the quotient is 0, never -1. If div rounds |x|/|y| up
+        #     to 1.0, then |y|/2 <= |x| < |y| and rem = |x| - |y| is exact
+        #     (Sterbenz) and negative, so under_est corrects it to 0.
+        #   - |x/y| underflowing floors to +0, which is already correct, so no
+        #     qf_initial < 0 restore is needed.
+        abs_x = _realized(lowering.abs(x))
+        if hasattr(y, "get_dtype"):
+            abs_y = _realized(lowering.abs(y))
+        else:
+            # y is a Python scalar: fold |y| and its sign at compile time.
+            assert isinstance(y, (int, float)), (
+                f"_lower_div_impl: scalar divisor must be int or float, got {type(y)}"
+            )
+            abs_y = -y if y < 0 else y
+        qf = _realized(lowering.div(abs_x, abs_y))
+        qf = _realized(lowering.floor(qf))
+        # Residual via multiply-subtract (exact), as in the "floor" branch.
+        # Correct truncation of magnitudes satisfies 0 <= rem < abs_y.
+        prod = _realized(lowering.mul(qf, abs_y))
+        rem = _realized(lowering.sub(abs_x, prod))
+        over_est = _realized(aten_ge(rem, abs_y))
+        under_est = _realized(aten_lt(rem, 0.0))
+        qf_plus1 = _realized(lowering.add(qf, 1.0))
+        qf = _realized(lowering.where(over_est, qf_plus1, qf))
+        # qf_minus1 must derive from the UPDATED qf, so the two corrections
+        # compose instead of the second silently discarding the first.
+        qf_minus1 = _realized(lowering.sub(qf, 1.0))
+        qf = _realized(lowering.where(under_est, qf_minus1, qf))
+        # Apply sign(x)*sign(y) as two selects rather than a bool ne(x<0, y<0).
+        # Do not test mul(x, y) < 0: the product can underflow to 0 or overflow.
+        # On device, negating qf = +0 gives +0.0, so e.g. -1.0 / 2.0 (trunc) is
+        # 0.0 where CPU gives -0.0 (same as lower_trunc). The values compare
+        # equal; only signbit differs.
+        x_neg = _realized(aten_lt(x, 0.0))
+        qf = _realized(lowering.where(x_neg, _realized(lowering.neg(qf)), qf))
+        if hasattr(y, "get_dtype"):
+            y_neg = _realized(aten_lt(y, 0.0))
+            qf = _realized(lowering.where(y_neg, _realized(lowering.neg(qf)), qf))
+        elif y < 0:
+            qf = _realized(lowering.neg(qf))
+        # Cast back to result_dtype (e.g. fp32 → int32/int64 for integer inputs).
+        if result_dtype is not None and result_dtype != comp_dtype:
+            return to_dtype(qf, result_dtype, skip_trunc=True)
+        return qf
 
     else:
         # rounding_mode=None (true division): result is always comp_dtype (float),

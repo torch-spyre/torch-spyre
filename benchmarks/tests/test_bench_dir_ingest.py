@@ -52,7 +52,7 @@ def test_the_engine_results_are_stored_under_the_catalog_ids(tmp_path, db):  # n
     env = {
         **os.environ,
         "BENCH_PURPOSE": "nightly",
-        "BENCH_ENVIRONMENT": "one-device",
+        "BENCH_ENVIRONMENT": "spyre-1card",
         "BENCH_SELECTION": "perf-core",
         "BENCH_SUBJECT_ID": AID,
         "BENCH_SUITE_FROM": str(done),
