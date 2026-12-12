@@ -3114,6 +3114,19 @@ def _lower_div_impl(x, y, *, rounding_mode=None):
     """
     comp_dtype, result_dtype = _div_operand_dtypes(x, y)
 
+    # Operands that already share one 16-bit float dtype need no cast. Only these
+    # get the zero-divisor fix below: a cast operand (e.g. int32 -> fp16) lives
+    # in a different device format, and Spyre rejects comparisons across formats.
+    # fp32 is excluded: its device compares order NaN by sign bit, so the select
+    # would turn NaN / 0 into +-inf, and the extra compare on the softmax
+    # denominator breaks compilation of the gemma4 router.
+    same_float_dtype = (
+        hasattr(x, "get_dtype")
+        and hasattr(y, "get_dtype")
+        and x.get_dtype() == y.get_dtype()
+        and x.get_dtype() in (torch.float16, torch.bfloat16)
+    )
+
     if comp_dtype is not None:
         x = _convert_to_dtype(x, comp_dtype)
         y = _convert_to_dtype(y, comp_dtype)
@@ -3271,7 +3284,29 @@ def _lower_div_impl(x, y, *, rounding_mode=None):
         # rounding_mode=None (true division): result is always comp_dtype (float),
         # even for integer inputs — consistent with PyTorch semantics.
         # Inputs are already at comp_dtype; call lowering.div directly.
-        return lowering.div(x, y)
+        if not same_float_dtype:
+            return lowering.div(x, y)
+
+        # TODO(#5365): drop this select once the device divider overflows to
+        # inf instead of NaN.
+        # The device divider returns NaN where IEEE (and eager) give +-inf for
+        # a zero divisor (#6325); #5365 is the underlying fp16 overflow-to-NaN
+        # bug. Select the IEEE result explicitly: x / 0 is -inf for x < 0 and
+        # +inf for x > 0; 0 / 0 keeps the divider's NaN. Each step is realized:
+        # Spyre requires one op per SDSC. A -0.0 divisor is treated as +0.0.
+        # Limitations: an overflow through a tiny non-zero divisor (e.g.
+        # 4 / 1e-5 in fp16) still gives NaN, and bf16 infinities saturate on
+        # the device, so bf16 x / 0 gives +-2**32 rather than +-inf.
+        aten_eq = lowering.lowerings[torch.ops.aten.eq.Tensor]
+        aten_lt = lowering.lowerings[torch.ops.aten.lt.Tensor]
+        aten_gt = lowering.lowerings[torch.ops.aten.gt.Tensor]
+        quotient = _realized(lowering.div(x, y))
+        y_zero = _realized(aten_eq(y, 0.0))
+        x_neg = _realized(aten_lt(x, 0.0))
+        x_pos = _realized(aten_gt(x, 0.0))
+        zero_div = _realized(lowering.where(x_neg, -math.inf, quotient))
+        zero_div = _realized(lowering.where(x_pos, math.inf, zero_div))
+        return lowering.where(y_zero, zero_div, quotient)
 
 
 @register_spyre_lowering(

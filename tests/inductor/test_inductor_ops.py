@@ -12124,6 +12124,22 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ),
             },
         },
+        # fp16 true division by an exact zero: the device divider returns NaN
+        # where eager gives +-inf (#6325). Rows of y cover a zero and a non-zero
+        # divisor; x covers positive, negative and zero numerators, so +inf,
+        # -inf and 0/0 -> NaN are all checked.
+        ("test_div_zero_divisor", "test_div_zero_divisor_cpu"): {
+            "param_sets": {
+                "fp16_2d_broadcast": (
+                    torch.tensor(
+                        [[1.0, -1.0, 0.0, 3.0] * 16] * 2
+                        + [[2.0, -4.0, 0.0, 5.0] * 16] * 2,
+                        dtype=torch.float16,
+                    ),
+                    torch.tensor([[0.0], [2.0], [0.0], [4.0]], dtype=torch.float16),
+                ),
+            },
+        },
         # remainder with a Python scalar dividend (aten.remainder.Scalar_Tensor,
         # ``5 % y``). fmod has no such overload. The divisors mix signs, so the
         # result takes the sign of y; integer-valued fp16 keeps it exact.
@@ -18773,6 +18789,11 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         self.compare_with_cpu(
             lambda t: op(scalar, t), y, **_div_tol_kwargs(op, scalar, y)
         )
+
+    @pytest.mark.filterwarnings("ignore:Backend Spyre does not support int64")
+    def test_div_zero_divisor_cpu(self, x, y):
+        """Tensor / tensor true division by zero matches eager: +-inf, 0/0 -> NaN."""
+        self.compare_with_cpu(torch.div, x, y, atol=0, rtol=0)
 
     @pytest.mark.filterwarnings("ignore:Backend Spyre does not support int64")
     def test_floor_divide_eager_cpu(self, x, y, fn):
