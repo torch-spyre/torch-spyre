@@ -2393,6 +2393,47 @@ class TestSpyre(TestCase):
             torch.equal(x.to("spyre").diagonal(offset).cpu(), x.diagonal(offset))
         )
 
+    @parametrize(
+        "view",
+        [
+            subtest(lambda t: t[::40], name="rows_step_40"),
+            subtest(lambda t: t[:, ::40], name="cols_step_40"),
+            subtest(lambda t: t.view(-1)[::3][:42], name="flat_step_3"),
+        ],
+    )
+    def test_copy_into_view_not_splittable_into_rows_rejected(self, view):
+        # A dim whose stride is more than half the allocation row it falls in
+        # has fit == 1, so the split loop cannot split it into rows. A copy
+        # into it used to spin in that loop until std::bad_alloc (#6981); now
+        # it raises and leaves the tensor unchanged. These views' copies to
+        # the CPU take the staging path and stay correct.
+        # TODO(#7051): rows_step_40 covers whole rows; make it a positive test
+        # once copies into whole-row views are supported.
+        base = self._flattened_source((64, 64), torch.float16)
+        d = base.to("spyre")
+        self.assertTrue(torch.equal(view(d).cpu(), view(base)))
+        new = (view(base) + 1).to(torch.float16)
+        with self.assertRaisesRegex(RuntimeError, "cannot be split into rows"):
+            view(d).copy_(new)
+        self.assertTrue(torch.equal(d.cpu(), base))
+
+    @parametrize(
+        "shape",
+        [subtest((64, 96), name="64x96"), subtest((64, 100), name="64x100")],
+    )
+    def test_copy_of_view_not_splittable_into_rows_to_cpu_rejected(self, shape):
+        # A view whose stride is one of the layout's own strides passes the
+        # staging pre-check, so its copy to the CPU reaches the split loop
+        # too: d[:, ::64] of a [64, 96] tensor hit std::bad_alloc (#6981) and
+        # now raises, leaving the tensor unchanged.
+        # TODO(#7063): make this a positive test once these copies take the
+        # staging path.
+        base = self._flattened_source(shape, torch.float16)
+        d = base.to("spyre")
+        with self.assertRaisesRegex(RuntimeError, "cannot be split into rows"):
+            d[:, ::64].cpu()
+        self.assertTrue(torch.equal(d.cpu(), base))
+
     @pytest.mark.xfail(
         strict=False,
         raises=AssertionError,
