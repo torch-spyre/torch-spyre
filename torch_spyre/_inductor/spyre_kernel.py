@@ -15,6 +15,7 @@
 from dataclasses import dataclass, field
 import itertools
 import math
+from collections import Counter
 from typing import Any, Callable, Self, Sequence, Tuple, Union
 from abc import ABC
 
@@ -620,15 +621,25 @@ def _tile_advance_expr_from_dep(
 
 
 def _layout_addresses_same_bytes(stl, other) -> bool:
-    """Whether the two layouts place every element at the same device byte
-    offset.
+    """Whether the two *device* layouts place every element at the same device
+    byte offset, comparing their device dims positionally.
+
+    This is the order-sensitive comparison ``_pointwise_shard_dim``
+    (sharded_hbm.py) uses to admit a size-1 dim view of a sharded operand:
+    the default layouts of the operand's shape and the op's shape must match
+    dim for dim once size-1 dims are dropped, so a leading size-1 dim or one
+    after the stick dim -- which reorders the device dims -- fails closed
+    (#7048). It is deliberately NOT the predicate for a committed layout
+    against the default of the same shape: that one must admit device-dim
+    permutations (``nonstick_dim_order``), and is
+    ``_committed_layout_addresses_default_bytes`` below.
 
     A device dim of size 1 is never advanced (its index is always 0),
     so it contributes nothing to any element's offset whatever its stride, and
     two layouts that differ only in where their size-1 device dims sit (or
     what stride they carry) address the same bytes. Every other part -- the
-    sizes, strides, valid-element groups, dtype and element arrangement of the
-    remaining dims -- must match exactly.
+    sizes, strides, valid-element groups, dtype and element arrangement of
+    the remaining dims -- must match exactly.
     """
 
     def canonical(layout):
@@ -667,16 +678,467 @@ def _layout_addresses_same_bytes(stl, other) -> bool:
     return canonical(stl) == canonical(other)
 
 
+def _default_host_side(layout: FixedTiledLayout, default):
+    """The host-side facts both chunk-addressing rules share, or ``None``.
+
+    Returns ``(stl, size, stride, expected)`` when the committed layout can
+    be compared to the default of the same shape on the host side at all:
+    same device dtype and element arrangement, static (int) sizes and
+    strides, host strides equal to the default contiguous ones (which also
+    builds ``expected``, the multiset of every non-size-1 host dim's
+    (extent, default stride)), and every non-size-1 device dim covered by
+    exactly one valid-element group. ``None`` means the layout cannot use
+    chunk addressing under any rule (#7017 factored these checks out of
+    ``_committed_layout_addresses_default_bytes`` for its relaxed
+    companion below).
+    """
+    stl = layout.device_layout
+    if (
+        stl.device_dtype != default.device_dtype
+        or stl.element_arrangement != default.element_arrangement
+    ):
+        return None
+    try:
+        size = [int(s) for s in layout.size]
+        stride = [int(s) for s in layout.stride]
+    except (TypeError, ValueError):
+        # A symbolic size or stride cannot be proven byte-equivalent.
+        return None
+
+    # The host strides must be the default contiguous ones: a transpose or
+    # an expand is not admitted even when its device dims are a bijection
+    # of the default's. A size-1 host dim's index is always 0, so its
+    # stride is irrelevant.
+    inner = 1
+    expected: Counter[tuple[int, int]] = Counter()
+    for dim in reversed(range(len(size))):
+        if size[dim] == 1:
+            continue
+        if stride[dim] != inner:
+            return None
+        expected[(size[dim], inner)] += 1
+        inner *= size[dim]
+
+    # Every non-size-1 device dim must be covered by exactly one group.
+    grouped = {
+        dim
+        for group in stl.valid_elements
+        for dim in group
+        if stl.device_size[dim] != 1
+    }
+    if grouped != {
+        dim for dim in range(len(stl.device_size)) if stl.device_size[dim] != 1
+    }:
+        return None
+    return stl, size, stride, expected
+
+
+def _groups_match_default_host_dims(stl, expected) -> bool:
+    """Whether every group's natural factorization reproduces the default's
+    host dims: the multiset of (extent, coefficient) pairs over all groups
+    equals ``expected``.
+
+    This is what makes the committed layout's host-to-device map injective
+    and pins each group to the host dim whose (contiguous) stride is its
+    smallest ``stride_map``: the groups partition the non-size-1 device
+    dims, each group's radix maps its host index injectively onto its
+    device dims' index space, and among non-size-1 host dims the contiguous
+    strides are distinct, so an (extent, coefficient) pair identifies one
+    host dim. It does NOT pin the arrangement *inside* a group or a shard:
+    two layouts can pass this with different address functions (the #7017
+    transpose copy does).
+    """
+    seen: Counter[tuple[int, int]] = Counter()
+    for group, extent in stl.valid_elements.items():
+        # Keep the group's non-size-1 members, not drop the whole group when
+        # one member is size 1: a stick host dim maps to two device dims (the
+        # stick count and the 64-wide inner dim), and for a stick dim of <= 64
+        # elements the stick count is size 1 -- dropping the whole group
+        # would skip comparing that stick dim's extent, which is exactly the
+        # shape class this predicate guards. A group made only of size-1
+        # dims is a host dim of size 1 (extent 1); skipping it is safe.
+        members = sorted(
+            (stl.stride_map[dim], stl.device_size[dim])
+            for dim in group
+            if stl.device_size[dim] != 1
+        )
+        if not members:
+            if int(extent) != 1:
+                return False
+            continue
+        if int(extent) == 1:
+            # A host dim of size 1: its index is always 0, so the group
+            # contributes nothing whatever strides its members carry (a
+            # broadcast operand's 64-wide stick dim has stride 0).
+            continue
+        # Natural factorization, innermost (smallest stride) first: stride j
+        # is the coefficient times the product of the sizes inner to it. The
+        # sizes may multiply past the extent -- a sub-stick host dim (32
+        # valid elements in a 64-wide stick, the narrow-output shape) uses
+        # only the low slots, and every valid index still contributes
+        # host_index * coefficient -- but never short of it.
+        coefficient = members[0][0]
+        product = 1
+        for stride_j, size_j in members:
+            if stride_j != coefficient * product:
+                return False
+            product *= size_j
+        if int(extent) > product:
+            return False
+        seen[(int(extent), coefficient)] += 1
+    return seen == expected
+
+
+def _device_dim_permutation_of_default(stl, default) -> "dict[int, int] | None":
+    """The bijection from committed to default non-size-1 device dims by
+    (size, ``stride_map``), or ``None``.
+
+    A restickify changes the sizes or the strides (it merges the
+    stick-count dim into a wider stride-1 dim, or splits one), so it cannot
+    get past this even with contiguous host strides and natural groups.
+    """
+    pool: dict[tuple[int, int], list[int]] = {}
+    for dim in range(len(default.device_size)):
+        if int(default.device_size[dim]) == 1:
+            continue
+        pool.setdefault(
+            (int(default.device_size[dim]), int(default.stride_map[dim])), []
+        ).append(dim)
+    perm: dict[int, int] = {}
+    for dim in range(len(stl.device_size)):
+        if int(stl.device_size[dim]) == 1:
+            continue
+        candidates = pool.get((int(stl.device_size[dim]), int(stl.stride_map[dim])))
+        if not candidates:
+            return None
+        perm[dim] = candidates.pop()
+    if any(pool.values()):
+        return None
+    return perm
+
+
+def _groups_correspond_through_perm(stl, default, perm) -> bool:
+    """Whether the valid-element groups correspond through ``perm``: each
+    committed group's non-size-1 members are exactly one default group's
+    non-size-1 members, with the same extent. Size-1 members may sit
+    anywhere (a size-1 dim's index is always 0).
+    """
+    default_groups = {
+        tuple(sorted(dim for dim in group if int(default.device_size[dim]) != 1)): int(
+            extent
+        )
+        for group, extent in default.valid_elements.items()
+    }
+    for group, extent in stl.valid_elements.items():
+        image = tuple(
+            sorted(perm[dim] for dim in group if int(stl.device_size[dim]) != 1)
+        )
+        if not image:
+            if int(extent) != 1:
+                return False
+            continue
+        if default_groups.get(image) != int(extent):
+            return False
+    return True
+
+
+def _committed_layout_addresses_default_bytes(
+    layout: FixedTiledLayout, default
+) -> bool:
+    """Whether ``layout``'s committed device layout is a *permutation* of
+    ``default``, the default layout of the same shape.
+
+    What this admits, and why: every kernel in the graph addresses its
+    tensors through the committed layout, so a writer and a reader inside
+    one graph agree by construction, and a permutation of the default's
+    device dims and valid-element groups keeps each chunk's byte count
+    (the same dims with the same sizes and strides). The
+    ``nonstick_dim_order`` pass produces exactly such permutations (the
+    matmul perf reorder swaps a non-stick dim into the stick slot). This
+    predicate does NOT claim a permutation preserves each element's
+    device offset -- whether it does depends on the hardware addressing
+    convention (stride_map walks vs row-major over device_size), which
+    torch-spyre alone does not settle -- and it does not by itself make
+    the host readback of a sharded graph output sound: that is the
+    boundary guard in ``_non_unified_shard_bytes``, which requires a
+    buffer that leaves the graph to carry the default layout itself.
+
+    Everything else fails closed here. The host strides must be the default
+    contiguous ones (a transpose or an expand addresses different bytes
+    even when its device dims match the default's), and the committed
+    device dims must be a permutation of the default's -- the same
+    non-size-1 dims with the same size and stride each, and the same
+    valid-element groups through the permutation. A restickify that keeps
+    the host strides contiguous and the groups natural but merges or
+    splits device dims is NOT byte-equivalent in the way chunk addressing
+    needs (it can span more device bytes than the chunk holds, or place
+    sticks differently), and the host-side checks alone cannot catch it.
+
+    ``_committed_layout_fits_default_chunks`` below is the relaxed rule for
+    one exception: an internal intermediate whose re-factorized committed
+    layout still keeps every shard inside its core's chunk.
+    """
+    host = _default_host_side(layout, default)
+    if host is None:
+        return False
+    stl, _size, _stride, expected = host
+    perm = _device_dim_permutation_of_default(stl, default)
+    if perm is None:
+        return False
+    if not _groups_correspond_through_perm(stl, default, perm):
+        return False
+    return _groups_match_default_host_dims(stl, expected)
+
+
+def _device_strides(stl) -> list[int]:
+    """The device strides the runtime walks with: dim ``i`` advances the
+    product of the ``device_size`` entries inner to it (device dims are in
+    decreasing stride order; ``get_device_stride_infos`` computes exactly
+    these)."""
+    out = [1] * len(stl.device_size)
+    acc = 1
+    for dim in reversed(range(len(stl.device_size))):
+        out[dim] = acc
+        acc *= int(stl.device_size[dim])
+    return out
+
+
+def _group_members(stl, group) -> "list[int]":
+    """The group's non-size-1 device dims, innermost (smallest stride_map)
+    first. Size-1 dims never advance, so they contribute nothing."""
+    members = [dim for dim in group if int(stl.device_size[dim]) != 1]
+    members.sort(key=lambda dim: int(stl.stride_map[dim]))
+    return members
+
+
+def _committed_layout_fits_default_chunks(
+    layout: FixedTiledLayout,
+    default,
+    shard_dim: int,
+    num_shards: int,
+    shard_device_bytes: int,
+) -> bool:
+    """Whether a re-factorized committed layout still keeps every shard of
+    the placement inside its core's chunk (#7017). Only reached for buffers
+    where every reader is a kernel in this graph (``_is_internal_computed_buffer``).
+
+    A buffer that leaves the graph must carry the default layout itself
+    (the boundary rule in ``_non_unified_shard_bytes``), because a graph
+    *output* is read back through the default layout of its shard-local
+    shape. An *internal* intermediate has no such reader: every writer
+    and every reader addresses it through the committed layout, so what
+    chunk addressing needs there is weaker -- each core's chunk must hold
+    exactly its shard's bytes, in whatever arrangement the committed
+    layout says. Concretely the committed address function (host index ->
+    device element offset, a sum of one independent mixed-radix term per
+    host dim, built from ``stride_map`` groups and the contiguous device
+    strides) must map shard ``t``'s host-index box into the chunk range
+    ``[t*chunk, (t+1)*chunk)`` the default layout assigns it.
+
+    This function checks, on top of the shared host-side facts
+    (``_default_host_side`` + ``_groups_match_default_host_dims``, which
+    make the host-to-device map injective and pin each group to the host
+    dim whose stride anchors it):
+
+    - the committed device footprint (product of ``device_size``) is no
+      larger than the default's -- the non-unified allocation is sized from
+      the default's per-core datastage, and a padded restickify must not
+      write past the chunk even into slots no valid element uses;
+    - for every shard ``t``: a lower bound of the shard dim's own address
+      contribution over its host range is at least ``t*chunk``, and an
+      upper bound of that contribution plus every other host dim's maximal
+      contribution stays below ``(t+1)*chunk``. The bounds are per-device-dim
+      digit ranges of the shard interval, so each is conservative in the
+      fail-closed direction: a valid layout can be rejected, an invalid one
+      never accepted.
+
+    Measured at 8 shards, the transpose copy of a [64, 512] weight commits
+    ``[1, 512, 64]`` at ``stride_map`` ``[32768, 1, 512]``: host dim 1's
+    single device dim advances 64 elements per index, so shard ``t``
+    contributes ``[4096t, 4096t + 4096)`` and host dim 0 contributes
+    ``[0, 64)`` -- exactly chunk ``t``. The default arrangement inside the
+    chunk differs (``64i + u`` vs ``i + 64u``), which only in-graph readers
+    observe, consistently.
+    """
+    host = _default_host_side(layout, default)
+    if host is None:
+        return False
+    stl, size, stride, expected = host
+    if not _groups_match_default_host_dims(stl, expected):
+        return False
+    if not 0 <= shard_dim < len(size):
+        return False
+    extent = size[shard_dim]
+    if extent <= 1 or extent % num_shards:
+        return False
+    elem_bytes = torch.empty((), dtype=layout.dtype).element_size()
+    if shard_device_bytes <= 0 or shard_device_bytes % elem_bytes:
+        return False
+    chunk = shard_device_bytes // elem_bytes
+
+    # The committed footprint may not exceed the default's.
+    if math.prod(int(s) for s in stl.device_size) > math.prod(
+        int(s) for s in default.device_size
+    ):
+        return False
+
+    dev_strides = _device_strides(stl)
+
+    # The shard dim's group: the one anchored at the shard dim's host
+    # stride. Among non-size-1 host dims the contiguous strides are
+    # distinct, so the anchor identifies it; a second group with the same
+    # anchor or a mismatched extent is a shape this rule does not model.
+    anchor = stride[shard_dim]
+    shard_group: tuple[int, ...] | None = None
+    for group, group_extent in stl.valid_elements.items():
+        members = _group_members(stl, group)
+        if not members:
+            continue
+        if min(int(stl.stride_map[dim]) for dim in members) != anchor:
+            continue
+        if shard_group is not None or int(group_extent) != extent:
+            return False
+        shard_group = group
+    if shard_group is None:
+        return False
+
+    # Radix facts of the shard dim's group, innermost first: digit ``j`` of
+    # host index h is (h // prefix_j) % size_j, contributing stride_j.
+    radix: list[tuple[int, int, int]] = []
+    prefix = 1
+    for dim in _group_members(stl, shard_group):
+        size_j = int(stl.device_size[dim])
+        radix.append((prefix, size_j, dev_strides[dim]))
+        prefix *= size_j
+
+    # Every other host dim's maximal address contribution (a group of a
+    # size-1 host dim never leaves index 0 and contributes nothing).
+    others_max = 0
+    for group, group_extent in stl.valid_elements.items():
+        if group == shard_group or int(group_extent) <= 1:
+            continue
+        others_max += sum(
+            (int(stl.device_size[dim]) - 1) * dev_strides[dim]
+            for dim in _group_members(stl, group)
+        )
+
+    per_shard = extent // num_shards
+    for t in range(num_shards):
+        lo, hi = t * per_shard, t * per_shard + per_shard - 1
+        contribution_min = 0
+        contribution_max = 0
+        for prefix_j, size_j, stride_j in radix:
+            q0, q1 = lo // prefix_j, hi // prefix_j
+            if q0 == q1:
+                d0 = d1 = q0 % size_j
+            else:
+                r0, r1 = q0 % size_j, q1 % size_j
+                if q1 - q0 >= size_j or r0 > r1:
+                    d0, d1 = 0, size_j - 1
+                else:
+                    d0, d1 = r0, r1
+            contribution_min += d0 * stride_j
+            contribution_max += d1 * stride_j
+        if contribution_min < t * chunk:
+            return False
+        if contribution_max + others_max >= (t + 1) * chunk:
+            return False
+    return True
+
+
+def _has_extern_reader(scheduler, name: str) -> bool:
+    """Whether any scheduler node reading ``name`` wraps an extern kernel.
+
+    Checked on the underlying IR node (``ir.ExternKernel``), so it covers
+    every scheduler-node wrapper -- a bare ``ExternKernelSchedulerNode``
+    and an extern op inside a ``FusedSchedulerNode`` (the
+    template/MultiOutput fusion and ``FusedExternTritonKernelSchedulerNode``).
+    """
+    from torch._inductor import ir
+
+    for node in scheduler.nodes:
+        if not any(
+            getattr(dep, "name", None) == name for dep in node.read_writes.reads
+        ):
+            continue
+        for sub in node.get_nodes():
+            if isinstance(getattr(sub, "node", None), ir.ExternKernel):
+                return True
+    return False
+
+
+def _is_internal_computed_buffer(name: str) -> bool:
+    """Whether every reader of ``name`` is a kernel in this graph.
+
+    The boundary of the relaxed chunk rule. A graph *output* is read back
+    by the host through the default layout of its shard-local shape (the
+    wrapper allocates it with ``_spyre_empty_sharded``, and the per-shard
+    copy in spyre_mem reads through ``SpyreTensorLayout(shard_size)`` --
+    the default), and a graph *input* was written by whatever produced it
+    under the layout it arrived with, so a permuted committed layout on
+    either could hand those readers a different arrangement of the bytes
+    than the kernels wrote. A mutation alias writes another buffer in
+    place under that buffer's layout; fail closed on those too.
+
+    An in-graph EXTERN reader is excluded the same way
+    (``_has_extern_reader``): a collective or a host fallback reads the
+    buffer's bytes on its own terms, not through the committed layout --
+    an elementwise all-reduce is layout-indifferent only when every rank
+    agrees on the arrangement, an all-gather or a fallback is not. No
+    path today gives such a reader a permuted sharded buffer; this fails
+    closed ahead of the collectives work making them reachable.
+    """
+    if name in V.graph.get_output_names():
+        return False
+    if name in V.graph.graph_inputs:
+        return False
+    scheduler = getattr(V.graph, "scheduler", None)
+    if scheduler is not None:
+        if name in scheduler.mutation_real_name:
+            return False
+        if _has_extern_reader(scheduler, name):
+            return False
+    return True
+
+
 def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
     """Per-shard device bytes of a sharded kernel tensor, else 0.
 
-    The chunks hold shards in the default layout of the shard-local shape, so
-    the tensor's committed layout must address the same bytes as the default
-    global layout of its shape; a restickified or otherwise relaid tensor
-    cannot use chunk addressing. Byte equivalence, not layout equality: a
-    shard-local reduction with ``keepdim=True`` leaves a size-1 reduced dim in
-    the output, and the layout chosen for that output places the size-1 device
-    dim elsewhere than the default layout does (#6170) -- same bytes.
+    The chunks hold shards in the default layout of the shard-local shape:
+    the chunk start and byte count are computed in default-layout terms,
+    and so is the host readback of a sharded graph output. Whether a
+    committed layout other than the default may use chunk addressing
+    depends on who reads the buffer:
+
+    - a buffer that LEAVES the graph -- an output, a graph input, or a
+      mutation alias (``_is_internal_computed_buffer`` is False) -- must
+      carry the default layout itself, up to size-1 device dims
+      (``_layout_addresses_same_bytes``): the host-side readers see the
+      default layout's bytes and nothing else. This is the order-
+      sensitive rule main used at this gate before #7121.
+    - an internal intermediate -- every reader is a kernel in this graph,
+      and kernels address the buffer through the committed layout, so
+      writers and readers agree by construction -- may instead commit a
+      PERMUTATION of the default: same device dims, sizes, strides and
+      groups, reordered, so each chunk's byte count is kept
+      (``_committed_layout_addresses_default_bytes``). The
+      ``nonstick_dim_order`` matmul perf reorder produces exactly those.
+
+    A restickified or otherwise relaid tensor -- device dims that are not
+    the default's, reordered -- cannot use chunk addressing under either
+    rule. Not layout equality, though: a shard-local reduction with
+    ``keepdim=True`` leaves a size-1 reduced dim in the output, and the
+    layout chosen for that output places the size-1 device dim elsewhere
+    than the default layout does (#6170) -- same bytes under both rules.
+
+    One further exception, on the internal side only (#7017): an internal
+    intermediate may commit a re-factorized layout that is not a
+    permutation but still keeps every shard inside its core's chunk
+    (``_committed_layout_fits_default_chunks``). The in-graph transpose
+    copy of ``F.linear``'s stored-transposed [N, K] weight needs exactly
+    that: the copy's committed layout arranges each chunk transposed,
+    which the matmul's B loader reads consistently, but is not a
+    permutation of the default's dims.
     """
     placement = placement_of(name)
     if placement is None:
@@ -684,13 +1146,29 @@ def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
     from torch_spyre._C import SpyreTensorLayout
 
     size = [int(s) for s in layout.size]
-    if not _layout_addresses_same_bytes(
-        layout.device_layout, SpyreTensorLayout(size, layout.dtype)
-    ):
+    default = SpyreTensorLayout(size, layout.dtype)
+    if _is_internal_computed_buffer(name):
+        if not _committed_layout_addresses_default_bytes(layout, default) and not (
+            _committed_layout_fits_default_chunks(
+                layout,
+                default,
+                placement.shard_dim,
+                placement.num_shards,
+                placement.shard_device_bytes,
+            )
+        ):
+            raise Unsupported(
+                f"{name}: non-unified kernels need sharded tensors whose device "
+                f"layout addresses the same bytes as the default layout of their "
+                f"shape (or, for an internal intermediate, keeps every shard "
+                f"inside its core's chunk); got {layout.device_layout}"
+            )
+    elif not _layout_addresses_same_bytes(layout.device_layout, default):
         raise Unsupported(
-            f"{name}: non-unified kernels need sharded tensors whose device "
-            f"layout addresses the same bytes as the default layout of their "
-            f"shape; got {layout.device_layout}"
+            f"{name}: a sharded tensor that leaves the graph (a graph output, "
+            f"a graph input, or a mutation alias) is read back through the "
+            f"default layout of its shard-local shape, so its committed "
+            f"layout must be that default layout; got {layout.device_layout}"
         )
     return placement.shard_device_bytes
 

@@ -110,12 +110,13 @@ everything outside it fails at compile time with a specific message:
   result, the backend combines the partials across cores (as for split-K of an
   ordinary matmul), and the result is an ordinary unsharded tensor. The
   same-dim rules above still govern every other op family.
-  The weight must be stored `[K, N]` and passed to `torch.mm`. `F.linear`'s
-  `[N, K]` convention is not supported on sharded operands: it reads the
-  weight through an in-graph transpose, and a transposed layout of sharded
-  storage is not chunk-addressable, so it fails closed (tracked in #7017).
-  Transpose the weight on the host (for example
-  `w_cpu.t().contiguous()`) before `to_sharded`.
+  A weight stored `[K, N]` and passed to `torch.mm` is the leanest form:
+  one matmul kernel, no copy. `F.linear`'s `[N, K]` convention also works
+  (#7017): it reads the weight through an in-graph transpose, which
+  materializes one restickify copy of the sharded weight per graph and
+  moves the full weight on every execution. Where the caller can, storing
+  the weight `[K, N]` (for example `w_cpu.t().contiguous()` before
+  `to_sharded`) avoids that copy.
 * **Unsharded operands are read-only replicas.** A pointwise op on a sharded
   tensor may also read a scalar (a replicated constant) or a plain unified
   graph input of the op's shape or broadcast to it, such as a bias along the
