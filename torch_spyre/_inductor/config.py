@@ -478,6 +478,14 @@ cpsat_time_limit_seconds: float = float(
     os.environ.get("CPSAT_TIME_LIMIT_SECONDS", "60")
 )
 
+# Lower the CP-SAT cost objective from exact element tables
+# (``scratchpad/cpsat_table_lowering.py``) instead of the CP-SAT printer. An
+# objective the tables cannot lower raises TableLoweringError; nothing falls back.
+# With it on, CpSatLayoutSolver lowers the cost expression of auto coarse tiling too.
+cpsat_table_lowering: bool = os.environ.get("CPSAT_TABLE_LOWERING", "0") == "1"
+# The largest table, in entries, the table lowering makes.
+cpsat_table_cap: int = int(os.environ.get("CPSAT_TABLE_CAP", "8192"))
+
 # Independent SA co-optimizer anneals per solve (layout_solver
 # "simulated_annealing" with co_optimizing_lx_planning). Each starts from the
 # same seed state with seed sa_cooptimizer._SEED + k; the lowest-energy plan
@@ -547,8 +555,10 @@ validate_op_specs: bool = os.environ.get("SPYRE_VALIDATE_OP_SPECS", "1") == "1"
 # Check that graph.operations is topologically ordered after every
 # pre-scheduling pass, not only after the last one. The check after the last
 # pass always runs and catches any pass that breaks the order; this one names
-# the pass that did. Off by default because it re-extracts the read set of
-# every operation after every pass. Set SPYRE_VALIDATE_EVERY_PASS=1 to enable.
+# the pass that did. Also checks that no op holds a buffer a pass replaced
+# without repointing it (spyre-inference#1942). Off by default because it
+# re-extracts the read set of every operation after every pass. Set
+# SPYRE_VALIDATE_EVERY_PASS=1 to enable.
 validate_every_pass: bool = os.environ.get("SPYRE_VALIDATE_EVERY_PASS", "0") == "1"
 
 # Solver-driven coarse tiling: let the co-optimizing solve choose a coarse
@@ -606,6 +616,9 @@ lx_same_tile_group_relayout: bool = (
 lx_collective_output_staging: bool = (
     os.environ.get("SPYRE_LX_COLLECTIVE_OUTPUT_STAGING", "1") == "1"
 )
+
+# Share FX graph cache entries between processes on different Spyre cards (TP ranks).
+device_agnostic_cache: bool = os.environ.get("SPYRE_DEVICE_AGNOSTIC_CACHE", "0") == "1"
 
 # Settings left out of the Inductor FX graph cache key. This module is the Spyre
 # backend's ``device_custom_config``, so ``save_config_portable`` puts every

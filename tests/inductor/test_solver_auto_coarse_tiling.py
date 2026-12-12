@@ -21,6 +21,7 @@ import os
 import random
 import sys
 import pytest
+import regex as re
 import torch
 import unittest
 
@@ -36,6 +37,7 @@ from torch._inductor.dependencies import MemoryDep
 from torch._inductor.exc import InductorError
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import ComputedBuffer, FlexibleLayout, Pointwise, Reduction
+from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
 
 from torch_spyre._C import SpyreTensorLayout
@@ -1633,9 +1635,18 @@ class PaddedBufferTilingTests(unittest.TestCase):
     def test_tiles_unevenly_under_a_core_split_that_does_not_divide_the_tile(self):
         # 10 rows padded to 12, in 4 tiles of 3, under the solve's 4-way core
         # split of the rows. Codegen narrows the split to one that divides the
-        # tile (gcd(4, 3) = 1 core). TODO(#741): let a tile split its rows into
-        # padding once pad_iteration_space no longer skips ops in a loop.
-        self._assert_tiled_keeping_padding((10, 64), {1: 12}, _D0_BY_4)
+        # tile, gcd(4, 3) = 1: every kernel of a tile runs on one core.
+        # TODO(#741) stage 2, rounding a tile up to a multiple of the core split
+        # and growing a padded dim inside a tile loop: a tile of 4 rows (16 in
+        # all) would split 4/4.
+        _, codes = run_and_get_code(
+            self._assert_tiled_keeping_padding, (10, 64), {1: 12}, _D0_BY_4
+        )
+        splits = re.findall(
+            r"sympify\('c\d+'\): \(sympify\('\d+'\),\s*(\d+)\)", "\n".join(codes)
+        )
+        self.assertTrue(splits, "no iteration space in the generated code")
+        self.assertEqual(set(splits), {"1"}, "each tile should run on one core")
 
     def test_tiles_a_padded_middle_dim_unevenly(self):
         # Device dims [d1, sticks, d0, 64]: d1's 7 padded to 8, in 2 tiles of 4.
@@ -1730,7 +1741,8 @@ class PaddedBufferTilingTests(unittest.TestCase):
     @expects_raise
     def test_uneven_tiling_of_the_stick_dim_is_refused(self):
         # 192 columns in 5 tiles: a tile on the stick dim would have to be
-        # whole sticks. TODO(#741): round such a tile up to whole sticks.
+        # whole sticks. TODO(#741) stage 2, tiling the stick dim unevenly in
+        # whole sticks: round such a tile up to whole sticks.
         with self.assertRaisesRegex(
             Exception,
             "5 tiles do not divide range 192 of buf0, and that range is not one "

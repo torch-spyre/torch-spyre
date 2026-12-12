@@ -96,13 +96,8 @@ class CountedLoopSchedulerNode(FusedSchedulerNode):
 
 
 def _resolve_count_source(loop, source, enclosing: tuple) -> None:
-    """Turn the loop's ``LoopCountSource`` into its ``CountSource``, now that
-    pooling has placed the count buffer. Only a count in this bundle's pool is
-    supported, as the first value of a stick, in a buffer whose rows are one
-    stick each (so an element offset times the item size is a device byte
-    offset), stored as IEEE_FP32 in STANDARD order and in the default device
-    layout for its shape (any other layout moves the values, so the offset
-    would point at the wrong one).
+    """Resolve a pooled FP32 count using STANDARD addressing or the padded
+    DL16_TO_FP32 [1, 32] origin layout.
 
     A count passed straight in from the host (a graph input) is a kernel
     input, which ``CountSource`` has no field for yet: it is refused here.
@@ -136,13 +131,45 @@ def _resolve_count_source(loop, source, enclosing: tuple) -> None:
             f"active_count buffer {name} is {layout.dtype} stored as "
             f"{device_layout.device_dtype.name}; the device reads IEEE_FP32"
         )
+    if int(loop.count) != source.max_value:
+        raise Unsupported(
+            f"active_count max {source.max_value} != the loop's {loop.count} trips"
+        )
     arrangement = device_layout.element_arrangement
+    size = [int(s) for s in layout.size]
+    if arrangement == ElementArrangement.DL16_TO_FP32:
+        # In this padded scalar layout, logical lane zero is physical lane zero.
+        # Contiguity alone does not establish the count's device address.
+        expected_origin = SpyreTensorLayout(
+            [2, 1, 1, 32],
+            [0, 32, 0, 1],
+            DataFormats.IEEE_FP32,
+            {(0,): 1, (1, 3): 32, (2,): 1},
+            ElementArrangement.DL16_TO_FP32,
+        )
+        if (
+            size != [1, 32]
+            or [int(s) for s in layout.stride] != [32, 1]
+            or layout.offset != 0
+            or sympy.expand(source.index) != 0
+            or enclosing
+            or device_layout != expected_origin
+        ):
+            raise Unsupported(
+                f"active_count buffer {name} stored {arrangement.name} only "
+                "supports the padded [1, 32] origin scalar at zero offset "
+                "outside enclosing loops"
+            )
+        loop.count_from_buffer = CountSource(
+            pool_offset=int(layout.allocation["hbm_pool"]),
+            max_value=source.max_value,
+        )
+        return
     if arrangement != ElementArrangement.STANDARD:
         raise Unsupported(
-            f"active_count buffer {name} is stored {arrangement.name}: its first "
-            "physical value is not its first logical value"
+            f"active_count buffer {name} is stored {arrangement.name}; "
+            "general count addressing requires STANDARD arrangement"
         )
-    size = [int(s) for s in layout.size]
     expected = SpyreTensorLayout(size, layout.dtype)
     if device_layout != expected:
         raise Unsupported(
@@ -181,10 +208,6 @@ def _resolve_count_source(loop, source, enclosing: tuple) -> None:
     if element % per_stick or any(s % (per_stick * itemsize) for s in strides):
         raise Unsupported(
             f"active_count read {name}[{index}] is not at the start of a stick"
-        )
-    if int(loop.count) != source.max_value:
-        raise Unsupported(
-            f"active_count max {source.max_value} != the loop's {loop.count} trips"
         )
     loop.count_from_buffer = CountSource(
         pool_offset=int(layout.allocation["hbm_pool"]) + element * itemsize,
