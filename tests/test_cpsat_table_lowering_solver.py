@@ -198,9 +198,7 @@ def test_the_allocator_builds_no_cost_for_a_solver_that_ranks_auto_tilings_itsel
     solver.plan_layout_and_core_divisions.return_value = []
     allocator = allocator_module.CoOptimizingAllocator(
         # Never built: the test hands _solve the mock directly.
-        layout_planning=allocator_module.ExhaustiveSearchSolver.wrapping(
-            allocator_module.GreedyLayoutSolver
-        ),
+        layout_planning=allocator_module.SaCoOptimizingSolver,
         size=0,
     )
     graph = SimpleNamespace(operations=[], get_output_names=lambda: [])

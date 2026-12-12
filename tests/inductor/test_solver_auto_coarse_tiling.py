@@ -1222,7 +1222,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         # dim 1: what the solve called d1 is the tile's d0. The division the
         # solve chose is carried onto the tile under the tile's own symbols.
         # Taken under the old ones it did not fit the tile, and the whole plan
-        # was given up for greedy placement, which left every tile in HBM.
+        # was given up for first-fit placement, which left every tile in HBM.
         x = torch.randn(64, 64, 128, dtype=torch.float16)
         y = torch.randn(64, 64, 128, dtype=torch.float16)
         unit_tile = TileSpec((TileAxis(host_dim=0, count=64),))

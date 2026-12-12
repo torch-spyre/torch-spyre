@@ -47,8 +47,6 @@ from torch_spyre._inductor.scratchpad.plan_solver import (
     TileSpec,
     solved_bindings,
 )
-from torch_spyre._inductor.scratchpad.greedy_solver import GreedyLayoutSolver
-from torch_spyre._inductor.scratchpad.exhaustive_search import ExhaustiveSearchSolver
 from utils_inductor import cached_randn, compare_with_cpu
 
 try:
@@ -110,106 +108,6 @@ class TestCoreDivision(TestCase):
         )
 
 
-class TestExhaustiveSearchResidency(TestCase):
-    def test_mismatched_consumer_spills_the_producer(self):
-        """A consumer mismatch makes its input unsafe in LX, not its output."""
-
-        producer = CoreDivisionBuffer(
-            "producer", 128, [0, 1], core_divisions=[CoreDivision()]
-        )
-        consumer = CoreDivisionBuffer(
-            "consumer",
-            128,
-            [1, 2],
-            core_divisions=[CoreDivision()],
-            parents=["producer"],
-            cd_parent_matches={"producer": []},
-        )
-        sink = CoreDivisionBuffer(
-            "sink",
-            128,
-            [2, 3],
-            core_divisions=[CoreDivision()],
-            parents=["consumer"],
-            cd_parent_matches={"consumer": [(0, 0)]},
-            residency_reason="no consumer reads it from LX",
-        )
-
-        solver = ExhaustiveSearchSolver.wrapping(GreedyLayoutSolver)(
-            [producer, consumer, sink], size=512, alignment=1
-        )
-        result = {
-            buffer.name: buffer for buffer in solver.plan_layout_and_core_divisions()
-        }
-
-        self.assertIsNone(result["producer"].address)
-        self.assertIsNotNone(result["consumer"].address)
-        self.assertEqual(result["producer"].spill_reason, "core div mismatch")
-
-    @staticmethod
-    def _four_output_cores():
-        return CoreDivision(splits={sympy.Symbol("output"): 4})
-
-    @staticmethod
-    def _solve(buffers, lx_size):
-        solver = ExhaustiveSearchSolver.wrapping(GreedyLayoutSolver)(
-            buffers, size=lx_size, alignment=1
-        )
-        return {b.name: b for b in solver.plan_layout_and_core_divisions()}
-
-    def test_tiled_candidates_are_rejected(self):
-        """A tile-sized reservation is unsafe without matching graph tiling."""
-        buffer = CoreDivisionBuffer(
-            "buffer",
-            1024,
-            [0, 1],
-            core_divisions=[
-                CoreDivision(),
-                CoreDivision(tiling=TileSpec((TileAxis(host_dim=0, count=4),))),
-            ],
-        )
-        with self.assertRaisesRegex(ValueError, "requires untiled candidates"):
-            self._solve([buffer], lx_size=256)
-
-    def test_in_place_reuse_compares_per_core_sizes(self):
-        """In-place reuse compares the bytes that one core holds of each buffer."""
-        # In each case, the child starts at the last use of the parent. At that
-        # tick, both buffers are live.
-        with self.subTest("partitioned parent, whole child"):
-            parent = CoreDivisionBuffer(
-                "parent", 1024, [0, 1], core_divisions=[self._four_output_cores()]
-            )
-            child = CoreDivisionBuffer(
-                "child",
-                512,
-                [1, 2],
-                core_divisions=[CoreDivision()],
-                in_place_parents=["parent"],
-            )
-            # Each core holds 256 bytes of the parent. The 512-byte child
-            # cannot reuse that slot; both fit side by side in 768 bytes.
-            result = self._solve([parent, child], lx_size=768)
-            self.assertEqual(result["parent"].address, 0)
-            self.assertEqual(result["child"].address, 256)
-
-        with self.subTest("whole parent, partitioned child"):
-            parent = CoreDivisionBuffer(
-                "parent", 512, [0, 1], core_divisions=[CoreDivision()]
-            )
-            child = CoreDivisionBuffer(
-                "child",
-                1024,
-                [1, 2],
-                core_divisions=[self._four_output_cores()],
-                in_place_parents=["parent"],
-            )
-            # Each core holds 256 bytes of the child, which fits in the
-            # parent's 512-byte slot. LX is full, so the child must reuse it.
-            result = self._solve([parent, child], lx_size=512)
-            self.assertEqual(result["parent"].address, 0)
-            self.assertEqual(result["child"].address, 0)
-
-
 class TestAllocatorSpillReasons(TestCase):
     """The allocator reports spill reasons from the solved buffers alone."""
 
@@ -217,14 +115,16 @@ class TestAllocatorSpillReasons(TestCase):
         barred = LifetimeBoundBuffer(
             "barred", 64, [0, 1], residency_reason="op not allowed"
         )
-        first = LifetimeBoundBuffer("first", 128, [0, 2])
-        return GreedyLayoutSolver([barred, first, *extra], 128, 1).plan_layout()
+        first = LifetimeBoundBuffer("first", 128, [0, 1])
+        return FirstFitLayoutSolver([barred, first, *extra], 128, 1).plan_layout()
 
     def test_placement_allocator(self):
-        # "late" is live while "first" fills the scratchpad.
-        allocation = self._solve(LifetimeBoundBuffer("late", 128, [1, 2]))
+        # "first" and "late" contend for the one 128-byte slot. "first" has
+        # the shorter lifetime, so first-fit's shortest-first order places it
+        # and "late" cannot fit.
+        allocation = self._solve(LifetimeBoundBuffer("late", 128, [0, 2]))
         graph = types.SimpleNamespace(operations=[])
-        reasons = ScratchpadAllocator(GreedyLayoutSolver, 128)._get_spill_reasons(
+        reasons = ScratchpadAllocator(FirstFitLayoutSolver, 128)._get_spill_reasons(
             graph, allocation
         )
         self.assertEqual(set(reasons), {"barred", "late"})
@@ -232,9 +132,9 @@ class TestAllocatorSpillReasons(TestCase):
         self.assertIn("no room on scratchpad", reasons["late"])
 
     def test_joint_allocator_reports_only_what_the_solver_said(self):
-        allocation = self._solve(LifetimeBoundBuffer("late", 128, [1, 2]))
+        allocation = self._solve(LifetimeBoundBuffer("late", 128, [0, 2]))
         graph = types.SimpleNamespace(operations=[])
-        reasons = CoOptimizingAllocator(GreedyLayoutSolver, 128)._get_spill_reasons(
+        reasons = CoOptimizingAllocator(FirstFitLayoutSolver, 128)._get_spill_reasons(
             graph, allocation
         )
         self.assertEqual(reasons, {"barred": "op not allowed"})
@@ -404,7 +304,7 @@ def _relayout_candidate_costs(place_parent_in_body):
     )
     program = LoopProgram(tree, input_names=())
     division = CoreDivision(splits={sympy.Symbol("m"): 8})
-    allocator = CoOptimizingAllocator(GreedyLayoutSolver, size=2**20)
+    allocator = CoOptimizingAllocator(FirstFitLayoutSolver, size=2**20)
     allocator._decides_lx_relayouts = True
     patches = {
         "solver_relayout_edge_context": lambda *a, **kw: (None,) * 6,
@@ -669,7 +569,7 @@ class BaseLayoutSolverTests:
     def make_buffer(self, name, size, uses, **kwargs):
         """Build the buffer flavour the solver under test consumes.
 
-        The placement-only solvers (greedy/first-fit/best-fit) read only the
+        The placement-only solvers (first-fit/best-fit) read only the
         fields on :class:`LifetimeBoundBuffer`, so the base suite constructs
         those. :class:`JointDivisionSolverTests` overrides this to emit
         :class:`CoreDivisionBuffer`s carrying whole-buffer divisions, since the
@@ -921,11 +821,7 @@ class BaseLayoutSolverTests:
             self.make_buffer("buffer2", 100, [2, 3]),
             self.make_buffer("buffer3", 100, [3]),
         ]
-        if self.solver_class == GreedyLayoutSolver:
-            self.verify_layout(buffers, [0, 256, 384, 256], LARGE_SIZE, ALIGNMENT)
-        else:
-            # Other solvers are smarter than greedy
-            self.verify_layout(buffers, [256, 0, 128, 0], LARGE_SIZE, ALIGNMENT)
+        self.verify_layout(buffers, [256, 0, 128, 0], LARGE_SIZE, ALIGNMENT)
 
     def test_inplace_allocation(self):
         # Test that adding inplace options allows for more efficient peak usage
@@ -1221,9 +1117,7 @@ class ScoreOrderingTests:
     relationship. These tests isolate the two terms the old
     shortest-lifetime-first heuristic ignored: ``len(uses)`` and the in-place
     discount, plus a regression check that in-place parent selection does not
-    depend on ``PYTHONHASHSEED``. They do not apply to the Greedy solver,
-    whose time-stepped plan_layout does not score buffers and does not share
-    the ``_build_gaps``/in-place-parent-selection logic being guarded here.
+    depend on ``PYTHONHASHSEED``.
     """
 
     def test_higher_use_count_placed_first(self):
@@ -2283,7 +2177,7 @@ class TestCpSatJointDivision(JointDivisionSolverTests, TestCase):
         buf = CoreDivisionBuffer(
             "out", 128, [0], untiled_bar="no consumer reads it from LX"
         )
-        solver = GreedyLayoutSolver([buf], size=1 << 20)
+        solver = FirstFitLayoutSolver([buf], size=1 << 20)
         self.assertEqual(solver.excluded(buf), "no consumer reads it from LX")
 
     def test_a_cut_is_charged_the_traffic_of_its_copy(self):
@@ -2771,10 +2665,6 @@ class TestCpSatUnallocatedReads(TestCase):
             ]
         )
         self.assertNotIn("b0", pinned)
-
-
-class TestGreedyLayoutSolver(BaseLayoutSolverTests, TestCase):
-    solver_class = GreedyLayoutSolver
 
 
 class TestSimulatedAnnealingLayoutSolver(
