@@ -907,6 +907,29 @@ def generate_sdsc(
                 if label != shard_label
             )
             if has_within_split:
+                # Per-arg stick-density gate (#7159): every non-unified arg
+                # computes its within-shard offset against the unpadded
+                # row-major walk of ITS OWN local host shape, so every arg's
+                # chunk must be stick-dense, not just the output's. A sharded
+                # broadcast operand with a size-1 innermost dim pads (a
+                # [16, 32, 1] shard becomes device [32, 1, 16, 64]: 32768
+                # device elements for 512 host -- measured: silent wrong
+                # values). shard_bytes is the per-shard DEVICE byte size, so
+                # it equals prod(local_size) * elem_bytes exactly when this
+                # arg's local layout is dense; this fails closed on any
+                # padded arg regardless of producer path.
+                if local_size is None or shard_bytes != math.prod(local_size) * (
+                    num_bytes(tensor.data_format)
+                ):
+                    raise Unsupported(
+                        f"non-unified arg {tensor.arg_index}: subcore groups "
+                        f"need every sharded operand stick-dense (its chunk "
+                        f"must hold exactly the shard's "
+                        f"{math.prod(local_size) if local_size else '?'} "
+                        f"elements, no stick padding); shard of "
+                        f"{shard_bytes} bytes over local shape {local_size} "
+                        "pads"
+                    )
                 # Subcore groups (#7159) need the within-shard split on the
                 # shard-local layout's OUTERMOST dim: DeepTools' non-unified
                 # memory model is chunk-contiguous (a core's datastage chunk

@@ -381,6 +381,10 @@ def _canonical_tensor_arg(arg: TensorArg) -> object:
         result["non_unified_local_size"] = arg.non_unified_local_size
     # stride_map is left out: it only guides binding the coordinates, so its
     # effect is already in device_coordinates.
+    # non_unified_host_symbols is left out for the same reason: it is derived
+    # from the access index and iteration space (one stride-and-extent match
+    # per host dim), so its effect is already in device_coordinates and
+    # non_unified_shard_dim.
     return result
 
 

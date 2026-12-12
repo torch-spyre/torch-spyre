@@ -2903,6 +2903,35 @@ def test_subcore_groups_reject_a_padded_shard_layout(launched, shape):
 
 
 @requires_emulation
+@expects_raise
+def test_subcore_groups_reject_a_padded_broadcast_operand(launched):
+    """A sharded broadcast operand whose own shard pads is rejected (#7159).
+
+    The output of [16, 256, 64] + [16, 256, 1] (both Shard(1)) is dense, so
+    the planner-side density gate on the output passes; the broadcast
+    operand's [16, 32, 1] shard becomes device [32, 1, 16, 64] (32768
+    device elements for 512 host) and its within-shard offset would land
+    in the padding -- measured: 130940/262144 elements wrong, silently.
+    The codegen's per-arg density gate (shard_bytes vs the local shape)
+    catches every padded arg regardless of producer path.
+    """
+
+    n = 8
+    sencores = num_shards()
+    if sencores % n or sencores <= n:
+        pytest.skip(f"needs SENCORES a multiple of {n} above {n} (got {sencores})")
+
+    torch.manual_seed(0)
+    a_cpu = torch.randn(16, 256, 64, dtype=torch.float16)
+    b_cpu = torch.randn(16, 256, 1, dtype=torch.float16)
+    a = _sharded(a_cpu, 1, n)
+    b = _sharded(b_cpu, 1, n)
+
+    with pytest.raises(RuntimeError, match="every sharded operand stick-dense"):
+        torch.compile(lambda x, y: x * 2 + y, dynamic=False)(a, b)
+
+
+@requires_emulation
 def test_eager_ops_on_a_subcore_group():
     """The eager path is core-count agnostic: with a group of subcores per
     shard (#7159), clone, eager pointwise and the device-to-host copy are
