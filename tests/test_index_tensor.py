@@ -183,8 +183,9 @@ def test_equal_one_row_views_with_other_singleton_strides(make_source, rows):
 
 @pytest.mark.parametrize("shape", [(1, 64), (8, 64)], ids=str)
 def test_bool_source_raises(shape):
-    # TODO(#6043): the device copy of a bool tensor loses its values; when it is
-    # fixed, bool sources must move to the positive tests above.
+    # TODO(#7137): a gather cannot produce a bool result from the bool source and
+    # the int index yet; when it can, bool sources must move to the positive tests
+    # above.
     dx = (torch.arange(64 * shape[0]).reshape(shape) % 2 == 0).to(DEVICE)
     with pytest.raises(NotImplementedError, match="bool source"):
         dx[torch.tensor([0, 0])]

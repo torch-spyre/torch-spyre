@@ -1304,6 +1304,44 @@ class TestSpyre(TestCase):
         out = (x.to("spyre") + 1.0).cpu()
         torch.testing.assert_close(out, x + 1.0, atol=0, rtol=0)
 
+    # A device-to-device copy of a torch.bool tensor emitted no kernel and left
+    # the destination as it was (#6043). Destinations that start all False and
+    # all True catch a dropped copy whichever way the source leans.
+    @parametrize("shape", [(64,), (256,), (67, 256)])
+    @parametrize("source", ["host", "fp16_compare"])
+    def test_d2d_copy_bool(self, shape, source):
+        g = torch.Generator().manual_seed(6043)
+        if source == "host":
+            ref = torch.randn(shape, generator=g) > 0
+            src = ref.to("spyre")
+        else:
+            x = torch.randn(shape, generator=g, dtype=torch.float16)
+            ref = x > 0
+            src = x.to("spyre") > 0
+        for make_dst in (torch.zeros_like, torch.ones_like):
+            dst = make_dst(src)
+            dst.copy_(src)
+            torch.testing.assert_close(dst.cpu(), ref, atol=0, rtol=0)
+        torch.testing.assert_close(src.clone().cpu(), ref, atol=0, rtol=0)
+
+    # copy_ between dtypes converts to the destination's dtype. The values are
+    # small integers, exact in every dtype here, with zeros for the bool cases.
+    @parametrize(
+        "src_dtype,dst_dtype",
+        [
+            (torch.float16, torch.bool),
+            (torch.float32, torch.int32),
+            (torch.int32, torch.float32),
+            (torch.bool, torch.float16),
+        ],
+    )
+    def test_d2d_copy_converts_dtype(self, src_dtype, dst_dtype):
+        g = torch.Generator().manual_seed(6043)
+        src = torch.randint(-4, 5, (256,), generator=g).to(src_dtype)
+        dst = torch.zeros(256, dtype=dst_dtype).to("spyre")
+        dst.copy_(src.to("spyre"))
+        torch.testing.assert_close(dst.cpu(), src.to(dst_dtype), atol=0, rtol=0)
+
     def test_cross_device_copy_dtypes(self):
         dtype_configs = {
             torch.int8: lambda: (torch.rand(64, 64) * 100).to(dtype=torch.int8),

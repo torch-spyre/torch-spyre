@@ -146,7 +146,7 @@ test_suite_config:
         # test_index_src_datatype is a READ followed by a write; the first failure
         # differs per dtype, so each has its own entry:
         #   bfloat16 / float32 / int64 — aten::_index_put_impl_ (#692)
-        #   bool — Spyre aten::index.Tensor does not support bool source tensors (#6043)
+        #   bool — Spyre aten::index.Tensor does not support bool source tensors (#7137)
         # Upstream dtype coverage:
         #   test_index_put_accumulate_large_tensor  no @dtypes — runs once
         #   test_index_put_src_datatype @dtypes(float16, float32, int8, int16, int32, int64, bfloat16)
@@ -154,7 +154,7 @@ test_suite_config:
         #   test_index_src_datatype     same @dtypes set; same exclusions apply
         # ---------------------------------------------------------------------------
         - names:
-            - TestIndexing::test_index_src_datatype  # issue 6043
+            - TestIndexing::test_index_src_datatype  # issue 7137
           mode: xfail  # xfail: Spyre aten::index.Tensor does not support bool source tensors
           edits:
             dtypes:
@@ -241,7 +241,7 @@ test_suite_config:
         # torch.index_select — selects along a dimension using an index tensor
         # The first error differs per dtype, so each dtype group has its own entry:
         #   float16 / float32 / int64 — copy_from_d2d storage_offset 1  (#4329)
-        #   bool — torch.bool from IEEE_INT32  (#4332)
+        #   bool — torch.bool from IEEE_INT32, a gather of a bool source  (#7137)
         #   bfloat16 — aten::isnan in assertEqual  (#1738)
         # @onlyNativeDeviceTypes: privateuse1 IS treated as native — collected on Spyre.
         # Upstream dtype coverage:
@@ -259,7 +259,7 @@ test_suite_config:
                 - name: int64
 
         - names:
-            - TestIndexing::test_index_select  # issue 4332
+            - TestIndexing::test_index_select  # issue 7137
           mode: xfail  # xfail: torch.bool result from operands with device format IEEE_INT32
           edits:
             dtypes:

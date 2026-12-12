@@ -2106,7 +2106,7 @@ def _validate_reoffset_supported(layout, offset) -> None:
         )
 
 
-@register_spyre_lowering(torch.ops.spyre.copy_from_d2d)
+@register_spyre_lowering(torch.ops.spyre.copy_from_d2d, type_promotion_kind=None)
 def lower_spyre_from_d2d(src, dst, src_off, dst_off):
     # A sliced src/dst reaches us as a graph input whose storage_offset was
     # dropped (offset==0 on its layout). Re-introduce the offsets in-graph so
@@ -2115,6 +2115,13 @@ def lower_spyre_from_d2d(src, dst, src_off, dst_off):
     # silently returns the first call's data. See _reoffset above.
     src = _reoffset(src, src_off)
     dst = _reoffset(dst, dst_off)
+    # Registered with type_promotion_kind=None: the default promotes over every
+    # argument, the int offsets included, so two bool tensors became int64 copies
+    # and mutate_to wrote a converted copy of dst instead of dst. No kernel was
+    # emitted and the copy was silently dropped (#6043). The cast to dst's dtype
+    # that the promotion used to provide is made here instead.
+    if src.get_dtype() != dst.get_dtype():
+        src = lowering.to_dtype(src, dst.get_dtype())
     if list(src.get_size()) != list(dst.get_size()):
         # Broadcast src (narrowed in copy_from_d2d, or an unexpanded copy_ source).
         if src_off != 0:

@@ -1210,8 +1210,9 @@ def _row_index(self, indices):
             "int32/int64 index tensor on dim 0"
         )
     if self.dtype == torch.bool:
-        # TODO(#6043): the device copy of a bool tensor drops its values, so a
-        # gather or a broadcast would return wrong rows without an error.
+        # TODO(#7137): a gather cannot yet produce a bool result: its operands mix
+        # the bool source's format with the int index's ("torch.bool result from
+        # operands with device format(s)"). Only one-row broadcasts would work.
         raise NotImplementedError(
             "Spyre aten::index.Tensor does not support bool source tensors"
         )
