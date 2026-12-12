@@ -2711,14 +2711,33 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
       // staging must outlive the DMA; synchronize per shard.
       stream.synchronize();
     } else {
-      at::Tensor staging = at::empty(shard.sizes(), host.options());
-      stream.copyAsync(shard, staging);
-      stream.synchronize();
-      at::Tensor part = staging.narrow(dim, lo - i * extent, hi - lo);
+      // Copy only shard i's part of the box (issue #6890): a view of the
+      // shard with the part's start, in shard-local elements, and sizes,
+      // copied by spyre_copy_from like a view of an unsharded tensor, so the
+      // DMA covers the sticks the part spans rather than the whole shard.
+      // Geometries that path cannot narrow fall back there to a copy of the
+      // whole allocation, which is this shard. The staging tensor is dense:
+      // a strided host slice cannot be a D2H destination (see the fast path
+      // above).
+      std::vector<int64_t> part_sizes = box->sizes;
+      part_sizes[dim] = hi - lo;
+      int64_t part_offset = shard.storage_offset();
       for (int64_t d = 0; d < rank; ++d) {
-        if (d != dim) part = part.narrow(d, box->start[d], box->sizes[d]);
+        const int64_t start = d == dim ? lo - i * extent : box->start[d];
+        part_offset += start * shard.stride(d);
       }
-      host_slice.copy_(part);
+      at::Tensor staging = at::empty(part_sizes, host.options());
+      if (shard.sizes().vec() == part_sizes) {
+        stream.copyAsync(shard, staging);
+        stream.synchronize();
+      } else {
+        // Blocking: spyre_copy_from synchronizes before it returns, so the
+        // shard view outlives the DMA.
+        spyre_copy_from(
+            shard.as_strided(part_sizes, shard.strides(), part_offset),
+            staging, /*non_blocking=*/false);
+      }
+      host_slice.copy_(staging);
     }
   }
 }

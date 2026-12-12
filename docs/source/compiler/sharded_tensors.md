@@ -411,11 +411,13 @@ implements:
   flight (a strided host slice cannot be a DMA destination, and a
   contiguous one at a storage offset would be clobbered by the
   conversion's zero-fill of the bytes before its offset). A box
-  view (below) is copied to the CPU from only the shards it overlaps: each
-  is copied whole into a CPU buffer and the part inside the box is taken
-  from there (copying only the box's part of each shard is a planned
-  optimization; until then a column box under `Shard(0)` copies every shard
-  whole). Copies into a box view are rejected.
+  view (below) is copied to the CPU from only the shards it overlaps, and
+  of each only the part inside the box: a view of the shard copied like a
+  view of an unsharded tensor, so the DMA covers the sticks the part spans.
+  Where that path cannot narrow the transfer (a slice that starts inside a
+  stick and crosses into the next, integer types other than 32- and
+  64-bit, or a part whose sticks span the whole shard), the shard is still
+  copied whole. Copies into a box view are rejected.
 * `fill_sharded` — eager `fill_`/`zero_`, one shard at a time through
   `spyre_shard_view`; it accepts only the whole tensor, so fills of box
   views are rejected.
