@@ -1309,6 +1309,23 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
                 "QFP8WT host transfers of a view must cover whole [K, N] "
                 "matrices: view is [",
                 K, ", ", N, "], allocation is [", full_K, ", ", full_N, "]");
+    // A matrix is addressed by its batch index, which holds only when the batch
+    // dims come first on the device, in order and with the host's strides, as
+    // zeros_qfp8wt allocates them.  Another order is rejected rather than read
+    // and written at the wrong addresses.  Batch dims of extent 1 are skipped,
+    // and a view that indexes a batch dim (``dev[b]``) has stride 0 there.
+    for (size_t d = 0; d + 2 < full_rank; ++d) {
+      if (dma_sizes[d] == 1) continue;
+      TORCH_CHECK(
+          d < stl.device_size.size() && stl.device_size[d] == dma_sizes[d] &&
+              (stl.stride_map[d] == dma_strides[d] || stl.stride_map[d] == 0),
+          "QFP8WT host transfers of a batched tensor need its batch "
+          "dimensions outermost on the device; allocate it with "
+          "torch_spyre.model_utils.zeros_qfp8wt. Batch dim ",
+          d, " has extent ", dma_sizes[d], " and stride ", dma_strides[d],
+          ", device layout is ", stl.device_size, " with stride map ",
+          stl.stride_map);
+    }
     const int64_t matrix_elems = K * N;
     const int64_t matrix_stride = dim2 * eps;  // one matrix's share of a strip
     // Batch dims of extent 1 take no part in the interleave.
