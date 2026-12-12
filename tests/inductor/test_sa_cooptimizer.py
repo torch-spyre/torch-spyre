@@ -1476,6 +1476,62 @@ class CostExprScoringTest(TestCase):
             solver._score_fn([configs[1]], frozenset()), utils.to_fixed_us(40 / 1000)
         )
 
+    def test_a_tile_count_bound_matmul_price_matches_the_price_at_that_count(self):
+        # Review of #6120 (25fda395): the allocator builds a matmul's price with
+        # the invocation count as the buffer's tile-count symbol, and the score
+        # binds it from the chosen tiling and lambdifies the expression. That
+        # must agree with the price of the same record built at that count. The
+        # body is the 128-expert decode matmul: a stacked [128, 8, 2048] output,
+        # K=512, split n=32. Before, the symbolic count kept the aggregate batch,
+        # and 128 tiles scored 6,400 us of preferences instead of 2,560.
+        from torch_spyre._inductor import cost_model
+        from torch_spyre._inductor.cost_model import ArgTraffic, OpFeatures
+
+        E, T, N, K, n = 128, 8, 2048, 512, 32
+
+        def record(loop_trip):
+            return OpFeatures(
+                name="mm",
+                is_reduction=True,
+                dtype_bytes=2,
+                args=[ArgTraffic("arg1", "input", False, K * N)],
+                is_matmul=True,
+                out_elems=E * T * N,
+                cores=n,
+                loop_trip=loop_trip,
+                matmul_macs=E * T * N * K,
+                matmul_rows_per_core=T,
+                matmul_cols_per_core=N // n,
+                matmul_m_split=1,
+                matmul_n_split=n,
+                matmul_a_bytes=T * K * 2,
+                matmul_b_bytes=K * N * 2,
+            )
+
+        def price_ns(loop_trip):
+            return cost_model._matmul_ns_upstream(
+                [record(loop_trip)], allocator_module._COST_PARAMS
+            )
+
+        tiled = CoreDivision(
+            splits={0: 2}, tiling=TileSpec((TileAxis(host_dim=0, count=E),))
+        )
+        buffers = [_cdbuf("A", [], {}, divisions=[CoreDivision(splits={0: 2}), tiled])]
+        solver = SaCoOptimizingSolver(buffers, 1 << 30, 128)
+        (sym,) = buffers[0].sym_tile_counts.values()
+        with mock.patch.object(cost_model.config, "sencores", 32):
+            cost_expr = price_ns(sym)
+            untiled_ns, tiled_ns = price_ns(1), price_ns(E)
+        self.assertIsInstance(cost_expr, sympy.Expr)
+        solver.plan_layout_and_core_divisions(cost_expr)
+        self.assertIsNotNone(solver._score_fn)
+        configs = solver._sources[0].configs
+        for config, expected_ns in ((configs[0], untiled_ns), (configs[1], tiled_ns)):
+            self.assertEqual(
+                solver._score_fn([config], frozenset()),
+                utils.to_fixed_us(expected_ns / 1000),
+            )
+
     def test_residency_and_multiple_core_division_symbols_combine(self):
         # A single cost_expr mixing sym_is_lx with more than one sym_core_divs
         # entry (two output-split keys and one reduction-split key) at once --
