@@ -1788,6 +1788,35 @@ class TestEAShuffle:
                 reset_dynamo=True,
             )
 
+    SCAN_PROGRAMS = {
+        "scan": lambda x, y: torch.ops.spyre.non_zero_pos_to_idx(
+            x.to(y.dtype), 0, -1.0
+        ),
+        "scan_fused": lambda x, y: torch.ops.spyre.non_zero_pos_to_idx(
+            x.to(y.dtype) * 2, 0, -1.0
+        )
+        + 1,
+    }
+
+    @_FP16
+    @pytest.mark.parametrize("shape", [(4, 128), (64, 256)], ids=lambda s: str(s))
+    @pytest.mark.parametrize("program", list(SCAN_PROGRAMS))
+    def test_scan_requires_standard_ea(self, program, shape, fp16):
+        """non_zero_pos_to_idx needs a STANDARD input: a staggered one is shuffled."""
+        self._check(self.SCAN_PROGRAMS[program], shape, fp16, reset_dynamo=True)
+
+    @_FP16
+    def test_scan_standard_input_not_shuffled(self, fp16):
+        """A STANDARD scan input needs no shuffle and matches the CPU."""
+
+        def fn(x):
+            return torch.ops.spyre.non_zero_pos_to_idx(x, 0, -1.0)
+
+        x = _small_int_fp16((4, 128), 7).to(fp16)
+        result = _run(fn, x.to(DEVICE_NAME), reset_dynamo=True)
+        assert_ea(result, EA.STANDARD)
+        assert_val(fn, (x,), result)
+
     @pytest.mark.xfail(
         raises=InductorError,
         strict=True,

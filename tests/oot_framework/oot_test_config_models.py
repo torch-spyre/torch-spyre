@@ -1756,6 +1756,18 @@ class FileEntry(BaseModel):
     # OOTTestBase._load_test_suite_config(), which prefers this over
     # test_suite_config.labels when non-empty.
     labels: List[str] = []
+    # Not a real YAML field -- never set by a hand-written config. Populated
+    # by merge_yaml_configs() with the origin config's test_suite_config.global
+    # so each file keeps its own suite's global section in a multi-config
+    # merge. The merged document's top-level global is the UNION of every
+    # source config's lists (superset semantics), which silently widens
+    # supported_dtypes when suites with different dtype support are merged --
+    # e.g. an upstream-beta config (bfloat16/bool/float16/float32/int64)
+    # merged with a model-ops config (all dtypes, for reference comparison)
+    # stops skipping complex/float64/unsigned variants of the beta files
+    # (issues #7039/#7040). OOTTestBase._load_test_suite_config() prefers
+    # this over the merged top-level global when set.
+    suite_global: Optional["GlobalConfig"] = None
     tests: List[TestEntry] = []
 
     @field_validator("unlisted_test_mode")
@@ -1960,6 +1972,12 @@ class GlobalConfig(BaseModel):
         if self.supported_modules is None:
             return None
         return {m.name: m for m in self.supported_modules}
+
+
+# FileEntry.suite_global is annotated as a forward reference because
+# GlobalConfig is defined below FileEntry. Rebuild now that GlobalConfig
+# exists so Pydantic can resolve and validate the field.
+FileEntry.model_rebuild()
 
 
 class TestsBlock(BaseModel):

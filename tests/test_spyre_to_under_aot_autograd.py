@@ -17,7 +17,7 @@
 aot_compile calls the backend after the Dynamo trace has ended, so AOTAutograd
 traces with is_compiling() False and with FunctionalTensor inputs. A dtype
 change on a Spyre tensor must still trace as the plain compile traces it
-(its plain ops, not as the eager to_dtype_d2d op.
+(its plain ops), not as the eager to_dtype_d2d op.
 """
 
 import torch

@@ -708,7 +708,7 @@ class CpSatLayoutSolver(CoreDivisionLayoutSolver):
                 "The 'cpsat' layout solver requires the 'ortools' package, which "
                 f"could not be imported ({_CP_MODEL_IMPORT_ERROR or 'not installed'}). "
                 "Install it with 'pip install ortools' "
-                "or select a different layout_solver (e.g. 'greedy')."
+                "or select a different layout_solver (e.g. 'firstfit')."
             )
         super().__init__(buffers, size, alignment)
         # What the last solve cost and returned, for the cost-expression dump.

@@ -35,6 +35,7 @@ from .pass_utils import (
     invalidate_op_read_writes,
     patch_env,
     place_copy_in_consumer_loops,
+    set_inner_fn,
 )
 from torch._inductor.dependencies import MemoryDep, index_vars_squeeze
 from torch._inductor.ops_handler import WrapperHandler
@@ -50,6 +51,7 @@ from torch._inductor.ir import (
     MutationLayoutSHOULDREMOVE,
     Operation,
     ReinterpretView,
+    Scan,
     StorageBox,
     TensorBox,
 )
@@ -460,18 +462,21 @@ def insert_restickify_on_node_inputs(
     (canonical_idx, canonical_ridx), _ = index_vars_squeeze(
         op.data.get_pointwise_size(), op.data.get_reduction_size(), prefix="d"
     )
-    canonical_args = (
-        (canonical_idx, canonical_ridx)
-        if op.data.get_reduction_type()
-        else (canonical_idx,)
+    if isinstance(op.data, Scan):
+        # A Scan's inner_fn takes one full index: its reindex already splices the
+        # scan symbol into place, so its canonical form is that single group.
+        canonical_args: tuple = (op.data.reindex(canonical_idx, canonical_ridx),)
+    else:
+        canonical_args = (
+            (canonical_idx, canonical_ridx)
+            if op.data.get_reduction_type()
+            else (canonical_idx,)
+        )
+
+    inner_fn = make_per_edge_inner_fn(
+        op.data.inner_fn, edge_swaps, name_map, canonical_args, moved_terms
     )
-    object.__setattr__(
-        op.data,
-        "inner_fn",
-        make_per_edge_inner_fn(
-            op.data.inner_fn, edge_swaps, name_map, canonical_args, moved_terms
-        ),
-    )
+    set_inner_fn(op.data, inner_fn)
     # op now reads the restickify buffers: an extraction memoized before this
     # (e.g. by optimize_restickify_locations) names the old inputs.
     invalidate_op_read_writes(op)
