@@ -32,6 +32,11 @@ from torch.fx.experimental.symbolic_shapes import ConstraintViolationError
 from torch.testing._internal.common_utils import run_tests, TestCase
 
 import torch_spyre  # noqa: F401
+from torch_spyre._inductor.constants import (
+    FP8_E4M3FN_MAX,
+    FP8_E4M3FN_MIN,
+    QUANTSCALEPERTOKENFP8_CLIP_MIN,
+)
 from torch_spyre import _C
 from torch_spyre._inductor.wsr import for_each_tile
 from torch_spyre.ops.eager import (
@@ -45,16 +50,11 @@ DEVICE = torch.device("spyre")
 DECLARATION = {0: {"min": 8, "max": 128, "granularity": 8}}
 COLS = 64
 SIZES = [128, 64, 32, 128]  # the last repeats a size: a cache hit, not a new trace
-MARKS = ("_dynamo_dynamic_indices", "_dynamo_dynamic_range")
 
 
 def _declared(rows, dtype=torch.float16, cols=COLS, declaration=DECLARATION):
     cpu = torch.rand(rows, cols, dtype=dtype)
     return cpu, cpu.to(DEVICE, dynamic=declaration)
-
-
-def _is_marked(t):
-    return any(getattr(t, name, None) for name in MARKS)
 
 
 class TestCloneDeclaredDynamic(TestCase):
@@ -102,7 +102,7 @@ class TestCloneDeclaredDynamic(TestCase):
         _, x = _declared(128)
         y = x.clone()
         self.assertIn(0, x._dynamo_dynamic_indices)
-        self.assertFalse(_is_marked(y))
+        self.assertFalse(_has_dynamo_marks(y))
 
 
 class TestOtherEagerOpsOnDeclaredTensor(TestCase):
@@ -197,6 +197,80 @@ class TestOtherEagerOpsOnDeclaredTensor(TestCase):
                     F.gelu(x).cpu(), F.gelu(cpu), rtol=1e-2, atol=1e-2
                 )
                 self.assertIn(0, x._dynamo_dynamic_indices)
+
+
+class TestFp8OpsOnDeclaredTensor(TestCase):
+    """The fp8 custom ops (#6490). Their ``compile_once`` did not pass
+    ``dynamic=False``, so they compiled with plain ``torch.compile``, which
+    keeps the marks: on a declared input, quantscalepertokenfp8 and
+    dequantize_fp8_with_scale failed with ``InductorError: ... iteration space
+    has size s33``, and both quantize ops with ``InductorError: ... symbolic
+    stick dim d0 is not supported yet``.
+
+    The rows are 128 wide, one full fp8 stick: a narrower fp8 row is
+    stick-unaligned, which is not supported yet (#3999).
+    """
+
+    DECLARATION = {0: {"min": 16, "max": 64, "granularity": 16}}
+    COLS = 128
+    SIZES = [64, 32, 16, 64]
+
+    def _declared(self, rows):
+        cpu = torch.randn(rows, self.COLS, dtype=torch.float16)
+        return cpu, cpu.to(DEVICE, dynamic=self.DECLARATION)
+
+    def test_quantscalepertokenfp8_matches_cpu(self) -> None:
+        for rows in self.SIZES:
+            with self.subTest(rows=rows):
+                cpu, x = self._declared(rows)
+                scale = torch.ops.spyre.quantscalepertokenfp8(x)
+                self.assertIn(0, x._dynamo_dynamic_indices)
+                self.assertFalse(_has_dynamo_marks(scale))
+                expected = (
+                    cpu.float().abs().amax(dim=-1, keepdim=True) / FP8_E4M3FN_MAX
+                ).clamp(min=QUANTSCALEPERTOKENFP8_CLIP_MIN)
+                # Each per-token scale is amax / 448, about 0.005 to 0.01, so a
+                # fixed atol would be loose; compare relatively. The device
+                # rounds three times in DLFloat16, about 0.3% error in all.
+                torch.testing.assert_close(
+                    scale.cpu().float(), expected, atol=0, rtol=2**-8
+                )
+
+    def test_quantize_dequantize_roundtrip_matches_cpu(self) -> None:
+        # Read back through dequantize on the device: an fp8 result has no
+        # direct host check (test_fp8_operations.py does the same). The fp8
+        # tensor that dequantize gets is marked by hand, as .to(dynamic=) would.
+        scale_cpu = torch.ones(1, dtype=torch.float16)
+        scale = scale_cpu.to(DEVICE)
+        for rows in self.SIZES:
+            with self.subTest(rows=rows):
+                cpu, x = self._declared(rows)
+                q = torch.ops.spyre.quantize_fp8_with_scale(x, scale)
+                self.assertIn(0, x._dynamo_dynamic_indices)
+                self.assertFalse(_has_dynamo_marks(q))
+                torch._dynamo.mark_dynamic(q, 0, min=16, max=64)
+                out = torch.ops.spyre.dequantize_fp8_with_scale(q, scale)
+                self.assertIn(0, q._dynamo_dynamic_indices)
+                expected = (cpu / scale_cpu).clamp(FP8_E4M3FN_MIN, FP8_E4M3FN_MAX).to(
+                    torch.float8_e4m3fn
+                ).to(torch.float16) * scale_cpu
+                # The device rounds to DLFloat16 before FP8, so a value next to
+                # a midpoint can land one E4M3 step (12.5%) away, and FP8
+                # subnormals (below 2**-6) differ (test_qfp8ch_basic_conversion).
+                torch.testing.assert_close(out.cpu(), expected, atol=2**-6, rtol=0.125)
+
+    def test_quantize_weight_returns_fp8(self) -> None:
+        # The qfp8wt layout cannot be read back for a value check, see
+        # test_quantize_weight_fp8_with_scale_eager_mode_dtype_only.
+        scale = torch.ones(1, dtype=torch.float16).to(DEVICE)
+        for rows in self.SIZES:
+            with self.subTest(rows=rows):
+                _, w = self._declared(rows)
+                q = torch.ops.spyre.quantize_weight_fp8_with_scale(w, scale)
+                self.assertEqual(q.dtype, torch.float8_e4m3fn)
+                self.assertEqual(tuple(q.shape), (rows, self.COLS))
+                self.assertIn(0, w._dynamo_dynamic_indices)
+                self.assertFalse(_has_dynamo_marks(q))
 
 
 class TestUserCompileStaysStrict(TestCase):
