@@ -2048,6 +2048,10 @@ CASES: tuple[Case, ...] = (
         op="matmul",
         n_dyn=4,
         chunked_reference=True,
+        skip_reason=(
+            "device fault (kills the process) in index_copy_ into a KV block in "
+            "for_each_tile, as in gemma4_attention, #7169"
+        ),
     ),
     Case(
         "gemma4_vision_pool_proj",
