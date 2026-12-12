@@ -112,6 +112,7 @@ from ..pass_utils import (
     format_operations,
     identity_load,
     invalidate_op_read_writes,
+    set_inner_fn,
 )
 
 if TYPE_CHECKING:
@@ -1522,7 +1523,7 @@ def _inline_marker_into_consumer(
         ):
             return _orig_inner(*args)
 
-    object.__setattr__(consumer_op.data, "inner_fn", new_inner_fn)
+    set_inner_fn(consumer_op.data, new_inner_fn)
     if isinstance(consumer_op.data, Scatter):
         orig_indexer = consumer_op.data.output_indexer
 
@@ -3619,7 +3620,7 @@ def _contract_exact_stride_input_materializations(
                     with V.set_ops_handler(_AddLoopTermHandler(V.ops, _src, _term)):
                         return _o(*args)
 
-                object.__setattr__(producer.data, "inner_fn", _inner_with_loop_term)
+                set_inner_fn(producer.data, _inner_with_loop_term)
                 invalidate_op_read_writes(producer)
 
         if not contracted_level_names:
