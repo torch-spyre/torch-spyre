@@ -33,6 +33,7 @@ from torch._inductor.ir import (
     Operation,
     Pointwise,
     Reduction,
+    Scan,
     Scatter,
 )
 from torch_spyre._C import ElementArrangement
@@ -1482,7 +1483,7 @@ def _local_lx_emission_view(op, dep, name):
     """
     ownership = getattr(op, "iteration_space_ownership", None)
     if ownership is None:
-        if not isinstance(op.data, (Pointwise, Reduction)) or not hasattr(
+        if not isinstance(op.data, (Pointwise, Scan, Reduction)) or not hasattr(
             op, "op_it_space_splits"
         ):
             raise ValueError(f"{name}: local LX emission lacks a committed division")
