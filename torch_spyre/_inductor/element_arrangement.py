@@ -36,6 +36,7 @@ from torch._inductor.ir import (
     MutationLayoutSHOULDREMOVE,
     Pointwise,
     Reduction,
+    Scan,
     Scatter,
     StorageBox,
     TensorBox,
@@ -52,6 +53,7 @@ from .loop_node import move_before
 from .pass_utils import (
     drop_loop_terms,
     indirect_info_from_op,
+    is_scan,
     is_topk,
     origin_in_graph,
     place_copy_in_consumer_loops,
@@ -441,7 +443,7 @@ def _mark_mismatched_ea(
     for op in graph.operations:
         if not (
             isinstance(op, ComputedBuffer)
-            and isinstance(op.data, (Pointwise, Reduction))
+            and isinstance(op.data, (Pointwise, Scan, Reduction))
         ):
             continue
         out_stl = _committed_stl(graph, op.get_name())
@@ -462,13 +464,17 @@ def _mark_mismatched_ea(
         in_str = ", ".join(_get_compact_buf_info(graph, n, s) for n, s in stls.items())
         stls_no_const = _without_constants(graph, stls)
 
-        if is_topk(op):
+        if is_topk(op) or is_scan(op):
+            # topk and scan (non_zero_pos_to_idx) only accept STANDARD inputs.
+            kind = "topk" if is_topk(op) else "scan"
             targets = {
                 n: EA.STANDARD
                 for n, s in stls_no_const.items()
                 if s.element_arrangement != EA.STANDARD
             }
-            reason = "topk_requires_STANDARD" if targets else "topk_already_STANDARD"
+            reason = (
+                f"{kind}_requires_STANDARD" if targets else f"{kind}_already_STANDARD"
+            )
             _log_ea_decision(
                 op_name, op_type, out_shape, out_ea, in_str, targets, reason
             )

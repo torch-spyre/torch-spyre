@@ -185,6 +185,7 @@ SPYRE_FP32_OPS = [
     "rsqrt",
     "topkvalue",
     "topkindex",
+    "non_zero_pos_to_idx",
     "floor",
     "to_dtype",
     "maximum",
@@ -260,6 +261,14 @@ TOPK_MAX_K = 128
 # topkindex counts in the input dtype, so we limit input size based on dtype integer precision
 FP16_TOPK_MAX_DIM = 1024
 BF16_TOPK_MAX_DIM = 256
+
+NON_ZERO_POS_TO_IDX_OP = "non_zero_pos_to_idx"
+SCAN_OPS = frozenset({NON_ZERO_POS_TO_IDX_OP})
+# The counter is held in the input dtype. A float16 tensor lives on the device in
+# DL16, whose 10-bit significand holds integers exactly only up to 2**10 (the
+# same limit as FP16_TOPK_MAX_DIM, #5847); float32 is exact up to 2**24.
+NON_ZERO_POS_TO_IDX_MAX_LEN = 1024
+NON_ZERO_POS_TO_IDX_MAX_LEN_FP32 = 2**24
 
 # count_non_zero_{round_up,div_ceil}: count the non-zeros along the reduction
 # dim, then round the count up to a multiple of `roundup` or divide it by
