@@ -25,14 +25,19 @@ Self-contained otherwise: no live Inductor graph, no compiler run.
 
 import unittest
 
+import regex as re
+
 from test_ktir_validate import (
     make_broadcast_op_spec,
     make_chained_op_specs,
+    make_gather_op_spec,
     make_nested_op_spec,
     make_onstick_sum_specs,
     make_op_spec,
     make_pooled_chain,
+    make_relayout_op_spec,
     make_scalar_operand_op_spec,
+    make_scatter_op_spec,
     make_statistic_reader_specs,
     make_two_element_type_specs,
 )
@@ -1261,6 +1266,84 @@ class TestHbmPoolIntermediates(unittest.TestCase):
                     ),
                     2,
                 )
+
+
+@unittest.skipUnless(
+    _mlir_ktdp_available(),
+    "mlir_ktdp with the func/arith/linalg/scf/tensor dialect bindings is not installed",
+)
+class TestIndirectAccessEmission(unittest.TestCase):
+    """Gather and scatter (``IndirectAccess``) and the relayout before them.
+
+    The gather golden is the shape hand-written KTIR gathers that run on the card
+    take: a 1-D i32 index view, ``construct_indirect_access_tile`` with
+    ``ind(...)`` on the gathered axis, and ``spyreop.identity`` as the copy.
+    """
+
+    EXPECTED_GATHER_KTIR = """\
+#map = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+#set = affine_set<(d0, d1, d2) : (d0 >= 0, -d0 + 127 >= 0, d1 >= 0, -d1 + 3 >= 0, d2 >= 0, -d2 + 63 >= 0)>
+#set1 = affine_set<(d0) : (d0 >= 0, -d0 + 31 >= 0)>
+#set2 = affine_set<(d0, d1, d2) : (d0 >= 0, -d0 + 31 >= 0, d1 >= 0, -d1 + 3 >= 0, d2 >= 0, -d2 + 63 >= 0)>
+module {
+  func.func @ktir_gather_0(%arg0: index, %arg1: index, %arg2: index) attributes {grid = [1]} {
+    %c0 = arith.constant 0 : index
+    %c2 = arith.constant 2 : index
+    %0 = arith.divsi %arg1, %c2 : index
+    %1 = ktdp.construct_memory_view %0, sizes: [128, 4, 64], strides: [256, 64, 1] {coordinate_set = #set, memory_space = #ktdp.memory_space<global>} : memref<128x4x64xf16>
+    %2 = ktdp.construct_memory_view %arg0, sizes: [32], strides: [1] {coordinate_set = #set1, memory_space = #ktdp.memory_space<global>} : memref<32xi32>
+    %3 = ktdp.construct_indirect_access_tile intermediate_variables(%arg3, %arg4, %arg5) %1[ind(%2[%c0 + %arg3]), (%c0 + %arg4), (%c0 + %arg5)] {variables_space_order = #map, variables_space_set = #set2} : memref<128x4x64xf16>, memref<32xi32> -> !ktdp.access_tile<32x4x64xindex>
+    %4 = ktdp.load %3 : <32x4x64xindex> -> tensor<32x4x64xf16>
+    %5 = tensor.empty() : tensor<32x4x64xf16>
+    %6 = linalg.generic {indexing_maps = [#map, #map], iterator_types = ["parallel", "parallel", "parallel"]} ins(%4 : tensor<32x4x64xf16>) outs(%5 : tensor<32x4x64xf16>) {
+    ^bb0(%in: f16, %out: f16):
+      %9 = spyreop.identity %in : f16
+      linalg.yield %9 : f16
+    } -> tensor<32x4x64xf16>
+    %7 = ktdp.construct_memory_view %arg2, sizes: [32, 4, 64], strides: [64, 2048, 1] {coordinate_set = #set2, memory_space = #ktdp.memory_space<global>} : memref<32x4x64xf16>
+    %8 = ktdp.construct_access_tile %7[%c0, %c0, %c0] {access_tile_order = #map, access_tile_set = #set2} : memref<32x4x64xf16> -> !ktdp.access_tile<32x4x64xindex>
+    ktdp.store %6, %8 : tensor<32x4x64xf16>, <32x4x64xindex>
+    return
+  }
+}
+"""
+
+    @staticmethod
+    def _emit(spec, name):
+        from torch_spyre._inductor.codegen.ktir import generate_ktir
+
+        return generate_ktir(name, [spec])
+
+    def test_gather_golden(self):
+        emitted = self._emit(make_gather_op_spec(), "ktir_gather_0")
+        self.assertEqual(emitted, self.EXPECTED_GATHER_KTIR)
+
+    def test_gather_divides_the_table_base_by_the_element_size(self):
+        """dataflow-scheduler issue 222 workaround: the table's view is built at
+        its base / 2 (fp16); the index and output views are not."""
+        emitted = self._emit(make_gather_op_spec(), "ktir_gather_0")
+        self.assertIn("%0 = arith.divsi %arg1, %c2 : index", emitted)
+        self.assertIn("ktdp.construct_memory_view %0, sizes: [128, 4, 64]", emitted)
+        self.assertEqual(emitted.count("arith.divsi"), 1)
+
+    def test_scatter_stores_through_the_indirect_tile(self):
+        emitted = self._emit(make_scatter_op_spec(), "ktir_scatter_0")
+        tile = re.search(
+            r"(%\d+) = ktdp\.construct_indirect_access_tile .*"
+            r"\[ind\(%\d+\[%c0 \+ %arg3\]\), \(%c0 \+ %arg4\), \(%c0 \+ %arg5\)\]",
+            emitted,
+        )
+        self.assertIsNotNone(tile, emitted)
+        self.assertRegex(emitted, rf"ktdp\.store %\d+, {tile.group(1)} :")
+        self.assertNotRegex(emitted, rf"ktdp\.load {tile.group(1)} ")
+        self.assertIn("spyreop.identity", emitted)
+
+    def test_relayout_is_an_elementwise_copy_with_a_transposing_store(self):
+        emitted = self._emit(make_relayout_op_spec(), "ktir_relayout_0")
+        self.assertIn("spyreop.identity %in : f16", emitted)
+        self.assertNotIn("indirect", emitted)
+        # The output [128, 4, 64] is walked in the input's [4, 128, 64] order.
+        self.assertIn("sizes: [4, 128, 64], strides: [64, 256, 1]", emitted)
 
 
 if __name__ == "__main__":
