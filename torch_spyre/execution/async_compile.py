@@ -40,6 +40,12 @@ from torch_spyre._inductor.kernel_provenance import (
     build_kernel_provenance_descriptor,
 )
 from torch_spyre._inductor.codegen.bundle import generate_bundle
+from torch_spyre._inductor.codegen.kernel_launchspec import (
+    LAUNCH_SPEC_FILE,
+    LaunchArg,
+    LaunchSpec,
+    save_launch_spec,
+)
 from torch_spyre.profiler._ffdc import CATEGORY_COMPILE_BACKEND, try_collect
 from .kernel_runner import (
     SpyreFrontendOnlyRunner,
@@ -58,6 +64,7 @@ from .kernel_cache import (
     register_precomputed_key,
     resolve_precomputed_key,
     save_symbol_kinds,
+    _get_torch_spyre_version,
     _move_to_failed_dir,
 )
 
@@ -215,6 +222,7 @@ def _compile_to_dir(
     compile_dir: str,
     specs,
     pool_size: int,
+    launch_args=None,
 ):
     """Run generate_bundle for ``specs`` into ``compile_dir``.
 
@@ -233,7 +241,65 @@ def _compile_to_dir(
         symbol_kinds = generate_bundle(
             kernel_name, compile_dir, specs, pool_size=pool_size
         )
+    _write_launch_spec(
+        compile_dir, kernel_name, launch_args, symbol_kinds, pool_size, "sdsc"
+    )
     return symbol_kinds
+
+
+def _launch_spec_provenance() -> dict:
+    """What wrote the spec: the torch-spyre version the kernel cache keys on.
+
+    Empty when the build carries no version (a wheel built without
+    setuptools_scm), so the spec is still written, just without it.
+    """
+    try:
+        return {"torch_spyre": _get_torch_spyre_version()}
+    except RuntimeError:
+        return {}
+
+
+def _write_launch_spec(
+    compile_dir: str,
+    kernel_name: str,
+    launch_args,
+    symbol_kinds,
+    pool_size: int,
+    emitter: str,
+) -> None:
+    """Write ``launch_spec.json`` into a freshly compiled kernel's folder.
+
+    ``pool_size`` here is the spec's meaning -- the size of the pool tensor the
+    *caller* must pass -- not the kernel's own pool extent. A bundle can
+    allocate scratch internally, in which case it has a pool but no parameter
+    for one, and a launcher that prepended a tensor would trip the argument
+    count check. That is the same two-part condition ``call_kernel`` uses, so it
+    is resolved here rather than recorded raw.
+
+    Never fails a compile: a folder without a spec still launches the old way.
+    """
+    if not launch_args:
+        return
+    try:
+        spec = LaunchSpec.for_kernel(
+            kernel_name,
+            launch_args,
+            caller_pool_size=(
+                pool_size if _spyre_config.pool_allocated_by_frontend() else 0
+            ),
+            bundle_symbolic_args=_spyre_config.bundle_symbolic_args,
+            emitter=emitter,
+            symbol_kinds=symbol_kinds,
+            provenance=_launch_spec_provenance(),
+        )
+        save_launch_spec(compile_dir, spec.to_dict())
+    except Exception:  # noqa: BLE001 - a missing spec must not fail a compile
+        logger.warning(
+            "could not write %s for %s; the folder will launch without a spec",
+            LAUNCH_SPEC_FILE,
+            kernel_name,
+            exc_info=True,
+        )
 
 
 def _run_backend_compiler(
@@ -596,6 +662,7 @@ class SpyreAsyncCompile(AsyncCompile):
         specs: Sequence[OpSpec | LoopSpec | UnimplementedOp],
         pool_size: int = 0,
         precomputed_key: str | None = None,
+        launch_args: list[LaunchArg] | None = None,
     ):
         unimp = find_unimplemented(list(specs))
         if unimp is not None:
@@ -688,7 +755,7 @@ class SpyreAsyncCompile(AsyncCompile):
                 )
                 try:
                     symbol_kinds = _compile_to_dir(
-                        kernel_name, compile_dir, specs, pool_size
+                        kernel_name, compile_dir, specs, pool_size, launch_args
                     )
                     save_symbol_kinds(compile_dir, symbol_kinds)
                     task = self._submit_backend_compile(
@@ -727,7 +794,9 @@ class SpyreAsyncCompile(AsyncCompile):
         # frontend-only). Compile into a fresh, uncached directory.
         sdsc_bundle_dir_prefix = _new_uncached_bundle_dir_prefix()
         output_dir = get_output_dir(kernel_name, sdsc_bundle_dir_prefix)
-        symbol_kinds = _compile_to_dir(kernel_name, output_dir, specs, pool_size)
+        symbol_kinds = _compile_to_dir(
+            kernel_name, output_dir, specs, pool_size, launch_args
+        )
         if _spyre_config.frontend_only:
             return _skip_backend(kernel_name, output_dir, "dbo-opt")
         task = self._submit_backend_compile(
@@ -756,7 +825,10 @@ class SpyreAsyncCompile(AsyncCompile):
         )
 
     def ktir(
-        self, kernel_name: str, specs: Sequence[OpSpec | LoopSpec | UnimplementedOp]
+        self,
+        kernel_name: str,
+        specs: Sequence[OpSpec | LoopSpec | UnimplementedOp],
+        launch_args: list[LaunchArg] | None = None,
     ):
         """Emit KTDP-dialect MLIR for ``specs`` (OpSpec->KTIR path).
 
@@ -814,9 +886,22 @@ class SpyreAsyncCompile(AsyncCompile):
             fh.write(ktir_text)
         logger.debug("OpSpec->KTIR: wrote %s", ktir_path)
 
-        return self._compile_ktir_with_dbo(
+        runner = self._compile_ktir_with_dbo(
             kernel_name, ktir_path, output_dir, sdsc_bundle_dir_prefix
         )
+
+        from torch_spyre._inductor.spyre_kernel import uses_hbm_pool
+
+        if uses_hbm_pool(specs):
+            logger.debug(
+                "not writing %s for %s: a pooled KTIR kernel needs a "
+                "caller-supplied pool whose size this path does not receive",
+                LAUNCH_SPEC_FILE,
+                kernel_name,
+            )
+        else:
+            _write_launch_spec(output_dir, kernel_name, launch_args, [], 0, "ktir")
+        return runner
 
     def _compile_ktir_with_dbo(
         self,
