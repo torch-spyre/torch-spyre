@@ -312,8 +312,11 @@ def test_a_full_tag_takes_its_family_from_its_prefix():
         tags=["torch-spyre@f7a6afb683d0"],
     )
     assert (out["tag"], out["tag_family"]) == ("torch-spyre@f7a6afb683d0", "main")
-    with pytest.raises(ValueError, match="unknown tag_family"):
-        resolve(f"image:{IMAGE}@{LEAF}", "s390x", registry=reg, tags=[("rc1", "nope")])
+    # A family absent from tag_families.yaml is created by its first tag, not refused.
+    out = resolve(
+        f"image:{IMAGE}@{LEAF}", "s390x", registry=reg, tags=[("rc1", "brand-new")]
+    )
+    assert out["tags"] == [["rc1", "brand-new"]]
 
 
 def test_a_tag_in_another_family_is_added_beside_the_resolved_one():
@@ -1057,20 +1060,20 @@ def test_a_tag_naming_no_family_lands_in_misc_with_a_warning(capsys):
         out = resolve(f"image:{IMAGE}@{LEAF}", "s390x", registry=reg, tags=[tag])
         assert out["tags"] == [[tag, "misc"]]
         assert f"tag {tag!r} names no tag family" in capsys.readouterr().err
-    # Explicitly in misc: no warning. An unknown family is refused, release keeps its prefix.
+    # Explicitly in misc: no warning. An unknown family is created as given, release keeps its prefix.
     out = resolve(
         f"image:{IMAGE}@{LEAF}", "s390x", registry=reg, tag_family="misc", tags=["v1.2"]
     )
     assert (out["tag"], out["tag_family"]) == ("v1.2", "misc")
     assert capsys.readouterr().err == ""
-    with pytest.raises(ValueError, match="unknown tag_family"):
-        resolve(
-            f"image:{IMAGE}@{LEAF}",
-            "s390x",
-            registry=reg,
-            tag_family="nightlyy",
-            tags=["v1.2"],
-        )
+    out = resolve(
+        f"image:{IMAGE}@{LEAF}",
+        "s390x",
+        registry=reg,
+        tag_family="spyre-cicd-GA-2.1",
+        tags=["spyre-cicd-GA-2.1-v1"],
+    )
+    assert out["tags"] == [["spyre-cicd-GA-2.1-v1", "spyre-cicd-GA-2.1"]]
     assert resolve(f"image:{IMAGE}@{LEAF}", "s390x", registry=reg, tags=["releasex"])[
         "tags"
     ] == [["releasex", "misc"]]

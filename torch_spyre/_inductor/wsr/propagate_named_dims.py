@@ -25,6 +25,7 @@ from torch._inductor.ir import (
     Operation,
     Pointwise,
     Reduction,
+    Scan,
     StorageBox,
     TensorBox,
 )
@@ -33,6 +34,7 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.virtualized import V
 from ..errors import Unsupported
 from ..pass_utils import (
+    concretize_expr,
     find_reduction_var,
     host_coordinates,
     device_coordinates,
@@ -287,7 +289,10 @@ def _compute_named_dims(op, inputs):
     # rather than output_dep.ranges.
     for sym, size in loop_var_ranges_from_dim_hints(op).items():
         if sym not in loop_var_dims:
-            loop_var_dims[sym] = [_untracked_name(op.get_name(), sym, int(size))]
+            # A for_each_tile walk over a declared dimension has a symbolic count.
+            loop_var_dims[sym] = [
+                _untracked_name(op.get_name(), sym, concretize_expr(size))
+            ]
     out_coords = op_out_coords(op)
 
     named_dims = []
@@ -487,7 +492,7 @@ def _propagate_named_dims_impl(graph: GraphLowering) -> None:
                 for dep in rw.writes:
                     if isinstance(dep, MemoryDep):
                         _log_dep_debug("output", dep, ind_sizes)
-            if isinstance(op.data, (Pointwise, Reduction)):
+            if isinstance(op.data, (Pointwise, Scan, Reduction)):
                 _compute_named_dims(op, inputs)
             else:
                 logger.warning(f"unhandled node type {type(op.data)}")

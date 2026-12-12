@@ -36,6 +36,7 @@ from torch._inductor.ir import (
     Operation,
     Pointwise,
     Reduction,
+    Scan,
     _CollectiveKernel,
 )
 
@@ -148,10 +149,10 @@ def _legal_split_factors(
 
 
 def _has_span_floors(op: Operation) -> bool:
-    """Whether ``op`` is divided at all: a ``Pointwise`` or ``Reduction``
+    """Whether ``op`` is divided at all: a ``Pointwise``, ``Scan`` or ``Reduction``
     ``ComputedBuffer`` with a device layout. Any other op has no span floors."""
     if not isinstance(op, ComputedBuffer) or not isinstance(
-        op.data, (Pointwise, Reduction)
+        op.data, (Pointwise, Scan, Reduction)
     ):
         return False
     layout = op.maybe_get_layout()
@@ -1556,7 +1557,7 @@ def build_op_split_space(
     enumerated menu carries no tilings to begin with.
     """
     if not isinstance(op, ComputedBuffer) or not isinstance(
-        op.data, (Pointwise, Reduction)
+        op.data, (Pointwise, Scan, Reduction)
     ):
         return None
     try:
@@ -1973,7 +1974,7 @@ def has_resolved_work_div_hint(op: ComputedBuffer) -> bool:
     decides for them.
     """
     return (
-        isinstance(op.data, (Pointwise, Reduction))
+        isinstance(op.data, (Pointwise, Scan, Reduction))
         and has_work_div_hint(op)
         and _resolve_work_div_hint(op, iteration_space_from_op(op)) is not None
     )
@@ -3074,7 +3075,7 @@ def _work_distribution_op(op: ComputedBuffer, max_cores: int) -> None:
     """Pass 2 for one op: commit its default split."""
     rw = op_read_writes(op)
     args = _apply_input_layout_overrides(op, get_mem_deps_from_rw(rw))
-    if isinstance(op.data, Pointwise):
+    if isinstance(op.data, (Pointwise, Scan)):
         divide_pointwise_op(op, args, max_cores, work_distribution_pass)
     elif isinstance(op.data, Reduction):
         divide_reduction_op(op, args, max_cores, work_distribution_pass)
@@ -3095,6 +3096,16 @@ def _cost_model_divide_op(op: ComputedBuffer, max_cores: int) -> bool:
         return False
     if not config.ignore_work_division_hints and has_work_div_hint(op):
         # User hints take ownership of the split decision; do not override them.
+        return False
+    if getattr(op, "shard_pinned_splits", None):
+        # A shard plan (sharded_hbm.plan_sharded_hbm) is a correctness
+        # constraint, not a preference: its pin must reach the codegen guard
+        # (verify_non_unified_split) unchanged, so leave a pinned op to
+        # work_distribution's shard-plan branch, which commits the pin.
+        # Re-pricing the matmul here re-divides it on the cost model's own
+        # axes instead (measured twice: a row-parallel mm with a two-stick
+        # output re-divided to {mb: 4, in: 2}, and a column-parallel pin of
+        # {out: 8} came back as {mb: 2, out: 4}; the guard rejected both).
         return False
 
     rw = op_read_writes(op)
@@ -3208,7 +3219,7 @@ def defer_work_division(graph: GraphLowering) -> None:
         {
             op.get_name()
             for op in _iter_computed_buffers(graph.operations)
-            if isinstance(op.data, (Pointwise, Reduction))
+            if isinstance(op.data, (Pointwise, Scan, Reduction))
         },
     )
 

@@ -75,7 +75,7 @@ from spyre_clickhouse_ingest.options import (
     artifact_spec,
     ci_tags,
 )
-from spyre_clickhouse_ingest.registry import MISC, tag_families
+from spyre_clickhouse_ingest.registry import MISC
 from spyre_clickhouse_ingest.resolver import (
     ensure,
     is_misc_fallback,
@@ -119,9 +119,12 @@ def _opt_float(d: dict, key: str):
 # Pattern:  perf_{op_name}_{metric}_{ms|MB}_{input_shapes}
 # `compiler?` accepts both spellings the perf suite emits: op reports label the
 # row "compiler_ms", Granite reports "compile_ms".
+# `runtime_launch` is its own metric, not a `runtime` alias: perf-suite #146
+# renamed the row and added the prepare_kernel cost to what it sums.
 _PERF_NAME_RE = re.compile(
     r"^perf_(?P<op>.+?)"
-    r"_(?P<metric>wall_clock|cpu|spyre|kernel|memory_transfer|runtime|compiler?|mem_size)"
+    r"_(?P<metric>wall_clock|cpu|spyre|kernel|memory_transfer"
+    r"|runtime_launch|runtime|compiler?|mem_size)"
     r"_(?:ms|MB)(?:_(?P<shapes>.+))?$"
 )
 
@@ -294,6 +297,11 @@ def parse_benchmark_xml(
         if "runtime" in metric_cases:
             runtime_ms = float(metric_cases["runtime"].get("time", 0) or 0)
 
+        runtime_launch_ms = None
+        if "runtime_launch" in metric_cases:
+            launch = metric_cases["runtime_launch"]
+            runtime_launch_ms = float(launch.get("time", 0) or 0)
+
         # mem_size is a footprint in MB, not a duration, but it still travels in
         # the testcase `time` attribute like every other metric.
         mem_size_mb = None
@@ -348,6 +356,7 @@ def parse_benchmark_xml(
                 "memory_transfer_mean_ms": mem_ms,
                 "compile_ms": compile_ms,
                 "runtime_ms": runtime_ms,
+                "runtime_launch_ms": runtime_launch_ms,
                 "mem_size_mb": mem_size_mb,
                 "pt_util_percent": pt_util,
                 "num_runs": num_runs_int,
@@ -580,6 +589,7 @@ _V2_BENCH_METRIC_KEYS = (
     "memory_transfer_mean_ms",
     "compile_ms",
     "runtime_ms",
+    "runtime_launch_ms",
     "mem_size_mb",
     "pt_util_percent",
     "duration_ms",
@@ -591,7 +601,12 @@ _V2_BENCH_METRIC_KEYS = (
 
 # The harness writes 0.0 for these when it did not capture them (no trace, no compile or
 # launch timing), so a report where every record has 0 carries no measurement of them.
-_ZERO_WHEN_UNCAPTURED = ("pt_util_percent", "compile_ms", "runtime_ms")
+_ZERO_WHEN_UNCAPTURED = (
+    "pt_util_percent",
+    "compile_ms",
+    "runtime_ms",
+    "runtime_launch_ms",
+)
 
 
 # In the benchmark_id hash, not merely in props: one operation_name occurs at more
@@ -1739,12 +1754,6 @@ def _write_named_artifact_verdicts(client, v2db: str, args, legs: dict) -> bool:
         except ValueError as err:
             print(f"  [warn] v2: {err}; tag skipped", file=sys.stderr)
     options["tags"] = kept
-    if options["tag_family"] and options["tag_family"] not in tag_families():
-        print(
-            f"  [warn] v2: unknown --tag-family {options['tag_family']!r}; ignored",
-            file=sys.stderr,
-        )
-        options["tag_family"] = ""
     # A test leg did not build what it ran; the build's own record (write-once) wins.
     # A GHA delta is the leg's own build.
     if spec.startswith("gha:"):

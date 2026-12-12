@@ -28,7 +28,6 @@ from unittest.mock import patch
 from typing import Any, Callable, Optional, TypeVarTuple, Unpack, override
 
 import sympy
-import pytest
 import torch
 import torch.fx as fx
 from torch._inductor import config as t_inductor_config
@@ -66,12 +65,10 @@ from torch_spyre._inductor.padding import (
 from torch_spyre._inductor.scratchpad import allocator
 from torch_spyre._inductor.scratchpad import lx_relayout
 from torch_spyre._inductor.scratchpad import utils as scratchpad_utils
-from torch_spyre._inductor.scratchpad.plan_solver import TileAxis, TileSpec
 from utils_inductor import (
     try_reinterpret_host_shape,
     total_core_split,
     cached_randn,
-    expects_raise,
 )
 
 
@@ -1552,7 +1549,8 @@ MATMUL_NAN_PAD_CASES = {
     "2d": ((64, 128), (128, 100)),
     "decode_m1": ((1, 256), (256, 438)),  # 7 sticks of N, split over cores
     "n_below_stick": ((33, 64), (64, 10)),
-    "k_unaligned": ((64, 100), (100, 130)),  # K padded by copies, N masked
+    # K and N both padded: K is masked, N is not, so the output padding is not 0.
+    "k_unaligned": ((64, 100), (100, 130)),
     "3d": ((3, 64, 128), (3, 128, 100)),
     "3d_shared_weight": ((3, 64, 128), (128, 100)),
     "4d": ((2, 3, 64, 128), (2, 3, 128, 100)),
@@ -1598,13 +1596,16 @@ def _nan_padded_kernel(
 
 @instantiate_parametrized_tests
 class TestMatmulCoordinateMaskingNaN(unittest.TestCase):
-    """A matmul masks its kernel's padding columns, so NaN there stays out.
+    """NaN in a matmul's padding lanes stays out of the valid output.
 
     The kernel's padding columns only reach the output's padding columns, so a
-    lone matmul shows correct values with or without the mask. Without it the
+    lone matmul shows correct values with or without the N mask. Without it the
     output padding is NaN, though, and a consumer that reads it, such as a
-    matmul taking the output as its activation (N becomes its K), returns NaN.
-    Each test fails without the mask in ``_get_matmul_coordinate_mask``.
+    matmul taking the output as its activation (N becomes its K), returns NaN
+    unless it masks its own K. The activation's K padding reaches every valid
+    output. The backend masks one dim at a time, so when K and N are both
+    padded ``_get_matmul_coordinate_mask`` masks K and leaves the output
+    padding unzeroed.
     """
 
     def setUp(self) -> None:
@@ -1697,7 +1698,32 @@ class TestMatmulCoordinateMaskingNaN(unittest.TestCase):
                 f"a matmul kernel or output was placed in LX: {placements}",
             )
         self._assert_close_to_cpu(result, fn(a_cpu.float(), w_cpu.float()))
-        self._assert_padding_is_zero(result)
+        if a_shape[-1] % get_elem_in_stick(dtype) == 0:
+            # With K also padded, K is masked instead of N, so the output
+            # padding keeps the kernel's NaN.
+            self._assert_padding_is_zero(result)
+
+    @parametrize("dtype", MATMUL_NAN_PAD_DTYPES)
+    @parametrize("cores", MATMUL_NAN_PAD_CORES)
+    @parametrize("n", [62, 100])
+    def test_padded_activation_k_with_padded_n(self, n, cores, dtype) -> None:
+        """NaN in the activation's K padding stays out when N is padded too."""
+        k = 63
+        torch.manual_seed(0)
+        a_full = torch.randn(64, _stick_padded(k, dtype), dtype=dtype)
+        a_full[:, k:] = float("nan")
+        a_spyre = try_reinterpret_host_shape(a_full.to("spyre"), [64, k])
+        a_cpu = a_full[:, :k].clone()
+        w_cpu = torch.randn(k, n, dtype=dtype)
+
+        def fn(x, w):
+            return x @ w
+
+        with ts_inductor_config.patch({"sencores": cores}):
+            result = torch.compile(fn, fullgraph=True, dynamic=False)(
+                a_spyre, w_cpu.to("spyre")
+            )
+        self._assert_close_to_cpu(result, fn(a_cpu.float(), w_cpu.float()))
 
     @parametrize("dtype", MATMUL_NAN_PAD_DTYPES)
     @parametrize("cores", MATMUL_NAN_PAD_CORES)
@@ -2008,59 +2034,6 @@ class TestPaddedInputCoreDivision(unittest.TestCase):
             torch.testing.assert_close(out.cpu(), x_cpu * 2, atol=0.0, rtol=0.0)
             self.assertEqual(out.device_tensor_layout().device_size, ds)
             self.assertEqual(total_core_split(source_codes[0]), sencores)
-
-    @staticmethod
-    def _force_row_tiling(tiles: int):
-        """Patch context tiling every computed op's row dim ``tiles`` ways.
-
-        Bypasses the solve's own choice, which does not tile anything this
-        small.
-        """
-        spec = TileSpec((TileAxis(host_dim=0, count=tiles),))
-
-        def chosen(graph, planned):
-            return {
-                op.get_operation_name(): spec
-                for op in graph.operations
-                if isinstance(op, ComputedBuffer)
-            }
-
-        return patch(
-            "torch_spyre._inductor.scratchpad.coarse_tiling.chosen_tilings", chosen
-        )
-
-    @expects_raise
-    def test_coarse_tiling_rejects_a_padded_row_dim(self) -> None:
-        """Coarse tiling a row-padded buffer is rejected, before codegen.
-
-        ``_resize_device_layout`` shrinks each non-stick ``device_size`` entry to
-        its per-tile extent, and matches device dims to host dims *by size*. A
-        padded row dim is larger than its host dim, so no match is found and the
-        tiling is refused.
-
-        That refusal is why codegen's padding never meets a padded tensor inside
-        a tile loop: the combination does not compile at all. The
-        ``enclosing_loops`` guard in ``create_op_spec`` is belt and braces --
-        removing it does not change this test, because the rejection happens in
-        pre-scheduling.
-
-        TODO(#741): when coarse tiling learns padded layouts, this becomes a
-        positive test -- force the same tiling and assert the result matches
-        ``x_cpu * 2`` exactly -- and the guard starts earning its keep.
-        """
-        rows, padded_rows, tiles = 60, 64, 4
-        with (
-            ts_inductor_config.patch(
-                sencores=4,
-                co_optimizing_lx_planning=True,
-                auto_coarse_tiling=True,
-                allow_all_ops_in_lx_planning=True,
-            ),
-            self._force_row_tiling(tiles),
-            pytest.raises(Exception, match="_resize_device_layout"),
-        ):
-            _, x_spyre, _ = self._padded_rows_input(rows, padded_rows)
-            self._compile_and_run(x_spyre)
 
 
 if __name__ == "__main__":

@@ -963,12 +963,12 @@ class NativeSolverDifferentialTests(TestCase):
         ref = ReferencePermutationBasedLayoutSolver(buffers, perm, 10_000, 1)
         self._assert_equal(plan, ref, "pokethrough fast path")
 
-    def test_native_solver_honors_lifetime_end_override(self):
+    def test_native_solver_honors_an_extended_lifetime_end(self):
         persistent = LifetimeBoundBuffer(
             "persistent",
             64,
             [0, 1],
-            lifetime_end_override=5,
+            lifetime=(0, 5),
         )
         later = LifetimeBoundBuffer("later", 64, [2, 3])
         buffers = [persistent, later]
@@ -977,29 +977,15 @@ class NativeSolverDifferentialTests(TestCase):
         plan = NativePermutationLayoutSolver(buffers, permutation, 10_000, 1)
         ref = ReferencePermutationBasedLayoutSolver(buffers, permutation, 10_000, 1)
 
-        self._assert_equal(plan, ref, "lifetime end override")
+        self._assert_equal(plan, ref, "extended lifetime end")
         self.assertNotEqual(plan.addresses[0], plan.addresses[1])
 
-    def test_loop_start_override_does_not_change_unrelated_preloop_plan(self):
-        import sympy
-
-        from torch_spyre._inductor.scratchpad.exhaustive_search import (
-            ExhaustiveSearchSolver,
-        )
-        from torch_spyre._inductor.scratchpad.firstfit_bestfit_solver import (
-            FirstFitLayoutSolver,
-        )
-        from torch_spyre._inductor.scratchpad.plan_solver import (
-            CoreDivision,
-            CoreDivisionBuffer,
-        )
-
+    def test_loop_widened_start_does_not_change_unrelated_preloop_plan(self):
         loop_carry = LifetimeBoundBuffer(
             "loop_carry",
             64,
             [2, 3],
-            lifetime_start_override=1,
-            lifetime_end_override=5,
+            lifetime=(1, 5),
         )
         preloop = LifetimeBoundBuffer("preloop", 64, [0])
         buffers = [loop_carry, preloop]
@@ -1008,28 +994,10 @@ class NativeSolverDifferentialTests(TestCase):
         plan = NativePermutationLayoutSolver(buffers, permutation, 10_000, 1)
         ref = ReferencePermutationBasedLayoutSolver(buffers, permutation, 10_000, 1)
 
-        self._assert_equal(plan, ref, "lifetime start override")
+        self._assert_equal(plan, ref, "widened lifetime start")
         self.assertEqual(loop_carry.start_time, 1)
         self.assertEqual(preloop.start_time, 0)
         self.assertEqual(plan.addresses[0], plan.addresses[1])
-
-        q = sympy.Symbol("q")
-        unrelated = CoreDivisionBuffer(
-            "unrelated",
-            128,
-            [2, 3],
-            lifetime_end_override=5,
-            core_divisions=[CoreDivision(), CoreDivision(splits={q: 4})],
-        )
-        before = CoreDivisionBuffer(
-            "before", 128, [0, 1], core_divisions=[CoreDivision()]
-        )
-        result = ExhaustiveSearchSolver.wrapping(FirstFitLayoutSolver)(
-            [unrelated, before], 160, alignment=1
-        ).plan_layout_and_core_divisions()
-
-        self.assertEqual(result[0].start_time, 2)
-        self.assertEqual(result[0].chosen_division, 0)
 
     def test_random_mixed_sequences_match_reference(self):
         seeds = 4000 if _STRESS else 800

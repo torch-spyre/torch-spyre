@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 import sympy
 import torch
-from torch._inductor.dependencies import MemoryDep, ReadWrites
+from torch._inductor.dependencies import MemoryDep, ReadWrites, StarDep
 from torch._inductor.ir import (
     Buffer,
     ExternKernel,
@@ -727,3 +727,282 @@ def test_a_member_whose_loop_depth_is_not_its_placement_raises():
     p = LoopProgram([_Op("pre"), _node("n0", [_Op("k"), w], trip=2)], input_names=())
     with pytest.raises(RuntimeError, match=r"w: 2 loop level\(s\).* 1 loop"):
         p.live_interval("OUT")
+
+
+def test_depth_exemption_skips_the_check():
+    # The same mismatch, exempted: the adapter over scheduled nodes exempts an
+    # allocation-only op the schedule placed outside the loops it belongs to.
+    w = _Op("w", gid=(0, 1), counts=[2, 3], writes=["OUT"], advance={1: 64})
+    p = LoopProgram(
+        [_Op("pre"), _node("n0", [_Op("k"), w], trip=2)],
+        input_names=(),
+        exempt_from_depth_check=lambda op: op is w,
+    )
+    assert p.live_interval("OUT") == (2, 2)
+
+
+# An adapter can supply the accesses the engine reads.
+def _with_extra_read(extra_op, name):
+    def accesses(op):
+        rw = op.get_read_writes()
+        if op is not extra_op:
+            return rw
+        return ReadWrites(
+            OrderedSet([*rw.reads, StarDep(name)]), rw.writes, rw.index_exprs
+        )
+
+    return accesses
+
+
+def test_accesses_hook_adds_a_read():
+    a, b, c = _Op("a", writes=["buf0"]), _Op("b", reads=["buf0"]), _Op("c")
+    plain = LoopProgram([a, b, c], input_names=())
+    assert plain.live_interval("buf0") == (0, 1)
+    p = LoopProgram([a, b, c], input_names=(), accesses=_with_extra_read(c, "buf0"))
+    assert p.live_interval("buf0")[1] == p.slot(c)
+    assert p.uses("buf0") == [0, 1, 2]
+
+
+def test_accesses_hook_read_inside_a_loop_widens():
+    # The hook's read goes through the engine's rules: a value born outside and
+    # read inside a loop lives for the whole loop.
+    a, k, m = _Op("a", writes=["c"]), _Op("k"), _Op("m")
+    p = LoopProgram(
+        [a, _node("n0", [k, m], trip=4)],
+        input_names=(),
+        accesses=_with_extra_read(k, "c"),
+    )
+    assert p.live_interval("c") == (0, 2)
+
+
+def test_accesses_hook_defaults_to_op_read_writes():
+    tree = [_Op("a"), _node("n0", [_Op("b", reads=["a"]), _Op("c", reads=["b"])])]
+    p = LoopProgram(tree, input_names=())
+    q = LoopProgram(tree, input_names=(), accesses=lambda op: op.get_read_writes())
+    assert all(p.live_interval(n) == q.live_interval(n) for n in ("a", "b", "c"))
+
+
+def test_check_current_passes_on_an_unchanged_graph(monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    tree = [_Op("a"), _node("n0", [_Op("b")]), _Op("c")]
+    graph = SimpleNamespace(operations=tree)
+    p = LoopProgram(graph)
+    p.check_current(graph, where="site")
+    p.check_current(tree, where="site")
+    p.check_current(OpsView(tree), where="site")
+
+
+@pytest.mark.parametrize("edit", ["insert", "swap", "body_insert", "remove"])
+def test_check_current_raises_after_the_graph_changed(edit, monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    a, b, c = _Op("a"), _Op("b"), _Op("c")
+    node = _node("n0", [b])
+    tree = [a, node, c]
+    graph = SimpleNamespace(operations=tree)
+    p = LoopProgram(graph)
+    if edit == "insert":
+        tree.insert(1, _Op("x"))
+    elif edit == "swap":
+        tree[0], tree[2] = tree[2], tree[0]
+    elif edit == "body_insert":
+        node.body.append(_Op("y"))
+    else:
+        tree.remove(c)
+    with pytest.raises(RuntimeError, match=r"my_site.*stale"):
+        p.check_current(graph, where="my_site")
+
+
+def test_check_current_raises_after_ops_are_rewrapped(monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    a, b, c = _Op("a"), _Op("b"), _Op("c")
+    tree = [a, b, c]
+    graph = SimpleNamespace(operations=tree)
+    p = LoopProgram(graph)
+    tree[1] = _node("n0", [b])  # the same leaf order, a new loop around b
+    with pytest.raises(RuntimeError, match=r"my_site.*stale"):
+        p.check_current(graph, where="my_site")
+
+
+def test_check_current_raises_after_an_op_moves_out_of_a_body(monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    a, b, c = _Op("a"), _Op("b"), _Op("c")
+    node = _node("n0", [a, b])
+    tree = [node, c]
+    p = LoopProgram(tree)
+    node.body.remove(b)
+    tree.insert(1, b)  # [n0[a], b, c]: the same leaf order
+    with pytest.raises(RuntimeError, match=r"my_site.*stale"):
+        p.check_current(tree, where="my_site")
+
+
+def test_check_current_raises_stale_when_the_walk_itself_fails(monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    node = _node("n0", [_Op("a")])
+    tree = [node]
+    p = LoopProgram(tree)
+    node.body.append(_Extern("ext"))  # a Spyre extern in a body: the walk raises
+    with pytest.raises(
+        RuntimeError, match=r"my_site.*stale, or the graph can no longer be walked"
+    ) as info:
+        p.check_current(tree, where="my_site")
+    assert "extern kernel ext" in str(info.value.__cause__)
+
+
+def test_check_current_passes_for_pending_loops(monkeypatch):
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "1")
+    a = _Op("a", gid=(0, 1), counts=[2, 3])
+    b = _Op("b", gid=(0,), counts=[2])
+    tree = [a, b, _Op("c")]
+    p = LoopProgram(tree)
+    assert p.loops_of(a)[0].node is None  # pending, identified by path
+    p.check_current(tree, where="site")
+
+
+def test_check_current_does_not_walk_when_checks_are_off(monkeypatch):
+    tree = [_Op("a")]
+    p = LoopProgram(tree)
+    tree.append(_Op("b"))
+
+    def boom(*_):
+        raise AssertionError("walked")
+
+    monkeypatch.setenv("TORCH_SPYRE_CHECK_LOOPS", "0")
+    # The on path walks a fresh program; patch that walk so a walk here fails.
+    monkeypatch.setattr(LoopProgram, "_walk", boom)
+    p.check_current(tree, where="site")
+
+
+def test_scratchpad_liveness_of_a_program_equals_calculate_liveness():
+    from legacy_loop_lifetimes import calculate_liveness
+    from torch_spyre._inductor.scratchpad.utils import liveness
+
+    x = _Op("x", writes=["x"], reads=["in0"])
+    many = _Op("many", writes=["m"], reads=["c0", "c1", "c2", "c3", "c4"])
+    alloc = _Alloc("t")
+    w = _Op("w", writes=["t"], reads=["x"])
+    r = _Op("r", reads=["t", "x", "x@512"], writes=["y"])
+    ops = [x, many, _node("n0", [alloc, w, r], trip=4), _Op("z", reads=["y"])]
+    # in1 is a graph input no op names.
+    graph = SimpleNamespace(operations=ops, graph_input_names=["in0", "in1"])
+    flat = SimpleNamespace(operations=OpsView(ops), graph_input_names=["in0", "in1"])
+    got = liveness(LoopProgram(graph))
+    want = calculate_liveness(flat)
+    assert got == want
+    assert list(got) == list(want)  # the key order, whatever PYTHONHASHSEED is
+    assert got["in1"] == [] and got["t"] == [2, 3, 4]
+    assert list(got)[:2] == ["in0", "in1"]  # inputs first, as today
+    accessed = LoopProgram(graph).accessed_buffers()
+    assert "in1" not in accessed and set(accessed) == set(want) - {"in1"}
+
+
+def _stamped(name, gid=(0,), counts=(4,), **kw):
+    return _Op(name, gid=gid, counts=list(counts), **kw)
+
+
+def _program_ops(specs, built, path=()):
+    """Ops from ``specs``: ``(name, kw)`` is an op, ``[...]`` a loop around its
+    specs (trip 4, then 3 when nested), whose ops carry a stamped
+    ``loop_member``. ``built`` then collapses the loops into ``LoopNode``s."""
+    trips = (4, 3)
+    out = []
+    for spec in specs:
+        if isinstance(spec, list):
+            out.extend(_program_ops(spec, False, path + (len(path),)))
+        elif not path:
+            out.append(_Op(spec[0], **spec[1]))
+        else:
+            counts = trips[: len(path)]
+            out.append(_stamped(spec[0], gid=path, counts=counts, **spec[1]))
+    if built:
+        graph = SimpleNamespace(operations=out)
+        collapse(graph, inductions={0: _U[0], 1: _U[1]})
+        assert any(isinstance(op, LoopNode) for op in out)
+    return out
+
+
+_LOOP_CASES = [
+    # An input read in a loop: alive from the loop's entry to its end.
+    (
+        [("pre", {}), [("k0", {}), ("r", {"reads": ["in0"]}), ("k1", {})]],
+        ["in0"],
+        {"in0": (1, 4)},
+    ),
+    # A value born before the loop and read inside it.
+    (
+        [("v", {}), [("k0", {}), ("r", {"reads": ["v"]}), ("k1", {})]],
+        [],
+        {"v": (0, 4)},
+    ),
+    # A value read inside the loop and after it: only the start moves.
+    (
+        [
+            ("pre", {}),
+            [("k0", {}), ("r", {"reads": ["in0"]}), ("k1", {})],
+            ("z", {"reads": ["in0"]}),
+        ],
+        ["in0"],
+        {"in0": (1, 5)},
+    ),
+    # Born in the outer loop, read in the inner one: the inner loop decides.
+    (
+        [
+            ("pre", {}),
+            [
+                ("v", {}),
+                [("k0", {}), ("r", {"reads": ["v"]}), ("k1", {})],
+                ("z", {}),
+            ],
+        ],
+        [],
+        {"v": (1, 5)},
+    ),
+]
+_LOOP_CASE_IDS = ["input", "born-before", "read-after", "nested"]
+
+
+def _both_lifetimes(ops, inputs=()):
+    """``buffer_lifetimes`` of the program and the oracle's ``legacy_lifetimes`` of
+    the flat graph, for ``ops``."""
+    from legacy_loop_lifetimes import legacy_lifetimes
+    from torch_spyre._inductor.scratchpad.utils import buffer_lifetimes
+
+    graph = SimpleNamespace(operations=ops, graph_input_names=list(inputs))
+    flat = SimpleNamespace(operations=OpsView(ops), graph_input_names=list(inputs))
+    return buffer_lifetimes(LoopProgram(graph)), legacy_lifetimes(flat)
+
+
+@pytest.mark.parametrize("built", [False, True], ids=["stamped", "node"])
+@pytest.mark.parametrize("specs, inputs, want", _LOOP_CASES, ids=_LOOP_CASE_IDS)
+def test_buffer_lifetimes_equal_the_legacy_lifetimes_on_the_read_rule(
+    specs, inputs, want, built
+):
+    got, legacy = _both_lifetimes(_program_ops(specs, built), inputs)
+    assert got == legacy
+    # The widened buffers, as (start, exclusive end).
+    assert {name: got[name] for name in want} == want
+
+
+def test_buffer_lifetimes_skip_a_storage_reached_only_in_place():
+    # alias -> mid -> target: mid is live over the loop, but no op names it.
+    init = _Op("target", writes=["target"])
+    k = _stamped("k")
+    w = _stamped("alias", writes=["alias"], advance={0: 64})
+    w.layout = _mutation(_storage("mid", _mutation(_storage("target"))))
+    ops = [init, k, w, _Op("z")]
+    got, _ = _both_lifetimes(ops)
+    assert LoopProgram(ops, input_names=()).live_interval("mid") == (1, 2)
+    assert "mid" not in got
+    assert got["alias"] == (1, 3)  # live from the loop's entry
+    assert got["target"] == (0, 3)  # the storage some op names is widened
+
+
+def test_buffer_lifetimes_widen_an_advancing_write_over_its_loop():
+    # The one expected difference from the oracle: each trip writes the next tile
+    # of w, so w stays live to the loop span's end, plus 1 (exclusive).
+    ops = [_Op("pre"), _stamped("w", writes=["w"], advance={0: 64}), _stamped("k")]
+    got, legacy = _both_lifetimes(ops)
+    assert legacy["w"] == (1, 2)
+    assert got["w"] == (1, 3)
+    assert {n: v for n, v in got.items() if n != "w"} == {
+        n: v for n, v in legacy.items() if n != "w"
+    }

@@ -745,6 +745,8 @@ jobs:
           # checkout (default 'torch-spyre') + its local '.venv'.
           torch_spyre_dir: ${{ inputs.prebaked_image && env.PREBAKED_TORCH_SPYRE_DIR || 'torch-spyre' }}
           venv_path: ${{ inputs.prebaked_image && env.PREBAKED_VENV_PATH || '.venv' }}
+          # Prebaked: a suite the image predates is skipped, not failed.
+          skip_missing_config: ${{ inputs.prebaked_image }}
           extra_test_flags: ${{ matrix.suite.extra_test_flags || inputs.extra_test_flags }}
           junit_xml_path: ${{ env.REPORT_PATH }}
           report_name: ${{ env.REPORT_NAME }}
@@ -1005,7 +1007,7 @@ jobs:
           BENCH_MODE: ${{ inputs.bench_mode }}
           ARTIFACT_RECORD: ${{ needs.artifact_identity.outputs.record }}
           BENCH_PURPOSE: on-demand
-          BENCH_ENVIRONMENT: one-device
+          BENCH_ENVIRONMENT: spyre-1card
           BENCH_REUSE: never
           BENCH_INVOKER: gha
           BENCH_QUIET: '1'
@@ -1077,6 +1079,8 @@ jobs:
           triggered-at: ''
           pr-number: ''
           trigger-type: perf
+          # No bundle carries run.purpose here; keep it level with bench-mirror's.
+          purpose: on-demand
           platform: x86_64
           artifact-id: ${{ needs.artifact_identity.outputs.record }}
           torch-spyre-dir: ${{ github.workspace }}
@@ -1434,6 +1438,8 @@ jobs:
             config: distributed_tests/test_kv_offload.yaml
           - name: Test Multi-Spyre SharedHostPool
             config: distributed_tests/test_shared_host_pool.yaml
+          - name: Test Multi-Spyre AllToAll Compiled
+            config: distributed_tests/test_alltoall_compiled.yaml
           - name: Test Multi-Spyre Profiler Coll Metadata
             config: distributed_tests/test_profiler_coll_metadata.yaml
           - name: Test Multi-Spyre Allreduce Coalesced
@@ -1511,6 +1517,8 @@ jobs:
           config: tests/configs/${{ matrix.suite.config }}
           torch_spyre_dir: ${{ inputs.prebaked_image && env.PREBAKED_TORCH_SPYRE_DIR || 'torch-spyre' }}
           venv_path: ${{ inputs.prebaked_image && env.PREBAKED_VENV_PATH || '.venv' }}
+          # Prebaked: a suite the image predates is skipped, not failed.
+          skip_missing_config: ${{ inputs.prebaked_image }}
           extra_test_flags: ${{ inputs.extra_test_flags_multi_spyre }}
           parallel: 'false'
           junit_xml_path: ${{ env.REPORT_PATH }}
@@ -1809,6 +1817,8 @@ jobs:
           config: ${{ matrix.suite.config_paths }}
           torch_spyre_dir: ${{ inputs.prebaked_image && env.PREBAKED_TORCH_SPYRE_DIR || 'torch-spyre' }}
           venv_path: ${{ inputs.prebaked_image && env.PREBAKED_VENV_PATH || '.venv' }}
+          # Prebaked: a suite the image predates is skipped, not failed.
+          skip_missing_config: ${{ inputs.prebaked_image }}
           extra_test_flags: ${{ matrix.suite.extra_test_flags }}
           # 'false' for the distributed suites, which drive torchrun themselves.
           parallel: ${{ matrix.suite.parallel }}
@@ -1935,6 +1945,8 @@ jobs:
           config: ${{ matrix.suite.config_paths }}
           torch_spyre_dir: ${{ inputs.prebaked_image && env.PREBAKED_TORCH_SPYRE_DIR || 'torch-spyre' }}
           venv_path: ${{ inputs.prebaked_image && env.PREBAKED_VENV_PATH || '.venv' }}
+          # Prebaked: a suite the image predates is skipped, not failed.
+          skip_missing_config: ${{ inputs.prebaked_image }}
           extra_test_flags: ${{ matrix.suite.extra_test_flags }}
           parallel: ${{ matrix.suite.parallel }}
           junit_xml_path: ${{ env.REPORT_PATH }}

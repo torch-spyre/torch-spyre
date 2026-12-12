@@ -18,6 +18,8 @@ python -m pytest -q -p no:cacheprovider tests
 
 import contextlib
 import copy
+import importlib
+import importlib.util
 import io
 import json
 import shutil
@@ -32,7 +34,7 @@ from pathlib import Path
 
 import yaml
 
-from spyre_bench import analysis, demo, engine, gen_schemas, placement
+from spyre_bench import analysis, cli, demo, engine, gen_schemas, placement
 from spyre_bench import explain as ex
 from spyre_bench import validate as val
 from spyre_bench.cli import main as cli_main
@@ -112,14 +114,28 @@ class Schemas(unittest.TestCase):
             ("spyre-bench", "spyre_bench", "bench", "bench/v1alpha1"),
         )
         self.assertEqual(gen_schemas.TOOL, "spyre-bench")
+
+    def test_declared_runners_are_supplied(self):
+        """Every declared runner and probe can be run: nothing stands in for a product's own adapter."""
         reg = engine.Registry()
         for d in ["llm-serving", "spyre", "kernel", "comms"]:
             reg.load(PKG / "packs" / d)
-        cmds = [
-            c for r in list(reg.runners.values()) + list(reg.probes.values()) for c in r.get("command", []) if "." in c
-        ]
-        self.assertTrue(cmds and all(c.startswith("spyre_bench.") for c in cmds), cmds)
-        self.assertEqual(reg.probes["host"]["command"][0], "spyre-bench")
+        reg.load(PKG / "core")
+        declared = [(k, n, r) for k, reg_ in (("runner", reg.runners), ("probe", reg.probes)) for n, r in reg_.items()]
+        self.assertTrue(declared, "nothing declared, so this test would prove nothing")
+        for kind, name, r in declared:
+            with self.subTest(kind=kind, name=name):
+                if "entry_point" in r:
+                    mod, _, attr = r["entry_point"].partition(":")
+                    self.assertTrue(hasattr(importlib.import_module(mod), attr), r["entry_point"])
+                    continue
+                cmd = r.get("command", [])
+                self.assertTrue(cmd, f"{kind} {name} declares neither command nor entry_point")
+                if cmd[:2] == ["python3", "-m"]:
+                    self.assertIsNotNone(importlib.util.find_spec(cmd[2]), cmd[2])
+                else:
+                    self.assertEqual(cmd[0], engine.TOOL, f"{kind} {name}: {cmd[0]} is not this CLI")
+                    self.assertIn(cmd[1], cli.VERBS, f"{kind} {name}: {engine.TOOL} has no verb {cmd[1]!r}")
 
     def test_kind_set(self):
         self.assertEqual(len(engine.AUTHORED), 16)

@@ -623,8 +623,8 @@ def test_gather_respects_shuffle_register_budget(monkeypatch, fragments, coopt):
 
 @pytest.mark.parametrize("kind", ["gather", "broadcast"])
 def test_grouped_relayout_fires(monkeypatch, kind, coopt):
-    """#3440's grouped fixtures decided by the solver instead of the greedy
-    collector (see ``relayout_fixtures.grouped_relayout_graph``). Hints pin both
+    """#3440's grouped fixtures decided by the solver instead of the
+    committed-plan collector (see ``relayout_fixtures.grouped_relayout_graph``). Hints pin both
     divisions, so no slicing match exists and the solver either buys the
     grouped movement or demotes ``hidden`` to HBM, where every replica core
     re-reads its slice (#4454 prices that). The only patches are read-only
@@ -2347,3 +2347,48 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
         or plan.destination_address + plan.destination_footprint_bytes
         <= plan.source_address
     ), "the full-backing gather must have separate LX storage"
+
+
+def test_shortlist_prices_a_consumer_with_dynamic_rows(monkeypatch, coopt):
+    """The relayout shortlist prices a tiled consumer whose row count is a
+    dynamic size. Its output residency is a Python bool and its rows a sympy
+    Symbol, which once failed to multiply (TypeError), so the allocator fell
+    back to the copy cost alone on every such edge."""
+    calls, errors = [], []
+    price = alloc_mod.CoOptimizingAllocator._relayout_consumer_costs
+
+    def spy(*args, **kwargs):
+        try:
+            result = price(*args, **kwargs)
+        except Exception as exc:
+            errors.append(exc)
+            raise
+        calls.append(result)
+        return result
+
+    monkeypatch.setattr(
+        alloc_mod.CoOptimizingAllocator,
+        "_relayout_consumer_costs",
+        staticmethod(spy),
+    )
+
+    def fn(x, w):
+        return torch.neg(x + torch.relu(w))
+
+    # Both solver parameters compile the same function: without a reset the
+    # second reuses the first's graph and never reaches the allocator.
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    hx = torch.randn(256, 4096, dtype=torch.float16)
+    hw = torch.randn(4096, dtype=torch.float16)
+    x = hx.to("spyre")
+    torch._dynamo.mark_dynamic(x, 0)
+    with config.patch(coopt):
+        out = torch.compile(fn)(x, hw.to("spyre"))
+
+    assert not errors, errors
+    assert calls, "the shortlist priced no consumer; the test no longer covers it"
+    # One fp16 rounding of a sum of magnitude < 8: 2**-9 relative, and 2**-7
+    # absolute for values in [4, 8), so allow 1 ULP of each.
+    ref = torch.neg(hx.float() + torch.relu(hw.float())).to(torch.float16)
+    torch.testing.assert_close(out.cpu(), ref, rtol=2**-8, atol=2**-6)

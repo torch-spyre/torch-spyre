@@ -3,10 +3,13 @@
 # Advisory only: nothing here depends on the architecture, card count or queue.
 #   make bench-validate | bench-list | bench-explain CASE=... | bench-plan
 #        bench-verdict | bench-smoke | bench-nightly-smoke | bench-kernel-cost
+#        bench-case BENCH_CASE_OP=... (the adapter a case's run.command calls)
 
 # Defaults we differ on; set before the include, which uses ?= throughout.
-BENCH_ENVIRONMENT ?= one-device
+BENCH_ENVIRONMENT ?= spyre-1card
 BENCH_RESULTS_DIR ?= bench-results
+# Also the fragment's default, set here too so bench-case needs no engine.
+BENCH_DIR ?= benchmarks
 
 BENCH_MK ?= spyre-bench
 _bench_fragment := $(shell $(BENCH_MK) mk --path 2>/dev/null)
@@ -29,8 +32,23 @@ BENCH_KERNEL_COST_OUT ?= $(BENCH_RESULTS_DIR)/kernel-cost
 # The interpreter with spyre-clickhouse-ingest; CI points it at its own venv.
 BENCH_KERNEL_COST_PY ?= python3
 BENCH_STUB ?= python3 $(BENCH_DIR)/tools/bench_stub.py
+# The one path from a case to the runner, so the catalog names no private flag.
+BENCH_CASE_PY ?= python3
 
-.PHONY: bench-nightly-smoke bench-kernel-cost
+.PHONY: bench-nightly-smoke bench-kernel-cost bench-case
+
+bench-case: ## Run one kernel-ops or model-layer case (used by the adopted bundles' run.command).
+	@test -n "$(BENCH_CASE_OP)$(BENCH_CASE_MODEL)" || { \
+		echo "usage: make bench-case BENCH_CASE_OP=<op> BENCH_CASE_SHAPE=<shapes>" >&2; \
+		echo "   or: make bench-case BENCH_CASE_MODEL=<model> BENCH_CASE_CONFIG=<config> BENCH_CASE_MODE=<mode>" >&2; \
+		echo "  plus: BENCH_SUITE_DIR=<dir> BENCH_RAW_DIR=<dir> [BENCH_REPEAT_DIR=<dir>]" >&2; \
+		exit 2; }
+	$(BENCH_CASE_PY) $(BENCH_DIR)/tools/run_kernel_case.py \
+		$(if $(BENCH_CASE_OP),--op '$(BENCH_CASE_OP)' --shape '$(BENCH_CASE_SHAPE)') \
+		$(if $(BENCH_CASE_MODEL),--model '$(BENCH_CASE_MODEL)' --config '$(BENCH_CASE_CONFIG)' --mode '$(BENCH_CASE_MODE)') \
+		--suite-dir '$(BENCH_SUITE_DIR)' \
+		--raw-dir '$(BENCH_RAW_DIR)' \
+		--repeat-dir '$(BENCH_REPEAT_DIR)'
 
 bench-kernel-cost: ## Fold the suite's per-kernel cost sidecars into one results file (record_type kernel_cost); BENCH_INGEST=1 records it, needing BENCH_SUBJECT_ID. Run after bench-run.
 	@if [ ! -d '$(BENCH_KERNEL_COST_DIR)' ]; then \

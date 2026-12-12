@@ -43,6 +43,7 @@ from torch._inductor.ir import (
     Operation,
     Pointwise,
     Reduction,
+    Scan,
 )
 from torch._inductor.lowering import clone as clone_lowering, lowerings
 
@@ -53,7 +54,7 @@ from torch_spyre._inductor.loop_node import (
     move_before,
     top_level_entry,
 )
-from torch_spyre._inductor.pass_utils import origin_in_graph
+from torch_spyre._inductor.pass_utils import origin_in_graph, inner_fn_fields
 
 # In-place collectives whose codegen reads exactly one tensor operand,
 # ``inputs[0]``, and only through ``codegen_reference``/``get_layout``.  The
@@ -62,6 +63,23 @@ from torch_spyre._inductor.pass_utils import origin_in_graph
 # later reader together.  all_gather and broadcast are out of place and have no
 # test reading a loop carry yet.
 _REWRITABLE_COLLECTIVES = (AllReduceKernel,)
+
+
+def _layout_mismatches(old_layout: Any, new_layout: Any) -> list[str]:
+    """``field: operand=... replacement=...`` for each addressing field that
+    differs between an operand's layout and its replacement's."""
+    fields = {
+        "dtype": lambda layout: layout.dtype,
+        "size": lambda layout: list(layout.size),
+        "stride": lambda layout: list(layout.stride),
+        "offset": lambda layout: layout.offset,
+        "device_layout": lambda layout: getattr(layout, "device_layout", None),
+    }
+    return [
+        f"{field} operand={get(old_layout)} replacement={get(new_layout)}"
+        for field, get in fields.items()
+        if get(old_layout) != get(new_layout)
+    ]
 
 
 def unwrapped_buffer_name(node: Any) -> str | None:
@@ -242,6 +260,8 @@ class GraphEditor:
         # groups are name-sorted, so buf121 precedes buf59). A clone placed after
         # a consumer that reads it breaks the topological order the Scheduler
         # relies on.
+        # This is program order, used as a decision order and not as execution
+        # (AGENTS.md, "Loop questions").
         operations = self.lowering.operations
         first_user = min(buffer_users, key=operations.index) if buffer_users else None
         # Input buffers have no loop metadata, so input clones inherit it from
@@ -367,12 +387,11 @@ class GraphEditor:
           anchor, so it goes right after the outermost loop entry of the anchor
           (the anchor itself when it is not in a loop);
         * a hoisted input clone (``lower_before``) runs once, before the loop its
-          consumers run in, so it goes right before that outermost entry, when
-          ``lower_before`` is the entry's first op. If ops that are not counted
-          loop members (extern kernels keep their ``loop_member``) come first in the
-          loop, ``lower_before`` is not the first op and the clone goes right before
-          it, in the body, as before: the allocator's live-range gate only looked
-          from ``lower_before`` on;
+          consumers run in. The allocator passes the loop's first op
+          (``scratchpad.utils.loop_entry``), so the clone goes right before that
+          outermost entry, outside the loop. When ``lower_before`` is not the
+          entry's first op, the clone goes right before it, in the body; no caller
+          does that today, and the branch is kept as a defensive fallback;
         * an output clone with no drain plan copies the buffer's final value and
           takes the writer's loop membership (``copy_op_metadata``), so it goes
           right after its last writer, in that writer's list (a member stays a
@@ -450,7 +469,7 @@ class GraphEditor:
 
     @staticmethod
     def is_rewritable_consumer(op: Operation):
-        """An op that wraps a Pointwise or Reduction.
+        """An op that wraps a Pointwise, Scan or Reduction.
 
         We encounter a FallbackKernel with some frequency, and that would be really useful to
         support as well. But the straightforward approach doesn't work, i.e.,
@@ -465,12 +484,12 @@ class GraphEditor:
 
             inputs_kernel.get_free_symbol_uses.clear_cache(inputs_kernel)
 
-        So instead we just allow ops that wrap a Pointwise or Reduction.  The
+        So instead we just allow ops that wrap a Pointwise, Scan or Reduction.  The
         exceptions are the rewritable collectives and their waits in
         :meth:`replace_post_loop_accesses`, where that swap is the complete
         rewrite because their codegen reads only ``inputs[0]``.
         """
-        return hasattr(op, "data") and isinstance(op.data, Pointwise | Reduction)
+        return hasattr(op, "data") and isinstance(op.data, Pointwise | Scan | Reduction)
 
     @staticmethod
     def _sole_operand_name(op: Operation) -> str | None:
@@ -501,7 +520,7 @@ class GraphEditor:
     def is_repointable_access(op: Operation, name: str) -> bool:
         """Whether :meth:`replace_post_loop_accesses` can move ``op`` off ``name``.
 
-        A rewritable collective or a wait on ``name``, or a Pointwise/Reduction
+        A rewritable collective or a wait on ``name``, or a Pointwise/Scan/Reduction
         loop (whose loads are renamed) that does not write ``name`` in place:
         renaming its loads would leave it reading ``new`` and writing ``name``.
         """
@@ -558,18 +577,22 @@ class GraphEditor:
         while not isinstance(node, Buffer):
             wrappers.append(type(node))
             node = node.data
-        old_layout, new_layout = node.get_layout(), new.get_layout()
-        if (
-            old_layout.dtype != new_layout.dtype
-            or list(old_layout.size) != list(new_layout.size)
-            or list(old_layout.stride) != list(new_layout.stride)
-            or old_layout.offset != new_layout.offset
-            or getattr(old_layout, "device_layout", None)
-            != getattr(new_layout, "device_layout", None)
-        ):
-            raise ValueError(
-                f"{new.get_name()} is not addressing-equivalent to {old_name}"
+        mismatches = _layout_mismatches(node.get_layout(), new.get_layout())
+        if mismatches:
+            message = (
+                f"{new.get_name()} is not addressing-equivalent to {old_name}, "
+                f"the operand of {op.get_name()}: {'; '.join(mismatches)}"
             )
+            current = self.lowering.name_to_buffer.get(old_name)
+            if current is not None and node is not current:
+                message += (
+                    f". The operand is not the buffer the graph holds as "
+                    f"{old_name}; most likely a pass replaced {old_name} "
+                    f"without repointing {op.get_name()}. To find which, rerun "
+                    "with SPYRE_VALIDATE_EVERY_PASS=1, which names the pass "
+                    "that left the old copy"
+                )
+            raise ValueError(message)
         replacement: IRNode = new
         for wrapper in reversed(wrappers):
             replacement = wrapper(replacement)
@@ -598,8 +621,8 @@ class GraphEditor:
     def _replace_loop_input(
         self, old_loop: Operation, old_name: str, new_name: str
     ) -> None:
-        """Replace one buffer load in a pointwise or reduction loop."""
-        assert isinstance(old_loop.data, Pointwise | Reduction)
+        """Replace one buffer load in a pointwise, scan or reduction loop."""
+        assert isinstance(old_loop.data, Pointwise | Scan | Reduction)
         new_loop = self._create_loop_hack_inner_fn(
             old_loop.data, name_map={old_name: new_name}
         )
@@ -617,18 +640,22 @@ class GraphEditor:
 
     def _create_loop_hack_inner_fn(
         self,
-        old_loop: Pointwise | Reduction,
+        old_loop: Pointwise | Scan | Reduction,
         name_map: dict[str, str],
-    ) -> Pointwise | Reduction:
+    ) -> Pointwise | Scan | Reduction:
         """Use ops_handler to swap the name of buffers"""
 
-        def new_inner_fn(*args):
-            # Pointwise has 1 pos arg index while Reduction has 2, i.e. (index, rindex)
-            with V.set_ops_handler(self._NameSwapHandler(V.ops, name_map)):
-                return old_loop.inner_fn(*args)
+        def swap(fn):
+            def new_fn(*args):
+                # Pointwise has 1 pos arg index while Reduction has 2, i.e.
+                # (index, rindex); Scan takes one full index.
+                with V.set_ops_handler(self._NameSwapHandler(V.ops, name_map)):
+                    return fn(*args)
+
+            return new_fn
 
         kwargs = {k: getattr(old_loop, k) for k in old_loop.__dataclass_fields__.keys()}
-        kwargs["inner_fn"] = new_inner_fn
+        kwargs.update(inner_fn_fields(old_loop, swap(old_loop.inner_fn)))
         new_loop = old_loop.__class__(**kwargs)
         # Additional attr that are not included in dataclass_fields. NOTE it relies on a
         # special method to force reset attrs of a frozen dataclas, see ir.Loops.create()

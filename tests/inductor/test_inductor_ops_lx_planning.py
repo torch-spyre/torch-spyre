@@ -29,7 +29,13 @@ from torch.utils import _pytree as pytree
 from torch._dynamo.testing import make_test_cls_with_patches
 
 import unittest
-from utils_inductor import _expect_raise_test, _safe_test_name, compare_with_cpu
+from utils_inductor import (
+    DEVICE,
+    _compile_and_run,
+    _expect_raise_test,
+    _safe_test_name,
+    compare_with_cpu,
+)
 
 _test_dir = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.append(_test_dir)
@@ -194,6 +200,13 @@ _LX_KNOWN_FAILURES = (
         "#5719: a column of the sum(dim=0) wrap nearly cancels, so its DLFloat16 "
         "accumulation error exceeds atol 1.0",
         raises=AssertionError,
+    ),
+    _LxKnownFailure(
+        r"test_(to_dtype|round_trip_to_dtype_copy)_float32_to_float16_100"
+        r"_lx_planning_reduction",
+        "TODO(#4014): the wrap sums the FP32_TO_DL16 result over an unaligned "
+        "100-element stick, which is rejected until #4014 lands",
+        match="sum over a stick dim of 100 elements of a FP32_TO_DL16 input",
     ),
 )
 
@@ -364,6 +377,36 @@ class _LxPlanningTwoOpTestBase(unittest.TestCase):
 
         return compare_with_cpu(self.wrap(fn), *args, **kwargs)
 
+    def compare_values_and_indices(self, fn, x, ref=None):
+        """``TestOps.compare_values_and_indices`` with the wrap appended.
+
+        The wrap changes the fp16 values only. The int64 indices pass through it
+        and are still compared exactly. ``ref`` is the reference ``(values,
+        indices)`` of the unwrapped ``fn``, with fp64 values, as in ``TestOps``.
+        The wrap runs on the fp64 values before they are cast, so that an
+        overflow in the appended op happens in DLFloat16 range, as on the device.
+        """
+        wrapped = self.wrap(fn)
+        if ref is None:
+            ref_values, ref_indices = wrapped(x)
+        else:
+            ref_values = self.wrap_dlfloat16_reference(ref[0])
+            ref_indices = ref[1]
+        # Compiled only, unlike TestOps.compare_values_and_indices. LX planning
+        # assigns scratchpad buffers across the ops of one compiled graph, and an
+        # eager call dispatches each op separately, so the wrap's appended op
+        # would not share a graph with the sort or topk. An eager run would repeat
+        # what TestOps already checks and exercise no LX planning.
+        values, indices = _compile_and_run(wrapped, [x], DEVICE)
+        torch.testing.assert_close(
+            values,
+            ref_values.to(values.dtype),
+            atol=max(0.1, self._wrap_atol_floor),
+            rtol=max(0.1, self._wrap_rtol_floor),
+            equal_nan=True,
+        )
+        torch.testing.assert_close(indices, ref_indices, atol=0, rtol=0)
+
     def compare(
         self,
         fn,
@@ -453,7 +496,6 @@ _copy_canonical_tests(
     REDUCTION_TEST_FAILURES if not tests_lx_planning_run_skips else None,
     INHERITED_TEST_ATTRIBUTES,
 )
-
 
 if tests_lx_planning_full:
     # Only the full suite copies every case, so only it can tell a stale entry.
