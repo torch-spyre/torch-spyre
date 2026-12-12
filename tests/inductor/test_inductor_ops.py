@@ -11034,24 +11034,81 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             "ops_dict": {
                 "k2s2": lambda x: F.avg_pool2d(x, kernel_size=2, stride=2),
                 "k4s4": lambda x: F.avg_pool2d(x, kernel_size=4, stride=4),
+                # count_include_pad (the default): pad lanes are 0 and count
+                # toward the divisor.
+                "k2s2p1": lambda x: F.avg_pool2d(x, kernel_size=2, stride=2, padding=1),
+                "k4s4p1": lambda x: F.avg_pool2d(x, kernel_size=4, stride=4, padding=1),
+                # batch>1 with a size-1 spatial output: the old wrong-batch
+                # guard rejected this; the reinstated unit spatial dim now
+                # places the batch dim physically and the read is correct.
+                "k8s8": lambda x: F.avg_pool2d(x, kernel_size=8, stride=8),
+                # stride > kernel: the windowed read under-reports the W pitch
+                # (13*10 = 130 covers 128), exercising the residual clamp in
+                # views.py and the pitch scale in codegen/superdsc.py.
+                "k5s10": lambda x: F.avg_pool2d(x, kernel_size=5, stride=10),
+                # batch>1 with only ONE size-1 spatial output: the removed guard
+                # fired on H_out == 1 or W_out == 1, so cover each alone (with
+                # 2x64x8x8: k8x2s8x2 gives 1x4, k2x8s2x8 gives 4x1).
+                "k8x2s8x2": lambda x: F.avg_pool2d(
+                    x, kernel_size=(8, 2), stride=(8, 2)
+                ),
+                "k2x8s2x8": lambda x: F.avg_pool2d(
+                    x, kernel_size=(2, 8), stride=(2, 8)
+                ),
             },
             "param_sets": {
                 "1x3x8x8": (cached_randn((1, 3, 8, 8)),),
                 "1x3x24x24": (cached_randn((1, 3, 24, 24)),),
                 "2x3x8x8": (cached_randn((2, 3, 8, 8)),),
+                # batch>1 with H_out == W_out == 1 under k8s8 (see ops_dict).
+                "2x64x8x8": (cached_randn((2, 64, 8, 8)),),
+                # W=128 is not a multiple of the k5 s10 window: 13*10 covers
+                # 130 > 128, the over-covering pitch-scale branch.
+                "1x64x128x128": (cached_randn((1, 64, 128, 128)),),
+            },
+            # k2s2p1 always has out * stride > in on a padded axis, which the
+            # pool lowering rejects (see _lower_pool2d).  TODO: make these
+            # positive cases once views.py supports per-dim window coordinates.
+            "expect_raise": {
+                "k2s2p1_1x3x8x8": "padded H axis reads past the input",
+                "k2s2p1_1x3x24x24": "padded H axis reads past the input",
+                "k2s2p1_2x3x8x8": "padded H axis reads past the input",
+                "k2s2p1_2x64x8x8": "padded H axis reads past the input",
+                "k2s2p1_1x64x128x128": "padded H axis reads past the input",
             },
         },
         # max_pool2d lowers to a native maxpoolfwd SDSC (lower_max_pool2d_with_indices).
         # Coverage mirrors avg_pool2d because both share the one pool datapath.
-        # stride < kernel is unsupported as yet, so every case here keeps stride == kernel.
+        # stride < kernel is unsupported as yet, so every case keeps stride >= kernel
+        # (k5s10 covers stride > kernel via the pitch-scale path).
         # Non-square k/s is exercised since the H and W window dims are independent
-        # SDSC fields.  padding>0 is not covered as it is still unsupported.
+        # SDSC fields.  The padded cases check that the pad lanes are filled with
+        # the max identity (padval) on chip, not with 0 or adjacent HBM data.
         ("test_max_pool2d", "test_max_pool2d_base"): {
             "ops_dict": {
                 "k2s2": lambda x: F.max_pool2d(x, kernel_size=2, stride=2),
                 "k4s4": lambda x: F.max_pool2d(x, kernel_size=4, stride=4),
+                "k2s2p1": lambda x: F.max_pool2d(x, kernel_size=2, stride=2, padding=1),
+                "k4s4p1": lambda x: F.max_pool2d(x, kernel_size=4, stride=4, padding=1),
                 "k2x4s2x4": lambda x: F.max_pool2d(
                     x, kernel_size=(2, 4), stride=(2, 4)
+                ),
+                # batch>1 with a size-1 spatial output: the old wrong-batch
+                # guard rejected this; the reinstated unit spatial dim now
+                # places the batch dim physically and the read is correct.
+                "k8s8": lambda x: F.max_pool2d(x, kernel_size=8, stride=8),
+                # stride > kernel: the windowed read under-reports the W pitch
+                # (13*10 = 130 covers 128), exercising the residual clamp in
+                # views.py and the pitch scale in codegen/superdsc.py.
+                "k5s10": lambda x: F.max_pool2d(x, kernel_size=5, stride=10),
+                # batch>1 with only ONE size-1 spatial output: the removed guard
+                # fired on H_out == 1 or W_out == 1, so cover each alone (with
+                # 2x64x8x8: k8x2s8x2 gives 1x4, k2x8s2x8 gives 4x1).
+                "k8x2s8x2": lambda x: F.max_pool2d(
+                    x, kernel_size=(8, 2), stride=(8, 2)
+                ),
+                "k2x8s2x8": lambda x: F.max_pool2d(
+                    x, kernel_size=(2, 8), stride=(2, 8)
                 ),
             },
             "param_sets": {
@@ -11060,6 +11117,24 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "2x3x8x8": (cached_randn((2, 3, 8, 8)),),
                 # C=64 == one full stick, the aligned-channel case.
                 "1x64x8x8": (cached_randn((1, 64, 8, 8)),),
+                # batch>1 with H_out == W_out == 1 under k8s8 (see ops_dict):
+                # 2 images of one full stick each, the exact geometry the old
+                # wrong-batch guard rejected.
+                "2x64x8x8": (cached_randn((2, 64, 8, 8)),),
+                # W=128 is not a multiple of the k5 s10 window: 13*10 covers
+                # 130 > 128, the over-covering pitch-scale branch.
+                "1x64x128x128": (cached_randn((1, 64, 128, 128)),),
+            },
+            # k2s2p1 always has out * stride > in on a padded axis, which the
+            # pool lowering rejects (see _lower_pool2d).  TODO: make these
+            # positive cases once views.py supports per-dim window coordinates.
+            "expect_raise": {
+                "k2s2p1_1x3x8x8": "padded H axis reads past the input",
+                "k2s2p1_1x3x24x24": "padded H axis reads past the input",
+                "k2s2p1_2x3x8x8": "padded H axis reads past the input",
+                "k2s2p1_1x64x8x8": "padded H axis reads past the input",
+                "k2s2p1_2x64x8x8": "padded H axis reads past the input",
+                "k2s2p1_1x64x128x128": "padded H axis reads past the input",
             },
         },
         ("test_repeat", "test_repeat_cpu"): {

@@ -275,11 +275,7 @@ LAYOUT_LABELS = ["OUTPUT", "KERNEL", "INPUT", "KERNEL_IDX"]
 MATMUL_LAYOUT_LABELS = ["INPUT", "KERNEL", "OUTPUT", "KERNEL_IDX"]
 CONV2D_LAYOUT_LABELS = ["OUTPUT", "INPUT", "KERNEL", "KERNEL_IDX"]
 
-# Most extreme *finite* fp16 values, used as max/min reduction identities.
-#
-# Used by codegen for reduction padding masks (_get_mask_value) and by the
-# max_pool2d lowering to fill the explicitly-materialized pad halo.
-# See codegen/superdsc.py for more details
+# Most extreme *finite* fp16 values.
 FP16_MAX = 65504.0
 FP16_MIN = -65504.0
 

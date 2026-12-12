@@ -139,6 +139,7 @@ them with `PARAMS`, and `pr-review` checks them.
 | `TORCH_COMPILE_DEBUG=1` | Dump Inductor debug artifacts |
 | `TORCH_SPYRE_DOWNCAST_WARN=0` | Suppress int64→int32 downcast warnings |
 | `SPYRE_DUMP_COST=1` | Predicted-runtime report after pre-scheduling |
+| `SPYRE_POOL_PADDED_SPATIAL_SPLIT=1` | Allow splitting a padded pool's padded output spatial dims across cores (off: backend cannot run these splits yet, torch-spyre#7087) |
 | `TORCH_SPYRE_TIMING=1` | Structured per-compile frontend timing records |
 | `TORCH_SPYRE_TIMING_OUT` | Where to write them (pid inserted: `rec.json` -> `rec.<pid>.json`) |
 | `TORCH_SPYRE_KERNEL_COST_DIR` | Per-kernel cost sidecar: `kernel_cost.<pid>.jsonl`; also runs the cost model quietly |

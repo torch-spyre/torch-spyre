@@ -1413,6 +1413,38 @@ class TestNormalizeCoordinatesFusion(TestCase):
         )
         self.assertEqual([int(t.dim_size) for t in terms], [8, 3, 64])
 
+    def test_split_residual_clamped_to_term_range(self):
+        """A windowed read with stride > kernel needs the residual raised.
+
+        A pool over a 128-wide axis at k=5 s=10 is the coordinate 10*c0 + c3
+        with c0 over 13 output positions.  The split gives the inner (window)
+        term the stride basis 10 and floors the outer residual to
+        128 // 10 == 12, below c0's range of 13: output position 12, which
+        reads columns 120..124 inside the axis, would have no slot.  The clamp
+        raises the residual to the positions the term carries.  Exactly-tiling
+        and s <= k geometries are untouched: s=9 keeps 14 and s=5 keeps 25.
+        Pairs with _pool_spatial_pitch_scale in codegen/superdsc.py, which
+        scales the strides spanning the (outer, window) pair.
+        """
+        c0, c3 = sympy.Symbol("c0"), sympy.Symbol("c3")
+        terms = self._normalize({c0: 13, c3: 5}, [128], [10 * c0 + c3])
+        self.assertEqual([int(t.dim_size) for t in terms], [13, 10])
+        # Floor already sufficient: no change.
+        c0, c3 = sympy.Symbol("c0"), sympy.Symbol("c3")
+        terms = self._normalize({c0: 14, c3: 5}, [128], [9 * c0 + c3])
+        self.assertEqual([int(t.dim_size) for t in terms], [14, 9])
+        c0, c3 = sympy.Symbol("c0"), sympy.Symbol("c3")
+        terms = self._normalize({c0: 25, c3: 5}, [128], [5 * c0 + c3])
+        self.assertEqual([int(t.dim_size) for t in terms], [25, 5])
+
+    def test_split_residual_clamp_capped_at_var_range(self):
+        """A Mod digit whose radix exceeds its variable's range carries only the
+        range: ``10*Mod(c0, 16) + c3`` with c0 over 13 positions needs 13 slots,
+        not 16 (which would declare 160 columns on a 128-wide axis)."""
+        c0, c3 = sympy.Symbol("c0"), sympy.Symbol("c3")
+        terms = self._normalize({c0: 13, c3: 5}, [128], [10 * sympy.Mod(c0, 16) + c3])
+        self.assertEqual([int(t.dim_size) for t in terms], [13, 10])
+
     def test_adjacent_fusion_unchanged(self):
         """No placeholder: the historical predicate is untouched."""
         k = sympy.Symbol("c1")

@@ -114,6 +114,7 @@ from torch_spyre._inductor.work_division import (
     _decode_weight_delivery_us,
     _default_split,
     _in_decode_delivery_scope,
+    _pool_batch_first_planner,
     _matmul_hbm_us,
     _matmul_multicast_penalty,
     _matmul_split_cost,
@@ -2636,6 +2637,75 @@ class TestConvSpatialBlockedVars(unittest.TestCase):
         self.assertNotIn(j, output_dims)
         self.assertEqual(splits[i], 1)
         self.assertEqual(splits[j], 1)
+
+
+class TestPoolBatchFirstPlanner(unittest.TestCase):
+    """_pool_batch_first_planner post-mutates the default split of a pool."""
+
+    _PATCH_TARGET = "torch_spyre._inductor.work_division.op_read_writes"
+
+    def _plan(self, shape, splits, output_dims, reduction_type=AVGPOOL2D_OP):
+        mb, out, i, j = (_isym(name) for name in ("mb", "out", "i", "j"))
+        dims = {"mb": mb, "out": out, "i": i, "j": j}
+        op = _computed_buffer(
+            shape, name="pool", reduction_type=reduction_type, reduction_ranges=(8, 8)
+        )
+        write = MagicMock(spec=MemoryDep)
+        write.ranges = {mb: shape[0], out: shape[1], i: shape[2], j: shape[3]}
+        rw = MagicMock()
+        rw.writes = [write]
+        it_space = {mb: shape[0], out: shape[1], i: shape[2], j: shape[3]}
+        splits = {dims[k]: v for k, v in splits.items()}
+        output_dims = [dims[k] for k in output_dims]
+        with patch(self._PATCH_TARGET, return_value=rw):
+            got_splits, got_dims = _pool_batch_first_planner(
+                op, splits, output_dims, [], it_space, {}, 32, {}
+            )
+        return got_splits, got_dims, dims
+
+    def test_batch_moves_first_when_it_uses_as_many_cores(self):
+        # 8x64x128x128 k8s8: output 16x16. The default spent the cores on rows
+        # (i 16 x mb 2); batch-first keeps one image per core.
+        splits, dims, d = self._plan(
+            (8, 64, 16, 16), {"i": 16, "mb": 2}, ["i", "j", "mb"]
+        )
+        self.assertIs(dims[0], d["mb"])
+        self.assertEqual(splits[d["mb"]], 8)
+        self.assertEqual(math.prod(splits.values()), 32)
+
+    def test_batch_already_first_is_unchanged(self):
+        default = {"mb": 8, "i": 4}
+        splits, dims, d = self._plan((8, 64, 16, 16), default, ["mb", "i", "j"])
+        self.assertEqual(dims, [d["mb"], d["i"], d["j"]])
+        self.assertEqual(splits, {d["mb"]: 8, d["i"]: 4})
+
+    def test_batch_of_one_is_unchanged(self):
+        splits, dims, d = self._plan(
+            (1, 64, 16, 16), {"i": 16, "j": 2}, ["i", "j", "mb"]
+        )
+        self.assertEqual(dims, [d["i"], d["j"], d["mb"]])
+        self.assertEqual(splits, {d["i"]: 16, d["j"]: 2})
+
+    def test_unconcretizable_batch_is_unchanged(self):
+        with patch(
+            "torch_spyre._inductor.work_division.concretize_expr",
+            side_effect=TypeError("dynamic"),
+        ):
+            splits, dims, d = self._plan(
+                (8, 64, 16, 16), {"i": 16, "mb": 2}, ["i", "j", "mb"]
+            )
+        self.assertEqual(dims, [d["i"], d["j"], d["mb"]])
+        self.assertEqual(splits, {d["i"]: 16, d["mb"]: 2})
+
+    def test_non_pool_is_unchanged(self):
+        splits, dims, d = self._plan(
+            (8, 64, 16, 16),
+            {"i": 16, "mb": 2},
+            ["i", "j", "mb"],
+            reduction_type=BATCH_MATMUL_OP,
+        )
+        self.assertEqual(dims, [d["i"], d["j"], d["mb"]])
+        self.assertEqual(splits, {d["i"]: 16, d["mb"]: 2})
 
 
 class TestFinalMappingConstraints(unittest.TestCase):

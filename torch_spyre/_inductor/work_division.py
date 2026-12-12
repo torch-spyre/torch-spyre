@@ -42,7 +42,7 @@ from torch._inductor.ir import (
 from torch_spyre._C import ElementArrangement, get_device_size_in_bytes
 
 from . import config
-from .constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP, DEVICE_NAME
+from .constants import BATCH_MATMUL_FP8_OP, BATCH_MATMUL_OP, DEVICE_NAME, POOL_OPS
 from .errors import Unsupported
 from .ir import (
     FixedTiledLayout,
@@ -2240,6 +2240,81 @@ def _default_split(
     return splits, output_dims, reduction_dims
 
 
+def _pool_batch_first_planner(
+    op: ComputedBuffer,
+    splits: dict[Symbol, int],
+    output_dims: list[Symbol],
+    reduction_dims: list[Symbol],
+    it_space_adjusted: dict[Symbol, Expr],
+    committed_splits: dict[Symbol, int],
+    max_cores: int,
+    allowed_splits: dict[Symbol, frozenset[int]],
+) -> tuple[dict[Symbol, int], list[Symbol]]:
+    """Override the default split for a pool to split the batch first.
+
+    A pool keeps several images per core when the largest-dim-first policy
+    spends the cores on output rows first; the backend scheduler then cannot
+    fit its initial chunk in LX (8x64x128x128 k8 s8: i 16 x mb 2 leaves 4
+    images per core and fails, mb 8 x i 4 compiles and is exact).
+
+    Returns ``(splits, output_dims)`` unchanged for non-pools, a batch of 1, a
+    batch that is already the first priority, or a batch-first split that would
+    use fewer cores than the default. Modeled on _cost_model_matmul_planner:
+    _default_split stays free of op-specific rules.
+    """
+    batch = _pool_batch_var(op, output_dims, it_space_adjusted)
+    if batch is None or output_dims[0] is batch:
+        return splits, output_dims
+    batch_first = [batch] + [v for v in output_dims if v is not batch]
+    alt_splits = multi_dim_iteration_space_split(
+        it_space_adjusted,
+        max_cores,
+        batch_first,
+        reduction_dims,
+        committed_splits,
+        allowed_splits,
+    )
+    if math.prod(alt_splits.values()) < math.prod(splits.values()):
+        return splits, output_dims
+    return alt_splits, batch_first
+
+
+def _pool_batch_var(
+    op: ComputedBuffer,
+    output_dims: list[Symbol],
+    it_space: dict[Symbol, Expr],
+) -> Symbol | None:
+    """The batch loop var of a pool reduction, or None.
+
+    A pool's ranges are ``[N, C, H_out, W_out]`` (see ``_lower_pool2d``), so the
+    batch is the first var of the output write -- the same positional reading
+    ``conv_spatial_blocked_vars`` uses for the spatial dims.  A size-1 batch
+    has no var, so the first var must also match ``N`` in size.
+    """
+    data = getattr(op, "data", None)
+    if not isinstance(data, Reduction) or data.reduction_type not in POOL_OPS:
+        return None
+    writes = list(op_read_writes(op).writes)
+    if len(writes) != 1 or not isinstance(writes[0], MemoryDep):
+        return None
+    write_vars = list(writes[0].ranges)
+    if not write_vars:
+        return None
+    first = write_vars[0]
+    if first not in output_dims:
+        return None
+    try:
+        # A dynamic batch may not concretize; keep the default split then (the
+        # removed wrong-batch guard handled the same call the same way).
+        n_batch = int(concretize_expr(data.ranges[0]))
+        first_size = int(concretize_expr(it_space[first]))
+    except (TypeError, ValueError):
+        return None
+    if n_batch <= 1 or first_size != n_batch:
+        return None
+    return first
+
+
 def work_distribution_pass(
     op: ComputedBuffer,
     args: list[SchedNodeArg],
@@ -2317,6 +2392,16 @@ def work_distribution_pass(
         committed_splits,
         max_cores,
         blocked,
+        allowed_splits,
+    )
+    splits, output_dims = _pool_batch_first_planner(
+        op,
+        splits,
+        output_dims,
+        reduction_dims,
+        oi_space.it_space_adjusted,
+        committed_splits,
+        max_cores,
         allowed_splits,
     )
 
