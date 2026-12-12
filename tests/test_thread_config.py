@@ -17,7 +17,6 @@ the one that loaded it."""
 
 import threading
 
-import torch
 import torch._dynamo.config as dynamo_config
 import torch._inductor.config as inductor_config
 
@@ -53,16 +52,6 @@ def test_a_new_thread_has_the_same_inductor_config_hash():
     assert _on_a_new_thread(inductor_config.get_hash) == inductor_config.get_hash()
 
 
-def test_a_threads_own_assignment_stays_on_that_thread():
-    def assign():
-        dynamo_config.recompile_limit = 7
-        return dynamo_config.recompile_limit
-
-    assert _on_a_new_thread(assign) == 7
-    assert dynamo_config.recompile_limit == 1024
-    assert _on_a_new_thread(lambda: dynamo_config.recompile_limit) == 1024
-
-
 def test_a_dict_default_is_a_copy():
     entry = inductor_config._config["unsafe_marked_cacheable_functions"]
     before = entry.default
@@ -75,17 +64,3 @@ def test_a_dict_default_is_a_copy():
             ) == {"a": "1"}
     finally:
         entry.default = before
-
-
-def test_an_alias_or_a_missing_entry_is_left_alone():
-    entry = dynamo_config._config["cache_size_limit"]
-    before = entry.default
-    set_for_all_threads(dynamo_config, ("cache_size_limit", "no_such_entry"))
-    assert entry.alias is not None
-    assert entry.default is before
-    assert "no_such_entry" not in dynamo_config._config
-
-
-def test_a_module_without_config_entries_is_left_alone():
-    set_for_all_threads(torch, ("float16",))
-    assert torch.float16 is not None

@@ -19,17 +19,10 @@ from types import ModuleType
 
 
 def set_for_all_threads(config_module: ModuleType, names: tuple[str, ...]) -> None:
-    """Make this thread's values of ``names`` the defaults of every thread.
+    """Make this thread's values of ``names`` (not aliases) every thread's defaults.
 
-    torch keeps a config value set by assignment in a ``ContextVar`` ("User overrides
-    are thread-local", ``torch/utils/_config_module.py``), so a thread other than the
-    one that set it reads the entry's default. This sets that default too, so threads
-    started later read the same value. A thread that assigns its own value still
-    keeps it to itself. Names must not be aliases (``cache_size_limit``): pass the
-    entry they point to (``recompile_limit``).
-
-    The defaults are internal to torch. An entry without them is left as it is, so
-    its value stays per thread as before.
+    torch keeps an assigned config value per thread (a ``ContextVar``), so other
+    threads read the entry's default. Entries without one are left per thread.
     """
     entries = getattr(config_module, "_config", None)
     if not isinstance(entries, dict):
