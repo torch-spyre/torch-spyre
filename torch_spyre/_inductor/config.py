@@ -22,22 +22,6 @@ import warnings
 from torch.utils._config_module import install_config_module
 
 
-def _backend_loop_unroll_from_env() -> bool:
-    value = os.environ.get("SPYRE_BACKEND_LOOP_UNROLL", "1")
-    normalized = value.strip().lower()
-    if normalized in ("1", "true", "yes"):
-        return True
-    if normalized in ("0", "false", "no"):
-        return False
-    raise ValueError(
-        f"SPYRE_BACKEND_LOOP_UNROLL must be 1/true/yes or 0/false/no, got {value!r}"
-    )
-
-
-# Controls dbo-opt's SDSC-bundle loop unrolling, not the direct KTIR path.
-# Resolve at import like the other options; config.patch can override it.
-backend_loop_unroll: bool = _backend_loop_unroll_from_env()
-
 lx_planning: bool = os.environ.get("LX_PLANNING", "1") == "1"
 co_optimizing_lx_planning: bool = (
     os.environ.get("CO_OPTIMIZING_LX_PLANNING", "1") == "1"
@@ -144,8 +128,8 @@ ktir_emitter: bool = os.environ.get("TORCH_SPYRE_KTIR", "0") == "1"
 ktir_device_mlir: str = os.environ.get("KTIR_DEVICE_MLIR", "")
 
 
-# Wall-clock ceiling, in seconds, on ONE backend-compiler (dbo-opt) invocation,
-# on both the bundle and the KTIR path. It bounds a wedged compiler -- which
+# Wall-clock ceiling, in seconds, on ONE backend-compiler invocation (dbo on the
+# bundle path, dbo-opt on the KTIR path). It bounds a wedged compiler -- which
 # would otherwise block torch.compile forever with no diagnostic -- rather than
 # policing slowness: a small kernel finishes in well under a second. Raise it if
 # a large bundle legitimately needs longer; non-positive values disable the

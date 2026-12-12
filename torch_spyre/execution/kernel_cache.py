@@ -33,7 +33,7 @@ from torch_spyre._inductor.logging_utils import get_inductor_logger
 
 logger = get_inductor_logger("kernel_cache")
 
-# All artifacts that dbo-opt must produce for a valid compiled kernel.
+# All artifacts that dbo must produce for a valid compiled kernel.
 # A cache entry is only considered a hit if every one of these is present.
 _SYMBOL_KINDS_FILE = "symbol_kinds.json"
 _REQUIRED_ARTIFACTS = [
@@ -274,9 +274,7 @@ _SPEC_COMPILE_CONFIG = (
 )
 
 
-def _key_context(
-    pool_size: int, backend_loop_unroll: bool, ktir_device_mlir: str
-) -> tuple[list[str], list[str]]:
+def _key_context(pool_size: int) -> tuple[list[str], list[str]]:
     """The inputs of the kernel-cache key other than the specs.
 
     Returns ``(fields, versions)``: compute_specs_hash() appends ``fields`` to
@@ -296,21 +294,19 @@ def _key_context(
         # is present). A cached kernel compiled without it must never be
         # reused when the flag is on, and vice-versa.
         f"frontend_pool_allocation:{int(_spyre_config.frontend_pool_allocation)}",
-        f"loop_unroll:{int(backend_loop_unroll)}",
-        f"ktir_device_mlir:{ktir_device_mlir}",
     ]
     versions = [
         torch.__version__,
         _get_torch_spyre_version(),
         _get_backend_compiler_version(),
-        # Bundles are compiled by dbo-opt, not dxp_standalone.
+        # Bundles are compiled by dbo, not dxp_standalone or dbo-opt.
         # _get_backend_compiler_version() reports the deeptools package
-        # version, which ships both binaries and so does not change when
+        # version, which ships all these binaries and so does not change when
         # the backend does.
-        # Without this tag, entries produced by dxp_standalone stay
+        # Without this tag, entries produced by dxp_standalone or dbo-opt stay
         # indistinguishable -- _REQUIRED_ARTIFACTS are the same filenames --
-        # and would be served as hits, so dbo-opt would never run.
-        "backend=dbo-opt",
+        # and would be served as hits, so dbo would never run.
+        "backend=dbo",
     ]
     return fields, versions
 
@@ -337,8 +333,6 @@ def compute_specs_hash(
     kernel_name: str = "",
     pool_size: int = 0,
     *,
-    backend_loop_unroll: bool | None = None,
-    ktir_device_mlir: str | None = None,
     register: bool = True,
 ) -> str:
     """Compute a cache key from OpSpec objects without any disk I/O.
@@ -357,10 +351,6 @@ def compute_specs_hash(
                      ``sdscbundle.device_mem_allocate`` in bundle.mlir.
                      Must be included so that kernels that differ only in
                      their pool size get different cache keys.
-        backend_loop_unroll: Resolved setting passed to the backend compiler.
-                             Defaults to the active Spyre config.
-        ktir_device_mlir: Resolved device override passed to the backend compiler.
-                          Defaults to the active Spyre config.
         register:    Record the key in the process-global registry (codegen
                      precomputation passes False: no kernel is loaded there).
     """
@@ -368,10 +358,6 @@ def compute_specs_hash(
     from torch_spyre._inductor.op_spec import LoopSpec, OpSpec
     from torch_spyre._inductor import config as _spyre_config
 
-    if backend_loop_unroll is None:
-        backend_loop_unroll = _spyre_config.backend_loop_unroll
-    if ktir_device_mlir is None:
-        ktir_device_mlir = _spyre_config.ktir_device_mlir
     use_symbols = _spyre_config.bundle_symbolic_args
 
     specs_list = list(specs)
@@ -525,7 +511,7 @@ def compute_specs_hash(
 
     _collect(specs_list)
 
-    fields, versions = _key_context(pool_size, backend_loop_unroll, ktir_device_mlir)
+    fields, versions = _key_context(pool_size)
     content_parts.extend(field.encode() for field in fields)
     content = b"||".join(content_parts)
     extra = "||".join(versions)
@@ -648,12 +634,7 @@ def _get_native_extension_digest() -> str:
     return digest.hexdigest()
 
 
-def kernel_key_fingerprint(
-    pool_size: int = 0,
-    *,
-    backend_loop_unroll: bool | None = None,
-    ktir_device_mlir: str | None = None,
-) -> str:
+def kernel_key_fingerprint(pool_size: int = 0) -> str:
     """Fingerprint of everything compute_specs_hash() depends on besides specs.
 
     That is: the fields and versions of _key_context(), the same lists the key
@@ -666,13 +647,7 @@ def kernel_key_fingerprint(
 
     from torch_spyre._inductor import config as _spyre_config
 
-    if backend_loop_unroll is None:
-        backend_loop_unroll = _spyre_config.backend_loop_unroll
-    if ktir_device_mlir is None:
-        ktir_device_mlir = _spyre_config.ktir_device_mlir
-    fields, versions = _key_context(
-        int(pool_size), bool(backend_loop_unroll), ktir_device_mlir
-    )
+    fields, versions = _key_context(int(pool_size))
     parts = [
         *versions,
         *fields,
@@ -688,12 +663,7 @@ def kernel_key_fingerprint(
 _fingerprint_failure: Optional[str] = None
 
 
-def _current_fingerprint(
-    pool_size: int,
-    *,
-    backend_loop_unroll: bool | None,
-    ktir_device_mlir: str | None,
-) -> Optional[str]:
+def _current_fingerprint(pool_size: int) -> Optional[str]:
     """kernel_key_fingerprint(), or None when it cannot be computed.
 
     Never raises: an input that cannot be read (an unreadable source file, a
@@ -706,11 +676,7 @@ def _current_fingerprint(
     if _fingerprint_failure is not None:
         return None
     try:
-        return kernel_key_fingerprint(
-            pool_size,
-            backend_loop_unroll=backend_loop_unroll,
-            ktir_device_mlir=ktir_device_mlir,
-        )
+        return kernel_key_fingerprint(pool_size)
     except Exception as e:  # noqa: BLE001 - any failure means "do not trust"
         _fingerprint_failure = repr(e)
         logger.warning(
@@ -745,13 +711,7 @@ def precompute_kernel_key(
 
     if not _spyre_config.spyre_kernel_cache:
         return None
-    backend_loop_unroll = _spyre_config.backend_loop_unroll
-    ktir_device_mlir = _spyre_config.ktir_device_mlir
-    fingerprint = _current_fingerprint(
-        pool_size,
-        backend_loop_unroll=backend_loop_unroll,
-        ktir_device_mlir=ktir_device_mlir,
-    )
+    fingerprint = _current_fingerprint(pool_size)
     if fingerprint is None:
         return None
     try:
@@ -763,8 +723,6 @@ def precompute_kernel_key(
                 specs,
                 kernel_name=kernel_name,
                 pool_size=pool_size,
-                backend_loop_unroll=backend_loop_unroll,
-                ktir_device_mlir=ktir_device_mlir,
                 register=False,
             )
     except Exception as e:  # noqa: BLE001 - the runtime falls back to hashing
@@ -787,9 +745,6 @@ def precompute_kernel_key(
 def resolve_precomputed_key(
     precomputed_key: Optional[str],
     pool_size: int = 0,
-    *,
-    backend_loop_unroll: bool | None = None,
-    ktir_device_mlir: str | None = None,
 ) -> Optional[str]:
     """Runtime side: the stored key if its fingerprint matches this process.
 
@@ -802,11 +757,7 @@ def resolve_precomputed_key(
     cache_key, sep, fingerprint = precomputed_key.rpartition(_PRECOMPUTED_KEY_SEP)
     if not sep or not cache_key or not fingerprint:
         return None
-    current = _current_fingerprint(
-        pool_size,
-        backend_loop_unroll=backend_loop_unroll,
-        ktir_device_mlir=ktir_device_mlir,
-    )
+    current = _current_fingerprint(pool_size)
     if current is None:
         return None
     if fingerprint != current:
@@ -999,7 +950,7 @@ def _move_to_failed_dir(compile_dir: str) -> None:
     """Move a failed compile dir into a ``failed/`` subdirectory of the cache root.
 
     Keeps the cache root clean while still retaining failed artifacts for
-    manual debugging (re-run dbo-opt over the dir's ``bundle.mlir``).  If the
+    manual debugging (re-run dbo over the dir's ``bundle.mlir``).  If the
     rename itself fails (e.g. cross-device move), the original path is kept and
     logged.
     """

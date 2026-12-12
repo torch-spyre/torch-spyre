@@ -279,9 +279,7 @@ class TestForEachTileE2E(_DynamoResetTestCase):
             )
             with (
                 self.subTest(rows=rows, inner=inner, transpose_source=transpose_source),
-                config.patch(
-                    backend_loop_unroll=False, lx_planning=True, hbm_pool_planning=True
-                ),
+                config.patch(lx_planning=True, hbm_pool_planning=True),
                 warnings.catch_warnings(),
                 torch.inference_mode(),
             ):
@@ -343,7 +341,7 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         values = torch.zeros(4, 64, 64, dtype=torch.float16).to(DEVICE_NAME)
         indices = torch.arange(256, dtype=torch.int32).reshape(4, 64).to(DEVICE_NAME)
         initial = torch.zeros(256, 64, dtype=torch.float16).to(DEVICE_NAME)
-        with config.patch(backend_loop_unroll=False), torch.inference_mode():
+        with torch.inference_mode():
             compiled = torch.compile(scatter_carry_fn, fullgraph=True, dynamic=False)
             with self.assertRaisesRegex(
                 InductorError, "index rows require adjacent physical sticks"
@@ -382,9 +380,7 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         )
         result: dict = {}
         with (
-            config.patch(
-                backend_loop_unroll=False, lx_planning=True, hbm_pool_planning=True
-            ),
+            config.patch(lx_planning=True, hbm_pool_planning=True),
             torch.inference_mode(),
             # A cache hit would skip the pipeline this test inspects, leaving
             # ``result`` empty.
@@ -427,11 +423,7 @@ class TestForEachTileE2E(_DynamoResetTestCase):
         ):
             with (
                 self.subTest(lx_planning=lx_planning, row_outermost=row_outermost),
-                config.patch(
-                    backend_loop_unroll=False,
-                    lx_planning=lx_planning,
-                    hbm_pool_planning=True,
-                ),
+                config.patch(lx_planning=lx_planning, hbm_pool_planning=True),
                 torch.inference_mode(),
                 warnings.catch_warnings(),
             ):
@@ -2983,7 +2975,6 @@ class TestForEachTileCallerOwnedOutputE2E(_DynamoResetTestCase):
         with (
             torch.inference_mode(),
             warnings.catch_warnings(),
-            config.patch(backend_loop_unroll=False),
         ):
             warnings.simplefilter("error", FallbackWarning)
             return torch.compile(fn, fullgraph=True, dynamic=False)(*args)
@@ -3178,7 +3169,7 @@ class TestForEachTileCallerOwnedOutputE2E(_DynamoResetTestCase):
                 counters.clear()
                 x = x_cpu.to(DEVICE_NAME, dynamic={0: spec})
                 compiled = torch.compile(fn, fullgraph=True)
-                with torch.inference_mode(), config.patch(backend_loop_unroll=False):
+                with torch.inference_mode():
                     for rows in (128, 64, 512, 192):
                         x.resize_((rows, 128))
                         initial = torch.full((512, 128), 3.0, dtype=torch.float16)
@@ -3238,7 +3229,7 @@ class TestForEachTileCallerOwnedOutputE2E(_DynamoResetTestCase):
         counters.clear()
         w = w_cpu.to(DEVICE_NAME, dynamic={0: spec})
         compiled = torch.compile(fn, fullgraph=True)
-        with torch.inference_mode(), config.patch(backend_loop_unroll=False):
+        with torch.inference_mode():
             for rows in (128, 64, 512, 192):
                 w.resize_((rows, 128))
                 initial = torch.full((128, 512), 3.0, dtype=torch.float16)
@@ -3346,7 +3337,7 @@ class TestForEachTileCallerOwnedOutputE2E(_DynamoResetTestCase):
         src = _dma_to_spyre_indirect_access(src_cpu)
         compiled = torch.compile(fn, fullgraph=True)
         counters.clear()
-        with torch.inference_mode(), config.patch(backend_loop_unroll=False):
+        with torch.inference_mode():
             for trips in (trips_max, 8, 11):
                 if table.size(0) != trips:
                     table.resize_((trips, rows))

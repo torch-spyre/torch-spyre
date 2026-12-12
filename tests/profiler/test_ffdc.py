@@ -321,7 +321,7 @@ class TestFfdcCollect:
         try_collect(ValueError("primary"), logger=None)
 
     def test_try_collect_keeps_inner_category_on_nested_hooks(self):
-        # Backend sdsc/dbo-opt captures then re-raises into compile_fx.
+        # Backend sdsc/dbo captures then re-raises into compile_fx.
         with tempfile.TemporaryDirectory() as tmp:
             try:
                 raise RuntimeError("backend compiler failed")
@@ -1150,7 +1150,6 @@ class TestFfdcAsyncCompile:
 
         class _FakeSpyreConfig:
             frontend_only = False
-            backend_loop_unroll = False
             ktir_device_mlir = ""
             spyre_kernel_cache = False
 
@@ -1266,11 +1265,11 @@ class TestFfdcAsyncCompile:
         monkeypatch.setattr(ffdc_mod, "try_collect", fake_try_collect)
 
         mod, out_dir = self._load_async_compile(monkeypatch, tmp_path)
-        # Pass the pre-flight PATH check so the FFDC hook around dbo-opt runs.
+        # Pass the pre-flight PATH check so the FFDC hook around dbo runs.
         monkeypatch.setattr(
             mod.shutil,
             "which",
-            lambda name: "/fake/dbo-opt" if name == "dbo-opt" else None,
+            lambda name: "/fake/dbo" if name == "dbo" else None,
         )
 
         def fail_run(cmd, **kwargs):
@@ -1306,7 +1305,7 @@ class TestFfdcAsyncCompile:
         monkeypatch.setattr(
             mod.shutil,
             "which",
-            lambda name: "/fake/dbo-opt" if name == "dbo-opt" else None,
+            lambda name: "/fake/dbo" if name == "dbo" else None,
         )
 
         def fail_run(cmd, **kwargs):
