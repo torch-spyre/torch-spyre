@@ -1136,17 +1136,47 @@ def test_non_unified_shard_bytes_boundary():
     )
     laid_out_default = tiled([16, 64, 256], [16384, 256, 1], default_stl)
     placement = ShardedPlacement(shard_dim=0, num_shards=8, shard_device_bytes=65536)
+
+    def scheduler_node(reads, node):
+        return SimpleNamespace(
+            read_writes=SimpleNamespace(reads=[SimpleNamespace(name=r) for r in reads]),
+            get_nodes=lambda: [SimpleNamespace(node=node)],
+        )
+
+    from torch._inductor import ir as torch_ir
+
+    class FakeExternKernel(torch_ir.ExternKernel):
+        def __init__(self):
+            pass  # bypass ExternKernel.__init__; only isinstance matters
+
     graph = SimpleNamespace(
         get_output_names=lambda: {"buf_out"},
         graph_inputs={"arg0"},
-        scheduler=SimpleNamespace(mutation_real_name={"buf_mut": "arg0"}),
+        scheduler=SimpleNamespace(
+            mutation_real_name={"buf_mut": "arg0"},
+            # buf_mid is read by one in-graph compute node and one extern
+            # node (a collective or host fallback); buf_ek only by an
+            # in-graph compute node.
+            nodes=[
+                scheduler_node(["buf_mid", "buf_ek"], object()),
+                scheduler_node(["buf_mid"], FakeExternKernel()),
+            ],
+        ),
     )
     with V.set_graph_handler(graph):
         graph._spyre_sharded_placements = {
-            name: placement for name in ("buf_mid", "buf_out", "buf_mut", "arg0")
+            name: placement
+            for name in ("buf_mid", "buf_out", "buf_mut", "arg0", "buf_ek")
         }
-        # Internal intermediate: the permutation is admitted.
-        assert _non_unified_shard_bytes("buf_mid", permuted) == 65536
+        # Internal intermediate with only in-graph kernel readers: the
+        # permutation is admitted.
+        assert _non_unified_shard_bytes("buf_ek", permuted) == 65536
+        # An extern reader (a collective, a host fallback) reads the bytes
+        # on its own terms, not through the committed layout: the same
+        # permuted layout on its operand fails closed.
+        with pytest.raises(Unsupported, match="leaves the graph"):
+            _non_unified_shard_bytes("buf_mid", permuted)
+        assert _non_unified_shard_bytes("buf_mid", laid_out_default) == 65536
         # Leaving the graph (output, mutation alias, graph input): the
         # same layout fails closed, while the default layout passes.
         for name in ("buf_out", "buf_mut", "arg0"):

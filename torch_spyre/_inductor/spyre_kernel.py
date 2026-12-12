@@ -1017,26 +1017,58 @@ def _committed_layout_fits_default_chunks(
     return True
 
 
+def _has_extern_reader(scheduler, name: str) -> bool:
+    """Whether any scheduler node reading ``name`` wraps an extern kernel.
+
+    Checked on the underlying IR node (``ir.ExternKernel``), so it covers
+    every scheduler-node wrapper -- a bare ``ExternKernelSchedulerNode``
+    and an extern op inside a ``FusedSchedulerNode`` (the
+    template/MultiOutput fusion and ``FusedExternTritonKernelSchedulerNode``).
+    """
+    from torch._inductor import ir
+
+    for node in scheduler.nodes:
+        if not any(
+            getattr(dep, "name", None) == name for dep in node.read_writes.reads
+        ):
+            continue
+        for sub in node.get_nodes():
+            if isinstance(getattr(sub, "node", None), ir.ExternKernel):
+                return True
+    return False
+
+
 def _is_internal_computed_buffer(name: str) -> bool:
     """Whether every reader of ``name`` is a kernel in this graph.
 
-    The relaxed chunk rule only preserves what in-graph kernels see. A
-    graph *output* is read back by the host through the default layout of
-    its shard-local shape (the wrapper allocates it with
-    ``_spyre_empty_sharded``), and a graph *input* was written by whatever
-    produced it through the layout it arrived with, so a re-factorized
-    committed layout on either would hand those readers a different
-    arrangement of the bytes than the kernels wrote. A mutation alias
-    writes another buffer in place under that buffer's layout; fail closed
-    on those too.
+    The boundary of the relaxed chunk rule. A graph *output* is read back
+    by the host through the default layout of its shard-local shape (the
+    wrapper allocates it with ``_spyre_empty_sharded``, and the per-shard
+    copy in spyre_mem reads through ``SpyreTensorLayout(shard_size)`` --
+    the default), and a graph *input* was written by whatever produced it
+    under the layout it arrived with, so a permuted committed layout on
+    either could hand those readers a different arrangement of the bytes
+    than the kernels wrote. A mutation alias writes another buffer in
+    place under that buffer's layout; fail closed on those too.
+
+    An in-graph EXTERN reader is excluded the same way
+    (``_has_extern_reader``): a collective or a host fallback reads the
+    buffer's bytes on its own terms, not through the committed layout --
+    an elementwise all-reduce is layout-indifferent only when every rank
+    agrees on the arrangement, an all-gather or a fallback is not. No
+    path today gives such a reader a permuted sharded buffer; this fails
+    closed ahead of the collectives work making them reachable.
     """
     if name in V.graph.get_output_names():
         return False
     if name in V.graph.graph_inputs:
         return False
     scheduler = getattr(V.graph, "scheduler", None)
-    if scheduler is not None and name in scheduler.mutation_real_name:
-        return False
+    if scheduler is not None:
+        if name in scheduler.mutation_real_name:
+            return False
+        if _has_extern_reader(scheduler, name):
+            return False
     return True
 
 
