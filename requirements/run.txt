@@ -28,7 +28,7 @@ numpy==2.5.1 ; python_full_version >= '3.12'
     #   torch-spyre
 ortools==9.15.6755 ; platform_machine != 'ppc64le' and platform_machine != 's390x'
     # via torch-spyre
-pandas==3.0.5 ; platform_machine != 'ppc64le' and platform_machine != 's390x'
+pandas==3.1.2 ; platform_machine != 'ppc64le' and platform_machine != 's390x'
     # via ortools
 protobuf==6.33.6 ; platform_machine != 'ppc64le' and platform_machine != 's390x'
     # via ortools
