@@ -127,6 +127,24 @@ static void check_sharded_view(const at::Tensor& self, const SizeVec& sizes,
               "tensor to the CPU and take the view there instead.");
 }
 
+// A view in another device layout reads the same bytes through a different
+// mapping, so it cannot show a reserved tensor's data, nor keep its
+// reservation: has_intact_reservation() would accept the view's own
+// dma_sizes/dma_strides, and without the map resize_ takes the unreserved
+// path (#6513). Inductor never builds one over a reserved tensor: buffer reuse
+// skips graph inputs, and reserved outputs live to the end of the graph.
+// Called from the branch that does not inherit the map, so it refuses exactly
+// what that branch's layout comparison sends there.
+static void check_layout_change_of_reserved(
+    const SpyreTensorImpl* orig_impl, const SpyreTensorLayout& device_layout) {
+  TORCH_CHECK(orig_impl->reserved_dims.empty(),
+              "a view in a different device layout of a Spyre tensor declared "
+              "with to(\"spyre\", dynamic=...) is not supported: it would read "
+              "the reserved buffer through another layout. tensor layout=",
+              orig_impl->spyre_layout.toString(),
+              ", requested layout=", device_layout.toString());
+}
+
 //
 // templated for ArrayRef<int64_t> and SmallVector<int64_t> use cases
 //
@@ -251,10 +269,11 @@ at::Tensor as_strided_with_layout(const at::Tensor& self, c10::IntArrayRef size,
     spyre_impl->dma_sizes = orig_impl->dma_sizes;
     spyre_impl->dma_strides = orig_impl->dma_strides;
     // Only here: dma_sizes/dma_strides still describe the original allocation,
-    // so has_intact_reservation() stays meaningful. In the else branch they
-    // are reset to this view's own shape and the check would pass trivially.
+    // so has_intact_reservation() stays meaningful. The else branch refuses a
+    // reserved tensor (check_layout_change_of_reserved).
     spyre_impl->reserved_dims = orig_impl->reserved_dims;
   } else {
+    check_layout_change_of_reserved(orig_impl, device_layout);
     spyre_impl->dma_sizes = size.vec();
     spyre_impl->dma_strides = stride.vec();
   }
@@ -308,8 +327,10 @@ at::Tensor reinterpret_tensor_with_layout(const at::Tensor& self,
     spyre_tensor_impl_->dma_strides = orig_impl->dma_strides;
     // As in as_strided_with_layout: only here do dma_sizes/dma_strides still
     // describe the original allocation, so the intact check stays meaningful.
+    // The else branch refuses a reserved tensor.
     spyre_tensor_impl_->reserved_dims = orig_impl->reserved_dims;
   } else {
+    check_layout_change_of_reserved(orig_impl, stl);
     spyre_tensor_impl_->dma_sizes = size.vec();
     spyre_tensor_impl_->dma_strides = stride.vec();
   }
@@ -360,6 +381,10 @@ at::Tensor spyre_unfold(const at::Tensor& self, int64_t dimension, int64_t size,
   result_impl->spyre_layout = orig_impl->spyre_layout;
   result_impl->dma_sizes = orig_impl->dma_sizes;
   result_impl->dma_strides = orig_impl->dma_strides;
+  // As in spyre_alias_with_sizes_and_strides. unfold always adds a dim, so the
+  // view is never intact: get_reserved_dims() returns nullopt and resize_
+  // raises instead of taking the unreserved path (#6513).
+  result_impl->reserved_dims = orig_impl->reserved_dims;
 
   return result;
 }

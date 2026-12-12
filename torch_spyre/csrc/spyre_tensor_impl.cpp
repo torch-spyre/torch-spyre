@@ -356,8 +356,25 @@ SpyreTensorLayout get_spyre_tensor_layout(const at::Tensor& tensor) {
 
 void set_spyre_tensor_layout(const at::Tensor& tensor,
                              const SpyreTensorLayout& stl) {
-  spyre_impl_or_reject(tensor, "set_spyre_tensor_layout", kLayoutAdvice)
-      ->spyre_layout = stl;
+  auto* impl =
+      spyre_impl_or_reject(tensor, "set_spyre_tensor_layout", kLayoutAdvice);
+  // A reserved tensor's layout is sized for the declared max, and resize_
+  // keeps it. has_intact_reservation() does not compare layouts, so a new
+  // layout would leave the reservation reported over a layout it does not
+  // describe. Inductor emits this call after relayouting a mutated graph
+  // input, but only after the kernel has written the input in the new
+  // layout, so raising here cannot undo that write. propagate_layouts
+  // therefore refuses that compile for any input that carries_reservation()
+  // (the declared tensor, or a detach() or view of it); this check is the
+  // backstop. Strict ==, unlike the view checks: new valid extents change
+  // what the tensor reports.
+  TORCH_CHECK(impl->reserved_dims.empty() || stl == impl->spyre_layout,
+              "set_spyre_tensor_layout: changing the device layout of a "
+              "Spyre tensor declared with to(\"spyre\", dynamic=...) is not "
+              "supported. tensor layout=",
+              impl->spyre_layout.toString(),
+              ", requested layout=", stl.toString());
+  impl->spyre_layout = stl;
 }
 
 std::vector<int64_t> get_spyre_tensor_sizes(const at::Tensor& tensor) {
@@ -386,6 +403,14 @@ std::optional<std::map<int64_t, ReservedDimInfo>> get_reserved_dims(
     return std::nullopt;
   }
   return impl->reserved_dims;
+}
+
+bool carries_reservation(const at::Tensor& tensor) {
+  if (!tensor.is_privateuseone()) {
+    return false;
+  }
+  auto* impl = dynamic_cast<SpyreTensorImpl*>(tensor.unsafeGetTensorImpl());
+  return impl != nullptr && !impl->reserved_dims.empty();
 }
 
 };  // namespace spyre

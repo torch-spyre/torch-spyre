@@ -39,13 +39,18 @@ import torch
 import torch.nn.functional as F
 from torch._dynamo.utils import counters
 from torch._inductor.exc import InductorError
-from torch._inductor.utils import fresh_cache
+from torch._inductor.utils import fresh_cache, run_and_get_code
 
 from utils_inductor import expects_raise
 
 import torch_spyre  # noqa: F401
 import torch_spyre._inductor.config as spyre_config
-from torch_spyre._C import get_device_dtype, get_spyre_tensor_layout, SpyreTensorLayout
+from torch_spyre._C import (
+    get_device_dtype,
+    get_reserved_dims,
+    get_spyre_tensor_layout,
+    SpyreTensorLayout,
+)
 from torch_spyre._inductor.wsr import for_each_tile
 from torch_spyre.execution.kernel_cache import get_cache_root_dir
 
@@ -111,6 +116,70 @@ def test_a_plain_op_over_the_declared_dim_is_refused(case):
 
     with pytest.raises(InductorError, match="outside any for_each_tile loop"):
         torch.compile(fn)(y)
+
+
+def _write_mid_stick(x, y):
+    # A write that starts mid-stick: Inductor relayouts the mutated input x and
+    # emits set_spyre_tensor_layout(x, alt_stl) after the copy-back
+    # (emit_layout_restores), as in test_slice_stick_mutation_layout_update.
+    z = x[..., 32:96].copy_(y)
+    return y + z
+
+
+# The x and y shapes. The mid-stick write relayouts x in both: in 2D the stick
+# moves onto dim 0, in 3D onto dim 1.
+MUTATED_INPUT_SHAPES = {
+    "2d": ((560, 256), (560, 64)),
+    "3d": ((140, 192, 256), (140, 192, 64)),
+}
+
+# How the declared tensor reaches the graph. Each keeps the reservation map but
+# not Dynamo's mark_dynamic, so the compile is static and no declared-dim
+# refusal applies: only the relayout refusal can stop it. "row_view" drops one
+# granule of rows, so the view no longer matches the allocation and
+# get_reserved_dims() reports None for it.
+RESERVED_ALIASES = {
+    "detach": lambda x: x.detach(),
+    "row_view": lambda x: x[: x.size(0) - 70],
+}
+
+
+@pytest.mark.parametrize("alias", sorted(RESERVED_ALIASES))
+@pytest.mark.parametrize("shape", sorted(MUTATED_INPUT_SHAPES))
+@expects_raise
+def test_a_relayout_of_a_reserved_input_is_refused_at_compile(shape, alias):
+    """A graph that would relayout an input carrying a reservation is refused
+    at compile.
+
+    On a plain input the same graph emits set_spyre_tensor_layout. The wrapper
+    runs that call after the kernel has written the input in the new layout, so
+    the runtime check in set_spyre_tensor_layout (#6684) would raise too late,
+    over bytes already in the new layout. This pins that propagate_layouts
+    refuses first, so the input's data, layout and reservation are untouched.
+    The runtime check stays a backstop, tested directly in
+    test_set_layout_on_declared_tensor_is_refused.
+    """
+    x_shape, y_shape = MUTATED_INPUT_SHAPES[shape]
+    spec = {"min": 70, "max": 630, "granularity": 70}
+
+    plain_x = torch.rand(x_shape, dtype=torch.float16).to(DEVICE)
+    plain_y = torch.rand(y_shape, dtype=torch.float16).to(DEVICE)
+    compiled = torch.compile(_write_mid_stick, fullgraph=True)
+    _, codes = run_and_get_code(compiled, plain_x, plain_y)
+    assert any("set_spyre_tensor_layout(" in code for code in codes)
+
+    torch._dynamo.reset()
+    x = torch.rand(x_shape, dtype=torch.float16).to(DEVICE, dynamic={0: spec})
+    x_in = RESERVED_ALIASES[alias](x)
+    y = torch.rand((x_in.size(0), *y_shape[1:]), dtype=torch.float16).to(DEVICE)
+    before = x.cpu()
+    layout = str(get_spyre_tensor_layout(x))
+    with pytest.raises(InductorError, match="carries a reservation"):
+        torch.compile(_write_mid_stick, fullgraph=True)(x_in, y)
+    assert str(get_spyre_tensor_layout(x)) == layout
+    assert str(get_spyre_tensor_layout(x_in)) == layout
+    assert get_reserved_dims(x) == {0: spec}
+    torch.testing.assert_close(x.cpu(), before, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("case", sorted(PLAIN_CASES))

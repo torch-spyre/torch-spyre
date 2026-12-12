@@ -428,6 +428,16 @@ std::vector<int64_t> get_spyre_tensor_strides(const at::Tensor& tensor);
 std::optional<std::map<int64_t, ReservedDimInfo>> get_reserved_dims(
     const at::Tensor& tensor);
 
+/**
+ * Whether the tensor carries a to("spyre", dynamic=...) reservation map,
+ * intact or not: true for the declared tensor and for a detach() or any view
+ * of it, which get_reserved_dims() reports as nullopt once the view no longer
+ * matches the allocation. The layout-change checks (set_spyre_tensor_layout,
+ * the view constructors) refuse on this, so a compile-time check that must
+ * agree with them reads this too. Never throws.
+ */
+bool carries_reservation(const at::Tensor& tensor);
+
 }  // namespace spyre
 
 // Must be in namespace std so std::unordered_map/set find it automatically.

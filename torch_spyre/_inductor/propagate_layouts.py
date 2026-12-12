@@ -56,6 +56,7 @@ from torch_spyre._C import (
     DataFormats,
     ElementArrangement,
     SpyreTensorLayout,
+    carries_reservation,
     get_device_dtype,
     get_elem_in_stick,
 )
@@ -3958,6 +3959,9 @@ def propagate_spyre_tensor_layouts(
     graph: GraphLowering,
 ) -> None:
     operations = graph.operations
+    # Graph inputs that carry a tensor.to("spyre", dynamic=...) reservation,
+    # intact or not. A relayout of one is refused below.
+    reserved_inputs: set[str] = set()
     # Convert InputBuffers from FixedLayout to SpyreTensorLayouts
     if len(graph.graph_input_names) > 0:
         if getattr(graph, "parent", None) is not None:
@@ -4046,6 +4050,8 @@ def propagate_spyre_tensor_layouts(
                 )
             for name, real_input in zip(graph.graph_input_names, real_inputs):
                 if isinstance(real_input, torch.Tensor):
+                    if carries_reservation(real_input):
+                        reserved_inputs.add(name)
                     stl = real_input.device_tensor_layout()
                     placement = (
                         placement_from_tensor(real_input) if stl is not None else None
@@ -4201,6 +4207,24 @@ def propagate_spyre_tensor_layouts(
                                 f"offset-free sub-stick write to graph input "
                                 f"{target_name} is not yet supported (write stick "
                                 f"{write_stick!r}, size={target_layout.size})"
+                            )
+                        # The relayout ends in set_spyre_tensor_layout, which the
+                        # wrapper emits after the kernel has already written the
+                        # input in alt_stl. For a reserved tensor that call raises,
+                        # but too late: the tensor and its aliases keep the old
+                        # layout over bytes in the new one. A detach() or view of a
+                        # declared tensor keeps the reservation but not the
+                        # mark_dynamic, so no declared-dim refusal catches it.
+                        # Refuse it here instead.
+                        if target_name in reserved_inputs:
+                            raise Unsupported(
+                                f"graph input {target_name} needs a relayout for "
+                                f"this write ({target_stl!r} -> {alt_stl!r}), but "
+                                f"it carries a reservation from "
+                                f'tensor.to("spyre", dynamic=...) (it is the '
+                                f"declared tensor, or a detach() or view of it), "
+                                f"and a reserved tensor keeps the layout it was "
+                                f"allocated with."
                             )
                         # A graph input holds only one device layout.
                         graph_input.layouts = [alt_stl]
