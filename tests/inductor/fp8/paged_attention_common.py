@@ -299,7 +299,7 @@ KNOWN_FAILURES = [
         _C_IN_SIZE_ASSERT,
         "#3732: propagate_layouts asserts len(c_in_size) == len(projected_dim_order) "
         "for quantize_fp8_with_scale after the reshape before o_proj (attention "
-        "with the FP8 KV cache; the cat followed by a dtype cast, #6263, now lowers)",
+        "with the FP8 KV cache)",
     ),
     _KnownFailure(
         "test_append_token_column",

@@ -1520,7 +1520,8 @@ _SORT_CASES = {
         False,
     ),
     # Sort dims over TOPK_MAX_K (128): spyre_topk peels them in chunks of 128.
-    # 165 leaves 37, padded to 40 so the last chunk splits across cores.
+    # 165 is rounded up to 256 (the input back-padded with -inf), peels as
+    # 128 + 128, and is narrowed back to 165.
     "2d_ties_peeling_n165_dim0_desc": (
         lambda dt: _sort_ties((165, 32), 11, dt),
         0,
@@ -2788,8 +2789,8 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     256,
                     0,
                 ),
-                # k=165 peels as 128 + 37, and 37 is padded to 40 so the last
-                # chunk splits across cores. fp16, along the non-stick dim.
+                # k=165 is rounded up to 256, peels as 128 + 128, and is narrowed
+                # back to 165. fp16, along the non-stick dim.
                 "2d_k165_dim_0_peeling_padded_fp16": (
                     unique_randn_along_dim((256, 64), dim=0),
                     165,
@@ -2829,7 +2830,8 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     0,
                     False,
                 ),
-                # Smallest, peeled as 128 + 37 (padded to 40) and narrowed back.
+                # Smallest: k=165 rounded up to 256, peeled as 128 + 128 and
+                # narrowed back to 165.
                 "2d_k165_dim_0_peeling_padded_smallest_fp32": (
                     unique_randn_along_dim((256, 64), dim=0, dtype=torch.float32),
                     165,
@@ -3238,7 +3240,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     for dtype, suffix in _SORT_DTYPES
                     for name, (make, dim, descending) in _SORT_CASES.items()
                 },
-                # Sort-dim sizes 999 (unsplittable remainder) and 1024 (the fp16
+                # Sort-dim sizes 999 (rounded up to 1024) and 1024 (the fp16
                 # limit, FP16_TOPK_MAX_DIM). 1-D and sort along the stick dim are
                 # fp32 only: a 1-D fp16 sort of 1024 exceeds the per-core span.
                 **{
@@ -3274,7 +3276,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     False,
                 ),
                 "int32_dim0_desc": (_sort_ties((64, 8), 11, torch.int32), 0, True),
-                # n=192 peels as 128 + 64.
+                # n=192 is rounded up to 256 and peels as 128 + 128.
                 "int64_peeling_n192_dim0": (
                     _sort_ties((192, 32), 11, torch.int64),
                     0,
@@ -3291,8 +3293,9 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     0,
                     True,
                 ),
-                # n=129 peels as 128 + 1. The last chunk reaches the real -inf and
-                # re-takes an element already taken, so the index is duplicated.
+                # n=129 is rounded up to 256 and peels as 128 + 128. The last chunk
+                # reaches the real -inf and re-takes an element already taken, so
+                # the index is duplicated.
                 "2d_dim0_n129_peeled_neginf_desc_fp32": (
                     unique_randn_along_dim(
                         (129, 32), dim=0, dtype=torch.float32
@@ -3300,8 +3303,9 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     0,
                     True,
                 ),
-                # n=257 peels as 128 + 128 + 1. Ascending, the NaN ranks last and
-                # a masked element takes its place: +inf with a duplicated index.
+                # n=257 is rounded up to 384 and peels as 3 x 128. Ascending, the
+                # NaN ranks last and a masked element takes its place: +inf with a
+                # duplicated index.
                 "2d_dim0_n257_peeled_nan_asc_fp32": (
                     unique_randn_along_dim(
                         (257, 32), dim=0, dtype=torch.float32
@@ -5846,6 +5850,32 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 "fp32": (
                     cached_randn((33,), dtype=torch.float32),
                     cached_randn((33,), dtype=torch.float32, differentiation="b"),
+                ),
+            },
+        },
+        (
+            "test_cat_dtype_cast_consumer",
+            "test_cat_dtype_cast_consumer_cpu",
+        ): {
+            "ops_dict": {
+                "int32": torch.int32,
+                "int64": torch.int64,
+            },
+            "param_sets": {
+                "192x32": (
+                    torch.randint(0, 100, (192, 32)).to(torch.float16),
+                    torch.randint(0, 100, (192, 32)).to(torch.float16),
+                ),
+            },
+        },
+        (
+            "test_cat_fp32_promotion_consumer",
+            "test_cat_fp32_promotion_consumer_cpu",
+        ): {
+            "param_sets": {
+                "1x16x64x128": (
+                    cached_randn((1, 16, 64, 128), dtype=torch.float16),
+                    cached_randn((1, 1, 64, 128), dtype=torch.float32),
                 ),
             },
         },
@@ -15157,6 +15187,20 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             return op(torch.cat([a, b]))
 
         self.compare_with_cpu(fn, a, b)
+
+    @pytest.mark.filterwarnings("ignore:Backend Spyre does not support int64")
+    def test_cat_dtype_cast_consumer_cpu(self, op, a, b):
+        def fn(a, b):
+            return torch.cat([a, b], dim=0).to(op).to(torch.float16)
+
+        self.compare_with_cpu(fn, a, b, run_eager=False, atol=0, rtol=0)
+
+    def test_cat_fp32_promotion_consumer_cpu(self, x, scale):
+        def fn(x, scale):
+            rotated = torch.cat((-x[..., 64:], x[..., :64]), dim=-1)
+            return (rotated * scale).to(x.dtype)
+
+        self.compare_with_cpu(fn, x, scale, run_eager=False)
 
     def test_stack_after_unaligned_split_cpu(self, x):
         """``torch.stack`` of per-chunk sums after an unaligned split (#3916).
