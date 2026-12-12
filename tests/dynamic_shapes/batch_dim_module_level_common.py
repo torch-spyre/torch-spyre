@@ -149,18 +149,6 @@ _FP8_INDUCTOR_BUF = (
     "FP8 linear in for_each_tile: KeyError No FX node for while_loop_body_graph_0_0_buf9 in split_multi_ops, #6698",
     InductorError,
 )
-_INDEX_COPY_IN_LOOP = (
-    "index_copy_ in for_each_tile: Unsupported indirect symbol tmp0 not found in indirect_sizes, #6483 / #6412",
-    InductorError,
-)
-_KV_CACHE_WRITE_FAIL = (
-    "index_copy_ on a cloned 4-D KV block in for_each_tile with a matmul-computed source compiles but writes the wrong slot row on Spyre (output mismatches CPU), #6412",
-    AssertionError,
-)
-_KV_CACHE_WRITE_DROPPED = (
-    "index_copy_ on a cloned 4-D KV block in for_each_tile with a matmul-computed source compiles but drops the write on Spyre: the slot keeps the old cache value, so attention reads stale K/V (output mismatches CPU), #6412",
-    AssertionError,
-)
 _VISION_POOL_PROJ_FAIL = (
     "reshape(9, -1, C).sum(0) in for_each_tile: AssertionError Unsupported coordinate expression 64*c2/9 (non-unit fraction in views.py Term.from_coordinate), #1353",
     InductorError,
@@ -841,6 +829,8 @@ class Case:
     ] = None
     # (issue, message regex): a stable compile-time rejection, asserted not xfailed.
     reject: Optional[tuple[str, str]] = None
+    # A failure that kills the process (device page fault) is a skip, not an xfail.
+    skip_reason: str = ""
     note: str = ""  # models / modules this single test stands in for
 
     def __post_init__(self):
@@ -1821,7 +1811,6 @@ CASES: tuple[Case, ...] = (
         chunked_reference=True,
         # exact: KV-cache write copies rows, no arithmetic
         ref_native_dtype=True,
-        xfail_reason=_INDEX_COPY_IN_LOOP,
         note="Models: Mistral, Ministral",
     ),
     Case(
@@ -1977,7 +1966,6 @@ CASES: tuple[Case, ...] = (
         n_dyn=3,
         n_carry=2,
         chunked_reference=True,
-        xfail_reason=_INDEX_COPY_IN_LOOP,
         note="Models: Granite 4.1, Granite 4.2, Granite 3.3 FP8",
     ),
     Case(
@@ -2032,7 +2020,10 @@ CASES: tuple[Case, ...] = (
         _make_gemma4_attn_inputs,
         op="attention",
         n_dyn=6,
-        xfail_reason=_KV_CACHE_WRITE_FAIL,
+        skip_reason=(
+            "device page fault (kills the process) in index_copy_ into a KV "
+            "block in for_each_tile, #7169"
+        ),
     ),
     Case(
         "gemma4_moe",
@@ -2057,7 +2048,6 @@ CASES: tuple[Case, ...] = (
         op="matmul",
         n_dyn=4,
         chunked_reference=True,
-        xfail_reason=_KV_CACHE_WRITE_DROPPED,
     ),
     Case(
         "gemma4_vision_pool_proj",
