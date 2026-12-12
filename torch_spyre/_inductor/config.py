@@ -113,6 +113,14 @@ def pool_allocated_by_frontend() -> bool:
 # lowering does not yet support (grouped/transposed/non-fp16).
 conv2d_direct_lowering: bool = os.environ.get("SPYRE_CONV2D_DIRECT", "0") == "1"
 
+# Allow the pool lowering to accept a geometrically unsafe shape: batch > 1
+# with a size-1 spatial output, whose result reads from the wrong batch (the
+# guard in lowering.py says which shapes are correct). It lives here, not as
+# an os.environ read next to the guard, so that save_config_portable folds it
+# into the Inductor cache key: the guard decides whether the lowering raises,
+# so an entry compiled under one value must not be reused under the other.
+pool_unsafe: bool = os.environ.get("TORCH_SPYRE_POOL_UNSAFE", "0") == "1"
+
 # Extend the phase-2 matmul perf reorder (NDO) to the matmul's own output
 # buffer in addition to its input buffers. Off by default until the
 # interaction with downstream span limits is fully validated.
