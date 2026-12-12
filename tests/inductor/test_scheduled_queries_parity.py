@@ -17,15 +17,17 @@
 the scheduler's own accesses, on real compiles.
 
 The cases of ``test_loop_queries_parity`` are compiled on the device with LX
-planning on and off. At the pool's call site (``_compute_live_ranges``, once per
+planning on and off. At the pool's call site (``_bundle_live_ranges``, once per
 bundle) a ``ScheduledProgram`` is built over the same nodes, and for every pool
 candidate:
 
-- its ``storage_live_interval``, projected from slots onto the bundle's direct
-  children (``step_of``), must lie inside today's range. Today's rule treats a
-  counted loop as one opaque step, so the program may only narrow it: an interval
-  that reaches outside would keep a lifetime the pool does not, a sign the
-  program sees accesses the pool's rule misses;
+- the pool's range is the program's ``storage_live_interval``, in slots;
+- that interval, projected from slots onto the bundle's direct children
+  (``step_of``), must lie inside the range of the pool's former rule
+  (``legacy_pool_live_ranges``, the oracle). That rule treats a counted loop as one
+  opaque step, so the program may only narrow it: an interval that reaches outside
+  would keep a lifetime the old rule did not, a sign the program sees accesses the
+  old rule misses;
 - every access the scheduler records to the candidate's storage (the names that
   share its allocation) must lie inside its ``storage_live_interval``, in slots: a
   leaf's ``read_writes`` at its slot, and a loop node's own reads over the loop's
@@ -38,11 +40,15 @@ candidate:
   outside; not a body temporary), one whose first access in the body is a read
   (born outside the loop),
   and a carry of the loop that holds its update directly. Also judged from the
-  scheduler's records, so a widening the program drops fails it.
+  scheduler's records, so a widening the program drops fails it. A storage
+  written tile by tile must be live over the outermost loop the write advances
+  in, read with ``loop_facts``' affine reading (``advancing_spans``) rather than
+  the engine's own check.
 
-Together these are what A4b relies on, since the pool will free a block at the
-interval's end. Not checked from the records: an advancing write read after its
-loop (which tile a write lands in is the engine's own judgment).
+Together these are what A4b relies on, since the pool frees a block at the
+interval's end. ``test_live_storages_never_share_pool_bytes`` checks the
+placement against those intervals: the allocator and alias grouping, not the
+intervals themselves.
 
 It also checks that no allocation-only op is scheduled inside a loop of a pool
 bundle, and that a program over the whole schedule answers: where it holds an
@@ -57,16 +63,23 @@ from unittest import mock
 
 import pytest
 from torch._inductor.scheduler import FusedSchedulerNode
+from torch._inductor.virtualized import V
 
 from torch_spyre._inductor import config
 from torch_spyre._inductor import hbm_pool_planning as hbm
 from torch_spyre._inductor import passes as ts_passes
 from torch_spyre._inductor.fusion import _is_hoistable_node
 from torch_spyre._inductor.loop_facts import is_looped, loop_depth
+from torch_spyre._inductor.pass_utils import op_read_writes
 from torch_spyre._inductor.scheduled_queries import ScheduledProgram
 from torch_spyre._inductor.scheduler import CountedLoopSchedulerNode
 
-from test_loop_queries_parity import _CASES
+from legacy_pool_live_ranges import compute_live_ranges as legacy_live_ranges
+from test_loop_queries_parity import (
+    _CASES,
+    _storages_written_through,
+    advancing_spans,
+)
 from test_loop_scheduler_review import _compile
 
 
@@ -110,9 +123,10 @@ def _whole_schedule_record(nodes) -> dict:
     return record
 
 
-def _bundle_record(nodes, ranges, alloc_id_of) -> dict:
-    """Both answers for every candidate of one bundle, or the error the program
-    raised (reported by the test rather than failing the compile)."""
+def _bundle_record(nodes, ranges, alloc_id_of, taken) -> dict:
+    """Both answers for every candidate of one bundle (``ranges`` from the old
+    rule, ``taken`` the ranges the pool used), or the error the program raised
+    (reported by the test rather than failing the compile)."""
     try:
         program = ScheduledProgram(nodes, alloc_id_of=alloc_id_of)
         candidates = {}
@@ -121,7 +135,12 @@ def _bundle_record(nodes, ranges, alloc_id_of) -> dict:
             projected = (
                 None if iv is None else (program.step_of(iv[0]), program.step_of(iv[1]))
             )
-            candidates[name] = {"pool": (start, end), "program": projected}
+            candidates[name] = {
+                "pool": (start, end),
+                "program": projected,
+                "slots": iv,
+                "taken": taken.get(name),
+            }
         accesses = _scheduler_accesses(nodes, program)
         for name, c in candidates.items():
             alloc_id = alloc_id_of(name)
@@ -186,7 +205,9 @@ def _widening_misses(nodes, program, alloc_id_of) -> dict[str, tuple]:
     records, not the engine: a storage the loop node itself reads (its count
     buffer, external reads; not a body temporary), one whose first access in the body is a read (born
     outside the loop, or carried round the back edge), and a carry the IR loop
-    declares, are read again on the next trip."""
+    declares, are read again on the next trip. A storage written tile by tile is
+    live over the outermost loop its write advances in (``advancing_spans``, read
+    through ``loop_facts``, not the engine)."""
     slots = {id(leaf): program.slot(leaf) for leaf in program.ops()}
     spans: dict[int, list[int]] = {}
     for leaf in program.ops():
@@ -247,6 +268,16 @@ def _widening_misses(nodes, program, alloc_id_of) -> dict[str, tuple]:
 
     for snode in nodes:
         visit(snode)
+    # The engine program over the loop shells: its slots are the scheduled ones.
+    engine = program._program
+    written: set[str] = set()
+    for op in engine.ops():
+        if engine.loops_of(op) and not program._exempt(op):
+            written.update(d.name for d in op_read_writes(op).writes)
+            written.update(_storages_written_through(op))
+    for name in sorted(written):
+        for span in advancing_spans(engine, name):
+            require(name, span, "advancing write")
     return misses
 
 
@@ -290,12 +321,24 @@ def _at_pool(case: str, lx: bool) -> list[dict]:
     if key in _RESULTS:
         return _RESULTS[key]
     records: list[dict] = []
-    real = hbm._compute_live_ranges
+    real = hbm._bundle_live_ranges
 
     def live_ranges(nodes, pool_candidates, alloc_id_of):
-        ranges = real(nodes, pool_candidates, alloc_id_of)
-        records.append(_bundle_record(nodes, ranges, alloc_id_of))
-        return ranges
+        taken = real(nodes, pool_candidates, alloc_id_of)
+        legacy = legacy_live_ranges(nodes, pool_candidates, alloc_id_of)
+        record = _bundle_record(nodes, legacy, alloc_id_of, taken)
+        # What the byte check needs: the pool writes "hbm_pool" into each
+        # allocation dict after this returns, so the dict is read after compile.
+        record["placement"] = {
+            name: (
+                iv,
+                hbm._compute_size_bytes(name),
+                V.graph.get_buffer(name).get_layout().allocation,
+            )
+            for name, iv in taken.items()
+        }
+        records.append(record)
+        return taken
 
     post_fusion = ts_passes.CustomPostFusionPasses.__call__
 
@@ -313,7 +356,7 @@ def _at_pool(case: str, lx: bool) -> list[dict]:
                 config.patch({"lx_planning": lx, "hbm_pool_planning": True})
             )
             stack.enter_context(
-                mock.patch.object(hbm, "_compute_live_ranges", live_ranges)
+                mock.patch.object(hbm, "_bundle_live_ranges", live_ranges)
             )
             stack.enter_context(
                 mock.patch.object(
@@ -377,6 +420,37 @@ def test_storage_interval_inside_pool_range(case, lx):
         or not (c["pool"][0] <= c["program"][0] and c["program"][1] <= c["pool"][1])
     }
     assert not outside, f"{case} (lx={lx}): program interval outside pool: {outside}"
+    not_taken = {
+        f"bundle{i}:{name}": (c["taken"], c["slots"])
+        for i, r in enumerate(records)
+        for name, c in r["candidates"].items()
+        if c["taken"] != c["slots"]
+    }
+    assert not not_taken, (
+        f"{case} (lx={lx}): pool range is not the program's: {not_taken}"
+    )
+
+
+@pytest.mark.parametrize("case, lx", _PARAMS)
+def test_live_storages_never_share_pool_bytes(case, lx):
+    """Two pooled storages whose slot intervals overlap are live at once, so their
+    pool bytes ``[offset, offset + size)`` must be disjoint. Aliases share one
+    allocation dict and are one storage."""
+    clashes = []
+    for i, r in enumerate(_at_pool(case, lx)):
+        storages: dict[int, tuple] = {}
+        for name, (iv, size, allocation) in r.get("placement", {}).items():
+            offset = allocation.get("hbm_pool")
+            if offset is not None:
+                storages.setdefault(id(allocation), (name, iv, offset, size))
+        placed = sorted(storages.values())
+        for j, (a, a_iv, a_off, a_size) in enumerate(placed):
+            for b, b_iv, b_off, b_size in placed[j + 1 :]:
+                live_together = a_iv[0] <= b_iv[1] and b_iv[0] <= a_iv[1]
+                share_bytes = a_off < b_off + b_size and b_off < a_off + a_size
+                if live_together and share_bytes:
+                    clashes.append((f"bundle{i}", a, a_iv, b, b_iv))
+    assert not clashes, f"{case} (lx={lx}): {clashes}"
 
 
 @pytest.mark.parametrize("case, lx", _PARAMS)

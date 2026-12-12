@@ -867,7 +867,8 @@ def test_relayout_attribution_lands_on_the_relayout_op(monkeypatch):
 def test_build_report_prices_a_non_member_in_a_body_every_trip(monkeypatch):
     """The trip is the program's, so an op with no ``loop_member`` placed in a
     built body runs every trip."""
-    from test_loop_queries import _Op, _node
+    from loop_stub_ops import _Op
+    from test_loop_queries import _node
 
     class _Stub(_Op):
         pass
