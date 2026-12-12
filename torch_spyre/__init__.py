@@ -462,6 +462,18 @@ def _autoload_impl():
     # cache_size_limit says.
     torch._dynamo.config.accumulated_cache_size_limit = 1024
 
+    # torch keeps these assignments, and unsafe_marked_cacheable_functions from the
+    # inductor autoload above, for this thread only. Make them the defaults of the
+    # threads that start later too, such as a worker thread that compiles.
+    import torch._inductor.config
+
+    from torch_spyre._thread_config import set_for_all_threads
+
+    set_for_all_threads(
+        torch._dynamo.config, ("recompile_limit", "accumulated_recompile_limit")
+    )
+    set_for_all_threads(torch._inductor.config, ("unsafe_marked_cacheable_functions",))
+
     # Report recompiles that break a declared range (TORCH_SPYRE_RECOMPILE_CHECK).
     from torch_spyre._inductor.recompile_check import install_recompile_check
 
