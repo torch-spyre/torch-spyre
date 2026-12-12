@@ -1873,8 +1873,16 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     .bfloat16()
                     .half(),
                 ),
+                # In the domain, so that the sum over dim 0 in the LX reduction
+                # copy is finite and compares values, not NaN.
                 "wide_fp16": (
-                    (cached_randn((256,), differentiation="log1p_wide_fp16") * 4)
+                    (
+                        cached_randn(
+                            (256,), abs=True, differentiation="log1p_wide_fp16"
+                        )
+                        * 4
+                        - 0.99
+                    )
                     .bfloat16()
                     .half(),
                 ),
@@ -1892,10 +1900,15 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     .half(),
                 ),
                 # No +inf: DLFloat16 holds it as its largest value, so log1p(+inf)
-                # is finite on device, as log(+inf) is.
+                # is finite on device, as log(+inf) is. The row of zeros keeps
+                # each value in its own column of the LX reduction copy's sum over
+                # dim 0, so a NaN does not hide the other columns.
                 "special_fp16": (
                     torch.tensor(
-                        [0.0, -0.0, -1.0, -1.5, -math.inf, math.nan],
+                        [
+                            [0.0, -0.0, -1.0, -1.5, -math.inf, math.nan],
+                            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        ],
                         dtype=torch.float16,
                     ),
                 ),
@@ -15574,8 +15587,8 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
         elif beta * x.max() <= -2.0:
             # Every output here is below 0.13, under the default atol of 0.1, so an
             # all-zero result would pass. Bound the error relative to the value
-            # instead: 2% covers fp16 rounding of e^x and of log1p.
-            self.compare_with_cpu(fn, x, atol=1e-7, rtol=2e-2)
+            # instead: 1% covers fp16 rounding of e^x and of log1p.
+            self.compare_with_cpu(fn, x, atol=1e-7, rtol=1e-2)
         else:
             self.compare_with_cpu(fn, x)
 
