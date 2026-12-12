@@ -30,6 +30,9 @@ Pass 1 — ``reorder_nonstick_dims``
     gather IA constraint
       The indirectly-indexed dimension of a gather value tensor must sit at
       device position 0.  This is a hardware requirement, not a hint.
+    gather index constraint
+      Device dims a gather's index read holds constant (one row of a 2-D
+      index) must sit outside the dims it walks.  Same reason.
     scatter IA constraint
       The scattered dimension of a scatter destination must sit at device
       position 0.  Same reason.
@@ -866,18 +869,68 @@ def _compute_gather_ia_constraint(
     return new_stl, {0}
 
 
+def _compute_gather_index_constraint(
+    buf: Any,
+    dep: MemoryDep,
+    sizes: Any,
+) -> tuple[SpyreTensorLayout, set[int]] | None:
+    """Put the device dims a gather's index read holds constant outermost.
+
+    Reading one row of a default-layout ``[R, T]`` index (``idx[r]``) leaves
+    the row dim, at a constant coordinate, between the stick-block dim and the
+    stick dim of T. SuperDSC encodes that dim as an offset and a backGap, but
+    the backend's indirect access ignores the backGap on an index tensor
+    (torch-spyre#BACKGAP_ISSUE) and steps through its sticks as if they were
+    adjacent, so from the second stick on it reads indices from the other
+    rows. Once the backend honours the gap, this constraint and the relayout
+    copy it costs a graph input can go.
+
+    Returns (new_stl, pinned positions), or None if no non-unit constant dim
+    lies inside a non-unit walked one.
+    """
+    stl = _buf_stl(buf)
+    if stl is None:
+        return None
+    try:
+        # No op=: trip counters stay symbolic, so a dim only a tiling loop
+        # walks counts as walked and is left alone (such a loop is rejected by
+        # SpyreKernel._check_indirect_index_step instead). Pinning them to trip
+        # zero would change which gathers this constraint covers.
+        coords = device_coordinates(stl, dep, sizes)
+    except Unsupported:
+        return None
+    stick_pos = len(coords) - 1
+    if not coords[stick_pos].free_symbols:
+        return None
+    held = [i for i in range(stick_pos) if not coords[i].free_symbols]
+    walked = [i for i in range(stick_pos) if coords[i].free_symbols]
+    size = stl.device_size
+    if not any(w < h and size[w] > 1 and size[h] > 1 for h in held for w in walked):
+        return None
+    logger.info(
+        "nonstick_dim_order: gather index constraint on %s — constant dims %s "
+        "outermost",
+        buf.get_name(),
+        held,
+    )
+    return _permute_stl(stl, held + walked + [stick_pos]), set(range(len(held)))
+
+
 def _apply_gather_ia_constraints(
     op: ComputedBuffer,
+    index_names: set[str],
     access_subs: Any,
     sizes: Any,
     seen: set[tuple[str, str]],
     pinned_dims: dict[str, set[int]],
     log: dict[str, SpyreTensorLayout],
 ) -> None:
-    """Apply gather-IA constraints for all value-tensor deps of op.
+    """Apply gather-IA constraints for all value-tensor and index deps of op.
 
     For each dep whose buffer has an indirectly-indexed device coordinate,
     rotates the buffer's layout so the indirect dim is at device position 0.
+    An index buffer gets the dims its read holds constant outermost (see
+    _compute_gather_index_constraint).
     Graph inputs are recorded as _DeferredReorder entries (cannot update
     committed_stl in place). ComputedBuffers are rotated immediately.
     ComputedBuffers without committed_stl were never restickified to a Spyre
@@ -892,6 +945,10 @@ def _apply_gather_ia_constraints(
         seen.add(key)
         buf = V.graph.get_buffer(dep.name)
         result = _compute_gather_ia_constraint(buf, dep, op, sizes, access_subs)
+        # The value-tensor constraint wins: an index that is itself gathered (a
+        # nested gather) and relaid out for that does not get the index one.
+        if result is None and dep.name in index_names:
+            result = _compute_gather_index_constraint(buf, dep, sizes)
         if result is None:
             continue
         new_stl, pinned = result
@@ -967,7 +1024,7 @@ def _apply_scatter_ia_constraint(
 def _apply_correctness_constraints(
     graph: GraphLowering, log: dict[str, SpyreTensorLayout]
 ) -> dict[str, set[int]]:
-    """Apply gather-IA and scatter-IA constraints to the graph.
+    """Apply the gather-IA, gather index and scatter-IA constraints to the graph.
 
     Returns pinned_dims: a map from buffer name to device positions that phase 2
     must not clobber. Appends to V.graph.nonstick_deferred with deferred reorder
@@ -987,7 +1044,9 @@ def _apply_correctness_constraints(
 
         indirect_dep_names, access_subs, sizes = indirect_info_from_op(op)
         if indirect_dep_names and not isinstance(op.data, Scatter):
-            _apply_gather_ia_constraints(op, access_subs, sizes, seen, pinned_dims, log)
+            _apply_gather_ia_constraints(
+                op, indirect_dep_names, access_subs, sizes, seen, pinned_dims, log
+            )
         if isinstance(op.data, Scatter) and isinstance(
             op.layout, MutationLayoutSHOULDREMOVE
         ):
