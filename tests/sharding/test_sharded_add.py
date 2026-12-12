@@ -1471,8 +1471,6 @@ def test_non_unified_shard_dim_rejects_an_ambiguous_shard_dim(monkeypatch):
             "shard0",
             "reductions over the stick dim",
         ),
-        # TODO: in-place writes into sharded storage.
-        (lambda x, y: x.add_(y), "shard0", "in-place writes into sharded"),
     ],
 )
 @expects_raise
@@ -1490,6 +1488,129 @@ def test_unsupported_ops_fail_at_compile(fn, other, match):
 
     with pytest.raises(RuntimeError, match=match):
         torch.compile(fn, dynamic=False)(a, b)
+
+
+def _shard_storage(t: torch.Tensor) -> list[tuple[int, int]]:
+    """Where each shard of ``t`` lives (segment, offset), by shard ordinal."""
+    entries = torch.spyre.sharding_info(t).receipt.entries
+    return [
+        (e.physical["segment_id"], e.physical["segment_offset_bytes"])
+        for e in sorted(entries, key=lambda e: e.shard_ordinal)
+    ]
+
+
+@pytest.fixture
+def sharded_allocations(monkeypatch):
+    """Calls of ``_spyre_empty_sharded``, which allocates new sharded storage."""
+    from torch_spyre import _C
+
+    calls: list[tuple] = []
+    real = _C._spyre_empty_sharded
+
+    def record(*args, **kwargs):
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(_C, "_spyre_empty_sharded", record)
+    return calls
+
+
+@requires_emulation
+def test_compiled_in_place_add_reuses_the_target_storage(sharded_allocations):
+    """x.add_(y) on same-placement sharded tensors computes x + y into x's own
+    shards: no sharded storage is allocated and x keeps the storage it had."""
+    n = num_shards()
+    torch.manual_seed(0)
+    x_cpu = torch.randn(4 * n, 64, dtype=torch.float16)
+    y_cpu = torch.randn(4 * n, 64, dtype=torch.float16)
+    x, y = _sharded(x_cpu, 0, n), _sharded(y_cpu, 0, n)
+    storage = _shard_storage(x)
+    expected = (x_cpu.to("spyre") + y_cpu.to("spyre")).cpu()
+    sharded_allocations.clear()
+
+    torch.compile(lambda a, b: a.add_(b), dynamic=False)(x, y)
+
+    assert sharded_allocations == []
+    assert _shard_storage(x) == storage
+    assert torch.equal(x.cpu(), expected)
+
+
+@requires_emulation
+def test_compiled_out_variant_writes_the_out_storage(sharded_allocations):
+    """torch.add(x, y, out=z) computes x + y into z's own shards."""
+    n = num_shards()
+    torch.manual_seed(1)
+    x_cpu = torch.randn(4 * n, 64, dtype=torch.float16)
+    y_cpu = torch.randn(4 * n, 64, dtype=torch.float16)
+    x, y = _sharded(x_cpu, 0, n), _sharded(y_cpu, 0, n)
+    z = _sharded(torch.zeros(4 * n, 64, dtype=torch.float16), 0, n)
+    storage = _shard_storage(z)
+    expected = (x_cpu.to("spyre") + y_cpu.to("spyre")).cpu()
+    sharded_allocations.clear()
+
+    torch.compile(lambda a, b, o: torch.add(a, b, out=o), dynamic=False)(x, y, z)
+
+    assert sharded_allocations == []
+    assert _shard_storage(z) == storage
+    assert torch.equal(z.cpu(), expected)
+
+
+@requires_emulation
+def test_compiled_in_place_bcast_add_reuses_the_target_storage(sharded_allocations):
+    """x.add_(y) on same-placement sharded tensors computes x + y into x's own
+    shards, where y is broadcast: no sharded storage is allocated and x keeps
+    the storage it had."""
+    n = num_shards()
+    torch.manual_seed(0)
+    x_cpu = torch.randn(3, 4 * n, 64, dtype=torch.float16)
+    y_cpu = torch.randn(1, 4 * n, 64, dtype=torch.float16)
+    x, y = _sharded(x_cpu, 1, n), _sharded(y_cpu, 1, n)
+    storage = _shard_storage(x)
+    expected = (x_cpu.to("spyre") + y_cpu.to("spyre")).cpu()
+    sharded_allocations.clear()
+
+    torch.compile(lambda a, b: a.add_(b), dynamic=False)(x, y)
+
+    assert sharded_allocations == []
+    assert _shard_storage(x) == storage
+    assert torch.equal(x.cpu(), expected)
+
+
+@requires_emulation
+def test_compiled_out_bcast_variant_writes_the_out_storage(sharded_allocations):
+    """torch.add(y, x, out=z) computes y + x into z's own shards, where y is
+    broadcast."""
+    n = num_shards()
+    torch.manual_seed(1)
+    x_cpu = torch.randn(3, 4 * n, 64, dtype=torch.float16)
+    y_cpu = torch.randn(1, 4 * n, 64, dtype=torch.float16)
+    x, y = _sharded(x_cpu, 1, n), _sharded(y_cpu, 1, n)
+    z = _sharded(torch.zeros(3, 4 * n, 64, dtype=torch.float16), 1, n)
+    storage = _shard_storage(z)
+    expected = (y_cpu.to("spyre") + x_cpu.to("spyre")).cpu()
+    sharded_allocations.clear()
+
+    torch.compile(lambda a, b, o: torch.add(b, a, out=o), dynamic=False)(x, y, z)
+
+    assert sharded_allocations == []
+    assert _shard_storage(z) == storage
+    assert torch.equal(z.cpu(), expected)
+
+
+@requires_emulation
+@expects_raise
+def test_out_variant_with_a_differently_sharded_target_fails_at_compile():
+    """out= must share the placement of the sharded reads; z is left untouched."""
+    n = num_shards()
+    torch.manual_seed(2)
+    x = _sharded(torch.randn(8 * n, 64 * n, dtype=torch.float16), 0, n)
+    y = _sharded(torch.randn(8 * n, 64 * n, dtype=torch.float16), 0, n)
+    z = _sharded(torch.randn(8 * n, 64 * n, dtype=torch.float16), 1, n)
+    before = z.cpu()
+
+    with pytest.raises(RuntimeError, match="share one placement"):
+        torch.compile(lambda a, b, o: torch.add(a, b, out=o), dynamic=False)(x, y, z)
+    assert torch.equal(z.cpu(), before)
 
 
 def _write_back(b, c):

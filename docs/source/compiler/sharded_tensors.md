@@ -182,9 +182,12 @@ everything outside it fails at compile time with a specific message:
   `SpyreTensorLayout`, and the committed device layout must be the default
   global one — a restickified or otherwise relaid tensor cannot use chunk
   addressing (`_non_unified_shard_bytes` in `spyre_kernel.py`).
-* In-place writes into sharded storage are rejected, and so are in-place
+* In-place writes into sharded storage (`x.add_(y)`, `torch.add(x, y,
+  out=z)`) write the target's own shards, so the target must have the same
+  placement as the op's sharded reads (`_require_in_place_target` in
+  `sharded_hbm.py`); another placement fails at compile time. In-place
   writes of sharded data into an unsharded tensor (`b.add_(x_sharded)` with
-  `b` a replica): replicas are read-only.
+  `b` a replica) are rejected: replicas are read-only.
 
 `num_shards` must equal the active core count (`SENCORES`), so the storage
 and the kernels that consume it agree on how many cores participate.
