@@ -340,9 +340,10 @@ def test_column_sharded_mm_reads_only_its_own_weight_shard(launched):
     for c in range(n):
         # One distinct NONZERO value per shard (c - n/2 + 1/2: a zero at
         # shard n/2 would hide a missing write, since the reference result
-        # is zero there too). The values are quarter-integers in
-        # [-7.5, 7.5] at 16 shards, times x's +/-1/2 entries, so every
-        # partial sum over d is a quarter-integer of magnitude <= 240 --
+        # is zero there too). The w values are half-integers in
+        # [-7.5, 7.5] at 16 shards; their products with x's +/-1/2 entries
+        # are quarter-integers, so every partial sum over d is a
+        # quarter-integer of magnitude <= 240 --
         # exact on the device, which accumulates in DL16 (spacing 1/4
         # there), and in fp16 on the host.
         w_cpu[:, c * out_per_shard : (c + 1) * out_per_shard] = c - n // 2 + 0.5
@@ -439,10 +440,16 @@ def test_column_sharded_bmm_with_plain_input_matches_cpu(launched, batch_dims):
 def test_column_sharded_matmul_rank_5_fails_at_the_read_check():
     """A 5-D matmul with the weight sharded on its last dim (per-core
     columns whole sticks) fails closed at the per-read dim analysis
-    (_reduced_input_dims), a different, earlier check than the
-    output-dim gate: it cannot identify the sharded read's input dims in
-    the 5-D iteration space. 2-D through 4-D are the measured, tested
-    range (the parametrized test above); this pins the rank-5 boundary."""
+    (_reduced_input_dims): Inductor flattens the 5-D matmul's batch dims
+    into a 3-D bmm before the planner, so the sharded weight is read
+    through a merged-batch reshape that is not a plain contiguous walk of
+    its own 5-D shape, and the read check rejects it. The planner's
+    reduction node is 3-D, so the output-rank gate
+    (_check_mixed_matmul_output_rank, which names the 2-D-through-4-D
+    boundary) never sees this shape -- it is defense in depth, pinned by
+    the host-side unit test below. 2-D through 4-D are the measured,
+    tested range (the parametrized test above); this pins the rank-5
+    boundary."""
     n = num_shards()
     x_cpu = _small_ints((2, 2, 2, 16, 64))
     w_cpu = _small_ints((2, 2, 2, 64, 64 * n), seed=3)
@@ -914,6 +921,10 @@ def test_mixed_matmul_output_dim_gate_messages():
         Unsupported, match="first dim.*last dim.*only.*shards output dim 1"
     ):
         _check_mixed_matmul_output_dim("buf0", 1, 3)
+    # Rank 5+ fails closed at the rank gate (for (0, 5) the position
+    # check alone would pass: 0 is a valid first/last dim).
+    with pytest.raises(Unsupported, match="2-D through 4-D outputs only.*got rank 5"):
+        _check_mixed_matmul_output_dim("buf0", 0, 5)
 
 
 @requires_emulation
@@ -937,11 +948,13 @@ def test_column_sharded_matmul_with_3d_input_fails_at_the_shard_dim_remap():
     and fails there."""
     n = num_shards()
     x_cpu = _small_ints((3, 4 * n, 64))
-    w_cpu = _small_ints((64, 8 * n), seed=9)
+    # 64 columns per core: whole sticks, so the weight passes the shard
+    # layout check and the failure is pinned to the remap check itself.
+    w_cpu = _small_ints((64, 64 * n), seed=9)
     x = x_cpu.to("spyre")
     w = _sharded(w_cpu, 1, n)
 
-    with pytest.raises(RuntimeError, match="expected 0"):
+    with pytest.raises(RuntimeError, match="puts shard dim 1 at 2, expected 0"):
         torch.compile(lambda a, b: torch.matmul(a, b), dynamic=False)(x, w)
 
 
@@ -965,7 +978,7 @@ def test_column_sharded_linear_weight_fails_at_the_shard_dim_remap():
     x = x_cpu.to("spyre")
     w = _sharded(w_cpu, 0, n)
 
-    with pytest.raises(RuntimeError, match="expected 0"):
+    with pytest.raises(RuntimeError, match="puts shard dim 0 at 1, expected 0"):
         torch.compile(lambda a, b: F.linear(a, b), dynamic=False)(x, w)
 
 

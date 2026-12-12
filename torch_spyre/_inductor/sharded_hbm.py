@@ -532,6 +532,26 @@ def _reduced_input_dims(
     return reduced, kept, dim_symbol
 
 
+def _check_mixed_matmul_output_rank(name: str, out_rank: int) -> None:
+    """Gate the output rank of a mixed matmul (an unsharded operand).
+
+    2-D through 4-D are the validated, tested range (see the parametrized
+    tests in test_sharded_bmm.py); higher ranks are untested and
+    unsupported, and fail closed here with a message that names the rank
+    boundary. In practice Inductor flattens a higher-rank matmul's batch
+    dims into a 3-D bmm before the planner, so the per-read dim analysis
+    (``_reduced_input_dims``) rejects those first, with a less specific
+    message; this gate is the explicit boundary for any path that
+    presents a higher-rank output anyway.
+    """
+    if not 2 <= out_rank <= 4:
+        raise Unsupported(
+            f"{name}: non-unified matmuls with an unsharded operand are "
+            "validated for 2-D through 4-D outputs only; other ranks are "
+            f"untested and unsupported (got rank {out_rank})"
+        )
+
+
 def _check_mixed_matmul_output_dim(
     name: str, out_shard_dim: int, out_rank: int
 ) -> None:
@@ -546,6 +566,7 @@ def _check_mixed_matmul_output_dim(
     split candidates -- but only those two are validated shapes for a
     matmul with an unsharded operand, so anything else fails closed here.
     """
+    _check_mixed_matmul_output_rank(name, out_rank)
     if out_shard_dim not in (0, out_rank - 1):
         raise Unsupported(
             f"{name}: non-unified matmuls with an unsharded operand are "
@@ -623,10 +644,13 @@ def _plan_cross_shard_reduction(
     be the stick dim.
     """
     s = placement.shard_dim
-    # mean is admitted: the ring templates divide once by the global reduced
-    # extent (measured: the result matches CPU within fp16 rounding, closer
-    # than the unsharded device mean). Shards are equal, so this is the
-    # global mean.
+    # mean is admitted: the ring templates divide once by the product of
+    # ALL reduced extents -- the global reduced-element count, which
+    # ``reduced`` may hold several of now that multi-dim and full
+    # reductions reach the ring -- not by any one shard's local extent
+    # (measured: the result matches CPU within fp16 rounding, closer than
+    # the unsharded device mean). Shards are equal, so this is the global
+    # mean.
     if s == len(in_size) - 1:
         raise Unsupported(
             f"{name}: cross-shard reductions over the stick dim are not supported"

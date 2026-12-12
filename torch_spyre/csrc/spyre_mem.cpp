@@ -2164,10 +2164,12 @@ at::Tensor& spyre_set_storage(at::Tensor& result, at::Storage storage,
                   info.global_shape, ", contiguous, offset 0, dtype ",
                   info.dtype, " (got shape ", size, ", strides ", stride,
                   ", offset ", storage_offset, ")");
+      // Validate before mutating, the same ordering as
+      // spyre_set_source_tensor: a dtype round-trip RESULT has no device
+      // layout and must be rejected before at::cpu::set_ rebinds it. The
+      // rebind keeps the same TensorImpl, so the pointer stays valid after.
+      auto* impl = spyre_impl_or_reject(result, "set_", kSetAdvice);
       auto& out = at::cpu::set_(result, storage, storage_offset, size, stride);
-      // The tensor's device layout describes one shard; a plain (unified)
-      // tensor set onto sharded storage takes it over now.
-      auto* impl = spyre_impl_or_reject(out, "set_", kSetAdvice);
       // A plain tensor can carry a max reservation (spyre_empty_reserved*/
       // spyre_empty_with_layout) and still take sharded storage here. The
       // reserved_dims map describes the old unified allocation, and must not
@@ -2176,6 +2178,8 @@ at::Tensor& spyre_set_storage(at::Tensor& result, at::Storage storage,
       // set_.source_Tensor path re-copies the source's reservation after
       // this call.
       impl->reserved_dims.clear();
+      // The tensor's device layout describes one shard; a plain (unified)
+      // tensor set onto sharded storage takes it over now.
       std::vector<int64_t> shard_size = info.global_shape;
       shard_size[info.shard_dim] /= info.num_shards;
       impl->spyre_layout = SpyreTensorLayout(shard_size, info.dtype);
@@ -2501,8 +2505,9 @@ void copy_sharded(const at::Tensor& self, const at::Tensor& dst) {
       for (int64_t i = 0; i < info.num_shards; ++i) {
         shard_views.push_back(spyre_shard_view(sharded, i));
         const at::Tensor& shard = shard_views.back();
-        at::Tensor host_slice =
-            (host2device ? host_src : host).narrow(dim, i * extent, extent);
+        // host_src is host itself unless H2D materialized a dense copy, so
+        // it names the right source in both directions.
+        at::Tensor host_slice = host_src.narrow(dim, i * extent, extent);
         if (host2device) {
           stream.copyAsync(host_slice, shard);
           continue;
@@ -2840,9 +2845,9 @@ const at::Tensor& spyre_resize_(
                 info.global_shape.size(), " (its shard dim ", info.shard_dim,
                 " names an axis of that rank); requested shape ", size_int,
                 " has rank ", rank);
-    TORCH_CHECK(rank > 0 && info.shard_dim < rank,
-                "resize_ of a sharded Spyre tensor to shape ", size_int,
-                " leaves its shard dim ", info.shard_dim, " out of range");
+    // The rank check above pins rank == the global rank, and shard_dim is
+    // always inside the global rank, so shard_dim is in range here by
+    // construction -- no separate bounds check is needed.
     TORCH_CHECK(size_int[info.shard_dim] > 0 &&
                     size_int[info.shard_dim] % info.num_shards == 0,
                 "resize_ of a sharded Spyre tensor to shape ", size_int,
@@ -2875,7 +2880,9 @@ const at::Tensor& spyre_resize_(
     // The old shard storage may still receive an in-flight device write.
     // Replacing it below drops the last reference and frees it (the
     // allocator has no deferred-free machinery), so wait for the stream
-    // first -- the same idiom the D2H staging copy uses.
+    // first -- the same idiom the D2H staging copy uses. The wait covers
+    // the CURRENT stream only (the one every copy and kernel in this file
+    // submits to), not a device-wide sync.
     getCurrentStream(self.device()).synchronize();
     self_impl->set_storage_keep_dtype(c10::Storage(std::move(storage_impl)));
     self_impl->set_sizes_contiguous(size_int);
