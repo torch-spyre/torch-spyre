@@ -102,7 +102,7 @@ env:
   RUNNER_SETUP_SCRIPT: /etc/profile.d/ibm-aiu-setup.sh
   BENCH_SELECTION: ${{ inputs.selection || 'ops-core' }}
   BENCH_PURPOSE: ${{ inputs.purpose || 'on-demand' }}
-  BENCH_ENVIRONMENT: one-device
+  BENCH_ENVIRONMENT: spyre-1card
   BENCH_REUSE: never
   BENCH_INVOKER: gha
   BENCH_QUIET: '1'
