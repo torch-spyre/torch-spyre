@@ -18,6 +18,7 @@ import torch
 import torch._dynamo
 import torch._higher_order_ops.effects
 from torch._inductor.fx_passes.reinplace import InplaceableOp, inplaceable_ops
+from torch._prims_common import canonicalize_dim
 
 from torch_spyre.ops.eager import compile_once
 from torch_spyre.ops.fallbacks import warn_fallback
@@ -68,7 +69,7 @@ torch.fx.node.has_side_effect(torch.ops.spyre.active_count_marker.default)
 def softplus(
     input: torch.Tensor, beta: float = 1.0, threshold: float = 20.0
 ) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @softplus.register_fake
@@ -170,7 +171,7 @@ def _(
 
 @torch.library.custom_op("spyre::topkvalue", mutates_args=(), device_types="spyre")
 def topkvalue(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @topkvalue.register_fake
@@ -183,7 +184,7 @@ def _(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
 
 @torch.library.custom_op("spyre::topkindex", mutates_args=(), device_types="spyre")
 def topkindex(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @topkindex.register_fake
@@ -196,6 +197,215 @@ def _(x: torch.Tensor, k: int, dim: int) -> torch.Tensor:
     return x.new_empty(out_size, dtype=x.dtype)
 
 
+def _count_non_zero_out_size(x: torch.Tensor, dim: int) -> list[int]:
+    # The reduced dim is kept with size 1 (keepdim), like the SDSC output.
+    out_size = list(x.size())
+    out_size[dim % len(out_size)] = 1
+    return out_size
+
+
+@torch.library.custom_op(
+    "spyre::count_non_zero_round_up", mutates_args=(), device_types="spyre"
+)
+def count_non_zero_round_up(x: torch.Tensor, roundup: int, dim: int) -> torch.Tensor:  # type: ignore[empty-body]
+    """Count non-zeros along ``dim``, round the count up to a multiple of ``roundup``.
+
+    A count of 0 gives ``roundup``. The output keeps ``dim`` with size 1.
+    """
+    pass
+
+
+@count_non_zero_round_up.register_fake
+def _(x: torch.Tensor, roundup: int, dim: int) -> torch.Tensor:
+    return x.new_empty(_count_non_zero_out_size(x, dim))
+
+
+@torch.library.register_kernel("spyre::count_non_zero_round_up", ["cpu"])
+def count_non_zero_round_up_cpu(
+    x: torch.Tensor, roundup: int, dim: int
+) -> torch.Tensor:
+    count = (x != 0).sum(dim=dim, keepdim=True, dtype=torch.int64)
+    count = torch.clamp(count, min=1)  # a count of 0 gives one multiple
+    return (((count + roundup - 1) // roundup) * roundup).to(x.dtype)
+
+
+@torch.library.custom_op(
+    "spyre::count_non_zero_div_ceil", mutates_args=(), device_types="spyre"
+)
+def count_non_zero_div_ceil(x: torch.Tensor, divisor: int, dim: int) -> torch.Tensor:  # type: ignore[empty-body]
+    """Count non-zeros along ``dim``, divide the count by ``divisor``, round up.
+
+    A count of 0 gives 1. The output keeps ``dim`` with size 1.
+    """
+    pass
+
+
+@count_non_zero_div_ceil.register_fake
+def _(x: torch.Tensor, divisor: int, dim: int) -> torch.Tensor:
+    return x.new_empty(_count_non_zero_out_size(x, dim))
+
+
+@torch.library.register_kernel("spyre::count_non_zero_div_ceil", ["cpu"])
+def count_non_zero_div_ceil_cpu(
+    x: torch.Tensor, divisor: int, dim: int
+) -> torch.Tensor:
+    count = (x != 0).sum(dim=dim, keepdim=True, dtype=torch.int64)
+    return torch.clamp((count + divisor - 1) // divisor, min=1).to(x.dtype)
+
+
+@torch.library.custom_op("spyre::histc_count", mutates_args=(), device_types="spyre")
+@compile_once("spyre.histc_count", dynamic=False)
+def histc_count(
+    idx: torch.Tensor,
+    bin_ids: torch.Tensor,
+    bins: int,
+    out_dtype: torch.dtype,
+    compiled,
+) -> torch.Tensor:
+    """Counts of each value 0..bins-1 in the 1-D fp32 or fp16 ``idx``, as a
+    (bins,) tensor of ``out_dtype``. Other values are ignored. The count is
+    summed in ``idx``'s dtype. ``bin_ids`` is the cached device ramp
+    0..bins_pad-1 in ``idx``'s dtype (``_arange_ramp``).
+
+    Normally lowered inside the compiled decomposition. This eager body is for
+    the calls where Dynamo runs ``spyre_histc`` as plain Python: once an eager
+    call has raised an argument error, it skips that function from then on.
+    """
+    # One trace per bins value: it sets the output's length.
+    with torch._dynamo.config.patch(specialize_int=True):
+        return compiled(idx, bin_ids, bins, out_dtype)
+
+
+@histc_count.register_fake
+def _(
+    idx: torch.Tensor, bin_ids: torch.Tensor, bins: int, out_dtype: torch.dtype
+) -> torch.Tensor:
+    return idx.new_empty((bins,), dtype=out_dtype)
+
+
+@torch.library.custom_op("spyre::histc_cpu", mutates_args=())
+def histc_cpu(input: torch.Tensor, bins: int, min: float, max: float) -> torch.Tensor:
+    """CPU fallback for torch.histc when ``spyre_histc`` keeps the input off the
+    device: a compare table over its size limit, or a symbolic length. Counts
+    have the input's dtype. Integer and fp16 input is binned in fp32, as on the
+    device; CPU histc has no integer kernel.
+
+    Mirrors max_dim_int64_fallback: the Spyre kernel is registered in
+    fallbacks.py, and this body computes the real result for non-Spyre inputs.
+    """
+    x = input if input.dtype == torch.float32 else input.to(torch.float32)
+    return torch.histc(x, bins=bins, min=min, max=max).to(input.dtype)
+
+
+@histc_cpu.register_fake
+def _(input: torch.Tensor, bins: int, min: float, max: float) -> torch.Tensor:
+    return input.new_empty((bins,))
+
+
+@torch.library.custom_op("spyre::to_int_floored", mutates_args=(), device_types="spyre")
+def to_int_floored(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Convert a tensor to an integer dtype, rounding toward -inf.
+
+    The device's own float -> int conversion, without the trunc a cast adds to
+    round toward zero: exact for integer-valued input such as a topk index, and
+    it saves the trunc's ops there. dtype is torch.int32 or torch.int64.
+    """
+    pass
+
+
+@to_int_floored.register_fake
+def _(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    return x.new_empty(x.size(), dtype=dtype)
+
+
+def _arg_reduce_fake(
+    x: torch.Tensor, dim: Optional[int], keepdim: bool, dtype: torch.dtype
+) -> torch.Tensor:
+    if dim is None:
+        size = [1] * x.dim() if keepdim else []
+    else:
+        size = list(x.size())
+        # Raises IndexError for a dim out of range, as torch.argmax does.
+        norm_dim = canonicalize_dim(x.dim(), dim)
+        if size:
+            if keepdim:
+                size[norm_dim] = 1
+            else:
+                del size[norm_dim]
+    return x.new_empty(size, dtype=dtype)
+
+
+@torch.library.custom_op("spyre::argmax", mutates_args=(), device_types="spyre")
+def argmax(
+    x: torch.Tensor,
+    dim: Optional[int] = None,
+    keepdim: bool = False,
+    dtype: torch.dtype = torch.int64,
+    nan_first: bool = True,
+) -> torch.Tensor:
+    """``torch.argmax`` with the index returned in ``dtype``.
+
+    For decompositions that use the index as a value: the device ranks with a
+    topk whose index is a float, so asking for a float dtype skips the integer
+    conversion that ``torch.argmax`` needs, and a conversion back after it.
+
+    dtype is torch.int64 or torch.int32 (the index converted as torch.argmax
+    does), torch.float32 (exact for any supported dim), or the input dtype
+    itself for a dim whose index it holds exactly: float16 up to 1024 elements,
+    bfloat16 up to 256. A longer one raises Unsupported rather than rounding
+    the index. The ties, NaN and dim handling and the limits are those of
+    torch.argmax on the device.
+
+    ``nan_first`` (on by default) ranks a NaN of either sign first, as
+    torch.argmax does. The float32 device topk ranks a NaN with the sign bit set
+    last, so a float32 input takes three extra passes (abs, <=, where) to make
+    every NaN positive. A caller whose input holds no such NaN, as NaNs made on
+    the device are positive, can turn it off for argmax to skip them; a sign-bit
+    NaN then ranks below every number and the index is wrong. argmin ranks -x,
+    and negation flips a NaN's sign bit, so off it is right only for an input
+    with no positive NaN, in practice one with no NaN at all. Float16 and
+    bfloat16 are not affected, as their topk ranks every NaN first.
+
+    The implementation is the decomposition in decompositions.py, so this MUST
+    be called under torch.compile; an eager call raises Unsupported.
+    """
+    raise Unsupported("spyre::argmax must be called under torch.compile")
+
+
+@argmax.register_fake
+def _(
+    x: torch.Tensor,
+    dim: Optional[int] = None,
+    keepdim: bool = False,
+    dtype: torch.dtype = torch.int64,
+    nan_first: bool = True,
+) -> torch.Tensor:
+    return _arg_reduce_fake(x, dim, keepdim, dtype)
+
+
+@torch.library.custom_op("spyre::argmin", mutates_args=(), device_types="spyre")
+def argmin(
+    x: torch.Tensor,
+    dim: Optional[int] = None,
+    keepdim: bool = False,
+    dtype: torch.dtype = torch.int64,
+    nan_first: bool = True,
+) -> torch.Tensor:
+    """``torch.argmin`` with the index returned in ``dtype``, as ``spyre::argmax``."""
+    raise Unsupported("spyre::argmin must be called under torch.compile")
+
+
+@argmin.register_fake
+def _(
+    x: torch.Tensor,
+    dim: Optional[int] = None,
+    keepdim: bool = False,
+    dtype: torch.dtype = torch.int64,
+    nan_first: bool = True,
+) -> torch.Tensor:
+    return _arg_reduce_fake(x, dim, keepdim, dtype)
+
+
 @torch.library.custom_op("spyre::keep_by_index", mutates_args=(), device_types="spyre")
 def keep_by_index(
     values: torch.Tensor,
@@ -203,7 +413,7 @@ def keep_by_index(
     dim: int,
     fill_value: torch.types.Number,
 ) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @keep_by_index.register_fake
@@ -255,7 +465,7 @@ def mask_by_index(
     dim: int,
     fill_value: torch.types.Number,
 ) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @mask_by_index.register_fake
@@ -305,7 +515,7 @@ def gelu(
     input: torch.Tensor,
     approximate: str = "none",
 ) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @gelu.register_fake
@@ -331,7 +541,7 @@ def clamp(
     min: Optional[torch.types.Number] = None,
     max: Optional[torch.types.Number] = None,
 ) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @clamp.register_fake
@@ -367,12 +577,20 @@ def _(
 
 @torch.library.custom_op("spyre::logical_not", mutates_args=(), device_types="spyre")
 def logical_not(input: torch.Tensor) -> torch.Tensor:
-    pass
+    pass  # Unused: aten.logical_not is decomposed instead (decompositions.py).
 
 
 @logical_not.register_fake
 def _(input: torch.Tensor):
     return input.new_empty(input.size())
+
+
+def _narrow_broadcast_dims(src: torch.Tensor) -> torch.Tensor:
+    # A stride-0 dim repeats one value: keep one, lower_spyre_from_d2d expands it.
+    for d in range(src.dim()):
+        if src.stride(d) == 0 and src.size(d) > 1:
+            src = src.narrow(d, 0, 1)
+    return src
 
 
 @torch.library.custom_op(
@@ -414,6 +632,7 @@ def copy_from_d2d(
     # #2084). Patch is call-scoped to leave process-wide dynamo behavior alone.
     # Note: one compiled binary per unique (input shape, offsets) tuple;
     # dynamo's cache_size_limit is bumped to 1024 in torch_spyre/__init__.py.
+    src = _narrow_broadcast_dims(src)
     with torch._dynamo.config.patch(specialize_int=True):
         return compiled(src, dst, src_off, dst_off)
 
@@ -425,7 +644,7 @@ def _(
     src_off: int,
     dst_off: int,
 ) -> None:
-    pass
+    pass  # dst is mutated in place; the op returns nothing.
 
 
 @torch.library.custom_op("spyre::to_dtype_d2d", mutates_args=(), device_types="spyre")
@@ -509,6 +728,22 @@ torch._higher_order_ops.effects._register_effectful_op(
     torch.ops.spyre.copy_forced.default,
     torch._higher_order_ops.effects._EffectType.ORDERED,
 )
+
+
+@torch.library.custom_op("spyre::copy", mutates_args=(), device_types="spyre")
+def copy(x: torch.Tensor) -> torch.Tensor:
+    """A contiguous copy of ``x`` in a buffer of its own, which the compiler keeps.
+
+    For a decomposition that needs its own buffer: Inductor drops a clone whose
+    output matches its input, and copy_forced writes by a mutation into another
+    buffer. The lowering is one pointwise copy that reads ``x`` through its view.
+    """
+    return x.clone(memory_format=torch.contiguous_format)
+
+
+@copy.register_fake
+def _(x: torch.Tensor) -> torch.Tensor:
+    return x.new_empty(x.size())
 
 
 # Copy input into output starting at offsets along dimensions dims and
@@ -1255,7 +1490,7 @@ def _(
 
 @torch.library.custom_op("spyre::qfp8wt", mutates_args=(), device_types="spyre")
 def qfp8wt(input: torch.Tensor) -> torch.Tensor:
-    pass
+    pass  # Never runs: Inductor lowers this op (lowering.py); the fake gives shapes.
 
 
 @qfp8wt.register_fake

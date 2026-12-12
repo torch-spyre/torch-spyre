@@ -10,46 +10,77 @@ spec:
       version: '0.2'
     - name: spyre
       version: '0.2'
-  runner: kernel-bench
+  # The Benchmarks themselves ship with the engine (`spyre-bench suites`). What stays here is the
+  # half that is ours: which bundles we measure, the command that runs a case, and the ingest
+  # identity our rows already carry. Nothing below names a shape, a load or an operator.
+  adopts:
+    - bundle: kernel-ops
+      version: '0.1'
+      defaults:
+        ops:
+          run:
+            est: 6m
+            # bench-case owns the runner's own flag names, so renaming one is a
+            # change to mk/bench.mk and never to this catalog.
+            command:
+              - make
+              - bench-case
+              - BENCH_CASE_OP={benchmark}
+              - BENCH_CASE_SHAPE={case.flags.input_shapes}
+              - BENCH_SUITE_DIR={out_dir}/suite
+              - BENCH_RAW_DIR={raw_dir}
+              - BENCH_REPEAT_DIR={repeat_dir}
+          identity:
+            mode: ingest
+            profile: kernel
+            discriminators:
+              - {key: record_type, value: op}
+              - {key: config_name, value: ''}
+              - {key: input_shapes, from: case.flags.input_shapes}
+              - {key: run_mode, value: op_benchmark}
+              - {key: kernel_name, value: ''}
+              - {key: is_total, value: ''}
+    - bundle: model-layer
+      version: '0.1'
+      defaults:
+        models:
+          workload:
+            load: {executor: iterations, iterations: 20, warmup_iterations: 3}
+          run:
+            command:
+              - make
+              - bench-case
+              # {benchmark} is the bundle's Benchmark name (model-layer), the same for every row;
+              # the model a case actually runs is the slot's value, so take it from the case.
+              - BENCH_CASE_MODEL={case.model}
+              - BENCH_CASE_CONFIG={case.layer}
+              - BENCH_CASE_MODE={case.flags.run_mode}
+              - BENCH_SUITE_DIR={out_dir}/suite
+              - BENCH_RAW_DIR={raw_dir}
+              - BENCH_REPEAT_DIR={repeat_dir}
+          identity:
+            mode: ingest
+            profile: kernel
+            discriminators:
+              - {key: record_type, value: model}
+              - {key: config_name, from: case.layer}
+              - {key: input_shapes, value: ''}
+              - {key: run_mode, from: case.flags.run_mode}
+              - {key: kernel_name, value: ''}
+              - {key: is_total, value: ''}
+      slots:
+        models:
+          - {name: granite, model: granite, tier: core, est_hours: 0.3}
   default_suites:
     - ops
     - models
-  default_environment: one-device
+  # spyre-1card comes from the shared catalog the engine ships, where the
+  # card-count Environments live so several products name one definition.
+  # `spyre-bench catalogs --path llm` is the directory; mk/bench.mk passes it.
+  default_environment: spyre-1card
   visibility: public
   series_labels:
     - env.label.device.count
----
-apiVersion: bench/v1alpha1
-kind: Suite
-metadata:
-  name: ops
-  description: Operator-level kernel benchmarks, one Benchmark per operation name.
-spec:
-  type: perf
-  pr_selectable: true
----
-apiVersion: bench/v1alpha1
-kind: Suite
-metadata:
-  name: models
-  description: Model-level benchmarks (a full model or one block), one Benchmark per model name.
-spec:
-  type: perf
-  pr_selectable: true
----
-apiVersion: bench/v1alpha1
-kind: Environment
-metadata:
-  name: one-device
-  description: One accelerator device; the placer decides where.
-spec:
-  devices:
-    requests:
-      - name: cards
-        device_class: spyre/pf
-        count: 1
-  labels:
-    device.count: 1
 ---
 apiVersion: bench/v1alpha1
 kind: Selection

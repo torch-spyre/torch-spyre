@@ -73,6 +73,15 @@ kind: Dataset
 metadata: {name: trace-db2-32k}
 spec: {asset: trace-db2-32k-files, role: trace}
 ---
+# Prompt-only records: no `output_len`, so the Benchmark fixes the length.
+apiVersion: bench/v1alpha1
+kind: Dataset
+metadata: {name: trace-rag, description: "retrieval-augmented prompts, replayed in recorded order"}
+spec:
+  asset: trace-rag-files
+  role: trace
+  schema: {record: {prompt: text}}
+---
 apiVersion: bench/v1alpha1
 kind: Dataset
 metadata: {name: vision-invoices, description: "invoice pages with their images, for the vision serve path"}
@@ -82,3 +91,16 @@ apiVersion: bench/v1alpha1
 kind: Dataset
 metadata: {name: random-lengths, description: "seeded random prompts; the lengths come from the workload"}
 spec: {asset: random-prompts-gen, role: trace}
+---
+# The question sets the quality benchmarks score. Both are public test splits under a permissive
+# licence, so they are named outright: the opaque `slot-NN` slug above is for a dataset whose name
+# must not be printed, and it carries obligations a vendored file cannot meet.
+apiVersion: bench/v1alpha1
+kind: Dataset
+metadata: {name: gsm8k, description: "GSM8K grade-school maths questions; scored in file order"}
+spec: {asset: gsm8k-files, role: eval, subsets: {first-50: {limit: 50, order: sequential}}}
+---
+apiVersion: bench/v1alpha1
+kind: Dataset
+metadata: {name: mmlu, description: "MMLU multiple-choice questions; scored in file order"}
+spec: {asset: mmlu-files, role: eval, subsets: {first-50: {limit: 50, order: sequential}}}

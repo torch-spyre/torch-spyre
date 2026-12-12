@@ -42,7 +42,7 @@ defaults:
     shell: bash
 
 env:
-  BENCH_ENVIRONMENT: one-device
+  BENCH_ENVIRONMENT: spyre-1card
   PREBAKED_VENV_PATH: /home/senuser/.venv
   RUNNER_SETUP_SCRIPT: /etc/profile.d/ibm-aiu-setup.sh
   BENCH_INVOKER: gha
@@ -163,9 +163,18 @@ jobs:
           # shellcheck disable=SC1090
           source "${RUNNER_SETUP_SCRIPT}" || exit 1
           set -u
+          # A runner whose image bakes no shared venv otherwise fails inside `source` with a bare
+          # "No such file or directory" that names neither the venv nor what to ask for.
+          if [ ! -f "${PREBAKED_VENV_PATH}/bin/activate" ]; then
+            echo "::error::no shared venv at ${PREBAKED_VENV_PATH}; the benchmarks run from the image's venv, so this job needs a runner from the image_spyre_backend set (check the BENCH_FORK_RUNNER_LABEL variable if it was pointed elsewhere)"
+            exit 1
+          fi
           # shellcheck disable=SC1091
           source "${PREBAKED_VENV_PATH}/bin/activate"
+          # BENCH_MK as well as BENCH, because the venv is not on PATH here: BENCH is the engine the
+          # target calls, BENCH_MK is how mk/bench.mk finds the fragment that defines the target.
           make bench-run BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
+            BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" \
             BENCH_PLAN="${BENCH_PLAN_FILE}" BENCH_INGEST=0
 
   # Counts-only answer on the pull request. Trusted code only: nothing from the fork is checked out here.

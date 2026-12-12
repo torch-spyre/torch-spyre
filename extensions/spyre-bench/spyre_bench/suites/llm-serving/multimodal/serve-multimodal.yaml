@@ -1,0 +1,50 @@
+# yaml-language-server: $schema=../../../core/schemas/resources.schema.json
+# Image-and-text serving. The ingest records input_len and output_len empty
+# here, as for a trace replay: a multimodal request's length is not the text
+# length the definition states.
+apiVersion: bench/v1alpha1
+kind: Benchmark
+metadata:
+  name: serve-multimodal
+  description: Image-and-text requests against a running server.
+spec:
+  type: perf
+  level: service
+  system: from-slot
+  workload:
+    type: llm/serve
+    flags: {bench_type: serve}
+    endpoint: /v1/chat/completions
+    input_len: 8192
+    output_len: 128
+    load: {executor: closed, concurrency: 4, requests: 200}
+    inputs: [{name: prompts, dataset: random-lengths}]
+    sampling: {ignore_eos: true}
+  run:
+    cache: warm
+  context:
+    length_mode: fixed
+    token_basis: tokenizer
+    ttft_def: send_to_first_token
+    itl_def: token_gap
+  identity:
+    mode: ingest
+    profile: serve
+    discriminators:
+      - {key: run_mode, value: serve}
+  matrix:
+    name_template: '{case}'
+    axes:
+      case:
+        slot: multimodal_serve
+        token: '{name}'
+        set:
+          tier: '{tier}'
+          est_hours: '{est_hours}'
+          system: '{system}'
+          environment: '{environment}'
+          workload.load.concurrency: '{concurrency}'
+          workload.load.requests: '{requests}'
+          workload.input_len: '{input_len}'
+          workload.output_len: '{output_len}'
+          identity.name: '{name}'

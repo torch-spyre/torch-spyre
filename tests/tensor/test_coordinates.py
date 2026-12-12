@@ -25,7 +25,13 @@ import torch
 from torch.testing._internal.common_utils import run_tests, TestCase
 from torch._inductor.dependencies import MemoryDep, ReadWrites
 from torch._inductor.graph import GraphLowering
-from torch._inductor.ir import FixedLayout, InputBuffer, MutationLayoutSHOULDREMOVE
+from torch._inductor.ir import (
+    ComputedBuffer,
+    FixedLayout,
+    InputBuffer,
+    MutationLayoutSHOULDREMOVE,
+    Reduction,
+)
 from torch._inductor.virtualized import V
 from torch_spyre._C import (
     DataFormats,
@@ -1143,6 +1149,75 @@ class TestFactorizedMatmulCandidates(TestCase):
         self.assertEqual(result, qfp8wt)
 
 
+class TestFactorizedRestickifyIgnoresValidElements(TestCase):
+    """``compute_restickify_needed`` compares a factorized matmul input to its
+    target by geometry alone (#6850).
+
+    The comparison only matters for a factorized input to a matmul, so the test
+    builds both.  A target with the input's geometry but other
+    ``valid_elements`` does not need a restickify; comparing with ``==`` would
+    ask for a copy to an identical geometry.
+    """
+
+    def setUp(self):
+        super().setUp()
+        lq, generated, contraction = sympy.symbols(
+            "lq generated contraction", integer=True, nonnegative=True
+        )
+        self.dep = MemoryDep(
+            "x",
+            4096 * lq + contraction,
+            (lq, generated, contraction),
+            (8, 4096, 4096),
+        )
+        self.host = FixedLayout(
+            torch.device("cpu"), torch.float16, [1, 8, 4096], [32768, 4096, 1]
+        )
+        # The factorized layout of TestFactorizedMatmulCandidates: the
+        # contraction variable lands on two outer axes as well as the stick.
+        self.geometry = (
+            [8, 2, 32, 64],
+            [4096, 64, 128, 1],
+            get_device_dtype(torch.float16),
+        )
+        self.in_stl = SpyreTensorLayout(
+            *self.geometry, {(0,): 8, (2,): 32, (1, 3): 128}
+        )
+        data = mock.MagicMock(spec=Reduction)
+        data.reduction_type = BATCH_MATMUL_OP
+        self.matmul = ComputedBuffer(name="mm", layout=self.host, data=data)
+        self.matmul.get_read_writes = mock.MagicMock(
+            return_value=ReadWrites({self.dep}, set(), set())
+        )
+
+    def _needed(self, out_stl, op):
+        with V.set_graph_handler(SimpleNamespace()):
+            return compute_restickify_needed(
+                self.in_stl, self.host, self.dep, out_stl, self.dep, op=op
+            )
+
+    def test_target_differing_only_in_valid_elements_needs_no_restickify(self):
+        padded = SpyreTensorLayout(*self.geometry, {(0,): 8, (2,): 32, (1, 3): 100})
+        # Without this the test would pass with an == comparison too.
+        self.assertNotEqual(self.in_stl, padded)
+        self.assertEqual(self._needed(padded, self.matmul), (False, None))
+
+    def test_factorized_mismatch_is_reached(self):
+        """Control: the setup above reaches the factorized-mismatch branch.
+
+        A target with other geometry asks for a restickify with the matmul op
+        and not without it, so the matmul op is what makes the comparison
+        count.
+        """
+        canonical = SpyreTensorLayout(
+            [1, 8, 4096], [32768, 4096, 1], torch.float16, [0, 1, 2]
+        )
+        needed, target = self._needed(canonical, self.matmul)
+        self.assertTrue(needed)
+        self.assertIsNotNone(target)
+        self.assertEqual(self._needed(canonical, None), (False, None))
+
+
 class TestTilingExprToDeviceExpr(TestCase):
     def test_tiling_expr_row_major(self):
         # [1024, 4096] tensor tiled 2x4 times (generic stick format)
@@ -1298,11 +1373,12 @@ class TestNormalizeCoordinatesFusion(TestCase):
         for val in range(2048):
             self.assertEqual(int(addr.xreplace({k: val})), val)
 
-    def test_fusion_declined_when_outer_term_has_offset(self):
+    def test_fusion_across_placeholder_rescales_outer_offset(self):
         """An offset on the outer term counts in units of that term's ``den``.
 
-        Fusing shrinks ``den``, which would silently rescale the offset, so the
-        fusion must not happen across a placeholder in that case.
+        Fusing shrinks ``den``, so the offset is rescaled into the inner dim's
+        steps (4 heads of 2 sticks = 8 sticks) and the fusion happens across the
+        placeholder; every value keeps its address.
         """
         k = sympy.Symbol("c1")
         terms = self._normalize(
@@ -1316,9 +1392,10 @@ class TestNormalizeCoordinatesFusion(TestCase):
                 sympy.Mod(k, 64),
             ],
         )
-        self.assertEqual([int(t.dim_size) for t in terms], [16, 2, 64])
+        self.assertEqual([int(t.dim_size) for t in terms], [32, 64])
+        self.assertEqual(terms[0].offset, 8)
         addr = self._addr(terms)
-        for val in (0, 1, 63, 64, 127, 128, 1023):
+        for val in range(1024):
             self.assertEqual(int(addr.xreplace({k: val})), 512 + val)
 
     def test_fusion_declined_when_pair_is_not_dense(self):
@@ -2406,6 +2483,95 @@ class TestOutputIsIndirectlyMutated(TestCase):
         """The host-only callers pass no op, and must still get a relocation."""
         self.assertFalse(output_is_indirectly_mutated(None))
         self.assertFalse(output_is_indirectly_mutated(self._op("buf0")))
+
+
+class TestSliceOfMergedDimAlignment(TestCase):
+    """A slice of ``[2, 8, 40].reshape(2, 320)`` along the merged dim (#6795).
+
+    The read ``320*c0 + c1 + start`` crosses the 40-wide rows.  Alignment must
+    either address it exactly or raise; it used to drop a row offset, fuse
+    offsets in the wrong units, cut off a partial last row, and lose a carry.
+    """
+
+    c0, c1 = sympy.symbols("c0 c1", integer=True, nonnegative=True)
+    # Restickified input: the 40-wide dim outermost and padded to a stick.
+    PADDED = ([64, 8, 1, 2, 64], [1, 40, 0, 320, 0])
+    # The same dims dense and in host order: [8, 40] is one 320-wide run.
+    DENSE = ([2, 8, 40, 64], [320, 40, 1, 0])
+
+    def _coords(self, layout, start, length):
+        size, stride = layout
+        ranges = {self.c0: 2, self.c1: length}
+        index = 320 * self.c0 + self.c1 + start
+        return size, compute_coordinates(size, stride, ranges, index), ranges
+
+    def _align(self, start, length):
+        size, coords, _ = self._coords(self.PADDED, start, length)
+        it_space = {self.c0: (sympy.Integer(2), 1), self.c1: (sympy.Integer(length), 1)}
+        out = {
+            "size": [length, 1, 2, 64],
+            "coordinates": [self.c1, sympy.S.Zero, self.c0, sympy.S.Zero],
+        }
+        return align_tensors(it_space, [{"size": size, "coordinates": coords}, out])
+
+    def test_fused_offset_counts_inner_elements(self):
+        size, coords, ranges = self._coords(self.DENSE, 64, 256)
+        terms = normalize_coordinates(
+            dict(ranges), size, coords, lambda: sympy.Symbol("z")
+        )
+        merged = next(t for t in terms if t.var == self.c1)
+        # floor(c1/40) + 1 and Mod(c1, 40) + 24 are c1 + 64, not c1 + 25.
+        self.assertEqual((merged.dim_size, merged.offset), (320, 64))
+
+    def test_row_offset_on_a_row_coordinate_is_kept(self):
+        # [:, 40:]: the row coordinate is floor(c1/40) + 1; 1 // 40 dropped it.
+        space, tensors, _ = self._align(40, 280)
+        (row_var,) = (v for v, (r, _) in space.items() if int(r) == 7)
+        self.assertIn(row_var + 1, tensors[0]["coordinates"])
+
+    def test_partial_last_row_raises(self):
+        # [:, :256]: 256 is 6 rows of 40 and 16 more; 40 x 6 loops lose 16.
+        with self.assertRaisesRegex(Unsupported, "leaves a partial group"):
+            self._align(0, 256)
+
+    def test_offset_needing_a_carry_raises(self):
+        # [:, 64:]: Mod(c1, 40) + 24 runs into the padding instead of the next row.
+        with self.assertRaisesRegex(Unsupported, "carry"):
+            self._align(64, 256)
+
+    def test_offset_on_a_split_dense_dim_is_kept(self):
+        # One dense dim read at c1 + 24, split at 16 by another tensor whose
+        # two dims cannot fuse (the 16-wide one is outermost): the segments of
+        # one dense dim stay dense, so (z + 1, c1 + 8) on sizes [.., 16] is the
+        # address 16*z + c1 + 24 and must not be rejected.
+        c1, c2 = self.c1, sympy.Symbol("c2", integer=True, nonnegative=True)
+        it_space = {c1: (sympy.Integer(256), 1), c2: (sympy.Integer(64), 1)}
+        dense = {"size": [320, 1, 64], "coordinates": [c1 + 24, sympy.S.Zero, c2]}
+        split = {
+            "size": [16, 16, 64],
+            "coordinates": [sympy.Mod(c1, 16), sympy.floor(c1 / 16), c2],
+        }
+        space, tensors, _ = align_tensors(it_space, [dense, split])
+        (outer,) = (v for v, (r, _) in space.items() if int(r) == 16 and v != c1)
+        self.assertIn(outer + 1, tensors[0]["coordinates"])
+        self.assertIn(c1 + 8, tensors[0]["coordinates"])
+
+    def test_unaligned_stick_split_is_reported_first(self):
+        # Both a stick split (16 inside a 64-wide stick) and a partial group
+        # (16 x 6 < 100): UnalignedStickSplit must win, so a caller that recovers
+        # from it (_materialize_unaligned_scatter_source) still can.
+        v = sympy.Symbol("v", integer=True, nonnegative=True)
+        it_space = {v: (sympy.Integer(100), 1)}
+        stick = {
+            "size": [2, 64],
+            "coordinates": [sympy.floor(v / 64), sympy.Mod(v, 64)],
+        }
+        split = {
+            "size": [16, 7, 64],
+            "coordinates": [sympy.Mod(v, 16), sympy.floor(v / 16), sympy.S.Zero],
+        }
+        with self.assertRaises(UnalignedStickSplit):
+            align_tensors(it_space, [stick, split])
 
 
 if __name__ == "__main__":

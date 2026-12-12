@@ -8,7 +8,7 @@ spec:
   level: model
   tier: extended
   env: {DTLOG_LEVEL: error}
-  system: {type: llm/vllm, backend: spyre}
+  system: {type: llm/engine, engine: vllm, backend: spyre}
   workload: {type: llm/latency}
   run:
     cache: warm
@@ -28,5 +28,5 @@ spec:
   variants:
     - name: latency_gemma26b_tp4_in64_out64
       environment: spyre-4card
-      system: {type: llm/vllm, backend: spyre, token: gemma-4-26b-a4b-it, model: gemma-4-26b-a4b-it, precision: fp16, tp: 4, flags: {load-format: auto, max-model-len: 128}}
+      system: {type: llm/engine, engine: vllm, backend: spyre, token: gemma-4-26b-a4b-it, model: gemma-4-26b-a4b-it, precision: fp16, tp: 4, flags: {load-format: auto, max-model-len: 128}}
       workload: {type: llm/latency, shape: {batch_size: 1, input_len: 64, output_len: 64}, load: {executor: iterations, iterations: 2, warmup_iterations: 1}}

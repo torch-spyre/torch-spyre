@@ -5,7 +5,7 @@ kind: Pack
 metadata: {name: core, description: "domain-agnostic core"}
 spec:
   prefix: core
-  version: 0.2.0
+  version: 0.2.1
   types:
     - {name: artifactory, for: Store, schema: schemas/store-artifactory.json}
     - {name: hf, for: Store, schema: schemas/store-hf.json}
@@ -14,7 +14,8 @@ spec:
   vocabularies:
     test_types: [perf, quality]
     levels: [service]
-    purposes: [pr, nightly, weekly, release, reference, qualification, investigate]
+    # on-demand: a hand-requested run, never a baseline; CI has recorded it for a while.
+    purposes: [pr, nightly, weekly, release, reference, qualification, investigate, on-demand]
   device_classes:
     - name: cpu/socket
       kind: cpu
@@ -80,12 +81,16 @@ spec:
     - {key: run.clean.other_load, class: run, role: root, type: string, stored_in: benchmark_runs.props, description: "start/end counts of other workloads, e.g. 0/0; unknown when not listed, never 0 by default"}
     - {key: run.clean.devices_exclusive, class: run, role: root, type: enum, values: [enforced, none, unknown], stored_in: benchmark_runs.props, description: "enforced whenever a claim shows the card reserved to the one workload"}
     - {key: run.clean.load_clean, class: run, role: root, type: bool, stored_in: benchmark_runs.props, description: "probe before/during/after load check came back clean"}
-    - {key: run.clean.throttled, class: run, role: root, type: bool}
+    - {key: run.clean.throttled, class: run, role: root, type: enum, values: ["true", "false", "unknown"], stored_in: benchmark_runs.props, description: "the cgroup was CPU-bandwidth throttled during the case; unknown when not observable, never false by default"}
+    - {key: run.clean.throttled_pct, class: run, role: root, type: float, unit: "%", order: numeric, stored_in: benchmark_runs.props, description: "share of the case window the cgroup spent throttled; absent when unknown"}
+    - {key: run.clean.throttle_periods, class: run, role: root, type: int, order: numeric, stored_in: benchmark_runs.props, description: "scheduler periods in which the cgroup was throttled during the case"}
     - {key: run.exec.cpu_pinning, class: run, role: root, type: enum, values: [none, device_local, per_device, explicit, platform], stored_in: benchmark_runs.props, description: "requested policy (platform: the stack pins itself, not verified); join key for pinned vs unpinned comparisons"}
     - {key: run.exec.cpu_set, class: run, role: root, type: string, stored_in: benchmark_runs.props, description: "union of the CPUs the process tree is allowed on, canonical range string; absent when not observed"}
     - {key: run.exec.cpu_set_source, class: run, role: root, type: enum, values: [explicit, device_numa, unresolved, platform, none], stored_in: benchmark_runs.props, description: "where the requested set came from"}
     - {key: run.exec.pinning_verified, class: run, role: root, type: enum, values: ["true", "false", "unknown"], stored_in: benchmark_runs.props, description: "every observed thread inside the requested set; unknown when not observable, never true by default"}
     - {key: run.exec.pinning_violations, class: run, role: root, type: int, order: numeric, stored_in: benchmark_runs.props, description: "threads outside the requested set; absent when unknown"}
+    - {key: run.exec.cpu_quota_cores, class: run, role: root, type: float, order: numeric, stored_in: benchmark_runs.props, description: "binding cgroup CPU bandwidth in cores, the minimum over the cgroup chain; absent when unlimited or unreadable"}
+    - {key: run.exec.cpu_oversubscribed, class: run, role: root, type: enum, values: ["true", "false", "unknown"], stored_in: benchmark_runs.props, description: "the affinity mask is wider than the CPU quota, so a stack sizing threads from the mask will be throttled"}
   metrics:
     - {name: core.duration, unit: s, direction: lower_is_better, category: diagnostic, statistic: value, compare: relative,
        description: "wall time of one case execution"}
@@ -93,15 +98,21 @@ spec:
     - {name: core.host_mem.peak, class: host_memory, unit: MBy, direction: lower_is_better, category: diagnostic,
        statistic: max, compare: relative, noise: {min_repeats: 1},
        description: "peak cgroup working set (memory.current less inactive_file) over the case's window: the whole job, not one process"}
+    # Reported by the runner through metrics.json; the engine measures neither.
+    - {name: core.profile_overhead, class: diagnostic, unit: s, direction: lower_is_better, category: diagnostic,
+       statistic: value, compare: relative, noise: {min_repeats: 1},
+       description: "wall time the profiler added to the case window, as the runner measured it"}
+    - {name: core.gc.pause_total, class: diagnostic, unit: s, direction: lower_is_better, category: diagnostic,
+       statistic: sum, compare: relative, noise: {min_repeats: 1},
+       description: "total Python GC pause time inside the measured window; profiler bookkeeping inflates it"}
+  # Declared only when this package supplies it; how a case runs is its own `run.command`.
   probes:
-    - {name: host, protocol: process/v1, command: [spyre-bench, probe, host],
-       produces: [env.fp.kernel, env.fp.os.version, env.fp.governor, env.fp.cpu.model, env.fp.cpu.base_ghz, env.node,
-                  env.fp.host.sockets, env.fp.host.numa_nodes, env.fp.host.cores_per_socket, env.fp.host.smt,
-                  env.fp.host.llc_domains, env.fp.host.sub_numa]}
     - {name: pinning, protocol: python/v1, entry_point: spyre_bench.placement:verify_pinning,
        produces: [run.exec.cpu_pinning, run.exec.cpu_set, run.exec.cpu_set_source, run.exec.pinning_verified, run.exec.pinning_violations]}
   gates:
     - {id: core.env_complete, phase: pre, reason: ENV_PARTIAL, check: "share of the fingerprint attributes hashed under the Project fingerprint_version (engine.Registry.fingerprint_keys(version)) present >= 0.8"}
+    # Declarative, for the orchestrator: `run` observes the quota and warns, it never refuses.
+    - {id: core.cpu_quota, phase: pre, reason: ENV_CPU_QUOTA, check: "run.exec.cpu_quota_cores >= NodeClass host_profile.cpu_quota_min_cores"}
     - {id: core.warmup, phase: in, reason: MEAS_WARMUP_INCOMPLETE}
     - {id: core.incomplete, phase: in, reason: MEAS_INCOMPLETE}
     - {id: core.repeats_min, phase: post, reason: MEAS_SAMPLES_SHORT}

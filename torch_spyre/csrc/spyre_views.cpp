@@ -36,6 +36,11 @@
 
 namespace spyre {
 
+namespace {
+constexpr const char* kViewAdvice =
+    "Take the view of the original tensor, or of a CPU copy, instead.";
+}  // namespace
+
 // Whether a view of sharded storage is a box view (see sharded_box).
 // Symbolic sizes, strides or offsets are never a box: sharded tensors are
 // static-shape only.
@@ -62,8 +67,10 @@ static bool is_sharded_box(const at::Tensor& self, const SizeVec& sizes,
 // A view over sharded storage must keep a mapping from its elements onto the
 // shards. The storage's DataPtr context carries the sharding record of the
 // base tensor, and the sharded copy path maps view elements onto shards
-// through that record. Two kinds of view keep it:
+// through that record. Three kinds of view keep it:
 // - identity views (alias, detach, as_strided of the tensor itself);
+// - empty views, such as x[64:] or x[:, 5:5]: they address no element
+//   (see the check below);
 // - box views: a block of the base in the same dimension order (unit steps,
 //   the base's strides), such as x[8:16] or x[:, 64:128], possibly dropping
 //   dimensions of extent 1, such as x[3] or x[:, -1]. See sharded_box.
@@ -84,6 +91,16 @@ static void check_sharded_view(const at::Tensor& self, const SizeVec& sizes,
                                const c10::SymInt& storage_offset,
                                bool allow_box = true) {
   if (!spyre_is_sharded(self)) return;
+  // An empty view, such as x[64:] or x[:, 5:5], addresses no element, so it
+  // keeps the mapping trivially. Its consumers see numel() == 0: copies
+  // return at once; fills reject empty tensors, a current limitation for
+  // every Spyre tensor (#6268).
+  if (allow_box) {
+    for (const auto& s : sizes) {
+      auto v = c10::SymInt(s).maybe_as_int();
+      if (v && *v == 0) return;
+    }
+  }
   if (allow_box && is_sharded_box(self, sizes, strides, storage_offset)) {
     return;
   }
@@ -121,7 +138,7 @@ static at::Tensor spyre_alias_with_sizes_and_strides(const at::Tensor& self,
   // (storage is sufficient, strides are non-negative, strides and sizes array
   // size is the same)
   check_sharded_view(self, sizes, strides, self.storage_offset());
-  auto orig_impl = static_cast<SpyreTensorImpl*>(self.unsafeGetTensorImpl());
+  auto orig_impl = spyre_impl_or_reject(self, "a view", kViewAdvice);
   SpyreTensorLayout stl = orig_impl->spyre_layout;
   at::Tensor self_;
   self_ = at::detail::make_tensor<SpyreTensorImpl>(
@@ -153,7 +170,7 @@ static at::Tensor spyre_alias_with_sizes_and_strides(
   // (storage is sufficient, strides are non-negative, strides and sizes array
   // size is the same)
   check_sharded_view(self, sizes, strides, self.sym_storage_offset());
-  auto orig_impl = static_cast<SpyreTensorImpl*>(self.unsafeGetTensorImpl());
+  auto orig_impl = spyre_impl_or_reject(self, "a view", kViewAdvice);
   SpyreTensorLayout stl = orig_impl->spyre_layout;
   at::Tensor self_;
   self_ = at::detail::make_tensor<SpyreTensorImpl>(
@@ -201,7 +218,7 @@ at::Tensor spyre_as_strided(const at::Tensor& self, c10::IntArrayRef size,
                             c10::IntArrayRef stride,
                             std::optional<int64_t> storage_offset_) {
   SpyreTensorLayout stl =
-      (static_cast<SpyreTensorImpl*>(self.unsafeGetTensorImpl()))->spyre_layout;
+      spyre_impl_or_reject(self, "a view", kViewAdvice)->spyre_layout;
   return as_strided_with_layout(self, size, stride, storage_offset_, stl);
 }
 
@@ -221,7 +238,7 @@ at::Tensor as_strided_with_layout(const at::Tensor& self, c10::IntArrayRef size,
                                   c10::IntArrayRef stride,
                                   std::optional<int64_t> storage_offset_,
                                   SpyreTensorLayout device_layout) {
-  auto orig_impl = static_cast<SpyreTensorImpl*>(self.unsafeGetTensorImpl());
+  auto orig_impl = spyre_impl_or_reject(self, "a view", kViewAdvice);
   auto storage_offset = storage_offset_.value_or(self.storage_offset());
   check_sharded_view(self, size, stride, storage_offset);
   auto result = at::detail::make_tensor<SpyreTensorImpl>(
@@ -257,7 +274,7 @@ at::Tensor reinterpret_tensor(const at::Tensor& self, c10::IntArrayRef size,
     return torch::inductor::_reinterpret_tensor(self, size, stride,
                                                 offset_increment);
   }
-  auto orig_impl = static_cast<SpyreTensorImpl*>(self.unsafeGetTensorImpl());
+  auto orig_impl = spyre_impl_or_reject(self, "a view", kViewAdvice);
   SpyreTensorLayout stl = orig_impl->spyre_layout;
   return reinterpret_tensor_with_layout(self, size, stride, offset_increment,
                                         stl);
@@ -274,7 +291,7 @@ at::Tensor reinterpret_tensor_with_layout(const at::Tensor& self,
     return torch::inductor::_reinterpret_tensor(self, size, stride,
                                                 offset_increment);
   }
-  auto orig_impl = static_cast<SpyreTensorImpl*>(self.unsafeGetTensorImpl());
+  auto orig_impl = spyre_impl_or_reject(self, "a view", kViewAdvice);
   SpyreTensorLayout orig_stl = orig_impl->spyre_layout;
   check_sharded_view(self, size, stride,
                      self.sym_storage_offset() + offset_increment);
@@ -330,7 +347,7 @@ at::Tensor spyre_unfold(const at::Tensor& self, int64_t dimension, int64_t size,
   new_strides[dimension] = original_stride * step;
   new_strides.push_back(original_stride);
 
-  auto orig_impl = static_cast<SpyreTensorImpl*>(self.unsafeGetTensorImpl());
+  auto orig_impl = spyre_impl_or_reject(self, "a view", kViewAdvice);
   check_sharded_view(self, new_sizes, new_strides, self.storage_offset());
   at::Tensor result = at::detail::make_tensor<SpyreTensorImpl>(
       c10::TensorImpl::VIEW, c10::Storage(self.storage()), self.key_set(),

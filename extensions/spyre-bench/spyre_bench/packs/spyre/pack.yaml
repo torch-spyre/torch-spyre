@@ -28,9 +28,6 @@ spec:
     - {name: spyre.compile.time, class: startup_time, unit: s, direction: lower_is_better, category: performance, statistic: value, compare: relative}
   resolvers:
     - {name: spyre/artifact, produces: [subject.id, "subject.dep.<name>"]}
-  probes:
-    - {name: spyre-env, protocol: process/v1, command: [python3, -m, spyre_bench.spyre.probe],
-       produces: [env.fp.device.firmware, env.fp.device.driver]}
   gates:
     - {id: spyre.host_governor, phase: pre, reason: ENV_GOVERNOR, check: "env.fp.governor == NodeClass host_profile.governor"}
     - {id: spyre.card_health, phase: pre, reason: CARD_UNHEALTHY}

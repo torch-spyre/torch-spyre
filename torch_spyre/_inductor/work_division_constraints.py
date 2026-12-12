@@ -79,8 +79,8 @@ from . import config
 
 if typing.TYPE_CHECKING:
     # Deferred to avoid a circular import: work_division.py imports from this
-    # module, so TensorDep can only be used here as a string annotation.
-    from .work_division import TensorDep
+    # module, so its types can only be used here as string annotations.
+    from .work_division import OpIterationSpace, TensorDep
 
 logger = get_inductor_logger("work_division_constraints")
 
@@ -106,6 +106,26 @@ class WorkDivConstraintContext:
     stick_vars: dict[Symbol, int]
     reduction_vars: list[Symbol]
     committed_splits: dict[Symbol, int]
+
+    @classmethod
+    def from_op_iteration_space(
+        cls,
+        op: ComputedBuffer,
+        oi_space: "OpIterationSpace",
+        committed_splits: dict[Symbol, int],
+    ) -> "WorkDivConstraintContext":
+        """The context for ``op`` over ``oi_space``, whose extents (padded,
+        or a tiled frame's) the constraints then judge."""
+        return cls(
+            op=op,
+            it_space=oi_space.it_space,
+            it_space_adjusted=oi_space.it_space_adjusted,
+            output_td=oi_space.output_td,
+            input_tds=oi_space.input_tds,
+            stick_vars=oi_space.stick_vars,
+            reduction_vars=oi_space.reduction_vars,
+            committed_splits=committed_splits,
+        )
 
 
 @dataclasses.dataclass
@@ -756,6 +776,19 @@ def qfp8wt_matmul_k_split_domains(ctx: WorkDivConstraintContext) -> ConstraintRe
     )
 
 
+def legal_topk_k_splits(k: int) -> frozenset[int]:
+    """Core counts that split ``k`` topk results with at most four per core.
+
+    Shared by the topk and keep_by_index constraints and by ``spyre_topk``,
+    which pads an unsplittable search dim up to a size this accepts.
+    """
+    return frozenset(
+        split
+        for split in divisors(k)
+        if split <= config.sencores and k // split <= TOPK_MAX_K_PER_CORE
+    )
+
+
 def _topk_output_k_var(ctx: WorkDivConstraintContext) -> Symbol | None:
     """Return TopK k var, absent from every input index expression."""
     input_vars = {
@@ -790,11 +823,7 @@ def topk_split_domains(ctx: WorkDivConstraintContext) -> ConstraintResult:
         return ConstraintResult(allowed_splits=allowed_splits)
 
     k_size = concretize_expr(ctx.it_space[k_var])
-    legal_k_splits = frozenset(
-        split
-        for split in divisors(k_size)
-        if split <= config.sencores and k_size // split <= TOPK_MAX_K_PER_CORE
-    )
+    legal_k_splits = legal_topk_k_splits(k_size)
     if not legal_k_splits:
         raise Unsupported(
             f"topk(k={k_size}): no divisor within {config.sencores} cores gives "
@@ -847,11 +876,7 @@ def keep_by_index_k_split_constraint(ctx: WorkDivConstraintContext) -> Constrain
     allowed_splits = {}
     for axis in axes:
         size = concretize_expr(ctx.it_space[axis])
-        legal = [
-            split
-            for split in divisors(size)
-            if split <= config.sencores and size // split <= _MAX_K_PER_CORE
-        ]
+        legal = legal_topk_k_splits(size)
         if not legal:
             raise Unsupported(
                 f"keep_by_index(k={size}): no divisor within {config.sencores} "

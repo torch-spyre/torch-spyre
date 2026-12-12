@@ -30,7 +30,7 @@ from torch._inductor.codegen.common import (
     REMOVED,
 )
 from torch_spyre._inductor.dtype_ops import DtypeOpTable
-from torch._inductor.ir import ComputedBuffer, Pointwise
+from torch._inductor.ir import ComputedBuffer, Pointwise, Operation
 from torch._inductor.dependencies import MemoryDep, ReadWrites
 from torch._inductor.ops_handler import DefaultHandler, StoreMode
 from torch._inductor.utils import IndentedBuffer, sympy_index_symbol, sympy_subs
@@ -46,6 +46,7 @@ from .constants import (
     CONV_OPS,
     DEPTHWISE_CONV_REDUCTION_OPS,
     IDENTITY_OP,
+    K_FAST_REDUCTION_OPS,
     MATMUL_REDUCTION_OPS,
     POOL_OPS,
     RESTICKIFY_OP,
@@ -57,12 +58,15 @@ from .constants import (
 )
 from . import config as _spyre_config
 from .core_mapping import (
+    PerCoreView,
     derive_operation_mapping,
     finalize_tensor_work_divisions,
     matmul_reduction_dim,
     remap_work_division,
+    split_reduction_dim,
     work_division_from_view,
 )
+from .device_agnostic import device_expr
 from .errors import Unsupported
 from .lx_read_contracts import (
     LocalReadEmission,
@@ -70,6 +74,7 @@ from .lx_read_contracts import (
     normalize_local_read as normalize_local_lx_subrange,
 )
 from .ir import FixedTiledLayout, SpyreConstantFallback
+from .padding import write_group_elems
 from .sharded_hbm import placement_of
 from .scratchpad.lx_relayout import (
     materialized_lx_relayout_for_destination,
@@ -77,12 +82,12 @@ from .scratchpad.lx_relayout import (
 from .pass_utils import (
     concretize_expr,
     declared_dims_in,
+    finite_upper_or_none,
     op_read_writes,
     max_trip_count,
     require_declared_count,
     symbolic_count_bounds,
     with_shape_env_replacements,
-    finite_upper_or_none,
     iteration_space,
     iteration_space_with_splits,
     indirect_access_subs_from_kernel,
@@ -116,7 +121,8 @@ from .op_spec import (
     walk_loop_specs,
 )
 from .op_spec_validation import validate_op_specs
-from torch_spyre._inductor.provenance import build_debug_handle
+from .provenance import build_debug_handle
+from .padding import pad_iteration_space
 import logging
 
 logger = get_inductor_logger("spyre_kernel")
@@ -173,10 +179,6 @@ def _serialize_value(v):
 
     This is needed because ``op_info`` dicts may contain symbolic scalars
     (e.g. ``1.0 / s97``) that came from Inductor's symbolic analysis.
-
-    TODO(issue#220): once SDSC generation produces symbolic JSON
-    (``symbolDefinitions_``), this function should emit symbolic references
-    rather than concretizing.
     """
     if isinstance(v, sympy.Integer):
         return repr(int(v))
@@ -589,12 +591,64 @@ def _tile_advance_expr_from_dep(
     return dep.index.xreplace(subs)
 
 
+def _layout_addresses_same_bytes(stl, other) -> bool:
+    """Whether the two layouts place every element at the same device byte
+    offset.
+
+    A device dim of size 1 is never advanced (its index is always 0),
+    so it contributes nothing to any element's offset whatever its stride, and
+    two layouts that differ only in where their size-1 device dims sit (or
+    what stride they carry) address the same bytes. Every other part -- the
+    sizes, strides, valid-element groups, dtype and element arrangement of the
+    remaining dims -- must match exactly.
+    """
+
+    def canonical(layout):
+        sizes, strides = [], []
+        remap = {}
+        for dim, (size, stride) in enumerate(
+            zip(layout.device_size, layout.stride_map)
+        ):
+            if size == 1:
+                continue
+            remap[dim] = len(sizes)
+            sizes.append(size)
+            strides.append(stride)
+        # Keep the group's non-size-1 members, not drop the whole group when
+        # one member is size 1: a stick host dim maps to two device dims (the
+        # stick count and the 64-wide inner dim), and for a stick dim of <= 64
+        # elements the stick count is size 1 -- dropping the whole group would
+        # skip comparing that stick dim's extent, which is exactly the shape
+        # class this predicate guards. Keys cannot collide after this: each
+        # device dim belongs to exactly one host dim, so two groups cannot
+        # produce the same key. A group made only of size-1 dims is a host dim
+        # of size 1 (extent 1); dropping it is safe.
+        valid = {
+            key: extent
+            for group, extent in layout.valid_elements.items()
+            if (key := tuple(remap[dim] for dim in group if dim in remap))
+        }
+        return (
+            tuple(sizes),
+            tuple(strides),
+            valid,
+            layout.device_dtype,
+            layout.element_arrangement,
+        )
+
+    return canonical(stl) == canonical(other)
+
+
 def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
     """Per-shard device bytes of a sharded kernel tensor, else 0.
 
     The chunks hold shards in the default layout of the shard-local shape, so
-    the tensor's committed layout must be the default global layout; a
-    restickified or otherwise relaid tensor cannot use chunk addressing.
+    the tensor's committed layout must address the same bytes as the default
+    global layout of its shape; a restickified or otherwise relaid tensor
+    cannot use chunk addressing. Byte equivalence, not layout equality: a
+    shard-local reduction with ``keepdim=True`` leaves a size-1 reduced dim in
+    the output, and the layout chosen for that output places the size-1 device
+    dim elsewhere than the default layout does (#6170) -- same bytes.
     """
     placement = placement_of(name)
     if placement is None:
@@ -602,15 +656,18 @@ def _non_unified_shard_bytes(name: str, layout: FixedTiledLayout) -> int:
     from torch_spyre._C import SpyreTensorLayout
 
     size = [int(s) for s in layout.size]
-    if layout.device_layout != SpyreTensorLayout(size, layout.dtype):
+    if not _layout_addresses_same_bytes(
+        layout.device_layout, SpyreTensorLayout(size, layout.dtype)
+    ):
         raise Unsupported(
-            f"{name}: non-unified kernels need sharded tensors in the default "
-            f"device layout; got {layout.device_layout}"
+            f"{name}: non-unified kernels need sharded tensors whose device "
+            f"layout addresses the same bytes as the default layout of their "
+            f"shape; got {layout.device_layout}"
         )
     return placement.shard_device_bytes
 
 
-# TODO(#6175): share one symbol finder with sharded_hbm._shard_symbol
+# TODO(#7023): share one symbol finder with sharded_hbm._plain_pointwise_index
 # (and fold _reduced_input_dims in) when the matmul work shapes it.
 def _non_unified_shard_dim(
     name: str,
@@ -627,7 +684,7 @@ def _non_unified_shard_dim(
     name (measured: planner ``d0`` vs iteration space ``c0``). So the symbol
     is re-derived here, against the same iteration space the SDSC is emitted
     from, by the shard dim's coefficient and extent in this tensor's access
-    index -- the same identification ``sharded_hbm._shard_symbol`` uses when
+    index -- the same identification ``sharded_hbm._plain_pointwise_index`` uses when
     pinning the split. ``None`` when the tensor is not sharded storage.
     """
     placement = placement_of(name)
@@ -690,6 +747,8 @@ class SpyreKernel(Kernel[CSEVariable]):
         self.indirect_sizes: dict[sympy.Symbol, int] = {}
         self._indirect_var_count: int = 0
         self._tile_advance_seen: dict[str, int] = {}
+        self._pending_lx_ownership: list[tuple[TensorArg, PerCoreView]] = []
+        self._output_valid_elements: dict[tuple[int, ...], int] | None = None
         # (node, its read/writes): the tile-advance builders run once per
         # argument of a node, so trace the node once. Keyed by identity,
         # holding the node.
@@ -939,6 +998,42 @@ class SpyreKernel(Kernel[CSEVariable]):
         # "No advance" is None, not a zero: consumers test ``is not None``.
         return None if from_index == 0 else from_index
 
+    @staticmethod
+    def _is_partial_lx_read(
+        name: str, is_input: bool, in_lx: bool, operation: Operation
+    ) -> bool:
+        """Return whether ``operation`` reads only part of LX input ``name``.
+
+        Such an input is rebased onto its compact local subrange by
+        ``normalize_local_lx_subrange``, which checks the rebased ownership
+        against the arg's ``work_division``. ``create_tensor_arg`` therefore
+        computes that ownership at once, from the unpadded iteration space,
+        instead of deferring it to ``create_op_spec``. The unpadded space gives
+        the right answer: a compact coordinate is never a bare identity onto a
+        larger ``device_size``, so padding never grows a var it uses.
+
+        Only Pointwise ops have local read contracts, and only with
+        ``lx_planner_relayout`` on and the KTIR emitter off.
+
+        Args:
+            name: The buffer the arg reads.
+            is_input: Whether the arg is an input of ``operation``.
+            in_lx: Whether the buffer is allocated in LX.
+            operation: The op being emitted.
+        """
+        if not (
+            _spyre_config.lx_planner_relayout
+            and not _spyre_config.ktir_emitter
+            and is_input
+            and in_lx
+            and isinstance(operation, ComputedBuffer)
+            and isinstance(operation.data, Pointwise)
+        ):
+            return False
+
+        reads = [dep for dep in op_read_writes(operation).reads if dep.name == name]
+        return has_partial_read(V.graph.get_buffer(name).layout.size, reads)
+
     def create_tensor_arg(
         self,
         is_input: bool,
@@ -997,8 +1092,16 @@ class SpyreKernel(Kernel[CSEVariable]):
         if is_input:
             tensor.layout = input_layout_for_operation(operation, name, tensor.layout)
 
-        if "lx" in tensor.layout.allocation and tensor.layout.lx_view is None:
+        in_lx = "lx" in tensor.layout.allocation
+        if in_lx and tensor.layout.lx_view is None:
             raise ValueError(f"LX buffer {name} has no physical ownership")
+
+        stl = tensor.layout.device_layout
+        if not is_input:
+            self._output_valid_elements = dict(stl.valid_elements)
+
+        is_partial_lx_read = self._is_partial_lx_read(name, is_input, in_lx, operation)
+        defer_ownership = in_lx and not is_partial_lx_read
 
         # A loop variable describes the address advance from one counted-loop trip to
         # the next, not an in-tile iteration axis. The advance is the variable's
@@ -1009,27 +1112,30 @@ class SpyreKernel(Kernel[CSEVariable]):
         device_tile_advance_expr = self._tile_advance(tensor, is_input, name)
         base_index = per_trip_index(operation, tensor.index)
         device_coords = alignment_coordinates(
-            tensor.layout.device_layout,
+            stl,
             base_index,
             it_space,
             self.indirect_sizes,
             repeat_info_out=self._alignment_repeat_info,
         )
-        work_division = work_division_from_view(
-            tensor.layout.lx_view if "lx" in tensor.layout.allocation else None,
-            tensor.layout.device_layout.device_size,
-            device_coords,
-            it_space,
-            allow_extended=_spyre_config.lx_extended_ownership,
-        )
+        if defer_ownership:
+            work_division = None
+        else:
+            work_division = work_division_from_view(
+                tensor.layout.lx_view if in_lx else None,
+                stl.device_size,
+                device_coords,
+                it_space,
+                allow_extended=_spyre_config.lx_extended_ownership,
+            )
         tensor_arg = TensorArg(
             is_input,
             -1,
-            tensor.layout.device_layout.device_dtype,
-            tensor.layout.device_layout.device_size,
+            stl.device_dtype,
+            stl.device_size,
             device_coords,
             tensor.layout.allocation,
-            element_arrangement=tensor.layout.device_layout.element_arrangement,
+            element_arrangement=stl.element_arrangement,
             name=opspec_name,
             device_tile_advance_expr=device_tile_advance_expr,
             work_division=work_division,
@@ -1039,28 +1145,23 @@ class SpyreKernel(Kernel[CSEVariable]):
             non_unified_shard_dim=_non_unified_shard_dim(
                 name, tensor.layout, it_space, tensor.index
             ),
-            stride_map=list(tensor.layout.device_layout.stride_map),
+            stride_map=list(stl.stride_map),
         )
-        if (
-            _spyre_config.lx_planner_relayout
-            and not _spyre_config.ktir_emitter
-            and tensor_arg.is_input
-            and "lx" in tensor_arg.allocation
-            and isinstance(operation, ComputedBuffer)
-            and isinstance(operation.data, Pointwise)
-        ):
-            reads = [dep for dep in op_read_writes(operation).reads if dep.name == name]
-            if has_partial_read(V.graph.get_buffer(name).layout.size, reads):
-                if self.local_read_contract_factory is None:
-                    raise ValueError(f"{name}: local LX contract provider is missing")
-                contract = self.local_read_contract_factory(name, operation)
-                tensor_arg = normalize_local_lx_subrange(
-                    contract,
-                    name,
-                    tensor_arg,
-                    it_space,
-                    allow_extended=_spyre_config.lx_extended_ownership,
-                )
+        if is_partial_lx_read:
+            if self.local_read_contract_factory is None:
+                raise ValueError(f"{name}: local LX contract provider is missing")
+            contract = self.local_read_contract_factory(name, operation)
+            tensor_arg = normalize_local_lx_subrange(
+                contract,
+                name,
+                tensor_arg,
+                it_space,
+                allow_extended=_spyre_config.lx_extended_ownership,
+            )
+        elif defer_ownership:
+            lx_view = tensor.layout.lx_view
+            assert lx_view is not None  # an LX buffer without a view raised above
+            self._pending_lx_ownership.append((tensor_arg, lx_view))
         if (
             "lx" not in tensor.layout.allocation
             and "hbm_pool" not in tensor.layout.allocation
@@ -1177,7 +1278,39 @@ class SpyreKernel(Kernel[CSEVariable]):
 
         it_space = iteration_space(self.current_node)
 
+        output_args = [arg for arg in args if not arg.is_input]
+        assert len(output_args) == 1, (
+            f"{op} has {len(output_args)} output args; an OpSpec should have "
+            f"exactly one"
+        )
         ir_node = self.current_node.node  # ComputedBuffer
+
+        assert self._output_valid_elements is not None, (
+            "self._output_valid_elements should have been set by the "
+            "output's create_tensor_arg"
+        )
+        it_space = pad_iteration_space(
+            ir_node,
+            it_space,
+            output_args[0].device_coordinates,
+            self._output_valid_elements,
+            [(arg.device_coordinates, arg.device_size) for arg in args],
+        )
+        self._output_valid_elements = None
+
+        for arg, view in self._pending_lx_ownership:
+            assert any(a is arg for a in args), (
+                f"deferred LX arg {arg.name} is not an argument of {op}"
+            )
+            arg.work_division = work_division_from_view(
+                view,
+                arg.device_size,
+                arg.device_coordinates,
+                it_space,
+                allow_extended=_spyre_config.lx_extended_ownership,
+            )
+        self._pending_lx_ownership = []
+
         it_space_extended = iteration_space_with_splits(
             ir_node, self.current_node.read_writes, it_space
         )
@@ -1264,8 +1397,7 @@ class SpyreKernel(Kernel[CSEVariable]):
                 continue
             # A size with a finite maximum (mark_dynamic(max=...) or torch._check)
             # but no declaration has no for_each_tile loop to carry it, and the
-            # SDSC can only be built at one concrete size. Refuse here rather
-            # than emit an SDSC dimension symbol that async_compile rejects.
+            # SDSC can only be built at one concrete size, so it is refused here.
             raise Unsupported(
                 f"{op} ({ir_node.get_operation_name()}): its iteration space "
                 f"has size {size_expr}, which has a finite maximum "
@@ -1420,6 +1552,8 @@ class SpyreKernel(Kernel[CSEVariable]):
         self._tile_advance_seen = {}
         self._tile_advance_symbols = {}
         self._alignment_repeat_info = {}
+        self._pending_lx_ownership = []
+        self._output_valid_elements = None
         # mutation_real_name maps mutation aliases to their real destination buffer. Resolve that here,
         # and mark the buf name as removed so the wrapper does not allocate it separately.
         real_dst_name = V.graph.scheduler.mutation_real_name.get(name, name)
@@ -1555,6 +1689,8 @@ class SpyreKernel(Kernel[CSEVariable]):
         self._tile_advance_seen = {}
         self._tile_advance_symbols = {}
         self._alignment_repeat_info = {}
+        self._pending_lx_ownership = []
+        self._output_valid_elements = None
         buf = V.graph.get_buffer(name)
         layout = buf.get_layout()
         if not isinstance(layout, FixedTiledLayout):
@@ -1847,7 +1983,7 @@ class SpyreKernel(Kernel[CSEVariable]):
                 f"SpyreTensorLayout(device_size=[{self.pool_size}], "
                 f"stride_map=[1], device_dtype=DataFormats.SENINT8, "
                 f"valid_elements={{(0,): {self.pool_size}}}), "
-                f"device=torch.device('{device}'))"
+                f"device={device_expr(device)})"
             )
             call_args.append(pool_var_name)
 
@@ -2097,9 +2233,6 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                         for dim, slot in op_spec.core_id_to_work_slice.items()
                     )
                     buf.writeline(f"core_id_to_work_slice={{{core_map}}},")
-                buf.writeline(
-                    f"symbolic_dim_bounds={_serialize_value(op_spec.symbolic_dim_bounds)},"
-                )
                 if op_spec.node_output_ranges is not None:
                     # Must survive the OpSpec -> generated-source -> exec
                     # round-trip: pool/conv codegen reads it to align dim labels
@@ -2332,9 +2465,9 @@ def _has_staggered_ea(op_spec: OpSpec) -> bool:
     """Whether this op reads or writes a staggered arrangement, as padding decides.
 
     Mirrors ``insert_staggered_ea_padding``: a typecast, one input and one output
-    differing in elements per stick, or an op writing a DL16_TO_FP32 value.  A
-    reduction is never a typecast: it keeps its input dtype, and a separate
-    pointwise op converts the result.
+    differing in elements per stick, an op writing a DL16_TO_FP32 value, or a
+    shuffle out of one.  A reduction is never a typecast: it keeps its input
+    dtype, and a separate pointwise op converts the result.
     """
     if not op_spec.args:
         return False
@@ -2344,7 +2477,78 @@ def _has_staggered_ea(op_spec: OpSpec) -> bool:
     is_typecast = (
         not op_spec.is_reduction and len(op_spec.args) == 2 and in_eps != out_eps
     )
-    return is_typecast or out_arg.element_arrangement == ElementArrangement.DL16_TO_FP32
+    is_unstagger = op_spec.op == SHUFFLE_OP and any(
+        arg.element_arrangement == ElementArrangement.DL16_TO_FP32
+        for arg in op_spec.args
+    )
+    return (
+        is_typecast
+        or is_unstagger
+        or out_arg.element_arrangement == ElementArrangement.DL16_TO_FP32
+    )
+
+
+# Elements a staggered arrangement keeps together: it interleaves runs of this many
+# across the sticks of a write group.
+_STAGGER_RUN_ELEMS = 4
+
+
+def _check_staggered_reduction_reads_live_elements(op_spec: OpSpec) -> None:
+    """Refuse a staggered stick-dim reduction unless within 4 of a multiple of 64.
+
+    Issue #4014: Staggered arrangements interleave 4-element runs within 64-element
+    blocks:
+      - ``DL16_TO_FP32`` (DL16 -> FP32 conversion):
+          Input: elements 0..63 on stick 0 (1 DL16 stick of 64 elements).
+          Output: elements 0..3 on stick 0, 4..7 on stick 1, 8..11 on stick 0,
+                  12..15 on stick 1, ... (2 FP32 sticks of 32 elements).
+      - ``FP32_TO_DL16`` (FP32 -> DL16 conversion):
+          Input: elements 0..31 on stick 0, 32..63 on stick 1 (2 FP32 sticks).
+          Output: elements 0..3, 32..35, 4..7, 36..39, ... on stick 0
+                  (1 DL16 stick of 64 elements).
+
+    When reducing over the stick dimension, the backend applies a single tail-interval
+    coordinate mask at the end of the allocation to exclude padding:
+      - Safe: ``extent % 64 <= 4`` or ``extent % 64 >= 60``
+        (i.e. ``min(r, 64 - r) <= 4`` where ``r = extent % 64``).
+        All padding elements are placed contiguously at the very end of the physical
+        allocation, so the backend's single tail mask correctly excludes them.
+      - Unsafe: ``5 <= extent % 64 <= 59``.
+        The 4-element interleaving places padding lanes internally before valid lanes
+        (for example, missing elements in the second half leave padding holes while the
+        first half still has valid elements). A single tail mask cannot mask internal
+        holes without corrupting valid data.
+    """
+    if not op_spec.is_reduction:
+        return
+    output_vars = set().union(
+        *(coord.free_symbols for coord in op_spec.args[-1].device_coordinates)
+    )
+    for arg in op_spec.args[:-1]:
+        if arg.element_arrangement not in (
+            ElementArrangement.DL16_TO_FP32,
+            ElementArrangement.FP32_TO_DL16,
+        ):
+            continue
+        stick_vars = arg.device_coordinates[-1].free_symbols
+        if len(stick_vars) != 1:
+            continue
+        (stick_var,) = stick_vars
+        if stick_var in output_vars or stick_var not in op_spec.iteration_space:
+            continue
+        extent = sympy.sympify(op_spec.iteration_space[stick_var][0])
+        group_elems = write_group_elems(
+            {arg.element_arrangement}, [arg.device_size[-1]]
+        )
+        if extent.is_Integer:
+            rem = extent % group_elems
+            if min(rem, group_elems - rem) > _STAGGER_RUN_ELEMS:
+                # TODO(#4014): reduce over the live lanes of a staggered stick.
+                raise Unsupported(
+                    f"{op_spec.op} over a stick dim of {extent} elements of a "
+                    f"{arg.element_arrangement.name} input, which holds them in "
+                    f"groups of {group_elems}"
+                )
 
 
 def _holds_stick_pair(arg: TensorArg, max_eps: int) -> bool:
@@ -2393,10 +2597,12 @@ def _add_size1_stick_var(op_spec: OpSpec, max_eps: int) -> None:
 def _adjust_for_staggered_ea(op_spec: OpSpec) -> None:
     """Make an op with a staggered arrangement iterate whole sticks.
 
-    ``insert_staggered_ea_padding`` pads such an op's buffers to whole sticks, but
-    the op's iteration space still spans only the live elements.  This rounds the
-    range of each stick var up to match, and binds the stick index of an operand
-    with fewer elements per stick to the dim holding its stick pair.
+    ``insert_staggered_ea_padding`` pads such an op's buffers to whole write
+    groups (``write_group_elems``), but the op's iteration space still spans only
+    the live elements.  This rounds the range of each stick var up to match, binds
+    the stick index of an operand with fewer elements per stick to the dim holding
+    its stick pair, and raises ``Unsupported`` when the rounded range reaches past
+    a buffer padding could not grow.
 
     Runs before ``align_tensors``, which re-intersects the split work division
     planned with each stick var's stick count on the first operand.  On an
@@ -2406,15 +2612,10 @@ def _adjust_for_staggered_ea(op_spec: OpSpec) -> None:
     were placed on, and kernel preparation moves those operands to HBM and
     prepares the kernels again.
     """
-    # A typecast converts whole sticks of its side with more elements per stick.
-    max_eps = max(arg.device_size[-1] for arg in op_spec.args)
-    if any(
-        arg.element_arrangement == ElementArrangement.DL16_TO_FP32
-        for arg in op_spec.args
-    ):
-        # A DL16_TO_FP32 value spreads each FP16 stick over an FP32 stick pair, so
-        # an op whose operands are all FP32 still iterates whole FP16 sticks.
-        max_eps = max(max_eps, DataFormats.SEN169_FP16.elems_per_stick())
+    max_eps = write_group_elems(
+        {arg.element_arrangement for arg in op_spec.args},
+        [arg.device_size[-1] for arg in op_spec.args],
+    )
     _add_size1_stick_var(op_spec, max_eps)
 
     rounded_stick_vars = set()
@@ -2427,8 +2628,8 @@ def _adjust_for_staggered_ea(op_spec: OpSpec) -> None:
         # The stick-expression check upstream admits only one stick var.
         assert len(stick_coord.free_symbols) == 1, stick_coord
         (stick_var,) = stick_coord.free_symbols
-        # Round the stick var's extent up to whole sticks of the side with more
-        # elements per stick, e.g. 96 -> 128 for an FP32 <-> FP16 typecast.
+        # Round the stick var's extent up to whole write groups, e.g. 96 -> 128 for
+        # an FP32 <-> FP16 typecast.
         if stick_var in op_spec.iteration_space and stick_var not in rounded_stick_vars:
             extent, split = op_spec.iteration_space[stick_var]
             op_spec.iteration_space[stick_var] = (
@@ -2488,7 +2689,6 @@ def _adjust_for_staggered_ea(op_spec: OpSpec) -> None:
                 f"staggered read starting at stick {stick_index_offset}, inside a stick "
                 f"pair: {arg}"
             )
-        assert size[stick_index_dim] >= stick_index_offset + 2, arg
 
         # The rounded stick var spans a pair of the operand's sticks, so its stick
         # coordinate becomes two: the stick index, on the dim holding the pair, and
@@ -2498,6 +2698,36 @@ def _adjust_for_staggered_ea(op_spec: OpSpec) -> None:
         coords[stick_index_dim] = stick_index_offset + sympy.floor(stick_coord / eps)
         coords[-1] = sympy.Mod(stick_coord, eps)
         arg.device_coordinates = coords
+
+    _check_rounded_extent_fits(op_spec, rounded_stick_vars)
+
+
+def _check_rounded_extent_fits(op_spec: OpSpec, stick_vars: set) -> None:
+    """Raise unless each operand holds every stick the rounded iteration reaches.
+
+    ``_adjust_for_staggered_ea`` rounds the stick vars up to whole write groups,
+    which the padding passes allocate for the buffers they own. A buffer they
+    cannot pad, e.g. a graph input written by ``copy_``, ends at its live sticks,
+    and an op iterating past them would read or write the memory behind it.
+    Checks each device coordinate that varies only with one stick var, at the
+    last value of that var. It covers static extents only: a coordinate or
+    device size that is still symbolic passes unchecked.
+    """
+    for arg in op_spec.args:
+        for dim, coord in enumerate(arg.device_coordinates):
+            if len(coord.free_symbols) != 1:
+                continue
+            (var,) = coord.free_symbols
+            if var not in stick_vars:
+                continue
+            last = coord.subs(var, op_spec.iteration_space[var][0] - 1)
+            size = sympy.sympify(arg.device_size[dim])
+            if last.is_Integer and size.is_Integer and last >= size:
+                raise Unsupported(
+                    f"{op_spec.op} iterates whole write groups up to device index "
+                    f"{last} of dim {dim}, past the {size} of argument "
+                    f"{arg.arg_index}: {arg}"
+                )
 
 
 def simplify_op_spec(
@@ -2515,6 +2745,7 @@ def simplify_op_spec(
         # symbol on both operands, so align_tensors matches them by that symbol.
         _restickify_restore_elided_dim(op_spec)
 
+    _check_staggered_reduction_reads_live_elements(op_spec)
     if _has_staggered_ea(op_spec):
         # Iterate whole sticks before align_tensors re-intersects the planned split
         # with the first operand's stick count, so the split and LX placement survive.
@@ -2614,13 +2845,21 @@ def _finalize_core_mapping(
 ) -> None:
     """Assign physical cores from an OpSpec's final aligned dimensions."""
 
-    contiguous_dim = (
-        next(reversed(op_spec.iteration_space))
-        if op_spec.iteration_space
-        and op_spec.op in MATMUL_REDUCTION_OPS
-        and _spyre_config.core_id_k_fast_emission
-        else None
-    )
+    contiguous_dim = None
+    plain = _spyre_config.k_fast_plain_reductions and op_spec.op in K_FAST_REDUCTION_OPS
+    if op_spec.iteration_space:
+        if op_spec.op in MATMUL_REDUCTION_OPS:
+            contiguous_dim = next(reversed(op_spec.iteration_space))
+        elif plain:
+            # The planner's rule (pass_utils._k_fast_dim), so the two maps agree.
+            output = next(arg for arg in op_spec.args if not arg.is_input)
+            indexed = {
+                symbol
+                for coordinate in output.device_coordinates
+                for symbol in sympy.sympify(coordinate).free_symbols
+            }
+            splits = {dim: split for dim, (_, split) in op_spec.iteration_space.items()}
+            contiguous_dim = split_reduction_dim(splits, indexed)
     op_spec.core_id_to_work_slice = derive_operation_mapping(
         op_spec.iteration_space,
         [arg.work_division for arg in op_spec.args] if use_tensor_constraints else (),

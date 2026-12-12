@@ -218,7 +218,10 @@ spec:
 - **`match`** says which nodes belong to the class: explicit `nodes`, a `node_regex` or `labels`. It is required.
 - **`host_profile`** is the expected host configuration (`governor`, `turbo`, `smt`, `cstate_policy`, `thp`,
   `numa_balancing`, `cpu_quota_min_cores`). Quote `"on"` and `"off"`: YAML 1.1 reads them as booleans. Packs add gates
-  that compare the observed fact to this profile (for example governor equals `host_profile.governor`).
+  that compare the observed fact to this profile (for example governor equals `host_profile.governor`, and
+  `core.cpu_quota` holds the observed `run.exec.cpu_quota_cores` against `cpu_quota_min_cores`). That gate is for the
+  orchestrator to evaluate before placing work; `run` itself observes the quota and warns rather than refusing, so set
+  `cpu_quota_min_cores` to the bandwidth the class's numbers were defended at.
 - **`qualification`** is the A/A policy: `probe` names the repeat probe, `cv_limit_pct` is the largest acceptable
   run-to-run variation, `checks` lists what the probe verifies and `expiry_days` says how long a passing probe keeps a
   node reference-grade. A class without a `qualification` block cannot make a result `qualification: current`.

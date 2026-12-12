@@ -73,7 +73,7 @@ def host_arch():
     return {"amd64": "x86_64", "x86": "x86_64", "arm64": "aarch64"}.get(m, m)
 
 
-def open_catalog(catalog, central, packs, required=True, implicit=True):
+def open_catalog(catalog, central, packs, required=True, implicit=True, suites=()):
     """The Catalog, or None when no catalog directory exists and one is optional. Errors raise UsageError.
 
     With implicit=False only a named catalog (--catalog or BENCH_DIR) counts: no ./benchmarks default.
@@ -83,7 +83,12 @@ def open_catalog(catalog, central, packs, required=True, implicit=True):
         if required:
             raise UsageError(f"catalog {root!r} is not a directory (--catalog or BENCH_DIR)")
         return None
-    cat = engine.Catalog([root], paths(packs, "BENCH_PACK"), paths(central, "BENCH_CENTRAL"))
+    cat = engine.Catalog(
+        [root],
+        paths(packs, "BENCH_PACK"),
+        paths(central, "BENCH_CENTRAL"),
+        paths(suites, "BENCH_SUITE_DIR"),
+    )
     if cat.errors:
         raise UsageError("\n".join(cat.errors))
     return cat
@@ -93,6 +98,12 @@ def add_catalog_flags(ap):
     ap.add_argument("--catalog", help="definitions directory (BENCH_DIR, default benchmarks)")
     ap.add_argument("--central", action="append", default=[], help="shared definitions (BENCH_CENTRAL)")
     ap.add_argument("--pack", action="append", default=[], help="extra pack directory (BENCH_PACK)")
+    ap.add_argument(
+        "--suite-dir",
+        action="append",
+        default=[],
+        help="extra benchmark bundle directory for Project.spec.adopts (BENCH_SUITE_DIR)",
+    )
 
 
 def run_main(fn, ap, argv):

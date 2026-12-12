@@ -102,7 +102,9 @@ def _preserve_spyre_input_storage_offsets():
     """
     old_placeholder = GraphLowering.placeholder
 
-    def _spyre_placeholder(self: GraphLowering, target, args, kwargs):
+    # Always returns upstream's result by design: the work is the in-place layout
+    # fix below, and the caller must get exactly what placeholder() returned.
+    def _spyre_placeholder(self: GraphLowering, target, args, kwargs):  # NOSONAR
         result = old_placeholder(self, target, args, kwargs)
         if not isinstance(result, TensorBox):
             return result
@@ -275,7 +277,7 @@ def _contiguous_stride_first(sizes, strides, false_if_dde=False):
         if statically_known_true(y == expected) or statically_known_true(
             y == expected_max
         ):
-            pass
+            pass  # stride as expected: keep checking
         elif maybe_false(x == 1):
             continue
         elif maybe_true(y != expected) and maybe_true(y != expected_max):

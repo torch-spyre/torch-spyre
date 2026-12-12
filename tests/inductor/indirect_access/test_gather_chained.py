@@ -51,6 +51,13 @@ _POINTWISE_NO_LAYOUT = rejection(
     "compile RoPE: cos/sin gathered from a cache and sliced feed pointwise ops: Multi-arg pointwise has no supported output layout.",
     r"Multi-arg pointwise .*no supported output layout found",
 )
+_DIAGONAL_COPY = rejection(
+    6969,
+    "compile gather: the test copies the .diagonal() of the result to the CPU, and "
+    "copies of a diagonal view are not supported yet (they used to return wrong values "
+    "silently). The gather values themselves still differ from CPU (#4327).",
+    r"spans several rows of the allocation",
+)
 _GATHER_STICK_MISMATCH = (
     4327,
     "compile gather at dim>=1 compiles and returns values that differ from CPU "
@@ -66,11 +73,6 @@ _SCATTER_STICK = (
     4395,
     "compile gather followed by scatter_add produces numerical mismatch vs CPU.",
     r"compiled spyre <-> cpu\S* mismatch\s+Tensor-likes are not (?:close|equal)!",
-)
-_CHUNK_REDUCE_MUTATION = rejection(
-    4754,
-    "compile chunk reduce: no offset-free alternative stick dim for mutation target.",
-    r"no offset-free alternative stick dim for mutation target",
 )
 
 
@@ -291,12 +293,6 @@ class TestGatherComposedChainsAndEndToEndPipelines:
     @gap_one_core
     def test_chunk_then_reduce(self, execution_mode):
         """Gather + chunk + per-chunk sum reduction; each quarter summed independently."""
-        # TODO: ISSUE https://github.com/torch-spyre/torch-spyre/issues/4754
-        _xfail_existing(
-            execution_mode,
-            eager=_CHUNK_REDUCE_MUTATION,
-            compiled=_CHUNK_REDUCE_MUTATION,
-        )
         x = cached_randn((64, 256), differentiation="chnk06", dtype=torch.float16)
         idx = torch.randint(0, 64, (32,), dtype=torch.int64)
         compare_mode(
@@ -492,7 +488,7 @@ class TestGatherComposedChainsAndEndToEndPipelines:
         _xfail_existing(
             execution_mode,
             eager=_GATHER_EAGER,
-            compiled=_GATHER_STICK_MISMATCH,
+            compiled=_DIAGONAL_COPY,
         )
         probs = cached_randn((16, 512), differentiation="e2e11", dtype=torch.float16)
         draft_tok = torch.randint(0, 512, (5,), dtype=torch.int64)

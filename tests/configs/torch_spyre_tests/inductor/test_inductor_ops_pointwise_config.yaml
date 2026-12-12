@@ -23,20 +23,11 @@ test_suite_config:
           tags:
             - ops__inductor-pointwise
         - names:
-            # int64 with values > INT32_MAX: exceeds physical int32 storage on Spyre.
+            # int64 with values > INT32_MAX: exceeds physical int32 storage on
+            # Spyre. These cases are strict xfails in TestOps.PARAMS
+            # (expect_fail); listing them here runs them.
             - TestOps::test_native_int64_beyond_int32_large_values.*
-            # Wrapper methods with broken implementation (call methods without _spyre suffix)
-            # Marked as xfail so they don't cause CI to fail
-            - TestOps::test_scalar_comparison
-            - TestOps::test_eq_scalar_constant_float
-            - TestOps::test_eq_scalar_constant_int
-            - TestOps::test_eq_scalar_constant_large_tensor
-            - TestOps::test_eq_scalar_constant_multidim
-            - TestOps::test_eq_scalar_constant_negative
-            - TestOps::test_eq_scalar_constant_zero
-            - TestOps::test_eq_scalar_multidim
-            - TestOps::test_eq_scalar_vs_tensor_comparison
-          mode: xfail
+          mode: mandatory_success
           tags:
             - ops__inductor-pointwise
 

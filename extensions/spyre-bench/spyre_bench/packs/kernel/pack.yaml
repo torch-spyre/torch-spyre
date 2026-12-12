@@ -8,14 +8,14 @@ spec:
   requires: {core: "0.2"}
   types:
     - {name: op-library, for: System, schema: schemas/system-op-library.json}
-    - {name: op, for: Workload, schema: schemas/workload-op.json, levels: [kernel], runner: harness-a,
+    # No runner here: which harness runs a load depends on the System's library, not on the load
+    # shape, so the System's `harness` field (or a case's run.runner) names it.
+    - {name: op, for: Workload, schema: schemas/workload-op.json, levels: [kernel],
        load: [iterations], default_metrics: [kernel.time.mean]}
-    - {name: layer, for: Workload, schema: schemas/workload-layer.json, levels: [layer], runner: harness-a,
+    - {name: layer, for: Workload, schema: schemas/workload-layer.json, levels: [layer],
        load: [iterations], default_metrics: [kernel.total_duration]}
   vocabularies:
     levels: [kernel, layer, graph]
-  runners:
-    - {name: harness-a, protocol: process/v1, command: [python3, -m, spyre_bench.kernel.bench_runner]}
   attributes:
     - {key: role.moe.expert_id, class: run, role: root, type: string, stored_in: benchmark_runs.props, description: "name of the trace signal that holds: MoE expert index of each tile; absent means not captured"}
     - {key: role.moe.tile_index, class: run, role: root, type: string, stored_in: benchmark_runs.props, description: "name of the trace signal that holds: tile index within the expert; absent means not captured"}

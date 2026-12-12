@@ -435,7 +435,8 @@ the **maximum** size of its first dimension, up front. This is the allocation
 half of dynamic-shape support: it keeps the buffer and the device layout fixed
 across sizes. The compile half is a `for_each_tile` loop over the declared
 dimension, which is built once for the whole range and runs for the current size
-(see "Compiled graphs over a declared dimension" below).
+(see "Compiled graphs over a declared dimension" below, and
+[Dynamic Shapes](dynamic_shapes.md) for the rules of writing such a function).
 
 ```
 import torch
@@ -594,7 +595,11 @@ about 15 ms with the derived layout.
   branches on a small row count, so lower it only for tensors that take no
   such branch, page tables for example. The cap is the number of candidate
   iterations of a loop over the declared dimension, one correction slot
-  each, and has no measured cost at the step up to 256. The compiled
+  each. The host fills every slot on each launch and, where the runtime
+  guide's conditions on program correction hold (among them a correction of
+  at most 1 MiB and no other loop around the declared one), the upload is
+  cut to the slots the launch runs, so a launch at a small count pays the
+  host fill of the cap and the upload of its own count. The compiled
   program carries one slot per bucket, so compile work grows with the
   count. Runs at 128 and 256 buckets compiled and ran (#6432).
 - The tensor's current size in the reserved dimension must itself be within
@@ -606,9 +611,8 @@ about 15 ms with the derived layout.
   but do not use the declaration: each one runs a fixed-size kernel, compiled
   once for every distinct size, and returns a regular tensor of the current
   size. The dimension is dynamic only inside a `torch.compile` function that you
-  write yourself (see the next section). Carrying the declaration over to the
-  result is tracked in
-  [#6490](https://github.com/torch-spyre/torch-spyre/issues/6490).
+  write yourself (see the next section). Which results keep the declaration is
+  listed in [Dynamic Shapes](dynamic_shapes.md#which-operations-keep-the-declaration).
 
 #### Compiled graphs over a declared dimension
 
@@ -665,6 +669,15 @@ What is refused, with an error naming `for_each_tile`:
   itself. Such a kernel can only be built for one size, so instead of running
   and returning wrong values at every other size it does not compile. Tile it
   with `for_each_tile` as above.
+- A start position computed from the declared size, such as
+  `y.narrow(0, y.shape[0] - 64, 64)` or `y[-1]`, inside a loop body or not. The
+  binary is built once, so the start would stay where it was at the compile
+  size and read the wrong rows at every other size; instead it does not
+  compile. Reach that part of the tensor through a `for_each_tile` over the
+  declared dimension and carry what you need out of the loop. For example, a
+  body that returns `carry * 0 + tile` as its carry ends holding the last
+  tile. An `inf` in an earlier tile turns that result into NaN, because
+  `inf * 0` is NaN.
 - A `for_each_tile` loop over a dimension that only `torch._dynamo.mark_dynamic`
   made dynamic, with no `dynamic=` declaration. Without the reservation each
   size is a new allocation and a new layout, so there is no one binary to build,
@@ -715,10 +728,14 @@ def fn(x, routing):
 ```
 
 - The loop runs the first `cnt[0, 0]` tiles, at least one and at most its
-  static trip count; a larger value runs every tile, a value below one runs one.
+  static trip count; a larger value runs every tile, a value below one runs one,
+  since the device loop tests its count only after the first trip. A walk that
+  may run no trip at all needs a statically empty operand instead.
 - The loop is still written for its static trip count, which is what runs on
   CPU and in eager mode. Trips past the count must therefore be harmless: read a
-  pad row and write to a row nobody reads.
+  pad row and write to a row nobody reads. With `out=`, use `out_dim=Gather`
+  and send those trips to a sink row; an int `out_dim` is refused, because on
+  CPU it would write them into `out`.
 - In a nested loop the count may move with the outer loops: each outer trip can
   read its own row, as in `for_each_tile(outer, (x, cnt), dims=(0, Slice(0, 1)),
   ...)` with an inner loop passed `active_count=` the outer tile of `cnt`.

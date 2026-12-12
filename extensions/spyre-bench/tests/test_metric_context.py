@@ -46,6 +46,7 @@ FULL = {
     "mem_placement": "r1",
     "ttft_def": "arrival_to_first_token",
     "itl_def": "token_gap",
+    "profile_level": "off",
 }
 
 
@@ -56,7 +57,7 @@ def rec(metric="llm.output_throughput", **over):
 
 
 def test_vocabulary_size_and_lint():
-    assert (len(V.facets), len(V.classes)) == (92, 17)
+    assert (len(V.facets), len(V.classes)) == (95, 17)
     assert V.lint() == []
     assert {f["group"] for f in V.facets.values()} == {
         "workload",

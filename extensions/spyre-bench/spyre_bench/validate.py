@@ -69,6 +69,7 @@ def main(argv=None):
     ap.add_argument("catalogs", nargs="+")
     ap.add_argument("--pack", action="append", default=[])
     ap.add_argument("--central", action="append", default=[])
+    ap.add_argument("--suite-dir", action="append", default=[], help="extra benchmark bundle directory")
     ap.add_argument("--base-dir")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--lint-context", action="store_true", help="list every undeclared metric-context facet")
@@ -77,10 +78,10 @@ def main(argv=None):
         print("note: jsonschema not importable; using the stdlib schema-subset validator", file=sys.stderr)
     report = []
     for d in a.catalogs:
-        cat = engine.Catalog([d], a.pack, a.central)
+        cat = engine.Catalog([d], a.pack, a.central, a.suite_dir)
         warns = []
         if a.base_dir and not cat.errors:
-            base = engine.Catalog([Path(a.base_dir) / Path(d).name], a.pack, a.central)
+            base = engine.Catalog([Path(a.base_dir) / Path(d).name], a.pack, a.central, a.suite_dir)
             changed, notes = identity_changes(base, cat)
             warns += changed + notes
         if not cat.errors:

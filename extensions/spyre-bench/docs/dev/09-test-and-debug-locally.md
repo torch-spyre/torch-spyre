@@ -87,7 +87,7 @@ Skip reasons you will meet in `plan.json` (the `reason` of a `skip`):
 | `capacity_timeout`, `max_hold_too_short` | a clean request whose wait or hold does not fit |
 
 The reasons on a `run` record explain why reuse was not possible (`no_result_for_case`, `different_subject`,
-`different_environment`, `validity_below_request`, `repeats_below_request`).
+`different_profile_level`, `different_environment`, `validity_below_request`, `repeats_below_request`).
 
 Exit codes of `run`: 0 every executed case ok (or an all-reuse plan); 1 a case failed, rows did not land or a Result
 failed its checks; 2 invalid plan, flags, env file or catalog; 4 nothing ran; 5 an ingest, the store or the disk failed;

@@ -58,7 +58,8 @@ from ..lx_read_contracts import (
     local_read_certificate,
 )
 from ..ir import FixedTiledLayout, SpyreConstantFallback
-from ..loop_facts import counted_loop_path, is_looped
+from ..loop_facts import is_looped
+from ..loop_queries import LoopProgram
 from ..logging_utils import get_inductor_logger
 from ..op_spec import TensorWorkDivision
 from ..padding import is_restickify_op
@@ -840,6 +841,8 @@ def _persistent_scatter_storage_safe(graph, producer, consumer, source_name):
     operations = graph.operations
     if producer not in operations or consumer not in operations:
         return False
+    # Program order, used as a decision order and not as execution: the producer
+    # comes before the consumer (AGENTS.md, "Loop questions").
     if operations.index(producer) >= operations.index(consumer):
         return False
     deps = op_read_writes(consumer)
@@ -866,7 +869,9 @@ def _persistent_scatter_storage_safe(graph, producer, consumer, source_name):
     return storage_has_single_writer(graph, producer)
 
 
-def _relayout_consumer_kind_supported(producer: Operation, consumer: Operation) -> bool:
+def _relayout_consumer_kind_supported(
+    producer: Operation, consumer: Operation, *, program: LoopProgram
+) -> bool:
     """Whether the solver may offer ``consumer`` a relayout copy of ``producer``.
 
     A pointwise or matmul consumer qualifies. A reduction qualifies in one
@@ -878,9 +883,8 @@ def _relayout_consumer_kind_supported(producer: Operation, consumer: Operation) 
     would live in HBM. The copy gives the sum the per-core view that its own
     division reads, as it does for a pointwise consumer.
 
-    Loop membership comes from ``counted_loop_path``, the loop-facts read API,
-    not from ``loop_member``, so the rule follows that API when the loop
-    representation changes (#5863).
+    Whether the sum runs in a loop is an execution question, so it asks
+    ``program`` (the allocator's ``LoopProgram``), not ``loop_member``.
 
     The carry clause is a limit of scope, not of legality: it is the reduction
     that has a test. The copy is still subject to every later gate (movement
@@ -892,7 +896,7 @@ def _relayout_consumer_kind_supported(producer: Operation, consumer: Operation) 
     return (
         isinstance(data, Reduction)
         and data.reduction_type == "sum"
-        and not counted_loop_path(consumer)
+        and not program.loops_of(consumer)
         and is_loop_carry_storage(producer)
     )
 
@@ -910,6 +914,8 @@ def solver_relayout_edge_context(
     consumer: Operation,
     source_name: str,
     operations: dict[str, Operation],
+    *,
+    program: LoopProgram,
 ) -> tuple | None:
     """Division-independent relayout eligibility of one producer->consumer edge.
 
@@ -929,8 +935,9 @@ def solver_relayout_edge_context(
     # A coarse-tiled endpoint can usually never host a relayout: a tiled
     # consumer in general reads cross-group data through a per-iteration
     # staging op a relayout can't account for. That doesn't apply when
-    # producer and consumer share the exact same loop_group_id -- same
-    # iteration, same tile, direct read, no staging op between them -- so
+    # producer and consumer are both loop members and run in the same
+    # iteration of the same loops (``same_iteration``) -- same
+    # tile, direct read, no staging op between them -- so
     # that one case is let through, unless the consumer is already a
     # restickify under read-copy-elision's own deferred direct-read handling
     # (the same marker _distribute_work's division gate checks): that
@@ -940,12 +947,17 @@ def solver_relayout_edge_context(
     # the parent's own loop trip count before handing a same-group candidate
     # to the solver, so a repeated shuffle is priced at its real total cost,
     # not once.
+    #
+    # ``program.same_iteration`` answers "do the two run in the same
+    # iteration of the same loops". It is also true for an LX clone the
+    # allocator placed beside a body consumer, which is no member of the loop
+    # (test_gather_attention), so the ``is_looped`` clauses keep non-members
+    # out: they are the membership guard.
     same_tile_group = (
         config.lx_same_tile_group_relayout
         and is_looped(producer)
         and is_looped(consumer)
-        and counted_loop_path(producer, include_extern=True)
-        == counted_loop_path(consumer, include_extern=True)
+        and program.same_iteration(producer, consumer)
         and not (
             hasattr(consumer, "_read_copy_elision_record")
             and is_restickify_op(consumer, graph)
@@ -979,7 +991,7 @@ def solver_relayout_edge_context(
         return None
     if not _supported_consumer_layout(graph, producer, consumer, source_name):
         return None
-    if not _relayout_consumer_kind_supported(producer, consumer):
+    if not _relayout_consumer_kind_supported(producer, consumer, program=program):
         return None
     consumer_deps = [
         d for d in op_read_writes(consumer).reads if isinstance(d, MemoryDep)
@@ -1017,6 +1029,9 @@ def solver_relayout_edge_context(
         read_dep,
         producer_coords,
         consumer_coords,
+        # TODO(#741): host extents. A view split over a padded dim cannot
+        # project onto them, so the solver offers no relayout for it. Pad these
+        # together with collect_lx_relayout_plans and materialize_lx_relayouts.
         iteration_space_from_op(producer),
         iteration_space_from_op(consumer),
     )
@@ -1631,14 +1646,7 @@ def collect_lx_relayout_plans(
             source_view is None
             or not representable
             or source_view.num_cores != source_num_cores
-            or (
-                partial
-                and (
-                    reduction is None
-                    or source_num_cores != config.sencores
-                    or not config.core_id_k_fast_emission
-                )
-            )
+            or (partial and (reduction is None or source_num_cores != config.sencores))
         ):
             continue
 
@@ -1657,6 +1665,9 @@ def collect_lx_relayout_plans(
                 source_name,
             )
             continue
+        # TODO(#741): host extents, as in solver_relayout_edge_context: a source
+        # split over a padded dim fails to project and the candidate is
+        # rejected.
         try:
             work_division_from_view(
                 source_view,
@@ -2020,9 +2031,9 @@ def anchor_lx_relayout_ownership(graph: GraphLowering) -> list[LXRelayoutPlan] |
         )
         if len(split_dims) <= 1:
             continue
-        if _is_matmul_op(producer) and config.core_id_k_fast_emission:
+        if _is_matmul_op(producer):
             logger.debug(
-                "keep %s owner order: matmul K-fast emission is active",
+                "keep %s owner order: matmuls use the K-fast order",
                 source_name,
             )
             continue

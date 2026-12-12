@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
 from itertools import permutations, product
@@ -45,6 +45,9 @@ _MAX_EXACT_OWNERSHIP_POINTS = 1024
 
 _MAX_EXACT_DIRECT_AXIS_POINTS = 1 << 16
 _LOOP_POINT = Symbol("direct_axis_loop", integer=True, nonnegative=True)
+_PARTITION_CROSSES_SLICES = (
+    "ownership mismatch: one loop partition crosses physical slices"
+)
 # Evaluating symbolic coordinates can fail in many ways; each is a rejected
 # proof, never a compiler crash.
 _EVALUATION_ERRORS = (
@@ -306,7 +309,7 @@ def direct_axis_ownership_failure(
         signatures = []
         for ((low, high),) in regions:
             if low // width != high // width:
-                return "ownership mismatch: one loop partition crosses physical slices"
+                return _PARTITION_CROSSES_SLICES
             signatures.append(low // width)
         if len(set(signatures)) != split:
             return "ownership mismatch: loop partitions do not cover distinct physical slices"
@@ -470,7 +473,7 @@ def decompose_fused_split_view(
             for row in origins
         )
         if any(lo % width for row in origins for lo, width in zip(row, widths)):
-            reject("ownership mismatch: one loop partition crosses physical slices")
+            reject(_PARTITION_CROSSES_SLICES)
             return None
         for order in permutations(driven):
             mapping = core_to_slice_mapping(
@@ -651,6 +654,18 @@ def matmul_reduction_dim(
         if dim not in outputs and all(dim in indexed for indexed in inputs)
     ]
     return reduced[0] if len(reduced) == 1 else None
+
+
+def split_reduction_dim(
+    splits: Mapping[Symbol, int], output_symbols: Collection[Symbol]
+) -> Symbol | None:
+    """Return the one split loop that the output does not index, or None.
+
+    The planner splits at most one reduction loop, so this is that loop. The
+    planner and codegen both use this rule to pick the K-fast loop.
+    """
+    split = [dim for dim, n in splits.items() if n > 1 and dim not in output_symbols]
+    return split[0] if len(split) == 1 else None
 
 
 def derive_core_mapping(
@@ -1314,9 +1329,7 @@ def work_division_from_view(
             for region in bounds
             for (low, high), width in zip(region, widths)
         ):
-            raise ValueError(
-                "ownership mismatch: one loop partition crosses physical slices"
-            )
+            raise ValueError(_PARTITION_CROSSES_SLICES)
         if len(set(signatures)) != split:
             raise ValueError(
                 "ownership mismatch: loop partitions do not cover distinct physical slices"

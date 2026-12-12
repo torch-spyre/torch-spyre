@@ -58,9 +58,9 @@ spec: {assets: [{role: weights, asset: demo-llm-a-weights}], family: demo, archi
 apiVersion: bench/v1alpha1
 kind: System
 metadata: {name: demo-llm-a-fp16}
-spec: {type: llm/lm-eval-model, backend: demo-device, token: demoa, model: demo-llm-a, precision: fp16}
+spec: {type: llm/engine, engine: hf-transformers, backend: demo-device, token: demoa, model: demo-llm-a, precision: fp16}
 ---
 apiVersion: bench/v1alpha1
 kind: System
 metadata: {name: demo-llm-a-ref}
-spec: {type: llm/lm-eval-model, backend: reference, token: demoa, model: demo-llm-a, precision: fp32}
+spec: {type: llm/engine, engine: hf-transformers, backend: reference, token: demoa, model: demo-llm-a, precision: fp32}

@@ -1,0 +1,16 @@
+# LX-planning shard: the argmax copies split from 'reduction_index_b' to keep
+# its run time near the other shards', both wrap classes
+# (LxPlanningTwoOpPointwiseAdditionTest '(x + x) / 2' and
+#  LxPlanningTwoOpReductionTest 'torch.sum(x, dim=0)'). argmin is the same
+# graph and placement with a key op in front, so only argmax is copied.
+test_suite_config:
+  labels: [regression, trunk]
+  files:
+    - path: ${TORCH_DEVICE_ROOT}/tests/inductor/test_inductor_ops_lx_planning.py
+      unlisted_test_mode: skip
+      tests:
+        - names:
+            - LxPlanning.*::test_arg_reduce_argmax_(float32|float16)_(dim_0_1024|dim_1_1024_of_3d)_lx_planning_(pointwise|reduction)
+            - LxPlanning.*::test_arg_reduce_argmax_(float32_last_position_64x32000|float16_last_position_256x32000)_lx_planning_(pointwise|reduction)
+            - LxPlanning.*::test_arg_reduce_argmax_float32_dim_none_(1xv|1x1xv|2d|last_position)_\w+_lx_planning_(pointwise|reduction)
+          mode: mandatory_success

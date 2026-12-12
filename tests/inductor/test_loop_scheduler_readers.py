@@ -280,7 +280,7 @@ class TestCostReaders(_Graph):
         flat, nested = self._nested()
         seen = []
 
-        def extract(op):
+        def extract(op, program=None):
             seen.append(op.get_name())
             return mock.MagicMock(name=op.get_name())
 
@@ -311,7 +311,9 @@ class TestCostReaders(_Graph):
         with (
             mock.patch.object(dcm, "cost_dump_enabled", lambda: True),
             mock.patch.object(
-                dcm, "extract_features", lambda ops: got.append(list(ops)) or []
+                dcm,
+                "extract_features",
+                lambda ops, *, program: got.append(list(ops)) or [],
             ),
             mock.patch("torch_spyre._inductor.dump_common.emit", lambda text: None),
         ):
@@ -319,6 +321,34 @@ class TestCostReaders(_Graph):
             dcm.dump_cost_model(nested)
         self.assertEqual(got[1], got[0])
         self.assertEqual([op.get_name() for op in got[1]], ["a", "b", "c", "d"])
+
+    def test_dump_cost_model_builds_the_program_from_the_tree(self):
+        _flat, nested = self._nested()
+        member = next(op for op in all_ops(nested) if op.get_name() == "b")
+        trips = []
+        with (
+            mock.patch.object(dcm, "cost_dump_enabled", lambda: True),
+            mock.patch.object(
+                dcm,
+                "extract_features",
+                lambda ops, *, program: trips.append(program.executions(member)) or [],
+            ),
+            mock.patch("torch_spyre._inductor.dump_common.emit", lambda text: None),
+        ):
+            dcm.dump_cost_model(nested)
+        self.assertEqual(trips, [4])
+        # The features the dump prices carry the program's trips: c runs
+        # 4 * 2 = 8 times, where its membership record says 4 * 4.
+        with (
+            mock.patch.object(dcm, "cost_dump_enabled", lambda: True),
+            mock.patch.object(dcm, "LAST_FEATS", None),
+            mock.patch.object(dcm, "LAST_IO", None),
+            mock.patch("torch_spyre._inductor.dump_common.emit", lambda text: None),
+        ):
+            dcm.dump_cost_model(nested)
+            loop_trips = [f.loop_trip for f in dcm.LAST_FEATS]
+        # One feature per op, in program order: a, b, c, d.
+        self.assertEqual(loop_trips, [1, 4, 8, 1])
 
 
 # ---------------------------------------------------------------------------
