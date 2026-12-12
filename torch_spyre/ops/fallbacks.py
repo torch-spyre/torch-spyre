@@ -53,6 +53,8 @@ from torch._ops import OpOverload, OpOverloadPacket
 
 from typing import Union
 
+from torch_spyre.constants import DEVICE_NAME
+
 from .warning_types import FallbackWarning
 
 aten = torch._ops.ops.aten
@@ -93,9 +95,13 @@ def _get_op_overloads(
     return result
 
 
-def register_fallback(ops, device="cpu"):
+def register_fallback(ops, device="cpu", on_device=None):
     """
     Decorator to register a CPU-fallback kernel for each op.
+
+    - If `on_device` is given, it is called first with the op's arguments; its
+      result is returned unless it is `NotImplemented`, in which case the op
+      falls back as below. Use it to keep the cases Spyre can run on the device.
 
     - Moves all tensor inputs to the fallback device (default: CPU) before calling
       the wrapped function.
@@ -212,6 +218,10 @@ def register_fallback(ops, device="cpu"):
 
             @functools.wraps(fn)
             def _wrapped(*args, **kwargs):
+                if on_device is not None:
+                    result = on_device(*args, **kwargs)
+                    if result is not NotImplemented:
+                        return result
                 warn_fallback(op, fallback_device)
                 return _fallback(fn, *args, **kwargs)
 
@@ -235,11 +245,43 @@ register_fallback_default(
         aten.isin,
         aten.bitwise_xor.Tensor,
         aten.bitwise_xor.Tensor_out,
-        aten.bitwise_or.Tensor,
-        aten.bitwise_or.Tensor_out,
         aten.where.default,
     ]
 )
+
+
+def _bitwise_or_on_device(input, other, *, out=None):
+    """Run ``bitwise_or`` of two bool Spyre tensors on the device.
+
+    Eager ``bitwise_or_`` computes through ``bitwise_or.Tensor_out`` with
+    ``out=self``. On the CPU path the result is copied back into ``self``, and
+    when ``self`` is an fp32 comparison result (an IEEE_FP32-format bool) that
+    host-to-device copy is refused. Every other case still falls back.
+    """
+    tensors = (input, other) if out is None else (input, other, out)
+    if not all(
+        isinstance(t, torch.Tensor)
+        and t.dtype is torch.bool
+        and t.device.type == DEVICE_NAME
+        for t in tensors
+    ):
+        return NotImplemented
+    # The device kernel is compiled on first use, which cannot happen inside
+    # no_dispatch() or nested-compile tracing (see spyre__copy_from in eager.py).
+    from torch._dynamo.eval_frame import _is_eager_on_nested_compile
+
+    if (
+        torch._C._dispatch_tls_is_dispatch_key_excluded("Python")
+        or _is_eager_on_nested_compile()
+    ):
+        return NotImplemented
+    from torch_spyre._inductor.decompositions import spyre_bool_bitwise_or
+
+    return spyre_bool_bitwise_or(input, other, out=out)
+
+
+for _op in (aten.bitwise_or.Tensor, aten.bitwise_or.Tensor_out):
+    register_fallback([_op], on_device=_bitwise_or_on_device)(_op)
 
 
 # Manually append to fallback_ops: register_fallback cannot be used here because

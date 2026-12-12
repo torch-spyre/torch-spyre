@@ -634,6 +634,19 @@ def _distinct_rows(rows, n, dtype):
 
 
 @functools.lru_cache(maxsize=None)
+def _isnan_input(shape, dtype):
+    """Random values with NaN, +inf, -inf and 0.0 spread through them, so an
+    isnan that confuses NaN with an infinity, or flags nothing, is caught."""
+    gen = torch.Generator().manual_seed(0x15A4)
+    x = torch.randn(shape, generator=gen).to(dtype).flatten()
+    specials = torch.tensor([float("nan"), float("inf"), -float("inf"), 0.0])
+    picks = torch.randint(0, 6, (x.numel(),), generator=gen)
+    for i, value in enumerate(specials):
+        x[picks == i] = value.to(dtype)
+    return x.reshape(shape)
+
+
+@functools.lru_cache(maxsize=None)
 def _counts_4754():
     """The #4754 repro's counts input, verbatim: 128 experts, the first 8
     with a count of 8 rows each, the rest 0.
@@ -6521,6 +6534,101 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                 ),
             },
         },
+        # Eager bitwise_and_ has no Spyre kernel of its own: PyTorch computes it
+        # through the out= overload, so that overload must accept ``out``.
+        # The in-place target is ``a & a`` rather than ``a.clone()``: an eager
+        # device-to-device copy of a torch.bool tensor is wrong today (#6043).
+        (
+            "test_bitwise_and_eager",
+            "test_eager_exact_binary_op_cpu",
+        ): {
+            "ops_dict": {
+                "out": lambda a, b: torch.bitwise_and(a, b, out=torch.empty_like(a)),
+                "inplace": lambda a, b: torch.bitwise_and(a, a).bitwise_and_(b),
+            },
+            "param_sets": {
+                "bool_256": (
+                    cached_randn((256,), dtype=torch.float16) > 0,
+                    cached_randn((256,), differentiation="b", dtype=torch.float16) > 0,
+                ),
+                "bool_67x256": (
+                    cached_randn((67, 256), dtype=torch.float16) > 0,
+                    cached_randn((67, 256), differentiation="b", dtype=torch.float16)
+                    > 0,
+                ),
+            },
+        },
+        # bitwise_or is a CPU fallback except for two bool tensors, which run
+        # logical_or on the device (``_bitwise_or_on_device`` in fallbacks.py).
+        # The in-place target is ``a & a`` rather than ``a.clone()`` (#6043).
+        (
+            "test_bitwise_or_eager",
+            "test_eager_exact_binary_op_cpu",
+        ): {
+            "ops_dict": {
+                "functional": torch.bitwise_or,
+                "out": lambda a, b: torch.bitwise_or(a, b, out=torch.empty_like(a)),
+                "inplace": lambda a, b: torch.bitwise_and(a, a).bitwise_or_(b),
+            },
+            "param_sets": {
+                "bool_256": (
+                    cached_randn((256,), dtype=torch.float16) > 0,
+                    cached_randn((256,), differentiation="b", dtype=torch.float16) > 0,
+                ),
+                "bool_67x256": (
+                    cached_randn((67, 256), dtype=torch.float16) > 0,
+                    cached_randn((67, 256), differentiation="b", dtype=torch.float16)
+                    > 0,
+                ),
+            },
+        },
+        # The result of an fp32 comparison is a bool in IEEE_FP32 device format,
+        # which a host-to-device copy refuses, so in-place bitwise_or_ on it
+        # must not go through the CPU fallback.
+        (
+            "test_bitwise_or_eager_fp32_cmp",
+            "test_eager_exact_binary_op_cpu",
+        ): {
+            "ops_dict": {
+                "inplace": lambda x, y: (x > 0).bitwise_or_(y > 0),
+            },
+            "param_sets": {
+                "fp32_67x256": (
+                    cached_randn((67, 256), dtype=torch.float32),
+                    cached_randn((67, 256), differentiation="b", dtype=torch.float32),
+                ),
+            },
+        },
+        # isclose has no Spyre kernel: it runs as aten C++ over eq, isnan,
+        # bitwise_and_ and friends, so this is what assertEqual does when both
+        # tensors are on the device. The second input is the first with a few
+        # elements changed, so the result is neither all True nor all False.
+        (
+            "test_isclose_eager",
+            "test_eager_exact_binary_op_cpu",
+        ): {
+            "ops_dict": {
+                "isclose": torch.isclose,
+                "isclose_equal_nan": lambda a, b: torch.isclose(a, b, equal_nan=True),
+            },
+            "param_sets": {
+                f"{_dtype_name(dt)}_67x256": (
+                    _isnan_input((67, 256), dt),
+                    torch.where(
+                        torch.arange(67 * 256).reshape(67, 256) % 7 == 0,
+                        torch.tensor(5.0, dtype=dt),
+                        _isnan_input((67, 256), dt),
+                    ),
+                )
+                for dt in (torch.float16, torch.float32)
+            },
+            "expect_fail": {
+                "isclose_float32_67x256": (
+                    "fp32 NaN == NaN is True on the device, so isclose(nan, nan) "
+                    "without equal_nan is True where CPU gives False (#5190)"
+                ),
+            },
+        },
         (
             # Integer comparisons give fp32-backed bools (32 elems/stick); combining
             # two of them must not assume the 64-elem stick of an fp16 bool.
@@ -9589,6 +9697,31 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
                     ).to(torch.bool),
                 ),
             },
+        },
+        # isnan is decomposed for fp16 and fp32 only (spyre_isnan); every other
+        # dtype is refused.
+        (
+            "test_isnan",
+            "test_exact_op_cpu",
+        ): {
+            "ops_dict": {"isnan": torch.isnan},
+            "param_sets": {
+                "fp16_64": (_isnan_input((64,), torch.float16),),
+                "fp16_67": (_isnan_input((67,), torch.float16),),
+                "fp16_67x256": (_isnan_input((67, 256), torch.float16),),
+                "fp16_3x5x71": (_isnan_input((3, 5, 71), torch.float16),),
+                "fp16_2x3x4x128": (_isnan_input((2, 3, 4, 128), torch.float16),),
+                "fp32_64": (_isnan_input((64,), torch.float32),),
+                "fp32_67x256": (_isnan_input((67, 256), torch.float32),),
+                "fp32_3x5x71": (_isnan_input((3, 5, 71), torch.float32),),
+                "bf16_256": (_isnan_input((256,), torch.bfloat16),),
+                "int32_256": (_cached_randint((256,), torch.int32),),
+            },
+            # TODO: isnan is not implemented for these dtypes; when it is, these
+            # cases have to become positive ones.
+            "expect_raise": dict.fromkeys(
+                ["isnan_bf16_256", "isnan_int32_256"], "isnan of torch."
+            ),
         },
         # with_int64_fallback computes int64 operands in fp32 and converts the
         # output to the promoted dtype: fp32 when the other operand is fp32, not
@@ -13045,6 +13178,10 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
     def test_fallback_binary_op_cpu(self, op, x, y):
         self.compare_with_cpu(op, x, y, run_eager=False)
 
+    def test_eager_exact_binary_op_cpu(self, op, x, y):
+        """Compare the eager Spyre path with CPU exactly."""
+        self.compare_with_cpu(op, x, y, run_compile=False, atol=0, rtol=0)
+
     # Increased mm test tolerance for splitk
     def test_mm_relaxed(self, op, a, b):
         K = b.shape[-2]
@@ -14558,16 +14695,7 @@ class TestOps(unittest.TestCase, metaclass=ParameterizedTestMeta):
             run_eager=False,
         )
 
-    @pytest.mark.xfail(
-        reason=(
-            "Spyre compiled backend has no lowering for the isnan in "
-            "torch.nansum (stable error signature: RuntimeError: Invoked "
-            "<kernel> which contains unimplemented operation isnan)"
-        ),
-        raises=RuntimeError,
-        strict=True,
-    )
-    def test_nansum_all_dims_known_xfail(self):
+    def test_nansum_all_dims(self):
         x = torch.tensor(
             [
                 [float("nan"), 1.0, -2.0, 3.0],
