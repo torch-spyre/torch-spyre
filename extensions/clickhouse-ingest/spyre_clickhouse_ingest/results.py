@@ -45,6 +45,7 @@ from pathlib import Path
 
 
 # Aliased to `schema_model` so the call sites below read unchanged.
+from spyre_clickhouse_ingest import multi_aiu
 from spyre_clickhouse_ingest import schema as schema_model
 from spyre_clickhouse_ingest import (
     error_case_names,
@@ -130,15 +131,57 @@ _PERF_NAME_RE = re.compile(
 
 _GRANITE_CONFIG_RE = re.compile(r"bs(?P<batch_size>\d+)(?:_pl(?P<prompt_length>\d+))?")
 
+# Testcase tags that describe how a model was RUN, not what was measured: the cards it ran on and
+# the persistent storage (PVC) it took. A perf runner can write them per model. They land
+# in the row's run props (benchmark_runs.props), never in the benchmark identity: a model
+# run on another card or with a bigger cache is the same benchmark.
+_RUN_CONTEXT_TAGS = (
+    "num_cards",
+    "spyre_devices",
+    "download_gib",
+    "pvc_hf_gib",
+    "pvc_inductor_gib",
+    "pvc_traces_gib",
+    "pvc_total_gib",
+)
+
 
 def _is_model_record(op_name: str, tags: dict) -> bool:
     # The explicit model tag wins; the granite_ prefix covers reports that predate it.
     return bool(tags.get("model")) or op_name.startswith("granite_")
 
 
+# The name a model record gets when its report names no model at all: only the perf suite's
+# FMS Granite run wrote such rows, and it labels its own output
+# `granite_8b` whatever variant it loaded (8b-base, a local tiny 8b and 8b-instruct over its
+# history, or any GRANITE_MODEL_PATH), so the variant is not recorded and is not guessed here.
+LEGACY_GRANITE_MODEL = "granite-8b-fms"
+# hf-adapters' granite op names carry the model: granite_<model>_bs1_pl512_prefill_only_full_model.
+# The model is whatever sits between `granite_` and `_bs<N>`, and may itself contain underscores
+# (granite_granite-4.0_h-tiny_bs1_...). benchmarks/tools/run_kernel_case.py keeps a copy of this
+# pattern; tests/test_model_name_parity.py fails when the two disagree.
+_GRANITE_OP_MODEL_RE = re.compile(r"^granite_(?P<model>.+?)_bs\d")
+# The FMS run's op name has no model at all: granite_bs4_pl128_...
+_GRANITE_LEGACY_OP_RE = re.compile(r"^granite_bs\d")
+
+
 def _model_operation_name(op_name: str, tags: dict) -> str:
-    # granite_ ops keep the single "granite" series so existing history stays continuous.
-    return "granite" if op_name.startswith("granite_") else tags["model"]
+    """The model a model record measured: its `model` tag, else the model in a granite_ op name.
+
+    Never the bare family "granite": two granite models (granite-3.3-2b-instruct and
+    granite-4.0-1b-base in one weekly report) would share one name and so one benchmark id,
+    and one model's numbers would hide the other's.
+
+    LEGACY_GRANITE_MODEL is only for the FMS run's `granite_bs<N>_...` names, which carry no
+    model. An op name that names a model gets that model; one that matches neither shape keeps
+    its own name, so it is its own series and is never merged into another model's.
+    """
+    if tags.get("model"):
+        return tags["model"]
+    if _GRANITE_LEGACY_OP_RE.match(op_name):
+        return LEGACY_GRANITE_MODEL
+    m = _GRANITE_OP_MODEL_RE.match(op_name)
+    return m["model"] if m else op_name
 
 
 def _model_shape(op_name: str, tags: dict):
@@ -227,10 +270,13 @@ def parse_benchmark_xml(
         return None, []
 
     ts_str = suite.get("timestamp", "")
+    # Whether created_at is the report's own time: only then is it the measurement's date (run_utc).
+    created_measured = True
     try:
         created_at = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
     except ValueError:
         created_at = datetime.now(UTC)
+        created_measured = False
 
     # ── extract testsuite-level version_info ───────────────────────────────
     version_info = None
@@ -363,8 +409,12 @@ def parse_benchmark_xml(
                 "custom_op_file": None,
                 "regression_status": regression_status,
                 "created_at": created_at,
+                "created_measured": created_measured,
                 "torch_spyre_ms": torch_spyre_ms,
                 "ratio": ratio,
+                "run_context": {
+                    k: tags[k] for k in _RUN_CONTEXT_TAGS if tags.get(k, "") != ""
+                },
             }
         )
 
@@ -400,12 +450,14 @@ def parse_kernel_xml(
         print(f"  [warn] No <testsuite> in {xml_path.name}", file=sys.stderr)
         return None, []
 
+    created_measured = True
     try:
         created_at = datetime.fromisoformat(
             suite.get("timestamp", "").replace("Z", "+00:00")
         )
     except ValueError:
         created_at = datetime.now(UTC)
+        created_measured = False
 
     version_info = None
     suite_props = suite.find("properties")
@@ -463,6 +515,7 @@ def parse_kernel_xml(
                 "pt_util_percent": _opt_float(tags, "pt_util"),
                 "num_runs": int(num_runs) if num_runs is not None else None,
                 "created_at": created_at,
+                "created_measured": created_measured,
             }
         )
 
@@ -746,6 +799,52 @@ def _purpose_skipped(args, why: str) -> None:
         )
 
 
+# The model list a run was measured against (hf-adapters tests/model_lists/perf.yaml at one commit), as the
+# runner recorded it: kept as run props on every row of the run, so the list changes with the commit the run
+# used and a page can name that commit. Never part of a benchmark's identity.
+MODEL_LIST_PREFIX = "model_list."
+
+
+def _model_list_props(args) -> dict:
+    """{model_list.name, .commit, .source, .models (comma-joined)} from --model-list-json; {} without it."""
+    path = getattr(args, "model_list_json", "") or ""
+    if not path:
+        return {}
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    models = [str(m).strip() for m in data.get("models") or [] if str(m).strip()]
+    if not data.get("name") or not models:
+        raise SystemExit(
+            f"--model-list-json {path}: needs a name and a non-empty models list"
+        )
+    out = {
+        f"{MODEL_LIST_PREFIX}name": str(data["name"]),
+        f"{MODEL_LIST_PREFIX}models": ", ".join(models),
+    }
+    for key in ("commit", "source", "committed_at"):
+        if data.get(key):
+            out[f"{MODEL_LIST_PREFIX}{key}"] = str(data[key])
+    return out
+
+
+def _run_level_props(args) -> dict:
+    """Every run-level prop a CLI flag gives: run.purpose and the model list."""
+    return {**_purpose_props(args), **_model_list_props(args)}
+
+
+def _workload_description(path: str) -> dict:
+    """The producer's RUN.json from --workload-json; {} without the flag. It must be a JSON object."""
+    if not path:
+        return {}
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise SystemExit(
+            f"--workload-json {path}: needs a JSON object, got {type(data).__name__}"
+        )
+    return data
+
+
 def _bench_entries(records: list, run_props: dict | None = None) -> list:
     """This producer's perf records in the shared writer's entry shape.
 
@@ -768,6 +867,23 @@ def _bench_entries(records: list, run_props: dict | None = None) -> list:
     entries = []
     for rec in records:
         num_runs = rec.get("num_runs")
+        # The report's own time (testsuite timestamp), so a late or back-filled ingest is still
+        # dated by the measurement: v_benchmark_results_enriched reads run_ts from run_utc.
+        created = rec.get("created_at")
+        row_run_props = {
+            # Not when the report had no timestamp of its own: created_at is then the ingest's
+            # clock, and a back-filled run would be dated by the day it was loaded.
+            **(
+                {"run_utc": created.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")}
+                if isinstance(created, datetime)
+                and created.tzinfo
+                and rec.get("created_measured", True)
+                else {}
+            ),
+            # how the model was run (cards, PVC storage): per row, never identity
+            **(rec.get("run_context") or {}),
+            **(run_props or {}),
+        }
         entries.append(
             {
                 "name": rec.get("operation_name") or "",
@@ -786,7 +902,7 @@ def _bench_entries(records: list, run_props: dict | None = None) -> list:
                 "iterations": int(num_runs) if num_runs is not None else 0,
                 "disc": rec,
                 "disc_keys": _V2_BENCH_ID_KEYS,
-                **({"run_props": dict(run_props)} if run_props else {}),
+                **({"run_props": row_run_props} if row_run_props else {}),
             }
         )
     return entries
@@ -1578,11 +1694,18 @@ def copy_reused_cases(client, db: str, run_id: str, component: str, covered) -> 
 # ---------------------------------------------------------------------------
 
 
-def _leg_state(failed: int, total: int) -> str:
-    """artifact_results.state. 'error' for no cases: that suite did not run, it did not regress."""
+def _leg_state(failed: int, total: int, incomplete: str = "") -> str:
+    """artifact_results.state. 'error' for no cases: that suite did not run, it did not regress.
+
+    A failed case is 'failed' whatever else is missing: `incomplete` (why a perf leg's numbers
+    are missing) must not turn a real failure into an infrastructure error. With nothing
+    failed it is 'error' too: the leg measured, but not what it set out to, so it must not
+    read as a pass."""
     if total <= 0:
         return "error"
-    return "failed" if failed > 0 else "passed"
+    if failed > 0:
+        return "failed"
+    return "error" if incomplete else "passed"
 
 
 def _leg_failure(state: str, acc: dict, result_props: dict) -> dict:
@@ -1595,7 +1718,19 @@ def _leg_failure(state: str, acc: dict, result_props: dict) -> dict:
         return {
             "failure_reason": "test_failure",
             "failure_detail": f"{acc['failed']} of {acc['total']} failed"
-            + (f": {first}" if first else ""),
+            + (f": {first}" if first else "")
+            + (
+                f" (also incomplete: {acc['incomplete']})"
+                if acc.get("incomplete")
+                else ""
+            ),
+            "failure_confidence": "1",
+        }
+    if state == "error" and acc.get("incomplete"):
+        return {
+            "failure_reason": "infra_env",
+            "failure_subreason": "no_device_spans",
+            "failure_detail": acc["incomplete"],
             "failure_confidence": "1",
         }
     if state == "error":
@@ -1782,7 +1917,7 @@ def _write_named_artifact_verdicts(client, v2db: str, args, legs: dict) -> bool:
     aid = identity.artifact_id
     recorded = True
     for run_id, tier, acc in admitted:
-        state = _leg_state(acc["failed"], acc["total"])
+        state = _leg_state(acc["failed"], acc["total"], acc.get("incomplete", ""))
         if insert_artifact_result(
             client,
             v2db,
@@ -1834,6 +1969,27 @@ def build_parser() -> argparse.ArgumentParser:
         "the test_case_id they hash into) name the suite's real owner.",
     )
     parser.add_argument("--gha-run-id", default="")
+    parser.add_argument(
+        "--model",
+        default="",
+        help="Model a Multi-AIU run measured, for report XMLs that do not name it; a model "
+        "the XML declares wins. Part of each benchmark's identity. Only Multi-AIU reports "
+        "read it; --strict refuses a Multi-AIU run that has no model.",
+    )
+    parser.add_argument(
+        "--model-list-json",
+        default="",
+        help="The model list the run was measured against (JSON: name, models, commit, source), e.g. "
+        "hf-adapters perf.yaml's weekly list at one commit. Stored as model_list.* run props on every "
+        "perf row of the run; never part of a benchmark's identity.",
+    )
+    parser.add_argument(
+        "--workload-json",
+        default="",
+        help="A Multi-AIU run's workload description (JSON: command, prompt, decode steps, "
+        "dtype, versions, ...). Stored as workload.* run props on every row of the run; "
+        "never part of a benchmark's identity.",
+    )
     parser.add_argument(
         "--run-attempt",
         type=int,
@@ -2053,6 +2209,42 @@ def main(argv=None, assigned_trust=""):
         _exit_if_perf_zero(args.trigger_type, 0, expected=True)
         sys.exit(0)
 
+    # Multi-AIU input is checked before anything connects or writes. The files given are one
+    # run (one card count, one run key), so a directory that shows it holds several is refused
+    # rather than merged; and a run that names no model would be an anonymous series.
+    multi_aiu_xmls = multi_aiu.multi_aiu_files(xml_files)
+    multi_aiu_cards = multi_aiu_model = None
+    if multi_aiu_xmls:
+        conflicts = multi_aiu.run_conflicts(multi_aiu_xmls)
+        if conflicts:
+            for why in conflicts:
+                print(
+                    f"  [error] multi-AIU input is not one run: {why}", file=sys.stderr
+                )
+            print(
+                "  Ingest one run per directory (or per --xml-file set); nothing was written.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        multi_aiu_cards = multi_aiu.num_cards_of(multi_aiu_xmls)
+        multi_aiu_model = (
+            multi_aiu.model_of(multi_aiu_xmls) or (_opt(args, "model")).strip()
+        )
+        if not multi_aiu_model:
+            print(
+                "  [error] multi-AIU run names no model: the reports do not declare one and "
+                "--model is not given. The model is part of every benchmark's identity, so "
+                "rows written without it would be an anonymous series that a later "
+                "--model ingest of the same data cannot join.",
+                file=sys.stderr,
+            )
+            if args.strict:
+                sys.exit(2)
+            print(
+                "::warning title=ClickHouse::multi-AIU run has no model; strict is false, "
+                "so rows are written without one"
+            )
+
     print(
         f"Connecting to ClickHouse at "
         f"{os.environ['CLICKHOUSE_HOST']}:{os.environ.get('CLICKHOUSE_PORT', '443')} ..."
@@ -2128,16 +2320,166 @@ def main(argv=None, assigned_trust=""):
         bench_ready = False
     if args.purpose and not bench_ready:
         _refuse_purpose("the v2 benchmark tables are absent or incomplete")
+    # One id for the whole run: a Multi-AIU run is several files (a report per rank, kernel
+    # reports, a summary) and, with no CI coordinate, must stay one run. Derived from the
+    # files' content on first need, so a retry of the same files is the same run.
+    multi_aiu_local_id = None
+    unreadable_files: list = []  # not well-formed XML: skipped, and a --strict failure
+    _flag_props = _run_level_props(
+        args
+    )  # run.purpose and the model list, fixed per ingest
+    # The run's workload description. Read before any file is written, so a bad
+    # --workload-json fails the ingest up front and not part-way through.
+    multi_aiu_workload = _workload_description(getattr(args, "workload_json", ""))
 
     for xml_path in xml_files:
         print(f"Processing: {xml_path.name}")
 
-        tree = etree.parse(str(xml_path))
-        root = tree.getroot()
+        # Read through multi_aiu.read_root so the multi-AIU helpers' pre-scan and this loop
+        # share one parse of each file.
+        root = multi_aiu.read_root(xml_path)
+        if root is None:
+            # One truncated or unrelated .xml must not lose the files that are fine. Counted
+            # as a benchmark XML: it may have been one, and a perf run whose only XML is
+            # unreadable has parsed nothing, which the perf-zero guard refuses.
+            print(
+                f"  [warn] {xml_path.name} is not well-formed XML — skipped",
+                file=sys.stderr,
+            )
+            unreadable_files.append(xml_path.name)
+            benchmark_xmls += 1
+            _purpose_skipped(args, "it is not well-formed XML")
+            continue
 
-        # ── Dispatch: kernel breakdown vs benchmark vs test-result ─────────
-        # Kernel first: is_benchmark_xml() also matches these.
-        if is_kernel_benchmark_xml(root):
+        # ── Dispatch: multi-AIU vs kernel breakdown vs benchmark vs test-result ──
+        # Multi-AIU first: its classnames contain 'benchmark', so is_benchmark_xml() would
+        # take it and parse zero records. Kernel next: is_benchmark_xml() also matches those.
+        if multi_aiu.is_multi_aiu_xml(root):
+            print("  Detected: multi-AIU report XML")
+            # Counted at dispatch, like the kernel and benchmark XML: a file that parses to
+            # nothing must still trip the perf-zero guard below.
+            benchmark_xmls += 1
+            if multi_aiu_local_id is None:
+                multi_aiu_local_id = multi_aiu.run_key(
+                    multi_aiu_xmls, multi_aiu_cards, multi_aiu_model
+                )
+            entries = multi_aiu.parse(
+                xml_path, multi_aiu_cards, multi_aiu_model, multi_aiu_workload
+            )
+            if not entries:
+                print(f"  No benchmark records in {xml_path.name} — skipping")
+                _purpose_skipped(args, "it holds no benchmark records")
+                continue
+            parsed_benchmarks += len(entries)
+            # run.purpose and the model list, on every row like the kernel and benchmark XML.
+            if _flag_props:
+                for _entry in entries:
+                    _entry["run_props"] = {**_entry.get("run_props", {}), **_flag_props}
+            # v2 only: there is no v1 table shape for per-card, per-step rows.
+            if not bench_ready:
+                if v2db:
+                    _v2_unavailable(v2_failed_files, xml_path.name, v2db)
+                else:
+                    print(
+                        "  [warn] multi-AIU XML needs the v2 benchmark tables "
+                        "(--schema v2 and CLICKHOUSE_DB_V2) — nothing written",
+                        file=sys.stderr,
+                    )
+                _purpose_skipped(args, "the v2 benchmark tables are not available")
+                continue
+            _v2_run_id = run_id_for(
+                args, multi_aiu_local_id, args.platform or "", "perf"
+            )
+            _stored = False
+            _deduped = False
+            if not _v2_run_id:
+                print("  [warn] v2 skipped: run_id not derivable", file=sys.stderr)
+                v2_failed_files.append(xml_path.name)
+                _purpose_skipped(args, "no v2 run id could be derived")
+                continue
+            if (
+                _dedup := _already_ingested_v2(
+                    client,
+                    v2db,
+                    _v2_run_id,
+                    component_of(args, COMPONENT_DEFAULT),
+                    multi_aiu.REPORT_KIND,
+                    xml_path.name,
+                    v2_failed_files,
+                    incomplete_runs,
+                    xml_path.name,
+                )
+            ) is None:
+                _purpose_skipped(args, "its v2 dedup read failed")
+            elif _dedup:
+                _deduped = True
+                print(
+                    f"  v2: already ingested multi-AIU report for "
+                    f"run_id={_v2_run_id} — skipping"
+                )
+                _purpose_skipped(args, "the report was already ingested")
+            else:
+                try:
+                    _n = insert_benchmarks(
+                        client,
+                        v2db,
+                        component_of(args, COMPONENT_DEFAULT),
+                        _v2_run_id,
+                        entries,
+                        report_kind=multi_aiu.REPORT_KIND,
+                        source_file=xml_path.name,
+                    )
+                    print(f"  v2: {_n} benchmark_runs under run_id={_v2_run_id}")
+                    _purpose_state(args)["rows"] += _n if args.purpose else 0
+                    _stored = True
+                except BatchParked as _v2_parked:
+                    v2_parked_files.append(xml_path.name)
+                    incomplete_runs.add(str(_v2_run_id))
+                    print(
+                        f"  [warn] v2 rows parked, not stored: {_v2_parked}",
+                        file=sys.stderr,
+                    )
+                    _purpose_skipped(args, "its v2 rows were parked")
+                except Exception as _v2_err:
+                    v2_failed_files.append(xml_path.name)
+                    incomplete_runs.add(str(_v2_run_id))
+                    print(
+                        f"  [warn] v2 write failed: {_v2_err!r}",
+                        file=sys.stderr,
+                    )
+                    _purpose_skipped(args, "its v2 write failed")
+            _perf_leg(artifact_legs, args, _v2_run_id, len(entries))
+            if (
+                multi_aiu.lacks_device_spans(entries)
+                and (_v2_run_id, "perf") in artifact_legs
+            ):
+                # The generator printed 0 for flex_rt / aiu_rt / aiu_hw: the trace has no
+                # flexRoundTrip / aiuRoundtrip spans, so the layer split was not measured.
+                # Every file's reason is kept (a run is many files), not just the last one's.
+                _leg = artifact_legs[(_v2_run_id, "perf")]
+                _leg["incomplete"] = "; ".join(
+                    filter(
+                        None,
+                        [
+                            _leg.get("incomplete", ""),
+                            f"{xml_path.name}: flex_rt, aiu_rt and aiu_hw are all 0 -- the trace has no "
+                            "flexRoundTrip / aiuRoundtrip spans, so only the torch-spyre totals are measured",
+                        ],
+                    )
+                )
+                print(
+                    f"  [warn] {xml_path.name}: no device spans in the trace; "
+                    "the layer split is not measured",
+                    file=sys.stderr,
+                )
+            if _stored:
+                total_benchmarks += len(entries)
+            elif not _deduped:
+                print(
+                    f"  No benchmark rows stored from {xml_path.name} (see the v2 lines above)"
+                )
+
+        elif is_kernel_benchmark_xml(root):
             print("  Detected: per-kernel breakdown XML")
             benchmark_xmls += 1
             # The v1 kernel tables are a precondition only for the v1 write; checked before
@@ -2226,7 +2568,7 @@ def main(argv=None, assigned_trust=""):
                             v2db,
                             component_of(args, COMPONENT_DEFAULT),
                             _v2_run_id,
-                            _bench_entries(kernels, _purpose_props(args)),
+                            _bench_entries(kernels, _run_level_props(args)),
                             report_kind="kernel",
                             source_file=run_meta["source_file"],
                         )
@@ -2351,7 +2693,7 @@ def main(argv=None, assigned_trust=""):
                             v2db,
                             component_of(args, COMPONENT_DEFAULT),
                             _v2_run_id,
-                            _bench_entries(benchmarks, _purpose_props(args)),
+                            _bench_entries(benchmarks, _run_level_props(args)),
                             report_kind="benchmark",
                             source_file=run_meta["source_file"],
                         )
@@ -2577,14 +2919,30 @@ def main(argv=None, assigned_trust=""):
             f"  [warn] v2 rows PARKED for {len(v2_parked_files)} file(s): "
             + ", ".join(v2_parked_files)
         )
+    if unreadable_files:
+        print(
+            f"  [warn] {len(unreadable_files)} file(s) are not well-formed XML and were skipped: "
+            + ", ".join(unreadable_files)
+        )
     if args.dry_run:
         print("  dry run -- nothing written; would write:\n" + client.report())
     if args.strict and v2_failed_files:
         print("  [error] v2: --strict, and a v2 write failed", file=sys.stderr)
         sys.exit(1)
+    if args.strict and unreadable_files:
+        print(
+            "  [error] --strict, and a file is not well-formed XML: "
+            + ", ".join(unreadable_files),
+            file=sys.stderr,
+        )
+        sys.exit(1)
     if not args.strict:
         for failed, what in (
             (v2_failed_files, f"v2 write failed for {len(v2_failed_files)} file(s)"),
+            (
+                unreadable_files,
+                f"{len(unreadable_files)} file(s) are not well-formed XML",
+            ),
             (not verdicts_recorded, "the artifact's verdicts were not all recorded"),
             (getattr(args, "misc_tags", None), "a tag fell back to misc"),
         ):
