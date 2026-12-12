@@ -32,6 +32,8 @@ test_suite_config:
             - TestOps::test_slice_scatter.*
             - TestOps::test_split.*
             - TestOps::test_split_multi_ops.*
+            # glu loads its input twice in one body (issue #6921)
+            - TestOps::test_glu.*
             - TestOps::test_stack_after.*
             - TestOps::test_storage_offset_placeholder.*
             # views that split the stick dim into (heads, D) and then slice or

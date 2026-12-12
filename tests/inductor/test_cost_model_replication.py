@@ -838,8 +838,8 @@ def test_extractor_stamps_the_matmul_operand_the_core_split_replicates(monkeypat
     captured: dict = {}
     real = cmp.extract_op_features
 
-    def spy(op):
-        feats = real(op)
+    def spy(op, program=None):
+        feats = real(op, program=program)
         captured[feats.name] = feats
         return feats
 

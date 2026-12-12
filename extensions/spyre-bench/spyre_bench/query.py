@@ -67,7 +67,7 @@ def benchmark_id_of(a):
         return a.benchmark_id
     if not a.case:
         raise UsageError("series needs either a BENCHMARK_ID or --case NAME")
-    cat = cliutil.open_catalog(a.catalog, a.central, a.pack)
+    cat = cliutil.open_catalog(a.catalog, a.central, a.pack, suites=a.suite_dir)
     case = next((c for c in cat.cases if c["name"] == a.case), None)
     if case is None:
         raise UsageError(f"no case {a.case!r} in the catalog")

@@ -1,0 +1,25 @@
+# yaml-language-server: $schema=../../core/schemas/resources.schema.json
+# Operator microbenchmarks: one Benchmark per operation, each with its own shape matrix.
+#
+# What is here is portable -- matmul at [[1, 512, 4096], [4096, 4096]] is the same measurement in any
+# repository that has a matmul. What is not here is how to run it: a Benchmark names its System
+# (`op-library`) but no command and no ingest identity, because those belong to whoever adopts the
+# bundle. An adopting Project supplies them once for the whole suite:
+#
+#   spec:
+#     adopts:
+#       - bundle: kernel-ops
+#         defaults:
+#           ops:
+#             run: {command: [make, bench-case, 'BENCH_CASE_OP={benchmark}', ...]}
+#             identity: {mode: ingest, profile: kernel, discriminators: [...]}
+#
+# and declares a System named `op-library` saying which library and harness are under test.
+apiVersion: bench/v1alpha1
+kind: Suite
+metadata:
+  name: ops
+  description: Operator-level kernel benchmarks, one Benchmark per operation name.
+spec:
+  type: perf
+  pr_selectable: true

@@ -251,10 +251,8 @@ from torch._inductor.ir import Pointwise  # noqa: E402
 
 from torch_spyre._inductor import read_copy_elision, spyre_kernel  # noqa: E402
 from torch_spyre._inductor.ir import FixedTiledLayout  # noqa: E402
-from torch_spyre._inductor.scratchpad.allocator import (  # noqa: E402
-    _coarse_tile_loop_trip_count,
-    _is_coarse_tiled,
-)
+from torch_spyre._inductor.loop_queries import LoopProgram  # noqa: E402
+from torch_spyre._inductor.scratchpad.allocator import _is_coarse_tiled  # noqa: E402
 
 
 def _equal_infos():
@@ -269,16 +267,20 @@ def _equal_infos():
 
 
 def test_the_allocator_treats_a_shim_op_as_coarse_tiled():
-    """``_coarse_tile_loop_trip_count`` answers 1 for anything that is not coarse
-    tiled, which for a shim op would silently drop the loop's trips from the
-    relayout prices."""
+    """The relayout prices scale by ``LoopProgram.executions_estimate``, which must
+    count a shim op's loop trips as it does a legacy record's, or the loop's trips
+    would silently drop out of the prices."""
+
+    def executions(op):
+        return LoopProgram([op], input_names=()).executions_estimate(op)
+
     shim, legacy = _equal_infos()
     for info in (shim, legacy):
         op = SimpleNamespace(loop_member=info)
         assert _is_coarse_tiled(op) is True
-        assert _coarse_tile_loop_trip_count(op) == 8
+        assert executions(op) == 8
     assert _is_coarse_tiled(SimpleNamespace()) is False
-    assert _coarse_tile_loop_trip_count(SimpleNamespace(loop_member=None)) == 1
+    assert executions(SimpleNamespace(loop_member=None)) == 1
 
 
 def _kernel_for(op_loop_info, *, reads=()):

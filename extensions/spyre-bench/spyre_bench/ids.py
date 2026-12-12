@@ -51,6 +51,7 @@ def main(argv=None):
     ap.add_argument("--catalog")
     ap.add_argument("--pack", action="append", default=[])
     ap.add_argument("--central", action="append", default=[])
+    ap.add_argument("--suite-dir", action="append", default=[], help="extra benchmark bundle directory")
     ap.add_argument("--inputs", action="store_true", help="print the derivation inputs instead of the ids")
     ap.add_argument("--adapter", action="store_true", help="print the ingest adapter status and exit")
     ap.add_argument(
@@ -71,7 +72,7 @@ def main(argv=None):
         return 0 if info["available"] and not any(v.startswith(bad) for v in status.values()) else 2
     if not a.catalog:
         ap.error("--catalog is required")
-    cat = engine.Catalog([a.catalog], a.pack, a.central)
+    cat = engine.Catalog([a.catalog], a.pack, a.central, a.suite_dir)
     if cat.errors:
         print("\n".join(cat.errors), file=sys.stderr)
         return 2

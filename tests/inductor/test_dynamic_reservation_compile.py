@@ -128,6 +128,45 @@ def test_a_plain_op_over_a_mark_dynamic_max_dim_is_refused(case):
         torch.compile(fn)(y)
 
 
+def _matmul(a, b):
+    return a @ b
+
+
+# Activation shape, weight shape, and the activation dim that varies (M).
+MATMUL_CASES = {
+    "mm": ((SPEC["min"], 128), (128, 128), 0),
+    "bmm": ((2, SPEC["min"], 128), (2, 128, 128), 1),
+}
+
+
+@pytest.mark.parametrize("case", sorted(MATMUL_CASES))
+@expects_raise
+def test_a_matmul_over_a_mark_dynamic_max_dim_is_refused(case):
+    # The same refusal for a matmul, whose iteration space work division plans.
+    a_shape, w_shape, dim = MATMUL_CASES[case]
+    a = torch.rand(a_shape, dtype=torch.float16).to(DEVICE)
+    w = torch.rand(w_shape, dtype=torch.float16).to(DEVICE)
+    torch._dynamo.mark_dynamic(a, dim, min=TILE, max=SPEC["max"])
+
+    with pytest.raises(InductorError, match="but no declaration"):
+        torch.compile(_matmul)(a, w)
+
+
+def _gelu_with_checked_max(a):
+    torch._check(a.shape[0] <= SPEC["max"])
+    return F.gelu(a)
+
+
+@expects_raise
+def test_a_plain_op_over_a_torch_check_max_dim_is_refused():
+    # The maximum comes only from torch._check, not from mark_dynamic(max=...).
+    y = torch.rand(SPEC["min"], COLS, dtype=torch.float16).to(DEVICE)
+    torch._dynamo.mark_dynamic(y, 0)
+
+    with pytest.raises(InductorError, match="but no declaration"):
+        torch.compile(_gelu_with_checked_max)(y)
+
+
 def test_a_loop_over_the_declared_dim_is_right_at_every_size():
     """One compiled fn over one reserved tensor resized through SIZES.
 

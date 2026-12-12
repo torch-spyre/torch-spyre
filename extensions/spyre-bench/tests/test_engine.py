@@ -18,6 +18,8 @@ python -m pytest -q -p no:cacheprovider tests
 
 import contextlib
 import copy
+import importlib
+import importlib.util
 import io
 import json
 import shutil
@@ -32,7 +34,7 @@ from pathlib import Path
 
 import yaml
 
-from spyre_bench import analysis, demo, engine, gen_schemas, placement
+from spyre_bench import analysis, cli, demo, engine, gen_schemas, placement
 from spyre_bench import explain as ex
 from spyre_bench import validate as val
 from spyre_bench.cli import main as cli_main
@@ -112,14 +114,28 @@ class Schemas(unittest.TestCase):
             ("spyre-bench", "spyre_bench", "bench", "bench/v1alpha1"),
         )
         self.assertEqual(gen_schemas.TOOL, "spyre-bench")
+
+    def test_declared_runners_are_supplied(self):
+        """Every declared runner and probe can be run: nothing stands in for a product's own adapter."""
         reg = engine.Registry()
         for d in ["llm-serving", "spyre", "kernel", "comms"]:
             reg.load(PKG / "packs" / d)
-        cmds = [
-            c for r in list(reg.runners.values()) + list(reg.probes.values()) for c in r.get("command", []) if "." in c
-        ]
-        self.assertTrue(cmds and all(c.startswith("spyre_bench.") for c in cmds), cmds)
-        self.assertEqual(reg.probes["host"]["command"][0], "spyre-bench")
+        reg.load(PKG / "core")
+        declared = [(k, n, r) for k, reg_ in (("runner", reg.runners), ("probe", reg.probes)) for n, r in reg_.items()]
+        self.assertTrue(declared, "nothing declared, so this test would prove nothing")
+        for kind, name, r in declared:
+            with self.subTest(kind=kind, name=name):
+                if "entry_point" in r:
+                    mod, _, attr = r["entry_point"].partition(":")
+                    self.assertTrue(hasattr(importlib.import_module(mod), attr), r["entry_point"])
+                    continue
+                cmd = r.get("command", [])
+                self.assertTrue(cmd, f"{kind} {name} declares neither command nor entry_point")
+                if cmd[:2] == ["python3", "-m"]:
+                    self.assertIsNotNone(importlib.util.find_spec(cmd[2]), cmd[2])
+                else:
+                    self.assertEqual(cmd[0], engine.TOOL, f"{kind} {name}: {cmd[0]} is not this CLI")
+                    self.assertIn(cmd[1], cli.VERBS, f"{kind} {name}: {engine.TOOL} has no verb {cmd[1]!r}")
 
     def test_kind_set(self):
         self.assertEqual(len(engine.AUTHORED), 16)
@@ -135,7 +151,8 @@ class Schemas(unittest.TestCase):
         reg.finish()
         self.assertEqual(reg.errors, [])
         self.assertEqual(sorted(reg.packs), ["comms", "core", "kernel", "llm", "pg", "spyre"])
-        self.assertGreaterEqual(len(reg.types), 20)
+        # 19 since llm/vllm, llm/hf-transformers and llm/lm-eval-model became the one llm/engine type.
+        self.assertGreaterEqual(len(reg.types), 19)
         self.assertGreaterEqual(len(reg.metrics), 20)
         self.assertGreaterEqual(len(reg.attrs), 50)
         self.assertIn("spyre/pf", reg.device_classes)
@@ -1478,8 +1495,8 @@ NEG = [  # (case, catalog, file, old, new, expected message fragment)
         "base cycle",
         "llm-demo",
         "encoder/serve-demo-embed-a.yaml",
-        "metadata: {name: demo-embed-a-tp1-fp16}\nspec:\n  type: llm/vllm",
-        "metadata: {name: demo-embed-a-tp1-fp16}\nspec:\n  base: demo-embed-a-tp1-fp16-pc\n  type: llm/vllm",
+        "metadata: {name: demo-embed-a-tp1-fp16}\nspec:\n  type: llm/engine",
+        "metadata: {name: demo-embed-a-tp1-fp16}\nspec:\n  base: demo-embed-a-tp1-fp16-pc\n  type: llm/engine",
         "cyclic",
     ),
     (
@@ -2165,11 +2182,11 @@ class PinningRequest(unittest.TestCase):
         c = cat("llm-demo")
         case = next(x for x in c.cases if x["name"] == "latency_pinned_demo-llm-c_tp1_in64_out64")
         ids = c.ids(case)
-        self.assertEqual(ids["benchmark_id"], "57055cb0-da70-500e-963e-fe15615233f9")
+        self.assertEqual(ids["benchmark_id"], "4676df4f-99c0-5500-b7b0-2ab9c291088c")
         env = c.effective("Environment", case["environment"])
         self.assertNotIn("env.label.cpu_pinning", c.env_labels(env))
         series = {k: c.env_labels(env)[k] for k in c.project.spec["series_labels"]}
-        self.assertEqual(engine.series_key(ids["benchmark_id"], series), "85eb2a6f-9f13-58a0-af9d-5af87ebbe25b")
+        self.assertEqual(engine.series_key(ids["benchmark_id"], series), "7d100b59-a410-599d-93db-45ce42db8991")
         self.assertEqual(
             engine.env_id_of({"env.fp.kernel": "6.8", "env.fp.cpu.base_ghz": 2.4}),
             "c01117b6-9647-50f1-9012-21b539e2ba65",

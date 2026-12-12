@@ -52,9 +52,9 @@ COLS = 64
 SIZES = [128, 64, 32, 128]  # the last repeats a size: a cache hit, not a new trace
 
 
-def _declared(rows):
-    cpu = torch.rand(rows, COLS, dtype=torch.float16)
-    return cpu, cpu.to(DEVICE, dynamic=DECLARATION)
+def _declared(rows, dtype=torch.float16, cols=COLS, declaration=DECLARATION):
+    cpu = torch.rand(rows, cols, dtype=dtype)
+    return cpu, cpu.to(DEVICE, dynamic=declaration)
 
 
 class TestCloneDeclaredDynamic(TestCase):
@@ -380,15 +380,85 @@ class TestEagerOpOnCompiledDeclaredOutput(TestCase):
         self.assertTrue(_has_dynamo_marks(out))
         self._assert_plus_one(out, ref)
 
-    def test_float_at_the_maximum_matches_cpu(self) -> None:
-        # Goes through to_dtype_d2d. Only at the maximum: below it the
-        # conversion crashes (#6728).
-        ref, out = self._output(TILED_MAX)
-        y = out.float()
-        self.assertEqual(y.dtype, torch.float32)
+    def test_float_matches_cpu(self) -> None:
+        # Goes through to_dtype_d2d, at the maximum and below it (#6728).
+        for rows in (TILED_MAX, TILED_MIN):
+            with self.subTest(rows=rows):
+                ref, out = self._output(rows)
+                y = out.float()
+                self.assertEqual(y.dtype, torch.float32)
+                torch.testing.assert_close(
+                    y.cpu(), ref, rtol=DLFLOAT16_ONE_ROUNDING_RTOL, atol=0
+                )
+
+
+class TestDtypeConversionBelowMax(TestCase):
+    """A dtype conversion of a declared tensor holding fewer rows than its
+    maximum, after ``resize_`` (#6728) or transferred below it (#6774). Before
+    the fix its result kept the layout of the maximum, and the copy to the host
+    crashed with SIGSEGV, or returned NaN once the tensor had been converted at
+    its maximum. Read back as ``.float().cpu()``, as the issues do.
+    """
+
+    # (source, target): the casts of #6774, at its 128 columns and maximum of 512
+    # rows. With a maximum of 128 the fp32 -> fp16 cast read back correctly even
+    # before the fix, though its result kept the layout of the maximum.
+    CAST_DECLARATION = {0: {"min": 64, "max": 512, "granularity": 64}}
+    CAST_COLS = 128
+    CAST_SIZES = [512, 128, 64, 512]
+    CASTS = [
+        (torch.float16, torch.float32),
+        (torch.bfloat16, torch.float32),
+        (torch.float32, torch.float16),
+    ]
+
+    def _check(self, got, cpu):
+        # Each case rounds once to DLFLOAT16: fp16 on the upload, or fp32 on the
+        # cast to fp16. bf16 and the reads back are exact. An fp32 value below
+        # 2**-14 lands on fp16's subnormal grid, spaced 2**-24 apart.
         torch.testing.assert_close(
-            y.cpu(), ref, rtol=DLFLOAT16_ONE_ROUNDING_RTOL, atol=0
+            got.cpu(), cpu.float(), rtol=DLFLOAT16_ONE_ROUNDING_RTOL, atol=2**-24
         )
+
+    def test_float_below_max_matches_cpu(self) -> None:
+        for rows in SIZES:
+            with self.subTest(rows=rows):
+                cpu, x = _declared(DECLARATION[0]["max"])
+                x.resize_(rows, COLS)
+                self._check(x.float(), cpu[:rows])
+
+    def test_to_float32_below_max_matches_cpu(self) -> None:
+        for rows in SIZES:
+            with self.subTest(rows=rows):
+                cpu, x = _declared(DECLARATION[0]["max"])
+                x.resize_(rows, COLS)
+                self._check(x.to(torch.float32), cpu[:rows])
+
+    def test_float_of_one_tensor_across_sizes(self) -> None:
+        # SIZES starts at the maximum, the order that returned NaN.
+        cpu, x = _declared(DECLARATION[0]["max"])
+        for rows in SIZES:
+            with self.subTest(rows=rows):
+                x.resize_(rows, COLS)
+                self._check(x.float(), cpu[:rows])
+
+    def test_cast_of_tensor_transferred_below_max_matches_cpu(self) -> None:
+        # A tensor moved at fewer rows than its maximum reserves the maximum too,
+        # without any resize_ (#6774).
+        for src, dst in self.CASTS:
+            for rows in self.CAST_SIZES:
+                with self.subTest(src=src, dst=dst, rows=rows):
+                    cpu, x = _declared(rows, src, self.CAST_COLS, self.CAST_DECLARATION)
+                    self._check(x.to(dst).float(), cpu.float())
+
+    def test_cast_of_resized_tensor_matches_cpu(self) -> None:
+        top = self.CAST_DECLARATION[0]["max"]
+        for src, dst in self.CASTS:
+            for rows in self.CAST_SIZES:
+                with self.subTest(src=src, dst=dst, rows=rows):
+                    cpu, x = _declared(top, src, self.CAST_COLS, self.CAST_DECLARATION)
+                    x.resize_(rows, self.CAST_COLS)
+                    self._check(x.to(dst).float(), cpu[:rows].float())
 
 
 class TestStaticShapeCall(TestCase):

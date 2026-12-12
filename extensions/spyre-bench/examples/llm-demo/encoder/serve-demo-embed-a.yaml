@@ -3,7 +3,8 @@ apiVersion: bench/v1alpha1
 kind: System
 metadata: {name: demo-embed-a-tp1-fp16}
 spec:
-  type: llm/vllm
+  type: llm/engine
+  engine: vllm
   backend: spyre
   token: demo-embed-a
   model: demo-embed-a

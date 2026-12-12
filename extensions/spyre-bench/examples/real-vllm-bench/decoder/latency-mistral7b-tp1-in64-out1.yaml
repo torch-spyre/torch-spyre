@@ -8,7 +8,7 @@ spec:
   level: model
   tier: core
   env: {DTLOG_LEVEL: error}
-  system: {type: llm/vllm, backend: spyre}
+  system: {type: llm/engine, engine: vllm, backend: spyre}
   workload: {type: llm/latency}
   run:
     cache: warm
@@ -28,5 +28,5 @@ spec:
   variants:
     - name: latency_mistral7b_tp1_in64_out1
       environment: spyre-1card
-      system: {type: llm/vllm, backend: spyre, token: mistral-7b-instruct-v0.3, model: mistral-7b-instruct-v0.3, precision: fp16, tp: 1, flags: {load-format: auto, max-model-len: 128}}
+      system: {type: llm/engine, engine: vllm, backend: spyre, token: mistral-7b-instruct-v0.3, model: mistral-7b-instruct-v0.3, precision: fp16, tp: 1, flags: {load-format: auto, max-model-len: 128}}
       workload: {type: llm/latency, shape: {batch_size: 1, input_len: 64, output_len: 1}, load: {executor: iterations, iterations: 2, warmup_iterations: 1}}

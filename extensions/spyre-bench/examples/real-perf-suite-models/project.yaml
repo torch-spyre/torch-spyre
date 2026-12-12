@@ -4,19 +4,52 @@ kind: Project
 metadata: {name: hf-adapters, owner: hf-adapters}
 spec:
   component: hf-adapters
-  packs: [{name: kernel, version: "0.2"}, {name: spyre, version: "0.2"}]
-  default_suites: [hf-models]
+  packs: [{name: llm-serving, version: "0.2"}, {name: kernel, version: "0.2"}, {name: spyre, version: "0.2"}]
+  # No Benchmark file here: the config x mode grid ships with the engine, and this catalog supplies
+  # only its own half -- which models, how to run one, and which stored series a row joins.
+  adopts:
+    - bundle: model-layer
+      version: '0.1'
+      defaults:
+        models:
+          workload:
+            load: {executor: iterations, iterations: 5}
+          run:
+            command:
+              - make
+              - bench-model-case
+              - "BENCH_CASE_MODEL={case.model}"
+              - "BENCH_CASE_NAME={case.flags.bench_name}"
+              - "BENCH_CASE_CONFIG={case.layer}"
+              - "BENCH_CASE_MODE={case.flags.run_mode}"
+              - "BENCH_SUITE_DIR={out_dir}/suite"
+              - "BENCH_RAW_DIR={raw_dir}"
+              - "BENCH_REPEAT_DIR={repeat_dir}"
+          identity:
+            mode: ingest
+            profile: kernel
+            discriminators:
+              - {key: record_type, value: model}
+              - {key: config_name, from: case.layer}
+              - {key: input_shapes, value: ""}
+              - {key: run_mode, from: case.flags.run_mode}
+              - {key: kernel_name, value: ""}
+              - {key: is_total, value: ""}
+      slots:
+        models:
+          - {name: gemma-4-26b-a4b-it, model: "google/gemma-4-26B-A4B-it", tier: core, est_hours: 1.0}
+          - {name: ministral-3-14b-instruct-2512, model: "mistralai/Ministral-3-14B-Instruct-2512", tier: core, est_hours: 1.0}
+          - {name: gpt2, model: "gpt2", tier: sanity, est_hours: 1.0}
+          - {name: opt-125m, model: "facebook/opt-125m", tier: extended, est_hours: 1.0}
+          - {name: pythia-410m, model: "EleutherAI/pythia-410m", tier: extended, est_hours: 1.0}
+          - {name: qwen3-0.6b, model: "Qwen/Qwen3-0.6B", tier: extended, est_hours: 1.0}
+  default_suites: [models]
   default_environment: one-device
   visibility: public
   groupings:
     - {name: tier, ordered: true, cardinality: one, values: [sanity, core, extended]}
     - {name: suite, ordered: false, cardinality: many}
   series_labels: [env.label.device.count]
----
-apiVersion: bench/v1alpha1
-kind: Suite
-metadata: {name: hf-models}
-spec: {type: perf}
 ---
 apiVersion: bench/v1alpha1
 kind: Environment

@@ -6,10 +6,9 @@
  "additionalProperties": false,
  "properties": {
   "library": {
-   "enum": [
-    "lib-a",
-    "lib-b"
-   ]
+   "type": "string",
+   "pattern": "^[a-z0-9][a-z0-9._-]*$",
+   "description": "the collective library under test, named by whoever ships it"
   },
   "precision": {
    "enum": [

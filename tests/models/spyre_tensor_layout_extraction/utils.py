@@ -370,7 +370,10 @@ def write_yaml(all_layouts: list, output_path: str, model_name: str) -> None:
                     "tests": [
                         {
                             "names": ["TestSpyreModelOps::test_model_ops_db"],
-                            "mode": "xfail",
+                            # Every traced case must pass; a known failure declares
+                            # its own mode/reason/raises on its ops.include item
+                            # rather than being covered by a blanket xfail (#6937).
+                            "mode": "mandatory_success",
                             "tags": [f"model__{model_name}"],
                             "edits": {
                                 "ops": {

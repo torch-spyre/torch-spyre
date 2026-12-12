@@ -21,6 +21,7 @@ Model (per fused bundle / single-op kernel):
 
     T       = compute + mem - overlap_gamma * min(compute, mem) + split
     compute = matmul_compute + reduction_elems / (cores * reduction_rate)
+              + pointwise_elems * pointwise_ns / cores
     mem     = HBM / (eff * s_lx)
 
     HBM = [ (R+W)/BW + alpha*min(R,W) ] + spill + write_extra
@@ -31,7 +32,9 @@ Model (per fused bundle / single-op kernel):
   (pointwise) coarse-tiling that shrinks each core's per-tile height; ``s_lx`` (<=1) further
   derates it when the per-core working set overflows LX (spilled traffic runs slower).
   ``compute`` includes matmul work (see below) and the element-throughput bound of a
-  dependent fused reduction pipeline. A genuine-reduction cross-core ring term,
+  dependent fused reduction pipeline, and the per-core work of the pointwise ops
+  measured to be compute-bound (``pointwise_core_ns_per_elem``: int32 mul and add,
+  float16 div). A genuine-reduction cross-core ring term,
   and a per-iteration coarse-tiling loop overhead (c_loop*L), once lived here but are dropped
   (the ring is <=~5ns sub-noise; c_loop had no current op to validate it). For a normal untiled
   non-matmul kernel eff = 1, s_lx = 1 and compute = 0, so this reduces to the bandwidth model.
@@ -164,7 +167,8 @@ transpose_outer and cat1 SHARE one form, clamp(a - b*log2(sp) - d*log2(R), floor
 with per-op constants (``tx_*``): cat0 a steep untiled gather, transpose_outer a gentle tiled
 block-transpose (calibrated at its best middle dim M=8; M!=8 flagged), cat1 nearly flat
 (copies stored outermost -> contiguous). ``transpose`` is a hardware restickify (stick
-swapped) -> flat ``bw_restickify_gbps`` ~116; "reduce_outer" sumcol (cross-row reduce) ~113.
+swapped) -> flat ``bw_restickify_gbps`` ~116; "reduce_outer" sumcol (cross-row reduce) ~113,
+except a reduce_outer topk, whose rate steps up with the cores (``bw_topk_outer_gbps``).
 cat0/transpose carry an ``OpFeatures.hbm_pattern`` from the extractor; cat1/transpose_outer
 are detected structurally from the logical reshape (``_transport_kind``). (A dependent multi-op
 chain like add3/add4 costs more than its byte count -- a read-after-write ACROSS op
@@ -366,7 +370,13 @@ class OpFeatures:
     dtype_bytes: int
     args: list  # list[ArgTraffic]
     reduction_cores: int = 1  # cores splitting the REDUCED axis (1 = none → no combine)
-    loop_trip: int = 1  # coarse-tiling loop trip count for this op (prod of loop_count)
+    # How much more output than ``out_elems`` the op computes: a candidate coarse
+    # tiling whose count does not divide the range it tiles runs the last tile into
+    # padding (#741 stage 2). ``out_elems`` stays the device layout's size, which the
+    # matmul and reduction terms read as the buffer's; the compute terms of a
+    # pointwise op scale by this. 1 = no padding. Symbolic during LX planning.
+    out_pad: float = 1
+    loop_trip: int = 1  # times the op runs (LoopProgram.executions_estimate)
     # OUTPUT-dim (pointwise) coarse-tiling: True when this op tiles an output dim, so
     # each core's per-tile height shrinks and the underfill derate applies. False for
     # reduction-dim tiling and for untiled ops.
@@ -403,6 +413,10 @@ class OpFeatures:
     # (cross-row reduction: reduced var read with coeff!=1). "" -> default
     # 150+turnaround.
     hbm_pattern: str = ""
+    # What a pointwise op computes, as "<inductor op>:<dtype>" ("mul:int32"), the
+    # key of ``CostParams.pointwise_core_ns_per_elem``. "" for a reduction, a
+    # matmul, a plain copy, or a body with more than one arithmetic op.
+    compute_op: str = ""
     # Proven DL16 transport: contiguous source bytes owned by one core,
     # and elements actually visited per invocation (not the backing allocation).
     # None means unavailable/unsupported geometry; legacy records keep the old BW.
@@ -697,6 +711,30 @@ class CostParams:
     # This is compute-side execution throughput, not another byte stream: applying
     # the LX spill/underfill derates to it would count the same bottleneck twice.
     fused_reduction_elems_per_core_ns: float = 1.5
+    # POINTWISE compute: ns one core takes per output element, by
+    # ``OpFeatures.compute_op``. The memory terms price a pointwise op as byte
+    # traffic alone, so an op whose intermediates stay in LX looked free on any
+    # number of cores, and the solver gave compute-bound ops 1 to 4 of them
+    # (issue #6330). Charged on the compute side, ``out_elems * ns / cores``, so
+    # it only ever raises a prediction, and only where it exceeds the memory time.
+    # Measured on the card: one op on [8, 131072], forced onto 1, 2, 4, 8, 16 and
+    # 32 cores, as twice the 1-core to 2-core time difference per element; [32,
+    # 131072] and [8, 32768] give the same values within 3 %. The time then
+    # follows ``ns / cores`` until the memory time takes over: at 32 cores for
+    # int32 mul, at 4 for int32 add and float16 div.
+    # Only ops that are compute-bound beyond 1 core are listed. The other float16
+    # ops measured (mul, add, exp, tanh, gelu, sigmoid, relu, rsqrt, log, maximum,
+    # sqrt) cost about 0.08 and are memory-bound from 2 cores up; float32 mul and
+    # exp about 0.17. They are deliberately left out: listing them would put a
+    # compute/memory ``min`` in every pointwise kernel's objective for a term
+    # that only binds on 1 core. An empty dict disables the term.
+    pointwise_core_ns_per_elem: dict = dataclasses.field(
+        default_factory=lambda: {
+            "mul:int32": 1.87,
+            "add:int32": 0.43,
+            "truediv:float16": 0.44,
+        }
+    )
     # LX relayout cost: serial descriptor cost plus a stride-limited walk.
     # relayout_ns = runs_per_core * (a + b*log2(split)) + span_per_core / K
     # runs_per_core = bytes/cores / run_bytes
@@ -918,6 +956,21 @@ class CostParams:
     #: enough to bound the derate, non-zero so the tile still orders configurations.
     coarse_underfill_gamma: float = 0.1
     bw_reduce_outer_gbps: float = 113.0  # cross-row (dim0) reduction (sumcol)
+    # A reduce_outer TOPK (topkvalue/topkindex over a non-stick dim) runs far below
+    # the sumcol rate, and its rate rises with the core count in steps, not smoothly:
+    # {minimum cores: GB/s}, the entry with the largest key <= cores applies. Measured
+    # on the card (issue #6753) with torch.topk(x, 1, dim=1) of [8, L, 1024], fp16
+    # and fp32, L = 512 and 2048, every split shape of rows x sticks up to 32 cores,
+    # as (R+W)/time like the sumcol rate, so the turnaround is folded in: 6.5-6.7
+    # at 1 core, 10.4-14.6 from 2 to 16 cores whatever the split shape, 20-41 at 32.
+    # Known misfits, deliberately not modelled: fp16 at 16 cores with one stick per
+    # core ran at 25 GB/s, and L = 128 runs about 2x faster per byte at every core
+    # count. The cause of the 2-16 plateau is not known. sumcol keeps the flat rate
+    # above: its core-count dependence is unmeasured. An empty dict restores the
+    # flat rate for topk too.
+    bw_topk_outer_gbps: dict = dataclasses.field(
+        default_factory=lambda: {1: 6.6, 2: 12.5, 32: 30.0}
+    )
     # Row-reduction READ rate falls with ROWS (the read pipeline degrades as each core
     # streams more rows), op-independent, saturating. Fit on the reduction-rows sweep
     # (read/sumrow/amax/mean/sumall collapse to one curve): effBW = floor +
@@ -941,6 +994,24 @@ class CostParams:
     red_bw_cores_g: dict = dataclasses.field(
         default_factory=lambda: {1: 0.11, 2: 0.22, 4: 0.43, 8: 0.54, 16: 0.54, 32: 1.0}
     )
+    # NOT a latency: the solver's tie-break among plans the model prices equally
+    # (issues #6330, #6753). Most terms of this model do not depend on the core
+    # count, so plans that differ only in an op's cores cost the same and the
+    # solver would land on any of them, 1 core as readily as 32. The co-optimizing
+    # allocator adds this many ns to its objective for every core an op leaves
+    # idle, so the tie goes to the plan with more cores: at most 1 ns per op at 32
+    # cores, far below any difference the model does price. Never part of
+    # ``predict_ops``; 0 disables it.
+    idle_core_tiebreak_ns: float = 1.0 / 32
+    # NOT a latency either: the solver's tie-break among tilings the model prices
+    # equally. The model is flat in the tile count where every input follows the
+    # tiled dim (2 and 64 tiles move the same bytes), so the solver would land on
+    # any count. The co-optimizing allocator adds this many ns to its objective
+    # for every trip past the first of each tiled axis of an op on a span-overflow
+    # menu, so the tie goes to the fewest tiles: under 1 ns per op at 64 tiles,
+    # and one idle core still outweighs one trip. Never part of ``predict_ops``;
+    # 0 disables it.
+    extra_tile_tiebreak_ns: float = 1.0 / 64
     # Initial rate for contiguous indirect row stores, in GB/s per writing core.
     # Fitted to FP16 cache writes (256/512 rows, 128 values per row). This captures
     # the large 1-to-many-core gain, not the smaller measured 4-vs-16 ranking.
@@ -2079,6 +2150,21 @@ def _fused_reduction_compute_ns(ops: list, p: CostParams) -> float | sympy.Expr:
     return costs[0] if len(costs) == 1 else max(*costs)
 
 
+def _pointwise_compute_ns(ops: list, p: CostParams) -> float | sympy.Expr:
+    """Compute time (ns) of the bundle's compute-bound pointwise ops: each one's
+    output elements, with the padding an uneven tiling computes (``out_pad``),
+    at ``CostParams.pointwise_core_ns_per_elem`` over its cores.
+    The ops of a bundle run one after another, so their times add. ``cores`` may
+    be symbolic, as in :func:`_fused_reduction_compute_ns`."""
+    rates = p.pointwise_core_ns_per_elem
+    total: float | sympy.Expr = 0.0
+    for op in ops:
+        rate = rates.get(getattr(op, "compute_op", ""))
+        if rate:
+            total = total + op.out_elems * op.out_pad * rate / op.cores
+    return total
+
+
 def _matmul_axes_for_split_cost(o) -> tuple | None:
     """Recover the ``(B,b),(M,m),(N,n),(K,k)`` axis pairs, the ``shared_weight`` flag,
     and the cores actually used -- everything ``work_division._matmul_execution_cost``
@@ -2717,6 +2803,30 @@ def _read_burst_excess_ns(ops: list, p: "CostParams"):
     return total
 
 
+_TOPK_OPS = frozenset({"topkvalue", "topkindex"})
+
+
+def _topk_outer_bw_cases(o, p: CostParams) -> list[tuple] | None:
+    """``(rate, condition)`` cases of ``CostParams.bw_topk_outer_gbps`` over ``o``'s
+    core count, for a reduce_outer topk; None for any other op, or when the table
+    is empty. Ordered from the most cores down, each condition a lower bound on
+    the cores, the last one True: read in order, as ``_cases_piecewise`` does. A
+    decided core count is one case."""
+    rates = p.bw_topk_outer_gbps
+    if (
+        not rates
+        or getattr(o, "hbm_pattern", "") != "reduce_outer"
+        or o.name not in _TOPK_OPS
+    ):
+        return None
+    steps = sorted(rates.items(), reverse=True)
+    if not _is_sym(o.cores):
+        rate = next((r for least, r in steps if o.cores >= least), steps[-1][1])
+        return [(rate, sympy.true)]
+    cases = [(rate, sympy.Ge(o.cores, least)) for least, rate in steps[:-1]]
+    return cases + [(steps[-1][1], sympy.true)]
+
+
 def _eff_bw(o, p: CostParams):
     """``o``'s per-op effective-BW override, or None for the default turnaround
     model. Every arg's ``is_lx`` must be decided (see :func:`_eff_bw_cases`)."""
@@ -2725,7 +2835,7 @@ def _eff_bw(o, p: CostParams):
         return transport_bw(o, p, "cat0")
     if pat == "restickify":  # transpose
         return p.bw_restickify_gbps
-    if pat == "reduce_outer":  # sumcol
+    if pat == "reduce_outer":  # sumcol; _eff_bw_cases takes a topk before this
         return p.bw_reduce_outer_gbps
     if _is_broadcast_op(o):
         return broadcast_bw(o, p)
@@ -2753,7 +2863,7 @@ def _eff_bw_cases(o, p: CostParams) -> list[tuple]:
     """
     pat = getattr(o, "hbm_pattern", "")
     if pat == "restickify" or pat == "reduce_outer":
-        return [(_eff_bw(o, p), sympy.true)]
+        return _topk_outer_bw_cases(o, p) or [(_eff_bw(o, p), sympy.true)]
     undecided = list(dict.fromkeys(a.is_lx for a in o.args if _is_sym(a.is_lx)))
     if not undecided:
         decided = [
@@ -2987,6 +3097,7 @@ def predict_ops(ops: list, params: CostParams | None = None) -> float:
         # while the co-optimizer's calibrated partial-overlap objective can still
         # see the cost of spilling otherwise-LX-resident intermediates to HBM.
         compute += _fused_reduction_compute_ns(ops, p)
+    compute += _pointwise_compute_ns(ops, p)
     # compute/HBM OVERLAP: the engine streams operands while the systolic array works,
     # so a kernel takes the LONGER of the two rather than their sum. For a non-matmul
     # bundle compute=0 -> t = mem_t (unchanged). The split re-read is charged AFTER the

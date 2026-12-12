@@ -623,6 +623,131 @@ class TestImplicitPromotion(unittest.TestCase):
 
         self.compare_with_cpu(fn, x, run_eager=False)
 
+    # bool and integer inputs sum in fp32 (_lower_sum_impl), so dtype=float32 skips the
+    # cast back. Aligned shapes and sums far below 2**24, so the result is an exact
+    # count: compare with no tolerance. (An unaligned bool is rejected, #4014; see
+    # test_inductor_ops.py.)
+    def test_sum_bool_with_dtype_fp32(self):
+        """torch.sum(bool, dtype=fp32) — exact count."""
+        x = (
+            utils_inductor.cached_randint(
+                (67, 256), differentiation="spe05_bool", high=2, dtype=torch.int32
+            )
+            > 0
+        )
+
+        def fn(t):
+            return torch.sum(t, dtype=torch.float32)
+
+        self.compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=False)
+
+    def test_sum_bool_dim_with_dtype_fp32(self):
+        """torch.sum(bool, dim=1, dtype=fp32) — exact per-row count."""
+        x = (
+            utils_inductor.cached_randint(
+                (67, 256), differentiation="spe05_bool_dim", high=2, dtype=torch.int32
+            )
+            > 0
+        )
+
+        def fn(t):
+            return torch.sum(t, dim=1, dtype=torch.float32)
+
+        self.compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=False)
+
+    def test_sum_int32_with_dtype_fp32(self):
+        """torch.sum(int32, dtype=fp32) — exact below 2**24."""
+        x = utils_inductor.cached_randint(
+            (67, 256), differentiation="spe05_i32", dtype=torch.int32
+        )
+
+        def fn(t):
+            return torch.sum(t, dtype=torch.float32)
+
+        self.compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=False)
+
+    def test_sum_int64_with_dtype_fp32(self):
+        """torch.sum(int64, dtype=fp32) — exact below 2**24."""
+        x = utils_inductor.cached_randint(
+            (67, 256), differentiation="spe05_i64", dtype=torch.int64
+        )
+
+        def fn(t):
+            return torch.sum(t, dtype=torch.float32)
+
+        self.compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=False)
+
+    # TODO(#6683): becomes a positive test when integer sums are exact above 2**24.
+    # Integer sums accumulate in fp32 (_lower_sum_impl), so 2**24 + 1 rounds to
+    # 2**24 + 2 (CPU 16777217, device 16777218). 64 elements keep the input
+    # aligned, so the #4014 guard is not involved.
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason=(
+            "int32 sum accumulates in fp32, so a sum above 2**24 that fp32 cannot "
+            "represent is rounded: [2**24, 1, 0...] gives 16777218, not 16777217 "
+            "(#6683)"
+        ),
+    )
+    def test_sum_int32_above_2p24_exact(self):
+        """torch.sum(int32) with a sum above 2**24 must match CPU exactly."""
+        x = torch.zeros(64, dtype=torch.int32)
+        x[0] = 2**24
+        x[1] = 1
+
+        def fn(t):
+            return torch.sum(t)
+
+        self.compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=False)
+
+    # TODO(#4014): becomes a positive test when the unaligned staggered reduction
+    # is fixed. The fp32 -> fp16 cast gives an FP32_TO_DL16 input, so this covers
+    # the other staggered arrangement than the DL16_TO_FP32 bool sums in
+    # test_inductor_ops.py.
+    @_rejected(r"sum over a stick dim of 100 elements of a FP32_TO_DL16 input", "#4014")
+    def test_sum_unaligned_fp32_to_fp16_1d_rejected(self):
+        """sum of an unaligned fp32 -> fp16 cast, (100,): FP32_TO_DL16 guard."""
+        # Integer-valued, so a wrong count would show as a wrong sum.
+        x = utils_inductor.cached_randint(
+            (100,), differentiation="fp32dl16_1d", low=1, high=5, dtype=torch.float32
+        )
+
+        def fn(t):
+            return torch.sum(t.to(torch.float16))
+
+        self.compare_with_cpu(fn, x, run_eager=False)
+
+    # TODO(#4014): as above. (4, 100) has two reduction variables, so this also
+    # checks that the guard considers all of them for FP32_TO_DL16.
+    @_rejected(r"sum over a stick dim of 100 elements of a FP32_TO_DL16 input", "#4014")
+    def test_sum_unaligned_fp32_to_fp16_2d_rejected(self):
+        """sum of an unaligned fp32 -> fp16 cast, (4, 100): two reduction vars."""
+        x = utils_inductor.cached_randint(
+            (4, 100), differentiation="fp32dl16_2d", low=1, high=5, dtype=torch.float32
+        )
+
+        def fn(t):
+            return torch.sum(t.to(torch.float16))
+
+        self.compare_with_cpu(fn, x, run_eager=False)
+
+    def test_sum_unaligned_fp32_to_fp16_tail_run_sizes(self):
+        """sum of fp32 -> fp16 casts with tail-run sizes (60, 63, 68): FP32_TO_DL16."""
+        for n in (60, 63, 68):
+            x = utils_inductor.cached_randint(
+                (n,),
+                differentiation=f"fp32dl16_1d_{n}",
+                low=1,
+                high=5,
+                dtype=torch.float32,
+            )
+
+            def fn(t):
+                return torch.sum(t.to(torch.float16))
+
+            self.compare_with_cpu(fn, x, atol=0, rtol=0, run_eager=False)
+
     def test_sum_bf16_dtype_fp32(self):
         """torch.sum(bf16, dtype=fp32) — same issue as fp16 variant."""
         x = cached_randn((4, 64), dtype=torch.bfloat16, differentiation="spe03bf16_sum")
@@ -669,13 +794,9 @@ class TestImplicitPromotion(unittest.TestCase):
 
         self.compare_with_cpu(fn, x, run_eager=False)
 
-    # The transposed (4, 64) fp32 result has a stick dim of 4, narrower than one
-    # 64-element stick pair, so the DL16_TO_FP32 layout is rejected ("requires
-    # whole stick pairs").
-    @_rejected("requires whole stick pairs", None)
     def test_implicit_tensor_add_non_contiguous_fp16_fp32(self):
-        """non-contiguous fp16 + fp32: the transposed fp32 output has a stick dim
-        (4) narrower than a whole stick pair so this is rejected."""
+        """non-contiguous fp16 + fp32: the transposed fp32 operand has a stick dim
+        (4) narrower than a whole stick pair."""
         x = cached_randn((64, 4), differentiation="ncim02_fp16")
         y = cached_randn((64, 4), dtype=torch.float32, differentiation="ncim02_fp32")
 
@@ -956,24 +1077,22 @@ class TestUnsupportedGates(unittest.TestCase):
                 with self.assertRaisesRegex(Unsupported, "without a source dtype"):
                     SpyreOpFuncs.to_dtype(object(), torch.float16, **kwargs)
 
-    @_rejected(r"aten::sort\.values_stable", "#4500")
     def test_compiled_conversion_of_multi_output_op_does_not_crash(self):
         """A dtype conversion of a multi-output op's result compiles (#5831).
 
         argsort lowers through aten.sort, whose FX node carries a (values,
         indices) tuple as meta["val"]. split_multi_ops called .to() on it and
-        crashed with "'tuple' object has no attribute 'to'". With the fix the
-        graph compiles, and the run stops at aten.sort, which has no Spyre
-        kernel yet (#4500).
+        crashed with "'tuple' object has no attribute 'to'". The graph now
+        compiles and the result is compared with the CPU.
 
-        TODO(#4500): once aten.sort is supported, drop @_rejected so the
-        compiled result is compared with the CPU.
+        The input is unique along the sorted dim and its values are well apart,
+        so neither a tie nor two nearly equal fp16 values can reorder the
+        indices.
 
         Caches are off: a cached graph would skip split_multi_ops and hide the
         bug.
         """
-        torch.manual_seed(0)
-        x = torch.randn(64, 64, dtype=torch.float16)
+        x = utils_inductor.unique_randn_along_dim((64, 64), dim=1)
 
         def fn(a):
             return torch.argsort(a, dim=1).to(torch.float16)

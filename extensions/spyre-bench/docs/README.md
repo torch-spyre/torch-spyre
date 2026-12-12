@@ -58,10 +58,10 @@ states how, with an `identity` block:
 ```yaml
 identity:
   mode: ingest              # engine (the default when the block is absent) | ingest
-  profile: perf-kernel      # which ingest producer's keys: perf-kernel (default) | vllm | vllm-sweep | generic
+  profile: kernel           # which ingest producer's keys: kernel | serve | serve-sweep | generic
   component: demo-ops       # optional; default the Project's component
   name: softmax             # optional; default the Benchmark name
-  tags: []                  # identity tags only; the perf-kernel and vllm producers write none
+  tags: []                  # identity tags only; the kernel and serve producers write none
   discriminators:           # the profile's keys, in its order
     - {key: record_type, value: model}
     - {key: config_name, from: case.dtype}
@@ -79,9 +79,12 @@ identity:
 - **Profiles.** Each ingest producer hashes its own key list, and the ingest hashes every listed key (an absent one as
   empty), so the block must list exactly the profile's keys in order (`value: ""` for an absent one: the perf-kernel
   op-level record leaves `kernel_name` and `is_total` absent, a kernel record always has a kernel name); any other list
-  derives an id that producer never writes. `perf-kernel` is the six keys of the kernel report producer
-  (`engine.INGEST_DISC_KEYS`), `vllm` the five of the serving-benchmark producer, `vllm-sweep` those five plus four
-  sweep keys. These lists live in `engine.ID_PROFILES`; `ingest_adapter.profile_keys` reads the ingest's own constants
+  derives an id that producer never writes. `kernel` is the six keys of the kernel report producer
+  (`engine.INGEST_DISC_KEYS`), `serve` the five of the serving-benchmark producer, `serve-sweep` those five plus four
+  sweep keys. A profile names a key list, never a product: any component measuring operators uses `kernel`, and any
+  serving engine — vLLM, SGLang — uses `serve`, so one definition serves both. `perf-kernel`, `vllm` and `vllm-sweep`
+  are the older product-named spellings of those same three lists, still accepted and hashing identically, so a
+  catalog can be renamed in its own time. These lists live in `engine.ID_PROFILES`; `ingest_adapter.profile_keys` reads the ingest's own constants
   and `ids` refuses to derive when they differ (see "drift guard" below for the three non-matching outcomes). `generic` has no fixed list: the keys are the prop names the block gives,
   listed sorted and unique (this covers bundle uploads and manual rows, where the producer hashes `sorted(props)`; an
   empty list keys the benchmark by name alone).

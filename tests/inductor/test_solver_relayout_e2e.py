@@ -968,8 +968,8 @@ def test_same_group_coarse_tiled_edge_is_offered_and_priced_per_trip(monkeypatch
     relayout candidate (the same-group exception in
     ``solver_relayout_edge_context``, torch-spyre#5057), when
     ``lx_same_tile_group_relayout`` is enabled, and that candidate's
-    cost must carry the loop's own trip-count multiplier
-    (``_coarse_tile_loop_trip_count``, see TestCoarseTileLoopTripCount in
+    cost must carry the parent's execution count as its multiplier
+    (``LoopProgram.executions_estimate``, see TestRelayoutTripMultiplier in
     test_scratchpad_solver.py) -- a relayout taken once but paid on every
     tile iteration is not priced the same as one taken once, and the fitted
     law has no loop_trip factor of its own to account for that.
@@ -998,11 +998,31 @@ def test_same_group_coarse_tiled_edge_is_offered_and_priced_per_trip(monkeypatch
     hb = torch.randn(512, 256, dtype=torch.float16)
     loop_trip_count = ha.shape[0] // tile_size
 
-    def run_and_collect_candidates():
+    class _ParentsRunOnce:
+        """The plan's program, except that a relayout parent runs once: the
+        multiplier forced to 1 while every other question (the consumer's
+        features) is answered as before."""
+
+        def __init__(self, program, parents):
+            self._program = program
+            self._parents = frozenset(parents)
+
+        def executions_estimate(self, op):
+            if op.get_name() in self._parents:
+                return 1
+            return self._program.executions_estimate(op)
+
+        def __getattr__(self, name):
+            return getattr(self._program, name)
+
+    def run_and_collect_candidates(parents_run_once=False):
         tables = []
         orig_tables = alloc_mod.CoOptimizingAllocator._cd_parent_relayouts
 
         def spy_tables(self, *args, **kwargs):
+            if parents_run_once:
+                # args: graph, consumer_op, consumer_divs, parent_names, ...
+                kwargs["program"] = _ParentsRunOnce(kwargs["program"], args[3])
             out = orig_tables(self, *args, **kwargs)
             if out:
                 tables.append(out)
@@ -1037,9 +1057,7 @@ def test_same_group_coarse_tiled_edge_is_offered_and_priced_per_trip(monkeypatch
         "candidate key collided -- some candidates were dropped from the comparison"
     )
 
-    with monkeypatch.context() as m:
-        m.setattr(alloc_mod, "_coarse_tile_loop_trip_count", lambda op: 1)
-        _, unscaled_candidates = run_and_collect_candidates()
+    _, unscaled_candidates = run_and_collect_candidates(parents_run_once=True)
     assert unscaled_candidates, "forcing trip count to 1 should not remove candidates"
     unscaled_by_key = {_key(c): c.cost_ns for c in unscaled_candidates}
     assert len(unscaled_by_key) == len(unscaled_candidates), (
@@ -2329,3 +2347,48 @@ def _run_prefix_linear_case(monkeypatch, *, mode):
         or plan.destination_address + plan.destination_footprint_bytes
         <= plan.source_address
     ), "the full-backing gather must have separate LX storage"
+
+
+def test_shortlist_prices_a_consumer_with_dynamic_rows(monkeypatch, coopt):
+    """The relayout shortlist prices a tiled consumer whose row count is a
+    dynamic size. Its output residency is a Python bool and its rows a sympy
+    Symbol, which once failed to multiply (TypeError), so the allocator fell
+    back to the copy cost alone on every such edge."""
+    calls, errors = [], []
+    price = alloc_mod.CoOptimizingAllocator._relayout_consumer_costs
+
+    def spy(*args, **kwargs):
+        try:
+            result = price(*args, **kwargs)
+        except Exception as exc:
+            errors.append(exc)
+            raise
+        calls.append(result)
+        return result
+
+    monkeypatch.setattr(
+        alloc_mod.CoOptimizingAllocator,
+        "_relayout_consumer_costs",
+        staticmethod(spy),
+    )
+
+    def fn(x, w):
+        return torch.neg(x + torch.relu(w))
+
+    # Both solver parameters compile the same function: without a reset the
+    # second reuses the first's graph and never reaches the allocator.
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    hx = torch.randn(256, 4096, dtype=torch.float16)
+    hw = torch.randn(4096, dtype=torch.float16)
+    x = hx.to("spyre")
+    torch._dynamo.mark_dynamic(x, 0)
+    with config.patch(coopt):
+        out = torch.compile(fn)(x, hw.to("spyre"))
+
+    assert not errors, errors
+    assert calls, "the shortlist priced no consumer; the test no longer covers it"
+    # One fp16 rounding of a sum of magnitude < 8: 2**-9 relative, and 2**-7
+    # absolute for values in [4, 8), so allow 1 ULP of each.
+    ref = torch.neg(hx.float() + torch.relu(hw.float())).to(torch.float16)
+    torch.testing.assert_close(out.cpu(), ref, rtol=2**-8, atol=2**-6)

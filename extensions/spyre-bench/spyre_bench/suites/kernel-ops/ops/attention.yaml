@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=../../../core/schemas/resources.schema.json
+apiVersion: bench/v1alpha1
+kind: Benchmark
+metadata:
+  name: attention
+spec:
+  type: perf
+  level: kernel
+  tier: sanity
+  system: op-library
+  est_hours: 0.1
+  workload:
+    type: kernel/op
+    op: attention
+    load:
+      executor: iterations
+      iterations: 100
+      warmup_iterations: 3
+  matrix:
+    name_template: attention_{shape}
+    axes:
+      shape:
+        - token: prefill
+          patch: {workload: {flags: {input_shapes: '[[1, 32, 512, 128], [1, 32, 4096, 128], [1, 32, 4096, 128]]'}}}
+        - token: decode
+          patch: {workload: {flags: {input_shapes: '[[4, 32, 1, 128], [4, 32, 4096, 128], [4, 32, 4096, 128]]'}}}

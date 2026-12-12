@@ -12,7 +12,7 @@ spec:
 apiVersion: bench/v1alpha1
 kind: System
 metadata: {name: demo-llm-fp16}
-spec: {type: llm/vllm, backend: spyre, token: demo, model: demo-llm, precision: fp16, tp: 1, flags: {max-model-len: 1000}}
+spec: {type: llm/engine, engine: vllm, backend: spyre, token: demo, model: demo-llm, precision: fp16, tp: 1, flags: {max-model-len: 1000}}
 ---
 apiVersion: bench/v1alpha1
 kind: Benchmark

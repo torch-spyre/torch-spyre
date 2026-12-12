@@ -36,7 +36,37 @@ VERBS = {
 }
 
 
-def cases(catalog, selection, wanted):
+def expanded(catalog, central):
+    """Case names from the engine, or None when it cannot answer.
+
+    The Benchmarks live in the bundles the Project adopts, so expanding them here would mean
+    reimplementing slots and per-suite defaults. Ask the engine; fall back to the local files.
+    """
+    try:
+        from spyre_bench import engine
+    except ImportError:
+        return None
+    cat = engine.Catalog([catalog], [], [central] if central else [])
+    if cat.errors:
+        print(
+            f"stub: {catalog} does not load, counting local files instead",
+            file=sys.stderr,
+        )
+        return None
+    return [c["name"] for c in cat.cases]
+
+
+def case_dir(name):
+    """`cases/<dir>` as the real `run` writes it: a case name may contain '/', a directory may not."""
+    try:
+        from spyre_bench import planfile
+
+        return f"cases/{planfile.slug(name)}"
+    except ImportError:
+        return "cases/" + "".join(c if c.isalnum() or c in "._-" else "_" for c in name)
+
+
+def cases(catalog, selection, wanted, central=""):
     import yaml
 
     docs = [
@@ -45,6 +75,9 @@ def cases(catalog, selection, wanted):
         for d in yaml.safe_load_all(p.read_text())
         if d
     ]
+    names = expanded(catalog, central)
+    if names is not None:
+        return filtered(names, docs, selection, wanted)
     names = []
     for d in docs:
         if d.get("kind") != "Benchmark":
@@ -65,6 +98,11 @@ def cases(catalog, selection, wanted):
             template.format(**dict(zip(axes, combo)))
             for combo in itertools.product(*axes.values())
         ]
+    return filtered(names, docs, selection, wanted)
+
+
+def filtered(names, docs, selection, wanted):
+    """Narrow case names by the named Selection's case list and by BENCH_CASES."""
     sel = next(
         (
             d
@@ -83,7 +121,9 @@ def cases(catalog, selection, wanted):
 
 def cmd_plan(args):
     wanted = os.environ.get("BENCH_CASES", "").replace(",", " ").split()
-    names = cases(args.catalog, os.environ.get("BENCH_SELECTION", ""), wanted)
+    names = cases(
+        args.catalog, os.environ.get("BENCH_SELECTION", ""), wanted, args.central
+    )
     plan = {
         "plan_schema": "bench.plan/1",
         "stub": True,
@@ -108,7 +148,7 @@ def cmd_run(args):
     out = Path(args.out or ".")
     out.mkdir(parents=True, exist_ok=True)
     cs = [
-        {"name": c["name"], "status": "ok", "reason": "", "dir": f"cases/{c['name']}"}
+        {"name": c["name"], "status": "ok", "reason": "", "dir": case_dir(c["name"])}
         for c in plan["cases"]
         if c.get("action") == "run"
     ]

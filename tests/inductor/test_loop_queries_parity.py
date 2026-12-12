@@ -18,7 +18,8 @@ Each case of ``test_loop_scheduler_review`` is compiled on the device exactly as
 that file compiles it, and at the hand-off (``passes._hand_off_loop_nodes``, where
 ``graph.operations`` is the real nested list) two answers are computed for every
 buffer: the model's ``live_interval`` and ``uses``, and today's
-``calculate_liveness`` with ``counted_loop_lifetime_overrides`` applied. They must
+``calculate_liveness`` with ``counted_loop_lifetime_overrides`` applied (both
+now live in the test oracle ``legacy_loop_lifetimes``). They must
 agree, except where :func:`classified` names a difference the design expects: the
 model answers *execution*, today's liveness answers *membership* (the design's
 "Three relations, kept apart"). A classified difference must still be the one its
@@ -48,14 +49,15 @@ from torch_spyre._inductor.loop_facts import (
 from torch_spyre._inductor.loop_node import LoopNode, OpsView
 from torch_spyre._inductor.loop_queries import LoopProgram
 from torch_spyre._inductor.pass_utils import op_read_writes
-from torch_spyre._inductor.scratchpad.utils import (
-    calculate_liveness,
-    counted_loop_lifetime_overrides,
-)
+from torch_spyre._inductor.scratchpad.lx_context_switching import _is_lx_resident
 
 from for_each_tile_fixtures import (
     paged_gather_kv_inputs,
     paged_gather_kv_one_hinted_fn,
+)
+from legacy_loop_lifetimes import (
+    calculate_liveness,
+    counted_loop_lifetime_overrides,
 )
 from test_loop_queries import _Alloc, _mutation, _Op, _storage, _U
 from test_loop_scheduler_review import (
@@ -233,6 +235,7 @@ def _answers(graph) -> dict:
             "legacy_uses": legacy_uses,
             "classification": classified(program, name),
             "spans": advancing_spans(program, name),
+            "resident": _is_lx_resident(graph, name),
         }
     return out
 
@@ -301,6 +304,43 @@ def test_uses_match_calculate_liveness(case):
         if a["model_uses"] != a["legacy_uses"]
     }
     assert not mismatched, mismatched
+
+
+@pytest.mark.parametrize("case", sorted(_CASES))
+def test_advancing_write_differences_stay_out_of_lx(case):
+    """``live_interval`` is what the allocator uses for loop lifetimes, and for a
+    buffer written tile by tile it is wider than the legacy interval. Every such
+    buffer is a mutation target or alias, which the allocator refuses for LX, so it
+    stays in HBM. Correctness of mutation aliases rests on that refusal: the HBM
+    pool merges aliases, and LX does not. If one of these buffers became
+    LX-resident, the widened interval would no longer be the whole story.
+
+    A positive control makes the pin non-vacuous: where a case has such a buffer,
+    some buffer of the same graphs is LX-resident, so ``_is_lx_resident`` is live
+    there and "not resident" means the allocator refused it."""
+    resident = {
+        f"{i}:{name}": {
+            "model": a["model"],
+            "legacy": a["legacy"],
+            "classification": a["classification"],
+        }
+        for i, graph in enumerate(_at_hand_off(case))
+        for name, a in graph.items()
+        if a["model"] != a["legacy"]
+        and a["classification"] == "advancing-write"
+        and a["resident"]
+    }
+    assert not resident, f"advancing-write buffers placed in LX: {resident}"
+    graphs = _at_hand_off(case)
+    if any(
+        a["model"] != a["legacy"] and a["classification"] == "advancing-write"
+        for graph in graphs
+        for a in graph.values()
+    ):
+        assert any(a["resident"] for graph in graphs for a in graph.values()), (
+            "no buffer of this case is LX-resident at the hand-off, so the "
+            "residency check cannot tell refused from unplaceable"
+        )
 
 
 # The helpers on hand-built trees (CPU, stub ops). None of the compiled cases above

@@ -18,18 +18,27 @@ Covers:
   - _filter_entries_by_platform  (platform-tag override logic, #3902)
   - _platform_excluded           (exclude__plat_<arch> entry-level gate)
   - _extract_op_name_from_method (OpDTypes.none / no-dtype-suffix path, #3444)
+  - _select_case_by_op_index     (per-case expectation lookup, #6937)
+  - OpsNamedItem mode/reason/raises (per-case expectation, #6937)
 """
 
 from __future__ import annotations
 
+import sys
+import types
 from types import SimpleNamespace
 from typing import List
 from unittest.mock import patch
 
+import pytest
+
+from oot_framework.oot_test_config_models import OpsNamedItem
+from oot_framework.oot_test_config_models import InputTensorSpec
 from oot_framework.oot_test_utilities import (
     _extract_op_name_from_method,
     _filter_entries_by_platform,
     _platform_excluded,
+    _select_case_by_op_index,
 )
 
 
@@ -147,3 +156,182 @@ class TestExtractOpNameFromMethod:
             _extract_op_name_from_method("test_dtypes_spyre", "test_dtypes", "spyre")
             is None
         )
+
+
+# ---------------------------------------------------------------------------
+# _select_case_by_op_index
+# ---------------------------------------------------------------------------
+
+
+class TestSelectCaseByOpIndex:
+    """The lookup that gives one model-ops variant its own expectation (#6937)."""
+
+    def _with_cases(self, cases: dict):
+        module = types.ModuleType("models.test_model_ops_v2")
+        setattr(module, "model_ops_case_by_unique_name", cases)
+        return patch.dict(sys.modules, {"models.test_model_ops_v2": module})
+
+    def test_variant_resolves_to_its_case(self):
+        case = OpsNamedItem(name="torch.add")
+        with self._with_cases({"torch_add__12345678": case}):
+            got = _select_case_by_op_index(
+                "test_model_ops_db_torch_add__12345678_spyre_bfloat16"
+            )
+        assert got is case
+
+    def test_op_name_holding_underscores_resolves(self):
+        """torch._C._log_api_usage_once flattens to a name full of underscores."""
+        case = OpsNamedItem(name="torch._C._log_api_usage_once")
+        unique = "torch__C__log_api_usage_once__83720521"
+        with self._with_cases({unique: case}):
+            got = _select_case_by_op_index(f"test_model_ops_db_{unique}_spyre_float16")
+        assert got is case
+
+    def test_unlisted_variant_and_other_tests_resolve_to_none(self):
+        with self._with_cases({}):
+            assert (
+                _select_case_by_op_index(
+                    "test_model_ops_db_torch_add__12345678_spyre_bfloat16"
+                )
+                is None
+            )
+            assert _select_case_by_op_index("test_dtypes_add_spyre_float16") is None
+
+
+# ---------------------------------------------------------------------------
+# OpsNamedItem per-case expectation
+# ---------------------------------------------------------------------------
+
+
+class TestCaseExpectation:
+    """mode/reason/raises on one ops.include item (#6937)."""
+
+    _INPUTS = {"args": [{"tensor": {"shape": [2, 64], "dtype": "torch.float16"}}]}
+
+    def test_mode_defaults_to_inheriting_the_entry(self):
+        item = OpsNamedItem(name="torch.add")
+        assert item.mode is None and item.reason is None
+        assert item.resolved_raises() is None
+
+    def test_raises_resolves_builtin_and_dotted_names(self):
+        builtin = OpsNamedItem(
+            name="torch.sort",
+            mode="xfail_strict",
+            reason="why (#1)",
+            raises="TypeError",
+        )
+        assert builtin.resolved_raises() is TypeError
+        dotted = OpsNamedItem(
+            name="torch.sort",
+            mode="xfail_strict",
+            reason="why (#1)",
+            raises="torch._inductor.exc.InductorError",
+        )
+        from torch._inductor.exc import InductorError
+
+        assert dotted.resolved_raises() is InductorError
+
+    def test_xfail_without_a_reason_is_rejected(self):
+        for mode in ("xfail", "xfail_strict"):
+            with pytest.raises(ValueError, match="needs a reason"):
+                OpsNamedItem(name="torch.add", mode=mode)
+
+    def test_reason_without_a_mode_is_rejected(self):
+        with pytest.raises(ValueError, match="only apply to a case that sets mode"):
+            OpsNamedItem(name="torch.add", reason="why (#1)")
+
+    def test_unknown_mode_is_rejected(self):
+        with pytest.raises(ValueError, match="Invalid mode"):
+            OpsNamedItem(name="torch.add", mode="xfail_nonstrict")
+
+    def test_unresolvable_raises_is_rejected(self):
+        with pytest.raises(ValueError, match="expected an exception name"):
+            OpsNamedItem(
+                name="torch.add",
+                mode="xfail_strict",
+                reason="why (#1)",
+                raises="no-such",
+            )
+        item = OpsNamedItem(
+            name="torch.add",
+            mode="xfail_strict",
+            reason="why (#1)",
+            raises="torch.nonexistent.Thing",
+        )
+        with pytest.raises(ValueError, match="importable exception"):
+            item.resolved_raises()
+
+    def test_not_an_exception_type_is_rejected(self):
+        item = OpsNamedItem(
+            name="torch.add", mode="xfail_strict", reason="why (#1)", raises="torch.add"
+        )
+        with pytest.raises(ValueError, match="not an exception type"):
+            item.resolved_raises()
+
+    def test_expectation_does_not_change_the_signature(self):
+        """A case keeps its test name when an expectation is added or removed.
+
+        test_model_ops_v2._signature_digest names a case after
+        sample_inputs_func, so mode/reason/raises must stay out of that dump —
+        otherwise annotating a known failure would rename it and point the
+        expectation at a case that does not exist.
+        """
+        plain = OpsNamedItem(name="torch.add", sample_inputs_func=self._INPUTS)
+        annotated = OpsNamedItem(
+            name="torch.add",
+            mode="xfail_strict",
+            reason="wrong values (#1)",
+            raises="AssertionError",
+            sample_inputs_func=self._INPUTS,
+        )
+        dump = {"mode": "json", "exclude_unset": True}
+        assert annotated.sample_inputs_func.model_dump(
+            **dump
+        ) == plain.sample_inputs_func.model_dump(**dump)
+
+
+# ---------------------------------------------------------------------------
+# InputTensorSpec with init: "randperm" validation
+# ---------------------------------------------------------------------------
+
+
+class TestRandpermInitValidation:
+    def test_missing_high_raises(self):
+        """init: randperm requires init_args.high."""
+        with pytest.raises(ValueError, match="init_args.high is required"):
+            InputTensorSpec(shape=[5], dtype="int64", init="randperm")
+
+    def test_non_int_bounds_raises(self):
+        """init: randperm requires integer bounds."""
+        with pytest.raises(ValueError, match="randperm requires integer bounds"):
+            InputTensorSpec(
+                shape=[5], dtype="int64", init="randperm", init_args={"high": 5.5}
+            )
+
+    def test_low_gte_high_raises(self):
+        """init: randperm requires low < high."""
+        with pytest.raises(ValueError, match="randperm requires low < high"):
+            InputTensorSpec(
+                shape=[5],
+                dtype="int64",
+                init="randperm",
+                init_args={"low": 10, "high": 5},
+            )
+
+    def test_numel_gt_range_raises(self):
+        """init: randperm requires numel <= high - low."""
+        with pytest.raises(ValueError, match="randperm requires needed elements"):
+            InputTensorSpec(
+                shape=[10], dtype="int64", init="randperm", init_args={"high": 5}
+            )
+
+    def test_strided_backing_size_gt_range_raises(self):
+        """init: randperm requires strided needed elements <= high - low."""
+        with pytest.raises(ValueError, match="randperm requires needed elements"):
+            InputTensorSpec(
+                shape=[4],
+                stride=[2],
+                dtype="int64",
+                init="randperm",
+                init_args={"high": 5},
+            )

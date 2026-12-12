@@ -408,7 +408,7 @@ def _one_level_loop_info():
 
 
 class _ReadOp:
-    """A consumer with one memory read, enough for ``_moved_loop_term``."""
+    """A consumer with one memory read, enough for ``moved_loop_term``."""
 
     def __init__(self, index):
         self.loop_member = _one_level_loop_info()
@@ -419,11 +419,11 @@ class _ReadOp:
 
 
 def _moved_term(index):
-    from torch_spyre._inductor import insert_restickify as ir
+    from torch_spyre._inductor import pass_utils
 
     copy = SimpleNamespace(loop_member=_one_level_loop_info())
-    info = SimpleNamespace(arg_name="buf", dep_index=index, occurrence=0)
-    return ir._moved_loop_term(_ReadOp(index), info, copy, 1, 1)
+    op = _ReadOp(index)
+    return pass_utils.moved_loop_term(op, op._dep, copy, 1, 1)
 
 
 def test_a_linear_loop_term_moves_to_the_restickify_copy():
@@ -450,3 +450,30 @@ def test_coeff_reads_a_non_affine_use_of_the_variable_as_no_advance():
         assert u in index.free_symbols
         assert index.coeff(u) == 0
     assert (64 * u + d0).coeff(u) == 64
+
+
+def test_drop_loop_terms_takes_the_term_from_the_named_loads_only():
+    """``drop_loop_terms`` subtracts the moved term from loads of the named buffer
+    and leaves loads of every other buffer alone."""
+    from torch._inductor.virtualized import V
+
+    from torch_spyre._inductor import pass_utils
+
+    u, d0 = sympy.symbols("u0 d0", integer=True)
+    seen = []
+
+    class _Recorder:
+        def load(self, name, index):
+            seen.append((name, sympy.sympify(index)))
+
+    def inner_fn(*_args):
+        V.ops.load("shuffled", d0 + 64 * u)
+        V.ops.load("other", d0 + 64 * u)
+
+    data = SimpleNamespace(inner_fn=inner_fn)
+    op = SimpleNamespace(data=data)
+    with mock.patch.object(pass_utils, "invalidate_op_read_writes"):
+        pass_utils.drop_loop_terms(op, {"shuffled": 64 * u})
+    with V.set_ops_handler(_Recorder()):
+        data.inner_fn()
+    assert seen == [("shuffled", d0), ("other", d0 + 64 * u)]

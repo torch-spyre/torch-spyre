@@ -21,6 +21,7 @@ import os
 import random
 import sys
 import pytest
+import regex as re
 import torch
 import unittest
 
@@ -36,6 +37,7 @@ from torch._inductor.dependencies import MemoryDep
 from torch._inductor.exc import InductorError
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import ComputedBuffer, FlexibleLayout, Pointwise, Reduction
+from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
 
 from torch_spyre._C import SpyreTensorLayout
@@ -48,7 +50,7 @@ from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.loop_node import LoopMember
 from torch_spyre._inductor.pass_utils import PerCoreView
 
-from utils_inductor import expects_raise, loop_member_view
+from utils_inductor import assert_layout_equal, expects_raise, loop_member_view
 from torch_spyre._inductor.loop_facts import read_advance
 from torch_spyre._inductor.loop_node import all_ops
 from torch_spyre._inductor.passes import CustomPreSchedulingPasses
@@ -870,11 +872,39 @@ class DiscoveryReadDistanceTests(unittest.TestCase):
 _CHOSEN_TILINGS = "torch_spyre._inductor.scratchpad.coarse_tiling.chosen_tilings"
 _D0_BY_4 = TileSpec((TileAxis(host_dim=0, count=4),))
 _D1_BY_4 = TileSpec((TileAxis(host_dim=1, count=4),))
+_D0_BY_2 = TileSpec((TileAxis(host_dim=0, count=2),))
+_D1_BY_2 = TileSpec((TileAxis(host_dim=1, count=2),))
 
 
 def _reads_graph_inputs_only(op) -> bool:
     graph_inputs = set(V.graph.graph_inputs)
     return all(dep.name in graph_inputs for dep in op.get_read_writes().reads)
+
+
+def _hold_division_along_tiled_dim(cores: int):
+    """Narrow each tiled op's division menu to ``cores`` along its one tiled dim.
+
+    The hold has to be in the menu, ahead of the solve. The solve places a
+    buffer in LX at the per-core footprint of the division it chooses for it,
+    so a division swapped in after the solve keeps addresses spaced for
+    another footprint: two buffers the solve stacked then overlap, and one it
+    merged in place do not, whichever of the two equal plans CP-SAT returned.
+    """
+    enumerate_divisions = CoOptimizingAllocator._enumerate_core_divisions
+
+    def held(alloc, op, max_cores, graph=None, tiling_menu=None):
+        divisions, whole_space = enumerate_divisions(
+            alloc, op, max_cores, graph, tiling_menu
+        )
+        kept = [
+            division
+            for division in divisions
+            if len(division.tile_splits) == 1
+            and division.splits == {division.tile_splits[0][0]: cores}
+        ]
+        return (kept, False) if kept else (divisions, whole_space)
+
+    return patch.object(CoOptimizingAllocator, "_enumerate_core_divisions", held)
 
 
 @unittest.skipUnless(_HAS_ORTOOLS, "the cpsat solver needs ortools")
@@ -1135,15 +1165,15 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         self.assertIsNone(_nest_mismatch(nests[0], (4,)), _describe(tiling))
 
     def test_a_tile_is_divided_across_cores_along_its_tiled_dim(self):
-        # Every op runs one d0:4 nest, 16 rows to a tile. The solve owns each
-        # op's division and ties the divisions of the nest together, so it may
-        # give each core a slice of the tiled dim itself. The balanced division
-        # it prefers does: 4 cores along those 16 rows.
+        # Every op runs one d0:4 nest, 16 rows to a tile, and is held to 4
+        # cores along those 16 rows, whatever division the objective prefers:
+        # each core gets a slice of the tiled dim itself.
         x = torch.randn(64, 64, 128, dtype=torch.float16)
         y = torch.randn(64, 64, 128, dtype=torch.float16)
-        cpu, device, tiling = self._compile(
-            lambda x, y: (x + y) * 2 + 1, (x, y), consumer_menu=[_D0_BY_4]
-        )
+        with _hold_division_along_tiled_dim(4):
+            cpu, device, tiling = self._compile(
+                lambda x, y: (x + y) * 2 + 1, (x, y), consumer_menu=[_D0_BY_4]
+            )
         self._assert_close(device, cpu)
         (nest,) = _nests(tiling).values()
         model_ops = self._model_ops(nest)
@@ -1151,7 +1181,7 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         dim_0_stride = 64 * 128
         for name in model_ops:
             splits = CollectTilingPasses.core_splits[name]
-            self.assertGreater(splits.get(dim_0_stride, 1), 1, f"{name}: {splits}")
+            self.assertEqual(splits, {dim_0_stride: 4}, name)
 
     def test_a_cut_tile_resides_on_the_tiled_graph(self):
         # The producer is tiled and its readers are not, so it is a cut: its
@@ -1471,6 +1501,292 @@ class TileOwnershipGroupingTests(unittest.TestCase):
         y = torch.randn(128, 128, dtype=torch.float16)
         cpu, device, _ = self._compile(lambda x, y: torch.tril(x) + y, (x, y))
         self._assert_close(device, cpu)
+
+
+def _counts_on_dim(menu, host_dim):
+    """The single-level output counts ``menu`` offers on ``host_dim``."""
+    return sorted(
+        spec.axes[0].count
+        for spec in menu
+        if spec.depth == 1
+        and not spec.axes[0].is_reduction
+        and spec.axes[0].host_dim == host_dim
+    )
+
+
+@unittest.skipUnless(_HAS_ORTOOLS, "the cpsat solver needs ortools")
+class PaddedBufferTilingTests(unittest.TestCase):
+    """Coarse tiling a buffer whose device layout is padded on a dim (#6824).
+
+    The input is padded on the device only: the host shape is unchanged and
+    ``valid_elements`` records the real count. ``2 * x`` inherits that layout,
+    so the op coarse tiling divides has a padded output. ``_resize_device_layout``
+    used to match device dims to host dims by size, which a padded dim fails,
+    and refused the tiling. Every op is forced to one tiling (``d0:4`` unless
+    a test says otherwise), since the solve does not tile anything this small.
+
+    The ``unevenly`` tests tile a padded dim into tiles that do not divide it
+    (#741 stage 2): every tile has the rounded-up extent and the last one runs
+    into the padding. The forced tiling keeps the core split the solve chose
+    for the untiled op, so their tiles are sized to take it.
+    """
+
+    def setUp(self):
+        torch.manual_seed(0x6824)
+        torch.compiler.reset()
+        self.addCleanup(torch.compiler.reset)
+
+    def _run_tiled(self, shape, padded, spec=_D0_BY_4, fn=None, tiling_patch=None):
+        """Compile ``fn`` (``2 * x`` by default) with every op tiled ``spec`` on
+        an input of ``shape`` whose device dims ``padded`` (``{device dim:
+        extent}``) are padded; check it against CPU exactly and return the
+        tiling and the input and output device layouts. ``tiling_patch``
+        replaces the patch that forces ``spec`` past the solve."""
+        if fn is None:
+            # Rounding through bf16 makes the values, and their doubles, exact
+            # in dl16, Spyre's on-device format.
+            fn = lambda t: 2 * t  # noqa: E731
+            x_cpu = torch.randn(*shape).bfloat16().half()
+        else:
+            # Quarter integers in [-1, 1) stay exact in dl16 through a few adds
+            # and multiplies by small integers, and through a sum of 64 of them.
+            x_cpu = (torch.randint(-4, 4, shape) / 4).half()
+        base = SpyreTensorLayout(list(shape), torch.float16)
+        device_size = list(base.device_size)
+        for dim, extent in padded.items():
+            self.assertLess(device_size[dim], extent)
+            device_size[dim] = extent
+        stl = SpyreTensorLayout(
+            device_size, base.stride_map, base.device_dtype, base.valid_elements
+        )
+        x = x_cpu.to(device=DEVICE_NAME, device_layout=stl)
+
+        def chosen(graph, allocation):
+            return {
+                op.get_operation_name(): spec
+                for op in graph.operations
+                if isinstance(op, ComputedBuffer)
+            }
+
+        CollectTilingPasses.tiling = {}
+        with (
+            torch.no_grad(),
+            t_inductor_config.patch(force_disable_caches=True),
+            ts_inductor_config.patch(
+                sencores=4,
+                co_optimizing_lx_planning=True,
+                auto_coarse_tiling=True,
+                layout_solver="cpsat",
+                allow_all_ops_in_lx_planning=True,
+            ),
+            patch.object(ts_passes, "CustomPreSchedulingPasses", CollectTilingPasses),
+            patch(_CHOSEN_TILINGS, chosen) if tiling_patch is None else tiling_patch,
+        ):
+            out = torch.compile(fn, dynamic=False)(x)
+
+        torch.testing.assert_close(out.cpu(), fn(x_cpu), atol=0.0, rtol=0.0)
+        return (
+            CollectTilingPasses.tiling,
+            x.device_tensor_layout(),
+            out.device_tensor_layout(),
+        )
+
+    def _assert_tiled_keeping_padding(self, shape, padded, spec=_D0_BY_4, fn=None):
+        tiling, in_stl, out_stl = self._run_tiled(shape, padded, spec, fn)
+        nests = list(_nests(tiling).values())
+        self.assertEqual(len(nests), 1, _describe(tiling))
+        self.assertIsNone(
+            _nest_mismatch(nests[0], spec.level_counts), _describe(tiling)
+        )
+        # The full output buffer keeps the padded layout its tiles write into.
+        assert_layout_equal(self, out_stl, in_stl)
+
+    def test_tiles_the_padded_dim(self):
+        # Device dims [sticks, rows, 64]: 60 rows padded to 64, tiled 4 x 15.
+        # #6673 tested this tiling as rejected; this is the positive form its
+        # TODO(#741) asked for.
+        self._assert_tiled_keeping_padding((60, 64), {1: 64})
+
+    def test_tiles_beside_a_padded_dim(self):
+        # Device dims [d1, sticks, d0, 64]: d1's 60 padded to 64, d0 tiled.
+        self._assert_tiled_keeping_padding((4, 60, 128), {0: 64})
+
+    def test_tiles_beside_a_padded_dim_the_size_of_another(self):
+        # d1 padded to 64, the size of d0: matching by size cannot tell the
+        # two device dims of extent 64 apart.
+        self._assert_tiled_keeping_padding((64, 60, 128), {0: 64})
+
+    def test_tiles_beside_padded_sticks(self):
+        # 128 columns in 3 sticks rather than 2.
+        self._assert_tiled_keeping_padding((4, 60, 128), {1: 3})
+
+    def test_tiles_a_padded_dim_unevenly(self):
+        # 7 rows padded to 8, in 2 tiles of 4: the last tile's fourth row is
+        # padding, and the full output buffer holds it.
+        self._assert_tiled_keeping_padding((7, 64), {1: 8}, _D0_BY_2)
+
+    def test_tiles_a_chain_unevenly(self):
+        # 61 rows padded to 64, in 4 tiles of 16, through two intermediates
+        # that stay tiles of the loop.
+        self._assert_tiled_keeping_padding(
+            (61, 64), {1: 64}, _D0_BY_4, lambda t: ((t + 1) * 2) - 3
+        )
+
+    def test_tiles_unevenly_under_a_core_split_that_does_not_divide_the_tile(self):
+        # 10 rows padded to 12, in 4 tiles of 3, under the solve's 4-way core
+        # split of the rows. Codegen narrows the split to one that divides the
+        # tile, gcd(4, 3) = 1: every kernel of a tile runs on one core.
+        # TODO(#741) stage 2, rounding a tile up to a multiple of the core split
+        # and growing a padded dim inside a tile loop: a tile of 4 rows (16 in
+        # all) would split 4/4.
+        _, codes = run_and_get_code(
+            self._assert_tiled_keeping_padding, (10, 64), {1: 12}, _D0_BY_4
+        )
+        splits = re.findall(
+            r"sympify\('c\d+'\): \(sympify\('\d+'\),\s*(\d+)\)", "\n".join(codes)
+        )
+        self.assertTrue(splits, "no iteration space in the generated code")
+        self.assertEqual(set(splits), {"1"}, "each tile should run on one core")
+
+    def test_tiles_a_padded_middle_dim_unevenly(self):
+        # Device dims [d1, sticks, d0, 64]: d1's 7 padded to 8, in 2 tiles of 4.
+        self._assert_tiled_keeping_padding(
+            (4, 7, 128), {0: 8}, _D1_BY_2, lambda t: (t + 1) * 2
+        )
+
+    def test_the_solve_places_an_uneven_tiling_it_chooses(self):
+        # 10 rows padded to 12, offered 3 tiles of 4 alone. The row sums get
+        # a fresh layout of 10 rows, so a tile of 4 is more than a third of
+        # it: the solve must place it at the tile's size (tile_sizes), or the
+        # apply's footprint check refuses the plan.
+        spec = TileSpec((TileAxis(host_dim=0, count=3),))
+
+        def offered(alloc, op, max_cores):
+            return [spec]
+
+        tiling, _, _ = self._run_tiled(
+            (10, 64),
+            {1: 12},
+            spec,
+            lambda t: t.sum(dim=1, keepdim=True) * 2,
+            tiling_patch=patch.object(
+                CoOptimizingAllocator, "_tiling_candidates", offered
+            ),
+        )
+        nests = list(_nests(tiling).values())
+        self.assertEqual(len(nests), 1, _describe(tiling))
+        self.assertIsNone(_nest_mismatch(nests[0], (3,)), _describe(tiling))
+
+    def test_the_menu_offers_uneven_counts_over_a_padded_input(self):
+        # 10 rows padded to 12: 3 tiles of 4 and 4 of 3 both reach 12, so the
+        # menu offers them beside the divisors; over the unpadded input it
+        # offers the divisors alone.
+        real = CoOptimizingAllocator._tiling_candidates
+        menus: dict[str, list] = {}
+
+        def recording(alloc, op, max_cores):
+            menu = real(alloc, op, max_cores)
+            menus[op.get_name()] = menu
+            return menu
+
+        for padded, expected in (({1: 12}, [2, 3, 4, 5, 10]), ({}, [2, 5, 10])):
+            with self.subTest(padded=padded):
+                menus.clear()
+                torch.compiler.reset()
+                self._run_tiled(
+                    (10, 64),
+                    padded,
+                    tiling_patch=patch.object(
+                        CoOptimizingAllocator, "_tiling_candidates", recording
+                    ),
+                )
+                (menu,) = menus.values()
+                self.assertEqual(_counts_on_dim(menu, 0), expected)
+
+    def _assert_row_sum_tiled_into_a_padded_output(self, fn):
+        # 7 rows padded to 8, in 2 tiles of 4. The row sum's output gets a
+        # fresh, unpadded layout, so the full buffer the copy-out writes the
+        # last tile into has to be padded to 8 rows for it.
+        tiling, _, out_stl = self._run_tiled((7, 64), {1: 8}, _D0_BY_2, fn)
+        nests = list(_nests(tiling).values())
+        self.assertEqual(len(nests), 1, _describe(tiling))
+        self.assertIsNone(_nest_mismatch(nests[0], (2,)), _describe(tiling))
+        # Device dims [1, 1, rows, 64]: 8 rows, 7 of them valid.
+        self.assertEqual(list(out_stl.device_size), [1, 1, 8, 64])
+        self.assertEqual(out_stl.valid_elements[(2,)], 7)
+
+    def test_tiles_a_row_sum_unevenly_into_a_padded_output(self):
+        self._assert_row_sum_tiled_into_a_padded_output(
+            lambda t: t.sum(dim=1, keepdim=True)
+        )
+
+    def test_tiles_a_row_sum_chain_unevenly(self):
+        # The row sum is a tile of the loop, unpadded in its own layout; its
+        # consumer reads it tile by tile, so both stay in one group.
+        self._assert_row_sum_tiled_into_a_padded_output(
+            lambda t: t.sum(dim=1, keepdim=True) * 2
+        )
+
+    @expects_raise
+    def test_uneven_tiling_of_an_unpadded_input_is_refused(self):
+        # The last tile would read row 7 of a 7-row input. A graph input cannot
+        # be padded in place, so it has to arrive padded.
+        with self.assertRaisesRegex(
+            Exception,
+            "2 tiles of 4 do not divide range 7 of buf0, so the last tile reads "
+            "arg0_1 up to 8, but arg0_1 holds 7 there",
+        ):
+            self._run_tiled((7, 64), {}, _D0_BY_2)
+
+    @expects_raise
+    def test_uneven_tiling_of_the_stick_dim_is_refused(self):
+        # 192 columns in 5 tiles: a tile on the stick dim would have to be
+        # whole sticks. TODO(#741) stage 2, tiling the stick dim unevenly in
+        # whole sticks: round such a tile up to whole sticks.
+        with self.assertRaisesRegex(
+            Exception,
+            "5 tiles do not divide range 192 of buf0, and that range is not one "
+            "non-stick device dim of its output",
+        ):
+            self._run_tiled(
+                (8, 192), {0: 4}, TileSpec((TileAxis(host_dim=1, count=5),))
+            )
+
+    @expects_raise
+    def test_uneven_tiling_of_an_in_place_update_is_refused(self):
+        # The copy-back writes into the graph input's own storage, which the
+        # graph cannot pad, so the uneven tiling is refused even though the
+        # input arrives padded. (An even tiling of it is refused as well: the
+        # plan does not lower a mutation yet.) TODO(#741): accept it when the
+        # input's storage holds the padding.
+        def update_in_place(t):
+            t.mul_(2)
+            return t
+
+        with self.assertRaisesRegex(
+            Exception,
+            r"2 tiles do not divide range 7 of buf\d+, which updates arg0_1 in "
+            "place",
+        ):
+            self._run_tiled((7, 64), {1: 8}, _D0_BY_2, update_in_place)
+
+    @expects_raise
+    def test_uneven_tiling_of_a_gather_is_refused(self):
+        # A row gather through a 7-entry index, in 2 tiles of 4: the last tile
+        # would take the index's padding row as an index. TODO(#741): accept it
+        # once padded index rows are known to hold valid indices.
+        index = torch.tensor([6, 0, 5, 1, 4, 2, 3], dtype=torch.int32)
+        index_on_device = index.to(DEVICE_NAME)
+
+        def gather_rows(t):
+            return t[index_on_device if t.device.type == DEVICE_NAME else index]
+
+        with self.assertRaisesRegex(
+            Exception,
+            r"2 tiles do not divide range 7 of buf\d+, which reads or writes "
+            "through an index tensor",
+        ):
+            self._run_tiled((7, 64), {1: 8}, _D0_BY_2, gather_rows)
 
 
 class SplitsOnTileTests(unittest.TestCase):

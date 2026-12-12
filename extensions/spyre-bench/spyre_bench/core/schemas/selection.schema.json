@@ -886,12 +886,15 @@
     },
     "profile": {
      "enum": [
+      "kernel",
+      "serve",
+      "serve-sweep",
+      "generic",
       "perf-kernel",
       "vllm",
-      "vllm-sweep",
-      "generic"
+      "vllm-sweep"
      ],
-     "description": "which ingest producer's key list is hashed; default perf-kernel"
+     "description": "which ingest producer's key list is hashed; default perf-kernel. Prefer the generic names (kernel, serve, serve-sweep); perf-kernel, vllm and vllm-sweep are their product-named equivalents, kept for existing catalogs and hashing identically"
     },
     "component": {
      "type": "string",
@@ -1239,6 +1242,43 @@
     "path"
    ]
   },
+  "axis_slot": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "slot": {
+     "type": "string",
+     "pattern": "^[a-z0-9]([a-z0-9._@-]{0,126}[a-z0-9])?$",
+     "description": "a slot the adopting Project fills in spec.adopts[].slots; each row is one axis value"
+    },
+    "set": {
+     "type": "object",
+     "additionalProperties": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "number"
+       },
+       {
+        "type": "boolean"
+       }
+      ]
+     },
+     "description": "dotted patch path -> template over the row's keys; a lone {key} keeps the row's type"
+    },
+    "token": {
+     "type": "string",
+     "description": "template over the row's keys; default {name}"
+    }
+   },
+   "required": [
+    "slot",
+    "set"
+   ],
+   "description": "an axis a bundle leaves open: the bundle owns the field paths, the Project supplies the rows"
+  },
   "matrix": {
    "type": "object",
    "additionalProperties": false,
@@ -1261,6 +1301,9 @@
        },
        {
         "$ref": "#/$defs/axis_sweep"
+       },
+       {
+        "$ref": "#/$defs/axis_slot"
        }
       ]
      }
