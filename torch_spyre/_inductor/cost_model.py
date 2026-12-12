@@ -370,6 +370,12 @@ class OpFeatures:
     dtype_bytes: int
     args: list  # list[ArgTraffic]
     reduction_cores: int = 1  # cores splitting the REDUCED axis (1 = none → no combine)
+    # How much more output than ``out_elems`` the op computes: a candidate coarse
+    # tiling whose count does not divide the range it tiles runs the last tile into
+    # padding (#741 stage 2). ``out_elems`` stays the device layout's size, which the
+    # matmul and reduction terms read as the buffer's; the compute terms of a
+    # pointwise op scale by this. 1 = no padding. Symbolic during LX planning.
+    out_pad: float = 1
     loop_trip: int = 1  # times the op runs (LoopProgram.executions_estimate)
     # OUTPUT-dim (pointwise) coarse-tiling: True when this op tiles an output dim, so
     # each core's per-tile height shrinks and the underfill derate applies. False for
@@ -997,6 +1003,15 @@ class CostParams:
     # cores, far below any difference the model does price. Never part of
     # ``predict_ops``; 0 disables it.
     idle_core_tiebreak_ns: float = 1.0 / 32
+    # NOT a latency either: the solver's tie-break among tilings the model prices
+    # equally. The model is flat in the tile count where every input follows the
+    # tiled dim (2 and 64 tiles move the same bytes), so the solver would land on
+    # any count. The co-optimizing allocator adds this many ns to its objective
+    # for every trip past the first of each tiled axis of an op on a span-overflow
+    # menu, so the tie goes to the fewest tiles: under 1 ns per op at 64 tiles,
+    # and one idle core still outweighs one trip. Never part of ``predict_ops``;
+    # 0 disables it.
+    extra_tile_tiebreak_ns: float = 1.0 / 64
     # Initial rate for contiguous indirect row stores, in GB/s per writing core.
     # Fitted to FP16 cache writes (256/512 rows, 128 values per row). This captures
     # the large 1-to-many-core gain, not the smaller measured 4-vs-16 ranking.
@@ -2137,7 +2152,8 @@ def _fused_reduction_compute_ns(ops: list, p: CostParams) -> float | sympy.Expr:
 
 def _pointwise_compute_ns(ops: list, p: CostParams) -> float | sympy.Expr:
     """Compute time (ns) of the bundle's compute-bound pointwise ops: each one's
-    output elements at ``CostParams.pointwise_core_ns_per_elem`` over its cores.
+    output elements, with the padding an uneven tiling computes (``out_pad``),
+    at ``CostParams.pointwise_core_ns_per_elem`` over its cores.
     The ops of a bundle run one after another, so their times add. ``cores`` may
     be symbolic, as in :func:`_fused_reduction_compute_ns`."""
     rates = p.pointwise_core_ns_per_elem
@@ -2145,7 +2161,7 @@ def _pointwise_compute_ns(ops: list, p: CostParams) -> float | sympy.Expr:
     for op in ops:
         rate = rates.get(getattr(op, "compute_op", ""))
         if rate:
-            total = total + op.out_elems * rate / op.cores
+            total = total + op.out_elems * op.out_pad * rate / op.cores
     return total
 
 

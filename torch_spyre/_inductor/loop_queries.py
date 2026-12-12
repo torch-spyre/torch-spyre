@@ -58,11 +58,11 @@ loop is born outside it, which the program could not know otherwise.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import sympy
-from torch._inductor.dependencies import MemoryDep
+from torch._inductor.dependencies import MemoryDep, ReadWrites
 from torch._inductor.ir import MutationLayoutSHOULDREMOVE, Operation
 
 from .loop_facts import (
@@ -169,13 +169,31 @@ class LoopProgram:
     ``RuntimeError`` when it is used after the graph's ops or the loops they run in
     changed (only while the loop checks are on)."""
 
-    def __init__(self, source, *, input_names: Iterable[str] | None = None) -> None:
+    def __init__(
+        self,
+        source,
+        *,
+        input_names: Iterable[str] | None = None,
+        accesses: Callable[[Operation], ReadWrites] | None = None,
+        exempt_from_depth_check: Callable[[Operation], bool] | None = None,
+    ) -> None:
         """``source`` is a graph, ``graph.operations`` or a list of ops/nodes.
 
         A graph supplies its own input names. For any other source, a buffer query
         needs ``input_names`` (``()`` when the ops touch no graph input) and raises
         ``ValueError`` without it. Giving both a graph and ``input_names`` raises
-        ``ValueError``."""
+        ``ValueError``.
+
+        The last two are for an adapter that answers over another IR level (see
+        ``scheduled_queries``). ``accesses`` gives an op's reads and writes in place
+        of ``op_read_writes``, so accesses that level records (a scheduler's fake
+        dependencies) go through the same rules. An op for which
+        ``exempt_from_depth_check`` is true skips the check that its ``loop_depth``
+        is the number of loops it runs in, and its writes are not judged as
+        advancing: it must be one that writes no data (an allocation-only op the
+        schedule placed outside its loops)."""
+        self._accesses = accesses or op_read_writes
+        self._exempt = exempt_from_depth_check or (lambda op: False)
         graph_inputs = getattr(source, "graph_input_names", None)
         if graph_inputs is not None and input_names is not None:
             raise ValueError(
@@ -399,7 +417,7 @@ class LoopProgram:
         for leaf in self._leaves:
             op = leaf.op
             slot = leaf.slot
-            rw = op_read_writes(op)
+            rw = self._accesses(op)
             written = {d.name for d in rw.writes}
             read = {d.name for d in rw.reads}
             # Reads then writes, in the op's own order (an OrderedSet), so the
@@ -411,7 +429,8 @@ class LoopProgram:
                 cur = first.get(name)
                 if cur is None or slot < cur[0]:
                     first[name] = (slot, op, name in written)
-            if is_looped(op) and not runs_once_outside_loops(op):
+            exempt = self._exempt(op)
+            if is_looped(op) and not runs_once_outside_loops(op) and not exempt:
                 depth = loop_depth(op)
                 if depth != len(leaf.loops):
                     # The write's loop variables are paired with the op's levels;
@@ -422,7 +441,7 @@ class LoopProgram:
                         f"(loop_depth) but it runs in {len(leaf.loops)} loop(s): "
                         "its membership and its placement disagree"
                     )
-            if leaf.loops:
+            if leaf.loops and not exempt:
                 # A write that moves to the next tile each trip leaves the earlier
                 # tiles to survive the rest of the loop: the buffer is live over the
                 # outermost loop whose variable the write index uses. Every
@@ -529,7 +548,9 @@ class LoopProgram:
         every trip does not widen. Every ``MemoryDep`` write of an op is judged; one
         whose variables cannot be paired with its loops widens to the outermost
         loop. An op whose ``loop_depth`` is not the number of loops it runs in
-        raises ``RuntimeError`` when the index is built.
+        raises ``RuntimeError`` when the index is built. An op for which the
+        program's ``exempt_from_depth_check`` is true is the exception to both: it
+        skips the depth check and its writes are not judged.
 
         The interval is per buffer name, with one exception. An in-place write
         (``MutationLayoutSHOULDREMOVE``) is named for its own op, but its tiles land

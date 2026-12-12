@@ -365,6 +365,44 @@ def test_the_smoke_mode_ingests_nothing_and_needs_no_cards():
     assert "ubuntu-latest" in workflow()["jobs"]["bench"]["runs-on"]
 
 
+def fragment_targets():
+    """The targets mk/bench.mk stubs out, which is exactly the set the fragment defines."""
+    stub = re.search(
+        r"^(bench-[-\w ]+):$", (ROOT / "mk" / "bench.mk").read_text(), re.M
+    )
+    assert stub, "mk/bench.mk no longer has the graceful-skip rule this test reads"
+    # bench-nightly-smoke is local but recurses into bench-run, so it needs the fragment too.
+    return set(stub[1].split()) | {"bench-nightly-smoke"}
+
+
+# A step that names the engine with BENCH alone still dies in the graceful-skip rule: BENCH is what
+# the target calls, while the fragment that DEFINES the target is found with BENCH_MK (mk/bench.mk).
+# The Plan step had BENCH only and failed with "bench: 'bench-plan' needs spyre-bench".
+@pytest.mark.parametrize(
+    "path",
+    [
+        WORKFLOW,
+        ROOT / ".github" / "workflows" / "bench-on-demand-fork.yml",
+        ROOT / ".github" / "workflows" / "_test_matrix.yaml",
+    ],
+    ids=lambda p: p.name,
+)
+def test_every_bench_target_can_find_the_engine_fragment(path):
+    targets = fragment_targets()
+    checked = 0
+    for job in yaml.load(path.read_text(), Loader=yaml.BaseLoader)["jobs"].values():
+        for step in job.get("steps", []):
+            script = step.get("run", "")
+            if not any(re.search(rf"\bmake\b.*\b{t}\b", script) for t in targets):
+                continue
+            checked += 1
+            assert ".bench-venv/bin:${PATH}" in script or "BENCH_MK=" in script, (
+                f"step {step.get('name')!r} runs a bench target with the engine venv off PATH"
+                " and no BENCH_MK, so mk/bench.mk cannot find the fragment defining it"
+            )
+    assert checked, f"{path.name} runs no bench target; has the workflow moved?"
+
+
 def stub_engine():
     return f"{sys.executable} {ROOT}/benchmarks/tools/bench_stub.py"
 
@@ -505,10 +543,30 @@ def test_a_bare_validate_and_plan_work_with_the_engine_installed(tmp_path):
     assert (tmp_path / "r" / "plan" / "plan.json").is_file()
 
 
-def test_the_default_environment_is_one_the_catalog_defines():
+def test_the_default_environment_is_the_shared_catalogs_and_mk_agrees():
+    """The card-count Environments live in the catalog the engine ships, not here.
+
+    The catalog defines no Environment of its own, so the name has to resolve in
+    the shared catalog `mk/bench.mk` passes as --central, and the make default
+    has to be that same name or a bare `make bench-run` asks for another box.
+    """
     text = (ROOT / "benchmarks" / "project.yaml").read_text()
-    assert "kind: Environment\nmetadata:\n  name: one-device" in text
-    assert "BENCH_ENVIRONMENT ?= one-device" in (ROOT / "mk" / "bench.mk").read_text()
+    docs = [d for d in yaml.safe_load_all(text) if d]
+    spec = next(d for d in docs if d["kind"] == "Project")["spec"]
+    assert spec["default_environment"] == "spyre-1card"
+    assert [d for d in docs if d["kind"] == "Environment"] == []
+    shared = (
+        ROOT
+        / "extensions"
+        / "spyre-bench"
+        / "spyre_bench"
+        / "catalogs"
+        / "llm"
+        / "environments.yaml"
+    )
+    names = {d["metadata"]["name"] for d in yaml.safe_load_all(shared.read_text())}
+    assert spec["default_environment"] in names, sorted(names)
+    assert "BENCH_ENVIRONMENT ?= spyre-1card" in (ROOT / "mk" / "bench.mk").read_text()
 
 
 def test_the_pre_commit_hook_stays_soft_without_the_engine():

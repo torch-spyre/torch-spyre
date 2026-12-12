@@ -31,7 +31,6 @@ from torch_spyre._C import get_device_size_in_bytes
 from torch_spyre._inductor.errors import Unsupported
 from torch_spyre._inductor.ir import FixedTiledLayout
 from torch_spyre._inductor.loop_facts import (
-    counted_loop_path,
     is_looped,
     output_advances_anywhere,
     read_advances_anywhere,
@@ -88,47 +87,13 @@ def clone_at_graph_boundaries() -> bool:
     return "clone" not in OP_OUTPUT_NOT_GOOD_FOR_LX_REUSE
 
 
-def calculate_liveness(graph: GraphLowering) -> dict[str, list[int]]:
-    """Return a dict mapping each buffer name to the sorted list of operation indices
-    at which that buffer is accessed (read or written).  Graph inputs are seeded with
-    an empty list; unused inputs remain empty.
-
-    Indices are *distinct*: one entry per accessing operation, not per access.
-    ``rw.reads | rw.writes`` is a set of dependencies rather than of names, so an
-    op that touches one buffer through two different index expressions -- e.g. the
-    fused ``x[:, 0:512] + x[:, 512:1024]``, which reads ``arg0_1`` at
-    ``1024*d0 + d1`` and at ``1024*d0 + d1 + 512`` -- contributes two deps naming
-    it, and appending per dep would repeat that op's index.  A repeat is not
-    meaningful here (``start_time``/``end_time`` bracket the list and cannot see
-    it) and it inflates ``read_count``, so it is dropped.  This is what lets
-    :class:`~torch_spyre._inductor.scratchpad.plan_solver.LifetimeBoundBuffer`
-    require strictly increasing ``uses``, and makes ``read_count == 0`` mean
-    exactly "written but never read" for a computed buffer.
-
-    Note: previously, unused graph inputs did not appear in the returned dict at
-    all.  Now they appear with an empty list, and ``_build_bound_buffers`` skips
-    them on ``not uses``."""
-    liveness: dict[str, list[int]] = {}
-    for input_name in graph.graph_input_names:
-        liveness[input_name] = []
-    for i, op in enumerate(graph.operations):
-        rw = op_read_writes(op)
-        for mem_dep in rw.reads | rw.writes:
-            buf_name = mem_dep.name
-            uses = liveness.setdefault(buf_name, [])
-            # Ops are walked in order, so only the tail can repeat i.
-            if not uses or uses[-1] != i:
-                uses.append(i)
-    return liveness
-
-
 def liveness(program: LoopProgram) -> dict[str, list[int]]:
-    """:func:`calculate_liveness` of the program's graph, from the program.
+    """The slots at which each buffer is accessed, from the program.
 
-    The same dict: every graph input first, seeded with ``[]``, then each buffer
-    some op accesses, in order of first access, mapped to its sorted distinct
-    slots.  ``program`` must be built from the graph, or with ``input_names=``
-    (it needs the graph's input names).  Call
+    Every graph input first, seeded with ``[]``, then each buffer some op
+    accesses, in order of first access, mapped to its sorted distinct slots
+    (one per accessing op, not per access).  ``program`` must be built from the
+    graph, or with ``input_names=`` (it needs the graph's input names).  Call
     ``program.check_current(graph, where=...)`` first where the graph may have
     been edited since the program was built."""
     uses: dict[str, list[int]] = {name: [] for name in program.input_names()}
@@ -137,135 +102,44 @@ def liveness(program: LoopProgram) -> dict[str, list[int]]:
     return uses
 
 
-def loop_lifetime_overrides(
-    program: LoopProgram,
-) -> tuple[dict[str, int], dict[str, int]]:
-    """Lifetime bounds past a buffer's flat uses, from ``program``'s loops.
+def buffer_lifetimes(program: LoopProgram) -> dict[str, tuple[int, int]]:
+    """Each accessed buffer's lifetime ``(start, end)``, end exclusive.
 
-    For each buffer some op accesses, ``live_interval`` widens its uses' range
-    where a loop needs it: a value born outside a loop and read inside it stays
-    alive through that loop (the back edge), a carry through its own loop, and a
-    write that advances through the loop it advances in.  Returns
-    ``(starts, ends)``: ``starts[name]`` is the interval's first slot where it is
-    before the first use, and ``ends[name]`` one past its last slot (exclusive,
-    like :func:`counted_loop_lifetime_overrides`) where it is after the last use.
-    A buffer with no uses (a storage reached only through an in-place write) is
-    skipped: it has no flat lifetime to extend.  Keys follow
+    This is the buffer's whole lifetime, loops included: ``live_interval``
+    widened by the loops that need it, so ``end`` is one past its last slot.
+    :func:`liveness` gives only the accesses.  A buffer with no uses (a storage
+    reached only through an in-place write) has no entry.  Keys follow
     ``program.accessed_buffers()``.  Call ``program.check_current(graph, ...)``
     first where the graph may have changed since the program was built."""
-    starts: dict[str, int] = {}
-    ends: dict[str, int] = {}
+    lifetimes: dict[str, tuple[int, int]] = {}
     for name in program.accessed_buffers():
-        uses = program.uses(name)
+        if not program.uses(name):
+            continue
         interval = program.live_interval(name)
-        if not uses or interval is None:
-            continue
+        assert interval is not None, name  # a buffer with uses has an interval
         lo, hi = interval
-        if lo < uses[0]:
-            starts[name] = lo
-        if hi > uses[-1]:
-            ends[name] = hi + 1
-    return starts, ends
+        lifetimes[name] = (lo, hi + 1)
+    return lifetimes
 
 
-def counted_loop_entry(
-    operations: list[Operation], op: Operation
-) -> Optional[Operation]:
-    """First operation of the outermost counted loop that ``op`` runs in.
+def loop_entry(program: LoopProgram, op: Operation) -> Optional[Operation]:
+    """First operation of the outermost loop ``op`` runs in, per ``program``.
 
-    ``None`` when ``op`` is not a counted-loop member.  "First" is the same
-    textual position :func:`loop_lifetime_overrides` uses as that loop's
-    start, so a value placed immediately before the returned operation is
-    inside the interval those overrides already reserve for a value born
-    outside the loop and read inside it.
+    The loop is ``program.outermost(op)`` (a built ``LoopNode`` or a pending
+    loop) and its first operation is the first slot of ``program.span``, which
+    is where :func:`buffer_lifetimes` starts the lifetime of a value born
+    outside the loop and read inside it, so a value placed immediately before
+    the returned operation is inside the interval it reserves.
+    ``None`` when ``op`` runs in no loop.  Call
+    ``program.check_current(graph, ...)`` first where the graph may have
+    changed since the program was built.
     """
-    outer = counted_loop_path(op)[:1]
-    if not outer:
+    outer = program.outermost(op)
+    if outer is None:
         return None
-    return next((o for o in operations if counted_loop_path(o)[:1] == outer), None)
-
-
-def counted_loop_lifetime_overrides(
-    graph: GraphLowering,
-) -> tuple[dict[str, int], dict[str, int]]:
-    """Return lifetime bounds for values reused by counted loops.
-
-    The graph contains one textual copy of a loop body.  Ordinary liveness
-    therefore sees only the first runtime iteration and may reuse a value's LX
-    address later in that body, even though the next iteration reads it again.
-    A value born outside a loop and read inside it must stay alive through that
-    loop, including the backedge from its last textual read to its first read in
-    the next iteration. Model it as live for the loop's full textual interval.
-    This records that storage fact without adding fake reads to the flat uses
-    (:func:`liveness`), while unrelated loop-local temporaries retain
-    their ordinary per-iteration lifetimes.
-    """
-
-    group_path = counted_loop_path
-
-    loop_start: dict[tuple[int, ...], int] = {}
-    loop_end: dict[tuple[int, ...], int] = {}
-    birth_group: dict[str, tuple[int, ...]] = {
-        name: () for name in graph.graph_input_names
-    }
-    first_access: dict[str, int] = {}
-    last_access: dict[str, int] = {}
-
-    for index, op in enumerate(graph.operations):
-        path = group_path(op)
-        for depth in range(1, len(path) + 1):
-            loop = path[:depth]
-            loop_start.setdefault(loop, index)
-            loop_end[loop] = index
-        rw = op_read_writes(op)
-        for dep in rw.writes:
-            birth_group.setdefault(dep.name, path)
-            first_access.setdefault(dep.name, index)
-            last_access[dep.name] = index
-        for dep in rw.reads:
-            birth_group.setdefault(dep.name, ())
-            first_access.setdefault(dep.name, index)
-            last_access[dep.name] = index
-
-    start_overrides: dict[str, int] = {}
-    end_overrides: dict[str, int] = {}
-    for index, op in enumerate(graph.operations):
-        consumer_path = group_path(op)
-        if not consumer_path:
-            continue
-        for dep in op_read_writes(op).reads:
-            producer_path = birth_group.get(dep.name, ())
-            common = 0
-            while (
-                common < len(producer_path)
-                and common < len(consumer_path)
-                and producer_path[common] == consumer_path[common]
-            ):
-                common += 1
-            if common == len(consumer_path):
-                continue
-            enclosing_loop = consumer_path[: common + 1]
-            start = loop_start[enclosing_loop]
-            end = loop_end[enclosing_loop] + 1
-            # Each bound is decided on its own, for every crossing value and not
-            # only tagged carries. A loop-invariant read inside the body is also
-            # read on every iteration, so a loop-local that dies before its first
-            # in-loop read can share its address and clobber it across the
-            # backedge; and gating the start on the end's condition skips it
-            # entirely for a value that is also read after the loop.
-            if start < first_access.get(dep.name, index):
-                start_overrides[dep.name] = min(
-                    start_overrides.get(dep.name, start), start
-                )
-            if end > last_access.get(dep.name, index) + 1:
-                end_overrides[dep.name] = max(end_overrides.get(dep.name, 0), end)
-    return start_overrides, end_overrides
-
-
-def counted_loop_lifetime_end_overrides(graph: GraphLowering) -> dict[str, int]:
-    """Compatibility wrapper returning only counted-loop lifetime ends."""
-
-    return counted_loop_lifetime_overrides(graph)[1]
+    span = program.span(outer)
+    assert span is not None  # op runs in it, so the loop has a slot
+    return program.ops()[span[0]]
 
 
 def mem_usage_by_buf(

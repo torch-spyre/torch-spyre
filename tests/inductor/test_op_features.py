@@ -133,6 +133,63 @@ class CandidateDivisionTest(TestCase):
             )
             self.assertEqual(extract.call_args.args[1], expected[0])
 
+    def test_an_uneven_candidate_is_priced_with_its_padding(self):
+        """A candidate tiling of 3 over a range of 10 runs the op over 12 (#741
+        stage 2). The allocator hands the extractor that as ``sym_padding``:
+        6/5 when the menu holds only that tiling, and ``1 + padding / 10`` over
+        the buffer's padding symbol when the solve still chooses."""
+        from torch_spyre._inductor.scratchpad.allocator import CoOptimizingAllocator
+        from torch_spyre._inductor.scratchpad.plan_solver import (
+            CoreDivisionBuffer,
+            TileAxis,
+            TileSpec,
+        )
+
+        row = sympy.Symbol("row", integer=True, positive=True)
+        uneven = TileSpec((TileAxis(0, 3),))
+        buffer = CoreDivisionBuffer(
+            "out",
+            640,
+            [0, 1],
+            core_divisions=[CoreDivision(), CoreDivision(tiling=uneven)],
+        )
+        buffer.padded_extents = {0: (10, 10)}
+        (padding,) = buffer.sym_paddings.values()
+        op = SimpleNamespace(get_name=lambda: "out")
+        for menu, expected in (
+            ([uneven], {row: sympy.Rational(6, 5)}),
+            ([TileSpec(), uneven], {row: 1 + padding / 10}),
+        ):
+            with (
+                self.subTest(menu=len(menu)),
+                patch(
+                    "torch_spyre._inductor.scratchpad.sa_cooptimizer.iteration_space_from_op",
+                    return_value={row: 10},
+                ),
+                patch(
+                    "torch_spyre._inductor.cost_features.extract_op_features"
+                ) as extract,
+                patch(
+                    "torch_spyre._inductor.scratchpad.coarse_tiling.try_resolve_tile_axis_loop_vars",
+                    return_value=([row], None),
+                ),
+                patch(
+                    "torch_spyre._inductor.scratchpad.allocator._reduction_syms",
+                    return_value=frozenset(),
+                ),
+            ):
+                CoOptimizingAllocator._extract_op_features(
+                    None,
+                    None,
+                    "out",
+                    {"out": buffer},
+                    {},
+                    program=object(),
+                    op=op,
+                    menu=menu,
+                )
+                self.assertEqual(extract.call_args.kwargs["sym_padding"], expected)
+
 
 class FixturePresentTest(TestCase):
     def test_fixture_covers_several_graphs(self):
