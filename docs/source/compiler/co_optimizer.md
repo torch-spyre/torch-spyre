@@ -341,7 +341,9 @@ A second tie-break term orders the tilings of the span-overflow menus (`CoOptimi
 The model is flat in the tile count where every input follows the tiled dim, so 2 and 64 tiles of such an op are priced equally.
 The term charges `CostParams.extra_tile_tiebreak_ns` (1/64 ns) for every trip past the first, under 1 ns per op at 64 tiles, so the tie goes to the fewest tiles; one idle core still outweighs one trip.
 It covers only the ops on a span-overflow menu, which never offers untiled: under `auto_coarse_tiling` it would also favour leaving an op untiled.
-Like the idle-core term, it is never part of `predict_ops`, and the `SPYRE_DUMP_COST_EXPR_FILE` record lists it as `tile_tiebreak`.
+A third term breaks the ties it leaves, between tilings with as many tiles, such as the same count on two dims (`CoOptimizingAllocator._planner_tiling_tiebreak`).
+It charges `CostParams.planner_tiling_tiebreak_ns` (1/256 ns) for an op that takes a tiling other than the first on its menu, the planner's, so the tie goes to the tiling the pass would apply; one trip still outweighs it.
+Like the idle-core term, neither is part of `predict_ops`, and the `SPYRE_DUMP_COST_EXPR_FILE` record lists the two together as `tile_tiebreak`.
 
 ## What gets co-optimized today
 
@@ -430,9 +432,9 @@ the tiled graph's ops, and the placement stands.
 
 - **Span-overflow tilings (CP-SAT)**: `scratchpad_planning` runs the span-overflow planner
   before the solve. Each op it tiles is offered the planner's tiling and the other tilings auto
-  tiling offers, less those the solve cannot take, and the solve picks one with the split.
-  `cost_expr` stays the objective, with the cut copies' HBM traffic added and the extra-tile
-  tie-break below. See
+  tiling offers, K tilings included, less those the solve cannot take, and the solve picks one
+  with the split. `cost_expr` stays the objective, with the cut copies' and K accumulators' HBM
+  traffic added, and the two tiling tie-breaks below. See
   [Span-overflow tiling in the solve](scratchpad_planning.md#span-overflow-tiling-in-the-solve).
 
 `scratchpad_planning.md`'s "Current limitations"/"Future work" coarse-tiling items now point

@@ -848,8 +848,9 @@ def test_two_reductions_in_one_group_declare_two_carries_and_are_right():
         return LoopTilingPlan((merged,))
 
     x = _shaped((64, 8192), 1)
-    # The carries come from the planner's tiling of the reduction dim, so every
-    # group stays with the pass: the solve takes no tile of a reduction dim.
+    # The carries come from the planner's tiling of the reduction dim. The solve
+    # may tile another dim, which has no carry, so the pass applies the
+    # planner's tilings.
     with _with_plan(merge):
         compiled, carries = _compile_seeing_carries(
             lambda x: (x.sum(dim=1), x.amax(dim=1)), [x], 256 * 1024, in_solve=False

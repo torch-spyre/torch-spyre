@@ -71,6 +71,7 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
     ComputedBuffer,
     MutationLayoutSHOULDREMOVE,
+    Operation,
     Pointwise,
     Reduction,
     ReinterpretView,
@@ -153,6 +154,19 @@ def graph_replicas(
 ) -> dict[str, ReplicatedPlacement]:
     """Graph-input name -> ``Replicate()`` tag for the graph being compiled."""
     return _graph_registry(graph, "_spyre_replicated_placements")
+
+
+def graph_ring_reductions(graph: GraphLowering | None = None) -> set[str]:
+    """Names of the ops that read sharded storage but produce an ordinary
+    (unsharded) result: the cross-shard (ring) reductions and the row-parallel
+    matmuls. They have no placement, so :func:`check_sharded_consumers` reads
+    them here. Kept on the graph because that check runs again after the pass."""
+    graph = graph if graph is not None else V.graph
+    names = getattr(graph, "_spyre_ring_reductions", None)
+    if names is None:
+        names = set()
+        graph._spyre_ring_reductions = names
+    return names
 
 
 def placement_of(name: str) -> ShardedPlacement | None:
@@ -1243,9 +1257,7 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
     if not placements:
         return
     replicas = graph_replicas(graph)
-    # Cross-shard reductions planned for the ring: they read sharded storage
-    # but produce an ordinary (unsharded) result.
-    ring_reductions: set[str] = set()
+    ring_reductions = graph_ring_reductions(graph)
     for op in graph.operations:
         if not isinstance(op, ComputedBuffer):
             continue
@@ -1452,10 +1464,30 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
             _require_replica_read(graph, name, dep, write, size)
         op.shard_pinned_splits = {sym: placement.num_shards}
         placements[name] = out_placement
-    # Only pinned non-unified ops may read sharded storage. Any other
-    # consumer (a fallback op, an unshaped buffer) would compile as a unified
-    # kernel over sharded storage and fail only at launch, with an error that
-    # names neither the op nor the sharding: reject it here instead.
+    check_sharded_consumers(graph)
+
+
+def check_sharded_consumers(graph: GraphLowering) -> None:
+    """Refuse every op that reads sharded storage without being pinned to the
+    shard plan.
+
+    Only pinned non-unified ops may read sharded storage: the pointwise ops and
+    shard-local reductions whose result is in the plan, and the ops whose
+    result is unsharded (:func:`graph_ring_reductions`). Any other consumer (a
+    fallback op, an unshaped buffer, a copy) would compile as a unified kernel
+    over sharded storage and fail only at launch, with an error that names
+    neither the op nor the sharding. So it is refused here instead.
+
+    :func:`plan_sharded_hbm` runs this once it has pinned the ops. It runs
+    again as the last pre-scheduling pass, because the passes between can add
+    consumers: a coarse tiling's copy, fill and combine ops, LX relayout
+    copies, read-copy elision. Unlike the other checks of the shard plan, this
+    one reads only names, so it is still valid on a tiled graph.
+    """
+    placements = graph_placements(graph)
+    if not placements:
+        return
+    ring_reductions = graph_ring_reductions(graph)
     for op in graph.operations:
         if op.get_name() in placements or op.get_name() in ring_reductions:
             continue
@@ -1466,3 +1498,14 @@ def plan_sharded_hbm(graph: GraphLowering) -> None:
                 "shard-local reductions on sharded operands only (this consumer "
                 "of sharded storage is not one)"
             )
+
+
+def touches_sharded_storage(graph: GraphLowering, op: Operation) -> bool:
+    """Whether ``op`` reads or writes a buffer in the graph's shard plan."""
+    placements = graph_placements(graph)
+    if not placements:
+        return False
+    if op.get_name() in placements:
+        return True
+    rw = op_read_writes(op)
+    return any(dep.name in placements for dep in (*rw.reads, *rw.writes))

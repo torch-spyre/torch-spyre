@@ -1012,6 +1012,14 @@ class CostParams:
     # and one idle core still outweighs one trip. Never part of ``predict_ops``;
     # 0 disables it.
     extra_tile_tiebreak_ns: float = 1.0 / 64
+    # NOT a latency: the last tie-break among the tilings of a span-overflow menu.
+    # Two tilings can tie on the cost and on the tile count too (the same count on
+    # two dims), and the solver would land on either. The co-optimizing allocator
+    # adds this many ns for every op that takes a tiling other than the first on
+    # its menu, the planner's, so the tie goes to the tiling the pass would apply.
+    # A quarter of one trip of the extra-tile term, so it orders only the ties
+    # that term leaves. Never part of ``predict_ops``; 0 disables it.
+    planner_tiling_tiebreak_ns: float = 1.0 / 256
     # Initial rate for contiguous indirect row stores, in GB/s per writing core.
     # Fitted to FP16 cache writes (256/512 rows, 128 values per row). This captures
     # the large 1-to-many-core gain, not the smaller measured 4-vs-16 ranking.
