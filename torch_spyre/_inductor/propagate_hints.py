@@ -96,6 +96,10 @@ def get_id():
     dead code elimination because the counter is not
     used for any computation. The counter is thread
     local.
+
+    With no active Dynamo trace (aot_compile runs the
+    graph's leaves again after the trace) it returns 0.
+    That id is never used.
     """
 
     try:
