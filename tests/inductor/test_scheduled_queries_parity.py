@@ -340,7 +340,6 @@ _PARAMS = [
 # candidate: with LX planning on, these cases' intermediates are placed in LX, and
 # the buffers left in HBM are not pool-eligible.
 _NO_POOL_BUNDLE = {
-    ("cumsum_split_k", True): "no pool candidate with LX planning on",
     ("split_k", True): "no pool candidate with LX planning on",
 }
 

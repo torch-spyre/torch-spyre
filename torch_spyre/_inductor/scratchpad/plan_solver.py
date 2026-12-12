@@ -433,10 +433,12 @@ class CoreDivisionBuffer(LifetimeBoundBuffer):
         """How far :meth:`padded_extent` runs past the device extent: 0 unless
         ``tiling`` divides output range ``host_dim`` unevenly, and then less
         than the tile count, since ``count * ceil(extent / count) < extent +
-        count`` and the device extent holds the range. That bound is why the
-        cost model's symbol (:attr:`sym_paddings`) is this rather than the
-        padded extent: a CP-SAT product over the padded extent of a long dim
-        passes the solver's integer bound."""
+        count`` and the device extent holds the range. The cost model's symbol
+        (:attr:`sym_paddings`) is this rather than the padded extent. That was
+        chosen for the bound, when CP-SAT multiplied solver variables and a
+        product over the padded extent of a long dim passed its integer bound;
+        the table lowering computes the term in floating point before the
+        solve and needs no such bound."""
         _, device = self.padded_extents[host_dim]
         return self.padded_extent(host_dim, tiling) - device
 
@@ -572,9 +574,9 @@ class RelayoutCharge(sympy.Function):
     5789 copies made a 39,948-term objective and 183 to 305 s of rewriting
     before the solver saw it. As a single function node the term is opaque to
     the rewrite passes and each engine lowers it in its own vocabulary: CP-SAT
-    as one ``element`` lookup plus a charge reified on residency
-    (``_SympyExprToCpSat._print_RelayoutCharge``), ``lambdify`` through
-    :meth:`_imp_`. The table is indexed by the source's division index and an
+    as one list on the source's division gated by residency
+    (``TableLowering._print_RelayoutCharge`` in ``cpsat_table_lowering.py``),
+    ``lambdify`` through :meth:`_imp_`. The table is indexed by the source's division index and an
     index past its end reads 0 (an unpriced division, which the engine forbids
     while the copy is resident anyway).
 
@@ -1118,10 +1120,7 @@ class MemoryPlanSolver(ABC):
     @classmethod
     @abstractmethod
     def chooses_tilings(cls) -> bool:
-        """Chooses each op's coarse tiling jointly with its core division. With
-        ``linear_cost_only`` too, the allocator hands it no cost expression
-        while ``auto_coarse_tiling`` is on: the cost model cannot score tile
-        size or cut count."""
+        """Chooses each op's coarse tiling jointly with its core division."""
 
     @classmethod
     @abstractmethod
@@ -1132,9 +1131,14 @@ class MemoryPlanSolver(ABC):
 
     @classmethod
     @abstractmethod
-    def linear_cost_only(cls) -> bool:
-        """Can only minimize a cost expression that lowers to linear terms, so
-        the objective must avoid the cost model's fractional powers."""
+    def ranks_auto_tilings_by_cost(cls) -> bool:
+        """Ranks the tilings of the ``auto_coarse_tiling`` search by the cost
+        expression it is handed. A solver that chooses tilings and answers
+        False ranks them by an objective of its own and sets the expression
+        aside, so with ``auto_coarse_tiling`` on the allocator builds it none.
+        With it off the allocator builds the expression for every joint
+        solver, whatever this answers: the tilings of a span-overflow menu are
+        priced by it."""
 
     _CAPABILITIES = (
         "supports_paired_buffers",
@@ -1142,7 +1146,7 @@ class MemoryPlanSolver(ABC):
         "generates_divisions",
         "chooses_tilings",
         "tilings_from_menu",
-        "linear_cost_only",
+        "ranks_auto_tilings_by_cost",
     )
 
     def __init_subclass__(cls, **kwargs) -> None:
@@ -1167,8 +1171,8 @@ class MemoryPlanSolver(ABC):
             ("decides_lx_relayouts", "chooses_core_divisions"),
             ("generates_divisions", "chooses_core_divisions"),
             ("chooses_tilings", "chooses_core_divisions"),
-            ("linear_cost_only", "chooses_core_divisions"),
             ("tilings_from_menu", "chooses_tilings"),
+            ("ranks_auto_tilings_by_cost", "chooses_tilings"),
         ):
             if getattr(cls, implied)() and not getattr(cls, prerequisite)():
                 raise TypeError(f"{cls.__name__}.{implied}() requires {prerequisite}()")

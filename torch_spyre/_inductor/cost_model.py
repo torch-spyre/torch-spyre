@@ -1516,8 +1516,8 @@ def _replicated_operand_reads(ops: list, p: "CostParams") -> tuple:
     de-duplicated by name with the same ``max`` rule as ``_fused_hbm_bytes`` so the
     subtraction can never exceed what was counted. With symbolic splits this is
     ``B * (1 - is_lx) / prod(indexed splits)``: sympy cancels ``replication / cores``
-    to the inverse of the splits the operand indexes, which the CP-SAT printer lowers
-    as ``inv_`` symbols and ``lambdify`` evaluates directly."""
+    to the inverse of the splits the operand indexes, which the CP-SAT table lowering
+    tabulates over the buffer's divisions and ``lambdify`` evaluates directly."""
     total_bytes = 0
     ns = 0
     ext: dict = {}
@@ -1551,9 +1551,9 @@ def _decode_delivery_price(weight_bytes, p: "CostParams"):
 
     As a Piecewise over the splits the price took ~30 s to rewrite and lower per
     matmul; as a functor each engine evaluates it at the divisions it considers:
-    CP-SAT calls it once per candidate of the owning buffer to build one
-    ``element`` lookup (``_SympyExprToCpSat._print_AppliedUndef``), ``lambdify``
-    and ``evalf`` call it at the chosen splits. Named by its two parameters, so
+    CP-SAT's table lowering calls it at each division of the owning buffer to build
+    one list (``numpy_eval`` in ``cpsat_table_lowering.py``), ``lambdify`` and
+    ``evalf`` call it at the chosen splits. Named by its two parameters, so
     equal functors compare (and cache) equal."""
 
     def price(m, k, cores):
@@ -2377,7 +2377,7 @@ def _lazy_min(r, w):
     residency and split symbols, and an evaluated ``sympy.Min`` first asks the
     assumptions system whether one side dominates the other
     (``_find_localzeros``): 13.9 s per site on a 304-op graph. Every consumer
-    of the objective (the CP-SAT printer, ``lambdify``, ``evalf``) handles the
+    of the objective (the CP-SAT table lowering, ``lambdify``, ``evalf``) handles the
     unevaluated node; numeric inputs take the plain ``min``.
     """
     if isinstance(r, sympy.Basic) or isinstance(w, sympy.Basic):
