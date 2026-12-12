@@ -1278,6 +1278,20 @@ def _single_arg_op_layout(
         ):
             return _typecast_layouts(output, output_dep, dep, in_layout, stl, op)
 
+        case spyreop.as_index.default:
+            # Host int32, device format of the (fp32) input. Always STANDARD: an
+            # index is read in order, so a staggered input is shuffled by this
+            # copy (the store emits a shuffle when the arrangements differ).
+            return [
+                SpyreTensorLayout(
+                    stl.device_size,
+                    stl.stride_map,
+                    stl.device_dtype,
+                    forward_valid_elements(stl),
+                    ElementArrangement.STANDARD,
+                )
+            ]
+
         case spyreop.qfp8wt.default:
             # fp16 -> fp8 weight quantization with 2D-stick layout [2, 64].
             return [_qfp8wt_stl(output, in_layout)]

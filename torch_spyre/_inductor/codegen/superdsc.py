@@ -2015,13 +2015,17 @@ def _create_sdsc_tensors(
                 layout_labels,
             )
 
-        # Index tensors carry 32-bit integer indices; re-label as SENUINT32 since
-        # the backend's gather index conversion requires SENUINT32.
-        arg_data_format = (
-            DataFormats.SENUINT32
-            if (has_indirect_access and i in index_tensor_indices)
-            else _get_data_format(op_spec.op, arg.device_dtype)
-        )
+        # Index tensors carry 32-bit integer indices; the backend's index
+        # conversion reads SENUINT32 or IEEE_FP32 (integers held in a float).
+        # Keep fp32 as it is: relabelling it would read the float bits as
+        # integers.
+        if has_indirect_access and i in index_tensor_indices:
+            if arg.device_dtype == DataFormats.IEEE_FP32:
+                arg_data_format = DataFormats.IEEE_FP32
+            else:
+                arg_data_format = DataFormats.SENUINT32
+        else:
+            arg_data_format = _get_data_format(op_spec.op, arg.device_dtype)
 
         # allocation keys are mutually exclusive (see TensorArg.allocation
         # docstring in op_spec.py); this chain just reads whichever one is
