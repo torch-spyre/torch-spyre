@@ -3005,9 +3005,14 @@ def _plan_case(cat, c, env_name, env, request, ov, s, leg, existing, invalidatio
     labels = cat.env_labels(env) if env else {}
     series = {k: labels[k] for k in cat.project.spec.get("series_labels", []) if k in labels}
     need = cat.device_totals(env) if env else {}
+    node_class = ((env or {}).get("host") or {}).get("node_class")
+    wanted = dict((cat.by[("NodeClass", node_class)].spec.get("match") or {}).get("labels") or {}) if node_class else {}
+    offered = leg.get("node_labels")
     reason = ""
     if env is None:
         reason = "no_environment"
+    elif offered is not None and not wanted.items() <= offered.items():
+        reason = "node_class_mismatch"
     elif any(n > leg.get("devices", {}).get(k, 0) for k, n in need.items()) or env.get("nodes", 1) > leg.get(
         "nodes", 1
     ):
@@ -3045,6 +3050,7 @@ def _plan_case(cat, c, env_name, env, request, ov, s, leg, existing, invalidatio
         "level": c["level"],
         "workload_type": c["workload"]["type"],
         "environment": env_name,
+        **({"placement": {"node_class": node_class, "node_labels": wanted}} if wanted else {}),
         "runner": c["run"].get("runner") or t.get("runner"),
         "repeats": repeats,
         "cache": ov.get("cache") or c["run"].get("cache", "warm"),
