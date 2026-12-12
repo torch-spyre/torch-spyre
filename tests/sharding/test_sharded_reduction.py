@@ -740,16 +740,40 @@ def test_cross_shard_reduction_with_unequal_local_strides(launched):
     assert torch.equal(y.cpu(), src.sum(1))
 
 
-def test_layout_addresses_same_bytes():
-    """Unit test of the keepdim layout predicate (review: it needs no device,
-    so CI runs it -- every positive keepdim test is @requires_emulation).
+def test_committed_layout_addresses_default_bytes():
+    """Unit test of the chunk-addressing layout predicate (review: it needs
+    no device, so CI runs it -- every positive keepdim test is
+    @requires_emulation).
 
-    The predicate decides whether a tensor's committed layout may use chunk
-    addressing: only the position (and stride) of size-1 device dims may
-    differ from the default layout of the same shape.
+    The predicate decides whether an INTERNAL intermediate's committed
+    layout may use chunk addressing: it must be a permutation of the
+    default layout of the same shape -- the same non-size-1 device dims
+    and valid-element groups, reordered. Kernels in the graph address the
+    tensor through the committed layout (so writers and readers agree),
+    and a permutation keeps each chunk's byte count. A size-1 device dim
+    may move (#6170), and so may any dim: that is what nonstick_dim_order's
+    matmul perf reorder produces. A restickify -- merged or split device
+    dims -- is not a permutation and is rejected even when its host strides
+    stay contiguous. This predicate does not govern a sharded tensor that
+    leaves the graph: a graph output, input or mutation alias must carry
+    the default layout itself (test_non_unified_shard_bytes_boundary).
     """
+    import sympy
+
     from torch_spyre._C import SpyreTensorLayout
-    from torch_spyre._inductor.spyre_kernel import _layout_addresses_same_bytes
+    from torch_spyre._inductor.ir import FixedTiledLayout
+    from torch_spyre._inductor.spyre_kernel import (
+        _committed_layout_addresses_default_bytes,
+    )
+
+    def tiled(size, stride, stl):
+        return FixedTiledLayout(
+            torch.device("spyre"),
+            torch.float16,
+            [sympy.Integer(s) for s in size],
+            [sympy.Integer(s) for s in stride],
+            stl,
+        )
 
     default = SpyreTensorLayout([1, 32, 64], torch.float16)
     dtype = default.device_dtype
@@ -764,40 +788,121 @@ def test_layout_addresses_same_bytes():
         dtype,
         {(0,): 1, (2,): 32, (1, 3): 64},
     )
-    assert _layout_addresses_same_bytes(default, moved)
+    assert _committed_layout_addresses_default_bytes(
+        tiled([1, 32, 64], [2048, 64, 1], moved), default
+    )
+
+    # A device-dim permutation of [16, 64, 256] (the matmul perf reorder's
+    # swap of the T dim into the stick slot of the F dim): every dim keeps
+    # its size, stride and group, so each chunk's byte count is kept. Two
+    # host dims share the size 64 here (T and d of the expert shape) --
+    # the predicate must not need extents to tell the groups apart.
+    permuted = SpyreTensorLayout(
+        [16, 4, 64, 64],
+        [16384, 64, 256, 1],
+        dtype,
+        {(0,): 16, (1, 3): 256, (2,): 64},
+    )
+    assert _committed_layout_addresses_default_bytes(
+        tiled([16, 64, 256], [16384, 256, 1], permuted),
+        SpyreTensorLayout([16, 64, 256], torch.float16),
+    )
+
+    # A restickify is not a permutation and must be rejected even with
+    # contiguous host strides and natural groups (review: the host-side
+    # checks alone admitted both of these). [64, 32] with the stick moved
+    # to dim 0: the device dims are [32, 1, 64] where the default's are
+    # [1, 64, 64] -- the 64-element host dim's group rides a 64-wide dim
+    # at stride 32 and the 32-element dim sits innermost at stride 1, so
+    # no dim of the default's multiset {(64, 32), (64, 1)} matches.
+    assert not _committed_layout_addresses_default_bytes(
+        tiled(
+            [64, 32],
+            [32, 1],
+            SpyreTensorLayout(
+                [32, 1, 64],
+                [1, 2048, 32],
+                dtype,
+                {(1, 2): 64, (0,): 32},
+            ),
+        ),
+        SpyreTensorLayout([64, 32], torch.float16),
+    )
+    # [32, 64] restickified the other way: its device size (64*1*64 = 4096
+    # elements, 8192 bytes at fp16) is twice the default's ([1, 32, 64] =
+    # 2048 elements, the 4096-byte chunk), so a kernel touching its
+    # invalid slots runs past the chunk. Not a permutation of the
+    # default's {(32, 64), (64, 1)}.
+    assert not _committed_layout_addresses_default_bytes(
+        tiled(
+            [32, 64],
+            [64, 1],
+            SpyreTensorLayout(
+                [64, 1, 64],
+                [1, 4096, 64],
+                dtype,
+                {(1, 2): 32, (0,): 64},
+            ),
+        ),
+        SpyreTensorLayout([32, 64], torch.float16),
+    )
 
     # Different non-size-1 strides (sizes drop to the same (32, 64)):
     # not the same bytes.
-    assert not _layout_addresses_same_bytes(
-        default,
-        SpyreTensorLayout(
-            [32, 1, 1, 64],
-            [128, 128, 0, 1],
-            dtype,
-            {(0,): 32, (1, 3): 64, (2,): 1},
+    assert not _committed_layout_addresses_default_bytes(
+        tiled(
+            [1, 32, 64],
+            [4096, 128, 1],
+            SpyreTensorLayout(
+                [32, 1, 1, 64],
+                [128, 128, 0, 1],
+                dtype,
+                {(0,): 32, (1, 3): 64, (2,): 1},
+            ),
         ),
+        default,
     )
-    # Different non-size-1 sizes (a 64-row dim where the default has 32):
-    # not the same bytes.
-    assert not _layout_addresses_same_bytes(
-        default,
-        SpyreTensorLayout(
-            [64, 1, 1, 64],
-            [64, 64, 0, 1],
-            dtype,
-            {(0,): 64, (1, 3): 64, (2,): 1},
+    # A transposed host layout: same dims and groups, different bytes per
+    # element.
+    assert not _committed_layout_addresses_default_bytes(
+        tiled(
+            [64, 64],
+            [1, 64],
+            SpyreTensorLayout([64, 64], [1, 64], dtype, {(0,): 64, (1,): 64}),
         ),
+        SpyreTensorLayout([64, 64], torch.float16),
+    )
+    # A device dim no group covers: not the same bytes.
+    assert not _committed_layout_addresses_default_bytes(
+        tiled(
+            [1, 32, 64],
+            [2048, 64, 1],
+            SpyreTensorLayout(
+                [1, 32, 1, 64],
+                [0, 64, 64, 1],
+                dtype,
+                {(0,): 1, (1,): 32},
+            ),
+        ),
+        default,
     )
     # Different dtype: not the same bytes.
-    assert not _layout_addresses_same_bytes(
-        default, SpyreTensorLayout([1, 32, 64], torch.float32)
+    assert not _committed_layout_addresses_default_bytes(
+        tiled(
+            [1, 32, 64], [2048, 64, 1], SpyreTensorLayout([1, 32, 64], torch.float16)
+        ),
+        SpyreTensorLayout([1, 32, 64], torch.float32),
     )
     # Different element arrangement: not the same bytes.
     from torch_spyre._C import ElementArrangement
 
-    assert not _layout_addresses_same_bytes(
+    assert not _committed_layout_addresses_default_bytes(
+        tiled(
+            [1, 32, 64],
+            [2048, 64, 1],
+            default.with_element_arrangement(ElementArrangement.FP32_TO_DL16),
+        ),
         default,
-        default.with_element_arrangement(ElementArrangement.FP32_TO_DL16),
     )
 
     # The stick-dim valid extent must still be compared (review finding): a
@@ -806,15 +911,147 @@ def test_layout_addresses_same_bytes():
     # Two layouts differing only in that extent are NOT the same bytes. (On
     # the pre-fix canonicalization both groups were dropped and these
     # compared equal.)
-    assert not _layout_addresses_same_bytes(
+    assert not _committed_layout_addresses_default_bytes(
+        tiled(
+            [1, 32, 64],
+            [2048, 64, 1],
+            SpyreTensorLayout(
+                [32, 1, 1, 64],
+                [64, 64, 0, 1],
+                dtype,
+                {(0,): 32, (1, 3): 48, (2,): 1},
+            ),
+        ),
         default,
+    )
+    # A padded layout whose row stride carries the padding (each 32-row
+    # step advances 80 slots, not 64): not the same bytes.
+    assert not _committed_layout_addresses_default_bytes(
+        tiled(
+            [1, 32, 64],
+            [2048, 64, 1],
+            SpyreTensorLayout(
+                [32, 1, 80],
+                [80, 80, 1],
+                dtype,
+                {(0,): 32, (1, 2): 64},
+            ),
+        ),
+        default,
+    )
+    # A sub-stick group (32 valid elements in a 64-wide stick, the
+    # narrow-output shape) addresses the same bytes: only the low slots
+    # are used, at the same offsets the default layout gives them.
+    assert _committed_layout_addresses_default_bytes(
+        tiled(
+            [512, 32],
+            [32, 1],
+            SpyreTensorLayout(
+                [1, 512, 64],
+                [32, 32, 1],
+                dtype,
+                {(0, 2): 32, (1,): 512},
+            ),
+        ),
+        SpyreTensorLayout([512, 32], torch.float16),
+    )
+
+
+def test_non_unified_shard_bytes_boundary():
+    """The chunk-addressing gate's boundary split (the #7121 review's
+    final blocker): the same permuted committed layout is ADMITTED on an
+    internal intermediate (every reader is a kernel in this graph, and
+    kernels address the buffer through the committed layout) and REJECTED
+    on a buffer that leaves the graph -- the wrapper allocates a sharded
+    output with _spyre_empty_sharded and the per-shard readback copies
+    through the default layout of the shard-local shape, so an output, a
+    graph input or a mutation alias must carry the default layout itself,
+    up to size-1 dims. A reorder on a sharded output could not be forced
+    e2e (the phase-2 perf reorder never picked one), so the boundary is
+    pinned here at the gate.
+    """
+    import sympy
+    from types import SimpleNamespace
+
+    from torch._inductor.virtualized import V
+    from torch_spyre._C import SpyreTensorLayout
+    from torch_spyre._inductor.errors import Unsupported
+    from torch_spyre._inductor.ir import FixedTiledLayout
+    from torch_spyre._inductor.sharded_hbm import ShardedPlacement
+    from torch_spyre._inductor.spyre_kernel import _non_unified_shard_bytes
+
+    def tiled(size, stride, stl):
+        return FixedTiledLayout(
+            torch.device("spyre"),
+            torch.float16,
+            [sympy.Integer(s) for s in size],
+            [sympy.Integer(s) for s in stride],
+            stl,
+        )
+
+    default_stl = SpyreTensorLayout([16, 64, 256], torch.float16)
+    dtype = default_stl.device_dtype
+    # The matmul perf reorder's permutation of [16, 64, 256]: same dims,
+    # sizes, strides and groups as the default, reordered.
+    permuted = tiled(
+        [16, 64, 256],
+        [16384, 256, 1],
         SpyreTensorLayout(
-            [32, 1, 1, 64],
-            [64, 64, 0, 1],
+            [16, 4, 64, 64],
+            [16384, 64, 256, 1],
             dtype,
-            {(0,): 32, (1, 3): 48, (2,): 1},
+            {(0,): 16, (1, 3): 256, (2,): 64},
         ),
     )
+    laid_out_default = tiled([16, 64, 256], [16384, 256, 1], default_stl)
+    placement = ShardedPlacement(shard_dim=0, num_shards=8, shard_device_bytes=65536)
+
+    def scheduler_node(reads, node):
+        return SimpleNamespace(
+            read_writes=SimpleNamespace(reads=[SimpleNamespace(name=r) for r in reads]),
+            get_nodes=lambda: [SimpleNamespace(node=node)],
+        )
+
+    from torch._inductor import ir as torch_ir
+
+    class FakeExternKernel(torch_ir.ExternKernel):
+        def __init__(self):
+            pass  # bypass ExternKernel.__init__; only isinstance matters
+
+    graph = SimpleNamespace(
+        get_output_names=lambda: {"buf_out"},
+        graph_inputs={"arg0"},
+        scheduler=SimpleNamespace(
+            mutation_real_name={"buf_mut": "arg0"},
+            # buf_mid is read by one in-graph compute node and one extern
+            # node (a collective or host fallback); buf_ek only by an
+            # in-graph compute node.
+            nodes=[
+                scheduler_node(["buf_mid", "buf_ek"], object()),
+                scheduler_node(["buf_mid"], FakeExternKernel()),
+            ],
+        ),
+    )
+    with V.set_graph_handler(graph):
+        graph._spyre_sharded_placements = {
+            name: placement
+            for name in ("buf_mid", "buf_out", "buf_mut", "arg0", "buf_ek")
+        }
+        # Internal intermediate with only in-graph kernel readers: the
+        # permutation is admitted.
+        assert _non_unified_shard_bytes("buf_ek", permuted) == 65536
+        # An extern reader (a collective, a host fallback) reads the bytes
+        # on its own terms, not through the committed layout: the same
+        # permuted layout on its operand fails closed.
+        with pytest.raises(Unsupported, match="leaves the graph"):
+            _non_unified_shard_bytes("buf_mid", permuted)
+        assert _non_unified_shard_bytes("buf_mid", laid_out_default) == 65536
+        # Leaving the graph (output, mutation alias, graph input): the
+        # same layout fails closed, while the default layout passes.
+        for name in ("buf_out", "buf_mut", "arg0"):
+            with pytest.raises(Unsupported, match="leaves the graph"):
+                _non_unified_shard_bytes(name, permuted)
+            assert _non_unified_shard_bytes(name, laid_out_default) == 65536
 
 
 @requires_emulation

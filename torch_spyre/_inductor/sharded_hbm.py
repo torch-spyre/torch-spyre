@@ -353,31 +353,40 @@ def verify_mixed_args(sdsc_spec, shard_kernel_args) -> None:
 
     - a cross-shard (ring) reduction reads sharded storage (non-unified, one
       start per core) and writes an ordinary tensor that the ring chain's end
-      core fills: the one ordinary argument is the output;
+      core fills;
     - a pointwise op, or a mixed-operand matmul (row-sharded mm with a
       plain weight #6177, column-parallel mm with a plain input #6176), writes
       a sharded output and may also read ordinary inputs (a scalar constant
       or a unified tensor, see ``plan_sharded_hbm``). Those are addressed as
-      in any unified kernel, so only the output is constrained.
+      in any unified kernel, so only the output is constrained;
+    - a ring reduction with a replicated operand (the MoE routing-matrix
+      combine/dispatch): like the first shape, but it also reads ordinary
+      (replicated) inputs, each core slicing the one unified copy by its
+      work slice through the unified address model.
 
     A tensor kept in the bundle (HBM pool or LX) is unified storage, sharded
     or not, and is not an ordinary argument here.
 
     This is only a backstop: any ordinary input is accepted when the output is
-    sharded. The planner is the real gate; see ``_require_replica_source``,
-    ``_require_replica_read`` and the reduction planner's unsharded-read
-    checks.
+    sharded, and every plain-output shape the planner admits still reads
+    sharded storage or a sharded operand -- the ring reduction (gated by
+    ``shard_ring_reduction`` in ``_plan_cross_shard_reduction``) and the
+    row-parallel matmuls (``_plan_row_parallel_matmul``,
+    ``_plan_row_parallel_with_replica``), which deliberately do NOT set that
+    flag: it is only read by ``plain_reduction_k_split_domains``, which
+    returns early for structured (matmul) reductions, so it would be inert
+    there. A kernel with no sharded argument at all is not a shape any
+    planner path produces, and is rejected here. The planner is the real
+    gate; see ``_require_replica_source``, ``_require_replica_read`` and
+    the reduction planner's unsharded-read checks.
     """
-    # SDSC args list inputs first and the output last. (For a reduction,
-    # ``num_inputs`` counts the output too, because it is also the
-    # accumulator, so position is the reliable test.)
-    output = len(sdsc_spec.args) - 1
-    plain = [
-        i
-        for i, t in enumerate(sdsc_spec.args)
-        if not t.non_unified and not t.bundle_local
-    ]
-    if not shard_kernel_args or (output in plain and plain != [output]):
+    # Ordinary inputs are addressing-safe in every admitted shape (one
+    # unified copy, sliced per core by the work division), so with the
+    # shapes above only "no sharded argument at all" is left to reject
+    # here -- no planner path produces that shape (see the docstring), so
+    # the blanket rejection stays a safe backstop rather than being
+    # narrowed to permit, say, replica-only kernels.
+    if not shard_kernel_args:
         raise Unsupported(
             "non-unified kernels need a sharded output, or sharded inputs and "
             "one ordinary output (a cross-shard ring reduction); other "
@@ -711,6 +720,80 @@ def _plan_row_parallel_matmul(
     return True
 
 
+def _plan_row_parallel_with_replica(
+    graph: GraphLowering,
+    op: ComputedBuffer,
+    name: str,
+    reads: list[MemoryDep],
+    unsharded_reads: list[MemoryDep],
+    per_read: list[tuple],
+    placement: ShardedPlacement,
+    s: int,
+) -> bool:
+    """Admit a row-parallel matmul whose other operand is a Replicate()d
+    graph input. Returns False for a shape this rule does not cover (the
+    caller then rejects it with its own message); the inner checks below
+    raise directly for the shapes documented as failing closed.
+
+    The MoE combine/dispatch formulation: a 0/1 routing matrix ``A``
+    (Replicate()d, host-built) against an activation sharded on the
+    contraction dim -- ``A @ y_e`` with ``y_e`` [F, d] Shard(0), the
+    expert-major GEMM output whose shard dim IS the matmul's contraction
+    dim. Each core multiplies its K slice of the sharded operand against
+    its K slice of the routing matrix -- a slice of the ONE unified copy a
+    replica is, read through ordinary unified addressing, so the
+    "must not walk the shard dim" rule for plain unified operands does not
+    apply (there are no per-core shard boundaries in a replica to misread)
+    -- and the ring combines the partials, exactly like the both-sharded
+    row-parallel shape (#6175). The result is ordinary.
+
+    Fail-closed shape family, each with its own message:
+    - exactly one sharded read and exactly one unsharded read;
+    - the unsharded read's buffer carries the ``Replicate()`` tag (a plain
+      unsharded operand keeps the row-parallel rejection: its layout must
+      not be sliced per core);
+    - the sharded read's only reduced dim is its shard dim (the
+      contraction), like the matched-pair rule;
+    - the replica's read walks the sharded side's contraction symbol (a
+      matmul against anything else is not this shape).
+    """
+    if len(reads) != 1 or len(unsharded_reads) != 1:
+        return False
+    replica = unsharded_reads[0]
+    if replica.name not in graph_replicas(graph):
+        return False
+    read, in_size, reduced, _, dim_symbol = per_read[0]
+    if reduced != [s]:
+        raise Unsupported(
+            f"{name}: a replicated operand is admitted only opposite an "
+            f"operand sharded on its contraction dim; {read.name} is sharded "
+            f"on dim {s} while reducing dims {reduced}"
+        )
+    contraction_sym = dim_symbol.get(s)
+    if contraction_sym is None:
+        raise Unsupported(
+            f"{name}: cannot find the contraction dim {s} of {read.name} in "
+            f"its read index"
+        )
+    if contraction_sym not in replica.index.free_symbols:
+        raise Unsupported(
+            f"{name}: a replicated operand must contract against the sharded "
+            f"operand's shard dim; {replica.name}'s read does not walk the "
+            f"contraction symbol {contraction_sym}"
+        )
+    # The same stick rule the both-sharded row-parallel shape enforces: the
+    # contraction dim may be an innermost dim only if the shard boundary
+    # falls on whole sticks.
+    _check_shard_layout(
+        f"{name} (operand {read.name})", in_size, op.get_dtype(), placement
+    )
+    op.shard_pinned_splits = {contraction_sym: placement.num_shards}
+    # No shard_ring_reduction flag, as in _plan_row_parallel_matmul:
+    # plain_reduction_k_split_domains returns early for structured
+    # (batchmatmul) reductions, so the flag would be inert here.
+    return True
+
+
 def _plan_shard_local_reduction(
     graph: GraphLowering,
     op: ComputedBuffer,
@@ -798,12 +881,17 @@ def _plan_shard_local_reduction(
         )
     if any(s not in kept for _, _, _, kept, _ in per_read):
         if unsharded_reads and _mm_family(op.data):
+            if _plan_row_parallel_with_replica(
+                graph, op, name, reads, unsharded_reads, per_read, placement, s
+            ):
+                return None
             raise Unsupported(
                 f"{name}: a matmul with an operand sharded on its contraction "
                 f"dim needs the other operand sharded on the contraction dim "
-                f"too (the row-parallel shape); {unsharded_reads[0].name} is "
-                "unsharded, and an unsharded operand is admitted only "
-                "opposite an input sharded on its leading dim"
+                f"too (the row-parallel shape), or a Replicate()d operand "
+                f"opposite it; {unsharded_reads[0].name} is unsharded, and an "
+                "unsharded operand is admitted only opposite an input "
+                "sharded on its leading dim"
             )
         if len(reads) > 1 or unsharded_reads:
             raise Unsupported(
@@ -843,11 +931,23 @@ def _plan_shard_local_reduction(
     # _require_replica_source in plan_sharded_hbm).
     for dep in unsharded_reads:
         if shard_sym in dep.index.free_symbols:
-            raise Unsupported(
-                f"{name}: non-unified reductions read an unsharded operand "
-                f"({dep.name}) only whole; its index walks the shard dim, so "
-                "cores would need different slices of it"
-            )
+            # A REPLICATED operand may walk the shard dim in a matmul whose
+            # shard dim is kept (batch-sharded bmm, the MoE combine's token
+            # mask): a replica is ONE unified copy, and each core reading
+            # its own slice of it through the unified address model is
+            # ordinary addressing -- there are no per-core shard boundaries
+            # in it to misread, which is what this check guards for plain
+            # unified operands. A plain operand keeps the rejection.
+            # (This check runs only with the shard dim KEPT in every read:
+            # the reduced case returned or raised above, so the split
+            # divides a batch dim here, not a contraction.)
+            if not (_mm_family(op.data) and dep.name in graph_replicas(graph)):
+                raise Unsupported(
+                    f"{name}: non-unified reductions read an unsharded operand "
+                    f"({dep.name}) only whole; its index walks the shard dim, so "
+                    "cores would need different slices of it (a Replicate()d "
+                    "operand of a matmul whose shard dim it walks is admitted)"
+                )
         # Defense in depth (no known failing case): an indirect read's
         # index can carry symbols from outside the iteration space; the
         # pointwise path's replica check rejects those, so does this.
