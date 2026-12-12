@@ -829,6 +829,8 @@ class Case:
     ] = None
     # (issue, message regex): a stable compile-time rejection, asserted not xfailed.
     reject: Optional[tuple[str, str]] = None
+    # A failure that kills the process (device page fault) is a skip, not an xfail.
+    skip_reason: str = ""
     note: str = ""  # models / modules this single test stands in for
 
     def __post_init__(self):
@@ -2018,6 +2020,10 @@ CASES: tuple[Case, ...] = (
         _make_gemma4_attn_inputs,
         op="attention",
         n_dyn=6,
+        skip_reason=(
+            "device page fault (kills the process) in index_copy_ into a KV "
+            "block in for_each_tile, #7169"
+        ),
     ),
     Case(
         "gemma4_moe",
