@@ -49,6 +49,7 @@ from torch_spyre._inductor.constants import (
     POOL_OPS,
     QUANTSCALEPERTOKENFP8_OP,
     RESTICKIFY_OP,
+    SCAN_OPS,
     SHUFFLE_OP,
     SPYRE_INT32_OPS,
     TOPK_OPS,
@@ -177,6 +178,8 @@ class SDSCSpec:
     input_coord_sizes: dict = dataclasses.field(default_factory=dict)
     emit_memorg_padding: bool = False
     completed_producer_cores: tuple[int, ...] = ()
+    # SDSC label of the scanned dim (scanDim_); None for non-scan ops.
+    scan_dim: Symbol | None = None
 
     def __str__(self) -> str:
         iter_space = ", ".join(f"{k}={v}" for k, v in self.iteration_space.items())
@@ -2419,6 +2422,22 @@ def _topk_injected_dims(
     return injected
 
 
+def _scan_dim_label(op_spec: OpSpec, symbol_mapping: dict) -> Symbol:
+    """SDSC label of the dim a scan op runs along, from its iteration space.
+
+    The label comes from ``symbol_mapping``, never from the host position: the
+    iteration-space order is not the host order (a 64x128 scan over dim 0 emits
+    ``mb_=128, out_=64``).
+    """
+    name = op_spec.op_info.get("scan_dim")
+    if name is None:
+        raise Unsupported(f"{op_spec.op}: op_info has no scan_dim")
+    for sym in op_spec.iteration_space:
+        if sym.name == name:
+            return symbol_mapping[sym]
+    raise Unsupported(f"{op_spec.op}: scan dim {name} is not in the iteration space")
+
+
 def _changes_element_arrangement(spec, is_ea_shuffle: bool) -> bool:
     """True for ops that reorder elements within a stick."""
     if is_ea_shuffle:
@@ -2513,6 +2532,9 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
         symbol_mapping[sym]: wk_slice
         for sym, (_, wk_slice) in op_spec.iteration_space.items()
     }
+    scan_dim = None
+    if op_spec.op in SCAN_OPS:
+        scan_dim = _scan_dim_label(op_spec, symbol_mapping)
     if op_spec.core_id_to_work_slice is None:
         raise ValueError("OpSpec is missing its finalized core mapping")
     core_id_to_work_slice = {
@@ -3112,6 +3134,7 @@ def parse_op_spec(op_spec: OpSpec) -> tuple["SDSCSpec", "dict"]:
             coordinate_masking=coordinate_masking,
             indirect_access_indices=indirect_access_indices,
             completed_producer_cores=op_spec.completed_producer_cores,
+            scan_dim=scan_dim,
             debug_handle=op_spec.debug_handle,
             # At most one of these is non-empty for a given op (pool / depthwise
             # / forward-conv are mutually exclusive), so the keys never collide.
