@@ -1105,9 +1105,67 @@ def test_verify_non_unified_split_rejects_a_split_on_another_dim():
         sympy.Symbol("mb"): sympy.Integer(0),
         sympy.Symbol("out"): sympy.Mod(sympy.Symbol("core_id"), 8),
     }
-    with pytest.raises(Unsupported, match="sharded on"):
+    with pytest.raises(Unsupported, match="shard dim"):
         verify_non_unified_split(
             spec, [_shard_arg(sympy.Symbol("mb"), indexed=("mb", "out"))]
+        )
+
+
+def test_verify_non_unified_split_passes_on_a_subcore_group():
+    """A compound division (shard dim x within dim, product SENCORES) with
+    every core mapped injectively to (shard, within) is admitted (#7159).
+    """
+
+    from torch_spyre._inductor.sharded_hbm import verify_non_unified_split
+
+    n, group = 8, 4
+    spec = _split_spec(num_cores=n * group)
+    spec.work_slices = {sympy.Symbol("out"): n, sympy.Symbol("mb"): group}
+    spec.core_id_to_work_slice = {
+        # out-major composition: core c -> shard c // group, slice c % group.
+        sympy.Symbol("out"): sympy.Symbol("core_id") // group,
+        sympy.Symbol("mb"): sympy.Mod(sympy.Symbol("core_id"), group),
+    }
+    verify_non_unified_split(
+        spec, [_shard_arg(sympy.Symbol("out"), indexed=("mb", "out"))]
+    )
+
+
+def test_verify_non_unified_split_rejects_a_group_that_underuses_cores():
+    """The product of the splits must be exactly the core count: a division
+    that leaves cores without work (or maps two cores to one slice) is
+    rejected (#7159).
+    """
+
+    from torch_spyre._inductor.sharded_hbm import verify_non_unified_split
+    from torch_spyre._inductor.errors import Unsupported
+
+    spec = _split_spec(num_cores=32)
+    spec.work_slices = {sympy.Symbol("mb"): 8, sympy.Symbol("out"): 2}
+    spec.core_id_to_work_slice = {
+        sympy.Symbol("mb"): sympy.Mod(sympy.Symbol("core_id"), 8),
+        sympy.Symbol("out"): sympy.Mod(sympy.Symbol("core_id"), 2),
+    }
+    with pytest.raises(Unsupported, match="every core exactly once"):
+        verify_non_unified_split(
+            spec, [_shard_arg(sympy.Symbol("mb"), indexed=("mb", "out"))]
+        )
+
+
+def test_verify_non_unified_split_rejects_two_cores_on_one_slice():
+    from torch_spyre._inductor.sharded_hbm import verify_non_unified_split
+    from torch_spyre._inductor.errors import Unsupported
+
+    spec = _split_spec(num_cores=32)
+    spec.work_slices = {sympy.Symbol("out"): 8, sympy.Symbol("mb"): 4}
+    # Two cores share slice (0, 0): their writes would overlap.
+    spec.core_id_to_work_slice = {
+        sympy.Symbol("out"): sympy.Mod(sympy.Symbol("core_id"), 8) // 2,
+        sympy.Symbol("mb"): sympy.Mod(sympy.Symbol("core_id"), 4) // 2,
+    }
+    with pytest.raises(Unsupported, match="same work slice"):
+        verify_non_unified_split(
+            spec, [_shard_arg(sympy.Symbol("out"), indexed=("mb", "out"))]
         )
 
 
@@ -2741,3 +2799,164 @@ def test_empty_views_of_sharded_reject_in_place_as_strided():
 
     assert torch.equal(x.cpu(), cpu)
     assert x.shape == cpu.shape
+
+
+@requires_emulation
+def test_compiled_add_with_subcore_group(launched):
+    """A group of subcores cooperates on one shard (#7159).
+
+    With ``num_shards`` a proper divisor of SENCORES, shard ``i`` stays the
+    unit of storage (one chunk, one start address) and a group of
+    ``SENCORES / num_shards`` cores works it: the shard dim's split stays
+    exactly ``num_shards`` and the group partitions the within-shard work on
+    the shard-local layout's outermost dim (rows, for a column-sharded
+    tensor), which keeps every core's chunk contiguous -- the memory model
+    DeepTools walks non-unified allocations with. The values are bit-exact
+    against the compiled unsharded equivalent, and the launch binds each
+    core to its group's shard.
+    """
+
+    n = 8
+    sencores = num_shards()
+    if sencores % n or sencores <= n:
+        pytest.skip(f"needs SENCORES a multiple of {n} above {n} (got {sencores})")
+    group_size = sencores // n
+
+    torch.manual_seed(0)
+    rows, cols = 8 * group_size, 64 * n
+    a_cpu = torch.randn(rows, cols, dtype=torch.float16)
+    b_cpu = torch.randn(rows, cols, dtype=torch.float16)
+    # Shard on the column dim: the within-shard split lands on rows, the
+    # outermost dim of the shard-local layout.
+    a = _sharded(a_cpu, 1, n)
+    b = _sharded(b_cpu, 1, n)
+
+    c = torch.compile(lambda x, y: x + y, dynamic=False)(a, b)
+
+    assert torch.spyre.is_sharded(c)
+    info = torch.spyre.sharding_info(c)
+    assert info.placement == Shard(1) and info.num_shards == n
+
+    # Every core of the group worked: the kernel used all SENCORES cores,
+    # and the launch payload binds one shard address per (tensor, shard) --
+    # n distinct shard addresses for sencores cores. Asserted before the
+    # reference compile below, which also launches.
+    from torch_spyre._C import SymbolicArgKind
+
+    assert len(launched) == 1, [d for d, _ in launched]
+    code_dir, symbolic_args = launched[0]
+    cores, allocs, _ = _kernel_summary(code_dir)
+    assert cores == sencores
+    for alloc in allocs:
+        assert alloc.get("nonUnifiedAllocInHBM_") is True
+        # One start-address entry per core; cores sharing a shard differ
+        # only by their within-shard offset, resolved off the same shard
+        # base (the launch-payload check below pins the bases).
+    shard_args = [a for a in symbolic_args if a.kind == SymbolicArgKind.kShardAddress]
+    assert {(a.tensor_id, a.dim_index) for a in shard_args} == {
+        (t, o) for t in {a.tensor_id for a in shard_args} for o in range(n)
+    }
+    # The committed division sends every core to its group's shard: the
+    # shard dim splits exactly n ways and the core-to-slice map covers each
+    # shard ordinal with group_size cores.
+    with open(os.path.join(code_dir, "sdsc_0.json")) as f:
+        op = json.load(f)
+        op = op[next(iter(op))]
+    shard_dim = [d for d, v in op["numWkSlicesPerDim_"].items() if v == n]
+    assert len(shard_dim) == 1
+    ordinals = [
+        op["coreIdToWkSlice_"][str(core)][shard_dim[0]] for core in range(sencores)
+    ]
+    assert sorted(ordinals) == [o for o in range(n) for _ in range(group_size)]
+
+    expected = torch.compile(lambda x, y: x + y, dynamic=False)(
+        a_cpu.to("spyre"), b_cpu.to("spyre")
+    ).cpu()
+    assert torch.equal(c.cpu(), expected)
+
+
+@requires_emulation
+@pytest.mark.parametrize("shape", [(4, 256, 24), (8, 512, 40)])
+@expects_raise
+def test_subcore_groups_reject_a_padded_shard_layout(launched, shape):
+    """A shard whose default device layout pads (a non-stick-multiple
+    innermost extent) cannot take a subcore group (#7159).
+
+    The within-shard slice offset is computed against the unpadded
+    row-major walk of the shard's local host shape, so a padded chunk
+    would land offsets in the padding -- measured: silent wrong values.
+    The same shapes at group size 1 stay bit-exact (the plain
+    one-core-per-shard path never computes an offset).
+    """
+
+    n = 8
+    sencores = num_shards()
+    if sencores % n or sencores <= n:
+        pytest.skip(f"needs SENCORES a multiple of {n} above {n} (got {sencores})")
+
+    torch.manual_seed(0)
+    a_cpu = torch.randn(*shape, dtype=torch.float16)
+    a = _sharded(a_cpu, 1, n)
+
+    with pytest.raises(RuntimeError, match="stick-dense shard"):
+        torch.compile(lambda x: x * 2, dynamic=False)(a)
+
+
+@requires_emulation
+@expects_raise
+def test_subcore_groups_reject_a_padded_broadcast_operand(launched):
+    """A sharded broadcast operand whose own shard pads is rejected (#7159).
+
+    The output of [16, 256, 64] + [16, 256, 1] (both Shard(1)) is dense, so
+    the planner-side density gate on the output passes; the broadcast
+    operand's [16, 32, 1] shard becomes device [32, 1, 16, 64] (32768
+    device elements for 512 host) and its within-shard offset would land
+    in the padding -- measured: 130940/262144 elements wrong, silently.
+    The codegen's per-arg density gate (shard_bytes vs the local shape)
+    catches every padded arg regardless of producer path.
+    """
+
+    n = 8
+    sencores = num_shards()
+    if sencores % n or sencores <= n:
+        pytest.skip(f"needs SENCORES a multiple of {n} above {n} (got {sencores})")
+
+    torch.manual_seed(0)
+    a_cpu = torch.randn(16, 256, 64, dtype=torch.float16)
+    b_cpu = torch.randn(16, 256, 1, dtype=torch.float16)
+    a = _sharded(a_cpu, 1, n)
+    b = _sharded(b_cpu, 1, n)
+
+    with pytest.raises(RuntimeError, match="every sharded operand stick-dense"):
+        torch.compile(lambda x, y: x * 2 + y, dynamic=False)(a, b)
+
+
+@requires_emulation
+def test_eager_ops_on_a_subcore_group():
+    """The eager path is core-count agnostic: with a group of subcores per
+    shard (#7159), clone, eager pointwise and the device-to-host copy are
+    bit-exact (each shard is still one chunk worked by its owner)."""
+
+    n = 8
+    sencores = num_shards()
+    if sencores % n or sencores <= n:
+        pytest.skip(f"needs SENCORES a multiple of {n} above {n} (got {sencores})")
+
+    # DL16-exact sources (integers below 1024, the suite convention): a
+    # round-trip through the device rounds randn-scale values, so a CPU
+    # reference would false-fail on healthy hardware.
+    rows, cols = 16, 64 * n
+    # Both operands and their sum stay whole numbers below 1024, the
+    # DL16-exact range (see _box_source).
+    a_cpu = (_box_source((rows, cols), torch.float16) % 500).to(torch.float16)
+    b_cpu = (_box_source((rows, cols), torch.float16) % 500).to(torch.float16)
+    a, b = _sharded(a_cpu, 1, n), _sharded(b_cpu, 1, n)
+
+    cloned = a.clone()
+    assert torch.spyre.is_sharded(cloned)
+    assert torch.spyre.sharding_info(cloned).num_shards == n
+    assert torch.equal(cloned.cpu(), a_cpu)
+
+    c = a + b
+    assert torch.spyre.is_sharded(c)
+    assert torch.equal(c.cpu(), a_cpu + b_cpu)

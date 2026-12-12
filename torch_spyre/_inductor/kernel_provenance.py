@@ -88,6 +88,8 @@ _EXPECTED_TENSOR_ARG_SCHEMA = {
     "replicated_scalar": "bool",
     "non_unified_shard_bytes": "int",
     "non_unified_shard_dim": "Symbol | None",
+    "non_unified_local_size": "list[int] | None",
+    "non_unified_host_symbols": "list[object] | None",
     "stride_map": "list[int] | None",
 }
 _EXPECTED_TENSOR_WORK_DIVISION_SCHEMA = {
@@ -372,8 +374,17 @@ def _canonical_tensor_arg(arg: TensorArg) -> object:
     # identity; ordinary tensors keep their exact pre-field key.
     if arg.non_unified_shard_dim is not None:
         result["non_unified_shard_dim"] = _canonical_value(arg.non_unified_shard_dim)
+    # Same rule again: sharded kernels only (#7159 subcore groups read it to
+    # place each core's within-shard slice), so ordinary tensors keep their
+    # exact pre-field key.
+    if arg.non_unified_local_size is not None:
+        result["non_unified_local_size"] = arg.non_unified_local_size
     # stride_map is left out: it only guides binding the coordinates, so its
     # effect is already in device_coordinates.
+    # non_unified_host_symbols is left out for the same reason: it is derived
+    # from the access index and iteration space (one stride-and-extent match
+    # per host dim), so its effect is already in device_coordinates and
+    # non_unified_shard_dim.
     return result
 
 

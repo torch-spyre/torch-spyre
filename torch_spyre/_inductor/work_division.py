@@ -2278,14 +2278,73 @@ def work_distribution_pass(
                 op.get_name(),
                 shard_splits,
             )
-    if shard_splits or not config.ignore_work_division_hints:
-        user_splits = shard_splits or _resolve_work_div_hint(
-            op, oi_space.it_space_adjusted
-        )
-        if user_splits is not None:
+        if math.prod(shard_splits.values()) == max_cores:
+            # Group size 1: the pin exhausts the cores; commit it whole.
             user_splits = _apply_user_hint(
                 op,
+                shard_splits,
+                oi_space.it_space_adjusted,
+                oi_space.output_td,
+                max_cores,
+                blocked,
+                allowed_splits,
+                min_splits=committed_splits,
+            )
+            _commit_user_splits(op, user_splits)
+
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    f"work_distribution(user-hint) work_division {op.get_name()}: "
+                    f"cores={math.prod(user_splits.values())}, "
+                    f"iteration_space={oi_space.it_space}, "
+                    f"it_space_adjusted={oi_space.it_space_adjusted}, "
+                    f"min_splits={committed_splits}, user_splits={user_splits}"
+                )
+            raise_if_per_core_overflow(
+                oi_space.tensor_deps,
+                oi_space.it_space,
                 user_splits,
+                op.get_name(),
+            )
+            return
+        # A subcore group (#7159): the pin no longer exhausts the cores.
+        # Commit it as a floor whose pinned value is the dim's only legal
+        # split (invariant 1: the shard dim splits exactly num_shards ways),
+        # then fall through to the default distributor, which fills the
+        # remaining cores on the other dims -- the group's within-shard work
+        # partition (invariant 2: the fill is a legal division, so the
+        # writes stay disjoint). The codegen guard
+        # (sharded_hbm.verify_non_unified_split) re-checks both invariants
+        # on the committed division and fails closed if the fill could not
+        # use every core exactly once.
+        for s, v in shard_splits.items():
+            if v > 1 and s in blocked:
+                raise Unsupported(
+                    f"work_distribution(shard-plan) {op.get_name()}: shard plan "
+                    f"pins blocked dim {s}"
+                )
+            if v < committed_splits.get(s, 1):
+                raise Unsupported(
+                    f"work_distribution(shard-plan) {op.get_name()}: shard plan "
+                    f"split {v} for dim {s} is below the memory-span floor "
+                    f"{committed_splits.get(s)}"
+                )
+            allowed_splits[s] = frozenset({v})
+        # The group's within-shard split must land on the shard-local
+        # layout's outermost dim only (contiguous chunks; see
+        # sharded_hbm.verify_non_unified_split), so the fill may divide
+        # that dim and no other.
+        within_dim = getattr(op, "shard_within_dim", None)
+        for s in oi_space.it_space_adjusted:
+            if s not in shard_splits and s != within_dim:
+                allowed_splits[s] = frozenset({1})
+        committed_splits.update(shard_splits)
+    elif not config.ignore_work_division_hints:
+        hint_splits = _resolve_work_div_hint(op, oi_space.it_space_adjusted)
+        if hint_splits is not None:
+            user_splits = _apply_user_hint(
+                op,
+                hint_splits,
                 oi_space.it_space_adjusted,
                 oi_space.output_td,
                 max_cores,

@@ -352,6 +352,18 @@ class TensorArg:
     replicated_scalar: bool = False
     non_unified_shard_bytes: int = 0
     non_unified_shard_dim: Symbol | None = None
+    # Host shape of ONE shard (the global shape with the shard dim divided by
+    # num_shards), when the tensor is sharded storage; None otherwise. The
+    # chunks hold each shard in the default layout of this shape (see
+    # sharded_hbm._check_shard_layout), so the codegen computes a subcore
+    # group's within-shard slice offset (#7159) against it, positionally
+    # aligned with the emitted dim_order (outermost first).
+    non_unified_local_size: list[int] | None = None
+    # The it_space symbol of each host dim in host-dim order (None where
+    # ambiguous), when the tensor is sharded storage; the codegen compares
+    # it against the emitted dim_order to pin the identity ordering the
+    # subcore-group offset math assumes (#7159).
+    non_unified_host_symbols: list[object] | None = None
     stride_map: list[int] | None = None
 
 

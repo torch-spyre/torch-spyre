@@ -736,6 +736,59 @@ def _non_unified_shard_dim(
     return matches[0]
 
 
+def _non_unified_local_size(name: str, layout: FixedTiledLayout) -> list[int] | None:
+    """Host shape of one shard of ``name``, else None.
+
+    The chunks of sharded storage hold each shard in the default layout of
+    this shape (``_check_shard_layout`` guarantees the shard is a whole
+    device-dim cut of whole sticks), so a subcore group's (#7159)
+    within-shard slice offset is computed against it at codegen.
+    """
+
+    placement = placement_of(name)
+    if placement is None:
+        return None
+    size = [int(s) for s in layout.size]
+    local = list(size)
+    local[placement.shard_dim] //= placement.num_shards
+    return local
+
+
+def _non_unified_host_dim_symbols(
+    name: str,
+    layout: FixedTiledLayout,
+    it_space: dict[sympy.Symbol, sympy.Expr],
+    index: sympy.Expr,
+) -> "list[sympy.Symbol | None] | None":
+    """The it_space symbol of each host dim, in host-dim order, else None.
+
+    Pins the identity-dim_order assumption the subcore-group offset math
+    rests on (#7159): ``_non_unified_local_size`` is indexed by the host
+    shard dim and the codegen's ``_within_shard_offset`` walks ``dim_order``
+    positionally, so both are correct only when the emitted dim order is
+    the host dims outermost-first. Each dim is identified the way
+    ``_non_unified_shard_dim`` identifies the shard dim: by its stride and
+    extent in the access index. ``None`` for a dim whose symbol cannot be
+    identified uniquely (e.g. a size-1 dim, whose stride another dim
+    shares); the codegen compares only the identified positions.
+    """
+
+    placement = placement_of(name)
+    if placement is None:
+        return None
+    size = [int(s) for s in layout.size]
+    symbols: list[sympy.Symbol | None] = []
+    for d in range(len(size)):
+        stride = sympy.Integer(math.prod(size[d + 1 :]))
+        matches = [
+            sym
+            for sym, extent in it_space.items()
+            if index.coeff(sym) == stride and int(extent) == size[d]
+        ]
+        symbols.append(matches[0] if len(matches) == 1 else None)
+    return symbols
+
+
 def _matching_read_deps(
     read_deps: "list[MemoryDep]", name: str, mutation_real_name: "dict[str, str]"
 ) -> "list[tuple[int, MemoryDep]]":
@@ -1171,6 +1224,10 @@ class SpyreKernel(Kernel[CSEVariable]):
             replicated_scalar=replicated_scalar,
             non_unified_shard_bytes=_non_unified_shard_bytes(name, tensor.layout),
             non_unified_shard_dim=_non_unified_shard_dim(
+                name, tensor.layout, it_space, tensor.index
+            ),
+            non_unified_local_size=_non_unified_local_size(name, tensor.layout),
+            non_unified_host_symbols=_non_unified_host_dim_symbols(
                 name, tensor.layout, it_space, tensor.index
             ),
             stride_map=list(stl.stride_map),
@@ -2325,6 +2382,17 @@ def _codegen_op_spec_list(specs, buf: IndentedBuffer, sympy_str) -> None:
                                     "non_unified_shard_dim="
                                     f"{sympy_str(arg.non_unified_shard_dim)},"
                                 )
+                            if arg.non_unified_local_size is not None:
+                                buf.writeline(
+                                    "non_unified_local_size="
+                                    f"{arg.non_unified_local_size},"
+                                )
+                            if arg.non_unified_host_symbols is not None:
+                                syms = ", ".join(
+                                    "None" if sym is None else sympy_str(sym)
+                                    for sym in arg.non_unified_host_symbols
+                                )
+                                buf.writeline(f"non_unified_host_symbols=[{syms}],")
                             if arg.device_tile_advance_expr is not None:
                                 buf.writeline(
                                     "device_tile_advance_expr="

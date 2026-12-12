@@ -14,6 +14,7 @@
 
 
 import dataclasses
+import math
 from typing import Any
 
 from sympy import Symbol
@@ -852,6 +853,9 @@ def generate_sdsc(
     # the symbols at that level that advance tensor i.  Empty list of dicts
     # (i.e. [{}] * n_levels or []) for non-tiled tensors.
     affine_strides: list[list[dict]] = []
+    # arg_index -> per-core address keys (shard-base keys or derived keys)
+    # for non-unified args, for _start_addr_data's lookups.
+    non_unified_core_addr_keys: dict[int, list[tuple | int]] = {}
     non_unified_args = [t for t in sdsc_spec.args if t.non_unified]
     if non_unified_args:
         if len(non_unified_args) != len(sdsc_spec.args):
@@ -874,16 +878,180 @@ def generate_sdsc(
                     f"only (arg {tensor.arg_index}, allocation {tensor.allocation})"
                 )
             shard_bytes = tensor.non_unified_shard_bytes
+            # Subcore groups (#7159): with a group of cores cooperating on
+            # one shard, core c's start address is its group's shard base
+            # plus its within-shard slice offset -- not shard c's base alone.
+            # verify_non_unified_split (run above) guarantees the committed
+            # division splits the shard dim exactly num_shards ways, maps
+            # every core to a valid shard ordinal, and partitions the
+            # within-shard work disjointly. Group size 1 keeps the historical
+            # identity: core c's slice is the whole shard c, offset 0.
+            shard_dim = tensor.non_unified_shard_dim
+            num_shards = int(sdsc_spec.work_slices[shard_dim])
+            # The within-shard offset is computed in the CHUNK's layout: the
+            # default (row-major over the host dims) layout of the shard's
+            # local shape, which is what allocateShardedStorage backs each
+            # chunk with (see sharded_hbm._check_shard_layout). The DSC's own
+            # coordinate strides describe the global FixedTiledLayout and do
+            # not apply inside the chunk. dim_order is positional over the
+            # host dims (outermost first); the shard dim's slice always spans
+            # the whole local extent (split == num_shards exactly), so it
+            # contributes no offset.
+            local_size = tensor.non_unified_local_size
+            dim_order = [str(d) for d in tensor.dim_order]
+            shard_label = str(shard_dim)
+            work_splits = {str(k): int(v) for k, v in sdsc_spec.work_slices.items()}
+            has_within_split = any(
+                work_splits.get(label, 1) > 1
+                for label in dim_order
+                if label != shard_label
+            )
+            if has_within_split:
+                # Per-arg stick-density gate (#7159): every non-unified arg
+                # computes its within-shard offset against the unpadded
+                # row-major walk of ITS OWN local host shape, so every arg's
+                # chunk must be stick-dense, not just the output's. A sharded
+                # broadcast operand with a size-1 innermost dim pads (a
+                # [16, 32, 1] shard becomes device [32, 1, 16, 64]: 32768
+                # device elements for 512 host -- measured: silent wrong
+                # values). shard_bytes is the per-shard DEVICE byte size, so
+                # it equals prod(local_size) * elem_bytes exactly when this
+                # arg's local layout is dense; this fails closed on any
+                # padded arg regardless of producer path.
+                if local_size is None or shard_bytes != math.prod(local_size) * (
+                    num_bytes(tensor.data_format)
+                ):
+                    raise Unsupported(
+                        f"non-unified arg {tensor.arg_index}: subcore groups "
+                        f"need every sharded operand stick-dense (its chunk "
+                        f"must hold exactly the shard's "
+                        f"{math.prod(local_size) if local_size else '?'} "
+                        f"elements, no stick padding); shard of "
+                        f"{shard_bytes} bytes over local shape {local_size} "
+                        "pads"
+                    )
+                # Subcore groups (#7159) need the within-shard split on the
+                # shard-local layout's OUTERMOST dim: DeepTools' non-unified
+                # memory model is chunk-contiguous (a core's datastage chunk
+                # is one contiguous block of the buffer, walked row-major
+                # over the chunk -- dsc2.cpp's elemOffsetForIndexStep), and
+                # only an outermost-dim cut of the shard's default local
+                # layout yields contiguous chunks.
+                # verify_non_unified_split checks the same condition on the
+                # committed division.
+                if dim_order and dim_order[0] != shard_label:
+                    for label in dim_order[1:]:
+                        if label != shard_label and work_splits.get(label, 1) > 1:
+                            raise Unsupported(
+                                f"non-unified arg {tensor.arg_index}: subcore "
+                                f"groups split the within-shard work on the "
+                                f"outermost dim {dim_order[0]} only (contiguous "
+                                f"chunks); dim {label} is also split"
+                            )
+                if local_size is None or len(dim_order) != len(local_size):
+                    raise Unsupported(
+                        f"non-unified arg {tensor.arg_index}: cannot compute "
+                        f"the within-shard slice offset (local size "
+                        f"{local_size}, dim order {dim_order})"
+                    )
+                # Identity-dim_order assertion (#7159): the offset math
+                # walks dim_order positionally against the shard's host
+                # shape, so the emitted dim order must be the host dims
+                # outermost-first. The planner's host-dim symbols (mapped
+                # to labels) pin it; ambiguous positions (None) are
+                # skipped, and a mismatch fails closed.
+                expected = tensor.non_unified_dim_labels
+                if expected is not None and len(expected) == len(dim_order):
+                    for i, want in enumerate(expected):
+                        if want is not None and dim_order[i] != str(want):
+                            raise Unsupported(
+                                f"non-unified arg {tensor.arg_index}: the "
+                                f"emitted dim order {dim_order} is not the "
+                                f"host dims in order (expected {want} at "
+                                f"position {i}); cannot compute the "
+                                "within-shard slice offset"
+                            )
+            else:
+                # Group size 1 (or an undivided within dim): every core's
+                # slice is a whole shard and the offset is 0 for every core;
+                # no local layout is needed (a reduced or unit-dim view arg
+                # may not carry one).
+                local_size = None
+
+            elem_bytes = num_bytes(tensor.data_format)
+            local_stride = (
+                [math.prod(local_size[j + 1 :]) for j in range(len(local_size))]
+                if local_size is not None
+                else []
+            )
+
+            def _within_shard_offset(
+                wk: dict,
+                _arg: int = tensor.arg_index,
+                _dim_order: list[str] = dim_order,
+                _shard_label: str = shard_label,
+                _work_splits: dict[str, int] = work_splits,
+                _local_size: list[int] | None = local_size,
+                _local_stride: list[int] = local_stride,
+                _elem_bytes: int = elem_bytes,
+            ) -> int:
+                if _local_size is None:
+                    return 0
+                offset = 0
+                for i, label in enumerate(_dim_order):
+                    if label == _shard_label:
+                        continue
+                    split = _work_splits.get(label, 1)
+                    idx = wk.get(label, 0)
+                    if idx == 0:
+                        continue
+                    if _local_size[i] % split:
+                        raise Unsupported(
+                            f"non-unified arg {_arg}: within-shard "
+                            f"dim {label} of local extent {_local_size[i]} does "
+                            f"not divide into {split} slices"
+                        )
+                    offset += idx * (_local_size[i] // split) * _local_stride[i]
+                return offset * _elem_bytes
+
+            # One shard-base symbol per ordinal (deduplicated by
+            # offset_as_symbol), then one address per core: the base itself
+            # when the core's within offset is 0, else a kernel_derived
+            # symbol off that base, the same mechanism a unified tensor's
+            # per-core slice offset uses.
+            core_addr_keys: list[tuple | int] = []
             for c in range(sdsc_spec.num_cores):
+                wk = core_id_to_wk_slice[str(c)]
+                shard_ordinal = wk[shard_label]
+                base_key = ("shard_kernel", tensor.arg_index, shard_ordinal)
                 offset_as_symbol(
                     tensor.arg_index,
                     SymbolKind.shard_kernel(
                         arg_index=tensor.arg_index,
-                        core_idx=c,
-                        num_shards=sdsc_spec.num_cores,
+                        core_idx=shard_ordinal,
+                        num_shards=num_shards,
                         shard_bytes=shard_bytes,
                     ),
                 )
+                within = _within_shard_offset(wk)
+                if within == 0:
+                    core_addr_keys.append(base_key)
+                else:
+                    # Unique synthetic key for the derived address (real
+                    # per-core byte addresses are the unified path's keys;
+                    # negative ints cannot collide with them or with pool
+                    # offsets, whose keys are ("pool", offset) tuples).
+                    derived_key = -((tensor.arg_index + 1) * 1_000_000 + c + 1)
+                    offset_as_symbol(
+                        derived_key,
+                        SymbolKind.kernel_derived(
+                            base_sym_idx=abs(local_symbols[base_key]) - 1,
+                            offset=within,
+                            arg_index=tensor.arg_index,
+                        ),
+                    )
+                    core_addr_keys.append(derived_key)
+            non_unified_core_addr_keys[tensor.arg_index] = core_addr_keys
             affine_strides.append([{} for _ in tiled_symbols])
             continue
         if "lx" in tensor.allocation:
@@ -1052,10 +1220,13 @@ def generate_sdsc(
         # All per-core addresses were already registered by the per-tensor loop
         # above. Look them up using the same key scheme as offset_as_symbol.
         if tensor.non_unified:
+            # Subcore groups (#7159): the per-core loop above registered one
+            # address per core (a shard-base symbol, or a derived symbol off
+            # it when the core's within-shard slice offset is nonzero); look
+            # the same keys up here.
+            keys = non_unified_core_addr_keys[tensor.arg_index]
             return {
-                f"[{c}, 0, 0]": str(
-                    local_symbols[("shard_kernel", tensor.arg_index, c)]
-                )
+                f"[{c}, 0, 0]": str(local_symbols[keys[c]])
                 for c in range(sdsc_spec.num_cores)
             }
         if "lx" in tensor.allocation:
