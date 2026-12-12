@@ -303,7 +303,7 @@ void ea_invert_shuffle(std::vector<int64_t>& sub_elems,
 void ea_shuffle(const SpyreTensorLayout& stl, int64_t device_elem_stride,
                 int64_t device_stick_stride, int64_t allocated_sticks,
                 int64_t host_valid_width, int64_t outer_count,
-                perdim_element_arrangement& dim, bool invert,
+                deeptools::perdim_element_arrangement& dim, bool invert,
                 EaPairBoundary& boundary) {
   constexpr int64_t kSticksPerPair = 2;
   constexpr int64_t kHalvesPerStick = 2;
@@ -378,8 +378,8 @@ void ea_shuffle(const SpyreTensorLayout& stl, int64_t device_elem_stride,
 auto identity_dim_ea(const std::vector<int>& tiles,
                      const std::vector<int64_t>& device_size,
                      const std::vector<int64_t>& device_strides)
-    -> perdim_element_arrangement {
-  perdim_element_arrangement dim;
+    -> deeptools::perdim_element_arrangement {
+  deeptools::perdim_element_arrangement dim;
   dim.dimShape_ = 1;
   for (const int tile : tiles) {
     if (device_size[tile] == 1) continue;
@@ -417,7 +417,7 @@ auto identity_dim_ea(const std::vector<int>& tiles,
 auto get_device_stride_infos(
     c10::IntArrayRef sizes, c10::IntArrayRef strides, int64_t cpu_offset,
     int64_t device_offset, SpyreTensorLayout stl, bool host2device,
-    std::vector<perdim_element_arrangement>& dimwise_ea,
+    std::vector<deeptools::perdim_element_arrangement>& dimwise_ea,
     EaPairBoundary& ea_boundary) -> std::vector<DataConversionStrideInfo> {
   const std::vector<std::vector<int>> tile_map =
       get_tile_map(sizes, strides, stl.device_size, stl.stride_map);
@@ -498,13 +498,13 @@ auto get_device_stride_infos(
   ea_boundary = EaPairBoundary{};
   if (shuffle_ea) {
     // Guard EA shuffle against unsupported dtypes.
-    TORCH_CHECK(stl.device_dtype == DataFormats::IEEE_FP32 ||
-                    stl.device_dtype == DataFormats::IEEE_FP16 ||
-                    stl.device_dtype == DataFormats::IEEE_INT64 ||
-                    stl.device_dtype == DataFormats::IEEE_INT32 ||
-                    stl.device_dtype == DataFormats::SEN169_FP16 ||
-                    stl.device_dtype == DataFormats::SEN143_FP8 ||
-                    stl.device_dtype == DataFormats::SEN152_FP8,
+    TORCH_CHECK(stl.device_dtype == deeptools::DataFormats::IEEE_FP32 ||
+                    stl.device_dtype == deeptools::DataFormats::IEEE_FP16 ||
+                    stl.device_dtype == deeptools::DataFormats::IEEE_INT64 ||
+                    stl.device_dtype == deeptools::DataFormats::IEEE_INT32 ||
+                    stl.device_dtype == deeptools::DataFormats::SEN169_FP16 ||
+                    stl.device_dtype == deeptools::DataFormats::SEN143_FP8 ||
+                    stl.device_dtype == deeptools::DataFormats::SEN152_FP8,
                 "EA shuffle unsupported dtype, got: ", stl.device_dtype,
                 " (element arrangement: ",
                 elementArrangementToString(stl.element_arrangement), ")");
@@ -820,8 +820,8 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
   auto dev_str_type = torchScalarToString[dev_tensor->scalar_type()];
   const auto [cpu_format_host, cpu_format_dev] =
       stringToDTDataFormatPair(cpu_str_type);
-  TORCH_CHECK(cpu_format_host != DataFormats::INVALID &&
-                  cpu_format_dev != DataFormats::INVALID,
+  TORCH_CHECK(cpu_format_host != deeptools::DataFormats::INVALID &&
+                  cpu_format_dev != deeptools::DataFormats::INVALID,
               "Unsupported CPU tensor dtype for DMA transfer: ", cpu_str_type);
 
   // stl.device_dtype is the authoritative on-device element format.  For bool
@@ -834,7 +834,7 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
   // than silently transferring data with the wrong element size.
   TORCH_CHECK(
       !(host2device && dev_tensor->scalar_type() == c10::ScalarType::Bool &&
-        stl.device_dtype == DataFormats::IEEE_FP32),
+        stl.device_dtype == deeptools::DataFormats::IEEE_FP32),
       "Unexpected H2D transfer to a bool tensor with IEEE_FP32 device format; "
       "fp32-format bool tensors are on-device intermediates and should never "
       "be H2D transfer destinations");
@@ -1379,7 +1379,7 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
     dci.input_shape_ = host2device ? cpu_sizes : device_sizes;
   } else {
     // EA shuffle: dimwise_ea is filled only for copies of staggered layouts.
-    std::vector<perdim_element_arrangement> dimwise_ea;
+    std::vector<deeptools::perdim_element_arrangement> dimwise_ea;
     EaPairBoundary ea_boundary;
     dci.dcsi_ = get_device_stride_infos(cpu_sizes, cpu_strides, cpu_offset,
                                         device_offset, stl, host2device,
@@ -1498,7 +1498,8 @@ auto generate_dci(const at::Tensor* cpu_tensor, const at::Tensor* dev_tensor,
  */
 bool dci_is_identity_copy(const DataConversionInfo& dci) {
   if (dci.dataformat_src_ != dci.dataformat_dst_) return false;
-  if (dci.dcOpName_ != DataConvertOpFuncs::GENERAL_SHUFFLE) return false;
+  if (dci.dcOpName_ != deeptools::DataConvertOpFuncs::GENERAL_SHUFFLE)
+    return false;
   if (!dci.pre_input_shape_.empty() || !dci.post_output_shape_.empty())
     return false;
   if (!dci.pre_expand_dcsi_.empty() || !dci.post_slice_dcsi_.empty())
@@ -3036,21 +3037,22 @@ namespace {
 // dtype-specific fill pattern; launchFillAsync submits it.
 void launch_device_fill(const flex::CompositeAddress* addr, double value,
                         c10::ScalarType scalar_type) {
-  // Map torch dtype to DataFormats for the value->pattern conversion, which
-  // flex::createFillAsyncParams performs internally.
-  DataFormats dtype = get_device_dtype(scalar_type);
+  // Map torch dtype to deeptools::DataFormats for the value->pattern
+  // conversion, which flex::createFillAsyncParams performs internally.
+  deeptools::DataFormats dtype = get_device_dtype(scalar_type);
 
   // flex::createFillAsyncParams has no value->pattern conversion for the fp8
   // formats. Zero is the all-zero bit pattern in every format, and the fill
   // writes raw bytes, so a zero fill of fp8 storage can use any supported
   // format. A nonzero fp8 value would need an fp8 encoding, which we do not
   // have, so reject it here instead of failing inside the runtime.
-  if (dtype == DataFormats::SEN143_FP8 || dtype == DataFormats::SEN152_FP8) {
+  if (dtype == deeptools::DataFormats::SEN143_FP8 ||
+      dtype == deeptools::DataFormats::SEN152_FP8) {
     TORCH_CHECK(value == 0.0,
                 "fill_ of a float8 Spyre tensor is only supported with the "
                 "value 0 (the device fill has no fp8 pattern); got ",
                 value);
-    dtype = DataFormats::SEN169_FP16;
+    dtype = deeptools::DataFormats::SEN169_FP16;
   }
 
   auto* params =
