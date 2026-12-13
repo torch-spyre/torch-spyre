@@ -1894,6 +1894,38 @@ class TestEAValidateOps:
         with V.set_graph_handler(graph):
             validate_ops(graph)
 
+    def test_validate_ops_layernorm_exx2_allowed_inside_spliced_loop(self):
+        """#6612 regression: the layernorm/EXX2 exemption must still resolve
+        the op name correctly when the buffer's origins are polluted the way
+        splice_while_loops leaves them for a for_each_tile/while_loop body.
+
+        _make_mock_op's single-origin set (used above) can't catch this: with
+        only one origin, any "pick an origin" heuristic trivially gets the
+        right answer. Here the op's origins instead mix an enclosing
+        while_loop HOP node (its own graph) with the real layernormnorm node
+        (a different graph), the HOP node sorting first -- the exact shape
+        IRNode.current_origins produces for a HOP's subgraph (ambient/outer
+        context unioned in before the subgraph's own node). _get_op_name must
+        still resolve this to "layernormnorm", not "while_loop".
+        """
+        outer_graph = object()
+        inner_graph = object()
+
+        hop_node = mock.MagicMock()
+        hop_node.graph = outer_graph
+        hop_node.target = mock.MagicMock(spec=torch._ops.HigherOrderOperator)
+        hop_node.target.name.return_value = "while_loop"
+
+        real_node = mock.MagicMock()
+        real_node.graph = inner_graph
+        real_node.target.name.return_value = "spyre::layernormnorm.default"
+
+        op = self._make_mock_op(Pointwise, ["buf0", "buf1"])
+        op.data.origins = [hop_node, real_node]
+        graph = self._make_mock_graph([op], {"buf0": EA.STANDARD, "buf1": EA.EXX2})
+        with V.set_graph_handler(graph):
+            validate_ops(graph)
+
 
 def test_ea_h2d_gapped_host_rows():
     """H2D of a host view with gaps between rows into a staggered tensor."""
