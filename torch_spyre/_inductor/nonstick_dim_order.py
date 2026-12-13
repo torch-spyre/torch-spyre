@@ -30,12 +30,13 @@ Pass 1 — ``reorder_nonstick_dims``
     gather IA constraint
       The indirectly-indexed dimension of a gather value tensor must sit at
       device position 0.  This is a hardware requirement, not a hint.
-    gather index constraint
-      Device dims a gather's index read holds constant (one row of a 2-D
-      index) must sit outside the dims it walks.  Same reason.
     scatter IA constraint
       The scattered dimension of a scatter destination must sit at device
       position 0.  Same reason.
+    gather index constraint
+      Device dims a gather's index read holds constant (one row of a 2-D
+      index) must sit outside the dims it walks.  Not a hint either: other
+      layouts read wrong indices (see _compute_gather_index_constraint).
 
   Phase 2 — performance transforms (run second, respect pinned_dims):
     flat-M projection (tried first)
@@ -878,12 +879,10 @@ def _compute_gather_index_constraint(
 
     Reading one row of a default-layout ``[R, T]`` index (``idx[r]``) leaves
     the row dim, at a constant coordinate, between the stick-block dim and the
-    stick dim of T. SuperDSC encodes that dim as an offset and a backGap, but
-    the backend's indirect access ignores the backGap on an index tensor
-    (torch-spyre#BACKGAP_ISSUE) and steps through its sticks as if they were
-    adjacent, so from the second stick on it reads indices from the other
-    rows. Once the backend honours the gap, this constraint and the relayout
-    copy it costs a graph input can go.
+    stick dim of T. compute_indirect_max_dim_sizes then gives the walked dim the
+    index's stick count instead of 1 (for a 2-D table, at least), and the gather
+    reads the wrong indices (torch-spyre#7140). Once that is fixed, this
+    constraint and the relayout copy it costs a graph input can go.
 
     Returns (new_stl, pinned positions), or None if no non-unit constant dim
     lies inside a non-unit walked one.

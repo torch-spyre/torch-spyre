@@ -385,6 +385,17 @@ class _GatherScenarios:
         """Q=48 faulted the card on an older main while 40 and 56 passed."""
         self._index_select_by_row(1, Q=48)
 
+    def test_index_select_by_row_of_int32_slot_table(self):
+        """torch-spyre#3851: a page's slots, row 0 of an [8, 64] int32 table,
+        gathered from a source whose rows span two sticks."""
+        src = self.to_spyre(torch.rand(512, 8, 128, dtype=torch.float16))
+        table = torch.randint(0, 512, (8, 64), dtype=torch.int32).to("spyre")
+        self.name_dims(src, {"A": 512, "B": 8, "C": 128})
+        self.name_dims(table, {"P": 8, "Q": 64})
+        self._stage_and_e2e(
+            lambda s, t: s.index_select(0, t[0]), src, table, expect=GATHER_OP_SPEC
+        )
+
     @pytest.mark.skip(
         reason=(
             "backend compiler SIGABRT: std::fmod(dsDim, size) == 0 in "
