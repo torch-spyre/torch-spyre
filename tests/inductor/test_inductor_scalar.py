@@ -168,12 +168,21 @@ class TestSdpaScalarHyperparameters:
         """
         Causal SDPA: ``masked_fill`` with a negative **Python float** ``-1.0e4`` (in-range for FP16).
         """
-        strict_xfail(
-            request,
-            torch._inductor.exc.InductorError,
-            "insert_restickify_padding asserts len(syms) == 1 for the transpose "
-            "fused into the matmul (#4671)",
-        )
+        if execution_mode == "eager":
+            strict_xfail(
+                request,
+                torch._inductor.exc.InductorError,
+                "insert_restickify_padding asserts len(syms) == 1 for the "
+                "transpose fused into the matmul (#4671)",
+            )
+        else:
+            strict_xfail(
+                request,
+                torch._inductor.exc.InductorError,
+                "the host kernel for the causal mask fails in Inductor's C++ "
+                "codegen: where() gets a float32 mask (_get_mask_cast "
+                "asserts) (#7187)",
+            )
         b, h, s, d = (
             self._MASK_SMALL["b"],
             self._MASK_SMALL["h"],
@@ -211,12 +220,13 @@ class TestSdpaScalarHyperparameters:
         """
         Causal mask with fill = **0-D tensor** ``torch.tensor(-1.0e4, dtype=float16)`` (tensor “scalar”).
         """
-        strict_xfail(
-            request,
-            torch._inductor.exc.InductorError,
-            "insert_restickify_padding asserts len(syms) == 1 for the transpose "
-            "fused into the matmul (#4671)",
-        )
+        if execution_mode == "eager":
+            strict_xfail(
+                request,
+                torch._inductor.exc.InductorError,
+                "insert_restickify_padding asserts len(syms) == 1 for the "
+                "transpose fused into the matmul (#4671)",
+            )
         b, h, s, d = (
             self._MASK_SMALL["b"],
             self._MASK_SMALL["h"],
